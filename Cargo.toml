@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = ["crates/storage", "crates/wire", "crates/node", "crates/gateway", "crates/extents", "clients/codec", "clients/rust"]
+exclude = ["fuzz", "crates/cluster/fuzz"]
+
+# Every member opts in (`[lints] workspace = true`). `unsafe_code` is denied here, and forbidden
+# at the root of a crate that has none; an unsafe block allows it where it is, with its reason.
+[workspace.lints.rust]
+unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(shuttle)", "cfg(tokio_unstable)"] }
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+version = "0.1.0"
+
+[profile.release]
+debug = 1
+codegen-units = 4

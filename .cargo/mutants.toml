@@ -1,0 +1,165 @@
+# cargo-mutants: every mutant in changed production code must be caught by a unit, property or
+# integration test. The acceptance suite (real processes, minutes) is not run per mutant.
+test_tool = "nextest"
+additional_cargo_test_args = ["--profile=mutants"]
+# CI builds with `RUSTFLAGS=-D warnings`: without the cap, a mutant that leaves an argument
+# unused (`encode_chunk -> vec![]`) fails to build and counts as unviable, never tested (173 of
+# 340 mutants on #199 and the run before it). Lints are the lint job's. cargo-mutants appends
+# `--cap-lints=warn` to RUSTFLAGS, so ci.yml's mutants-cache builds with the same flags.
+cap_lints = true
+# benchmarks, examples and the comparison crates are not production logic
+exclude_globs = ["crates/*/benches/**", "crates/*/examples/**", "crates/bench/**",
+    "clients/rust/examples/**", "clients/rust/src/testkit.rs",
+    # the CLI is driven end to end by the acceptance suite, which is not run per mutant
+    "crates/cluster/src/bin/**", "crates/node/src/bin/**", "crates/gateway/src/main.rs", "crates/gateway/src/bin/**"]
+# Equivalent or not observable in-process; each listed with why:
+exclude_re = [
+    # a log id's hash (`log_hash`, and `IdHash` that takes it) only picks a slot in
+    # `Inner::fast`: every hit is checked against the log's id, and a miss asks `Inner::ix`
+    # while hashes clash, so a worse hash is slower, not wrong (`model_log_index`, under
+    # clashes: tests keep 2 bits of it)
+    "replace log_hash -> u64",
+    "in log_hash$",
+    "for IdHash>::",
+    # a miss in `Inner::fast` that asks `Inner::ix` with no hash clashing: slower, the same answer
+    "replace match guard self.ix.len\\(\\) == self.fast.len\\(\\) with false in Inner::ix_of",
+    # a span of an index's key section (`KEY_SPAN`) is a bound on one read's bytes: a span that
+    # never fits reads a key a read, the same keys (`props_disk_idx`), as before the spans
+    "replace <= with > in DiskIdx::keys_of",
+    # the newest of a set of votes (`v > m` in the reduce of `clearer` and of `told`): with
+    # `>=` an equal vote is taken for an equal one, the same value
+    "replace > with >= in (clearer|told)$",
+    # an agent's restore reads a compacted stream from nodes (`latest`); what it finds there is
+    # `agent::newest`'s, covered by `agent::props`, and the call by the `@agents` scenarios
+    "replace Client::restore -> Result<Option<Checkpoint>> with Ok\\(None\\)",
+    # `held != Some(&p)` in a reload guards only the log line that a new entitlement was
+    # loaded: the policy is the file's either way
+    "replace != with == in Entitlement::reload$",
+    # a pack's zstd window (`usize::BITS - leading_zeros`): any window gives a frame every
+    # reader takes (up to WINDOW_LOG_MAX); a wrong one changes the ratio only (results/packs.md)
+    "packs\\.rs:\\d+:\\d+: replace - with [+/] in encode",
+    # `Instant::now() < *until` in the pass's packing: the two are equal only if the clock
+    # reads the same nanosecond twice (a failed call sets `until` to now, and the next look
+    # is later)
+    "replace < with <= in Node::pack$",
+    # the same for a peer marked down (`Instant::now() < t`, `t` set 250 ms after a failed
+    # dial) and for an append's deadline (`start.elapsed() > self.append_deadline`): the two
+    # are equal only if the clock reads that very nanosecond
+    "replace < with <= in Node::peer_client$",
+    "replace > with >= in MeshClient::append$",
+    # a held batch at the next sequence that ends there too (`*e.key() < n && end <= n`,
+    # with `<=`): a batch of no events, which `Batch::parse` refuses (`count > 0`)
+    "replace < with <= in Subscription::accept$",
+    # `r.0 > 0` in the serve-forever loop guards only a log line (repair pulled batches);
+    # only real processes (the acceptance suite) reach `Node::run`
+    "replace > with == in Node::run$",
+    # a hand-off's origin (`id | HANDOFF`): a node's id is below 32 (`Node::open`), so `^` sets
+    # the same bits
+    "replace \\| with \\^ in Node::hand_off_stream$",
+    # the two log lines of `open_control` (the control plane stops answering, answers again):
+    # the first is read by the acceptance scenario of a node cut off, which is not run per
+    # mutant; nothing else depends on either
+    "delete match arm \\((Err\\(e\\), true|Ok\\(\\(\\)\\), false)\\) in Node::open_control",
+    # the two log lines of the audit drain in `open_control` (it starts waiting, it is stored
+    # again): `waits` is set after the match whatever arm ran, and nothing reads the lines
+    "delete match arm \\((Err\\(e\\), false|Ok\\(\\(\\)\\), true)\\) in Node::open_control",
+    # `l.contig < l.trimmed` in a listing's look at a stream out of RAM (wake it for a gap
+    # below a log's floor): with `<=` it also wakes one whose log has contig == trimmed, which
+    # a summary holds only for a log that holds nothing but a pack (any other holds a batch at
+    # or past its floor, so contig is past it); the wake changes nothing it answers
+    "store\\.rs:\\d+:54: replace < with <= in Store::dormant_logs$",
+    # `f > from` in a repair page (`Node::fetch_missing`: the peer's first batch begins past what
+    # this node asked for, so the log's head is in the packs' store): at `>=` the node asks the
+    # store one page earlier, for a page that began where it stood. The pass's last page asks it
+    # whatever came before (`end == from`), so the log is adopted the same; only the store's
+    # call count tells them apart
+    "node\\.rs:\\d+:59: replace > with >= in Node::fetch_missing$",
+    # directory fsync: only a power cut between rename and fsync tells it apart
+    "replace sync_dir -> std::io::Result<\\(\\)> with Ok\\(\\(\\)\\)",
+    # stops the preallocator thread; the process exiting does the same, and a leak is invisible
+    "replace <impl Drop for Log>::drop with \\(\\)",
+    # the manifest body grows in 49-byte steps: body + 24 never equals the 64 KiB slot exactly
+    "replace > with >= in Manifest::encode",
+    # read-ahead buffering only: a wrong window re-reads or over-reads, which the recovery
+    # tests catch as wrong results and the `recover` instruction bench catches as slowdowns
+    "in Window<'_>::cover",
+    # the two scan loop bounds (`while off < limit`, `while pos < window_end`, both column 15):
+    # one more pass at the bound decodes an empty window (Short) or skips unwritten bytes
+    ":15: replace < with <= in scan",
+    # the node's serve-forever loop: only real processes (the acceptance suite) reach it
+    "replace Node::run -> Result<\\(\\)> with Ok\\(\\(\\)\\)",
+    # how many appends share one fsync: throughput only, held by the perf gate
+    "replace \\+= with [*-]= in writer",
+    "wal\\.rs:\\d+:\\d+: replace << with >>$",
+    # `while size < room` in the WAL writer: at size == room one more batch is looked at, found
+    # not to fit and left for the next group, which is what stopping there does
+    "replace < with <= in writer",
+    # closes a race with concurrent retention; not reachable deterministically from a test
+    "replace match guard self.trimmed\\(lsn\\) with false in Reader::read",
+    # `while pos < end` in written_end: one more pass at the end reads an empty window
+    "replace < with <= in written_end",
+    # the step over a decoded record in written_end: overshooting by the window offset lands
+    # later in the tail, where the 8-byte stepping goes on finding records
+    "replace - with \\+ in written_end",
+    # the wake-up of a stream's feeds is skipped while no feed waits on any stream: with the
+    # guard always true it looks the stream up and finds no one to wake (the append path's cost,
+    # held by the bench gate)
+    "replace match guard !w.is_empty\\(\\) with true in Inner::advance_contiguous",
+    # the frontier walk's own cache of the segments it read (`runs.retain(|x| x.1 > c)`, column
+    # 41): kept one step longer, a run that ends at the frontier is never looked into again
+    ":41: replace > with >= in Inner::advance",
+    # Lapse, `mine - was > takeover_ms` to `>=`: the two differ only when a node's two
+    # heartbeats are exactly the bound apart, to the millisecond of the store's clock
+    ":71: replace > with >= in Dest::beat$",
+    # `end > at` to `>=` in Dest::archive_log: the log's batches read from `at` begin with
+    # the one holding `at`, so none ends at it (a pass with nothing new puts nothing either
+    # way: a_log_that_fails_holds_up_no_other_and_a_restore_counts_what_lies_below);
+    # `first < contiguous` to `<=`: a batch that begins at the log's first missing
+    # sequence is not held, so there is none to take
+    ":33: replace > with >= in Dest::archive_log$",
+    ":47: replace < with <= in Dest::archive_log$",
+    # the count of sequences dropped before any chunk held them, `from > ended` to `>=`:
+    # at `from == ended` it adds `from - ended`, nothing
+    ":34: replace > with >= in Dest::archive_log$",
+    # a store's own error ends the pass (`downcast_ref` guard to false): the next logs'
+    # calls fail the same way and the pass returns the error all the same; only the calls
+    # made in vain differ
+    "replace match guard e.downcast_ref::<object_store::Error>\\(\\).is_some\\(\\) with false in Dest::pass$",
+    # a tenant's part, `(home, at) <` to `<=` in Archive::tenants: of two parts that both say
+    # they are home and were put in the same millisecond, the later destination's in name
+    # order is taken instead of the earlier's; neither is newer
+    ":67: replace < with <= in Archive::tenants$",
+    # the restore's arm for a stream of no tenant (`"_" => true` in Archive::restore): `_` is
+    # no tenant's id (`control::is_id`), so no state deletes or knows it and the archive
+    # writes no `_/moved`; the last arm takes it the same
+    "delete match arm \"_\" in Archive::restore$",
+    # the codec's tests' session generator (`precog_extents::sessions`, a module of the tests
+    # the mesh's reader tests share through a feature): what it generates is the tests' input
+    "in sessions::",
+    "replace sessions::",
+    # the log-capture helpers the node's dependents' tests share through its `test-util` feature
+    # (`precog_node::test_util`): what they capture is the tests' input, as `sessions::` is
+    "node/src/test_util\\.rs:",
+    # the warning that a drop left files it did not remove: a log line only (the count is
+    # `Stats::removes_failed`, which the storage tests read)
+    "in say_unremoved$",
+    # the cut of a sealed segment's slack (`if len > end` in Log::scrub): at `len == end` the
+    # cut and the regrowth change nothing
+    "replace > with >= in Log::scrub$",
+    # what a rewrite that waits for room keeps of the cap's copies (`k.lsn < from` to `<=`):
+    # the segment at `from` is the first a delete dooms, whose records are in `whole`, never
+    # in `keep`, so none of `keep` is at `from`
+    "replace < with <= in kept_below$",
+    # Kani proof harnesses (`#[cfg(kani)] mod proofs`): not compiled into tests; the kani job
+    # checks them
+    "in proofs::",
+    "replace proofs::",
+    # the shuttle models (`#[cfg(all(test, shuttle))] mod model_shuttle`): test code compiled
+    # only under `--cfg shuttle`; the shuttle job runs it
+    "in model_shuttle::",
+    "replace model_shuttle::",
+    # the WAL's close at a simulated crash (`Closes`, `#[cfg(feature = "sim")]`): not built
+    # by the tests the mutants run; the sim job's replay catches it (without the close, a
+    # crashed node's WAL thread writes among its restart's steps: seed 208 runs two ways)
+    "for Closes>::drop",
+]
