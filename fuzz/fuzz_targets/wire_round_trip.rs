@@ -5,10 +5,10 @@
 use arbitrary::Arbitrary;
 use bytes::{Bytes, BytesMut};
 use libfuzzer_sys::fuzz_target;
-use precog_node::proto::{
-    Batch, Frame, Kind, LogId, decode_append, decode_replicate, encode_append, encode_replicate,
+use fiber_node::proto::{
+    Batch, BatchCodec, Frame, Kind, LogId, decode_append, decode_replicate, encode_append, encode_replicate,
 };
-use precog_node::rpc::read_frame;
+use fiber_node::rpc::read_frame;
 use std::task::{Context, Poll, Waker};
 
 #[derive(Arbitrary, Debug)]
@@ -42,20 +42,21 @@ fuzz_target!(|i: Input| {
         writer: i.writer,
         epoch: i.epoch,
     };
-    let v1 = i.format % 3 == 0;
+    let v1 = i.format % 4 == 0;
     let ev: Vec<_> = i
         .events
         .iter()
         .map(|(t, k, p)| (*t, if v1 { &[][..] } else { &k[..] }, &p[..]))
         .collect();
-    let made = match i.format % 3 {
+    let made = match i.format % 4 {
         0 => Batch::encode(
             &log,
             i.first_seq,
             &ev.iter().map(|&(t, _, p)| (t, p)).collect::<Vec<_>>(),
         ),
         1 => Batch::encode_keyed(&log, i.first_seq, &ev),
-        _ => Batch::encode_compressed(&log, i.first_seq, &ev),
+        2 => Batch::encode_compressed(&log, i.first_seq, &ev),
+        _ => Batch::encode_with(BatchCodec::Zstd, &log, i.first_seq, &ev),
     };
     let Ok(made) = made else { return };
     let (kind, body) = if i.replicate {

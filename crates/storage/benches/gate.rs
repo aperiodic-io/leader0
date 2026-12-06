@@ -1,8 +1,8 @@
 //! Instruction-count gate for the storage hot paths. CI fails a PR that adds more than 2%
 //! instructions to any of these against its merge base (callgrind via gungraun).
 use gungraun::{library_benchmark, library_benchmark_group, main};
-use precog_storage::record::{self, Meta};
-use precog_storage::{Config, Log};
+use fiber_storage::record::{self, Meta};
+use fiber_storage::{Config, Log};
 use std::hint::black_box;
 
 fn meta(i: u64) -> Meta {
@@ -12,6 +12,7 @@ fn meta(i: u64) -> Meta {
         count: 100,
         tag: i as u32,
         time_ms: 1_700_000_000_000,
+        accept_ms: 1_700_000_000_000,
     }
 }
 

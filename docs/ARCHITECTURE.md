@@ -1,4 +1,4 @@
-# Precog mesh POC: architecture and guarantees
+# Fiber mesh POC: architecture and guarantees
 
 ## The idea in one paragraph
 
@@ -15,7 +15,7 @@ merge logs by **event time**, a timestamp the source supplies. Offsets assigned
 on arrival play no part in read order.
 
 ```
-        Iggy VSR (per partition)                     precog mesh (per writer log)
+        Iggy VSR (per partition)                     fiber mesh (per writer log)
 
  client ──► primary(P) ──prepare──► backup         client ──► any node ─┬─► WAL fsync (local)
               │ fsync  ◄─prepare_ok─ │ fsync                             ├─► peer B: WAL fsync ─► ack
@@ -30,7 +30,7 @@ on arrival play no part in read order.
 | Concept | Definition |
 |---|---|
 | Writer log | `(stream, writer, epoch)`. A single writer owns it. A writer that restarts without its sequence state takes a new epoch. |
-| Batch | Immutable, covers sequences `first_seq .. first_seq+count`, crc32c over the whole batch (`crates/mesh/src/proto.rs`) |
+| Batch | Immutable, covers sequences `first_seq .. first_seq+count`, crc32c over the whole batch (`crates/wire/src/proto.rs`) |
 | Identity | `(stream, writer, epoch, first_seq)`. A retry with identical bytes is idempotent. Any other overlap is a **conflict**, even if only the timestamp differs. |
 | Event time | `u64` µs per event, used **only** for read order: `(event_time, writer, epoch, seq)`. Every node with the same content returns the same order. |
 | Durability receipt | `Ack { status, copies, nodes bitmask, crc }`. `copies` counts distinct failure-domain labels holding an fsynced copy. |
@@ -48,14 +48,14 @@ on arrival play no part in read order.
 | `transport.rs` | TCP. |
 | `client.rs` | `Writer` owns the sequence numbers. On a timeout, a transport error or an `Unknown` ack it retries the **same bytes** on the next node until a deadline. Failover sticks to the node that answered. |
 
-Tests are in `crates/mesh/src/*` (unit) and `crates/mesh/tests/cluster.rs`
+Tests are in `private:crates/{storage,wire,node,cluster}/src` (unit) and `private:crates/cluster/tests/cluster.rs`
 (multi-node over real TCP sockets). Run them with `cargo test`.
 
 ## What a node keeps in RAM
 
-A node retains tens of millions of small batches (live-ingestion keeps ~74 GiB per node, and its
-producers flush one batch per writer log every 100 ms), so RAM per retained batch decides
-whether it fits its pod. `crates/mesh/tests/memory.rs` measures it and fails past a budget.
+A node retains tens of millions of small batches (a market-data deployment keeps ~74 GiB per node, and
+its producers flush one batch per writer log every 100 ms), so RAM per retained batch decides
+whether it fits its pod. `private:crates/cluster/tests/memory.rs` measures it and fails past a budget.
 
 | Kept in RAM | Why |
 |---|---|
@@ -92,7 +92,7 @@ batches that is ~170 MB, independent of retention.
 ## Dormant streams
 
 A stream's metadata in RAM costs ~1.6 KB (its logs, their frontiers, its totals per segment), so
-a node of millions of streams that each write now and then would hold them all (docs/S2-PLAN.md,
+a node of millions of streams that each write now and then would hold them all (the design notes,
 F12). A stream nobody uses leaves RAM instead and is a summary on disk until it is used again.
 
 **When.** At the end of each retention pass (`Node::apply_retention`, every 10 s), after the
@@ -107,7 +107,7 @@ round (a million streams read in random order, a repair). Streams with a batch i
 active segment's) cannot leave: MEMORY.md, finding 5.
 A use is an append, a read (cursor, seek, `get`, event-time read) or a live feed's poll;
 retention, repair and metrics wake a stream without counting as one. No stream leaves RAM while
-a checkpoint is in flight. live-ingestion's 62 streams are written every 100 ms: none leaves.
+a checkpoint is in flight. A market-data deployment's 62 streams are written every 100 ms: none leaves.
 
 **What stays in RAM per dormant stream: nothing** of the store's (its log indexes are reused),
 plus 8 bytes per sealed segment holding its batches (that segment's key table) and its dedup
@@ -128,7 +128,7 @@ LSNs, repair's position in each peer's log, and this node's boots. Table `retire
 log that holds nothing any more, by its key, its frontier and the LSN its stream was given up
 below then (`summary::encode_retired`); it leaves its stream's summary and RAM at a checkpoint,
 in the same transaction, and comes back when something names it (`Inner::restore`,
-`spec/store/Retire.tla`, precog#55). A summary that has such logs is version 6. A version
+`Retire` (`private:crates/models/src/store.rs`)). A summary that has such logs is version 6. A version
 mismatch refuses to open, loudly. redb over index files or a file per stream: millions of small values updated in
 place with crash safety is what a B-tree with copy-on-write commits does; index files are
 written once per segment, and a file per stream is millions of inodes and fsyncs.
@@ -140,8 +140,7 @@ RAM; a floor inside a segment wakes every stream first). Any operation that need
 wakes it, under the store's lock: reserve, dup and conflict checks, `has`/`get`, cursors,
 `cursor_at`, `read`, `live_start`, `log_batches` (repair), `frontier`, retention by stream, the
 cleaner's copies. `tail` reads a dormant stream's floor from its summary without waking it;
-`frontiers(None)` and `live_start(None)` (every log: `Status`, a feed of every stream) read every
-summary.
+`frontiers(None)` and `live_start(None)` (every log: `Status`) read every summary.
 
 **The checkpoint** (`Store::begin_checkpoint` under the lock, `end_checkpoint` without it):
 once per pass, and before a pass drops segments, so it always covers the log past the first
@@ -169,11 +168,11 @@ costs what the peer logged since the last one; a caught-up pass wakes nothing. T
 the follower's checkpoint (a new data directory follows every peer from its start). A peer may
 lose an unsynced tail in a crash and log other records at those LSNs: it keeps its boots
 (incarnation, where its log ended at the open) and answers a follower of an older boot from the
-lowest open since (`Store::rejoin`, `spec/mesh/Inventory.tla`). `Status` still lists every log
+lowest open since (`Store::rejoin`, `Inventory` (`private:crates/models/src/mesh_a.rs`)). `Status` still lists every log
 (reading every summary): nodes no longer poll it.
 
-**Metrics**: `precog_streams_hot`, `precog_streams_dormant`, `precog_stream_loads_total`,
-`precog_stream_evictions_total`, `precog_stream_load_microseconds_total` (its rate over the
+**Metrics**: `fiber_streams_hot`, `fiber_streams_dormant`, `fiber_stream_loads_total`,
+`fiber_stream_evictions_total`, `fiber_stream_load_microseconds_total` (its rate over the
 loads' is the mean load time); `Status` has `streams_hot` and `streams_dormant`.
 
 **Config**: `dormant_after_ms` (default 600,000), `hot_streams_bytes` (268,435,456),
@@ -209,7 +208,7 @@ stay until the new ones are committed). The work of the start that was killed is
 
 **What it costs** (measured 2026-11-23 on this repository's build machine: 4 shared cores of a
 2.1 GHz Xeon, release build, page cache warm; a 2.0 GiB log of 600,000 batches of 3.4 KB, the
-batch size of the staging log of issue #76, 2,000 streams, 256 MiB segments). CPU time, not
+batch size of the staging log of an earlier change, 2,000 streams, 256 MiB segments). CPU time, not
 wall time: the phases use one core, so on a pod limited to one CPU the wall time is the CPU
 time or more, plus the disk's time to deliver the bytes read when the page cache is cold.
 
@@ -220,14 +219,14 @@ time or more, plus the disk's time to deliver the bytes read when the page cache
 | The dedup window | 1.4 s per GiB of batches inside the window | 1.03 times those bytes |
 | The compacted replay | not measured apart: it reads and parses its batches as the dedup window does, without hashing them | Those batches |
 
-For the 78 GiB, 24 million batch log of issue #76 that is about 6 s for a start from a
+For the 78 GiB, 24 million batch log of an earlier change that is about 6 s for a start from a
 checkpoint, 55 s of CPU more for a whole-log replay, and the dedup window's (5 minutes of
 ingest) on top: a start of one to two minutes on one core, as the node that got through
 measured (1.5 minutes).
 
 A log whose writers' batches arrived out of sequence (a node that was down takes what it
 missed from its peers while new batches of the same writers arrive) cost far more before
-issue #76 was fixed: each late batch read the by-key index run of every later segment, 368
+an earlier change was fixed: each late batch read the by-key index run of every later segment, 368
 times the log's bytes for a fifth of the batches late (472 s against 1.3 s for a million
 batches). The replay now knows the sequences it has met (`Inner::seen`) and reads a segment's
 run for a log once to learn them, and again only where a frontier walks through it
@@ -237,7 +236,7 @@ A node killed during a retention pass, after it logged its copies and before the
 checkpoint, replays each copy against its original, still in the log (a duplicate: the first
 is kept, and the next pass copies it again). Each copy read its log's run in the original's
 segment again: n copies of a log's batches in one segment cost n reads of that run, n² records,
-at the next start, and again at each start a probe killed (issue #83). The replay
+at the next start, and again at each start a probe killed (an earlier change). The replay
 keeps the runs that check reads (`Inner::ran`), so a pass's copies read each original's run
 once.
 
@@ -245,9 +244,9 @@ once.
 `recovery_progress_ms` (default 5,000; 0: none) while it runs, from a thread of its own:
 
 ```
-INFO precog_mesh::store: recovering phase="index replay" done=12058624 total=24056415 unit="records" per_s=431022
-INFO precog_mesh::store: recovered phase="index replay" steps=24056415 unit="records" ms=55817
-INFO precog_mesh::node: recovered log node=2 batches=24056415
+INFO fiber_mesh::store: recovering phase="index replay" done=12058624 total=24056415 unit="records" per_s=431022
+INFO fiber_mesh::store: recovered phase="index replay" steps=24056415 unit="records" ms=55817
+INFO fiber_mesh::node: recovered log node=2 batches=24056415
 ```
 
 `per_s` is the rate since the line before, so a phase that stalls says 0.
@@ -262,7 +261,7 @@ INFO precog_mesh::node: recovered log node=2 batches=24056415
 | `/metrics` | 503, the same body | the metrics | the metrics |
 
 `/health` keeps its meaning: 200 only from a node that serves. On Kubernetes
-(`deploy/k8s/precog.yaml`): the readiness probe asks `/health`, so a recovering node gets no
+(`private:deploy/k8s/fiber.yaml`): the readiness probe asks `/health`, so a recovering node gets no
 traffic, and the liveness probe asks `/live`, so a node is restarted when its process answers
 nothing or its storage is fenced, and never for how long its recovery takes. No startup probe
 is needed and none has to be sized: a startup probe can only wait for a success, so it cannot
@@ -278,7 +277,7 @@ RAM and against the live store; the index reads of late batches), `store::props_
 ## The segment cleaner: each stream keeps its own retention
 
 A node keeps every stream in one segment log, and its byte cap (`retention_bytes`) drops the
-oldest sealed segments. Without more, a stream far below its own budget (topicsync's
+oldest sealed segments. Without more, a stream far below its own budget (a Kafka topic's
 `retention.bytes` / `retention.ms`, `StreamConfig`) loses its history at the node's time horizon
 (cap / total ingest rate), which high-volume streams set. A Redpanda topic keeps its own
 retention whatever the others write. So before the node drops segments, it copies forward what
@@ -288,7 +287,7 @@ streams still retain in them (`Node::apply_retention`):
 the head of the log among new batches, so what streams retain there is dropped and copied
 again each time the cap comes round to it, and the copies go through the WAL thread that
 appends go through. A stream that may retain most of the cap has the node rewrite its log
-many times over: in `bench/backlog/copy_forward_stall.sh` (1 GiB cap, 20 minutes, 3 nodes of
+many times over: in a backlog run (its script, `copy_forward_stall.sh`, is not in this repository) (1 GiB cap, 20 minutes, 3 nodes of
 one CPU) a stream retaining 0.9 of the cap had each node copy 8 GB, the volume doubling
 toward 3 GB in two minutes, with a client p99 of 0.3 to 0.8 s; at half the cap each node
 copied 1.6 GB, flat at about 190 MiB in two minutes. A node whose streams' byte caps add up
@@ -298,7 +297,7 @@ known at the start, and the node says so in its log the first time it cuts one, 
 
 **`copy_ratio` bounds the copies instead, at the cost of what streams retain** (1 when
 unset; 1e18 or more, such as `1e300`, is no bound; `Node::copy_room`;
-spec/store/CopyBound.tla). The node holds a credit to copy: each byte it takes in adds
+CopyBound (private:crates/models/src/store.rs)). The node holds a credit to copy: each byte it takes in adds
 `copy_ratio` to it, each byte it copies takes one from it, it is never
 more than the node's cap, and a node starts with all of it (a delete's rewrite, which copies
 what it dooms whatever the credit, takes nothing from it). A pass copies no more than the
@@ -306,7 +305,7 @@ credit; what streams retain in the dropped segments past that is not copied. So 
 stretch the node copies at most `copy_ratio` times what it took in, and a cap's worth: at 1
 it writes each byte at most once more; at 0 it copies a cap's worth after each start and
 nothing after. (In
-`bench/backlog/copy_forward_stall.sh` with 0.9 of the bytes retained and `COPY_RATIO=1`, a
+a backlog run (its script, `copy_forward_stall.sh`, is not in this repository) with 0.9 of the bytes retained and `COPY_RATIO=1`, a
 node copied 2.5 to 2.7 GB in 20 minutes: 961 MiB in minutes 14 to 16, then 99 and 42 MiB in
 the two windows after; the run does not say how much of that fall is the bound's. An earlier
 form of the rule, with the credit counted since the node's start and no cap on it, copied
@@ -319,22 +318,18 @@ form of the rule, with the credit counted since the node's start and no cap on i
   only ever cut from its oldest batch on (`Node::fit`, `Store::cut`), and its oldest batches
   are its earlier copies, near the head, not the ones in the segment being dropped: it
   falls back to about what one turn of the log holds of it, and grows again as credit comes
-  in. `precog_retention_forced_total{stream}` counts the cuts.
+  in. `fiber_retention_forced_total{stream}` counts the cuts.
 - **What fits depends on the ratio.** A stream of share `s` of the cap has `s` of the cap
   copied each time the log turns over, while the node takes in `1 - s` of it: the copies
   fit while `s <= copy_ratio / (1 + copy_ratio)`: half the cap at 1, a third at 0.5, a
   fifth at 0.25, with no margin at the bound. The start-up warning goes by that share. That
   streams under it are not cut is observed (the model's cases at a ratio of 1, a quarter of
   the cap, through a restart; the node tests), not proved for every mix of streams.
-- **An extents class is cut only where an arena starts**: by age, to the batch the cut
-  would stop at, keeping that batch's arena whole (`trim_arenas`), as its own age limit
-  does. A stream whose arena cannot be cut short of its start is passed over that pass,
-  and the log is over the bound by it.
 - **Each node cuts by its own credit**, so the copies of a stream differ more than they do
   already. A cut raises the log's floor, so repair does not bring the batches back.
 
 Not built: copies in segments of their own and a drop of the emptiest segment, which would
-remove the rewriting and so the trade (issue #83). Modelled first (`spec/store/CopyBound.tla`,
+remove the rewriting and so the trade (an earlier change). Modelled first (`CopyBound` (`private:crates/models/src/store.rs`),
 `MC_copybound_emptiest`): at a stream retaining 7 of a cap of 8 it copies no more than the
 node takes in and cuts nothing, where the oldest-first drop copies more. It drops segments
 from the middle of the log, which the storage log, a writer log's floor and repair do not
@@ -350,28 +345,28 @@ allow yet.
    4 MiB, each its own write to the log. Appends go on between the groups: a group is a job
    of the WAL thread like any commit group, taken after the appends queued before it, and the
    next is sent only when it is written. An append waits for at most one of them (measured:
-   15 ms a group, `results/copy-forward.md`).
+   15 ms a group, `private:results/copy-forward.md`).
 4. The store takes each copy in place of its batch (`Store::moved`): the old record is never
    served again, and the copy is in RAM until its segment is sealed and absorbed.
 5. The node syncs the log (write caching: the copies were not synced yet) and only then drops
    the segments, and the store forgets what went with them.
 
 What a pass does under the store's lock, which every append takes, does not grow with what a
-segment holds (issue #60: at a capped log each pass stopped appends for as long as it took to
+segment holds (an earlier change: at a capped log each pass stopped appends for as long as it took to
 move a segment's batches out of RAM, to read the index runs of what streams retain in the
 dropped segment, and to read every log's run again before the drop: 0.1 to 0.25 s each at
 512 MiB segments of 373k batches). The index runs are read without the lock, a log's at a time,
 and filtered under it (`Store::retained`, `Store::vacate`); the batches leave RAM a slice at a
 time (`Store::absorb`). Measured after it: the longest wait for the lock in a pass is 20 to
-40 ms (`results/copy-forward.md`).
+40 ms (`private:results/copy-forward.md`).
 
 What an operator can size. A log's run in one segment is still filtered in one hold (no I/O),
 and a roll still writes the sealed segment's index on the WAL thread, with the log held: about
-0.3 s for 373k records (1.2 s before #60), during which no append is acknowledged. Both grow
+0.3 s for 373k records (1.2 s before an earlier change), during which no append is acknowledged. Both grow
 with the records a segment holds, so a smaller `segment_size` bounds them (the copies of a
-pass do not: they are written in 4 MiB groups whatever the segment). `precog_append_seconds`
-shows an append's wait, `precog_retention_seconds` the pass, and
-`precog_retention_copied_bytes_total` what it copied.
+pass do not: they are written in 4 MiB groups whatever the segment). `fiber_append_seconds`
+shows an append's wait, `fiber_retention_seconds` the pass, and
+`fiber_retention_copied_bytes_total` what it copied.
 
 Streams without a retention of their own keep what the node cap leaves, as before. A compacted
 stream is not copied: it keeps its newest value per key in its snapshot, as before. The node's
@@ -410,7 +405,7 @@ copies need room for (a group's bytes plus a segment header per group, at most).
 retain exceeds the cap, the cap wins: it cuts the oldest batches of the stream furthest over its
 share (the cap divided equally among the streams with a retention of their own: the one retaining
 the most bytes, down to the next one, then both), counted in
-`precog_retention_forced_total{stream}`. A sealed segment not absorbed yet (it holds a batch not
+`fiber_retention_forced_total{stream}`. A sealed segment not absorbed yet (it holds a batch not
 marked durable yet) waits a pass; its bytes take no room from the copies, so the log can be over
 the cap by them for that pass, but nothing retained is cut for them. A retained record that does
 not read back (a checksum failure) goes with its segment, logged, as before copying: the pass
@@ -418,15 +413,15 @@ goes on and the cap keeps dropping. Copy volume per pass is at most what streams
 the dropped segments, written in groups of at most 4 MiB, so no write holds the log longer than
 an ordinary group. Steady state, a retained batch is copied once per turnover of the log: copy
 volume is about what streams retain beyond the newest segments per cap's worth written. Metrics:
-`precog_retention_copied_bytes_total`, `precog_retention_copied_batches_total`,
-`precog_log_bytes`.
+`fiber_retention_copied_bytes_total`, `fiber_retention_copied_batches_total`,
+`fiber_log_bytes`.
 
 RAM: the copies of a pass stay in RAM as the active segment's batches do, until absorbed; the
 old records' LSNs are held until their segment is dropped (the same pass).
 
 ## Stream classes: retention for streams no config names
 
-A stream per agent session cannot be named in a node's config. A `streams` key ending in `*` is a
+A stream per session cannot be named in a node's config. A `streams` key ending in `*` is a
 **class**: it configures every stream whose name starts with what is before the `*`
 (`"acme/*": {"retention_ms": 2592000000}` is every stream named `acme/...`). One function decides
 (`NodeConfig::stream`): a stream's own entry, else the class with the longest prefix it starts
@@ -450,20 +445,18 @@ only when something expired. It does take the store's lock once more than before
 
 A read's trim runs on the reader's task, so it can forget a batch between the cleaner's check
 that the batch is still retained and the end of its copy's write. The store takes such a copy as
-a record it never serves (`Store::moved`; `spec/store/Cleaner.tla`), where it used to require
+a record it never serves (`Store::moved`; `Cleaner` (`private:crates/models/src/store.rs`)), where it used to require
 the batch to be there.
 
 Limits.
-- A live feed of every stream is in log order and does not load idle streams: it can serve a
-  batch past its class's age limit until that stream is next read or its segment is dropped.
 - **Size the node cap above what the classes retain.** A named stream over the cap is an
   operator's choice; a class gets there by its tenants writing. When streams retain more than
   the cap, the cap wins as before, cutting the stream furthest over its share, but then every
   pass takes every absorbed segment, loads every class stream in them, cuts in a loop that is
   quadratic in the streams being cut, and rewrites what is left. Nothing limits what a class
-  holds in all (a per-class quota is not built): watch `precog_retention_forced_total`.
+  holds in all (a per-class quota is not built): watch `fiber_retention_forced_total`.
 - The cleaner reads the whole index of each segment it is about to drop for the class streams
-  in it, and loads each of them (about 1.6 KB of RAM until the pass ends). `precog_retention_forced_total` counts a class's cuts under the class's key, one
+  in it, and loads each of them (about 1.6 KB of RAM until the pass ends). `fiber_retention_forced_total` counts a class's cuts under the class's key, one
 series however many streams it has.
 
 Tests: `node::props_classes` (the lookup against the rule; every read of an idle stream past its
@@ -477,7 +470,7 @@ again it reads nothing), `store::tests::a_trim_with_nothing_to_forget_reads_no_i
 
 `Control::Delete {stream}` (`Client::delete`) deletes every writer log of the stream there is, on
 every node, for good. It needs a token that may write the stream. The design was model-checked
-before it was built (`spec/mesh/Delete.tla`), and three of its rules are there because the model
+before it was built (`Delete` (`private:crates/models/src/mesh_a.rs`)), and three of its rules are there because the model
 found what goes wrong without them.
 
 **A delete is an epoch floor.** A writer log is `(stream, writer, epoch)`. Deleting a stream sets
@@ -521,14 +514,12 @@ not dropped as a duplicate of a deleted one.
 
 Nothing below a floor is served, by rule, not by a list of what was forgotten: `Inner::run` (reads
 of absorbed segments), `Inner::live` and `Store::tail` (a stream out of RAM: from its summary)
-check the stream's floor. A feed of every stream that meets a record of a stream whose summary
-does not read waits there: the stream may be deleted or not, so its record is neither served nor
-skipped.
+check the stream's floor.
 
 A deleted stream costs its summary on disk (the floor, and its logs' frontiers) and nothing in
 RAM once idle. The summary's format is version 3 (now 8); a summary of version 2 or 3, which no
 release kept since writes, is refused naming its format (`summary::OLDEST`). A node rewrites a
-summary only when its stream changes, so a data directory from before #58 can still hold
+summary only when its stream changes, so a data directory from before an earlier change can still hold
 dormant streams' summaries of 2 or 3: each is refused when its stream is read, and a walk of
 every summary (repair's inventory, retention's cut) visits the rest and logs each it passed
 over (`Db::each`). Remove `streams.redb` before upgrading such a node: the start rebuilds
@@ -557,7 +548,7 @@ Limits.
   dropped; nothing of them is served.
 - A writer log with the last epoch (`u64::MAX`) cannot be deleted, and after a delete of one
   with the epoch before it no writer can use the name (every epoch is below the floor). A
-  node refuses a client's batch under the last epoch (`client_refuses`, precog#206), so only
+  node refuses a client's batch under the last epoch (`client_refuses`), so only
   a log written before that refusal can hold one. The
   node's own `__` streams cannot be deleted.
 - An event of `__floors` with a version this node does not know deletes nothing here, and is
@@ -599,13 +590,13 @@ mistyped (`"writes": false` is not a token that reads and writes). A prefix is a
 bytes: `"acme"` also reaches `acmecorp/...`, so end it with the separator (`"acme/"`).
 
 What a request needs is decided in one place (`need`, `Node::allow`), where requests enter
-(`Node::handle`, `Node::push_loop`):
+(`Node::handle`, `Node::push_loop`, `Node::many_feed`):
 
 | Request | Needs |
 |---|---|
 | Append | to write the batch's stream. A refusal is a `Rejected` ack before any side effect, so the client does not retry it on the other nodes |
 | Cursor read, seek, event-time read, a log's batches, latest values, a group's position and its commit, a live feed of one stream | to read that stream |
-| Status, repair, a fetch by batch ids, a peer's inventory, a live feed of every stream | the unscoped token or a peer |
+| Status, repair, a fetch by batch ids, a peer's inventory | the unscoped token or a peer |
 | Replicate | a peer (as before) |
 
 A scoped token never reaches the node's own `__` streams (reader positions), whatever its
@@ -643,10 +634,10 @@ restart, and refused everything outside it).
 
 With `control: true` in every node's config, the nodes keep the tenants and their keys among
 themselves (service plan, C1 and C2; `control.rs`, `consensus.rs`). An operator changes them
-through any node (`precog-node tenant`, `key`, `class`, `tenants`; `Control::Tenant`), with no
+through any node (`fiber-node tenant`, `key`, `class`, `tenants`; `Control::Tenant`), with no
 file edited and no node restarted.
 
-- **A log of commands**, replicated by Raft (`openraft`, chosen in `results/control.md`) over
+- **A log of commands**, replicated by Raft (`openraft`, chosen in `private:results/control.md`) over
   the peers' own connections (`Kind::Raft`, a peer's alone). A command is answered once a
   majority holds it on disk and the leader has applied it; a command the state refuses is
   committed too and changes nothing. The log and the votes are files of checked records under
@@ -661,7 +652,7 @@ file edited and no node restarted.
 - **A tenant's streams are those under `<id>/`.** The service names the prefix, and ids hold
   no `/`, so no tenant's prefix reaches another's.
 - **Deleting a tenant** stops its keys and drops its class. Its streams stay as they are,
-  with no class any more (nothing trims them): `precog-node streams --prefix <id>/` names
+  with no class any more (nothing trims them): `fiber-node streams --prefix <id>/` names
   them, and whoever deleted the tenant deletes each as any stream is deleted
   (`Control::Delete`, with the cluster's token). So the id is kept as deleted and is no
   tenant's again: a tenant created under it would read what the other left.
@@ -679,7 +670,7 @@ file edited and no node restarted.
   a lease while there is nothing to push, and ends the feed with the refusal
   (`Node::feed_goes_on`; what it had read before may still arrive). A node takes keys only while it has
   confirmed its copy with the leader within the lease (`LEASE_MS`, 10 s; it asks every quarter
-  of it), counted from when it asked (`spec/control/KeyLease.tla`): no node takes a key a
+  of it), counted from when it asked (`KeyLease` (`private:crates/models/src/control.rs`)): no node takes a key a
   lease after its revocation was committed, and a node cut off from the others takes none
   after a lease. Tokens of the config file are untouched by any of this: they are compared
   first, so one shaped like a key (`pk_prod_ingest_8f3a`) is the token it was, and a node
@@ -696,7 +687,7 @@ file edited and no node restarted.
   tenant is confined to `<tenant>/` as a config's token is to its prefixes, counted and
   metered to that prefix's ledger (`GET /v1/usage` answers for it), and held to its class's
   `append_bytes_per_s` across the cluster (Fair shares).
-- **A tenant's quota** is its class's `stored_bytes` (`precog-node class --stored-bytes`):
+- **A tenant's quota** is its class's `stored_bytes` (`fiber-node class --stored-bytes`):
   the bytes its streams hold on the nodes' disks, every copy counted (a tenant on three
   copies stores three times its events, and is billed so). A gateway sums what each node
   says the tenant's prefix holds (`Control::Stored`), goes by the sum for 10 s
@@ -710,7 +701,7 @@ file edited and no node restarted.
   one (`Rejected` over frames, which a producer otherwise reads as a conflict), so a producer
   at its quota cannot learn that its last batch was stored until the tenant deletes. A
   config's token has no quota.
-- **A tenant's quota of streams** is its class's `streams` (`precog-node class --streams`):
+- **A tenant's quota of streams** is its class's `streams` (`fiber-node class --streams`):
   a gateway takes no append that would start a stream past it (507, "holds n of q streams",
   at the HTTP door; `Rejected` over frames), and appends to the streams it holds go on. The
   gateway lists the tenant's streams from the nodes (`Control::Streams`) every 10 s
@@ -725,7 +716,7 @@ file edited and no node restarted.
   from a copy confirmed within the lease.
 - **A revoked key stops at a gateway within `LEASE_MS + KEY_TTL`** (11 s) of the revocation
   being committed: no node says it is good a lease after, and the gateway goes by a node's
-  yes for a second (`KeyLease.tla`, `GwBounded`). A node whose copy is not confirmed
+  yes for a second (`KeyLease`, `GwBounded`). A node whose copy is not confirmed
   within the lease answers that it cannot say, which is not that there is no such key
   (`Plane::said`). With no node that can say (none in reach, or the ones in reach cut off
   from the control plane's leader), a key opens nothing and its holder is told that it could
@@ -738,7 +729,7 @@ Limits: the voters are the config's peers, for good (a node added needs a member
 not built).
 
 **A node that lost its `control/` directory rejoins as a learner** (a disk replaced, a data
-directory emptied; `spec/control/WipedVoter.tla`). A node that opens an empty `control/` is
+directory emptied; `WipedVoter` (`private:crates/models/src/control.rs`)). A node that opens an empty `control/` is
 gated before it takes anything in: it neither votes nor stands, and asks every other node for
 its vote and how far its log goes (`Consensus::settle`). If none of them ever heard from a
 leader (no entry past its log's first, no committed vote), the cluster starts
@@ -772,7 +763,7 @@ is sent it in one message, a frame, so a command that would grow it further is r
 state is full") until a tenant is deleted; sending it in parts is not built. Key digests are compared for every key of the tenant at each request (64 at most).
 A tenant's class (`class`) is
 applied by every node from its copy, as a class `<tenant>/*` of the config file would be (its
-age limit and its extents rule; `Node::class`); its rate is held by each gateway on its own
+age limit and its other rules; `Node::class`); its rate is held by each gateway on its own
 (two gateways give a tenant twice its rate), and not by a node that a key reaches directly. A
 gateway asks the nodes about every string shaped as a key that is presented to it, at most
 once a second a string, with one question in flight for a key (its other requests wait for
@@ -781,8 +772,8 @@ for each other's questions, each as long as the nodes take to answer). A node
 that has confirmed no copy since it started does not know the classes: until it has (a moment
 with a leader in reach; for as long as there is none), it answers "ask again" to a client's
 append or read of a stream that may be a tenant's (`<id>/...` with no class in the config
-file) and trims nothing of it, where taking it for a stream with no class would store what an
-extents class refuses and serve what an age limit has ended (`Node::class_unknown`). A peer's
+file) and trims nothing of it, where taking it for a stream with no class would store what a
+class refuses and serve what an age limit has ended (`Node::class_unknown`). A peer's
 repair is answered meanwhile (it trims by no class the node has not learnt), so the copies of
 such a stream are completed with no leader in reach. Unlike a
 key, a class does not lapse with the lease: a node cut off keeps the last class it learnt, as
@@ -798,7 +789,7 @@ A key's expiry (`expires_ms`) is a date, by each node's wall clock.
 
 Off until configured (`audit: true`, with `control: true`, on every node). Each command of
 the control plane about a tenant (`create_tenant`, `issue_key`, `revoke_key`, `set_class`
-(its retention, extents, rate and quota), `delete_tenant`) and each delete of one of its
+(its retention and other rules, rate and quota), `delete_tenant`) and each delete of one of its
 streams (`stream_deleted`) is recorded once in the stream `<tenant>/_audit`, in the order the
 cluster took them. The tenant reads it with its keys like any of its streams. Nobody writes or
 deletes it but the cluster: an append to it from a client, a scoped token, a key or the
@@ -808,7 +799,7 @@ as it was sent (a key's digest left out) and `at_ms`, the time the node that too
 
     {"op":"revoke_key","tenant":"acme","key":"k1","at_ms":1764150000000}
 
-How (spec/control/Audit.tla, every rule switched off once by a config that must fail):
+How (Audit (private:crates/models/src/control.rs), every rule switched off once by a config that must fail):
 
 - **Outbox.** The node sends the command as `Logged { at_ms, command }`. Applying it applies
   the command and, if it applied, adds a record to the replicated state (`State::pending`), so
@@ -826,10 +817,10 @@ How (spec/control/Audit.tla, every rule switched off once by a config that must 
 - **Skip.** Each tenant's records go in order, and one that cannot be stored now (its
   stream's nodes are down) holds up that tenant's alone until the next pass. One the store
   refuses for good (another batch under its identity, written before the audit log was on;
-  a floor above it) is dropped: counted in `precog_audit_dropped_total`, logged as an error,
+  a floor above it) is dropped: counted in `fiber_audit_dropped_total`, logged as an error,
   and drained, never retried in front of the others. The first version went in order over
   every tenant and stopped at such a record, so all records waited behind it
-  (`MC_audit_wedged.cfg`).
+  (`MC_audit_wedged`).
 - A delete is recorded before it is done: one that then fails is recorded as asked, and its
   retry again. Every delete of a name shaped as a tenant's (`<id>/...`) is sent to the log,
   which says whether the tenant exists: the node's copy, confirmed every few seconds, may not
@@ -842,9 +833,9 @@ How (spec/control/Audit.tla, every rule switched off once by a config that must 
   as many copies as the stream's placement holds (one, for a tenant kept on one copy), and
   only a conflict (other bytes under its identity, a floor or retention past it) drops it; a
   rejected append waits.
-  `precog_audit_pending` says how many wait.
-- The audit stream is kept by its tenant's class (its age limit), as plain events: never an
-  extents stream, never packed.
+  `fiber_audit_pending` says how many wait.
+- The audit stream is kept by its tenant's class (its age limit), as plain events, never
+  packed.
 
 What it does not see. Operators' access to production as far as a node sees it is the
 control-plane commands and deletes above: the node cannot tell an operator's unscoped token
@@ -861,7 +852,7 @@ format-4 snapshot loudly, and does not misread it.
 
 Not built: a deleted tenant's `_audit` stream is kept for good (its id is never reused, and
 nobody may delete it while the audit log is on); a static class of the config file that
-matches `<tenant>/_audit` is the stream's class, extents or packed as it says; Audit.tla lets
+matches `<tenant>/_audit` is the stream's class, with the rules it says; the Audit model lets
 any node drain, the code drains on the leader (a narrower case of the same steps).
 
 ## Metrics and positions that do not grow with the sessions
@@ -871,15 +862,15 @@ runs. Three things did: a metric series per reader group and stream, a reader's 
 group and stream, and nothing said who wrote how much.
 
 **Readers, per class** (`Node::metrics`). A position on a class's stream is counted under the
-class: `precog_class_positions{stream="acme/*"}` and `precog_class_lag_events{stream="acme/*"}`,
+class: `fiber_class_positions{stream="acme/*"}` and `fiber_class_lag_events{stream="acme/*"}`,
 one series each however many streams and groups the class has. The lag is that of the class's
 streams in RAM: a scrape loads no stream from disk, and an idle stream's readers are either
 caught up or will show when it is next written or read. A stream the config names keeps
-`precog_group_lag_events{group,stream}` and `precog_group_commit_age_seconds`, as
-live-ingestion's alerts expect, and so does a stream no config covers: a deployment with
+`fiber_group_lag_events{group,stream}` and `fiber_group_commit_age_seconds`, as
+a Kafka deployment's alerts expect, and so does a stream no config covers: a deployment with
 sessions gives them a class (`"*"` covers every stream).
 
-**Traffic, per token.** `precog_token_{appends,append_bytes,requests,sent_bytes,refused}_total`,
+**Traffic, per token.** `fiber_token_{appends,append_bytes,requests,sent_bytes,refused}_total`,
 labelled with the token's prefixes (`token="acme/"`; the unscoped token is `token="*"`), never
 the token: it is a secret, and `/metrics` is not behind one. Tokens with the same prefixes count
 together, as two tokens of one tenant do during a rotation. `append_bytes` counts acknowledged
@@ -887,9 +878,9 @@ appends' batches as sent; `sent_bytes` what reads and live feeds returned. A pee
 are the cluster's own and are counted under no token. These are per node: a tenant's total is
 the sum over nodes.
 
-**What retention and deletes did.** `precog_retention_trimmed_batches_total{stream}` counts the
+**What retention and deletes did.** `fiber_retention_trimmed_batches_total{stream}` counts the
 batches a stream's own retention forgot, under its config key (its name, or its class), and
-`precog_stream_deletes_total` the deletes this node accepted that deleted something.
+`fiber_stream_deletes_total` the deletes this node accepted that deleted something.
 
 **A position expires with its stream's age limit** (`Node::expire_positions`, every retention
 pass). A position older than the limit points at nothing the stream still holds, since
@@ -901,7 +892,7 @@ without an age limit, and positions from a snapshot of the format before commit 
 
 Limits.
 - A scrape still visits every position the node holds (a prefix match each); the series are
-  bounded, the work is by positions (`ponytail:` in the code).
+  bounded, the work is by positions (`Limitation:` in the code).
 - A stream no class covers and no config names keeps a series per group, and its positions do
   not expire.
 - The counters are since the node started, per node. A cluster-wide total, and a bill, are the
@@ -916,7 +907,7 @@ position gone from every node after its stream's age limit and after a restart).
 ## Fair shares: an append rate per token
 
 One log and one group commit per node means one tenant's burst is every tenant's latency
-(`results/session-log.md`, "Neighbours"). A token may carry `append_bytes_per_s`.
+(`private:results/session-log.md`, "Neighbours"). A token may carry `append_bytes_per_s`.
 
 **The limit** (`Limiter`, in `Node::handle` before anything is stored) is the generic cell rate
 algorithm: one number per token, the time at which the bytes it has been admitted are paid for
@@ -931,12 +922,12 @@ charged nothing, with the answer a client already retries (`Unknown`, no copy): 
 the mesh client's retry loops need no change. What a token can have waiting on a node is so
 bounded by half a second of its rate.
 
-**It shows** in `/metrics`: `precog_token_rate_wait_microseconds_total` and
-`precog_token_over_rate_total`, under the token's prefixes.
+**It shows** in `/metrics`: `fiber_token_rate_wait_microseconds_total` and
+`fiber_token_over_rate_total`, under the token's prefixes.
 
 Limits.
-- **One counter for the cluster** (#46, `Node::admit_rate`, modelled in
-  `crates/models/src/rate.rs`). A rate's counter is one node's: the first that answers of the
+- **One counter for the cluster** (`Node::admit_rate`, modelled in
+  `private:crates/models/src/rate.rs`). A rate's counter is one node's: the first that answers of the
   cluster's list, sorted by id and turned by a digest of the token (a key's tenant: its
   prefix). The node an append reaches asks that one (`Control::Admit`, the cluster's and the
   peers' tokens only), which counts it and asks no other; so do the gateways, for their
@@ -951,7 +942,7 @@ Limits.
   each. A gateway that no node answers (every node down, or none of a version with
   `Control::Admit`: upgrade the nodes before the gateways) counts alone, as before.
 - **A rate bounds bytes, not what one batch costs the others.** A single large batch still
-  holds the node's group commit while it is written; `results/session-log.md` has what a rate
+  holds the node's group commit while it is written; `private:results/session-log.md` has what a rate
   buys beside 1 MiB and 4 MiB events. Smaller batches (plan item A4 splits large events) are
   what bounds that.
 - Reads and live feeds are not limited, nor is the unscoped token or a peer.
@@ -987,7 +978,7 @@ what a client is given. It is rustls with the ring provider (`transport.rs`).
 Limits.
 - **Not a rolling change.** Turning TLS on changes every address in the cluster at once, as
   adopting `peer_token` does ("Upgrading and rolling back").
-- **One set of trusted CAs a process** (`ponytail:` in the code). A node's own `tls.ca`, and a
+- **One set of trusted CAs a process** (`Limitation:` in the code). A node's own `tls.ca`, and a
   client's, are read once: a new CA takes a restart (a new certificate under the same CA does
   not).
 - **No client certificates**, and `/metrics` stays plain HTTP on its own port.
@@ -1005,7 +996,7 @@ under a running cluster).
 
 A batch is at most 8 MiB (`MAX_BATCH_BYTES` in `proto.rs`), and one that size holds the node's
 group commit for tens of milliseconds while it is written. The broker's cap stays; the SDK cuts
-large events instead (`crates/client`, `Producer::set_chunked`, `Consumer::set_chunked`).
+large events instead (`clients/rust`, `Producer::set_chunked`, `Consumer::set_chunked`).
 
 **A batch must fit a segment.** A batch is one record, and a record does not span segments:
 a node refuses, before any side effect, a batch whose record (with the longer key of a
@@ -1049,7 +1040,7 @@ Limits.
 - The bytes of a 64 MiB event are in the producer's memory twice while it is sent (the
   caller's and the buffered chunks), and once in the consumer's.
 
-Tests: `precog-client`'s `props` (any events round-trip in chunks of any size; a reader from
+Tests: `fiber-client`'s `props` (any events round-trip in chunks of any size; a reader from
 anywhere yields whole events and resumes at an event's start; whatever chunks are missing, it
 yields only events that were sent; the bound), `model` (a 3-node cluster with a node down or
 not: events of up to 3.5 MiB whole, once and in order, a duplicate dropped, a reader that
@@ -1061,7 +1052,7 @@ processes: a 64 MiB event through a node's restart).
 A cluster grows past three nodes for room, which it only gains if a stream is stored on some of
 the nodes and not on all. A stream is on `target_copies` nodes (3), or as many as its config's
 `copies` names (`streams: {"scratch/*": {"copies": 2}}`), whatever the cluster's size
-(`placement::nodes_of`, `Node::holds`; spec/mesh/Placement.tla).
+(`placement::nodes_of`, `Node::holds`; Placement (private:crates/models/src/mesh_b.rs)).
 
 - **Which nodes: a hash of the stream's name and each node's id** (rendezvous hashing: the
   heaviest nodes take the stream), one node per failure domain, as an ack counts copies. Every
@@ -1078,7 +1069,7 @@ the nodes and not on all. A stream is on `target_copies` nodes (3), or as many a
   answer: appends, reads by cursor or by time, the end of a stream, a compacted stream's
   values, a delete, and a live feed of the stream (carried over a connection of its own, and
   ended when the client goes). A request that a peer passed on is never passed on again. An
-  append through such a node costs one more hop; `precog_forwarded_total` counts them.
+  append through such a node costs one more hop; `fiber_forwarded_total` counts them.
 - **The nodes' own streams are on every node** (`__positions`, `__floors`): a reader's
   position is committed on any node, durable on a majority of the copies it makes at once and
   taken to the rest by repair (a read of it on another node a moment later may be the one
@@ -1095,7 +1086,7 @@ Limits.
   nothing is lost, and appends through the disagreeing nodes are not acknowledged. A request
   a peer passes to a node that, by its own list, does not hold the stream is answered with an
   error, not as if the stream were empty (except where the stream ends, which a delete asks
-  of every node on its own account). A list given by `precog-node place` says how many nodes
+  of every node on its own account). A list given by `fiber-node place` says how many nodes
   a stream is on, so nodes that go by one list agree ("Changing the list of nodes", below);
   the command stops if the configs it would take that from differ.
 - **The stream's first node that answers is the one a request passed on gets**, as a client
@@ -1111,7 +1102,7 @@ Limits.
   node before relying on reads through any node.
 - **A class of one copy** (`copies: 1`) takes appends that ask for one copy. The SDK's
   producer asks for two; such a class is for writers that set their own.
-- **The list changes only by `precog-node place`** ("Changing the list of nodes", below), or
+- **The list changes only by `fiber-node place`** ("Changing the list of nodes", below), or
   by the control plane's leader with `replace_after_ms` ("Replacing a node that stays
   unreachable"). A
   node whose config alone names more nodes than its peers' do takes its share of new appends
@@ -1120,8 +1111,10 @@ Limits.
   it was the copies an append made at once while repair took every batch to every node, and
   is now the nodes that hold a stream. On an upgrade of such a cluster, the nodes that are no
   longer a stream's keep what they have of it until retention turns their logs over.
-- **A feed of every stream** (no stream named) carries what its node holds: the streams
-  placed there. A reader of all streams subscribes on every node.
+- **There is no feed of every stream.** A feed names its streams (`Kind::Subscribe`: one,
+  from a cursor; `Kind::SubscribeMany`: a set, from now), and a request that names none is
+  refused (`PEER_PROTOCOL` 6): of every stream it was every tenant's, with no position to
+  resume from.
 - **A client asks where a stream is** (`Control::Nodes`, to any token that reads or writes
   the stream; `MeshClient::nodes_of`), and sends to its nodes itself. The SDK's producer
   sends to the stream's first node, so the append is taken there and a stream's producers
@@ -1139,283 +1132,28 @@ Limits.
 
 Tests: `placement::props` (one node per domain whatever the list's order; a node added moves
 no stream between the others; the spread over five nodes; the answers this version gives, which
-every version must), `props_placement` in `crates/mesh/tests/cluster.rs` (five nodes: a stream
+every version must), `props_placement` in `private:crates/cluster/tests/cluster.rs` (five nodes: a stream
 on its three and served through all five, with one of its nodes down and after it returns, a
 class's own copies, a replicate and a peer's append refused by a node that does not hold the
 stream, a delete and a tenant's commit through such a node, a feed carried and ended with its
 client or its node, none of a stream's nodes up, and a model test of appends and repairs
-against `Placement.tla`'s invariants) and `features/placement.feature` (real node processes).
-## The gateway: the tenants' door
-
-Tenants do not connect to nodes. They connect to a gateway (`precog-gateway --config` with `listen_tcp`,
-`crates/gateway/src/frames.rs`; `docs/SERVICE-PLAN.md`, D2), which speaks the nodes' own frames:
-`results/protocol.md` measured them the fastest of eight candidates, and the SDK works through
-a gateway unchanged. A gateway holds no stream and nothing a restart loses; any number of
-them stand in front of one cluster.
-
-- **Who.** A connection's hello names a tenant by its token (`tokens` in the gateway's
-  config, the node's `TokenConfig`). Every tenant's token is compared, each to its end. The
-  token the gateway is to the nodes (`node_token`) is no tenant's, and a tenant's token is
-  unknown to the nodes: a tenant that finds a node's address gets nothing from it.
-- **What.** The node's one rule (`node::need`, `TokenConfig::allows`): a request about a
-  stream under one of the tenant's prefixes, to read or write as its token may. Refused at
-  the gateway, before any node sees them: another tenant's stream, a request that is not
-  about one stream (status, repair, placement, a feed of every stream), a node's own list,
-  and anything a node says to a node (a replicate).
-- **An append keeps its bytes**, so its identity holds through the gateway: the node's ack
-  goes back as it is, with the copies and the nodes that hold them. An append no node could
-  acknowledge is answered `Unknown`; the SDK sends the same bytes again, through this
-  gateway or another, and the nodes store them once. One refused for its stream is
-  `Rejected` before any side effect.
-- **Where.** Every gateway sends a stream's requests to the same node first (a hash of the
-  stream's name), then to the next: a stream's appends meet one node's dedup index. That
-  node passes the request on if it does not hold the stream. A tenant that asks where a
-  stream is is told "here".
-- **How much.** A tenant's `append_bytes_per_s` is one rate for the cluster, counted by one
-  node whichever gateway its appends come by (Fair shares, above).
-  Requests in flight are held to `inflight_bytes`, a connection's answers to
-  `CONN_OUT_BYTES`, its feeds to `MAX_FEEDS_PER_CONN`, as on a node.
-- **Feeds.** A tenant's live feed is a node's, frame for frame, over a connection of its own
-  from the gateway, which ends the node's feed when the tenant's ends.
-
-Limits.
-- **Tenants are static config**, read when the gateway starts, as a node's tokens are: a key
-  issued or revoked is a restart of every gateway until the control plane (plan stage 9).
-- **A rate is per gateway**: with two gateways a tenant gets twice its rate (stage 10).
-- **A stream's name is the tenant's prefix and the rest**: the gateway does not put the
-  prefix on for the tenant.
-- **One hop more when the first node does not hold the stream** (two in five on five
-  nodes). ponytail: the gateway could ask where a stream is, as the SDK does, and keep it.
-- **A connection to a node per feed.** ponytail: a frame that ends one feed, and feeds
-  sharing a connection, when tenants park many tails.
-- **The gateway does not parse a batch** beyond its stream's name: the node checks it, as
-  it checks any client's. A request reaches one node at a time, never a peer's path.
-- **No HTTP and no QUIC yet**: the binary frames over TCP or TLS only (the rest of stage 4).
-- **`/metrics` of its own**: none yet. `Gateway::counts` holds a tenant's appends, bytes,
-  requests, refusals and appends over its rate, for the usage ledger (stage 8).
-
-Tests: `frames::props` (a config that would not confine a tenant is refused; a hello is a
-tenant exactly when it carries that tenant's token; a stream's first node), `props_gateway`
-in `crates/gateway/tests/frames.rs` (three nodes behind a gateway: appends acknowledged on two
-nodes and read back from each, a retry through a second gateway stored once, lists,
-positions, tails and deletes; every request outside the prefix, about no stream or of a
-node refused, by a token that reads and writes and one that only reads; a tenant over its
-rate; a node down, and none up; the SDK with context extents end to end) and
-`features/gateway.feature` (real processes: a node stopped, the gateway killed and
-restarted).
-
-## The HTTP door: the codec at the server
-
-The service's gateway (`precog-gateway`, `crates/gateway`) opens two doors from one config:
-the frames door above (`listen_tcp`) for the SDK, and an HTTP door (`listen_http`) for a
-client with no SDK: `curl`, a script. (Not a browser's page as it is: the token is read
-from `Authorization: Bearer` alone, which `EventSource` cannot set, and the door answers no
-CORS preflight.) Such a client has no codec, so it sends each
-request of its session whole; the gateway stores what the request adds and gives events back
-whole (`crates/gateway/src/http.rs`).
-
-| Request | Does |
-|---|---|
-| `POST /v1/streams/{stream}/events` | Appends the body as one event; answers once it is on two nodes, with the event's writer, epoch and sequence. With `Content-Type: application/x-precog-extents` and an `Idempotency-Key`, the body is an event the client encoded (below) |
-| `POST /v1/streams/{stream}/claim` | Takes the stream over as its owner, at a new epoch, on the client's behalf (below): `{epoch, next_seq}` |
-| `GET /v1/streams/{stream}/events?cursor=&max_bytes=` | The events after a position, whole, and the position after them |
-| `GET /v1/streams/{stream}/tail?cursor=` | The same as server-sent events, then each new event as it is stored |
-| `DELETE /v1/streams/{stream}` | Deletes the stream |
-| `GET /v1/streams?prefix=&after=&limit=` | The names of the streams under a prefix that hold something |
-| `GET /health` | 200, with no token |
-
-- **The gateway is the session's writer.** A stream appended to over HTTP has one `Producer`
-  in the gateway (`Http::writer`), context extents on, a writer log named after the gateway
-  process. The stored bytes are what the SDK's own encoder would store: 50 requests of a
-  growing conversation take under a tenth of their bytes (`tests/model.rs`). What the client
-  does not get is the smaller upload: its requests cross the network whole.
-- **Or the client is the writer.** A client with the codec encodes each request itself
-  (`extents::Encoder`, the SDK's) as its own writer log's, and posts the encoded bytes with
-  `Content-Type: application/x-precog-extents`, `Idempotency-Key: <writer>:<epoch>:<seq>`
-  (the event's batch identity) and, if it likes, `Precog-Time-Us`. The door checks the
-  bytes with no arena (`extents::check`: the version, an arena that starts in the log,
-  every op well formed and in bounds, a reset's copies inside itself; nothing allocated;
-  413 for one that rebuilds past the door's 64 MiB, as for one sent whole)
-  and sends them as that batch, chunked as the SDK chunks them, a function of the request
-  alone: a retry through any gateway, a restarted one too, is a duplicate, and answers as
-  the first did. The answer's `next_seq` is the key of the log's next event. 409: the key
-  was used for other bytes (or names a log of a deleted stream), nothing of this request is
-  stored, and the event goes again in a new writer log from a reset. 503: the outcome is
-  not known, and the same request again is safe. The door keeps nothing of these logs
-  (`spec/client/Door.tla`). ponytail: a producer a request, so the stream's first node is
-  asked for each one; keep the answer per stream if the door's latency shows it.
-- **Or the client owns the stream** ([`OWNED-AND-FORKS.md`](OWNED-AND-FORKS.md), F1-5). A
-  claim (`POST .../claim`) takes the stream over at a new epoch through the Rust SDK's
-  `Owner`, which the door runs against the nodes on the client's behalf and holds, one a
-  stream, under that epoch (`Owners`: at most `open_streams` owners a tenant, past which its
-  one used longest ago is put out and its epoch kept). A claim counts against the tenant's
-  quotas and rate as an append of 64 KiB does. It answers
-  `{"epoch", "next_seq"}`: every event below `next_seq` is acknowledged. An append with
-  `Precog-Owner-Epoch: <epoch>` is that owner's: the body is one event (as sent, or with
-  `Content-Type: application/x-precog-extents` one the client encoded for the claim's owner
-  log, its arena starting at the claim's `next_seq`; no `Idempotency-Key`), at the stream's
-  next sequence number, acknowledged at a majority of its nodes, answered `{epoch, seq,
-  next_seq}`. With `Precog-Expect-Seq: <n>` it is stored only if `n` is the next sequence
-  number. Refusals: 409 `fenced` (`epoch`: the newer owner's) when a newer claim, through
-  this door or another, took the stream over; 409 `reclaim` when the door holds no owner of
-  that epoch (it restarted, put the owner out, or is another door; the client claims again);
-  409 `seq_mismatch` (`next_seq`); 404 `deleted` (`deleted_below`); 413 for an event over one
-  owner's request (about 3.75 MiB); 503 when the outcome is not known (the client claims
-  again: its next append, and any queued behind it, is `reclaim`; so is one after a client
-  that went away mid-append). A door never appends under an epoch whose owner it does not hold:
-  an owner rebuilt at the same epoch can lose acknowledged events (`MC_owned_resume`), so
-  route each stream's requests to one gateway (sticky by stream name) and a reclaim follows
-  only a restart or a change of routing.
-- **Reads give events whole.** A read is a `Consumer` with the mode on, from the position the
-  client gave. An event's body is `text` in the JSON when it is UTF-8 (a model request is:
-  escaping costs a few percent where base64 costs a third), else `base64`.
-- **A position is opaque and a page's.** A read answers with the position after the events
-  it gave. A tail sends each read as one server-sent message whose `id` is that position, so
-  a client that reconnects with `Last-Event-ID` gets the next message and none again. A
-  tail with nothing to send waits on a feed from its position (above), and says so every 15
-  seconds so that a dead connection is noticed.
-- **The same tokens and the same rule** as the frames door (`TokenConfig::reads`, `writes`),
-  from `Authorization: Bearer`. A status says which rule refused: 401 no tenant's token, 403
-  outside its prefix or beyond what it may do, 404 not a request of this door (the nodes'
-  own streams included), 400 a query or a position that does not decode, 413 an event over
-  64 MiB, 429 over the tenant's rate, 503 the cluster did not store or answer.
-- **Every refusal says a `code`.** Its body is `{"error": "<words>", "code": "<code>"}`: the
-  words are for people and may change, the code is what a client branches on. By status:
-  400 `bad_request`, 401 `unauthorized`, 403 `forbidden`, 404 `not_found`, 408 `timeout`,
-  409 `conflict` (an `Idempotency-Key` that names other bytes), 411 `length_required`, 413
-  `too_large`, 429 `rate_limited`, 502 `bad_gateway`, 503 `unavailable`, 507 `quota`.
-  An owner's ([`OWNED-AND-FORKS.md`](OWNED-AND-FORKS.md), decision 1) have their own, where
-  a status has several: 409 `fenced`, `reclaim` and `seq_mismatch`, 404 `deleted`
-  (`http::code`). The SDKs' `PrecogError` carries it as `code`.
-- **What the door holds.** A writer per open session, each with its stream's arena (0.5 to
-  0.9 MB measured for the SDK's, up to about 100 MiB for a session of large requests that
-  share nothing): at most `open_streams` (10,000) and `writers_bytes` (1 GiB) of them
-  together, past either of which the writer idle longest goes and its session's next
-  request starts a new arena (it stores its context again); a writer idle for
-  `writer_idle_ms` (5 minutes) lets go of its arena by itself. Requests in flight
-  within `inflight_bytes`; at most 1,024 tails, 128 a tenant's token, each holding its
-  stream's arena while it follows it.
-
-Limits.
-- **An append of a whole event over HTTP is stored at least once**, not exactly once: the
-  client has no identity to retry under, so one whose answer was lost and who posts the
-  event again stores it twice. The SDK's producer, and an encoded event with its key, are
-  the exactly-once paths.
-- **The door does not rebuild a client's recipe before it stores it.** `extents::check`
-  sees the bytes alone: a copy past the log's arena, or a hash that does not match, is found
-  by the log's readers, which pass over to its next reset (the tenant's own log; no reader
-  panics). Only a node that holds the arena can check that, and does not yet (plan row X4).
-  The door itself sends an event a second time only when the cluster refused the first
-  (`client::Refused`: a writer log closed for being idle, a stream deleted under its writer),
-  by a new writer. An append with no answer within `append_deadline_ms` (30 s) is answered
-  503 with its outcome unknown and is not sent again: it may be stored.
-  Room for an append's body is taken from the door's `inflight_bytes` by its declared
-  length, before the body is read: a body that has not come within `body_timeout_ms`
-  (30 s) is answered 408 and its room is free again, and an append that finds no room for
-  that long is answered 503.
-- **One append at a time a stream** through a gateway, in the order they arrive. Through two
-  gateways a stream has two writer logs, each with its own arena (it compresses less, and
-  reads back whole).
-- **A gateway that restarts starts each session's arena again**: the next request of an open
-  session is stored whole once.
-- **Every stream is read as an extents stream.** One written by an SDK that did not set the
-  mode reads as an error here, until the broker knows a stream's class (plan stage 6).
-- **A read from the middle of a session reads its arena first**, each request: a tail keeps
-  it; a client that pages keeps nothing here. ponytail: readers kept by position between
-  pages if paging through long sessions shows in a profile.
-- **HTTP/1.1 only**, over TCP or TLS. HTTP is the door for clients with no SDK, not the fast
-  path (`results/protocol.md`).
-- **A stream whose name ends in `/events` or `/tail`** cannot be deleted through this door.
-
-Tests: `http::props` (each refusal's status names its code, and a body keeps its words
-beside it; any stream's path comes back as that stream and request, any path as a
-nameable stream or none; a position's token round-trips and any other string is a position
-of this stream or none; an event's body comes back from its JSON whatever its bytes; a
-query), `model` in `crates/gateway/tests/model.rs` (three nodes behind both doors: a session
-sent whole reads back whole in pages of any size, by a tail from the start and one that
-reconnects, and by the SDK, with a node down or not; stored under a tenth; a session the SDK
-encoded read over HTTP; every refusal and its status; lists, deletes and more sessions than
-open writers; an encoded session retried through two gateways stored once) and
-`features/http.feature` (real processes and `curl`: a session posted, read, tailed, the
-gateway killed and restarted; a 401, 403 and 409 each saying its code; an encoded session posted twice, then again after a restart,
-read back once).
-
-## The tenant's clients
-
-A tenant reaches the HTTP door with one of three clients, each the door's requests and no
-more ([`QUICKSTART.md`](QUICKSTART.md)):
-
-| Client | Where | Made of |
-|---|---|---|
-| TypeScript SDK | `clients/typescript` (`index.js`, declarations in `index.d.ts`) | `fetch` and a `ReadableStream`; no dependencies, no build; Node 20.3+, Deno, Bun (not a browser: no CORS, and the key would be the page's); `epoch` and `deleted_below` as `bigint` |
-| Python SDK | `clients/python/precog.py` | `http.client`; the standard library alone; Python 3.10+, a sync API |
-| `precog` | `crates/gateway/src/cli.rs`, a second binary of the gateway's crate | hyper's client and tokio-rustls, both already the gateway's; `PRECOG_URL`, `PRECOG_KEY`, `PRECOG_CA` from the environment |
-
-- **`append` sends an event whole; a `writer` encodes.** `Precog.writer(stream)` in either
-  SDK is its own writer log's encoder, with the Rust codec itself: as WebAssembly in
-  TypeScript (`codec.js`, `codec.wasm`, 34 KB, built by `clients/codec/build.sh`, by
-  `npm pack` and in CI, never committed), as a shared library through `ctypes` in Python (`precog_codec.py`;
-  `PRECOG_CODEC`, or `libprecog_codec.so` beside it). Why these, measured against a port in
-  each language: `results/sdk-codec.md`. A writer sends each event encoded under its key
-  (the HTTP door, above), sends the same request again after no answer, 429, 502 or 503,
-  sends an append that still failed again before the next one, and goes on in a new log
-  (the next epoch, from a reset) after a 409. Its bytes are the Rust encoder's
-  (`clients/codec/fixture.json`, which both SDKs' tests check). The Python wheels carry the
-  library, one per platform (`clients/python/setup.py`, CI's `wheels`); not on PyPI yet.
-- **An `append` is sent again only after 429.** The door gives an append no identity, and
-  refuses over the rate before it stores anything. After any other failure (503, a lost
-  connection) the event may be stored, so the SDKs raise and the caller decides. A delete
-  is sent again only after 429 too: applied twice, it also deletes a writer that started in
-  between. Reads, lists and usage are sent again after 429, 502, 503 or no answer, up to
-  `retries` times, each wait twice the last.
-- **A tail goes on from its last page.** Each SDK's tail remembers the cursor of the last
-  page it gave. When its connection ends, is cut inside a message, says nothing for 45
-  seconds (three of the door's "nothing new"), or the door ends it with an `error` message,
-  it connects again with `?cursor=`. What ends a tail is an answer the door will not
-  change: 401 (a revoked key ends an open tail this way), 403, 400, 404.
-- **A refusal is an error of its own type**: `Unauthorized` (401), `Forbidden` (403),
-  `RateLimited` (429), `QuotaExceeded` (507), each a `PrecogError` with the status, the
-  door's words and its `code`; an owner's (`claim`, `owner`): `Fenced` (409 `fenced`, the
-  newer `epoch`), `Reclaim` (409 `reclaim`), `SeqMismatch` (409 `seq_mismatch`, the next
-  sequence number), `Deleted` (404 `deleted`, `deleted_below`), by the body's `code`. An
-  owner's append is sent again only after 429, and an SDK never claims again by itself (a
-  claim fences whoever claimed since). `precog` prints one line that starts with the status and ends with status 1.
-- **`precog` prints the door's JSON**, a page a line for `read` and `tail`, so `--cursor`
-  takes what a page printed.
-
-Limits.
-- No client-side codec, no request compression (above).
-- A connection a request (the SDKs and `precog`): one kept open when a profile shows the
-  handshakes.
-- `precog` trusts the CAs in `PRECOG_CA`, or `/etc/ssl/certs/ca-certificates.crt`: no macOS
-  or Windows trust store.
-- Not published to npm or PyPI; used from a checkout.
-- CI runs the SDKs on the runner's own `node` and `python3`, not on the oldest versions
-  they name.
-
-Tests: each SDK's `client` tests and a model test against an in-process door (40 seeded
-runs of random appends with 429, a 503 after storing and a reset after storing, reads,
-dropped tails and messages cut in half, against the list of what was stored);
-`cli::props` (an event stream cut anywhere gives the same messages) and the CLI's tests in
-`crates/gateway/tests/model.rs` (every command against three nodes, a tail's reconnects
-against a scripted door, TLS with a CA of its own); `features/clients.feature` (real
-processes: sessions appended by each client and read by another, tails across a gateway
-killed and restarted, a revoked key, and the quickstart run as printed).
-
+against `Placement`'s invariants) and `features/placement.feature` (real node processes).
 ## A live feed from a cursor
 
 A reader that follows a session (a UI, a second device) opens a feed of the stream from its
 own position (`Subscribe::cursor`, `MeshClient::tail`, `Node::cursor_feed`;
-spec/livefeed/CursorFeed.tla): it is sent what a cursor read from there gives, then every
+CursorFeed (private:crates/models/src/livefeed.rs)): it is sent what a cursor read from there gives, then every
 batch after, per writer log in sequence.
 
 - **It resumes anywhere.** A cursor is valid on every node, and the reader keeps its own
   (`Tail::cursor`: per writer log, the sequence after the last batch it took). A feed that
   ended with its connection or its node is opened again from there through any node:
-  nothing twice, nothing missed. The feed from the node's log (`from_start` or from now)
-  has no position a reader can come back with.
-- **It reads its stream, not the node's log.** Each round is one `Store::read_cursor`. The
-  feed from the log walks every record of the node, 1,024 a step, whatever stream it is of.
+  nothing twice, nothing missed. It is the only feed of one stream: a request without a
+  cursor (the feed from the node's log, from its start or from now, which had no position a
+  reader could come back with) is refused, saying so (`Subscribe::decode`, `PEER_PROTOCOL` 6).
+  A reader from the start sends an empty cursor; from now, `MeshClient::end` (`Control::
+  CursorAt` at `u64::MAX`).
+- **It reads its stream, not the node's log.** Each round is one `Store::read_cursor`.
 - **A parked feed is a map entry.** While its stream has nothing new the feed waits on the
   stream's own wake-up (`Store::watch`): an append to another stream does not wake it. The
   entry goes with the stream's last feed. A million parked tails cost a million entries and
@@ -1447,16 +1185,16 @@ Limits.
 
 Tests: `store::model_watch` (any order of writes, durable batches and trims of two streams:
 a feed registered before a read is woken whenever the read would give more; the entry goes
-with the last feed), `props_tail` in `crates/mesh/tests/cluster.rs` (a tail resumed on
+with the last feed), `props_tail` in `private:crates/cluster/tests/cluster.rs` (a tail resumed on
 another node misses and repeats nothing, gets nothing of another stream, and leaves nothing
 behind; refused outside a token's prefix and without a stream; carried by nodes that do not
-hold the stream), `spec/livefeed/CursorFeed.tla` and `features/tail.feature` (real node
+hold the stream), `CursorFeed` (`private:crates/models/src/livefeed.rs`) and `features/tail.feature` (real node
 processes: the reader's node stopped under it).
 
 ## Listing streams
 
 A tenant has a stream per session and may hold no other record of them. `Control::Streams`
-(`MeshClient::streams`, `Client::streams`, `precog-node streams --prefix`) answers with the
+(`MeshClient::streams`, `Client::streams`, `fiber-node streams --prefix`) answers with the
 names of the streams under a prefix that hold something, in order, a page at a time
 (`Node::streams`, `Store::streams`).
 
@@ -1479,14 +1217,14 @@ names of the streams under a prefix that hold something, in order, a page at a t
   has one; with more silent the request is refused: a short list would read as "that
   session does not exist". A stream written only by a writer that asked for one copy
   (`copies` 1) may be missing from a list while the one node that holds it is silent.
-- **Cost.** A page asks every node once (one after another, `ponytail:` in the code), and
+- **Cost.** A page asks every node once (one after another, `Limitation:` in the code), and
   each looks at the streams it has in RAM (trimming those past their age limit, as a read
   would) and reads the summaries from the page's start in name order (`Db::after`: the
   summaries' table is ordered by name). A stream idle on disk is named or passed over by
   its summary alone (it holds nothing, or its newest batch is past its class's age limit)
   and is never loaded: a list puts no stream in RAM and reads no index, however many of a
   tenant's sessions have expired. What is not bounded is the summaries it decodes on its
-  way past streams that hold nothing (`ponytail:` in `Store::streams`). A page is at most
+  way past streams that hold nothing (`Limitation:` in `Store::streams`). A page is at most
   1,000 names. A summary that does not read is an error of the list.
 
 Limits.
@@ -1502,14 +1240,14 @@ Limits.
 Tests: `store::model_list` (the list against the set of streams that hold a batch, through
 writes, deletes, absorbed segments, streams out of RAM and restarts, at every page size and
 prefix; a summary that does not read is an error), `node::props_list` (paging through any
-nodes' pages names every stream once, in order), `props_list` in `crates/mesh/tests/cluster.rs`
+nodes' pages names every stream once, in order), `props_list` in `private:crates/cluster/tests/cluster.rs`
 (five nodes: every node lists a tenant's streams, in pages, with two nodes down; refused with
 three down, outside the token's prefix and to a token that only writes; a deleted stream and
 a stream past its age limit are not named) and `features/list.feature` (real node processes).
 
 ### What a prefix stores
 
-`Control::Stored` (`MeshClient::stored`, `precog-node stored --prefix`) is the usage meter's
+`Control::Stored` (`MeshClient::stored`, `fiber-node stored --prefix`) is the usage meter's
 sample: how many streams under a prefix hold something on the node that answers, and the bytes
 of their batches (`Store::stored`). A node answers for itself and the asker asks each: a
 stream's bytes are on each of its nodes, so a tenant's stored bytes are the nodes' answers
@@ -1522,222 +1260,13 @@ is past its class's age limit: the passes trim only streams in RAM, so an idle s
 bytes past the limit stay on disk until something loads it, are gone to every reader, and
 are not counted. The list uses the same rules. The cost is
 one read of each of the prefix's summaries per sample, which is why the meter samples hourly
-and `/metrics` has no such series (`docs/METRICS.md`).
-
-### The usage ledger
-
-The HTTP door counts, per tenant, the requests it answered, the events it was acknowledged
-(and their bytes as the client sent them), and the bytes of the events it sent to readers and
-tails. A tenant is its tokens' first prefix: tokens that share it are one tenant. Every
-`usage_interval_ms` (a minute) the door appends one record of what changed to the tenant's
-ledger, the stream `_usage/<prefix>` of the cluster itself, as its own writer log; every
-`stored_interval_ms` (an hour) the record also carries what the nodes say the tenant stores
-(`Control::Stored`, summed over the nodes that answered, with how many did). `GET /v1/usage`
-(`from_ms`, `to_ms`) sums the records whose interval ends in the period (`usage::total`).
-
-- **Counted once.** A record is a batch under the batch identity rule: its retries are the same
-  bytes at the same identity, stored once. A record whose append failed is not written again
-  as another record, which could be a second charge: its interval is lost, and a gateway that
-  dies loses the interval it was in. Both are the tenant's gain and bounded by the interval.
-- **The same whenever it is asked.** A period's usage is a function of the ledger; two periods
-  that meet count each record in one of them. A gateway that restarts writes on in the same
-  ledger as a new writer log.
-- **Not a stream of the door.** No request names a stream under `_usage/` (404, as for the
-  nodes' own). A tenant's token must not be given a prefix that reaches it, and the frames
-  door does not check that.
-
-- **Logical and wire bytes.** `appended_bytes` is what the appended events hold, as a reader
-  gets them back: an event a client encoded itself (`application/vnd.precog.extents`) counts
-  its rebuilt length, so the same event costs the same whichever way it is sent.
-  `appended_wire_bytes` is what the requests carried. A record says its format (`v`): one
-  without it (format 1, before wire bytes, #168) is refused, naming its format.
-- **The same in any order, page by page.** A query folds each page of the ledger into the
-  period's sums as it reads it (`Usage::add`), and of two samples taken at the same instant
-  (two gateways') takes the one more nodes answered, then the larger.
-
-- **Both doors, one ledger.** The frames door (the SDK's) meters to the same ledger as the
-  HTTP door (`precog_gateway::frames::Ledgers`, kept by `Http`), by the tenant's first prefix:
-  a tenant through both is metered once per request, in one record an interval, and the
-  gateway meters whichever doors it opens. There a request is an append, a control request
-  or a live feed; an append's events are the batch's, their logical bytes each event's
-  (`gateway::logical_bytes`: one of the codec's, a whole or first chunk tag and a recipe
-  `check` takes, its rebuilt length; any other its payload) and its wire bytes the batch's
-  (compressed by the SDK). What is read is the logical bytes of the events in the batches a
-  read, a fetch or a feed answers; an event read whole after its batch (`ReadEvent`) is not
-  counted again.
-
-Limits: an encoded event larger than a chunk (512 KiB) counts its stored bytes through the
-frames door, and a chunked event's tag byte is counted in its payload; the limiters of the
-two doors are still their own (an append's rate is each door's). What the codec left of the
-appends is seen only in the stored sample, which counts every copy. `GET /v1/usage` reads the whole ledger each time
-(`ponytail:` in `Http::usage`). A ledger is kept as long as its class says: give `_usage/*` a
-retention longer than the longest period anyone bills.
-
-## Context extents: re-sent context stored once
-
-Every request of an agent repeats the conversation so far: 300 public SWE-agent runs hold
-399 MB in 8,150 requests, of which about 11 MB is new. The SDK can store each event as what it
-adds (`crates/mesh/src/extents.rs`, `Producer::set_extents`, `Consumer::set_extents`). The
-broker stores, replicates, repairs and trims the result as any events; the one thing a node
-does with them is rebuild one on request (below). The
-design and its measurements in a lab engine are `docs/ARCH-NEXT.md` (#43), of which this is
-step 1; the product's numbers are `results/extents.md`.
-
-- **The arena.** A writer log (one producer of a stream) keeps an arena: the bytes its events
-  added, in order. An event is stored as a *recipe* (copies from the arena, copies from the
-  log's previous event, inline runs under 48 bytes) and a *literal*, the bytes it adds to the
-  arena, with the event's length and xxh3-64. The encoder finds what the previous event has
-  in place by its common prefix and suffix, and what the arena has anywhere by a rolling hash
-  over 64-byte windows (one in 64 is indexed), so a conversation that drops old output or is
-  interleaved with another still costs what is new.
-- **Resets.** An arena does not grow for ever: after `Extents::reset_events` events (64) or
-  `arena_bytes` (32 MiB) the next event starts a new one and names nothing before it. Every
-  event carries the distance back to its arena's first event. A new producer is a new writer
-  log (a new epoch), so an encoder that lost its state starts a new arena by construction.
-- **The format** is in the module's header: a version byte (1), the distance back, the ops,
-  the length, the hash, the literal; numbers are varints. A change bumps the version; a
-  reader refuses a version it does not know. The bytes then go through the chunk tags of
-  "Events larger than a batch" (the mode includes it: a reset of a large request is larger
-  than a batch) and the batch's lz4.
-- **A reader may start anywhere.** One that meets an event it has no arena for (it starts at
-  a committed position, a time or the end) reads the log again from that arena's first
-  event, rebuilds without yielding up to where it stood, and goes on: at most one arena, so
-  `reset_events` events or `arena_bytes`. `cursor` and `commit` are the position after the
-  last event yielded, as without the mode. Measured: 3 to 7 ms to the first event from four
-  fifths into a session.
-- **What it yields is checked.** Every rebuilt event must hash to what its recipe says. A
-  recipe is checked whole before a byte is copied: every copy inside the arena or the
-  previous event, the event at most 256 MiB, the arena at most 1 GiB. An event that fails is
-  an error of the next `poll`, once, and its log is read on from its next reset.
-- **Retention (the limit of an unchanged broker).** A trim that cuts a writer log inside an
-  arena takes bytes the arena's later events name. A reader passes those over, to the next
-  reset: retention on such a stream reaches up to `reset_events - 1` events further than its
-  limit says, per writer log (`Consumer::passed_over` counts them; it is not an error). The
-  node cap trims every stream, so the mode cannot be refused for "streams with a retention";
-  bounding the loss by the reset interval is the rule until the broker trims at resets
-  (ARCH-NEXT step 2).
-- **No dedup ids, no compacted streams.** An event the broker drops takes with it bytes that
-  later events name. `send` with a dedup id and `put` are refused: the next `flush` returns
-  the error and the event is not sent.
-- **A failed append ends the producer.** The broker serves nothing of a writer log past a
-  missing batch, and what the producer encoded after the failed batch names its bytes. After
-  `flush` or `sync` returned an append's error the producer sends nothing more and says so;
-  the caller opens a new one. Events sent since the last `sync` that returned `Ok` are
-  unknown, as without the mode. Several batches in flight stay correct for the same reason:
-  a reader never sees a batch before its predecessor (`spec/client/Extents.tla` has the rule
-  and the two alternatives that fail).
-- **One event, rebuilt by a node** (`Client::event`, `Control::ReadEvent`; step 2's first
-  part). A reader that holds no arena (a debugger opening one request, a gateway) asks a node
-  for the event at a sequence number of a writer log. The node reads the stored event, which
-  says where its arena starts, reads the log from there (at most one arena, and at most 64 MiB
-  of stored bytes), rebuilds, checks the hash, and answers with the bytes. It answers *gone*
-  when retention took the event or its arena's start (asked again as it answers, so nothing a
-  trim made unreadable is served after it), and *not here* when it does not hold every event
-  from the arena's start: the SDK then asks the next node. The cost is the arena, not the
-  event: 1.05 ms at the median for the last 190 KB request of a 50-call session, 0.30 ms
-  on the SWE-agent traces (`results/extents.md`). `spec/extents/ExtentsRead.tla` has the rules.
-- **Memory.** A producer holds its arena (at most `arena_bytes` and one event's new bytes),
-  an index of about 0.4 times that, and its last event; `Producer::extent_bytes` says how
-  much and `Producer::park` lets go of it (a session gone idle; its next event is a reset).
-  Measured: 0.5 to 0.9 MB per open session on the session workloads. A consumer holds each
-  writer log's arena and last event, about 256 MiB over a stream's logs at most
-  (`extents::READER_BYTES`): past it the logs read longest ago lose theirs and go back to
-  their arena's start when they are next read.
-
-Limits.
-- **Opt-in, per stream, at both ends**, like chunking: nothing on the broker says which
-  streams are extents streams. A consumer without the mode sees the stored events; one with
-  it on another stream reports an error and yields nothing of it.
-- **A stream must keep more than an arena.** Retention by bytes that is smaller than one
-  arena (a reset stores the conversation whole) trims every arena's start: nothing of the
-  stream can be rebuilt, by a consumer or by a node.
-- **Unless its class says so** ("A class of extents streams", below), **the node** does not
-  know which streams are extents streams, and trims them as any stream: an event whose arena's start is trimmed
-  stays on disk, unreadable, until retention reaches it (a consumer passes it over, a node
-  answers gone). A stream class that checks recipes at the append, refuses dedup keys and
-  trims at resets is the rest of step 2, not built.
-- **An event a node rebuilds fits a frame** (about 16 MiB) and its arena 64 MiB of stored
-  bytes; larger ones are read with a consumer.
-- **A reset stores the conversation again.** With the default 64 events per arena a session
-  of 50 requests is stored once; a session of 500 about 8 times. Fewer resets store less and
-  make a late reader's way back, and what a trim can orphan, longer.
-- **No shared blobs** (a system prompt stored once per tenant, ARCH-NEXT §2): each session
-  stores its own. Op 2 of the format is kept for it and refused.
-- **Events that share nothing gain nothing**: they cost one pass and under 20 bytes each.
-- Not in the Go client.
-
-Tests: `extents::props` (any session round-trips within its limits; any bytes are decoded or
-refused; a recipe is accepted exactly when a decoder spelled out the slow way accepts it; a
-damaged event is refused; the thresholds), `extents::model` (two writer logs read from any
-position, with any trim, in any batches, with little memory, stopping and resuming, against
-the rule spelled out; with any events missing), `model` in `crates/client/tests/model.rs` (a
-3-node cluster with a node down or not), the fuzz targets in `crates/client/fuzz`,
-`spec/client/Extents.tla`, `spec/extents/ExtentsRead.tla`, and `features/extents.feature`
-(real node processes: a restart, retention cutting the stream, a failed append, one request
-rebuilt by a node). The rebuild is `rebuild` in the codec's module, with its own property
-(an event is rebuilt exactly when the node holds its whole arena) and cluster tests.
-
-## A class of extents streams: retention that keeps an event with its bytes
-
-Until here nothing on the broker said which streams are extents streams, and it trimmed them
-as any stream: a cut inside an arena left the rest of the arena's events on disk, unreadable,
-until retention reached them. A stream or a class says so now (`"streams": {"acme/*":
-{"retention_ms": 2592000000, "extents": true}}`), and the node then keeps a stored event's
-arena with it (spec/extents/ExtentsTrim.tla).
-
-- **Retention cuts a writer log only where an arena starts** (`node::trim_arenas`,
-  `Store::trim_stream_below`). What is past the age limit goes, but nothing from the arena
-  start of the first event the limit keeps. An event is so kept for up to one arena longer
-  than the limit (64 events or 32 MiB by the SDK's defaults), and a reader passes over none.
-  A pass reads one batch of each of the stream's logs to see where its arena starts, and
-  only when something is due.
-- **A writer log gone idle is closed** (`Node::class_refuses`). An append to a log whose
-  newest batch is within a margin of its age limit is refused (`Rejected`): a node may
-  already have trimmed the arena it would be stored against. The writer starts a new log (a
-  new producer), which is a new arena; the HTTP door does so by itself and the event is
-  stored. The margin is two retention passes and ten seconds, and at most half the limit:
-  more than two nodes' views of what has expired can differ. A node that lacks the batch
-  before the one it is handed does not judge (what it misses is newer than what it holds).
-- **No dedup ids**: an event with one is refused on the class, since the broker would drop
-  it and take with it bytes that later events name. The SDK refuses them first.
-- **Kept by age only.** A config with `retention_bytes` or `compacted` on an extents stream
-  does not open a node.
-
-Limits.
-- **The node cap still cuts any stream**, extents or not, where the cap falls: past the cap
-  an extents stream can still hold events without their arena (a reader passes them over,
-  as before). Size the cap for what the classes keep.
-- **The node does not check a recipe when it is appended.** It reads where an event's arena
-  starts and nothing else of it. A recipe that names bytes outside its arena is refused when
-  it is rebuilt (by the SDK's reader, by `Control::ReadEvent`), and harms its writer's
-  readers only. Checking at the append needs a log's events taken in order, and nothing
-  rests on it while the price is per stored byte (`docs/SERVICE-PLAN.md`, D4).
-- **Batches go oldest first across a stream's logs**, and the first that stays ends the
-  trim: one log's arena that is not yet past the limit holds back the younger batches of
-  the stream's other logs (`ponytail:` in the code). A session has one writer at a time.
-- **A log whose first kept batch holds only the middle of an event** larger than a batch is
-  not trimmed until its next event starts a batch.
-- **Nodes must agree on the class**, as on any stream's config: a node without it trims the
-  stream as any stream.
-
-Tests: `spec/extents/ExtentsTrim.tla` (two nodes whose views of what has expired differ; a
-config for each rule turned off, and each fails), `node::model_arenas` (a writer log of
-arenas on a real store, trimmed at any age through absorbed segments, streams out of RAM and
-restarts: what is held starts where an arena starts, has no hole, and is exactly the
-reference's; with a cut at the limit the property fails), `props_extents_class` in
-`crates/mesh/tests/cluster.rs` (three nodes: a log gone idle closed and a new one taken, a
-log in use, one not seen, one past a gap and a stream outside the class not; a dedup id
-refused; the SDK's session cut by a pass as of a chosen time reads back as exactly the arena
-the limit falls in and on, passing over none), `model` in `crates/gateway/tests/model.rs`
-(the HTTP door's event after its log was closed is stored by a new writer) and
-`features/extents.feature` (real processes: a session gone idle refused, its successor read
-whole once the first has expired).
+and `/metrics` has no such series (the design notes).
 
 ## Changing the list of nodes: streams move
 
 An operator adds nodes to a cluster that holds data, or takes one out, by giving every node a
-new list of the cluster's nodes: `precog-node place --cluster cluster.json --nodes nodes.json`
-(`Control::Place`, `Node::adopt`; spec/mesh/Placement.tla). Streams then move by themselves: to
+new list of the cluster's nodes: `fiber-node place --cluster cluster.json --nodes nodes.json`
+(`Control::Place`, `Node::adopt`; Placement (private:crates/models/src/mesh_b.rs)). Streams then move by themselves: to
 the nodes the list adds, and off the nodes it leaves out.
 
 - **A list has a version**, one above the newest any node goes by. A node goes by the newest
@@ -1789,8 +1318,8 @@ the nodes the list adds, and off the nodes it leaves out.
   that leaves hands off after they no longer do.
 - **A delete during a move** asks every node for the stream's writers and counts the answers
   of the stream's nodes: a leaving node may hold writers the new nodes do not yet.
-- **Operators see** `precog_placement_version`, `precog_streams_leaving` (streams a node is
-  handing off) and `precog_streams_released_total`.
+- **Operators see** `fiber_placement_version`, `fiber_streams_leaving` (streams a node is
+  handing off) and `fiber_streams_released_total`.
 
 Limits.
 - **Clients are not told, but find out.** A client that asks where a stream is learns the
@@ -1801,7 +1330,7 @@ Limits.
   (`Consumer::poll` asks the stream's nodes as the list has them when it asks),
   `Client::end` can be short, and a feed opened on it starts with what it has.
 - **A hand-off sends one batch per request**, and asks about 4096 batches at a time. Moving a
-  large stream takes as long as that takes. ponytail: batch the requests when it matters.
+  large stream takes as long as that takes. Limitation: batch the requests when it matters.
 - **Every stream is looked at once per change** (a read of every dormant stream's summary), on
   every node; a node the list gave streams to follows its peers' logs again from their start.
 - **No copy is counted twice, and none is skipped, but the stream is not locked**: a delete or
@@ -1823,7 +1352,7 @@ Limits.
 
 Tests: `store::model_release` (a stream given up is gone by identity, feed, read and to the
 cleaner, in RAM, absorbed and out of RAM, through crashes; taken again whole; only as it was
-found), `props_move` in `crates/mesh/tests/cluster.rs` (three nodes grown to five, a node
+found), `props_move` in `private:crates/cluster/tests/cluster.rs` (three nodes grown to five, a node
 taken out, the vouching rule, the list across a restart, and a model test: appends, lists
 that reach some nodes, repairs and hand-offs in any order against `AckedDurable` and
 `Settled`), and `features/moves.feature` (real node processes: nodes added, a node killed on
@@ -1834,7 +1363,7 @@ the way while clients write, a node taken out).
 With `replace_after_ms` set on every node of a cluster that keeps the control plane
 (`control: true`), a node of the list that has not answered for that long is taken out of the
 list with no operator (`Node::replace`, `replacement`, `Command::Replace`;
-spec/mesh/Replace.tla; service plan, O2). The hand-off and repair that any new list starts
+Replace (private:crates/models/src/mesh_b.rs); service plan, O2). The hand-off and repair that any new list starts
 then put each of its streams back on `target_copies` nodes. Off by default.
 
 - **The control plane's leader decides**, in a loop of its own (`Node::probe`, then
@@ -1860,8 +1389,8 @@ then put each of its streams back on `target_copies` nodes. Off by default.
   holds (some of it may be the only copy of a batch acknowledged with it) and stores nothing.
   An operator adds it again with `place`. Adding it back by itself would move streams onto a
   node that just failed, and back off it at its next failure.
-- **Operators see** `precog_nodes_replaced_total` on the leader that did it, a warning in its
-  log naming the node and the version, and `precog_placement_version` move on every node.
+- **Operators see** `fiber_nodes_replaced_total` on the leader that did it, a warning in its
+  log naming the node and the version, and `fiber_placement_version` move on every node.
 
 Limits.
 - **Only a list an operator gave** (`place`, version 1 or more) is ever replaced: the lists of
@@ -1872,7 +1401,7 @@ Limits.
 - **A false positive spends the margin.** A node cut off from the leader for longer than the
   grace, while up, is taken out like a dead one (it hands off when it is back). If another
   dies before an operator adds it back, the cluster may be at `target_copies` nodes with one
-  of them dead, which no rule cuts: the grace is the knob (`MC_replace_heals.cfg` checks the
+  of them dead, which no rule cuts: the grace is the knob (`MC_replace_heals` checks the
   return to calm after one death; a cut beyond the grace is a fault of its own).
 - **One at a time, and only once settled**: a second node is replaced only after every node
   has settled under the list without the first. A batch acknowledged on two nodes is on one
@@ -1893,14 +1422,14 @@ Limits.
 
 Tests: `node::model_replace` (`replacement` and the commands on a simulated cluster of 4 to 6
 nodes that stop, start and pass their lists in any order, any node deciding as if it led,
-against Replace.tla's invariants and its rule), `control::model` (`Replace` refused exactly
+against the Replace model's invariants and its rule), `control::model` (`Replace` refused exactly
 when the model's Commit says), `features/replace.feature` (real node processes: a node of four
 killed and replaced, its stream back on three nodes and readable from each, the node back and
 holding nothing; a node of three killed and not replaced).
 
 ## Placement and membership: what was considered and left
 
-A review of the two changes above (the numbers are in `results/mesh-options.md`).
+A review of the two changes above (the numbers are in `private:results/mesh-options.md`).
 
 Left as they are, each for a reason:
 
@@ -1966,7 +1495,7 @@ The release rule:
    summary of stream ... does not decode`); the checkpoint is version 4 unless a delete is
    still to be followed to the disk (stage 12b, "Deletes followed to every copy"): then it is
    version 8, which the releases before refuse, so a node cannot be rolled back while
-   anything is doomed (`precog_deleted_oldest_seconds{copy="disk"}` reads 0 when it can). A
+   anything is doomed (`fiber_deleted_oldest_seconds{copy="disk"}` reads 0 when it can). A
    summary of version 8 (a writer log out of order with its highest LSN, stage 12b) is
    refused the same way as one of version 6 when its stream wakes. Rolled back with its `streams.redb` rebuilt, a node starts with nothing doomed: the
    deletes its log holds are applied again only where their floor is not in a summary
@@ -1978,9 +1507,31 @@ The release rule:
    index or manifest format cannot be rolled back this way: such a change ships in one release
    that reads it before the release that writes it, so that the release before can still be
    returned to.
+   **The exception, segment format 2: this release cannot be rolled back.** It reads
+   segments of format 1 and writes format 2 (each record with its batch's accept time) from its
+   first start, so once it has started on a node, the release before cannot read that node's
+   data: it refuses to start, naming the segment and its format, and writes nothing. No release
+   with data in service came before it. During the rollout from peer protocol 6, a node of 6
+   may take a batch within 8 bytes of a segment's room that a node of this release cannot log
+   (its records' header is 8 bytes longer): this release refuses that copy, so the batch stays
+   on the nodes that took it (in their segments of format 1, which still read once they are
+   upgraded), short of its copies. Only a segment size near the frame limit lets a batch come
+   that close to a segment's room.
 4. **Nodes before clients**, and every node before a feature of the new release is used
    (a config field, a request or a record the older nodes do not know: each is refused or
    ignored by them, and the section of each feature above says which).
+   Zstd batches (`PCZ3`, the SDKs' default from the release that brings them) are one:
+   nodes, then readers, then producers. A node before them refuses a zstd batch on an
+   append and on a replicate (`bad batch magic`), and a reader before them errors on one.
+   Once producers write them, a node rolled back to a release before them cannot read the
+   zstd batches it holds: roll back the producers first (`set_batch_codec(Lz4)`), and
+   the nodes only once retention has taken every zstd batch.
+5. **A config section renamed is read under its old name for one release.** `archive`,
+   merged into `object_store` (the design notes, U5), is read as `object_store`
+   field for field (its `pack` dropped: the store always packs), and the node warns `archive:
+   read as object_store; rename it, the next release refuses it`; a config with both is
+   refused, naming them. `"packs": null` and `"archive": null`, which `init` of the release
+   before wrote, are read as absent. Rename `archive` to `object_store` before the next release.
 
 Not rolling changes, each a stop of the whole cluster or a second listener: turning TLS on
 (every address changes at once, "TLS" above), adopting `peer_token` (a node that has it
@@ -1990,121 +1541,51 @@ directory was lost; 4, the hand-off of a leadership). Nodes of two such versions
 control-plane message, so a `control: true` cluster rolled one node at a time has no control
 plane while neither version has a majority.
 
+Config defaults that changed (a config that names the field keeps what it says):
+- **`fallocate_spares`**: unset, a write-caching node (`flush_delay_ms` > 0) reserves its
+  spare segments by `fallocate`, a node that fsyncs every group zero-fills them. Configs
+  that `fiber-node init` wrote before carry `"fallocate_spares": false`: on a write-caching
+  node that keeps the zeros between its deferred fsyncs (ack p99 up to 2x), the node warns of
+  it at the start, and `fiber_spares_zeroed_total` keeps rising. Remove the line from each
+  write-caching node's config. Whatever it says, a write-caching roll that finds no spare
+  reserves its segment by `fallocate` (an earlier change zero-filled it on the WAL thread: 1.3-2.2 s stalls).
+  On a fast NVMe-class disk, `fallocate_spares: false` buys write-caching throughput back (CI's
+  perf gate: about 16%), at the cost of the zeros between the deferred fsyncs (on a slow disk,
+  ack p99 up to 2x); a roll still never stalls on them.
+
 Tests: `features/upgrade.feature`, on real processes of both releases. On every pull request,
 a node of this release beside two of the previous one (until a release is tagged:
 `origin/main`, and on main itself its first parent, so that the two are never one commit;
-`scripts/previous-node.sh`), written and read through, and rolled back; nightly,
+`private:scripts/previous-node.sh`), written and read through, and rolled back; nightly,
 every node rolled in turn under a writer, with every acknowledged batch served by a node
 that is up while one is down and by every node after repair, then one rolled back. (A node rolled
-back across the summaries' format 4, pinned to the release before #58, was a scenario until
-the formats before the oldest pinned release, the parent of #385, were dropped: no release
-kept crosses a format change now; the pin to the parent of #385, a release before frames of
+back across the summaries' format 4, pinned to the release before an earlier change, was a scenario until
+the formats before the oldest pinned release, the parent of an earlier change, were dropped: no release
+kept crosses a format change now; the pin to the parent of an earlier change, a release before frames of
 replicates and appends, went with protocol 0: a node or client now refuses a node whose hello
-answer says a peer protocol below its own, naming it.) Not tested: an upgrade that skips a release, the
+answer says a peer protocol below the oldest it takes (3; it speaks 4), naming it.) Not tested: an upgrade that skips a release, the
 control plane's log and the gateway across versions (the previous release has neither), and
 a rollback with streams out of RAM at scale.
 
-## Session packs: sessions past their age limit in an object store
+## Session packs (retired)
 
-A class of streams with an age limit, extents or plain (#28), can mark its writer logs to
-leave the nodes' disks for an object store (`crates/mesh/src/packs.rs`, `spec/packs/Packs.tla`; the client
-and the compression were chosen in `results/packs.md`). The node config names the store,
-`"packs": {"url": "s3://bucket/prefix", "options": {...}}` (anything
-`object_store::parse_url_opts` takes; credentials and region from the options or the `AWS_*`
-variables; `file:///dir` for a mounted filesystem, which the node has sync each object and
-its directories before a PUT is answered), and a class says `"pack": true` (or
-`precog-node class --retention-s N --pack` for a tenant). A class that packs needs
-`retention_ms` and the store, and takes no `retention_bytes` and no `compacted` (either
-would drop what is not packed yet), or the node does not start (the control plane
-refuses one through a node with no store). With no `packs` nothing changes on any path, and
-the append path never touches the store.
-
-- **The unit** is a writer log, whole: once all of it is past the class's age limit (it has
-  nothing left to keep) a retention pass writes one object of the log from its first batch
-  to its end on this node, `k`, named `<prefix>/<stream>/<writer>/<epoch>/<k>` (names
-  escaped). A log partly past the limit stays on disk until all of it is (a session live
-  for longer than the limit stays on NVMe), and so does one larger than `max_pack_bytes`
-  (`precog_packs_too_large_total`).
-- **A plain class's unit** is a range of a writer log (crates/models/src/pack_ranges.rs): its
-  writer goes on, so its log is never all past the limit. A pass packs what of it is past
-  the limit from the node's pointer (From), range after range of at most `max_pack_bytes`,
-  each an object of the same format and naming, `k` its end; the log's last range is the
-  pointer. Older ranges stay, and a read of a sequence below the pointer takes the object
-  that holds it (Lookup: a LIST of the stream, the smallest name past the sequence that
-  begins at or below it), never a later range in its place. An extents class keeps whole
-  logs: an event is rebuilt from its arena's start.
-- **The order** is the model's: Whole (the node holds the log without a gap), the PUT
-  (`PutMode::Create`: an object of that name already there is the same log, another node's),
-  Confirm (the node has seen the object, and to see it is to read it: after its own PUT,
-  or for an object already there, a GET of the object, decoded whole; a name that holds
-  nothing that reads fails the log's packing, `precog_packs_failures_total`, and stays for
-  an operator to remove; the pass goes on with the stream's other logs, and only a call
-  the store failed ends it), Recheck (the stream
-  was deleted meanwhile: the object goes, and nothing is recorded), the pointer in the
-  stream's summary (`LogSum::packed`, summary version 5), and only then retention drops the
-  batches below it. Retention of a pack class drops nothing that is not below a pointer: with
-  the store away the sessions stay on disk. A log whose class stopped packing for a while,
-  and lost batches to the age limit past its object, is not packed again (nothing joins
-  the object and what is left without a hole): it stays on disk, counted as a failure.
-- **The format**: magic, version, the decompressed length, one zstd level-3 frame whose
-  window spans the pack holding the log's identity, its range and the batches as stored
-  (each with its CRC), then a CRC-32C. A reader refuses damage, another log's object, a
-  hole, another version, and allocates at most `max_pack_bytes` for an object.
-- **A read** of a packed log (a cursor, a live feed, one event rebuilt) is served from the
-  object below what the node dropped, fetched and checked each time (no cache), after the
-  stream's delete floor is asked. The store's calls have a deadline (`timeout_ms`): a store
-  that is down fails such a read with "unknown: ... try again", and nothing else waits.
-  What the node still holds of a packed log (a cursor past what it dropped, an event whose
-  arena starts there) is read from the node, with no call to the store.
-- **What waits for the store**: nothing on the append path. The retention pass packs for
-  about one `timeout_ms` (and removes deleted streams' objects) before its other work:
-  dropping segments to the node's cap, relieving memory and the checkpoint come after, so a
-  store that is slow without failing delays them by that much a pass, and the sessions
-  still due are the next pass's. A pack is compressed and decoded on the task that asked,
-  after the runtime has given that thread's other tasks to another thread
-  (`block_in_place`). A reader that takes a large pack in several reads fetches and
-  decodes it for each (no cache): `max_bytes` a read against `max_pack_bytes` a pack is
-  what that costs.
-- **A node that holds less than the store** (replaced empty, behind when its peers packed,
-  a stream that moved to it) takes the store's objects as its copy of the log, but only an
-  object it saw listed (Listed) and read (a GET, decoded): when a read finds nothing of a stream the node holds no
-  log of (once per stream after a start; with the store away that read fails, retryable,
-  and a node that holds a log of the stream answers from what it holds and asks the store
-  beside the read: a log only the store holds is served by a later read), when repair finds a peer
-  with nothing more to send or with nothing below what it sends (a plain class's packed
-  head, its tail on the peer), and never on a delete's word. Repair therefore never copies a packed log back, and a packed peer is
-  not missing data.
-- **A delete** lists the stream's objects first: its floor goes above their writers too
-  (a writer may be known to the store alone, its nodes replaced since), and with the store
-  away a delete of a pack class's stream is refused ("unknown: ... try again"), since a
-  floor picked without them would leave a session to be adopted and served again. It
-  then removes the stream's objects on every node that learns of it, whenever it
-  learns of it (a LIST of the stream's prefix, in the retention pass, tried again until it
-  succeeds; `precog_packs_removals_pending`); a node removes again at every start for the
-  deletes its log holds. The floor hides the objects meanwhile.
-- **Not served from the store**: a seek by time (`CursorAt`) puts a packed log at its end
-  (a reader from the beginning or from a kept cursor reads it), the event-time `Read` of the
-  operator's CLI, and peers' fetches (a peer adopts the object instead).
-- **Lifetime**: nothing in the code expires an object. A bucket lifecycle rule is how packs
-  expire; a delete is what removes a stream's.
-- **The node's own retention**: `retention_ms` on the node is refused with `packs` (it drops
-  a segment by its age, packed or not). `retention_bytes` is how a node's disk is reclaimed:
-  the cleaner copies forward what pack classes still hold and never cuts them to fit the
-  cap (the log may exceed the cap by what is not packed yet; `retention: over the cap` in
-  the log).
-- **Usage**: a tenant's stored bytes and its quota (`stored_bytes`) count bytes on the nodes'
-  disks only; packed bytes are in `precog_packs_bytes_total`.
+The `PCPK` packs store (fiber-node's `packs.rs`, `NodeConfig::packs`, a class that said
+`pack`) is gone (the design notes, U6, decision O3): a class's streams leave the
+nodes' disks for the object store as tiered streams ("The off-site archive, and a restore",
+"Tiered streams"). A config that still names `packs`, or a class that says `pack`, is refused at
+the start by name, and a stream's summary that says a log of it is packed (`LogSum::packed`,
+summary version 5) is refused wherever it is read: nothing reads that store's objects.
 
 ## A reader's cursor across writer starts
 
 A cursor names, per writer log it has read, the sequence it reads next, and every start of a
 producer is a new writer log `(writer, epoch)`. A reader that only added to its cursor named a
 log per start of every writer of its stream: past `MAX_CURSOR_LOGS` (4,096) every node
-refused it, and its group's commit of it, for good (#131). A producer that crash-loops at
+refused it, and its group's commit of it, for good. A producer that crash-loops at
 Kubernetes' backoff starts that often in about two weeks.
 
-- **A writer's older epochs fold into one entry** (`Consumer::fold`; spec/cursor/
-  CursorBound.tla). Once its cursor names a quarter of what a node takes, a reader asks each
+- **A writer's older epochs fold into one entry** (`Consumer::fold`; the
+  CursorBound model). Once its cursor names a quarter of what a node takes, a reader asks each
   of the stream's nodes (`Control::Ends`) for each log's end, reserved batches counted, and
   where retention took it to, and for the epoch of each writer below which it takes no
   batch. Per writer, the epochs below the lowest of those that the reader, or retention,
@@ -2160,25 +1641,27 @@ from it.
 
 ## The off-site archive, and a restore
 
-The nodes of a cluster are in one place, and the packs' store holds only sessions that were
-packed. The archive is what is left when the cluster is gone (`docs/SERVICE-PLAN.md`, O3;
-`spec/archive/Archive.tla` is the model, written first; `crates/mesh/src/archive.rs`).
+The nodes of a cluster are in one place. The archive is what is left when the cluster is gone (the design notes, O3;
+`Archive` (`private:crates/models/src/archive.rs`) is the model, written first; `private:crates/cluster/src/archive.rs`).
 
 ```json
-"archive": {
-  "url": "s3://backups/precog-prod",
-  "destinations": { "eu": { "url": "s3://acme-eu/precog" } },
-  "interval_ms": 5000, "timeout_ms": 10000, "takeover_ms": 30000
+"object_store": {
+  "url": "s3://backups/fiber-prod",
+  "destinations": { "eu": { "url": "s3://acme-eu/fiber" } },
+  "interval_ms": 5000, "timeout_ms": 10000, "takeover_ms": 30000, "compact_grace_ms": 60000
 }
 ```
 
-`url` is the default destination, and `destinations` those a tenant can name: stores at
-another site than the nodes, by `object_store`'s urls and options as `packs`, credentials
-in the environment. Every node of a cluster has the same. With no `archive` nothing changes
-on any path.
+One config of the store (the design notes, U5): `url` is the default
+destination, and `destinations` those a tenant can name, by `object_store`'s urls and options
+(anything `object_store::parse_url_opts` takes; `file:///dir` for a mounted filesystem, which
+the node has sync each object and its directories before a PUT is answered), credentials in the
+options or the `AWS_*` variables. Every node of a cluster has the same. With no
+`object_store` nothing changes on any path. A Community node takes `object_store` and refuses
+`takeover_ms` and `destinations` by name: they are a cluster's.
 
-**Packed** (`"pack": true`, off by default; results/archive-packing.md,
-`crates/models/src/archive_pack.rs` is the model, written first). A pass puts one object a
+**Packs** (private:results/archive-packing.md, `private:crates/models/src/archive_pack.rs` is the model,
+written first; the archive's only objects). A pass puts one object a
 scope of every new chunk of the logs it archives (`<scope>/pack/<ms>-<node>-<n>.<bytes>`),
 not an object a log: at 50k quiet streams that is a PUT a pass, not a PUT a stream. The pack's
 index (sealed by a checksum of its own) names each chunk's log, range, generation and offset;
@@ -2188,15 +1671,67 @@ decided as marks in its next pack (a log's delete, how far retention dropped it,
 replaced batch the log's next generation). A restore leaves out a log a pack marks deleted,
 begins each log at the highest floor the store holds, and takes the newest generation of each
 sequence. A node learns where its logs are archived to from the packs' indexes at its look at
-everything, and archives nothing packed before. Each node compacts the packs it put, and the
+everything, and archives nothing before. Each node compacts the packs it put, and the
 first fresh node those of a node that is not (`archive_pack`'s `owners`: two compactors never
 of one pack), judging from the marks alone: at its look at everything a pack with nothing live
 goes, and one with fewer live bytes than `pack_live_percent` (50) is put again with them; a
 node's own packs with a deleted log's chunk are put again at once once its tomb is in the
 store, and while a node is away the first fresh node looks at its packs' scopes each pass, so
-the deletion bound holds with packs (`delete.feature`). `precog_archive_pack_live_ratio` is
+the deletion bound holds with packs (`delete.feature`). `fiber_archive_pack_live_ratio` is
 the packs' share of live bytes: 0.90 at 50k quiet streams under a minute's retention, the packs
 1.11 times what a restore takes.
+
+**A node alone's object store** (`object_store`; the design notes, U3; the
+`Tiered` model, `private:crates/models/src/tiered.rs`). The packs, their read-back and compaction are
+`fiber-node`'s (`crates/node/src/tier.rs`, a `Packer` the archive's destination is too). A
+node with no cluster (the Community node) puts its streams' durable batches in packs of the
+same layout by passes of its own (`interval_ms`), and records each chunk in `REMOTE`, a table
+of `streams.redb` (the log, the chunk's end: its pack's number in `PACK_NAMES`, its range and
+offset, its generation, when its last batch was accepted), only once its pack reads back. It
+looks at all the store holds at its first pass and an hour apart: a replaced node, and a pack
+whose answer a crash took, are taken into `REMOTE` from the packs whose index reads and whose
+chunks decode. A delete and retention are marks in its next pack, their rows dropped once it
+reads back, and the packs holding those logs are compacted at once; an old pack goes
+`compact_grace_ms` (60 s) after `REMOTE` moved to its rewrite. A backup of the node's disk
+says the store is not in it.
+
+**In a cluster** (U5) the archive's pass is the uploader: the first fresh node of each
+stream's list puts it, and the node's own uploader puts nothing (`LocalNode::uploads`; it
+serves cold reads and a tier stream's delete). What the store holds of a log is the node's
+`REMOTE` table there too, not a map in memory: a pack the archive puts is recorded once it reads
+back (`Uploader::record`, through which both write), compaction moves its rows
+(`Uploader::moved`) and removes the old pack `compact_grace_ms` later, and the look at
+everything takes what the packs' indexes say (`Uploader::take`) before the node puts anything
+(a node restarted behind its peers takes their pack and puts none of what it holds), of
+the logs it archives and of the tier logs it holds. A node holding a tier log another node puts
+looks at the log's scope each pass until `REMOTE` names all it holds of it, so it trims the log
+and serves its cold reads too. A tenant's destination's packs are named in `PACK_NAMES` after
+its name. The archive's index of dedup ids is off for a tier stream: its chunks are its cold
+reads, the bytes the node holds.
+
+**Tiered streams** (`tier: true` on a stream or class, with `retention_ms`; U4). Such a stream
+stays in the store past its age limit on the node: local retention drops of each writer log
+only what ends within the chunks `REMOTE` confirms, contiguous from its first
+(`tier::trim_tiered`), so with the store away nothing more of it leaves the disk. A cursor
+read that stands below what the node holds of a log (trimmed, or a log only the store holds:
+a node replaced empty) is served the chunk `REMOTE` names there, by a ranged GET of its pack
+(`Uploader::read_cold`), its batches byte for byte as the node took them; a pack gone under
+the read (compaction's rewrite moved `REMOTE`, and the grace ran out) or a chunk that does not
+read is looked up again, and read while the look-up names another pack, and one `REMOTE` still
+names is looked for in the store (the scope's packs adopted) once; else the read is refused,
+to be tried again. A node reads cold only once it has looked at all the store holds since it
+started. The store keeps a
+tier log for good, or until `remote_retention_ms` past each chunk's last accept time: the
+uploader's floor mark and each chunk's `begin` are the log's remote floor (never past what the
+node still holds; a quiet log's is put at the look at everything, an hour apart), compaction
+drops below it, and a read from the start begins there. A delete
+of a tier stream adopts the stream's scope from the store and takes its logs' epochs before it
+picks the floor, and is refused ("try again") while the store does not answer. A stream not
+tiered is mirrored: its retention and deletes go on whether the store answers or not. A node
+is refused `packs` (the retired packs store, by name: "Session packs (retired)"), a tier class
+without `object_store`, and the node's own `retention_ms` beside a tier class. `Class::tier` keeps its JSON name `pack`;
+`Class::remote_retention_ms` takes the control snapshot to format 7.
+
 
 - **A stream is in the archive once.** One of the stream's nodes archives it: the first of
   the stream's list (`placement`) whose heartbeat in the destination is fresh. A batch on
@@ -2214,49 +1749,50 @@ the packs' share of live bytes: 0.90 at 50k quiet streams under a minute's reten
   again (Handover: one may be in a pass by a look that did not have it, and would put
   under what the new archiver prunes).
 - **The unit is a chunk of one writer log**: the batches of some of its sequences as the
-  nodes store them, each with its own CRC, named by what it holds:
-  `<url>/<scope>/log/<stream>/<writer>/<epoch>/<from>-<to>.<bytes>`. `<scope>` is the
-  stream's tenant, or `_` for a stream of no tenant. A log's batches are the same bytes on
-  every node, so a name means the same whoever put it: a node that takes over lists the
-  log's names and goes on from the last one's end (Resume), never from the log's start. A
-  chunk has a magic, a version (`archive::VERSION`, 2), its log, its range and a CRC-32C,
-  and is refused under any other name, cut, or with a byte changed. Its length is in its
-  name: an object of another size is no chunk (a PUT that left less than it sent), and is
-  removed by the node that lists it.
+  nodes store them, each with its own CRC, in a pack under `<url>/<scope>/pack/`. `<scope>`
+  is the stream's tenant, or `_` for a stream of no tenant. A log's batches are the same
+  bytes on every node, so a chunk's range means the same whoever put it: a node that takes
+  over reads the packs' indexes and goes on from the log's last chunk's end (Resume), never
+  from the log's start. A chunk has a magic, a version (`archive::VERSION`, 3), its log,
+  its range and a CRC-32C, and is refused under any other range, cut, or with a byte
+  changed. A pack's length is in its name: an object of another size is no pack (a PUT that
+  left less than it sent), and is removed by the node that lists it. An object of any other
+  name (a writer log's object of its own, of an archive before packs) is not the archive's:
+  a restore refuses it.
 - **A pass** (the model's rules), per destination: the heartbeat; then each log with
   something appended since the last pass, if this node is the stream's archiver: the log
   is made durable (under write caching a crash would take back what a chunk holds), and
   only what that sync made durable is put: a batch logged past the LSN it returns, written
   meanwhile, replaced or copied, waits for the next pass (Bound). What the node holds past
-  the store's last chunk is put under a new name and read back
+  the store's last chunk is put in the pass's pack, and the pack read back
   (Confirm, Reads), up to what the node holds without a hole (past one it waits for
-  repair). A PUT that fails makes the node forget what it knew of that log's chunks, and
-  ask the store again. A node that sees its own heartbeat was stale, or the heartbeat of
+  repair). A PUT that fails makes the node forget what it knew of the packs, and look at
+  everything again. A node that sees its own heartbeat was stale, or the heartbeat of
   a node that was not fresh, forgets all it knew of the store and looks at everything
   again (Lapse, Yield: the model found the second; a node that had stood back for another
   went on from where it had been).
 - **A takeover's overlap is bounded, and counted.** While a node is taken for gone and is
   not, two nodes may put the same sequences under different names, until the first looks
   again: one pass at most, since a pass begins with the heartbeat
-  (`precog_archive_takeovers_total` counts each time a node looked at everything again).
+  (`fiber_archive_takeovers_total` counts each time a node looked at everything again).
   A restore takes a batch once whichever chunk it reads it from.
 - **The archive follows the nodes.** A chunk whose every sequence the archiver has
-  trimmed is removed, the lowest first (Lowest: so that what a trim leaves is never taken
-  for a missing object); a deleted stream's chunks are removed at the archiver's next
-  pass (Gone), which is how a delete reaches the archive: nothing of it is left to
-  restore. A batch a node replaced with the majority's bytes (`yield_to_majority`) has
+  trimmed is said dead by a floor in its next pack, the lowest first (Lowest: so that what a
+  trim leaves is never taken for a missing object); a deleted stream's chunks by a tomb at
+  the archiver's next pass (Gone), and compaction removes their bytes, which is how a delete
+  reaches the archive: nothing of it is left to restore. A batch a node replaced with the majority's bytes (`yield_to_majority`) has
   its log put again. Logs that nothing is appended to are looked at once an hour, and
   whenever the nodes that are fresh change.
 - **Nothing waits for the store.** A pass is a task of its own. An append is acknowledged
   as before, retention never waits (a full disk stops appends), and a store that is away
   costs the recovery point, not availability. What a node drops before any chunk held it
-  is counted (`precog_archive_skipped_total`), and the log goes on in the store from
+  is counted (`fiber_archive_skipped_total`), and the log goes on in the store from
   where the node has it. The count starts where the store's chunks of the log end, or,
   with none, where the node held the log when a pass first looked at it, so a log's first
   chunk counts too; a log the node had trimmed before then, with nothing in the store,
-  begins where the archive cannot vouch for (`precog_archive_unknown_starts_total`).
+  begins where the archive cannot vouch for (`fiber_archive_unknown_starts_total`).
 - **A destination per tenant.** A tenant's record in the control plane names a
-  destination (`precog-node tenant --id T --archive NAME`; a name, never a url or a
+  destination (`fiber-node tenant --id T --archive NAME`; a name, never a url or a
   credential: the state is replicated and logged). Its streams go there, under
   `<tenant>/`, with its part of the control plane's state beside them (`<tenant>/tenant`:
   its class, its keys' digests, its revoked keys' ids), put by the first node that is
@@ -2266,7 +1802,7 @@ the packs' share of live bytes: 0.90 at 50k quiet streams under a minute's reten
   A node refuses the command that names a destination its config lacks; one that finds
   such a name all the same (a config that lost the entry) archives that tenant's streams
   nowhere, never in another's place, and says so
-  (`precog_archive_unconfigured_total`). A node archives no tenant's stream before it has
+  (`fiber_archive_unconfigured_total`). A node archives no tenant's stream before it has
   confirmed its copy of the tenants: it cannot say where it goes. Name the destination
   before the tenant's first key is issued: a node takes a key only from a copy that has
   the name too.
@@ -2279,7 +1815,7 @@ the packs' share of live bytes: 0.90 at 50k quiet streams under a minute's reten
   tenants, by a client's token) is archived in the default destination under that
   scope, and restored as any stream of no tenant's.
 - **A deleted tenant** is archived nowhere from then on (not in the default's place), its
-  chunks and its part of the state are removed from its destination at the next look at
+  packs and its part of the state are removed from its destination at the next look at
   everything (a change of the deleted tenants starts one); a destination a tenant named
   before keeps its old chunks with a mark (`<tenant>/moved`) that a restore goes by
   where the restored state does not name that destination (by url, or a tenant it does
@@ -2290,17 +1826,30 @@ the packs' share of live bytes: 0.90 at 50k quiet streams under a minute's reten
   as created and deleted, so that it is not given out again.
 - **Each destination is passed by itself**: one that does not answer holds up no other,
   and the series are per destination.
-- **What an operator reads** (`docs/METRICS.md`), each by `destination`:
-  `precog_archive_lag_seconds` (how long ago the oldest batch was logged that this node is
-  to archive there and has not), `precog_archive_failures_total`,
-  `precog_archive_skipped_total`, `precog_archive_unknown_starts_total`,
-  `precog_archive_takeovers_total`, chunks and bytes; the
-  alerts `PrecogArchiveBehind`, `PrecogArchiveFailing`, `PrecogArchiveSkipped` and
-  `PrecogArchiveUnconfigured`; `docs/runbooks/archive-behind.md`.
+- **A dedup id once** (private:crates/models/src/dedup_read.rs): the log may hold an id twice (a
+  failover's retry). For a stream with a dedup window, a pass keeps an index of the ids it put,
+  each with the copies (log and sequence) it kept and when the node took each, and puts a copy
+  of another batch within the window of one it kept with its event dropped (`Batch::without`:
+  identity and sequences stay), its own copy again as it was (a retry after a failed put). A
+  pass meets a stream's logs one after another, in no order of time, so only the two times
+  decide, whichever came first: two events of one key a window or more apart are both archived
+  (an earlier change's review). A node that takes the stream over rebuilds the index from the archive's
+  chunks, each id timed by when it took the batch (never when it was put); one it does not hold
+  yet it cannot time, and holds none (a copy may be kept). Every bound is a copy kept, never an
+  event lost. `fiber_archive_late_copies_total`, and at the index's cap
+  `fiber_archive_ids_dropped_total`.
+- **What an operator reads** (the design notes), each by `destination`:
+  `fiber_archive_lag_seconds` (how long ago the oldest batch was logged that this node is
+  to archive there and has not), `fiber_archive_failures_total`,
+  `fiber_archive_skipped_total`, `fiber_archive_unknown_starts_total`,
+  `fiber_archive_late_copies_total`, `fiber_archive_ids_dropped_total`,
+  `fiber_archive_takeovers_total`, chunks and bytes; the
+  alerts `FiberArchiveBehind`, `FiberArchiveFailing`, `FiberArchiveSkipped` and
+  `FiberArchiveUnconfigured`; the design notes.
 
-**A restore** (`precog-node restore --config node.json [--tenant T]`, on every node of an
-empty cluster before it is started; then `precog-node restore-tenants` once;
-`docs/runbooks/restore.md`) reads the store alone, every destination of the config, or
+**A restore** (`fiber-node restore --config node.json [--tenant T]`, on every node of an
+empty cluster before it is started; then `fiber-node restore-tenants` once;
+the design notes) reads the store alone, every destination of the config, or
 one tenant's prefix:
 
 - Every writer log of the streams that are the node's by its list goes to its log as a
@@ -2322,7 +1871,7 @@ one tenant's prefix:
   key a tenant holds opens its streams; a revoked key's id is issued and revoked, and a
   deleted tenant created and deleted, so neither id is given out again. One tenant alone
   comes back with its own part. `restore-tenants` returns once every node lists them.
-- **Each part comes back whole** (`State::restore_commands`, spec/archive/RestoreTenants.tla):
+- **Each part comes back whole** (`State::restore_commands`, RestoreTenants (private:crates/models/src/archive.rs)):
   a tenant's commands, and the deleted ids', are committed as one `Command::Restore`, all or
   none. The new cluster archives its state again from its first pass, and a pass between
   two commands put a part without the tenant's keys (one naming no destination yet, so in
@@ -2345,7 +1894,7 @@ Limits.
   is lost may be in no chunk. A delete within that time is not in the archive either: the
   stream is back after a restore. So may what was acknowledged on the other nodes and
   not yet brought to the stream's archiver by repair: no node's lag shows it, the others'
-  `precog_under_replicated_batches` does (the scenarios wait for both).
+  `fiber_under_replicated_batches` does (the scenarios wait for both).
 - **One PUT a writer log with something new a pass**: with ten thousand live sessions and
   a pass every 5 s, two thousand PUTs a second. `interval_ms` is the knob (the recovery
   point grows with it); chunks of several logs in one object would not be per stream.
@@ -2365,13 +1914,13 @@ Limits.
 - **Which nodes are fresh is the store's clock's to say.** `takeover_ms` must be longer
   than a pass takes: a node with more to put than fits in it is taken for gone while it
   puts (its heartbeat is put once a pass).
-  ponytail: a heartbeat between chunks if passes are that long.
+  Limitation: a heartbeat between chunks if passes are that long.
 - **A node looks at all a destination holds** when the fresh nodes change and once an
   hour: one listing of the destination a node.
 - **Dedup ids are not restored**: an event sent again under a new batch identity within the
   dedup window after a restore is stored twice. A batch sent again is a duplicate.
 - Not built: a restore at the size of a real cluster, on real machines and a real object
-  store; a restore run on a schedule; `deploy/` rendering `archive`; a restore to a point
+  store; a restore run on a schedule; `deploy/` rendering `object_store`; a restore to a point
   in time; the removal of a tenant's or a destination's objects when a tenant leaves it.
 
 Rejected, with why.
@@ -2389,10 +1938,10 @@ Rejected, with why.
 ### Deletes followed to every copy (stage 12b)
 
 A delete is logical: from the moment a node applies its record the stream is never served
-there again (spec/mesh/Delete.tla). Its bytes are still in the node's segments, in spare files
+there again (Delete (private:crates/models/src/mesh_a.rs)). Its bytes are still in the node's segments, in spare files
 that were segments, in the packs' store and in the archive. Stage 12b follows them there
 within a bound that is configured and stated: `delete_within_ms`, a week by default. Modelled
-first: `Followed` in `crates/models/src/deletes.rs` (the nodes, repair, the stores) and
+first: `Followed` in `private:crates/models/src/deletes.rs` (the nodes, repair, the stores) and
 `FollowedDisk` (where the bytes lie on one disk, and what the node's own
 rules do to them meanwhile), a rule per switch and a config per rule that fails without it.
 
@@ -2448,25 +1997,22 @@ rules do to them meanwhile), a rule per switch and a config per rule that fails 
      forward is out of order (`Log::ooo`, which the reads go by: a copy is later in the log
      than batches after it in sequence), so its summary keeps its top: only one whose
      summary was written before format 8, and not indexed since, dooms the log to its end.
-2. **The packs' store.** Each node that learns of a delete removes the stream's objects at
-   its next retention pass, and keeps the removal pending while the store does not answer
-   (Retry; stage 11). A start rebuilds the pending removals from the delete records the log
-   holds, counted from the start: one done before it is done again at once, and is no
-   delete left late.
+2. **The packs' store**: retired (U6); its removals with it. A tier stream's chunks are the
+   archive's, below.
 3. **The archive.** A deleted stream's chunks are removed at its archiver's next pass, by
    listing one prefix; a node that takes over, or starts, removes what was left by its first
    look at everything (Sweep; stage 12a). A deleted tenant's chunks go the same way, every
    log under its scope. A delete stays noted until the node has looked at everything since
-   it started; the deletes a start notes again are counted from the start, as the packs'.
-4. **The gauge and the alert.** `precog_deleted_oldest_seconds{copy="disk"|"packs"|"archive"}`
+   it started; the deletes a start notes again are counted from the start.
+4. **The gauge and the alert.** `fiber_deleted_oldest_seconds{copy="disk"|"archive"}`
    is how long ago the oldest delete was made that each copy this node keeps may still hold
    bytes of (for the disk, the oldest step or the residue: a spare or a tail not scrubbed
-   counts), `precog_delete_within_seconds` the bound, and `PrecogDeleteOverdue` fires on a
-   copy past it (`docs/runbooks/delete-overdue.md`). Run in `features/delete.feature`: a
-   delete while a node is down, gone from every file of every node, the packs' store and the
-   archive within a bound of 20 s, and from the node that was down soon after it is back.
+   counts), `fiber_delete_within_seconds` the bound, and `FiberDeleteOverdue` fires on a
+   copy past it (the design notes). Run in `features/delete.feature`: a
+   delete while a node is down, gone from every file of every node and the archive within a
+   bound of 20 s, and from the node that was down soon after it is back.
 5. **The bound, as the models state it**: past `delete_within_ms` after a delete, nothing of
-   the stream is in the packs' store or the archive, nor in any file of a node that is up;
+   the stream is in the archive, nor in any file of a node that is up;
    a node's time down since the delete is added to its bound, the longest of them to the
    stores' (the first node up archives, and learns of the delete by repair), and a pass to
    either for each crash, restart, failure of a store or of a read, seal with no spare and
@@ -2474,24 +2020,24 @@ rules do to them meanwhile), a rule per switch and a config per rule that fails 
 6. **What is left, and must be said with the bound**:
    - a node that does not come back (its disk holds the bytes until it is wiped), and one
      away for longer than its peers keep the delete's record, which never learns of it
-     (`docs/runbooks/delete-missed.md`);
+     (the design notes);
    - a destination that does not answer; a tenant's old destination after it named another
      (removed there by hand); objects the store itself keeps (versioning, replication);
    - **a deleted tenant**: `tenant --delete` stops its keys and drops its class, and deletes
      none of its streams (above, "Deleting a tenant"): a leaving customer's bytes reach the
-     bound only once each stream under `<id>/` is deleted (`precog-node streams --prefix
+     bound only once each stream under `<id>/` is deleted (`fiber-node streams --prefix
      <id>/` names them). A delete of every stream under a prefix in one request is not built;
    - **deletes made before the upgrade to stage 12b** are not doomed: their floors are in
      the summaries, and nothing applies them again. Their bytes go with their segments, as
      before. The same holds for a node rolled back with its `streams.redb` rebuilt and
      upgraded again (`reapply_floors` applies only the floors a summary lacks);
    - the device's own blocks under a removed or cut file (encryption at rest is the
-     volume's, SERVICE-PLAN S2).
-7. **Formats.** Both take format 8, after #117's 7 (dropped ranges): a reader of format v
+     volume's, the design notes, S2).
+7. **Formats.** Both take format 8, after an earlier change's 7 (dropped ranges): a reader of format v
    reads every one below it, and each value is written as the oldest format that says it.
    The checkpoint is format 8 while anything is doomed or to be scrubbed, 4 byte for byte
    when nothing is; the releases before refuse 8, so a node cannot be rolled back while
-   `precog_deleted_oldest_seconds{copy="disk"}` reads more than 0 (Upgrading and rolling
+   `fiber_deleted_oldest_seconds{copy="disk"}` reads more than 0 (Upgrading and rolling
    back, above). A stream's summary is format 8 while one of its logs is out of order with
    its top known (copied forward or repaired since the upgrade), 4 to 7 as before when none
    is; the releases before refuse 8, so a node that copies forward or repairs cannot be
@@ -2508,37 +2054,16 @@ Rejected, with why.
 |---|---|
 | Rewriting every segment older than the bound, deleted or not | The whole log written again each bound on a node that deletes nothing |
 | Each deleted batch's LSN doomed exactly | A log's trimmed records are not indexed any more; a log that holds nothing says nowhere where it was |
-| Counting the bound from when each node applied the delete | A node that learns of it by repair holds the bytes for the bound after that: up to its time away more (Followed.tla, ByDeleteTime off) |
+| Counting the bound from when each node applied the delete | A node that learns of it by repair holds the bytes for the bound after that: up to its time away more (the Followed model, ByDeleteTime off) |
 | Removing the spares that were segments before a rewrite | The pool empties and the next rolls zero-fill their segments with every append behind them; a scrub in place costs two truncations a file |
 | Not marking a log copied forward out of order (`ooo`), for a tighter doom | Reads go by it: a copy is later in the log than batches after it in sequence |
 
-## A/B collectors: the standby sends hashes
+## A/B collectors: removed
 
-Two collectors that see the same events (an exchange's A and B lines, two replicas of a
-websocket reader) used to send each event twice: one copy stored, the other dropped by dedup,
-after both had crossed the network, been checked and, for a duplicate, still logged as an empty
-place. With dedup on (`dedup_window_ms`), the standby sends each event's 8-byte dedup hash
-instead (`Kind::Shadow`, the SDKs' `Standby`), and the node answers once, after
-`shadow_wait_ms` (default 1000), with the hashes no stored copy matches (`Kind::Want`). The
-standby sends those in full as an ordinary append, and lets go of an event only once it is
-settled: matched, or filled and acknowledged. The active collector is an ordinary producer.
-
-- **Nothing either collector saw is lost, and nothing is stored twice inside the window**
-  (crates/models/src/ab_dedup.rs: `Union`, `Once`, `NoPhantom`). A fill passes the dedup check
-  as any append does, so an active copy that lands between the want and the fill is not doubled.
-  A shadow claims nothing in the index (`Streams::matched`), so the active copy of an event the
-  standby named is never dropped as a duplicate of a hash. A want goes only once what was
-  matched is durable (the log is synced past the match).
-- **A crash or a lost answer**: the standby keeps what its flush did not settle and sends its
-  shadow again; a restart rebuilds the dedup window from the log.
-- **A standby holds what it has not settled**: while its flushes keep failing (its nodes down
-  or unreachable), what it holds grows with every event it is sent. That is rule Keep's cost:
-  an event only the standby saw is let go of only once it is settled. Its caller sees `held()`
-  and decides what to do with a standby that cannot reach its nodes.
-- **Where it is answered**: by one of the stream's nodes; a node that does not hold the stream
-  passes the shadow on. A node of a release before it (protocol below 3) is never sent one.
-- **A standby's events arrive `shadow_wait_ms` late** when the active collector missed them:
-  a reader sees them as late events. Dedup off refuses a shadow (the node has no index).
+A standby collector that sent its events' 8-byte dedup hashes alone (a shadow, frame kind 15)
+and in full only what the active collector missed was unusable and was removed in peer
+protocol 4. A node refuses a frame of kind 15 with an error that names it (`Kind::HashOnly`), and
+takes the connection's next frame as ever. Both collectors write in full; dedup drops the copies.
 
 ## Guarantees (and what is traded away)
 
@@ -2551,7 +2076,7 @@ What the mesh provides:
   a gap until it fills (a batch past it may be a lower one still on its way: batches reach
   nodes in any order, and nothing tells a gap the writer left from one not filled yet).
   Frontiers make a gap visible. A writer that leaves one has its later batches
-  acknowledged and read by no cursor (#417); the SDKs' producers never leave one (a batch
+  acknowledged and read by no cursor; the SDKs' producers never leave one (a batch
   whose outcome is unknown is sent again as it was, and after one refused the producer goes
   on in a new epoch from 0).
 * Exact retries are idempotent on any node, so at-least-once from the client becomes
@@ -2581,10 +2106,10 @@ What Iggy's VSR provides and the mesh deliberately does not:
 * Storage is one segment log per node (`crates/storage`): segments, index files, a
   manifest, recovery, the node cap and each stream's own retention (the segment cleaner
   above). A compacted stream keeps each key's newest value in a snapshot; segments are not
-  rewritten by key. The only cold tier is the packs of a class that says `pack`
-  ("Session packs"); no other stream leaves a node's disk. The off-site archive ("The off-site
-  archive") is a copy for a restore, not a tier: nothing is read from it while the cluster
-  runs.
+  rewritten by key. The only cold tier is the object store of a class that says `tier`
+  ("Tiered streams"); no other stream leaves a node's disk. For every other stream the
+  off-site archive ("The off-site archive") is a copy for a restore, not a tier: nothing is
+  read from it while the cluster runs.
 * Placement ("A stream's nodes", "Changing the list of nodes"): a stream is on 3 nodes chosen
   by a hash, one per failure domain, and moves when an operator changes the list. There is no
   controller that changes it by itself (a dead node is not replaced), no rebalancing by load
@@ -2592,5 +2117,5 @@ What Iggy's VSR provides and the mesh deliberately does not:
 * Security: tokens are static config and cross the network in the clear (no TLS). A scoped
   token is confined to stream prefixes ("Tenants: scoped tokens"); there is no per-writer
   authorization within a stream, and no quota.
-* Live subscriptions (`Kind::Subscribe` / `Push`, `client::Subscription`) push each batch once it is durable on the serving node, in local durable order. The client restores per-log order. That feed has no resume or failover to another node; a feed from a cursor has both ("A live feed from a cursor"). Repair pulls the full inventory after a restart
+* A live feed of several streams (`Kind::SubscribeMany`) starts at now and has no position to resume from; a feed of one stream from a cursor (`Kind::Subscribe`) has both resume and failover ("A live feed from a cursor"). Repair pulls the full inventory after a restart
   (cursor 0), not Merkle ranges.

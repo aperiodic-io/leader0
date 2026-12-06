@@ -9,6 +9,11 @@
 //! stream appends the origin's kept ids and indexes them at the stream's next check. At
 //! `max_entries` the oldest quarter goes: the window shortens instead of memory growing
 //! (`effective_window_s` reports it).
+//!
+//! An id is its 64-bit digest and nothing else: two ids whose digests are equal within the
+//! window are one (a new id collides with probability about n / 2^64 against n kept), and the
+//! seed is the stream's name, so the digest is not adversary-resistant: a producer that chooses
+//! ids can drop another's event (site/docs platform/guarantees.md, Non-guarantees).
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -32,10 +37,11 @@ impl Hasher for Pass {
 pub struct Dedup {
     window_s: u64,
     max_entries: usize,
-    /// digest -> the second it was last seen, plus one; an entry past the window counts as absent
+    /// digest -> the second it was last seen (`rel`), plus one; an entry past the window counts
+    /// as absent
     seen: HashMap<u64, u32, BuildHasherDefault<Pass>>,
-    /// recorded (replicated) digests not yet indexed (a deque: dropping its oldest quarter at the
-    /// cap moves nothing)
+    /// recorded (replicated) digests not yet indexed, with their second (`rel`) (a deque:
+    /// dropping its oldest quarter at the cap moves nothing)
     pending: VecDeque<(u64, u32)>,
     swept_s: u64,
     /// the oldest second any kept entry may carry (the window, or less after the cap bit)
@@ -78,17 +84,6 @@ impl Streams {
 
     pub fn check(&mut self, stream: &str, digests: &[u64], now_s: u64, dup: &mut Vec<bool>) {
         self.of(stream).check(digests, now_s, dup)
-    }
-
-    /// `Dedup::matched` of the stream's index (none: nothing matches, and none is made).
-    pub fn matched(&mut self, stream: &str, digests: &[u64], now_s: u64, out: &mut Vec<bool>) {
-        match self.by_stream.get_mut(stream) {
-            Some(d) => d.matched(digests, now_s, out),
-            None => {
-                out.clear();
-                out.resize(digests.len(), false);
-            }
-        }
     }
 
     pub fn record(&mut self, stream: &str, digests: &[u64], now_s: u64) {
@@ -184,7 +179,7 @@ impl Dedup {
     /// of what is kept too (the window shortens instead of memory growing).
     fn sweep(&mut self, now_s: u64) {
         // the cap raises the floor at most to the current second: past it nothing would be a
-        // duplicate. ponytail: within one second the cap is soft (that second's ids are all
+        // duplicate. Limitation: within one second the cap is soft (that second's ids are all
         // kept); evict within a second (per-entry order) if a single second can outgrow memory
         let full = self.seen.len() > self.max_entries && self.oldest_s < now_s;
         if !full && now_s < self.swept_s + (self.window_s / 4).max(1) {
@@ -195,8 +190,8 @@ impl Dedup {
         if full {
             self.oldest_s += (now_s.saturating_sub(self.oldest_s) / 4).max(1);
         }
-        let oldest = self.oldest_s;
-        self.seen.retain(|_, t| (*t - 1) as u64 >= oldest);
+        let oldest = self.rel(self.oldest_s);
+        self.seen.retain(|_, t| *t > oldest); // (kept as second + 1)
         self.swept_s = now_s;
     }
 
@@ -210,33 +205,17 @@ impl Dedup {
         }
         self.sweep(now_s);
         dup.clear();
-        let oldest = self.oldest_s.max(now_s.saturating_sub(self.window_s));
+        let oldest = self.rel(self.oldest_s.max(now_s.saturating_sub(self.window_s)));
+        let now = self.rel(now_s) + 1;
         for &h in digests {
             // one probe: a new id (the common case) is inserted where the lookup ended
             let t = self.seen.entry(h).or_insert(0); // stored as second + 1: 0 is never seen
-            let fresh = *t != 0 && (*t - 1) as u64 >= oldest;
+            let fresh = *t > oldest; // (second + 1: 0, never seen, is past any window)
             if !fresh {
-                *t = now_s as u32 + 1;
+                *t = now;
             }
             dup.push(fresh);
         }
-    }
-
-    /// For each digest in order: was it seen within the window? As `check` answers, but
-    /// claiming nothing: a standby's shadow names an event, it is not one (crates/models/src/
-    /// ab_dedup.rs, rule ShadowNoIndex), so the event's own copy is never taken for a duplicate
-    /// of it. What this node recorded as a replica is indexed first, as `check` does.
-    pub fn matched(&mut self, digests: &[u64], now_s: u64, out: &mut Vec<bool>) {
-        for (h, t) in self.pending.drain(..) {
-            self.seen.insert(h, t + 1);
-        }
-        out.clear();
-        let oldest = self.oldest_s.max(now_s.saturating_sub(self.window_s));
-        out.extend(digests.iter().map(|h| {
-            self.seen
-                .get(h)
-                .is_some_and(|&t| t != 0 && (t - 1) as u64 >= oldest)
-        }));
     }
 
     /// Records digests without asking (replicated copies, a restart's rebuild): appended, and
@@ -246,23 +225,37 @@ impl Dedup {
         self.last_s = self.last_s.max(now_s);
         // a node that only replicates the stream never checks it: what the window no longer
         // holds goes here, oldest first (pending is in recording order)
-        let floor = now_s.saturating_sub(self.window_s);
-        while self.pending.front().is_some_and(|e| (e.1 as u64) < floor) {
+        let (floor, now) = (
+            self.rel(now_s.saturating_sub(self.window_s)),
+            self.rel(now_s),
+        );
+        while self.pending.front().is_some_and(|e| e.1 < floor) {
             self.pending.pop_front();
         }
         if self.pending.len() >= self.max_entries {
             // the oldest quarter goes and the window shortens past it (as `sweep` does at the
             // cap), but never this second's ids: within a second the cap is soft there too
-            let n = (self.pending.len() / 4)
-                .min(self.pending.partition_point(|e| (e.1 as u64) < now_s));
+            let n = (self.pending.len() / 4).min(self.pending.partition_point(|e| e.1 < now));
             if n > 0 {
-                let t = self.pending[n - 1].1 as u64;
+                let t = self.abs(self.pending[n - 1].1);
                 self.pending.drain(..n);
                 self.oldest_s = self.oldest_s.max(t + 1);
             }
         }
-        self.pending
-            .extend(digests.iter().map(|&h| (h, now_s as u32)));
+        self.pending.extend(digests.iter().map(|&h| (h, now)));
+    }
+
+    /// A second as `seen` and `pending` keep it: past the index's first (`started_s`), so a
+    /// u32 holds 136 years of them whatever the clock reads (its own second passes u32::MAX in
+    /// 2106). One before the first (a clock set back) counts as the first.
+    fn rel(&self, s: u64) -> u32 {
+        let since = s.saturating_sub(self.started_s.unwrap_or(s));
+        since.min(u32::MAX as u64 - 1) as u32
+    }
+
+    /// The second `rel` names.
+    fn abs(&self, r: u32) -> u64 {
+        self.started_s.unwrap_or(0) + r as u64
     }
 
     pub fn len(&self) -> usize {
@@ -288,6 +281,31 @@ mod tests {
         let mut out = vec![];
         d.check(keys, now, &mut out);
         out
+    }
+
+    /// Why: at the cap a replica's recorded ids lose their oldest quarter, and the window
+    /// shortens to just past the newest second dropped, not further: an id of the next second
+    /// is still a duplicate.
+    #[test]
+    fn a_replica_at_the_cap_forgets_only_the_seconds_it_dropped() {
+        let mut d = Dedup::new(100, 3, 4);
+        for (id, at) in [(1, 10), (2, 11), (3, 12), (4, 13)] {
+            d.record(&[id], at);
+        }
+        d.record(&[5], 14); // (at the cap: id 1 of second 10 goes)
+        assert_eq!(d.oldest_s, 11);
+        assert_eq!(dups(&mut d, &[1, 2, 5], 14), [false, true, true]);
+    }
+
+    /// Why: the index keeps seconds past its first in a u32. 136 years on (or a clock that
+    /// jumps that far), a second stays at the last a u32 holds: no overflow, and an id seen in
+    /// it is still a duplicate within it.
+    #[test]
+    fn seconds_past_what_a_u32_holds_stay_at_its_last() {
+        let mut d = Dedup::new(300, 3, 1 << 30);
+        assert_eq!(dups(&mut d, &[1], 0), [false]);
+        assert_eq!(d.rel(1 << 40), u32::MAX - 1);
+        assert_eq!(dups(&mut d, &[2, 2], 1 << 40), [false, true]);
     }
 
     #[test]
@@ -530,8 +548,6 @@ mod model {
         Check(Vec<u64>),
         Record(Vec<u64>),
         Tick(u64),
-        /// A shadow's lookup (`matched`): it answers as a check would, and claims nothing.
-        Match(Vec<u64>),
     }
 
     fn ops() -> impl Strategy<Value = Vec<Op>> {
@@ -539,8 +555,7 @@ mod model {
         prop::collection::vec(
             prop_oneof![
                 4 => ids.clone().prop_map(Op::Check),
-                2 => ids.clone().prop_map(Op::Record),
-                2 => ids.prop_map(Op::Match),
+                2 => ids.prop_map(Op::Record),
                 2 => (0u64..6).prop_map(Op::Tick),
             ],
             1..80,
@@ -557,9 +572,9 @@ mod model {
             prop_assert_eq!(BuildHasherDefault::<Pass>::default().hash_one(d), d);
         }
 
-        /// Why: memory grew from 240 MiB to 1.6 GiB a node and `precog_dedup_entries` could not
+        /// Why: memory grew from 240 MiB to 1.6 GiB a node and `fiber_dedup_entries` could not
         /// say why: it summed the checked streams' index with the ids replicas only recorded
-        /// (which never expired, precog#37). The split says which, and the memory is what the
+        /// (which never expired). The split says which, and the memory is what the
         /// indexes hold on to, at least an entry's bytes each, and nothing once a sweep drops
         /// every idle stream.
         #[test]
@@ -586,12 +601,6 @@ mod model {
                             prop_assert_eq!(s.entries().0, indexed);
                         }
                         Op::Tick(t) => now += t,
-                        Op::Match(ids) => {
-                            let before = s.entries();
-                            s.matched(streams[st], &ids, now, &mut dup);
-                            // (what was recorded is indexed, a repeated id once: never more entries)
-                            prop_assert!(s.entries().0 + s.entries().1 <= before.0 + before.1, "a shadow claims nothing");
-                        }
                     }
                     let (i, p) = s.entries();
                     prop_assert_eq!((i + p) as usize, s.len());
@@ -613,9 +622,13 @@ mod model {
     }
 
     fn run(window: u64, cap: usize, ops: Vec<Op>) -> Result<(), TestCaseError> {
+        run_from(100, window, cap, ops)
+    }
+
+    fn run_from(start: u64, window: u64, cap: usize, ops: Vec<Op>) -> Result<(), TestCaseError> {
         let mut d = Dedup::new(window, 0, cap);
         let mut last: HashMap<u64, u64> = HashMap::new();
-        let mut now = 100;
+        let mut now = start;
         let mut dup = vec![];
         for op in ops {
             match op {
@@ -624,16 +637,6 @@ mod model {
                     d.record(&ids, now);
                     for h in ids {
                         last.insert(h, now);
-                    }
-                }
-                Op::Match(ids) => {
-                    d.matched(&ids, now, &mut dup);
-                    for (&h, &got) in ids.iter().zip(&dup) {
-                        let within = last.get(&h).is_some_and(|&t| t + window >= now);
-                        prop_assert!(!got || within, "id {} matched nothing at {}", h, now);
-                        if cap >= 1 << 20 {
-                            prop_assert_eq!(got, within, "id {} at {}", h, now);
-                        }
                     }
                 }
                 Op::Check(ids) => {
@@ -682,13 +685,6 @@ mod model {
                     d.record(name(s), &ids, now);
                     last.extend(ids.into_iter().map(|h| ((s, h), now)));
                 }
-                Op::Match(ids) => {
-                    d.matched(name(s), &ids, now, &mut dup);
-                    for (&h, &got) in ids.iter().zip(&dup) {
-                        let within = last.get(&(s, h)).is_some_and(|&t| t + window >= now);
-                        prop_assert_eq!(got, within, "{} id {} at {}", name(s), h, now);
-                    }
-                }
                 Op::Check(ids) => {
                     used.insert(s, now);
                     d.check(name(s), &ids, now, &mut dup);
@@ -723,6 +719,21 @@ mod model {
         #[test]
         fn without_the_cap_dedup_is_exact(window in 1u64..12, ops in ops()) {
             run(window, 1 << 20, ops)?;
+        }
+
+        /// Why: the index keeps a second in a u32. The clock's own second passes u32::MAX in
+        /// 2106 (or now, on a clock set far ahead): kept as is, `+ 1` overflowed there (a panic)
+        /// and past it every id read as old, so a resend was stored twice. Whatever second the
+        /// node starts at, dedup is exact.
+        #[test]
+        fn dedup_is_exact_whatever_second_the_clock_reads(
+            start in prop_oneof![
+                Just(u32::MAX as u64 - 40), Just(u32::MAX as u64), Just(1u64 << 33),
+                0u64..1 << 40,
+            ],
+            window in 1u64..12, ops in ops(),
+        ) {
+            run_from(start, window, 1 << 20, ops)?;
         }
 
         #[test]

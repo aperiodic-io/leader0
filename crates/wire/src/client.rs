@@ -35,9 +35,6 @@ struct Link {
 /// An append waiting for its frame: its body (`encode_append`), and where its answer goes.
 type Waiting = (Bytes, tokio::sync::oneshot::Sender<Result<Frame>>);
 
-/// The most a node's `shadow_wait_ms` may add to a shadow's answer (`MeshClient::shadow`).
-pub const SHADOW_WAIT: Duration = Duration::from_secs(10);
-
 /// How long a node that failed is not asked (`Link::down_until`).
 const DOWN: Duration = Duration::from_millis(250);
 
@@ -56,7 +53,7 @@ impl Link {
     /// Whether a request that may go to any node passes this one over: it failed a moment
     /// ago (`DOWN`), or since then another request dials it. A frozen node takes the dial and
     /// answers nothing, and requests queued behind one dial after another would each wait a
-    /// timeout per request before it (#236).
+    /// timeout per request before it.
     fn passed_over(&self) -> bool {
         let failed = *self.down_until.lock();
         failed.is_some_and(|t| crate::clock::now() < t || self.connecting.try_lock().is_err())
@@ -77,7 +74,9 @@ impl Link {
         if let Some(c) = live() {
             return Ok(c);
         }
-        if once && *self.down_until.lock() != failed {
+        // (or one whose task first ran after such a dial: the node is down now)
+        let down = *self.down_until.lock();
+        if once && (down != failed || down.is_some_and(|t| crate::clock::now() < t)) {
             bail!("{} failed to dial", self.addr);
         }
         let dialled = dial(&self.addr, token, timeout).await;
@@ -130,9 +129,11 @@ impl Link {
                     g.1 -= 1;
                     return;
                 }
-                // (as many as a frame holds, and at least one)
+                // (as many as a frame holds, of its bytes and its parts, and at least one)
                 let (mut n, mut bytes) = (1, 4 + g.0[0].0.len());
-                while n < g.0.len() && bytes + 4 + g.0[n].0.len() <= MAX_FRAME_BYTES - 1024 {
+                while n < g.0.len().min(MAX_PARTS_PER_FRAME)
+                    && bytes + 4 + g.0[n].0.len() <= MAX_FRAME_BYTES - 1024
+                {
                     bytes += 4 + g.0[n].0.len();
                     n += 1;
                 }
@@ -237,6 +238,8 @@ async fn dial(addr: &Addr, token: &str, timeout: Duration) -> Result<Arc<RpcClie
     let hello = Hello {
         token: token.into(),
         node_id: None,
+        incarnation: None,
+        protocol: Some(PEER_PROTOCOL),
     };
     let hello = Bytes::from(serde_json::to_vec(&hello)?);
     let speaks = c.call(Kind::Hello, hello, timeout).await?;
@@ -320,6 +323,15 @@ impl MeshClient {
     /// nodes it was not given this way. An error: no node answered, or the nodes are of a
     /// version that does not say.
     pub async fn nodes_of(&self, stream: &str, start: usize) -> Result<Vec<(usize, u32)>> {
+        Ok(self.nodes_and_dedup(stream, start).await?.0)
+    }
+
+    /// `nodes_of`, and the nodes' dedup window and cap (`ControlResp::Nodes::dedup`).
+    pub async fn nodes_and_dedup(
+        &self,
+        stream: &str,
+        start: usize,
+    ) -> Result<(Vec<(usize, u32)>, Option<(u64, u64)>)> {
         let q = Control::Nodes {
             stream: stream.into(),
         };
@@ -328,12 +340,13 @@ impl MeshClient {
         for i in 0..n {
             let asked = turn(start, i, n);
             match self.control(asked, &q).await {
-                Ok(ControlResp::Nodes { nodes }) => {
+                Ok(ControlResp::Nodes { nodes, dedup }) => {
                     let at = |m: &Member| match m.addr.is_empty() {
                         true => Ok(asked), // (the node itself, under its config's list)
                         false => m.addr.parse().map(|a| self.node_at(a)),
                     };
-                    return nodes.iter().map(|m| Ok((at(m)?, m.id))).collect();
+                    let nodes = nodes.iter().map(|m| Ok((at(m)?, m.id)));
+                    return Ok((nodes.collect::<Result<_>>()?, dedup));
                 }
                 r => last = r.map_or_else(|e| e, |r| anyhow::anyhow!("unexpected {r:?}")),
             }
@@ -422,10 +435,10 @@ impl MeshClient {
 
     /// A request that must be applied at most once (a delete: each application forgets the
     /// writers there are then, so one sent again after it was applied also forgets a writer
-    /// that started in between: precog#206), to the first node from `start` that takes the
+    /// that started in between: an earlier change), to the first node from `start` that takes the
     /// dial, and that node's answer with its index. A node that cannot be dialled was sent
     /// nothing, and the next one is tried; one that was sent the request and did not answer
-    /// may have applied it, and no other is asked: the outcome is unknown (precog-models
+    /// may have applied it, and no other is asked: the outcome is unknown (fiber-models
     /// `deletes/Asked`, rule Once).
     pub async fn once(&self, start: usize, kind: Kind, body: Bytes) -> Result<(usize, Frame)> {
         let n = self.node_count();
@@ -459,38 +472,6 @@ impl MeshClient {
         Ok((c, rx))
     }
 
-    /// A standby collector's shadow (crates/models/src/ab_dedup.rs) of `hashes` (`dedup_digest`
-    /// of each event's dedup key), to node `preferred` and then the others in turn until one
-    /// answers: the node that did, and the hashes its want names, whose payloads it asks for.
-    /// The answer waits the node's `shadow_wait_ms`: up to `SHADOW_WAIT` more
-    /// than a request's timeout.
-    pub async fn shadow(
-        &self,
-        preferred: usize,
-        stream: &str,
-        hashes: &[u64],
-    ) -> Result<(usize, Vec<u64>)> {
-        let body = encode_shadow(stream, hashes);
-        let n = self.node_count();
-        let mut last = anyhow::anyhow!("no node to send a shadow to");
-        for node in (0..n).map(|i| turn(preferred, i, n)) {
-            match self.shadow_at(node, body.clone()).await {
-                Ok(want) => return Ok((node, want)),
-                Err(e) => last = e,
-            }
-        }
-        Err(last)
-    }
-
-    async fn shadow_at(&self, node: usize, body: Bytes) -> Result<Vec<u64>> {
-        let c = self.link(node).await?;
-        let link = self.links.read()[node].clone();
-        let t = crate::rpc::deadline(self.rpc_timeout + SHADOW_WAIT, body.len());
-        let f = RpcClient::answer(link.ask(&c, Kind::Shadow, body, t).await?)?;
-        anyhow::ensure!(f.kind == Kind::Want, "unexpected {:?} to a shadow", f.kind);
-        decode_want(&f.body)
-    }
-
     pub async fn call(&self, node: usize, kind: Kind, body: Bytes) -> Result<Frame> {
         RpcClient::answer(self.raw(node, kind, body).await?)
     }
@@ -500,7 +481,7 @@ impl MeshClient {
             .call(node, Kind::Control, Bytes::from(serde_json::to_vec(c)?))
             .await?;
         anyhow::ensure!(f.kind == Kind::ControlResp, "unexpected {:?}", f.kind);
-        Ok(serde_json::from_slice(&f.body)?)
+        ControlResp::decode(&f.body)
     }
 
     /// Appends pre-encoded batch bytes, starting at `preferred` node and failing over
@@ -542,7 +523,9 @@ impl MeshClient {
         loop {
             let now = crate::clock::now();
             let stop = refused.is_some() || old.is_some();
-            if !stop && (flying.is_empty() || hedge.is_some_and(|t| now >= t)) {
+            if stop {
+                hedge = None; // (the attempts in flight are waited for: no deadline to spin on)
+            } else if flying.is_empty() || hedge.is_some_and(|t| now >= t) {
                 hedge = None;
                 // the next node not passed over and not sent it yet: a hedge's of `nodes`
                 let pool = match flying.is_empty() {
@@ -632,49 +615,6 @@ impl MeshClient {
 }
 
 impl MeshClient {
-    /// Opens a live subscription on one node. Delivers every batch that
-    /// becomes durable on that node, per writer log in sequence order.
-    pub async fn subscribe(
-        &self,
-        node: usize,
-        stream: Option<&str>,
-        from_start: bool,
-    ) -> Result<Subscription> {
-        let c = self.link(node).await?;
-        let body = serde_json::to_vec(&Subscribe {
-            stream: stream.map(str::to_owned),
-            from_start,
-            cursor: None,
-        })?;
-        let mut rx = c
-            .subscribe(Kind::Subscribe, Bytes::from(body), 1024)
-            .await?;
-        // The node's empty push: the feed starts no later than this.
-        let start = tokio::time::timeout(self.rpc_timeout, rx.recv()).await;
-        if let Ok(Some(f)) = &start
-            && f.kind == Kind::Error
-        {
-            bail!(
-                "node {node} refused the subscription: {}",
-                String::from_utf8_lossy(&f.body)
-            );
-        }
-        anyhow::ensure!(
-            matches!(&start, Ok(Some(f)) if f.body.is_empty()),
-            "node {node} did not confirm the subscription"
-        );
-        Ok(Subscription {
-            rx,
-            from_start,
-            next: Default::default(),
-            held: Default::default(),
-            ready: Default::default(),
-            _conn: c,
-        })
-    }
-}
-
-impl MeshClient {
     /// Sends a subscription as it is and returns the node's frames: the first is its
     /// confirmation (an empty push) or its refusal.
     pub async fn subscribe_raw(
@@ -701,7 +641,7 @@ impl MeshClient {
         Ok((c, id, rx))
     }
 
-    /// Opens a live feed of a set of streams on one node (`Kind::SubscribeMany`, #273), on a
+    /// Opens a live feed of a set of streams on one node (`Kind::SubscribeMany`), on a
     /// connection of its own: the node carries the members it does not hold. `Many` says what
     /// its set is as each part of a change is answered, so a reader whose feed ended (its
     /// node, or one carrying a member, gone) opens it again with `Many::members`, anywhere.
@@ -719,6 +659,16 @@ impl MeshClient {
         })
     }
 
+    /// The position after `stream`'s last batch, as node `node` says (`Control::CursorAt` at
+    /// `u64::MAX`): a `tail` from it is a feed from now.
+    pub async fn end(&self, node: usize, stream: &str) -> Result<WireCursor> {
+        let at = Control::CursorAt {
+            stream: stream.into(),
+            time_ms: u64::MAX,
+        };
+        Ok(self.control(node, &at).await?.cursor().unwrap_or_default())
+    }
+
     /// Opens a live feed of `stream` on one node from `cursor` (empty: the stream's start):
     /// every batch a cursor read from there gives, then every batch after, per writer log in
     /// sequence (`Subscribe::cursor`). `Tail::cursor` is the position after the last batch
@@ -728,9 +678,8 @@ impl MeshClient {
     pub async fn tail(&self, node: usize, stream: &str, cursor: WireCursor) -> Result<Tail> {
         let c = self.dial(node).await?;
         let body = serde_json::to_vec(&Subscribe {
-            stream: Some(stream.into()),
-            from_start: false,
-            cursor: Some(cursor.clone()),
+            stream: stream.into(),
+            cursor: cursor.clone(),
         })?;
         let mut rx = c
             .subscribe(Kind::Subscribe, Bytes::from(body), 1024)
@@ -858,74 +807,6 @@ impl Many {
     }
 }
 
-/// Client end of a live feed. Restores per-log order if a node received a
-/// log's batches out of order (possible after repair), and drops batches it
-/// has already delivered.
-pub struct Subscription {
-    rx: tokio::sync::mpsc::Receiver<Frame>,
-    /// A replay must see every log from sequence 0; a live feed joins each
-    /// log at the first batch it sees.
-    from_start: bool,
-    next: std::collections::HashMap<LogId, u64>,
-    held: std::collections::HashMap<LogId, std::collections::BTreeMap<u64, Batch>>,
-    ready: std::collections::VecDeque<Batch>,
-    _conn: Arc<RpcClient>,
-}
-
-impl Subscription {
-    /// Next in-order batch; `None` when the connection closed.
-    pub async fn next(&mut self) -> Option<Result<Batch>> {
-        loop {
-            if let Some(b) = self.ready.pop_front() {
-                return Some(Ok(b));
-            }
-            let f = self.rx.recv().await?;
-            if f.kind == Kind::Error {
-                return Some(Err(anyhow::anyhow!(
-                    "subscription refused: {}",
-                    String::from_utf8_lossy(&f.body)
-                )));
-            }
-            let b = match Batch::parse(f.body) {
-                Ok(b) => b,
-                Err(e) => return Some(Err(e)),
-            };
-            self.accept(b);
-        }
-    }
-
-    fn accept(&mut self, b: Batch) {
-        let log = b.id.log.clone();
-        let start = if self.from_start { 0 } else { b.id.first_seq };
-        let next = self.next.entry(log.clone()).or_insert(start);
-        if b.end_seq() <= *next {
-            return; // already delivered
-        }
-        if b.id.first_seq != *next {
-            // A writer's new epoch may start anywhere, but within an epoch
-            // a gap means an earlier batch is still on its way.
-            self.held.entry(log).or_default().insert(b.id.first_seq, b);
-            return;
-        }
-        *next = b.end_seq();
-        self.ready.push_back(b);
-        if let Some(h) = self.held.get_mut(&log) {
-            while let Some(e) = h.first_entry() {
-                let n = self.next[&log];
-                if *e.key() < n && e.get().end_seq() <= n {
-                    e.remove();
-                } else if *e.key() == n {
-                    let b = e.remove();
-                    self.next.insert(log.clone(), b.end_seq());
-                    self.ready.push_back(b);
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-}
-
 /// Single-writer handle for one writer log.
 pub struct Writer {
     pub log: LogId,
@@ -984,23 +865,6 @@ mod props {
     use super::*;
     use proptest::prelude::*;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-
-    /// A subscription fed by hand (`accept`), on a connection nothing comes over.
-    fn subscription(from_start: bool) -> Subscription {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let _in = rt.enter();
-        let conn = RpcClient::start(Box::new(tokio::io::empty()), Box::new(tokio::io::sink()));
-        Subscription {
-            rx: tokio::sync::mpsc::channel(1).1,
-            from_start,
-            next: Default::default(),
-            held: Default::default(),
-            ready: Default::default(),
-            _conn: Arc::new(conn),
-        }
-    }
 
     /// A batch of writer `w`'s log, of the sequences `first..first + n`.
     fn batch(w: u8, first: u64, n: u64) -> Batch {
@@ -1107,6 +971,104 @@ mod props {
             assert!(e.to_string().contains("feed ended: gone"), "{e}");
             assert!(many.next().await.is_none(), "its connection closed");
             assert_eq!(many.members(), &set(&["b", "c"]), "the set to open again");
+        });
+    }
+
+    /// Why: a feed from now is a feed from the stream's end (`MeshClient::end`): the node is
+    /// asked for the cursor at the end of time, and that cursor, not the start, is what a
+    /// tail from now opens with; a stream the node says has none starts empty.
+    #[test]
+    fn a_feed_from_now_starts_at_the_cursor_the_node_gives_for_the_end() {
+        use tokio::io::AsyncWriteExt;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = format!("tcp://{}", l.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            tokio::spawn(async move {
+                let (mut c, _) = l.accept().await.unwrap();
+                let mut buf = bytes::BytesMut::new();
+                while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                    let (kind, body) = match f.kind {
+                        Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec()),
+                        _ => {
+                            let Control::CursorAt { stream, time_ms } =
+                                serde_json::from_slice(&f.body).unwrap()
+                            else {
+                                panic!("not a seek")
+                            };
+                            assert_eq!(time_ms, u64::MAX, "the end of time");
+                            let cursor = (stream == "s").then(|| vec![("w".into(), 1, 7)]);
+                            (
+                                Kind::ControlResp,
+                                ControlResp::Cursor { cursor }.encode().unwrap(),
+                            )
+                        }
+                    };
+                    let mut out = bytes::BytesMut::new();
+                    Frame::new(kind, f.req_id, body.into()).encode_into(&mut out);
+                    c.write_all(&out).await.unwrap();
+                }
+            });
+            let client = MeshClient::new(vec![addr], String::new()).unwrap();
+            assert_eq!(client.end(0, "s").await.unwrap(), [("w".to_string(), 1, 7)]);
+            assert_eq!(client.end(0, "empty").await.unwrap(), WireCursor::new());
+        });
+    }
+
+    /// Why: a node answers an inventory in binary (`ControlResp::encode`) and every
+    /// other control request in JSON, so a client reads the answer by its encoding: an
+    /// operator's client asking for an inventory reads it, as it reads any other answer.
+    #[test]
+    fn a_control_answer_reads_back_in_binary_or_json() {
+        use tokio::io::AsyncWriteExt;
+        let inv = Inventory {
+            incarnation: 7,
+            next: 9,
+            end: 11,
+            logs: vec![],
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = format!("tcp://{}", l.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            let answer = inv.clone();
+            tokio::spawn(async move {
+                let (mut c, _) = l.accept().await.unwrap();
+                let mut buf = bytes::BytesMut::new();
+                while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                    let (kind, body) = match f.kind {
+                        Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec()),
+                        _ => match serde_json::from_slice(&f.body).unwrap() {
+                            Control::Inventory { .. } => {
+                                let r = ControlResp::Inventory(answer.clone());
+                                (Kind::ControlResp, r.encode().unwrap())
+                            }
+                            _ => (Kind::ControlResp, ControlResp::Committed.encode().unwrap()),
+                        },
+                    };
+                    let mut out = bytes::BytesMut::new();
+                    Frame::new(kind, f.req_id, body.into()).encode_into(&mut out);
+                    c.write_all(&out).await.unwrap();
+                }
+            });
+            let client = MeshClient::new(vec![addr], String::new()).unwrap();
+            let ask = Control::Inventory {
+                from: 0,
+                max: 1,
+                incarnation: 0,
+                format: INVENTORY_FORMAT,
+                asker: 0,
+            };
+            let ControlResp::Inventory(got) = client.control(0, &ask).await.unwrap() else {
+                panic!("not an inventory")
+            };
+            assert_eq!(got, inv);
+            let got = client.control(0, &Control::Status).await.unwrap();
+            assert!(matches!(got, ControlResp::Committed), "{got:?}");
         });
     }
 
@@ -1245,7 +1207,7 @@ mod props {
 
     /// Why: a node frozen, killed or cut off costs the appends sent to it before the client
     /// knew one timeout each, then fail over; the appends after go to the next node, not
-    /// one after another through a dial of the frozen node each (issue #236: every append
+    /// one after another through a dial of the frozen node each (an earlier change: every append
     /// that started at the frozen node waited its whole fault). A request for that node
     /// alone is still sent to it (a node just restarted answers it).
     #[test]
@@ -1315,6 +1277,7 @@ mod props {
         tokio::spawn(async move {
             loop {
                 let (c, _) = l.accept().await.unwrap();
+                c.set_nodelay(true).unwrap(); // (as a node's: an ack behind an ack is not held)
                 let (mut r, w) = c.into_split();
                 let w = Arc::new(tokio::sync::Mutex::new(w));
                 let (first, delay) = (first.clone(), delay.clone());
@@ -1407,13 +1370,18 @@ mod props {
     /// and no node answering is an outcome unknown. An ack behind nodes that do not answer
     /// comes by hedges, not a timeout each: there, a node that does not answer is given an
     /// hour, so only a hedge reaches the node that acks (a wall-clock bound failed on a CI
-    /// runner that stalled past the timeout, #423's test (1)). (Each node that answers does
-    /// so well within `hedge_after`: a slower one is hedged, and the next one's answer may
-    /// come first.)
+    /// runner that stalled past the timeout, an earlier change's test (1)). Each node that answers does so
+    /// within `hedge_after` (a slower one is hedged, and the next one's answer may come first):
+    /// the runtime's clock is paused, and moves only while nothing can run, so a runner that
+    /// stalls the test past `hedge_after` does not hedge an answer on its way (CI did).
     #[test]
     fn a_hedged_append_settles_as_the_nodes_tried_in_turn_say() {
         use Answer::*;
-        let rt = tokio::runtime::Runtime::new().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
         rt.block_on(async {
             let (t, hedge) = (Duration::from_secs(4), Duration::from_millis(400));
             let mut cases = vec![];
@@ -1462,6 +1430,38 @@ mod props {
         });
     }
 
+    /// Why: an append that was refused while a hedged attempt is still in flight waits for
+    /// that attempt, and does not spin on the hedge's deadline, gone by then: that spun a
+    /// core for the attempt's timeout, and an append's runtime with it (CI's hedged-append
+    /// test, its answers starved past `hedge_after`; on a paused clock, which then never
+    /// moves, it never ends). Polled more than a few times, it is spinning.
+    #[tokio::test(start_paused = true)]
+    async fn an_append_refused_while_an_attempt_is_in_flight_waits_without_spinning() {
+        let nodes = vec![
+            answering(Answer::Silent, Duration::ZERO).await,
+            answering(Answer::Conflicts, Duration::ZERO).await,
+        ];
+        let mut client = MeshClient::new(nodes, String::new()).unwrap();
+        let c = Arc::get_mut(&mut client).unwrap();
+        (c.rpc_timeout, c.hedge_after) = (Duration::from_secs(4), Duration::from_millis(10));
+        for i in 0..2 {
+            client.link(i).await.unwrap();
+        }
+        let b = batch(0, 0, 1).bytes;
+        let mut append = std::pin::pin!(client.append(0, &b, 1));
+        let mut polls = 0;
+        let r = std::future::poll_fn(|cx| {
+            polls += 1;
+            if polls > 100 {
+                return std::task::Poll::Ready(None);
+            }
+            append.as_mut().poll(cx).map(Some)
+        })
+        .await;
+        let e = r.expect("polled 100 times: spinning").unwrap_err();
+        assert!(e.to_string().contains("outcome unknown"), "{e:#}");
+    }
+
     /// Why: the appends sent to a node while its first dial hangs (frozen: the backlog takes
     /// the handshake, nothing answers the hello) are each hedged to the next node, and the
     /// attempts they leave behind are told that dial failed, not left to dial the node one
@@ -1486,14 +1486,53 @@ mod props {
         });
     }
 
+    /// Why: an append's attempt at a node is a task, which a busy runtime may first run only
+    /// once another's dial of the node has failed. What that attempt is told then must be what
+    /// it would have been told had it waited for that dial: it failed, and the node is down.
+    /// One that dialled again held the frozen node's dial a timeout more (CI under load: "still
+    /// dialled in turn").
+    #[test]
+    fn an_attempt_that_starts_after_a_failed_dial_does_not_dial_again() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let link = Link::new(frozen());
+            let t = Duration::from_millis(100);
+            assert!(link.conn("", t, true).await.is_err(), "frozen");
+            let e = link.conn("", t, true).await.err().expect("down");
+            assert!(
+                e.to_string().contains("failed to dial"),
+                "dialled again: {e:#}"
+            );
+        });
+    }
+
+    /// A runtime whose clock is paused and moves only while nothing can run, a millisecond at
+    /// most each time: tokio moves a paused clock to its next timer even while a frame is on
+    /// its way (written, its reader not woken yet), and the ticker's is the next one. A runner
+    /// that stalls the test moves none of it.
+    pub(super) fn paused() -> tokio::runtime::Runtime {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.spawn(async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        rt
+    }
+
     /// Why: a node whose appends are slow but answered is learnt to be slow (its round trip,
     /// an average of its answers, the late ones too), and is then given four of those before a
     /// hedge, not sent every append's twin; once it is quick again, it is learnt to be, and
-    /// a silence of it is hedged after `hedge_after` again.
+    /// a silence of it is hedged after `hedge_after` again. The runtime's clock is paused, and
+    /// moves only while nothing can run: a runner that stalled a 150 ms answer past four round
+    /// trips hedged it (CI: "hedged before 4 round trips, append 5"). (`paused`)
     #[test]
     fn a_node_known_to_be_slow_is_given_four_round_trips_before_a_hedge() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
+        paused().block_on(async {
             let delay = Arc::new(AtomicU64::new(60));
             let nodes = vec![
                 answering_after(Answer::Acks, delay.clone()).await,
@@ -1645,7 +1684,7 @@ mod props {
         #![proptest_config(ProptestConfig::with_cases(24))]
 
         /// Why: a delete sent again after a node applied it also deletes a writer that started
-        /// in between (precog#206). `once` sends the request to the first node that takes the
+        /// in between. `once` sends the request to the first node that takes the
         /// dial and to no other: its answer, or an outcome unknown; none taking the dial is a
         /// failure with nothing sent. The model's rule Once (`deletes/Asked`), at the code.
         #[test]
@@ -1695,73 +1734,7 @@ mod props {
         }
     }
 
-    fn delivered(s: &mut Subscription) -> Vec<(String, u64, u64)> {
-        (s.ready.drain(..))
-            .map(|b| (b.id.log.writer.clone(), b.id.first_seq, b.end_seq()))
-            .collect()
-    }
-
-    /// Why: a held batch that one taken since covers was delivered with it. It is dropped,
-    /// and what comes after it still comes.
-    #[test]
-    fn a_held_batch_a_later_one_covers_is_dropped_and_the_next_still_comes() {
-        let mut s = subscription(true);
-        s.accept(batch(0, 2, 1));
-        s.accept(batch(0, 3, 1));
-        assert!(s.ready.is_empty(), "held: 0 and 1 are on their way");
-        s.accept(batch(0, 0, 3));
-        let w = || "w0".to_string();
-        assert_eq!(delivered(&mut s), [(w(), 0, 3), (w(), 3, 4)]);
-        assert!(s.held.values().all(|h| h.is_empty()));
-    }
-
     proptest! {
-        /// Why: a node may send a log's batches out of order (after a repair), and some twice.
-        /// The subscription gives each log's batches in order, each once, none held back once
-        /// the batch before it came: a replay from the log's start, a live feed from the first
-        /// it sees of the log.
-        #[test]
-        fn a_feed_gives_each_log_in_order_once_however_its_batches_come(
-            logs in prop::collection::vec(prop::collection::vec((1u64..4, 1usize..3), 1..8), 1..4),
-            keys in prop::collection::vec(any::<u32>(), 42),
-            from_start: bool,
-        ) {
-            // each log cut into batches, each sent once or twice, in any order
-            let mut sent = vec![];
-            for (w, cuts) in logs.iter().enumerate() {
-                let mut at = 0;
-                for &(n, times) in cuts {
-                    sent.extend(std::iter::repeat_n((w as u8, at, n), times));
-                    at += n;
-                }
-            }
-            let mut keyed: Vec<_> = keys.iter().zip(sent).collect();
-            keyed.sort_by_key(|x| *x.0);
-            let sent: Vec<(u8, u64, u64)> = keyed.into_iter().map(|x| x.1).collect();
-            let mut s = subscription(from_start);
-            for &(w, first, n) in &sent {
-                s.accept(batch(w, first, n));
-            }
-            let got = delivered(&mut s);
-            for (w, cuts) in logs.iter().enumerate() {
-                // a live feed starts at the first batch of the log it saw
-                let start = match from_start {
-                    true => 0,
-                    false => sent.iter().find(|x| x.0 == w as u8).unwrap().1,
-                };
-                let mut want = vec![];
-                let mut at = 0;
-                for &(n, _) in cuts {
-                    if at >= start {
-                        want.push((format!("w{w}"), at, at + n));
-                    }
-                    at += n;
-                }
-                let log: Vec<_> = got.iter().filter(|x| x.0 == format!("w{w}")).cloned().collect();
-                prop_assert_eq!(log, want);
-            }
-        }
-
         /// Why: a request that names a node asks that node first (its caller chose it: the
         /// stream's own node, or the one that answered last), and must reach every other node
         /// before it gives up, each once: a node asked twice is a node not asked.
@@ -1820,6 +1793,7 @@ mod model_append_many {
         tokio::spawn(async move {
             loop {
                 let (c, _) = l.accept().await.unwrap();
+                c.set_nodelay(true).unwrap(); // (as a node's: an ack behind an ack is not held)
                 let (mut r, w) = c.into_split();
                 let w = Arc::new(tokio::sync::Mutex::new(w));
                 let (frames, faulted, open) = (frames.clone(), faulted.clone(), open.clone());
@@ -1835,16 +1809,6 @@ mod model_append_many {
                                 };
                                 let mut out = bytes::BytesMut::new();
                                 Frame::new(Kind::Ack, f.req_id, body).encode_into(&mut out);
-                                w.lock().await.write_all(&out).await.unwrap();
-                                continue;
-                            }
-                            // a shadow: wanted whole, the frame seen as an append of nothing
-                            Kind::Shadow => {
-                                frames.lock().push((f.kind, vec![]));
-                                let (_, hashes) = decode_shadow(&f.body).unwrap();
-                                let mut out = bytes::BytesMut::new();
-                                Frame::new(Kind::Want, f.req_id, encode_want(&hashes))
-                                    .encode_into(&mut out);
                                 w.lock().await.write_all(&out).await.unwrap();
                                 continue;
                             }
@@ -1901,7 +1865,7 @@ mod model_append_many {
     }
 
     /// Why: an append is sent to the next node too once its node has not answered within four
-    /// of its round trips (#371, `Link::hedge`). An append's wait in the queue for a frame is not
+    /// of its round trips (`Link::hedge`). An append's wait in the queue for a frame is not
     /// the node's round trip: counted in, it grew the hedge delay with the load, past a second on
     /// a busy runner, and an append to a node that froze waited that long (`features/mesh.feature`,
     /// a node frozen under 8 producers). A node that answers every frame in 50 ms, sent 20 appends
@@ -1983,8 +1947,9 @@ mod model_append_many {
     /// Why: a frame is read whole by the node, up to `MAX_FRAME_BYTES`: a client that put more
     /// in one would have the connection closed under every request on it, and one that sent
     /// appends that fit one frame in several would save the node nothing. Appends that fit
-    /// together (each with its 4-byte length, under the frame's limit and its header's room) go
-    /// in one frame, at the edge too; two that do not, in two.
+    /// together (each with its 4-byte length, under the frame's limit and its header's room, and
+    /// `MAX_PARTS_PER_FRAME` of them at most) go in one frame, at the edge too; two that do not,
+    /// in two.
     #[test]
     fn appends_go_together_in_a_frame_as_far_as_it_holds_them() {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -2018,6 +1983,10 @@ mod model_append_many {
                 frames_for(&[9, big - 1, small - 1]).await,
                 [vec![10], vec![small, big]]
             );
+            // no more than MAX_PARTS_PER_FRAME in one, however small (a node refuses more)
+            let many = frames_for(&vec![9; MAX_PARTS_PER_FRAME + 2]).await;
+            let counts: Vec<usize> = many.iter().map(Vec::len).collect();
+            assert_eq!(counts, [1, MAX_PARTS_PER_FRAME, 1]);
         });
     }
 
@@ -2066,17 +2035,18 @@ mod model_append_many {
 
     /// Why: a node whose hello says a peer protocol below this one's (none: a release before
     /// frames of appends, which no release kept since is) would close the connection on a frame
-    /// of appends or a shadow, failing every request on it. The client refuses it at the hello,
+    /// of appends, failing every request on it. The client refuses it at the hello,
     /// naming the protocol it said and the one it speaks, and takes a node of this one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_node_whose_hello_says_an_older_protocol_is_refused_naming_it() {
         let open = Arc::new(AtomicBool::new(true));
-        for old in [0, 1, 2] {
+        for old in 0..OLDEST_PEER_PROTOCOL {
             let (addr, seen, _) = node(old, Fault::None, open.clone(), Duration::ZERO).await;
             let mc = MeshClient::new(vec![addr], "t".into()).unwrap();
             let e = format!("{:#}", mc.append(0, &batch(0), 1).await.unwrap_err());
             assert!(
-                e.contains(&format!("peer protocol {old}")) && e.contains("speaks 3"),
+                e.contains(&format!("peer protocol {old}"))
+                    && e.contains(&format!("speaks {PEER_PROTOCOL}")),
                 "{e}"
             );
             assert!(seen.lock().is_empty(), "{old}: sent {:?}", seen.lock());
@@ -2084,7 +2054,6 @@ mod model_append_many {
         let (addr, _, _) = node(PEER_PROTOCOL, Fault::None, open, Duration::ZERO).await;
         let mc = MeshClient::new(vec![addr], "t".into()).unwrap();
         assert!(mc.append(0, &batch(0), 1).await.is_ok());
-        assert_eq!(mc.shadow(0, "s", &[7, 9]).await.unwrap(), (0, vec![7, 9]));
     }
 
     proptest! {
@@ -2098,15 +2067,17 @@ mod model_append_many {
         /// naming its own batch; a node never holds more than `window` of a connection's frames
         /// unanswered, a frame of one is an `Append`, and with no fault fewer frames than appends
         /// go (those waiting went together); a frame whose answer is
-        /// `Unknown` for an append, short or never comes has each of its appends retried.
+        /// `Unknown` for an append, short or never comes has each of its appends retried. The
+        /// runtime's clock is paused, and moves only while nothing can run: a runner that stalled
+        /// the test for its deadline failed an append that was on its way (CI: "append 0 was
+        /// not answered", `Fault::Close`). (`props::paused`)
         #[test]
         fn each_append_gets_its_own_ack_and_those_waiting_go_together(
             window in 1usize..4,
             n in 1usize..10,
             fault in prop::sample::select(vec![Fault::None, Fault::Unknown, Fault::Short, Fault::Close]),
         ) {
-            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-            rt.block_on(async {
+            super::props::paused().block_on(async {
                 let open = Arc::new(AtomicBool::new(false));
                 let (addr, seen, most) = node(PEER_PROTOCOL, fault, open.clone(), Duration::ZERO).await;
                 let mut client = MeshClient::new(vec![addr], String::new()).unwrap();
@@ -2147,5 +2118,78 @@ mod model_append_many {
                 Ok(())
             })?;
         }
+    }
+}
+
+#[cfg(test)]
+mod model_nodes {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    /// A node that answers every control request with `answer`.
+    async fn node(answer: ControlResp) -> Addr {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("tcp://{}", l.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let body = Bytes::from(serde_json::to_vec(&answer).unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                        let mut out = bytes::BytesMut::new();
+                        let (kind, b) = match f.kind {
+                            Kind::Hello => (
+                                Kind::Ack,
+                                Bytes::copy_from_slice(&PEER_PROTOCOL.to_le_bytes()),
+                            ),
+                            _ => (Kind::ControlResp, body.clone()),
+                        };
+                        Frame::new(kind, f.req_id, b).encode_into(&mut out);
+                        if c.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    fn member(id: u32, addr: &str) -> Member {
+        Member {
+            id,
+            domain: String::new(),
+            addr: addr.into(),
+        }
+    }
+
+    /// Why: a consumer learns a stream's nodes and their dedup window from the first
+    /// node that answers, from `start` round-robin. The node itself (no address) is the one
+    /// asked, another is a node the client learns of; a node down, or one that answers
+    /// something else, is passed over; none answering is an error.
+    #[tokio::test]
+    async fn a_stream_s_nodes_and_dedup_window_are_the_first_answering_node_s() {
+        let dead: Addr = "tcp://127.0.0.1:1".parse().unwrap();
+        let other = "tcp://127.0.0.1:2";
+        let says = ControlResp::Nodes {
+            nodes: vec![member(4, ""), member(5, other)],
+            dedup: Some((60_000, 7)),
+        };
+        let live = node(says).await;
+        let wrong = node(ControlResp::Cursor { cursor: None }).await;
+        let c = MeshClient::new(vec![dead.clone(), wrong, live], String::new()).unwrap();
+        // (from 0: the dead node, the wrong one, then the one that says: index 2, and the
+        // other node learned as index 3)
+        let (nodes, dedup) = c.nodes_and_dedup("s", 0).await.unwrap();
+        assert_eq!((nodes, dedup), (vec![(2, 4), (3, 5)], Some((60_000, 7))));
+        assert_eq!(c.nodes_of("s", 1).await.unwrap(), [(2, 4), (3, 5)]);
+        assert_eq!(c.node_count(), 4, "the other node learned once");
+        // (from 2 round-robin it asks 2 first: the same answer)
+        assert_eq!(c.nodes_of("s", 2).await.unwrap(), [(2, 4), (3, 5)]);
+        let none = MeshClient::new(vec![dead], String::new()).unwrap();
+        assert!(none.nodes_and_dedup("s", 0).await.is_err());
     }
 }

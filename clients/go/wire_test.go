@@ -1,4 +1,4 @@
-package precog
+package fiber
 
 import (
 	"bytes"
@@ -15,21 +15,30 @@ import (
 	"github.com/zeebo/xxh3"
 )
 
-// golden is testdata/golden.json, written by precog's crates/cluster/tests/go_fixtures.rs from the Rust
+// golden is testdata/golden.json, written by fiber's crates/cluster/tests/go_fixtures.rs from the Rust
 // encoders: the Go client must produce and accept exactly these bytes.
 type golden struct {
-	PCB2        string            `json:"pcb2"`
-	PCZ2        string            `json:"pcz2"`
-	PCZ2Matches string            `json:"pcz2_matches"`
-	PCB2Dropped string            `json:"pcb2_dropped"`
-	PCZ2Dropped string            `json:"pcz2_dropped"`
-	AppendFrame string            `json:"append_frame"`
-	AppendMany  string            `json:"append_many_frame"`
-	AppendAcks  string            `json:"append_many_acks"`
-	Hello       string            `json:"hello"`
-	Controls    map[string]string `json:"controls"`
-	Responses   map[string]string `json:"responses"`
-	XXH3        []struct {
+	PCB2         string            `json:"pcb2"`
+	PCZ2         string            `json:"pcz2"`
+	PCZ2Matches  string            `json:"pcz2_matches"`
+	PCB2Dropped  string            `json:"pcb2_dropped"`
+	PCZ2Dropped  string            `json:"pcz2_dropped"`
+	PCZ3Matches  string            `json:"pcz3_matches"`
+	PCZ3Dropped  string            `json:"pcz3_dropped"`
+	PCZ3Odd      map[string]string `json:"pcz3_odd"`
+	AppendFrame  string            `json:"append_frame"`
+	AppendMany   string            `json:"append_many_frame"`
+	AppendAcks   string            `json:"append_many_acks"`
+	TimedBatches string            `json:"timed_batches"`
+	Hello        string            `json:"hello"`
+	Controls     map[string]string `json:"controls"`
+	Responses    map[string]string `json:"responses"`
+	ForkEvents   []struct {
+		From  string `json:"from"`
+		At    uint64 `json:"at"`
+		Event string `json:"event"`
+	} `json:"fork_events"`
+	XXH3 []struct {
 		In   string `json:"in"`
 		Hash string `json:"hash"`
 	} `json:"xxh3"`
@@ -101,9 +110,9 @@ func TestXXH3MatchesRust(t *testing.T) {
 func TestBatchesAreByteIdenticalToRust(t *testing.T) {
 	g := loadGolden(t)
 	for _, c := range []struct {
-		compress bool
+		compress BatchCodec
 		want     string
-	}{{false, g.PCB2}, {true, g.PCZ2}} {
+	}{{Uncompressed, g.PCB2}, {LZ4, g.PCZ2}} {
 		got, err := encodeBatch(fixtureLog, 42, smallEvents(), c.compress)
 		if err != nil {
 			t.Fatal(err)
@@ -119,7 +128,7 @@ func TestBatchesAreByteIdenticalToRust(t *testing.T) {
 func TestCompressedBlocksInteroperate(t *testing.T) {
 	g := loadGolden(t)
 	rust := unhex(t, g.PCZ2Matches)
-	ours, err := encodeBatch(fixtureLog, 0, matchEvents(), true)
+	ours, err := encodeBatch(fixtureLog, 0, matchEvents(), LZ4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +169,7 @@ func TestDroppedEventsAreSkipped(t *testing.T) {
 	for _, c := range []struct {
 		hex  string
 		seqs []uint64
-	}{{g.PCB2Dropped, []uint64{42, 44}}, {g.PCZ2Dropped, []uint64{0, 2}}} {
+	}{{g.PCB2Dropped, []uint64{42, 44}}, {g.PCZ2Dropped, []uint64{0, 2}}, {g.PCZ3Dropped, []uint64{0, 2}}} {
 		p, err := parseBatch(unhex(t, c.hex))
 		if err != nil {
 			t.Fatal(err)
@@ -171,6 +180,109 @@ func TestDroppedEventsAreSkipped(t *testing.T) {
 		if p.end != c.seqs[1]+1 {
 			t.Errorf("end %d", p.end)
 		}
+	}
+}
+
+// A Rust producer set to zstd (PCZ3) is read as its lz4 batches are; damage is refused and a
+// hostile block never panics.
+func TestZstdBatchesRead(t *testing.T) {
+	b := unhex(t, loadGolden(t).PCZ3Matches)
+	p, err := parseBatch(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, e := range p.events {
+		if e.Seq != uint64(i) || e.EventTimeUs != uint64(10+i) || !bytes.Equal(e.Payload, matchEvents()[i].payload) {
+			t.Errorf("event %d: %+v", i, e)
+		}
+	}
+	if len(p.events) != 3 {
+		t.Fatalf("%d events", len(p.events))
+	}
+	for i := p.blockOff; i < len(b)-4; i++ {
+		v := bytes.Clone(b)
+		v[i] ^= 0x40
+		binary.LittleEndian.PutUint32(v[len(v)-4:], crc32.Checksum(v[:len(v)-4], crc32.MakeTable(crc32.Castagnoli)))
+		parseBatch(v) // a hostile producer's block: refused or read, never a panic
+		v[len(v)-5] ^= 1
+		if _, err := parseBatch(v); err == nil {
+			t.Fatalf("flip at %d undetected", i)
+		}
+	}
+}
+
+// A producer writes zstd (PCZ3) unless set to lz4 or none; its header and columns are Rust's,
+// and its block, klauspost's zstd rather than libzstd's, reads back.
+func TestAProducerWritesZstdByDefault(t *testing.T) {
+	cl, err := Connect([]string{"tcp://127.0.0.1:1"}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := cl.Producer("s", "w").codec; c != Zstd {
+		t.Fatalf("default codec %v", c)
+	}
+	rust := unhex(t, loadGolden(t).PCZ3Matches)
+	ours, err := encodeBatch(fixtureLog, 0, matchEvents(), Zstd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := parseBatch(ours)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, e := range p.events {
+		if !bytes.Equal(e.Payload, matchEvents()[i].payload) {
+			t.Errorf("event %d: %+v", i, e)
+		}
+	}
+	if hdr := len(rust) - 4 - blockLen(t, rust); !bytes.Equal(ours[:hdr], rust[:hdr]) {
+		t.Errorf("header and columns differ:\n got %x\nwant %x", ours[:hdr], rust[:hdr])
+	}
+}
+
+// Blocks that libzstd decompresses and a PCZ3 reader refuses: a skippable frame before or
+// after, two frames, a byte after, no content size, a legacy frame. The Rust readers refuse
+// every one (go_fixtures.rs): both SDKs and the nodes take exactly one standard frame that
+// says its raw length.
+func TestOddZstdBlocksAreRefusedAsRustRefusesThem(t *testing.T) {
+	odd := loadGolden(t).PCZ3Odd
+	if len(odd) != 6 {
+		t.Fatalf("%d odd blocks", len(odd))
+	}
+	for what, h := range odd {
+		if _, err := parseBatch(unhex(t, h)); err == nil {
+			t.Errorf("%s: read", what)
+		}
+	}
+}
+
+// The Go producer's PCZ3 batches (klauspost's zstd, not libzstd) as testdata/go_pcz3.json
+// holds them, which fiber's go_fixtures.rs reads back with the Rust readers the nodes run:
+// a batch of payloads, and one of an empty payload (a frame of nothing). Regenerate it with
+// FIBER_WRITE_FIXTURES=1 go test -run TestGoZstdBatchesForRust.
+func TestGoZstdBatchesForRust(t *testing.T) {
+	enc := func(evs []pending) string {
+		b, err := encodeBatch(fixtureLog, 0, evs, Zstd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := parseBatch(b); err != nil {
+			t.Fatal(err)
+		}
+		return hex.EncodeToString(b)
+	}
+	want, _ := json.MarshalIndent(map[string]string{
+		"matches": enc(matchEvents()),
+		"empty":   enc([]pending{{time: 1}}),
+	}, "", "  ")
+	if os.Getenv("FIBER_WRITE_FIXTURES") != "" {
+		if err := os.WriteFile("testdata/go_pcz3.json", append(want, '\n'), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	have, err := os.ReadFile("testdata/go_pcz3.json")
+	if err != nil || string(have) != string(want)+"\n" {
+		t.Fatalf("testdata/go_pcz3.json is stale (%v): regenerate it", err)
 	}
 }
 
@@ -202,17 +314,33 @@ func TestFramesAndControlJSONMatchRust(t *testing.T) {
 	if _, err := decodeAcks(unhex(t, g.AppendAcks), 3); err == nil {
 		t.Error("acks for 3 appends taken from 2")
 	}
+	// a read's answer with its batches' node times: the times, then the batches whole;
+	// cut short of the times, refused
+	timed := unhex(t, g.TimedBatches)
+	times, rest, err := decodeTimedBatches(timed)
+	if err != nil || len(times) != 2 || times[0] != 1_700_000_000_123 || times[1] != 0 {
+		t.Errorf("timed batches: %v %v", times, err)
+	}
+	if c := (&Consumer{cursor: Cursor{}}); err == nil {
+		if _, n, err := c.take(rest, times); n != 2 || err != nil {
+			t.Errorf("timed batches' batches: %d %v", n, err)
+		}
+	}
+	if _, _, err := decodeTimedBatches(timed[:11]); err == nil {
+		t.Error("timed batches cut short of their times taken")
+	}
 	cur := wireCursor{{"producer-a", 7, 3}, {"b", 1, 0}}
 	u32 := func(v uint32) *uint32 { return &v }
 	u64 := func(v uint64) *uint64 { return &v }
 	for name, c := range map[string]any{
 		"read_cursor":       control{Op: "read_cursor", Stream: "s", Cursor: &cur, MaxBytes: u32(1024)},
 		"read_cursor_empty": control{Op: "read_cursor", Stream: "s", Cursor: &wireCursor{}, MaxBytes: u32(1)},
+		"read_cursor_timed": control{Op: "read_cursor", Stream: "s", Cursor: &wireCursor{}, MaxBytes: u32(1), Times: true},
 		"cursor_at":         control{Op: "cursor_at", Stream: "s", TimeMs: u64(^uint64(0))},
 		"commit":            control{Op: "commit", Group: "g", Stream: "s", Cursor: &cur},
 		"position":          control{Op: "position", Group: "g", Stream: "s"},
 		"latest":            control{Op: "latest", Stream: "s"},
-		"hello":             hello{Token: "tok"},
+		"hello":             hello{Token: "tok", Protocol: peerProtocol},
 	} {
 		b, _ := json.Marshal(c)
 		want := g.Controls[name]
@@ -242,6 +370,12 @@ func TestFramesAndControlJSONMatchRust(t *testing.T) {
 	if es := r.entries(); len(es) != 1 || string(es[0].Key) != "k1" || !bytes.Equal(es[0].Value, []byte("v\xff")) {
 		t.Errorf("latest: %+v", es)
 	}
+	if o := r.Order; len(o) != 1 || o[0] != (latestOrder{^uint64(0), "w\u2028", 7, 3}) {
+		t.Errorf("latest's order: %+v", o)
+	}
+	if r.Floor != 9 {
+		t.Errorf("latest's floor: %d", r.Floor)
+	}
 }
 
 // pcb2 builds a PCB2 batch of one event whose stated payload length is n, of the bytes given,
@@ -266,7 +400,7 @@ func pcb2(first uint64, count uint32, n uint32, payload []byte) []byte {
 
 // Why: a batch from a node is bounded by its frame, but a length inside it is the sender's
 // claim. A truncated field allocated a zero buffer of the claimed size, up to 4 GiB, before
-// the batch was refused (precog#206): a hostile or broken node could exhaust a client. And a
+// the batch was refused: a hostile or broken node could exhaust a client. And a
 // batch whose sequences overflow is refused, as Rust refuses it.
 func TestAClaimedLengthPastTheBatchIsRefusedWithoutAllocatingIt(t *testing.T) {
 	if _, err := parseBatch(pcb2(5, 1, 3, []byte("abc"))); err != nil {
@@ -289,27 +423,43 @@ func TestAClaimedLengthPastTheBatchIsRefusedWithoutAllocatingIt(t *testing.T) {
 	}
 }
 
-// A standby names its events by their DedupDigest, as the node's index does (precog's
-// proto::dedup_digest); its shadow and the node's want are the Rust layouts, and a damaged want
-// is refused.
-func TestShadowsAndWantsMatchRust(t *testing.T) {
-	if got := DedupDigest("feed", []byte("event-1")); got != 3676864842400695604 {
-		t.Errorf("DedupDigest(feed, event-1) = %d, Rust says 3676864842400695604", got)
+// Why: a fork one SDK cut short another goes on with only if both write its fork event alike
+// (Rust's owned::fork_event, serde_json's bytes), whatever the stream's name holds.
+func TestAForkEventIsTheRustSDKsBytes(t *testing.T) {
+	g := loadGolden(t)
+	if len(g.ForkEvents) == 0 {
+		t.Fatal("no fork events in the fixture")
 	}
-	want := []byte{4, 0, 'f', 'e', 'e', 'd', 7, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0}
-	if got := encodeShadow("feed", []uint64{7, 9}); !bytes.Equal(got, want) {
-		t.Errorf("encodeShadow = %v", got)
+	for _, f := range g.ForkEvents {
+		if got := hex.EncodeToString(forkEvent(f.From, f.At)); got != f.Event {
+			t.Fatalf("%q: %s, Rust's %s", f.From, got, f.Event)
+		}
 	}
-	hs, err := decodeWant(want[6:])
-	if err != nil || len(hs) != 2 || hs[0] != 7 || hs[1] != 9 {
-		t.Errorf("decodeWant = %v %v", hs, err)
+}
+
+// Why (an earlier change's review): an answer with times holds one a batch, the batches whole: a count of
+// times that is not the batches', or batches followed by bytes that are none, is refused, not
+// taken as some batches' times given to others.
+func TestTimedBatchesAreOneTimeABatch(t *testing.T) {
+	timed := func(times []uint64, rest []byte) []byte {
+		b := binary.LittleEndian.AppendUint32(nil, uint32(len(times)))
+		for _, x := range times {
+			b = binary.LittleEndian.AppendUint64(b, x)
+		}
+		return append(b, rest...)
 	}
-	if hs, err := decodeWant(nil); err != nil || len(hs) != 0 {
-		t.Errorf("an empty want wants nothing: %v %v", hs, err)
+	two := []byte{1, 0, 0, 0, 'a', 0, 0, 0, 0}
+	if ts, rest, err := decodeTimedBatches(timed([]uint64{7, 8}, two)); err != nil || len(ts) != 2 || len(rest) != len(two) {
+		t.Fatalf("%v %d %v", ts, len(rest), err)
 	}
-	for _, bad := range [][]byte{want[6:13], make([]byte, 8*(maxShadow+1))} {
-		if _, err := decodeWant(bad); err == nil {
-			t.Errorf("a want of %d bytes taken", len(bad))
+	for name, b := range map[string][]byte{
+		"more times": timed([]uint64{7, 8, 9}, two),
+		"fewer":      timed([]uint64{7}, two),
+		"junk after": timed([]uint64{7, 8}, append(append([]byte{}, two...), 9)),
+		"cut short":  timed([]uint64{7, 8}, two[:6]),
+	} {
+		if _, _, err := decodeTimedBatches(b); err == nil {
+			t.Errorf("%s: taken", name)
 		}
 	}
 }

@@ -52,7 +52,7 @@ pub fn field<'a>(line: &'a str, field: &str) -> Option<&'a str> {
 /// SO_REUSEADDR, as a node, a gateway and `std`'s listeners bind, and not listening, so a
 /// connection to it is refused until then. A port bound and let go to be bound again later
 /// could be taken in between by another test's reservation, whose listener then failed to
-/// bind it ("address in use", #427's test (4)). Drop the socket once the listener is bound.
+/// bind it ("address in use", an earlier change's test (4)). Drop the socket once the listener is bound.
 pub fn reserve() -> (tokio::net::TcpSocket, std::net::SocketAddr) {
     let s = tokio::net::TcpSocket::new_v4().unwrap();
     s.set_reuseaddr(true).unwrap();

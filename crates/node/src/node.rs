@@ -1,5 +1,5 @@
 //! The local node (`LocalNode`): accepts appends for *any* writer log and stores them in its
-//! group-commit WAL; a cluster (`precog-cluster`'s `Node`, through `ext::Ext`) replicates them
+//! group-commit WAL; a cluster (`fiber-cluster`'s `Node`, through `ext::Ext`) replicates them
 //! directly to peers in other failure domains and acknowledges once `copies` distinct
 //! domains hold a durable copy.
 //!
@@ -8,8 +8,9 @@
 //! by the writer's sequence numbers, and logs never have to be ordered relative
 //! to each other at write time. Readers merge logs by event time.
 
+
 use crate::keys::Presented;
-use precog_wire::control::Scope;
+use fiber_wire::control::Scope;
 
 use crate::dedup::{self, Streams};
 
@@ -95,7 +96,7 @@ pub struct NodeConfig {
     /// A bound on what the node copies forward (the copies of what streams retain in the
     /// segments the cap drops; docs/ARCHITECTURE.md, the segment cleaner): this many bytes
     /// for each byte it takes in, with a cap's worth in hand. Past it the streams' oldest
-    /// batches are cut instead (`precog_retention_forced_total`). 1: over any stretch the
+    /// batches are cut instead (`fiber_retention_forced_total`). 1: over any stretch the
     /// node writes each byte at most once more. 0: the node copies a cap's worth after each
     /// start and nothing after. None (the default) is 1: streams that may retain more than
     /// half of the cap are cut. 1e18 or more (`1e300`) is no bound, every stream keeping its
@@ -110,10 +111,10 @@ pub struct NodeConfig {
     /// deleted stream's bytes leave this node's disk within this long of its delete (the
     /// cleaner rewrites the segments that hold them once half of it has passed), its pack
     /// objects at the next retention pass and its chunks in the archive at its archiver's
-    /// next pass. `precog_deleted_oldest_seconds` is how far each copy is behind.
+    /// next pass. `fiber_deleted_oldest_seconds` is how far each copy is behind.
     #[serde(default = "delete_within_ms")]
     pub delete_within_ms: u64,
-    /// Write caching, as live-ingestion's Redpanda runs it (`write_caching_default`): 0 fsyncs
+    /// Write caching, as Redpanda's `write_caching_default` runs it: 0 fsyncs
     /// every group commit before acknowledging; otherwise a batch is acknowledged once written
     /// (on `target_copies` nodes, durability then rests on the replicas) and the fsync follows
     /// within this many ms, or once `flush_bytes` are unsynced.
@@ -128,13 +129,22 @@ pub struct NodeConfig {
     #[serde(default)]
     pub feed_wake_batch_ms: u64,
     /// A spare segment's space is reserved with `fallocate` (true) rather than zero-filled
-    /// (false, the default). Zeros make each later fsync cheaper: at high throughput a group
-    /// commit over a `fallocate`d extent pays for converting it (#414: bench/compare, -20%).
-    /// `fallocate` spares the disk a segment of writes per roll, which pays where many small
-    /// streams share a disk (the agent benchmark, three nodes on one disk: 1.17-1.35x).
-    /// Either way the space is taken before a roll needs it.
-    #[serde(default = "fallocate_spares")]
-    pub fallocate_spares: bool,
+    /// (false). Unset (the default): `fallocate` with write caching (`flush_delay_ms` > 0),
+    /// zeros without. Zeros make each later fsync cheaper: at high throughput a group commit
+    /// over a `fallocate`d extent pays for converting it (bench/compare, -20%), which
+    /// pays only where acks wait for the fsync. Under write caching none does, and the zeros
+    /// cost: the preallocator's land between the deferred fsyncs, and an earlier change's zero-filled
+    /// default had a roll that found no spare write a segment of them on the WAL thread, every
+    /// node at once (acks stalled 1.3-2.2 s). `fallocate` also spares the disk a segment of
+    /// writes per roll, which pays where many small streams share a disk (the many-streams
+    /// benchmark, three nodes on one disk: 1.17-1.35x). Either way the space is taken before
+    /// a roll needs it (`fiber_spares_zeroed_total` counts the zero-filled ones). Under write
+    /// caching a roll that finds no spare ready always reserves its segment by `fallocate`,
+    /// whatever this says (zeros only where the filesystem has none). On a fast NVMe-class disk
+    /// `false` buys write-caching throughput back (CI's perf gate: about 16%), the zeros
+    /// landing between the deferred fsyncs; it is warned of at the start (`spare_fill_warning`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallocate_spares: Option<bool>,
     /// The commit delay, as PostgreSQL's `commit_delay` and `commit_siblings`: once a group
     /// commit held at least `commit_siblings` batches, the next waits up to this many µs (and
     /// no longer than that group's write and fsync took) before its own, until as many batches
@@ -146,33 +156,27 @@ pub struct NodeConfig {
     pub commit_siblings: usize,
     /// Frames of replicates (`Kind::ReplicateMany`) a node sends a peer before it waits for an
     /// answer: what waits for the peer meanwhile goes in the next. A peer answers a frame after
-    /// its group commit, so 1 holds every replicate that arrives meanwhile for a commit (#414:
-    /// write caching 12% slower). Default 4.
+    /// its group commit, so 1 holds every replicate that arrives meanwhile for a commit (    /// write caching 12% slower). Default 4.
     #[serde(default = "replicate_frames_in_flight")]
     pub replicate_frames_in_flight: usize,
     /// Recent batches kept in memory for subscribers.
-    /// How long a writer log is held at a gap (a cursor stops there until it fills: #417)
-    /// before `precog_logs_held_at_gap` counts it. Repair fills a node's gaps behind its peers
+    /// How long a writer log is held at a gap (a cursor stops there until it fills: an earlier change)
+    /// before `fiber_logs_held_at_gap` counts it. Repair fills a node's gaps behind its peers
     /// well within it. Default 300000.
     #[serde(default = "gap_held_ms")]
     pub gap_held_ms: u64,
     #[serde(default = "tail_cache_bytes")]
     pub tail_cache_bytes: usize,
-    /// Drop an event whose dedup key this node saw within this window (live-ingestion sets 5
-    /// minutes); `None`, the default, leaves dedup off: no ids are held and a restart rebuilds
+    /// Drop an event whose dedup key this node saw within this window (5 minutes on raw
+    /// market-data streams); `None`, the default, leaves dedup off: no ids are held and a restart rebuilds
     /// no window. Events without a key are never dropped.
     #[serde(default = "dedup_window_ms")]
     pub dedup_window_ms: Option<u64>,
-    /// How long the node waits before it answers a standby collector's shadow (`Kind::Shadow`,
-    /// crates/models/src/ab_dedup.rs) with the hashes no stored copy matches: time for the
-    /// active feed's copies to arrive first. Default 1000.
-    #[serde(default = "shadow_wait_ms")]
-    pub shadow_wait_ms: u64,
     /// At most this many dedup ids per stream (~28 bytes each where the stream is accepted, 8
     /// where it is only replicated); past it the stream's window shortens.
     #[serde(default = "dedup_max_entries")]
     pub dedup_max_entries: usize,
-    /// Streams with a retention of their own (topicsync's `retention.bytes` / `retention.ms`);
+    /// Streams with a retention of their own (a Kafka topic's `retention.bytes` / `retention.ms`);
     /// others keep what the node-level budget leaves.
     #[serde(default)]
     pub streams: HashMap<String, StreamConfig>,
@@ -190,7 +194,7 @@ pub struct NodeConfig {
     /// of a cluster has it or none does.
     #[serde(default)]
     pub control: bool,
-    /// The audit log (docs/SERVICE-PLAN.md, S4; spec/control/Audit.tla): every command of the
+    /// The audit log (the design notes, S4; the Audit model in crates/models/src/control.rs): every command of the
     /// control plane about a tenant, and every delete of one of its streams, is recorded once
     /// in the tenant's stream `<tenant>/_audit`, which its keys read and nobody writes. Needs
     /// `control`; every node of a cluster has it or none does.
@@ -200,7 +204,7 @@ pub struct NodeConfig {
     /// the control plane's leader gives every node the list without it, one version up, and
     /// the streams it held go back to their copies on the others (`Node::replace`;
     /// docs/ARCHITECTURE.md, "Replacing a node that stays unreachable"). None: never (an
-    /// operator does it with `precog-node place`). Needs `control`, and a list given by
+    /// operator does it with `fiber-node place`). Needs `control`, and a list given by
     /// `place`; every node of the cluster runs a version that knows `Command::Replace`.
     #[serde(default)]
     pub replace_after_ms: Option<u64>,
@@ -216,8 +220,11 @@ pub struct NodeConfig {
     #[serde(default = "control_election_ms")]
     pub control_election_ms: (u64, u64),
     /// The node does not start unless `data_dir` is on a dm-crypt device, or on one stacked on
-    /// it (LVM on LUKS): encryption at rest is the volume's (docs/SERVICE-PLAN.md, S2;
-    /// deploy/). Off by default. A volume a cloud encrypts below the machine is not seen here.
+    /// it (LVM on LUKS): encryption at rest is the volume's (the design notes, S2;
+    /// deploy/). Off by default. A best-effort check of dm-crypt alone (`encrypted_volume`):
+    /// other encryption is refused (a volume a cloud encrypts below the machine, EBS or a KMS
+    /// key; ZFS native encryption; fscrypt; a self-encrypting drive), and a device is taken for
+    /// dm-crypt by the name cryptsetup gives it, which root can give any device.
     #[serde(default)]
     pub require_encrypted_volume: bool,
     /// The page cache of the dormant streams' database (`<data_dir>/streams.redb`).
@@ -232,17 +239,19 @@ pub struct NodeConfig {
     /// room, so its sender waits (docs/MEMORY.md).
     #[serde(default = "inflight_bytes")]
     pub inflight_bytes: usize,
-    /// The object store that writer logs of a `pack` class leave the node's disk for
-    /// (docs/ARCHITECTURE.md, "Session packs"). None: nothing is packed, and no class may
-    /// say `pack`. Every node of a cluster names the same store. Refused with the node's own
-    /// `retention_ms`, which drops a segment by its age whatever is packed of it.
-    #[serde(default)]
-    pub packs: Option<crate::packs::PacksConfig>,
-    /// The object store this node's log is mirrored to, at another site (docs/ARCHITECTURE.md,
-    /// "The off-site archive"). None: nothing is archived. Every node of a cluster names the
-    /// same store, and a cluster restored from one names another prefix.
-    #[serde(default)]
-    pub archive: Option<ArchiveConfig>,
+    /// The object store the node's streams' batches go to, a pack a scope a pass, as it takes
+    /// them (`tier::Uploader`; docs/ARCHITECTURE.md, "The off-site archive"): the off-site
+    /// archive of every stream, and the cold tier of a `tier` class's. None: nothing is put.
+    /// Every node of a cluster names the same store, and one of each stream's nodes puts it
+    /// (`takeover_ms`); a cluster restored from one names another prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_store: Option<crate::tier::ObjectStoreConfig>,
+    /// The derived Parquet + Delta Log export of the export classes (`StreamConfig::export`;
+    /// `crate::export`): where its table is and how it writes it. A node alone's (Core); a
+    /// build without the `export` feature refuses it.
+    #[cfg(feature = "export")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export: Option<crate::export::ExportConfig>,
     /// The Enterprise edition's signed entitlement (`crate::entitlement`): with it, creating
     /// a tenant and growing the cluster past its size need a valid, unexpired one. None: not
     /// enforced.
@@ -250,72 +259,7 @@ pub struct NodeConfig {
     pub entitlement: Option<EntitlementConfig>,
     /// Fault injection for tests.
     #[serde(skip)]
-    pub storage_failpoints: precog_storage::Failpoints,
-}
-
-/// A store the archive goes to.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Destination {
-    /// `s3://bucket/prefix`, or `file:///dir` for a mounted filesystem, as `packs.url`: a
-    /// store at another site than the nodes, and another prefix than the packs'.
-    pub url: String,
-    /// The store's options by `object_store`'s names, over the `AWS_*` variables. A
-    /// credential belongs in the environment, or in a file the options name.
-    #[serde(default)]
-    pub options: BTreeMap<String, String>,
-}
-
-/// Where the archive goes (`NodeConfig::archive`): the cluster's default destination, and
-/// those a tenant can name. Every node of a cluster has the same.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ArchiveConfig {
-    /// The default destination: the streams of no tenant, and of a tenant that names none.
-    pub url: String,
-    #[serde(default)]
-    pub options: BTreeMap<String, String>,
-    /// The destinations a tenant's record can name (`precog-node tenant --archive`), by
-    /// name: 1 to 32 of a-z, 0-9 and `-`, and not `default`.
-    #[serde(default)]
-    pub destinations: BTreeMap<String, Destination>,
-    /// What one call to the store may take, its retries included.
-    #[serde(default = "timeout_ms")]
-    pub timeout_ms: u64,
-    /// How often a pass runs: with the time a chunk takes to upload, the recovery point
-    /// while the store answers (`precog_archive_lag_seconds`).
-    #[serde(default = "interval_ms")]
-    pub interval_ms: u64,
-    /// A node whose heartbeat in a destination is older than this is taken for gone, and
-    /// the next node of each of its streams' lists archives them. Longer than a pass takes.
-    #[serde(default = "takeover_ms")]
-    pub takeover_ms: u64,
-    /// A pass puts each scope's new chunks of every log in one object (a pack), with marks of
-    /// what it decided (a log's delete, its retention floor, a replaced batch's generation),
-    /// not an object per log: a PUT a pass, not a PUT a quiet stream (results/
-    /// archive-packing.md). Off: an object per log, as nodes before packs read. A restore reads
-    /// both.
-    #[serde(default)]
-    pub pack: bool,
-    /// A pack whose live chunks are fewer bytes than this percent of it is put again with them
-    /// alone at the next look at everything (a pack of none is removed; one with a deleted log's
-    /// chunk is put again at once, by the node that put it). `precog_archive_pack_live_ratio`.
-    #[serde(default = "pack_live_percent")]
-    pub pack_live_percent: u8,
-}
-
-fn pack_live_percent() -> u8 {
-    50
-}
-
-fn timeout_ms() -> u64 {
-    10_000
-}
-fn interval_ms() -> u64 {
-    5_000
-}
-fn takeover_ms() -> u64 {
-    30_000
+    pub storage_failpoints: fiber_storage::Failpoints,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -379,15 +323,24 @@ pub fn classed<'a>(
 impl NodeConfig {
     /// A node's config file, read by a binary of the edition `enterprise`: a file that does
     /// not say how many copies takes that edition's default (`copies_of`), whatever this
-    /// build's features (a workspace build unifies precog-cluster's `enterprise` into this
+    /// build's features (a workspace build unifies fiber-cluster's `enterprise` into this
     /// crate, and the Community binary with it).
     pub fn parse(bytes: &[u8], enterprise: bool) -> Result<NodeConfig> {
         let mut v: serde_json::Value = serde_json::from_slice(bytes)?;
+        #[cfg(not(feature = "export"))]
+        anyhow::ensure!(
+            v.get("export").is_none(),
+            "export: this build has no Parquet export (the `export` feature)"
+        );
+        archive_read_as_object_store(&mut v)?;
+        packs_gone(&v)?;
         if let Some(m) = v.as_object_mut() {
             m.entry("target_copies")
                 .or_insert(copies_of(enterprise).into());
         }
-        Ok(serde_json::from_value(v)?)
+        let cfg: NodeConfig = serde_json::from_value(v)?;
+        warn_unbounded(&cfg.tokens);
+        Ok(cfg)
     }
 
     /// A node with no peers and default settings.
@@ -413,7 +366,6 @@ impl NodeConfig {
             retention_interval_ms: retention_interval_ms(),
             delete_within_ms: delete_within_ms(),
             dedup_window_ms: dedup_window_ms(),
-            shadow_wait_ms: shadow_wait_ms(),
             streams: HashMap::new(),
             dormant_after_ms: dormant_after_ms(),
             hot_streams_bytes: hot_streams_bytes(),
@@ -432,12 +384,13 @@ impl NodeConfig {
             flush_delay_ms: 0,
             flush_bytes: flush_bytes(),
             feed_wake_batch_ms: 0,
-            fallocate_spares: fallocate_spares(),
+            fallocate_spares: None,
             commit_delay_us: commit_delay_us(),
             commit_siblings: commit_siblings(),
             replicate_frames_in_flight: replicate_frames_in_flight(),
-            packs: None,
-            archive: None,
+            object_store: None,
+            #[cfg(feature = "export")]
+            export: None,
             entitlement: None,
             storage_failpoints: Default::default(),
         }
@@ -462,7 +415,7 @@ impl NodeConfig {
     /// ending in `*` with the longest prefix the name starts with (`acme/*` is every stream
     /// named `acme/...`). No class covers a stream named `__...`: those are the node's own
     /// (reader positions), and a catch-all class must not trim them.
-    /// ponytail: tries every class; a prefix tree if a node has thousands of them
+    /// Limitation: tries every class; a prefix tree if a node has thousands of them
     pub fn stream(&self, name: &str) -> Option<(&str, &StreamConfig)> {
         if let Some((k, c)) = self.streams.get_key_value(name) {
             return Some((k, c));
@@ -497,6 +450,19 @@ impl NodeConfig {
         self.copy_ratio.unwrap_or(1.0)
     }
 
+    /// What a write-caching node whose config names zero-filled spares is told at the start:
+    /// main's `init` wrote `"fallocate_spares": false` into every config it made.
+    pub fn spare_fill_warning(&self) -> Option<String> {
+        (self.flush_delay_ms > 0 && self.fallocate_spares == Some(false)).then(|| {
+            "fallocate_spares is false with write caching (flush_delay_ms > 0): spares are \
+             zero-filled, the zeros landing between the deferred fsyncs (on a slow disk ack p99 \
+             up to 2x; fiber_spares_zeroed_total counts them). On a fast NVMe-class disk that \
+             buys write-caching throughput (about 16%); otherwise remove the field to reserve \
+             them by fallocate, the default with write caching"
+                .into()
+        })
+    }
+
     /// What an operator is told at the start when `retained_share` is past what fits.
     pub fn retained_share_warning(&self) -> Option<String> {
         let fits = self.retained_share_fits();
@@ -512,7 +478,7 @@ impl NodeConfig {
         Some(format!(
             "streams may retain {}% of the node's cap (retention_bytes): at its cap the node \
              copies forward what copy_ratio lets it and cuts these streams short of their \
-             retention (precog_retention_forced_total); keep it under {}% \
+             retention (fiber_retention_forced_total); keep it under {}% \
              (docs/ARCHITECTURE.md, the segment cleaner)",
             (share * 100.0).round(),
             (fits * 100.0).round()
@@ -529,13 +495,13 @@ impl NodeConfig {
         }
     }
 
-    pub fn storage(&self) -> precog_storage::Config {
-        let mut c = precog_storage::Config::new(self.data_dir.join("log"));
+    pub fn storage(&self) -> fiber_storage::Config {
+        let mut c = fiber_storage::Config::new(self.data_dir.join("log"));
         c.segment_size = self.segment_size;
         c.tail_cache_bytes = self.tail_cache_bytes;
         c.flush_delay_ms = self.flush_delay_ms;
         c.flush_bytes = self.flush_bytes;
-        c.fallocate_spares = self.fallocate_spares;
+        c.fallocate_spares = self.fallocate_spares.unwrap_or(self.flush_delay_ms > 0);
         (c.commit_delay_us, c.commit_siblings) = (self.commit_delay_us, self.commit_siblings);
         c.failpoints = self.storage_failpoints.clone();
         c
@@ -578,10 +544,6 @@ pub fn class_of<'a, V>(
         .map(|(_, k, c)| (k.as_str(), c))
 }
 
-fn fallocate_spares() -> bool {
-    false
-}
-
 fn commit_delay_us() -> u64 {
     4000 // capped by the fsync before: a disk whose flushes are cheap waits little
 }
@@ -602,13 +564,63 @@ fn segment_size() -> u64 {
     1 << 30
 }
 
-/// A StatefulSet pod's ordinal from its hostname (`precog-2` -> 2).
+/// A StatefulSet pod's ordinal from its hostname (`fiber-2` -> 2).
 pub fn ordinal(hostname: &str) -> Result<u32> {
     let (_, n) = hostname
         .rsplit_once('-')
         .with_context(|| format!("no ordinal in hostname {hostname:?}"))?;
     n.parse()
         .with_context(|| format!("no ordinal in hostname {hostname:?}"))
+}
+
+/// N-1 (the design notes, U5): `archive`, merged into `object_store`, is read as
+/// it for one release, so a rolling upgrade starts on the config the release before ran; its
+/// `pack` is dropped (the store always packs). Named beside `object_store`, it is refused: two
+/// stores for one. `null` is no store (the release before's `init` writes every field).
+// Limitation: remove with the release after this one, which refuses `archive` by name
+fn archive_read_as_object_store(v: &mut serde_json::Value) -> Result<()> {
+    let a = v.as_object_mut().and_then(|m| m.remove("archive"));
+    let Some(mut a) = a.filter(|a| !a.is_null()) else {
+        return Ok(());
+    };
+    if v.get("object_store").is_some_and(|o| !o.is_null()) {
+        bail!(
+            "archive and object_store both name the store: archive is object_store's name of \
+             the release before; keep object_store alone (the design notes)"
+        );
+    }
+    if let Some(o) = a.as_object_mut() {
+        o.remove("pack");
+    }
+    tracing::warn!("archive: read as object_store; rename it, the next release refuses it");
+    v["object_store"] = a;
+    Ok(())
+}
+
+/// Refuses a config written for the PCPK packs store, gone since (the design notes,
+/// O3): `packs`, or a class that says `pack`, named, never read as a config without them. What
+/// asks for nothing (`null`, `pack: false`: the release before's `init` writes every field) is
+/// read as absent.
+fn packs_gone(v: &serde_json::Value) -> Result<()> {
+    let asks = |x: &serde_json::Value| !x.is_null() && *x != false;
+    let classes = v
+        .get("streams")
+        .and_then(|s| s.as_object())
+        .into_iter()
+        .flatten();
+    let pack = classes.filter(|(_, c)| c.get("pack").is_some_and(asks));
+    let named = (v
+        .get("packs")
+        .filter(|p| asks(p))
+        .map(|_| "packs".to_string()))
+    .or_else(|| pack.map(|(k, _)| format!("streams.{k}.pack")).next());
+    if let Some(what) = named {
+        bail!(
+            "{what}: the packs store is gone; name the store as object_store and the class \
+             tier: true (the design notes)"
+        );
+    }
+    Ok(())
 }
 
 /// A client token that reaches only the streams whose name starts with one of `prefixes`, to
@@ -635,8 +647,30 @@ fn yes() -> bool {
     true
 }
 
+/// Whether a token's `prefix` reaches past its own name: it ends in neither `/` nor `.` (and
+/// is not empty, which reaches every stream), so `acme` reaches `acme-corp/...` as well
+/// (`TokenConfig::allows` matches by `starts_with`).
+pub fn open_prefix(prefix: &str) -> bool {
+    !prefix.is_empty() && !prefix.ends_with(['/', '.'])
+}
+
+/// Warns, at the start, of each of `tokens`' prefixes that is `open_prefix`.
+pub fn warn_unbounded(tokens: &[TokenConfig]) {
+    for p in tokens
+        .iter()
+        .flat_map(|t| &t.prefixes)
+        .filter(|p| open_prefix(p))
+    {
+        tracing::warn!(
+            "token prefix {p:?} ends in neither '/' nor '.': it reaches {p:?} and the streams \
+             under {p}/ and {p}. alone, no longer {p}-other/... (it did before this release); \
+             end it with '/'"
+        );
+    }
+}
+
 impl TokenConfig {
-    /// Whether the token reads `stream` (for a list: every stream a prefix can name).
+    /// Whether the token reads `stream` (a list: `allows(Need::List(prefix))`).
     pub fn reads(&self, stream: &str) -> bool {
         self.allows(Need::Read(stream))
     }
@@ -647,25 +681,43 @@ impl TokenConfig {
     }
 
     pub fn allows(&self, need: Need<'_>) -> bool {
-        allows_need(self.read, self.write, need, |stream| {
-            self.prefixes.iter().any(|p| stream.starts_with(p.as_str()))
-        })
+        allows_need(
+            self.read,
+            self.write,
+            need,
+            self.prefixes.iter().map(String::as_str),
+        )
     }
 }
 
-fn allows_need(
+fn allows_need<'p>(
     read: bool,
     write: bool,
     need: Need<'_>,
-    reaches: impl FnOnce(&str) -> bool,
+    mut prefixes: impl Iterator<Item = &'p str>,
 ) -> bool {
-    let (stream, may) = match need {
-        Need::Read(s) => (s, read),
-        Need::Write(s) => (s, write),
-        Need::Reach(s) => (s, read || write),
+    let (stream, may, list) = match need {
+        Need::Read(s) => (s, read, false),
+        Need::Write(s) => (s, write, false),
+        Need::Reach(s) => (s, read || write, false),
+        Need::List(s) => (s, read, true),
         Need::All => return false,
     };
-    may && reaches(stream) && !stream.starts_with("__") && !stream.starts_with(crate::keys::LEDGER)
+    may && prefixes.any(|p| reaches(p, stream, list))
+        && !stream.starts_with("__")
+        && !stream.starts_with(crate::keys::LEDGER)
+}
+
+/// Whether a token's or a key's `prefix` reaches `stream` (`list`: every stream whose name
+/// starts with `stream`), at a boundary: a prefix that ends in `/` or `.` (or is empty)
+/// reaches every name that starts with it; any other, `p`, reaches `p` and the names that go
+/// on from it with `/` or `.`, never `p-corp/...` (P1). A list of `p` itself would name
+/// `p-corp`: only a prefix at a boundary reaches it.
+pub fn reaches(prefix: &str, stream: &str, list: bool) -> bool {
+    let Some(rest) = stream.strip_prefix(prefix) else {
+        return false;
+    };
+    !open_prefix(prefix) || rest.starts_with(['/', '.']) || (rest.is_empty() && !list)
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -686,25 +738,31 @@ pub struct StreamConfig {
     pub copies: Option<u8>,
     /// The stream's events are context extents (`crate::extents`): each is stored as what it
     /// adds to its writer log's arena, and is rebuilt from the arena's first event on. The
-    /// node then keeps a rebuilt event's arena with it (spec/extents/ExtentsTrim.tla):
+    /// node then keeps a rebuilt event's arena with it (the ExtentsTrim model in crates/models/src/extents.rs):
     /// retention cuts a writer log only where an arena starts (`trim_arenas`), an append to
     /// a writer log gone idle is refused (`Node::class_refuses`: its writer starts a new
     /// log), and so is an event with a dedup id. Kept by age only: `retention_bytes` and
     /// `compacted` are refused with it.
     #[serde(default)]
     pub extents: bool,
-    /// A writer log of the stream leaves the node's disk for the object store
-    /// (`NodeConfig::packs`) once all of it is past `retention_ms`, and is read from there
-    /// (`crate::packs`, spec/packs/Packs.tla). Retention then drops only what is in the
-    /// store: with the store away, the stream stays on disk. A plain class's log is packed
-    /// in ranges, a pass to the age limit, since its writer goes on (#28). Needs
-    /// `retention_ms` and a store; refused with `retention_bytes` and `compacted`.
+    /// The stream stays in the object store past `retention_ms`, and is read from there: its
+    /// local retention drops only what the store holds (`tier::trim_tiered`; with the store
+    /// away, the stream stays on disk), a read below what the node holds is served from the
+    /// store (`Uploader::read_cold`), and a delete asks the store for its writers first
+    /// (the Tiered model in crates/models/src/tiered.rs). Needs `retention_ms` and
+    /// `NodeConfig::object_store`; refused with `retention_bytes` and `compacted`.
     #[serde(default)]
-    pub pack: bool,
-}
-
-fn shadow_wait_ms() -> u64 {
-    1000
+    pub tier: bool,
+    /// How long the object store keeps a `tier` stream's batches, by when each was accepted:
+    /// past it the store's chunks go, and a read from the start begins after them. None: for
+    /// good.
+    #[serde(default)]
+    pub remote_retention_ms: Option<u64>,
+    /// The stream's events are written to the node's export table as Parquet
+    /// (`NodeConfig::export`, `crate::export`), its rows removed there when it is deleted, and
+    /// (with `remote_retention_ms`) a file once its newest row is past it. Needs `export`.
+    #[serde(default)]
+    pub export: bool,
 }
 
 fn dedup_window_ms() -> Option<u64> {
@@ -764,7 +822,7 @@ fn copies() -> u8 {
     copies_of(cfg!(feature = "enterprise"))
 }
 
-/// What a Community node refuses (`enterprise` false; docs/OPEN-CORE-PLAN.md, step G): a config
+/// What a Community node refuses (`enterprise` false; the design notes, step G): a config
 /// that needs more than one node, the control plane or tenants, write caching (with one copy
 /// a power cut loses what it acknowledged: lostwrites.feature), and a data directory a cluster
 /// kept, before the node writes anything there.
@@ -779,9 +837,11 @@ pub fn edition(cfg: &NodeConfig, enterprise: bool) -> Result<()> {
         copies.map(|(k, c)| format!("streams.{k}.copies = {}", c.copies.unwrap())),
         cfg.control.then(|| "control = true".into()),
         (!cfg.tokens.is_empty()).then(|| "tokens (tenants' scoped tokens)".into()),
-        (cfg.archive.as_ref())
-            .filter(|a| !a.destinations.is_empty())
-            .map(|_| "archive.destinations (tenants' own)".into()),
+        (cfg.object_store.as_ref())
+            .filter(|o| !o.destinations.is_empty())
+            .map(|_| "object_store.destinations".into()),
+        (cfg.object_store.as_ref().and_then(|o| o.takeover_ms))
+            .map(|_| "object_store.takeover_ms".into()),
         (cfg.flush_delay_ms > 0).then(|| {
             format!(
                 "flush_delay_ms = {} (write caching rests on replicas)",
@@ -805,7 +865,7 @@ pub fn edition(cfg: &NodeConfig, enterprise: bool) -> Result<()> {
 }
 
 /// `init`'s directory, owner-only (0700) whatever the umask, and made so again on a rerun:
-/// the files in it hold the cluster's token (precog#206).
+/// the files in it hold the cluster's token.
 pub fn private_dir(dir: &std::path::Path) -> Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new()
@@ -818,7 +878,7 @@ pub fn private_dir(dir: &std::path::Path) -> Result<()> {
 
 /// A file that holds a token, owner-only (0600) from its creation, whatever the umask: written
 /// beside its name and put in place, so a file or a link already there is replaced, never
-/// written through or left with its own mode (precog#206).
+/// written through or left with its own mode.
 pub fn private_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -834,7 +894,7 @@ pub fn private_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// What a Community `precog-node` refuses on its command line, before it writes (step G):
+/// What a Community `fiber-node` refuses on its command line, before it writes (step G):
 /// `init --nodes` for more than one node, and `restore --tenant`, a tenants' feature.
 pub fn edition_command(nodes: u32, tenant: bool, enterprise: bool) -> Result<()> {
     let what = match () {
@@ -846,7 +906,7 @@ pub fn edition_command(nodes: u32, tenant: bool, enterprise: bool) -> Result<()>
     bail!("{what} needs the Enterprise edition: a Community node runs alone with one copy")
 }
 
-/// What a Community node refuses to serve (`enterprise` false; docs/OPEN-CORE-PLAN.md, step G):
+/// What a Community node refuses to serve (`enterprise` false; the design notes, step G):
 /// a request only a cluster or its tenants make, answered by saying so. A request of the frame
 /// `kind`, or the control request `c` once it is parsed. (`Scope` is answered: no key is taken,
 /// which a gateway tells its client as a bad key.)
@@ -871,6 +931,14 @@ pub enum Edition {
 /// sequence, and the batches held that came before their predecessor (`LocalNode::in_log_order`).
 type Live = (u64, HashMap<LogId, u64>, HashMap<LogId, BTreeMap<u64, u64>>);
 
+/// An owned stream's runs as its owner last wrote with them, and what it said was acknowledged
+/// of them (`LocalNode::committed`).
+type Committed = (Vec<(u64, u64)>, u64);
+
+/// How far a live feed sent each owner log it reads (`LocalNode::owner_due`): an owned stream's
+/// batches go by sequence as far as they are read, not in the node's log order.
+type Gate = HashMap<LogId, u64>;
+
 /// What one read of a live feed did (`LocalNode::feed_read`).
 enum Read {
     /// It sent batches.
@@ -886,7 +954,9 @@ enum Read {
 /// The edition each frame kind needs: only a peer sends a replicate or a control plane message.
 pub fn kind_edition(k: Kind) -> Edition {
     match k {
-        Kind::Replicate | Kind::ReplicateMany => Edition::Enterprise("a peer's replicate"),
+        Kind::Replicate | Kind::ReplicateMany | Kind::ReplicateTimed => {
+            Edition::Enterprise("a peer's replicate")
+        }
         Kind::Raft => Edition::Enterprise("a message of the control plane"),
         Kind::Hello
         | Kind::Append
@@ -895,11 +965,11 @@ pub fn kind_edition(k: Kind) -> Edition {
         | Kind::ControlResp
         | Kind::Error
         | Kind::Batches
+        | Kind::TimedBatches
         | Kind::Subscribe
         | Kind::SubscribeMany
         | Kind::AppendMany
-        | Kind::Shadow
-        | Kind::Want
+        | Kind::HashOnly
         | Kind::Push => Edition::Community,
     }
 }
@@ -917,7 +987,7 @@ pub fn control_edition(c: &Control) -> Edition {
             Edition::Enterprise("the cluster's placement")
         }
         Control::Admit { .. } => Edition::Enterprise("a tenant's rate across the cluster"),
-        // (one node is a majority of 1: docs/OWNED-AND-FORKS.md, decision 4)
+        // (one node is a majority of 1: the design notes, decision 4)
         Control::Promise { .. }
         | Control::Own { .. }
         | Control::Owned { .. }
@@ -931,20 +1001,31 @@ pub fn control_edition(c: &Control) -> Edition {
         | Control::Commit { .. }
         | Control::Position { .. }
         | Control::Latest { .. }
-        | Control::ReadEvent { .. }
         | Control::Delete { .. }
+        | Control::DeleteOwned { .. }
         | Control::Floor { .. }
         | Control::Streams { .. }
         | Control::Stored { .. }
         | Control::Scope { .. }
+        | Control::ScopeOf { .. }
         | Control::Nodes { .. }
         // (a node alone finds what does not read; it has no peer to restore from, and says so)
         | Control::Scrub => Edition::Community,
     }
 }
 
-/// The streams `Node::adopt_listed` remembers at most.
-pub const LISTED_MAX: usize = 1 << 16;
+/// `resp` for a connection whose hello says no protocol with times (`timed` false, an earlier change's
+/// review): a `TimedBatches` answer without its times, as a plain read's `Batches`; one whose
+/// times do not read is an error on its request, never sent on as it is.
+fn untimed_answer(resp: Frame, timed: bool) -> Frame {
+    if timed || resp.kind != Kind::TimedBatches {
+        return resp;
+    }
+    match decode_timed_batches(resp.body) {
+        Ok((_, batches)) => Frame::new(Kind::Batches, resp.req_id, batches),
+        Err(e) => Frame::new(Kind::Error, resp.req_id, Bytes::from(e.to_string())),
+    }
+}
 
 fn rpc_ms() -> u64 {
     1000
@@ -977,10 +1058,10 @@ pub struct StreamCounts {
     pub read_bytes: u64,
 }
 
-/// An append's answer, as `precog_append_seconds` labels it.
+/// An append's answer, as `fiber_append_seconds` labels it.
 const OUTCOMES: [&str; 4] = ["ok", "duplicate", "rejected", "error"];
 
-/// Requests by kind and outcome (`precog_requests_total`).
+/// Requests by kind and outcome (`fiber_requests_total`).
 const KINDS: [&str; 8] = [
     "hello",
     "append",
@@ -989,7 +1070,8 @@ const KINDS: [&str; 8] = [
     "commit",
     "control",
     "subscribe",
-    "shadow",
+    // (an old A/B standby's frame, refused: its own label, not control's errors)
+    "hash_only",
 ];
 
 const RESULTS: [&str; 4] = ["ok", "error", "forbidden", "unauthenticated"];
@@ -1089,7 +1171,16 @@ pub mod ext {
             bytes: u64,
         ) -> BoxFuture<'static, Option<u64>>;
         /// A peer's copy of a batch (`Node::replicate`).
-        fn replicate(self: Arc<Self>, batch: Bytes, fenced: bool) -> BoxFuture<'static, Ack>;
+        /// `from`: the peer that sent it, and the incarnation its link's hello said.
+        /// `accept`: when its origin accepted it (`Kind::ReplicateTimed`), else None (a peer of a
+        /// version before it: it is accepted now, here).
+        fn replicate(
+            self: Arc<Self>,
+            batch: Bytes,
+            fenced: bool,
+            from: (u32, u64),
+            accept: Option<u64>,
+        ) -> BoxFuture<'static, Ack>;
         /// A message of the control plane's log, from peer `from` (authenticated).
         fn raft(self: Arc<Self>, from: u32, body: Bytes) -> BoxFuture<'static, Result<Bytes>>;
         /// A request of the Enterprise edition, and those a cluster answers its own way.
@@ -1102,10 +1193,6 @@ pub mod ext {
         fn restore(self: Arc<Self>, id: BatchId, lsn: u64) -> BoxFuture<'static, Result<()>>;
         /// A batch was logged in place of another (the archive takes note).
         fn replaced(&self, log: &LogId, first_seq: u64);
-        /// Before the node's listeners: the control plane and the archive's passes.
-        fn listen(self: Arc<Self>) -> BoxFuture<'static, Result<()>>;
-        /// The node stops in place.
-        fn shutdown(self: Arc<Self>) -> BoxFuture<'static, ()>;
         /// The cluster's own series of `/metrics`, and its peers'.
         fn metrics(&self, out: &mut String);
         fn peer_metrics(&self, out: &mut String);
@@ -1186,16 +1273,11 @@ pub struct LocalNode {
     pub cfg: NodeConfig,
     /// (shared with the blocking thread a checkpoint commits on)
     pub store: Arc<Store>,
-    /// The object store of the `pack` classes (`NodeConfig::packs`).
-    pub packs: Option<crate::packs::Packs>,
-    /// Deleted streams whose objects this node has yet to remove from the store, each with
-    /// the epoch it is deleted below (spec/packs/Packs.tla, Apply): a retention pass removes
-    /// them, and one that fails is tried again by the next. The delete's floor hides the
-    /// objects from readers meanwhile.
-    pub unpacked: parking_lot::Mutex<BTreeMap<String, Unpacked>>,
-    /// Streams of a pack class whose objects this node asked the store for since it started
-    /// (`adopt_listed`): a read that finds nothing asks once.
-    pub listed: parking_lot::Mutex<HashSet<String>>,
+    /// The object store a node alone puts its log in (`NodeConfig::object_store`).
+    pub uploader: Option<crate::tier::Uploader>,
+    /// The export of a node alone (`NodeConfig::export`).
+    #[cfg(feature = "export")]
+    pub exporter: Option<crate::export::Exporter>,
     /// Per client token: the unscoped one, then the scoped ones as the config lists them.
     pub traffic: Vec<Traffic>,
     /// Batches a stream's own retention forgot, by its config key (its name, or its class).
@@ -1223,7 +1305,7 @@ pub struct LocalNode {
     /// claimed them (the log commits in order and fences on any write error).
     pub dedup: parking_lot::Mutex<Option<Streams>>,
     pub dedup_dropped: AtomicU64,
-    /// Each log held at a gap, and when this node first saw it so (`precog_logs_held_at_gap`).
+    /// Each log held at a gap, and when this node first saw it so (`fiber_logs_held_at_gap`).
     gaps: parking_lot::Mutex<HashMap<LogId, u64>>,
     /// Records the dedup window's rebuild at this start could not read (and skipped).
     pub dedup_rebuild_unread: u64,
@@ -1265,7 +1347,7 @@ pub struct LocalNode {
     pub doom_pass: AtomicU64,
     pub free_seen: AtomicU64,
     /// What the rewrite for a delete would copy, while it waits for room on the volume (0:
-    /// it does not wait): `precog_deleted_rewrite_waiting_bytes`.
+    /// it does not wait): `fiber_deleted_rewrite_waiting_bytes`.
     pub rewrite_waits: AtomicU64,
     /// This boot, for peers following its log (`Control::Inventory`; `Store::boot`).
     pub incarnation: u64,
@@ -1276,9 +1358,9 @@ pub struct LocalNode {
     pub append_seconds: [Histogram; 4],
     pub per_stream: parking_lot::Mutex<HashMap<String, StreamCounts>>,
     pub requests: [[AtomicU64; RESULTS.len()]; KINDS.len()],
-    /// `Kind::ReplicateMany` frames taken from peers (`precog_replicate_frames_total`).
+    /// `Kind::ReplicateMany` frames taken from peers (`fiber_replicate_frames_total`).
     pub replicate_frames: AtomicU64,
-    /// `Kind::AppendMany` frames taken from clients (`precog_append_frames_total`).
+    /// `Kind::AppendMany` frames taken from clients (`fiber_append_frames_total`).
     pub append_frames: AtomicU64,
     /// Open connections: clients', peers'.
     pub connections: [AtomicU64; 2],
@@ -1288,10 +1370,14 @@ pub struct LocalNode {
     /// Whether the node serves the Enterprise edition's requests (`edition_serves`).
     pub enterprise: bool,
     /// The node's copies of its owned streams (`owned`), and how far it last found each held
-    /// its log (`held_copy`). ponytail: an entry a stream owned since the node started; drop
+    /// its log (`held_copy`). Limitation: an entry a stream owned since the node started; drop
     /// a stream's when it leaves RAM if many owned streams go idle.
-    pub owned: crate::owned::Copies,
+    pub owned: Arc<crate::owned::Copies>,
     held: parking_lot::Mutex<HashMap<String, (crate::owned::Copy, u64)>>,
+    /// Per owned stream, the log its owner last wrote with and what it said was acknowledged
+    /// of it (`Control::Own`'s `acked`): readers read that far (F1-1, `owner_end`). The newest
+    /// mark, in RAM; the copy's record has it as of the owner's last tell (`mark_of`).
+    committed: parking_lot::Mutex<HashMap<String, Committed>>,
 }
 
 impl LocalNode {
@@ -1325,10 +1411,30 @@ const RELIEF_MS: u64 = 100;
 /// calling thread, in no virtual time: else when its answer lands among the simulation's
 /// steps is the machine's timing, and a seed would not replay.
 pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
-    #[cfg(feature = "sim")]
+    // (and under shuttle's schedules, `wal::model_shuttle`, which have no runtime to spawn on)
+    #[cfg(any(feature = "sim", all(test, shuttle)))]
     return Ok(f());
-    #[cfg(not(feature = "sim"))]
+    #[cfg(not(any(feature = "sim", all(test, shuttle))))]
     Ok(tokio::task::spawn_blocking(f).await?)
+}
+
+/// Whether the store holds sequence number `k` of owned stream `stream`'s owner log `log`
+/// (its runs) as its retention left it, and if so its retention keeps the stream from `k`
+/// from now on (`Store::pin`: the look and the pin one step against a trim). A node that never
+/// held it says no, and hears of the checkpoint with an owner's request once it does.
+/// (`log` is one `Copy::accept` took: its first run starts at 0, so one holds `k`.)
+fn pin(store: &Store, stream: &str, log: &[(u64, u64)], k: u64) -> bool {
+    log.iter()
+        .rev()
+        .find(|r| r.1 <= k)
+        .is_some_and(|&(epoch, _)| {
+            let log = LogId {
+                stream: stream.into(),
+                writer: OWNER.into(),
+                epoch,
+            };
+            store.pin(&log, k)
+        })
 }
 
 /// How long the node waits before it next looks at what its streams in RAM cost, in ms, after
@@ -1383,15 +1489,15 @@ impl Drop for Stopping {
 /// How long a node's start waits for another to let go of its data directory's log.
 const WAL_PATIENCE: Duration = Duration::from_secs(10);
 
-/// The node's WAL, once its log's directory is the node's alone (`precog_storage::LOCK`). A
+/// The node's WAL, once its log's directory is the node's alone (`fiber_storage::LOCK`). A
 /// node opened again in one process waits up to `patience` for the one before to let go (its
 /// WAL thread ends after the node is dropped), as for the control plane's log
 /// (`consensus::hold`); a second process given the same data directory then refuses to start.
-pub async fn open_wal(cfg: precog_storage::Config, patience: Duration) -> Result<Wal> {
+pub async fn open_wal(cfg: fiber_storage::Config, patience: Duration) -> Result<Wal> {
     let until = crate::clock::tokio_now() + patience;
     loop {
         match Wal::open(cfg.clone()) {
-            Err(e) if matches!(e.downcast_ref(), Some(precog_storage::Error::Locked(_))) => {
+            Err(e) if matches!(e.downcast_ref(), Some(fiber_storage::Error::Locked(_))) => {
                 if crate::clock::tokio_now() >= until {
                     bail!("another node holds this data directory: {e:#}");
                 }
@@ -1435,6 +1541,7 @@ pub fn answer_bound(c: &Control) -> usize {
         // a line each
         Control::Commit { .. }
         | Control::Delete { .. }
+        | Control::DeleteOwned { .. }
         | Control::Floor { .. }
         | Control::Repair => 0,
         _ => MAX_FRAME_BYTES,
@@ -1444,57 +1551,12 @@ pub fn answer_bound(c: &Control) -> usize {
 /// Applies a stream's own retention now: how many batches it forgot.
 fn trim(store: &Store, stream: &str, c: &StreamConfig, now: u64) -> usize {
     match (c.extents, c.retention_ms) {
-        // (spec/packs/Packs.tla, Confirm: only what an object in the store holds)
-        (_, Some(age)) if c.pack => crate::packs::Packs::trim(store, stream, age, now),
+        // (only what the store holds: the Tiered model's `tier_gate`)
+        (_, Some(age)) if c.tier => crate::tier::trim_tiered(store, stream, age, now),
         (false, _) => store.trim_stream(stream, c.retention_bytes, c.retention_ms, now),
-        (true, Some(age)) => trim_arenas(store, stream, age, now),
-        (true, None) => 0,
+        // (none without `agents`: `open_with` refuses the class)
+        (true, _) => 0,
     }
-}
-
-/// Retention on an extents stream (spec/extents/ExtentsTrim.tla, WholeArenas): what is past
-/// the age limit goes, but of a writer log nothing from the arena start of the first event
-/// the limit keeps, since that event and those after it are rebuilt from there. An event is
-/// so kept for up to one arena longer than the limit, and never left without its bytes.
-///
-/// The first batch each log keeps is read to see where its arena starts (one batch a log, and
-/// only when something is due). A log whose first kept batch does not say (it holds only the
-/// middle of an event larger than a batch) is not trimmed this time. ponytail: the batches go
-/// oldest first across the stream's logs, so one log's arena that is not yet whole holds
-/// back the younger batches of the stream's other logs; a cut per log if streams of many
-/// writers are kept by age.
-fn trim_arenas(store: &Store, stream: &str, age: u64, now: u64) -> usize {
-    if !store.due(stream, age, now) {
-        return 0;
-    }
-    // the stream's logs: all of one with nothing to keep goes; one that appears meanwhile
-    // (not in this list) is not touched
-    let mut below: BTreeMap<LogId, u64> = (store.frontiers(Some(stream)).into_iter())
-        .map(|f| (f.log, u64::MAX))
-        .collect();
-    for (log, first) in store.cursor_at(stream, now.saturating_sub(age)) {
-        // (a log with nothing at or after that time stands at its end)
-        if first >= store.frontier(&log).high {
-            continue;
-        }
-        let id = BatchId {
-            log: log.clone(),
-            first_seq: first,
-        };
-        let start = store.get(&id).and_then(|b| {
-            let mut starts = b.events().map(|e| crate::extents::arena_start(&e));
-            starts.find_map(|s| s.transpose()).and_then(|s| s.ok())
-        });
-        below.insert(log, start.unwrap_or(0));
-    }
-    store.trim_stream_below(stream, age, now, &below)
-}
-
-/// How long before its age limit a writer log of an extents stream is closed to appends
-/// (spec/extents/ExtentsTrim.tla, Slack): more than two nodes' views of what has expired can
-/// differ (a pass each, and their clocks), and at most half the limit.
-fn idle_slack_ms(age: u64, pass_ms: u64) -> u64 {
-    (2 * pass_ms + 10_000).min(age / 2)
 }
 
 /// Refuses a cursor from the wire that names more writer logs than `MAX_CURSOR_LOGS`.
@@ -1513,6 +1575,11 @@ fn cursor_fits(cursor: &[(String, u64, u64)]) -> Result<()> {
 /// so, down the stack: a device on several (RAID, an LVM volume over disks) writes to each.
 /// A file system on no block device (tmpfs, overlay, btrfs' anonymous ids) is not, nor is a
 /// device whose `slaves` do not read.
+///
+/// Best effort: the `CRYPT-` uuid is what cryptsetup names its devices, not the device's
+/// target, which sysfs does not show (`dmsetup table` reads it, as root): `dmsetup create
+/// --uuid CRYPT-x` over a plain disk passes. It guards against a node started on the wrong
+/// volume, not against whoever is root on the machine.
 pub fn encrypted_volume(sys: &std::path::Path, path: &std::path::Path) -> Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let dev = std::fs::metadata(path)?.dev();
@@ -1526,7 +1593,7 @@ pub fn encrypted_volume(sys: &std::path::Path, path: &std::path::Path) -> Result
 /// `encrypted_volume` for the device at `dir`, `depth` layers down (8 at most).
 fn crypt_below(dir: &std::path::Path, depth: u32) -> bool {
     let uuid = std::fs::read_to_string(dir.join("dm/uuid")).unwrap_or_default();
-    // every device below, each with dm-crypt on every path down (precog#206: one plain disk of
+    // every device below, each with dm-crypt on every path down (one plain disk of
     // an aggregate is tenants' bytes in the clear); none, or one that does not read, is not
     let below = || {
         let slaves =
@@ -1542,6 +1609,18 @@ const LIST_MAX: u32 = 1000;
 /// Most bytes the cleaner copies forward in one group (one write to the log, as a client group).
 const COPY_CHUNK: u64 = 4 << 20;
 
+/// Largest copy-forward group for `cfg`: under write caching, capped to `flush_bytes` (floored
+/// at 64 KiB) so a single copy group does not cross `2 * flush_bytes` and force a synchronous
+/// `fdatasync` under the WAL lock (an earlier change).
+fn copy_limit_for(cfg: &NodeConfig) -> u64 {
+    let cap = if cfg.flush_delay_ms > 0 {
+        COPY_CHUNK.min(cfg.flush_bytes.max(64 << 10))
+    } else {
+        COPY_CHUNK
+    };
+    cap.min(cfg.segment_size - fiber_storage::SEG_HEADER)
+}
+
 /// What copying `cost` bytes of records in groups of at most `limit` adds to the log at most: a
 /// new segment's header for each group (`groups`: any two groups in a row hold more than
 /// `limit`).
@@ -1549,7 +1628,7 @@ fn copy_bytes(cost: u64, limit: u64) -> u64 {
     if cost == 0 {
         return 0;
     }
-    cost + precog_storage::SEG_HEADER * (2 * cost / limit + 1)
+    cost + fiber_storage::SEG_HEADER * (2 * cost / limit + 1)
 }
 
 /// The most credit to copy a node holds (`Node::copy_room`): its cap's worth, and a segment
@@ -1609,7 +1688,7 @@ pub type Order = (u64, String, u64, u64);
 
 /// A compacted stream: key -> (its newest event's place in read order, LSN here, payload).
 /// The newest is the last in read order, not the last logged here: replication and repair bring
-/// batches to each node in its own order, and every node must pick the same value (spec/consumers).
+/// batches to each node in its own order, and every node must pick the same value (crates/models/src/consumers.rs).
 pub type Compacted = BTreeMap<Vec<u8>, (Order, u64, Bytes)>;
 
 const SNAP_MAGIC: &[u8; 4] = b"PCS2";
@@ -1646,7 +1725,7 @@ pub fn decode_snapshot(b: &[u8]) -> Result<Compacted> {
         return Err(fail());
     }
     if body.get(..4) == Some(&b"PCS1"[..]) {
-        // (written before read-order compaction, #22, by no release kept since)
+        // (written before read-order compaction, an earlier change, by no release kept since)
         bail!("a compacted-stream snapshot of format 1 (PCS1): this node reads format 2 (PCS2)");
     }
     if body.get(..4) != Some(&SNAP_MAGIC[..]) {
@@ -1740,6 +1819,16 @@ fn apply_compacted(m: &mut Compacted, batch: &Batch, lsn: u64) {
 /// choice (the SDK's is its clock in nanoseconds; a counter is as good), and a floor at this
 /// node's clock would refuse every writer with lower epochs, and every new one for as long as
 /// this node's clock is ahead of theirs.
+/// A delete by the owner of `owner` (`Control::DeleteOwned`) against the owner `fences` the
+/// stream's nodes promised: refused (`Refused::Fenced`, the newest) if one is newer.
+pub fn fenced(owner: Option<u64>, fences: &[u64]) -> Result<()> {
+    let newest = fences.iter().copied().max().unwrap_or(0);
+    match owner {
+        Some(e) if newest > e => Err(crate::proto::Refused::Fenced(newest).into()),
+        _ => Ok(()),
+    }
+}
+
 fn delete_floor(held: u64, epochs: &[u64]) -> Result<u64> {
     let top = epochs.iter().copied().max();
     anyhow::ensure!(
@@ -1747,21 +1836,6 @@ fn delete_floor(held: u64, epochs: &[u64]) -> Result<u64> {
         "a writer log with the last epoch cannot be deleted"
     );
     Ok(top.map_or(0, |e| e + 1).max(held))
-}
-
-/// A deleted stream whose pack objects this node has yet to remove: the epoch it is deleted
-/// below, and when the oldest delete of it not yet followed was made (ms).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Unpacked {
-    epoch: u64,
-    at: Option<u64>,
-}
-
-impl Unpacked {
-    fn add(&mut self, epoch: u64, at: u64) {
-        self.at = Some(self.at.map_or(at, |t| t.min(at)));
-        self.epoch = self.epoch.max(epoch);
-    }
 }
 
 /// The clock in nanoseconds: the epoch of the node's own writer logs.
@@ -1797,14 +1871,13 @@ pub enum Ident {
     Scoped(usize),
     /// The holder of a tenant's key (`control`): what it may do is asked at every request.
     Key(Presented),
-    Peer(u32),
+    /// A peer node: its id, and the incarnation its hello said (0: none, a node before it).
+    Peer(u32, u64),
 }
 
 /// Whether a key of this scope may do what the request needs: as a token of its prefix may.
 pub fn key_allows(s: &Scope, need: Need<'_>) -> bool {
-    allows_need(s.read, s.write, need, |stream| {
-        stream.starts_with(&s.prefix)
-    })
+    allows_need(s.read, s.write, need, std::iter::once(s.prefix.as_str()))
 }
 
 /// Returns when a live feed with nothing to push asks for its key again
@@ -1824,6 +1897,9 @@ pub enum Need<'a> {
     Write(&'a str),
     /// To read the stream or to write to it: where the stream is (`Control::Nodes`).
     Reach(&'a str),
+    /// To read every stream whose name starts with this: a list of them (`Control::Streams`,
+    /// `Control::Stored`).
+    List(&'a str),
     /// Not about one stream: no scoped token has it.
     All,
 }
@@ -1842,7 +1918,7 @@ pub struct TlsConfig {
 
 /// Why a client's batch must not be acknowledged, with its identity, or `None`: a peer's was
 /// checked where a client sent it, and one that does not parse is refused where it is parsed
-/// (precog#206).
+///.
 /// - Under the last epoch (`u64::MAX`, finding 10): no delete could reach its log, since a
 ///   delete's floor is an epoch above the writer's.
 /// - Naming a CRC other than its own as its identity (finding 11): every node would take it
@@ -1851,10 +1927,10 @@ pub struct TlsConfig {
 /// - A compressed block that does not decompress to its length (finding 12): parsing does not
 ///   look, and one stored would be acknowledged and never read.
 ///
-/// ponytail: a client's compressed batch is decompressed once more here; a check in
+/// Limitation: a client's compressed batch is decompressed once more here; a check in
 /// `Batch::parse` if the copy shows in the perf gate.
 pub fn client_refuses(ident: Ident, batch: &Bytes) -> Option<(u32, &'static str)> {
-    if matches!(ident, Ident::Peer(_)) {
+    if matches!(ident, Ident::Peer(..)) {
         return None;
     }
     let b = Batch::parse(batch.clone()).ok()?;
@@ -1870,13 +1946,28 @@ pub fn client_refuses(ident: Ident, batch: &Bytes) -> Option<(u32, &'static str)
     Some((b.ident, why))
 }
 
+/// What a client's append frame decompresses to on its way in (`client_refuses`): the raw
+/// lengths of its compressed batches, from their headers. 0 for a peer's (not decompressed)
+/// and for any other frame.
+fn decompressed_bytes(f: &Frame, ident: Ident) -> usize {
+    let raw = |append: &[u8]| append.get(1..).map_or(0, Batch::raw_len_of);
+    match (f.kind, ident) {
+        (_, Ident::Peer(..)) => 0,
+        (Kind::Append, _) => raw(&f.body),
+        (Kind::AppendMany, _) => {
+            decode_append_many(f.body.clone()).map_or(0, |a| a.iter().map(|a| raw(a)).sum())
+        }
+        _ => 0,
+    }
+}
+
 /// How long a failed accept waits before the next.
 pub const ACCEPT_PAUSE: Duration = Duration::from_millis(50);
 
 /// What `accept` gives once it succeeds, with `ACCEPT_PAUSE` after each failure: out of
 /// descriptors an accept fails at once each time, and a loop without a pause would take a
 /// core while nothing can be accepted; a loop that ended at a failure listened no more
-/// (precog#206: the node's metrics port did).
+/// (the node's metrics port did).
 pub async fn retried<T, F: std::future::Future<Output = std::io::Result<T>>>(
     mut accept: impl FnMut() -> F,
 ) -> T {
@@ -1897,7 +1988,7 @@ const METRICS_CONNS: usize = 64;
 /// its nodes hold): a commit is durable, replicated and kept in RAM on every node, and one a
 /// token that may only read makes holds no more than the stream's writers put there. A node
 /// checks a scoped token's and a key's commits by it, and the frames gateway its tenants'
-/// (precog#206: the gateway sends them under the nodes' own token).
+/// (the gateway sends them under the nodes' own token).
 pub fn names_its_writers(
     stream: &str,
     cursor: &[(String, u64, u64)],
@@ -1923,15 +2014,17 @@ pub fn need(c: &Control) -> Need<'_> {
         | Control::Position { stream, .. }
         | Control::Floor { stream }
         | Control::Latest { stream } => Need::Read(stream),
-        Control::FetchLog { log, .. } | Control::ReadEvent { log, .. } => Need::Read(&log.stream),
+        // (an owner log by its sequence is an owner's read, and a peer's: past what readers read)
+        Control::FetchLog { log, .. } if log.writer == OWNER => Need::Write(&log.stream),
+        Control::FetchLog { log, .. } => Need::Read(&log.stream),
         Control::Delete { stream }
+        | Control::DeleteOwned { stream, .. }
         | Control::Promise { stream, .. }
         | Control::Own { stream, .. } => Need::Write(stream),
         Control::Owned { stream } => Need::Read(stream),
         Control::Nodes { stream } => Need::Reach(stream),
-        // a name under the prefix starts with it: a token that reads every stream the prefix
-        // can name reads the list
-        Control::Streams { prefix, .. } | Control::Stored { prefix } => Need::Read(prefix),
+        // a token that reads every stream the prefix can name reads the list
+        Control::Streams { prefix, .. } | Control::Stored { prefix } => Need::List(prefix),
         Control::Status
         | Control::Repair
         | Control::Scrub
@@ -1942,6 +2035,7 @@ pub fn need(c: &Control) -> Need<'_> {
         | Control::Tenant { .. }
         | Control::Tenants
         | Control::Scope { .. }
+        | Control::ScopeOf { .. }
         | Control::Admit { .. }
         | Control::Lacks { .. } => Need::All,
     }
@@ -1957,9 +2051,10 @@ fn on_its_nodes(c: &Control) -> Option<&str> {
         | Control::CursorAt { stream, .. }
         | Control::Latest { stream }
         | Control::Delete { stream }
+        | Control::DeleteOwned { stream, .. }
         | Control::Floor { stream } => Some(stream),
-        Control::FetchLog { log, .. } | Control::ReadEvent { log, .. } => Some(&log.stream),
-        // (what this node holds and fences, whatever its list says: CursorBound.tla, Ask)
+        Control::FetchLog { log, .. } => Some(&log.stream),
+        // (what this node holds and fences, whatever its list says: the CursorBound model, Ask)
         Control::Ends { .. }
         | Control::Commit { .. }
         | Control::Position { .. }
@@ -1973,6 +2068,7 @@ fn on_its_nodes(c: &Control) -> Option<&str> {
         | Control::Tenant { .. }
         | Control::Tenants
         | Control::Scope { .. }
+        | Control::ScopeOf { .. }
         | Control::Admit { .. }
         | Control::Status
         | Control::Repair
@@ -2064,16 +2160,11 @@ impl Recovering {
 
 impl LocalNode {
     /// One node on its own (the Community binary) and its listeners: the metrics port
-    /// answers from before the recovery, as `precog-cluster`'s `Node::start` (docs/ARCHITECTURE.md,
+    /// answers from before the recovery, as `fiber-cluster`'s `Node::start` (docs/ARCHITECTURE.md,
     /// "Recovery"). It takes the Community edition's config whatever this build's features: a
-    /// workspace build unifies precog-cluster's `enterprise` into this crate, and a node with
-    /// no cluster must still refuse what only a cluster keeps (`edition`), and the archive,
-    /// which is precog-cluster's.
+    /// workspace build unifies fiber-cluster's `enterprise` into this crate, and a node with
+    /// no cluster must still refuse what only a cluster keeps (`edition`).
     pub async fn start(cfg: NodeConfig) -> Result<Arc<LocalNode>> {
-        anyhow::ensure!(
-            cfg.archive.is_none(),
-            "archive needs the Enterprise edition: a Community node keeps no off-site archive yet"
-        );
         edition(&cfg, false)?;
         let rec = Arc::<Recovery>::default();
         let early = match cfg.listen_metrics {
@@ -2122,12 +2213,30 @@ impl LocalNode {
 
     /// The local node of `Node::open_with`: `enterprise`, whether this build takes the
     /// Enterprise edition's config (`edition`).
+    /// A directory a restore did not finish is refused, by either edition's node: it holds
+    /// part of a backup (fiber-models `restore`, rules `refuse`, `refuse_enterprise`).
     pub async fn open_with(
         cfg: NodeConfig,
         rec: Arc<Recovery>,
         enterprise: bool,
     ) -> Result<Arc<LocalNode>> {
         edition(&cfg, enterprise)?;
+        crate::backup::unfinished(&cfg.data_dir)?;
+        Self::open_any(cfg, rec, enterprise).await
+    }
+
+    /// A Community node of a directory a restore may have marked, for the restore alone
+    /// (`backup::restore`: it goes on with what a killed one took).
+    pub async fn open_restoring(cfg: NodeConfig) -> Result<Arc<LocalNode>> {
+        edition(&cfg, false)?;
+        Self::open_any(cfg, Arc::default(), false).await
+    }
+
+    async fn open_any(
+        cfg: NodeConfig,
+        rec: Arc<Recovery>,
+        enterprise: bool,
+    ) -> Result<Arc<LocalNode>> {
         anyhow::ensure!(cfg.id < 32, "node id must be < 32");
         anyhow::ensure!(cfg.peers.len() <= 31, "too many peers");
         anyhow::ensure!(
@@ -2153,23 +2262,28 @@ impl LocalNode {
         if let Some((k, _)) = (cfg.streams.iter()).find(|(k, c)| k.ends_with('*') && c.compacted) {
             bail!("stream class {k:?} cannot be compacted: name each compacted stream");
         }
-        if let Some((k, _)) = (cfg.streams.iter())
-            .find(|(_, c)| c.extents && (c.compacted || c.retention_bytes.is_some()))
-        {
-            bail!("extents stream {k:?} is kept by age: not compacted, and no retention_bytes");
+        // (a node without `agents`: the design notes §4.3)
+        if let Some((k, _)) = cfg.streams.iter().find(|(_, c)| c.extents) {
+            bail!("stream class {k:?}: extents is not in this build");
         }
-        // (a byte cap or compaction would drop what is not packed yet)
+        // (a byte cap or compaction would drop what the store does not hold yet)
+        let store = cfg.object_store.is_some();
         if let Some((k, _)) = (cfg.streams.iter()).find(|(_, c)| {
-            c.pack
+            c.tier
                 && !(c.retention_ms.is_some()
                     && c.retention_bytes.is_none()
                     && !c.compacted
-                    && cfg.packs.is_some())
+                    && store)
         }) {
             bail!(
-                "stream {k:?} packs: that takes retention_ms and the node's packs store, and \
+                "stream {k:?} tier: that takes retention_ms and the node's object_store, and \
                  no retention_bytes or compacted"
             );
+        }
+        if let Some((k, _)) =
+            (cfg.streams.iter()).find(|(_, c)| c.remote_retention_ms.is_some() && !c.tier)
+        {
+            bail!("stream {k:?}: remote_retention_ms takes tier");
         }
         anyhow::ensure!(
             cfg.replace_after_ms.is_none() || cfg.control,
@@ -2185,17 +2299,34 @@ impl LocalNode {
                  and rpc_timeout_ms), or a node is replaced for missing fewer probes"
             );
         }
-        // the node's age limit drops a segment whole, packed or not; its byte cap never
-        // cuts a pack class's stream (`fit`)
+        // the node's age limit drops a segment whole, held by the store or not; its byte cap
+        // never cuts a tier class's stream (`fit`)
         anyhow::ensure!(
-            cfg.packs.is_none() || cfg.retention_ms.is_none(),
-            "packs and the node's retention_ms: the age limit would drop what is not packed yet"
+            cfg.object_store.is_none()
+                || cfg.retention_ms.is_none()
+                || !cfg.streams.values().any(|c| c.tier),
+            "object_store and the node's retention_ms with a tier class: the age limit would \
+             drop what the store does not hold yet"
         );
-        let packs = cfg.packs.as_ref().map(crate::packs::Packs::open);
-        let packs = packs.transpose()?;
+        let uploader = cfg.object_store.as_ref().map(crate::tier::Uploader::open);
+        let uploader = uploader.transpose()?;
+        #[cfg(feature = "export")]
+        let exporter = (cfg.export.as_ref().map(crate::export::Exporter::open)).transpose()?;
+        #[cfg(not(feature = "export"))]
+        let exporter: Option<()> = None;
+        if let Some((k, _)) = cfg
+            .streams
+            .iter()
+            .find(|(_, c)| c.export && exporter.is_none())
+        {
+            bail!("stream {k:?} export: that takes the node's export");
+        }
+        // (the gateway stores the spans encoded, as every event it writes: a class read as
+        // stored would export their bytes, every column null)
         if let Some(w) = cfg.retained_share_warning() {
             tracing::warn!("{w}");
         }
+        let _ = cfg.spare_fill_warning().inspect(|w| tracing::warn!("{w}"));
         if let Some(r) = cfg.copy_ratio.filter(|r| !r.is_finite() || *r < 0.0) {
             bail!("copy_ratio is {r}: a number of bytes copied for each taken in, 0 or more");
         }
@@ -2277,7 +2408,7 @@ impl LocalNode {
         .map_err(anyhow::Error::msg)?;
         let rebuilt = db.checkpoint().map_err(anyhow::Error::msg)?.is_none();
         let store = Arc::new(Store::open_with(wal.reader.clone(), db, &rec)?);
-        // the streams' retention floors of a node before the streams database (#29): no release
+        // the streams' retention floors of a node before the streams database: no release
         // kept since writes the file, and a rebuild without it would bring back what they forgot
         let p = cfg.data_dir.join("floors");
         if rebuilt && p.exists() {
@@ -2321,7 +2452,7 @@ impl LocalNode {
             // a dormant stream's floor is in its summary: read once a stream, not once a batch
             let mut floors: HashMap<String, u64> = HashMap::new();
             // (`retains` wakes each stream the window names: they leave RAM as a pass's do,
-            // `relieve_in_pass`, or a window of every stream would hold them all, #293)
+            // `relieve_in_pass`, or a window of every stream would hold them all)
             let (budget, mut floor) = (cfg.hot_streams_bytes as usize, 0);
             // LSNs are dense: each chunk is the next 64k of them
             for from in (at..wal.reader.next_lsn()).step_by(1 << 16) {
@@ -2333,8 +2464,8 @@ impl LocalNode {
                     let retained = store.retains(e.lsn, &e.meta);
                     if store.over(relief_due(budget, floor)) {
                         // (not the stream just woken: one over the budget on its own was
-                        // woken and put out again by each of its records, #357)
-                        // ponytail: keeps one stream; streams over the budget whose records
+                        // woken and put out again by each of its records)
+                        // Limitation: keeps one stream; streams over the budget whose records
                         // alternate still wake once a record each. Keep the last few if so.
                         let keep = decode_record_key(&e.meta.key).ok().map(|(l, _)| l.stream);
                         store.relieve(budget, crate::store::now_ms(), keep.as_deref());
@@ -2349,7 +2480,7 @@ impl LocalNode {
                     // expires (Scrub model, `rebuild_skips_unread`)
                     // (damage only: an I/O error, a dying disk's, still refuses the start)
                     let r = match wal.reader.read(e.lsn) {
-                        Err(precog_storage::Error::Corrupt(err)) => {
+                        Err(fiber_storage::Error::Corrupt(err)) => {
                             let key = String::from_utf8_lossy(&e.meta.key);
                             let seq = e.meta.first_seq;
                             tracing::warn!(lsn = e.lsn, %key, first_seq = seq, "dedup window: a batch that does not read is skipped: {err}");
@@ -2398,32 +2529,26 @@ impl LocalNode {
         let synced = wal.sync().await.map(|_| ());
         store.end_checkpoint(p, synced)?;
         store.set_failpoint(cfg.storage_failpoints.fail_at); // tests: faults past the open
-        // the deletes the log still holds: their streams' objects are removed again (a
-        // removal the node did not finish before it stopped; `Packs::finish_log`).
-        // ponytail: a LIST per delete the log holds at every start; a mark in the checkpoint
-        // of the deletes whose removal is done if starts get slow.
-        let mut unpacked = BTreeMap::<String, Unpacked>::new();
-        let deletes = match packs.is_some() {
-            true => store.deletes()?,
-            false => vec![],
-        };
-        if packs.is_some() {
-            // (counted from this start: a delete followed before it is removed again at once,
-            // and is not a delete left late since it was made)
-            let started = crate::store::now_ms();
-            for (stream, epoch, at) in &deletes {
-                unpacked
-                    .entry(stream.clone())
-                    .or_default()
-                    .add(*epoch, (*at).max(started));
-            }
-        }
         let copy_credit = copy_credit_most(&cfg);
-        let owned = crate::owned::Copies::open(&cfg.data_dir)?;
+        let owned = Arc::new(crate::owned::Copies::open(&cfg.data_dir)?);
+        // (every owned stream's mark as its record has it: a feed, of every stream too, knows
+        // each from the start, whether its owner speaks again or not)
+        let copies = owned.all()?;
+        // (and each one's checkpoint, which its retention keeps: F1-4)
+        for (s, c) in &copies {
+            store.keep(s, c.ckpt);
+        }
+        // (and what each took as gone, which the store's view holds again: what it lacks there
+        // is retention's, and a reader goes past it, as before a crash)
+        let gone: Vec<(String, crate::owned::Copy)> =
+            (copies.iter()).filter(|c| c.1.gone > 0).cloned().collect();
+        let committed = (copies.into_iter())
+            .map(|(s, c)| (s, (c.log, c.acked)))
+            .collect();
         let node = Arc::new(LocalNode {
-            packs,
-            unpacked: parking_lot::Mutex::new(unpacked),
-            listed: Default::default(),
+            uploader,
+            #[cfg(feature = "export")]
+            exporter,
             traffic: std::iter::once(None)
                 .chain(cfg.tokens.iter().map(|t| Some(t).zip(t.append_bytes_per_s)))
                 .map(|rate| Traffic {
@@ -2489,7 +2614,11 @@ impl LocalNode {
             enterprise,
             owned,
             held: Default::default(),
+            committed: parking_lot::Mutex::new(committed),
         });
+        for (s, c) in &gone {
+            node.gone_below(s, c, c.gone);
+        }
         Ok(node)
     }
 }
@@ -2539,6 +2668,13 @@ impl LocalNode {
         (self.admitted[0].held(), self.admitted[1].held())
     }
 
+    /// The fence `is_fatal` reads: set, the node takes no write or replicate and runs no
+    /// retention pass until it restarts. A node without `agents` sets it as its control plane
+    /// stops at a class it cannot keep (fiber-cluster's `Plane::stop`).
+    pub fn fence(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.wal.fatal.clone()
+    }
+
     /// The storage layer hit a fatal error; nothing more is acknowledged until restart.
     pub fn is_fatal(&self) -> bool {
         self.wal.fatal.load(std::sync::atomic::Ordering::Acquire)
@@ -2577,7 +2713,7 @@ impl LocalNode {
         );
         let seq = self.pos_seq.fetch_add(1, Ordering::Relaxed);
         // the commit time orders commits across nodes (the newest wins everywhere); on this node
-        // it never goes back (equal times fall to the sequence). ponytail: commits through two
+        // it never goes back (equal times fall to the sequence). Limitation: commits through two
         // nodes closer together than their clock skew may keep the earlier one; an order from
         // the reader if that matters.
         let now = crate::store::now_ms() * 1000;
@@ -2598,7 +2734,7 @@ impl LocalNode {
 
 impl LocalNode {
     /// Deletes the stream: every writer log of it with an epoch below the one returned, on
-    /// every node, for good (spec/mesh/Delete.tla). The delete is a record of the floors'
+    /// every node, for good (the Delete model in crates/models/src/mesh_a.rs). The delete is a record of the floors'
     /// stream, durable on a majority, and on every node this one reaches, before this returns;
     /// each node applies it when it becomes durable there (`Store`: it forgets what it holds of those logs and takes nothing of
     /// them again), repair included, so a node that was down is brought along and cannot hand
@@ -2611,6 +2747,21 @@ impl LocalNode {
     /// the stream, and nothing is deleted. Not covered: a batch acknowledged on one node
     /// alone (`copies` 1) that is down during the delete, of a writer no other node has seen.
     pub async fn delete_stream(self: &Arc<Self>, stream: &str) -> Result<u64> {
+        self.delete_as(stream, None).await
+    }
+
+    /// `delete_stream` by the stream's owner of `epoch` (`Control::DeleteOwned`): refused,
+    /// deleting nothing, if this node promised a newer owner.
+    pub async fn delete_owned(self: &Arc<Self>, stream: &str, epoch: u64) -> Result<u64> {
+        self.delete_as(stream, Some(epoch)).await
+    }
+
+    /// `delete_stream`, fenced at `owner` if one is named: the fence is read before the
+    /// writers are. A promise between the two is above `owner` and is read with the writers,
+    /// so the floor deletes that owner too (owned::Copy, rule `delete_refuses`), as any delete
+    /// during a takeover does.
+    async fn delete_as(self: &Arc<Self>, stream: &str, owner: Option<u64>) -> Result<u64> {
+        fenced(owner, &[self.owned_fence(stream)?])?;
         let epochs = self.delete_writers(stream).await?;
         let Some((epoch, at, b)) = self.delete_record(stream, &epochs)? else {
             return Ok(0);
@@ -2621,8 +2772,8 @@ impl LocalNode {
         Ok(epoch)
     }
 
-    /// The epochs of the stream's writer logs this node knows of: those it holds, and the
-    /// store's packs of the stream (`delete_stream`).
+    /// The epochs of the stream's writer logs this node knows of: those it holds, and those
+    /// the object store holds of a tier stream (`delete_stream`).
     pub async fn delete_writers(&self, stream: &str) -> Result<Vec<u64>> {
         anyhow::ensure!(
             !stream.is_empty() && stream.len() <= MAX_NAME && !stream.starts_with("__"),
@@ -2631,13 +2782,14 @@ impl LocalNode {
         let mut epochs: Vec<u64> = (self.store.cursor_at(stream, u64::MAX).keys())
             .map(|l| l.epoch)
             .collect();
-        // the store's packs of the stream are its writers too, where no node knows of them
-        // any more (every node replaced, or the stream moved since it was packed). Ask
-        // (spec/packs/Packs.tla): a store that does not list, no delete; a floor picked
-        // without its writers would leave one at or above it, to be adopted and served later
-        if let Some(packs) = self.packs.as_ref().filter(|_| self.packs_class(stream)) {
-            let listed = packs.epochs(stream).await.with_context(|| {
-                format!("unknown: stream {stream:?}'s packs did not list; try again")
+        // a tier stream's logs in the object store are its writers too, where no node knows
+        // of them any more (every node replaced, or the stream moved since it was put): a
+        // store that does not answer, no delete; a floor picked without its writers would
+        // leave one at or above it, to be adopted and served later (the Tiered model's
+        // `ask_on_delete`)
+        if let Some(u) = self.uploader.as_ref().filter(|_| self.tier_class(stream)) {
+            let listed = u.epochs(self, stream).await.with_context(|| {
+                format!("unknown: stream {stream:?}'s object store did not answer; try again")
             });
             epochs.extend(listed?);
         }
@@ -2645,6 +2797,11 @@ impl LocalNode {
         // batch written yet (owned::Copy, rule delete_refuses; 0: none promised)
         epochs.extend(Some(self.owned.get(stream)?.fence).filter(|&f| f > 0));
         Ok(epochs)
+    }
+
+    /// The owner epoch this node promised for `stream` (0: none).
+    pub fn owned_fence(&self, stream: &str) -> Result<u64> {
+        Ok(self.owned.get(stream)?.fence)
     }
 
     /// The delete's record of the floors' stream, for the writers' `epochs`: the floor, its
@@ -2657,7 +2814,7 @@ impl LocalNode {
         let seq = self.floor_seq.fetch_add(1, Ordering::Relaxed);
         let event = encode_floor(stream, epoch);
         // (the delete's time is its event's: the bound counts from it on every node, one
-        // that learns of it late by repair too: spec/deletes/Followed.tla, ByDeleteTime)
+        // that learns of it late by repair too: the Followed model in crates/models/src/deletes.rs, ByDeleteTime)
         let at = crate::store::now_ms();
         let b = Batch::encode(&self.floor_log, seq, &[(at * 1000, &event)])?;
         Ok(Some((epoch, at, b)))
@@ -2669,60 +2826,6 @@ impl LocalNode {
         self.store.set_floor(stream, epoch);
         self.forget_deleted(stream, epoch, at);
         self.deletes.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Why a batch is not taken into a stream of an extents class (`StreamConfig::extents`),
-    /// if it is not: it carries a dedup id (an event the broker dropped would take with it
-    /// bytes that later events name), or it is for a writer log gone idle (spec/extents/
-    /// ExtentsTrim.tla, CloseIdle): the log's newest batch is within `idle_slack_ms` of its
-    /// age limit, so a node may already have trimmed the arena this batch would be stored
-    /// against. The writer starts a new log (a new producer), which is a new arena.
-    /// ponytail: the batch is parsed here and again by `append`.
-    fn class_refuses(&self, batch: &Bytes, now: u64) -> Option<&'static str> {
-        let stream = std::str::from_utf8(Batch::stream_of(batch)?).ok()?;
-        let c = self.config_of(stream)?;
-        if !c.extents {
-            return None;
-        }
-        // (one that does not parse is refused where every batch is parsed)
-        let b = Batch::parse(batch.clone()).ok()?;
-        if b.keys().any(|k| k.is_some_and(|k| !k.is_empty())) {
-            return Some("a dedup id on an extents stream");
-        }
-        if self.orphan(&b) {
-            return Some("an event of an arena whose start retention has taken here");
-        }
-        let age = c.retention_ms?;
-        // a log the node holds nothing of starts here, whatever its first sequence. And a
-        // node that lacks the batch before this one cannot say the log is idle: what it
-        // misses is newer than what it holds (it was down, or a copy has not reached it)
-        let high = self.store.frontier(&b.id.log).high;
-        if high == 0 || b.id.first_seq != high {
-            return None;
-        }
-        let limit = now.saturating_sub(age - idle_slack_ms(age, self.cfg.retention_interval_ms));
-        let fresh = match self.store.log_newest_ms(&b.id.log) {
-            Some(t) => t >= limit,
-            // (none of it in RAM: its segments' indexes say. A log with nothing since the
-            // limit is at its end in that cursor, not absent from it)
-            None => (self.store.cursor_at(stream, limit).get(&b.id.log)).is_some_and(|s| *s < high),
-        };
-        (!fresh).then_some("a writer log gone idle: its writer starts a new one")
-    }
-
-    /// Whether `b` is of an extents class and its first event is stored against an arena
-    /// whose start this node has trimmed (spec/extents/ExtentsTrim.tla, HoldArena): the node
-    /// could never rebuild it, so it does not take it, from a client (`class_refuses`), a
-    /// peer (`replicate`) or repair (`repair_from`), and is not a copy of it. A fact about
-    /// what the node holds: the idle rule goes by the time each node's copy landed, which
-    /// repair makes hours younger on a node that was away. A batch that starts inside an
-    /// event does not say (its event's first chunk did). Costs a batch of the class a parse
-    /// of its events and a look at its log's floor.
-    pub fn orphan(&self, b: &Batch) -> bool {
-        (self.config_of(&b.id.log.stream)).is_some_and(|c| c.extents)
-            && (b.events().next())
-                .and_then(|e| crate::extents::arena_start(&e).ok().flatten())
-                .is_some_and(|base| self.store.trimmed(&b.id.log, base))
     }
 
     /// The streams with `prefix` that this node holds something of, in order, after `after`:
@@ -2745,7 +2848,27 @@ impl LocalNode {
             }
         }
         let age = |n: &str| self.class(n)?.1.retention_ms;
-        self.store.streams(prefix, after, limit, age, now)
+        let (names, more) = self.store.streams(prefix, after, limit, age, now)?;
+        // and a tier stream wholly off the disk, which a cursor reads from the store
+        // (Limitation: every log `REMOTE` names, a list; an index of its streams if it shows)
+        let mut names: std::collections::BTreeSet<String> = names.into_iter().collect();
+        for log in self
+            .store
+            .db()
+            .remote_logs(b"")
+            .map_err(anyhow::Error::msg)?
+        {
+            let s = &log.stream;
+            if s.as_str() > after
+                && s.starts_with(prefix)
+                && log.epoch >= self.store.floor(s)
+                && self.tier_class(s)
+            {
+                names.insert(log.stream);
+            }
+        }
+        let more = more || names.len() > limit;
+        Ok((names.into_iter().take(limit).collect(), more))
     }
 
     /// The names of the streams with `prefix` that hold something, in order, after `after`:
@@ -2759,7 +2882,7 @@ impl LocalNode {
     ///
     /// Not a snapshot: a stream created or deleted while a caller pages may or may not be
     /// named. While nodes go by different lists (`adopt`) a stream is on the nodes of either,
-    /// and the count of silent nodes is this node's list's. ponytail: the peers are asked one
+    /// and the count of silent nodes is this node's list's. Limitation: the peers are asked one
     /// after another, as a delete asks them; at once if a list is ever slow.
     pub async fn streams(
         &self,
@@ -2777,7 +2900,7 @@ impl LocalNode {
     }
 
     /// What the node keeps of a stream outside its log, deleted below `epoch`: a compacted
-    /// stream's values from the deleted writer logs, and the stream's dedup ids. ponytail: the
+    /// stream's values from the deleted writer logs, and the stream's dedup ids. Limitation: the
     /// ids of the new stream of its name go too if the delete's record arrives late (repair),
     /// so an event sent twice across that moment is stored twice; ids per epoch if it matters.
     fn forget_deleted(&self, stream: &str, epoch: u64, at: u64) {
@@ -2787,201 +2910,112 @@ impl LocalNode {
         if let Some(d) = self.dedup.lock().as_mut() {
             d.forget(stream);
         }
-        // its objects in the store: every node that learns of the delete removes them,
-        // whenever it learns of it (of any class: the stream's class may have changed)
-        if self.packs.is_some() {
-            (self.unpacked.lock().entry(stream.into()).or_default()).add(epoch, at);
+        // its chunks in the store: marked, and the packs rid of them (of any class: the
+        // stream's class may have changed)
+        if let Some(u) = self.uploads() {
+            u.note_deleted(stream, at);
         }
     }
 
-    /// Whether the stream is of a pack class.
-    fn packs_class(&self, stream: &str) -> bool {
-        self.class(stream).is_some_and(|(_, c)| c.pack)
+    /// The uploader whose passes put this node's logs: a node alone's. In a cluster the
+    /// archive's pass of each stream's first fresh node puts them (`fiber_cluster::archive`),
+    /// and the uploader serves cold reads and deletes alone: two would put every batch twice.
+    pub fn uploads(&self) -> Option<&crate::tier::Uploader> {
+        self.uploader.as_ref().filter(|_| self.alone())
     }
 
-    /// Removes the objects of the deleted streams from the store (spec/packs/Packs.tla,
-    /// Apply). `until`: when this pass stops asking the store (`pack`); now, once a
-    /// call has failed.
-    async fn remove_packs(&self, until: &mut Option<tokio::time::Instant>) {
-        let Some(packs) = &self.packs else { return };
-        let due: Vec<(String, u64)> = (self.unpacked.lock().iter())
-            .map(|(s, u)| (s.clone(), u.epoch))
-            .collect();
-        for (stream, epoch) in due {
-            if let Err(e) = packs.remove(&stream, epoch).await {
-                tracing::error!(
-                    "packs: removing deleted stream {stream:?}: {e:#}; tried again next pass"
-                );
-                *until = Some(crate::clock::tokio_now());
-                return;
-            }
-            // (a later delete of the stream since then stays)
-            let mut g = self.unpacked.lock();
-            if g.get(&stream).is_some_and(|u| u.epoch == epoch) {
-                g.remove(&stream);
-            }
-        }
+    /// Whether this node runs alone: no cluster around it (`Ext`).
+    pub fn alone(&self) -> bool {
+        self.ext().is_none()
     }
 
-    /// Packs the stream's writer logs that are wholly past their class's age limit
-    /// (`Packs::pack_stream`), before retention looks at the stream. The store's calls are
-    /// made here, in the retention pass, under their deadline; after the first that fails
-    /// the pass packs nothing more: a store that is down costs a pass one deadline, not
-    /// one a stream, and nothing is dropped meanwhile. Nor does it pack past `until`, one
-    /// store deadline from the pass's first pack (set here: None till then): the rest is the
-    /// next pass's. The pass holds `Node::pass`, and its retention of segments, its relief of
-    /// memory and its checkpoint come after the packing: a store that answers slowly, under
-    /// its deadline, would hold them back for every session that is due.
-    // ponytail: one pack at a time, in the pass, for a deadline a pass; a pool of uploads
-    // beside the pass if passes fall behind the sessions that expire.
-    async fn pack(&self, stream: &str, now: u64, until: &mut Option<tokio::time::Instant>) {
-        let Some(packs) = &self.packs else { return };
-        let Some((_, c)) = self.class(stream).filter(|(_, c)| c.pack) else {
-            return;
-        };
-        // (the pass's deadline runs from its first pack: whatever came before it, a removal
-        // or the pass's other steps, every pass packs at least one stream that is due,
-        // `a_pass_whose_removals_take_its_deadline_still_packs_a_session`)
-        let end = *until.get_or_insert_with(|| crate::clock::tokio_now() + packs.deadline());
-        if crate::clock::tokio_now() >= end {
-            return;
-        }
-        let age = c.retention_ms.unwrap_or(u64::MAX);
-        let ranges = !c.extents;
-        if let Err(e) = packs
-            .pack_stream(&self.store, stream, age, now, ranges)
-            .await
-        {
-            tracing::error!(
-                "packs: {e:#}; nothing is dropped, and nothing more is packed this pass"
-            );
-            *until = Some(crate::clock::tokio_now());
-        }
-    }
-
-    /// Takes the stream's objects in the store as this node's (`Packs::adopt`), if its class
-    /// packs: a node that holds less of a log than the store does (it was replaced, or
-    /// behind when its peers packed, or the stream moved to it) then serves it from there.
-    pub async fn adopt_packs(&self, stream: &str) -> Result<()> {
-        let Some(packs) = self.packs.as_ref().filter(|_| self.packs_class(stream)) else {
-            return Ok(());
-        };
-        let listed = packs.adopt(&self.store, stream).await;
-        if let Err(e) = &listed {
-            tracing::warn!("packs: listing stream {stream:?}: {e:#}");
-            self.listed.lock().remove(stream);
-        }
-        listed.map(|_| ())
-    }
-
-    /// `adopt_packs`, the first time since the node started that a read finds nothing of a
-    /// stream. ponytail: a name each stream asked for until the node restarts (forgotten
-    /// all at once past `LISTED_MAX`), and so a LIST a stream; a pack another node writes
-    /// later for a log this node never held is found by repair's `adopt_packs`, or after a
-    /// restart. An error: the store did not list, and a read that found nothing of a
-    /// stream this node holds no log of cannot say there is nothing.
-    async fn adopt_listed(self: &Arc<Self>, stream: &str) -> Result<()> {
-        if self.packs.is_none() || !self.packs_class(stream) {
-            return Ok(());
-        }
-        {
-            let mut g = self.listed.lock();
-            if g.len() >= LISTED_MAX {
-                g.clear();
-            }
-            if !g.insert(stream.into()) {
-                return Ok(());
-            }
-        }
-        // a node that holds a log of the stream is at the stream's end when a read finds
-        // nothing: its reads go on, with the store away too. The store may still hold a
-        // log of the stream this node knows nothing of (the stream moved here with a live
-        // writer and no peer that knew the pack, or the node was replaced and a new writer
-        // came first): it is asked beside the read, a later read serves what it lists, and
-        // a listing that failed is asked for again by the next read that finds nothing.
-        // ponytail: such a log shows up after the read that asked, as a batch repair brings
-        // does; the stream's packs handed over with it (`hand_off_stream`) if that is late
-        if !self.store.frontiers(Some(stream)).is_empty() {
-            let (node, stream) = (self.clone(), stream.to_string());
-            tokio::spawn(async move { node.adopt_packs(&stream).await });
-            return Ok(());
-        }
-        (self.adopt_packs(stream).await).context("unknown: the packs store did not list; try again")
+    /// Whether the stream is of a tier class (`StreamConfig::tier`).
+    pub fn tier_class(&self, stream: &str) -> bool {
+        self.class(stream).is_some_and(|(_, c)| c.tier)
     }
 }
 
 impl LocalNode {
-    /// A restore says `log` begins at `seq` (`Store::start_at`). A pack class's log begins
-    /// in its object, if the packs' store lists one: that is asked first, and an error is
-    /// the store's.
+    /// A restore says `log` begins at `seq` (`Store::start_at`).
     pub async fn begin_at(&self, log: &LogId, seq: u64) -> Result<bool> {
         if seq == 0 {
             return Ok(false);
         }
-        self.adopt_packs(&log.stream).await?;
         Ok(self.store.start_at(log, seq))
     }
 
-    /// The pack of `log` to `k` for a reader (spec/packs/Packs.tla, Read; `Packs::read`
-    /// keeps Floor). None: the log is deleted. An error is the store's: it did not answer
-    /// within its deadline, or the object did not read; the reader asks again.
-    /// `at`: of a plain class's log, packed in ranges: the object that holds `at`
-    /// (`Packs::covering`), not the pointer's.
-    async fn read_cold(
-        &self,
-        log: &LogId,
-        k: u64,
-        at: Option<u64>,
-    ) -> Result<Option<crate::packs::Pack>> {
-        let packs = self.packs.as_ref().context("no packs store")?;
-        let read = match at {
-            Some(at) => packs.covering(&self.store, log, at).await,
-            None => packs.read(&self.store, log, k).await,
-        };
-        read.inspect_err(|e| tracing::warn!("packs: a cold read of {log:?} to {k}: {e:#}"))
-            .with_context(|| {
-                format!(
-                    "unknown: the pack of {}/{} did not read; try again",
-                    log.stream, log.writer
-                )
-            })
-    }
-
-    /// A cursor read's next batches where they are in the store and no longer here: the
-    /// first packed log of the stream (of `logs`, None: all) the cursor stands in below what
-    /// this node trimmed, its batches from the cursor on (about `max` bytes), and the cursor
-    /// past them. None: the cursor is past every pack, and the node's own batches are next.
+    /// A cursor read's next batches where they are in the object store and no longer here
+    /// (a tier stream's, `read_tier_cold`). None: the node's own batches are next.
     async fn read_cursor_cold(
         &self,
         stream: &str,
         cursor: &Cursor,
         max: usize,
-        logs: Option<&[LogId]>,
     ) -> Result<Option<(LogId, u64, Vec<Bytes>)>> {
-        if self.packs.is_none() {
-            return Ok(None);
+        match self.uploader.as_ref().filter(|_| self.tier_class(stream)) {
+            Some(u) => self.read_tier_cold(u, stream, cursor, max).await,
+            None => Ok(None),
         }
-        let ranges = self.class(stream).is_some_and(|(_, c)| !c.extents);
-        let packs = match logs {
-            Some(logs) => self.store.packs_of(logs),
-            None => self.store.packs(stream),
-        };
-        for (log, k, trimmed) in packs {
+    }
+
+
+    /// `read_cursor_cold` of a tier stream (the Tiered model's Read): the first of its logs in
+    /// `REMOTE` not deleted whose cursor stands where the node does not
+    /// hold the log (trimmed, or never held), its batches from the cursor on from the chunk the
+    /// store holds there (`Uploader::read_cold`), byte for byte as the node took them; or past
+    /// the cursor, from where the store's log begins (remote retention took what lay below).
+    /// Every log `REMOTE` names, a feed's too, not only those with news: a log only the store
+    /// holds (a node replaced empty) has none.
+    async fn read_tier_cold(
+        &self,
+        u: &crate::tier::Uploader,
+        stream: &str,
+        cursor: &Cursor,
+        max: usize,
+    ) -> Result<Option<(LogId, u64, Vec<Bytes>)>> {
+        // Limitation: a look at `REMOTE`'s logs of the stream, and at each one's frontier, a
+        // cursor read of a tier stream; the stream's cold logs kept in RAM if a feed's reads show
+        // it in a profile
+        // (`REMOTE` names all the store holds once the node looked at it, on its disk ever)
+        u.adopted(self).await.with_context(|| {
+            format!("unknown: stream {stream:?}'s object store did not answer; try again")
+        })?;
+        let mut key = (stream.len() as u16).to_le_bytes().to_vec();
+        key.extend_from_slice(stream.as_bytes());
+        let remote = self
+            .store
+            .db()
+            .remote_logs(&key)
+            .map_err(anyhow::Error::msg)?;
+        for log in remote {
+            let deleted = || self.store.floor(stream) > log.epoch;
             let at = crate::store::position(cursor, &log).unwrap_or(0);
-            // (from the cursor on the node holds the log itself)
-            if at >= trimmed {
+            // (from the cursor on the node holds the log itself; and a log deleted is not asked
+            // of the store, whose packs of it its peers may have compacted away already)
+            if self.store.frontier(&log).high > 0 && !self.store.trimmed(&log, at) || deleted() {
                 continue;
             }
-            let Some(pack) = self.read_cold(&log, k, ranges.then_some(at)).await? else {
+            let read = u.read_cold(self, &log, at).await;
+            let read = read
+                .inspect_err(|e| tracing::warn!("object store: a cold read of {log:?}: {e:#}"))
+                .with_context(|| {
+                    format!(
+                        "unknown: {}/{} did not read from the object store; try again",
+                        log.stream, log.writer
+                    )
+                })?;
+            // (nothing of a deleted log, one deleted while it is fetched too; until the next
+            // pass's tomb `REMOTE` still names it)
+            let Some(chunk) = read.filter(|_| !deleted()) else {
                 continue;
             };
             let (mut next, mut size, mut out) = (at, 0, vec![]);
-            for (seqs, b) in pack.batches {
-                // (what the node still holds of it is the same bytes)
-                if seqs.end <= at || size >= max {
+            for b in chunk.batches {
+                let end = Batch::parse(b.clone())?.end_seq();
+                if end <= at || size >= max {
                     continue;
                 }
-                (next, size) = (seqs.end, size + b.len());
+                (next, size) = (end, size + b.len());
                 out.push(b);
             }
             if !out.is_empty() {
@@ -3004,6 +3038,18 @@ impl LocalNode {
         }
         if let Some(x) = self.ext() {
             x.durable(batch);
+        }
+        // (the node's own streams are not put: what they hold is the node's, as the archive's)
+        if let Some(u) = self.uploads()
+            && !batch.id.log.stream.starts_with("__")
+        {
+            u.dirty.note(&batch.id.log);
+        }
+        #[cfg(feature = "export")]
+        if let Some(x) = &self.exporter
+            && !batch.id.log.stream.starts_with("__")
+        {
+            x.dirty.note(&batch.id.log);
         }
     }
 
@@ -3085,6 +3131,33 @@ impl LocalNode {
     /// for the fault. A storage fault fences the log (fsyncgate): the caller exits (70), so that
     /// the node restarts and recovers rather than run on.
     pub async fn until_fault(self: &Arc<Self>) {
+        // the object store's passes, which nothing waits for
+        if let Some(every) = self.uploads().map(|u| u.interval) {
+            let node = Arc::downgrade(self);
+            tokio::spawn(async move {
+                while let Some(node) = node.upgrade() {
+                    if let Err(e) = node.upload_pass().await {
+                        tracing::warn!("object store: {e:#}; the next pass goes on from there");
+                    }
+                    drop(node);
+                    tokio::time::sleep(every).await;
+                }
+            });
+        }
+        // the export's passes, which nothing waits for either
+        #[cfg(feature = "export")]
+        if let Some(every) = self.exporter.as_ref().map(|x| x.interval) {
+            let node = Arc::downgrade(self);
+            tokio::spawn(async move {
+                while let Some(node) = node.upgrade() {
+                    if let Err(e) = node.export_pass_at(crate::store::now_ms()).await {
+                        tracing::warn!("export: {e:#}; the next pass reads from the table");
+                    }
+                    drop(node);
+                    tokio::time::sleep(every).await;
+                }
+            });
+        }
         let n = self.clone();
         tokio::spawn(async move {
             loop {
@@ -3099,6 +3172,31 @@ impl LocalNode {
         tracing::error!("storage fault: exiting so the node restarts and recovers");
     }
 
+    /// One pass of the object store's uploader (`tier::Uploader::pass`); a fenced node puts
+    /// nothing until it restarts.
+    pub async fn upload_pass(&self) -> Result<()> {
+        self.upload_pass_at(crate::store::now_ms()).await
+    }
+
+    /// `upload_pass` as of `now_ms` (remote retention's clock): a test's, as
+    /// `apply_retention_at`.
+    pub async fn upload_pass_at(&self, now_ms: u64) -> Result<()> {
+        match self.uploads().filter(|_| !self.is_fatal()) {
+            Some(u) => u.pass(self, now_ms).await,
+            None => Ok(()),
+        }
+    }
+
+    /// One pass of the export (`export::Exporter::pass`) as of `now_ms`; a fenced node exports
+    /// nothing until it restarts.
+    #[cfg(feature = "export")]
+    pub async fn export_pass_at(&self, now_ms: u64) -> Result<()> {
+        match self.exporter.as_ref().filter(|_| !self.is_fatal()) {
+            Some(x) => x.pass(self, now_ms).await,
+            None => Ok(()),
+        }
+    }
+
     /// `apply_retention` as of `now_ms`: a retention pass at a time of the caller's choosing
     /// (a test that must not wait for an age limit to pass).
     pub async fn apply_retention_at(&self, now_ms: u64) -> Result<()> {
@@ -3110,15 +3208,15 @@ impl LocalNode {
 
     async fn retention_pass(&self, now: u64) -> Result<()> {
         let _pass = self.pass.lock().await;
+        // (a fenced node changes nothing on disk until it restarts: `is_fatal`)
+        if self.is_fatal() {
+            return Ok(());
+        }
         // sealed segments' batches leave RAM (their index is on disk)
         self.absorb().await?;
         self.expire_positions(now);
         self.write_snapshots().await?;
-        // (when the pass's packing stops: one store deadline after its first pack, `pack`)
-        let mut until = None;
-        self.remove_packs(&mut until).await;
         for (name, s) in &self.cfg.streams {
-            self.pack(name, now, &mut until).await;
             trim(&self.store, name, s, now);
         }
         // a class's streams: those in RAM (a stream grows only by appends, which put it there);
@@ -3127,7 +3225,6 @@ impl LocalNode {
         if self.classes {
             for name in self.store.streams_in_ram() {
                 if !self.cfg.streams.contains_key(&name) {
-                    self.pack(&name, now, &mut until).await;
                     self.expire(&name, now);
                 }
             }
@@ -3159,11 +3256,12 @@ impl LocalNode {
     /// `hot_streams_bytes`, the part of a pass that puts them on disk. Sealed segments' batches
     /// leave RAM, what changed is written, and the least recently used streams leave until the
     /// budget holds or none can (docs/MEMORY.md: those of the active segment cannot).
-    /// Returns how many streams left; None: they were under the budget, or a pass is under way
-    /// (it ends with an eviction of its own).
+    /// Returns how many streams left; None: they were under the budget, the node is fenced, or a
+    /// pass is under way (it ends with an eviction of its own).
     pub async fn relieve(&self) -> Result<Option<usize>> {
         let budget = self.cfg.hot_streams_bytes as usize;
-        if !self.store.over(budget) {
+        // (a fenced node writes no checkpoint: its streams stay till it restarts)
+        if self.is_fatal() || !self.store.over(budget) {
             self.crowded.store(false, Ordering::Relaxed);
             return Ok(None);
         }
@@ -3235,12 +3333,6 @@ impl LocalNode {
         classed(&self.cfg, stream, || self.ext()?.class(stream))
     }
 
-    /// `class` without its key: what every append reads (`class_refuses`, `orphan`), so no
-    /// key is copied or formatted for it.
-    fn config_of(&self, stream: &str) -> Option<StreamConfig> {
-        self.classed(stream).map(|(_, c)| c)
-    }
-
     /// Drops the readers' positions that are older than their stream's age limit: everything
     /// at or before such a position has expired, so a reader that comes back with it reads
     /// what one without a position reads. One per group and stream would otherwise stay for
@@ -3263,16 +3355,16 @@ impl LocalNode {
         match ident {
             Ident::Client => self.traffic.first(),
             Ident::Scoped(i) => self.traffic.get(i + 1),
-            Ident::Peer(_) | Ident::Key(_) => None,
+            Ident::Peer(..) | Ident::Key(_) => None,
         }
     }
 
     /// The streams with batches in the sealed segment that have a retention from a class, each
     /// trimmed to it: the cleaner asks the segment, not every stream of every class.
-    /// ponytail: decodes every record's key; a segment's key table would name each log once
+    /// Limitation: decodes every record's key; a segment's key table would name each log once
     async fn class_streams(
         &self,
-        seg: &precog_storage::Sealed,
+        seg: &fiber_storage::Sealed,
         now: u64,
         relief: &mut usize,
     ) -> Result<Vec<String>> {
@@ -3286,12 +3378,8 @@ impl LocalNode {
             tracing::error!("{e}");
         }
         let names: Vec<String> = names.into_iter().filter(|s| self.retains(s)).collect();
-        // (when the pass's packing stops: one store deadline after its first pack, `pack`)
-        let mut until = None;
         for some in names.chunks(256) {
             for name in some {
-                // (a session idle on disk is packed here, when the cleaner meets its segment)
-                self.pack(name, now, &mut until).await;
                 self.expire(name, now);
             }
             self.relieve_in_pass(relief).await?;
@@ -3311,8 +3399,8 @@ impl LocalNode {
     /// pass) hold that, not the runtime's thread, which serves requests
     /// (`the_cap_s_vacate_and_trim_hold_no_worker`).
     /// The streams out of RAM it wakes go a few hundred at a time, RAM relieved between
-    /// (`relieve_in_pass`): the cleaner's copies make every stream of a class one (#301).
-    async fn vacate(&self, bases: Vec<u64>) -> Result<precog_storage::Result<()>> {
+    /// (`relieve_in_pass`): the cleaner's copies make every stream of a class one.
+    async fn vacate(&self, bases: Vec<u64>) -> Result<fiber_storage::Result<()>> {
         let (store, b) = (self.store.clone(), bases.clone());
         let asleep = blocking(move || store.vacate_ram(&b)).await?;
         let mut relief = 0;
@@ -3361,7 +3449,7 @@ impl LocalNode {
     /// streams with a retention of their own still retain in them. And the deletion bound:
     /// the segments up to the last that holds bytes of a stream deleted half
     /// `delete_within_ms` ago go too, everything they still retain copied forward first
-    /// (spec/deletes/Followed.tla, Rewrite). Returns whether it checkpointed (before a drop).
+    /// (the Followed model in crates/models/src/deletes.rs, Rewrite). Returns whether it checkpointed (before a drop).
     async fn retain_segments(&self, now: u64) -> Result<bool> {
         self.rewrite_waits.store(0, Ordering::Relaxed);
         // (all that is doomed, once the oldest of it is due: one rewrite for every delete
@@ -3441,10 +3529,20 @@ impl LocalNode {
                     .chain(of_classes.iter().map(|s| s.as_str()))
                     .collect();
                 let own: Vec<&str> = own.into_iter().collect();
-                // a few hundred streams at a time: `retained` reads their index runs under the
-                // store's lock, and a segment may hold a class's streams by the hundred thousand
+                // a few hundred streams at a time: `retained` reads their index runs on a
+                // blocking thread so Tokio workers keep serving appends
                 for some in own.chunks(256) {
-                    for (stream, v) in self.store.retained(&[s.base], some, min_time) {
+                    let (store, base, some) = (
+                        self.store.clone(),
+                        s.base,
+                        some.iter().map(|&s| s.to_string()).collect::<Vec<_>>(),
+                    );
+                    let got = blocking(move || {
+                        let refs: Vec<&str> = some.iter().map(String::as_str).collect();
+                        store.retained(&[base], &refs, min_time)
+                    })
+                    .await?;
+                    for (stream, v) in got {
                         cost += v.iter().map(|k| k.cost).sum::<u64>();
                         keep.entry(stream).or_default().extend(v);
                     }
@@ -3456,7 +3554,7 @@ impl LocalNode {
         }
         // (the copies need room until the segments are dropped: with less than twice what
         // they take free on the volume, the rewrite waits, said in the log and in
-        // `precog_deleted_oldest_seconds`, rather than fill the disk)
+        // `fiber_deleted_oldest_seconds`, rather than fill the disk)
         if whole_cost > 0 && self.free_bytes().is_some_and(|free| free < 2 * whole_cost) {
             self.rewrite_waits.store(whole_cost, Ordering::Relaxed);
             tracing::warn!(
@@ -3501,6 +3599,10 @@ impl LocalNode {
         // outlive the segments about to be dropped), and the checkpoint then covers the log past
         // them, so a restart never needs what they held
         self.checkpoint().await?;
+        // (nor drops a segment, fenced while the pass ran)
+        if self.is_fatal() {
+            return Ok(false);
+        }
         // (what a delete dooms leaves the disk: no file of it is kept as a spare, whichever
         // rule drops it; RemoveDoomed)
         let removing = self
@@ -3554,10 +3656,10 @@ impl LocalNode {
 
     /// What every stream retains in the segment, for a rewrite a delete dooms: all of it is
     /// within retention, so a stream its index names that does not read, or a run that does
-    /// not, is an error (Followed.tla, Abort), never a batch left to go with the segment.
+    /// not, is an error (the Followed model, Abort), never a batch left to go with the segment.
     async fn whole(
         &self,
-        seg: &precog_storage::Sealed,
+        seg: &fiber_storage::Sealed,
         min_time: u64,
         relief: &mut usize,
     ) -> Result<std::result::Result<HashMap<String, Vec<Kept>>, String>> {
@@ -3585,7 +3687,7 @@ impl LocalNode {
     /// early).
     fn streams_read(
         &self,
-        seg: &precog_storage::Sealed,
+        seg: &fiber_storage::Sealed,
     ) -> (std::collections::BTreeSet<String>, Option<String>) {
         let (mut names, mut err) = (std::collections::BTreeSet::new(), None);
         for from in (seg.base..seg.end).step_by(1 << 16) {
@@ -3609,7 +3711,7 @@ impl LocalNode {
     /// The streams the segment's index names, all of them (`streams_read`) or an error.
     fn streams_in(
         &self,
-        seg: &precog_storage::Sealed,
+        seg: &fiber_storage::Sealed,
     ) -> std::result::Result<std::collections::BTreeSet<String>, String> {
         match self.streams_read(seg) {
             (names, None) => Ok(names),
@@ -3625,7 +3727,7 @@ impl LocalNode {
         })
     }
 
-    /// How many bytes the node may copy forward now (spec/store/CopyBound.tla, the rule
+    /// How many bytes the node may copy forward now (the CopyBound model in crates/models/src/store.rs, the rule
     /// `"taken"`): a credit that each byte taken in adds `copy_ratio` to, each byte copied
     /// takes one from, and that is never more than the node's cap (`copy_ratio` unset: 1).
     /// Copies come round and are copied again, so with no bound a stream that may retain
@@ -3655,30 +3757,32 @@ impl LocalNode {
     }
 
     fn copy_limit(&self) -> u64 {
-        COPY_CHUNK.min(self.cfg.segment_size - precog_storage::SEG_HEADER)
+        copy_limit_for(&self.cfg)
     }
 
     /// The node cap wins over what streams retain: while copying `keep` would take the log past
     /// `budget` bytes, cuts the oldest batches of the stream furthest over its share of the cap.
     /// Every stream with a retention of its own has an equal share, so that is the one
     /// retaining the most bytes; cut it down to the next one, then both, and so on. Counts them.
-    /// ponytail: each round asks every stream still kept for its bytes and cuts one down to the
+    /// Limitation: each round asks every stream still kept for its bytes and cuts one down to the
     /// next, so it is quadratic in the streams being cut. Fine for the handful a config names;
     /// with a class's streams by the thousand, size the cap above what they retain (a
-    /// per-class byte quota would keep them from reaching it: docs/SESSION-LOG.md).
+    /// per-class byte quota would keep them from reaching it: the design notes).
     /// An extents stream is cut only where an arena starts (`trim_arenas`), so it may stay
     /// over: then the others are cut, and what is left is copied all the same.
     fn fit(&self, keep: &mut HashMap<String, Vec<Kept>>, budget: u64, bases: &[u64], min: u64) {
+        // (an extents class's: `cut_arenas`)
+        let _ = (bases, min);
         let limit = self.copy_limit();
         let mut cost: u64 = keep.values().flatten().map(|k| k.cost).sum();
         // (extents streams that cannot be cut short of an arena's start this pass)
         let mut whole = std::collections::HashSet::new();
         while !fits(cost, limit, budget) {
-            // (never a pack class's: what it keeps is not in the store yet, and the cap
+            // (never a tier class's: what it keeps is not in the store yet, and the cap
             // does not drop it; the log is over its cap until the store takes it)
             let mut most: Vec<(u64, String)> = keep
                 .iter()
-                .filter(|(s, v)| !v.is_empty() && !self.packs_class(s) && !whole.contains(*s))
+                .filter(|(s, v)| !v.is_empty() && !self.tier_class(s) && !whole.contains(*s))
                 .map(|(s, _)| (self.store.stream_bytes(s), s.clone()))
                 .collect();
             most.sort_unstable_by(|a, b| b.cmp(a));
@@ -3686,36 +3790,15 @@ impl LocalNode {
             // cost counts only what `keep` holds, so while it does not fit something is kept
             if most.is_empty() {
                 tracing::error!(
-                    "retention: over the cap by what pack classes have yet to pack, or by \
-                     extents arenas that are not cut short of their start"
+                    "retention: over the cap by what pack classes have yet to pack, by \
+                     extents arenas that are not cut short of their start, or by owned \
+                     streams' checkpoints and what follows them"
                 );
                 break;
             }
             let (_, stream) = most.swap_remove(0);
-            let cut = if self.class(&stream).is_some_and(|(_, c)| c.extents) {
-                // (an event is rebuilt from its arena's start: spec/extents/ExtentsTrim.tla,
-                // WholeArenas) what is older than the batch it would fit at goes, as by age,
-                // and the arena that batch is in stays whole
-                let mut v = keep[&stream].clone();
-                v.sort_unstable_by_key(|k| (k.time, k.lsn));
-                let (mut left, mut bytes, mut until) = (cost, self.store.stream_bytes(&stream), 0);
-                for k in &v {
-                    if fits(left, limit, budget) || bytes < next {
-                        break;
-                    }
-                    (left, bytes, until) =
-                        (left - k.cost, bytes.saturating_sub(k.cost), k.time + 1);
-                }
-                let cut = trim_arenas(&self.store, &stream, 0, until);
-                // (of what it kept: `bases` also has the segments a delete dooms, whose
-                // records the rewrite copies, never this)
-                let was: std::collections::HashSet<_> = v.iter().map(|k| k.lsn).collect();
-                let mut still = self.store.retained(bases, &[stream.as_str()], min);
-                let mut still = still.remove(&stream).unwrap_or_default();
-                still.retain(|k| was.contains(&k.lsn));
-                let sum = |v: &[Kept]| v.iter().map(|k| k.cost).sum::<u64>();
-                cost = cost - sum(&v) + sum(&still);
-                keep.insert(stream.clone(), still);
+            let arenas = None;
+            let cut = if let Some(cut) = arenas {
                 if cut == 0 {
                     whole.insert(stream);
                     continue;
@@ -3734,6 +3817,16 @@ impl LocalNode {
                     true
                 });
                 keep.insert(stream.clone(), kept.into_values().collect());
+                // an owned stream's checkpoint, and what follows it, stay (`Store::cut`, model
+                // rule `keep_checkpoint`): the cut goes on to the other streams
+                if cut == 0 && self.store.kept(&stream).is_some() {
+                    tracing::warn!(
+                        "retention: owned stream {stream} is cut no further than its \
+                         checkpoint: the cap is met from other streams, or not at all"
+                    );
+                    whole.insert(stream);
+                    continue;
+                }
                 if cut == 0 {
                     tracing::error!("retention: stream {stream} could not be cut");
                     break;
@@ -3750,8 +3843,8 @@ impl LocalNode {
                 tracing::warn!(
                     "retention: the node cut stream {key} short of its retention: it retains \
                      more than the cap (retention_bytes) and the copies it allows (copy_ratio) \
-                     hold; precog_retention_forced_total counts the cuts \
-                     (docs/runbooks/full-disk.md)"
+                     hold; fiber_retention_forced_total counts the cuts \
+                     (the design notes)"
                 );
             }
             *n += cut as u64;
@@ -3762,7 +3855,7 @@ impl LocalNode {
     /// its own write to the log (appends go on between them) and each taking its batches'
     /// place in the store once written.
     /// With `whole` (a rewrite a delete dooms) a record that does not read stops the copy
-    /// (false): nothing of the pass is dropped (Followed.tla, Abort).
+    /// (false): nothing of the pass is dropped (the Followed model, Abort).
     pub async fn copy_forward(
         &self,
         keep: HashMap<String, Vec<Kept>>,
@@ -3775,21 +3868,27 @@ impl LocalNode {
             let _g = self.clean.lock().await;
             // a record that does not read back goes with its segment, as before copying: failing
             // the pass would fail every later one at it, and the cap would drop nothing again
-            let mut unread = false;
-            let recs: Vec<_> = lsns
-                .iter()
-                .filter_map(|&l| match self.wal.reader.read(l) {
-                    Ok(Some(r)) => Some(r),
-                    r => {
-                        tracing::error!("retention: lsn {l} to copy does not read: {:?}", r.err());
-                        unread = true;
-                        None
-                    }
-                })
-                // a replacement may have superseded it since it was picked (the lock keeps
-                // replacements out from here to `moved`)
-                .filter(|r| self.store.retains(r.lsn, &r.meta))
-                .collect();
+            let (reader, store) = (self.wal.reader.clone(), self.store.clone());
+            let (recs, unread) = blocking(move || {
+                let mut unread = false;
+                let recs: Vec<_> = lsns
+                    .iter()
+                    .filter_map(|&l| match reader.read(l) {
+                        Ok(Some(r)) => Some(r),
+                        r => {
+                            let e = r.err();
+                            tracing::error!("retention: lsn {l} to copy does not read: {e:?}");
+                            unread = true;
+                            None
+                        }
+                    })
+                    // a replacement may have superseded it since it was picked (the lock keeps
+                    // replacements out from here to `moved`)
+                    .filter(|r| store.retains(r.lsn, &r.meta))
+                    .collect();
+                (recs, unread)
+            })
+            .await?;
             if whole && unread {
                 return Ok(false);
             }
@@ -3802,22 +3901,26 @@ impl LocalNode {
                             .collect(),
                     )
                     .await?;
-                self.store.moved(
-                    recs.iter()
-                        .zip(first..)
-                        .map(|(r, lsn)| (r.lsn, lsn, &r.meta, r.payload.len() as u32)),
-                );
                 let bytes: usize = recs
                     .iter()
-                    .map(|r| precog_storage::record::encoded_len(r.meta.key.len(), r.payload.len()))
+                    .map(|r| fiber_storage::record::encoded_len(r.meta.key.len(), r.payload.len()))
                     .sum();
+                let count = recs.len() as u64;
+                let store = self.store.clone();
+                blocking(move || {
+                    store.moved(
+                        recs.iter()
+                            .zip(first..)
+                            .map(|(r, lsn)| (r.lsn, lsn, &r.meta, r.payload.len() as u32)),
+                    );
+                })
+                .await?;
                 if whole {
                     self.rewritten_bytes
                         .fetch_add(bytes as u64, Ordering::Relaxed);
                 }
                 self.copied_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
-                self.copied_batches
-                    .fetch_add(recs.len() as u64, Ordering::Relaxed);
+                self.copied_batches.fetch_add(count, Ordering::Relaxed);
             }
             self.relieve_in_pass(&mut relief).await?;
         }
@@ -3829,53 +3932,58 @@ impl LocalNode {
         let s = self.counters();
         let w = &self.wal.stats;
         let h = self.store.hot_stats();
-        let rows: [(&str, &str, u64); 19] = [
-            ("precog_batches", "gauge", s.batches),
-            ("precog_events", "gauge", s.events),
-            ("precog_bytes", "gauge", s.bytes),
-            ("precog_wal_bytes", "gauge", s.wal_bytes),
-            ("precog_fsyncs_total", "counter", s.fsyncs),
-            ("precog_segments", "gauge", s.segments),
+        let rows: [(&str, &str, u64); 20] = [
+            ("fiber_batches", "gauge", s.batches),
+            ("fiber_events", "gauge", s.events),
+            ("fiber_bytes", "gauge", s.bytes),
+            ("fiber_wal_bytes", "gauge", s.wal_bytes),
+            ("fiber_fsyncs_total", "counter", s.fsyncs),
+            ("fiber_segments", "gauge", s.segments),
             (
-                "precog_recovery_scanned_bytes",
+                "fiber_spares_zeroed_total",
+                "counter",
+                w.spares_zeroed.load(Ordering::Relaxed),
+            ),
+            (
+                "fiber_recovery_scanned_bytes",
                 "gauge",
                 s.recovery_scanned_bytes,
             ),
-            ("precog_dedup_window_seconds", "gauge", s.dedup_window_s),
+            ("fiber_dedup_window_seconds", "gauge", s.dedup_window_s),
             (
-                "precog_dedup_rebuild_unread_total",
+                "fiber_dedup_rebuild_unread_total",
                 "counter",
                 self.dedup_rebuild_unread,
             ),
-            ("precog_fatal", "gauge", self.is_fatal() as u64),
+            ("fiber_fatal", "gauge", self.is_fatal() as u64),
             (
-                "precog_log_bytes",
+                "fiber_log_bytes",
                 "gauge",
                 w.log_bytes.load(Ordering::Relaxed),
             ),
             (
-                "precog_retention_copied_bytes_total",
+                "fiber_retention_copied_bytes_total",
                 "counter",
                 self.copied_bytes.load(Ordering::Relaxed),
             ),
             (
-                "precog_retention_copied_batches_total",
+                "fiber_retention_copied_batches_total",
                 "counter",
                 self.copied_batches.load(Ordering::Relaxed),
             ),
-            ("precog_streams_hot", "gauge", h.hot),
-            ("precog_streams_dormant", "gauge", h.dormant),
+            ("fiber_streams_hot", "gauge", h.hot),
+            ("fiber_streams_dormant", "gauge", h.dormant),
             // 1: over the streams' budget with no room to make; streams not in RAM wait
             (
-                "precog_streams_crowded",
+                "fiber_streams_crowded",
                 "gauge",
                 self.crowded.load(Ordering::Relaxed) as _,
             ),
-            ("precog_stream_loads_total", "counter", h.loads),
-            ("precog_stream_evictions_total", "counter", h.evictions),
+            ("fiber_stream_loads_total", "counter", h.loads),
+            ("fiber_stream_evictions_total", "counter", h.evictions),
             // the time of the loads, in µs (a rate of it over the loads' is their mean)
             (
-                "precog_stream_load_microseconds_total",
+                "fiber_stream_load_microseconds_total",
                 "counter",
                 h.load_ns / 1000,
             ),
@@ -3886,7 +3994,7 @@ impl LocalNode {
         }
         // what the index holds in RAM, by kind (docs/MEMORY.md, finding 16)
         let x = self.store.index_stats();
-        out.push_str("# TYPE precog_index_entries gauge\n");
+        out.push_str("# TYPE fiber_index_entries gauge\n");
         for (kind, n) in [
             ("writer_log", x.logs),
             ("log_segment", x.log_segments),
@@ -3895,83 +4003,63 @@ impl LocalNode {
             ("pending", x.pending),
             ("dead", x.dead),
         ] {
-            out.push_str(&format!("precog_index_entries{{kind=\"{kind}\"}} {n}\n"));
+            out.push_str(&format!("fiber_index_entries{{kind=\"{kind}\"}} {n}\n"));
         }
         self.render_ops(&mut out);
-        out.push_str("# TYPE precog_retention_forced_total counter\n");
+        out.push_str("# TYPE fiber_retention_forced_total counter\n");
         for (stream, n) in self.forced.lock().iter() {
             let stream = label(stream);
             out.push_str(&format!(
-                "precog_retention_forced_total{{stream=\"{stream}\"}} {n}\n"
+                "fiber_retention_forced_total{{stream=\"{stream}\"}} {n}\n"
             ));
         }
-        out.push_str("# TYPE precog_retention_vacate_errors_total counter\n");
+        out.push_str("# TYPE fiber_retention_vacate_errors_total counter\n");
         out.push_str(&format!(
-            "precog_retention_vacate_errors_total {}\n",
+            "fiber_retention_vacate_errors_total {}\n",
             self.vacate_errors.load(Ordering::Relaxed)
         ));
-        out.push_str("# TYPE precog_retention_trimmed_batches_total counter\n");
+        out.push_str("# TYPE fiber_retention_trimmed_batches_total counter\n");
         for (key, n) in self.trimmed.lock().iter() {
             let key = label(key);
             out.push_str(&format!(
-                "precog_retention_trimmed_batches_total{{stream=\"{key}\"}} {n}\n"
+                "fiber_retention_trimmed_batches_total{{stream=\"{key}\"}} {n}\n"
             ));
         }
         let deletes = self.deletes.load(Ordering::Relaxed);
         out.push_str(&format!(
-            "# TYPE precog_stream_deletes_total counter\nprecog_stream_deletes_total {deletes}\n"
+            "# TYPE fiber_stream_deletes_total counter\nfiber_stream_deletes_total {deletes}\n"
         ));
-        if let Some(p) = &self.packs {
-            let s = &p.stats;
-            for (name, v) in [
-                ("logs", &s.logs),
-                ("bytes", &s.bytes),
-                ("adopted_logs", &s.adopted),
-                ("failures", &s.failures),
-                ("too_large", &s.too_large),
-                ("cold_reads", &s.cold_reads),
-                ("cold_read_failures", &s.cold_read_failures),
-                ("removed_objects", &s.removed),
-                ("remove_failures", &s.remove_failures),
-            ] {
-                let v = v.load(Ordering::Relaxed);
-                out.push_str(&format!(
-                    "# TYPE precog_packs_{name}_total counter\nprecog_packs_{name}_total {v}\n"
-                ));
-            }
-            let pending = self.unpacked.lock().len();
-            out.push_str(&format!(
-                "# TYPE precog_packs_removals_pending gauge\nprecog_packs_removals_pending {pending}\n"
-            ));
-        }
         if let Some(x) = self.ext() {
+            x.metrics(&mut out);
+        }
+        if let Some(u) = self.uploads() {
+            u.metrics(&mut out);
+        }
+        #[cfg(feature = "export")]
+        if let Some(x) = &self.exporter {
             x.metrics(&mut out);
         }
         // the deletion bound: how long ago the oldest delete was made that each copy this
         // node keeps still holds bytes of (its disk), or has yet to be removed from (the
-        // packs' store, the archive's destinations); 0: none
+        // archive's destinations, the object store); 0: none
         let now = crate::store::now_ms();
-        let packs = self.unpacked.lock().values().filter_map(|u| u.at).min();
-        let archive = self.ext().and_then(|x| x.oldest_deleted());
-        out.push_str("# TYPE precog_deleted_oldest_seconds gauge\n");
-        for (copy, at) in [
-            ("disk", self.store.oldest_doomed()),
-            ("packs", packs),
-            ("archive", archive),
-        ] {
+        let archive = (self.ext().and_then(|x| x.oldest_deleted()))
+            .or_else(|| self.uploads().and_then(|u| u.oldest_deleted()));
+        out.push_str("# TYPE fiber_deleted_oldest_seconds gauge\n");
+        for (copy, at) in [("disk", self.store.oldest_doomed()), ("archive", archive)] {
             let age = at.map_or(0.0, |t| now.saturating_sub(t).max(1) as f64 / 1000.0);
             out.push_str(&format!(
-                "precog_deleted_oldest_seconds{{copy=\"{copy}\"}} {age}\n"
+                "fiber_deleted_oldest_seconds{{copy=\"{copy}\"}} {age}\n"
             ));
         }
         let within = self.cfg.delete_within_ms as f64 / 1000.0;
         out.push_str(&format!(
-            "# TYPE precog_delete_within_seconds gauge\nprecog_delete_within_seconds {within}\n"
+            "# TYPE fiber_delete_within_seconds gauge\nfiber_delete_within_seconds {within}\n"
         ));
         let waits = self.rewrite_waits.load(Ordering::Relaxed);
         out.push_str(&format!(
-            "# TYPE precog_deleted_rewrite_waiting_bytes gauge\n\
-             precog_deleted_rewrite_waiting_bytes {waits}\n"
+            "# TYPE fiber_deleted_rewrite_waiting_bytes gauge\n\
+             fiber_deleted_rewrite_waiting_bytes {waits}\n"
         ));
         // per client token, under its prefixes (never the token: a secret); tokens with the
         // same prefixes count together
@@ -4005,20 +4093,20 @@ impl LocalNode {
             "rate_wait_microseconds",
         ];
         for (i, what) in names.iter().enumerate() {
-            out.push_str(&format!("# TYPE precog_token_{what}_total counter\n"));
+            out.push_str(&format!("# TYPE fiber_token_{what}_total counter\n"));
             for (name, v) in &by_token {
                 let (name, v) = (label(name), v[i]);
                 out.push_str(&format!(
-                    "precog_token_{what}_total{{token=\"{name}\"}} {v}\n"
+                    "fiber_token_{what}_total{{token=\"{name}\"}} {v}\n"
                 ));
             }
         }
         // readers: events not yet covered by a group's committed position, and how long ago it
-        // committed (what kafka-exporter gives live-ingestion's alerts). Per group and stream
+        // committed (what kafka-exporter gives a Kafka deployment's alerts). Per group and stream
         // for a stream the config names or no class covers; a class's streams are counted
         // under the class, however many there are, and only those in RAM count towards its
         // lag (a scrape loads no stream).
-        // ponytail: a scrape still visits every position; counts kept as positions are
+        // Limitation: a scrape still visits every position; counts kept as positions are
         // committed and expire if that shows.
         let positions: Vec<(Vec<u8>, u64, Bytes)> =
             self.compact.lock().get(POSITIONS).map_or(vec![], |m| {
@@ -4027,7 +4115,7 @@ impl LocalNode {
                     .collect()
             });
         out.push_str(
-            "# TYPE precog_group_lag_events gauge\n# TYPE precog_group_commit_age_seconds gauge\n",
+            "# TYPE fiber_group_lag_events gauge\n# TYPE fiber_group_commit_age_seconds gauge\n",
         );
         let now = crate::store::now_ms();
         let in_ram: HashSet<String> = match self.classes {
@@ -4045,7 +4133,7 @@ impl LocalNode {
             else {
                 continue;
             };
-            // (a tenant's class too: one series a class, as docs/METRICS.md says)
+            // (a tenant's class too: one series a class, as the design notes says)
             let class = (self.classed(stream))
                 .filter(|(k, _)| k.is_class())
                 .and_then(|(k, _)| k.label(stream))
@@ -4079,7 +4167,7 @@ impl LocalNode {
                 continue;
             }
             let labels = format!("group=\"{}\",stream=\"{}\"", label(group), label(stream));
-            out.push_str(&format!("precog_group_lag_events{{{labels}}} {lag}\n"));
+            out.push_str(&format!("fiber_group_lag_events{{{labels}}} {lag}\n"));
             let at = self.wal.reader.entries(lsn, 1).unwrap_or_else(|e| {
                 tracing::error!("reading the log's index at lsn {lsn}: {e}");
                 vec![]
@@ -4087,52 +4175,52 @@ impl LocalNode {
             if let Some(e) = at.first().filter(|e| e.lsn == lsn) {
                 let age = now.saturating_sub(e.meta.time_ms) / 1000;
                 out.push_str(&format!(
-                    "precog_group_commit_age_seconds{{{labels}}} {age}\n"
+                    "fiber_group_commit_age_seconds{{{labels}}} {age}\n"
                 ));
             }
         }
-        out.push_str("# TYPE precog_class_positions gauge\n# TYPE precog_class_lag_events gauge\n");
+        out.push_str("# TYPE fiber_class_positions gauge\n# TYPE fiber_class_lag_events gauge\n");
         for (class, (n, lag)) in classes {
             let class = label(&class);
             out.push_str(&format!(
-                "precog_class_positions{{stream=\"{class}\"}} {n}\n\
-                 precog_class_lag_events{{stream=\"{class}\"}} {lag}\n"
+                "fiber_class_positions{{stream=\"{class}\"}} {n}\n\
+                 fiber_class_lag_events{{stream=\"{class}\"}} {lag}\n"
             ));
         }
         out
     }
 
-    /// What operating a node needs beside the store's totals (docs/METRICS.md): latencies,
+    /// What operating a node needs beside the store's totals (the design notes): latencies,
     /// ingest per stream, copies, the volume, memory, requests and identity.
     fn render_ops(&self, out: &mut String) {
         use std::fmt::Write;
         let w = &self.wal.stats;
-        out.push_str("# TYPE precog_append_seconds histogram\n");
+        out.push_str("# TYPE fiber_append_seconds histogram\n");
         for (h, o) in self.append_seconds.iter().zip(OUTCOMES) {
             h.render(
                 out,
-                "precog_append_seconds",
+                "fiber_append_seconds",
                 &format!("outcome=\"{o}\""),
                 1e9,
             );
         }
-        out.push_str("# TYPE precog_fsync_seconds histogram\n");
+        out.push_str("# TYPE fiber_fsync_seconds histogram\n");
         w.commits
             .seconds
-            .render(out, "precog_fsync_seconds", "", 1e9);
-        out.push_str("# TYPE precog_fsync_batch_bytes histogram\n");
+            .render(out, "fiber_fsync_seconds", "", 1e9);
+        out.push_str("# TYPE fiber_fsync_batch_bytes histogram\n");
         w.commits
             .bytes
-            .render(out, "precog_fsync_batch_bytes", "", 1.0);
+            .render(out, "fiber_fsync_batch_bytes", "", 1.0);
         let waits = [(&w.waits, ""), (&w.waits_out, "_out")];
         for (n, which) in waits {
-            let name = format!("precog_commit_delay_waits{which}_total");
+            let name = format!("fiber_commit_delay_waits{which}_total");
             let n = n.load(Ordering::Relaxed);
             let _ = writeln!(out, "# TYPE {name} counter\n{name} {n}");
         }
-        out.push_str("# TYPE precog_retention_seconds histogram\n");
+        out.push_str("# TYPE fiber_retention_seconds histogram\n");
         self.retention_seconds
-            .render(out, "precog_retention_seconds", "", 1e9);
+            .render(out, "fiber_retention_seconds", "", 1e9);
         // per stream, under its config key
         type Field = fn(&StreamCounts) -> u64;
         let fields: [(&str, Field); 6] = [
@@ -4148,10 +4236,10 @@ impl LocalNode {
             let mut keys: Vec<&String> = g.keys().collect();
             keys.sort_unstable();
             for (what, f) in fields {
-                let _ = writeln!(out, "# TYPE precog_{what}_total counter");
+                let _ = writeln!(out, "# TYPE fiber_{what}_total counter");
                 for k in &keys {
                     let (k, v) = (label(k), f(&g[*k]));
-                    let _ = writeln!(out, "precog_{what}_total{{stream=\"{k}\"}} {v}");
+                    let _ = writeln!(out, "fiber_{what}_total{{stream=\"{k}\"}} {v}");
                 }
             }
         }
@@ -4163,23 +4251,23 @@ impl LocalNode {
         let dir = &self.cfg.data_dir;
         let _ = writeln!(
             out,
-            "# TYPE precog_data_dir_bytes gauge\nprecog_data_dir_bytes {}",
+            "# TYPE fiber_data_dir_bytes gauge\nfiber_data_dir_bytes {}",
             du(dir)
         );
         if let Some((free, capacity)) = volume(dir) {
             let _ = writeln!(
                 out,
-                "# TYPE precog_data_dir_free_bytes gauge\nprecog_data_dir_free_bytes {free}\n\
-                 # TYPE precog_data_dir_capacity_bytes gauge\nprecog_data_dir_capacity_bytes {capacity}"
+                "# TYPE fiber_data_dir_free_bytes gauge\nfiber_data_dir_free_bytes {free}\n\
+                 # TYPE fiber_data_dir_capacity_bytes gauge\nfiber_data_dir_capacity_bytes {capacity}"
             );
         }
         if let Some(limit) = self.cfg.retention_bytes {
             let _ = writeln!(
                 out,
-                "# TYPE precog_retention_bytes_limit gauge\nprecog_retention_bytes_limit {limit}"
+                "# TYPE fiber_retention_bytes_limit gauge\nfiber_retention_bytes_limit {limit}"
             );
         }
-        // writer logs held at a gap for at least `gap_held_ms` (#417)
+        // writer logs held at a gap for at least `gap_held_ms`
         let held = {
             let (now, gapped) = (crate::store::now_ms(), self.store.gapped());
             let mut gaps = self.gaps.lock();
@@ -4193,17 +4281,17 @@ impl LocalNode {
         };
         let _ = writeln!(
             out,
-            "# TYPE precog_logs_held_at_gap gauge\nprecog_logs_held_at_gap {held}"
+            "# TYPE fiber_logs_held_at_gap gauge\nfiber_logs_held_at_gap {held}"
         );
         // memory
         let ((indexed, pending), memory) =
             (self.dedup.lock().as_ref()).map_or(((0, 0), 0), |d| (d.entries(), d.memory_bytes()));
         let _ = writeln!(
             out,
-            "# TYPE precog_dedup_entries gauge\n\
-             precog_dedup_entries{{state=\"indexed\"}} {indexed}\n\
-             precog_dedup_entries{{state=\"pending\"}} {pending}\n\
-             # TYPE precog_dedup_memory_bytes gauge\nprecog_dedup_memory_bytes {memory}"
+            "# TYPE fiber_dedup_entries gauge\n\
+             fiber_dedup_entries{{state=\"indexed\"}} {indexed}\n\
+             fiber_dedup_entries{{state=\"pending\"}} {pending}\n\
+             # TYPE fiber_dedup_memory_bytes gauge\nfiber_dedup_memory_bytes {memory}"
         );
         if let Some((cpu, rss, fds)) = process() {
             let _ = writeln!(
@@ -4220,36 +4308,36 @@ impl LocalNode {
             .map(|c| c.load(Ordering::Relaxed));
         let _ = writeln!(
             out,
-            "# TYPE precog_connections gauge\n\
-             precog_connections{{role=\"client\"}} {clients}\n\
-             precog_connections{{role=\"peer\"}} {peers}"
+            "# TYPE fiber_connections gauge\n\
+             fiber_connections{{role=\"client\"}} {clients}\n\
+             fiber_connections{{role=\"peer\"}} {peers}"
         );
         let frames = self.replicate_frames.load(Ordering::Relaxed);
         let _ = writeln!(
             out,
-            "# TYPE precog_replicate_frames_total counter\nprecog_replicate_frames_total {frames}"
+            "# TYPE fiber_replicate_frames_total counter\nfiber_replicate_frames_total {frames}"
         );
         let frames = self.append_frames.load(Ordering::Relaxed);
         let _ = writeln!(
             out,
-            "# TYPE precog_append_frames_total counter\nprecog_append_frames_total {frames}"
+            "# TYPE fiber_append_frames_total counter\nfiber_append_frames_total {frames}"
         );
-        out.push_str("# TYPE precog_requests_total counter\n");
+        out.push_str("# TYPE fiber_requests_total counter\n");
         for (kind, by) in KINDS.iter().zip(&self.requests) {
             for (outcome, n) in RESULTS.iter().zip(by) {
                 let n = n.load(Ordering::Relaxed);
                 let _ = writeln!(
                     out,
-                    "precog_requests_total{{kind=\"{kind}\",outcome=\"{outcome}\"}} {n}"
+                    "fiber_requests_total{{kind=\"{kind}\",outcome=\"{outcome}\"}} {n}"
                 );
             }
         }
         // identity
-        let commit = option_env!("PRECOG_COMMIT").unwrap_or("unknown");
+        let commit = option_env!("FIBER_COMMIT").unwrap_or("unknown");
         let _ = writeln!(
             out,
-            "# TYPE precog_build_info gauge\nprecog_build_info{{version=\"{}\",commit=\"{}\"}} 1\n\
-             # TYPE precog_node_info gauge\nprecog_node_info{{node=\"{}\",domain=\"{}\"}} 1",
+            "# TYPE fiber_build_info gauge\nfiber_build_info{{version=\"{}\",commit=\"{}\"}} 1\n\
+             # TYPE fiber_node_info gauge\nfiber_node_info{{node=\"{}\",domain=\"{}\"}} 1",
             env!("CARGO_PKG_VERSION"),
             label(commit),
             self.cfg.id,
@@ -4284,30 +4372,34 @@ impl LocalNode {
 }
 
 impl LocalNode {
+    /// What `ControlResp::Nodes` says of the node's dedup window: its length and its cap.
+    pub fn dedup_window(&self) -> Option<(u64, u64)> {
+        (self.cfg.dedup_window_ms).map(|w| (w, self.cfg.dedup_max_entries as u64))
+    }
+
     pub async fn spawn_listeners(self: &Arc<Self>) -> Result<()> {
         self.listen(None).await
     }
 
     /// Stops the node in place, for another to open its data directory in this process (a
-    /// restart): its listeners close, with every connection they took, its control plane
-    /// stops, and its WAL is closed (`Wal::close`), so the log's directory is free when this
-    /// returns, whatever task still holds the node. The node takes no write after it.
+    /// restart): `stop`, then its WAL is closed (`Wal::close`), so the log's directory is free
+    /// when this returns, whatever task still holds the node (`Node::shutdown` stops the
+    /// control plane between the two).
     pub async fn shutdown(&self) {
+        self.stop();
+        self.wal.close();
+    }
+
+    /// The node takes no write, and its listeners close with every connection they took.
+    pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
         for l in self.listeners.lock().drain(..) {
             l.abort();
         }
-        if let Some(x) = self.ext() {
-            x.shutdown().await;
-        }
-        self.wal.close();
     }
 
     /// Starts the node's listeners; `metrics`: the metrics port's, if it is open already.
     pub async fn listen(self: &Arc<Self>, metrics: Option<std::net::TcpListener>) -> Result<()> {
-        if let Some(x) = self.ext() {
-            x.listen().await?;
-        }
         // with the listeners: what they serve is what brings streams into RAM
         let node = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -4414,7 +4506,7 @@ impl LocalNode {
             }
         };
         self.requests[HELLO][0].fetch_add(1, Ordering::Relaxed);
-        let role = matches!(ident, Ident::Peer(_)) as usize;
+        let role = matches!(ident, Ident::Peer(..)) as usize;
         self.connections[role].fetch_add(1, Ordering::Relaxed);
         self.clone().serve_frames(r, buf, w, hello, ident).await;
         self.connections[role].fetch_sub(1, Ordering::Relaxed);
@@ -4443,7 +4535,13 @@ impl LocalNode {
         let speaks = Bytes::copy_from_slice(&PEER_PROTOCOL.to_le_bytes());
         let ack = Frame::new(Kind::Ack, hello.req_id, speaks);
         let _ = tx.send(ack, &mut None).await;
-        let admitted = &self.admitted[matches!(ident, Ident::Peer(_)) as usize];
+        // (a connection whose hello says no protocol with times, a relay of a version before
+        // them among others, is answered a read's batches without them: an earlier change)
+        let timed = serde_json::from_slice::<Hello>(&hello.body)
+            .ok()
+            .and_then(|h| h.protocol)
+            .is_some_and(|p| p >= TIMED_PROTOCOL);
+        let admitted = &self.admitted[matches!(ident, Ident::Peer(..)) as usize];
         let per_conn = Arc::new(Semaphore::new(4096));
         // live feeds are not requests: each is a task that walks the node's log for as long as
         // its connection lives, so a connection carries a bounded number of them
@@ -4462,8 +4560,25 @@ impl LocalNode {
                 Ok(Some(f)) => f,
                 _ => break,
             };
+            // a stopped node answers nothing: its listener's abort reaches this task when the
+            // runtime gets to it, after `shutdown` has returned
+            if self.stopped.load(Ordering::Acquire) {
+                break;
+            }
             // (a feed's request is parsed and let go: its room with it)
             let body = body.filter(|_| !matches!(f.kind, Kind::Subscribe | Kind::SubscribeMany));
+            // a client's compressed blocks are decompressed before they are acknowledged
+            // (`client_refuses`): the request holds what they decompress to as well, taken with
+            // nothing held (two that held their bytes and waited for more could hold the whole
+            // budget between them, for good)
+            let raw = decompressed_bytes(&f, ident);
+            let body = match raw {
+                0 => body,
+                _ => {
+                    drop(body);
+                    admitted.admit(13 + f.body.len() + raw).await
+                }
+            };
             if f.kind == Kind::SubscribeMany {
                 many.retain(|_, c| !c.is_closed());
                 if let Some(changes) = many.get(&f.req_id) {
@@ -4526,7 +4641,7 @@ impl LocalNode {
                         None,
                     ),
                 };
-                let _ = tx.send(resp, &mut room).await;
+                let _ = tx.send(untimed_answer(resp, timed), &mut room).await;
                 drop(permit);
             });
         }
@@ -4534,7 +4649,7 @@ impl LocalNode {
 }
 
 impl LocalNode {
-    /// Whether a live feed goes on (spec/control/KeyLease.tla, Push): a feed opened with a
+    /// Whether a live feed goes on (the KeyLease model in crates/models/src/control.rs, Push): a feed opened with a
     /// tenant's key is a request for as long as its connection lives, so the key is asked for
     /// again before the feed reads what it will push, and a key that is refused (revoked,
     /// expired, its tenant deleted, the node's copy not confirmed within the lease) ends the
@@ -4560,27 +4675,18 @@ impl LocalNode {
 }
 
 impl LocalNode {
-    /// Live feed: pushes every batch that becomes durable on this node, in
-    /// local durable order, starting at the oldest one or at "now". Each
-    /// subscription keeps its own cursor into the node's log, so a slow
-    /// subscriber only slows its own connection (bounded channel + transport
-    /// flow control) and never drops data or blocks writers.
+    /// A live feed of one stream from a reader's position (`Kind::Subscribe`): carried for a
+    /// stream another node holds (`Ext::relay_feed`), else `cursor_feed`. A request without a
+    /// stream and a cursor is refused (`Subscribe::decode`): there is no feed of the node's log.
     pub async fn push_loop(self: Arc<Self>, req: Frame, ident: Ident, tx: impl Into<Out>) {
         let tx: Out = tx.into();
-        let sub = serde_json::from_slice::<Subscribe>(&req.body)
-            .map_err(anyhow::Error::from)
-            .and_then(|sub| {
-                let need = sub.stream.as_deref().map_or(Need::All, Need::Read);
-                self.allow(ident, need)?;
-                anyhow::ensure!(
-                    sub.cursor.is_none() || sub.stream.is_some(),
-                    "a feed from a cursor is a feed of one stream"
-                );
-                cursor_fits(sub.cursor.as_deref().unwrap_or_default())?;
-                Ok(sub)
-            });
+        let sub = Subscribe::decode(&req.body).and_then(|sub| {
+            self.allow(ident, Need::Read(&sub.stream))?;
+            cursor_fits(&sub.cursor)?;
+            Ok(sub)
+        });
         let traffic = self.traffic(ident);
-        let sub = match sub {
+        let Subscribe { stream, cursor } = match sub {
             Ok(s) => s,
             Err(e) => {
                 let result = 1 + e.to_string().starts_with("forbidden") as usize;
@@ -4594,105 +4700,50 @@ impl LocalNode {
             }
         };
         self.requests[SUBSCRIBE][0].fetch_add(1, Ordering::Relaxed);
-        // (a feed of every stream is in log order: it does not load idle streams to trim them)
-        if let Some(stream) = &sub.stream {
-            if let Some(x) = self.ext().filter(|x| x.passes_on(ident, stream)) {
-                return x.relay_feed(stream.clone(), req, ident, tx).await;
-            }
-            // (a peer carries a client's feed here, and the stream is not this node's by its
-            // own list: a feed from here would never carry anything)
-            if !self.holds(stream) {
-                let e = format!("stream {stream:?} is not this node's by its list of nodes");
-                let e = Frame::new(Kind::Error, req.req_id, e.into());
-                let _ = tx.send(e, &mut None).await;
-                return;
-            }
-            self.expire(stream, crate::store::now_ms());
-            if let Some(cursor) = sub.cursor {
-                return self
-                    .cursor_feed(stream, cursor, req.req_id, ident, traffic, tx)
-                    .await;
-            }
+        if let Some(x) = self.ext().filter(|x| x.passes_on(ident, &stream)) {
+            // (as this version writes it, which a holder of the protocol before takes too)
+            let sub = Subscribe {
+                stream: stream.clone(),
+                cursor,
+            };
+            let req = Frame::new(
+                req.kind,
+                req.req_id,
+                serde_json::to_vec(&sub).unwrap().into(),
+            );
+            return x.relay_feed(stream, req, ident, tx).await;
         }
-        // A live feed sends each log in sequence from where it stood when the feed began (a
-        // log new to this node: from its start), holding a batch that lands before its
-        // predecessor: the client joins a log at the first batch it sees.
-        let (mut pos, mut live) = if sub.from_start {
-            (0, None)
-        } else {
-            let (pos, next) = self.store.live_start(sub.stream.as_deref());
-            (
-                pos,
-                Some((pos, next, HashMap::<LogId, BTreeMap<u64, u64>>::new())),
-            )
-        };
-        // An empty push confirms the starting point: the client's subscribe waits for it.
-        let confirm = Frame::new(Kind::Push, req.req_id, Bytes::new());
-        if !tx.send(confirm, &mut None).await {
+        // (a peer carries a client's feed here, and the stream is not this node's by its
+        // own list: a feed from here would never carry anything)
+        if !self.holds(&stream) {
+            let e = format!("stream {stream:?} is not this node's by its list of nodes");
+            let e = Frame::new(Kind::Error, req.req_id, e.into());
+            let _ = tx.send(e, &mut None).await;
             return;
         }
-        // Per-stream watch (P19, `TailWatch` model: `ArmFirst` + `WakeOnReadable`): a feed for
-        // one stream wakes only when `contiguous` passes a batch of that stream.
-        let stream_watch = sub.stream.as_deref().map(|s| self.store.watch(s));
-        loop {
-            // room for what it reads, before it reads: a feed whose connection takes nothing
-            // waits here holding nothing
-            let mut room = tx.room(FEED_READ).await;
-            let notified = match &stream_watch {
-                Some(w) => w.notify.notified(),
-                None => self.store.durable_notify.notified(),
-            };
-            tokio::pin!(notified);
-            notified.as_mut().enable(); // register before checking: no lost wakeups (`ArmFirst`)
-            if let Some(stream) = &sub.stream
-                && !self
-                    .feed_goes_on(ident, stream, req.req_id, &tx, &mut room)
-                    .await
-            {
-                return;
-            }
-            let stream = sub.stream.as_deref();
-            let read = self.feed_read(
-                stream,
-                &mut pos,
-                live.as_mut(),
-                req.req_id,
-                traffic,
-                &tx,
-                &mut room,
-            );
-            match read.await {
-                Read::Ended => return,
-                Read::Moved | Read::Sent => {}
-                Read::Nothing => {
-                    drop(room);
-                    tokio::select! {
-                        _ = notified => {}
-                        () = tx.closed() => return,
-                        () = key_asked_again(ident) => {}
-                    }
-                }
-            }
-        }
+        self.expire(&stream, crate::store::now_ms());
+        self.cursor_feed(&stream, cursor, req.req_id, ident, traffic, tx)
+            .await
     }
 
-    /// One read of a live feed from `pos` (of `stream`, or of every stream; `push_loop`,
-    /// `many_feed`): the batches there sent from `room`, each writer log in sequence from its
-    /// live start (`live`, `in_log_order`; None: as they are). `pos` moves past what it read, and
+    /// One read of a member of a live feed from `pos` (`many_feed`): the batches of `stream`
+    /// there sent from `room`, each writer log in sequence from its live start (`live`,
+    /// `in_log_order`). `pos` moves past what it read, and
     /// past the LSNs of other streams' batches. A batch that does not read ends the feed, and its
     /// reader asks again from where it is, of this node or another (`TailWatch`, `StopAtDamage`).
     #[allow(clippy::too_many_arguments)]
     async fn feed_read(
         &self,
-        stream: Option<&str>,
+        stream: &str,
         pos: &mut u64,
-        mut live: Option<&mut Live>,
+        live: &mut Live,
+        gate: &mut Gate,
         req_id: u64,
         traffic: Option<&Traffic>,
         tx: &Out,
         room: &mut Option<OwnedSemaphorePermit>,
     ) -> Read {
-        let (batches, next) = match self.store.tail_raw(*pos, stream, 1 << 20) {
+        let (batches, next) = match self.store.tail_raw(*pos, Some(stream), 1 << 20) {
             Ok(read) => read,
             Err(e) => {
                 let _ = tx
@@ -4703,17 +4754,41 @@ impl LocalNode {
         };
         let moved = next != *pos;
         *pos = next;
+        // (owner logs go by sequence, as far as they are read: `owner_due`)
+        let batches: Vec<_> = (batches.into_iter())
+            .filter(|b| b.0.writer != OWNER)
+            .collect();
+        let due = match self.owner_due(stream, gate) {
+            Ok(due) => due,
+            Err(e) => {
+                let _ = tx
+                    .send(Frame::new(Kind::Error, req_id, e.into()), &mut None)
+                    .await;
+                return Read::Ended;
+            }
+        };
+        let sent = !due.is_empty();
+        for (stream_name, b) in due {
+            if let Some(t) = traffic {
+                t.sent_bytes.fetch_add(b.len() as u64, Ordering::Relaxed);
+            }
+            self.count(&stream_name, |c| c.read_bytes += b.len() as u64);
+            if !tx.send(Frame::new(Kind::Push, req_id, b), room).await {
+                return Read::Ended;
+            }
+        }
+        // (an owner log's backlog is sent a read's worth at a time: one sent reads again, and
+        // does not wait for the next wake-up: an earlier change's review, finding 1)
+        if batches.is_empty() && sent {
+            return Read::Sent;
+        }
         if batches.is_empty() {
             return if moved { Read::Moved } else { Read::Nothing };
         }
         for (log, first_seq, end_seq, bytes) in batches {
             let stream_name = log.stream.clone();
-            let (b, then) = match live.as_deref_mut() {
-                None => (Some(bytes), vec![]),
-                Some((start, next, held)) => {
-                    self.in_log_order(*start, next, held, log, first_seq, end_seq, bytes)
-                }
-            };
+            let (start, next, held) = &mut *live;
+            let (b, then) = self.in_log_order(*start, next, held, log, first_seq, end_seq, bytes);
             // what it releases is read as it is sent: a log's backlog behind a gap is never in
             // memory at once
             let then = then.into_iter().map(|id| self.store.try_get_raw(&id));
@@ -4741,7 +4816,86 @@ impl LocalNode {
         Read::Sent
     }
 
-    /// A live feed of a set of streams (#273; `MultiFeed` in `crates/models`), opened by `first`
+    /// The batches of the owner logs of `stream` a live feed is
+    /// due to send: of each, by sequence from where it last sent (where the feed joined it,
+    /// `owner_gate`; else its start) as far as readers read it (`owner_end`), up to a gap. They go
+    /// so, not in the node's log order: an owner log can land out of order (a node caught up
+    /// behind an append), and is read only as far as its owner says is acknowledged, which a
+    /// request with no batch moves (`acked`, which wakes the feeds). A log the feed did not
+    /// place as it joined (`owner_gate`) goes from its run's start. (A batch that ends where
+    /// the feed is never comes: `log_batches` gives none ending at or before where it reads
+    /// from, and batches are never empty; so `end_seq() >= at` there is `> at`.)
+    fn owner_due(&self, stream: &str, gate: &mut Gate) -> Result<Vec<(String, Bytes)>, String> {
+        let mut out = vec![];
+        for (log, start, end) in self.owner_logs(stream) {
+            let at = gate.entry(log.clone()).or_insert(start); // (unplaced: `owner_gate`)
+            if *at >= end {
+                continue;
+            }
+            for b in self.store.log_batches(&log, *at, 1 << 20)? {
+                let x = Batch::parse(b.clone()).map_err(|e| e.to_string())?;
+                // (what retention took is passed over, F1-2; any other gap waits)
+                if x.id.first_seq > *at && self.store.trimmed(&log, *at) {
+                    *at = x.id.first_seq;
+                }
+                if x.id.first_seq > *at || x.end_seq() > end {
+                    break;
+                }
+                // (one that ends where the feed is was sent: the feed never goes back)
+                if x.end_seq() > *at {
+                    *at = x.end_seq();
+                    out.push((log.stream.clone(), b));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The owner logs of `stream`, each with where its run starts
+    /// (where its owner took over) and where readers stop in it now (`owner_end`).
+    fn owner_logs(&self, stream: &str) -> Vec<(LogId, u64, u64)> {
+        let logs: Vec<(LogId, u64)> = {
+            let c = self.committed.lock();
+            let owned = c.iter().filter(|(s, _)| s.as_str() == stream);
+            (owned.flat_map(|(s, (runs, _))| {
+                runs.iter().map(|r| {
+                    let log = LogId {
+                        stream: s.clone(),
+                        writer: OWNER.into(),
+                        epoch: r.0,
+                    };
+                    (log, r.1)
+                })
+            }))
+            .collect()
+        };
+        (logs.into_iter())
+            .map(|(log, start)| {
+                let end = self.owner_ends(&log.stream)(&log);
+                (log, start, end)
+            })
+            .collect()
+    }
+
+    /// Where a live feed that joins stands in each owner log (`owner_due`): where it joined the
+    /// log (`live`), and no further than the mark, past which it holds what the mark frees
+    /// later; a log new since, from its run's start. `marks` is `owner_logs` read before the
+    /// live start (`MultiFeed`'s `OwnerJoin`, rule `mark_first`): read after, an ack between
+    /// the two reads was taken as where the feed joined, and what it freed was never sent;
+    /// read before, the mark is at most what it was at the live start, so the feed errs
+    /// towards sending. The feed places them as it joins, before it is answered (rule
+    /// `place_at_join`): placed at its first read, an ack once it was answered was taken so.
+    fn owner_gate(live: &Live, marks: Vec<(LogId, u64, u64)>) -> Gate {
+        (marks.into_iter())
+            .map(|(log, start, end)| {
+                let next = live.1.get(&log).copied();
+                let at = next.map_or(0, |next| next.min(end)).max(start);
+                (log, at)
+            })
+            .collect()
+    }
+
+    /// A live feed of a set of streams (`MultiFeed` in `crates/models`), opened by `first`
     /// and changed by the frames that come on its req_id (`changes`). Each member is fed as a
     /// live feed of it alone is (`push_loop`): from its live start, each writer log in sequence,
     /// a key asked for again before each read, and it reads only the members its wake-up marked
@@ -4766,7 +4920,7 @@ impl LocalNode {
     ) {
         let req_id = first.req_id;
         let mut feed = self.store.watch_many();
-        let mut members: HashMap<String, (u64, Live)> = HashMap::new();
+        let mut members: HashMap<String, (u64, Live, Gate)> = HashMap::new();
         // the members carried by other nodes, once there is one
         type Relay = (
             mpsc::Sender<SubscribeMany>,
@@ -4830,9 +4984,12 @@ impl LocalNode {
                         continue;
                     }
                     self.expire(&stream, crate::store::now_ms());
+                    let marks = self.owner_logs(&stream); // (first: `owner_gate`)
                     let (pos, next) = self.store.live_start(Some(&stream));
                     feed.add(&stream);
-                    members.insert(stream.clone(), (pos, (pos, next, HashMap::new())));
+                    let live = (pos, next, HashMap::new());
+                    let gate = Self::owner_gate(&live, marks);
+                    members.insert(stream.clone(), (pos, live, gate));
                     done.added.push(stream);
                 }
                 self.requests[SUBSCRIBE][0].fetch_add(1, Ordering::Relaxed);
@@ -4886,7 +5043,7 @@ impl LocalNode {
                     () = tx.closed() => return,
                     () = relayed => {}
                     // (its key asked for again with nothing to push, as a feed of one stream's:
-                    // a key refused ends it within seconds, spec/control/KeyLease.tla, Push;
+                    // a key refused ends it within seconds, the KeyLease model in crates/models/src/control.rs, Push;
                     // a key is refused for every stream, so one member's check says)
                     () = key_asked_again(ident) => {
                         if let Some(stream) = members.keys().next()
@@ -4900,7 +5057,7 @@ impl LocalNode {
             }
             // (a member let go has no mark: `WatchMany::remove`)
             for stream in ready {
-                let (pos, live) = members
+                let (pos, live, gate) = members
                     .get_mut(&stream)
                     .expect("a marked stream is a member");
                 loop {
@@ -4912,15 +5069,8 @@ impl LocalNode {
                         return;
                     }
                     let traffic = self.traffic(ident);
-                    let read = self.feed_read(
-                        Some(&stream),
-                        pos,
-                        Some(live),
-                        req_id,
-                        traffic,
-                        &tx,
-                        &mut room,
-                    );
+                    let read =
+                        self.feed_read(&stream, pos, live, gate, req_id, traffic, &tx, &mut room);
                     match read.await {
                         Read::Ended => return,
                         Read::Moved => continue,
@@ -4938,7 +5088,7 @@ impl LocalNode {
 
     /// A live feed of `stream` from a reader's position: what a cursor read from it gives
     /// (`Store::read_cursor`: per writer log in sequence, nothing skipped), then the same
-    /// again whenever the stream has more (spec/livefeed/CursorFeed.tla). It reads its
+    /// again whenever the stream has more (the CursorFeed model in crates/models/src/livefeed.rs). It reads its
     /// stream's batches and never the node's log, and of them only the logs with news since
     /// its last read (`Store::news`): a wake costs what changed, not every writer start the
     /// stream had. While it waits it costs the node a map entry (`Store::watch`). The reader
@@ -4977,8 +5127,8 @@ impl LocalNode {
             }
             // the stream is no longer this node's (a newer list of nodes, `adopt_list`, which
             // wakes the feeds): its batches land elsewhere from now on, so the feed ends and
-            // says so, and its reader opens another from its position (spec/livefeed/
-            // CursorFeed.tla, EndOnMove). A feed carried for another node ends the same way.
+            // says so, and its reader opens another from its position (the
+            // CursorFeed model, EndOnMove). A feed carried for another node ends the same way.
             if !self.holds(stream) {
                 let e = format!("stream {stream:?} is not this node's by its list of nodes");
                 let _ = tx
@@ -4988,15 +5138,19 @@ impl LocalNode {
             }
             // (a feed open for longer than the stream's age limit serves nothing past it)
             self.expire(stream, crate::store::now_ms());
+            self.owner_starts(stream, &mut cursor);
+            // (one look at where its owner logs are read to, for all of this pass)
+            let end = self.owner_ends(stream);
             // (after the wake-up is armed: news after this wakes it, CursorNews's MarkAtPick)
             let logs = self.store.news(stream, &cursor, &mut news);
             let (batches, moved) = match self
-                .read_cursor_cold(stream, &cursor, CURSOR_FEED_CHUNK, Some(&logs))
+                .read_cursor_cold(stream, &cursor, CURSOR_FEED_CHUNK)
                 .await
             {
                 Ok(Some((log, next, cold))) => (cold, vec![(log, next)]),
                 Ok(None) => {
-                    match (self.store).read_logs(stream, &cursor, CURSOR_FEED_CHUNK, Some(&logs)) {
+                    let chunk = CURSOR_FEED_CHUNK;
+                    match (self.store).read_logs(stream, &cursor, chunk, Some(&logs), &end) {
                         Ok(read) => read,
                         // a batch that does not read: the feed ends, and says so, and its reader
                         // asks again from its position, of this node or another (`read_batch`)
@@ -5011,6 +5165,8 @@ impl LocalNode {
                 Err(_) => return,
             };
             cursor.extend(moved);
+            // (an owned stream is not tiered: the cold read is a writer's)
+            let batches = Self::readable(batches, &end);
             if batches.is_empty() {
                 drop(room);
                 tokio::select! {
@@ -5043,7 +5199,7 @@ impl LocalNode {
     #[allow(clippy::too_many_arguments)]
     fn in_log_order(
         &self,
-        start: precog_storage::Lsn,
+        start: fiber_storage::Lsn,
         next: &mut HashMap<LogId, u64>,
         held: &mut HashMap<LogId, BTreeMap<u64, u64>>,
         log: LogId,
@@ -5065,7 +5221,7 @@ impl LocalNode {
         let h = held.entry(log.clone()).or_default();
         // durable before the feed began, but past the gap the feed joined the log at: the
         // client takes the log in sequence from the first batch it saw, so it is due (skipping
-        // it stalled the log on the client for good: spec/livefeed); or held
+        // it stalled the log on the client for good: crates/models/src/livefeed.rs); or held
         while let Some(end) =
             (self.store.durable_below(&log, *n, start)).or_else(|| h.get(n).copied())
         {
@@ -5107,7 +5263,7 @@ impl LocalNode {
                 // that leaves hands its streams off after they do).
                 anyhow::ensure!(is(self.peer_token()), "bad token");
                 anyhow::ensure!(id < 32 && id != self.cfg.id, "bad peer id {id}");
-                Ok(Ident::Peer(id))
+                Ok(Ident::Peer(id, h.incarnation.unwrap_or(0)))
             }
         }
     }
@@ -5138,12 +5294,12 @@ impl LocalNode {
 
     /// `allow`, for a request that does not wait for the tenants' classes.
     fn permit(&self, ident: Ident, need: Need<'_>) -> Result<()> {
-        // a tenant's audit stream is written by the cluster alone (Audit.tla: a record is a
+        // a tenant's audit stream is written by the cluster alone (the Audit model: a record is a
         // committed action's): no token, key or operator deletes it
         if let Need::Write(stream) = need
             && self.cfg.audit
             && crate::keys::is_audit(stream.as_bytes())
-            && !matches!(ident, Ident::Peer(_))
+            && !matches!(ident, Ident::Peer(..))
         {
             bail!("forbidden: {need:?}: an audit stream is the cluster's to write");
         }
@@ -5177,14 +5333,14 @@ impl LocalNode {
     ) -> Result<(Frame, Option<OwnedSemaphorePermit>)> {
         let control = f.kind == Kind::Control;
         let many = match f.kind {
-            Kind::ReplicateMany => Some(&self.replicate_frames),
+            Kind::ReplicateMany | Kind::ReplicateTimed => Some(&self.replicate_frames),
             Kind::AppendMany => Some(&self.append_frames),
             _ => None,
         };
         let mut kind = match f.kind {
             Kind::Append | Kind::AppendMany => 1,
-            Kind::Replicate | Kind::ReplicateMany => 2,
-            Kind::Shadow => 7,
+            Kind::Replicate | Kind::ReplicateMany | Kind::ReplicateTimed => 2,
+            Kind::HashOnly => 7,
             _ => 5,
         };
         let r = self.serve(f, ident, body, out, &mut kind).await;
@@ -5232,10 +5388,6 @@ impl LocalNode {
     ) -> Result<(Frame, Option<OwnedSemaphorePermit>)> {
         let id = f.req_id;
         let enterprise = self.enterprise;
-        if f.kind == Kind::Shadow {
-            edition_serves(f.kind, None, enterprise)?;
-            return Ok((self.serve_shadow(f, ident).await?, None));
-        }
         if f.kind != Kind::Control {
             edition_serves(f.kind, None, enterprise)?;
             // an ack: a line, whatever was sent
@@ -5257,7 +5409,7 @@ impl LocalNode {
         // classes: it trims by none it has not learnt, and the copies of a tenant's streams
         // must not wait for the control plane to have a leader
         match (&ident, &c) {
-            (Ident::Peer(_), Control::FetchLog { .. }) => self.permit(ident, need(&c))?,
+            (Ident::Peer(..), Control::FetchLog { .. }) => self.permit(ident, need(&c))?,
             _ => self.allow(ident, need(&c))?,
         }
         edition_serves(Kind::Control, Some(&c), enterprise)?;
@@ -5270,8 +5422,8 @@ impl LocalNode {
             let request = f.body;
             drop(body);
             let room = out.room(answer_bound(&c)).await;
-            // (applied again, a delete forgets a writer that started in between: precog#206)
-            let once = matches!(c, Control::Delete { .. });
+            // (applied again, a delete forgets a writer that started in between: an earlier change)
+            let once = matches!(c, Control::Delete { .. } | Control::DeleteOwned { .. });
             let answer = x
                 .forward(stream.into(), Kind::Control, request, once)
                 .await?;
@@ -5281,36 +5433,6 @@ impl LocalNode {
         drop((f, body));
         let room = out.room(answer_bound(&c)).await;
         Ok((self.serve_control(c, id, ident).await?, room))
-    }
-
-    /// A standby collector's shadow (crates/models/src/ab_dedup.rs): after `shadow_wait_ms`, the
-    /// want of the hashes no stored copy matches. A shadow neither stores nor claims anything
-    /// (`Streams::matched`, rule ShadowNoIndex), and its want goes once what it matched is
-    /// durable (rule MatchDurable: an id is claimed under the dedup lock before its batch is
-    /// queued to the log, and the log's sync after the match comes after that write). A shadow
-    /// of a stream this node does not hold goes to one of the stream's nodes, which answers.
-    async fn serve_shadow(self: &Arc<Self>, f: Frame, ident: Ident) -> Result<Frame> {
-        let (stream, hashes) = decode_shadow(&f.body)?;
-        self.allow(ident, Need::Write(&stream))?;
-        if let Some(x) = self.ext().filter(|x| x.passes_on(ident, &stream)) {
-            let answer = x.forward(stream, Kind::Shadow, f.body, false).await?;
-            return Ok(Frame::new(answer.kind, f.req_id, answer.body));
-        }
-        anyhow::ensure!(
-            self.dedup.lock().is_some(),
-            "dedup is off on this node: send the events in full"
-        );
-        tokio::time::sleep(Duration::from_millis(self.cfg.shadow_wait_ms)).await;
-        let mut matched = vec![];
-        if let Some(d) = self.dedup.lock().as_mut() {
-            d.matched(&stream, &hashes, now_s(), &mut matched);
-        }
-        self.wal.sync().await?;
-        let want: Vec<u64> = (hashes.iter().zip(&matched))
-            .filter(|(_, m)| !**m)
-            .map(|(&h, _)| h)
-            .collect();
-        Ok(Frame::new(Kind::Want, f.req_id, encode_want(&want)))
     }
 
     /// An append or a replicate: its ack.
@@ -5337,7 +5459,7 @@ impl LocalNode {
                 // `Control::Commit` and `Control::Delete` check what goes into them
                 // (and a tenant's audit stream by the leader of the control plane: `drain_audit`)
                 let audit = |s: &[u8]| {
-                    self.cfg.audit && crate::keys::is_audit(s) && !matches!(ident, Ident::Peer(_))
+                    self.cfg.audit && crate::keys::is_audit(s) && !matches!(ident, Ident::Peer(..))
                 };
                 if Batch::stream_of(&batch).is_some_and(|s| s.starts_with(b"__") || audit(s)) {
                     return reject(batch_crc(&batch));
@@ -5357,7 +5479,7 @@ impl LocalNode {
                 if stream.is_some_and(|s| ext.as_ref().is_some_and(|x| x.class_unknown(s))) {
                     return unknown(&batch);
                 }
-                // ponytail: a scoped token's batch is parsed twice (here for its stream, then by
+                // Limitation: a scoped token's batch is parsed twice (here for its stream, then by
                 // `append`). One that does not parse is rejected here: its stream cannot be
                 // checked, and passed on it would arrive at the stream's node as a peer's
                 if let Ident::Scoped(_) | Ident::Key(_) = ident {
@@ -5374,10 +5496,6 @@ impl LocalNode {
                     return reject(crc);
                 }
                 // (after the token's check: it looks at the stream, which loads an idle one)
-                if let Some(why) = self.class_refuses(&batch, crate::store::now_ms()) {
-                    tracing::debug!("append refused: {why}");
-                    return reject(batch_crc(&batch));
-                }
                 let len = batch.len() as u64;
                 // the token's rate: the append waits its turn, or is refused before any side
                 // effect with the answer a client retries (`Unknown`, no copy)
@@ -5439,7 +5557,7 @@ impl LocalNode {
                 Ok(Frame::new(Kind::Ack, id, encode_acks(&acks)))
             }
             Kind::Replicate => {
-                let Ident::Peer(pid) = ident else {
+                let Ident::Peer(pid, inc) = ident else {
                     bail!("replicate from non-peer connection")
                 };
                 let (origin, batch) = decode_replicate(f.body)?;
@@ -5449,11 +5567,11 @@ impl LocalNode {
                     "replicate origin {origin} != authenticated peer {pid}"
                 );
                 let x = self.ext().context("this node has no peers")?;
-                let ack = x.replicate(batch, !handoff).await;
+                let ack = x.replicate(batch, !handoff, (pid, inc), None).await;
                 Ok(Frame::new(Kind::Ack, id, ack.encode()))
             }
             Kind::ReplicateMany => {
-                let Ident::Peer(pid) = ident else {
+                let Ident::Peer(pid, inc) = ident else {
                     bail!("replicate from non-peer connection")
                 };
                 // (a hand-off's copy goes alone: its origin's bit is no peer's id here)
@@ -5468,17 +5586,45 @@ impl LocalNode {
                 // first await and `join_all` polls them in order, so a second copy of a batch
                 // in the frame finds the first's reservation (`reserve_in_order`); the answer
                 // goes once each has its outcome (`answer_when_durable`)
-                let acks = (batches.into_iter()).map(|b| x.clone().replicate(b, true));
+                let acks =
+                    (batches.into_iter()).map(|b| x.clone().replicate(b, true, (pid, inc), None));
+                let acks = futures::future::join_all(acks).await;
+                Ok(Frame::new(Kind::Ack, id, encode_acks(&acks)))
+            }
+            // `ReplicateMany`'s, each batch with when its origin accepted it, or a
+            // hand-off's copy alone (its origin's `HANDOFF` bit)
+            Kind::ReplicateTimed => {
+                let Ident::Peer(pid, inc) = ident else {
+                    bail!("replicate from non-peer connection")
+                };
+                let (origin, batches) = decode_replicate_timed(f.body)?;
+                let (origin, handoff) = (origin & !HANDOFF, origin & HANDOFF != 0);
+                anyhow::ensure!(
+                    origin == pid,
+                    "replicate origin {origin} != authenticated peer {pid}"
+                );
+                anyhow::ensure!(
+                    !handoff || batches.len() == 1,
+                    "a hand-off's copy goes alone"
+                );
+                let x = self.ext().context("this node has no peers")?;
+                let acks = (batches.into_iter())
+                    // (a time of 0 is none: the batch is accepted here, now, as repair takes it)
+                    .map(|(t, b)| {
+                        let t = Some(t).filter(|&t| t > 0);
+                        x.clone().replicate(b, !handoff, (pid, inc), t)
+                    });
                 let acks = futures::future::join_all(acks).await;
                 Ok(Frame::new(Kind::Ack, id, encode_acks(&acks)))
             }
             Kind::Raft => {
-                let Ident::Peer(pid) = ident else {
+                let Ident::Peer(pid, _) = ident else {
                     bail!("a message of the control plane from a non-peer connection")
                 };
                 let x = self.ext().context("this node keeps no control plane")?;
                 Ok(Frame::new(Kind::Raft, id, x.raft(pid, f.body).await?))
             }
+            Kind::HashOnly => bail!(HASH_ONLY_REMOVED),
             k => bail!("unexpected frame {k:?}"),
         }
     }
@@ -5502,6 +5648,12 @@ impl LocalNode {
             for bid in ids {
                 // (one that does not read is an error, not one this node lacks)
                 if let Some(b) = self.store.try_get(bid).map_err(anyhow::Error::msg)? {
+                    // (an owner log's batch is fetched as far as it is read, `owner_end`; a peer
+                    // fetches what it holds, to yield, restore or scrub)
+                    let peer = matches!(ident, Ident::Peer(..));
+                    if !peer && b.end_seq() > self.owner_end(&b.id.log) {
+                        continue;
+                    }
                     if out.len() + b.bytes.len() > MAX_FRAME_BYTES - 1024 {
                         break;
                     }
@@ -5515,76 +5667,68 @@ impl LocalNode {
             log,
             from_seq,
             max_bytes,
+            times,
         } = &c
         {
             let max = (*max_bytes as usize).min(MAX_FRAME_BYTES / 2);
             let mut out = BytesMut::new();
             self.expire(&log.stream, crate::store::now_ms());
-            let batches = self.store.log_batches(log, *from_seq, max);
-            for b in batches.map_err(anyhow::Error::msg)? {
+            let batches =
+                (self.store).log_batches_below(log, *from_seq, max, fiber_storage::Lsn::MAX);
+            let batches = batches.map_err(anyhow::Error::msg)?;
+            for (b, _) in &batches {
                 out.put_u32_le(b.len() as u32);
-                out.put_slice(&b);
+                out.put_slice(b);
+            }
+            // (a repair that asked: when each was accepted, which it logs it with)
+            if *times {
+                let ts: Vec<u64> = (batches.iter())
+                    .map(|(_, lsn)| self.store.time_at(*lsn).unwrap_or(0))
+                    .collect();
+                let body = encode_timed_batches(&ts, &out);
+                return Ok(Frame::new(Kind::TimedBatches, id, body));
             }
             return Ok(Frame::new(Kind::Batches, id, out.freeze()));
-        }
-        if let Control::ReadEvent { log, seq } = &c {
-            // what the node trimmed of a packed log is in its object: the event's arena
-            // is read from there on
-            // (a log this node knows nothing of may be in the store: asked once)
-            if self.store.frontier(log).high == 0 {
-                self.adopt_listed(&log.stream).await?;
-            }
-            // (from the node first: an event it holds whole asks the store nothing, and
-            // reads with the store away; `read_event` answers an event only if the node
-            // holds it from its arena's start)
-            let read = match (self.read_event(log, *seq, None), self.store.packed(log).0) {
-                (Ok(Ok(event)), _) => Ok(event),
-                (warm, 0) => warm?,
-                (_, k) => {
-                    let cold = self.read_cold(log, k, None).await?;
-                    self.read_event(log, *seq, cold.as_ref())?
-                }
-            };
-            return Ok(match read {
-                Ok(event) => Frame::new(Kind::Batches, id, event.into()),
-                Err(gone) => {
-                    let none = serde_json::to_vec(&ControlResp::Event { gone })?;
-                    Frame::new(Kind::ControlResp, id, none.into())
-                }
-            });
         }
         if let Control::ReadCursor {
             stream,
             cursor,
             max_bytes,
+            times,
         } = &c
         {
             cursor_fits(cursor)?;
-            let cursor = crate::store::cursor_from_wire(cursor.clone(), stream);
+            let mut cursor = crate::store::cursor_from_wire(cursor.clone(), stream);
+            self.owner_starts(stream, &mut cursor);
             let max = (*max_bytes as usize).min(MAX_FRAME_BYTES / 2);
             self.expire(stream, crate::store::now_ms());
-            let mut batches = match self.read_cursor_cold(stream, &cursor, max, None).await? {
-                Some((.., cold)) => cold,
+            // (an owner log is read as far as its owner said, by one look: `owner_ends`)
+            let end = self.owner_ends(stream);
+            // (with when this node logged each, its record's time: 0 for a pack's)
+            let untimed = |bs: Vec<Bytes>| bs.into_iter().map(|b| (b, 0)).collect::<Vec<_>>();
+            let mut batches = match self.read_cursor_cold(stream, &cursor, max).await? {
+                Some((.., cold)) => untimed(cold),
                 None => {
-                    (self.store.read_cursor(stream, &cursor, max))
+                    (self.store.read_logs_timed(stream, &cursor, max, None, &end))
                         .map_err(anyhow::Error::msg)?
                         .0
                 }
             };
-            // nothing here: what the store holds of the stream that this node does not
-            // know of (asked once), and then that
-            if batches.is_empty() {
-                self.adopt_listed(stream).await?;
-                if let Some((.., cold)) = self.read_cursor_cold(stream, &cursor, max, None).await? {
-                    batches = cold;
-                }
-            }
             let mut out = BytesMut::new();
-            for b in batches {
+            // (the reader's cursor is its own, moved by what it is sent: one held back is
+            // asked for again until it is read)
+            batches.retain(|(b, _)| Self::is_readable(b, &end));
+            for (b, _) in &batches {
                 out.put_u32_le(b.len() as u32);
-                out.put_slice(&b);
+                out.put_slice(b);
             }
             self.count(stream, |c| c.read_bytes += out.len() as u64);
+            // (a reader that asked: when this node took each, its dedup window's time)
+            if *times {
+                let ts: Vec<u64> = batches.iter().map(|x| x.1).collect();
+                let body = encode_timed_batches(&ts, &out);
+                return Ok(Frame::new(Kind::TimedBatches, id, body));
+            }
             return Ok(Frame::new(Kind::Batches, id, out.freeze()));
         }
         let read = match &c {
@@ -5592,7 +5736,7 @@ impl LocalNode {
             _ => None,
         };
         if let Control::Inventory { format, .. } = c {
-            // (0: a node before the binary format, which read JSON, #356)
+            // (0: a node before the binary format, which read JSON)
             ensure!(
                 format == INVENTORY_FORMAT,
                 "an inventory asked for in format {format}: this node answers in format \
@@ -5615,9 +5759,24 @@ impl LocalNode {
                 limit,
             } => {
                 self.expire(&stream, crate::store::now_ms());
-                let (events, coverage) = (self.store)
-                    .read(&stream, from_time_us, limit.min(10_000) as usize)
+                // (an owner log's events as far as it is read, taking none of the limit past
+                // that, and its coverage no further, by one look)
+                let end = self.owner_ends(&stream);
+                let keep = |e: &Event| {
+                    let log = LogId {
+                        stream: e.stream.clone(),
+                        writer: e.writer.clone(),
+                        epoch: e.epoch,
+                    };
+                    e.seq < end(&log)
+                };
+                let (events, mut coverage) = (self.store)
+                    .read_kept(&stream, from_time_us, limit.min(10_000) as usize, &keep)
                     .map_err(|e| anyhow!(e))?;
+                for f in &mut coverage {
+                    let end = end(&f.log);
+                    (f.contiguous, f.high) = (f.contiguous.min(end), f.high.min(end));
+                }
                 ControlResp::Read { events, coverage }
             }
             Control::Scrub => {
@@ -5658,27 +5817,27 @@ impl LocalNode {
                     None => self.owned_control(c).await?,
                 }
             }
-            c @ (Control::Scope { .. } | Control::Nodes { .. }) if self.ext().is_some() => {
+            c @ (Control::Scope { .. } | Control::ScopeOf { .. } | Control::Nodes { .. })
+                if self.ext().is_some() =>
+            {
                 return self.ext().expect("a cluster").control(c, ident).await;
             }
             // (one node: it keeps no control plane, so it takes no key, and holds every stream)
-            Control::Scope { .. } => ControlResp::Scope { scope: None },
+            Control::Scope { .. } | Control::ScopeOf { .. } => ControlResp::Scope { scope: None },
             Control::Nodes { .. } => ControlResp::Nodes {
                 nodes: vec![Member {
                     id: self.cfg.id,
                     domain: self.cfg.domain.clone(),
                     addr: String::new(),
                 }],
+                dedup: self.dedup_window(),
             },
             Control::Stored { prefix } => {
                 let age = |n: &str| self.class(n)?.1.retention_ms;
                 let (streams, bytes) = self.store.stored(&prefix, age, crate::store::now_ms())?;
                 ControlResp::Stored { streams, bytes }
             }
-            Control::Fetch { .. }
-            | Control::ReadCursor { .. }
-            | Control::FetchLog { .. }
-            | Control::ReadEvent { .. } => {
+            Control::Fetch { .. } | Control::ReadCursor { .. } | Control::FetchLog { .. } => {
                 unreachable!()
             }
             Control::Ends { stream } => {
@@ -5754,86 +5913,31 @@ impl LocalNode {
                     epoch: self.delete_stream(&stream).await?,
                 }
             }
-            Control::Latest { stream } => ControlResp::Latest {
-                entries: self
-                    .latest(&stream)
-                    .into_iter()
-                    .map(|(k, v)| (k, v.to_vec()))
-                    .collect(),
-            },
-        })
-    }
-
-    /// One event of an extents stream, rebuilt here from its arena's stored events
-    /// (spec/extents/ExtentsRead.tla; `Start`, `Read` and `Answer` are its steps). `Err`:
-    /// there is no such event to serve. `Err(true)`, gone: retention took it or its arena's
-    /// start (`Recheck`: asked again as it answers, so nothing a trim made unreadable is
-    /// served after it, and what it made unreadable is gone, not missing). `Err(false)`: this
-    /// node does not hold every event from the arena's start (`Whole`).
-    ///
-    /// `cold`: the log's pack, where the node trimmed some of the log to it
-    /// (`Node::read_cold`): the events below the pack's end are read from it, the rest from
-    /// the node, and only what lies below the pack's start is gone.
-    fn read_event(
-        &self,
-        log: &LogId,
-        seq: u64,
-        cold: Option<&crate::packs::Pack>,
-    ) -> Result<Result<Vec<u8>, bool>> {
-        self.expire(&log.stream, crate::store::now_ms());
-        let packed = cold.and_then(|p| p.batches.last()).map_or(0, |b| b.0.end);
-        let gone = |seq: u64| match cold {
-            Some(p) => seq < p.from,
-            None => self.store.trimmed(log, seq),
-        };
-        // the log's events from `from` on: the pack's, then a read of the store at a time; a
-        // batch that does not read ends them, and the read fails (`Store::read_batch`)
-        let damage = std::cell::RefCell::new(None);
-        let damaged = &damage;
-        let events = |from: u64| {
-            let (mut at, mut page) = (from, std::collections::VecDeque::new());
-            // (ponytail: the pack's batches before `from` are parsed and passed over)
-            let of_pack = cold.into_iter().flat_map(|p| &p.batches);
-            let mut of_pack = of_pack.map(|(_, b)| b.clone());
-            std::iter::from_fn(move || {
-                let fill = |page: &mut std::collections::VecDeque<_>, read: Vec<Bytes>| {
-                    let batches = read.into_iter().filter_map(|b| Batch::parse(b).ok());
-                    page.extend(batches.flat_map(|b| b.events()).filter(|e| e.seq >= at));
-                    !page.is_empty()
-                };
-                if page.is_empty() && !of_pack.by_ref().any(|b| fill(&mut page, vec![b])) {
-                    match self.store.log_batches(log, at.max(packed), 1 << 20) {
-                        Ok(read) => drop(fill(&mut page, read)),
-                        Err(e) => *damaged.borrow_mut() = Some(e),
-                    }
+            Control::DeleteOwned { stream, epoch } => {
+                if let Some(x) = self.ext() {
+                    return x
+                        .control(Control::DeleteOwned { stream, epoch }, ident)
+                        .await;
                 }
-                let e = page.pop_front()?;
-                at = e.seq + 1;
-                Some(e)
-            })
-        };
-        let first = events(seq).next().filter(|e| e.seq == seq);
-        let rebuilt = first.map(|first| {
-            crate::extents::arena_start(&first).and_then(|base| {
-                let base = base.context("not the start of an event")?;
-                let event = crate::extents::rebuild(events(base), base, seq)?;
-                let fits = event
-                    .as_ref()
-                    .is_none_or(|e| e.len() < MAX_FRAME_BYTES - 1024);
-                anyhow::ensure!(fits, "an event larger than a frame is read with the SDK");
-                Ok(event.filter(|_| !gone(base)).ok_or(base))
-            })
-        });
-        if let Some(e) = damaged.take() {
-            bail!("{}/{} seq {seq}: {e}", log.stream, log.writer);
-        }
-        let Some(rebuilt) = rebuilt else {
-            return Ok(Err(gone(seq)));
-        };
-        match rebuilt {
-            Ok(event) => Ok(event.map_err(gone)),
-            Err(e) => bail!("{}/{} seq {seq}: {e:#}", log.stream, log.writer),
-        }
+                ControlResp::Deleted {
+                    epoch: self.delete_owned(&stream, epoch).await?,
+                }
+            }
+            Control::Latest { stream } => {
+                let (entries, order) =
+                    (self.compact.lock().get(&stream)).map_or_else(Default::default, |m| {
+                        m.iter()
+                            .map(|(k, (o, _, p))| ((k.clone(), p.to_vec()), o.clone()))
+                            .unzip()
+                    });
+                let floor = self.store.floor(&stream);
+                ControlResp::Latest {
+                    entries,
+                    order,
+                    floor,
+                }
+            }
+        })
     }
 
     /// A client batch: if it is new, drops its duplicate events and queues it to the log, both
@@ -5860,8 +5964,9 @@ impl LocalNode {
                     for (&(i, _), &x) in ds.iter().zip(&dup) {
                         drop[i] = x;
                     }
-                    let ident = batch.id.clone();
+                    let (ident, accept) = (batch.id.clone(), batch.accept_ms);
                     batch = Batch::parse(batch.without(&drop)?)?;
+                    batch.accept_ms = accept;
                     debug_assert_eq!(batch.id, ident);
                     self.dedup_dropped.fetch_add(n as u64, Ordering::Relaxed);
                     self.count(&batch.id.log.stream, |c| c.dedup_dropped += n as u64);
@@ -5979,34 +6084,186 @@ impl LocalNode {
             bail!("not an owner's request")
         };
         let stream = stream.clone();
+        let own = matches!(c, Control::Own { .. });
+        // a class whose retention cuts by its own path keeps neither an owner's numbering nor
+        // its checkpoint (`Store::keep` is `trim_stream`'s and `cut`'s alone): no owner there
+        let other = |c: &StreamConfig| c.tier || c.extents || c.compacted;
+        if !matches!(c, Control::Owned { .. }) && self.class(&stream).is_some_and(|c| other(&c.1)) {
+            bail!("forbidden: an owned stream cannot be of a pack, extents or compacted class");
+        }
         // (the delete's floor: owned::Copy, rule delete_refuses)
         let floor = self.store.floor(&stream);
         let answer = match c {
-            Control::Promise { epoch, .. } => self.owned.promise(&stream, epoch, floor)?,
+            Control::Promise { epoch, .. } => {
+                let (owned, s) = (self.owned.clone(), stream.clone());
+                blocking(move || owned.promise(&s, epoch, floor)).await??
+            }
             Control::Own {
-                epoch, log, batch, ..
-            } => match self.owned.accept(&stream, epoch, &log, floor)? {
-                Ok(copy) => match batch {
-                    Some(b) => self
-                        .own_batch(&stream, &copy, b.into())
-                        .await?
-                        .map(|()| copy),
-                    None => Ok(copy),
-                },
-                r => r,
-            },
+                epoch,
+                log,
+                batch,
+                acked,
+                gone,
+                ckpt,
+                ..
+            } => {
+                let write_mark = batch.is_none();
+                // (a gone point only with no batch: a catch-up's word, `Owner::sync`; taken
+                // with the log in one write, `Copy::go`, before anything says it)
+                let told_gone = if write_mark { gone } else { 0 };
+                let (owned, store, s) = (self.owned.clone(), self.store.clone(), stream.clone());
+                let accept = move |wait| {
+                    // (a checkpoint only where this node's retention left it, as this request
+                    // leaves it, and pinned in the same look: model rule `ckpt_held`)
+                    let still = |k| k >= gone;
+                    let keeps = |k| still(k) && pin(&store, &s, &log, k);
+                    // retention keeps what the copy took, in the order the copies were stored
+                    // (a pin above it let go)
+                    let kept = |k| store.keep(&s, k);
+                    let told = (&log[..], acked, ckpt, told_gone);
+                    owned.accept(
+                        &s,
+                        epoch,
+                        told,
+                        floor,
+                        write_mark,
+                        (still, keeps),
+                        kept,
+                        wait,
+                    )
+                };
+                // (here if it stores nothing, as most requests; else its write, and fsync, on a
+                // blocking thread: a slow disk holds no worker, an earlier change's current-thread runtime
+                // least of all)
+                let accepted = match accept(false)? {
+                    Some(r) => r,
+                    None => blocking(move || accept(true)).await??.expect("waited"),
+                };
+                let gone = told_gone;
+                match accepted {
+                    Ok(copy) => {
+                        self.acked(&stream, &copy.log, copy.acked);
+                        match batch {
+                            None if gone > 0 => {
+                                // (the store's view of it, after the copy holds it on disk:
+                                // `held_copy` counts from `Copy::gone` either way)
+                                self.gone_below(&stream, &copy, gone);
+                                Ok(copy)
+                            }
+                            Some(b) => self
+                                .own_batch(&stream, &copy, b.into())
+                                .await?
+                                .map(|()| copy),
+                            None => Ok(copy),
+                        }
+                    }
+                    r => r,
+                }
+            }
             _ => Ok(self.owned.get(&stream)?),
         };
         let copy = match &answer {
             Ok(c) => c.clone(),
             Err(_) => self.owned.get(&stream)?,
         };
+        let held = self.held_copy(&stream, &copy);
+        // (the runs it holds to, model rule `rank_held`: an owner of any release that ranks a
+        // copy by its last run, at a takeover or a fork's look, ranks it as `best` does; an
+        // owner's request, whose catch-up goes by `held`, the runs whole)
+        let log = match own {
+            true => copy.log,
+            false => copy.runs_held(held),
+        };
         Ok(ControlResp::Copy {
-            held: self.held_copy(&stream, &copy),
+            held,
             fence: copy.fence,
-            log: copy.log,
+            log,
             refused: answer.err(),
+            ckpt: copy.ckpt,
         })
+    }
+
+    /// The owner of `log` says `acked` of it is acknowledged: kept, the mark carried over from
+    /// the log before where `log` holds what it covered (`owned::carry`; for the same log the
+    /// larger: a tell may come after the next request), and the stream's feeds woken if it
+    /// grew.
+    fn acked(&self, stream: &str, log: &[(u64, u64)], acked: u64) {
+        // (under one lock: two requests at once never move the mark back)
+        let grew = {
+            let mut c = self.committed.lock();
+            let old = c.entry(stream.into()).or_default();
+            let mark = crate::owned::carry(&old.0, old.1, log, acked);
+            let grew = mark > old.1;
+            *old = (log.to_vec(), mark);
+            grew
+        };
+        // (a new log alone frees nothing: a new owner's run starts at or past the mark)
+        if grew {
+            self.store.fire_feeds(stream);
+        }
+    }
+
+    /// The runs an owned stream's owner last wrote with and its mark (`committed`: every
+    /// record's from the node's start, and each request's since). None: not an owned stream
+    /// here.
+    fn mark_of(&self, stream: &str) -> Option<Committed> {
+        self.committed.lock().get(stream).cloned()
+    }
+
+    /// Where readers stop in each log of `stream`, as of now (`owner_end`): one look, so that a
+    /// read takes all it reads of the stream by one mark, never two (a takeover or a mark
+    /// moved between two looks skipped or doubled events: an earlier change's review, finding 4).
+    pub fn owner_ends(&self, stream: &str) -> impl Fn(&LogId) -> u64 + use<> {
+        let (log, acked) = self.mark_of(stream).unwrap_or_default();
+        let copy = crate::owned::Copy {
+            log,
+            ..Default::default()
+        };
+        // (a log below the stream's delete floor is not read anyway: the store forgot it)
+        move |l: &LogId| match l.writer == OWNER {
+            false => u64::MAX,
+            true => copy.visible_end(l.epoch, acked),
+        }
+    }
+
+    /// Where readers stop in `log` (F1-1, model rule `reads_committed`): a writer's log is
+    /// read to its end; an owner log of an owned stream only to the end of its run on the
+    /// runs its owner last wrote with, and no further than that owner said is acknowledged
+    /// (`owned::Copy::visible_end`). A superseded owner's batches past where a newer owner's
+    /// run starts are never read, nor any batch a majority may not hold.
+    pub fn owner_end(&self, log: &LogId) -> u64 {
+        if log.writer != OWNER {
+            return u64::MAX;
+        }
+        self.owner_ends(&log.stream)(log)
+    }
+
+    /// `cursor` at least at the start of each owner log on its stream's runs: an owner log
+    /// starts where its owner took over, and a cursor read waits at a gap it would see from 0
+    /// to there (a writer's log starts at 0).
+    fn owner_starts(&self, stream: &str, cursor: &mut crate::store::Cursor) {
+        for (epoch, start) in self.mark_of(stream).unwrap_or_default().0 {
+            let log = LogId {
+                stream: stream.into(),
+                writer: OWNER.into(),
+                epoch,
+            };
+            let at = cursor.entry(log).or_insert(0);
+            *at = (*at).max(start);
+        }
+    }
+
+    /// `batches` without those of owner logs readers do not read yet by `end` (`owner_ends`):
+    /// of each owner log, the batches past its end.
+    fn readable(batches: Vec<Bytes>, end: &dyn Fn(&LogId) -> u64) -> Vec<Bytes> {
+        (batches.into_iter())
+            .filter(|b| Self::is_readable(b, end))
+            .collect()
+    }
+
+    fn is_readable(b: &Bytes, end: &dyn Fn(&LogId) -> u64) -> bool {
+        Batch::writer_of(b) != Some(OWNER.as_bytes())
+            || Batch::parse(b.clone()).is_ok_and(|x| x.end_seq() <= end(&x.id.log))
     }
 
     /// Stores an owner's batch on this node alone, unfenced (an owner hands over the batches
@@ -6042,9 +6299,26 @@ impl LocalNode {
         }
     }
 
+    /// The owner's source took the copy's log below `gone` by retention (model
+    /// `skip_trimmed`): what this node lacks of each run's owner log below it is gone here
+    /// too (`Store::gone_below`), and how far it holds the log is counted afresh.
+    fn gone_below(&self, stream: &str, copy: &crate::owned::Copy, gone: u64) {
+        for (i, &(epoch, start)) in copy.log.iter().enumerate() {
+            let end = copy.log.get(i + 1).map_or(u64::MAX, |r| r.1);
+            if start < gone {
+                let log = LogId {
+                    stream: stream.into(),
+                    writer: OWNER.into(),
+                    epoch,
+                };
+                self.store.gone_below(&log, end.min(gone));
+            }
+        }
+        self.held.lock().remove(stream);
+    }
+
     /// How far this node holds the copy's log without a gap (`owned::Copy::held`), from where
-    /// it last found the same log held. ponytail: an index read a batch from there; an owned
-    /// stream that retention trims holds nothing (trim is not built for owned streams).
+    /// it last found the same log held. Limitation: an index read a batch from there.
     fn held_copy(&self, stream: &str, copy: &crate::owned::Copy) -> u64 {
         let mut known = self.held.lock();
         // a log that names a deleted owner log holds nothing (its batches are forgotten)
@@ -6053,9 +6327,20 @@ impl LocalNode {
             known.remove(stream);
             return 0;
         }
+        // (what retention took of the log is held: an owner numbers on past it, F1-2; up to
+        // each owner log's contiguous end, not its trim, below which a batch the node never
+        // held may lie; asked once a log, as retention takes no more than what is held)
+        // (and what the copy holds as gone, on disk with it: model rule `gone_durable`)
         let from = match known.get(stream) {
-            Some((known, at)) if known.log == copy.log => *at,
-            _ => 0,
+            Some((known, at)) if known.log == copy.log => (*at).max(copy.gone),
+            _ => copy.gone.max(copy.trimmed_to(|epoch| {
+                let log = LogId {
+                    stream: stream.into(),
+                    writer: OWNER.into(),
+                    epoch,
+                };
+                self.store.frontier(&log).contiguous
+            })),
         };
         let held = copy.held(from, |epoch, seq| {
             let log = LogId {
@@ -6072,7 +6357,7 @@ impl LocalNode {
 }
 
 impl LocalNode {
-    /// Accepts a batch, acknowledged at `copies` (`precog_append_seconds` times it): the
+    /// Accepts a batch, acknowledged at `copies` (`fiber_append_seconds` times it): the
     /// cluster's append, else this node's copy, which is all there is (`copies` 1).
     pub async fn append(self: &Arc<Self>, copies: u8, bytes: Bytes) -> Ack {
         // an owner log takes a batch only through its owner's fence (`Control::Own`), in
@@ -6094,7 +6379,7 @@ impl LocalNode {
         ack
     }
 
-    /// An append's answer, timed from `t` (`precog_append_seconds`).
+    /// An append's answer, timed from `t` (`fiber_append_seconds`).
     pub fn appended(&self, ack: &Ack, dup: bool, t: Instant) {
         let outcome = match ack.status {
             AckStatus::Ok if !dup => 0,
@@ -6212,7 +6497,7 @@ impl LocalNode {
 
     /// An operator's scrub (`Control::Scrub`; spec/README.md, "A scrub of what a node
     /// holds"): rereads from the disk every batch this node holds, and restores each that does
-    /// not read from a peer (Scrub.tla: Scrub, Restore). How many it reread, how many did not
+    /// not read from a peer (the Scrub model: Scrub, Restore). How many it reread, how many did not
     /// read, how many it restored, and why each other one was not.
     pub async fn scrub(self: &Arc<Self>) -> Result<(u64, u64, u64, Vec<String>)> {
         let node = self.clone();
@@ -6242,7 +6527,7 @@ impl LocalNode {
     fn damaged(&self) -> Result<(u64, Vec<(BatchId, u64)>)> {
         let r = &self.wal.reader;
         let (mut checked, mut out, mut from) = (0, vec![], r.first_lsn());
-        // ponytail: one read a batch; read a segment's run at a time if scrubs take too long
+        // Limitation: one read a batch; read a segment's run at a time if scrubs take too long
         // (to the log's end, where its index has no more entries)
         loop {
             let es = r.entries(from, 1 << 12)?;
@@ -6263,7 +6548,7 @@ impl LocalNode {
 
 impl LocalNode {
     /// Logs a peer's copy (`theirs`) in place of the batch's copy here (at `lsn`), which does
-    /// not read, if they are the bytes this node acknowledged (Scrub.tla, Restore:
+    /// not read, if they are the bytes this node acknowledged (the Scrub model, Restore:
     /// `same_ident`); false if they are not.
     pub async fn restore_with(&self, lsn: u64, theirs: Batch) -> Result<bool> {
         if !self.store.restorable(&theirs) {
@@ -6274,7 +6559,7 @@ impl LocalNode {
         anyhow::ensure!(self.store.restorable(&theirs), "no longer held here");
         // a damaged record of the active segment, anything logged after it, stops the
         // log's recovery at the next start: sealed first (`seal_before_restore`)
-        let sealed = |r: &precog_storage::Reader| {
+        let sealed = |r: &fiber_storage::Reader| {
             (r.sealed().iter()).any(|&(base, end)| base <= lsn && lsn < end)
         };
         if !sealed(&self.wal.reader) {
@@ -6319,7 +6604,8 @@ pub fn volume(path: &std::path::Path) -> Option<(u64, u64)> {
         return None;
     }
     let unit = v.f_frsize as u64;
-    Some((v.f_bavail as u64 * unit, v.f_blocks as u64 * unit))
+    let bytes = |blocks: u64| blocks.saturating_mul(unit);
+    Some((bytes(v.f_bavail), bytes(v.f_blocks)))
 }
 
 /// This process's CPU seconds, resident bytes and open descriptors, from /proc (Linux).
@@ -6340,7 +6626,9 @@ pub fn process() -> Option<(f64, u64, u64)> {
             libc::sysconf(libc::_SC_PAGESIZE),
         )
     };
-    Some((ticks as f64 / hz as f64, pages * page as u64, fds))
+    // (-1: sysconf failed, which these two never do on Linux; cast, it would be 2^64 - 1)
+    let (hz, page) = (u64::try_from(hz).ok()?, u64::try_from(page).ok()?);
+    Some((ticks as f64 / hz as f64, pages.saturating_mul(page), fds))
 }
 
 pub use crate::keys::constant_time_eq;
@@ -6354,7 +6642,7 @@ pub use crate::proto::parse_frame_ack;
 
 /// Where the dedup window's batches start in the log: past the last sealed segment whose newest
 /// batch is older than `since` (append times never go back, so none before it is newer).
-pub fn window_start(segs: &[precog_storage::Sealed], first: u64, since: u64) -> u64 {
+pub fn window_start(segs: &[fiber_storage::Sealed], first: u64, since: u64) -> u64 {
     segs.iter()
         .rev()
         .find(|s| s.max_time < since)
@@ -6411,7 +6699,7 @@ mod props_cleaner {
                 prop_assert!(size(&w[0]) + next > limit, "as few groups as fit: the next did not");
             }
             let cost: u64 = costs.iter().sum();
-            prop_assert!(copy_bytes(cost, limit) >= cost + precog_storage::SEG_HEADER * gs.len() as u64);
+            prop_assert!(copy_bytes(cost, limit) >= cost + fiber_storage::SEG_HEADER * gs.len() as u64);
         }
     }
 
@@ -6437,7 +6725,7 @@ mod props_cleaner {
             let m = node.metrics();
             let l = m
                 .lines()
-                .find(|l| l.starts_with("precog_segments "))
+                .find(|l| l.starts_with("fiber_segments "))
                 .unwrap();
             l.split(' ').nth(1).unwrap().parse::<u64>().unwrap()
         };
@@ -6620,7 +6908,7 @@ mod props_cleaner {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_pass_that_vacates_the_cleaner_s_copies_keeps_their_streams_out_of_ram() {
-        // Why (#301): the cleaner copies forward what a class's streams retain, and each stream
+        // Why: the cleaner copies forward what a class's streams retain, and each stream
         // it copied is woken to vacate the segment it leaves (`Store::vacate`). Woken all in
         // one call, a node with 200,000 such streams held every one in RAM until the pass
         // ended (+250 MiB a peer). The pass relieves them as it goes, as the copies do.
@@ -6731,7 +7019,7 @@ mod props_cleaner {
         node.store.set_failpoint(Some("summary:read"));
         let errors = |n: &Node| {
             let m = n.metrics();
-            let name = "precog_retention_vacate_errors_total ";
+            let name = "fiber_retention_vacate_errors_total ";
             m.lines()
                 .find_map(|l| l.strip_prefix(name)?.parse::<f64>().ok())
         };
@@ -6893,13 +7181,13 @@ mod props_cleaner {
         assert_eq!(groups(&kept, 1000).len(), 10);
         assert_eq!(
             copy_bytes(5010, 1000),
-            5010 + precog_storage::SEG_HEADER * 11
+            5010 + fiber_storage::SEG_HEADER * 11
         );
         assert_eq!(copy_bytes(0, 1000), 0, "nothing to copy reserves nothing");
-        assert_eq!(copy_bytes(1, 1000), 1 + precog_storage::SEG_HEADER);
+        assert_eq!(copy_bytes(1, 1000), 1 + fiber_storage::SEG_HEADER);
         // a copy fits exactly when the room is what it reserves
-        assert!(fits(1, 1000, 1 + precog_storage::SEG_HEADER));
-        assert!(!fits(1, 1000, precog_storage::SEG_HEADER));
+        assert!(fits(1, 1000, 1 + fiber_storage::SEG_HEADER));
+        assert!(!fits(1, 1000, fiber_storage::SEG_HEADER));
     }
 
     proptest! {
@@ -7005,7 +7293,7 @@ mod props_cleaner {
                         }
                         let off = at.index(len as usize) as u64;
                         if index {
-                            // cut short: its reads fail (ponytail: an index file has no checksum
+                            // cut short: its reads fail (Limitation: an index file has no checksum
                             // of its entries, so a flipped byte there reads as wrong entries)
                             f.set_len(off).unwrap();
                         } else {
@@ -7172,7 +7460,7 @@ mod props_cleaner {
             let mut slow_seq = 0;
             let mut cut = std::collections::BTreeSet::new();
             // logs with a replacement: its record is later than its neighbours' and so is its
-            // append time, so it may outlive them (ponytail: a replacement does not keep the
+            // append time, so it may outlive them (Limitation: a replacement does not keep the
             // batch's age); for those, only that what is served is what was written last
             let mut replaced = std::collections::BTreeSet::new();
             for op in ops {
@@ -7273,7 +7561,7 @@ mod props_cleaner {
                 // a segment waiting to be absorbed may keep the log over the cap for a pass
                 prop_assert!(waiting || bytes <= cap, "log {bytes} over the cap {cap}");
                 let metrics = node.metrics();
-                prop_assert!(metrics.contains("precog_retention_copied_batches_total"));
+                prop_assert!(metrics.contains("fiber_retention_copied_batches_total"));
                 prop_assert_eq!(node.status().logs, node.store.frontiers(None));
                 // (the metric starts again with the process)
                 cut.extend(node.forced.lock().keys().cloned());
@@ -7380,8 +7668,35 @@ mod props_cleaner {
 #[cfg(test)]
 mod props_classes {
     use super::*;
-    use crate::test_util::logged;
     use proptest::prelude::*;
+
+    proptest! {
+        /// Why (an earlier change's review): a connection before times cannot read a `TimedBatches` answer,
+        /// and an error on it would close the connection with every request on it. Such a
+        /// connection is sent a timed answer's batches alone, byte for byte as a plain read's,
+        /// on its request; one whose times do not read is an error on that request, never the
+        /// bytes as they were; any other answer, and any answer to a connection with times, is
+        /// sent as it is.
+        #[test]
+        fn a_connection_before_times_is_sent_a_timed_answer_s_batches_alone(
+            times in prop::collection::vec(any::<u64>(), 0..4),
+            junk in prop::collection::vec(any::<u8>(), 0..16),
+            req in any::<u64>(),
+        ) {
+            let batches: Vec<u8> = times.iter().flat_map(|_| [1, 0, 0, 0, 7]).collect();
+            let timed = Frame::new(Kind::TimedBatches, req, encode_timed_batches(&times, &batches));
+            let f = untimed_answer(timed.clone(), false);
+            prop_assert_eq!((f.kind, f.req_id, &f.body[..]), (Kind::Batches, req, &batches[..]));
+            let f = untimed_answer(timed.clone(), true);
+            prop_assert_eq!((f.kind, &f.body), (Kind::TimedBatches, &timed.body));
+            let plain = Frame::new(Kind::Batches, req, Bytes::from(junk.clone()));
+            prop_assert_eq!(&untimed_answer(plain.clone(), false).body, &plain.body);
+            if decode_timed_batches(Bytes::from(junk.clone())).is_err() {
+                let f = untimed_answer(Frame::new(Kind::TimedBatches, req, junk.into()), false);
+                prop_assert_eq!((f.kind, f.req_id), (Kind::Error, req));
+            }
+        }
+    }
 
     /// Why: the bound is a half, and a node at it is not warned: the sizing rule an operator
     /// is given (twice what the streams may retain) must not itself draw the warning.
@@ -7404,7 +7719,7 @@ mod props_classes {
     proptest! {
         /// Why: what streams retain of a dropped segment is written again, so the share of
         /// the node's cap they may retain says how much a node at its cap rewrites (issue
-        /// #83: 8 GB copied for a 1 GB log at a share of 0.9). The share an operator is
+        /// an earlier change: 8 GB copied for a 1 GB log at a share of 0.9). The share an operator is
         /// warned by must be that of the streams the cleaner copies for: those with a byte
         /// cap of their own, not compacted ones, and none without a node cap.
         #[test]
@@ -7512,7 +7827,133 @@ mod props_classes {
         assert_eq!(c.stream(POSITIONS).map(|x| x.0), Some(POSITIONS));
     }
 
-    fn config(dir: &tempfile::TempDir, streams: &[(&str, StreamConfig)]) -> NodeConfig {
+    /// Why: a node whose storage is fenced (a fatal error; a plane without `agents` stopped at a
+    /// class it cannot keep) changes nothing on its disk until it restarts: a retention pass
+    /// would trim and drop by what it can no longer tell is kept, and a fsync it cannot trust.
+    #[tokio::test]
+    async fn a_fenced_node_runs_no_retention_pass() {
+        let d = tempfile::tempdir().unwrap();
+        let class = StreamConfig {
+            retention_ms: Some(1),
+            ..Default::default()
+        };
+        let node = Node::open(config(&d, &[("s", class)])).await.unwrap();
+        for seq in 0..3 {
+            write(&node, "s", seq, 64).await;
+        }
+        let held = node.store.stream_bytes("s");
+        assert!(held > 0);
+        node.wal.fatal.store(true, Ordering::Release);
+        node.apply_retention_at(u64::MAX / 2).await.unwrap();
+        assert_eq!(node.store.stream_bytes("s"), held);
+    }
+
+    /// Why: a fence set while a pass runs (a plane without `agents` stops from another task) holds
+    /// the pass's drop: the segments it would have dropped stay on disk.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_fenced_while_its_retention_pass_runs_drops_no_segment() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = config(&d, &[]);
+        c.retention_ms = Some(1);
+        let disk = Arc::new(std::sync::Mutex::new(()));
+        c.storage_failpoints.hold_checkpoint = Some(disk.clone());
+        let node = Node::open(c).await.unwrap();
+        for seq in 0..40 {
+            write(&node, "s", seq, 2000).await;
+        }
+        let before = node.status().segments;
+        assert!(before > 2, "{before} segments");
+        // (the disk held on a thread of its own, as a stalled one holds it)
+        let ((held, holding), (go, release)) =
+            (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let hold = std::thread::spawn(move || {
+            let _g = disk.lock().unwrap();
+            held.send(()).unwrap();
+            let _ = release.recv();
+        });
+        holding.recv().unwrap();
+        let n = node.clone();
+        let pass = tokio::spawn(async move { n.apply_retention_at(u64::MAX / 2).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        node.wal.fatal.store(true, Ordering::Release);
+        go.send(()).unwrap();
+        hold.join().unwrap();
+        let _ = pass.await.unwrap();
+        assert_eq!(node.status().segments, before);
+    }
+
+    /// Why: a pass's drop is queued and runs later on the WAL thread, past the pass's own look
+    /// at the fence: a fence set while the drop waits there holds it too (an earlier change's review: 8
+    /// segments to 1 on a fenced node). Every slow step (copy, drop, seal, scrub) reads it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_fenced_while_its_drop_waits_on_the_wal_drops_no_segment() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = config(&d, &[]);
+        c.retention_ms = Some(1);
+        let node = Node::open(c).await.unwrap();
+        for seq in 0..40 {
+            write(&node, "s", seq, 2000).await;
+        }
+        let before = node.status().segments;
+        assert!(before > 2, "{before} segments");
+        // (the WAL thread's slow steps held on a thread of its own)
+        let ((held, holding), (go, release)) =
+            (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let n = node.clone();
+        let hold = std::thread::spawn(move || {
+            let _g = n.wal.stats.step.lock();
+            held.send(()).unwrap();
+            let _ = release.recv();
+        });
+        holding.recv().unwrap();
+        let n = node.clone();
+        let pass = tokio::spawn(async move { n.apply_retention_at(u64::MAX / 2).await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        node.wal.fatal.store(true, Ordering::Release);
+        go.send(()).unwrap();
+        hold.join().unwrap();
+        let _ = pass.await.unwrap();
+        assert_eq!(node.status().segments, before);
+    }
+
+
+    /// Why: without `agents` no extents class reaches retention (`open_with` and the control
+    /// plane refuse one); were one to, its stream is kept whole, never trimmed as a plain
+    /// stream's mid-arena.
+    #[tokio::test]
+    async fn a_node_without_agents_trims_nothing_of_an_extents_class() {
+        let d = tempfile::tempdir().unwrap();
+        let node = Node::open(config(&d, &[])).await.unwrap();
+        write(&node, "s", 0, 64).await;
+        let class = StreamConfig {
+            retention_ms: Some(1),
+            extents: true,
+            ..Default::default()
+        };
+        assert_eq!(trim(&node.store, "s", &class, u64::MAX / 2), 0);
+    }
+
+    /// Why: a node built without `agents` (the design notes §4.3) has no extents
+    /// class. Run as a plain class, its streams would be trimmed mid-arena and their events
+    /// never rebuilt: the setting is refused by name at startup, before the data directory
+    /// is touched.
+    #[tokio::test]
+    async fn a_node_without_agents_refuses_an_extents_class_before_touching_its_data() {
+        let d = tempfile::tempdir().unwrap();
+        let class = StreamConfig {
+            retention_ms: Some(60_000),
+            extents: true,
+            ..Default::default()
+        };
+        let opened = Node::open(config(&d, &[("acme/*", class)])).await;
+        {
+            let e = opened.err().unwrap().to_string();
+            assert!(e.contains("\"acme/*\"") && e.contains("extents"), "{e}");
+            assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
+        }
+    }
+
+    pub(super) fn config(dir: &tempfile::TempDir, streams: &[(&str, StreamConfig)]) -> NodeConfig {
         let mut c = NodeConfig::single(0, "a", dir.path().into(), "tok".into());
         c.segment_size = 16 << 10;
         for (k, s) in streams {
@@ -7521,7 +7962,7 @@ mod props_classes {
         c
     }
 
-    fn log(stream: &str) -> LogId {
+    pub(super) fn log(stream: &str) -> LogId {
         LogId {
             stream: stream.into(),
             writer: "w".into(),
@@ -7529,7 +7970,7 @@ mod props_classes {
         }
     }
 
-    async fn write(node: &Arc<Node>, stream: &str, seq: u64, size: usize) {
+    pub(super) async fn write(node: &Arc<Node>, stream: &str, seq: u64, size: usize) {
         let b = Batch::encode(&log(stream), seq, &[(seq, &vec![seq as u8; size][..])]).unwrap();
         assert!(node.append(1, b).await.is_success());
     }
@@ -7551,12 +7992,108 @@ mod props_classes {
         out
     }
 
+    /// Why (an earlier change's review): a reader's dedup window goes by when the node took each batch,
+    /// not by its own clock: a read that asks for times gets each batch's, in the node's order,
+    /// beside the batches as a plain read gives them. One taken later reads later. A read that
+    /// does not ask is answered as ever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_read_that_asks_for_times_gets_when_the_node_took_each_batch() {
+        let d = tempfile::tempdir().unwrap();
+        let node = Node::open(config(&d, &[])).await.unwrap();
+        let before = crate::store::now_ms();
+        write(&node, "s", 0, 10).await;
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        write(&node, "s", 1, 10).await;
+        let after = crate::store::now_ms();
+        let read = |times| Control::ReadCursor {
+            stream: "s".into(),
+            cursor: Default::default(),
+            max_bytes: 1 << 20,
+            times,
+        };
+        let body = Bytes::from(serde_json::to_vec(&read(true)).unwrap());
+        let f = node
+            .handle(Frame::new(Kind::Control, 1, body), Ident::Client)
+            .await
+            .unwrap();
+        assert_eq!(f.kind, Kind::TimedBatches);
+        let (times, rest) = decode_timed_batches(f.body).unwrap();
+        assert_eq!(times.len(), 2);
+        assert!(
+            before <= times[0] && times[0] + 30 <= times[1] && times[1] <= after,
+            "{times:?}"
+        );
+        let plain = Bytes::from(serde_json::to_vec(&read(false)).unwrap());
+        let f = node
+            .handle(Frame::new(Kind::Control, 2, plain), Ident::Client)
+            .await
+            .unwrap();
+        assert_eq!((f.kind, f.body), (Kind::Batches, rest));
+    }
+
+    /// Why (an earlier change's review): a node or a gateway of a version before times relays a client's
+    /// read to the stream's holder as it came, and cannot read a `TimedBatches` answer: the
+    /// error would close its connection to the holder, and every request on it. A node answers
+    /// with times only on a connection whose hello says a protocol that has them; on any other
+    /// it answers the read's batches as a plain read gives them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_read_with_times_is_answered_without_them_to_a_connection_before_them() {
+        use tokio::io::AsyncWriteExt;
+        let d = tempfile::tempdir().unwrap();
+        let node = Node::open(config(&d, &[])).await.unwrap();
+        write(&node, "s", 0, 10).await;
+        let read = Control::ReadCursor {
+            stream: "s".into(),
+            cursor: Default::default(),
+            max_bytes: 1 << 20,
+            times: true,
+        };
+        let ask = |protocol: Option<u32>| {
+            let (node, read) = (node.clone(), read.clone());
+            async move {
+                let (client, server) = tokio::io::duplex(1 << 20);
+                let (sr, sw) = tokio::io::split(server);
+                tokio::spawn(node.serve_conn(Box::new(sr), Box::new(sw)));
+                let (mut cr, mut cw) = tokio::io::split(client);
+                let hello = Hello {
+                    token: "tok".into(),
+                    node_id: None,
+                    incarnation: None,
+                    protocol,
+                };
+                let mut out = BytesMut::new();
+                Frame::new(Kind::Hello, 1, serde_json::to_vec(&hello).unwrap().into())
+                    .encode_into(&mut out);
+                Frame::new(Kind::Control, 2, serde_json::to_vec(&read).unwrap().into())
+                    .encode_into(&mut out);
+                cw.write_all(&out).await.unwrap();
+                let mut buf = BytesMut::new();
+                loop {
+                    let f = crate::rpc::read_frame(&mut cr, &mut buf)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    if f.req_id == 2 {
+                        return f;
+                    }
+                }
+            }
+        };
+        let timed = ask(Some(PEER_PROTOCOL)).await;
+        assert_eq!(timed.kind, Kind::TimedBatches);
+        let (_, batches) = decode_timed_batches(timed.body).unwrap();
+        for protocol in [None, Some(6)] {
+            let f = ask(protocol).await;
+            assert_eq!((f.kind, &f.body), (Kind::Batches, &batches), "{protocol:?}");
+        }
+    }
+
     /// Why: what streams retain in the segments the cap drops is written again at the head,
     /// and comes round to be written again. A stream that may retain most of the cap had the
-    /// node rewrite its log many times over (issue #83: 8 GB copied for a 1 GB log, the
+    /// node rewrite its log many times over (an earlier change: 8 GB copied for a 1 GB log, the
     /// volume doubling every few minutes), with appends waiting behind the copies. The node
     /// copies no more than it takes in and cuts the rest, with `copy_ratio` unset too (a
-    /// ratio of 1: staging left it unset at 0.9 of the cap, issues #60 and #83); a stream
+    /// ratio of 1: staging left it unset at 0.9 of the cap, issues an earlier change and an earlier change); a stream
     /// that retains a quarter of the cap is cut nothing; and with a ratio past any stretch's
     /// copies the copies pass what was taken in.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7614,261 +8151,8 @@ mod props_classes {
         }
     }
 
-    /// Why: an event of an extents stream is rebuilt from its arena's first event on
-    /// (spec/extents/ExtentsTrim.tla, WholeArenas). The bound's cut of a class of them that
-    /// retains more than the credit copies took the oldest batches wherever the bytes fell:
-    /// the rest of the arena it cut into stayed, never to be rebuilt, and an event of it
-    /// still to come would be refused as an orphan. It cuts only where an arena starts.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_bound_cuts_an_extents_class_only_where_an_arena_starts() {
-        let cap = 128u64 << 10;
-        let d = tempfile::tempdir().unwrap();
-        let class = StreamConfig {
-            retention_ms: Some(1 << 40),
-            extents: true,
-            ..Default::default()
-        };
-        let mut c = config(&d, &[("acme/*", class)]);
-        (c.retention_bytes, c.copy_ratio) = (Some(cap), Some(1.0));
-        let node = Node::open(c).await.unwrap();
-        let id = log("acme/s");
-        // arenas of 7 events, each event a batch of its own, stored as a producer stores it
-        for i in 0..1_200u64 {
-            write(&node, "high", 2 * i, 1_000).await;
-            write(&node, "high", 2 * i + 1, 1_000).await;
-            let mut e = vec![crate::chunks::WHOLE, crate::extents::VERSION, (i % 7) as u8];
-            e.resize(1_000, 0);
-            let b = Batch::encode(&id, i, &[(i, &e[..])]).unwrap();
-            assert!(node.append(1, b).await.is_success(), "event {i} refused");
-            if i % 3 == 2 {
-                node.apply_retention().await.unwrap();
-            }
-        }
-        let forced = node.forced.lock().get("acme/*").copied().unwrap_or(0);
-        assert!(forced > 0, "the bound cut nothing");
-        let held = node.store.ids(&id, 0, 1 << 20).unwrap();
-        let held: Vec<u64> = held.iter().map(|x| x.0).collect();
-        assert_eq!(
-            held.first().map(|f| f % 7),
-            Some(0),
-            "inside an arena: {held:?}"
-        );
-    }
-
-    /// Why: a delete's rewrite and the cap's cut run in the same pass, the rewrite's copies
-    /// (`whole`) apart from the cap's (`keep`). The cut of an extents class rebuilt what it
-    /// keeps from every segment the pass drops, the doomed ones too: the records a rewrite
-    /// copies came back into what the cap copies, the class's cost grew instead of shrinking,
-    /// and the bound cut it further, or cut a stream that fits. A cut leaves what is kept of
-    /// the segments it was kept from.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_bound_s_cut_of_an_extents_class_keeps_out_what_a_rewrite_copies() {
-        let d = tempfile::tempdir().unwrap();
-        let class = StreamConfig {
-            retention_ms: Some(1 << 40),
-            extents: true,
-            ..Default::default()
-        };
-        let low = StreamConfig {
-            retention_bytes: Some(1 << 30),
-            ..Default::default()
-        };
-        let node = Node::open(config(&d, &[("acme/*", class), ("low", low)]))
-            .await
-            .unwrap();
-        let id = log("acme/s");
-        // arenas of 5 events, each a batch of its own, the class retaining more than "low"
-        for i in 0..30u64 {
-            let mut e = vec![crate::chunks::WHOLE, crate::extents::VERSION, (i % 5) as u8];
-            e.resize(1_500, 0);
-            let b = Batch::encode(&id, i, &[(i, &e[..])]).unwrap();
-            assert!(node.append(1, b).await.is_success(), "event {i} refused");
-            write(&node, "low", i, 300).await;
-        }
-        node.store.absorb();
-        let bases: Vec<u64> = node.wal.reader.sealed().iter().map(|s| s.0).collect();
-        assert!(bases.len() >= 3, "{bases:?}");
-        // the cap drops the first segment, a delete dooms the next two (their records the
-        // rewrite copies: not the cap's)
-        let mut keep = node.store.retained(&bases[..1], &["acme/s", "low"], 0);
-        let seqs = |s: &str| keep[s].len();
-        let n = seqs("acme/s");
-        assert!(
-            n % 5 != 0 && n > 5,
-            "an arena runs on into the doomed segments: {n}"
-        );
-        // room for all but the first arena
-        let mut by_age = keep["acme/s"].clone();
-        by_age.sort_unstable_by_key(|k| (k.time, k.lsn));
-        let first: u64 = by_age.iter().take(5).map(|k| k.cost).sum();
-        let cost: u64 = keep.values().flatten().map(|k| k.cost).sum();
-        let budget = copy_bytes(cost - first, node.copy_limit());
-        node.fit(&mut keep, budget, &bases[..3], 0);
-        let forced = node.forced.lock().clone();
-        assert_eq!(
-            forced.get("low"),
-            None,
-            "a stream that fits was cut: {forced:?}"
-        );
-        let held = node.store.ids(&id, 0, 1 << 20).unwrap();
-        assert_eq!(
-            held.first().map(|x| x.0),
-            Some(5),
-            "cut past the first arena"
-        );
-        let left: u64 = keep.values().flatten().map(|k| k.cost).sum();
-        assert!(
-            fits(left, node.copy_limit(), budget),
-            "{left} over {budget}"
-        );
-    }
-
-    /// Events of extents stream `stream`, `n` of `size` bytes from sequence and time `from`,
-    /// each a batch of its own, in arenas of `arena`.
-    async fn arenas(node: &Arc<Node>, stream: &str, from: u64, n: u64, arena: u64, size: usize) {
-        for i in from..from + n {
-            let mut e = vec![
-                crate::chunks::WHOLE,
-                crate::extents::VERSION,
-                (i % arena) as u8,
-            ];
-            e.resize(size, 0);
-            let b = Batch::encode(&log(stream), i, &[(i, &e[..])]).unwrap();
-            assert!(node.append(1, b).await.is_success(), "event {i} refused");
-            // (each its own millisecond: an extents cut goes by append time and takes a
-            // millisecond's events together)
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    }
-
-    fn extents_class() -> StreamConfig {
-        StreamConfig {
-            retention_ms: Some(1 << 40),
-            extents: true,
-            ..Default::default()
-        }
-    }
-
-    /// Why: the cut of an extents class goes no further than the bound needs, to the first
-    /// arena start past the batches whose copies it cannot afford, and says so once a key:
-    /// the oldest arena of a class kept by age, not every arena the dropped segments hold.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_bound_s_cut_of_an_extents_class_goes_to_the_first_arena_that_fits() {
-        let d = tempfile::tempdir().unwrap();
-        let node = Node::open(config(&d, &[("acme/*", extents_class())]))
-            .await
-            .unwrap();
-        arenas(&node, "acme/s", 0, 60, 5, 1_000).await;
-        node.store.absorb();
-        let bases: Vec<u64> = node.wal.reader.sealed().iter().map(|s| s.0).collect();
-        let mut keep = node.store.retained(&bases, &["acme/s"], 0);
-        assert!(keep["acme/s"].len() > 20, "{}", keep["acme/s"].len());
-        // room for all but the first arena
-        let first: u64 = (keep["acme/s"].iter()).take(5).map(|k| k.cost).sum();
-        let cost: u64 = keep.values().flatten().map(|k| k.cost).sum();
-        let budget = copy_bytes(cost - first, node.copy_limit());
-        let ((), said) = logged(|| node.fit(&mut keep, budget, &bases, 0));
-        let held = node.store.ids(&log("acme/s"), 0, 1 << 20).unwrap();
-        assert_eq!(
-            held.first().map(|x| x.0),
-            Some(5),
-            "cut past the first arena"
-        );
-        let left: u64 = keep.values().flatten().map(|k| k.cost).sum();
-        assert_eq!(left, cost - first, "the cost kept is not what is left");
-        let warned = |s: &str| {
-            s.matches("cut stream acme/* short of its retention")
-                .count()
-        };
-        assert_eq!(warned(&said), 1, "{said}");
-        // the next cut of the class is not said again
-        let budget = copy_bytes(cost - 2 * first, node.copy_limit());
-        let ((), said) = logged(|| node.fit(&mut keep, budget, &bases, 0));
-        let held = node.store.ids(&log("acme/s"), 0, 1 << 20).unwrap();
-        assert_eq!(held.first().map(|x| x.0), Some(10), "{said}");
-        assert_eq!(warned(&said), 0, "{said}");
-    }
-
-    /// Why: the bound cuts the stream furthest over its share down to the next one, then
-    /// both. Two extents streams that retain the same bytes are cut by turns: the one that
-    /// is only level with the next is still over it, and stopping there cut it nothing and
-    /// left the other to be cut for both.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_bound_cuts_extents_streams_level_with_each_other_by_turns() {
-        let d = tempfile::tempdir().unwrap();
-        let node = Node::open(config(&d, &[("acme/*", extents_class())]))
-            .await
-            .unwrap();
-        // (every event an arena's start: any cut is at one; and each its own millisecond,
-        // since the cut goes by append time and takes a millisecond's events together: two
-        // of one stream's in one would be cut as one, and the bound met before the turn)
-        for i in 0..30 {
-            arenas(&node, "acme/a", i, 1, 1, 1_000).await;
-            tokio::time::sleep(Duration::from_millis(2)).await;
-            arenas(&node, "acme/b", i, 1, 1, 1_000).await;
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        node.store.absorb();
-        assert_eq!(
-            node.store.stream_bytes("acme/a"),
-            node.store.stream_bytes("acme/b")
-        );
-        let bases: Vec<u64> = node.wal.reader.sealed().iter().map(|s| s.0).collect();
-        let mut keep = node.store.retained(&bases, &["acme/a", "acme/b"], 0);
-        // room for all but each stream's oldest event (an event's cost is its share of the
-        // group commit it was in, so the two need not cost the same)
-        let oldest = |s: &str| {
-            (keep[s].iter())
-                .min_by_key(|k| (k.time, k.lsn))
-                .unwrap()
-                .cost
-        };
-        let two = oldest("acme/a") + oldest("acme/b");
-        let cost: u64 = keep.values().flatten().map(|k| k.cost).sum();
-        node.fit(
-            &mut keep,
-            copy_bytes(cost - two, node.copy_limit()),
-            &bases,
-            0,
-        );
-        for s in ["acme/a", "acme/b"] {
-            let held = node.store.ids(&log(s), 0, 1 << 20).unwrap();
-            assert_eq!(held.first().map(|x| x.0), Some(1), "{s}");
-        }
-    }
-
-    /// Why: what the cut of an extents class leaves kept is what the bound counts on: had
-    /// it lost the cost of the other streams, the bound would stop with the copies still
-    /// over the budget (or count a later cut below nothing).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_bound_counts_what_the_others_keep_past_an_extents_cut() {
-        let d = tempfile::tempdir().unwrap();
-        let low = StreamConfig {
-            retention_bytes: Some(1 << 30),
-            ..Default::default()
-        };
-        let node = Node::open(config(&d, &[("acme/*", extents_class()), ("low", low)]))
-            .await
-            .unwrap();
-        for i in 0..40 {
-            arenas(&node, "acme/s", i, 1, 1, 1_000).await;
-            write(&node, "low", i, 500).await;
-        }
-        node.store.absorb();
-        let bases: Vec<u64> = node.wal.reader.sealed().iter().map(|s| s.0).collect();
-        let mut keep = node.store.retained(&bases, &["acme/s", "low"], 0);
-        let low: u64 = keep["low"].iter().map(|k| k.cost).sum();
-        let budget = copy_bytes(low / 2, node.copy_limit());
-        node.fit(&mut keep, budget, &bases, 0);
-        let left: u64 = keep.values().flatten().map(|k| k.cost).sum();
-        assert!(
-            fits(left, node.copy_limit(), budget),
-            "{left} over {budget}"
-        );
-    }
-
     /// Why: a delete's rewrite copies what every stream holds in the segments it dooms, past
-    /// the cap's rule (none of it is the cap's to drop: spec/deletes/Followed.tla). Counted as
+    /// the cap's rule (none of it is the cap's to drop: the Followed model in crates/models/src/deletes.rs). Counted as
     /// copies the bound spent, a large one left the node no credit, and the passes after it
     /// cut a stream that fits. The rewrite spends none of the credit.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7912,6 +8196,7 @@ mod props_classes {
             stream: "low".into(),
             cursor: Default::default(),
             max_bytes: 1 << 20,
+            times: false,
         };
         assert_eq!(batches(&node, &read).await.len(), 30, "the stream is whole");
     }
@@ -7920,7 +8205,7 @@ mod props_classes {
     /// through. A stream of a quarter of the cap that was written and went quiet lies
     /// together at the log's old end; the cap reaches it just after a restart, and its copies
     /// need more than the node has taken in since. A credit counted since the start cut it
-    /// there, on every replica an upgrade restarts (spec/store/MC_copybound_restart.cfg): a
+    /// there, on every replica an upgrade restarts (`store/MC_copybound_restart`): a
     /// node starts with the whole credit instead. And a ratio that is no ratio is refused.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_restart_costs_a_stream_that_fits_nothing_under_the_bound() {
@@ -7968,6 +8253,7 @@ mod props_classes {
             stream: "quiet".into(),
             cursor: Default::default(),
             max_bytes: 1 << 20,
+            times: false,
         };
         assert_eq!(batches(&node, &read).await.len(), 25, "the stream is whole");
     }
@@ -8034,7 +8320,7 @@ mod props_classes {
     /// Why: the bound is on a stretch, not on the node's life. A node that takes in for long
     /// with nothing to copy must not bank the right to rewrite its log many times over once
     /// a stream comes to retain most of the cap: its credit is never more than a cap's worth
-    /// (spec/store/MC_copybound_hoard.cfg).
+    /// (`store/MC_copybound_hoard`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_long_quiet_stretch_banks_no_more_credit_than_a_cap_s_worth() {
         let (segment, cap) = (16u64 << 10, 128u64 << 10);
@@ -8094,6 +8380,33 @@ mod props_classes {
         // a stream named so, and a class that is not compacted beside a compacted stream
         let ok = [("state", compacted), ("s/*", Default::default())];
         Node::open(config(&d, &ok)).await.unwrap();
+    }
+
+    /// Why: a list names the streams with its prefix after `after`, in order, at most `limit`
+    /// and whether there are more; a stream in RAM whose every batch is past its age is
+    /// trimmed then, as a read of it would be, and not named. A list trims only the streams it
+    /// could name: another stream is left to its own reads and the passes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_list_names_the_streams_it_asks_for_and_none_past_its_age() {
+        let d = tempfile::tempdir().unwrap();
+        let old = StreamConfig {
+            retention_ms: Some(50),
+            ..Default::default()
+        };
+        let node = Node::open(config(&d, &[("old/*", old)])).await.unwrap();
+        for s in ["new/1", "new/2", "new/3", "old/1", "other"] {
+            write(&node, s, 0, 100).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let held = node.store.totals();
+        let page = node.streams_here("new/", "", 2).unwrap();
+        assert_eq!(page, (names(&["new/1", "new/2"]), true));
+        assert_eq!(node.store.totals(), held, "old/1 trimmed by a list of new/");
+        let page = node.streams_here("new/", "new/1", 10).unwrap();
+        assert_eq!(page, (names(&["new/2", "new/3"]), false));
+        assert_eq!(node.streams_here("old/", "", 10).unwrap(), (vec![], false));
+        assert_ne!(node.store.totals(), held, "old/1 trimmed by a list of old/");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8162,11 +8475,13 @@ mod props_classes {
             stream: stream.into(),
             cursor: vec![],
             max_bytes: 1 << 20,
+            times: false,
         };
         let fetch = |stream: &str| Control::FetchLog {
             log: log(stream),
             from_seq: 0,
             max_bytes: 1 << 20,
+            times: false,
         };
         assert_eq!(batches(&node, &cursor("s/1")).await, [0u64; 0]);
         assert_eq!(batches(&node, &fetch("s/2")).await, [0u64; 0]);
@@ -8191,9 +8506,8 @@ mod props_classes {
         // a live feed of the stream from its start
         let (tx, mut rx) = mpsc::channel(8);
         let sub = Subscribe {
-            stream: Some("s/5".into()),
-            from_start: true,
-            cursor: None,
+            stream: "s/5".into(),
+            cursor: vec![],
         };
         let body = Bytes::from(serde_json::to_vec(&sub).unwrap());
         let feed = tokio::spawn(node.clone().push_loop(
@@ -8286,6 +8600,67 @@ mod props_classes {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_cap_cuts_no_owned_stream_past_its_checkpoint_and_goes_on_to_others() {
+        // Why: a checkpoint suspends its stream's own retention, so an owned stream grows until
+        // it is the node's biggest; the cap's cut that then took its checkpoint would leave the
+        // node's copy advertising one it no longer holds (F1-4, model rule `keep_checkpoint`).
+        // The cut stops at the checkpoint and goes on to the other streams.
+        let d = tempfile::tempdir().unwrap();
+        let all = StreamConfig {
+            retention_bytes: Some(1 << 30),
+            ..Default::default()
+        };
+        let mut c = config(&d, &[("own", all.clone()), ("other", all)]);
+        c.retention_bytes = Some(4 * (16 << 10));
+        let node = Node::open(c).await.unwrap();
+        node.store.keep("own", Some(10));
+        for seq in 0..40 {
+            for s in ["own", "other"] {
+                write(&node, s, seq, 3_000).await;
+            }
+            node.apply_retention().await.unwrap();
+        }
+        let first = |s| node.store.ids(&log(s), 0, 1).unwrap()[0].0;
+        assert_eq!(first("own"), 10, "the cut stopped at the checkpoint");
+        assert!(
+            first("other") > 10,
+            "and cut the other stream: from {}",
+            first("other")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn in_one_pass_the_cap_goes_on_past_an_owned_stream_it_cannot_cut() {
+        // Why: an owned stream whose checkpoint keeps all it holds stays the node's biggest
+        // after the cap has cut what it may; the pass goes on to the next stream then, not
+        // stop (a mutant of the fall-through that broke off the pass was missed: the test above
+        // spreads its cuts over 40 passes).
+        let d = tempfile::tempdir().unwrap();
+        let all = StreamConfig {
+            retention_bytes: Some(1 << 30),
+            ..Default::default()
+        };
+        let mut c = config(&d, &[("own", all.clone()), ("other", all)]);
+        c.retention_bytes = Some(4 * (16 << 10));
+        let node = Node::open(c).await.unwrap();
+        node.store.keep("own", Some(0));
+        for seq in 0..40 {
+            write(&node, "own", seq, 3_000).await;
+        }
+        for seq in 0..16 {
+            write(&node, "other", seq, 3_000).await;
+        }
+        node.apply_retention().await.unwrap();
+        let first = |s| node.store.ids(&log(s), 0, 1).unwrap().first().map(|x| x.0);
+        assert_eq!(first("own"), Some(0), "the checkpoint keeps it whole");
+        assert_ne!(
+            first("other"),
+            Some(0),
+            "the same pass cut the other stream"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_cap_s_forced_cuts_of_a_class_are_one_series() {
         // Why: a metric labelled by stream grows without bound with a stream per session. What
         // the node cap cuts from streams that still retained it is counted under their class.
@@ -8308,7 +8683,7 @@ mod props_classes {
         assert!(node.forced.lock().values().all(|&n| n > 0 && n < 120));
         assert!(
             node.metrics()
-                .contains("precog_retention_forced_total{stream=\"s/*\"}")
+                .contains("fiber_retention_forced_total{stream=\"s/*\"}")
         );
     }
 }
@@ -8384,7 +8759,7 @@ mod props_delete {
         };
         let forged = Batch::encode(&floors, 0, &[(0, &encode_floor("s", u64::MAX)[..])]).unwrap();
         for b in [forged, batch(POSITIONS, 1, 0), batch("__anything", 1, 0)] {
-            for ident in [Ident::Client, Ident::Peer(1)] {
+            for ident in [Ident::Client, Ident::Peer(1, 0)] {
                 let f = Frame::new(Kind::Append, 1, encode_append(1, &b));
                 let ack = parse_frame_ack(&node.handle(f, ident).await.unwrap()).unwrap();
                 assert_eq!(ack.status, AckStatus::Rejected, "{ident:?}");
@@ -8503,7 +8878,7 @@ mod props_delete {
         }];
         let node = Node::open(c.clone()).await.unwrap();
         // (writer "w" starts again at epoch 2 once epoch 1 is done: a writer name is one
-        // producer at a time, spec/cursor/CursorBound.tla, Fence)
+        // producer at a time, the CursorBound model in crates/models/src/cursor.rs, Fence)
         for epoch in [1, 2] {
             for seq in 0..3 {
                 assert!(
@@ -8600,10 +8975,74 @@ mod props_delete {
 mod props_snapshot {
     use super::*;
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_latest_answer_gives_each_value_s_order() {
+        // Why: a put is acknowledged on two of three nodes, so a client reads the newest
+        // values of more than one node (crates/models/src/latest.rs, `NewestAcked`), and keeps
+        // each key's newest only by the order the node keeps it by: (time, writer, epoch, seq).
+        let d = tempfile::tempdir().unwrap();
+        let mut c = NodeConfig::single(0, "a", d.path().into(), "tok".into());
+        c.segment_size = 1 << 20;
+        let compacted = StreamConfig {
+            compacted: true,
+            ..Default::default()
+        };
+        c.streams.insert("kv".into(), compacted);
+        let node = Node::open(c).await.unwrap();
+        let log = LogId {
+            stream: "kv".into(),
+            writer: "w".into(),
+            epoch: 7,
+        };
+        let b = Batch::encode_keyed(&log, 0, &[(900, b"a", b"1"), (5, b"b", b"2")]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        let r = node
+            .control(
+                Control::Latest {
+                    stream: "kv".into(),
+                },
+                Ident::Client,
+            )
+            .await;
+        let ControlResp::Latest {
+            entries,
+            order,
+            floor,
+        } = r.unwrap()
+        else {
+            panic!("not latest");
+        };
+        assert_eq!(
+            entries,
+            vec![
+                (b"a".to_vec(), b"1".to_vec()),
+                (b"b".to_vec(), b"2".to_vec())
+            ]
+        );
+        assert_eq!(order, vec![(900, "w".into(), 7, 0), (5, "w".into(), 7, 1)]);
+        assert_eq!(floor, 0);
+        // and its floor: a value below another node's floor is a deleted one, which a node that
+        // has not heard of the delete still gives (crates/models/src/latest.rs, `floors`)
+        let deleted = node.delete_stream("kv").await.unwrap();
+        let r = node
+            .control(
+                Control::Latest {
+                    stream: "kv".into(),
+                },
+                Ident::Client,
+            )
+            .await;
+        let ControlResp::Latest { entries, floor, .. } = r.unwrap() else {
+            panic!("not latest");
+        };
+        assert_eq!((entries, floor), (vec![], deleted));
+        assert!(deleted > 7);
+    }
+
     #[test]
     fn a_format_1_snapshot_is_refused_naming_its_format() {
         // Why: format 1 (PCS1, no read order) was written only before read-order compaction
-        // (#22), by no release kept since (features/upgrade.feature). It is refused loudly,
+        //, by no release kept since (features/upgrade.feature). It is refused loudly,
         // naming what it is and what this node reads, never read as format 2.
         let mut b = b"PCS1".to_vec();
         b.extend_from_slice(&1u64.to_le_bytes());
@@ -8652,7 +9091,7 @@ mod props_restart {
 
     /// Why: dedup is the operator's choice. A config that does not set `dedup_window_ms`
     /// stores a keyed duplicate, holds no ids, and so has no window to rebuild at a restart
-    /// (the rebuild of #357).
+    /// (the rebuild of an earlier change).
     #[test]
     fn a_config_without_a_dedup_window_stores_a_keyed_duplicate() {
         let d = tempfile::tempdir().unwrap();
@@ -8669,6 +9108,43 @@ mod props_restart {
             }
             assert!(node.dedup.lock().is_none());
             assert_eq!(node.store.totals().1, 2, "both events stored");
+        });
+    }
+
+    /// Why: a node shut down for a restart in the process is still held by its listeners'
+    /// tasks: `shutdown` frees its log's directory and its port whoever holds it (`stop`, then
+    /// `Wal::close`), and it takes no write after.
+    #[test]
+    fn a_node_shut_down_lets_its_log_and_port_go_while_it_is_still_held() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = config(d.path());
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        c.listen_tcp = Some(free.local_addr().unwrap());
+        drop(free);
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let b = |seq| Batch::encode(&log, seq, &[(seq, &b"x"[..])]).unwrap();
+        rt().block_on(async {
+            let node = Node::start(c.clone()).await.unwrap();
+            assert!(node.append(1, b(0)).await.is_success());
+            assert!(Arc::strong_count(&node) > 1, "its listener holds it");
+            node.shutdown().await;
+            let wal = open_wal(c.storage(), Duration::ZERO).await.unwrap();
+            assert_eq!(wal.reader.next_lsn(), 1);
+            assert!(!node.append(1, b(1)).await.is_success());
+            let addr = c.listen_tcp.unwrap();
+            let mut bound = std::net::TcpListener::bind(addr);
+            for _ in 0..50 {
+                if bound.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                bound = std::net::TcpListener::bind(addr);
+            }
+            assert!(bound.is_ok(), "{addr} is still bound");
         });
     }
 
@@ -8798,7 +9274,7 @@ mod props_restart {
         /// Why: a restart rebuilds the dedup window from every record logged within it, and
         /// looking at a record wakes its stream. A node of a million streams written within the
         /// window woke all of them and kept them, and gave each an index even with no id to
-        /// hold: it ran in 262 MiB and was killed restarting under 1 GiB (#293). The streams it
+        /// hold: it ran in 262 MiB and was killed restarting under 1 GiB. The streams it
         /// wakes leave RAM as a pass's do, only a stream with ids gets an index, and those ids
         /// still drop their duplicates after it.
         #[test]
@@ -8848,9 +9324,9 @@ mod props_restart {
         }
 
         /// Why: the dedup window's rebuild wakes each record's stream and relieves RAM after it
-        /// (#293). One stream of more writer logs than the budget holds was woken by each of its
+        ///. One stream of more writer logs than the budget holds was woken by each of its
         /// records and evicted straight after, its whole summary decoded each time: a restart
-        /// of 300k logs did not finish in an hour (#357). It is woken once.
+        /// of 300k logs did not finish in an hour. It is woken once.
         #[test]
         fn a_restart_wakes_a_stream_over_the_budget_once(writers in 40usize..120) {
             let d = tempfile::tempdir().unwrap();
@@ -8886,7 +9362,7 @@ mod props_restart {
         }
     }
 
-    /// Why: a data directory of a node before the streams database (#29) has only
+    /// Why: a data directory of a node before the streams database has only
     /// `<data_dir>/floors` (PCF1) for what its streams' retention forgot, which no release kept
     /// since writes (features/upgrade.feature). A rebuild from the log next to one is refused,
     /// naming it, not started as if retention had forgotten nothing; without it, it starts.
@@ -8971,7 +9447,7 @@ mod props_restart {
     }
 
     /// Why: a node of millions of streams must restart in time independent of their number
-    /// (docs/S2-PLAN.md, S5): it reads its checkpoint and replays the log past it, and a
+    /// (the design notes, S5): it reads its checkpoint and replays the log past it, and a
     /// dormant stream stays a summary on disk until something uses it. Counted, not timed: a
     /// clock beside other builds says more for the same work.
     #[test]
@@ -9334,6 +9810,7 @@ mod props_memory {
                 stream: "s".into(),
                 cursor: vec![],
                 max_bytes: u32::MAX,
+                times: false,
             },
         ];
         let largest = largest.iter().map(answer_bound).max().unwrap();
@@ -9350,6 +9827,7 @@ mod props_memory {
             stream: "s".into(),
             cursor: vec![],
             max_bytes: 1000,
+            times: false,
         };
         assert_eq!(answer_bound(&small), 1000 + MAX_BATCH_BYTES);
         let commit = Control::Commit {
@@ -9396,6 +9874,28 @@ mod props_memory {
     /// (docs/MEMORY.md, finding 5): a tenant could run a node out of memory with a few
     /// megabytes. Over the budget, the node seals the segment early, so the streams leave;
     /// every batch is still served, and a segment that holds little is left alone.
+    /// Why: relief writes the store's checkpoint and moves streams out of RAM by it; a fenced
+    /// node changes nothing on its disk until it restarts (an earlier change's review), its streams stay.
+    #[tokio::test]
+    async fn a_fenced_node_s_relief_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = NodeConfig::single(0, "a", dir.path().into(), "t".into());
+        (c.segment_size, c.hot_streams_bytes) = (1 << 20, 64 << 10);
+        let node = Node::open(c).await.unwrap();
+        for i in 0..400 {
+            let log = LogId {
+                stream: format!("tenant/session-{i}"),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            assert!(node.append(1, batch(&log, 0)).await.is_success());
+        }
+        let hot = node.store.hot_bytes();
+        node.wal.fatal.store(true, Ordering::Release);
+        assert_eq!(node.relieve().await.unwrap(), None);
+        assert_eq!(node.store.hot_bytes(), hot);
+    }
+
     #[tokio::test]
     async fn relief_seals_the_active_segment_so_that_its_streams_can_leave() {
         let dir = tempfile::tempdir().unwrap();
@@ -9462,14 +9962,12 @@ mod props_memory {
             assert!(node.append(1, batch(&log(i), 0)).await.is_success());
         }
         assert!(node.wal.active_bytes() < (1 << 20) / 64);
-        // (a seal waits for a spare segment: one is ready, so only the size keeps it unsealed)
-        for _ in 0..500 {
-            if node.wal.spare_ready() {
-                break;
-            }
+        // (a seal waits for a spare segment: one is ready, so only the size keeps it unsealed.
+        // It is made in the background, and waited for without a bound: a loaded runner's disk
+        // took over 5 s, `sealed`)
+        while !node.wal.spare_ready() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(node.wal.spare_ready());
         let segments = node.wal.stats.segments.load(Ordering::Relaxed);
         assert_eq!(node.relieve().await.unwrap(), Some(0));
         let now = node.wal.stats.segments.load(Ordering::Relaxed);
@@ -9544,377 +10042,17 @@ mod props_memory {
             assert!(node.append(1, batch(&log(i), 0)).await.is_success());
         }
         assert_eq!(node.relieve().await.unwrap(), Some(0));
-        assert!(node.metrics().contains("precog_streams_crowded 1\n"));
+        assert!(node.metrics().contains("fiber_streams_crowded 1\n"));
         // room made without a relief: the segment sealed, then a retention pass
-        node.wal.seal().await.unwrap();
+        node.wal.seal_when_ready().await.unwrap();
         node.retention_pass(crate::store::now_ms()).await.unwrap();
         assert_eq!(node.relieve().await.unwrap(), None, "under the budget");
-        assert!(node.metrics().contains("precog_streams_crowded 0\n"));
+        assert!(node.metrics().contains("fiber_streams_crowded 0\n"));
         let body = encode_append(1, &batch(&log(1001), 0));
         let r = node
             .handle(Frame::new(Kind::Append, 1, body), Ident::Client)
             .await;
         assert_eq!(parse_frame_ack(&r.unwrap()).unwrap().status, AckStatus::Ok);
-    }
-}
-
-/// One event of an extents stream, rebuilt by the node that holds its log (`read_event`).
-#[cfg(test)]
-mod props_event {
-    use super::*;
-    use crate::extents::{Encoder, Extents};
-
-    fn log(writer: &str) -> LogId {
-        LogId {
-            stream: "s".into(),
-            writer: writer.into(),
-            epoch: 1,
-        }
-    }
-
-    /// Writes `events` to the log as an extents producer sends them (a stored event in chunks,
-    /// a chunk a batch), and returns where each starts.
-    async fn send(node: &Arc<Node>, log: &LogId, events: &[Vec<u8>]) -> Vec<u64> {
-        let (mut enc, mut seq, mut firsts) = (Encoder::new(Extents::default()), 0, vec![]);
-        for e in events {
-            firsts.push(seq);
-            let stored = enc.encode(seq, e).unwrap();
-            for chunk in crate::chunks::chunks(&stored, crate::chunks::CHUNK_BYTES) {
-                let b = Batch::encode(log, seq, &[(seq, &chunk)]).unwrap();
-                assert!(node.append(1, b).await.is_success());
-                seq += 1;
-            }
-        }
-        firsts
-    }
-
-    fn bytes(len: usize, salt: u64) -> Vec<u8> {
-        let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ salt;
-        (0..len)
-            .map(|_| {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                x as u8
-            })
-            .collect()
-    }
-
-    /// Why: a reader that holds no arena (a debugger opening one request) asks a node for one
-    /// event. The node must give back the bytes that were sent, for an event of any size up
-    /// to what a frame holds: one of a few bytes, one that takes several of the node's reads
-    /// of its log, one that copies from the events before it. And it must say what is not an
-    /// event: a sequence number inside one is an error, one past the log's end is not there.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_node_gives_back_each_event_of_a_log_as_it_was_sent() {
-        let d = tempfile::tempdir().unwrap();
-        let node = Node::open(NodeConfig::single(0, "a", d.path().into(), "tok".into()))
-            .await
-            .unwrap();
-        let large = bytes(3 << 20, 1);
-        let again = [&large[..40_000], b"and what is new"].concat();
-        let events = [bytes(20_000, 0), large, again, b"small".to_vec()];
-        let firsts = send(&node, &log("w"), &events).await;
-        for (first, event) in firsts.iter().zip(&events) {
-            let got = node.read_event(&log("w"), *first, None).unwrap();
-            assert!(got.as_ref() == Ok(event), "the event at {first}");
-        }
-        // the 3 MiB event is several stored events: none but its first is an event's start
-        assert!(firsts[2] - firsts[1] > 2);
-        let e = node.read_event(&log("w"), firsts[1] + 1, None).unwrap_err();
-        assert!(
-            format!("{e:#}").contains("not the start of an event"),
-            "{e:#}"
-        );
-        let end = firsts[3] + 1;
-        assert_eq!(node.read_event(&log("w"), end, None).unwrap(), Err(false));
-        assert_eq!(node.read_event(&log("none"), 0, None).unwrap(), Err(false));
-    }
-
-    /// Why: the node's answer is one frame. An event that fits one is served, to the byte;
-    /// one byte more and it is refused with what to do instead, not cut and not sent as a
-    /// frame the reader's connection would drop.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_event_is_served_up_to_what_a_frame_holds_and_refused_past_it() {
-        let d = tempfile::tempdir().unwrap();
-        let node = Node::open(NodeConfig::single(0, "a", d.path().into(), "tok".into()))
-            .await
-            .unwrap();
-        let most = MAX_FRAME_BYTES - 1024 - 1;
-        let fits = bytes(most, 2);
-        send(&node, &log("fits"), std::slice::from_ref(&fits)).await;
-        assert!(node.read_event(&log("fits"), 0, None).unwrap() == Ok(fits));
-        send(&node, &log("over"), &[bytes(most + 1, 3)]).await;
-        let e = node.read_event(&log("over"), 0, None).unwrap_err();
-        assert!(format!("{e:#}").contains("larger than a frame"), "{e:#}");
-    }
-}
-
-/// Model-based test of retention on an extents stream (`trim_arenas`) against
-/// spec/extents/ExtentsTrim.tla: a writer log of arenas on a real store, appended to and
-/// trimmed at any age, through absorbed segments, streams out of RAM and restarts.
-#[cfg(test)]
-mod model_arenas {
-    use super::*;
-    use crate::proto::{batch_crc, encode_log_key};
-    use crate::store::Dormancy;
-    use crate::summary::Db;
-    use precog_storage::record::Meta;
-    use proptest::prelude::*;
-
-    #[derive(Clone, Debug)]
-    enum Op {
-        /// the log's next event: a reset, or stored against its arena
-        Append(bool),
-        /// a retention pass that keeps the newest `keep` time units
-        Trim(u64),
-        /// absorbed, a checkpoint, then every stream that can leaves RAM
-        Doze,
-        /// the same, then a crash and a restart
-        Crash,
-        /// the cleaner copies the oldest batch the log holds in an absorbed segment forward
-        Copy,
-    }
-
-    fn ops() -> impl Strategy<Value = Vec<Op>> {
-        prop::collection::vec(
-            prop_oneof![
-                6 => prop::bool::weighted(0.3).prop_map(Op::Append),
-                3 => (0u64..12).prop_map(Op::Trim),
-                1 => Just(Op::Doze),
-                1 => Just(Op::Crash),
-                2 => Just(Op::Copy),
-            ],
-            1..50,
-        )
-    }
-
-    fn log_id(writer: &str) -> LogId {
-        LogId {
-            stream: "acme/session".into(),
-            writer: writer.into(),
-            epoch: 1,
-        }
-    }
-
-    /// An event as an extents producer stores it, as far as a trim reads it: whole, of this
-    /// version, its arena `back` events back.
-    fn stored(back: u64) -> Vec<u8> {
-        assert!(back < 128, "one byte of varint");
-        vec![
-            crate::chunks::WHOLE,
-            crate::extents::VERSION,
-            back as u8,
-            0,
-            0,
-        ]
-    }
-
-    /// Appends one event to the log at append time `time`, durable at once: where it is, and
-    /// its record.
-    fn append(
-        log: &mut precog_storage::Log,
-        s: &Store,
-        id: &LogId,
-        seq: u64,
-        back: u64,
-        time: u64,
-    ) -> (precog_storage::Lsn, Meta, Bytes) {
-        let bytes = Batch::encode(id, seq, &[(seq, &stored(back)[..])]).unwrap();
-        let b = Batch::parse(bytes).unwrap();
-        assert!(matches!(s.reserve(&b), crate::store::Reserve::New));
-        let m = Meta {
-            key: encode_log_key(id),
-            first_seq: seq,
-            count: 1,
-            tag: batch_crc(&b.bytes),
-            time_ms: time,
-        };
-        let lsn = log.append(&[(m.clone(), &b.bytes[..])]).unwrap();
-        s.mark_durable(&b, lsn);
-        (lsn, m, b.bytes)
-    }
-
-    /// The sequences the node holds of the log, in order.
-    fn held(s: &Store, id: &LogId) -> Vec<u64> {
-        s.ids(id, 0, 1 << 20).unwrap().iter().map(|x| x.0).collect()
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(96))]
-
-        /// Why: an event of an extents stream is rebuilt from its arena's first event on. A
-        /// trim that cuts where the age limit falls leaves the rest of that arena on disk
-        /// and unreadable, for as long as the stream is kept. Whatever the arenas and the
-        /// age, after a trim every event the node holds must have its arena's first event
-        /// there too (NoOrphan), nothing younger than the limit may be gone (OnlyExpired),
-        /// and nothing may be kept past the arena that the limit falls in. A second log of
-        /// the stream, never trimmed here, must not be touched by the first one's cut.
-        #[test]
-        fn a_trim_cuts_a_log_only_where_an_arena_starts(small: bool, ops in ops()) {
-            let dir = tempfile::tempdir().unwrap();
-            let mut c = precog_storage::Config::new(dir.path().join("log"));
-            c.segment_size = if small { 4096 + 400 } else { 1 << 20 };
-            c.spares = 0;
-            let mut log = precog_storage::Log::open(c).unwrap();
-            let db = Db::open(&dir.path().join("streams.redb"), 1 << 20).unwrap();
-            let mut s = Store::open(log.reader(), db).unwrap();
-            let (id, other) = (log_id("agent"), log_id("tool"));
-            // the reference: each event's arena start; the clock is one unit an event
-            let mut start: Vec<u64> = vec![];
-            let mut floor = 0u64;
-            // the furthest any trim's age limit has reached
-            let mut limit = 0u64;
-            let mut clock = 100u64;
-            // where each event of the log is, and its record (the cleaner's view)
-            let mut at_lsn = vec![];
-            for op in ops {
-                match op {
-                    Op::Append(reset) => {
-                        let seq = start.len() as u64;
-                        // (a log's first event starts its arena; so does the one after a trim
-                        // took all of it: the node closes a log gone idle, ExtentsTrim.tla)
-                        let begins = reset || seq == 0 || floor == seq;
-                        let at = if begins { seq } else { start[seq as usize - 1] };
-                        clock += 1;
-                        at_lsn.push(append(&mut log, &s, &id, seq, seq - at, clock));
-                        append(&mut log, &s, &other, seq, 0, clock);
-                        start.push(at);
-                    }
-                    Op::Trim(keep) => {
-                        // an event appended at `t` is past the limit when clock - t > keep
-                        let n = trim_arenas(&s, "acme/session", keep, clock);
-                        // (the event appended at the clock's `now` is 0 old: `keep + 1` are kept)
-                        let first_kept = (start.len() as u64).saturating_sub(keep + 1);
-                        let want = match start.get(first_kept as usize) {
-                            Some(at) => *at,
-                            None => start.len() as u64,
-                        };
-                        // the other log's events are all resets. It is cut no further than
-                        // the limit, and holds no hole (it may be cut less: the batches go
-                        // oldest first, and the first that stays ends the trim)
-                        let theirs = held(&s, &other);
-                        limit = limit.max(first_kept);
-                        prop_assert!(theirs.first().is_none_or(|f| *f <= limit), "{:?}", theirs);
-                        let whole: Vec<u64> = (theirs.first().copied().unwrap_or(0)..start.len() as u64).collect();
-                        prop_assert!(theirs.is_empty() || theirs == whole, "a hole: {:?}", theirs);
-                        floor = floor.max(want);
-                        let _ = n;
-                    }
-                    Op::Copy => {
-                        // (as `Node::clean`: a batch it sees retained in an absorbed segment
-                        // is written again with its record, and takes the old one's place)
-                        let end = s.absorbed_end();
-                        let old = (at_lsn.iter_mut().skip(floor as usize))
-                            .find(|(lsn, m, _)| *lsn < end && s.retains(*lsn, m));
-                        if let Some((lsn, m, bytes)) = old {
-                            let new = log.append(&[(m.clone(), &bytes[..])]).unwrap();
-                            s.moved([(*lsn, new, &*m, bytes.len() as u32)]);
-                            *lsn = new;
-                        }
-                    }
-                    Op::Doze | Op::Crash => {
-                        s.absorb();
-                        s.checkpoint().unwrap();
-                        s.evict(Dormancy { idle_ms: 0, budget: 0 }, 0);
-                        if matches!(op, Op::Crash) {
-                            let db = s.db_for_test();
-                            drop(s);
-                            s = Store::open(log.reader(), db).unwrap();
-                        }
-                    }
-                }
-                let got = held(&s, &id);
-                // NoOrphan: what is held starts at an arena's first event, and is all there
-                if let Some(first) = got.first() {
-                    prop_assert_eq!(start[*first as usize], *first, "the log starts inside an arena: {:?}", got);
-                }
-                let all: Vec<u64> = (got.first().copied().unwrap_or(0)..start.len() as u64).collect();
-                prop_assert!(got.is_empty() || got == all, "a hole: {:?}", got);
-                // exactly the reference: the arena start of the first event the limit kept
-                let want: Vec<u64> = (floor..start.len() as u64).collect();
-                prop_assert_eq!(got, want, "floor {}", floor);
-                // what the idle rule goes by (`class_refuses`): the log's newest batch is its
-                // last event, never an older one the cleaner put back in RAM (None: the
-                // segments' indexes say, `cursor_at`)
-                if let Some(t) = s.log_newest_ms(&id) {
-                    prop_assert_eq!(t, clock, "the log's newest batch is its last event");
-                }
-            }
-        }
-    }
-
-    /// Why: a trim that finds nothing due must cost nothing (a read asks before it is
-    /// served), and a log whose first kept batch does not say where its arena starts (not
-    /// an extents event) must be left whole: cutting it would be a guess.
-    #[test]
-    fn nothing_due_costs_nothing_and_a_log_that_does_not_say_is_left_whole() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut c = precog_storage::Config::new(dir.path().join("log"));
-        c.spares = 0;
-        let mut log = precog_storage::Log::open(c).unwrap();
-        let s = Store::open(log.reader(), Db::memory()).unwrap();
-        let id = log_id("agent");
-        for seq in 0..4 {
-            append(&mut log, &s, &id, seq, seq, 100 + seq);
-        }
-        assert_eq!(
-            trim_arenas(&s, "acme/session", 50, 104),
-            0,
-            "nothing is due"
-        );
-        assert_eq!(
-            trim_arenas(&s, "acme/none", 0, 104),
-            0,
-            "a stream it does not hold"
-        );
-        // one arena: with its last event kept, all of it is
-        assert_eq!(trim_arenas(&s, "acme/session", 0, 103), 0);
-        assert_eq!(held(&s, &id), [0, 1, 2, 3]);
-        // all of it past the limit: all of it goes
-        assert_eq!(trim_arenas(&s, "acme/session", 0, 104), 4);
-        // events that are not an extents producer's
-        let plain = log_id("plain");
-        for seq in 0..4 {
-            let bytes = Batch::encode(&plain, seq, &[(seq, b"not an extents event")]).unwrap();
-            let b = Batch::parse(bytes).unwrap();
-            assert!(matches!(s.reserve(&b), crate::store::Reserve::New));
-            let m = Meta {
-                key: encode_log_key(&plain),
-                first_seq: seq,
-                count: 1,
-                tag: batch_crc(&b.bytes),
-                time_ms: 200 + seq,
-            };
-            let lsn = log.append(&[(m, &b.bytes[..])]).unwrap();
-            s.mark_durable(&b, lsn);
-        }
-        assert_eq!(trim_arenas(&s, "acme/session", 1, 203), 0);
-        assert_eq!(held(&s, &plain), [0, 1, 2, 3]);
-        // a class with a size limit and no age: a cut by bytes falls anywhere in an arena, so
-        // nothing is cut
-        let by_size = StreamConfig {
-            extents: true,
-            retention_bytes: Some(1),
-            ..Default::default()
-        };
-        assert_eq!(trim(&s, "acme/session", &by_size, u64::MAX), 0);
-        assert_eq!(held(&s, &plain), [0, 1, 2, 3]);
-        let plain_class = StreamConfig {
-            retention_bytes: Some(1),
-            ..Default::default()
-        };
-        assert!(trim(&s, "acme/session", &plain_class, u64::MAX) > 0);
-    }
-
-    /// Why: the margin before its age limit at which a log is closed must be more than two
-    /// nodes can differ by (a pass each and their clocks), and can never be the whole limit,
-    /// or a class with a short limit would take no second event at all.
-    #[test]
-    fn the_margin_is_two_passes_and_ten_seconds_and_at_most_half_the_limit() {
-        assert_eq!(idle_slack_ms(3_600_000, 5_000), 20_000);
-        assert_eq!(idle_slack_ms(30_000, 5_000), 15_000);
-        assert_eq!(idle_slack_ms(2_000, 0), 1_000);
     }
 }
 
@@ -9971,7 +10109,7 @@ mod props_recovery {
 
     /// Why: a start of a large log takes minutes, and an operator (or whoever sizes a
     /// startup probe) must be able to tell what it is doing and how much of it is left
-    /// (issue #76: 15 minutes at one core without a line). Each phase says how many steps
+    /// (an earlier change: 15 minutes at one core without a line). Each phase says how many steps
     /// it took: the log's segments, the index records replayed (all of them without a
     /// checkpoint, those past it with one), the compacted streams' batches, the records of
     /// the dedup window. Once the node is open the recovery is in no phase.
@@ -10159,7 +10297,7 @@ mod props_recovery {
     }
 
     /// Why: a node that recovers for minutes was killed by its liveness probe, which could
-    /// not tell it from a dead one: nothing listened until the recovery was over (issue #76).
+    /// not tell it from a dead one: nothing listened until the recovery was over (an earlier change).
     /// While it recovers the metrics port answers `/live` with 200 (alive: leave it be) and
     /// everything else with 503 (not serving: no traffic, no scrape), both saying how far
     /// the recovery is; a client that sends nothing does not keep the port from the next.
@@ -10226,7 +10364,7 @@ mod props_recovery {
     }
 
     /// Why: the metrics port takes no token. A client that connected and sent nothing held a
-    /// task for as long as it liked, and as many as it opened (precog#206): it is let go after
+    /// task for as long as it liked, and as many as it opened: it is let go after
     /// `METRICS_WAIT`, and the port answers others meanwhile.
     #[test]
     fn a_metrics_client_that_sends_nothing_is_let_go_and_others_are_answered() {
@@ -10272,7 +10410,7 @@ mod props_recovery {
         drop(held);
     }
 
-    /// Why: `precog-node serve` starts a node this way. Its metrics port answers through the
+    /// Why: `fiber-node serve` starts a node this way. Its metrics port answers through the
     /// recovery and after it without a gap (the same listener), `/health` and `/live` then say
     /// the node serves, and a start that fails gives the port back.
     #[test]
@@ -10299,7 +10437,7 @@ mod props_recovery {
             get(addr, "/metrics")
                 .unwrap()
                 .1
-                .contains("precog_build_info")
+                .contains("fiber_build_info")
         );
         // fenced: neither alive nor serving (it exits and restarts)
         node.wal.fatal.store(true, Ordering::Release);
@@ -10350,7 +10488,7 @@ mod props_recovery {
 }
 
 /// Deletes followed to the node's disk (docs/ARCHITECTURE.md, "Deletes followed to every
-/// copy"; spec/deletes/Followed.tla): a node given batches of a few streams, deletes of them
+/// copy"; the Followed model in crates/models/src/deletes.rs): a node given batches of a few streams, deletes of them
 /// (as their records reach it), passes of the cleaner at a clock of the test's, and restarts,
 /// against a reference of what each stream holds and what each delete doomed.
 #[cfg(test)]
@@ -10434,7 +10572,7 @@ mod model_followed {
         let m = node.metrics();
         let line = m
             .lines()
-            .find(|l| l.starts_with("precog_deleted_oldest_seconds{copy=\"disk\"}"));
+            .find(|l| l.starts_with("fiber_deleted_oldest_seconds{copy=\"disk\"}"));
         line.unwrap().rsplit(' ').next().unwrap().to_string()
     }
 
@@ -10442,7 +10580,7 @@ mod model_followed {
         #![proptest_config(ProptestConfig::with_cases(24))]
 
         /// Why: a delete is logical, and the service publishes when its bytes are gone
-        /// (SERVICE-PLAN S3). After a pass at least half the bound after a delete, no file
+        /// (the design notes, S3). After a pass at least half the bound after a delete, no file
         /// of the node holds any byte of what it deleted, its active segment, a restart and
         /// later batches of the streams notwithstanding; what the other streams hold is all
         /// still served; and what is left doomed is younger than that.
@@ -10450,80 +10588,136 @@ mod model_followed {
         fn a_pass_half_the_bound_after_a_delete_leaves_none_of_its_bytes_on_disk(
             steps in prop::collection::vec(step(), 1..40)
         ) {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-            let dir = tempfile::tempdir().unwrap();
-            rt.block_on(async {
-                let mut node = Node::open(config(dir.path())).await.unwrap();
-                let mut clock = T0;
-                let mut epoch = [1u64; 3];
-                let mut next = [0u64; 3];
-                let mut held: [Vec<Bytes>; 3] = Default::default();
-                // what each delete doomed, and when it was made
-                let mut doomed: Vec<(Vec<u8>, u64)> = vec![];
-                for step in steps {
-                    match step {
-                        Step::Give(s, n) => {
-                            let log = LogId { stream: STREAMS[s].into(), writer: "w".into(), epoch: epoch[s] };
-                            let batches: Vec<Batch> =
-                                (next[s]..next[s] + n as u64).map(|q| batch(&log, q)).collect();
-                            for got in node.take(&batches).await.unwrap() {
-                                prop_assert_eq!(got, Ok(true));
-                            }
-                            held[s].extend(batches.into_iter().map(|b| b.bytes));
-                            next[s] += n as u64;
-                        }
-                        Step::Delete(s) => {
-                            epoch[s] += 1;
-                            let log = |e| LogId { stream: STREAMS[s].into(), writer: "w".into(), epoch: e };
-                            doomed.extend((0..next[s]).map(|q| (marker(&log(epoch[s] - 1), q), clock)));
-                            let seq = node.floor_seq.fetch_add(1, Ordering::Relaxed);
-                            let event = encode_floor(STREAMS[s], epoch[s]);
-                            let record = Batch::encode(&node.floor_log, seq, &[(clock * 1000, &event)]);
-                            let got = node.take(&[Batch::parse(record.unwrap()).unwrap()]).await;
-                            prop_assert_eq!(got.unwrap(), [Ok(true)]);
-                            (held[s], next[s]) = (vec![], 0);
-                        }
-                        Step::Wait(parts) => clock += WITHIN / 8 * parts as u64,
-                        Step::Restart => {
-                            drop(node);
-                            node = Node::open(config(dir.path())).await.unwrap();
-                        }
-                        Step::Pass => {
-                            let due = |d: &u64| clock >= d + WITHIN / 2;
-                            // (nothing due: the pass rewrites nothing for a delete)
-                            let before = node.store.oldest_doomed();
-                            let none_due = before.is_none_or(|t| !due(&t));
-                            // (the active segment is sealed once a spare is ready: a pass
-                            // finds none at once after one that removed files)
-                            for _ in 0..50 {
-                                node.apply_retention_at(clock).await.unwrap();
-                                let left = doomed.iter().any(|(m, d)| due(d) && on_disk(dir.path(), m))
-                                    || node.store.oldest_doomed().is_some_and(|t| due(&t));
-                                if !left {
-                                    break;
-                                }
-                                tokio::time::sleep(Duration::from_millis(20)).await;
-                            }
-                            for (m, d) in &doomed {
-                                prop_assert!(!due(d) || !on_disk(dir.path(), m), "{}", String::from_utf8_lossy(m));
-                            }
-                            prop_assert!(node.store.oldest_doomed().is_none_or(|t| !due(&t)));
-                            if none_due {
-                                prop_assert_eq!(node.store.oldest_doomed(), before);
-                            }
-                            doomed.retain(|(_, d)| !due(d));
-                        }
-                    }
-                    for (s, stream) in STREAMS.iter().enumerate() {
-                        prop_assert_eq!(&read(&node, stream), &held[s], "{}", stream);
-                    }
-                    let gauge = disk_gauge(&node);
-                    prop_assert_eq!(gauge == "0", node.store.oldest_doomed().is_none(), "{}", gauge);
-                    prop_assert!(node.metrics().contains("\nprecog_delete_within_seconds 60\n"));
-                }
-                Ok(())
-            })?;
+            follow(steps)?;
         }
+    }
+
+    /// Why: the counterexample CI found (an earlier change's run 46791050344): a stream deleted again
+    /// after a pass removed its bytes doomed its old top, below the log's first LSN, where no
+    /// segment was left to clear the step, and the node said for good that a delete was not
+    /// followed (`Inner::doom`, Held).
+    #[test]
+    fn a_stream_deleted_again_after_a_pass_leaves_nothing_doomed() {
+        use Step::*;
+        let steps = vec![
+            Give(0, 4),
+            Give(0, 7),
+            Give(1, 10),
+            Give(0, 3),
+            Delete(0),
+            Give(2, 3),
+            Give(0, 5),
+            Wait(4),
+            Give(0, 11),
+            Delete(2),
+            Give(0, 7),
+            Restart,
+            Pass,
+            Delete(2),
+            Wait(4),
+            Pass,
+        ];
+        follow(steps).unwrap();
+    }
+
+    fn follow(steps: Vec<Step>) -> Result<(), TestCaseError> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        rt.block_on(async {
+            let mut node = Node::open(config(dir.path())).await.unwrap();
+            let mut clock = T0;
+            let mut epoch = [1u64; 3];
+            let mut next = [0u64; 3];
+            let mut held: [Vec<Bytes>; 3] = Default::default();
+            // what each delete doomed, and when it was made
+            let mut doomed: Vec<(Vec<u8>, u64)> = vec![];
+            for step in steps {
+                match step {
+                    Step::Give(s, n) => {
+                        let log = LogId {
+                            stream: STREAMS[s].into(),
+                            writer: "w".into(),
+                            epoch: epoch[s],
+                        };
+                        let batches: Vec<Batch> = (next[s]..next[s] + n as u64)
+                            .map(|q| batch(&log, q))
+                            .collect();
+                        for got in node.take(&batches).await.unwrap() {
+                            prop_assert_eq!(got, Ok(true));
+                        }
+                        held[s].extend(batches.into_iter().map(|b| b.bytes));
+                        next[s] += n as u64;
+                    }
+                    Step::Delete(s) => {
+                        epoch[s] += 1;
+                        let log = |e| LogId {
+                            stream: STREAMS[s].into(),
+                            writer: "w".into(),
+                            epoch: e,
+                        };
+                        doomed.extend((0..next[s]).map(|q| (marker(&log(epoch[s] - 1), q), clock)));
+                        let seq = node.floor_seq.fetch_add(1, Ordering::Relaxed);
+                        let event = encode_floor(STREAMS[s], epoch[s]);
+                        let record = Batch::encode(&node.floor_log, seq, &[(clock * 1000, &event)]);
+                        let got = node.take(&[Batch::parse(record.unwrap()).unwrap()]).await;
+                        prop_assert_eq!(got.unwrap(), [Ok(true)]);
+                        (held[s], next[s]) = (vec![], 0);
+                    }
+                    Step::Wait(parts) => clock += WITHIN / 8 * parts as u64,
+                    Step::Restart => {
+                        drop(node);
+                        node = Node::open(config(dir.path())).await.unwrap();
+                    }
+                    Step::Pass => {
+                        let due = |d: &u64| clock >= d + WITHIN / 2;
+                        // (nothing due: the pass rewrites nothing for a delete)
+                        let before = node.store.oldest_doomed();
+                        let none_due = before.is_none_or(|t| !due(&t));
+                        // (the active segment is sealed once a spare is ready: a pass
+                        // finds none at once after one that removed files)
+                        for _ in 0..50 {
+                            node.apply_retention_at(clock).await.unwrap();
+                            let left = doomed.iter().any(|(m, d)| due(d) && on_disk(dir.path(), m))
+                                || node.store.oldest_doomed().is_some_and(|t| due(&t));
+                            if !left {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        for (m, d) in &doomed {
+                            prop_assert!(
+                                !due(d) || !on_disk(dir.path(), m),
+                                "{}",
+                                String::from_utf8_lossy(m)
+                            );
+                        }
+                        prop_assert!(node.store.oldest_doomed().is_none_or(|t| !due(&t)));
+                        if none_due {
+                            prop_assert_eq!(node.store.oldest_doomed(), before);
+                        }
+                        doomed.retain(|(_, d)| !due(d));
+                    }
+                }
+                for (s, stream) in STREAMS.iter().enumerate() {
+                    prop_assert_eq!(&read(&node, stream), &held[s], "{}", stream);
+                }
+                let gauge = disk_gauge(&node);
+                prop_assert_eq!(
+                    gauge == "0",
+                    node.store.oldest_doomed().is_none(),
+                    "{}",
+                    gauge
+                );
+                prop_assert!(
+                    node.metrics()
+                        .contains("\nfiber_delete_within_seconds 60\n")
+                );
+            }
+            Ok(())
+        })
     }
 
     /// Why: a delete's bytes must leave the disk, and a spare file keeps the bytes it held
@@ -10604,10 +10798,10 @@ mod model_followed {
     }
 
     /// Why: a node's own bounds may drop a deleted stream's segments long before its rewrite
-    /// is due (review of #140, finding 1). The drop removes their files, as the rewrite's
+    /// is due (review of an earlier change, finding 1). The drop removes their files, as the rewrite's
     /// does, rather than keep them as spares; and the node still says the delete is not
     /// followed until the spares and the active segment's tail, which may hold what earlier
-    /// drops held, are scrubbed (Followed.tla, RemoveDoomed, Residue).
+    /// drops held, are scrubbed (the Followed model, RemoveDoomed, Residue).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_delete_s_segments_the_cap_drops_before_the_rewrite_leave_no_spare_with_them() {
         let dir = tempfile::tempdir().unwrap();
@@ -10650,7 +10844,7 @@ mod model_followed {
     }
 
     /// Why: a scrub that fails (an I/O error) must not stop the node's own bounds, or its
-    /// disk fills (re-review of #140): the pass drops what the cap drops, checkpoints and goes
+    /// disk fills (re-review of an earlier change): the pass drops what the cap drops, checkpoints and goes
     /// on, the residue stays and is said, and a later pass scrubs.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_scrub_that_fails_keeps_the_residue_and_stops_no_other_retention() {
@@ -10713,10 +10907,10 @@ mod model_followed {
     }
 
     /// Why: what the rewrite for a delete copies is within retention: other streams'
-    /// acknowledged batches (review of #140, finding 2). A record that does not read (a
+    /// acknowledged batches (review of an earlier change, finding 2). A record that does not read (a
     /// transient error, here a byte damaged and then put back) must stop the rewrite before
     /// anything is dropped, not go with its segment as the cap's drops let it; the next pass
-    /// does it all (Followed.tla, Abort).
+    /// does it all (the Followed model, Abort).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_read_that_fails_in_the_rewrite_drops_nothing_and_loses_no_batch() {
         let dir = tempfile::tempdir().unwrap();
@@ -10732,7 +10926,7 @@ mod model_followed {
         let held: Vec<Bytes> = read(&node, STREAMS[2]);
         delete_at(&node, STREAMS[1], 2, T0).await;
         // (the pass seals the active segment and rewrites: a record of `kept` damaged first)
-        node.wal.seal().await.unwrap();
+        node.wal.seal_when_ready().await.unwrap();
         node.store.absorb();
         let m = marker(&kept, 7);
         let seg = std::fs::read_dir(dir.path().join("log"))
@@ -10772,6 +10966,18 @@ mod model_followed {
     async fn deleted_and_sealed(dir: &std::path::Path, rounds: u64) -> (Arc<Node>, Vec<Bytes>) {
         let mut c = config(dir);
         c.tail_cache_bytes = 0;
+        // (the spares come late, as on a loaded runner's disk: none is ready as the seal is
+        // asked for, and the seal waits for one)
+        let spares = Arc::new(std::sync::Mutex::new(()));
+        c.storage_failpoints.hold_spare = Some(spares.clone());
+        // (held on a thread of its own until told: a guard is not held across awaits)
+        let (held, release) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        std::thread::spawn(move || {
+            let _g = spares.lock().unwrap();
+            held.0.send(()).unwrap();
+            let _ = release.1.recv();
+        });
+        held.1.recv().unwrap();
         let node = Node::open(c).await.unwrap();
         let (gone, kept) = (log(STREAMS[1]), log(STREAMS[2]));
         for q in 0..rounds {
@@ -10781,7 +10987,10 @@ mod model_followed {
         }
         let held = read(&node, STREAMS[2]);
         delete_at(&node, STREAMS[1], 2, T0).await;
-        node.wal.seal().await.unwrap();
+        // (the open's spare taken by the first roll, none made since)
+        assert!(!node.wal.spare_ready(), "the spares are held");
+        release.0.send(()).unwrap();
+        node.wal.seal_when_ready().await.unwrap();
         node.store.absorb();
         (node, held)
     }
@@ -10800,7 +11009,7 @@ mod model_followed {
 
     /// Why: the rewrite copies everything in its segments that every stream retains, so a
     /// segment's index or a dormant stream's summary that does not read is no batch to leave
-    /// behind (review of #140, finding 2; FollowedDisk.tla, Abort): the rewrite stops there,
+    /// behind (review of an earlier change, finding 2; the FollowedDisk model, Abort): the rewrite stops there,
     /// drops nothing, and goes on once it reads.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_index_or_a_summary_that_does_not_read_stops_the_rewrite_and_drops_nothing() {
@@ -10881,14 +11090,14 @@ mod model_followed {
     }
 
     /// Why: a rewrite copies what streams retain before it drops anything, so the copies need
-    /// room, and a long one must not hold appends behind a whole log's copy (review of #140):
+    /// room, and a long one must not hold appends behind a whole log's copy (review of an earlier change):
     /// it waits while the volume has less than twice the copies free, and copies a pass's
     /// worth at a time (`DOOM_PASS_BYTES`), each pass dropping what it copied.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_long_rewrite_goes_a_pass_s_worth_at_a_time_and_waits_for_room() {
         let waiting = |n: &Node| {
             let m = n.metrics();
-            let name = "precog_deleted_rewrite_waiting_bytes ";
+            let name = "fiber_deleted_rewrite_waiting_bytes ";
             m.lines()
                 .find_map(|l| l.strip_prefix(name)?.parse::<u64>().ok())
                 .unwrap()
@@ -10964,14 +11173,14 @@ mod model_followed {
         }
         let held = read(&node, STREAMS[2]);
         delete_at(&node, STREAMS[1], 2, T0).await;
-        node.wal.seal().await.unwrap();
+        node.wal.seal_when_ready().await.unwrap();
         node.store.absorb();
         let first = node.wal.reader.first_lsn();
         node.free_seen.store(0, Ordering::Relaxed);
         node.apply_retention_at(T0 + WITHIN).await.unwrap();
         let waiting = node.metrics();
         assert!(
-            !waiting.contains("precog_deleted_rewrite_waiting_bytes 0\n"),
+            !waiting.contains("fiber_deleted_rewrite_waiting_bytes 0\n"),
             "the rewrite waits"
         );
         assert!(node.wal.reader.first_lsn() > first, "the cap dropped");
@@ -10997,9 +11206,9 @@ mod props_spare_fill {
 
     /// Why: a group commit over a `fallocate`d extent converts it, which journals metadata:
     /// a 4 KiB durable write took 0.16-0.23 ms there against 0.13 over written space, and at
-    /// high throughput that is most of the cost (#414: bench/compare, 3 nodes at 1 CPU, one
+    /// high throughput that is most of the cost (bench/compare, 3 nodes at 1 CPU, one
     /// NVMe, fsync per group: 277-284k records/s with `fallocate` against 349-357k zero-filled).
-    /// Zero-filling's own writes cost a shared disk of many small streams instead (the agent
+    /// Zero-filling's own writes cost a shared disk of many small streams instead (the many-streams
     /// benchmark: 1.17-1.35x appends/s with `fallocate`). A config that does not name it
     /// zero-fills spares; one that sets it true reserves them with `fallocate`, in the log's
     /// config.
@@ -11014,6 +11223,49 @@ mod props_spare_fill {
         let c: NodeConfig = serde_json::from_value(v).unwrap();
         assert!(c.storage().fallocate_spares);
     }
+
+    /// Why: zeros make a later fsync cheaper, which pays only where an ack waits for the
+    /// fsync. Under write caching (`flush_delay_ms` > 0) none does, and the zeros cost: a roll
+    /// that found no spare wrote a segment of them on the WAL thread, every node at once, and
+    /// acks stalled 1.3-2.2 s (an earlier change's default). So a config that does not name the fill gets
+    /// `fallocate` with write caching and zeros without; one that names it gets what it says.
+    #[test]
+    fn the_spare_fill_a_config_does_not_name_goes_by_write_caching_and_a_named_one_wins() {
+        use proptest::prelude::*;
+        proptest!(|(flush in prop_oneof![Just(0u64), 1u64..10_000], named in proptest::option::of(any::<bool>()))| {
+            let mut v: serde_json::Value = serde_json::from_str(
+                r#"{"id":0,"domain":"a","data_dir":"/x","token":"t","listen_tcp":null,"peers":[]}"#,
+            ).unwrap();
+            v["flush_delay_ms"] = flush.into();
+            if let Some(b) = named {
+                v["fallocate_spares"] = b.into();
+            }
+            let c: NodeConfig = serde_json::from_value(v).unwrap();
+            prop_assert_eq!(c.storage().fallocate_spares, named.unwrap_or(flush > 0));
+            // (a config written back, as `init` writes one, names the fill only if it was named)
+            let back = serde_json::to_value(&c).unwrap();
+            prop_assert_eq!(back.get("fallocate_spares").and_then(|b| b.as_bool()), named);
+        });
+    }
+
+    /// Why: main's `init` wrote `"fallocate_spares": false` into every config it made, so a
+    /// write-caching node upgraded with that config keeps zero-filling its spares, the zeros
+    /// landing between its deferred fsyncs: it is told at the start, by name, and only then.
+    #[test]
+    fn a_write_caching_node_whose_config_names_zeros_is_warned_and_no_other() {
+        use proptest::prelude::*;
+        proptest!(|(flush in prop_oneof![Just(0u64), 1u64..10_000], named in proptest::option::of(any::<bool>()))| {
+            let mut c = NodeConfig::single(0, "a", "/x".into(), "t".into());
+            (c.flush_delay_ms, c.fallocate_spares) = (flush, named);
+            let w = c.spare_fill_warning();
+            prop_assert_eq!(w.is_some(), flush > 0 && named == Some(false), "{:?}", w);
+            if let Some(w) = w {
+                for said in ["fallocate_spares", "flush_delay_ms", "fiber_spares_zeroed_total", "remove"] {
+                    prop_assert!(w.contains(said), "{said:?} not in {w:?}");
+                }
+            }
+        });
+    }
 }
 
 /// The commit delay as an operator writes it in the node's config, and as the WAL gets it.
@@ -11021,7 +11273,7 @@ mod props_spare_fill {
 mod props_commit_delay {
     use super::*;
 
-    /// Why: the agent benchmark's appends/s rose 1.13-1.18x at 1,000 streams on a shared disk
+    /// Why: the many-streams benchmark's appends/s rose 1.13-1.18x at 1,000 streams on a shared disk
     /// with a 4 ms commit delay, and no lower at 4 writers or on tmpfs, where the wait is
     /// capped by the fsync before (`wal::model::the_wait_is_the_delay_capped_by_the_fsync_before_once_a_
     /// group_held_commit_siblings`): a config that does not name it gets it. One that does gets what it names, in
@@ -11118,7 +11370,7 @@ mod props_volume {
                 }
             }
             // dm-crypt on every path down: a device on several (an aggregate of disks) is
-            // encrypted only if each of them is (precog#206: one plain disk of an aggregate
+            // encrypted only if each of them is (one plain disk of an aggregate
             // takes tenants' bytes in the clear)
             fn reference(i: usize, crypt: &[bool], on: &dyn Fn(usize, usize) -> bool) -> bool {
                 let below: Vec<usize> = (0..crypt.len()).filter(|&j| on(i, j)).collect();
@@ -11142,7 +11394,7 @@ mod props_volume {
 
     /// Why: an aggregate of disks (RAID, an LVM volume over two disks) writes to each. One
     /// encrypted disk and one plain one passed the check, and tenants' bytes went to the plain
-    /// one in the clear (precog#206): every device below must be encrypted, and a device whose
+    /// one in the clear: every device below must be encrypted, and a device whose
     /// devices below do not read is not.
     #[test]
     fn an_aggregate_is_encrypted_only_if_every_device_below_it_is() {
@@ -11257,6 +11509,113 @@ mod props_damage {
         Node::open(c).await.unwrap()
     }
 
+    /// A live feed of stream "s" from now (`many_feed`, of the one stream), past the answer to
+    /// its add: its task, its frames, and the sender of its changes, which keeps it open.
+    async fn live(
+        node: &Arc<Node>,
+        room: usize,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        mpsc::Receiver<Frame>,
+        mpsc::Sender<Frame>,
+    ) {
+        let (tx, mut rx) = mpsc::channel(room);
+        let (changes, changes_rx) = mpsc::channel(16);
+        let add = SubscribeMany {
+            add: vec!["s".into()],
+            remove: vec![],
+        };
+        let f = Frame::new(
+            Kind::SubscribeMany,
+            7,
+            serde_json::to_vec(&add).unwrap().into(),
+        );
+        let feed = node
+            .clone()
+            .many_feed(f, Ident::Client, tx.into(), changes_rx);
+        let feed = tokio::spawn(feed);
+        let answer = rx.recv().await.unwrap();
+        assert_eq!(answer.kind, Kind::ControlResp, "the add's answer first");
+        (feed, rx, changes)
+    }
+
+    /// Why: an owned stream's owner logs go to a feed by the log by sequence (`owner_due`), as
+    /// a writer's go by the log: a batch of one that does not read ends the feed with the
+    /// error, and nothing past it is sent; and a feed whose reader has gone ends at its next
+    /// send, the backlog of an owner log too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_feed_ends_at_an_owner_batch_that_does_not_read_or_a_reader_gone() {
+        let d = tempfile::tempdir().unwrap();
+        let node = node(&d).await;
+        let s = || "s".to_string();
+        let log = LogId {
+            stream: s(),
+            writer: OWNER.into(),
+            epoch: 1,
+        };
+        let own = |seq, acked| Control::Own {
+            stream: s(),
+            epoch: 1,
+            log: vec![(1, 0)],
+            batch: Some(
+                Batch::encode(&log, seq, &[(seq, &payload(seq)[..])])
+                    .unwrap()
+                    .to_vec(),
+            ),
+            acked,
+            gone: 0,
+            ckpt: None,
+        };
+        node.owned_control(Control::Promise {
+            stream: s(),
+            epoch: 1,
+        })
+        .await
+        .unwrap();
+        for seq in 0..3 {
+            node.owned_control(own(seq, 0)).await.unwrap();
+        }
+        let feed = async |rx_room| live(&node, rx_room).await;
+        let tell = |acked| {
+            let mut t = own(2, acked);
+            if let Control::Own { batch, .. } = &mut t {
+                *batch = None;
+            }
+            t
+        };
+        let (done, mut rx, _changes) = feed(8).await;
+        // (the feed reads the node's log past the three, none of them readable yet)
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // the mark at 1: batch 0, and not batch 1, past it
+        node.owned_control(tell(1)).await.unwrap();
+        let f = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+        assert_eq!(
+            Batch::parse(f.unwrap().unwrap().body).unwrap().id.first_seq,
+            0
+        );
+        // batch 1 goes bad on the disk, and the mark at 3 frees it: the error, and nothing of
+        // batch 2
+        damage(&d, 1);
+        node.owned_control(tell(3)).await.unwrap();
+        let mut kinds = vec![];
+        while let Some(f) = rx.recv().await {
+            kinds.push(f.kind);
+        }
+        done.await.unwrap();
+        assert_eq!(
+            kinds,
+            [Kind::Error],
+            "nothing past the batch that does not read"
+        );
+        // a reader gone: the feed ends at its next send
+        let (done, rx, _changes) = feed(1).await;
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(5), done)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     /// Flips a byte of batch `seq`'s payload in the node's segment, in place.
     fn damage(d: &tempfile::TempDir, seq: u64) {
         let want = payload(seq);
@@ -11290,6 +11649,37 @@ mod props_damage {
         v
     }
 
+    /// Why: a feed with no position to resume from (log mode: every stream on the node, or one
+    /// stream from its start or from now) walks the node's whole log, and of every stream it is
+    /// every tenant's. It is refused, loudly, with what a feed needs, never served or closed
+    /// silently, an old client's request (`from_start`) too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_feed_without_a_stream_and_a_cursor_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let node = node(&d).await;
+        assert!(node.append(1, batch(0)).await.is_success());
+        for body in [
+            r#"{"stream":null,"from_start":true}"#,
+            r#"{"stream":null,"from_start":false}"#,
+            r#"{"stream":"s","from_start":true}"#,
+            r#"{"stream":"s","from_start":false,"cursor":null}"#,
+            r#"{"cursor":[]}"#,
+            r#"{"stream":null,"from_start":false,"cursor":[]}"#,
+        ] {
+            let (tx, rx) = mpsc::channel(8);
+            let f = Frame::new(Kind::Subscribe, 7, Bytes::from_static(body.as_bytes()));
+            node.clone().push_loop(f, Ident::Client, tx).await;
+            let got = frames(rx).await;
+            assert_eq!(got.len(), 1, "{body}: nothing but the refusal");
+            assert_eq!(got[0].kind, Kind::Error, "{body}");
+            let e = String::from_utf8_lossy(&got[0].body);
+            assert!(
+                e.contains("a feed is of one stream from a cursor"),
+                "{body}: {e}"
+            );
+        }
+    }
+
     /// A node of one whose batches 0 and 1 are in a sealed segment and 2 in the active one,
     /// closed: its config, to open it again. (Sealed: the active segment's recovery fails
     /// closed on damage before a later group.)
@@ -11301,10 +11691,7 @@ mod props_damage {
         for seq in 0..2 {
             assert!(node.append(1, batch(seq)).await.is_success());
         }
-        while !node.wal.spare_ready() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        node.wal.seal().await.unwrap();
+        node.wal.seal_when_ready().await.unwrap();
         assert!(node.append(1, batch(2)).await.is_success());
         c
     }
@@ -11331,7 +11718,7 @@ mod props_damage {
             .err()
             .expect("a start that cannot read its window");
         assert!(
-            matches!(e.downcast_ref(), Some(precog_storage::Error::Io(_))),
+            matches!(e.downcast_ref(), Some(fiber_storage::Error::Io(_))),
             "{e:#}"
         );
     }
@@ -11348,7 +11735,7 @@ mod props_damage {
         let node = Node::open(c).await.unwrap();
         assert!(
             node.metrics()
-                .contains("\nprecog_dedup_rebuild_unread_total 1\n"),
+                .contains("\nfiber_dedup_rebuild_unread_total 1\n"),
             "{}",
             node.metrics()
         );
@@ -11375,12 +11762,86 @@ mod props_damage {
         assert!(errors[0].contains("no peer holds the bytes"), "{errors:?}");
     }
 
+    /// Why: a damaged batch a peer gives back is counted restored, and is no error of the
+    /// scrub's (`Ext::restore`, here `fake_ext::Fake`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_scrub_counts_a_damaged_batch_a_peer_restores() {
+        let d = tempfile::tempdir().unwrap();
+        let node = node(&d).await;
+        for seq in 0..2 {
+            assert!(node.append(1, batch(seq)).await.is_success());
+        }
+        damage(&d, 0);
+        let _x = crate::node::fake_ext::Fake {
+            restores: true,
+            ..Default::default()
+        }
+        .attach(&node);
+        let (checked, damaged, restored, errors) = node.scrub().await.unwrap();
+        assert_eq!((checked, damaged, restored), (2, 1, 1));
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// Why: a damaged batch is replaced only by the bytes this node acknowledged (Scrub.tla,
+    /// Restore: `same_ident`), logged anew; then it reads, here and after a restart. The
+    /// damaged record in the active segment is sealed first, or the next start's recovery of
+    /// the log would stop at it. Other bytes under its identity restore nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_damaged_batch_is_restored_only_with_the_bytes_this_node_acknowledged() {
+        let d = tempfile::tempdir().unwrap();
+        let node = node(&d).await;
+        // (a sealed segment before the one the damaged batch begins: the active segment is
+        // told from it by where the batch is, not by there being none)
+        let other = LogId {
+            stream: "other".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let filler = Batch::encode(&other, 0, &[(0, b"filler")]).unwrap();
+        assert!(node.append(1, filler).await.is_success());
+        node.wal.seal_when_ready().await.unwrap();
+        for seq in 0..2 {
+            assert!(node.append(1, batch(seq)).await.is_success());
+        }
+        damage(&d, 0);
+        let (_, damaged) = node.damaged().unwrap();
+        let [(id, lsn)] = &damaged[..] else {
+            panic!("{damaged:?}")
+        };
+        let at = |r: &fiber_storage::Reader| {
+            (r.sealed().iter()).any(|&(base, end)| base <= *lsn && *lsn < end)
+        };
+        assert!(!at(&node.wal.reader), "in the active segment");
+        let log = Batch::parse(batch(0)).unwrap().id.log;
+        let other = Batch::encode(&log, 0, &[(0, b"other bytes")]).unwrap();
+        let other = Batch::parse(other).unwrap();
+        assert!(!node.restore_with(*lsn, other).await.unwrap());
+        assert!(node.store.try_get(id).is_err(), "still damaged");
+        // (a seal takes a spare segment, made in the background: `Wal::seal_when_ready`)
+        while !node.wal.spare_ready() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let ours = Batch::parse(batch(0)).unwrap();
+        assert!(node.restore_with(*lsn, ours).await.unwrap());
+        assert!(at(&node.wal.reader), "sealed first");
+        assert!(node.store.try_get(id).unwrap().is_some());
+        drop(node);
+        let node = self::node(&d).await;
+        for seq in 0..2 {
+            let id = Batch::parse(batch(seq)).unwrap().id;
+            assert!(
+                node.store.try_get(&id).unwrap().is_some(),
+                "{seq} after a restart"
+            );
+        }
+    }
+
     /// Why: a feed that met a batch whose record does not read went past it (the codebase
-    /// audit of 2026-11-27, finding 1). A feed from the start, by LSN or from a cursor, ends
-    /// with the error and sends nothing past it: its reader asks again from where it is.
+    /// audit of 2026-11-27, finding 1). A feed from a cursor at the start ends with the
+    /// error and sends nothing past it: its reader asks again from where it is.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_feed_ends_with_the_error_at_a_batch_that_does_not_read() {
-        for cursor in [None, Some(vec![])] {
+        {
             let d = tempfile::tempdir().unwrap();
             let node = node(&d).await;
             for seq in 0..2 {
@@ -11389,9 +11850,8 @@ mod props_damage {
             damage(&d, 0);
             let (tx, rx) = mpsc::channel(8);
             let sub = Subscribe {
-                stream: Some("s".into()),
-                from_start: true,
-                cursor: cursor.clone(),
+                stream: "s".into(),
+                cursor: vec![],
             };
             let body = Bytes::from(serde_json::to_vec(&sub).unwrap());
             let f = Frame::new(Kind::Subscribe, 7, body);
@@ -11400,27 +11860,47 @@ mod props_damage {
             let kinds: Vec<_> = got.iter().map(|f| (f.kind, f.body.is_empty())).collect();
             // (a feed confirms itself with an empty push first)
             let want = [(Kind::Push, true), (Kind::Error, false)];
-            assert_eq!(kinds, want, "{cursor:?}");
+            assert_eq!(kinds, want);
             feed.await.unwrap();
         }
     }
 
-    /// Why: a feed of a stream by LSN holds a batch that came before its log's earlier one,
+    /// Why: a live feed's read (`feed_read`, `Store::tail_raw` of its stream) that passes over
+    /// another stream's LSNs and stops at a batch of its own that does not read returns
+    /// nothing but a position further on. The feed must read again at once and end with the
+    /// error, not wait for a wake-up that never comes (`TailWatch`, rule `retry_on_advance`).
+    /// The linger holds the read until both batches are in and the feed's is damaged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_feed_does_not_park_when_a_read_moves_past_another_stream_to_damage() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = NodeConfig::single(0, "a", d.path().into(), "tok".into());
+        (c.target_copies, c.tail_cache_bytes, c.feed_wake_batch_ms) = (1, 0, 1_000);
+        let node = Node::open(c).await.unwrap();
+        let (feed, rx, _changes) = live(&node, 8).await;
+        let other = LogId {
+            stream: "other".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let other = Batch::encode(&other, 0, &[(0, b"other-stream".as_slice())]).unwrap();
+        assert!(node.append(1, other).await.is_success());
+        assert!(node.append(1, batch(0)).await.is_success());
+        damage(&d, 0);
+        let got = tokio::time::timeout(Duration::from_secs(5), frames(rx))
+            .await
+            .expect("the feed parked at a read that moved to a batch that does not read");
+        assert_eq!(got.last().map(|f| f.kind), Some(Kind::Error), "{got:?}");
+        feed.await.unwrap();
+    }
+
+    /// Why: a live feed (`many_feed`) holds a batch that came before its log's earlier one,
     /// and sends it once that one is there. Held, it may stop reading meanwhile: the feed ends
     /// with the error, not past it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_feed_ends_with_the_error_at_a_held_batch_that_stopped_reading() {
         let d = tempfile::tempdir().unwrap();
         let node = node(&d).await;
-        let (tx, rx) = mpsc::channel(8);
-        let sub = Subscribe {
-            stream: Some("s".into()),
-            from_start: false,
-            cursor: None,
-        };
-        let body = Bytes::from(serde_json::to_vec(&sub).unwrap());
-        let f = Frame::new(Kind::Subscribe, 7, body);
-        let feed = tokio::spawn(node.clone().push_loop(f, Ident::Client, tx));
+        let (feed, rx, _changes) = live(&node, 8).await;
         // (the feed from now: the first batch it sees starts its logs' order)
         tokio::time::sleep(Duration::from_millis(200)).await;
         for seq in [0, 2] {
@@ -11439,89 +11919,6 @@ mod props_damage {
         feed.await.unwrap();
     }
 
-    /// Why: an event read of a batch whose record does not read is an error, not an event
-    /// retention took (`gone`): a reader told it is gone passes over it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_event_read_of_a_batch_that_does_not_read_fails() {
-        let d = tempfile::tempdir().unwrap();
-        let node = node(&d).await;
-        for seq in 0..2 {
-            assert!(node.append(1, batch(seq)).await.is_success());
-        }
-        let log = Batch::parse(batch(0)).unwrap().id.log;
-        damage(&d, 0);
-        // (the record's error, not what the event is: an event of no extents arena)
-        let e = node.read_event(&log, 0, None).unwrap_err();
-        assert!(format!("{e:#}").contains("reading lsn"), "{e:#}");
-    }
-
-    /// Why: with per-stream `Store::watch`, a `tail_raw` call that skips another stream's LSNs
-    /// and stops at a damaged batch of the watched stream returns `(empty, next > pos)`. The feed
-    /// must retry immediately rather than parking on `watch` forever (`TailWatch`).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_watched_tail_feed_does_not_park_when_pos_advances_past_other_stream_to_damage() {
-        let d = tempfile::tempdir().unwrap();
-        let node = node(&d).await;
-        let other = LogId {
-            stream: "other".into(),
-            writer: "w".into(),
-            epoch: 1,
-        };
-        let other_b = Batch::encode(&other, 0, &[(0, b"other-stream".as_slice())]).unwrap();
-        assert!(node.append(1, other_b).await.is_success());
-        assert!(node.append(1, batch(0)).await.is_success());
-        damage(&d, 0);
-        let (tx, rx) = mpsc::channel(8);
-        let sub = Subscribe {
-            stream: Some("s".into()),
-            from_start: true,
-            cursor: None,
-        };
-        let f = Frame::new(
-            Kind::Subscribe,
-            9,
-            Bytes::from(serde_json::to_vec(&sub).unwrap()),
-        );
-        let feed = tokio::spawn(node.clone().push_loop(f, Ident::Client, tx));
-        let got = tokio::time::timeout(Duration::from_secs(5), frames(rx))
-            .await
-            .expect("watched tail feed must not park when pos advances to a damaged batch");
-        assert_eq!(got.last().map(|f| f.kind), Some(Kind::Error));
-        feed.await.unwrap();
-    }
-
-    /// Why: an all-stream `tail_feed` (`stream: None`) uses `durable_notify` and wakes when any
-    /// stream becomes durable.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_all_stream_tail_feed_wakes_on_durable_notify() {
-        let d = tempfile::tempdir().unwrap();
-        let node = node(&d).await;
-        let (tx, mut rx) = mpsc::channel(8);
-        let sub = Subscribe {
-            stream: None,
-            from_start: false,
-            cursor: None,
-        };
-        let f = Frame::new(
-            Kind::Subscribe,
-            11,
-            Bytes::from(serde_json::to_vec(&sub).unwrap()),
-        );
-        let feed = tokio::spawn(node.clone().push_loop(f, Ident::Client, tx));
-        // Empty confirm frame.
-        let confirm = rx.recv().await.unwrap();
-        assert!(confirm.kind == Kind::Push && confirm.body.is_empty());
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(node.append(1, batch(0)).await.is_success());
-        let pushed = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .expect("all-stream tail feed must wake on durable_notify")
-            .unwrap();
-        assert_eq!(pushed.kind, Kind::Push);
-        assert_eq!(Batch::parse(pushed.body).unwrap().id.first_seq, 0);
-        drop(rx);
-        feed.await.unwrap();
-    }
 }
 
 #[cfg(test)]
@@ -11613,15 +12010,157 @@ mod props_many_feed {
         serde_json::from_slice(&f.body).unwrap()
     }
 
+    /// Why: a member's owner log goes out a read's worth at a time (`owner_due`); a feed of
+    /// several streams that took a member's read as all it had left the rest of a backlog the
+    /// mark freed at once until the next wake-up (an earlier change's review, finding 1, for `many_feed`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_feed_of_several_sends_an_owner_log_s_backlog_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = NodeConfig::single(0, "a", dir.path().into(), "t".into());
+        c.target_copies = 1;
+        let node = Node::open(c).await.unwrap();
+        let owner = LogId {
+            stream: "o".into(),
+            writer: OWNER.into(),
+            epoch: 1,
+        };
+        let own = |batch: Option<Bytes>, acked| Control::Own {
+            stream: "o".into(),
+            epoch: 1,
+            log: vec![(1, 0)],
+            batch: batch.map(|b| b.to_vec()),
+            gone: 0,
+            acked,
+            ckpt: None,
+        };
+        node.owned_control(Control::Promise {
+            stream: "o".into(),
+            epoch: 1,
+        })
+        .await
+        .unwrap();
+        for seq in 0..10 {
+            let b = Batch::encode(&owner, seq, &[(seq, &vec![1u8; 200_000][..])]).unwrap();
+            node.owned_control(own(Some(b), 0)).await.unwrap();
+        }
+        let (tx, mut rx) = mpsc::channel(64);
+        let (changes, changes_rx) = mpsc::channel(16);
+        let feed = tokio::spawn(node.clone().many_feed(
+            change(&["o"], &[]),
+            Ident::Client,
+            tx.into(),
+            changes_rx,
+        ));
+        assert_eq!(answer(next(&mut rx).await).added, ["o"]);
+        node.owned_control(own(None, 10)).await.unwrap();
+        let mut got = vec![];
+        for _ in 0..10 {
+            got.push(Batch::parse(next(&mut rx).await.body).unwrap().id.first_seq);
+        }
+        assert_eq!(got, (0..10).collect::<Vec<_>>());
+        drop(changes);
+        feed.await.unwrap();
+    }
+
+    /// An owned stream `o` on a fresh node, its owner's batches 0..3 written and none
+    /// acknowledged yet.
+    async fn owned_backlog(dir: &std::path::Path) -> Arc<Node> {
+        let mut c = NodeConfig::single(0, "a", dir.into(), "t".into());
+        c.target_copies = 1;
+        let node = Node::open(c).await.unwrap();
+        let promise = Control::Promise {
+            stream: "o".into(),
+            epoch: 1,
+        };
+        node.owned_control(promise).await.unwrap();
+        for seq in 0..3 {
+            let b = Batch::encode(&owner_log(), seq, &[(seq, b"x")]).unwrap();
+            node.owned_control(own(Some(b), 0)).await.unwrap();
+        }
+        node
+    }
+
+    fn owner_log() -> LogId {
+        LogId {
+            stream: "o".into(),
+            writer: OWNER.into(),
+            epoch: 1,
+        }
+    }
+
+    fn own(batch: Option<Bytes>, acked: u64) -> Control {
+        Control::Own {
+            stream: "o".into(),
+            epoch: 1,
+            log: vec![(1, 0)],
+            batch: batch.map(|b| b.to_vec()),
+            gone: 0,
+            acked,
+            ckpt: None,
+        }
+    }
+
+    /// Opens a live feed with `open` on a channel the test has filled, so its first frame (the
+    /// feed's answer or start) waits for room after the feed has joined and before its first
+    /// read; then the owner acknowledges the backlog, and the test takes its frame and the
+    /// feed's: the feed's first frame, then the batches it sent.
+    async fn joined_then_acked<F: std::future::Future<Output = ()> + Send + 'static>(
+        node: &Arc<Node>,
+        open: impl FnOnce(Out) -> F,
+    ) -> (Frame, Vec<u64>) {
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(Frame::new(Kind::Push, 0, Bytes::new()))
+            .await
+            .unwrap();
+        let joined = node.requests[SUBSCRIBE][0].load(Ordering::Relaxed);
+        let feed = tokio::spawn(open(tx.into()));
+        while node.requests[SUBSCRIBE][0].load(Ordering::Relaxed) == joined {
+            tokio::task::yield_now().await;
+        }
+        node.owned_control(own(None, 3)).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap().req_id, 0, "the test's frame");
+        let first = next(&mut rx).await;
+        let mut got = vec![];
+        for _ in 0..3 {
+            got.push(Batch::parse(next(&mut rx).await.body).unwrap().id.first_seq);
+        }
+        feed.abort();
+        (first, got)
+    }
+
+    /// Why: a live feed sends what an owner's mark frees after it joined, however late its
+    /// first read: it took where it stands in an owner log at that read, so a mark moved
+    /// between the add and the read (an owner that acknowledges once the add is answered, on
+    /// a loaded runner: CI's "a frame within 10 s" in
+    /// `a_feed_of_several_sends_an_owner_log_s_backlog_at_once`) was taken as where it joined,
+    /// and the backlog it freed was never sent. Here the answer waits for room, so the owner
+    /// acknowledges after the add and before the first read, every run.
+    #[tokio::test]
+    async fn a_feed_of_several_sends_what_a_mark_moved_before_its_first_read_frees() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = owned_backlog(dir.path()).await;
+        let (_changes, changes_rx) = mpsc::channel(16);
+        let (first, got) = joined_then_acked(&node, |tx| {
+            node.clone()
+                .many_feed(change(&["o"], &[]), Ident::Client, tx, changes_rx)
+        })
+        .await;
+        assert_eq!(answer(first).added, ["o"]);
+        assert_eq!(got, [0, 1, 2]);
+    }
+
     /// Why: a feed of many streams with one batch each now and then is woken once a batch and
     /// reads, and writes, a member at a time: per batch, a wake, a read and a send of its own
-    /// (#387: at 50,000 streams with 2 subscribers, a 3 ms linger gave 8% more appends/s and
+    /// (at 50,000 streams with 2 subscribers, a 3 ms linger gave 8% more appends/s and
     /// a tenth off node CPU). With `feed_wake_batch_ms` a feed woken from idle waits that long
     /// before it reads, so the members that wake meanwhile go in the same pass: here `a`
     /// wakes it, and nothing is pushed before `b` comes 100 ms later, within its 300 ms. `a` is
     /// written once the feed is idle: the add wakes it, and a batch that lands during the read
-    /// the add starts goes out with it (CI: a push within the linger, on a loaded runner).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    /// the add starts goes out with it (CI: a push within the linger, on a loaded runner). The
+    /// linger is the runtime's clock, paused once the feed is idle: a runner that stalls the
+    /// test between the wake and the look within the linger moves none of it (CI on an earlier change: an
+    /// append that took the linger to return to the test, which then saw the push).
+    #[tokio::test(flavor = "current_thread")]
     async fn a_feed_woken_from_idle_waits_its_linger_and_reads_what_woke_meanwhile() {
         let dir = tempfile::tempdir().unwrap();
         let mut c = NodeConfig::single(0, "a", dir.path().into(), "t".into());
@@ -11643,16 +12182,25 @@ mod props_many_feed {
             changes_rx,
         ));
         assert_eq!(answer(next(&mut rx).await).added, ["a", "b"]);
-        // (once it is idle: the add wakes it, and a batch that lands during the read that
-        // follows goes out with that read, no linger)
+        // (once it is parked: the add wakes it, and a batch that lands during the read that
+        // follows goes out with that read, no linger. Its first idle is not parked yet: the
+        // add's wake is still pending and lingers once more (CI: a write that landed in that
+        // linger went out with it), so it is parked once no idle comes for longer than one)
         let deadline = crate::clock::tokio_now() + Duration::from_secs(30);
-        while node.feed_idles.load(Ordering::Relaxed) == 0 {
+        let mut idles = 0;
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let now = node.feed_idles.load(Ordering::Relaxed);
+            if now > 0 && now == idles {
+                break;
+            }
+            idles = now;
             assert!(
                 crate::clock::tokio_now() < deadline,
-                "the feed never went idle"
+                "the feed never parked"
             );
-            tokio::task::yield_now().await;
         }
+        tokio::time::pause();
         write("a").await;
         let early = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
         assert!(early.is_err(), "pushed within the linger: {early:?}");
@@ -11766,6 +12314,8 @@ mod props_many_feed {
         let hello = Hello {
             token: "t".into(),
             node_id: None,
+            incarnation: None,
+            protocol: None,
         };
         Frame::new(
             Kind::Hello,
@@ -11797,7 +12347,7 @@ mod props_many_feed {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(16))]
 
-        /// Why: a feed of several streams (#273, `MultiFeed` in `crates/models`) must give each
+        /// Why: a feed of several streams (`MultiFeed` in `crates/models`) must give each
         /// member what a live feed of it alone would: what is written while it is a member,
         /// each batch once and in sequence (`InOrder`), from its live start at the add, nothing
         /// of it once its remove is answered (`NoneAfterRemove`), and, waited for, all of it
@@ -11830,7 +12380,7 @@ mod props_many_feed {
                     f.encode_into(&mut out);
                     out.freeze()
                 };
-                let hello = Hello { token: "t".into(), node_id: None };
+                let hello = Hello { token: "t".into(), node_id: None, incarnation: None, protocol: None };
                 let hello = Frame::new(Kind::Hello, 1, Bytes::from(serde_json::to_vec(&hello).unwrap()));
                 use tokio::io::AsyncWriteExt;
                 cw.write_all(&send(hello)).await.unwrap();
@@ -12027,10 +12577,10 @@ mod props_metrics {
                 count.entry(format!("stream=\"{class}\"")).or_insert(0);
                 lag.entry(format!("stream=\"{class}\"")).or_insert(0);
             }
-            prop_assert_eq!(series(&m, "precog_group_lag_events"), own.clone());
-            prop_assert_eq!(series(&m, "precog_group_commit_age_seconds").len(), own.len());
-            prop_assert_eq!(series(&m, "precog_class_positions"), count);
-            prop_assert_eq!(series(&m, "precog_class_lag_events"), lag);
+            prop_assert_eq!(series(&m, "fiber_group_lag_events"), own.clone());
+            prop_assert_eq!(series(&m, "fiber_group_commit_age_seconds").len(), own.len());
+            prop_assert_eq!(series(&m, "fiber_class_positions"), count);
+            prop_assert_eq!(series(&m, "fiber_class_lag_events"), lag);
         }
 
         /// Why: a reader's position is kept in RAM and in a snapshot, one per group and stream,
@@ -12120,8 +12670,8 @@ mod props_metrics {
         assert_eq!(lines[0], lines[1], "as many series at 10 streams as at 70");
         let class = r#"stream="s/*""#.to_string();
         let m = node.metrics();
-        assert_eq!(series(&m, "precog_class_positions")[&class], 70);
-        assert_eq!(series(&m, "precog_class_lag_events")[&class], 70 * 3);
+        assert_eq!(series(&m, "fiber_class_positions")[&class], 70);
+        assert_eq!(series(&m, "fiber_class_lag_events")[&class], 70 * 3);
         // sealed, absorbed and out of RAM
         for seq in 0..8 {
             let b = Batch::encode(&log("filler"), seq, &[(seq, &[0u8; 5_000][..])]).unwrap();
@@ -12133,20 +12683,20 @@ mod props_metrics {
         let loads = node.store.hot_stats().loads;
         let m = node.metrics();
         assert_eq!(node.store.hot_stats().loads, loads, "no stream loaded");
-        assert_eq!(series(&m, "precog_class_positions")[&class], 70);
-        assert_eq!(series(&m, "precog_class_lag_events")[&class], 0);
+        assert_eq!(series(&m, "fiber_class_positions")[&class], 70);
+        assert_eq!(series(&m, "fiber_class_lag_events")[&class], 0);
         // one of them written to again: in RAM, and its readers' lag counted
         let b = Batch::encode(&log("s/10-3"), 4, &[(4, b"x")]).unwrap();
         assert!(node.append(1, b).await.is_success());
         assert_eq!(
-            series(&node.metrics(), "precog_class_lag_events")[&class],
+            series(&node.metrics(), "fiber_class_lag_events")[&class],
             4
         );
     }
 
     #[test]
     fn a_path_gone_since_it_was_listed_holds_nothing_and_has_no_volume() {
-        let gone = std::path::Path::new("/nonexistent/precog");
+        let gone = std::path::Path::new("/nonexistent/fiber");
         assert_eq!(du(gone), 0);
         assert_eq!(volume(gone), None);
     }
@@ -12157,7 +12707,7 @@ mod props_metrics {
         // staging run): how often passes run and how long they take shows it.
         let d = tempfile::tempdir().unwrap();
         let node = Node::open(config(d.path())).await.unwrap();
-        let count = |n: &Node| value(&n.metrics(), "precog_retention_seconds_count").unwrap();
+        let count = |n: &Node| value(&n.metrics(), "fiber_retention_seconds_count").unwrap();
         assert_eq!(count(&node), 0.0);
         node.apply_retention().await.unwrap();
         node.apply_retention().await.unwrap();
@@ -12183,13 +12733,13 @@ mod props_metrics {
         let m = node.metrics();
         // (a delete is the node's own record: counted under its stream's own name)
         assert_eq!(
-            series(&m, "precog_appended_events_total")[r#"stream="__floors""#],
+            series(&m, "fiber_appended_events_total")[r#"stream="__floors""#],
             1
         );
-        let trimmed = series(&m, "precog_retention_trimmed_batches_total");
+        let trimmed = series(&m, "fiber_retention_trimmed_batches_total");
         assert_eq!(trimmed, [(r#"stream="s/*""#.to_string(), 6)].into());
         assert!(
-            m.lines().any(|l| l == "precog_stream_deletes_total 1"),
+            m.lines().any(|l| l == "fiber_stream_deletes_total 1"),
             "{m}"
         );
     }
@@ -12213,12 +12763,12 @@ mod props_metrics {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_index_s_entries_are_counted_by_kind() {
         // Why: a node's memory crept at a capped log and nothing said which part of its index
-        // grew (precog#55). Each kind is what the store holds of it now: here two writer logs
+        // grew. Each kind is what the store holds of it now: here two writer logs
         // on each of two streams, with sealed segments absorbed and a batch in RAM.
         let d = tempfile::tempdir().unwrap();
         let node = Node::open(config(d.path())).await.unwrap();
         // (two writers, not two epochs of one: a writer's older epoch is closed once a newer
-        // one is stored, spec/cursor/CursorBound.tla, Fence)
+        // one is stored, the CursorBound model in crates/models/src/cursor.rs, Fence)
         for seq in 0..40 {
             for (stream, writer) in [("free", "w"), ("free", "v"), ("named", "w"), ("named", "v")] {
                 let b = Batch::encode(
@@ -12252,7 +12802,7 @@ mod props_metrics {
         ]
         .map(|(k, n)| (format!("kind=\"{k}\""), n))
         .into();
-        assert_eq!(series(&node.metrics(), "precog_index_entries"), want);
+        assert_eq!(series(&node.metrics(), "fiber_index_entries"), want);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12269,7 +12819,7 @@ mod props_metrics {
         );
         node.wal.fatal.store(true, Ordering::Release);
         assert_eq!(node.append(1, b).await.status, AckStatus::Unknown);
-        let n = series(&node.metrics(), "precog_append_seconds_count");
+        let n = series(&node.metrics(), "fiber_append_seconds_count");
         let want: BTreeMap<String, u64> =
             [("duplicate", 0), ("error", 1), ("ok", 0), ("rejected", 2)]
                 .map(|(o, n)| (format!("outcome=\"{o}\""), n))
@@ -12295,10 +12845,10 @@ mod props_metrics {
             let node = Node::open(c).await.unwrap();
             let m = node.metrics();
             let (syncs0, bytes0) = (
-                value(&m, "precog_fsyncs_total").unwrap(),
-                value(&m, "precog_log_bytes").unwrap(),
+                value(&m, "fiber_fsyncs_total").unwrap(),
+                value(&m, "fiber_log_bytes").unwrap(),
             );
-            let seconds0 = value(&m, "precog_fsync_seconds_count").unwrap();
+            let seconds0 = value(&m, "fiber_fsync_seconds_count").unwrap();
             for seq in 0..5 {
                 let b = Batch::encode(&log("free"), seq, &[(seq, &[7u8; 900][..])]).unwrap();
                 assert!(node.append(1, b).await.is_success());
@@ -12307,36 +12857,36 @@ mod props_metrics {
                 node.wal.sync().await.unwrap();
             }
             let m = node.metrics();
-            let syncs = value(&m, "precog_fsyncs_total").unwrap() - syncs0;
+            let syncs = value(&m, "fiber_fsyncs_total").unwrap() - syncs0;
             assert!(syncs >= 1.0, "{m}");
             assert_eq!(
-                value(&m, "precog_fsync_seconds_count").unwrap() - seconds0,
+                value(&m, "fiber_fsync_seconds_count").unwrap() - seconds0,
                 syncs,
                 "{m}"
             );
             assert_eq!(
-                value(&m, "precog_fsync_batch_bytes_count").unwrap() - seconds0,
+                value(&m, "fiber_fsync_batch_bytes_count").unwrap() - seconds0,
                 syncs,
                 "{m}"
             );
             if delay == 0 {
                 assert_eq!(syncs, 5.0, "one group commit an append: {m}");
             }
-            let grew = value(&m, "precog_log_bytes").unwrap() - bytes0;
+            let grew = value(&m, "fiber_log_bytes").unwrap() - bytes0;
             assert!(grew > 5.0 * 900.0, "{m}");
             assert_eq!(
-                value(&m, "precog_fsync_batch_bytes_sum").unwrap(),
+                value(&m, "fiber_fsync_batch_bytes_sum").unwrap(),
                 grew,
                 "{m}"
             );
             let bucket = |le: &str| {
                 m.lines()
                     .find_map(|l| {
-                        l.strip_prefix(&format!("precog_fsync_seconds_bucket{{le=\"{le}\"}} "))
+                        l.strip_prefix(&format!("fiber_fsync_seconds_bucket{{le=\"{le}\"}} "))
                     })
                     .map(|v| v.parse::<f64>().unwrap())
             };
-            assert_eq!(bucket("+Inf"), value(&m, "precog_fsync_seconds_count"));
+            assert_eq!(bucket("+Inf"), value(&m, "fiber_fsync_seconds_count"));
         }
     }
 
@@ -12359,7 +12909,7 @@ mod props_metrics {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_data_directory_s_bytes_are_what_du_counts_and_its_volume_what_statvfs_says() {
         // Why: on local-path, the kubelet's volume stats are the whole node filesystem, shared
-        // with Redpanda's volume: Precog's own growth was a `du` in the pod. The gauge is that
+        // with Redpanda's volume: Fiber's own growth was a `du` in the pod. The gauge is that
         // `du`, and the volume's free and total bytes are statvfs's, beside the node's cap.
         let d = tempfile::tempdir().unwrap();
         let mut c = config(d.path());
@@ -12369,9 +12919,9 @@ mod props_metrics {
         // (the preallocator may be making a spare: wait for a quiet directory)
         let t = crate::clock::now();
         loop {
-            let a = value(&node.metrics(), "precog_data_dir_bytes").unwrap() as u64;
+            let a = value(&node.metrics(), "fiber_data_dir_bytes").unwrap() as u64;
             let want = du_says(d.path());
-            let b = value(&node.metrics(), "precog_data_dir_bytes").unwrap() as u64;
+            let b = value(&node.metrics(), "fiber_data_dir_bytes").unwrap() as u64;
             if a == want && b == want {
                 break;
             }
@@ -12383,12 +12933,12 @@ mod props_metrics {
         }
         let m = node.metrics();
         assert!(
-            value(&m, "precog_data_dir_bytes").unwrap() > 16.0 * 1024.0,
+            value(&m, "fiber_data_dir_bytes").unwrap() > 16.0 * 1024.0,
             "{m}"
         );
         let (free, cap) = (
-            value(&m, "precog_data_dir_free_bytes").unwrap(),
-            value(&m, "precog_data_dir_capacity_bytes").unwrap(),
+            value(&m, "fiber_data_dir_free_bytes").unwrap(),
+            value(&m, "fiber_data_dir_capacity_bytes").unwrap(),
         );
         let df = std::process::Command::new("df")
             .args(["--block-size=1", "--output=size,avail"])
@@ -12409,7 +12959,7 @@ mod props_metrics {
             "{free} {df}"
         );
         assert_eq!(
-            value(&m, "precog_retention_bytes_limit"),
+            value(&m, "fiber_retention_bytes_limit"),
             Some((1u64 << 30) as f64)
         );
     }
@@ -12455,9 +13005,8 @@ mod props_metrics {
         };
         let body = |stream: &str| {
             serde_json::to_vec(&Subscribe {
-                stream: Some(stream.into()),
-                from_start: true,
-                cursor: None,
+                stream: stream.into(),
+                cursor: vec![],
             })
             .unwrap()
         };
@@ -12475,7 +13024,7 @@ mod props_metrics {
         assert_eq!(rd.recv().await.unwrap().kind, Kind::Push);
         let m = node.metrics();
         let n = |outcome: &str| {
-            series(&m, "precog_requests_total")
+            series(&m, "fiber_requests_total")
                 [&format!("kind=\"subscribe\",outcome=\"{outcome}\"")]
         };
         assert_eq!((n("ok"), n("forbidden"), n("error")), (2, 1, 1), "{m}");
@@ -12506,7 +13055,8 @@ mod props_tokens {
     proptest! {
         /// Why: a tenant's token must reach its own streams and nothing else. Against the rule
         /// spelled out: only a read or a write, only if the token has that, only of a stream
-        /// under one of its prefixes, never of the node's own streams.
+        /// under one of its prefixes, at a boundary (`/`, `.`, the name's end, or a prefix
+        /// that ends in one: P1), never of the node's own streams.
         #[test]
         fn a_scoped_token_reaches_only_its_prefixes_to_read_or_write(
             prefixes in prop::collection::vec(prop_oneof!["[a_/]{0,3}", Just("_".to_string()), Just("_usage/".to_string())], 0..4),
@@ -12514,8 +13064,11 @@ mod props_tokens {
             stream in prop_oneof!["[a_/]{0,5}", "_usage/[a/]{0,3}"], kind in 0..4,
         ) {
             let t = TokenConfig { append_bytes_per_s: None, token: "t".into(), prefixes: prefixes.clone(), read, write };
-            let under = prefixes.iter().any(|p| stream.len() >= p.len() && stream[..p.len()] == p[..]);
-            // (the node's own streams, and the usage ledgers: precog#206)
+            let under = prefixes.iter().any(|p| {
+                stream.len() >= p.len() && stream[..p.len()] == p[..]
+                    && (p.is_empty() || p.ends_with('/') || stream.len() == p.len() || stream.as_bytes()[p.len()] == b'/')
+            });
+            // (the node's own streams, and the usage ledgers: an earlier change)
             let own = (stream.len() >= 2 && &stream[..2] == "__") || stream.starts_with("_usage/");
             let (need, want) = match kind {
                 0 => (Need::Read(&stream), read && under && !own),
@@ -12539,6 +13092,8 @@ mod props_tokens {
         ) {
             prop_assert!(constant_time_eq(&a, &a));
             prop_assert_eq!(constant_time_eq(&a, &b), a == b);
+            // (a secret and a longer one it starts with: lengths are compared as digests)
+            prop_assert!(!constant_time_eq(&a, &[&a[..], &b[..], &[flip]].concat()));
             if !a.is_empty() {
                 let mut one = a.clone();
                 one[0] ^= flip;
@@ -12578,6 +13133,7 @@ mod props_tokens {
                     stream: s.clone(),
                     cursor: vec![],
                     max_bytes: 1,
+                    times: false,
                 },
                 read,
             ),
@@ -12605,6 +13161,13 @@ mod props_tokens {
             ),
             (Control::Latest { stream: s.clone() }, read),
             (Control::Delete { stream: s.clone() }, Need::Write("acme/1")),
+            (
+                Control::DeleteOwned {
+                    stream: s.clone(),
+                    epoch: 1,
+                },
+                Need::Write("acme/1"),
+            ),
             (Control::Nodes { stream: s.clone() }, Need::Reach("acme/1")),
             (
                 Control::Streams {
@@ -12613,13 +13176,15 @@ mod props_tokens {
                     limit: 1,
                     local: false,
                 },
-                read,
+                // (a list: every name the prefix can give, at a boundary)
+                Need::List("acme/1"),
             ),
             (
                 Control::FetchLog {
                     log: log(),
                     from_seq: 0,
                     max_bytes: 1,
+                    times: false,
                 },
                 read,
             ),
@@ -12854,7 +13419,7 @@ mod props_tokens {
                 Box::new(|c| c.tokens[0].prefixes = vec![String::new()]),
             ),
             (
-                "a prefix that reaches the usage ledgers: every tenant's meter (precog#206)",
+                "a prefix that reaches the usage ledgers: every tenant's meter",
                 Box::new(|c| c.tokens[0].prefixes = vec!["_".into()]),
             ),
             (
@@ -12899,11 +13464,14 @@ mod props_alone {
 
     /// Why: a client asks a node which nodes hold a stream, and a gateway what a key opens. A
     /// node alone holds every stream and keeps no control plane: it names itself, and takes
-    /// no key, rather than refuse either.
+    /// no key, rather than refuse either. It says its dedup window too, by which a consumer
+    /// skips a later copy of an id.
     #[tokio::test]
     async fn a_node_alone_names_itself_for_every_stream_and_takes_no_key() {
         let d = tempfile::tempdir().unwrap();
-        let node = Node::open(config(d.path())).await.unwrap();
+        let mut c = config(d.path());
+        (c.dedup_window_ms, c.dedup_max_entries) = (Some(60_000), 7);
+        let node = Node::open(c).await.unwrap();
         let scope = Control::Scope { token: "k".into() };
         let said = node.control(scope, Ident::Client).await.unwrap();
         assert!(
@@ -12911,7 +13479,8 @@ mod props_alone {
             "{said:?}"
         );
         let nodes = Control::Nodes { stream: "s".into() };
-        let ControlResp::Nodes { nodes } = node.control(nodes, Ident::Client).await.unwrap() else {
+        let ControlResp::Nodes { nodes, dedup } = node.control(nodes, Ident::Client).await.unwrap()
+        else {
             panic!("not a list of nodes");
         };
         let me = Member {
@@ -12919,7 +13488,7 @@ mod props_alone {
             domain: "z".into(),
             addr: String::new(),
         };
-        assert_eq!(nodes, [me]);
+        assert_eq!((nodes, dedup), (vec![me], Some((60_000, 7))));
     }
 
     /// Why: a client told "rejected" gives up and one told "unknown" retries. A node alone
@@ -12943,6 +13512,35 @@ mod props_alone {
         c.storage_failpoints.fail_data_sync_after = Some(0);
         let node = Node::open(c).await.unwrap();
         assert_eq!(node.append(1, batch(1, 0)).await.status, AckStatus::Unknown);
+    }
+
+    /// Why: a retry that finds its batch's first write pending waits for that write (batch
+    /// identity: a byte-identical retry is a duplicate). If the write fails, nothing holds the
+    /// batch: the retry writes it itself, never acknowledged as a duplicate of bytes no log has
+    /// (ack means durable), and on a log that can no longer sync it is refused as well.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retry_waiting_on_a_write_that_fails_is_not_a_duplicate() {
+        for sync_fails in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let mut c = config(d.path());
+            if sync_fails {
+                c.storage_failpoints.fail_data_sync_after = Some(0);
+            }
+            let node = Node::open(c).await.unwrap();
+            let b = Batch::parse(batch(1, 0)).unwrap();
+            // the first attempt's write, out
+            assert!(matches!(node.store.reserve(&b), Reserve::New));
+            let mut retry = Box::pin(node.store_local(&b, true));
+            let waits = tokio::time::timeout(Duration::ZERO, &mut retry).await;
+            assert!(waits.is_err(), "the retry waits on the pending write");
+            node.store.mark_failed(&b.id);
+            match retry.await {
+                Ok(Local::Stored) => assert!(!sync_fails, "stored on a log that cannot sync"),
+                Err(_) => assert!(sync_fails, "refused on a log that syncs"),
+                Ok(_) => panic!("a duplicate or a refusal: not written by the retry"),
+            }
+            assert_eq!(node.store.has(&b.id, b.ident), !sync_fails);
+        }
     }
 }
 
@@ -13069,20 +13667,21 @@ mod props_edition {
     }
 
     #[tokio::test]
-    async fn a_node_on_its_own_refuses_an_archive_it_would_not_keep() {
-        // Why: the archive is precog-cluster's (`Archive`), so a node on its own (the Community
-        // binary, `LocalNode::start`) would take an `archive` config and archive nothing: an
-        // operator would believe the log is kept off-site. It is refused before anything is
-        // written, whatever the build's edition.
+    async fn a_node_on_its_own_refuses_what_only_a_cluster_keeps() {
+        // Why: a tenant's destination is fiber-cluster's (`Archive`), so a node on its own
+        // (the Community binary, `LocalNode::start`) would take one and put nothing there: an
+        // operator would believe the tenant's log is kept where its record says. It is refused
+        // before anything is written, whatever the build's edition.
         let d = tempfile::tempdir().unwrap();
         let mut c = community(d.path());
-        c.archive = Some(serde_json::from_str(r#"{"url":"file:///a"}"#).unwrap());
+        let o = r#"{"url":"file:///a","destinations":{"eu":{"url":"file:///b"}}}"#;
+        c.object_store = Some(serde_json::from_str(o).unwrap());
         let e = LocalNode::start(c.clone()).await.err().expect("refused");
         let e = e.to_string();
-        assert!(e.contains("archive needs the Enterprise edition"), "{e}");
+        assert!(e.contains("object_store.destinations"), "{e}");
         assert!(!c.data_dir.exists());
-        c.archive = None;
-        // Why: a workspace build unifies precog-cluster's `enterprise` into this crate, and the
+        c.object_store = None;
+        // Why: a workspace build unifies fiber-cluster's `enterprise` into this crate, and the
         // Community binary with it; a node alone must still refuse write caching on one copy
         // (an ack before fsync, lost to a power cut: lostwrites.feature), whatever the build
         c.flush_delay_ms = 5;
@@ -13096,7 +13695,7 @@ mod props_edition {
     #[tokio::test]
     async fn a_node_on_its_own_serves_as_the_community_edition_whatever_the_build() {
         // Why: the binary picks the edition, not the build's features. A workspace build
-        // unifies precog-cluster's `enterprise` into this crate, and the Community binary
+        // unifies fiber-cluster's `enterprise` into this crate, and the Community binary
         // with it; its node must still answer an Enterprise-only request by saying so.
         let d = tempfile::tempdir().unwrap();
         let node = LocalNode::start(community(d.path())).await.unwrap();
@@ -13106,8 +13705,214 @@ mod props_edition {
     }
 
     #[tokio::test]
+    async fn a_node_keeps_an_owned_stream_s_checkpoint_through_retention() {
+        // Why: a claim is handed the stream's checkpoint and reads its body (F1-4): retention
+        // keeps the log from the checkpoint its owner told (model rule `keep_checkpoint`),
+        // across a restart, and a takeover is handed it; a checkpoint retention took before
+        // the tell came is not the node's (rule `ckpt_held`, the model's
+        // `MC_owned_checkpoint_trimmed_first`), nor one past the mark (rule `ckpt_acked`).
+        let d = tempfile::tempdir().unwrap();
+        let ask = async |node: &Arc<LocalNode>, c: Control| match node.owned_control(c).await {
+            Ok(ControlResp::Copy {
+                held,
+                refused: None,
+                ckpt,
+                ..
+            }) => (held, ckpt),
+            r => panic!("{r:?}"),
+        };
+        let owner = |s: &str| LogId {
+            stream: s.into(),
+            writer: OWNER.into(),
+            epoch: 1,
+        };
+        let own = |s: &str, seq: Option<u64>, acked, ckpt| Control::Own {
+            stream: s.into(),
+            epoch: 1,
+            log: vec![(1, 0)],
+            batch: seq.map(|q| {
+                let b = Batch::encode(&owner(s), q, &[(q, &b"e"[..])]).unwrap();
+                b.to_vec()
+            }),
+            gone: 0,
+            acked,
+            ckpt,
+        };
+        let first = |node: &Arc<LocalNode>, s: &str| node.store.ids(&owner(s), 0, 1).unwrap()[0].0;
+        let node = LocalNode::start(community(d.path())).await.unwrap();
+        for s in ["s", "t"] {
+            let promise = Control::Promise {
+                stream: s.into(),
+                epoch: 1,
+            };
+            ask(&node, promise).await;
+            for q in 0..4 {
+                ask(&node, own(s, Some(q), q, None)).await;
+            }
+        }
+        // the checkpoint at 2 told with the mark, then retention: 0 and 1 go, 2 on stay
+        assert_eq!(ask(&node, own("s", None, 4, Some(2))).await, (4, Some(2)));
+        assert_eq!(node.store.trim_stream("s", Some(0), None, 0), 2);
+        assert_eq!(first(&node, "s"), 2);
+        // `t`'s retention takes all before its owner's tell names 1: not the node's; and one at
+        // the mark is not taken
+        assert_eq!(node.store.trim_stream("t", Some(0), None, 0), 4);
+        assert_eq!(ask(&node, own("t", None, 4, Some(1))).await.1, None);
+        assert_eq!(ask(&node, own("t", None, 4, Some(4))).await.1, None);
+        node.shutdown().await;
+        drop(node);
+        // (what the trim took is written with the next checkpoint: the restart may take it
+        // again, never past the checkpoint)
+        let node = LocalNode::start(community(d.path())).await.unwrap();
+        node.store.trim_stream("s", Some(0), None, 0);
+        assert_eq!(first(&node, "s"), 2);
+        let promise = Control::Promise {
+            stream: "s".into(),
+            epoch: 2,
+        };
+        assert_eq!(ask(&node, promise).await, (4, Some(2)));
+    }
+
+    #[tokio::test]
+    async fn a_promise_hands_the_runs_the_node_holds_to() {
+        // Why (model rule `rank_held`): a node that took owner 2's runs and holds less than
+        // their inherited prefix (owner 2's catch-up lost its source) ranks by the run it
+        // holds to; a promise hands the runs cut there, so that an owner of any release,
+        // which ranks a copy by its last run, ranks it as `best` does, below an older copy
+        // holding what this one lacks. So does the read of a copy (`Owned`: a fork's look,
+        // the owner command); an owner's request (`Own`, whose catch-up goes by what it
+        // holds) is answered the runs whole.
+        let d = tempfile::tempdir().unwrap();
+        let node = LocalNode::start(community(d.path())).await.unwrap();
+        let s = || "session".to_string();
+        let log1 = LogId {
+            stream: s(),
+            writer: OWNER.into(),
+            epoch: 1,
+        };
+        let own = |epoch, log: Vec<(u64, u64)>, batch: Option<Bytes>| Control::Own {
+            stream: s(),
+            epoch,
+            log,
+            batch: batch.map(|b| b.to_vec()),
+            acked: 0,
+            gone: 0,
+            ckpt: None,
+        };
+        let copy = async |c| match node.owned_control(c).await.unwrap() {
+            ControlResp::Copy { log, held, .. } => (log, held),
+            r => panic!("{r:?}"),
+        };
+        let promise = |epoch| Control::Promise { stream: s(), epoch };
+        copy(promise(1)).await;
+        let b = Batch::encode(&log1, 0, &[(1, &b"a"[..])]).unwrap();
+        assert_eq!(copy(own(1, vec![(1, 0)], Some(b))).await.1, 1);
+        copy(promise(2)).await;
+        let runs = vec![(1, 0), (2, 2)];
+        assert_eq!(copy(own(2, runs.clone(), None)).await, (runs.clone(), 1));
+        assert_eq!(copy(promise(3)).await, (vec![(1, 0)], 1));
+        let owned = Control::Owned { stream: s() };
+        assert_eq!(copy(owned).await, (vec![(1, 0)], 1));
+        assert_eq!(copy(own(2, runs.clone(), None)).await, (runs, 1));
+    }
+
+    #[tokio::test]
+    async fn an_owner_s_write_holds_no_worker_while_the_disk_is_slow() {
+        // Why: a copy's write ends in an fsync, and on the current-thread runtime one
+        // that waits on the disk in the worker stops every request of the node. Here another
+        // write holds the copies (`Copies::writes`) for half a second: a promise waits on it
+        // off the runtime's one thread, which keeps ticking meanwhile.
+        let d = tempfile::tempdir().unwrap();
+        let node = LocalNode::start(community(d.path())).await.unwrap();
+        let (owned, (tx, rx)) = (node.owned.clone(), std::sync::mpsc::channel());
+        let slow = std::thread::spawn(move || {
+            let _w = owned.writes.lock();
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        rx.recv().unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let promise = async {
+            let promise = Control::Promise {
+                stream: "s".into(),
+                epoch: 1,
+            };
+            let r = node.owned_control(promise).await;
+            done.store(true, Ordering::Relaxed);
+            r
+        };
+        let ticks = async {
+            let mut n = 0;
+            while !done.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                n += 1;
+            }
+            n
+        };
+        let (r, n) = tokio::join!(promise, ticks);
+        r.unwrap();
+        slow.join().unwrap();
+        assert!(n >= 10, "the worker ticked {n} times in the write's wait");
+    }
+
+    #[tokio::test]
+    async fn an_owner_is_refused_a_stream_whose_class_retention_cuts_another_way() {
+        // Why: a pack, extents or compacted class trims by its own path (`Packs::trim`,
+        // `trim_arenas`, compaction), none of which keeps an owned stream's checkpoint or its
+        // numbering (F1-2, F1-4): an owner there would be told a checkpoint retention then took.
+        // Such a stream is refused an owner, saying so; a plain class's is not.
+        let d = tempfile::tempdir().unwrap();
+        let mut c = community(d.path());
+        let class = |f: fn(&mut StreamConfig)| {
+            let mut s = StreamConfig {
+                retention_ms: Some(60_000),
+                ..Default::default()
+            };
+            f(&mut s);
+            s
+        };
+        // (extents only in a build with agents: Fiber's has none)
+        c.streams.insert(
+            "kv".into(),
+            StreamConfig {
+                compacted: true,
+                ..Default::default()
+            },
+        );
+        c.streams.insert("plain/*".into(), class(|_| {}));
+        let node = LocalNode::start(c).await.unwrap();
+        // (a statement, not `cfg!`: the Fiber export strips gated items, never a macro's body)
+        #[allow(unused_mut)]
+        let mut refused = vec!["kv"];
+        for s in refused {
+            let promise = Control::Promise {
+                stream: s.into(),
+                epoch: 1,
+            };
+            let e = node.owned_control(promise).await.unwrap_err().to_string();
+            assert!(e.contains("forbidden") && e.contains("owned"), "{s}: {e}");
+            let own = Control::Own {
+                stream: s.into(),
+                epoch: 1,
+                log: vec![(1, 0)],
+                batch: None,
+                gone: 0,
+                acked: 0,
+                ckpt: None,
+            };
+            assert!(node.owned_control(own).await.is_err(), "{s}");
+            assert_eq!(node.owned.get(s).unwrap(), crate::owned::Copy::default());
+        }
+        let promise = Control::Promise {
+            stream: "plain/s".into(),
+            epoch: 1,
+        };
+        assert!(node.owned_control(promise).await.is_ok());
+    }
+
+    #[tokio::test]
     async fn a_node_on_its_own_serves_an_owner() {
-        // Why: owned streams are in both editions (docs/OWNED-AND-FORKS.md, decision 4), so
+        // Why: owned streams are in both editions (the design notes, decision 4), so
         // one node is a majority of 1: it promises, takes an owner's log and its batches,
         // fences a superseded owner, keeps the fence across a restart, and takes no plain
         // append to an owner log (only `Control::Own` writes one).
@@ -13121,6 +13926,7 @@ mod props_edition {
                     log,
                     held,
                     refused,
+                    ..
                 } => (fence, log, held, refused),
                 r => panic!("{r:?}"),
             }
@@ -13140,18 +13946,28 @@ mod props_edition {
             epoch,
             log: vec![(epoch, 0)],
             batch: batch.map(|b| b.to_vec()),
+            gone: 0,
+            acked: 0,
+            ckpt: None,
         };
         assert_eq!(
             ask(&node, own(3, Some(&b))).await,
             (3, vec![(3, 0)], 2, None)
         );
         assert_eq!(node.append(1, b.clone()).await.status, AckStatus::Rejected);
+        // the next batch of the run, past its first number (the run's end bounds it, not its
+        // start: a mutant of `own_batch`'s run end the diff's mutants found missed)
+        let next = Batch::encode(&owner(3), 2, &[(3, &b"c"[..])]).unwrap();
+        assert_eq!(
+            ask(&node, own(3, Some(&next))).await,
+            (3, vec![(3, 0)], 3, None)
+        );
         // what is not a batch of the log at its numbers, or other bytes where it holds one
         let other = Batch::encode(&owner(3), 0, &[(1, &b"x"[..])]).unwrap();
         let foreign = Batch::encode(&owner(2), 2, &[(1, &b"y"[..])]).unwrap();
         for bad in [Bytes::from_static(b"not a batch"), foreign, other] {
             let r = ask(&node, own(3, Some(&bad))).await;
-            assert_eq!(r, (3, vec![(3, 0)], 2, Some(Refused::Malformed)));
+            assert_eq!(r, (3, vec![(3, 0)], 3, Some(Refused::Malformed)));
         }
         assert!(node.owned_control(Control::Status).await.is_err());
         assert_eq!(ask(&node, promise(5)).await.3, None);
@@ -13164,8 +13980,1005 @@ mod props_edition {
         drop(node);
         let node = LocalNode::start(community(d.path())).await.unwrap();
         let owned = Control::Owned { stream: s() };
-        assert_eq!(ask(&node, owned).await, (5, vec![(3, 0)], 2, None));
+        assert_eq!(ask(&node, owned).await, (5, vec![(3, 0)], 3, None));
         assert_eq!(ask(&node, promise(4)).await.3, Some(Refused::Fenced(5)));
+        // a delete of a stream an owner took over and wrote nothing to deletes it for that
+        // owner: the floor is above the epoch it promised (a node's own fence counts, as in a
+        // cluster: owned::Copy, rule delete_refuses; a mutant that dropped it was missed)
+        let other = || "other".to_string();
+        ask(
+            &node,
+            Control::Promise {
+                stream: other(),
+                epoch: 7,
+            },
+        )
+        .await;
+        assert!(node.delete_stream(&other()).await.unwrap() > 7);
+        let own7 = Control::Own {
+            stream: other(),
+            epoch: 7,
+            log: vec![(7, 0)],
+            batch: None,
+            gone: 0,
+            acked: 0,
+            ckpt: None,
+        };
+        assert!(matches!(
+            ask(&node, own7).await.3,
+            Some(Refused::Deleted(_))
+        ));
+    }
+
+    // An owned stream's reads, as the tests below drive them.
+    fn session() -> String {
+        "session".into()
+    }
+    fn owner(epoch: u64) -> LogId {
+        LogId {
+            stream: session(),
+            writer: OWNER.into(),
+            epoch,
+        }
+    }
+    /// A batch of one event of `size` bytes, at `seq` of owner log `epoch`.
+    fn obatch(epoch: u64, seq: u64, size: usize) -> Bytes {
+        Batch::encode(
+            &owner(epoch),
+            seq,
+            &[(seq + 1, &vec![epoch as u8; size][..])],
+        )
+        .unwrap()
+    }
+    fn own(epoch: u64, log: &[(u64, u64)], b: Option<&Bytes>, acked: u64) -> Control {
+        Control::Own {
+            stream: session(),
+            epoch,
+            log: log.to_vec(),
+            batch: b.map(|b| b.to_vec()),
+            gone: 0,
+            acked,
+            ckpt: None,
+        }
+    }
+    async fn ask_as(node: &Arc<LocalNode>, c: &Control, ident: Ident) -> Result<Frame> {
+        let body = Bytes::from(serde_json::to_vec(c).unwrap());
+        node.handle(Frame::new(Kind::Control, 1, body), ident).await
+    }
+    async fn ask(node: &Arc<LocalNode>, c: Control) -> Frame {
+        ask_as(node, &c, Ident::Client).await.unwrap()
+    }
+    /// (epoch, seq) of each batch of a frame of batches.
+    fn ids(mut b: Bytes) -> Vec<(u64, u64)> {
+        let mut out = vec![];
+        while !b.is_empty() {
+            let n = u32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
+            let x = Batch::parse(b.slice(4..4 + n)).unwrap();
+            out.push((x.id.log.epoch, x.id.first_seq));
+            b = b.slice(4 + n..);
+        }
+        out
+    }
+    /// What one cursor read from `cursor` reads, at most about `max` bytes.
+    async fn read_from(node: &Arc<LocalNode>, cursor: WireCursor, max: u32) -> Vec<(u64, u64)> {
+        let c = Control::ReadCursor {
+            stream: session(),
+            cursor,
+            max_bytes: max,
+            times: false,
+        };
+        ids(ask(node, c).await.body)
+    }
+    /// A feed of the stream from `cursor` (empty: its start).
+    async fn feed(node: &Arc<LocalNode>, cursor: WireCursor) -> mpsc::Receiver<Frame> {
+        let (tx, mut rx) = mpsc::channel(64);
+        let sub = Subscribe {
+            stream: session(),
+            cursor,
+        };
+        let f = Frame::new(
+            Kind::Subscribe,
+            7,
+            Bytes::from(serde_json::to_vec(&sub).unwrap()),
+        );
+        tokio::spawn(node.clone().push_loop(f, Ident::Client, tx));
+        assert!(rx.recv().await.unwrap().body.is_empty(), "the feed's start");
+        rx
+    }
+    /// The (epoch, seq) of the next `n` batches a feed pushes, each within a few seconds.
+    async fn pushed(rx: &mut mpsc::Receiver<Frame>, n: usize) -> Vec<(u64, u64)> {
+        let mut out = vec![];
+        for _ in 0..n {
+            let f = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+            let f = f
+                .unwrap_or_else(|_| panic!("pushed {out:?}, then nothing"))
+                .unwrap();
+            let x = Batch::parse(f.body).unwrap();
+            out.push((x.id.log.epoch, x.id.first_seq));
+        }
+        out
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_feed_sends_a_backlog_the_owner_says_is_acknowledged_at_once() {
+        // Why: after a restart or a takeover the mark jumps, and more than one read's worth
+        // becomes readable with no batch landing: a feed that read a part of it and then
+        // waited for the next wake-up stalled with the rest (an earlier change's review, finding 1).
+        let d = tempfile::tempdir().unwrap();
+        let node = LocalNode::start(community(d.path())).await.unwrap();
+        let mut rx = feed(&node, vec![]).await;
+        ask(
+            &node,
+            Control::Promise {
+                stream: session(),
+                epoch: 1,
+            },
+        )
+        .await;
+        for seq in 0..10 {
+            ask(&node, own(1, &[(1, 0)], Some(&obatch(1, seq, 200_000)), 0)).await;
+        }
+        ask(&node, own(1, &[(1, 0)], None, 10)).await;
+        let want: Vec<_> = (0..10).map(|s| (1, s)).collect();
+        assert_eq!(pushed(&mut rx, 10).await, want);
+        // (and counted as read, as a writer's batches are, under the streams no config names:
+        // `/metrics`)
+        let read = node.per_stream.lock()["*"].read_bytes;
+        assert!(read >= 10 * 200_000, "{read}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reader_reads_on_past_a_superseded_batch_larger_than_its_read() {
+        // Why: a superseded owner's batch past its run's end is never read, so it must not
+        // take a read's room: a cursor read, or a feed, whose room it filled read nothing for
+        // good (an earlier change's review, finding 2).
+        let d = tempfile::tempdir().unwrap();
+        let node = LocalNode::start(community(d.path())).await.unwrap();
+        ask(
+            &node,
+            Control::Promise {
+                stream: session(),
+                epoch: 1,
+            },
+        )
+        .await;
+        for seq in 0..2 {
+            ask(&node, own(1, &[(1, 0)], Some(&obatch(1, seq, 10)), seq)).await;
+        }
+        ask(&node, own(1, &[(1, 0)], Some(&obatch(1, 2, 50_000)), 2)).await;
+        let two = [(1, 0), (2, 2)];
+        ask(
+            &node,
+            Control::Promise {
+                stream: session(),
+                epoch: 2,
+            },
+        )
+        .await;
+        ask(&node, own(2, &two, Some(&obatch(2, 2, 10)), 2)).await;
+        ask(&node, own(2, &two, None, 3)).await;
+        let past = vec![(OWNER.to_string(), 1, 2)];
+        assert_eq!(read_from(&node, past.clone(), 10_000).await, [(2, 2)]);
+        assert_eq!(
+            read_from(&node, vec![], 10_000).await,
+            [(1, 0), (1, 1), (2, 2)]
+        );
+        let mut rx = feed(&node, past).await;
+        assert_eq!(pushed(&mut rx, 1).await, [(2, 2)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_fenced_at_an_owner_s_epoch_deletes_nothing_once_a_newer_owner_is_promised() {
+        // Why: a Durable Streams gateway deletes an expired stream as the owner it took over
+        // as. Another gateway that took the stream over since, and was acknowledged a write,
+        // must keep it: the delete is refused past a newer owner, and deletes nothing
+        // (`Control::DeleteOwned`; the review of an earlier change).
+        let d = tempfile::tempdir().unwrap();
+        let node = LocalNode::start(community(d.path())).await.unwrap();
+        let promise = |epoch| Control::Promise {
+            stream: session(),
+            epoch,
+        };
+        let delete = |epoch| Control::DeleteOwned {
+            stream: session(),
+            epoch,
+        };
+        ask(&node, promise(1)).await;
+        ask(&node, own(1, &[(1, 0)], Some(&obatch(1, 0, 10)), 1)).await;
+        ask(&node, promise(2)).await;
+        ask(&node, own(2, &[(1, 0), (2, 1)], Some(&obatch(2, 1, 10)), 2)).await;
+        let e = ask_as(&node, &delete(1), Ident::Client).await.unwrap_err();
+        assert!(format!("{e:#}").contains("fenced"), "{e:#}");
+        assert_eq!(node.store.floor(&session()), 0);
+        assert_eq!(read_from(&node, vec![], 1 << 20).await, [(1, 0), (2, 1)]);
+        let f = ask(&node, delete(2)).await;
+        let r: ControlResp = serde_json::from_slice(&f.body).unwrap();
+        assert!(r.deleted().unwrap() > 2, "{r:?}");
+        assert_eq!(read_from(&node, vec![], 1 << 20).await, []);
+        assert_eq!(fenced(None, &[9]).ok(), Some(()));
+        assert!(fenced(Some(9), &[9, 3]).is_ok() && fenced(Some(8), &[9]).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_takeover_hides_nothing_acknowledged_and_a_restart_keeps_the_mark() {
+        // Why: an owner taking over says nothing is acknowledged of its log until a majority
+        // holds it, and may never get there; a node that took its log and forgot the old mark
+        // hid the whole stream, for good if the takeover failed, and a restart did the same to
+        // a stream whose owner had gone (an earlier change's review, finding 5). The mark carries over to a
+        // log that holds what it covered (every later owner holds an acknowledged entry at its
+        // number), and is on disk; it does not carry over to a new stream of the name after a
+        // delete.
+        let d = tempfile::tempdir().unwrap();
+        let node = LocalNode::start(community(d.path())).await.unwrap();
+        ask(
+            &node,
+            Control::Promise {
+                stream: session(),
+                epoch: 1,
+            },
+        )
+        .await;
+        for seq in 0..3 {
+            ask(&node, own(1, &[(1, 0)], Some(&obatch(1, seq, 10)), seq)).await;
+        }
+        ask(&node, own(1, &[(1, 0)], None, 3)).await;
+        let all = [(1, 0), (1, 1), (1, 2)];
+        assert_eq!(read_from(&node, vec![], 1 << 20).await, all);
+        // owner 2 takes over at 3, and says nothing yet
+        ask(
+            &node,
+            Control::Promise {
+                stream: session(),
+                epoch: 2,
+            },
+        )
+        .await;
+        ask(&node, own(2, &[(1, 0), (2, 3)], None, 0)).await;
+        assert_eq!(read_from(&node, vec![], 1 << 20).await, all);
+        node.shutdown().await;
+        drop(node);
+        let node = LocalNode::start(community(d.path())).await.unwrap();
+        assert_eq!(
+            read_from(&node, vec![], 1 << 20).await,
+            all,
+            "after a restart"
+        );
+        // a delete, and a new stream of the name: none of the old mark
+        let floor = node.delete_stream(&session()).await.unwrap();
+        let e = floor + 1;
+        ask(
+            &node,
+            Control::Promise {
+                stream: session(),
+                epoch: e,
+            },
+        )
+        .await;
+        ask(&node, own(e, &[(e, 0)], Some(&obatch(e, 0, 10)), 0)).await;
+        assert_eq!(read_from(&node, vec![], 1 << 20).await, []);
+        ask(&node, own(e, &[(e, 0)], None, 1)).await;
+        assert_eq!(read_from(&node, vec![], 1 << 20).await, [(e, 0)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_fetches_what_readers_do_not_read_yet() {
+        // Why: a peer fetches a batch to yield to a majority, to restore and to scrub: what
+        // readers do not read yet is no less its to copy (an earlier change's review, finding 6). Reading an
+        // owner log by its sequence (`FetchLog`) is an owner's or a peer's, never a reader's
+        // (finding 3).
+        let d = tempfile::tempdir().unwrap();
+        let node = LocalNode::start(community(d.path())).await.unwrap();
+        ask(
+            &node,
+            Control::Promise {
+                stream: session(),
+                epoch: 1,
+            },
+        )
+        .await;
+        ask(&node, own(1, &[(1, 0)], Some(&obatch(1, 0, 10)), 0)).await;
+        let fetch = Control::Fetch {
+            ids: vec![BatchId {
+                log: owner(1),
+                first_seq: 0,
+            }],
+        };
+        assert_eq!(ids(ask(&node, fetch.clone()).await.body), []);
+        let peer = ask_as(&node, &fetch, Ident::Peer(1, 0)).await.unwrap();
+        assert_eq!(ids(peer.body), [(1, 0)]);
+        // once the owner says it is acknowledged, a reader fetches it
+        ask(&node, own(1, &[(1, 0)], None, 1)).await;
+        assert_eq!(ids(ask(&node, fetch.clone()).await.body), [(1, 0)]);
+        let by_seq = Control::FetchLog {
+            log: owner(1),
+            from_seq: 0,
+            max_bytes: 1 << 20,
+            times: false,
+        };
+        assert!(matches!(need(&by_seq), Need::Write("session")));
+        let plain = Control::FetchLog {
+            log: LogId {
+                writer: "w".into(),
+                ..owner(1)
+            },
+            from_seq: 0,
+            max_bytes: 1 << 20,
+            times: false,
+        };
+        assert!(matches!(need(&plain), Need::Read("session")));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_feed_after_a_restart_sends_what_the_owner_last_told() {
+        // Why: a node restarted with its owner gone has the mark on disk, and a read reads by
+        // it; a feed that knew only the marks told since the start sent nothing of the stream,
+        // for good (an earlier change's second review, finding 1).
+        let d = tempfile::tempdir().unwrap();
+        let node = LocalNode::start(community(d.path())).await.unwrap();
+        ask(
+            &node,
+            Control::Promise {
+                stream: session(),
+                epoch: 1,
+            },
+        )
+        .await;
+        for seq in 0..3 {
+            ask(&node, own(1, &[(1, 0)], Some(&obatch(1, seq, 10)), seq)).await;
+        }
+        ask(&node, own(1, &[(1, 0)], None, 3)).await;
+        node.shutdown().await;
+        drop(node);
+        let node = LocalNode::start(community(d.path())).await.unwrap();
+        let mut rx = feed(&node, vec![]).await;
+        assert_eq!(pushed(&mut rx, 3).await, [(1, 0), (1, 1), (1, 2)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_feed_joined_past_the_mark_sends_what_the_mark_then_frees() {
+        // Why: a feed joins each log where it ends now, and an owner log holds batches past its
+        // mark; a feed that joined past them never sent them once the mark freed them (an earlier change's
+        // second review, finding 2). It joins an owner log no further than its mark.
+        let d = tempfile::tempdir().unwrap();
+        let node = LocalNode::start(community(d.path())).await.unwrap();
+        ask(
+            &node,
+            Control::Promise {
+                stream: session(),
+                epoch: 1,
+            },
+        )
+        .await;
+        for seq in 0..3 {
+            ask(
+                &node,
+                own(1, &[(1, 0)], Some(&obatch(1, seq, 10)), seq.min(2)),
+            )
+            .await;
+        }
+        // (the mark at 2: batch 2 held past it; a live feed from now, `many_feed`)
+        let (tx, mut rx) = mpsc::channel(64);
+        let (_changes, changes_rx) = mpsc::channel(16);
+        let add = SubscribeMany {
+            add: vec![session()],
+            remove: vec![],
+        };
+        let f = Frame::new(
+            Kind::SubscribeMany,
+            7,
+            serde_json::to_vec(&add).unwrap().into(),
+        );
+        tokio::spawn(
+            node.clone()
+                .many_feed(f, Ident::Client, tx.into(), changes_rx),
+        );
+        assert_eq!(
+            rx.recv().await.unwrap().kind,
+            Kind::ControlResp,
+            "the add's answer"
+        );
+        ask(&node, own(1, &[(1, 0)], None, 3)).await;
+        ask(&node, own(1, &[(1, 0)], Some(&obatch(1, 3, 10)), 3)).await;
+        ask(&node, own(1, &[(1, 0)], None, 4)).await;
+        assert_eq!(pushed(&mut rx, 2).await, [(1, 2), (1, 3)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_read_by_time_reads_on_past_a_superseded_event() {
+        // Why: a read by time takes the first `limit` events; one superseded or not yet
+        // acknowledged that took the room hid every event past it from every page (an earlier change's
+        // second review, finding 3). What readers do not read takes no room.
+        let d = tempfile::tempdir().unwrap();
+        let node = LocalNode::start(community(d.path())).await.unwrap();
+        ask(
+            &node,
+            Control::Promise {
+                stream: session(),
+                epoch: 1,
+            },
+        )
+        .await;
+        for seq in 0..3 {
+            ask(
+                &node,
+                own(1, &[(1, 0)], Some(&obatch(1, seq, 10)), seq.min(2)),
+            )
+            .await;
+        }
+        let two = [(1, 0), (2, 2)];
+        ask(
+            &node,
+            Control::Promise {
+                stream: session(),
+                epoch: 2,
+            },
+        )
+        .await;
+        ask(&node, own(2, &two, Some(&obatch(2, 2, 10)), 2)).await;
+        ask(&node, own(2, &two, None, 3)).await;
+        // (owner 1's seq 2 and owner 2's are both at time 3)
+        let read = Control::Read {
+            stream: session(),
+            from_time_us: 3,
+            limit: 1,
+        };
+        match serde_json::from_slice(&ask(&node, read).await.body).unwrap() {
+            ControlResp::Read { events, .. } => {
+                let got: Vec<_> = events.iter().map(|e| (e.epoch, e.seq)).collect();
+                assert_eq!(got, [(2, 2)]);
+            }
+            r => panic!("{r:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_feed_by_the_log_waits_at_a_gap_in_an_owner_log() {
+        // Why: a node behind holds an owner log's batch past a gap (the append that found it
+        // behind sent it, `own_batch`); a feed that sent it before what lies in the gap would
+        // give its reader the log out of order, or skip numbers for good. Only what retention
+        // took is passed over; any other gap waits.
+        let d = tempfile::tempdir().unwrap();
+        let node = LocalNode::start(community(d.path())).await.unwrap();
+        let mut rx = feed(&node, vec![]).await;
+        ask(
+            &node,
+            Control::Promise {
+                stream: session(),
+                epoch: 1,
+            },
+        )
+        .await;
+        for seq in [0, 2] {
+            ask(&node, own(1, &[(1, 0)], Some(&obatch(1, seq, 10)), 0)).await;
+        }
+        ask(&node, own(1, &[(1, 0)], None, 3)).await;
+        assert_eq!(pushed(&mut rx, 1).await, [(1, 0)]);
+        let early = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await;
+        assert!(early.is_err(), "seq 2 sent past the gap at 1");
+        ask(&node, own(1, &[(1, 0)], Some(&obatch(1, 1, 10)), 3)).await;
+        assert_eq!(pushed(&mut rx, 2).await, [(1, 1), (1, 2)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_feed_by_the_log_reads_an_owner_log_past_what_retention_took() {
+        // Why: retention takes an owned stream's oldest batches (F1-2); a feed that waited
+        // for the first of them at the gap sent nothing of the log again (an earlier change's review,
+        // finding 7).
+        let d = tempfile::tempdir().unwrap();
+        let node = LocalNode::start(community(d.path())).await.unwrap();
+        ask(
+            &node,
+            Control::Promise {
+                stream: session(),
+                epoch: 1,
+            },
+        )
+        .await;
+        for seq in 0..4 {
+            ask(&node, own(1, &[(1, 0)], Some(&obatch(1, seq, 1000)), seq)).await;
+        }
+        ask(&node, own(1, &[(1, 0)], None, 4)).await;
+        let one = obatch(1, 0, 1000).len() as u64;
+        assert_eq!(
+            node.store.trim_stream(&session(), Some(2 * one), None, 0),
+            2
+        );
+        let mut rx = feed(&node, vec![]).await;
+        assert_eq!(pushed(&mut rx, 2).await, [(1, 2), (1, 3)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn readers_read_an_owned_stream_only_as_far_as_its_owner_said() {
+        // Why: a reader of a node must read only what a majority holds and every later owner
+        // keeps (F1-1, the model's `ReadsOnlyLog` with `reads_committed`): never a superseded
+        // owner's batch past where a newer owner's run starts, nor one a majority may not hold
+        // yet. Each read path (a cursor read, a feed from a cursor and one by the log, a read
+        // by time, a fetch of a batch, of an event) reads an owner log only as far as its
+        // owner last said was acknowledged, on its runs, and a restart keeps what it last told.
+        let d = tempfile::tempdir().unwrap();
+        let s = || "session".to_string();
+        let owner = |epoch| LogId {
+            stream: s(),
+            writer: OWNER.into(),
+            epoch,
+        };
+        let ask = async |node: &Arc<LocalNode>, c: Control| {
+            let body = Bytes::from(serde_json::to_vec(&c).unwrap());
+            let f = node.handle(Frame::new(Kind::Control, 1, body), Ident::Client);
+            f.await.unwrap()
+        };
+        let own = |epoch, log: &[(u64, u64)], b: Option<&Bytes>, acked| Control::Own {
+            stream: s(),
+            epoch,
+            log: log.to_vec(),
+            batch: b.map(|b| b.to_vec()),
+            gone: 0,
+            acked,
+            ckpt: None,
+        };
+        let batch = |epoch, seq| {
+            Batch::encode(&owner(epoch), seq, &[(seq + 1, &[epoch as u8][..])]).unwrap()
+        };
+        // what a cursor read from the start reads, as (epoch, seq)
+        let read = async |node: &Arc<LocalNode>| {
+            let c = Control::ReadCursor {
+                stream: s(),
+                cursor: vec![],
+                max_bytes: 1 << 20,
+                times: false,
+            };
+            let (mut b, mut out) = (ask(node, c).await.body, vec![]);
+            while !b.is_empty() {
+                let n = u32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
+                let x = Batch::parse(b.slice(4..4 + n)).unwrap();
+                out.push((x.id.log.epoch, x.id.first_seq));
+                b = b.slice(4 + n..);
+            }
+            out
+        };
+        let pushed = |f: Frame| {
+            let x = Batch::parse(f.body).unwrap();
+            (x.id.log.epoch, x.id.first_seq)
+        };
+        let node = LocalNode::start(community(d.path())).await.unwrap();
+        // a feed of the stream from a cursor
+        let mut feeds = vec![];
+        {
+            let (tx, mut rx) = mpsc::channel(16);
+            let sub = Subscribe {
+                stream: s(),
+                cursor: vec![],
+            };
+            let body = Bytes::from(serde_json::to_vec(&sub).unwrap());
+            let f = Frame::new(Kind::Subscribe, 7, body);
+            tokio::spawn(node.clone().push_loop(f, Ident::Client, tx));
+            assert!(rx.recv().await.unwrap().body.is_empty(), "the feed's start");
+            feeds.push(rx);
+        }
+        let one = [(1, 0)];
+        ask(
+            &node,
+            Control::Promise {
+                stream: s(),
+                epoch: 1,
+            },
+        )
+        .await;
+        ask(&node, own(1, &one, Some(&batch(1, 0)), 0)).await;
+        assert_eq!(read(&node).await, []);
+        ask(&node, own(1, &one, Some(&batch(1, 1)), 1)).await;
+        assert_eq!(read(&node).await, [(1, 0)]);
+        // (a request with no batch tells it too)
+        ask(&node, own(1, &one, None, 2)).await;
+        assert_eq!(read(&node).await, [(1, 0), (1, 1)]);
+        for rx in &mut feeds {
+            assert_eq!(pushed(rx.recv().await.unwrap()), (1, 0));
+            assert_eq!(pushed(rx.recv().await.unwrap()), (1, 1));
+        }
+        // owner 1 writes seq 2, which a majority never takes: owner 2 takes over at 2
+        ask(&node, own(1, &one, Some(&batch(1, 2)), 2)).await;
+        let two = [(1, 0), (2, 2)];
+        ask(
+            &node,
+            Control::Promise {
+                stream: s(),
+                epoch: 2,
+            },
+        )
+        .await;
+        ask(&node, own(2, &two, Some(&batch(2, 2)), 2)).await;
+        assert_eq!(read(&node).await, [(1, 0), (1, 1)]);
+        ask(&node, own(2, &two, None, 3)).await;
+        assert_eq!(read(&node).await, [(1, 0), (1, 1), (2, 2)]);
+        for rx in &mut feeds {
+            assert_eq!(
+                pushed(rx.recv().await.unwrap()),
+                (2, 2),
+                "owner 2's, not owner 1's"
+            );
+        }
+        let by_time = Control::Read {
+            stream: s(),
+            from_time_us: 0,
+            limit: 10,
+        };
+        let events = match serde_json::from_slice(&ask(&node, by_time.clone()).await.body).unwrap()
+        {
+            ControlResp::Read { events, coverage } => {
+                let c: Vec<_> = coverage.iter().map(|f| (f.log.epoch, f.high)).collect();
+                assert!(c.iter().all(|&(e, h)| h <= 2 || e == 2), "{c:?}");
+                events.iter().map(|e| (e.epoch, e.seq)).collect::<Vec<_>>()
+            }
+            r => panic!("{r:?}"),
+        };
+        assert_eq!(events, [(1, 0), (1, 1), (2, 2)]);
+        let loser = BatchId {
+            log: owner(1),
+            first_seq: 2,
+        };
+        let fetch = Control::Fetch {
+            ids: vec![loser.clone()],
+        };
+        assert!(ask(&node, fetch).await.body.is_empty(), "owner 1's seq 2");
+        // a restart keeps what the owner last told (a tell's mark is on disk)
+        drop(feeds);
+        node.shutdown().await;
+        drop(node);
+        let node = LocalNode::start(community(d.path())).await.unwrap();
+        assert_eq!(read(&node).await, [(1, 0), (1, 1), (2, 2)]);
+    }
+
+    #[tokio::test]
+    async fn an_owned_stream_numbers_on_past_what_retention_took() {
+        // Why: retention takes an owned stream's oldest batches like any stream's (F1-2), but
+        // a node that then counted its log held from 0 would hand a takeover a copy of length
+        // 0, and the next owner would number from 0 again: every acknowledged number reused.
+        // What retention took is held, as far as it took each run's log.
+        let d = tempfile::tempdir().unwrap();
+        let node = LocalNode::start(community(d.path())).await.unwrap();
+        let ask = async |c: Control| {
+            let body = Bytes::from(serde_json::to_vec(&c).unwrap());
+            let f = node.handle(Frame::new(Kind::Control, 1, body), Ident::Client);
+            match serde_json::from_slice(&f.await.unwrap().body).unwrap() {
+                ControlResp::Copy { held, refused, .. } => (held, refused),
+                r => panic!("{r:?}"),
+            }
+        };
+        let s = || "session".to_string();
+        let owner = |epoch| LogId {
+            stream: s(),
+            writer: OWNER.into(),
+            epoch,
+        };
+        let own = |epoch, log: Vec<(u64, u64)>, b: &Bytes| Control::Own {
+            stream: s(),
+            epoch,
+            log,
+            batch: Some(b.to_vec()),
+            acked: 0,
+            gone: 0,
+            ckpt: None,
+        };
+        ask(Control::Promise {
+            stream: s(),
+            epoch: 1,
+        })
+        .await;
+        for seq in 0..3 {
+            let b = Batch::encode(&owner(1), seq, &[(seq + 1, &b"a"[..])]).unwrap();
+            assert_eq!(ask(own(1, vec![(1, 0)], &b)).await, (seq + 1, None));
+        }
+        // owner 2 takes over at 3 and writes 3 and 4
+        ask(Control::Promise {
+            stream: s(),
+            epoch: 2,
+        })
+        .await;
+        for seq in 3..5 {
+            let b = Batch::encode(&owner(2), seq, &[(seq + 1, &b"b"[..])]).unwrap();
+            assert_eq!(ask(own(2, vec![(1, 0), (2, 3)], &b)).await, (seq + 1, None));
+        }
+        let gone = node.store.trim_stream(&s(), None, Some(0), u64::MAX / 2);
+        assert_eq!(gone, 5);
+        node.held.lock().clear();
+        assert_eq!(ask(Control::Owned { stream: s() }).await, (5, None));
+        // and numbers on from there
+        let b = Batch::encode(&owner(2), 5, &[(6, &b"c"[..])]).unwrap();
+        assert_eq!(ask(own(2, vec![(1, 0), (2, 3)], &b)).await, (6, None));
+    }
+
+    #[tokio::test]
+    async fn a_node_counts_a_new_log_held_afresh_not_from_where_it_held_the_last() {
+        // Why: a node remembers how far it held its log to count on from there (`held_copy`),
+        // and a new owner's log cuts the old run short of that; counted on from the old place,
+        // the node said it held batches the new log does not (a loser's), and an owner would
+        // take its numbers as acknowledged (a mutant of the diff that only the cluster's tests
+        // caught).
+        let d = tempfile::tempdir().unwrap();
+        let node = LocalNode::start(community(d.path())).await.unwrap();
+        let s = || "session".to_string();
+        let ask = async |c: Control| {
+            let body = Bytes::from(serde_json::to_vec(&c).unwrap());
+            let f = node.handle(Frame::new(Kind::Control, 1, body), Ident::Client);
+            match serde_json::from_slice(&f.await.unwrap().body).unwrap() {
+                ControlResp::Copy { held, refused, .. } => (held, refused),
+                r => panic!("{r:?}"),
+            }
+        };
+        let owner = LogId {
+            stream: s(),
+            writer: OWNER.into(),
+            epoch: 1,
+        };
+        let own = |epoch, log: Vec<(u64, u64)>, batch: Option<Vec<u8>>| Control::Own {
+            stream: s(),
+            epoch,
+            log,
+            batch,
+            acked: 0,
+            gone: 0,
+            ckpt: None,
+        };
+        ask(Control::Promise {
+            stream: s(),
+            epoch: 1,
+        })
+        .await;
+        for seq in 0..3 {
+            let b = Batch::encode(&owner, seq, &[(seq + 1, &b"a"[..])]).unwrap();
+            assert_eq!(
+                ask(own(1, vec![(1, 0)], Some(b.to_vec()))).await,
+                (seq + 1, None)
+            );
+        }
+        // owner 2 took over from a copy that held seq 0 alone: owner 1's 1 and 2 are losers
+        ask(Control::Promise {
+            stream: s(),
+            epoch: 2,
+        })
+        .await;
+        assert_eq!(ask(own(2, vec![(1, 0), (2, 1)], None)).await, (1, None));
+    }
+
+    /// The node, an `ask` of a control that answers a copy, and owner 1's batch at `seq`.
+    async fn owned_node(
+        d: &std::path::Path,
+    ) -> (
+        Arc<LocalNode>,
+        impl Fn(u64) -> Bytes,
+        impl Fn(Option<&Bytes>, u64) -> Control,
+    ) {
+        let node = LocalNode::start(community(d)).await.unwrap();
+        let owner = LogId {
+            stream: "session".into(),
+            writer: OWNER.into(),
+            epoch: 1,
+        };
+        let batch = move |seq| Batch::encode(&owner, seq, &[(seq + 1, &b"a"[..])]).unwrap();
+        let own = |b: Option<&Bytes>, gone| Control::Own {
+            stream: "session".into(),
+            epoch: 1,
+            log: vec![(1, 0)],
+            batch: b.map(|b| b.to_vec()),
+            // (an owner says gone only what it knows acknowledged, or inherited)
+            acked: gone,
+            gone,
+            ckpt: None,
+        };
+        (node, batch, own)
+    }
+
+    async fn ask_copy(node: &Arc<LocalNode>, c: Control) -> (u64, Option<Refused>) {
+        let body = Bytes::from(serde_json::to_vec(&c).unwrap());
+        let f = node.handle(Frame::new(Kind::Control, 1, body), Ident::Client);
+        match serde_json::from_slice(&f.await.unwrap().body).unwrap() {
+            ControlResp::Copy { held, refused, .. } => (held, refused),
+            r => panic!("{r:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_a_node_answers_it_holds_survives_a_crash_during_a_catch_up() {
+        // Why: a takeover's promise answered while a catch-up's gap was seen and not yet on disk
+        // counted the gap as held; a crash then forgot it, and the next takeover ranked this
+        // copy of the newest owner's log, holding less, above older ones (the review of an earlier change,
+        // the model's `MC_owned_retention_gone_unpersisted`). Whatever the node answered it
+        // holds, it still holds after a crash, here one while its checkpoints are held up.
+        let d = tempfile::tempdir().unwrap();
+        let hold = Arc::new(std::sync::Mutex::new(()));
+        let mut c = community(d.path());
+        c.storage_failpoints.hold_checkpoint = Some(hold.clone());
+        let node = LocalNode::start(c).await.unwrap();
+        let owner = LogId {
+            stream: "session".into(),
+            writer: OWNER.into(),
+            epoch: 1,
+        };
+        let batch = |seq| Batch::encode(&owner, seq, &[(seq + 1, &b"a"[..])]).unwrap();
+        let own = |b: Option<&Bytes>, gone| Control::Own {
+            stream: "session".into(),
+            epoch: 1,
+            log: vec![(1, 0)],
+            batch: b.map(|b| b.to_vec()),
+            acked: gone,
+            gone,
+            ckpt: None,
+        };
+        let owned = || Control::Owned {
+            stream: "session".into(),
+        };
+        let promise = Control::Promise {
+            stream: "session".into(),
+            epoch: 1,
+        };
+        ask_copy(&node, promise).await;
+        ask_copy(&node, own(Some(&batch(0)), 0)).await;
+        ask_copy(&node, own(Some(&batch(3)), 0)).await;
+        // (held on a thread of its own until the end: the node's checkpoints wait for it)
+        let (locked, release) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        std::thread::spawn(move || {
+            let _held = hold.lock().unwrap();
+            locked.0.send(()).unwrap();
+            let _ = release.1.recv();
+        });
+        locked.1.recv().unwrap();
+        let catch_up = {
+            let (node, c) = (node.clone(), own(None, 3));
+            tokio::spawn(async move { ask_copy(&node, c).await })
+        };
+        // (until the node answers it holds the gap: the catch-up's copy is written and synced
+        // on a blocking thread first, which a loaded disk took past the 300 ms this waited, and
+        // the node rightly answered 1, CI on an earlier change)
+        let until = crate::clock::now() + Duration::from_secs(60);
+        let mut seen = ask_copy(&node, owned()).await.0;
+        while seen < 4 && crate::clock::now() < until {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            seen = ask_copy(&node, owned()).await.0;
+        }
+        // the crash: the node dropped, its checkpoints still held up
+        catch_up.abort();
+        drop(node);
+        let node = LocalNode::start(community(d.path())).await.unwrap();
+        let after = ask_copy(&node, owned()).await.0;
+        release.0.send(()).unwrap();
+        assert!(
+            after >= seen,
+            "answered {seen} held, {after} after the crash"
+        );
+        assert_eq!(seen, 4, "the catch-up's gap, and the batch past it");
+    }
+
+    #[tokio::test]
+    async fn a_node_behind_holds_what_the_source_s_retention_took_as_gone() {
+        // Why: a node down while the others' retention took what it lacks can be brought up
+        // from no node (the model's `CatchUp`), and a takeover that needs it never finishes.
+        // The owner says where retention left the log at its source (`gone`): what the node
+        // lacks below is gone here too, held as retention's, and it takes the next batch.
+        let d = tempfile::tempdir().unwrap();
+        let (node, batch, own) = owned_node(d.path()).await;
+        let promise = Control::Promise {
+            stream: "session".into(),
+            epoch: 1,
+        };
+        ask_copy(&node, promise).await;
+        assert_eq!(ask_copy(&node, own(Some(&batch(0)), 0)).await, (1, None));
+        // 1 and 2 went at the source; the node holds 3, which an append sent it past its gap
+        assert_eq!(ask_copy(&node, own(Some(&batch(3)), 0)).await, (1, None));
+        assert_eq!(ask_copy(&node, own(None, 3)).await, (4, None));
+        assert_eq!(ask_copy(&node, own(Some(&batch(4)), 0)).await, (5, None));
+        // and counted so again from the store, not from what the node remembered
+        node.held.lock().clear();
+        assert_eq!(
+            ask_copy(
+                &node,
+                Control::Owned {
+                    stream: "session".into()
+                }
+            )
+            .await,
+            (5, None)
+        );
+        // and a reader of the node reads past the gap (the store holds it as retention's)
+        let read = |node: &Arc<LocalNode>| {
+            let (bs, _) = (node.store)
+                .read_cursor("session", &Cursor::new(), 1 << 20)
+                .unwrap();
+            (bs.into_iter())
+                .map(|b| Batch::parse(b).unwrap().id.first_seq)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(read(&node), [0, 3, 4]);
+        // what the node then took as gone is on disk before it answered, and read again after
+        // a restart with no checkpoint of its own since (CI's case of `model_owner`, the model's
+        // `MC_owned_retention_gone_forgotten`: forgotten, the node's copy of the newest owner's
+        // log held less than the older ones, and a takeover that ranked it first numbered below
+        // what was acknowledged): a crash, the node dropped with no shutdown and no checkpoint
+        // (`MC_owned_retention_gone_unpersisted`: nothing it answered with is lost to one)
+        drop(node);
+        let node = LocalNode::start(community(d.path())).await.unwrap();
+        let owned = Control::Owned {
+            stream: "session".into(),
+        };
+        assert_eq!(ask_copy(&node, owned).await, (5, None));
+        // and after it, from the copy's record
+        assert_eq!(read(&node), [0, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn a_gone_past_what_the_owner_inherited_or_knows_acknowledged_is_refused() {
+        // Why (review of F1-2): a node takes what it lacks below `gone` as gone on the owner's
+        // word, and an owner may say gone only what it inherited at its takeover (below its
+        // own run) or knows acknowledged. Past that, a buggy or dishonest owner's `gone` (up
+        // to u64::MAX) made the node say it held numbers no node had, refuse every later
+        // batch below it, and hand the next takeover that length for good; or skip committed
+        // batches it lacked, which repair then never fetched.
+        let d = tempfile::tempdir().unwrap();
+        let node = LocalNode::start(community(d.path())).await.unwrap();
+        let s = || "session".to_string();
+        let own = |log: Vec<(u64, u64)>, acked, gone| Control::Own {
+            stream: s(),
+            epoch: 2,
+            log,
+            batch: None,
+            acked,
+            gone,
+            ckpt: None,
+        };
+        let promise = Control::Promise {
+            stream: s(),
+            epoch: 2,
+        };
+        ask_copy(&node, promise).await;
+        let log = vec![(1, 0), (2, 3)];
+        let malformed = Some(Refused::Malformed);
+        assert_eq!(
+            ask_copy(&node, own(log.clone(), 0, u64::MAX)).await,
+            (0, malformed)
+        );
+        assert_eq!(
+            ask_copy(&node, own(log.clone(), 4, 5)).await,
+            (0, malformed)
+        );
+        // and a refused one changes nothing: not even the log the request named is taken
+        // (`Copy::go` refuses in the update that would have stored it)
+        let promised = crate::owned::Copy {
+            fence: 2,
+            ..Default::default()
+        };
+        assert_eq!(node.owned.get(&s()).unwrap(), promised);
+        // what the owner inherited (below its run at 3), or knows acknowledged
+        assert_eq!(ask_copy(&node, own(log.clone(), 0, 3)).await, (3, None));
+        assert_eq!(ask_copy(&node, own(log, 5, 5)).await, (5, None));
+    }
+
+    #[tokio::test]
+    async fn a_batch_a_node_never_held_below_what_retention_took_is_not_held() {
+        // Why (review of F1-2): retention takes batches oldest by when the node took them,
+        // not by number, so a node that took 2 past its gap before 0 can lose 2 and keep 0:
+        // its log's trim is then 3 with 1 never held. Counted held from the trim, the node
+        // said it held 1, and an owner would take it as acknowledged there.
+        let d = tempfile::tempdir().unwrap();
+        let (node, batch, own) = owned_node(d.path()).await;
+        let promise = Control::Promise {
+            stream: "session".into(),
+            epoch: 1,
+        };
+        ask_copy(&node, promise).await;
+        assert_eq!(ask_copy(&node, own(Some(&batch(2)), 0)).await, (0, None));
+        assert_eq!(ask_copy(&node, own(Some(&batch(0)), 0)).await, (1, None));
+        let one = batch(0).len() as u64;
+        assert_eq!(node.store.trim_stream("session", Some(one), None, 0), 1);
+        node.held.lock().clear();
+        assert_eq!(
+            ask_copy(
+                &node,
+                Control::Owned {
+                    stream: "session".into()
+                }
+            )
+            .await,
+            (1, None)
+        );
     }
 
     proptest::proptest! {
@@ -13217,7 +15030,7 @@ mod props_edition {
 
     #[test]
     fn a_community_build_refuses_each_enterprise_setting_by_name() {
-        // Why: Community is one node, one copy and no control plane (docs/OPEN-CORE-PLAN.md,
+        // Why: Community is one node, one copy and no control plane (the design notes,
         // step G). A config that asks for more would otherwise run without it, and write caching
         // with one copy loses acknowledged batches to a power cut (lostwrites.feature).
         let d = tempfile::tempdir().unwrap();
@@ -13231,7 +15044,7 @@ mod props_edition {
         };
         one.streams.insert("s".into(), s);
         assert!(edition(&one, false).is_ok());
-        let archive = r#"{"url":"file:///a","destinations":{"t":{"url":"file:///b"}}}"#;
+        let store = |o: &str| Some(serde_json::from_str(o).unwrap());
         type Change = Box<dyn Fn(&mut NodeConfig)>;
         let cases: Vec<(&str, Change)> = vec![
             (
@@ -13269,8 +15082,17 @@ mod props_edition {
                 }),
             ),
             (
-                "archive.destinations",
-                Box::new(|c| c.archive = Some(serde_json::from_str(archive).unwrap())),
+                "object_store.destinations",
+                Box::new(move |c| {
+                    c.object_store =
+                        store(r#"{"url":"file:///a","destinations":{"t":{"url":"file:///b"}}}"#)
+                }),
+            ),
+            (
+                "object_store.takeover_ms",
+                Box::new(move |c| {
+                    c.object_store = store(r#"{"url":"file:///a","takeover_ms":9000}"#)
+                }),
             ),
             ("flush_delay_ms", Box::new(|c| c.flush_delay_ms = 5)),
         ];
@@ -13289,7 +15111,7 @@ mod props_edition {
     #[test]
     fn a_community_build_refuses_a_directory_with_enterprise_state() {
         // Why: a multi-node or multi-tenant directory is never opened in place as a standalone
-        // node (docs/OPEN-CORE-PLAN.md): its Raft state and placement would be ignored.
+        // node (the design notes): its Raft state and placement would be ignored.
         for f in ["control", "placement.json"] {
             let d = tempfile::tempdir().unwrap();
             let c = community(d.path());
@@ -13307,7 +15129,7 @@ mod props_edition {
     fn a_community_node_answers_a_request_that_needs_the_enterprise_edition_by_saying_so() {
         // Why: a Community node has no peers, no control plane and no tenants. A request for
         // them (an operator's tenant command, a peer's replicate, repair, placement) is told
-        // why it is refused, not "no control plane" or a hang (docs/OPEN-CORE-PLAN.md, step G).
+        // why it is refused, not "no control plane" or a hang (the design notes, step G).
         let log = r#"{"stream":"s","writer":"w","epoch":0}"#;
         let control = |j: String| serde_json::from_str::<Control>(&j).unwrap();
         let refused = [
@@ -13341,7 +15163,12 @@ mod props_edition {
                 "{c:?}"
             );
         }
-        for k in [Kind::Replicate, Kind::ReplicateMany, Kind::Raft] {
+        for k in [
+            Kind::Replicate,
+            Kind::ReplicateMany,
+            Kind::ReplicateTimed,
+            Kind::Raft,
+        ] {
             let e = edition_serves(k, None, false).unwrap_err();
             assert!(
                 e.to_string().contains("needs the Enterprise edition"),
@@ -13473,7 +15300,13 @@ mod props_edition {
             ),
         ];
         for (j, want) in table {
-            let c = serde_json::from_str::<Control>(&j).unwrap();
+            let Ok(c) = serde_json::from_str::<Control>(&j) else {
+                // (without `agents` such a request is an unknown one)
+                if j.contains("read_event") {
+                    continue;
+                }
+                panic!("{j}");
+            };
             assert_eq!(control_edition(&c), want, "{c:?}");
             let served = edition_serves(Kind::Control, Some(&c), false);
             match want {
@@ -13501,6 +15334,8 @@ mod props_edition {
             (Kind::Raft, Enterprise("a message of the control plane")),
             (Kind::SubscribeMany, Community),
             (Kind::ReplicateMany, Enterprise("a peer's replicate")),
+            (Kind::ReplicateTimed, Enterprise("a peer's replicate")),
+            (Kind::TimedBatches, Community),
         ];
         for (k, want) in kinds {
             assert_eq!(kind_edition(k), want, "{k:?}");
@@ -13516,9 +15351,77 @@ mod props_edition {
 mod props {
     use super::*;
 
-    /// Why (#417): a cursor reads a writer log only as far as it goes on without a gap, so a
+    proptest::proptest! {
+        /// Why: a token's prefix is its tenant's boundary (P1: `acme` reached `acme-corp/...`).
+        /// A prefix reaches a stream as a reference spells it: the name starts with it, and
+        /// the prefix ends in `/` or `.`, or the name ends there or goes on with one. A list
+        /// a prefix reaches names only streams it reaches, whatever follows (a list of `acme`
+        /// would name `acme-corp`). And a token and a key of the same prefix agree.
+        #[test]
+        fn a_prefix_reaches_a_stream_only_at_a_boundary(
+            prefix in "[a/.-]{0,4}",
+            stream in "[a/.-]{0,6}",
+            more in "[a/.-]{0,3}",
+            read in proptest::bool::ANY,
+        ) {
+            let sep = |c: Option<char>| matches!(c, Some('/' | '.'));
+            let want = stream.starts_with(&prefix)
+                && (prefix.is_empty()
+                    || sep(prefix.chars().last())
+                    || stream.len() == prefix.len()
+                    || sep(stream[prefix.len()..].chars().next()));
+            proptest::prop_assert_eq!(reaches(&prefix, &stream, false), want);
+            if reaches(&prefix, &stream, true) {
+                let longer = stream.clone() + &more;
+                proptest::prop_assert!(reaches(&prefix, &longer, false), "{}", longer);
+            }
+            let t = TokenConfig {
+                token: "t".into(),
+                prefixes: vec![prefix.clone()],
+                read,
+                write: true,
+                append_bytes_per_s: None,
+            };
+            let key = Scope { prefix: prefix.clone(), read, write: true, class: Default::default() };
+            for need in [Need::Read(&stream), Need::Write(&stream), Need::Reach(&stream), Need::List(&stream)] {
+                proptest::prop_assert_eq!(t.allows(need), key_allows(&key, need));
+            }
+            let own = stream.starts_with("__") || stream.starts_with(crate::keys::LEDGER);
+            proptest::prop_assert_eq!(t.reads(&stream), read && want && !own);
+        }
+    }
+
+    /// Why: a prefix that ends in neither `/` nor `.` reached past its name (`acme` reached
+    /// `acme-corp/...`) and now stops at a boundary (P1): a config that has one is warned of
+    /// at the start, as what it reaches changed; one that ends in either, or reaches
+    /// everything (empty), is not.
+    #[test]
+    fn a_prefix_that_reaches_past_its_name_is_warned_of() {
+        let t = |p: &str| TokenConfig {
+            token: "t".into(),
+            prefixes: vec![p.into()],
+            read: true,
+            write: true,
+            append_bytes_per_s: None,
+        };
+        for p in ["acme", "acme/team", "a-"] {
+            assert!(open_prefix(p), "{p}");
+            let (mine, other) = (format!("{p}/s"), format!("{p}x/s"));
+            assert!(
+                t(p).reads(&mine) && !t(p).reads(&other),
+                "what the warning says"
+            );
+        }
+        for p in ["acme/", "acme.", ""] {
+            assert!(!open_prefix(p), "{p}");
+        }
+        // (warned of at the start, as `NodeConfig::parse` and the gateway's doors do)
+        warn_unbounded(&[t("acme"), t("acme/")]);
+    }
+
+    /// Why: a cursor reads a writer log only as far as it goes on without a gap, so a
     /// log held at a gap for long is a writer whose later batches no reader gets (a writer that
-    /// left the gap, or a node whose repair does not come). `precog_logs_held_at_gap` counts
+    /// left the gap, or a node whose repair does not come). `fiber_logs_held_at_gap` counts
     /// the logs this node holds past a gap for at least `gap_held_ms`, and lets go of one once
     /// its gap fills.
     #[tokio::test]
@@ -13542,7 +15445,7 @@ mod props {
             let m = node.metrics();
             let line = m
                 .lines()
-                .find(|l| l.starts_with("precog_logs_held_at_gap "));
+                .find(|l| l.starts_with("fiber_logs_held_at_gap "));
             line.and_then(|l| l.rsplit(' ').next()?.parse::<u64>().ok())
         };
         let batch = |seq: u64| Batch::encode(&log, seq, &[(seq, &b"x"[..])]).unwrap();
@@ -13558,7 +15461,7 @@ mod props {
 
     proptest! {
         /// Why: a batch's identity is `(stream, writer, epoch, first_seq)` and its CRC
-        /// (precog#206, findings 10 and 11). A client's batch under the last epoch (`u64::MAX`)
+        /// (findings 10 and 11). A client's batch under the last epoch (`u64::MAX`)
         /// could never be deleted (a delete's floor is an epoch above the writer's), and one
         /// whose header names a CRC other than its own as its identity is taken by every node
         /// for a retry of that batch, or a conflict with it. A client's batch is refused for
@@ -13592,12 +15495,12 @@ mod props {
             let ident = Batch::parse(b.clone()).unwrap().ident;
             let refused = epoch == u64::MAX || forged.is_some();
             prop_assert_eq!(client_refuses(Ident::Client, &b).map(|r| r.0), refused.then_some(ident));
-            prop_assert_eq!(client_refuses(Ident::Peer(1), &b), None);
+            prop_assert_eq!(client_refuses(Ident::Peer(1, 0), &b), None);
         }
     }
 
     /// Why: a client's compressed batch whose block does not decompress was acknowledged and
-    /// never read (precog#206). `client_refuses` names it for a client, and only for a client: a
+    /// never read. `client_refuses` names it for a client, and only for a client: a
     /// peer's was checked where a client sent it; a good batch, and bytes that are no batch
     /// (refused where they are parsed), are not its.
     #[test]
@@ -13624,7 +15527,7 @@ mod props {
             client_refuses(Ident::Client, &bad).map(|r| r.0),
             Some(ident)
         );
-        assert_eq!(client_refuses(Ident::Peer(1), &bad), None);
+        assert_eq!(client_refuses(Ident::Peer(1, 0), &bad), None);
         assert_eq!(client_refuses(Ident::Client, &good), None);
         assert_eq!(
             client_refuses(Ident::Client, &Bytes::from_static(b"no batch")),
@@ -13744,7 +15647,7 @@ mod model_append_many {
 
     fn appends(m: &str) -> Vec<&str> {
         m.lines()
-            .filter(|l| l.starts_with("precog_requests_total{kind=\"append\""))
+            .filter(|l| l.starts_with("fiber_requests_total{kind=\"append\""))
             .collect()
     }
 
@@ -13774,6 +15677,8 @@ mod model_append_many {
         let hello = Hello {
             token: "tok".into(),
             node_id: None,
+            incarnation: None,
+            protocol: None,
         };
         let hello = Bytes::from(serde_json::to_vec(&hello).unwrap());
         let answer = ask(Frame::new(Kind::Hello, 1, hello)).await;
@@ -13784,6 +15689,60 @@ mod model_append_many {
         let acks = decode_acks(answer.body, 2).unwrap();
         let status: Vec<_> = acks.iter().map(|a| a.status).collect();
         assert_eq!(status, [AckStatus::Ok, AckStatus::Rejected]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stopped_node_answers_nothing_on_a_connection_it_took_before() {
+        // Why: `stop` aborts the listeners, and their connections' tasks go when the runtime
+        // gets to them, after `shutdown` has returned: a reader that asked a node it had shut
+        // down was answered by it (sdk.rs `model_poll`, CI on an earlier change). A request read on a
+        // connection once the node stopped is not answered: the connection closes.
+        let d = tempfile::tempdir().unwrap();
+        let node = node(d.path()).await;
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let (sr, sw) = tokio::io::split(server);
+        tokio::spawn(node.clone().serve_conn(Box::new(sr), Box::new(sw)));
+        let (mut cr, mut cw) = tokio::io::split(client);
+        let mut buf = BytesMut::new();
+        let mut send = async |f: Frame| {
+            let mut out = BytesMut::new();
+            f.encode_into(&mut out);
+            tokio::io::AsyncWriteExt::write_all(&mut cw, &out)
+                .await
+                .unwrap();
+        };
+        let hello = Hello {
+            token: "tok".into(),
+            node_id: None,
+            incarnation: None,
+            protocol: None,
+        };
+        send(Frame::new(
+            Kind::Hello,
+            1,
+            serde_json::to_vec(&hello).unwrap().into(),
+        ))
+        .await;
+        let answer = crate::rpc::read_frame(&mut cr, &mut buf).await.unwrap();
+        assert_eq!(answer.map(|f| f.req_id), Some(1));
+        node.stop();
+        let read = Control::ReadCursor {
+            stream: "raw.x".into(),
+            cursor: vec![],
+            max_bytes: 1 << 10,
+            times: false,
+        };
+        send(Frame::new(
+            Kind::Control,
+            2,
+            serde_json::to_vec(&read).unwrap().into(),
+        ))
+        .await;
+        let answer = crate::rpc::read_frame(&mut cr, &mut buf).await;
+        assert!(
+            answer.is_err() || answer.as_ref().is_ok_and(|f| f.is_none()),
+            "{answer:?}"
+        );
     }
 
     #[cfg(feature = "enterprise")]
@@ -13818,7 +15777,7 @@ mod model_append_many {
         };
         let client = node.handle(frame(0), Ident::Client).await.unwrap();
         assert_eq!(status(client), [AckStatus::Rejected, AckStatus::Ok]);
-        let peer = node.handle(frame(1), Ident::Peer(1)).await.unwrap();
+        let peer = node.handle(frame(1), Ident::Peer(1, 0)).await.unwrap();
         let peer = status(peer);
         assert!(peer.iter().all(|s| *s != AckStatus::Rejected), "{peer:?}");
     }
@@ -13878,11 +15837,11 @@ mod model_append_many {
                 let sent: usize = frames.iter().map(|f| f.len() + 1).sum();
                 prop_assert_eq!(counted, sent as u64);
                 // (and no append, alone or in a frame, as a token's control request)
-                let control = m.lines().filter(|l| l.starts_with("precog_token_requests_total"));
+                let control = m.lines().filter(|l| l.starts_with("fiber_token_requests_total"));
                 for l in control {
                     prop_assert!(l.ends_with(" 0"), "{}", l);
                 }
-                let line = format!("precog_append_frames_total {}\n", frames.len());
+                let line = format!("fiber_append_frames_total {}\n", frames.len());
                 prop_assert!(m.contains(&line), "{}", line);
                 for s in ["t/0", "t/1", "u/0", "__x"] {
                     let held = |n: &Node| {
@@ -13902,7 +15861,7 @@ mod props_private {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    /// Why: `init` writes the cluster's token into its directory (precog#206). A rerun over a
+    /// Why: `init` writes the cluster's token into its directory. A rerun over a
     /// directory and files others can read leaves them the operator's alone, and a link at a
     /// file's name is replaced, not written through to what it points at.
     #[test]
@@ -13933,145 +15892,1058 @@ mod props_private {
     }
 }
 
-/// A standby collector's shadows at the node (crates/models/src/ab_dedup.rs) against the
-/// model's promises: what either feed saw is stored, each event once.
+/// A standby collector's hash-only append (frame kind 15), removed in peer protocol 4.
 #[cfg(test)]
-mod props_shadow {
+mod props_hash_only {
     use super::*;
     use proptest::prelude::*;
 
-    fn config(d: &std::path::Path, dedup: bool) -> NodeConfig {
-        let mut c = NodeConfig::single(0, "a", d.into(), "tok".into());
-        c.segment_size = 1 << 20;
-        c.dedup_window_ms = dedup.then_some(300_000);
-        c.shadow_wait_ms = 20;
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        /// Why: an A/B standby of a release before it sends its events as hashes alone (frame
+        /// kind 15); the node keeps no index for them, so it refuses the frame by name with an
+        /// error on its req_id, never takes it for an append, and stores nothing.
+        #[test]
+        fn a_hash_only_append_is_refused_by_name_and_stores_nothing(
+            body in prop::collection::vec(any::<u8>(), 0..64),
+            req_id in any::<u64>(),
+        ) {
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            rt.block_on(async {
+                let d = tempfile::tempdir().unwrap();
+                let mut c = NodeConfig::single(0, "a", d.path().into(), "tok".into());
+                c.dedup_window_ms = Some(300_000);
+                let node = Node::open(c).await.unwrap();
+                let kind = Kind::from_u8(15).unwrap();
+                let e = node.handle(Frame::new(kind, req_id, body.into()), Ident::Client).await;
+                let e = e.unwrap_err().to_string();
+                prop_assert!(e.contains("hash-only append") && e.contains("removed"), "{}", e);
+                prop_assert!(node.store.streams_in_ram().is_empty());
+                // (counted as its own kind, refused: not as a control request that failed)
+                let k = KINDS.iter().position(|k| *k == "hash_only").expect("a kind of its own");
+                prop_assert_eq!(node.requests[k][1].load(Ordering::Relaxed), 1);
+                Ok(())
+            })?;
+        }
+    }
+}
+
+/// Why: a tenant's audit stream is the cluster's to write (the Audit model): a peer's write of it
+/// (a replicate) is let through, whatever incarnation its hello said, and no client's is.
+/// (The audit stream needs the control plane, which needs the Enterprise edition.)
+#[cfg(all(test, feature = "enterprise"))]
+mod props_ident {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+        #[test]
+        fn only_a_peer_writes_an_audit_stream(id in 1u32..32, inc in any::<u64>()) {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                let d = tempfile::tempdir().unwrap();
+                let mut c = NodeConfig::single(0, "a", d.path().into(), "t".into());
+                (c.audit, c.control) = (true, true);
+                let node = LocalNode::open(c).await.unwrap();
+                let w = Need::Write("acme/_audit");
+                prop_assert!(node.permit(Ident::Peer(id, inc), w).is_ok());
+                prop_assert!(node.permit(Ident::Client, w).is_err());
+                prop_assert!(node.permit(Ident::Peer(id, inc), Need::Write("acme/x")).is_ok());
+                Ok(())
+            })?;
+        }
+    }
+}
+
+/// Why: under write caching (`flush_delay_ms > 0`) an append that takes the unsynced bytes past
+/// `2 * flush_bytes` fsyncs at once, under the log's lock, every append behind it (an earlier change):
+/// a copy group as large as `COPY_CHUNK` did so every time. A copy group stays within what the
+/// flush budget leaves it; a group fits a segment whatever the config; a log that fsyncs every
+/// group keeps its large groups.
+#[cfg(test)]
+mod props_copy_limit {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn a_copy_group_fits_the_flush_budget_under_write_caching_and_a_segment_always(
+            caching in any::<bool>(),
+            flush_bytes in 4096u64..=(8 << 20),
+            seg_kib in 64u64..=8192,
+        ) {
+            let mut c = NodeConfig::single(0, "a", std::path::PathBuf::from("/tmp"), "t".into());
+            c.segment_size = seg_kib << 10;
+            c.flush_delay_ms = if caching { 100 } else { 0 };
+            c.flush_bytes = flush_bytes;
+            let (limit, room) = (copy_limit_for(&c), c.segment_size - fiber_storage::SEG_HEADER);
+            prop_assert!(limit > 0 && limit <= room, "a group fits a segment: {limit} of {room}");
+            if !caching {
+                prop_assert_eq!(limit, COPY_CHUNK.min(room), "fsync per group: large groups");
+            } else if flush_bytes >= 32 << 10 {
+                prop_assert!(limit <= 2 * flush_bytes, "{limit} past twice {flush_bytes}");
+            }
+        }
+    }
+}
+
+/// The config's own answers: what an operator's file means for the node (a formal check of
+/// the pure functions only fiber-cluster's tests ran: step M of the design notes).
+#[cfg(test)]
+mod props_config {
+    use super::*;
+
+    fn peer(id: u32) -> PeerConfig {
+        PeerConfig {
+            id,
+            domain: format!("d{id}"),
+            addr: format!("tcp://127.0.0.1:{}", 7000 + id).parse().unwrap(),
+        }
+    }
+
+    /// Why: one ConfigMap serves a whole StatefulSet: each pod takes its id from its hostname's
+    /// ordinal, then its own entry of the peer list (its domain), and keeps the others as its
+    /// peers. A wrong ordinal or entry is a node that answers for another.
+    #[test]
+    fn a_member_takes_its_ordinal_and_its_own_entry_of_the_peer_list() {
+        assert_eq!(ordinal("fiber-2").unwrap(), 2);
+        assert_eq!(ordinal("fiber-node-12").unwrap(), 12);
+        assert!(ordinal("fiber").is_err());
+        assert!(ordinal("fiber-x").is_err());
+        let mut c = NodeConfig::single(0, "", "/tmp/x".into(), "tok".into());
+        c.peers = (0..3).map(peer).collect();
+        let m = c.clone().for_member(1).unwrap();
+        assert_eq!((m.id, m.domain.as_str()), (1, "d1"));
+        assert_eq!(m.peers.iter().map(|p| p.id).collect::<Vec<_>>(), [0, 2]);
+        assert!(c.for_member(5).is_err(), "not in the list");
+    }
+
+    /// Why: the list places streams by the config's rules: its target copies, and the copies
+    /// of each stream or class that names them. A rule left out places a class on the wrong
+    /// number of nodes.
+    #[test]
+    fn the_rules_are_the_target_copies_and_each_class_s_own() {
+        let mut c = NodeConfig::single(0, "", "/tmp/x".into(), "tok".into());
+        c.target_copies = 3;
+        let two = StreamConfig {
+            copies: Some(2),
+            ..Default::default()
+        };
+        c.streams.insert("acme/*".into(), two);
+        c.streams.insert("free".into(), StreamConfig::default());
+        let r = c.rules();
+        assert_eq!((r.scheme, r.target_copies), (PLACEMENT_SCHEME, 3));
+        assert_eq!(r.copies, BTreeMap::from([("acme/*".to_string(), 2)]));
+    }
+
+    /// Why: a token with `read` alone reads its prefixes and writes nothing; one with both does
+    /// both, and neither reaches past its prefixes. Its rate is counted under its digest (sent
+    /// about the cluster in place of the token): the same for one token, another for another.
+    #[test]
+    fn a_token_reads_and_writes_as_it_says_and_is_counted_under_its_digest() {
+        let token = |read, write| TokenConfig {
+            token: "t".into(),
+            prefixes: vec!["acme/".into()],
+            read,
+            write,
+            append_bytes_per_s: None,
+        };
+        let (reader, writer) = (token(true, false), token(true, true));
+        assert!(reader.reads("acme/s") && !reader.writes("acme/s"));
+        assert!(writer.reads("acme/s") && writer.writes("acme/s"));
+        assert!(!writer.reads("beta/s") && !writer.writes("beta/s"));
+        let key = rate_key("secret");
+        assert_eq!(key, rate_key("secret"));
+        assert_ne!(key, rate_key("other"));
+        assert!(!key.contains("secret"), "{key}");
+        let hex = key.strip_prefix("token/").unwrap();
+        assert!(
+            hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{key}"
+        );
+    }
+
+    /// Why: a position a scoped token or a key commits names writer logs; one that names a log
+    /// the stream does not have on its nodes, or any log of a stream with none, is refused, not
+    /// stored as a reader's place in another stream's logs.
+    #[test]
+    fn a_position_names_only_writer_logs_the_stream_has() {
+        let has = HashSet::from([("w".to_string(), 1)]);
+        let at = |w: &str, e| vec![(w.to_string(), e, 5)];
+        assert!(names_its_writers("s", &at("w", 1), &has).is_ok());
+        assert!(names_its_writers("s", &at("w", 2), &has).is_err());
+        assert!(names_its_writers("s", &[], &HashSet::new()).is_err());
+    }
+
+    /// Why: a timed read of a tier stream once it left the disk comes from the object
+    /// store, whose batches carry no time a reader is given: each batch's is 0 (none known; a
+    /// reader goes by the node's), beside the batches as a plain read gives them; and so from a
+    /// node that held none of the stream and finds it in the store (`Uploader::adopted`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_timed_read_of_a_tier_stream_from_the_store_says_no_time_for_its_batches() {
+        let (d, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let age = 60_000;
+        let config = |data: &std::path::Path| {
+            let mut c = NodeConfig::single(0, "a", data.into(), "tok".into());
+            let o = serde_json::json!({ "url": format!("file://{}", store.path().display()) });
+            c.object_store = Some(serde_json::from_value(o).unwrap());
+            let class = StreamConfig {
+                retention_ms: Some(age),
+                tier: true,
+                ..Default::default()
+            };
+            c.streams.insert("s".into(), class);
+            c
+        };
+        let node = Node::open(config(d.path())).await.unwrap();
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let mut want = vec![];
+        for seq in 0..3u64 {
+            let b = Batch::encode(&log, seq, &[(seq, b"x")]).unwrap();
+            assert!(node.append(1, b.clone()).await.is_success());
+            want.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            want.extend_from_slice(&b);
+        }
+        node.upload_pass().await.unwrap();
+        (node.apply_retention_at(crate::store::now_ms() + 2 * age))
+            .await
+            .unwrap();
+        assert!(node.store.trimmed(&log, 2), "off the disk");
+        let read = |node: Arc<Node>, times| async move {
+            let c = Control::ReadCursor {
+                stream: "s".into(),
+                cursor: Default::default(),
+                max_bytes: 1 << 20,
+                times,
+            };
+            let body = Bytes::from(serde_json::to_vec(&c).unwrap());
+            let f = node.handle(Frame::new(Kind::Control, 1, body), Ident::Client);
+            f.await.unwrap()
+        };
+        let f = read(node.clone(), true).await;
+        assert_eq!(f.kind, Kind::TimedBatches);
+        assert_eq!(
+            decode_timed_batches(f.body).unwrap(),
+            (vec![0; 3], want.clone().into())
+        );
+        let plain = read(node.clone(), false).await;
+        assert_eq!((plain.kind, &plain.body[..]), (Kind::Batches, &want[..]));
+        drop(node);
+        // (a node that held none of it: the store's, found by the read)
+        let other = tempfile::tempdir().unwrap();
+        let node = Node::open(config(other.path())).await.unwrap();
+        let f = read(node, true).await;
+        assert_eq!(
+            decode_timed_batches(f.body).unwrap(),
+            (vec![0; 3], want.into())
+        );
+    }
+
+    /// Why: a tier class's events leave the node once the object store holds them, so nothing
+    /// else may drop them first: it takes an age limit and the node's object store, and
+    /// neither a byte limit nor compaction (each drops what the store does not hold yet), nor
+    /// the node's own age limit. A class that is not tiered is held to none of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tier_class_takes_an_age_limit_and_a_store_and_nothing_that_drops_first() {
+        let d = tempfile::tempdir().unwrap();
+        let tier = StreamConfig {
+            retention_ms: Some(60_000),
+            tier: true,
+            ..Default::default()
+        };
+        let o = format!("file://{}", d.path().join("store").display());
+        let object_store: crate::tier::ObjectStoreConfig =
+            serde_json::from_value(serde_json::json!({ "url": o })).unwrap();
+        let config = |class: StreamConfig, store: bool| {
+            let mut c = NodeConfig::single(0, "a", d.path().join("n"), "tok".into());
+            // (a stream named, not a class: a compacted class is refused for that alone)
+            c.streams.insert("s".into(), class);
+            c.object_store = store.then(|| object_store.clone());
+            c
+        };
+        let open = |c: NodeConfig| async move {
+            Node::open(c).await.map(drop).map_err(|e| format!("{e:#}"))
+        };
+        let opens = |class: StreamConfig, store: bool| open(config(class, store));
+        assert_eq!(opens(tier.clone(), true).await, Ok(()));
+        // (nor with the node's own age limit, which drops what the store does not hold yet)
+        let mut c = config(tier.clone(), true);
+        c.retention_ms = Some(60_000);
+        let e = open(c).await.unwrap_err();
+        assert!(
+            e.contains("object_store and the node's retention_ms"),
+            "{e}"
+        );
+        // (a class that is not tiered, with none of it)
+        assert_eq!(opens(StreamConfig::default(), false).await, Ok(()));
+        let refused = [
+            (
+                StreamConfig {
+                    retention_ms: None,
+                    ..tier.clone()
+                },
+                true,
+            ),
+            (
+                StreamConfig {
+                    retention_bytes: Some(1 << 20),
+                    ..tier.clone()
+                },
+                true,
+            ),
+            (
+                StreamConfig {
+                    compacted: true,
+                    ..tier.clone()
+                },
+                true,
+            ),
+            (tier.clone(), false),
+        ];
+        for (class, store) in refused {
+            let e = opens(class.clone(), store).await.unwrap_err();
+            assert!(
+                e.contains("tier: that takes retention_ms and the node's object_store"),
+                "{class:?} {store}: {e}"
+            );
+        }
+        // (how long the store keeps a stream it does not tier says nothing: refused, not
+        // taken as said)
+        let kept = StreamConfig {
+            retention_ms: Some(60_000),
+            remote_retention_ms: Some(60_000),
+            ..Default::default()
+        };
+        let e = opens(kept, true).await.unwrap_err();
+        assert!(e.contains("remote_retention_ms takes tier"), "{e}");
+    }
+
+    /// Why (O3, U6): the PCPK packs store is gone. A config written for it (`packs`, or a
+    /// class that says `pack`) would start a node that keeps none of it, its classes held on
+    /// disk or dropped by age with no store: it is refused, naming what to change, never read
+    /// as a config without it. What asks for nothing (`null`, `pack: false`, as the release
+    /// before's `init` writes every field) is no store: read as absent, or a rolling upgrade
+    /// stops at its first node (upgrade.feature).
+    #[test]
+    fn a_config_that_still_names_the_packs_store_is_refused_by_name() {
+        let v = serde_json::json!({"id": 0, "domain": "a", "data_dir": "/x",
+            "token": "t", "listen_tcp": null, "peers": []});
+        let mut packs = v.clone();
+        packs["packs"] = serde_json::json!({ "url": "file:///p" });
+        let mut pack = v.clone();
+        pack["streams"] = serde_json::json!({ "s/*": { "retention_ms": 1000, "pack": true } });
+        let mut none = v.clone();
+        none["packs"] = serde_json::Value::Null;
+        none["archive"] = serde_json::Value::Null;
+        none["streams"] = serde_json::json!({ "s/*": { "retention_ms": 1000, "pack": false } });
+        for enterprise in [false, true] {
+            for ok in [&v, &none] {
+                let c = NodeConfig::parse(&serde_json::to_vec(ok).unwrap(), enterprise);
+                assert!(c.unwrap().object_store.is_none());
+            }
+            for (c, name) in [(&packs, "packs"), (&pack, "streams.s/*.pack")] {
+                let e = NodeConfig::parse(&serde_json::to_vec(c).unwrap(), enterprise);
+                let e = format!("{:#}", e.unwrap_err());
+                assert!(e.contains(name) && e.contains("object_store"), "{e}");
+            }
+        }
+    }
+
+    proptest::proptest! {
+        /// Why (U5, N-1): `archive` merged into `object_store`, and a rolling upgrade restarts
+        /// nodes on the config the release before ran. For one release an `archive` section is
+        /// read as the `object_store` it now is, field for field (its `pack` dropped: the store
+        /// always packs), so the node archives what it did; the next release refuses it. Both
+        /// named at once are two stores for one: refused by name, never one of them dropped. A
+        /// Community node refuses what a cluster adds under the old name as under the new.
+        #[test]
+        fn an_archive_of_the_release_before_is_read_as_its_object_store(
+            takeover in proptest::option::of(1u64..100_000),
+            dests in proptest::collection::btree_map("[a-z0-9-]{1,8}", "[a-z]{1,6}", 0..3),
+            timeout in proptest::option::of(1u64..100_000),
+            interval in proptest::option::of(1u64..100_000),
+            live in proptest::option::of(0u8..=100),
+            pack in proptest::option::of(proptest::bool::ANY),
+            opts in proptest::collection::btree_map("[a-z_]{1,8}", "[a-z]{1,6}", 0..3),
+        ) {
+            let mut a = serde_json::json!({ "url": "file:///s", "options": opts });
+            for (k, x) in [("takeover_ms", takeover), ("timeout_ms", timeout),
+                ("interval_ms", interval), ("pack_live_percent", live.map(u64::from))] {
+                if let Some(x) = x {
+                    a[k] = x.into();
+                }
+            }
+            for (name, dir) in &dests {
+                a["destinations"][name] = serde_json::json!({ "url": format!("file:///{dir}") });
+            }
+            let mut store = a.clone();
+            if let Some(p) = pack {
+                a["pack"] = p.into();
+            }
+            let v = serde_json::json!({"id": 0, "domain": "a", "data_dir": "/nonexistent/x",
+                "token": "t", "listen_tcp": null, "peers": []});
+            let (mut old, mut new, mut both) = (v.clone(), v.clone(), v);
+            old["archive"] = a.clone();
+            new["object_store"] = store.clone();
+            both["archive"] = a;
+            both["object_store"] = store.take();
+            let parse = |c: &serde_json::Value, e| NodeConfig::parse(&serde_json::to_vec(c).unwrap(), e);
+            for enterprise in [false, true] {
+                let (old, new) = (parse(&old, enterprise).unwrap(), parse(&new, enterprise).unwrap());
+                proptest::prop_assert!(old.object_store.is_some());
+                proptest::prop_assert_eq!(&old.object_store, &new.object_store);
+                let (o, n) = (edition(&old, enterprise), edition(&new, enterprise));
+                proptest::prop_assert_eq!(o.is_ok(), enterprise || (takeover.is_none() && dests.is_empty()));
+                proptest::prop_assert_eq!(o.map_err(|e| e.to_string()), n.map_err(|e| e.to_string()));
+                let e = format!("{:#}", parse(&both, enterprise).unwrap_err());
+                proptest::prop_assert!(e.contains("archive") && e.contains("object_store"), "{}", e);
+            }
+        }
+    }
+
+    /// Why: the entitlement file is read again every `reload_ms`; a config that leaves it out
+    /// reads it every minute, not in a loop, and not never. A tenant's audit stream is
+    /// `<tenant>/_audit`, and is the one `is_audit` knows.
+    #[test]
+    fn the_defaults_an_operator_leaves_out_and_the_audit_stream_s_name() {
+        let e: EntitlementConfig = serde_json::from_str(r#"{"path": "/e"}"#).unwrap();
+        assert_eq!(e.reload_ms, 60_000);
+        let audit = crate::keys::audit_stream("acme");
+        assert_eq!(audit, "acme/_audit");
+        assert!(crate::keys::is_audit(audit.as_bytes()));
+    }
+}
+
+/// A cluster for the node's own tests (`ext::Ext`): what fiber-cluster's `Node` answers, as
+/// the test sets it, so the code a cluster reaches in this crate is run by this crate's tests
+/// (step M of the design notes). What a test does not set answers as a node alone would.
+#[cfg(test)]
+pub(crate) mod fake_ext {
+    use super::*;
+
+    #[derive(Default)]
+    pub(crate) struct Fake {
+        /// A token's rate: the wait `admit_rate` gives (ns), or none, refused.
+        pub wait: Option<u64>,
+        /// Every stream waits for the tenants' classes (`class_unknown`).
+        pub unknown: bool,
+        /// What a key may do (`scope`).
+        pub scope: Option<Scope>,
+        /// A restore from a peer succeeds.
+        pub restores: bool,
+        /// The replicates it was given: whether each was fenced, and from whom.
+        pub replicated: parking_lot::Mutex<Vec<(bool, (u32, u64))>>,
+        /// Streams the other nodes hold (`streams`): put after this node's page.
+        pub elsewhere: Vec<String>,
+        /// Streams another node carries a feed of (`passes_on`).
+        pub carried: Vec<String>,
+        /// The relays of a feed of several streams opened (`relay_many`), and the changes each
+        /// was sent.
+        pub relays: Arc<parking_lot::Mutex<Vec<Vec<SubscribeMany>>>>,
+        /// A relay ends its part at its first change, saying this.
+        pub relay_ends: Option<String>,
+    }
+
+    impl Fake {
+        /// `self` as the node's cluster, which it holds as long as the returned handle.
+        pub(crate) fn attach(self, node: &LocalNode) -> Arc<Fake> {
+            let f = Arc::new(self);
+            let x: Arc<dyn ext::Ext> = f.clone();
+            node.ext.set(Arc::downgrade(&x)).expect("one cluster");
+            f
+        }
+    }
+
+    fn ok() -> Ack {
+        Ack {
+            status: AckStatus::Ok,
+            copies: 1,
+            nodes: 1,
+            crc: 0,
+        }
+    }
+
+    impl ext::Ext for Fake {
+        fn domain(&self) -> String {
+            "a".into()
+        }
+        fn holds(&self, _: &str) -> bool {
+            true
+        }
+        fn majority(&self) -> u8 {
+            1
+        }
+        fn append(self: Arc<Self>, _: u8, _: Bytes) -> BoxFuture<'static, Ack> {
+            Box::pin(async { ok() })
+        }
+        fn streams(
+            self: Arc<Self>,
+            _: (String, String, u32),
+            (mut names, more): (Vec<String>, bool),
+        ) -> BoxFuture<'static, Result<(Vec<String>, bool)>> {
+            names.extend(self.elsewhere.iter().cloned());
+            Box::pin(async move { Ok((names, more)) })
+        }
+        fn durable(&self, _: &Batch) {}
+        fn retained(&self) {}
+        fn class(&self, _: &str) -> Option<StreamConfig> {
+            None
+        }
+        fn class_unknown(&self, _: &str) -> bool {
+            self.unknown
+        }
+        fn passes_on(&self, _: Ident, stream: &str) -> bool {
+            self.carried.iter().any(|c| c == stream)
+        }
+        fn forward(
+            self: Arc<Self>,
+            _: String,
+            _: Kind,
+            _: Bytes,
+            _: bool,
+        ) -> BoxFuture<'static, Result<Frame>> {
+            Box::pin(async { bail!("no other node") })
+        }
+        fn relay_feed(
+            self: Arc<Self>,
+            _: String,
+            _: Frame,
+            _: Ident,
+            _: Out,
+        ) -> BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
+        fn relay_many(
+            self: Arc<Self>,
+            _: u64,
+            _: Ident,
+            _: Out,
+            mut changes: mpsc::Receiver<SubscribeMany>,
+        ) -> BoxFuture<'static, Option<String>> {
+            let (relays, ends) = (self.relays.clone(), self.relay_ends.clone());
+            let i = {
+                let mut r = relays.lock();
+                r.push(vec![]);
+                r.len() - 1
+            };
+            Box::pin(async move {
+                while let Some(c) = changes.recv().await {
+                    relays.lock()[i].push(c);
+                    if ends.is_some() {
+                        return ends;
+                    }
+                }
+                None
+            })
+        }
+        fn key(&self, _: &str) -> Option<Ident> {
+            None
+        }
+        fn scope(&self, _: &Presented) -> Option<Scope> {
+            self.scope.clone()
+        }
+        fn admit_rate(
+            self: Arc<Self>,
+            _: String,
+            _: u64,
+            _: u64,
+        ) -> BoxFuture<'static, Option<u64>> {
+            Box::pin(async move { self.wait })
+        }
+        fn replicate(
+            self: Arc<Self>,
+            _: Bytes,
+            fenced: bool,
+            from: (u32, u64),
+            _: Option<u64>,
+        ) -> BoxFuture<'static, Ack> {
+            self.replicated.lock().push((fenced, from));
+            Box::pin(async { ok() })
+        }
+        fn raft(self: Arc<Self>, _: u32, _: Bytes) -> BoxFuture<'static, Result<Bytes>> {
+            Box::pin(async { bail!("no control plane") })
+        }
+        fn control(
+            self: Arc<Self>,
+            _: Control,
+            _: Ident,
+        ) -> BoxFuture<'static, Result<ControlResp>> {
+            Box::pin(async { bail!("no control plane") })
+        }
+        fn restore(self: Arc<Self>, _: BatchId, _: u64) -> BoxFuture<'static, Result<()>> {
+            Box::pin(async move {
+                anyhow::ensure!(self.restores, "no peer holds it");
+                Ok(())
+            })
+        }
+        fn replaced(&self, _: &LogId, _: u64) {}
+        fn metrics(&self, _: &mut String) {}
+        fn peer_metrics(&self, _: &mut String) {}
+        fn oldest_deleted(&self) -> Option<u64> {
+            None
+        }
+    }
+}
+
+/// What the node does with what its cluster says (`ext::Ext`, here `fake_ext::Fake`): the code
+/// a cluster reaches in this crate, run by this crate's tests (step M of the design notes).
+#[cfg(test)]
+mod props_cluster_hooks {
+    use super::fake_ext::Fake;
+    use super::*;
+    use fiber_wire::proto::encode_append;
+
+    fn config(dir: &std::path::Path) -> NodeConfig {
+        let mut c = NodeConfig::single(0, "a", dir.into(), "tok".into());
+        c.peer_token = Some("peers".into());
         c
     }
 
-    fn batch(writer: &str, seq: u64, keys: &[u8]) -> Bytes {
+    /// `config` with a scoped token of a rate (the Enterprise edition's).
+    #[cfg(feature = "enterprise")]
+    fn with_token(dir: &std::path::Path) -> NodeConfig {
+        let mut c = config(dir);
+        c.tokens = vec![TokenConfig {
+            token: "acme".into(),
+            prefixes: vec!["acme/".into()],
+            read: true,
+            write: true,
+            append_bytes_per_s: Some(1_000),
+        }];
+        c
+    }
+
+    fn batch(stream: &str, seq: u64) -> Bytes {
+        let log = LogId {
+            stream: stream.into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        Batch::encode(&log, seq, &[(seq, b"x")]).unwrap()
+    }
+
+    async fn control(node: &Arc<Node>, ident: Ident, c: &Control) -> Result<Frame> {
+        let body = Bytes::from(serde_json::to_vec(c).unwrap());
+        node.handle(Frame::new(Kind::Control, 1, body), ident).await
+    }
+
+    async fn append(node: &Arc<Node>, ident: Ident, b: Bytes) -> AckStatus {
+        let f = Frame::new(Kind::Append, 1, encode_append(1, &b));
+        parse_frame_ack(&node.handle(f, ident).await.unwrap())
+            .unwrap()
+            .status
+    }
+
+    fn read(stream: &str) -> Control {
+        Control::ReadCursor {
+            stream: stream.into(),
+            cursor: vec![],
+            max_bytes: 1 << 10,
+            times: false,
+        }
+    }
+
+    /// Why: a tenant's key opens what its scope says at every request, as a token of its
+    /// prefix does: reads under its prefix, and no write if the scope takes none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_does_what_its_scope_says_at_each_request() {
+        let d = tempfile::tempdir().unwrap();
+        let node = Node::open(config(d.path())).await.unwrap();
+        let scope = Scope {
+            prefix: "acme/".into(),
+            read: true,
+            write: false,
+            class: Default::default(),
+        };
+        let _x = Fake {
+            scope: Some(scope),
+            ..Default::default()
+        }
+        .attach(&node);
+        let key = Ident::Key(Presented::of("acme", "k1", [7; 32]).unwrap());
+        assert!(control(&node, key, &read("acme/s")).await.is_ok());
+        let e = control(&node, key, &read("beta/s")).await.unwrap_err();
+        assert!(e.to_string().starts_with("forbidden"), "{e:#}");
+        assert_eq!(
+            append(&node, key, batch("acme/s", 0)).await,
+            AckStatus::Rejected
+        );
+    }
+
+    /// Why: a token's append rate is the cluster's to count (`Ext::admit_rate`): an append
+    /// waits the turn it is given, counted in microseconds, or is refused with the answer a
+    /// client retries, counted as over its rate.
+    #[cfg(feature = "enterprise")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_append_waits_the_turn_its_token_s_rate_gives_or_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let node = Node::open(with_token(d.path())).await.unwrap();
+        let _x = Fake {
+            wait: Some(3_000_000),
+            ..Default::default()
+        }
+        .attach(&node);
+        let acme = Ident::Scoped(0);
+        assert_eq!(append(&node, acme, batch("acme/s", 0)).await, AckStatus::Ok);
+        let t = node.traffic(acme).unwrap();
+        assert_eq!(t.rate_wait_us.load(Ordering::Relaxed), 3_000);
+        assert_eq!(t.over_rate.load(Ordering::Relaxed), 0);
+        let d = tempfile::tempdir().unwrap();
+        let node = Node::open(with_token(d.path())).await.unwrap();
+        let _x = Fake::default().attach(&node);
+        let status = append(&node, acme, batch("acme/s", 0)).await;
+        assert_eq!(status, AckStatus::Unknown, "refused, to be retried");
+        assert_eq!(
+            node.traffic(acme)
+                .unwrap()
+                .over_rate
+                .load(Ordering::Relaxed),
+            1
+        );
+    }
+
+    /// Why: a replicate is taken only from the peer it says it is from (`origin`), and a
+    /// hand-off's copy (its origin's `HANDOFF` bit) is not fenced by the stream's epoch as a
+    /// copy of an append is. A frame of replicates is each one's, from that peer, and counted
+    /// as a frame.
+    #[cfg(feature = "enterprise")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replicate_is_a_peer_s_own_and_a_hand_off_s_copy_is_not_fenced() {
+        use fiber_wire::proto::{encode_replicate, encode_replicate_many};
+        let d = tempfile::tempdir().unwrap();
+        let node = Node::open(config(d.path())).await.unwrap();
+        let x = Fake::default().attach(&node);
+        let peer = Ident::Peer(1, 7);
+        let b = batch("s", 0);
+        let replicate = |origin| Frame::new(Kind::Replicate, 1, encode_replicate(origin, &b));
+        assert!(node.handle(replicate(1), peer).await.is_ok());
+        assert!(node.handle(replicate(1 | HANDOFF), peer).await.is_ok());
+        assert!(node.handle(replicate(2), peer).await.is_err(), "another's");
+        assert!(node.handle(replicate(1), Ident::Client).await.is_err());
+        assert_eq!(*x.replicated.lock(), [(true, (1, 7)), (false, (1, 7))]);
+        x.replicated.lock().clear();
+        let many = encode_replicate_many(1, [&b, &batch("s", 1)]);
+        let f = node.handle(Frame::new(Kind::ReplicateMany, 1, many), peer);
+        assert!(f.await.is_ok());
+        assert_eq!(*x.replicated.lock(), [(true, (1, 7)), (true, (1, 7))]);
+        assert_eq!(node.replicate_frames.load(Ordering::Relaxed), 1);
+    }
+
+    /// Why: while a node has not confirmed its copy of the tenants' classes, a client's request
+    /// of a stream waits; a peer's repair is answered with what is here whatever it knows of
+    /// them, or the copies of a tenant's streams would wait for the control plane's leader.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_s_repair_does_not_wait_for_the_tenants_classes() {
+        let d = tempfile::tempdir().unwrap();
+        let node = Node::open(config(d.path())).await.unwrap();
+        let _x = Fake {
+            unknown: true,
+            ..Default::default()
+        }
+        .attach(&node);
+        let fetch = Control::FetchLog {
+            log: Batch::parse(batch("s", 0)).unwrap().id.log,
+            from_seq: 0,
+            max_bytes: 1 << 10,
+            times: false,
+        };
+        assert!(control(&node, Ident::Peer(1, 7), &fetch).await.is_ok());
+        let e = control(&node, Ident::Client, &fetch).await.unwrap_err();
+        assert!(e.to_string().contains("waits"), "{e:#}");
+    }
+
+    /// Why: a list names the streams every node holds (`Ext::streams`), unless it asks for
+    /// this node's alone (`local`, what a node asks its peers).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_list_is_every_node_s_unless_it_asks_for_this_one_s() {
+        let d = tempfile::tempdir().unwrap();
+        let node = Node::open(config(d.path())).await.unwrap();
+        assert_eq!(
+            append(&node, Ident::Client, batch("acme/1", 0)).await,
+            AckStatus::Ok
+        );
+        let _x = Fake {
+            elsewhere: vec!["acme/2".into()],
+            ..Default::default()
+        }
+        .attach(&node);
+        let all = node.streams("acme/", "", 10, false).await.unwrap();
+        assert_eq!(all, (vec!["acme/1".to_string(), "acme/2".into()], false));
+        let here = node.streams("acme/", "", 10, true).await.unwrap();
+        assert_eq!(here, (vec!["acme/1".to_string()], false));
+    }
+
+    fn change(add: &[&str]) -> Frame {
+        let c = SubscribeMany {
+            add: add.iter().map(|s| s.to_string()).collect(),
+            remove: vec![],
+        };
+        Frame::new(
+            Kind::SubscribeMany,
+            7,
+            serde_json::to_vec(&c).unwrap().into(),
+        )
+    }
+
+    async fn next(rx: &mut mpsc::Receiver<Frame>) -> Frame {
+        let f = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+        f.expect("a frame within 10 s").expect("the feed's frames")
+    }
+
+    /// Why: the members of a feed of several streams another node carries go to one relay
+    /// (`Ext::relay_many`), opened once for the feed, not once a change; a change of carried
+    /// members alone is the relay's to answer, one with a member here is answered here too;
+    /// and a relay that ends its part ends the feed, saying why.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_feed_s_carried_members_go_to_one_relay_which_can_end_it() {
+        let d = tempfile::tempdir().unwrap();
+        let node = Node::open(config(d.path())).await.unwrap();
+        let x = Fake {
+            carried: vec!["far/1".into(), "far/2".into()],
+            ..Default::default()
+        }
+        .attach(&node);
+        let (tx, mut rx) = mpsc::channel(64);
+        let (changes, changes_rx) = mpsc::channel(16);
+        let feed = tokio::spawn(node.clone().many_feed(
+            change(&["far/1"]),
+            Ident::Client,
+            tx.into(),
+            changes_rx,
+        ));
+        changes.send(change(&["far/2", "near"])).await.unwrap();
+        let f = next(&mut rx).await;
+        assert_eq!(f.kind, Kind::ControlResp, "{:?}", f.body);
+        let done: FeedChanged = serde_json::from_slice(&f.body).unwrap();
+        assert_eq!(done.added, ["near"], "the member here, answered here");
+        let until = crate::clock::now() + Duration::from_secs(10);
+        while x.relays.lock().iter().map(Vec::len).sum::<usize>() < 2 {
+            assert!(crate::clock::now() < until, "{:?}", x.relays.lock());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let relays = x.relays.lock().clone();
+        let added: Vec<Vec<String>> = relays[0].iter().map(|c| c.add.clone()).collect();
+        assert_eq!(
+            (relays.len(), added),
+            (1, vec![vec!["far/1".to_string()], vec!["far/2".into()]])
+        );
+        drop(changes);
+        feed.await.unwrap();
+        // a relay that ends its part: the feed ends, saying why
+        let x2 = tempfile::tempdir().unwrap();
+        let node = Node::open(config(x2.path())).await.unwrap();
+        let _x = Fake {
+            carried: vec!["far/1".into()],
+            relay_ends: Some("its node went".into()),
+            ..Default::default()
+        }
+        .attach(&node);
+        let (tx, mut rx) = mpsc::channel(64);
+        let (_changes, changes_rx) = mpsc::channel(16);
+        let feed = tokio::spawn(node.clone().many_feed(
+            change(&["far/1"]),
+            Ident::Client,
+            tx.into(),
+            changes_rx,
+        ));
+        let f = next(&mut rx).await;
+        assert_eq!((f.kind, &f.body[..]), (Kind::Error, &b"its node went"[..]));
+        tokio::time::timeout(Duration::from_secs(10), feed)
+            .await
+            .expect("the feed ended")
+            .unwrap();
+    }
+
+    /// Why: a peer presents the peer token, or the node's own where none is set; the fence a
+    /// cluster sets stops the node's writes until it restarts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_s_peer_token_and_its_fence() {
+        let d = tempfile::tempdir().unwrap();
+        let node = Node::open(config(d.path())).await.unwrap();
+        assert_eq!(node.peer_token(), "peers");
+        assert!(!node.is_fatal());
+        node.fence().store(true, Ordering::Release);
+        assert!(node.is_fatal());
+        drop(node);
+        let d = tempfile::tempdir().unwrap();
+        let mut c = config(d.path());
+        c.peer_token = None;
+        assert_eq!(Node::open(c).await.unwrap().peer_token(), "tok");
+    }
+
+    /// Why: the bytes of requests held in memory are counted apart for clients and peers
+    /// (`admitted_bytes`), from when a frame's length is read until it is answered: a frame
+    /// whose body is on its way holds its room.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_bytes_a_frame_on_its_way_holds_are_counted_by_whose_it_is() {
+        use tokio::io::AsyncWriteExt;
+        let d = tempfile::tempdir().unwrap();
+        let node = Node::open(config(d.path())).await.unwrap();
+        let mut held = vec![];
+        for (token, node_id, len) in [("tok", None, 1_000u32), ("peers", Some(1), 2_000)] {
+            let (client, server) = tokio::io::duplex(1 << 20);
+            let (sr, sw) = tokio::io::split(server);
+            tokio::spawn(node.clone().serve_conn(Box::new(sr), Box::new(sw)));
+            let (mut cr, mut cw) = tokio::io::split(client);
+            let hello = Hello {
+                token: token.into(),
+                node_id,
+                incarnation: node_id.map(|_| 7),
+                protocol: None,
+            };
+            let mut out = BytesMut::new();
+            Frame::new(Kind::Hello, 1, serde_json::to_vec(&hello).unwrap().into())
+                .encode_into(&mut out);
+            cw.write_all(&out).await.unwrap();
+            let mut buf = BytesMut::new();
+            crate::rpc::read_frame(&mut cr, &mut buf).await.unwrap();
+            // a frame's length, and a little of its body
+            cw.write_all(&len.to_le_bytes()).await.unwrap();
+            cw.write_all(&[0; 10]).await.unwrap();
+            held.push((cr, cw));
+        }
+        let until = crate::clock::now() + Duration::from_secs(10);
+        while node.admitted_bytes() != (1_004, 2_004) && crate::clock::now() < until {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(node.admitted_bytes(), (1_004, 2_004));
+    }
+}
+
+
+#[cfg(test)]
+mod props_inflight {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn zeros(writer: &str, raw: usize) -> Bytes {
         let log = LogId {
             stream: "s".into(),
             writer: writer.into(),
             epoch: 1,
         };
-        let events: Vec<(u64, &[u8], &[u8])> = keys
-            .iter()
-            .map(|k| (0, std::slice::from_ref(k), &b"payload"[..]))
-            .collect();
-        Batch::encode_keyed(&log, seq, &events).unwrap()
-    }
-
-    fn hash(k: u8) -> u64 {
-        dedup::digest(dedup::stream_seed("s"), &[k])
-    }
-
-    /// The stream's keys, as many times as it holds each.
-    fn held(node: &Node) -> Vec<u8> {
-        let (bs, _) = node
-            .store
-            .read_cursor("s", &Cursor::new(), 1 << 20)
-            .unwrap();
-        let mut keys: Vec<u8> = (bs.iter())
-            .flat_map(|b| {
-                let b = Batch::parse(b.clone()).unwrap();
-                b.keys().flatten().map(|k| k[0]).collect::<Vec<_>>()
-            })
-            .collect();
-        keys.sort();
-        keys
-    }
-
-    async fn shadow(node: &Arc<Node>, keys: &[u8]) -> Result<Vec<u64>> {
-        let hs: Vec<u64> = keys.iter().map(|&k| hash(k)).collect();
-        let f = Frame::new(Kind::Shadow, 7, encode_shadow("s", &hs));
-        let answer = node.handle(f, Ident::Client).await?;
-        anyhow::ensure!(
-            (answer.kind, answer.req_id) == (Kind::Want, 7),
-            "{answer:?}"
-        );
-        decode_want(&answer.body)
+        Batch::encode_compressed(&log, 0, &[(0, b"", &vec![0; raw][..])]).unwrap()
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(12))]
-
-        /// Why: a standby sends only its events' hashes, and its payload only of what the node
-        /// wants (`ab_dedup`): the want must name exactly what no feed's copy holds, or an
-        /// event only the standby saw is lost (`Union`), or one both saw is stored twice
-        /// (`Once`). A shadow claims nothing in the index (`ShadowNoIndex`): an event the
-        /// standby named, written later by the active feed, is stored, not dropped as a
-        /// duplicate of a hash. Filled as wanted, the stream holds every event either feed saw,
-        /// once each.
+        /// Why: a client's compressed batches are decompressed before they are acknowledged
+        /// (`client_refuses`), so its append is charged their raw lengths, in one batch or a
+        /// frame of them; a peer's are not decompressed, and nothing else is charged.
         #[test]
-        fn a_standby_s_shadows_want_what_no_copy_holds_and_the_stream_holds_each_event_once(
-            a in prop::collection::btree_set(0u8..8, 0..6),
-            b in prop::collection::btree_set(0u8..8, 1..6),
-            late in prop::collection::btree_set(0u8..8, 0..3),
+        fn a_client_s_append_is_charged_its_compressed_batches_raw_lengths(
+            raws in prop::collection::vec((0usize..5000, any::<bool>()), 1..4),
+            peer in any::<bool>(),
         ) {
-            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-            rt.block_on(async {
-                let d = tempfile::tempdir().unwrap();
-                let node = Node::open(config(d.path(), true)).await.unwrap();
-                let a: Vec<u8> = a.into_iter().collect();
-                let b: Vec<u8> = b.into_iter().collect();
-                if !a.is_empty() {
-                    prop_assert!(node.append(1, batch("a", 0, &a)).await.is_success());
-                }
-                // (a client names an event as the index does: `dedup_digest` of its key)
-                for &k in &b {
-                    prop_assert_eq!(dedup_digest("s", &[k]), hash(k));
-                }
-                let want = shadow(&node, &b).await.unwrap();
-                let missed: Vec<u64> = b.iter().filter(|k| !a.contains(k)).map(|&k| hash(k)).collect();
-                prop_assert_eq!(&want, &missed);
-                // the active feed writes some of the standby's events after its shadow
-                let late: Vec<u8> = late.into_iter().filter(|k| !a.contains(k)).collect();
-                if !late.is_empty() {
-                    // (its next sequence: a cursor reads a writer's log without gaps)
-                    let seq = a.len() as u64;
-                    prop_assert!(node.append(1, batch("a", seq, &late)).await.is_success());
-                }
-                // the standby fills what was wanted: an ordinary append (`FillChecked`)
-                let fill: Vec<u8> = b.iter().copied().filter(|&k| want.contains(&hash(k))).collect();
-                if !fill.is_empty() {
-                    prop_assert!(node.append(1, batch("b", 0, &fill)).await.is_success());
-                }
-                let mut every: Vec<u8> = a.iter().chain(&b).chain(&late).copied().collect();
-                every.sort();
-                every.dedup();
-                prop_assert_eq!(held(&node), every);
-                // and a shadow of all of it now wants nothing
-                prop_assert_eq!(shadow(&node, &b).await.unwrap(), Vec::<u64>::new());
-                Ok(())
-            })?;
+            let batches: Vec<Bytes> = (raws.iter().enumerate())
+                .map(|(i, &(raw, z))| match z {
+                    true => zeros(&format!("w{i}"), raw),
+                    false => batch("s", &format!("w{i}"), 0, raw.max(1)),
+                })
+                .collect();
+            let ident = if peer { Ident::Peer(1, 0) } else { Ident::Client };
+            let raw = |n: usize| if peer { 0 } else { n };
+            let all: usize = raws.iter().filter(|r| r.1).map(|r| r.0).sum();
+            let one = Frame::new(Kind::Append, 1, encode_append(1, &batches[0]));
+            prop_assert_eq!(decompressed_bytes(&one, ident), raw(if raws[0].1 { raws[0].0 } else { 0 }));
+            let appends: Vec<Bytes> = batches.iter().map(|b| encode_append(1, b)).collect();
+            let many = Frame::new(Kind::AppendMany, 1, encode_append_many(&appends));
+            prop_assert_eq!(decompressed_bytes(&many, ident), raw(all));
+            let other = Frame::new(Kind::Replicate, 1, encode_replicate(1, &batches[0]));
+            prop_assert_eq!(decompressed_bytes(&other, ident), 0);
         }
     }
 
-    /// Why: a shadow is answered after the active feed's copies had time to arrive: a second
-    /// by default, as an operator who leaves it unset expects, from a config written by `init`
-    /// or read from a file.
-    #[test]
-    fn a_shadow_waits_a_second_by_default() {
-        let d = tempfile::tempdir().unwrap();
-        let c = NodeConfig::single(0, "a", d.path().into(), "t".into());
-        assert_eq!(c.shadow_wait_ms, 1000);
-        let json =
-            r#"{"id":0,"domain":"a","data_dir":"/x","token":"t","listen_tcp":null,"peers":[]}"#;
-        assert_eq!(
-            serde_json::from_str::<NodeConfig>(json)
-                .unwrap()
-                .shadow_wait_ms,
-            1000
-        );
+    fn batch(stream: &str, writer: &str, seq: u64, size: usize) -> Bytes {
+        let log = LogId {
+            stream: stream.into(),
+            writer: writer.into(),
+            epoch: 1,
+        };
+        Batch::encode(&log, seq, &[(seq, &vec![1; size][..])]).unwrap()
     }
 
-    /// Why: a node with dedup off holds no index to match a hash against, and every shadow
-    /// would be wanted in full: its standby is told to send its events in full instead.
+    /// Why: as `props_memory::compressed_appends_in_flight_are_charged_their_raw_length`
+    /// (fiber-cluster) over TCP, on one connection: while its fsync waits, a client's
+    /// compressed append holds its frame and what its block decompresses to, and gives it all
+    /// back once answered.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_node_without_dedup_refuses_a_shadow() {
+    async fn a_compressed_append_holds_its_frame_and_its_raw_length_until_answered() {
         let d = tempfile::tempdir().unwrap();
-        let node = Node::open(config(d.path(), false)).await.unwrap();
-        let e = shadow(&node, &[1]).await.unwrap_err().to_string();
-        assert!(e.contains("dedup"), "{e}");
+        let mut c = NodeConfig::single(0, "a", d.path().into(), "tok".into());
+        (c.segment_size, c.inflight_bytes) = (4 << 20, 8 << 20);
+        let hold = Arc::new(std::sync::Mutex::new(()));
+        c.storage_failpoints.hold_data_sync = Some(hold.clone());
+        let node = Node::open(c).await.unwrap();
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let (sr, sw) = tokio::io::split(server);
+        tokio::spawn(node.clone().serve_conn(Box::new(sr), Box::new(sw)));
+        let (mut cr, mut cw) = tokio::io::split(client);
+        let mut send = async |f: Frame| {
+            let mut out = BytesMut::new();
+            f.encode_into(&mut out);
+            tokio::io::AsyncWriteExt::write_all(&mut cw, &out)
+                .await
+                .unwrap();
+        };
+        let hello = Hello {
+            token: "tok".into(),
+            node_id: None,
+            incarnation: None,
+            protocol: None,
+        };
+        let hello = serde_json::to_vec(&hello).unwrap().into();
+        send(Frame::new(Kind::Hello, 1, hello)).await;
+        let mut buf = BytesMut::new();
+        crate::rpc::read_frame(&mut cr, &mut buf).await.unwrap();
+        // (a batch that is not compressed holds its frame alone, and is answered)
+        send(Frame::new(
+            Kind::Append,
+            2,
+            encode_append(1, &batch("s", "v", 0, 64)),
+        ))
+        .await;
+        let f = crate::rpc::read_frame(&mut cr, &mut buf)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(Ack::decode(f.body).unwrap().is_success());
+        // (the syncs held on a thread of their own until the test lets go)
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let (held, holding) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _g = hold.lock().unwrap();
+            held.send(()).unwrap();
+            let _ = gone.recv();
+        });
+        holding.recv().unwrap();
+        let raw = 1 << 20;
+        let body = encode_append(1, &zeros("w", raw));
+        let want = 13 + body.len() + raw;
+        send(Frame::new(Kind::Append, 3, body)).await;
+        let until = |want: (usize, usize)| {
+            let node = node.clone();
+            tokio::time::timeout(Duration::from_secs(10), async move {
+                while node.admitted_bytes() != want {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+        let _ = until((want, 0)).await;
+        assert_eq!(node.admitted_bytes(), (want, 0));
+        go.send(()).unwrap();
+        holder.join().unwrap();
+        let f = crate::rpc::read_frame(&mut cr, &mut buf)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(Ack::decode(f.body).unwrap().is_success());
+        let _ = until((0, 0)).await;
+        assert_eq!(node.admitted_bytes(), (0, 0), "all of it is given back");
     }
 }

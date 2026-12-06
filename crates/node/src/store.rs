@@ -23,7 +23,7 @@
 //! absorbed segments' indexes on a copy of their metadata, without the store's lock, which
 //! every append takes.
 //!
-//! ponytail: other old lookups (a late retry's `reserve`, `has`/`get`, repair's `log_batches`,
+//! Limitation: other old lookups (a late retry's `reserve`, `has`/`get`, repair's `log_batches`,
 //! retention, `tail`'s chunk of at most 1024 entries) read under the lock: each reads a few
 //! segments' runs; waking a dormant stream reads its summary under it. Move them onto a view too
 //! if they measurably stall appends.
@@ -35,9 +35,12 @@ use crate::proto::{
 use crate::smallmap::SmallMap;
 use crate::summary::{Checkpoint, Db, LogSum, StreamSum, encode_checkpoint};
 use anyhow::Context;
+#[cfg(all(test, shuttle))]
+use model_shuttle::sync::Mutex;
+#[cfg(not(all(test, shuttle)))]
 use parking_lot::Mutex;
-use precog_storage::record::Meta;
-use precog_storage::{Lsn, Reader};
+use fiber_storage::record::Meta;
+use fiber_storage::{Lsn, Reader};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -101,7 +104,7 @@ struct Log {
     /// The ranges of sequences it forgot below `trimmed`, ascending and apart (empty: all of
     /// `0..trimmed`): what `reserve` refuses and a cursor passes over. A batch held or never
     /// held between them is not forgotten: one that landed late (a repair, a retry) is read,
-    /// and one that never came is taken (spec/store/LogFloor.tla, NeverHeldNotGone). In its
+    /// and one that never came is taken (the LogFloor model in crates/models/src/store.rs, NeverHeldNotGone). In its
     /// stream's summary (version 6).
     gone: Vec<(u64, u64)>,
     /// Every sequence below this is durable here or gone (kept as batches arrive, so
@@ -112,15 +115,15 @@ struct Log {
     /// Some of its batches are later in this node's order than ones after them in sequence
     /// (copied forward, or landed late: a repair, a recovered log holding either).
     ooo: bool,
-    /// The log to this sequence is in the object store, in the object named for it
-    /// (`Store::set_packed`, spec/packs/Packs.tla; 0: not packed). In the stream's summary
-    /// with what retention forgot, so a restart finds both or neither.
-    packed: u64,
     /// The highest LSN of a record of it (0: not known, a log that left RAM in order or
     /// before summaries kept it): what a delete of it dooms, wherever its trimmed records lie
     /// (`Inner::set_floor`). Its summary keeps it for a log out of order (`LogSum::top`), and
     /// any record indexed since is later than every one before.
     top: Lsn,
+    /// At least the append time (ms) of each batch it holds (0: none): a seek to a later time
+    /// has nothing to find in it (`Store::cursor_at`). In its stream's summary
+    /// (`LogSum::newest`).
+    newest: u64,
     /// When it last had news (`Inner::stamp`; 0: none since it came to RAM).
     stamp: u64,
 }
@@ -185,10 +188,10 @@ impl Log {
         }
     }
 
-    /// No batch in RAM, no range in a sealed segment, nothing packed: its frontier is all there
-    /// is of it, and it may retire.
+    /// No batch in RAM, no range in a sealed segment: its frontier is all there is of it, and
+    /// it may retire.
     fn holds_nothing(&self) -> bool {
-        self.batches.is_empty() && self.cold.is_empty() && self.packed == 0
+        self.batches.is_empty() && self.cold.is_empty()
     }
 
     /// Drops its range at `i` and, with its last one, their room: a log that holds nothing in
@@ -272,6 +275,12 @@ impl std::hash::Hasher for IdHash {
 #[derive(Default)]
 struct Inner {
     logs: Logs,
+    /// Owned streams' checkpoints (F1-4, `owned::Copy::ckpt`; `Store::keep`, `Store::pin`):
+    /// retention, its own (`trim_stream`) and the node's cut (`cut`), keeps each one's log from
+    /// the batch that holds it (model rule `keep_checkpoint`). Under this lock, which those
+    /// trims hold as they trim: a pin and the check that the node holds it are one step with
+    /// respect to them (rule `ckpt_held`).
+    keep: HashMap<String, u64>,
     /// While a restart replays its log (the batches in RAM at its checkpoint, then those logged
     /// after it): the logs whose trim waits for them to find the lowest batch each holds
     /// (`Inner::below_held`).
@@ -302,7 +311,7 @@ struct Inner {
     floor: Lsn,
     /// Second copies of a batch logged twice (a repair raced a replicate), and absorbed batches
     /// a replacement took the place of: never served. Shared with the copies `view` and
-    /// `asleep` take, written through `Arc::make_mut` (#433: a copy each took a page of a
+    /// `asleep` take, written through `Arc::make_mut` (a copy each took a page of a
     /// peer's inventory past its peers' deadlines).
     dead: Arc<BTreeSet<Lsn>>,
     /// LSNs past `contiguous` of batches replaced or forgotten in RAM: durable, so
@@ -335,14 +344,14 @@ struct Inner {
     load_ns: u64,
     evictions: u64,
     /// What deletes doom (docs/ARCHITECTURE.md, "Deletes followed to every copy";
-    /// spec/deletes/Followed.tla): the log up to each LSN holds bytes of a stream deleted at
+    /// the Followed model in crates/models/src/deletes.rs): the log up to each LSN holds bytes of a stream deleted at
     /// that time (ms), which the cleaner rewrites within the bound (`Node::retain_segments`).
     /// A staircase: the LSNs rise and the times with them (`Inner::doom`). In the checkpoint
     /// (Persist): a restart finds the floor in the summary and applies nothing again.
     doomed: BTreeMap<Lsn, u64>,
     /// When the oldest delete was made since the spares and the active segment's tail were
     /// last scrubbed (ms): a file that was a segment holds what it held, a deleted stream's
-    /// bytes among them, until a roll writes over it (`Log::scrub`; Followed.tla, Residue).
+    /// bytes among them, until a roll writes over it (`Log::scrub`; the Followed model, Residue).
     /// Not trimmed with the steps: only a scrub ends it. In the checkpoint.
     residue: Option<u64>,
     /// The last stamp a log's news took (`Inner::stamp`).
@@ -353,7 +362,7 @@ struct Inner {
 /// stream, with the count of its feeds: a feed parked on an idle stream costs this entry and
 /// nothing per append. Under a lock of its own (`Store::watchers`): a feed registers and ends
 /// without the store's, and whatever makes a stream readable wakes it under the store's lock,
-/// after the change (spec/livefeed/CursorFeed.tla, ArmFirst and WakeOnReadable: a feed armed
+/// after the change (the CursorFeed model in crates/models/src/livefeed.rs, ArmFirst and WakeOnReadable: a feed armed
 /// before its read, which takes the store's lock, is woken by any change after that read).
 type Watchers = HashMap<String, Watched>;
 
@@ -377,7 +386,7 @@ impl Watched {
     }
 }
 
-/// The wake-up of a feed of several streams (#273, `MultiFeed` in `crates/models`): the members
+/// The wake-up of a feed of several streams (`MultiFeed` in `crates/models`): the members
 /// that may have something to read since the feed last took them, and one wake-up. A member is
 /// marked when anything would wake a feed of it alone, and when it joins (`MultiFeed`'s
 /// `wake_on_add`). The mark is kept until the feed takes it, and the wake-up is a permit
@@ -440,7 +449,7 @@ struct StreamLog {
     /// When it was last used (`Inner::now`); 0 if only retention or repair woke it.
     used: u64,
     /// When its last delete was made (ms; 0: none since it came to RAM): a batch of a log it
-    /// deleted that is durable later is doomed from then (Followed.tla, LateDeleteTime).
+    /// deleted that is durable later is doomed from then (the Followed model, LateDeleteTime).
     deleted_at: u64,
     /// Per writer looked up since it woke, the newest epoch it holds a durable batch of
     /// (`Inner::newest`).
@@ -547,7 +556,7 @@ pub fn floors_in(b: &Batch) -> Vec<(String, u64, u64)> {
             let ok =
                 !name.is_empty() && name.len() <= crate::proto::MAX_NAME && !name.starts_with("__");
             // (no later than this node's clock: one ahead where the delete was made would
-            // postpone its rewrite here; Followed.tla, Clamp)
+            // postpone its rewrite here; the Followed model, Clamp)
             let at = match e.event_time_us / 1000 {
                 0 => now_ms(),
                 at => at.min(now_ms()),
@@ -576,18 +585,18 @@ pub enum Reserve {
 
 /// A reader's position in a stream, valid on every node: per writer log, the next sequence to
 /// read. A log missing from it is read from its start, or not at all under a fold (`position`).
-pub use precog_wire::cursor::{
+pub use fiber_wire::cursor::{
     Cursor, Ends, FOLDED, cursor_from_wire, cursor_to_wire, now_ms, position,
 };
 
-type Res<T> = precog_storage::Result<T>;
+type Res<T> = fiber_storage::Result<T>;
 
 /// Batches a pass moves out of RAM in one hold of the store's lock (`Store::absorb`); a few
 /// in tests, so that every test that absorbs does it in slices.
 const ABSORB_SLICE: usize = if cfg!(test) { 3 } else { 4096 };
 
 /// The log's records in the sealed segment at `base` (two index reads; no lock of the store's).
-fn read_run(r: &Reader, id: &LogId, base: Lsn) -> Res<Vec<precog_storage::Entry>> {
+fn read_run(r: &Reader, id: &LogId, base: Lsn) -> Res<Vec<fiber_storage::Entry>> {
     read_run_from(r, id, base, 0)
 }
 
@@ -597,7 +606,7 @@ fn read_run_from(
     id: &LogId,
     base: Lsn,
     from_seq: u64,
-) -> Res<Vec<precog_storage::Entry>> {
+) -> Res<Vec<fiber_storage::Entry>> {
     // a replacement is logged under the log's replacing key (its own run)
     let mut v = r.by_key_from(base, &encode_log_key(id), from_seq)?;
     v.extend(r.by_key_from(base, &encode_replacing_key(id), from_seq)?);
@@ -614,7 +623,7 @@ const BOOTS: usize = 64;
 /// given its `boots` (oldest first; the last is this one): no later than where the log ended at
 /// the open of any boot after `theirs` (a crash may have lost an unsynced tail, and other
 /// records were logged at those LSNs since); from the start for a boot it no longer knows
-/// (spec/mesh/Inventory.tla: one boot back is not enough, `MC_inventory_lastboot`).
+/// (the Inventory model in crates/models/src/mesh_a.rs: one boot back is not enough, `MC_inventory_lastboot`).
 pub fn rejoin(from: Lsn, theirs: u64, boots: &[(u64, Lsn)]) -> Lsn {
     match boots.iter().rposition(|b| b.0 == theirs) {
         Some(i) => boots[i + 1..].iter().fold(from, |m, b| m.min(b.1)),
@@ -624,7 +633,7 @@ pub fn rejoin(from: Lsn, theirs: u64, boots: &[(u64, Lsn)]) -> Lsn {
 
 /// While the log is replayed (`Store::replay`, a local of it): the absorbed segments' runs a
 /// batch that is not clear of its log was checked against (`Inner::replay_overlap`), by (log,
-/// base); `Inner::absorb` evicts a run whose segment it adds to. ponytail: holds every run the
+/// base); `Inner::absorb` evicts a run whose segment it adds to. Limitation: holds every run the
 /// replay's overlaps read, at most the index entries of the originals of the pass that died
 /// (docs/MEMORY.md); one run a log if that grows.
 type Ran = HashMap<(u32, Lsn), BTreeMap<u64, Entry>>;
@@ -658,8 +667,8 @@ fn clear_of(runs: &[(u64, u64)], lo: u64, hi: u64) -> bool {
     runs.get(i).is_none_or(|r| r.0 >= hi)
 }
 
-fn corrupt(e: String) -> precog_storage::Error {
-    precog_storage::Error::Corrupt(e)
+fn corrupt(e: String) -> fiber_storage::Error {
+    fiber_storage::Error::Corrupt(e)
 }
 
 /// Takes the stream's totals of the segment at `base` (it went), and their room once most of
@@ -699,7 +708,7 @@ fn retained(s: &StreamSum, floor: Lsn) -> u64 {
 /// Whether every batch a stream out of RAM retains is older than `age` at `now_ms`, by its
 /// summary: each absorbed segment's newest append time of the stream (at least that of
 /// what it still retains there). What its own retention would take whole when the stream
-/// is next loaded (`trim_stream`, `node::trim_arenas`), known without loading it.
+/// is next loaded (`trim_stream`, `node::extents::trim_arenas`), known without loading it.
 fn expired(s: &StreamSum, floor: Lsn, age: Option<u64>, now_ms: u64) -> bool {
     let kept = s
         .cold
@@ -720,12 +729,10 @@ fn unsure(s: &StreamSum, bases: &[Lsn]) -> bool {
         .any(|l| unsure_ranges(&l.cold, bases, |_| false))
 }
 
-/// `unsure` of a log in RAM, whose batches in RAM (and packs) are outside the segments too:
-/// only such a log's run there is read (spec/store/LogFloor.tla, `RamVacate::Unsure`).
+/// `unsure` of a log in RAM, whose batches in RAM are outside the segments too: only such a
+/// log's run there is read (the LogFloor model in crates/models/src/store.rs, `RamVacate::Unsure`).
 fn unsure_log(l: &Log, bases: &[Lsn]) -> bool {
-    unsure_ranges(&l.cold, bases, |hi| {
-        l.packed > 0 || l.batches.range(..hi).next().is_some()
-    })
+    unsure_ranges(&l.cold, bases, |hi| l.batches.range(..hi).next().is_some())
 }
 
 /// Whether a log with these ranges holds a batch outside the segments at `bases` below the end
@@ -766,10 +773,10 @@ fn log_sum(l: &Log) -> LogSum {
         contig: l.contig,
         high: l.high,
         ooo: l.ooo,
-        packed: l.packed,
         gone: l.gone.clone(),
         // (only out of order is it needed: else what the log holds says where it was)
         top: if l.ooo { l.top } else { 0 },
+        newest: l.newest,
     }
 }
 
@@ -810,16 +817,16 @@ fn log_of(stream: &str, l: LogSum) -> Log {
         contig: l.contig,
         high: l.high,
         ooo: l.ooo,
-        packed: l.packed,
         top: l.top,
+        newest: l.newest,
         stamp: 0,
     }
 }
 
 impl Inner {
     /// The newest epoch of `writer` in `stream` (awake) that this node holds a durable batch of,
-    /// in RAM or retired (0: none): an older one takes no new batch here (spec/cursor/
-    /// CursorBound.tla, Fence). Its logs' frontiers and records are on disk, so a restart
+    /// in RAM or retired (0: none): an older one takes no new batch here (the
+    /// CursorBound model, Fence). Its logs' frontiers and records are on disk, so a restart
     /// gives the same; looked up once a wake, then raised by `index`.
     fn newest(&mut self, db: &Db, stream: &str, writer: &str) -> Res<u64> {
         let Some(s) = self.streams.get(stream) else {
@@ -871,8 +878,8 @@ impl Inner {
             contig: 0,
             high: 0,
             ooo: false,
-            packed: 0,
             top: 0,
+            newest: 0,
             stamp: 0,
         });
         self.ix_insert(log.clone(), i);
@@ -972,11 +979,11 @@ impl Inner {
         self.restore(db, log)
     }
 
-    /// A retired log of a stream in RAM back in RAM, from its record (spec/store/Retire.tla,
+    /// A retired log of a stream in RAM back in RAM, from its record (the Retire model in crates/models/src/store.rs,
     /// Answer): one read of it, none for a log in RAM or of a stream that retired none. A
     /// record from before the stream was given up is void (`BySince`): the stream's logs
     /// begin again then. The record stays: the summary omits the log until it changes.
-    /// ponytail: a read for each lookup of a log the stream never had, once it retired one (a
+    /// Limitation: a read for each lookup of a log the stream never had, once it retired one (a
     /// new writer's first batch, repair asking of a log it brings); a filter of the stream's
     /// retired keys if those reads show in a profile.
     fn restore(&mut self, db: &Db, log: &LogId) -> Res<()> {
@@ -999,14 +1006,14 @@ impl Inner {
                 .expect("awake")
                 .logs
                 .insert(ix);
-            // (a feed dropped it when it retired: it may be back to take a pack, `set_packed`)
+            // (a feed dropped it when it retired)
             self.stamp(ix);
         }
         Ok(())
     }
 
     /// The logs a checkpoint retired leave RAM, each that is still as it was then
-    /// (spec/store/Retire.tla, Commit with `Unchanged`): one that took a batch since is in
+    /// (the Retire model in crates/models/src/store.rs, Commit with `Unchanged`): one that took a batch since is in
     /// neither the summary written nor its record, and stays.
     fn retire(&mut self, out: &[(LogId, LogSum, Lsn)]) {
         // (a log is out of RAM only by `evict`, which waits for the checkpoint, or by this)
@@ -1031,7 +1038,7 @@ impl Inner {
     }
 
     /// A batch in RAM at the checkpoint, back in RAM (it is counted in the summaries already).
-    fn put_back(&mut self, db: &Db, r: &Reader, e: &precog_storage::Entry) -> Res<()> {
+    fn put_back(&mut self, db: &Db, r: &Reader, e: &fiber_storage::Entry) -> Res<()> {
         let (log, _) = decode_record_key(&e.meta.key).map_err(|x| corrupt(x.to_string()))?;
         self.wake_log(db, r, &log, false)?;
         let ix = self.intern(&log);
@@ -1047,6 +1054,7 @@ impl Inner {
         };
         l.batches.insert(first, new);
         l.top = l.top.max(e.lsn);
+        l.newest = l.newest.max(e.meta.time_ms);
         // a segment dropped since may have trimmed the log up to it
         let at_contig = first == l.contiguous();
         self.order.insert(e.lsn, (ix, new.len, first));
@@ -1196,7 +1204,7 @@ impl Inner {
     }
 
     /// Of `run` (log `ix`'s records in an absorbed segment, `read_run`), what the log retains.
-    fn kept(&self, ix: u32, run: Vec<precog_storage::Entry>) -> Vec<Rec> {
+    fn kept(&self, ix: u32, run: Vec<fiber_storage::Entry>) -> Vec<Rec> {
         let (epoch, floors) = (self.logs[ix as usize].id.epoch, self.stream_of(ix).floors());
         run.into_iter()
             // (an absorb under way: the rest of its segment is in RAM yet)
@@ -1309,7 +1317,7 @@ impl Inner {
 
     /// `overlap`, in a replay: the runs it reads stay in `ran` while it lasts. A pass
     /// logs its copies together, each a duplicate of its original until the pass drops it, so
-    /// a replay of them reads the original's run once, not once a copy (issue #83, part 2).
+    /// a replay of them reads the original's run once, not once a copy (an earlier change, part 2).
     fn replay_overlap(
         &self,
         ran: &mut Ran,
@@ -1402,6 +1410,7 @@ impl Inner {
         self.bytes += e.len as u64;
         let l = &mut self.logs[ix as usize];
         l.top = l.top.max(lsn);
+        l.newest = l.newest.max(time_ms);
         l.ooo |= first < l.high;
         // or its durable predecessor is later in the log: marked durable first (any earlier
         // batch later in the log than this one is later than that one, or the flag is up
@@ -1508,9 +1517,9 @@ impl Inner {
     /// segment): what `reserve` refuses from now on (`Log::forget`). Below the lowest batch the
     /// log holds (none: its floor), it forgot all below its floor: a gap there that it never
     /// held, no peer is bound to hold any longer than this node held what lies around it, and
-    /// a cursor stopped at it would stop for good (spec/store/LogFloor.tla, Retire). A deleted
+    /// a cursor stopped at it would stop for good (the LogFloor model in crates/models/src/store.rs, Retire). A deleted
     /// log forgets all below: nothing of it is missing, so repair asks for none.
-    /// ponytail: a lookup of the log's lowest batch per trim of a log with ranges apart.
+    /// Limitation: a lookup of the log's lowest batch per trim of a log with ranges apart.
     fn trim_log(&mut self, r: &Reader, ix: u32, lo: u64, end: u64) {
         self.stream_mut(ix).dirty = true;
         let lo = if self.deleted(ix) { 0 } else { lo };
@@ -1581,7 +1590,7 @@ impl Inner {
             if s.order.remove(&e.lsn).is_some() {
                 s.bytes -= e.len as u64;
             }
-            // ponytail: one stays behind per replacement below `contiguous` (rare: a reused
+            // Limitation: one stays behind per replacement below `contiguous` (rare: a reused
             // identity)
             self.superseded.insert(e.lsn);
         } else {
@@ -1600,7 +1609,7 @@ impl Inner {
             // a cursor read serves what is below `contiguous`: a batch is readable when the
             // point passes it, which may be when another stream's batch before it becomes
             // durable. So its stream's feeds are woken here, not where it became durable
-            // (spec/livefeed/CursorFeed.tla, WakeOnReadable).
+            // (the CursorFeed model in crates/models/src/livefeed.rs, WakeOnReadable).
             match self.order.get(&self.contiguous) {
                 Some(&(ix, ..)) if !w.is_empty() => {
                     let stream = &self.logs[ix as usize].id.stream;
@@ -1702,6 +1711,11 @@ impl Inner {
     /// than go.
     fn doom(&mut self, hi: Lsn, at: u64) {
         self.residue = Some(self.residue.map_or(at, |r| r.min(at)));
+        // (below the floor the log is off the disk: a stream deleted again after a pass
+        // removed it dooms nothing there, as no segment is left to clear the step; Held)
+        if hi < self.floor {
+            return;
+        }
         // (the times rise with the LSNs: the first step at or past `hi` is the earliest
         // there, and the steps below it that go are the last ones, so this is O(log n) and
         // what goes, under the store's lock)
@@ -1763,7 +1777,7 @@ impl Inner {
         (!s.logs.iter().any(writing)).then_some((s.order.len() as u64 + cold, s.bytes))
     }
 
-    /// Gives the stream up (spec/mesh/Placement.tla, Release): forgets every batch this node
+    /// Gives the stream up (the Placement model in crates/models/src/mesh_b.rs, Release): forgets every batch this node
     /// holds of it and its writer logs' frontiers with them, as if it had never been handed
     /// any, so it takes them again whole if the stream comes back to it. Its records logged
     /// below `at` (the log's end now) are never served again; its epoch floor stays (a deleted
@@ -1782,8 +1796,7 @@ impl Inner {
         for ix in logs {
             self.forget_log(r, ix);
             let l = &mut self.logs[ix as usize];
-            // (its packs stay in the store: the stream's, for whichever nodes hold it)
-            (l.trimmed, l.contig, l.high, l.ooo, l.packed) = (0, 0, 0, false, 0);
+            (l.trimmed, l.contig, l.high, l.ooo) = (0, 0, 0, false);
             (l.cold, l.gone) = (Vec::new(), Vec::new());
         }
         let s = self.streams.get_mut(stream).unwrap();
@@ -1793,7 +1806,7 @@ impl Inner {
 
     /// A batch of `log` just indexed at `lsn` (it became durable, or a restart replayed it).
     /// One of a deleted log (reserved before its stream's floor arrived) is deleted with it,
-    /// as if it had been durable when the floor came (spec/mesh/Delete.tla, Recheck); its
+    /// as if it had been durable when the floor came (the Delete model in crates/models/src/mesh_a.rs, Recheck); its
     /// record is never served (`run`, `live`, `tail`). So is one older than its stream's own
     /// retention floor (`trim_while`). One of the floors' stream raises the
     /// floors it names, under the lock it was indexed under, so no checkpoint has one without
@@ -1808,7 +1821,7 @@ impl Inner {
     ) {
         // or older than what its stream's own retention already forgot (written before that
         // trim and durable after it, or after it with an older age): gone with them now, as
-        // `kept` would hide it once absorbed (spec/store/Dormant.tla, Mark with
+        // `kept` would hide it once absorbed (the Dormant model in crates/models/src/store.rs, Mark with
         // ForgetBelowFloor)
         let old = self.order.get(&lsn).is_some_and(|&(ix, _, first)| {
             let s = self.stream_of(ix);
@@ -1818,7 +1831,7 @@ impl Inner {
         if deleted {
             // (a batch of a deleted log durable after its delete: doomed from the delete's
             // time, or, the stream out of RAM since, from the oldest delete still doomed;
-            // Followed.tla, LateDeleteTime)
+            // the Followed model, LateDeleteTime)
             let at = (self.streams.get(&log.stream).map(|s| s.deleted_at))
                 .filter(|&t| t > 0)
                 .or(self.doomed.values().next().copied())
@@ -2031,8 +2044,13 @@ impl Inner {
     /// first by `Age`: a batch copied forward keeps its append time, so it still
     /// goes first. Returns how many. Reads one absorbed segment's runs at a time: the one whose
     /// oldest may be the oldest (`ColdStream::min`), as long as it is.
-    /// ponytail: scans the stream's RAM batches per segment visited; keep them by time if a
+    /// Limitation: scans the stream's RAM batches per segment visited; keep them by time if a
     /// stream with a large active segment trims often enough to matter.
+    /// The sequence number retention keeps `stream` from (u64::MAX: anywhere).
+    fn kept_from(&self, stream: &str) -> u64 {
+        self.keep.get(stream).copied().unwrap_or(u64::MAX)
+    }
+
     fn trim_while(
         &mut self,
         r: &Reader,
@@ -2310,7 +2328,7 @@ pub struct Recovery {
     /// The phase the recovery is in: its name, what it counts, and when it began.
     phase: Mutex<Option<(&'static str, &'static str, std::time::Instant)>>,
     /// How far the phase is, and its end (`Log::open` counts its segments here itself).
-    pub steps: Arc<precog_storage::Progress>,
+    pub steps: Arc<fiber_storage::Progress>,
 }
 
 impl Recovery {
@@ -2491,7 +2509,7 @@ pub struct Store {
     /// on disk, encoded.
     writing: Mutex<Vec<u8>>,
     /// Checkpoints taken and not yet written: their streams count as written, so none leaves
-    /// RAM meanwhile (spec/store/Dormant.tla, `MC_dormant_evict_in_flight`).
+    /// RAM meanwhile (the Dormant model in crates/models/src/store.rs, `MC_dormant_evict_in_flight`).
     in_flight: AtomicU64,
     /// Streams with a summary on disk (after the last checkpoint).
     known: AtomicU64,
@@ -2499,8 +2517,6 @@ pub struct Store {
     unlocked_reads: std::sync::atomic::AtomicU64,
     /// The logs stream reads have looked at (`Inner::view`).
     viewed: std::sync::atomic::AtomicU64,
-    /// Woken whenever a batch becomes durable (live subscriptions).
-    pub durable_notify: tokio::sync::Notify,
 }
 
 impl Store {
@@ -2541,7 +2557,6 @@ impl Store {
             known,
             unlocked_reads: Default::default(),
             viewed: Default::default(),
-            durable_notify: tokio::sync::Notify::new(),
         };
         {
             let r = &s.reader;
@@ -2647,7 +2662,7 @@ impl Store {
                     if let Some((s0, x)) = hit {
                         let replacement = replaces && s0 == first && x.count == new.count;
                         // (a replacement of the same bytes is a scrub's restore: it takes the
-                        // place of a copy that no longer reads, Scrub.tla replay_keeps_replacement)
+                        // place of a copy that no longer reads, the Scrub model replay_keeps_replacement)
                         if !replacement && s0 == first && x.crc == new.crc && x.count == new.count {
                             Arc::make_mut(&mut inner.dead).insert(e.lsn); // logged twice (a repair raced a replicate): keep the first
                             continue;
@@ -2700,7 +2715,7 @@ impl Store {
     /// Applies the floors' records the log still holds, again: one this node stored and did
     /// not apply (the stream's summary did not read then; a node of a version before deletes
     /// stores the record as any batch) lies below the checkpoint, where no replay finds it.
-    /// ponytail: a summary read per delete the log retains, at every start; the checkpoint
+    /// Limitation: a summary read per delete the log retains, at every start; the checkpoint
     /// could hold the LSN they are applied up to if starts get slow.
     fn reapply_floors(&self, rec: &Recovery) -> anyhow::Result<()> {
         let mut seen = HashMap::new();
@@ -2730,11 +2745,11 @@ impl Store {
     /// Moves the batches of sealed segments out of RAM once each of them is durable.
     /// A slice at a time, the lock let go after each for as long as the slice held it: an
     /// append takes the lock twice, and whoever waits for it (the runtime's workers) has it
-    /// half the time, not once a slice (issue #60). It runs on a blocking thread.
-    /// ponytail: half the lock's time; less if an absorb's length starts to matter.
+    /// half the time, not once a slice (an earlier change). It runs on a blocking thread.
+    /// Limitation: half the lock's time; less if an absorb's length starts to matter.
     pub fn absorb(&self) {
         // (the index of the segment a roll sealed last is written after it: its batches stay
-        // here till then, or each point lookup in it would scan it, #60; waited for without
+        // here till then, or each point lookup in it would scan it, an earlier change; waited for without
         // the lock, so appends go on)
         self.reader.wait_indexed();
         let mut g = self.inner.lock();
@@ -2742,7 +2757,14 @@ impl Store {
         let mut t = crate::clock::now();
         while !g.absorb(&self.reader, upto, ABSORB_SLICE, &mut Ran::new()) {
             let held = crate::clock::elapsed(t);
+            #[cfg(not(all(test, shuttle)))]
             parking_lot::MutexGuard::unlocked(&mut g, || std::thread::sleep(held));
+            #[cfg(all(test, shuttle))]
+            {
+                drop(g);
+                std::thread::sleep(held);
+                g = self.inner.lock();
+            }
             t = crate::clock::now();
         }
     }
@@ -2783,8 +2805,8 @@ impl Store {
     }
 
     /// `reserve` for a batch of a client or a peer's replication, not repair's: a batch new
-    /// here of an epoch below the newest its writer has here is refused (spec/cursor/
-    /// CursorBound.tla, Fence): a reader may have read that epoch to its end and folded it.
+    /// here of an epoch below the newest its writer has here is refused (the
+    /// CursorBound model, Fence): a reader may have read that epoch to its end and folded it.
     pub fn reserve_fenced(&self, b: &Batch) -> Reserve {
         self.reserve_as(b, true)
     }
@@ -2797,11 +2819,11 @@ impl Store {
         }
         let first = b.id.first_seq;
         let end = b.end_seq();
-        // of a deleted log (spec/mesh/Delete.tla, Refuse)
+        // of a deleted log (the Delete model in crates/models/src/mesh_a.rs, Refuse)
         if b.id.log.epoch < inner.epoch_floor(&b.id.log.stream) {
             return Reserve::Expired;
         }
-        // of an epoch below its writer's newest here, new or held (spec/cursor/CursorBound.tla,
+        // of an epoch below its writer's newest here, new or held (the CursorBound model in crates/models/src/cursor.rs,
         // Fence and NoFencedCopy: a retry of one held is no copy either). Not the node's own
         // streams (`__`): no reader folds them, and a clock stepped back gives a restarted
         // node's own writer an older epoch than the last
@@ -2821,7 +2843,7 @@ impl Store {
         // there. A stream trims oldest first by append time, so a batch that arrived after a
         // later sequence of its log (a late one, a repair's) can outlive it, below the floor
         // its trim raised: its retry is a duplicate of what is stored, not expired. One the
-        // log never held between what it forgot is taken (spec/store/LogFloor.tla, Refused).
+        // log never held between what it forgot is taken (the LogFloor model in crates/models/src/store.rs, Refused).
         let below = inner.went(&self.reader, &b.id.log, first, end);
         let ix = inner.intern(&b.id.log);
         match inner.overlap(&self.reader, ix, first, end) {
@@ -2883,14 +2905,12 @@ impl Store {
         inner.index(&self.reader, lsn, ix, first, e, time);
         inner.settle(&self.db, &self.reader, &id.log, lsn, || Some(b.clone()));
         inner.advance_contiguous(&self.watchers);
-        drop(g);
-        self.durable_notify.notify_waiters();
     }
 
     /// The append time the log gave the record at `lsn`: what retention by age, a seek by time
     /// and the stream's trim order go by, the same in RAM as once absorbed.
     fn time_of(&self, lsn: Lsn) -> u64 {
-        // ponytail: `lsn` was just written (the active segment's index, in RAM); were it not
+        // Limitation: `lsn` was just written (the active segment's index, in RAM); were it not
         // readable, now stands in, unlogged
         self.reader
             .time_ms(lsn)
@@ -2900,7 +2920,7 @@ impl Store {
     }
 
     /// Whether `b` can replace what this node holds under its identity: a durable batch with
-    /// other bytes over exactly the same sequence range. ponytail: an overlap of another shape
+    /// other bytes over exactly the same sequence range. Limitation: an overlap of another shape
     /// stays a logged conflict; replace those too if writers ever reuse identities that way.
     pub fn replaceable(&self, b: &Batch) -> bool {
         let mut g = self.inner.lock();
@@ -2911,7 +2931,7 @@ impl Store {
 
     /// Whether `b` is the batch this node holds under its identity, as it acknowledged it: a
     /// durable batch of the same range and the same bytes. What a scrub's restore takes in the
-    /// place of a copy that no longer reads (`Node::restore`; Scrub.tla, same_ident).
+    /// place of a copy that no longer reads (`Node::restore`; the Scrub model, same_ident).
     pub fn restorable(&self, b: &Batch) -> bool {
         let mut g = self.inner.lock();
         self.wake_log(&mut g, &b.id.log, false);
@@ -2943,8 +2963,6 @@ impl Store {
         // as any batch that becomes durable: its log may have been deleted since `replaceable`
         inner.settle(&self.db, &self.reader, &b.id.log, lsn, || Some(b.clone()));
         inner.advance_contiguous(&self.watchers);
-        drop(g);
-        self.durable_notify.notify_waiters();
     }
 
     pub fn mark_failed(&self, id: &BatchId) {
@@ -3035,7 +3053,7 @@ impl Store {
     ) -> usize {
         let mut g = self.inner.lock();
         // (a dormant stream with nothing due stays out of RAM: every fetch of a peer's
-        // repair expires its stream first, #301)
+        // repair expires its stream first)
         let quiet = |v: &Inner| !v.due(stream, max_bytes, max_age_ms, now_ms);
         if self.asleep(&g, &any_log(stream)).is_some_and(|v| quiet(&v)) {
             return 0;
@@ -3044,15 +3062,60 @@ impl Store {
         if quiet(&g) {
             return 0;
         }
+        // (an owned stream's checkpoint and what follows it stay: a batch that ends past it;
+        // read under the lock the trim holds, so a pin made before it is seen)
+        let keep = g.kept_from(stream);
         let n = g.trim_while(&self.reader, stream, |bytes, x| {
-            max_bytes.is_some_and(|m| bytes > m)
-                || max_age_ms.is_some_and(|a| now_ms.saturating_sub(x.time) > a)
+            let due = max_bytes.is_some_and(|m| bytes > m)
+                || max_age_ms.is_some_and(|a| now_ms.saturating_sub(x.time) > a);
+            due && x.first + x.e.count as u64 <= keep
         });
         // a feed that waited for a batch retention just took reads on from the trim
         if let Some(w) = self.watchers.lock().get(stream).filter(|_| n > 0) {
             w.fire(stream);
         }
         n
+    }
+
+    /// Owned stream `stream`'s checkpoint is at sequence number `ckpt` (None: it has none):
+    /// its retention (`trim_stream`) keeps the log from the batch that holds it. Limitation: one
+    /// number a stream, any of its logs (a writer log beside the owner's is kept the same);
+    /// packs', extents' and compaction's retention do not look (`LocalNode::owned_control`
+    /// refuses an owner on those classes).
+    pub fn keep(&self, stream: &str, ckpt: Option<u64>) {
+        let mut g = self.inner.lock();
+        match ckpt {
+            Some(c) => g.keep.insert(stream.into(), c),
+            None => g.keep.remove(stream),
+        };
+    }
+
+    /// Whether this node holds `log`'s sequence number `k` as retention left it (its first
+    /// batch here starts at or before it), and if so retention keeps the stream from `k` on as
+    /// well as from what it kept already: one step under the lock retention trims under (model
+    /// rule `ckpt_held`), so a trim never takes `k` between the look and the pin. A node that
+    /// never held `k` says no. `Store::keep` then sets what the copy took.
+    pub fn pin(&self, log: &LogId, k: u64) -> bool {
+        let mut g = self.inner.lock();
+        self.wake_log(&mut g, log, false);
+        let mut first = None;
+        let read = g.log(log).map(|(ix, _)| ix).map(|ix| {
+            g.log_from(&self.reader, ix, (0, u64::MAX), |seq, e| {
+                first = e.durable().then_some(seq);
+                first.is_none()
+            })
+        });
+        let held = matches!(read, Some(Ok(()))) && first.is_some_and(|f| f <= k);
+        if held {
+            let at = g.keep.entry(log.stream.clone()).or_insert(k);
+            *at = (*at).min(k);
+        }
+        held
+    }
+
+    /// Where retention keeps owned stream `stream` from (`keep`, `pin`), if anywhere.
+    pub fn kept(&self, stream: &str) -> Option<u64> {
+        self.inner.lock().keep.get(stream).copied()
     }
 
     /// Deletes the stream below `epoch`: every writer log of it with a lower epoch, for good
@@ -3099,35 +3162,6 @@ impl Store {
         }
     }
 
-    /// The sequence the log is packed to (0: not packed) and the one it is trimmed to here:
-    /// what lies below both is in the log's object and not on this node.
-    pub fn packed(&self, log: &LogId) -> (u64, u64) {
-        let mut g = self.inner.lock();
-        self.wake_log(&mut g, log, false);
-        g.log(log).map_or((0, 0), |(_, l)| (l.packed, l.trimmed))
-    }
-
-    /// The stream's packed logs: each with the sequence it is packed to and the one it is
-    /// trimmed to here.
-    pub fn packs(&self, stream: &str) -> Vec<(LogId, u64, u64)> {
-        let mut g = self.inner.lock();
-        self.wake(&mut g, stream, false);
-        let Some(s) = g.streams.get(stream) else {
-            return vec![];
-        };
-        let logs = s.logs.iter().map(|&ix| &g.logs[ix as usize]);
-        (logs.filter(|l| l.packed > 0))
-            .map(|l| (l.id.clone(), l.packed, l.trimmed))
-            .collect()
-    }
-
-    /// Whether the stream has a packed log that is not deleted: it holds something, in the
-    /// object store, whatever is left of it here.
-    pub fn is_packed(&self, stream: &str) -> bool {
-        let floor = self.floor(stream);
-        (self.packs(stream).iter()).any(|(log, ..)| log.epoch >= floor)
-    }
-
     /// The deletes the log still holds a record of: each stream, the epoch it is deleted
     /// below and when (ms: `floors_in`), what `reapply_floors` applies again at a start.
     pub fn deletes(&self) -> anyhow::Result<Vec<(String, u64, u64)>> {
@@ -3136,53 +3170,6 @@ impl Store {
             out.extend(floors_in(&self.floors_at(lsn)?));
         }
         Ok(out)
-    }
-
-    /// Records that the object store holds the log to `k` (the caller has seen the object:
-    /// spec/packs/Packs.tla, Confirm). False, and nothing recorded: the stream is deleted
-    /// below the log's epoch (Recheck: asked under the lock a delete is applied under, so
-    /// the delete came before this, or comes after it and finds the pointer). An error is
-    /// no delete (Sure): the stream's summary did not read, or this node holds no such log.
-    pub fn set_packed(&self, log: &LogId, k: u64) -> anyhow::Result<bool> {
-        let mut g = self.inner.lock();
-        (g.wake_log(&self.db, &self.reader, log, false))
-            .map_err(|e| anyhow::anyhow!("waking stream {:?}: {e}", log.stream))?;
-        if log.epoch < g.epoch_floor(&log.stream) {
-            return Ok(false);
-        }
-        let Some(ix) = g.ix_of(log) else {
-            anyhow::bail!("{log:?}: this node holds no such log");
-        };
-        let l = &mut g.logs[ix as usize];
-        l.packed = l.packed.max(k);
-        g.stream_mut(ix).dirty = true;
-        Ok(true)
-    }
-
-    /// Takes an object of the log to `k`, seen in the store, as what this node holds of the
-    /// log below `k` (spec/packs/Packs.tla, Adopt): the log is packed to `k` and trimmed to
-    /// it here, as if this node had held those batches and dropped them, so repair asks no
-    /// peer for them and a read fetches the object. What the node does hold below `k` is
-    /// in the object too, is not served from here again, and goes with its stream's
-    /// retention. False: the node holds the log to `k` or past it without a gap, or the log
-    /// is deleted.
-    pub fn adopt(&self, log: &LogId, k: u64) -> bool {
-        let mut g = self.inner.lock();
-        let inner = &mut *g;
-        if inner.wake_log(&self.db, &self.reader, log, false).is_err()
-            || log.epoch < inner.epoch_floor(&log.stream)
-            || inner
-                .log(log)
-                .is_some_and(|(_, l)| Self::frontier_of(l).contiguous >= k)
-        {
-            return false;
-        }
-        let ix = inner.intern(log);
-        inner.join(ix);
-        let l = &mut inner.logs[ix as usize];
-        (l.packed, l.high) = (l.packed.max(k), l.high.max(k));
-        inner.trim_log(&self.reader, ix, 0, k);
-        true
     }
 
     /// A restore says the log begins at `seq` (`archive::restore`: the archive holds nothing
@@ -3210,6 +3197,37 @@ impl Store {
         true
     }
 
+    /// An owner says retention took the log below `seq` at the node it fetches from (F1-2,
+    /// `Control::Own`'s `gone`; model `skip_trimmed`): each range below `seq` this node lacks
+    /// is gone here too, as if it had held those batches and dropped them, so the log is
+    /// contiguous to `seq` and repair asks no peer for them. What it holds below stays; a
+    /// deleted log is left as it is. It lasts as a trim does: in the stream's summary
+    /// (`log_sum`) from its next checkpoint or eviction; a crash before that forgets it, and
+    /// the node then says less than it holds (which no owner takes for more) until an owner
+    /// tells it again.
+    pub fn gone_below(&self, log: &LogId, seq: u64) {
+        let mut g = self.inner.lock();
+        let inner = &mut *g;
+        if inner.wake_log(&self.db, &self.reader, log, false).is_err()
+            || log.epoch < inner.epoch_floor(&log.stream)
+        {
+            return;
+        }
+        let ix = inner.intern(log);
+        inner.join(ix);
+        loop {
+            let lo = inner.logs[ix as usize].contiguous();
+            // up to the next batch it holds (`trim_log` moves the log's end on past it); an
+            // index that does not read: nothing more goes, and the node says what it holds
+            let next = inner.overlap(&self.reader, ix, lo, seq);
+            let hi = next.map_or(lo, |n| n.map_or(seq, |(first, _)| first));
+            if hi <= lo {
+                return;
+            }
+            inner.trim_log(&self.reader, ix, lo, hi);
+        }
+    }
+
     /// The epoch the stream is deleted below (0: never deleted, or its summary does not read).
     /// From its summary if it is out of RAM, where it stays.
     pub fn floor(&self, stream: &str) -> u64 {
@@ -3219,8 +3237,7 @@ impl Store {
 
     /// The names of the streams that hold something here and start with `prefix`, in order,
     /// after `after`: at most `limit`, and whether there are more. A deleted stream, one given
-    /// up and one whose every batch retention took hold nothing and are not named; a stream
-    /// with a packed log holds that, in the object store. The node's
+    /// up and one whose every batch retention took hold nothing and are not named. The node's
     /// own streams (`__...`) are named only under a prefix that says so.
     ///
     /// A stream out of RAM is named by its summary and is not loaded: one whose every batch
@@ -3231,7 +3248,7 @@ impl Store {
     /// Not a snapshot: a stream created or deleted while a caller pages may or may not show.
     /// A stream is never missed for moving in or out of RAM meanwhile: the streams in RAM are
     /// looked at first, a stream leaves RAM only once its summary is written, and one that
-    /// wakes keeps its summary. ponytail: looks at every stream in RAM a call (they are
+    /// wakes keeps its summary. Limitation: looks at every stream in RAM a call (they are
     /// bounded by `hot_streams_bytes`), and decodes the summaries of streams that hold
     /// nothing or have expired on its way (one read each, no index and nothing kept); an
     /// ordered index of the names that hold something if a listing ever shows in a profile.
@@ -3248,14 +3265,9 @@ impl Store {
         };
         let ram: BTreeMap<String, bool> = {
             let g = self.inner.lock();
-            // (a stream whose logs are packed holds something, in the object store)
-            let packed = |s: &StreamLog| {
-                let mut logs = s.logs.iter().map(|&ix| &g.logs[ix as usize]);
-                logs.any(|l| l.packed > 0 && l.id.epoch >= s.epoch_floor)
-            };
             (g.streams.iter())
                 .filter(|(n, _)| wanted(n))
-                .map(|(n, s)| (n.clone(), s.bytes > 0 || packed(s)))
+                .map(|(n, s)| (n.clone(), s.bytes > 0))
                 .collect()
         };
         let floor = self.inner.lock().floor;
@@ -3267,10 +3279,8 @@ impl Store {
         // the summaries, from the first name the prefix admits (no name before it has it)
         let mut found = 0;
         let mut visit = |n: &str, s: StreamSum| {
-            let mut logs = s.logs.iter();
-            let packed = logs.any(|l| l.packed > 0 && l.epoch >= s.epoch_floor);
             let holds = retained(&s, floor) > 0 && !expired(&s, floor, age(n), now_ms);
-            if wanted(n) && !ram.contains_key(n) && (packed || holds) {
+            if wanted(n) && !ram.contains_key(n) && holds {
                 names.insert(n.to_string());
                 found += 1;
             }
@@ -3298,7 +3308,7 @@ impl Store {
     /// nothing once its every batch is past its age limit (`age`: its class's, at `now_ms`;
     /// `expired`): the passes trim only streams in RAM, and what an idle session holds past
     /// its limit is gone to every reader and is not a tenant's to pay for.
-    /// ponytail: one read of each of the prefix's summaries a sample; keep a total per prefix
+    /// Limitation: one read of each of the prefix's summaries a sample; keep a total per prefix
     /// and segment when a tenant's streams on a node make an hourly scan matter.
     pub fn stored(
         &self,
@@ -3343,7 +3353,7 @@ impl Store {
 
     /// `trim_stream` by age, but of each writer log only the batches that end at or before
     /// `below[log]` (a log `below` does not name keeps everything): retention on an extents
-    /// stream, which cuts a log only where an arena starts (`node::trim_arenas`). The
+    /// stream, which cuts a log only where an arena starts (`node::extents::trim_arenas`). The
     /// batches go oldest first, and the first that stays ends the trim.
     pub fn trim_stream_below(
         &self,
@@ -3383,10 +3393,18 @@ impl Store {
         g.streams.get(&log.stream)?.order.get(&newest.lsn).copied()
     }
 
+    /// Wakes the feeds of `stream`, and the feeds of every stream: something outside the store
+    /// made more of it readable (an owned stream's acknowledged mark, `LocalNode::owned_control`).
+    pub fn fire_feeds(&self, stream: &str) {
+        if let Some(w) = self.watchers.lock().get(stream) {
+            w.fire(stream);
+        }
+    }
+
     /// Registers a feed of `stream`: its `notify` fires whenever the stream may have more for
     /// a cursor read than it had (a batch of it became readable, or retention moved its
     /// start). Register, then read, then wait: a batch readable after the read has then
-    /// fired the wake-up (spec/livefeed/CursorFeed.tla, ArmFirst). Dropping the `Watch`
+    /// fired the wake-up (the CursorFeed model in crates/models/src/livefeed.rs, ArmFirst). Dropping the `Watch`
     /// forgets the stream's entry with its last feed.
     pub fn watch(&self, stream: &str) -> Watch<'_> {
         let mut g = self.watchers.lock();
@@ -3411,13 +3429,18 @@ impl Store {
         self.watchers.lock().len()
     }
 
-    /// A feed of several streams' wake-up (#273): no member yet.
+    /// A feed of several streams' wake-up: no member yet.
     pub fn watch_many(&self) -> WatchMany<'_> {
         WatchMany {
             store: self,
             wake: Arc::default(),
             members: std::collections::BTreeSet::new(),
         }
+    }
+
+    /// The summaries' database (the `REMOTE` table's: `tier`).
+    pub fn db(&self) -> &Db {
+        &self.db
     }
 
     /// The store's summaries, for a test that restarts a store on them.
@@ -3503,7 +3526,7 @@ impl Store {
     }
 
     /// `retained`, for a rewrite a delete dooms: a summary or an index that does not read is
-    /// an error (Followed.tla, Abort), where `retained` takes it for nothing retained (the
+    /// an error (the Followed model, Abort), where `retained` takes it for nothing retained (the
     /// cap drops it all the same). What the segments hold is within retention: any of it the
     /// rewrite did not copy would be a batch lost.
     pub fn retained_whole(
@@ -3543,7 +3566,7 @@ impl Store {
                     kept.extend(v.iter().filter(|x| x.time >= min_time).map(|x| Kept {
                         lsn: x.lsn,
                         time: x.time,
-                        cost: precog_storage::record::encoded_len(k, x.e.len as usize) as u64,
+                        cost: fiber_storage::record::encoded_len(k, x.e.len as usize) as u64,
                     }));
                 });
                 if whole {
@@ -3556,11 +3579,11 @@ impl Store {
 
     /// Gives `f` what log `id` retains in the absorbed segment at `base` (`Inner::run`), under
     /// the store's lock, the index read before it is taken: an append, which takes the lock,
-    /// never waits for the cleaner's reads (issue #60: a segment's worth of them a pass).
+    /// never waits for the cleaner's reads (an earlier change: a segment's worth of them a pass).
     /// Nothing is given for a log whose index does not read (its batches there are then not
     /// copied: retention drops them, as it did before copying), nor for one that left RAM
     /// meanwhile (none does under the cleaner: streams leave RAM in a pass, and it is the pass).
-    /// ponytail: a log's run in a segment is filtered in one hold (no I/O); slice it if a
+    /// Limitation: a log's run in a segment is filtered in one hold (no I/O); slice it if a
     /// single log's batches by the hundred thousand a segment show in an append's wait.
     fn with_run(
         &self,
@@ -3584,7 +3607,11 @@ impl Store {
     pub fn cut(&self, stream: &str, mut f: impl FnMut(u64, Lsn) -> bool) -> usize {
         let mut g = self.inner.lock();
         self.wake(&mut g, stream, false);
-        g.trim_while(&self.reader, stream, |bytes, x| f(bytes, x.lsn))
+        // (never an owned stream's checkpoint, nor what follows it: `trim_stream`'s bound)
+        let keep = g.kept_from(stream);
+        g.trim_while(&self.reader, stream, |bytes, x| {
+            x.first + x.e.count as u64 <= keep && f(bytes, x.lsn)
+        })
     }
 
     /// The stream the record with key `key` belongs to, awake.
@@ -3606,6 +3633,9 @@ impl Store {
     /// payload length), each of a batch it saw `retains` before it wrote the copy. A copy keeps
     /// the batch's identity and bytes and takes its place; the old record is never served
     /// again. A batch forgotten in between has no place to take: its copy is dead.
+    /// It may run after the cleaner's `clean` lock is gone (`copy_forward` runs it on a blocking
+    /// thread, which a cancel at shutdown does not stop): `live` keeps that safe, as a batch
+    /// replaced meanwhile is not live, and its copy is recorded dead, never over the replacement.
     pub fn moved<'a>(&self, copies: impl IntoIterator<Item = (Lsn, Lsn, &'a Meta, u32)>) {
         let mut g = self.inner.lock();
         let inner = &mut *g;
@@ -3614,7 +3644,7 @@ impl Store {
             self.wake_key(inner, &m.key);
             // forgotten since the cleaner checked, while it awaited the copy's write (a read's
             // trim of its stream, from another task): the copy is in the log and is never
-            // served, and `contiguous` steps over it (spec/store/Cleaner.tla, Tolerant)
+            // served, and `contiguous` steps over it (the Cleaner model in crates/models/src/store.rs, Tolerant)
             let Some(ix) = inner.live(old, m) else {
                 Arc::make_mut(&mut inner.dead).insert(lsn);
                 inner.superseded.insert(lsn);
@@ -3643,9 +3673,6 @@ impl Store {
         inner.advance_contiguous(&self.watchers);
         let c = inner.contiguous;
         inner.copied.extend(new.into_iter().filter(|&l| l >= c));
-        drop(g);
-        // `contiguous` may have moved past batches logged after the copies
-        self.durable_notify.notify_waiters();
     }
 
     /// Before the log drops the absorbed segments at `bases`: a log keeps a segment's range only
@@ -3655,10 +3682,10 @@ impl Store {
     /// bring) and pass over it as gone. The logs in RAM; then each stream out of RAM the
     /// segments' index names whose summary is `unsure` (this pass's copies or an earlier
     /// pass's, whatever its retention is now), woken at a hold of the lock of its own; the
-    /// index, the summaries and the runs are read without the lock (spec/store/LogFloor.tla,
+    /// index, the summaries and the runs are read without the lock (the LogFloor model in crates/models/src/store.rs,
     /// Vacate). A summary that does not read is the pass's error (`Node::retain_segments` drops
     /// nothing then, and the next pass does all of it again); a damaged index or run goes with
-    /// its segment as before copying (the cap holds whatever damage the segments take). ponytail: a summary read per stream out of RAM in the
+    /// its segment as before copying (the cap holds whatever damage the segments take). Limitation: a summary read per stream out of RAM in the
     /// segments, each pass; a segment's key table would name each log once.
     pub fn vacate(&self, bases: &[Lsn]) -> Res<()> {
         let out = self.vacate_ram(bases);
@@ -3667,7 +3694,7 @@ impl Store {
 
     /// `vacate` of the logs in RAM: the streams out of RAM its segments name, for
     /// `vacate_asleep` (a few hundred a call: the node relieves RAM between, or a pass of a
-    /// class's 200,000 streams held all of them at once, #301).
+    /// class's 200,000 streams held all of them at once).
     pub fn vacate_ram(&self, bases: &[Lsn]) -> Vec<String> {
         let (logs, ram) = {
             let g = self.inner.lock();
@@ -3676,26 +3703,23 @@ impl Store {
             (g.runs(g.logs.keys().copied().filter(unsure), bases), ram)
         };
         self.vacate_runs(logs);
-        // (a chunk at a time; the last may run into the next segment, which costs a summary read
-        // of its streams)
+        // each dropped segment's keys, a chunk at a time (its index's key section): its entries,
+        // a key copied for each, were half the scan at 50k streams. Only the dropped segments:
+        // the old chunks could run into the next segment and name its streams too
         let mut out = BTreeSet::new();
         let dropped = self
             .reader
             .sealed()
             .into_iter()
             .filter(|s| bases.contains(&s.0));
-        for (base, end) in dropped {
-            for from in (base..end).step_by(1 << 16) {
-                // (a damaged index names none of its streams: the cap wins over it, as before
-                // copying, logged)
-                let es = self.reader.entries(from, 1 << 16);
-                let es = es.inspect_err(|e| tracing::error!("vacate: index at {base}: {e}"));
-                let es = es.unwrap_or_default();
-                let names = es
-                    .iter()
-                    .filter_map(|e| decode_record_key(&e.meta.key).ok());
+        for (base, _) in dropped {
+            // (a damaged index names none of its streams: the cap wins over it, as before
+            // copying, logged)
+            let read = self.reader.segment_keys(base, |keys| {
+                let names = keys.iter().filter_map(|k| decode_record_key(k).ok());
                 out.extend(names.map(|l| l.0.stream).filter(|s| !ram.contains(s)));
-            }
+            });
+            read.unwrap_or_else(|e| tracing::error!("vacate: index at {base}: {e}"));
         }
         out.into_iter().collect()
     }
@@ -3733,7 +3757,7 @@ impl Store {
                 inner.stream_mut(ix).dirty = true;
                 let l = &mut inner.logs[ix as usize];
                 // (the range `runs` found: only this pass's drop, after this, takes one away)
-                // ponytail: from the lowest batch left to the highest: a sequence the log never
+                // Limitation: from the lowest batch left to the highest: a sequence the log never
                 // held between two of them goes with the range (spec/README.md, Not verified);
                 // pieces of a range per segment if a gap inside one turns out to matter
                 if let Ok(i) = l.cold.binary_search_by_key(&base, |c| c.base) {
@@ -3758,6 +3782,20 @@ impl Store {
         }
     }
 
+    /// When the batch of the record at `lsn` was accepted (ms, `Meta::accept_ms`: carried with
+    /// it to every node, an earlier change; a record of format 1, its stamp); None if that does not read.
+    pub fn time_at(&self, lsn: Lsn) -> Option<u64> {
+        self.reader.accept_ms(lsn).ok().flatten()
+    }
+
+    /// When this node took the batch `id` (`time_at`); None if it holds no record of it.
+    pub fn time_of_batch(&self, id: &BatchId) -> Option<u64> {
+        let lsn = self
+            .durable_at(&self.inner.lock(), &id.log, id.first_seq)?
+            .lsn;
+        self.time_at(lsn)
+    }
+
     /// Durable copy with this exact checksum present (or aged out by retention)?
     pub fn has(&self, id: &BatchId, crc: u32) -> bool {
         let mut g = self.inner.lock();
@@ -3770,7 +3808,7 @@ impl Store {
 
     /// The batch at `lsn`. None: the log has dropped it since its index was read (retention,
     /// a trim confirmed meanwhile), and a read passes over it; `Err`: its record does not read
-    /// (a disk read error, damage), and a read stops at it (spec/livefeed/CursorFeed.tla,
+    /// (a disk read error, damage), and a read stops at it (the CursorFeed model in crates/models/src/livefeed.rs,
     /// StopAtDamage): passing over it would hand a reader the log with a hole.
     fn read_batch(&self, lsn: Lsn) -> Result<Option<Batch>, String> {
         let damaged = |e: String| {
@@ -3780,12 +3818,17 @@ impl Store {
         };
         // (none: gone since; a record that does not read, or no batch: damage)
         let r = self.reader.read(lsn).map_err(|e| damaged(e.to_string()))?;
-        let batch = |r: precog_storage::Record| Batch::parse(r.payload);
+        // (with when it was accepted, its record's: a batch sent on from here carries it)
+        let batch = |r: fiber_storage::Record| {
+            let mut b = Batch::parse(r.payload)?;
+            b.accept_ms = Some(r.meta.accept_ms);
+            Ok::<_, anyhow::Error>(b)
+        };
         r.map(batch).transpose().map_err(|e| damaged(e.to_string()))
     }
 
     /// Raw batch bytes for `lsns`, in order, without server-side `Batch::parse` (every disk read
-    /// is still validated by `precog_storage`'s per-record CRC-32C). Same `Ok(None)` vs `Err`
+    /// is still validated by `fiber_storage`'s per-record CRC-32C). Same `Ok(None)` vs `Err`
     /// contract as `read_batch`.
     fn read_raw_many(&self, lsns: &[Lsn]) -> Vec<Result<Option<bytes::Bytes>, String>> {
         self.reader
@@ -3818,7 +3861,7 @@ impl Store {
     }
 
     /// Raw batch bytes for `id` without `Batch::parse`, keeping `try_get`'s `Ok(None)` vs `Err`
-    /// contract (per-record CRC-32C still validated by `precog_storage`).
+    /// contract (per-record CRC-32C still validated by `fiber_storage`).
     pub fn try_get_raw(&self, id: &BatchId) -> Result<Option<bytes::Bytes>, String> {
         let mut g = self.inner.lock();
         self.wake_log(&mut g, &id.log, true);
@@ -3878,7 +3921,7 @@ impl Store {
     }
 
     /// Like `tail`, returning `(LogId, first_seq, end_seq, raw_bytes)` without server-side
-    /// `Batch::parse` (every disk read is still validated by `precog_storage`'s per-record
+    /// `Batch::parse` (every disk read is still validated by `fiber_storage`'s per-record
     /// CRC-32C) and stopping at any batch that does not read (`TailWatch`, `StopAtDamage`).
     pub fn tail_raw(
         &self,
@@ -3951,7 +3994,7 @@ impl Store {
         let read = match &own {
             Some((lsns, _)) => (lsns.iter())
                 .map(|&lsn| self.reader.entries(lsn, 1))
-                .collect::<precog_storage::Result<Vec<_>>>()
+                .collect::<fiber_storage::Result<Vec<_>>>()
                 .map(|v| v.concat()),
             None => self.reader.entries(at, n),
         };
@@ -4107,7 +4150,7 @@ impl Store {
         cursor: &Cursor,
         max_bytes: usize,
     ) -> Result<(Vec<bytes::Bytes>, Cursor), String> {
-        let (bytes, moved) = self.read_logs(stream, cursor, max_bytes, None)?;
+        let (bytes, moved) = self.read_logs(stream, cursor, max_bytes, None, &|_| u64::MAX)?;
         let mut next = cursor.clone();
         next.extend(moved);
         Ok((bytes, next))
@@ -4117,7 +4160,7 @@ impl Store {
     /// since it last asked (`Inner::stamp`), and those it was behind in then. It read every
     /// other to its end, which only news moves, so a read of these reads what a read of every
     /// log does (`model_news`), at the cost of what changed and not of every log the stream
-    /// had (spec/livefeed, CursorNews: Behind and MarkAtPick).
+    /// had (crates/models/src/livefeed.rs, CursorNews: Behind and MarkAtPick).
     pub fn news(&self, stream: &str, cursor: &Cursor, news: &mut News) -> Vec<LogId> {
         let mut g = self.inner.lock();
         self.wake(&mut g, stream, true);
@@ -4141,7 +4184,7 @@ impl Store {
             None => ixs.clear(),
         }
         let g = &*g;
-        // (one read to its end and past what it forgot, below which a pack is read
+        // (one read to its end and past what it forgot, below which the object store is read
         // (`read_cursor_cold`): only `Inner::index` and `forget` move either, and stamp it)
         let behind = |l: &&Log| position(cursor, &l.id).unwrap_or(0) < l.high.max(l.trimmed);
         news.mark = g.stamp;
@@ -4152,27 +4195,49 @@ impl Store {
         news.behind.clone()
     }
 
-    /// `packs` of only these logs (a live feed's: `news`).
-    pub fn packs_of(&self, logs: &[LogId]) -> Vec<(LogId, u64, u64)> {
-        let mut g = self.inner.lock();
-        let packed = |g: &mut Inner, id: &LogId| {
-            self.wake(g, &id.stream, false);
-            let (_, l) = g.log(id).filter(|(_, l)| l.packed > 0)?;
-            Some((id.clone(), l.packed, l.trimmed))
-        };
-        logs.iter().filter_map(|id| packed(&mut g, id)).collect()
-    }
-
     /// `read_cursor` of the logs `only` names (None: all the stream's; another's batch may be
     /// read too), and where it moved the cursor: each log it read and its place past it, in
-    /// the order to apply them.
+    /// the order to apply them. Of each log, only the batches that end at or before `cap` of
+    /// it: one past it waits as one not yet here does, and takes none of the read's room (an
+    /// owned stream's owner logs, read as far as their owner said: `LocalNode::owner_end`).
     pub fn read_logs(
         &self,
         stream: &str,
         cursor: &Cursor,
         max_bytes: usize,
         only: Option<&[LogId]>,
+        cap: &dyn Fn(&LogId) -> u64,
     ) -> Result<(Vec<bytes::Bytes>, Moved), String> {
+        let (read, moved) = self.read_logs_at(stream, cursor, max_bytes, only, cap)?;
+        Ok((read.into_iter().map(|(b, _)| b).collect(), moved))
+    }
+
+    /// `read_logs`, each batch with when this node logged it (ms, its record's stamp, read by
+    /// the LSN the batch was read at; 0 if that does not read): a reader's dedup window goes by
+    /// these.
+    pub fn read_logs_timed(
+        &self,
+        stream: &str,
+        cursor: &Cursor,
+        max_bytes: usize,
+        only: Option<&[LogId]>,
+        cap: &dyn Fn(&LogId) -> u64,
+    ) -> Result<(Vec<(bytes::Bytes, u64)>, Moved), String> {
+        let (read, moved) = self.read_logs_at(stream, cursor, max_bytes, only, cap)?;
+        let timed = read
+            .into_iter()
+            .map(|(b, lsn)| (b, self.time_at(lsn).unwrap_or(0)));
+        Ok((timed.collect(), moved))
+    }
+
+    fn read_logs_at(
+        &self,
+        stream: &str,
+        cursor: &Cursor,
+        max_bytes: usize,
+        only: Option<&[LogId]>,
+        cap: &dyn Fn(&LogId) -> u64,
+    ) -> Result<(Vec<(bytes::Bytes, Lsn)>, Moved), String> {
         let r = &self.reader;
         // the cursor's entries it moved (`next`: the cursor with them)
         let mut moved: HashMap<LogId, u64> = HashMap::new();
@@ -4226,6 +4291,11 @@ impl Store {
             if blocked.contains(&l.id) || x.first + x.e.count as u64 <= c {
                 return true;
             }
+            let cap = cap(&l.id);
+            if x.first + x.e.count as u64 > cap {
+                blocked.insert(l.id.clone());
+                return true;
+            }
             // the batch is next if only what the log forgot lies between, and none it holds: a
             // range it dropped with a segment may hold batches of it in others (copies, late ones)
             let held_before = || g.overlap(r, x.ix, c, x.first).map_or(true, |o| o.is_some());
@@ -4236,8 +4306,10 @@ impl Store {
                 // the read is full).
                 let mut at = c;
                 let walked = g.log_from(r, x.ix, (c, u64::MAX), |s, e| {
-                    let due =
-                        size < max_bytes && (at..=l.past_gone(at)).contains(&s) && e.durable();
+                    let due = size < max_bytes
+                        && (at..=l.past_gone(at)).contains(&s)
+                        && s + e.count as u64 <= cap
+                        && e.durable();
                     if due {
                         at = s + e.count as u64;
                         size += e.len as usize;
@@ -4265,10 +4337,10 @@ impl Store {
         let lsns: Vec<Lsn> = out.iter().map(|x| x.0).collect();
         let mut bytes = vec![];
         let mut past = vec![];
-        for ((_, id, end), res) in out.into_iter().zip(self.read_raw_many(&lsns)) {
+        for ((lsn, id, end), res) in out.into_iter().zip(self.read_raw_many(&lsns)) {
             match res {
                 Ok(b) => {
-                    bytes.extend(b);
+                    bytes.extend(b.map(|b| (b, lsn)));
                     past.push((id, end));
                 }
                 Err(e) if past.is_empty() => return Err(e),
@@ -4293,7 +4365,9 @@ impl Store {
             // has batches later in this node's order than ones after them (copied forward)
             let (logs, mut ooo) = (std::cell::Cell::new(0), false);
             let start = |v: &Inner| {
-                logs.set(v.logs.len());
+                // (a log whose batches are all older has nothing to find: the scan does not
+                // wait for it, which read the stream to its end for a log that stopped)
+                logs.set(v.logs.values().filter(|l| l.newest >= time_ms).count());
                 let end = |l: &Log| (l.id.clone(), l.high.max(l.trimmed));
                 *ends.borrow_mut() = v.logs.values().map(end).collect();
                 Ok(Some(0))
@@ -4338,7 +4412,7 @@ impl Store {
         c
     }
 
-    /// What a reader's fold asks each node (spec/cursor/CursorBound.tla, Ask): per writer log of
+    /// What a reader's fold asks each node (the CursorBound model in crates/models/src/cursor.rs, Ask): per writer log of
     /// the stream here, where retention took it to and one past the highest sequence it holds
     /// or has reserved (Pending: a reserved batch may be acknowledged after the fold), and per
     /// writer the newest epoch
@@ -4459,7 +4533,7 @@ impl Store {
     /// stream still goes by (`Inner::restore`). A stream must be in RAM, or dormant with its
     /// `since` in `dormant` (`dormant_logs`). A log in RAM is not one; a dormant stream's
     /// summary may list one too, and its entry is the one to go by.
-    /// ponytail: a scan of the stream's records (of all of them for None) a listing; a count
+    /// Limitation: a scan of the stream's records (of all of them for None) a listing; a count
     /// per stream, or records only of logs that cannot be woken, if listings show in a profile.
     fn retired_logs(
         &self,
@@ -4547,21 +4621,23 @@ impl Store {
         from: u64,
         max_bytes: usize,
     ) -> Result<Vec<bytes::Bytes>, String> {
-        self.log_batches_below(log, from, max_bytes, Lsn::MAX)
+        let got = self.log_batches_below(log, from, max_bytes, Lsn::MAX)?;
+        Ok(got.into_iter().map(|b| b.0).collect())
     }
 
     /// `log_batches`, up to the first batch logged at or past LSN `below` (an archive pass's
-    /// sync: under write caching what was written after it may not be fsynced yet).
+    /// sync: under write caching what was written after it may not be fsynced yet), each with
+    /// its LSN (`time_at` says when this node took it).
     pub fn log_batches_below(
         &self,
         log: &LogId,
         from: u64,
         max_bytes: usize,
         below: Lsn,
-    ) -> Result<Vec<bytes::Bytes>, String> {
+    ) -> Result<Vec<(bytes::Bytes, Lsn)>, String> {
         let lsns: Vec<Lsn> = {
             let mut g = self.inner.lock();
-            // (a dormant stream's from its summary: a peer's repair fetches every log, #301)
+            // (a dormant stream's from its summary: a peer's repair fetches every log)
             let v = self.asleep(&g, log);
             if v.is_none() {
                 self.wake_log(&mut g, log, false);
@@ -4589,9 +4665,9 @@ impl Store {
         };
         // up to a batch that does not read: what follows it is not the log's next
         let mut out = vec![];
-        for res in self.read_raw_many(&lsns) {
+        for (res, &lsn) in self.read_raw_many(&lsns).into_iter().zip(&lsns) {
             match res {
-                Ok(b) => out.extend(b),
+                Ok(b) => out.extend(b.map(|b| (b, lsn))),
                 Err(e) if out.is_empty() => return Err(e),
                 Err(_) => break,
             }
@@ -4602,7 +4678,7 @@ impl Store {
     /// The frontiers of the stream's logs, or of every log (`None`: dormant streams' from their
     /// summaries, a read of every one of them).
     /// The logs in memory this node holds past a gap (one not contiguous to its highest batch):
-    /// a cursor reads each only as far as its gap (#417). A dormant log's gap is not looked at:
+    /// a cursor reads each only as far as its gap. A dormant log's gap is not looked at:
     /// nothing is appended to it, and the walk stays a pass over what is in memory.
     pub fn gapped(&self) -> Vec<LogId> {
         let g = self.inner.lock();
@@ -4693,7 +4769,7 @@ impl Store {
         let mut out = vec![];
         for log in logs {
             // a dormant stream's from its summary (`asleep`): woken, every stream a peer's
-            // full repair named was in RAM at once (#301)
+            // full repair named was in RAM at once
             let f = match self.asleep(&g, &log) {
                 Some(v) => v.log(&log).map(|(_, l)| Self::frontier_of(l)),
                 None => {
@@ -4709,7 +4785,7 @@ impl Store {
 
     /// The log's stream as waking it would put it in RAM (`wake_log`, `reconcile` included),
     /// in an `Inner` of its own as `view` copies one: what a peer's repair reads of a dormant
-    /// stream (inventory, fetches), which then stays out of RAM (#301). None: the stream is in
+    /// stream (inventory, fetches), which then stays out of RAM. None: the stream is in
     /// RAM, or its summary does not read (the caller's wake logs it).
     fn asleep(&self, g: &Inner, log: &LogId) -> Option<Inner> {
         if g.streams.contains_key(&log.stream) {
@@ -4808,7 +4884,7 @@ impl Store {
         for (n, s) in inner.streams.iter_mut().filter(|(_, s)| s.dirty) {
             s.dirty = false;
             // its logs that hold nothing: each a record in the summary's transaction
-            // (spec/store/Retire.tla, Collect and `Atomic`); the others its summary's. One
+            // (the Retire model in crates/models/src/store.rs, Collect and `Atomic`); the others its summary's. One
             // pass over them: at 50k changed streams each log visited is a cache miss
             let mut kept = Vec::with_capacity(s.logs.len());
             for &ix in &s.logs {
@@ -4942,7 +5018,7 @@ impl Store {
     /// recently used ones that can leave out of RAM until they do not, whatever their idle
     /// time. After it they cost at most `budget`, or only streams that cannot leave are in RAM
     /// (a batch in RAM, a summary not written, a checkpoint in flight). Returns how many left.
-    /// `keep`: a stream that stays, whatever it costs (the dedup rebuild's current one, #357).
+    /// `keep`: a stream that stays, whatever it costs (the dedup rebuild's current one).
     pub fn relieve(&self, budget: usize, now_ms: u64, keep: Option<&str>) -> usize {
         if !self.over(budget) {
             return 0;
@@ -4952,7 +5028,7 @@ impl Store {
     }
 
     /// What the index holds in RAM (`IndexStats`), counted now.
-    /// ponytail: walks the logs and streams in RAM under the store's lock, at each scrape
+    /// Limitation: walks the logs and streams in RAM under the store's lock, at each scrape
     /// (O(logs in RAM); no summary is read). Counts kept where they change if a node holds
     /// writer logs by the million.
     pub fn index_stats(&self) -> IndexStats {
@@ -4987,13 +5063,25 @@ impl Store {
     ///
     /// At most `limit` events and about `READ_BYTES` of them (`First`): the first in that order.
     ///
-    /// ponytail: scans the whole stream (and lists its batches' LSNs, 8 bytes each); an
+    /// Limitation: scans the whole stream (and lists its batches' LSNs, 8 bytes each); an
     /// event-time index per sealed segment replaces this when streams outgrow a scan.
     pub fn read(
         &self,
         stream: &str,
         from: u64,
         limit: usize,
+    ) -> Result<(Vec<Event>, Vec<Frontier>), String> {
+        self.read_kept(stream, from, limit, &|_| true)
+    }
+
+    /// `read` of the events `keep` keeps: one it does not takes none of the `limit` (an owned
+    /// stream's events readers do not read yet: `LocalNode::owner_end`).
+    pub fn read_kept(
+        &self,
+        stream: &str,
+        from: u64,
+        limit: usize,
+        keep: &dyn Fn(&Event) -> bool,
     ) -> Result<(Vec<Event>, Vec<Frontier>), String> {
         // what the read covers, taken before it: batches durable meanwhile may be read too, but
         // are never claimed without being read
@@ -5018,14 +5106,14 @@ impl Store {
             },
         );
         // (an index or a batch that does not read fails the read: its coverage claims every
-        // batch of the stream, so one left out would be taken for none there: precog#206)
+        // batch of the stream, so one left out would be taken for none there: an earlier change)
         read.map_err(|e| format!("reading the index of stream {stream}: {e}"))?;
         // a batch at a time: the read holds one batch and the events it keeps, not the stream
         let mut first = First::new(limit, READ_BYTES);
         for l in lsns {
             if let Some(b) = self.read_batch(l)? {
                 let events = b.try_events().map_err(|e| format!("{:?}: {e:#}", b.id))?;
-                for ev in events.into_iter().filter(|ev| ev.event_time_us >= from) {
+                for ev in (events.into_iter()).filter(|ev| ev.event_time_us >= from && keep(ev)) {
                     first.offer(ev);
                 }
             }
@@ -5075,11 +5163,11 @@ mod tests {
     use super::*;
     use crate::proto::{batch_crc, encode_log_key};
     use bytes::Bytes;
-    use precog_storage::record::Meta;
+    use fiber_storage::record::Meta;
 
     struct T {
         _dir: tempfile::TempDir,
-        log: precog_storage::Log,
+        log: fiber_storage::Log,
         s: Store,
     }
 
@@ -5116,13 +5204,14 @@ mod tests {
         }
 
         /// `b` logged with append time `time_ms`.
-        fn durable_at(&mut self, b: &Batch, time_ms: u64) {
+        fn durable_at(&mut self, b: &Batch, time_ms: u64) -> Lsn {
             let m = Meta {
                 key: encode_log_key(&b.id.log),
                 first_seq: b.id.first_seq,
                 count: b.count,
                 tag: batch_crc(&b.bytes),
                 time_ms,
+                accept_ms: time_ms,
             };
             let lsn = self.log.append(&[(m, &b.bytes[..])]).unwrap();
             self.s.mark_durable(b, lsn);
@@ -5130,6 +5219,7 @@ mod tests {
                 self.s.absorb();
             }
             doze(&self.s);
+            lsn
         }
     }
 
@@ -5156,6 +5246,61 @@ mod tests {
         assert!(matches!(t.s.reserve(&y), Reserve::New));
         t.durable_at(&y, 5);
         assert!(t.s.get(&y.id).is_some());
+    }
+
+    /// Why (an earlier change's review): the archive's dedup window goes by when this node took each
+    /// batch (its record's stamp), by LSN as an archive pass reads it and by identity as a
+    /// takeover's rebuild does; a batch it holds no record of has none (and is held not).
+    #[test]
+    fn a_batch_s_time_is_when_its_record_was_logged() {
+        let mut t = store();
+        let x = b("a", 1, 0, &[(1, b"x")]);
+        assert!(matches!(t.s.reserve(&x), Reserve::New));
+        let lsn = t.durable_at(&x, 4_242);
+        let read =
+            t.s.log_batches_below(&x.id.log, 0, 1 << 20, Lsn::MAX)
+                .unwrap();
+        assert_eq!(read, [(x.bytes.clone(), lsn)]);
+        assert_eq!(t.s.time_at(lsn), Some(4_242));
+        assert_eq!(t.s.time_of_batch(&x.id), Some(4_242));
+        let other = b("b", 1, 0, &[(1, b"y")]);
+        assert_eq!(t.s.time_of_batch(&other.id), None);
+    }
+
+    mod model_times {
+        use super::*;
+
+        /// Why (an earlier change's review): a read's batches go with when this node logged each, the times
+        /// a reader's dedup window goes by. A time looked up again after the read, by identity,
+        /// found none for a stream out of RAM, and the reader's window would go by its own
+        /// clock for those: each batch's time is its record's, by the LSN it was read at, of a
+        /// stream out of RAM too. The batches are a plain read's.
+        #[test]
+        fn a_read_s_times_are_its_records_though_its_stream_left_ram() {
+            let mut t = store_with(TINY);
+            // (then more of another: every batch of `s` is in a sealed segment, and it may go)
+            let writes = (0..40).flat_map(|seq| [("s", seq), ("p", seq)]);
+            for (i, (s, seq)) in writes.chain((40..80).map(|seq| ("p", seq))).enumerate() {
+                let x = on(s, "w", seq);
+                t.s.reserve(&x);
+                t.durable_at(&x, 1_000 + i as u64);
+            }
+            t.s.absorb();
+            t.s.checkpoint().unwrap();
+            let out = Dormancy {
+                idle_ms: 0,
+                budget: 0,
+            };
+            t.s.evict(out, 0);
+            assert!(!t.s.in_ram("s"));
+            let (read, _) =
+                (t.s.read_logs_timed("s", &Cursor::new(), 1 << 20, None, &|_| u64::MAX)).unwrap();
+            let want: Vec<u64> = (0..40).map(|seq| 1_000 + 2 * seq).collect();
+            assert_eq!(read.iter().map(|x| x.1).collect::<Vec<_>>(), want);
+            let (plain, _) =
+                (t.s.read_logs("s", &Cursor::new(), 1 << 20, None, &|_| u64::MAX)).unwrap();
+            assert_eq!(read.into_iter().map(|x| x.0).collect::<Vec<_>>(), plain);
+        }
     }
 
     #[test]
@@ -5312,7 +5457,7 @@ mod tests {
     fn a_writer_log_that_holds_nothing_leaves_ram_and_keeps_its_frontier() {
         // Why: a producer that restarts begins a new writer log on every stream it writes; one
         // whose batches retention took holds nothing but its frontier, and kept in RAM for good
-        // a node grows by every producer start (precog#55). Out of RAM, its frontier must still
+        // a node grows by every producer start. Out of RAM, its frontier must still
         // refuse a late retry or a repair of what retention forgot, after a restart too, and a
         // writer that goes on goes on from it.
         let mut t = store();
@@ -5347,7 +5492,7 @@ mod tests {
     fn a_log_that_took_a_batch_while_it_retired_stays_with_its_newer_floor() {
         // Why: a checkpoint collects a log that holds nothing and writes its record later;
         // meanwhile the log can take a batch that retention takes again, holding nothing once
-        // more with a higher floor (spec/store/Retire.tla, `Unchanged`). Out of RAM, it would
+        // more with a higher floor (the Retire model in crates/models/src/store.rs, `Unchanged`). Out of RAM, it would
         // come back from the older record, and take that batch again as new.
         let mut t = store();
         let xs: Vec<Batch> = (0..4).map(|i| b("w", 1, i, &[(i, b"x")])).collect();
@@ -5409,6 +5554,7 @@ mod tests {
                 count: 1,
                 tag: batch_crc(&x.bytes),
                 time_ms: 0,
+                accept_ms: 0,
             };
             lsns.push(t.log.append(&[(m, &x.bytes[..])]).unwrap());
         }
@@ -5444,6 +5590,7 @@ mod tests {
                 count: 1,
                 tag: batch_crc(&x.bytes),
                 time_ms: 0,
+                accept_ms: 0,
             };
             lsns.push((i, t.log.append(&[(m, &x.bytes[..])]).unwrap()));
         }
@@ -5472,6 +5619,7 @@ mod tests {
                 count: 1,
                 tag: batch_crc(&x.bytes),
                 time_ms: 0,
+                accept_ms: 0,
             };
             lsns.push((i, t.log.append(&[(m, &x.bytes[..])]).unwrap()));
         }
@@ -5521,6 +5669,7 @@ mod tests {
                 count: x.count,
                 tag: crc,
                 time_ms: 0,
+                accept_ms: 0,
             };
             self.log.append(&[(m, &x.bytes[..])]).unwrap();
         }
@@ -5573,6 +5722,7 @@ mod tests {
                 count: x.count,
                 tag: x.ident,
                 time_ms: 0,
+                accept_ms: 0,
             };
             t.log.append(&[(m, &x.bytes[..])]).unwrap();
         };
@@ -5661,6 +5811,7 @@ mod tests {
             count: 1,
             tag: x.ident,
             time_ms: now_ms(),
+            accept_ms: now_ms(),
         };
         let lsn = t.log.append(&[(m, &x.bytes[..])]).unwrap();
         // what the stream holds in its absorbed segments loses the batch replaced, the events
@@ -5761,6 +5912,7 @@ mod tests {
                 count: 1,
                 tag: batch_crc(&x.bytes),
                 time_ms: 1000 * (i as u64 + 1),
+                accept_ms: 1000 * (i as u64 + 1),
             };
             t.log.append(&[(m, &x.bytes[..])]).unwrap();
         }
@@ -5876,6 +6028,55 @@ mod tests {
         assert_eq!(t.s.totals().0, 0);
     }
 
+    #[test]
+    fn an_empty_sealed_segment_hides_none_of_the_batches_after_it() {
+        // Why: a restart with a larger `segment_size` finds the old, smaller, empty active file.
+        // Rolled for a group it cannot hold (it grows now, `Log::grow_empty`), it was a sealed
+        // segment with no record that starts where the next one does. The store reads an
+        // absorbed segment by its base; read there, the empty one lost a writer's every batch
+        // of the next, though all of it was on disk.
+        let dir = tempfile::tempdir().unwrap();
+        let open = |size| {
+            let mut c = fiber_storage::Config::new(dir.path());
+            (c.segment_size, c.spares) = (size, 0);
+            fiber_storage::Log::open(c).unwrap()
+        };
+        drop(open(TINY));
+        let log = open(1 << 20);
+        let s = Store::load(log.reader()).unwrap();
+        let mut t = T {
+            _dir: tempfile::tempdir().unwrap(),
+            log,
+            s,
+        };
+        let big = |w: &str, seq| {
+            let log = LogId {
+                stream: "s".into(),
+                writer: w.into(),
+                epoch: 1,
+            };
+            Batch::parse(Batch::encode(&log, seq, &[(seq, &[7u8; 1000][..])]).unwrap()).unwrap()
+        };
+        let now = now_ms();
+        let w0: Vec<Batch> = (0..40).map(|i| big("w0", i)).collect();
+        for x in &w0 {
+            t.s.reserve(x);
+            t.durable_at(x, now);
+        }
+        let w1 = big("w1", 0);
+        t.s.reserve(&w1);
+        t.durable_at(&w1, now);
+        t.log.seal_active().unwrap();
+        t.log.wait_index().unwrap();
+        t.s.absorb();
+        assert_eq!(t.s.trim_stream("s", None, Some(60_000), now + 1_000), 0);
+        assert!(t.s.get(&w0[0].id).is_some(), "writer w0 keeps its batches");
+        assert_eq!(
+            t.s.log_batches(&w0[0].id.log, 0, usize::MAX).unwrap().len(),
+            40
+        );
+    }
+
     pub(super) fn drain(
         s: &Store,
         stream: &str,
@@ -5977,7 +6178,7 @@ mod tests {
 
     #[test]
     fn the_end_is_past_the_last_durable_batch_of_every_log_not_a_reserved_one() {
-        // Why: the end is polled often (brrrrr asks for it every 200 ms per caught-up stream), so
+        // Why: the end is polled often (an archiver asks for it every 200 ms per caught-up stream), so
         // it is read from each log's last batches instead of the whole stream; it must still be
         // past every durable batch, gaps included, and never past one only reserved.
         let mut t = store();
@@ -6074,6 +6275,7 @@ mod tests {
                             count: new.count,
                             tag: batch_crc(&new.bytes),
                             time_ms: since,
+                            accept_ms: since,
                         };
                         let lsn = log.append(&[(m, &new.bytes[..])]).unwrap();
                         s.mark_durable(&new, lsn);
@@ -6088,6 +6290,125 @@ mod tests {
                         .map(|i| i.first_seq)
                         .collect();
                     assert_eq!(read, [1], "round {round}: from {at:?}");
+                }
+            }
+        }
+    }
+
+    mod props_seek {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+            /// Why: a seek by time (`?from_time=`, an SDK's `Start::Time`) costs the node what it
+            /// reads. A log that stopped before the time asked has nothing to find, and once the
+            /// scan waited for it, one seek read the stream to its end. Per log, the cursor is the
+            /// first batch logged at or after the time (else the log's end), as a scan of
+            /// everything says, on the store as written and as a restart finds it (each log's
+            /// newest time rebuilt from its summary); and as written, no segment past the last
+            /// log's first such batch is read.
+            #[test]
+            fn a_seek_finds_what_a_full_scan_does_and_reads_no_segment_past_it(
+                appends in prop::collection::vec((0usize..3, 0u64..3), 1..48),
+                stop in prop::collection::vec(0usize..48, 3),
+            ) {
+                let mut t = store_with(TINY);
+                // the reference: per writer, (sequence, append time, LSN) of each batch
+                let mut held: Vec<Vec<(u64, u64, Lsn)>> = vec![vec![]; 3];
+                let mut time = 1;
+                for (i, &(w, dt)) in appends.iter().enumerate() {
+                    time += dt;
+                    // (a writer stops for good after its append `stop[w]`)
+                    if i > stop[w] && !held[w].is_empty() {
+                        continue;
+                    }
+                    let x = on("s", ["a", "b", "c"][w], held[w].len() as u64);
+                    t.s.reserve(&x);
+                    let lsn = t.durable_at(&x, time);
+                    held[w].push((x.id.first_seq, time, lsn));
+                }
+                t.s.absorb();
+                let id = |w: usize| LogId { stream: "s".into(), writer: ["a", "b", "c"][w].into(), epoch: 1 };
+                let reads = |s: &Store| s.inner.lock().reads.get() + s.unlocked_reads.load(std::sync::atomic::Ordering::Relaxed);
+                // (a restart reads each log's newest time from its segments in its summary,
+                // `summary::rebuilt_newest`)
+                let reopened = reopen(&t);
+                for (i, s) in [&t.s, &reopened].into_iter().enumerate() {
+                    for at in 0..=time + 1 {
+                        let firsts: Vec<(usize, u64, Lsn)> = (0..3)
+                            .filter_map(|w| Some((w, held[w].iter().find(|b| b.1 >= at)?)))
+                            .map(|(w, b)| (w, b.0, b.2))
+                            .collect();
+                        let mut want: Cursor = (0..3)
+                            .filter(|&w| !held[w].is_empty())
+                            .map(|w| (id(w), held[w].len() as u64))
+                            .collect();
+                        want.extend(firsts.iter().map(|&(w, seq, _)| (id(w), seq)));
+                        // what the scan must read: each segment up to the last first batch with a
+                        // batch at or after the time, once per log in it
+                        let last = firsts.iter().map(|f| f.2).max();
+                        let need: u64 = (t.log.reader().sealed().iter())
+                            .filter(|&&(base, _)| last.is_some_and(|l| base <= l))
+                            .map(|&(base, end)| {
+                                let ins = |w: &usize| held[*w].iter().filter(|b| (base..end).contains(&b.2));
+                                if (0..3).flat_map(|w| ins(&w)).any(|b| b.1 >= at) {
+                                    (0..3).filter(|w| ins(w).next().is_some()).count() as u64
+                                } else {
+                                    0
+                                }
+                            })
+                            .sum();
+                        let r0 = reads(s);
+                        let got = s.cursor_at("s", at);
+                        let read = reads(s) - r0;
+                        prop_assert_eq!(&got, &want, "at {}", at);
+                        // (after a restart a log is bounded by its segments: one that stopped in
+                        // a segment shared with a later batch is read on for)
+                        prop_assert!(i == 1 || read <= need, "at {}: {} segment reads, {} needed", at, read, need);
+                    }
+                }
+            }
+        }
+    }
+
+    mod props_gone {
+        use super::*;
+
+        proptest::proptest! {
+            /// Why: an owner tells a node behind where retention left the log at its source
+            /// (F1-2, `Control::Own`'s `gone`; model `skip_trimmed`): each range below it the
+            /// node lacks is gone here, so the log is contiguous to the first number at or past
+            /// it the node does not hold, every batch the node held is still there, and a
+            /// deleted log is left as it is.
+            #[test]
+            fn what_a_node_lacks_below_gone_goes_and_what_it_holds_stays(
+                held in proptest::collection::btree_set(0u64..12, 0..10),
+                gone in 0u64..14,
+                deleted in proptest::bool::weighted(0.2),
+            ) {
+                let mut t = store();
+                for &q in &held {
+                    let b = on("s", "w", q);
+                    t.s.reserve(&b);
+                    t.durable(&b);
+                }
+                let log = on("s", "w", 0).id.log;
+                if deleted {
+                    t.s.set_floor("s", 2);
+                }
+                let before = t.s.frontier(&log).contiguous;
+                t.s.gone_below(&log, gone);
+                let want = match deleted {
+                    true => before,
+                    false => (gone..).find(|q| !held.contains(q)).unwrap().max(before),
+                };
+                proptest::prop_assert_eq!(t.s.frontier(&log).contiguous, want);
+                if !deleted {
+                    for &q in &held {
+                        let ids = t.s.ids(&log, q, 1).unwrap();
+                        proptest::prop_assert_eq!(ids.first().map(|x| x.0), Some(q), "{} kept", q);
+                    }
                 }
             }
         }
@@ -6192,6 +6513,7 @@ mod tests {
             count: a.count,
             tag: batch_crc(&a.bytes),
             time_ms: 1_000,
+            accept_ms: 1_000,
         };
         t.log.append(&[(m, &a.bytes[..])]).unwrap();
         let r = t.log.reader();
@@ -6258,10 +6580,10 @@ mod tests {
 
     fn store_with(segment_size: u64) -> T {
         let dir = tempfile::tempdir().unwrap();
-        let mut c = precog_storage::Config::new(dir.path());
+        let mut c = fiber_storage::Config::new(dir.path());
         c.segment_size = segment_size;
         c.spares = 0;
-        let log = precog_storage::Log::open(c).unwrap();
+        let log = fiber_storage::Log::open(c).unwrap();
         let s = Store::load(log.reader()).unwrap();
         T { _dir: dir, log, s }
     }
@@ -6359,14 +6681,14 @@ mod tests {
 
     #[test]
     fn an_append_waits_for_a_slice_of_an_absorb_not_for_all_of_it() {
-        // Why (issue #60): every append takes the store's lock, and a pass moved a sealed
+        // Why (an earlier change): every append takes the store's lock, and a pass moved a sealed
         // segment's batches out of RAM under one hold of it: 150 to 220 ms for the 400k batches
         // of a 512 MiB segment, with no append acknowledged meanwhile.
         let dir = tempfile::tempdir().unwrap();
-        let mut c = precog_storage::Config::new(dir.path());
+        let mut c = fiber_storage::Config::new(dir.path());
         // (write caching: the test's appends need no fsync each)
         (c.segment_size, c.flush_delay_ms, c.flush_bytes) = (8 << 20, 60_000, 1 << 30);
-        let log = precog_storage::Log::open(c).unwrap();
+        let log = fiber_storage::Log::open(c).unwrap();
         let s = Store::load(log.reader()).unwrap();
         let mut t = T { _dir: dir, log, s };
         let log = LogId {
@@ -6412,7 +6734,7 @@ mod tests {
 
     #[test]
     fn a_batch_is_in_ram_or_in_its_segment_s_index_while_an_absorb_is_under_way() {
-        // Why: an absorb gives the store's lock up between slices (issue #60), a segment partly
+        // Why: an absorb gives the store's lock up between slices (an earlier change), a segment partly
         // moved. Its index file lists all of the segment's batches: read past the part moved,
         // a batch would be there twice, once from RAM, for whatever reads the segment's runs.
         for n in 0..=12 {
@@ -6588,7 +6910,7 @@ mod tests {
         // retention may forget a batch above a gap (it trims by append time): what it forgot
         // counts as present, so the contiguous run continues over it once the gap is filled,
         // and not before: the gap below it is a sequence the node never had, which repair
-        // brings (it went nowhere: spec/store/LogFloor.tla, NeverHeldNotGone)
+        // brings (it went nowhere: the LogFloor model in crates/models/src/store.rs, NeverHeldNotGone)
         let mut t = store();
         for (i, seq) in [6, 0, 1, 2, 3, 4, 7, 8, 9].into_iter().enumerate() {
             let x = on("g", "w", seq);
@@ -6618,7 +6940,7 @@ mod tests {
     /// Why: this node missed 4 and 5 (down while two peers acknowledged them), and the peers'
     /// retention forgot them before repair reached it: nothing can bring them. Its retention
     /// then forgets its own 0..3 and 6. With nothing held below them, the holes went with
-    /// what it forgot (spec/store/LogFloor.tla, CursorNotStuck): a cursor reads the
+    /// what it forgot (the LogFloor model in crates/models/src/store.rs, CursorNotStuck): a cursor reads the
     /// acknowledged 7.. . Kept apart as never held, they stopped every cursor of the log for
     /// good.
     #[test]
@@ -6763,7 +7085,7 @@ mod tests {
     #[test]
     fn replaying_old_batches_reads_their_index_without_the_stores_lock() {
         // Why: appends take the store's lock (reserve, mark_durable). Consumers replaying
-        // retention (live-ingestion's archivers start 2 h back) read many segment indexes; under
+        // retention (archivers that start 2 h back) read many segment indexes; under
         // that lock they would stall every producer's append
         let mut t = store_with(TINY);
         for (stream, w) in [("s", "w1"), ("s", "w2")] {
@@ -6872,6 +7194,7 @@ mod tests {
                 count: 1,
                 tag: batch_crc(&x.bytes),
                 time_ms: now_ms(),
+                accept_ms: now_ms(),
             };
             lsns.push(t.log.append(&[(m, &x.bytes[..])]).unwrap());
         }
@@ -6990,7 +7313,7 @@ mod tests {
             let r = t.log.reader().read(k.lsn).unwrap().unwrap();
             assert!(
                 k.cost
-                    >= precog_storage::record::encoded_len(r.meta.key.len(), r.payload.len())
+                    >= fiber_storage::record::encoded_len(r.meta.key.len(), r.payload.len())
                         as u64
             );
             let lsn = t.log.append(&[(r.meta.clone(), &r.payload[..])]).unwrap();
@@ -7104,7 +7427,7 @@ mod tests {
 
     #[test]
     fn the_cleaner_reads_no_index_under_the_store_s_lock() {
-        // Why (issue #60): every append takes the store's lock. The cleaner's pick of what
+        // Why (an earlier change): every append takes the store's lock. The cleaner's pick of what
         // streams retain in a segment and its `vacate` read an index run per log under it: a
         // segment's worth of them a pass, and no append was acknowledged meanwhile (at 512 MiB
         // segments 100 to 250 ms each, a pass). They read without the lock.
@@ -7264,10 +7587,14 @@ mod tests {
         t.s.reserve(&x);
         t.durable(&x);
         assert_eq!(t.s.live_start(None).0, at, "held at the copy");
-        let woke = t.s.durable_notify.notified();
+        let watch = t.s.watch("s");
+        let woke = watch.notify.notified();
         t.s.moved([(kept[0].lsn, at, &r.meta, r.payload.len() as u32)]);
         assert_eq!(t.s.live_start(None).0, t.log.next_lsn());
-        assert!(woke.now_or_never().is_some(), "feeds woken");
+        assert!(
+            woke.now_or_never().is_some(),
+            "the copied stream's feeds woken"
+        );
     }
 
     #[test]
@@ -7353,6 +7680,7 @@ mod tests {
             count: 1,
             tag: batch_crc(&slow.bytes),
             time_ms: now_ms(),
+            accept_ms: now_ms(),
         };
         let at = t.log.append(&[(m, &slow.bytes[..])]).unwrap();
         let x = on("s", "w", 0);
@@ -7382,6 +7710,7 @@ mod tests {
             count: 1,
             tag: batch_crc(&late.bytes),
             time_ms: now_ms(),
+            accept_ms: now_ms(),
         };
         let at = t.log.append(&[(m, &late.bytes[..])]).unwrap(); // written, not marked yet
         assert!(clean(&mut t, 1, ALL, false) > 0);
@@ -7555,7 +7884,7 @@ mod tests {
         // (`Node::expire`), so a trim with nothing to forget must cost no index read. That the
         // stream is within its bytes and its oldest batch young enough is known from RAM: its
         // bytes, and the oldest each absorbed segment may still hold of it.
-        let mut t = store_with(4096 + 1100);
+        let mut t = store_with(4096 + 1132);
         for i in 0..12u64 {
             let evs: Vec<(u64, &[u8])> = (0..3).map(|j| (3 * i + j, &[5u8; 40][..])).collect();
             let x = Batch::parse(Batch::encode(&w("s", "w"), 3 * i, &evs).unwrap()).unwrap();
@@ -7605,7 +7934,7 @@ mod tests {
     /// A store with one sealed segment of four three-event batches of s/w (seq 0, 3, 6, 9,
     /// logged at 1000, 1010, 1020, 1030), absorbed, and more after it.
     fn four_in_a_segment() -> (T, Vec<Batch>) {
-        let mut t = store_with(4096 + 1100);
+        let mut t = store_with(4096 + 1132);
         let xs: Vec<Batch> = (0..8u64)
             .map(|i| {
                 let evs: Vec<(u64, &[u8])> = (0..3).map(|j| (3 * i + j, &[5u8; 40][..])).collect();
@@ -7648,14 +7977,63 @@ mod tests {
     }
 
     #[test]
+    fn a_log_out_of_ram_begins_past_the_segments_the_log_dropped() {
+        // Why: the archive counts what retention took before its first chunk from where a log
+        // begins here (`Store::begins`). The passes do not walk a stream out of RAM, so its
+        // summary still names segments the log has dropped: the log begins past their
+        // batches, not at its trim, and not past the segment the log still begins with.
+        let mut t = store_with(TINY);
+        let id = |stream: &str| LogId {
+            stream: stream.into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        // (then more of another: every batch of `s` is in a sealed segment)
+        let writes = (0..40).flat_map(|seq| [("s", seq), ("p", seq)]);
+        for (s, seq) in writes.chain((40..80).map(|seq| ("p", seq))) {
+            let x = on(s, "w", seq);
+            t.s.reserve(&x);
+            t.durable(&x);
+        }
+        t.s.absorb();
+        t.s.checkpoint().unwrap();
+        t.s.evict(
+            Dormancy {
+                idle_ms: 0,
+                budget: 0,
+            },
+            0,
+        );
+        assert!(!t.s.in_ram("s"));
+        assert_eq!(t.s.begins(&id("s")), (0, 0), "nothing dropped");
+        t.s.evict(
+            Dormancy {
+                idle_ms: 0,
+                budget: 0,
+            },
+            0,
+        );
+        let sealed = t.log.reader().sealed();
+        let floor = t.log.drop_until(sealed[sealed.len() / 2].1).unwrap();
+        // (asked as the archive may ask: the log has dropped them, the store not trimmed yet)
+        let early = t.s.begins(&id("s"));
+        t.s.trim(floor);
+        let held = drain(&t.s, "s", Cursor::new(), 1 << 20).0;
+        let begins = held.first().map_or(0, |b| b.first_seq);
+        assert!(begins > 1 && begins < 40, "{held:?}");
+        assert_eq!(early, (begins, 0), "before the trim");
+        assert_eq!(t.s.begins(&id("s")), (begins, 0));
+    }
+
+    #[test]
     fn a_log_out_of_order_keeps_its_top_through_its_summary_for_a_delete() {
         // Why: a delete dooms a log up to its highest record; a log out of order (copied
         // forward, repaired) has no other bound on where its trimmed records lie. Kept in RAM
         // only, a top is lost when its stream leaves RAM or the node restarts, and the delete
-        // dooms the whole log, a rewrite of everything at every due pass (re-review of #140):
+        // dooms the whole log, a rewrite of everything at every due pass (re-review of an earlier change):
         // its summary keeps it.
         for restart in [false, true] {
-            let mut t = store_with(4096 + 1100);
+            let mut t = store_with(4096 + 1132);
             for seq in 0..2 {
                 let x = on("s", "w", seq);
                 t.s.reserve(&x);
@@ -7710,7 +8088,7 @@ mod tests {
         // and passing over it as gone. `vacate` finds the streams of the segment by its index
         // and wakes one only if its summary holds batches of a log elsewhere below its range's
         // end there; a summary that does not read fails the pass, which then drops nothing.
-        let mut t = store_with(4096 + 1100);
+        let mut t = store_with(4096 + 1132);
         let xs: Vec<Batch> = [
             on("s", "w", 0),
             on("q", "w", 0),
@@ -7794,7 +8172,7 @@ mod tests {
     /// must still read them (the range is what went, not a floor past what is held).
     #[test]
     fn repair_s_inventory_leaves_dormant_streams_out_of_ram() {
-        // Why (#301): a peer that follows this node's log from its start (a replaced node's
+        // Why: a peer that follows this node's log from its start (a replaced node's
         // repair) asks for the frontier of every log the log names, a page at a time, and each
         // page woke its streams: serving a full repair of 200,000 dormant streams brought them
         // all into RAM (790 to 950 MiB a peer, 400 steady). A dormant stream's frontier is in
@@ -7835,7 +8213,7 @@ mod tests {
 
     #[test]
     fn an_inventory_page_costs_nothing_per_dead_copy() {
-        // Why (#433): a page reads each dormant log it names from its summary into an `Inner`
+        // Why: a page reads each dormant log it names from its summary into an `Inner`
         // of its own (`asleep`), under the store's lock, and that took a copy of every dead
         // record's LSN (`Inner::dead`), which the cleaner's copies forward and replacements
         // add to: a copy a log. A replaced node's full repair asked page after page of a peer
@@ -7893,7 +8271,7 @@ mod tests {
 
     #[test]
     fn repair_s_fetches_leave_dormant_streams_out_of_ram() {
-        // Why (#301): a peer's full repair fetches every log it lacks (`Control::FetchLog`),
+        // Why: a peer's full repair fetches every log it lacks (`Control::FetchLog`),
         // and each fetch applied the stream's retention and read its log by waking it: a node
         // serving a replaced peer held every stream it fetched in RAM (+250 MiB a peer, kept).
         // A dormant stream with nothing due is read from its summary and the index.
@@ -7949,7 +8327,7 @@ mod tests {
 
     #[test]
     fn repair_reads_a_dormant_stream_as_its_wake_would_after_segments_dropped() {
-        // Why (#301): a summary written before retention dropped segments is stale; repair's
+        // Why: a summary written before retention dropped segments is stale; repair's
         // reads of the stream out of RAM must answer as the woken stream does (`reconcile`),
         // not serve what went with the segments.
         let mut t = store_with(TINY);
@@ -8000,7 +8378,7 @@ mod tests {
 
     #[test]
     fn copies_stay_readable_when_the_cap_drops_their_segment_unvacated() {
-        let mut t = store_with(4096 + 1100);
+        let mut t = store_with(4096 + 1132);
         let xs: Vec<Batch> = (0..2)
             .flat_map(|q| [on("s", "w", q), on("q", "w", q)])
             .collect();
@@ -8413,7 +8791,7 @@ mod tests {
     fn a_peer_is_followed_again_from_the_first_open_after_the_boot_it_followed() {
         // Why: a peer under write caching can lose its unsynced tail in a crash and log other
         // records at those LSNs; after two crashes the boot in between did too
-        // (spec/mesh/Inventory.tla, `MC_inventory_lastboot`). Following on would skip them.
+        // (the Inventory model in crates/models/src/mesh_a.rs, `MC_inventory_lastboot`). Following on would skip them.
         let boots = [(3, 0), (5, 400), (7, 100), (9, 300)];
         assert_eq!(rejoin(500, 9, &boots), 500, "this boot: on from 500");
         assert_eq!(rejoin(500, 7, &boots), 300, "back to this boot's open");
@@ -8443,7 +8821,7 @@ mod tests {
     fn no_stream_leaves_ram_while_a_checkpoint_of_it_is_in_flight() {
         // Why: a checkpoint is taken under the lock and written without it; a stream it took
         // counts as written already. Out of RAM before the write, it would wake from its older
-        // summary; and a write that fails must leave it changed (spec/store/Dormant.tla).
+        // summary; and a write that fails must leave it changed (the Dormant model in crates/models/src/store.rs).
         let mut t = store_with(TINY);
         for x in [on("s", "w", 0), on("f", "w", 0), on("f", "w", 1)] {
             t.s.reserve(&x);
@@ -8558,7 +8936,7 @@ mod tests {
         );
     }
 
-    /// The fence a reader's fold goes by (spec/cursor/CursorBound.tla, Fence).
+    /// The fence a reader's fold goes by (the CursorBound model in crates/models/src/cursor.rs, Fence).
     mod model_fence {
         use super::*;
         use proptest::prelude::*;
@@ -8582,7 +8960,7 @@ mod tests {
             assert_eq!(kind(t.s.reserve_fenced(&own(4))), "new");
         }
 
-        /// Why: a fold (spec/cursor/CursorBound.tla, From) says a writer's epochs below it are
+        /// Why: a fold (the CursorBound model in crates/models/src/cursor.rs, From) says a writer's epochs below it are
         /// read to their end: a read skips them, and only them. A later epoch at an ordinary
         /// position, another writer, or the same writer's fold in another stream says nothing
         /// of them, and they are read from their start.
@@ -8661,10 +9039,10 @@ mod tests {
             assert_eq!(kind(t.s.reserve_fenced(&retry)), "closed");
         }
 
-        /// Why: live-ingestion names each producer after its pod, so every rollout adds writer
+        /// Why: a deployment that names each producer after its pod, so every rollout adds writer
         /// logs to a stream, and each new writer's first batch looks up its epochs (the fence).
         /// A lookup that walked the stream's every log made an append cost linear in them
-        /// (precog#298: 300,000 writers took hours). It looks at the writer's own logs only.
+        /// (300,000 writers took hours). It looks at the writer's own logs only.
         #[test]
         fn a_writer_s_fence_looks_at_its_own_logs_only() {
             let mut t = store();
@@ -8804,7 +9182,7 @@ mod tests {
 }
 
 /// Model-based test: random reserves (retries, overlaps, conflicting contents), durable marks
-/// and failures against a reference model of the per-node rules spec/mesh/Replication.tla
+/// and failures against a reference model of the per-node rules the Replication model in crates/models/src/mesh_a.rs
 /// assumes (identity, overlap = conflict, durable-only visibility) and of frontier arithmetic.
 #[cfg(test)]
 mod props_rejoin {
@@ -8813,7 +9191,7 @@ mod props_rejoin {
 
     proptest! {
         /// Why: a follower of a peer's log must not skip a record the peer logged at an LSN a
-        /// crash freed (spec/mesh/Inventory.tla): it goes back no later than where the log ended
+        /// crash freed (the Inventory model in crates/models/src/mesh_a.rs): it goes back no later than where the log ended
         /// at every open since the boot it followed, and never past where it was.
         #[test]
         fn a_follower_goes_back_to_the_lowest_open_since_its_boot(
@@ -8841,7 +9219,7 @@ mod props_rejoin {
 mod model {
     use super::*;
     use crate::proto::{batch_crc, encode_log_key};
-    use precog_storage::record::Meta;
+    use fiber_storage::record::Meta;
     use proptest::prelude::*;
     use std::collections::BTreeMap;
 
@@ -8877,6 +9255,18 @@ mod model {
     /// The reference: first_seq -> (end, variant, count, durable).
     type Ref = BTreeMap<u64, (u64, u8, u32, bool)>;
 
+    /// What a retry that found its batch pending or durable (`Reserve::Duplicate`) must be
+    /// told (`LocalNode::store_unexpired` acks it as stored only on `Durable`, and tries
+    /// again on `Failed` or a closed channel).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Told {
+        Pending,
+        Durable,
+        Failed,
+        /// The store went (a crash) with the write pending: no outcome, the channel closed.
+        Closed,
+    }
+
     fn batch(seq: u64, n: u32, v: u8) -> Batch {
         let log = LogId {
             stream: "s".into(),
@@ -8895,13 +9285,15 @@ mod model {
         #[test]
         fn the_store_follows_the_identity_rules_and_frontier_arithmetic(small: bool, ops in ops()) {
             let dir = tempfile::tempdir().unwrap();
-            let mut c = precog_storage::Config::new(dir.path());
+            let mut c = fiber_storage::Config::new(dir.path());
             // tiny segments seal every few batches: absorbed, then out of RAM when dozing
             c.segment_size = if small { 4096 + 200 } else { 1 << 20 };
-            let mut log = precog_storage::Log::open(c).unwrap();
+            let mut log = fiber_storage::Log::open(c).unwrap();
             let mut s = Store::load(log.reader()).unwrap();
             let mut r = Ref::new();
             let mut pending: Vec<Batch> = vec![];
+            // each duplicate's receiver, the first_seq it waits on, and what it must be told
+            let mut waiters: Vec<(watch::Receiver<State>, u64, Told)> = vec![];
             for op in ops {
                 match op {
                     Op::Reserve(seq, n, v) => {
@@ -8915,7 +9307,11 @@ mod model {
                         };
                         let got = match s.reserve(&b) {
                             Reserve::New => "new",
-                            Reserve::Duplicate(_) => "dup",
+                            Reserve::Duplicate(rx) => {
+                                let durable = r.get(&seq).is_some_and(|x| x.3);
+                                waiters.push((rx, seq, if durable { Told::Durable } else { Told::Pending }));
+                                "dup"
+                            }
                             Reserve::Conflict(_) => "conflict",
                             Reserve::Closed(_) => "closed",
                             Reserve::Expired => "expired",
@@ -8935,15 +9331,18 @@ mod model {
                             count: b.count,
                             tag: batch_crc(&b.bytes),
                             time_ms: 0,
+                            accept_ms: 0,
                         };
                         let lsn = log.append(&[(m, &b.bytes[..])]).unwrap();
                         s.mark_durable(&b, lsn);
                         r.get_mut(&b.id.first_seq).unwrap().3 = true;
+                        settle(&mut waiters, b.id.first_seq, Told::Durable);
                     }
                     Op::Fail(i) if !pending.is_empty() => {
                         let b = pending.remove(i.index(pending.len()));
                         s.mark_failed(&b.id);
                         r.remove(&b.id.first_seq);
+                        settle(&mut waiters, b.id.first_seq, Told::Failed);
                     }
                     Op::Doze => {
                         s.absorb();
@@ -8957,6 +9356,7 @@ mod model {
                         s = Store::open(log.reader(), db).unwrap();
                         for b in pending.drain(..) {
                             r.remove(&b.id.first_seq);
+                            settle(&mut waiters, b.id.first_seq, Told::Closed);
                         }
                     }
                     _ => {}
@@ -8976,12 +9376,33 @@ mod model {
                 // durable-only visibility: exactly the durable batches are served
                 let durable = r.values().filter(|x| x.3).count();
                 prop_assert_eq!(s.totals().0 as usize, durable);
+                // every retry waiting on a batch hears how its write ended, and only that
+                for (rx, seq, want) in &waiters {
+                    let got = match (*rx.borrow(), rx.has_changed()) {
+                        (State::Pending, Err(_)) => Told::Closed,
+                        (State::Pending, Ok(_)) => Told::Pending,
+                        (State::Durable, _) => Told::Durable,
+                        (State::Failed, _) => Told::Failed,
+                    };
+                    prop_assert_eq!(got, *want, "a retry of the batch at {}", seq);
+                }
             }
+        }
+    }
+
+    /// The pending write at `seq` ended as `told`: its waiters hear it (a later reservation of
+    /// the same range has waiters of its own).
+    fn settle(waiters: &mut [(watch::Receiver<State>, u64, Told)], seq: u64, told: Told) {
+        for w in waiters
+            .iter_mut()
+            .filter(|w| w.1 == seq && w.2 == Told::Pending)
+        {
+            w.2 = told;
         }
     }
 }
 
-/// Model-based test of deleting a stream (`Store::set_floor`, spec/mesh/Delete.tla) against a
+/// Model-based test of deleting a stream (`Store::set_floor`, the Delete model in crates/models/src/mesh_a.rs) against a
 /// reference: the batches reserved and durable, and the floor.
 #[cfg(test)]
 pub(crate) mod props_recovery {
@@ -9066,10 +9487,10 @@ pub(crate) mod props_recovery {
     #[test]
     fn a_replay_says_how_many_records_it_read_from_nothing_and_from_a_checkpoint() {
         let dir = tempfile::tempdir().unwrap();
-        let mut c = precog_storage::Config::new(dir.path());
+        let mut c = fiber_storage::Config::new(dir.path());
         c.segment_size = 4096 + 600;
         c.spares = 0;
-        let mut log = precog_storage::Log::open(c).unwrap();
+        let mut log = fiber_storage::Log::open(c).unwrap();
         let db = Db::memory();
         let live = Store::open(log.reader(), db.share()).unwrap();
         let id = LogId {
@@ -9096,6 +9517,7 @@ pub(crate) mod props_recovery {
                 count: 1,
                 tag: crate::proto::batch_crc(&b.bytes),
                 time_ms: b.id.first_seq,
+                accept_ms: b.id.first_seq,
             };
             let lsn = log.append(&[(m, &b.bytes[..])]).unwrap();
             live.mark_durable(&b, lsn);
@@ -9120,6 +9542,16 @@ pub(crate) mod props_recovery {
             assert_eq!(steps(Db::memory(), chunk), 27);
             assert_eq!(steps(db.share(), chunk), 27 - absorbed);
         }
+        // the deletes a start applies again (`Node::open_with` removes their objects), each
+        // with the epoch its stream is deleted below and the time its event carries
+        let deletes = live.deletes().unwrap();
+        let named: Vec<(&str, u64)> = deletes.iter().map(|d| (d.0.as_str(), d.1)).collect();
+        assert_eq!(named, [("gone", 2), ("gone", 3)]);
+        let gone = LogId {
+            stream: "gone".into(),
+            ..id.clone()
+        };
+        assert_eq!(live.begins(&gone), (0, 3), "deleted below 3");
     }
 }
 
@@ -9127,7 +9559,7 @@ pub(crate) mod props_recovery {
 mod model_replay {
     use super::*;
     use crate::proto::{batch_crc, encode_log_key, encode_replacing_key};
-    use precog_storage::record::Meta;
+    use fiber_storage::record::Meta;
     use proptest::prelude::*;
 
     fn log_id(w: usize) -> LogId {
@@ -9143,14 +9575,14 @@ mod model_replay {
     }
 
     /// A log of segments of a few batches each.
-    fn open(dir: &tempfile::TempDir) -> precog_storage::Log {
-        let mut c = precog_storage::Config::new(dir.path());
+    fn open(dir: &tempfile::TempDir) -> fiber_storage::Log {
+        let mut c = fiber_storage::Config::new(dir.path());
         c.segment_size = 4096 + 600;
         c.spares = 0;
-        precog_storage::Log::open(c).unwrap()
+        fiber_storage::Log::open(c).unwrap()
     }
 
-    fn write(log: &mut precog_storage::Log, b: &Batch, replacing: bool) -> Lsn {
+    fn write(log: &mut fiber_storage::Log, b: &Batch, replacing: bool) -> Lsn {
         let m = Meta {
             key: match replacing {
                 true => encode_replacing_key(&b.id.log),
@@ -9160,6 +9592,7 @@ mod model_replay {
             count: b.count,
             tag: batch_crc(&b.bytes),
             time_ms: log.next_lsn(),
+            accept_ms: log.next_lsn(),
         };
         log.append(&[(m, &b.bytes[..])]).unwrap()
     }
@@ -9230,7 +9663,7 @@ mod model_replay {
                         restored.remove(&(w, seq));
                     }
                     // the same bytes logged in the place of a copy that no longer reads, as a
-                    // scrub's restore does (Scrub.tla, replay_keeps_replacement)
+                    // scrub's restore does (the Scrub model, replay_keeps_replacement)
                     (Reserve::Duplicate(_), 1) if live.restorable(&b) => {
                         let lsn = write(&mut log, &b, true);
                         live.replace(&b, lsn);
@@ -9314,7 +9747,7 @@ mod model_replay {
     /// many segments. A replay of that log checked every late batch against the index of
     /// every segment logged since the writer went ahead, and walked them all again for the
     /// writer's frontier: on a 78 GiB log that read 207 GB in 15 minutes without finishing
-    /// (issue #76). A replay reads a segment's index for a log at most once.
+    /// (an earlier change). A replay reads a segment's index for a log at most once.
     #[test]
     fn a_replay_of_batches_that_arrived_late_reads_each_segment_s_index_once() {
         // 0..10 in order; then 40..200 as they are written, 10..40 behind them (a repair)
@@ -9403,7 +9836,7 @@ mod model_replay {
     /// Why: a checkpoint can find a segment absorbed in part. A replay that keeps the run it
     /// read of it, then absorbs the rest of the segment, must still find a copy of a batch in
     /// that rest a duplicate: one replayed as new is served twice, and a conflicting one
-    /// would be taken (the review of #111).
+    /// would be taken (the review of an earlier change).
     #[test]
     fn a_copy_of_a_batch_absorbed_after_its_segment_s_run_was_read_is_a_duplicate() {
         for chunk in 1..=8 {
@@ -9411,7 +9844,7 @@ mod model_replay {
             let mut log = open(&dir);
             let db = Db::memory();
             let live = Store::open(log.reader(), db.share()).unwrap();
-            let put = |log: &mut precog_storage::Log, w: usize, seq: u64| {
+            let put = |log: &mut fiber_storage::Log, w: usize, seq: u64| {
                 let b = batch(w, seq, 0);
                 assert!(matches!(live.reserve(&b), Reserve::New));
                 let lsn = write(log, &b, false);
@@ -9433,14 +9866,14 @@ mod model_replay {
     /// came from. A node killed between the copies and the checkpoint replays every copy
     /// against its original, still in the log: each one read its log's index run in the
     /// original's segment again, so a pass of a million copies cost a million index reads at
-    /// the next start (issue #83, part 2). A replay reads a segment's index for a log once.
+    /// the next start (an earlier change, part 2). A replay reads a segment's index for a log once.
     #[test]
     fn a_replay_of_a_pass_s_copies_before_its_drop_reads_each_segment_s_index_once() {
         let dir = tempfile::tempdir().unwrap();
         let mut log = open(&dir);
         let db = Db::memory();
         let live = Store::open(log.reader(), db.share()).unwrap();
-        let put = |log: &mut precog_storage::Log, w: usize, seq: u64| {
+        let put = |log: &mut fiber_storage::Log, w: usize, seq: u64| {
             let b = batch(w, seq, 0);
             assert!(matches!(live.reserve(&b), Reserve::New));
             let lsn = write(log, &b, false);
@@ -9537,6 +9970,7 @@ mod model_replay {
             count: 0,
             tag: batch_crc(&b.bytes),
             time_ms: 5,
+            accept_ms: 5,
         };
         log.append(&[(m, &b.bytes[..])]).unwrap();
         let s = Store::replay(log.reader(), Db::memory(), 4, &Recovery::default()).unwrap();
@@ -9573,17 +10007,17 @@ mod model_replay {
         }
     }
 
-    /// Why (#60): a roll writes the sealed segment's index after it returns, and until then a
+    /// Why: a roll writes the sealed segment's index after it returns, and until then a
     /// point lookup in the segment scans it. Its batches stay in RAM till the index is
     /// written: an absorb waits for it, without the store's lock, so appends go on.
     #[test]
     fn absorb_waits_for_the_index_of_a_segment_and_appends_go_on() {
         let dir = tempfile::tempdir().unwrap();
         let hold = Arc::new(std::sync::Mutex::new(()));
-        let mut c = precog_storage::Config::new(dir.path());
+        let mut c = fiber_storage::Config::new(dir.path());
         (c.segment_size, c.spares) = (4096 + 600, 0);
         c.failpoints.hold_index = Some(hold.clone());
-        let mut log = precog_storage::Log::open(c).unwrap();
+        let mut log = fiber_storage::Log::open(c).unwrap();
         let s = Arc::new(Store::open(log.reader(), Db::memory()).unwrap());
         let held = hold.lock().unwrap();
         let mut seq = 0;
@@ -9609,7 +10043,7 @@ mod model_replay {
         assert_eq!(s.absorbed_end(), log.reader().sealed()[0].1, "and leave");
     }
 
-    /// Why (#60): every append takes the store's lock twice (`reserve`, `mark_durable`), on a
+    /// Why: every append takes the store's lock twice (`reserve`, `mark_durable`), on a
     /// runtime worker that blocks for it. An absorb that let the lock go only to hand it to
     /// one waiter a slice (`bump`) kept it nearly all its length, and the workers queued
     /// behind it: appends stalled for the whole absorb of a sealed segment (0.1 s at 200k
@@ -9618,9 +10052,9 @@ mod model_replay {
     #[test]
     fn absorb_leaves_the_store_s_lock_free_between_slices() {
         let dir = tempfile::tempdir().unwrap();
-        let mut c = precog_storage::Config::new(dir.path());
+        let mut c = fiber_storage::Config::new(dir.path());
         c.segment_size = 64 << 10;
-        let mut log = precog_storage::Log::open(c).unwrap();
+        let mut log = fiber_storage::Log::open(c).unwrap();
         let s = Arc::new(Store::open(log.reader(), Db::memory()).unwrap());
         for round in 0..20u64 {
             let bs: Vec<Batch> = (0..300).map(|i| batch(0, round * 300 + i, 0)).collect();
@@ -9634,6 +10068,7 @@ mod model_replay {
                         count: b.count,
                         tag: batch_crc(&b.bytes),
                         time_ms: 0,
+                        accept_ms: 0,
                     };
                     (m, &b.bytes[..])
                 })
@@ -9738,7 +10173,7 @@ mod model_replay {
         let mut log = open(&dir);
         let db = Db::memory();
         let live = Store::open(log.reader(), db.share()).unwrap();
-        let put = |log: &mut precog_storage::Log, w: usize, seq: u64| {
+        let put = |log: &mut fiber_storage::Log, w: usize, seq: u64| {
             let b = batch(w, seq, 0);
             assert!(matches!(live.reserve(&b), Reserve::New));
             let lsn = write(log, &b, false);
@@ -9776,8 +10211,8 @@ mod model_replay {
             let dir = tempfile::tempdir().unwrap();
             let mut log = open(&dir);
             let s = Store::load(log.reader()).unwrap();
-            let sealed = |log: &precog_storage::Log| log.segments().0.len();
-            let put = |log: &mut precog_storage::Log, w: usize, seq: u64| {
+            let sealed = |log: &fiber_storage::Log| log.segments().0.len();
+            let put = |log: &mut fiber_storage::Log, w: usize, seq: u64| {
                 let b = batch(w, seq, 0);
                 assert!(matches!(s.reserve(&b), Reserve::New));
                 let lsn = write(log, &b, false);
@@ -9837,7 +10272,7 @@ mod model_replay {
 mod model_delete {
     use super::*;
     use crate::proto::{batch_crc, encode_log_key};
-    use precog_storage::record::Meta;
+    use fiber_storage::record::Meta;
     use proptest::prelude::*;
 
     #[derive(Clone, Debug)]
@@ -9876,7 +10311,7 @@ mod model_delete {
     }
 
     /// Writes the batch to the log, under its log's key or its replacing key.
-    fn write(log: &mut precog_storage::Log, b: &Batch, replacing: bool) -> (Lsn, Meta) {
+    fn write(log: &mut fiber_storage::Log, b: &Batch, replacing: bool) -> (Lsn, Meta) {
         let m = Meta {
             key: match replacing {
                 true => crate::proto::encode_replacing_key(&b.id.log),
@@ -9886,11 +10321,12 @@ mod model_delete {
             count: b.count,
             tag: batch_crc(&b.bytes),
             time_ms: log.next_lsn(),
+            accept_ms: log.next_lsn(),
         };
         (log.append(&[(m.clone(), &b.bytes[..])]).unwrap(), m)
     }
 
-    fn log_it(log: &mut precog_storage::Log, s: &Store, b: &Batch) -> (Lsn, Meta) {
+    fn log_it(log: &mut fiber_storage::Log, s: &Store, b: &Batch) -> (Lsn, Meta) {
         let (lsn, m) = write(log, b, false);
         s.mark_durable(b, lsn);
         (lsn, m)
@@ -9914,9 +10350,9 @@ mod model_delete {
         // be copied into a newer segment, where it would outlive the bytes the delete left to
         // be dropped; one at or above the floor still is.
         let dir = tempfile::tempdir().unwrap();
-        let mut c = precog_storage::Config::new(dir.path().join("log"));
+        let mut c = fiber_storage::Config::new(dir.path().join("log"));
         c.spares = 0;
-        let mut log = precog_storage::Log::open(c).unwrap();
+        let mut log = fiber_storage::Log::open(c).unwrap();
         let db = Db::open(&dir.path().join("streams.redb"), 1 << 20).unwrap();
         let s = Store::open(log.reader(), db).unwrap();
         let mut at = vec![];
@@ -9935,15 +10371,15 @@ mod model_delete {
     #[test]
     fn a_delete_dooms_the_log_to_the_stream_s_last_record_or_all_of_it_if_it_holds_none() {
         // Why: the cleaner rewrites the log past what a delete dooms within the deletion
-        // bound (spec/deletes/Followed.tla), and the further that is the more it copies. A
+        // bound (the Followed model in crates/models/src/deletes.rs), and the further that is the more it copies. A
         // delete dooms the log to the deleted log's last record and no further, when its
         // records are in the order the node took them; a log that holds nothing here (its
-        // batches trimmed, packed or deleted before) may have records anywhere in the log,
+        // batches trimmed or deleted before) may have records anywhere in the log,
         // and dooms all of it. Each with the delete's time, the oldest first.
         let dir = tempfile::tempdir().unwrap();
-        let mut c = precog_storage::Config::new(dir.path().join("log"));
+        let mut c = fiber_storage::Config::new(dir.path().join("log"));
         (c.segment_size, c.spares) = (1 << 20, 0);
-        let mut log = precog_storage::Log::open(c).unwrap();
+        let mut log = fiber_storage::Log::open(c).unwrap();
         let db = Db::open(&dir.path().join("streams.redb"), 1 << 20).unwrap();
         let s = Store::open(log.reader(), db).unwrap();
         let mut at = vec![];
@@ -9996,9 +10432,9 @@ mod model_delete {
         // records anywhere in the log; nothing in RAM says where, so its delete dooms the
         // log so far, and no more than that.
         let dir = tempfile::tempdir().unwrap();
-        let mut c = precog_storage::Config::new(dir.path().join("log"));
+        let mut c = fiber_storage::Config::new(dir.path().join("log"));
         (c.segment_size, c.spares) = (1 << 20, 0);
-        let mut log = precog_storage::Log::open(c).unwrap();
+        let mut log = fiber_storage::Log::open(c).unwrap();
         let db = Db::open(&dir.path().join("streams.redb"), 1 << 20).unwrap();
         let s = Store::open(log.reader(), db).unwrap();
         for (stream, seq) in [("s", 0), ("t", 0), ("t", 1)] {
@@ -10025,12 +10461,12 @@ mod model_delete {
     #[test]
     fn a_batch_of_a_deleted_log_durable_after_the_delete_is_doomed_from_then() {
         // Why: a batch reserved before its log's delete is written after it, and is
-        // forgotten as it is indexed (spec/mesh/Delete.tla, Recheck); its bytes are in the
+        // forgotten as it is indexed (the Delete model in crates/models/src/mesh_a.rs, Recheck); its bytes are in the
         // log all the same, past what the delete doomed, and must go within the bound too.
         let dir = tempfile::tempdir().unwrap();
-        let mut c = precog_storage::Config::new(dir.path().join("log"));
+        let mut c = fiber_storage::Config::new(dir.path().join("log"));
         (c.segment_size, c.spares) = (1 << 20, 0);
-        let mut log = precog_storage::Log::open(c).unwrap();
+        let mut log = fiber_storage::Log::open(c).unwrap();
         let db = Db::open(&dir.path().join("streams.redb"), 1 << 20).unwrap();
         let s = Store::open(log.reader(), db).unwrap();
         // (another stream deleted earlier: the late batch is doomed at its own delete's time,
@@ -10074,10 +10510,10 @@ mod model_delete {
     }
 
     /// A store over tiny segments with `n` batches of s/w epoch 1, all absorbed and out of RAM.
-    fn dormant(dir: &tempfile::TempDir, n: u64) -> (precog_storage::Log, Store) {
-        let mut c = precog_storage::Config::new(dir.path().join("log"));
+    fn dormant(dir: &tempfile::TempDir, n: u64) -> (fiber_storage::Log, Store) {
+        let mut c = fiber_storage::Config::new(dir.path().join("log"));
         (c.segment_size, c.spares) = (4096 + 400, 0);
-        let mut log = precog_storage::Log::open(c).unwrap();
+        let mut log = fiber_storage::Log::open(c).unwrap();
         let db = Db::open(&dir.path().join("streams.redb"), 1 << 20).unwrap();
         let s = Store::open(log.reader(), db).unwrap();
         // (then another stream's, so the segments holding all of s/w are sealed)
@@ -10205,9 +10641,9 @@ mod model_delete {
         // (`replaceable`), awaits the replacement's write, then indexes it (`replace`). A
         // delete in between forgot the batch; the replacement must not bring it back.
         let dir = tempfile::tempdir().unwrap();
-        let mut c = precog_storage::Config::new(dir.path().join("log"));
+        let mut c = fiber_storage::Config::new(dir.path().join("log"));
         c.spares = 0;
-        let mut log = precog_storage::Log::open(c).unwrap();
+        let mut log = fiber_storage::Log::open(c).unwrap();
         let s = Store::load(log.reader()).unwrap();
         let (old, kept) = (batch("s", 1, 0), batch("s", 2, 0));
         for b in [&old, &kept] {
@@ -10240,7 +10676,7 @@ mod model_delete {
 
     #[test]
     fn repair_reads_a_dormant_stream_s_copied_batch_once() {
-        // Why (#301): the cleaner's copy of a batch takes its place, and the old record is
+        // Why: the cleaner's copy of a batch takes its place, and the old record is
         // dead until its segment drops. Repair reads a dormant stream from its summary
         // (`Store::asleep`): that read must pass over the dead record as the woken stream does,
         // or a peer is sent the batch twice.
@@ -10368,10 +10804,10 @@ mod model_delete {
         #[test]
         fn a_delete_forgets_the_logs_below_its_epoch_for_good_and_nothing_else(small: bool, ops in ops()) {
             let dir = tempfile::tempdir().unwrap();
-            let mut c = precog_storage::Config::new(dir.path().join("log"));
+            let mut c = fiber_storage::Config::new(dir.path().join("log"));
             c.segment_size = if small { 4096 + 400 } else { 1 << 20 };
             c.spares = 0;
-            let mut log_ = precog_storage::Log::open(c).unwrap();
+            let mut log_ = fiber_storage::Log::open(c).unwrap();
             let db = Db::open(&dir.path().join("streams.redb"), 1 << 20).unwrap();
             let mut s = Store::open(log_.reader(), db).unwrap();
             // another stream, never deleted
@@ -10487,13 +10923,13 @@ mod model_delete {
     }
 }
 
-/// Model-based test of giving a stream up (`Store::release`, spec/mesh/Placement.tla) against a
+/// Model-based test of giving a stream up (`Store::release`, the Placement model in crates/models/src/mesh_b.rs) against a
 /// reference: the batches reserved and durable, at the last checkpoint and since.
 #[cfg(test)]
 mod model_release {
     use super::*;
     use crate::proto::{batch_crc, encode_log_key};
-    use precog_storage::record::Meta;
+    use fiber_storage::record::Meta;
     use proptest::prelude::*;
 
     #[derive(Clone, Debug)]
@@ -10531,28 +10967,29 @@ mod model_release {
         Batch::parse(Batch::encode(&log, seq, &[(seq, &[7u8; 30][..])]).unwrap()).unwrap()
     }
 
-    pub(super) fn write(log: &mut precog_storage::Log, b: &Batch) -> (Lsn, Meta) {
+    pub(super) fn write(log: &mut fiber_storage::Log, b: &Batch) -> (Lsn, Meta) {
         let m = Meta {
             key: encode_log_key(&b.id.log),
             first_seq: b.id.first_seq,
             count: b.count,
             tag: batch_crc(&b.bytes),
             time_ms: log.next_lsn(),
+            accept_ms: log.next_lsn(),
         };
         (log.append(&[(m.clone(), &b.bytes[..])]).unwrap(), m)
     }
 
-    pub(super) fn log_it(log: &mut precog_storage::Log, s: &Store, b: &Batch) -> (Lsn, Meta) {
+    pub(super) fn log_it(log: &mut fiber_storage::Log, s: &Store, b: &Batch) -> (Lsn, Meta) {
         let (lsn, m) = write(log, b);
         s.mark_durable(b, lsn);
         (lsn, m)
     }
 
-    pub(super) fn open(dir: &tempfile::TempDir, small: bool) -> (precog_storage::Log, Store) {
-        let mut c = precog_storage::Config::new(dir.path().join("log"));
+    pub(super) fn open(dir: &tempfile::TempDir, small: bool) -> (fiber_storage::Log, Store) {
+        let mut c = fiber_storage::Config::new(dir.path().join("log"));
         c.segment_size = if small { 4096 + 400 } else { 1 << 20 };
         c.spares = 0;
-        let log = precog_storage::Log::open(c).unwrap();
+        let log = fiber_storage::Log::open(c).unwrap();
         let db = Db::open(&dir.path().join("streams.redb"), 1 << 20).unwrap();
         let s = Store::open(log.reader(), db).unwrap();
         (log, s)
@@ -10561,7 +10998,7 @@ mod model_release {
     /// Why: a node gives a stream up on the word of the nodes that vouched for what it held
     /// when it asked. A batch it took since was vouched for by no one, and a write in flight
     /// would complete into a stream that is gone: in both cases nothing may be given up
-    /// (spec/mesh/Placement.tla, Recompare and Quiesce).
+    /// (the Placement model in crates/models/src/mesh_b.rs, Recompare and Quiesce).
     #[test]
     fn a_stream_is_given_up_only_as_it_was_found_and_with_no_write_of_it_in_flight() {
         let dir = tempfile::tempdir().unwrap();
@@ -10808,7 +11245,7 @@ mod model_release {
 mod model_trim {
     use super::*;
     use crate::proto::{batch_crc, encode_log_key};
-    use precog_storage::record::Meta;
+    use fiber_storage::record::Meta;
     use proptest::prelude::*;
 
     #[derive(Clone, Debug)]
@@ -10852,9 +11289,9 @@ mod model_trim {
     /// copy is not served from the copy, and holds no reader up.
     fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
         let dir = tempfile::tempdir().unwrap();
-        let mut c = precog_storage::Config::new(dir.path().join("log"));
+        let mut c = fiber_storage::Config::new(dir.path().join("log"));
         (c.segment_size, c.spares) = (4096 + 400, 0);
-        let mut log = precog_storage::Log::open(c).unwrap();
+        let mut log = fiber_storage::Log::open(c).unwrap();
         let db = Db::open(&dir.path().join("streams.redb"), 1 << 20).unwrap();
         let s = Store::open(log.reader(), db).unwrap();
         let id = LogId {
@@ -10881,6 +11318,7 @@ mod model_trim {
                         count: 1,
                         tag: batch_crc(&b.bytes),
                         time_ms: time,
+                        accept_ms: time,
                     };
                     let lsn = log.append(&[(m, &b.bytes[..])]).unwrap();
                     s.mark_durable(&b, lsn);
@@ -11018,12 +11456,12 @@ mod model_trim {
 /// Model-based test of dormant streams: two stores over two logs written alike, one of them
 /// putting its streams out of RAM, failing checkpoints and reads, and crashing back to its last
 /// checkpoint; after every step both answer every query alike (docs/ARCHITECTURE.md, "Dormant
-/// streams"; spec/store/Dormant.tla).
+/// streams"; the Dormant model in crates/models/src/store.rs).
 #[cfg(test)]
 mod model_dormant {
     use super::*;
     use crate::proto::{batch_crc, encode_log_key};
-    use precog_storage::record::Meta;
+    use fiber_storage::record::Meta;
     use proptest::prelude::*;
 
     #[derive(Clone, Debug)]
@@ -11064,7 +11502,7 @@ mod model_dormant {
         Delete(usize, u64),
         /// the second store collects a checkpoint (its logs that hold nothing retire), then a
         /// batch of this stream, writer and sequence is taken and durable, then the checkpoint
-        /// is written (spec/store/Retire.tla, Collect, Write, Commit). With `true` a checkpoint
+        /// is written (the Retire model in crates/models/src/store.rs, Collect, Write, Commit). With `true` a checkpoint
         /// before: the batch's log may be retired, and comes back from its record (the queries
         /// after each step bring every log back; a crash next replays the batch: Crash with
         /// `RestoreOnReplay`)
@@ -11166,7 +11604,7 @@ mod model_dormant {
             ));
         }
         // a peer's repair fetching, while dormant streams are dormant (read from their
-        // summaries, #301): each log from every sequence, and its stream expired first (by
+        // summaries): each log from every sequence, and its stream expired first (by
         // limits never due, and an age every batch is past)
         for stream in ["s", "t"] {
             let quiet = s.trim_stream(stream, Some(u64::MAX), Some(u64::MAX), now_ms());
@@ -11231,11 +11669,11 @@ mod model_dormant {
         v
     }
 
-    fn open(dir: &tempfile::TempDir, name: &str) -> (precog_storage::Log, Store) {
-        let mut c = precog_storage::Config::new(dir.path().join(name));
+    fn open(dir: &tempfile::TempDir, name: &str) -> (fiber_storage::Log, Store) {
+        let mut c = fiber_storage::Config::new(dir.path().join(name));
         c.segment_size = 4096 + 700; // sealed every few batches
         c.spares = 0;
-        let log = precog_storage::Log::open(c).unwrap();
+        let log = fiber_storage::Log::open(c).unwrap();
         let db = Db::open(&dir.path().join(format!("{name}.redb")), 1 << 20).unwrap();
         let s = Store::open(log.reader(), db).unwrap();
         (log, s)
@@ -11295,6 +11733,7 @@ mod model_dormant {
                             count: x.count,
                             tag: batch_crc(&x.bytes),
                             time_ms: la.next_lsn(),
+                            accept_ms: la.next_lsn(),
                         };
                         let lsn = la.append(&[(m.clone(), &x.bytes[..])]).unwrap();
                         prop_assert_eq!(lb.append(&[(m, &x.bytes[..])]).unwrap(), lsn);
@@ -11313,6 +11752,7 @@ mod model_dormant {
                         count: x.count,
                         tag: batch_crc(&x.bytes),
                         time_ms: la.next_lsn(),
+                        accept_ms: la.next_lsn(),
                     };
                     let lsn = la.append(&[(m.clone(), &x.bytes[..])]).unwrap();
                     prop_assert_eq!(lb.append(&[(m, &x.bytes[..])]).unwrap(), lsn);
@@ -11645,7 +12085,7 @@ mod model_dormant {
     }
 
     /// What the model found, and the paths it reaches only now and then.
-    /// Why (a case the model found in CI on #182, on main's code before #112): a relieve after a
+    /// Why (a case the model found in CI on an earlier change, on main's code before an earlier change): a relieve after a
     /// trim in the middle of the log, then a crash. The restarted store listed log t/b's
     /// frontier from its summary as contiguous to 0, where one that keeps every stream in RAM
     /// says 6: the gap below the log's floor that `dormant_logs` now wakes the stream for (the
@@ -11942,7 +12382,7 @@ mod model_late {
     /// Why: a node catching up by repair stores batches below what its log already holds in
     /// absorbed segments. If each one's overlap check read every later segment's index, the
     /// catch-up would cost the gap times the segments (46 s for 300k batches, measured for
-    /// issue #76): it reads the segments whose range reaches into the batch's, and no other.
+    /// an earlier change): it reads the segments whose range reaches into the batch's, and no other.
     #[test]
     fn a_late_batch_reads_the_index_of_the_segments_its_range_reaches_into_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -12669,7 +13109,7 @@ mod props_tail {
         let dir = tempfile::tempdir().unwrap();
         let (mut log, s) = open(&dir, true);
         let mut seq = HashMap::new();
-        let mut put = |log: &mut precog_storage::Log, stream: &str| {
+        let mut put = |log: &mut fiber_storage::Log, stream: &str| {
             let id = LogId {
                 stream: stream.into(),
                 writer: "w".into(),
@@ -12718,7 +13158,7 @@ mod props_tail {
         }
         put(&mut log, "z");
         let a2 = put(&mut log, "a");
-        let seg = |log: &precog_storage::Log| {
+        let seg = |log: &fiber_storage::Log| {
             let v = log.reader().sealed();
             v.into_iter().find(|&(b, e)| b <= a2 && a2 < e)
         };
@@ -12748,7 +13188,7 @@ mod props_tail {
         let dir = tempfile::tempdir().unwrap();
         let (mut log, s) = open(&dir, true);
         let mut seq = HashMap::new();
-        let mut put = |log: &mut precog_storage::Log, stream: &str| {
+        let mut put = |log: &mut fiber_storage::Log, stream: &str| {
             let id = LogId {
                 stream: stream.into(),
                 writer: "w".into(),
@@ -12827,7 +13267,7 @@ mod props_tail {
 
     /// Why: a read by event time (`Store::read`) says what it covers, and a reader takes what
     /// it does not hold to be in none of it. An index that does not read logged an error and
-    /// gave a partial list with the whole coverage (precog#206): it is an error.
+    /// gave a partial list with the whole coverage: it is an error.
     #[test]
     fn a_read_whose_index_does_not_read_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -13000,7 +13440,7 @@ mod model_watch_many {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(128))]
 
-        /// Why: a feed of several streams (#273) sleeps on one wake-up for all of them, and
+        /// Why: a feed of several streams sleeps on one wake-up for all of them, and
         /// reads only the members marked since it last looked: a member whose read would give
         /// more must be marked, as a feed of it alone would be woken (`model_watch`, and
         /// `MultiFeed`'s `NothingMissed` in `crates/models`); one just taken in is marked, so the
@@ -13171,7 +13611,7 @@ mod model_watch {
         /// takes. Batches become durable in any order, and one is readable only once every
         /// record before it in the node's log is durable, which may be another stream's: a
         /// wake-up tied to the stream's own batch becoming durable would leave the feed
-        /// asleep with a batch to read (spec/livefeed/CursorFeed.tla, WakeOnReadable). Also
+        /// asleep with a batch to read (the CursorFeed model in crates/models/src/livefeed.rs, WakeOnReadable). Also
         /// when retention moves the stream's start, since a reader behind it reads on from
         /// there.
         #[test]
@@ -13332,7 +13772,7 @@ mod model_watch {
     }
 }
 
-/// Model-based test of what the index holds at a capped log (precog#55): writers replaced by new
+/// Model-based test of what the index holds at a capped log: writers replaced by new
 /// writer logs, one stream kept through the cap by the cleaner's copies, the oldest segments
 /// dropped, and a batch that becomes durable late. After every step the entries the store
 /// counts are those of the batches a reference holds and of the segments the log still has,
@@ -13382,9 +13822,9 @@ mod model_index {
 
     fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
         let dir = tempfile::tempdir().unwrap();
-        let mut c = precog_storage::Config::new(dir.path().join("log"));
+        let mut c = fiber_storage::Config::new(dir.path().join("log"));
         (c.segment_size, c.spares) = (4096 + 400, 0);
-        let mut log = precog_storage::Log::open(c).unwrap();
+        let mut log = fiber_storage::Log::open(c).unwrap();
         let s = Store::load(log.reader()).unwrap();
         // the reference: the retained batches by LSN, every record the log still has, the
         // logs ever seen, and the LSNs never served again
@@ -13570,7 +14010,7 @@ mod model_index {
 /// Model-based test of a writer log whose batches arrive out of sequence (a late batch, a
 /// retry, a repair's copy) while its stream's own retention and the node cap trim it, in RAM
 /// and out of it: against a reference of what is held and what was forgotten
-/// (spec/store/LogFloor.tla).
+/// (the LogFloor model in crates/models/src/store.rs).
 #[cfg(test)]
 mod model_floor {
     use super::model_release::{batch, log_it, open};
@@ -13592,7 +14032,7 @@ mod model_floor {
         /// a pass of the node cap: `vacate`, then the oldest sealed, absorbed segment drops;
         /// `true`: a summary does not read meanwhile (the pass then drops nothing). Then
         /// `true`: RAM relieved between its streams in RAM and those out of it, as the node
-        /// relieves between a few hundred of these (`Node::vacate`, #301)
+        /// relieves between a few hundred of these (`Node::vacate`)
         Cap(bool, bool),
         /// a batch of another stream (it rolls segments, so this one can leave RAM)
         Other,
@@ -13615,14 +14055,14 @@ mod model_floor {
 
     /// Why: before the cap drops a segment, `vacate` reads a log's run there to take out what
     /// the cleaner copied, which only a log holding batches outside it below its range's end
-    /// has (`unsure`, spec/store/LogFloor.tla Vacate). At 50,000 streams a segment holds a range
+    /// has (`unsure`, the LogFloor model in crates/models/src/store.rs Vacate). At 50,000 streams a segment holds a range
     /// of ~24,000 logs written in order, and reading every one's run, an index search each,
     /// held the node's runtime thread for seconds at each drop.
     #[test]
     fn vacate_reads_a_log_in_ram_only_where_it_holds_batches_outside_the_segment() {
         let dir = tempfile::tempdir().unwrap();
         let (mut log, s) = open(&dir, false);
-        let put = |log: &mut precog_storage::Log, b: &Batch| {
+        let put = |log: &mut fiber_storage::Log, b: &Batch| {
             assert!(matches!(s.reserve(b), Reserve::New));
             log_it(log, &s, b);
         };
@@ -13645,9 +14085,7 @@ mod model_floor {
             0,
             "no log holds a batch outside below its range"
         );
-        // one whose batches the cleaner copied forward is read, and its range goes; and one
-        // packed below its range's end (an object holds the batches there)
-        assert!(s.set_packed(&batch("s3", 1, 0).id.log, 1).unwrap());
+        // one whose batches the cleaner copied forward is read, and its range goes
         for k in &s.retained(&[base], &["s7"], 0)["s7"] {
             let r = log.reader().read(k.lsn).unwrap().unwrap();
             let lsn = log.append(&[(r.meta.clone(), &r.payload[..])]).unwrap();
@@ -13655,11 +14093,7 @@ mod model_floor {
         }
         let before = reads();
         s.vacate(&[base]).unwrap();
-        assert_eq!(
-            reads() - before,
-            2,
-            "the logs with copies out of it, or packed"
-        );
+        assert_eq!(reads() - before, 1, "the log with copies out of it");
         let g = s.inner.lock();
         let ix = g.ix[&batch("s7", 1, 0).id.log];
         assert!(
@@ -13669,7 +14103,7 @@ mod model_floor {
     }
 
     /// Why: every writer (a client's retry, a peer's copy, repair) goes through `reserve`, and
-    /// it answers by the ranges the log dropped (spec/store/LogFloor.tla). A batch the node
+    /// it answers by the ranges the log dropped (the LogFloor model in crates/models/src/store.rs). A batch the node
     /// forgot must never be taken again (it would be stored and served below what the stream
     /// forgot), a batch it still holds is a duplicate however the floor rose past it (a
     /// byte-identical retry of an acknowledged batch is never refused), and one it never held
@@ -13842,7 +14276,7 @@ mod model_floor {
     fn a_segment_dropped_before_the_store_trims_refuses_its_range_and_no_more() {
         let dir = tempfile::tempdir().unwrap();
         let (mut log, s) = open(&dir, true);
-        let put = |log: &mut precog_storage::Log, b: Batch| {
+        let put = |log: &mut fiber_storage::Log, b: Batch| {
             assert!(matches!(s.reserve(&b), Reserve::New));
             log_it(log, &s, &b);
         };
@@ -13878,7 +14312,7 @@ mod model_floor {
     fn a_segment_dropped_before_the_store_trims_refuses_nothing_below_its_range() {
         let dir = tempfile::tempdir().unwrap();
         let (mut log, s) = open(&dir, true);
-        let put = |log: &mut precog_storage::Log, b: Batch| {
+        let put = |log: &mut fiber_storage::Log, b: Batch| {
             assert!(matches!(s.reserve(&b), Reserve::New));
             log_it(log, &s, &b);
         };
@@ -14067,7 +14501,7 @@ mod model_floor {
 }
 
 /// A log whose batches landed late (below a later one already logged) and that the cap then cut
-/// at that later one: what the node answers of it, in RAM or out of it (spec/store/LogFloor.tla,
+/// at that later one: what the node answers of it, in RAM or out of it (the LogFloor model in crates/models/src/store.rs,
 /// NeverHeldNotGone: the log keeps the ranges it dropped, not one floor).
 #[cfg(test)]
 mod late_below_floor {
@@ -14086,7 +14520,7 @@ mod late_below_floor {
         let dir = tempfile::tempdir().unwrap();
         let (mut log, s) = open(&dir, true);
         let mut other = 0;
-        let put = |log: &mut precog_storage::Log, b: Batch| {
+        let put = |log: &mut fiber_storage::Log, b: Batch| {
             assert!(matches!(s.reserve(&b), Reserve::New));
             log_it(log, &s, &b);
         };
@@ -14169,7 +14603,7 @@ mod late_below_floor {
         }
     }
 
-    /// Why (extents, `Node::orphan` and spec/extents/ExtentsTrim.tla, HoldArena): batch 9 of an
+    /// Why (extents, `Node::orphan` and the ExtentsTrim model in crates/models/src/extents.rs, HoldArena): batch 9 of an
     /// arena that starts at 0 is gone here, so the node can never rebuild an event of that arena
     /// past 9. It must count the arena's start as trimmed.
     #[test]
@@ -14183,7 +14617,7 @@ mod late_below_floor {
     }
 }
 
-/// What deletes doom (`Inner::doom`, `Store::doomed_to`; spec/deletes/Followed.tla), against
+/// What deletes doom (`Inner::doom`, `Store::doomed_to`; the Followed model in crates/models/src/deletes.rs), against
 /// a reference that keeps every delete.
 #[cfg(test)]
 mod props_doomed {
@@ -14194,20 +14628,30 @@ mod props_doomed {
         /// Why: the cleaner rewrites the log past what deletes made by some time doom, and
         /// the staircase keeps only the steps that can answer: any time asked, it must give
         /// the highest LSN a delete made by then holds bytes to, the oldest delete still on
-        /// the disk, and forget what a drop of the log's head took (`Store::trim`).
+        /// the disk, and forget what a drop of the log's head took (`Store::trim`), before
+        /// the deletes made after it too: a stream deleted again dooms no LSN below the
+        /// floor, where no segment is left to clear the step (Cleared, in
+        /// crates/models/src/deletes.rs).
         #[test]
         fn the_staircase_answers_as_every_delete_kept(
             deletes in prop::collection::vec((0..64u64, 0..64u64), 0..24),
             floor in 0..64u64,
+            cut in 0..24usize,
             asks in prop::collection::vec(0..70u64, 1..8),
         ) {
             let mut g = Inner::default();
-            for &(hi, at) in &deletes {
+            let cut = cut.min(deletes.len());
+            for &(hi, at) in &deletes[..cut] {
+                g.doom(hi, at);
+            }
+            // (the trim, as `Store::trim` does it)
+            g.floor = floor;
+            g.doomed.retain(|&l, _| l >= floor);
+            for &(hi, at) in &deletes[cut..] {
                 g.doom(hi, at);
             }
             let steps: Vec<(Lsn, u64)> = g.doomed.iter().map(|(&l, &t)| (l, t)).collect();
             prop_assert!(steps.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1), "{:?}", steps);
-            g.doomed.retain(|&l, _| l >= floor);
             let kept: Vec<&(u64, u64)> = deletes.iter().filter(|d| d.0 >= floor).collect();
             for before in asks {
                 let want = kept.iter().filter(|d| d.1 <= before).map(|d| d.0).max();
@@ -14216,6 +14660,20 @@ mod props_doomed {
             }
             prop_assert_eq!(g.doomed.values().next().copied(), kept.iter().map(|d| d.1).min());
         }
+    }
+
+    /// Why: the floor is the log's first LSN, still on the disk: a delete whose last record
+    /// is there dooms it, and one below it dooms nothing (the edge the proptest seldom draws).
+    #[test]
+    fn a_delete_dooms_the_floor_itself_and_nothing_below() {
+        let mut g = Inner {
+            floor: 5,
+            ..Default::default()
+        };
+        g.doom(4, 1);
+        assert_eq!(g.doomed.last_key_value(), None);
+        g.doom(5, 2);
+        assert_eq!(g.doomed.last_key_value(), Some((&5, &2)));
     }
 }
 
@@ -14226,10 +14684,10 @@ mod props_damage {
     use proptest::prelude::*;
 
     /// A store over a log with no tail cache: every read reads the disk.
-    fn open(dir: &tempfile::TempDir) -> (precog_storage::Log, Store) {
-        let mut c = precog_storage::Config::new(dir.path().join("log"));
+    fn open(dir: &tempfile::TempDir) -> (fiber_storage::Log, Store) {
+        let mut c = fiber_storage::Config::new(dir.path().join("log"));
         (c.segment_size, c.spares, c.tail_cache_bytes) = (1 << 20, 0, 0);
-        let log = precog_storage::Log::open(c).unwrap();
+        let log = fiber_storage::Log::open(c).unwrap();
         let db = Db::open(&dir.path().join("streams.redb"), 1 << 20).unwrap();
         let s = Store::open(log.reader(), db).unwrap();
         (log, s)
@@ -14276,7 +14734,7 @@ mod props_damage {
 
         /// Why: a batch whose payload does not read (a disk read error) was left out of a read
         /// and the cursor moved past it, so a consumer committed past an acknowledged batch
-        /// (the codebase audit of 2026-11-27, finding 1; spec/livefeed/CursorFeed.tla,
+        /// (the codebase audit of 2026-11-27, finding 1; the CursorFeed model in crates/models/src/livefeed.rs,
         /// StopAtDamage). A read stops at it: what comes before it, with the cursor at it, or
         /// an error with nothing read; a read by LSN (a tail) and a log's batches (repair,
         /// the archive) the same.
@@ -14358,9 +14816,9 @@ mod props_damage {
     #[test]
     fn tail_raw_covers_cold_segments_budget_caps_and_errors() {
         let d = tempfile::tempdir().unwrap();
-        let mut c = precog_storage::Config::new(d.path().join("log"));
+        let mut c = fiber_storage::Config::new(d.path().join("log"));
         (c.segment_size, c.spares, c.tail_cache_bytes) = (64 << 10, 0, 0);
-        let mut log = precog_storage::Log::open(c).unwrap();
+        let mut log = fiber_storage::Log::open(c).unwrap();
         let db = Db::open(&d.path().join("streams.redb"), 1 << 20).unwrap();
         let s = Store::open(log.reader(), db).unwrap();
         let id = LogId {
@@ -14516,7 +14974,9 @@ mod model_news {
     /// cursor past them.
     fn wake(s: &Store, cursor: &mut Cursor, news: &mut News, max: usize) -> Vec<bytes::Bytes> {
         let logs = s.news(S, cursor, news);
-        let (bytes, moved) = s.read_logs(S, cursor, max, Some(&logs)).unwrap();
+        let (bytes, moved) = s
+            .read_logs(S, cursor, max, Some(&logs), &|_| u64::MAX)
+            .unwrap();
         cursor.extend(moved);
         bytes
     }
@@ -14564,15 +15024,11 @@ mod model_news {
         Sync(prop::sample::Index),
         /// the stream's retention keeps this many bytes
         Trim(u64),
-        /// the log holds its batches to its end in the object store
-        Pack(usize),
         Absorb,
         /// the stream leaves RAM
         Doze,
         /// the feed wakes, and a reader of every log reads from the same place
         Read,
-        /// repair takes the log's head from the object store, to this sequence (`adopt`)
-        Adopt(usize, u64),
         /// a restore says the log begins at this sequence (`start_at`)
         StartAt(usize, u64),
         /// the feed ends, and its reader opens another from its place
@@ -14585,11 +15041,9 @@ mod model_news {
                 5 => (0..4usize, any::<prop::sample::Index>()).prop_map(|(l, i)| Op::Write(l, i)),
                 6 => any::<prop::sample::Index>().prop_map(Op::Sync),
                 1 => (0..300u64).prop_map(Op::Trim),
-                1 => (0..3usize).prop_map(Op::Pack),
                 1 => Just(Op::Absorb),
                 1 => Just(Op::Doze),
                 4 => Just(Op::Read),
-                1 => (0..3usize, 1..7u64).prop_map(|(l, k)| Op::Adopt(l, k)),
                 1 => (0..3usize, 1..7u64).prop_map(|(l, k)| Op::StartAt(l, k)),
                 1 => Just(Op::Open),
             ],
@@ -14602,12 +15056,10 @@ mod model_news {
 
         /// Why: a feed's wake reads only the logs with news since its last (`Store::news`),
         /// and must read what a read of every log does, or a reader misses a batch or waits
-        /// with one to read (spec/livefeed, CursorNews). After every step a feed's wake, of
+        /// with one to read (crates/models/src/livefeed.rs, CursorNews). After every step a feed's wake, of
         /// two batches at most (a log left behind), and a cursor read of every log from the
-        /// same place agree, and the feed's logs name every pack the read needs, and only
-        /// packs. Between wakes anything goes: batches late and out of order, retention, the
-        /// stream out of RAM and back, a log's head taken from the object store, a restore
-        /// that says where a log begins.
+        /// same place agree. Between wakes anything goes: batches late and out of order,
+        /// retention, the stream out of RAM and back, a restore that says where a log begins.
         #[test]
         fn a_wake_reads_what_a_read_of_every_log_does(ops in ops()) {
             let dir = tempfile::tempdir().unwrap();
@@ -14640,13 +15092,6 @@ mod model_news {
                     }
                     Op::Sync(_) => {}
                     Op::Trim(bytes) => _ = s.trim_stream(S, Some(bytes), None, 0),
-                    Op::Pack(l) => {
-                        let id = batch(S, l as u64 + 1, 0).id.log;
-                        let high = s.frontier(&id).high;
-                        if high > 0 {
-                            s.set_packed(&id, high).unwrap();
-                        }
-                    }
                     Op::Absorb => s.absorb(),
                     Op::Doze => {
                         s.absorb();
@@ -14654,7 +15099,6 @@ mod model_news {
                         s.evict(Dormancy { idle_ms: 0, budget: 0 }, 0);
                     }
                     Op::Read => {}
-                    Op::Adopt(l, k) => _ = s.adopt(&batch(S, l as u64 + 1, 0).id.log, k),
                     Op::StartAt(l, k) => _ = s.start_at(&batch(S, l as u64 + 1, 0).id.log, k),
                     Op::Open => news = News::default(),
                 }
@@ -14662,21 +15106,133 @@ mod model_news {
                     continue;
                 }
                 let logs = s.news(S, &feed, &mut news);
-                let (cold, packs) = (s.packs_of(&logs), s.packs(S));
-                prop_assert!(cold.iter().all(|p| packs.contains(p)), "{cold:?} not of {packs:?}");
-                let cold: BTreeSet<LogId> = cold.into_iter().map(|p| p.0).collect();
-                for (id, _, trimmed) in packs {
-                    if position(&feed, &id).unwrap_or(0) < trimmed {
-                        prop_assert!(cold.contains(&id), "{id:?}'s pack is not looked at");
-                    }
-                }
-                let (got, moved) = s.read_logs(S, &feed, max, Some(&logs)).unwrap();
+                let (got, moved) = s.read_logs(S, &feed, max, Some(&logs), &|_| u64::MAX).unwrap();
                 feed.extend(moved);
                 let (want, next) = s.read_cursor(S, &reference, max).unwrap();
                 reference = next;
                 prop_assert_eq!(got, want);
                 prop_assert_eq!(&feed, &reference);
             }
+        }
+    }
+}
+
+/// Retention against an owner's checkpoint under shuttle (`--cfg shuttle`, ci.yml's `shuttle`
+/// job), on the real store: a retention pass (`trim_stream`, `cut`) on one thread, and on
+/// another what `LocalNode::owned_control` does with a checkpoint an owner tells it (`pin`, the
+/// copy written, `keep`). Model rule `ckpt_held` (crates/models/src/owned.rs): a node takes a
+/// checkpoint only while its retention left it, and from then on retention keeps it. Whatever
+/// the schedule, a checkpoint the node took is one it holds.
+#[cfg(all(test, shuttle))]
+mod model_shuttle {
+    use super::*;
+    use crate::proto::{batch_crc, encode_log_key};
+
+    /// parking_lot's API on shuttle's primitives (a poisoned lock fails the run anyway).
+    pub mod sync {
+        pub use shuttle::sync::MutexGuard;
+
+        #[derive(Debug, Default)]
+        pub struct Mutex<T>(shuttle::sync::Mutex<T>);
+
+        impl<T> Mutex<T> {
+            pub fn new(t: T) -> Mutex<T> {
+                Mutex(shuttle::sync::Mutex::new(t))
+            }
+            pub fn lock(&self) -> MutexGuard<'_, T> {
+                self.0.lock().unwrap()
+            }
+            pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
+                self.0.try_lock().ok()
+            }
+        }
+    }
+
+    fn owner() -> LogId {
+        LogId {
+            stream: "s".into(),
+            writer: crate::proto::OWNER.into(),
+            epoch: 1,
+        }
+    }
+
+    /// An owner log's four batches, logged once: each run loads a store of them afresh.
+    fn logged() -> (tempfile::TempDir, fiber_storage::Log) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = fiber_storage::Config::new(dir.path());
+        c.spares = 0;
+        let mut log = fiber_storage::Log::open(c).unwrap();
+        for seq in 0..4 {
+            let b = Batch::encode(&owner(), seq, &[(1, b"e")]).unwrap();
+            let m = Meta {
+                key: encode_log_key(&owner()),
+                first_seq: seq,
+                count: 1,
+                tag: batch_crc(&b),
+                time_ms: 0,
+                accept_ms: 0,
+            };
+            log.append(&[(m, &b[..])]).unwrap();
+        }
+        (dir, log)
+    }
+
+    fn run(reader: &Reader, cut: bool) {
+        let s = Arc::new(Store::load(reader.clone()).unwrap());
+        let owner = owner();
+        // the copy as the node keeps it: a checkpoint it took, at 2
+        let copy: Arc<Mutex<Option<u64>>> = Arc::default();
+        let retention = {
+            let s = s.clone();
+            shuttle::thread::spawn(move || match cut {
+                false => s.trim_stream("s", Some(0), None, 0),
+                true => s.cut("s", |_, _| true),
+            })
+        };
+        let own = {
+            let (s, copy, owner) = (s.clone(), copy.clone(), owner.clone());
+            shuttle::thread::spawn(move || {
+                let took = s.pin(&owner, 2).then_some(2);
+                *copy.lock() = took;
+                s.keep("s", took);
+            })
+        };
+        retention.join().unwrap();
+        own.join().unwrap();
+        if let Some(k) = *copy.lock() {
+            let first = s.ids(&owner, 0, 1).unwrap().first().map(|x| x.0);
+            assert!(
+                first.is_some_and(|f| f <= k),
+                "took {k}, holds from {first:?}"
+            );
+        }
+    }
+
+    fn iterations() -> usize {
+        std::env::var("SHUTTLE_ITERATIONS").map_or(1000, |n| n.parse().unwrap())
+    }
+
+    /// Why: a node that took a checkpoint retention then took hands a claim one it cannot read
+    /// (the model's `MC_owned_checkpoint_trimmed_first`, inside one node: retention read the
+    /// bound before the owner's request pinned it). Against its own retention and the node's
+    /// cut, random and PCT schedules.
+    #[test]
+    fn a_checkpoint_the_node_took_is_one_it_holds() {
+        use shuttle::scheduler::{PctScheduler, RandomScheduler};
+        // (the store's steps take more stack than shuttle's default 60 KiB)
+        let config = || {
+            let mut c = shuttle::Config::new();
+            c.stack_size = 4 << 20;
+            c
+        };
+        let (_dir, log) = logged();
+        for cut in [false, true] {
+            let r = log.reader();
+            let random = RandomScheduler::new(iterations());
+            shuttle::Runner::new(random, config()).run(move || run(&r, cut));
+            let r = log.reader();
+            let pct = PctScheduler::new(3, iterations());
+            shuttle::Runner::new(pct, config()).run(move || run(&r, cut));
         }
     }
 }

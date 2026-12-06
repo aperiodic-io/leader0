@@ -7,13 +7,13 @@
 //! sequence range per absorbed segment. One more value, the checkpoint, says up to where the
 //! summaries cover the segment log: a restart replays only the log past it. A writer log that
 //! holds nothing any more leaves its stream's summary for a value of its own in `retired`,
-//! written in the same transaction (`Store::begin_checkpoint`, spec/store/Retire.tla).
+//! written in the same transaction (`Store::begin_checkpoint`, the Retire model in crates/models/src/store.rs).
 //!
 //! Values are this module's own format (versioned, CRC-32C), not redb's: a newer node refuses an
 //! older one loudly instead of misreading it.
 
 use crate::store::{Age, Cold, ColdStream};
-use precog_storage::Lsn;
+use fiber_storage::Lsn;
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use std::sync::{Arc, Mutex};
 
@@ -22,19 +22,32 @@ const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 /// Retired writer logs by their key (`proto::encode_log_key`: a stream's are together).
 const RETIRED: TableDefinition<&[u8], &[u8]> = TableDefinition::new("retired");
 const CHECKPOINT: &str = "checkpoint";
+/// Present once a look at all the object store holds went through on this disk (`set_adopted`).
+const ADOPTED: &str = "adopted";
+/// The chunks the object store holds of each log (`tier::Uploader`): by the log's key and the
+/// chunk's end, its pack and place there (`Remote`).
+const REMOTE: TableDefinition<(&[u8], u64), &[u8]> = TableDefinition::new("remote");
+/// The packs `REMOTE` names, by the number a row gives (`encode_pack_name`).
+const PACK_NAMES: TableDefinition<u32, &[u8]> = TableDefinition::new("pack_names");
 
 /// The format of a stream's summary and of the checkpoint; bumped on any change.
 /// 3: a stream's summary has its epoch floor (`Store::set_floor`: a deleted stream).
 /// 4: and the LSN it was given up below (`Store::release`: a stream that moved away).
-/// 5: a writer log has the sequence it is packed to (`Store::set_packed`: its batches below
-/// are in an object store, `crate::packs`).
+/// 5: a writer log has the sequence it is packed to (its batches below were in the PCPK packs
+/// store, gone since: written 0, and a log packed is refused, `PACKED`).
 /// 6: whether some of its writer logs are retired (in `RETIRED`, not in the summary): the
 /// release before would take such a stream for one without them, so it refuses it instead.
 /// 7: a writer log has the ranges it dropped below its floor (`store::Log::gone`: a batch
 /// held or never held between them is not one it forgot).
 /// 8: the checkpoint has what deletes doom (`Checkpoint::doomed`, the residue), and a writer
 /// log out of order its highest LSN (`LogSum::top`: what a delete of it dooms).
-pub const VERSION: u8 = 8;
+/// 9: a writer log has the newest append time of its batches (`LogSum::newest`: a seek to a
+/// later time skips it); before 9 it is its segments' newest times (`rebuilt_newest`). Read,
+/// not written (`encode_stream`): a node rolled back to the release before reads every
+/// summary, and no log's time is worth that.
+/// 10: the database has the tables `REMOTE` and `PACK_NAMES` (the chunks the object store
+/// holds, `tier`), whose values are of 10 on. A summary of 10 is one of 9, and none is written.
+pub const VERSION: u8 = 10;
 /// The format of a retired writer log's value; bumped on any change.
 /// 2: and the ranges it dropped below its floor (as a summary's at 7). Written as 1 where 1
 /// says it all (none), so the release before reads it.
@@ -44,8 +57,65 @@ const RETIRED_VERSION: u8 = 2;
 /// below 7 a stream whose logs dropped all below their floors. Versions 2 and 3 (no epoch floor,
 /// no LSN given up below), which no release kept writes, are refused (`why`).
 const OLDEST: u8 = 4;
+/// The oldest version of a row of `REMOTE` or `PACK_NAMES`: the first with them.
+const REMOTE_OLDEST: u8 = 10;
 
 pub type Result<T> = std::result::Result<T, String>;
+
+/// A chunk of a log the object store holds (`REMOTE`, keyed by the log and the chunk's end
+/// `to`): the sequences `from..to`, in the pack `PACK_NAMES` names `pack`, at `off..off + len`,
+/// of the log's generation `era`, its last batch accepted at `accept_ms`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Remote {
+    pub pack: u32,
+    pub from: u64,
+    pub off: u64,
+    pub len: u64,
+    pub era: u32,
+    pub accept_ms: u64,
+}
+
+/// A row of `REMOTE`, sealed as a summary is, of `VERSION` (10, the first with the table).
+pub fn encode_remote(r: &Remote) -> Vec<u8> {
+    let mut w = W(vec![VERSION]);
+    for x in [
+        r.pack as u64,
+        r.from,
+        r.off,
+        r.len,
+        r.era as u64,
+        r.accept_ms,
+    ] {
+        w.u64(x);
+    }
+    w.done()
+}
+
+pub fn decode_remote(b: &[u8]) -> Option<Remote> {
+    let (_, mut r) = open_in(b, REMOTE_OLDEST..=VERSION)?;
+    let row = Remote {
+        pack: r.u64()?.try_into().ok()?,
+        from: r.u64()?,
+        off: r.u64()?,
+        len: r.u64()?,
+        era: r.u64()?.try_into().ok()?,
+        accept_ms: r.u64()?,
+    };
+    r.0.is_empty().then_some(row)
+}
+
+/// A pack's name in `PACK_NAMES`, sealed as a row is.
+pub fn encode_pack_name(name: &str) -> Vec<u8> {
+    let mut w = W(vec![VERSION]);
+    w.str(name);
+    w.done()
+}
+
+pub fn decode_pack_name(b: &[u8]) -> Option<String> {
+    let (_, mut r) = open_in(b, REMOTE_OLDEST..=VERSION)?;
+    let name = r.str()?;
+    r.0.is_empty().then_some(name)
+}
 
 /// One writer log of a dormant stream.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -57,15 +127,30 @@ pub struct LogSum {
     pub contig: u64,
     pub high: u64,
     pub ooo: bool,
-    /// The log to this sequence is in the object store, in the object named for it (0: not
-    /// packed).
-    pub packed: u64,
     /// The ranges of sequences it dropped below `trimmed`, ascending and apart (empty: all of
     /// `0..trimmed`, as every version before 6 means).
     pub gone: Vec<(u64, u64)>,
     /// For a log out of order, the highest LSN of a record of it (0: not known, written
     /// before version 8): what a delete of it dooms, wherever its trimmed records lie.
     pub top: Lsn,
+    /// At least the append time (ms) of each batch it holds (`store::Log::newest`).
+    pub newest: u64,
+}
+
+/// What a summary before version 9 says of a log's newest append time: the newest of the
+/// stream's batches in the segments holding the log's (its batches in RAM at the checkpoint
+/// are put back with their times). At least its own: a seek reads a log on past the time
+/// for one that stopped in a segment holding a later batch of another, as before
+/// (spec/README.md, Not verified).
+fn rebuilt_newest(cold: &std::collections::HashMap<Lsn, u64>, l: &LogSum) -> u64 {
+    (l.cold.iter())
+        .filter_map(|c| cold.get(&c.base).copied())
+        .max()
+        .unwrap_or(0)
+}
+
+fn max_times(cold: &[(Lsn, ColdStream)]) -> std::collections::HashMap<Lsn, u64> {
+    cold.iter().map(|(b, c)| (*b, c.max_time)).collect()
 }
 
 /// A stream as the store holds it, less its batches in RAM (a stream leaves RAM only once it has
@@ -208,11 +293,25 @@ fn open(b: &[u8]) -> Option<(u8, R<'_>)> {
 }
 
 /// Why a summary or the checkpoint is refused, for the error that says so: the format it is
-/// of, where its checksum holds and this node does not read that format, or damage.
+/// of, where its checksum holds and this node does not read that format, a log in the packs
+/// store (`PACKED`), or damage.
 fn why(b: &[u8]) -> String {
+    match decode_in(b) {
+        Some((_, true)) => PACKED.into(),
+        _ => why_in(b, OLDEST),
+    }
+}
+
+/// A summary of a log packed to the PCPK packs store, which no release reads since it went
+/// (the design notes, O3): its batches below are in that store alone.
+const PACKED: &str = "a writer log is \"packed\" to the packs store, which this release does \
+     not read: object_store with tier: true took its place; run the release before to read it";
+
+/// `why`, for a value whose oldest format read is `oldest`.
+fn why_in(b: &[u8], oldest: u8) -> String {
     match open_in(b, 0..=u8::MAX) {
-        Some((v, _)) if !(OLDEST..=VERSION).contains(&v) => {
-            format!("format {v}: this node reads {OLDEST} to {VERSION}")
+        Some((v, _)) if !(oldest..=VERSION).contains(&v) => {
+            format!("format {v}: this node reads {oldest} to {VERSION}")
         }
         _ => "damaged".into(),
     }
@@ -227,12 +326,11 @@ fn open_in(b: &[u8], versions: std::ops::RangeInclusive<u8>) -> Option<(u8, R<'_
     versions.contains(&v).then_some((v, R(rest)))
 }
 
-/// Written as the oldest version that says it all (4: no log packed, none retired; 5: none
-/// retired; 6: no log with a range dropped apart from the rest; 7: no log out of order with
+/// Written as the oldest version that says it all (4: none retired; 6: no log with a range dropped apart from the rest; 7: no log out of order with
 /// its top known): the releases before read it, so a node can be rolled back to them while
-/// its logs need nothing newer.
+/// its logs need nothing newer. Never 9: what it adds, a log's own newest time, is rebuilt
+/// from 8 (`rebuilt_newest`).
 pub fn encode_stream(s: &StreamSum) -> Vec<u8> {
-    let packed = s.logs.iter().any(|l| l.packed > 0);
     let gone = s.logs.iter().any(|l| !l.gone.is_empty());
     let top = s.logs.iter().any(|l| l.top > 0);
     encode_stream_as(
@@ -243,8 +341,6 @@ pub fn encode_stream(s: &StreamSum) -> Vec<u8> {
             7
         } else if s.retired {
             6
-        } else if packed {
-            5
         } else {
             4
         },
@@ -253,7 +349,13 @@ pub fn encode_stream(s: &StreamSum) -> Vec<u8> {
 
 /// The summary as `version` wrote it (the tests' older versions; a field a version did not
 /// have is left out).
-fn encode_stream_as(s: &StreamSum, version: u8) -> Vec<u8> {
+pub(crate) fn encode_stream_as(s: &StreamSum, version: u8) -> Vec<u8> {
+    encode_packed(s, version, 0)
+}
+
+/// `encode_stream_as`, each log packed to `packed` from version 5 (the tests' summaries of the
+/// packs store's logs, `PACKED`; 0: none).
+fn encode_packed(s: &StreamSum, version: u8, packed: u64) -> Vec<u8> {
     // room for a stream of one log in one segment: no regrowth
     let mut w = W(Vec::with_capacity(256));
     w.0.push(version);
@@ -278,10 +380,13 @@ fn encode_stream_as(s: &StreamSum, version: u8) -> Vec<u8> {
             w.u64(x);
         }
         if version >= 5 {
-            w.u64(l.packed);
+            w.u64(packed);
         }
         if version >= 8 {
             w.u64(l.top);
+        }
+        if version >= 9 {
+            w.u64(l.newest);
         }
         w.u64(l.cold.len() as u64);
         for c in &l.cold {
@@ -296,8 +401,15 @@ fn encode_stream_as(s: &StreamSum, version: u8) -> Vec<u8> {
     w.done()
 }
 
+/// A summary, None where it does not decode or a log of it is packed (`PACKED`).
 pub fn decode_stream(b: &[u8]) -> Option<StreamSum> {
+    decode_in(b).filter(|(_, packed)| !packed).map(|(s, _)| s)
+}
+
+/// The summary, and whether a log of it is packed.
+fn decode_in(b: &[u8]) -> Option<(StreamSum, bool)> {
     let (version, mut r) = open(b)?;
+    let mut packed = false;
     let mut s = StreamSum {
         floor: r.age()?,
         bytes: r.u64()?,
@@ -326,8 +438,12 @@ pub fn decode_stream(b: &[u8]) -> Option<StreamSum> {
             contig: r.u64()?,
             high: r.u64()?,
             ooo: r.u64()? != 0,
-            packed: if version < 5 { 0 } else { r.u64()? },
-            top: if version < 8 { 0 } else { r.u64()? },
+            // (after it, from 5, the sequence the log is packed to: `PACKED` if any)
+            top: {
+                packed |= version >= 5 && r.u64()? > 0;
+                if version < 8 { 0 } else { r.u64()? }
+            },
+            newest: if version < 9 { 0 } else { r.u64()? },
             gone: vec![],
             cold: vec![],
         };
@@ -343,7 +459,13 @@ pub fn decode_stream(b: &[u8]) -> Option<StreamSum> {
         }
         s.logs.push(l);
     }
-    r.0.is_empty().then_some(s)
+    if version < 9 {
+        let cold = max_times(&s.cold);
+        s.logs
+            .iter_mut()
+            .for_each(|l| l.newest = rebuilt_newest(&cold, l));
+    }
+    r.0.is_empty().then_some((s, packed))
 }
 
 /// A flag: 0 or 1, nothing else.
@@ -357,7 +479,7 @@ fn flag(r: &mut R<'_>) -> Option<bool> {
 
 /// A retired writer log (`RETIRED`): its writer log's frontier, and the LSN its stream was given
 /// up below when it retired (`StreamSum::since`: a later one voids it). It holds nothing: no
-/// range in a segment, nothing packed.
+/// range in a segment.
 pub fn encode_retired(l: &LogSum, since: Lsn) -> Vec<u8> {
     let mut w = W(Vec::with_capacity(32 + l.writer.len() + 16 * l.gone.len()));
     w.0.push(if l.gone.is_empty() {
@@ -385,8 +507,9 @@ pub fn decode_retired(b: &[u8]) -> Option<(LogSum, Lsn)> {
         high: r.u64()?,
         ooo: flag(&mut r)?,
         cold: vec![],
-        packed: 0,
         top: 0,
+        // (it holds nothing)
+        newest: 0,
         gone: vec![],
     };
     let since = r.u64()?;
@@ -503,7 +626,55 @@ struct Shared {
 pub struct Db(Option<Arc<Shared>>);
 
 /// The databases open in this process, by path.
-static OPEN: Mutex<Vec<(std::path::PathBuf, Arc<Shared>)>> = Mutex::new(vec![]);
+static OPEN: Registry<Shared> = Registry(parking_lot::Mutex::new(vec![]));
+
+/// redb databases open in this process, by path: a node opened again in the process (a test's
+/// restart) shares the one a node still closing holds (its last tasks keep it), as its segment
+/// log does, since redb locks the file against a second open. The summaries' `Db` and the
+/// owned streams' `Copies` keep one each.
+pub(crate) struct Registry<T>(
+    pub(crate) parking_lot::Mutex<Vec<(std::path::PathBuf, std::sync::Weak<T>)>>,
+);
+
+impl<T> Registry<T> {
+    /// The database open at `path`, or `create`'s, kept for the next open.
+    pub(crate) fn open<E>(
+        &self,
+        path: &std::path::Path,
+        create: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<Arc<T>, E> {
+        let mut open = self.0.lock();
+        open.retain(|(_, d)| d.strong_count() > 0);
+        if let Some(d) = open
+            .iter()
+            .find(|(p, _)| p == path)
+            .and_then(|(_, d)| d.upgrade())
+        {
+            return Ok(d);
+        }
+        let d = Arc::new(create()?);
+        open.push((path.to_path_buf(), Arc::downgrade(&d)));
+        Ok(d)
+    }
+
+    /// Drops a handle under the lock of the opens: the last one closes the database before an
+    /// open can look, which then finds the file free, never still locked by a close on another
+    /// thread (CI on an earlier change: a node opened again right after its shutdown).
+    pub(crate) fn close(&self, handle: Option<Arc<T>>) {
+        let _open = self.0.lock();
+        drop(handle);
+    }
+}
+
+/// A write of `db` whose commit takes the allocator's state with it: a kill costs the next
+/// open no walk of the whole file (redb's quick repair).
+pub(crate) fn write(
+    db: &redb::Database,
+) -> std::result::Result<redb::WriteTransaction, redb::TransactionError> {
+    let mut tx = db.begin_write()?;
+    tx.set_quick_repair(true);
+    Ok(tx)
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -514,15 +685,9 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 
 impl Drop for Db {
-    /// The last handle closes the database, under the lock of the open ones: an open after it
-    /// finds the file free.
+    /// (`Registry::close`)
     fn drop(&mut self) {
-        let mut open = lock(&OPEN);
-        let s = self.0.take().expect("held until dropped");
-        if Arc::strong_count(&s) == 2 {
-            open.retain(|(_, x)| !Arc::ptr_eq(x, &s));
-        }
-        drop(s);
+        OPEN.close(self.0.take());
     }
 }
 
@@ -531,33 +696,38 @@ impl Db {
     /// The file is locked while open, against other processes; in this process an open shares
     /// the database a node still closing holds (its last tasks keep it), as its segment log does.
     pub fn open(path: &std::path::Path, cache: usize) -> Result<Db> {
-        let mut open = lock(&OPEN);
-        if let Some((_, s)) = open.iter().find(|(p, _)| p == path) {
-            return Ok(Db(Some(s.clone())));
-        }
-        let mut b = redb::Database::builder();
-        let s = Db::shared(b.set_cache_size(cache).create(path).map_err(err)?)?;
-        open.push((path.to_path_buf(), s.clone()));
-        Ok(Db(Some(s)))
+        let create = || -> Result<Shared> {
+            let mut b = redb::Database::builder();
+            let s = Db::shared(b.set_cache_size(cache).create(path).map_err(err)?)?;
+            // (the file's directory entry, durable before a checkpoint is: Directory entries are
+            // durable; lost, the next start rebuilds from the log, retention floors and all)
+            let dir = path.parent().unwrap_or(".".as_ref());
+            std::fs::File::open(dir)
+                .and_then(|d| d.sync_all())
+                .map_err(err)?;
+            Ok(s)
+        };
+        Ok(Db(Some(OPEN.open(path, create)?)))
     }
 
     /// Both tables exist from the start: no read meets a missing one.
-    fn shared(db: redb::Database) -> Result<Arc<Shared>> {
-        let mut tx = db.begin_write().map_err(err)?;
+    fn shared(db: redb::Database) -> Result<Shared> {
         // (with the allocator's state, as every commit: a kill before the start's checkpoint
         // must not cost the next start a walk of the whole file)
-        tx.set_quick_repair(true);
+        let tx = write(&db).map_err(err)?;
         tx.open_table(STREAMS).map_err(err)?;
         tx.open_table(META).map_err(err)?;
         tx.open_table(RETIRED).map_err(err)?;
+        tx.open_table(REMOTE).map_err(err)?;
+        tx.open_table(PACK_NAMES).map_err(err)?;
         tx.commit().map_err(err)?;
         let (table, fail_at, reads) = Default::default();
-        Ok(Arc::new(Shared {
+        Ok(Shared {
             db,
             table,
             fail_at,
             reads,
-        }))
+        })
     }
 
     /// A database in RAM (a store without a data directory: tests and tools).
@@ -565,7 +735,7 @@ impl Db {
         let db = redb::Database::builder()
             .create_with_backend(redb::backends::InMemoryBackend::new())
             .expect("an in-memory database opens");
-        Db(Some(Db::shared(db).expect("its tables")))
+        Db(Some(Arc::new(Db::shared(db).expect("its tables"))))
     }
 
     fn s(&self) -> &Shared {
@@ -722,6 +892,214 @@ impl Db {
         Ok(out)
     }
 
+    /// The rows of `REMOTE` of `log` whose chunk ends are within `lo..=hi`, in order (`rev`:
+    /// backwards), all of them or the `first`.
+    fn remote_range(
+        &self,
+        log: &crate::proto::LogId,
+        (lo, hi): (u64, u64),
+        rev: bool,
+        first: bool,
+    ) -> Result<Vec<(u64, Remote)>> {
+        // (from the log's key to its key: never into another log's keys)
+        let key = crate::proto::encode_log_key(log);
+        let tx = self.s().db.begin_read().map_err(err)?;
+        let t = tx.open_table(REMOTE).map_err(err)?;
+        let mut it = t.range((&key[..], lo)..=(&key[..], hi)).map_err(err)?;
+        let mut out = vec![];
+        while let Some(kv) = if rev { it.next_back() } else { it.next() } {
+            let (k, v) = kv.map_err(err)?;
+            let refused = || {
+                let why = why_in(v.value(), REMOTE_OLDEST);
+                err(format!(
+                    "a row of REMOTE of {log:?} does not decode ({why})"
+                ))
+            };
+            out.push((k.value().1, decode_remote(v.value()).ok_or_else(refused)?));
+            if first {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The chunks the store holds of `log`, by their ends.
+    pub fn remote_rows(&self, log: &crate::proto::LogId) -> Result<Vec<(u64, Remote)>> {
+        self.remote_range(log, (0, u64::MAX), false, false)
+    }
+
+    /// The row of `log` ending at `to`.
+    pub fn remote_row(&self, log: &crate::proto::LogId, to: u64) -> Result<Option<Remote>> {
+        let got = self.remote_range(log, (to, to), false, true)?;
+        Ok(got.into_iter().next().map(|r| r.1))
+    }
+
+    /// The chunk holding sequence `seq` of `log`: the first that ends past it, if it begins
+    /// at or below it.
+    pub fn remote_at(&self, log: &crate::proto::LogId, seq: u64) -> Result<Option<(u64, Remote)>> {
+        Ok(self.remote_after(log, seq)?.filter(|(_, r)| r.from <= seq))
+    }
+
+    /// The first chunk of `log` that ends past `seq` (a cold read's: one past it where the
+    /// store's log begins above `seq`).
+    pub fn remote_after(
+        &self,
+        log: &crate::proto::LogId,
+        seq: u64,
+    ) -> Result<Option<(u64, Remote)>> {
+        let got = self.remote_range(log, (seq.saturating_add(1), u64::MAX), false, true)?;
+        Ok(got.into_iter().next())
+    }
+
+    /// Where the first and the last chunk the store holds of `log` end; None: it holds none.
+    pub fn remote_ends(&self, log: &crate::proto::LogId) -> Result<Option<(u64, u64)>> {
+        let first = self.remote_range(log, (0, u64::MAX), false, true)?;
+        let last = self.remote_range(log, (0, u64::MAX), true, true)?;
+        Ok(first.first().zip(last.first()).map(|(f, l)| (f.0, l.0)))
+    }
+
+    /// The logs `REMOTE` holds rows of whose keys begin with `prefix` (a stream's: its name's
+    /// length and its name; every one: empty), a seek each.
+    pub fn remote_logs(&self, prefix: &[u8]) -> Result<Vec<crate::proto::LogId>> {
+        use std::ops::Bound::*;
+        let tx = self.s().db.begin_read().map_err(err)?;
+        let t = tx.open_table(REMOTE).map_err(err)?;
+        let (mut out, mut from) = (vec![], (prefix.to_vec(), 0, false));
+        loop {
+            let at = (&from.0[..], from.1);
+            let start = if from.2 { Excluded(at) } else { Included(at) };
+            let mut it = t.range::<(&[u8], u64)>((start, Unbounded)).map_err(err)?;
+            let Some(kv) = it.next() else { break };
+            let key = kv.map_err(err)?.0.value().0.to_vec();
+            if !key.starts_with(prefix) {
+                break;
+            }
+            let log = crate::proto::decode_log_key(&key)
+                .map_err(|_| err("a key of REMOTE is no log's"))?;
+            out.push(log);
+            from = (key, u64::MAX, true);
+        }
+        Ok(out)
+    }
+
+    /// The pack `REMOTE` names by `id`.
+    pub fn pack_name(&self, id: u32) -> Result<Option<String>> {
+        let tx = self.s().db.begin_read().map_err(err)?;
+        let got = tx
+            .open_table(PACK_NAMES)
+            .map_err(err)?
+            .get(id)
+            .map_err(err)?;
+        let refused = |b: &[u8]| {
+            err(format!(
+                "a pack's name does not decode ({})",
+                why_in(b, REMOTE_OLDEST)
+            ))
+        };
+        got.map(|v| decode_pack_name(v.value()).ok_or_else(|| refused(v.value())))
+            .transpose()
+    }
+
+    /// Every pack `REMOTE` names, by its number.
+    pub fn pack_names(&self) -> Result<Vec<(u32, String)>> {
+        let tx = self.s().db.begin_read().map_err(err)?;
+        let mut out = vec![];
+        for kv in tx
+            .open_table(PACK_NAMES)
+            .map_err(err)?
+            .iter()
+            .map_err(err)?
+        {
+            let (k, v) = kv.map_err(err)?;
+            let refused = || {
+                err(format!(
+                    "a pack's name does not decode ({})",
+                    why_in(v.value(), REMOTE_OLDEST)
+                ))
+            };
+            out.push((k.value(), decode_pack_name(v.value()).ok_or_else(refused)?));
+        }
+        Ok(out)
+    }
+
+    /// The number the next pack named takes: one past the highest named.
+    pub fn next_pack(&self) -> Result<u32> {
+        let tx = self.s().db.begin_read().map_err(err)?;
+        let t = tx.open_table(PACK_NAMES).map_err(err)?;
+        let last = t.last().map_err(err)?;
+        Ok(last.map_or(0, |(k, _)| k.value() + 1))
+    }
+
+    /// Names packs (`names`) and forgets others (`dropped`), and records rows of `REMOTE`
+    /// (`rows`: each log, chunk end and row; None drops it), in one durable transaction.
+    pub fn remote_commit(
+        &self,
+        names: &[(u32, String)],
+        dropped: &[u32],
+        rows: &[(crate::proto::LogId, u64, Option<Remote>)],
+    ) -> Result<()> {
+        let tx = write(&self.s().db).map_err(err)?;
+        {
+            let mut n = tx.open_table(PACK_NAMES).map_err(err)?;
+            for id in dropped {
+                n.remove(id).map_err(err)?;
+            }
+            for (id, name) in names {
+                n.insert(id, encode_pack_name(name).as_slice())
+                    .map_err(err)?;
+            }
+            let mut t = tx.open_table(REMOTE).map_err(err)?;
+            for (log, to, r) in rows {
+                let key = crate::proto::encode_log_key(log);
+                match r {
+                    Some(r) => t
+                        .insert((&key[..], *to), encode_remote(r).as_slice())
+                        .map(drop),
+                    None => t.remove((&key[..], *to)).map(drop),
+                }
+                .map_err(err)?;
+            }
+        }
+        tx.commit().map_err(err)
+    }
+
+    /// Whether a look at all the object store holds went through on this disk (`set_adopted`):
+    /// `REMOTE` then names what the store holds of the logs the node holds, after a restart
+    /// too (what passes put since is recorded as they put it). A disk new to the store (a node
+    /// replaced empty) has had none.
+    pub fn adopted(&self) -> Result<bool> {
+        let tx = self.s().db.begin_read().map_err(err)?;
+        let got = tx.open_table(META).map_err(err)?.get(ADOPTED);
+        Ok(got.map_err(err)?.is_some())
+    }
+
+    /// A look at all the object store holds went through (`tier::Uploader::adopt`, or every
+    /// destination's in fiber-cluster's archive): recorded once, durable.
+    pub fn set_adopted(&self) -> Result<()> {
+        if self.adopted()? {
+            return Ok(());
+        }
+        let tx = write(&self.s().db).map_err(err)?;
+        tx.open_table(META)
+            .map_err(err)?
+            .insert(ADOPTED, &[][..])
+            .map_err(err)?;
+        tx.commit().map_err(err)
+    }
+
+    /// A row's bytes and a pack name's as they are (a test's: of another format).
+    #[cfg(test)]
+    pub(crate) fn remote_put_raw(&self, log: &crate::proto::LogId, to: u64, b: &[u8]) {
+        let tx = write(&self.s().db).unwrap();
+        {
+            let mut t = tx.open_table(REMOTE).unwrap();
+            let key = crate::proto::encode_log_key(log);
+            t.insert((&key[..], to), b).unwrap();
+            tx.open_table(PACK_NAMES).unwrap().insert(1, b).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
     /// Writes the summaries (encoded), the retired writer logs (key, encoded) and the
     /// checkpoint in one durable transaction.
     pub fn commit(
@@ -731,9 +1109,7 @@ impl Db {
         retired: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<()> {
         self.fault("summary:before_commit")?;
-        let mut tx = self.s().db.begin_write().map_err(err)?;
-        // the allocator state goes with each commit: a crash costs no walk of the whole file
-        tx.set_quick_repair(true);
+        let tx = write(&self.s().db).map_err(err)?;
         {
             let mut t = tx.open_table(STREAMS).map_err(err)?;
             for (k, v) in streams {
@@ -757,6 +1133,22 @@ impl Db {
 mod props {
     use super::*;
     use proptest::prelude::*;
+
+    /// Why: a store opened again in the process (a test's restart) opens the database while
+    /// the last handle of the old one may be closing on another thread: the open must share
+    /// it or find it closed, never find the file still locked (`Registry::close`, CI on an earlier change).
+    #[test]
+    fn an_open_while_the_last_handle_closes_finds_the_database() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("streams.redb");
+        for _ in 0..1000 {
+            let old = Db::open(&p, 1 << 20).unwrap();
+            let closing = std::thread::spawn(move || drop(old));
+            let again = Db::open(&p, 1 << 20);
+            closing.join().unwrap();
+            again.unwrap();
+        }
+    }
 
     fn age() -> impl Strategy<Value = Age> {
         (any::<u64>(), any::<u64>(), any::<u64>())
@@ -788,17 +1180,18 @@ mod props {
             prop::collection::vec(prop::array::uniform3(any::<u64>()), 0..4),
             gone,
             prop_oneof![Just(0u64), any::<u64>()],
+            prop_oneof![Just(0u64), any::<u64>(), Just(u64::MAX)],
         )
-            .prop_map(|(writer, x, ooo, cold, gone, top)| LogSum {
+            .prop_map(|(writer, x, ooo, cold, gone, top, newest)| LogSum {
                 writer,
                 epoch: x[0],
                 trimmed: x[1],
                 contig: x[2],
                 high: x[3],
                 ooo,
-                packed: x[4],
                 gone,
                 top,
+                newest,
                 cold: cold
                     .into_iter()
                     .map(|c| Cold {
@@ -817,17 +1210,25 @@ mod props {
             prop::collection::vec(log, 0..4),
             any::<bool>(),
         )
-            .prop_map(|(floor, bytes, epoch_floor, since, cold, logs, retired)| {
-                StreamSum {
-                    floor,
-                    bytes,
-                    epoch_floor,
-                    since,
-                    retired,
-                    cold,
-                    logs,
-                }
-            })
+            .prop_map(
+                |(floor, bytes, epoch_floor, since, cold, mut logs, retired)| {
+                    // (some of a log's segments the stream's: what its newest time is rebuilt from)
+                    for (l, (base, _)) in logs.iter_mut().zip(&cold) {
+                        if let Some(c) = l.cold.first_mut() {
+                            c.base = *base;
+                        }
+                    }
+                    StreamSum {
+                        floor,
+                        bytes,
+                        epoch_floor,
+                        since,
+                        retired,
+                        cold,
+                        logs,
+                    }
+                },
+            )
     }
 
     fn checkpoint() -> impl Strategy<Value = Checkpoint> {
@@ -871,6 +1272,15 @@ mod props {
             )
     }
 
+    /// `s` as it reads back: each log's newest time as its segments say.
+    fn read_as(mut s: StreamSum) -> StreamSum {
+        let cold = max_times(&s.cold);
+        s.logs
+            .iter_mut()
+            .for_each(|l| l.newest = rebuilt_newest(&cold, l));
+        s
+    }
+
     /// Every way of damaging `b`: each byte flipped, cut at each length, a byte more.
     fn damaged(b: &[u8]) -> Vec<Vec<u8>> {
         let mut out: Vec<Vec<u8>> = (0..b.len())
@@ -892,6 +1302,12 @@ mod props {
         #[test]
         fn a_summary_round_trips_and_damage_is_refused(s in stream()) {
             let b = encode_stream(&s);
+            prop_assert_eq!(decode_stream(&b), Some(read_as(s.clone())));
+            for d in damaged(&b) {
+                prop_assert_eq!(decode_stream(&d), None);
+            }
+            // version 9, which no release writes yet, reads as it was written
+            let b = encode_stream_as(&s, 9);
             prop_assert_eq!(decode_stream(&b), Some(s));
             for d in damaged(&b) {
                 prop_assert_eq!(decode_stream(&d), None);
@@ -909,19 +1325,20 @@ mod props {
 
         /// Why: a node is rolled back to the release before it (docs/ARCHITECTURE.md,
         /// "Upgrading and rolling back"), which reads summaries and checkpoints up to version
-        /// 4. What version 4 can say is written as version 4: a stream with no log packed or
-        /// retired, and a checkpoint with nothing doomed (whose format did not change at 5, 6 or
-        /// 7); only a packed log's summary is version 5, one with retired logs version 6, and
-        /// those the releases before refuse loudly.
+        /// 4. What version 4 can say is written as version 4: a stream with no log retired,
+        /// and a checkpoint with nothing doomed (whose format did not change at 5, 6 or 7);
+        /// none is version 5 (a log packed, which nothing is since the packs store went), one
+        /// with retired logs is version 6, and those the releases before refuse loudly.
         /// Likewise each version for what it can say: only a log that dropped a range below its
         /// floor (`Log::gone`) makes a summary version 7, and a log out of order with its top
-        /// known (`LogSum::top`) version 8, as a checkpoint with something doomed is.
+        /// known (`LogSum::top`) version 8, as a checkpoint with something doomed is; nothing
+        /// version 9 (a log's newest time, `LogSum::newest`, is rebuilt from 8: a two-writer
+        /// rollback in features/upgrade.feature found every such stream refused).
         #[test]
         fn what_version_4_can_say_is_written_as_version_4(s in stream(), c in checkpoint()) {
             let mut plain = StreamSum { retired: false, ..s.clone() };
-            plain.logs.iter_mut().for_each(|l| (l.packed, l.gone, l.top) = (0, vec![], 0));
+            plain.logs.iter_mut().for_each(|l| (l.gone, l.top) = (vec![], 0));
             prop_assert_eq!(encode_stream(&plain), encode_stream_as(&plain, 4));
-            let packed = s.logs.iter().any(|l| l.packed > 0);
             let gone = s.logs.iter().any(|l| !l.gone.is_empty());
             let top = s.logs.iter().any(|l| l.top > 0);
             let v = if top {
@@ -930,8 +1347,6 @@ mod props {
                 7
             } else if s.retired {
                 6
-            } else if packed {
-                5
             } else {
                 4
             };
@@ -963,24 +1378,24 @@ mod props {
         }
 
         /// Why: a node upgraded in place opens the summaries its older version wrote, from
-        /// version 4 on (the oldest release features/upgrade.feature starts from writes 4 to 8,
+        /// version 4 on (the oldest release features/upgrade.feature starts from writes 4 to 9,
         /// the lowest that says it all). One of version 3 (no LSN it was given up below) or 2
         /// (no epoch floor either), which no release kept since writes, or of any other version
         /// is refused, loudly, naming its format, not read as something else.
         #[test]
         fn summaries_of_version_4_still_read_and_older_or_another_is_refused(s in stream(), other: u8) {
-            let mut s = StreamSum { epoch_floor: 0, since: 0, retired: false, ..s };
-            // a version 4 summary (no pointer to a pack) reads as that stream, no log packed;
-            // one of 4, 5 or 6 as a stream whose logs dropped all below their floors
-            let packed = s.clone();
+            let mut s = read_as(StreamSum { epoch_floor: 0, since: 0, retired: false, ..s });
+            // a version 4 summary (no pointer to a pack) reads as that stream; one of 4, 5 or 6
+            // as a stream whose logs dropped all below their floors; one of 5 with a log packed
+            // to the packs store is refused (`PACKED`)
+            let whole = s.clone();
             s.logs.iter_mut().for_each(|l| (l.gone, l.top) = (vec![], 0));
-            let mut v5 = s.clone();
-            v5.logs.iter_mut().for_each(|l| l.packed |= 1);
-            prop_assert_eq!(decode_stream(&encode_stream_as(&v5, 5)), Some(v5));
-            s.logs.iter_mut().for_each(|l| l.packed = 0);
+            prop_assert_eq!(decode_stream(&encode_stream_as(&s, 5)), Some(s.clone()));
+            let packed = decode_stream(&encode_packed(&s, 5, 1));
+            prop_assert_eq!(packed, Some(s.clone()).filter(|s| s.logs.is_empty()));
             let v4 = encode_stream_as(&s, 4);
             prop_assert_eq!(decode_stream(&v4), Some(s.clone()));
-            prop_assert_eq!(decode_stream(&encode_stream(&packed)), Some(packed.clone()));
+            prop_assert_eq!(decode_stream(&encode_stream(&whole)), Some(read_as(whole.clone())));
             // as version 3 wrote it: the same, without the byte of `since` after the floor's;
             // as version 2 did: without the floor's byte after the bytes either
             let mut at = W(vec![]);
@@ -999,9 +1414,9 @@ mod props {
             prop_assert_eq!(body[at - 1], 0, "the floor");
             let old = [&body[..at - 1], &body[at..]].concat();
             prop_assert_eq!(decode_stream(&seal(2, &old)), None);
-            prop_assert_eq!(why(&seal(2, &old)), "format 2: this node reads 4 to 8");
+            prop_assert_eq!(why(&seal(2, &old)), "format 2: this node reads 4 to 10");
             prop_assert_eq!(decode_stream(&seal(3, body)), None);
-            prop_assert_eq!(why(&seal(3, body)), "format 3: this node reads 4 to 8");
+            prop_assert_eq!(why(&seal(3, body)), "format 3: this node reads 4 to 10");
             prop_assert_eq!(decode_stream(&encode_stream(&s)), Some(s));
             // the checkpoint did not change between them
             let c = encode_checkpoint(&Checkpoint::default());
@@ -1009,7 +1424,7 @@ mod props {
             prop_assert_eq!(decode_checkpoint(&seal(4, c)), Some(Checkpoint::default()));
             prop_assert_eq!(decode_checkpoint(&seal(3, c)), None);
             if !(4..=VERSION).contains(&other) {
-                prop_assert_eq!(why(&seal(other, c)), format!("format {other}: this node reads 4 to 8"));
+                prop_assert_eq!(why(&seal(other, c)), format!("format {other}: this node reads 4 to 10"));
                 prop_assert_eq!(decode_stream(&seal(other, &old)), None);
                 prop_assert_eq!(decode_stream(&seal(other, body)), None);
                 prop_assert_eq!(decode_checkpoint(&seal(other, c)), None);
@@ -1038,7 +1453,7 @@ mod props {
         }
 
         /// Why: a retired writer log's frontier is all that refuses a late retry or a repair of
-        /// what retention took of it (spec/store/Retire.tla): it must read back as written, and
+        /// what retention took of it (the Retire model in crates/models/src/store.rs): it must read back as written, and
         /// a damaged one must be refused, not read as another frontier.
         /// Its dropped ranges too (`Log::gone`): without them a late batch between two is
         /// refused once the log is back, as one it forgot. One with none is version 1, which
@@ -1136,7 +1551,7 @@ mod props {
             prop_assert_eq!(db.checkpoint().unwrap(), Some(c));
             let mut seen = vec![];
             db.each(|k, s| seen.push((k.to_string(), s))).unwrap();
-            prop_assert_eq!(seen, names.into_iter().zip(ss).collect::<Vec<_>>());
+            prop_assert_eq!(seen, names.into_iter().zip(ss.into_iter().map(read_as)).collect::<Vec<_>>());
         }
     }
 
@@ -1165,7 +1580,7 @@ mod props {
             tx.commit().unwrap();
             *lock(&db.s().table) = None;
         };
-        let old = "format 2: this node reads 4 to 8";
+        let old = "format 2: this node reads 4 to 10";
         // one in the middle of the table hides none after it from a walk of every stream (a
         // node's inventory, retention's cut): those are visited, then it is refused, named
         let sum = |bytes| StreamSum {
@@ -1200,8 +1615,46 @@ mod props {
         assert!(db.stream("s").unwrap_err().contains("(damaged)"));
     }
 
+    /// Why (O3, U6): the PCPK packs store is gone, and nothing reads its objects: a summary
+    /// of a log a node packed there (`packed`, written from version 5) would read as a log
+    /// that holds nothing below where it is trimmed, its packed batches lost in silence. It is
+    /// refused, loudly, naming the packs store, wherever it is read; one of version 5 with
+    /// nothing packed still reads.
+    #[test]
+    fn a_summary_of_a_log_in_the_packs_store_is_refused_naming_it() {
+        let d = tempfile::tempdir().unwrap();
+        let db = Db::open(&d.path().join("streams.redb"), 1 << 20).unwrap();
+        db.commit(&Checkpoint::default(), &[], &[]).unwrap();
+        let put = |key: &str, v: &[u8]| {
+            let tx = db.s().db.begin_write().unwrap();
+            tx.open_table(STREAMS).unwrap().insert(key, v).unwrap();
+            tx.commit().unwrap();
+            *lock(&db.s().table) = None;
+        };
+        let log = LogSum {
+            writer: "w".into(),
+            epoch: 1,
+            trimmed: 7,
+            contig: 7,
+            high: 7,
+            ..Default::default()
+        };
+        let s = StreamSum {
+            logs: vec![log],
+            ..Default::default()
+        };
+        put("plain", &encode_stream_as(&s, 5));
+        assert_eq!(db.stream("plain").unwrap(), Some(s.clone()));
+        put("packed", &encode_packed(&s, 5, 7));
+        let named = |e: &str| e.contains("packs") && e.contains("\"packed\"");
+        let e = db.stream("packed").unwrap_err();
+        assert!(named(&e), "{e}");
+        assert!(named(&db.each(|_, _| ()).unwrap_err()));
+        assert!(named(&db.after("", |_, _| true).unwrap_err()));
+    }
+
     /// Why: a node is killed at any time, also while it starts (a liveness probe that gives
-    /// up on a long recovery, issue #76), and the first start of a new version finds what the
+    /// up on a long recovery, an earlier change), and the first start of a new version finds what the
     /// version before wrote. Killed at any step of that start, the next one must find the
     /// checkpoint (the old one until the new one is whole) and open the database without
     /// walking all of it: opening used to commit without the allocator's state, so a kill
@@ -1333,8 +1786,8 @@ mod props {
                 contig: 1,
                 high: 1,
                 ooo: false,
-                packed: 0,
                 top: 0,
+                newest: t,
                 gone: vec![],
             }],
         };
@@ -1381,5 +1834,129 @@ mod props {
             db.stream("s").is_err() && db.each(|_, _| ()).is_err(),
             "shared by handles"
         );
+    }
+}
+
+/// The `REMOTE` table (`tier`): the chunks the object store holds of each log.
+#[cfg(test)]
+mod props_remote {
+    use super::*;
+    use crate::proto::LogId;
+    use proptest::prelude::*;
+
+    fn row() -> impl Strategy<Value = Remote> {
+        (
+            any::<u32>(),
+            any::<u64>(),
+            any::<u64>(),
+            any::<u64>(),
+            any::<u32>(),
+            any::<u64>(),
+        )
+            .prop_map(|(pack, from, off, len, era, accept_ms)| Remote {
+                pack,
+                from,
+                off,
+                len,
+                era,
+                accept_ms,
+            })
+    }
+
+    fn log(stream: &str, epoch: u64) -> LogId {
+        LogId {
+            stream: stream.into(),
+            writer: "w".into(),
+            epoch,
+        }
+    }
+
+    proptest! {
+        /// Why: a row says where in the store a log's sequences are; one misread names other
+        /// bytes. A row round-trips, and one damaged or cut short is refused, never read as
+        /// another.
+        #[test]
+        fn a_remote_row_round_trips_and_damage_is_refused(r in row(), at in any::<prop::sample::Index>()) {
+            let b = encode_remote(&r);
+            prop_assert_eq!(b[0], VERSION);
+            prop_assert_eq!(decode_remote(&b), Some(r));
+            let i = at.index(b.len());
+            let mut flipped = b.clone();
+            flipped[i] ^= 1;
+            prop_assert_eq!(decode_remote(&flipped), None);
+            prop_assert_eq!(decode_remote(&b[..i]), None);
+            prop_assert_eq!(decode_pack_name(&encode_pack_name("_/pack/1-0-0.9")), Some("_/pack/1-0-0.9".to_string()));
+        }
+
+        /// Why: a cold read takes the chunk of its sequence by the row `REMOTE` names for it
+        /// (the first whose end is past it, checked to begin at or below it). For chunks that
+        /// follow one another from where the log begins, every sequence finds the one that
+        /// holds it, none past the last is found, and another log's rows (one whose stream's
+        /// name begins with this one's) are never taken for this one's.
+        #[test]
+        fn a_look_up_for_a_sequence_returns_the_row_covering_it(
+            begin in 0u64..5, cuts in prop::collection::vec(1u64..6, 1..6),
+        ) {
+            let db = Db::memory();
+            let (a, b) = (log("s", 1), log("s/x", 1));
+            let (mut rows, mut at) = (vec![], begin);
+            for (i, n) in cuts.iter().enumerate() {
+                let r = Remote { pack: i as u32, from: at, off: 0, len: 1, era: 0, accept_ms: 0 };
+                rows.push((a.clone(), at + n, r));
+                at += n;
+            }
+            let other = Remote { pack: 99, from: 0, off: 0, len: 1, era: 0, accept_ms: 0 };
+            rows.push((b.clone(), 1000, other));
+            let put: Vec<_> = rows.iter().map(|(l, to, r)| (l.clone(), *to, Some(*r))).collect();
+            db.remote_commit(&[(0, "p".into())], &[], &put).unwrap();
+            prop_assert_eq!(db.remote_ends(&a).unwrap(), Some((rows[0].1, at)));
+            for seq in 0..at + 3 {
+                let got = db.remote_at(&a, seq).unwrap();
+                match got {
+                    Some((to, r)) => prop_assert!(r.from <= seq && seq < to && r.pack != 99),
+                    None => prop_assert!(seq < begin || seq >= at),
+                }
+                prop_assert_eq!(got.is_some(), seq >= begin && seq < at);
+            }
+            let mut logs = db.remote_logs(&[]).unwrap();
+            logs.sort();
+            prop_assert_eq!(logs, vec![a.clone(), b.clone()]);
+            let key = crate::proto::encode_log_key(&a);
+            prop_assert_eq!(db.remote_logs(&key[..3]).unwrap(), vec![a.clone()]);
+            // a row dropped is gone, and its pack's name with the names dropped
+            db.remote_commit(&[], &[0], &[(a.clone(), rows[0].1, None)]).unwrap();
+            prop_assert_eq!(db.remote_row(&a, rows[0].1).unwrap(), None);
+            prop_assert_eq!(db.pack_name(0).unwrap(), None);
+            prop_assert_eq!(db.next_pack().unwrap(), 0);
+        }
+    }
+
+    /// Why: a newer node's row read by this one would name bytes by a layout it does not know:
+    /// it is refused, naming its format, as a summary is.
+    #[test]
+    fn a_row_of_a_newer_format_is_refused_naming_it() {
+        let db = Db::memory();
+        let r = Remote {
+            pack: 1,
+            from: 0,
+            off: 0,
+            len: 1,
+            era: 0,
+            accept_ms: 0,
+        };
+        db.remote_commit(&[(1, "p".into())], &[], &[(log("s", 1), 4, Some(r))])
+            .unwrap();
+        assert_eq!(db.remote_rows(&log("s", 1)).unwrap(), vec![(4, r)]);
+        let mut b = encode_remote(&r);
+        b.truncate(b.len() - 4);
+        b[0] = VERSION + 1;
+        let c = crc32c::crc32c(&b);
+        b.extend_from_slice(&c.to_le_bytes());
+        db.remote_put_raw(&log("s", 1), 4, &b);
+        let e = db.remote_rows(&log("s", 1)).unwrap_err();
+        assert!(e.contains(&format!("format {}", VERSION + 1)), "{e}");
+        for e in [db.pack_name(1).unwrap_err(), db.pack_names().unwrap_err()] {
+            assert!(e.contains(&format!("format {}", VERSION + 1)), "{e}");
+        }
     }
 }

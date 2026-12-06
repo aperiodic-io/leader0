@@ -1,7 +1,7 @@
 //! The off-site archive's format, as a Community node reads it back (a restore of the node
 //! from its archive): a chunk of a writer log, its name, and the scope a stream's objects are
 //! under. Whose node puts what, and the control plane's part of the archive, are
-//! precog-cluster's `archive`.
+//! fiber-cluster's `archive`.
 
 use crate::obj;
 use crate::proto::LogId;
@@ -9,10 +9,21 @@ use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 
 /// The format of every object of the archive; bumped on any change. An object of another
-/// version is refused. (1: chunks of a node's log by LSN, never released.)
-pub const VERSION: u8 = 2;
+/// version is refused, naming it. (1: chunks of a node's log by LSN; 2: no encoding, no accept
+/// times: neither released.)
+pub const VERSION: u8 = 3;
 pub const CHUNK: &[u8; 4] = b"PCAR";
-/// A chunk as its name says it: the sequences `from..to` of its log, in `len` bytes.
+/// The most a chunk's batches take, compressed or not: a batch is at most a frame, and a chunk
+/// adds a batch to what is under its writer's chunk size (a pass's, 8 MiB; a backup's, 1 MiB).
+pub const MAX_CHUNK: u64 = 64 << 20;
+/// A chunk's batches this long or longer are put compressed (zstd level 3): a frame costs more
+/// than it saves on a few small batches.
+pub const ZSTD_FROM: usize = 4 << 10;
+/// The encodings of a chunk's batches.
+pub const RAW: u8 = 0;
+pub const ZSTD: u8 = 1;
+
+/// A chunk as a pack's index names it: the sequences `from..to` of its log, in `len` bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Name {
     pub from: u64,
@@ -20,39 +31,51 @@ pub struct Name {
     pub len: u64,
 }
 
-impl Name {
-    /// Sorts as its sequences count.
-    pub fn file(&self) -> String {
-        format!("{:020}-{:020}.{}", self.from, self.to, self.len)
-    }
-
-    /// The name `file` wrote; None: it wrote no such name.
-    pub fn parse(s: &str) -> Option<Name> {
-        let (range, len) = s.split_once('.')?;
-        let (from, to) = range.split_once('-')?;
-        let name = Name {
-            from: from.parse().ok()?,
-            to: to.parse().ok()?,
-            len: len.parse().ok()?,
-        };
-        (name.file() == s && name.from < name.to).then_some(name)
-    }
-}
-
 /// A decoded chunk.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Chunk {
     /// The first sequence of the log on the node that put the chunk, when it did: what the
-    /// archive held of the log below it had been trimmed (Archive.tla, Begin).
+    /// archive held of the log below it had been trimmed (the Archive model, Begin).
     pub begin: u64,
     /// The batches as the node stored them, in sequence, without a gap.
     pub batches: Vec<Bytes>,
+    /// When each batch was accepted (ms, its record's `accept_ms`): a restore keeps it, so a
+    /// reader's dedup window goes by the nodes' times after it too.
+    pub accept_ms: Vec<u64>,
 }
 
-/// The chunk of `log` from `from` to `to`: the log, the range, `begin`, then each batch
-/// with its length.
-pub fn encode_chunk(log: &LogId, from: u64, to: u64, begin: u64, batches: &[Bytes]) -> Vec<u8> {
-    let mut body = Vec::with_capacity(64 + batches.iter().map(|b| 4 + b.len()).sum::<usize>());
+impl Chunk {
+    /// Its batches parsed, each with when it was accepted (0, from a node that did not know:
+    /// none, so the restoring node's time).
+    pub fn parsed(self) -> Result<Vec<crate::proto::Batch>> {
+        (self.batches.into_iter().zip(self.accept_ms))
+            .map(|(b, t)| {
+                let mut b = crate::proto::Batch::parse(b)?;
+                b.accept_ms = (t > 0).then_some(t);
+                Ok(b)
+            })
+            .collect()
+    }
+}
+
+/// The chunk of `log` from `from` to `to`: the log, the range, `begin`, the encoding, then
+/// each batch with when it was accepted and its length (compressed whole, from `ZSTD_FROM`).
+pub fn encode_chunk(
+    log: &LogId,
+    from: u64,
+    to: u64,
+    begin: u64,
+    batches: &[Bytes],
+    accept_ms: &[u64],
+) -> Vec<u8> {
+    assert_eq!(batches.len(), accept_ms.len(), "a time for each batch");
+    let mut raw = Vec::with_capacity(batches.iter().map(|b| 12 + b.len()).sum::<usize>());
+    for (b, t) in batches.iter().zip(accept_ms) {
+        raw.extend_from_slice(&t.to_le_bytes());
+        raw.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        raw.extend_from_slice(b);
+    }
+    let mut body = Vec::with_capacity(64 + raw.len());
     for name in [&log.stream, &log.writer] {
         body.extend_from_slice(&(name.len() as u16).to_le_bytes());
         body.extend_from_slice(name.as_bytes());
@@ -60,29 +83,129 @@ pub fn encode_chunk(log: &LogId, from: u64, to: u64, begin: u64, batches: &[Byte
     for x in [log.epoch, from, to, begin] {
         body.extend_from_slice(&x.to_le_bytes());
     }
-    obj::put_batches(&mut body, batches);
+    match raw.len() >= ZSTD_FROM {
+        true => {
+            body.push(ZSTD);
+            body.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+            // (level 3 of bytes in memory cannot fail)
+            body.extend_from_slice(&zstd::bulk::compress(&raw, 3).expect("zstd of a chunk"));
+        }
+        false => {
+            body.push(RAW);
+            body.extend_from_slice(&raw);
+        }
+    }
     obj::seal(CHUNK, VERSION, &body)
+}
+
+/// What a chunk's body says before its batches (`walk_chunk`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Head<'a> {
+    pub stream: &'a [u8],
+    pub writer: &'a [u8],
+    pub epoch: u64,
+    pub from: u64,
+    pub to: u64,
+    pub begin: u64,
+    pub encoding: u8,
+    /// How long its batches are once decoded: never past `MAX_CHUNK`.
+    pub raw_len: u64,
+    /// Its batches as they are in the body (compressed, for `ZSTD`).
+    pub rest: &'a [u8],
+}
+
+/// The head of a chunk's body (`unseal`'s), or None: cut short, a chunk of no sequence or
+/// begun past its first, an encoding this node does not know, or batches longer than
+/// `MAX_CHUNK` once decoded. (Plain options and no allocation: Kani proves it, `proofs`.)
+pub fn walk_chunk(body: &[u8]) -> Option<Head<'_>> {
+    fn take<'a>(c: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+        let (a, rest) = c.split_at_checked(n)?;
+        *c = rest;
+        Some(a)
+    }
+    fn u64_of(c: &mut &[u8]) -> Option<u64> {
+        Some(u64::from_le_bytes(take(c, 8)?.try_into().ok()?))
+    }
+    fn name<'a>(c: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let len = u16::from_le_bytes(take(c, 2)?.try_into().ok()?);
+        take(c, len as usize)
+    }
+    let c = &mut &body[..];
+    let (stream, writer, epoch) = (name(c)?, name(c)?, u64_of(c)?);
+    let (from, to, begin) = (u64_of(c)?, u64_of(c)?, u64_of(c)?);
+    if !(begin <= from && from < to) {
+        return None;
+    }
+    let encoding = take(c, 1)?[0];
+    let raw_len = match encoding {
+        RAW => c.len() as u64,
+        ZSTD => u64_of(c)?,
+        _ => return None,
+    };
+    (raw_len <= MAX_CHUNK).then_some(Head {
+        stream,
+        writer,
+        epoch,
+        from,
+        to,
+        begin,
+        encoding,
+        raw_len,
+        rest: c,
+    })
 }
 
 /// The chunk of `log` from `from` to `to` that `b` is, or why it is not: damaged, of
 /// another version, of another log or range than its name says, or holding what is not
 /// that log's batches of those sequences, each once (each is parsed: its own CRC).
 pub fn decode_chunk(b: &[u8], log: &LogId, from: u64, to: u64) -> Result<Chunk> {
-    let whole = Bytes::copy_from_slice(obj::unseal(CHUNK, VERSION, b)?);
-    let c = &mut &whole[..];
-    let named = obj::take_log(c)?;
-    let range = (obj::take_u64(c)?, obj::take_u64(c)?);
+    let body = obj::unseal(CHUNK, VERSION, b)?;
+    let head = walk_chunk(body).context("a chunk's head does not read")?;
+    let named = LogId {
+        stream: std::str::from_utf8(head.stream)?.to_string(),
+        writer: std::str::from_utf8(head.writer)?.to_string(),
+        epoch: head.epoch,
+    };
+    let range = (head.from, head.to);
     ensure!(
         named == *log && range == (from, to),
         "a chunk of {named:?} {range:?} under the name of {log:?} {:?}",
         (from, to)
     );
-    let begin = obj::take_u64(c)?;
-    ensure!(begin <= from && from < to, "a chunk of no sequence");
-    let (batches, next) = obj::take_batches(c, &whole, log, from)?;
-    ensure!(next == to, "batches to {next} in a chunk to {to}");
-    let batches = batches.into_iter().map(|b| b.1).collect();
-    Ok(Chunk { begin, batches })
+    let whole = match head.encoding {
+        RAW => Bytes::copy_from_slice(head.rest),
+        _ => {
+            let raw = zstd::bulk::decompress(head.rest, head.raw_len as usize)
+                .context("a chunk's batches do not decompress")?;
+            ensure!(
+                raw.len() as u64 == head.raw_len,
+                "a chunk's batches decompress to {} bytes, not the {} it says",
+                raw.len(),
+                head.raw_len
+            );
+            Bytes::from(raw)
+        }
+    };
+    let (c, mut at) = (&mut &whole[..], from);
+    let (mut batches, mut accept_ms) = (vec![], vec![]);
+    while !c.is_empty() {
+        accept_ms.push(obj::take_u64(c)?);
+        let len = u32::from_le_bytes(obj::take(c, 4)?.try_into()?);
+        let batch = crate::proto::Batch::parse(whole.slice_ref(obj::take(c, len as usize)?))?;
+        ensure!(
+            batch.id.log == *log && batch.id.first_seq == at,
+            "a batch of {:?} at {at}",
+            batch.id
+        );
+        at = batch.end_seq();
+        batches.push(batch.bytes);
+    }
+    ensure!(at == to, "batches to {at} in a chunk to {to}");
+    Ok(Chunk {
+        begin: head.begin,
+        batches,
+        accept_ms,
+    })
 }
 
 /// What a stream's objects are under: its tenant's id, or `_` for a stream of no tenant.
@@ -94,9 +217,11 @@ pub fn scope(stream: &str) -> &str {
 }
 
 /// A pack: the chunks of many logs in one object, and the marks of what their archivers
-/// decided (precog-models `archive_pack`, results/archive-packing.md). Bumped on any change.
+/// decided (fiber-models `archive_pack`, results/archive-packing.md). Bumped on any change.
+/// (1: of chunks of `VERSION` 2, never released: a node of 1 refuses a pack of 3's chunks at its
+/// index, before it reads any.)
 pub const PACK: &[u8; 4] = b"PCAP";
-pub const PACK_VERSION: u8 = 1;
+pub const PACK_VERSION: u8 = 2;
 /// What a pack's head is before its index: the magic, the version, the index's length.
 pub const PACK_HEAD: usize = 9;
 
@@ -143,32 +268,66 @@ fn put_log(out: &mut Vec<u8>, log: &LogId) {
 /// The pack of `items`: its head and index, sealed by a CRC of their own, then each chunk's
 /// bytes in turn. A reader takes the index alone (`pack_index`) and each chunk by its range.
 pub fn encode_pack(items: &[(LogId, Item)]) -> Vec<u8> {
+    let entries: Vec<(LogId, Entry)> = (items.iter())
+        .map(|(log, item)| {
+            let entry = match item {
+                Item::Chunk {
+                    from,
+                    to,
+                    begin,
+                    era,
+                    bytes,
+                } => Entry::Chunk {
+                    from: *from,
+                    to: *to,
+                    begin: *begin,
+                    era: *era,
+                    off: 0,
+                    len: bytes.len() as u64,
+                },
+                Item::Floor(floor) => Entry::Floor(*floor),
+                Item::Tomb => Entry::Tomb,
+            };
+            (log.clone(), entry)
+        })
+        .collect();
+    let mut out = pack_head(&entries);
+    for (_, item) in items {
+        if let Item::Chunk { bytes, .. } = item {
+            out.extend_from_slice(bytes);
+        }
+    }
+    out
+}
+
+/// A pack's head and index, sealed by a CRC of their own, for `entries` (a chunk's `off` is
+/// not written: the chunks follow the index in its order, each `len` bytes).
+pub fn pack_head(entries: &[(LogId, Entry)]) -> Vec<u8> {
     let mut index = vec![];
-    index.extend_from_slice(&(items.len() as u32).to_le_bytes());
-    let mut sizes = vec![];
-    for (log, item) in items {
+    index.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (log, entry) in entries {
         put_log(&mut index, log);
-        match item {
-            Item::Chunk {
+        match *entry {
+            Entry::Chunk {
                 from,
                 to,
                 begin,
                 era,
-                bytes,
+                len,
+                ..
             } => {
                 index.push(0);
-                for x in [*from, *to, *begin] {
+                for x in [from, to, begin] {
                     index.extend_from_slice(&x.to_le_bytes());
                 }
                 index.extend_from_slice(&era.to_le_bytes());
-                index.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-                sizes.push(bytes);
+                index.extend_from_slice(&len.to_le_bytes());
             }
-            Item::Floor(floor) => {
+            Entry::Floor(floor) => {
                 index.push(1);
                 index.extend_from_slice(&floor.to_le_bytes());
             }
-            Item::Tomb => index.push(2),
+            Entry::Tomb => index.push(2),
         }
     }
     let mut out = Vec::with_capacity(PACK_HEAD + index.len() + 4);
@@ -178,14 +337,11 @@ pub fn encode_pack(items: &[(LogId, Item)]) -> Vec<u8> {
     out.extend_from_slice(&index);
     let crc = crc32c::crc32c(&out);
     out.extend_from_slice(&crc.to_le_bytes());
-    for bytes in sizes {
-        out.extend_from_slice(bytes);
-    }
     out
 }
 
 /// The items of a pack put again with `keep` of the entries of `pack` (its bytes): each chunk
-/// its bytes in `pack`, each mark as it was (compaction, precog-cluster's `Dest::compact`).
+/// its bytes in `pack`, each mark as it was (compaction, fiber-cluster's `Dest::compact`).
 pub fn rewrite_items(pack: &Bytes, keep: &[(LogId, Entry)]) -> Vec<(LogId, Item)> {
     let item = |e: &Entry| match *e {
         Entry::Chunk {
@@ -243,7 +399,7 @@ pub fn pack_index(b: &[u8], size: u64) -> Result<Vec<(LogId, Entry)>> {
 /// whose chunks begin at `end`, given to `f` with its log's stream and writer names (bytes not
 /// yet read as text) and epoch: each chunk within the pack, in order, the last ending at its
 /// end, each of a sequence at least and begun no later than its first. None: no such index.
-/// (Plain options and no allocation: Kani proves it, `proofs` in precog-cluster's archive.)
+/// (Plain options and no allocation: Kani proves it, `proofs` in fiber-cluster's archive.)
 pub fn walk_index<'a>(
     index: &'a [u8],
     end: u64,
@@ -315,7 +471,7 @@ pub fn parse_index(index: &[u8], end: u64, size: u64) -> Option<Vec<(LogId, Entr
         .collect()
 }
 
-/// A chunk of a log as the store holds it, for judging what is live (precog-models
+/// A chunk of a log as the store holds it, for judging what is live (fiber-models
 /// `archive_pack`): its sequences, where the log began when it was put, its generation, and
 /// the object it is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -384,7 +540,7 @@ impl Stored {
     }
 }
 
-/// The judge of what is live against precog-models `archive_pack`'s, sequence by sequence:
+/// The judge of what is live against fiber-models `archive_pack`'s, sequence by sequence:
 /// the same chunks and marks, judged as the model judges them.
 #[cfg(test)]
 mod model_pack {
@@ -484,6 +640,21 @@ mod props {
         (made, next)
     }
 
+    /// `n` bytes no batch's lz4 shrinks.
+    fn noise(seed: u64, n: usize) -> Vec<u8> {
+        let mut x = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (0..n)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (x >> 56) as u8
+            })
+            .collect()
+    }
+
     fn item() -> impl Strategy<Value = (u8, u64, u64, u32, Vec<u8>)> {
         (
             0u8..3,
@@ -537,6 +708,62 @@ mod props {
             parse_index(&b, end as u64, marks.len() as u64).is_none(),
             "a kind 3"
         );
+    }
+
+    /// Why: a restore keeps each batch's accept time, so a dedup window and retention count
+    /// from when the node took it, not from the restore. A time of 0 (a node that did
+    /// not know it) is none, and the restoring node's own.
+    #[test]
+    fn a_chunk_s_batches_parse_with_their_accept_times_and_0_is_none() {
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let batches: Vec<Bytes> = (0..2u64)
+            .map(|seq| Batch::encode(&log, seq, &[(seq, &b"x"[..])]).unwrap())
+            .collect();
+        let body = encode_chunk(&log, 0, 2, 0, &batches, &[7, 0]);
+        let parsed = decode_chunk(&body, &log, 0, 2).unwrap().parsed().unwrap();
+        let got: Vec<_> = parsed
+            .iter()
+            .map(|b| (b.id.first_seq, b.accept_ms))
+            .collect();
+        assert_eq!(got, [(0, Some(7)), (1, None)]);
+    }
+
+    /// Why: a chunk's body is checked by its CRC, but another node's bug or a hand-made object
+    /// may seal anything: an encoding this node does not know, batches said to decode past
+    /// `MAX_CHUNK` (an allocation the store's bytes would choose), and a frame that decodes to
+    /// another length than it says are refused.
+    #[test]
+    fn a_chunk_s_encoding_and_length_are_checked() {
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let events: Vec<(u64, Vec<u8>)> = (0..4).map(|i| (i, noise(i, 2000))).collect();
+        let events: Vec<(u64, &[u8])> = events.iter().map(|e| (e.0, &e.1[..])).collect();
+        let b = Batch::encode(&log, 0, &events).unwrap();
+        let chunk = encode_chunk(&log, 0, 4, 0, &[b], &[5]);
+        let body = obj::unseal(CHUNK, VERSION, &chunk).unwrap().to_vec();
+        let at = body.len() - walk_chunk(&body).unwrap().rest.len() - 9;
+        assert_eq!(body[at], ZSTD);
+        let reseal = |f: &dyn Fn(&mut Vec<u8>)| {
+            let mut b = body.clone();
+            f(&mut b);
+            obj::seal(CHUNK, VERSION, &b)
+        };
+        let unknown = reseal(&|b| b[at] = 2);
+        assert!(decode_chunk(&unknown, &log, 0, 4).is_err(), "encoding 2");
+        let huge = reseal(&|b| b[at + 1..at + 9].copy_from_slice(&(MAX_CHUNK + 1).to_le_bytes()));
+        assert!(decode_chunk(&huge, &log, 0, 4).is_err(), "past MAX_CHUNK");
+        let raw_len = u64::from_le_bytes(body[at + 1..at + 9].try_into().unwrap());
+        for lie in [raw_len - 1, raw_len + 1] {
+            let lying = reseal(&|b| b[at + 1..at + 9].copy_from_slice(&lie.to_le_bytes()));
+            assert!(decode_chunk(&lying, &log, 0, 4).is_err(), "says {lie}");
+        }
     }
 
     proptest! {
@@ -603,27 +830,47 @@ mod props {
             prop_assert!(pack_index(&pack[..i.max(1).min(head - 1)], size).is_err());
             prop_assert!(pack_index(&pack[..head], size + 1).is_err());
             prop_assert!(pack_index(&pack[..head], size.wrapping_sub(1)).is_err());
-            let mut other = pack.clone();
-            other[4] = PACK_VERSION + 1;
-            prop_assert!(pack_index(&other, size).is_err());
+            for v in [PACK_VERSION - 1, PACK_VERSION + 1] {
+                let mut other = pack.clone();
+                other[4] = v;
+                let e = pack_index(&other, size).unwrap_err().to_string();
+                prop_assert!(e.contains(&format!("pack version {v}")), "{}", e);
+            }
         }
     }
 
     proptest! {
         /// Why: a chunk is what a restore gives a cluster back from. What was put reads
-        /// back as it was, and nothing else reads as a chunk of that log and range: not a
-        /// byte flipped, a cut, another log's or range's, another version, or batches that
-        /// are not those sequences each once.
+        /// back as it was, with when each batch was accepted, compressed or not; and nothing
+        /// else reads as a chunk of that log and range: not a byte flipped, a cut, another
+        /// log's or range's, another version, or batches that are not those sequences each
+        /// once.
         #[test]
         fn a_chunk_round_trips_and_nothing_else_is_one(
             log in log(), other in log(), from in 0u64..1000, below in 0u64..4,
             sizes in prop::collection::vec(0u8..4, 1..6), flip in any::<prop::sample::Index>(),
+            big in any::<bool>(), times in prop::collection::vec(any::<u64>(), 6),
         ) {
-            let (run, to) = batches(&log, from, &sizes);
+            let (mut run, to) = batches(&log, from, &sizes);
+            if big {
+                // (events long enough that the chunk is put compressed)
+                let mut next = from;
+                run = sizes.iter().map(|n| {
+                    let events: Vec<(u64, Vec<u8>)> =
+                        (0..*n as u64 + 1).map(|i| (next + i, noise(next + i, 5000))).collect();
+                    let events: Vec<(u64, &[u8])> = events.iter().map(|e| (e.0, &e.1[..])).collect();
+                    let b = Batch::encode(&log, next, &events).unwrap();
+                    next += events.len() as u64;
+                    b
+                }).collect();
+            }
+            let accept = &times[..run.len()];
             let begin = from.saturating_sub(below);
-            let chunk = encode_chunk(&log, from, to, begin, &run);
+            let chunk = encode_chunk(&log, from, to, begin, &run, accept);
+            let head = walk_chunk(obj::unseal(CHUNK, VERSION, &chunk).unwrap()).unwrap();
+            prop_assert_eq!(head.encoding, if big { ZSTD } else { RAW });
             let read = decode_chunk(&chunk, &log, from, to).unwrap();
-            prop_assert_eq!(&read, &Chunk { begin, batches: run.clone() });
+            prop_assert_eq!(&read, &Chunk { begin, batches: run.clone(), accept_ms: accept.to_vec() });
             let i = flip.index(chunk.len());
             let mut damaged = chunk.clone();
             damaged[i] ^= 1;
@@ -634,46 +881,26 @@ mod props {
             if other != log {
                 prop_assert!(decode_chunk(&chunk, &other, from, to).is_err());
             }
-            // a version this node does not read, sealed right
-            let mut old = chunk[..chunk.len() - 4].to_vec();
-            old[4] = VERSION + 1;
-            let crc = crc32c::crc32c(&old);
-            old.extend_from_slice(&crc.to_le_bytes());
-            prop_assert!(decode_chunk(&old, &log, from, to).is_err());
+            // a version this node does not read (the one before, too), sealed right
+            for v in [VERSION - 1, VERSION + 1] {
+                let mut old = chunk[..chunk.len() - 4].to_vec();
+                old[4] = v;
+                let crc = crc32c::crc32c(&old);
+                old.extend_from_slice(&crc.to_le_bytes());
+                let e = decode_chunk(&old, &log, from, to).unwrap_err().to_string();
+                prop_assert!(e.contains(&format!("version {v}")), "{}", e);
+            }
             // a batch missing, one twice, and a begin past the chunk's first sequence
             if run.len() > 1 {
-                let short = encode_chunk(&log, from, to, begin, &run[1..]);
+                let short = encode_chunk(&log, from, to, begin, &run[1..], &accept[1..]);
                 prop_assert!(decode_chunk(&short, &log, from, to).is_err());
                 let twice = [&run[..1], &run[..]].concat();
-                let twice = encode_chunk(&log, from, to, begin, &twice);
+                let twice_at = [&accept[..1], accept].concat();
+                let twice = encode_chunk(&log, from, to, begin, &twice, &twice_at);
                 prop_assert!(decode_chunk(&twice, &log, from, to).is_err());
             }
-            let late = encode_chunk(&log, from, to, from + 1, &run);
+            let late = encode_chunk(&log, from, to, from + 1, &run, accept);
             prop_assert!(decode_chunk(&late, &log, from, to).is_err());
-        }
-
-        /// Why: a listing is how a node learns where a log's archive ends, and a restore
-        /// what there is. A chunk's name says its sequences and its length, sorts as the
-        /// sequences count, and nothing that is not one parses as one.
-        #[test]
-        fn a_chunk_s_name_comes_back_and_sorts_as_its_sequences(
-            a in (0u64..1 << 40, 1u64..5000, 0u64..1 << 30),
-            b in (0u64..1 << 40, 1u64..5000, 0u64..1 << 30),
-            junk in "[0-9.-]{0,30}",
-        ) {
-            let name = |x: (u64, u64, u64)| Name { from: x.0, to: x.0 + x.1, len: x.2 };
-            let (a, b) = (name(a), name(b));
-            prop_assert_eq!(Name::parse(&a.file()), Some(a));
-            if (a.from, a.to) != (b.from, b.to) {
-                prop_assert_eq!(a.file().cmp(&b.file()), a.cmp(&b));
-            }
-            if let Some(n) = Name::parse(&junk) {
-                prop_assert!(n.from < n.to, "{:?}", n);
-                prop_assert_eq!(n.file(), junk);
-            }
-            // (a chunk holds a batch at least: a name of no sequence is none)
-            let empty = Name { from: a.from, to: a.from, len: a.len };
-            prop_assert_eq!(Name::parse(&empty.file()), None);
         }
 
         /// Why: a tenant's objects are under its own prefix, and no other's. Whatever a
@@ -687,6 +914,28 @@ mod props {
             prop_assert_eq!(scope(&of_tenant), &*tenant);
             prop_assert_eq!(scope(&plain), "_");
             prop_assert_eq!(scope(&tenant), "_", "a name without a `/` is no tenant's");
+        }
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// `walk_chunk` on any body: never a panic, and what it accepts is a chunk of a sequence at
+    /// least, begun no later than its first, of an encoding this node knows, whose batches
+    /// decode to `MAX_CHUNK` at most (the most a decoder allocates for them).
+    #[kani::proof]
+    #[kani::unwind(48)]
+    fn any_chunk_head_is_refused_or_holds() {
+        let b: [u8; 46] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= b.len());
+        if let Some(h) = walk_chunk(&b[..n]) {
+            assert!(h.begin <= h.from && h.from < h.to);
+            assert!(h.encoding == RAW || h.encoding == ZSTD);
+            assert!(h.raw_len <= MAX_CHUNK);
+            assert!(h.rest.len() <= n);
         }
     }
 }

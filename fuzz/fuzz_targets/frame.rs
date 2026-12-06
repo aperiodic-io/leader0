@@ -6,8 +6,8 @@
 use arbitrary::Arbitrary;
 use bytes::BytesMut;
 use libfuzzer_sys::fuzz_target;
-use precog_node::proto::{Kind, MAX_FRAME_BYTES};
-use precog_node::rpc::{frame_len_ok, read_frame_max};
+use fiber_node::proto::{Kind, MAX_FRAME_BYTES};
+use fiber_node::rpc::{frame_len_ok, read_frame_max};
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 use tokio::io::{AsyncRead, ReadBuf};

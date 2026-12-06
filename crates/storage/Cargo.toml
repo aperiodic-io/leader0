@@ -1,8 +1,10 @@
 [package]
-name = "precog-storage"
-description = "Node-local durable segment log for the precog broker mesh"
+name = "fiber-storage"
+description = "Node-local durable segment log for the Fiber broker (Linux only)"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 version.workspace = true
 
 # Dev-only, for the deterministic simulation (crates/cluster/tests/sim.rs): the log's files on

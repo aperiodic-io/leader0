@@ -1,5 +1,5 @@
-//! Wire types of the control plane (`Command`, `Class`, `Scope`), shared by `precog-cluster`
-//! and `precog-client`.
+//! Wire types of the control plane (`Command`, `Class`, `Scope`), shared by `fiber-cluster`
+//! and `fiber-client`.
 
 use crate::proto::{Member, Rules};
 use serde::{Deserialize, Serialize};
@@ -35,7 +35,7 @@ pub enum Command {
         class: Class,
     },
     /// Where the tenant's streams are archived: a destination of the nodes' config by its
-    /// name (`ArchiveConfig::destinations`); None: the cluster's default. A name, never a
+    /// name (`ObjectStoreConfig::destinations`); None: the cluster's default. A name, never a
     /// url or a credential: this state is replicated and logged.
     SetArchive {
         tenant: String,
@@ -127,10 +127,16 @@ pub struct Class {
     /// sets none is the format before it (`control::VERSION`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub streams: Option<u64>,
-    /// The tenant's sessions leave the nodes' disks for the object store past their age
-    /// limit (`StreamConfig::pack`).
-    #[serde(default)]
-    pub pack: bool,
+    /// The tenant's streams stay in the object store past their age limit, and are read
+    /// from there (`StreamConfig::tier`). Named `pack` in the bytes: a state's JSON is as it
+    /// was before the field was renamed.
+    #[serde(default, rename = "pack")]
+    pub tier: bool,
+    /// How long the object store keeps a `tier` stream's batches (`StreamConfig::
+    /// remote_retention_ms`); None: for good. Left out of the bytes when None, so a state that
+    /// sets none is the format before it (`control::VERSION`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_retention_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

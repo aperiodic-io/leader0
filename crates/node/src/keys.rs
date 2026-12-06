@@ -1,10 +1,10 @@
 //! Tenants' keys as a connection presents them, and the names a tenant's streams have: what
-//! a node reads of the control plane's terms without keeping the plane (`precog-cluster`'s
+//! a node reads of the control plane's terms without keeping the plane (`fiber-cluster`'s
 //! `control` builds the plane on these).
 
 /// The usage ledgers' streams (the gateway's, one a tenant: `_usage/<prefix>`). No token
 /// other than the nodes' own reaches them, on either door, and no scoped token is given a
-/// prefix that would (precog#206: a token's prefix of "_" read and wrote every tenant's meter).
+/// prefix that would (a token's prefix of "_" read and wrote every tenant's meter).
 pub const LEDGER: &str = "_usage/";
 
 /// Whether a token's `prefix` reaches the usage ledgers: one under them, or one they are under.
@@ -38,7 +38,7 @@ pub fn parse_key(token: &str) -> Option<(&str, &str, &str)> {
 }
 
 /// How long a node takes keys after it asked the leader how far the log is committed and
-/// applied its copy up to the answer (spec/control/KeyLease.tla): a revoked key is taken
+/// applied its copy up to the answer (the KeyLease model in crates/models/src/control.rs): a revoked key is taken
 /// nowhere this long after its revocation was committed. Each node counts it on its own
 /// monotonic clock (`Instant`), from its own question: no node's wall clock enters it, nor
 /// what two nodes' clocks differ by. What remains is the clock's rate, and that Linux's
@@ -48,9 +48,9 @@ pub const LEASE_MS: u64 = 10_000;
 /// How often a node asks the leader to confirm its copy, and a parked key feed asks for its
 /// key again: a quarter of a lease, so one question lost or late does not lapse the lease.
 pub const CONFIRM_MS: u64 = LEASE_MS / 4;
-/// How long a node waits to confirm its copy before it says there is no such key (KeyLease.tla,
+/// How long a node waits to confirm its copy before it says there is no such key (the KeyLease model,
 /// CheckNo), after which it cannot say: well below a gateway's timeout for the question
-/// (`precog_gateway::Config::rpc_timeout_ms`, 1.5 s by default), so that a node whose leader is slow
+/// (`fiber_gateway::Config::rpc_timeout_ms`, 1.5 s by default), so that a node whose leader is slow
 /// or gone does not hold the gateway's question, and the other keys' questions behind it.
 pub const SAY_NO_MS: u64 = 500;
 
@@ -61,9 +61,14 @@ pub fn digest(secret: &[u8]) -> [u8; 32] {
     d.as_ref().try_into().expect("32 bytes")
 }
 
-/// Whether two secrets are the same, in a time that does not depend on where they differ.
+/// Whether two secrets are the same, in a time that depends on neither where they differ nor
+/// their lengths: their digests (fixed length) are compared, every byte of them (`black_box`:
+/// no early exit the optimizer could add). A configured token may be short and guessable, so
+/// even the prefix of its digest a timing leak would give away is not given.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    let (a, b) = (digest(a), digest(b));
+    let diff = a.iter().zip(&b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    std::hint::black_box(diff) == 0
 }
 
 /// A key as a connection presented it: what `Plane::scope` looks up at every request, so that
@@ -79,15 +84,21 @@ impl Presented {
     /// The key `token` is shaped as, with the digest of its secret (`digest`: the hash).
     pub fn parse(token: &str, digest: impl Fn(&[u8]) -> [u8; 32]) -> Option<Presented> {
         let (tenant, key, secret) = parse_key(token)?;
+        Presented::of(tenant, key, digest(secret.as_bytes()))
+    }
+
+    /// A key named by its tenant, its id and the digest of its secret, as a share link holds
+    /// it (`Control::ScopeOf`): never its secret. None if an id is not one (`is_id`).
+    pub fn of(tenant: &str, key: &str, digest: [u8; 32]) -> Option<Presented> {
         let id = |s: &str| {
             let mut b = [0u8; 32];
             b[..s.len()].copy_from_slice(s.as_bytes());
             (b, s.len() as u8)
         };
-        Some(Presented {
+        (is_id(tenant) && is_id(key)).then(|| Presented {
             tenant: id(tenant),
             key: id(key),
-            digest: digest(secret.as_bytes()),
+            digest,
         })
     }
 
@@ -100,5 +111,33 @@ impl Presented {
             id(&self.tenant.0, self.tenant.1),
             id(&self.key.0, self.key.1),
         )
+    }
+}
+
+#[cfg(test)]
+mod props {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Why: a share link names its key by its tenant, id and digest (`Presented::of`), and
+        /// the nodes look the key up by exactly that. Whatever the token, the key it names is
+        /// the one its parts name; and a part that is no id names no key, never a key of
+        /// another tenant.
+        #[test]
+        fn a_key_named_by_its_parts_is_the_key_its_token_names(
+            tenant in "[a-z0-9-]{1,32}", key in "[a-z0-9-]{1,32}", secret in "[a-z0-9_]{1,40}",
+            other in ".{0,40}",
+        ) {
+            let token = format!("pk_{tenant}_{key}_{secret}");
+            let parsed = Presented::parse(&token, digest).unwrap();
+            let named = Presented::of(&tenant, &key, digest(secret.as_bytes())).unwrap();
+            prop_assert_eq!((parsed.ids(), parsed.digest), (named.ids(), named.digest));
+            prop_assert_eq!(named.ids(), (tenant.as_str(), key.as_str()));
+            if !is_id(&other) {
+                prop_assert!(Presented::of(&other, &key, [0; 32]).is_none());
+                prop_assert!(Presented::of(&tenant, &other, [0; 32]).is_none());
+            }
+        }
     }
 }

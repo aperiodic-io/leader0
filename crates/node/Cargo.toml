@@ -1,25 +1,31 @@
 [package]
-name = "precog-node"
-description = "The local node: the segment log's WAL, the stream store and its summaries, packs, dedup"
+name = "fiber-node"
+description = "The local node: the segment log's WAL, the stream store and its summaries, the object-store uploader, dedup (Linux only)"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 version.workspace = true
 
-# `test-util`: the test hooks of the WAL, the store and the packs, and `test_util`'s helpers, for
+# `test-util`: the test hooks of the WAL, the store and the uploader, and `test_util`'s helpers, for
 # the tests of the crates built on this one (their dev-dependency turns it on).
 [features]
+default = []
 test-util = []
-# The Enterprise edition's defaults (three copies of a stream: `node::copies`); precog-cluster's
+# The derived Parquet + Delta Log export (`export`): the `parquet` crate's writer, off by
+# default (its build time and size); fiber-cluster's `export` turns it on for the binary.
+export = ["dep:parquet"]
+# The Enterprise edition's defaults (three copies of a stream: `node::copies`); fiber-cluster's
 # `enterprise` turns it on.
 enterprise = []
 # Dev-only, for the deterministic simulation (crates/cluster/tests/sim.rs): turmoil's sockets
 # (`transport`), a WAL answer waited for in no virtual time (`Wal::durable`), and the log on
-# the simulated host's disk (`precog-storage`'s).
-sim = ["precog-wire/sim", "precog-storage/sim"]
+# the simulated host's disk (`fiber-storage`'s).
+sim = ["fiber-wire/sim", "fiber-storage/sim"]
 
 [dependencies]
-precog-storage = { path = "../storage" }
-precog-wire = { path = "../wire" }
+fiber-storage = { path = "../storage" }
+fiber-wire = { path = "../wire", default-features = false }
 anyhow = "1"
 bytes = "1"
 crc32c = "0.6"
@@ -38,12 +44,15 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 litemap = "0.8"
-# Session packs (results/packs.md): the object-store client, TLS and signing on rustls and ring
+# The object store (results/packs.md): the object-store client, TLS and signing on rustls and ring
 # as the rest of the node (`fs`: a mounted filesystem as the store, `file:///dir`), and the
 # pack's compression.
 object_store = { version = "0.14.2", default-features = false, features = ["aws-base", "reqwest", "ring", "fs"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
-zstd = "0.14.4"
+# (no `legacy`: Cargo unifies features, and a node would decode legacy frames in PCZ3 blocks)
+zstd = { version = "0.14.4", default-features = false }
+# (the export's Parquet files, zstd as the node's own; no `arrow`: the file writer takes columns)
+parquet = { version = "60.2.0", default-features = false, features = ["zstd"], optional = true }
 
 [dev-dependencies]
 proptest = "1"

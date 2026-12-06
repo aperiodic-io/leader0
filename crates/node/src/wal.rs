@@ -1,4 +1,4 @@
-//! Group commit on top of `precog-storage`.
+//! Group commit on top of `fiber-storage`.
 //!
 //! One OS thread owns the segment log. Every append queued while the previous group's
 //! `fdatasync` runs joins the next group, so syncs per second are bounded by the disk, not
@@ -10,7 +10,7 @@
 //! queued to the thread (`Wal::gate`), in submit order. What is queued to the thread is logged a
 //! tenant at a time in byte-fair turns (`Fair`): a tenant's backlog of several groups does not
 //! stand before another tenant's batch, and a writer log's batches keep their order. A storage fault
-//! (`precog_storage::Error::Fatal`) sets `fatal`: every later append fails, and the node
+//! (`fiber_storage::Error::Fatal`) sets `fatal`: every later append fails, and the node
 //! must restart and recover.
 
 use crate::metrics::Histogram;
@@ -18,8 +18,8 @@ use crate::proto::{Batch, encode_log_key, encode_replacing_key};
 use anyhow::{Result, bail};
 #[cfg(not(all(test, shuttle)))]
 use parking_lot::{Mutex, MutexGuard};
-use precog_storage::record::Meta;
-use precog_storage::{Config, Lsn, Reader, Sealed};
+use fiber_storage::record::Meta;
+use fiber_storage::{Config, Lsn, Reader, Sealed};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -46,9 +46,9 @@ fn tenant(stream: &str) -> &str {
 /// What is queued for the log, a queue per tenant, taken in byte-fair turns (deficit round
 /// robin): each tenant in the ring takes up to its credit, a `QUANTUM` more each turn. A tenant
 /// alone takes everything; of two with a backlog neither is ahead of the other by more than a
-/// quantum and a batch. `spec/wal/WalGate.tla`: a turn takes the head of a tenant's queue
+/// quantum and a batch. `WalGate` (`crates/models/src/wal.rs`): a turn takes the head of a tenant's queue
 /// (`HeadOnly`), so a writer log's batches stay in order.
-/// ponytail: a batch still waits for the group being written, up to `MAX_GROUP_BYTES` of
+/// Limitation: a batch still waits for the group being written, up to `MAX_GROUP_BYTES` of
 /// another tenant's; cap a group while several tenants wait if the neighbour test on real
 /// disks shows that wait.
 struct Fair<T> {
@@ -135,12 +135,15 @@ pub struct WalStats {
     #[cfg(any(test, feature = "test-util"))]
     pub commit: Mutex<()>,
     /// The commit delay's waits begun, and those that ran to their end (`Delay`):
-    /// `precog_commit_delay_waits_total`, `precog_commit_delay_waits_out_total`.
+    /// `fiber_commit_delay_waits_total`, `fiber_commit_delay_waits_out_total`.
     pub waits: AtomicU64,
     pub waits_out: AtomicU64,
     pub bytes: AtomicU64,
     pub syncs: AtomicU64,
     pub segments: AtomicU64,
+    /// Spare segments written with zeros, not reserved by `fallocate`
+    /// (`fiber_spares_zeroed_total`).
+    pub spares_zeroed: AtomicU64,
     pub recovery_scanned_bytes: AtomicU64,
     /// Bytes of records in the log now (what the node cap bounds).
     pub log_bytes: AtomicU64,
@@ -184,9 +187,13 @@ enum Req {
 enum Job {
     /// Records copied forward as they are (one group), synced as appends are.
     Copy(Vec<(Meta, bytes::Bytes)>),
-    /// `Log::drop_until_with`: syncs what is unsynced (the copies), then drops, the files
-    /// made spares or not.
-    Drop(Lsn, bool),
+    /// `Log::begin_drop`: syncs what is unsynced (the copies), writes the manifest, and hands
+    /// back the dropped files to remove or recycle off the WAL thread.
+    Drop(
+        Lsn,
+        bool,
+        oneshot::Sender<Result<(Lsn, fiber_storage::DropFiles), String>>,
+    ),
     /// Write caching: syncs what is unsynced now (before a checkpoint covers it).
     Sync,
     /// `Log::seal_active`: the active segment is sealed before it is full.
@@ -198,7 +205,7 @@ enum Job {
 #[derive(Clone)]
 pub struct Wal {
     tx: mpsc::Sender<Req>,
-    log: Arc<Mutex<precog_storage::Log>>,
+    log: Arc<Mutex<fiber_storage::Log>>,
     /// Write caching: set while the WAL thread runs a slow step (a roll, retention), during which
     /// callers queue their batches to it instead of waiting for the log. Taken before `log`.
     gate: Arc<Mutex<bool>>,
@@ -216,7 +223,7 @@ pub struct Wal {
 }
 
 #[cfg(feature = "sim")]
-struct Closes(Arc<Mutex<precog_storage::Log>>);
+struct Closes(Arc<Mutex<fiber_storage::Log>>);
 
 #[cfg(feature = "sim")]
 impl Drop for Closes {
@@ -238,13 +245,13 @@ impl Wal {
     /// Opens (and recovers) the segment log and starts the writer thread.
     pub fn open(cfg: Config) -> Result<Wal> {
         let caching = cfg.flush_delay_ms > 0;
-        let room = (cfg.segment_size.saturating_sub(precog_storage::SEG_HEADER)) as usize;
+        let room = (cfg.segment_size.saturating_sub(fiber_storage::SEG_HEADER)) as usize;
         let room = room.min(MAX_GROUP_BYTES);
         let delay = Delay {
             wait: std::time::Duration::from_micros(cfg.commit_delay_us),
             siblings: cfg.commit_siblings,
         };
-        let log = precog_storage::Log::open(cfg)?;
+        let log = fiber_storage::Log::open(cfg)?;
         let reader = log.reader();
         let (tx, rx) = mpsc::channel::<Req>();
         let stats = Arc::new(WalStats::default());
@@ -267,8 +274,8 @@ impl Wal {
             let stats = stats.clone();
             let fatal = fatal.clone();
             let w = move || writer(log, gate, rx, stats, fatal, room, delay);
-            let w = precog_storage::log::on_this_disk(w);
-            thread::Builder::new().name("precog-wal".into()).spawn(w)?;
+            let w = fiber_storage::log::on_this_disk(w);
+            thread::Builder::new().name("fiber-wal".into()).spawn(w)?;
         }
         Ok(Wal {
             tx,
@@ -284,7 +291,7 @@ impl Wal {
         })
     }
 
-    /// Closes the log (`precog_storage::Log::close`) once the write under way is done: every
+    /// Closes the log (`fiber_storage::Log::close`) once the write under way is done: every
     /// later append fails, and the directory is free for the next open, whoever still holds
     /// this WAL.
     pub fn close(&self) {
@@ -353,11 +360,11 @@ impl Wal {
 
     /// Write caching: appends a batch that does not roll on the calling thread, and wakes the WAL
     /// thread only when the flush deadline moves (the first unsynced write, or `flush_bytes`
-    /// crossed). ponytail: past twice `flush_bytes` unsynced the append syncs here, on the caller
+    /// crossed). Limitation: past twice `flush_bytes` unsynced the append syncs here, on the caller
     /// (an fsync of at most that much); queue it too if p99 shows it.
     fn write(
         &self,
-        mut log: MutexGuard<'_, precog_storage::Log>,
+        mut log: MutexGuard<'_, fiber_storage::Log>,
         item: &[(Meta, bytes::Bytes)],
     ) -> Result<Lsn, String> {
         let due = log.flush_due();
@@ -377,6 +384,10 @@ impl Wal {
 
     /// Waits for a submitted batch's LSN.
     pub async fn durable(rx: oneshot::Receiver<Result<Lsn, String>>) -> Result<Lsn> {
+        Self::recv(rx).await
+    }
+
+    async fn recv<T>(rx: oneshot::Receiver<Result<T, String>>) -> Result<T> {
         // The simulation's build (`sim`, crates/cluster/tests/sim.rs) gives the disk no
         // timing: the WAL thread's answer is waited for here, on the host's thread, in no
         // virtual time (a write and its sync land in one step). Else when it lands among the
@@ -395,7 +406,7 @@ impl Wal {
         #[cfg(not(feature = "sim"))]
         let r = rx.await.map_err(drop);
         match r {
-            Ok(Ok(lsn)) => Ok(lsn),
+            Ok(Ok(v)) => Ok(v),
             Ok(Err(e)) => bail!("storage: {e}"),
             Err(_) => bail!("wal writer dropped request"),
         }
@@ -422,12 +433,29 @@ impl Wal {
     /// Makes everything written durable, then drops the sealed segments that end at or below
     /// `end`; returns the new first LSN.
     pub async fn drop_until(&self, end: Lsn) -> Result<Lsn> {
-        self.request(Job::Drop(end, true)).await
+        self.drop_with(end, true).await
     }
 
     /// `drop_until`, the files removed: none is a spare that keeps their bytes (a delete's).
     pub async fn drop_removing(&self, end: Lsn) -> Result<Lsn> {
-        self.request(Job::Drop(end, false)).await
+        self.drop_with(end, false).await
+    }
+
+    async fn drop_with(&self, end: Lsn, recycle: bool) -> Result<Lsn> {
+        let (tx, rx) = oneshot::channel();
+        let (done, _) = oneshot::channel();
+        self.tx
+            .send(Req::Retain {
+                job: Job::Drop(end, recycle, tx),
+                done,
+            })
+            .map_err(|_| anyhow::anyhow!("wal writer stopped"))?;
+        let (floor, files) = Self::recv(rx).await?;
+        let failed = crate::node::blocking(move || files.finish())
+            .await?
+            .map_err(|e| anyhow::anyhow!("storage: {e}"))?;
+        say_unremoved(0, failed);
+        Ok(floor)
     }
 
     /// Seals the active segment now, if it holds a record and a spare segment is ready, so
@@ -455,6 +483,17 @@ impl Wal {
         self.log.lock().spare_ready()
     }
 
+    /// `seal` once a spare is ready, which a seal needs: a spare is made in the background,
+    /// and a test that seals before it is ready seals nothing (a loaded runner's disk took
+    /// over 5 s). Waited for without a bound.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn seal_when_ready(&self) -> Result<Lsn> {
+        while !self.spare_ready() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        self.seal().await
+    }
+
     /// Makes everything written so far durable (a no-op without write caching).
     pub async fn sync(&self) -> Result<Lsn> {
         self.request(Job::Sync).await
@@ -473,7 +512,7 @@ impl Wal {
 /// (`encode_replacing_key`).
 fn cost(b: &Batch) -> usize {
     let key = 13 + b.id.log.stream.len() + b.id.log.writer.len();
-    precog_storage::record::encoded_len(key, b.bytes.len())
+    fiber_storage::record::encoded_len(key, b.bytes.len())
 }
 
 fn meta(b: &Batch, replaces: bool, time_ms: u64) -> Meta {
@@ -487,13 +526,15 @@ fn meta(b: &Batch, replaces: bool, time_ms: u64) -> Meta {
         count: b.count,
         tag: b.ident,
         time_ms,
+        // (when it was accepted, carried with it: this group's time, where it was accepted here)
+        accept_ms: b.accept_ms.unwrap_or(time_ms),
     }
 }
 
 /// Publishes the log's stats; `took`: how long the step that ran just now took, an fsync's
 /// time if it synced.
 fn publish(
-    log: &precog_storage::Log,
+    log: &fiber_storage::Log,
     stats: &WalStats,
     fatal: &AtomicBool,
     took: std::time::Duration,
@@ -512,6 +553,9 @@ fn publish(
     stats.bytes.store(s.bytes, Ordering::Relaxed);
     stats.segments.store(s.segments as u64, Ordering::Relaxed);
     stats.log_bytes.store(s.log_bytes, Ordering::Relaxed);
+    stats
+        .spares_zeroed
+        .store(s.spares_zeroed, Ordering::Relaxed);
 }
 
 /// Says, in the log only, that a drop left files it did not remove (`Stats::removes_failed`
@@ -525,24 +569,57 @@ fn say_unremoved(before: u64, now: u64) {
     }
 }
 
+/// A slow retention step: raises the gate (callers queue meanwhile rather than wait for the
+/// log) and runs `f` under the log's lock, unless the storage is fenced: a copy, drop, seal or
+/// scrub queued before the fence was set runs no more than an append does (`submit_as`).
+fn slow(
+    gate: &Mutex<bool>,
+    log: &Mutex<fiber_storage::Log>,
+    stats: &WalStats,
+    fatal: &AtomicBool,
+    f: &mut dyn FnMut(&mut fiber_storage::Log) -> fiber_storage::Result<Lsn>,
+) -> fiber_storage::Result<Lsn> {
+    *gate.lock() = true;
+    #[cfg(any(test, feature = "test-util"))]
+    drop(stats.step.lock());
+    let mut log = log.lock();
+    if fatal.load(Ordering::Acquire) {
+        return Err(fiber_storage::Error::Fatal("storage is fenced".into()));
+    }
+    let t = crate::clock::now();
+    let r = f(&mut log);
+    publish(&log, stats, fatal, crate::clock::elapsed(t));
+    r
+}
+
 /// Runs the due deferred fsync without holding the log, so writers go on meanwhile.
-fn flush(log: &Mutex<precog_storage::Log>, stats: &WalStats, fatal: &AtomicBool) {
-    let f = log.lock().begin_flush();
-    let r = match f {
-        Ok(Some(f)) => {
+fn flush(log: &Mutex<fiber_storage::Log>, stats: &WalStats, fatal: &AtomicBool) {
+    if let Err(e) = flush_res(log, stats, fatal) {
+        tracing::error!("storage flush failed: {e}");
+    }
+}
+
+fn flush_res(
+    log: &Mutex<fiber_storage::Log>,
+    stats: &WalStats,
+    fatal: &AtomicBool,
+) -> fiber_storage::Result<Lsn> {
+    // (the LSN as the fsync is taken out: a batch written while it runs is not covered)
+    let (f, lsn) = {
+        let mut l = log.lock();
+        (l.begin_flush()?, l.next_lsn())
+    };
+    match f {
+        Some(f) => {
             let t = crate::clock::now();
             let r = f.sync();
             let took = crate::clock::elapsed(t);
             let mut l = log.lock();
             let r = l.end_flush(f, r);
             publish(&l, stats, fatal, took);
-            r
+            r.map(|()| lsn)
         }
-        Ok(None) => Ok(()),
-        Err(e) => Err(e),
-    };
-    if let Err(e) = r {
-        tracing::error!("storage flush failed: {e}");
+        None => Ok(lsn),
     }
 }
 
@@ -566,7 +643,7 @@ impl Delay {
 }
 
 fn writer(
-    log: Arc<Mutex<precog_storage::Log>>,
+    log: Arc<Mutex<fiber_storage::Log>>,
     gate: Arc<Mutex<bool>>,
     rx: mpsc::Receiver<Req>,
     stats: Arc<WalStats>,
@@ -602,7 +679,7 @@ fn writer(
         if queued.is_empty() && job.is_none() {
             let first = {
                 // the slow step that diverted callers is over once nothing is queued behind it:
-                // nothing in the channel, and (WalGate.tla, `ClearHeld`) nothing held here
+                // nothing in the channel, and (the WalGate model, `ClearHeld`) nothing held here
                 let mut g = gate.lock();
                 let first = if *g { rx.try_recv().ok() } else { None };
                 *g &= first.is_some();
@@ -671,29 +748,32 @@ fn writer(
             let Some((step, done, ..)) = job.take() else {
                 continue;
             };
-            *gate.lock() = true; // callers queue meanwhile rather than wait for the log
-            #[cfg(any(test, feature = "test-util"))]
-            drop(stats.step.lock());
-            let mut log = log.lock();
-            let t = crate::clock::now();
+            let gated = |f| slow(&gate, &log, &stats, &fatal, f);
             let r = match step {
-                Job::Copy(records) => log.append_bytes(&records),
-                Job::Drop(end, recycle) => {
-                    let failed = log.stats().removes_failed;
-                    let r = log.drop_until_with(end, recycle);
-                    say_unremoved(failed, log.stats().removes_failed);
-                    r
+                Job::Sync => flush_res(&log, &stats, &fatal),
+                Job::Copy(records) => gated(&mut |l| l.append_bytes(&records)),
+                // (its answer is `reply`, with the files `Wal::drop_with` removes or recycles off
+                // this thread; `done` is no one's)
+                Job::Drop(end, recycle, reply) => {
+                    let mut r = None;
+                    let ran = gated(&mut |l| {
+                        r = Some(l.begin_drop(end, recycle));
+                        Ok(0)
+                    });
+                    // (not run: the storage is fenced)
+                    let r = r.unwrap_or_else(|| Err(ran.expect_err("refused")));
+                    let _ = reply.send(r.map_err(|e| e.to_string()));
+                    Ok(0)
                 }
-                Job::Sync => log.flush().map(|_| log.next_lsn()),
-                // (with no spare ready the roll would zero-fill a segment here, with every
-                // append behind it: the early seal waits for the next relief instead)
-                Job::Seal if !log.spare_ready() => Ok(log.next_lsn()),
-                Job::Seal => log.seal_active().map(|_| log.next_lsn()),
-                Job::Scrub(seal) => log.scrub(seal).map(|()| log.next_lsn()),
+                // (with no spare ready the roll would zero-fill a segment here, with every append
+                // behind it: the early seal waits for the next relief instead)
+                Job::Seal => gated(&mut |l| match l.spare_ready() {
+                    true => l.seal_active().map(|_| l.next_lsn()),
+                    false => Ok(l.next_lsn()),
+                }),
+                Job::Scrub(seal) => gated(&mut |l| l.scrub(seal).map(|()| l.next_lsn())),
             };
-            publish(&log, &stats, &fatal, crate::clock::elapsed(t));
             let _ = done.send(r.map_err(|e| e.to_string()));
-            drop(log);
             if let Some(r) = later.take() {
                 take_in(r, &mut queued, &mut job);
             }
@@ -772,7 +852,7 @@ mod tests {
             let at = |seq| Batch::parse(Batch::encode(&log, seq, &[(1, b"e")]).unwrap()).unwrap();
             let ahead = now_ms() + 3_600_000;
             {
-                let mut l = precog_storage::Log::open(c.clone()).unwrap();
+                let mut l = fiber_storage::Log::open(c.clone()).unwrap();
                 let b = at(0);
                 l.append(&[(meta(&b, false, ahead), &b.bytes[..])]).unwrap();
                 l.flush().unwrap();
@@ -997,7 +1077,7 @@ mod model {
         };
         let len = (0..200).find(|&len| cost(&at(0, len)) == 256).unwrap();
         assert_eq!(cost(&at(0, len + 8)), 264, "a record is its bytes, to 8");
-        let room = (32 << 10) - precog_storage::SEG_HEADER as usize;
+        let room = (32 << 10) - fiber_storage::SEG_HEADER as usize;
         assert_eq!(room, 112 * 256);
         // the writer is held on the log with a first batch; two segments' worth queue behind
         let held = wal.log.lock();
@@ -1297,7 +1377,7 @@ mod model {
     /// so none after a group smaller than `commit_siblings` (a writer alone, or few: their
     /// appends would wait for a group that would not grow much). It pays only while an fsync
     /// costs more than it, so no longer than the fsync before (on tmpfs a 2 ms wait cut the
-    /// agent benchmark's appends/s from 15.5-18.2k to 14.4-14.9k), and at most `commit_delay_us`.
+    /// many-streams benchmark's appends/s from 15.5-18.2k to 14.4-14.9k), and at most `commit_delay_us`.
     #[test]
     fn the_wait_is_the_delay_capped_by_the_fsync_before_once_a_group_held_commit_siblings() {
         let ms = std::time::Duration::from_millis;
@@ -1372,7 +1452,7 @@ mod model {
 
     /// Why: the appends a node has in flight come back about as many as the group before held
     /// (each writer waits for its ack, then sends its next). A fixed wait held every group the
-    /// whole delay, also once they had all come: at 4 writers the agent benchmark's appends/s
+    /// whole delay, also once they had all come: at 4 writers the many-streams benchmark's appends/s
     /// fell from 4.4k to 2.5k. The wait ends once as many as the group before have come, not
     /// when it runs out.
     #[test]
@@ -1866,7 +1946,7 @@ mod props_steps {
         assert!(wal.retirable(None, None).0.is_empty());
     }
 
-    /// Why: `precog_wal_commit_seconds` and `_bytes` are one observation per fsync, of the
+    /// Why: `fiber_wal_commit_seconds` and `_bytes` are one observation per fsync, of the
     /// bytes it made durable; a step that synced nothing is no commit.
     #[tokio::test]
     async fn each_fsync_is_one_commit_of_the_bytes_it_made_durable() {
@@ -1892,6 +1972,64 @@ mod props_steps {
         let ((), said) = crate::store::props_recovery::logged(|| say_unremoved(1, 3));
         assert!(said.contains("2 dropped segment files"), "{said}");
     }
+
+    /// Why: under write caching, `Wal::sync` (run by every checkpoint before a drop, an earlier change)
+    /// must run its fsync off `log.lock()` and without raising the gate, so appends keep going
+    /// while the fsync is in flight.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_write_caching_wal_sync_does_not_block_appends_while_fsync_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let hold = Arc::new(std::sync::Mutex::new(()));
+        let wal = wal(dir.path(), |c| {
+            c.flush_delay_ms = 60_000;
+            c.flush_bytes = 1 << 30;
+            c.failpoints.hold_data_sync = Some(hold.clone());
+        });
+        // Nothing unsynced: sync is a no-op.
+        let _ = wal.sync().await.unwrap();
+
+        // Append one batch so `wal.sync()` has an fsync to run, and hold the fsync.
+        wal.append(at(0, 64)).await.unwrap();
+        let held = hold.lock().unwrap();
+        let w = wal.clone();
+        let sync = tokio::spawn(async move { w.sync().await });
+        // the WAL thread took the fsync out of the log (`begin_flush`): it is held in it
+        while wal.log.lock().flush_due().is_some() {
+            std::thread::yield_now();
+        }
+        // An append must still complete immediately while `wal.sync()` is blocked in fsync.
+        let got =
+            tokio::time::timeout(std::time::Duration::from_millis(500), wal.append(at(1, 64)))
+                .await;
+        drop(held);
+        let synced = sync.await.unwrap().unwrap();
+        assert_eq!(
+            got.expect("append stalled while write-caching Wal::sync held fsync")
+                .unwrap(),
+            1
+        );
+        // the LSN a sync returns is durable (the archive's bound, `Archive::pass`): the batch
+        // written while its fsync ran is not
+        assert_eq!(synced, 1, "sync covered a batch written during its fsync");
+    }
+
+    /// Why: the sync run off the log's lock is fatal when its fsync fails, as one under it (ack
+    /// means durable): it is not retried, the log refuses every later write and sync, and no
+    /// checkpoint or archive pass takes it for durable.
+    #[tokio::test]
+    async fn a_write_caching_sync_whose_fsync_fails_fences_the_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = wal(dir.path(), |c| {
+            (c.flush_delay_ms, c.flush_bytes) = (60_000, 1 << 30);
+            c.failpoints.fail_data_sync_after = Some(0);
+        });
+        wal.append(at(0, 64)).await.unwrap(); // written, its fsync deferred
+        assert!(wal.sync().await.is_err(), "a failed fsync synced");
+        assert!(wal.fatal.load(Ordering::Acquire), "not fenced");
+        assert!(wal.sync().await.is_err(), "a second sync retried the fsync");
+        assert!(wal.append(at(1, 64)).await.is_err(), "appended after it");
+    }
 }
 
 #[cfg(any(test, feature = "test-util"))]
@@ -1904,11 +2042,14 @@ impl Wal {
 
 /// The WAL's threads under shuttle (`--cfg shuttle`, ci.yml's `shuttle` job): random and PCT
 /// schedules of appenders (`Wal::submit_as`, under write caching on the caller behind the gate),
-/// the WAL thread (`writer`: group commit, rolls, retention), a retention caller (`Wal::seal`,
-/// `Wal::sync`, which raise the gate) and a reader, on the real log in a temporary directory.
-/// The protocol is `crates/models/src/wal.rs` (WalGate); these are its invariants on the code:
-/// a writer's batches are logged in submit order (InOrder), every batch is acknowledged once,
-/// at its own LSN (Complete), and a reader finds every record below the end it saw.
+/// the WAL thread (`writer`: group commit, rolls, retention), a retention caller (`Wal::seal`
+/// and `Wal::drop_until`, which raise the gate, the drop's files then removed or recycled on the
+/// caller; `Wal::sync`, whose fsync runs off the log's lock with the gate down) and a reader, on
+/// the real log in a temporary directory. The protocol is `crates/models/src/wal.rs` (WalGate);
+/// these are its invariants on the code: a writer's batches are logged in submit order
+/// (InOrder), every batch is acknowledged once, at its own LSN (Complete), a reader finds every
+/// record below the end it saw that no drop took, and what the drop left reads back as acked
+/// past the rolls that reuse its recycled files.
 #[cfg(all(test, shuttle))]
 mod model_shuttle {
     use super::*;
@@ -1976,6 +2117,9 @@ mod model_shuttle {
             let wal = wal.clone();
             thread::spawn(move || {
                 block_on(wal.seal()).unwrap();
+                // the drop's files go off the WAL thread (`DropFiles::finish`), as rolls take
+                // the spares it recycles and appenders and the reader go on
+                block_on(wal.drop_until(wal.reader.next_lsn())).unwrap();
                 block_on(wal.sync()).unwrap();
             })
         };
@@ -1984,8 +2128,13 @@ mod model_shuttle {
             thread::spawn(move || {
                 for _ in 0..2 {
                     let end = r.next_lsn();
-                    for lsn in 0..end {
-                        assert!(r.read(lsn).unwrap().is_some(), "{lsn} below {end}: gone");
+                    for lsn in r.first_lsn()..end {
+                        let got = r.read(lsn).ok().flatten();
+                        // (one the drop took since is gone, and only that)
+                        assert!(
+                            got.is_some() || lsn < r.first_lsn(),
+                            "{lsn} below {end}: gone"
+                        );
                     }
                 }
             })
@@ -2004,6 +2153,9 @@ mod model_shuttle {
         for (w, lsns) in lsns.iter().enumerate() {
             assert!(lsns.is_sorted(), "writer {w} out of submit order: {lsns:?}");
             for (seq, &lsn) in lsns.iter().enumerate() {
+                if lsn < wal.reader.first_lsn() {
+                    continue; // dropped
+                }
                 let r = wal
                     .reader
                     .read(lsn)

@@ -7,8 +7,8 @@
 use arbitrary::Arbitrary;
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
-use precog_node::proto::{
-    Batch, LogId, decode_append, decode_replicate, encode_append, encode_replicate,
+use fiber_node::proto::{
+    Batch, BatchCodec, LogId, decode_append, decode_replicate, encode_append, encode_replicate,
 };
 
 #[derive(Arbitrary, Debug)]
@@ -16,6 +16,7 @@ enum Format {
     V1,
     Keyed,
     Compressed,
+    Zstd,
     /// The fuzzer's bytes as the batch.
     Raw(Vec<u8>),
 }
@@ -56,6 +57,7 @@ fuzz_target!(|i: Input| {
         ),
         Format::Keyed => Batch::encode_keyed(&log, i.first_seq, &ev),
         Format::Compressed => Batch::encode_compressed(&log, i.first_seq, &ev),
+        Format::Zstd => Batch::encode_with(BatchCodec::Zstd, &log, i.first_seq, &ev),
         Format::Raw(b) => Ok(Bytes::from(b.clone())),
     };
     let Ok(made) = made else { return };

@@ -2,10 +2,10 @@
 
 An audit of every structure and allocation in a node whose size depends on what clients, peers,
 files on disk or the operator's config give it: what bounds it, and what happens at the bound.
-It was made by reading the code (`crates/mesh/src`, `crates/storage/src`), not the docs, and
+It was made by reading the code (`crates/node/src`, `private:crates/cluster/src`, `crates/storage/src`), not the docs, and
 each row that says "unbounded" or "weak" was then driven by a scenario of the memory suite
-(`crates/mesh/tests/acceptance/features/memory.feature`, "The suite" below), which runs real
-`precog-node` processes under a cgroup limit.
+(`private:crates/cluster/tests/acceptance/features/memory.feature`, "The suite" below), which runs real
+`fiber-node` processes under a cgroup limit.
 
 How to read the last column:
 
@@ -23,7 +23,7 @@ How to read the last column:
 |---|---|---|---|
 | Streams in RAM (`Inner::streams`, `logs`, `ix`): ~1.6 KB a stream, 512 B a writer log | streams appended to, read, subscribed to, listed by repair (`inventory`, `fetch_missing`) | `hot_streams_bytes` (256 MiB), `dormant_after_ms` | **evicted** (`Store::evict`: a summary in `streams.redb`) once over the budget: every 100 ms (`Node::relieve`), within a retention pass as it wakes streams (`relieve_in_pass`), and at the end of each pass. Before this audit: only at the end of a pass (`retention_interval_ms`, 10 s), so the budget did not hold in between, nor during a pass (finding 4) |
 | Streams that cannot leave: one with a batch in RAM, or changed since the last checkpoint | streams written since the active segment began | `hot_streams_bytes`: over it, the node seals the active segment early so its batches are absorbed (`Node::relieve`, `Log::seal_active`), once the segment holds a 64th of `segment_size` (16 MiB at most) | **bounded**: the budget plus what a 64th of a segment can introduce; at 1,000 segments in the log nothing is sealed early and streams not in RAM are refused with the answer a client retries (finding 5) |
-| A stream's writer logs: those that hold something are in RAM while the stream is | writers × epochs of one stream that still hold a batch (the SDK's epoch is its clock at start: one log per producer start) | the stream's cost counts them, but a stream leaves whole or not at all. About 0.8 KB of heap a log, 24 B more per sealed segment it has batches in; counted by `precog_index_entries{kind="writer_log"}`. A log that holds nothing any more retires at the next checkpoint: a record of its own in `streams.redb` (about 40 B), read back when something names it (`Inner::restore`, `spec/store/Retire.tla`) | **evicted** once it holds nothing; **unbounded** per stream in logs that each hold a batch (finding 8). Before precog#55: every log ever seen stayed (finding 16) |
+| A stream's writer logs: those that hold something are in RAM while the stream is | writers × epochs of one stream that still hold a batch (the SDK's epoch is its clock at start: one log per producer start) | the stream's cost counts them, but a stream leaves whole or not at all. About 0.8 KB of heap a log, 24 B more per sealed segment it has batches in; counted by `fiber_index_entries{kind="writer_log"}`. A log that holds nothing any more retires at the next checkpoint: a record of its own in `streams.redb` (about 40 B), read back when something names it (`Inner::restore`, `Retire` (`private:crates/models/src/store.rs`)) | **evicted** once it holds nothing; **unbounded** per stream in logs that each hold a batch (finding 8). Before an earlier change: every log ever seen stayed (finding 16) |
 | Batches in RAM (`Log::batches`, `Inner::order`, `StreamLog::order`): ~340 B each | batches of the active segment and of sealed ones not yet absorbed | `segment_size` / the smallest record (64 B header + key + batch): ~3 GB per 1 GiB segment of minimal batches | **evicted** at the next pass after the segment seals (`Store::absorb`) |
 | Waiters of pending batches (`Inner::pending`) | concurrent duplicates of batches in flight | the appends in flight | dropped when the batch is durable |
 | `dead`, `superseded`, `copied` LSN sets | replacements, duplicates logged twice, batches copied forward | until their segments are dropped | pruned by `trim` |
@@ -42,14 +42,14 @@ How to read the last column:
 | Structure | Grows with | Bound | At the bound |
 |---|---|---|---|
 | A frame being read (`read_frame`) | the length it claims | `MAX_FRAME_BYTES` (16 MiB), checked before the buffer is reserved; reserved on the claim, resident only as bytes arrive | **refused** (the connection is closed) over the limit. Before authentication too: any client may hold 16 MiB for the 5 s the hello may take |
-| Requests in flight | before: 4,096 a connection and 16,384 appends a node, counted in requests of up to 16 MiB each (64 GiB a connection). Now: `inflight_bytes` (256 MiB) of request bodies for clients, and as much for peers | `inflight_bytes` | **waits**: the connection is not read until there is room (finding 2) |
+| Requests in flight | before: 4,096 a connection and 16,384 appends a node, counted in requests of up to 16 MiB each (64 GiB a connection). Now: `inflight_bytes` (256 MiB) of request bodies for clients, and as much for peers. A client's append is charged its compressed batches' raw lengths too (the node decompresses each once to refuse a block that does not read, `client_refuses`): before, a ~1 KiB block of zeros held 32 MiB on a charge of its frame | `inflight_bytes` | **waits**: the connection is not read until there is room (finding 2) |
 | Connections | clients | nothing | **unbounded**: each costs its tasks, a 64 KiB read buffer, and at most one frame not yet admitted |
 | A connection's answers and pushes queued for its socket | before: 4,096 frames of up to 16 MiB. Now: `CONN_OUT_BYTES` (32 MiB) | `CONN_OUT_BYTES` | **waits**: a handler or a feed holds nothing while it waits its turn (finding 3) |
 | Live feeds | `MAX_FEEDS_PER_CONN` (1,024) a connection | the constant | **refused** (`Kind::Error`) |
-| A live feed's read ahead (`push_loop`: a `tail` of ~1 MiB plus a batch) | before: every feed held one, whether its connection was read or not (1 GiB a connection). Now: read only once the connection has room for it | `CONN_OUT_BYTES` a connection | **waits** (finding 3) |
-| A live feed's `next` (the sequence due per log) | the logs of its stream; of the node, for a feed of every stream | nothing | **unbounded** per feed of every stream (unscoped token only) |
+| A live feed's read ahead (`many_feed`: a `tail` of ~1 MiB plus a batch; `cursor_feed`: a chunk) | before: every feed held one, whether its connection was read or not (1 GiB a connection). Now: read only once the connection has room for it | `CONN_OUT_BYTES` a connection | **waits** (finding 3) |
+| A live feed's `next` (the sequence due per log) | the logs of its streams (there is no feed of every stream: refused since `PEER_PROTOCOL` 6) | nothing | **weak**: per member, its stream's logs |
 | A live feed's `held` (batches that landed before their predecessor) | batches past a gap in a writer log, until the gap is filled. Before: the batches, whole, in every feed of the stream. Now: their sequences (16 B each); the batches are read from the log as they are sent | nothing | **weak**: 16 B a batch past a gap, per feed (finding 9) |
-| A live feed's task after its connection closed | feeds of streams that get no more batches: the task ends when it next has something to send | nothing | **unbounded** in closed connections' idle feeds (a task and its `next` each). #44 ends them with the connection (`feeding`) |
+| A live feed's task after its connection closed | feeds of streams that get no more batches: the task ends when it next has something to send | nothing | **unbounded** in closed connections' idle feeds (a task and its `next` each). an earlier change ends them with the connection (`feeding`) |
 | An append's remaining copies after its ack (`append`'s task) | appends acknowledged at `copies` while a peer is slow | each batch for its peer deadline, `rpc_timeout_ms` (1 s) and its bytes at 4 MB/s (`rpc::deadline`: an 8 MiB batch ~3 s, 16 MiB ~5 s), × the append rate | **weak** (time, not bytes; a batch's time grows with its size, so its bytes held grow as its size squared) |
 | A peer's link (`RpcClient`: 4,096 frames queued, `pending`) | replicates in flight to it | the requests in flight | waits |
 | The WAL's queue (`wal.rs`, an unbounded channel) | batches submitted and not yet written | the requests in flight (above) | by admission only |
@@ -66,6 +66,8 @@ How to read the last column:
 | Metrics (`trimmed`, `forced`, `traffic`) | the config's stream keys and tokens | the config | bounded |
 | `/metrics` text | positions on streams no class covers | nothing | one series per group and stream |
 | Repair as the follower | a page of frontiers, then `FetchLog` 4 MiB (plus a batch) at a time | the page | what it stores is the first table's rows |
+| The Core uploader (`object_store`, `tier::Uploader`): the logs appended to since its last pass (`Dirty`: ~100 B a log, its name and two numbers), the streams deleted since (one name each), the packs compaction put again until `compact_grace_ms` passes (a path each). What the store holds of each log, its chunks and its packs, is the `REMOTE` table in `streams.redb`, not a map in RAM (O5) | logs appended to within a pass's interval (`interval_ms`, 5 s), and while the store does not answer, every log appended to since it last did | nothing | **unbounded** while the store is away (a log once, however many batches): as the archive's own `dirty`. A pass holds its pending packs (`PACK_BYTES`, 8 MiB a scope), and a compaction or a look at everything holds the indexes of the packs it judges, transient: the packs of the logs it marked, or every pack of the store at the look (hourly, and at the first pass after a start) |
+| The Enterprise archive (`object_store` in a cluster, `archive::Dest`, U5): per destination the heartbeats seen (a node each), the parts of the control plane's state last put, per log looked at since the start where nothing below is unaccounted for (`since`, ~100 B a log), the dedup ids of streams with a window (`Ids`, the row above's bound), the scopes of nodes gone at the last look (a name each), the packs compaction put again until `compact_grace_ms` (a path each), and the tier logs another node puts that `REMOTE` does not reach yet (`tier`, a log each). What the store holds of each log, its chunks and packs, is `REMOTE` and `PACK_NAMES`, as the row above: no map of every chunk or pack index between passes (O5; before U5 `Pass::logs` and `Pass::packs` held every chunk of the destination) | logs this node looked at since it started (`since`); logs appended to within a pass and unconfirmed (`tier`) | nothing (`since`: the node's logs) | `since` grows with the node's logs; a look at everything holds every pack's index of the destination, transient (hourly, at a start and at each takeover); a pass its pending packs (`PACK_BYTES`) and the indexes of the packs a tomb marked, transient. 50k quiet streams: `private:crates/cluster/src/node/tests.rs`, `model_archive::model_tiered::quiet_streams` (release, one node, 50k streams, a batch each a round: 443 packs a round in 1.6-2.1 s, RSS 106 MB to 284 MB over 3 rounds, the node's own stores growing with 33 MB of chunks; a quiet pass then puts 0 packs and RSS moves 4 KiB) |
 
 ### Storage (`crates/storage`, `summary.rs`)
 
@@ -78,7 +80,7 @@ How to read the last column:
 | A read of a record (`Reader::read`: `vec![0; len]` from the index entry) | the length the index file states | not checked against `MAX_RECORD` after the open | **weak**: a damaged index entry asks for up to 4 GiB (finding 12) |
 | A log's records in one segment (`Reader::by_key`) | batches of one writer log in a segment (40 B each, plus the key) | the segment | **weak** |
 | The open: each sealed index file read whole, one at a time; a 32 MiB window over the active segment | records per segment | the segment | **weak** |
-| The dedup window's rebuild at the open (`LocalNode::open_with`), only with `dedup_window_ms` set: each record within it wakes its stream (`Store::retains`), and a stream with ids gets an index | streams logged within the window | `hot_streams_bytes`, an eighth over, as a pass (`relieve_in_pass`), the current record's stream kept; an index only for ids, as `begin_local` | **evicted**. Before (#293): every stream of the window stayed in RAM, each with an index: 1,000,000 streams ran in 262 MiB and the restart needed 2,868. Before #357: a stream over the budget on its own was woken and evicted again by each of its records, and a restart of one stream of 300,000 writer logs did not finish in an hour |
+| The dedup window's rebuild at the open (`LocalNode::open_with`), only with `dedup_window_ms` set: each record within it wakes its stream (`Store::retains`), and a stream with ids gets an index | streams logged within the window | `hot_streams_bytes`, an eighth over, as a pass (`relieve_in_pass`), the current record's stream kept; an index only for ids, as `begin_local` | **evicted**. Before: every stream of the window stayed in RAM, each with an index: 1,000,000 streams ran in 262 MiB and the restart needed 2,868. Before an earlier change: a stream over the budget on its own was woken and evicted again by each of its records, and a restart of one stream of 300,000 writer logs did not finish in an hour |
 | A checkpoint's write (`Db::commit`) | changed streams, all in one transaction | nothing | **weak** |
 
 ### Decoders
@@ -87,21 +89,21 @@ How to read the last column:
 |---|---|---|
 | `read_frame` | the frame | `MAX_FRAME_BYTES`, before reserving (`rpc::props`, and a Kani proof of the length check) |
 | `Batch::parse` | two names | `MAX_BATCH_BYTES`, `MAX_NAME`, `MAX_EVENTS_PER_BATCH`, `MAX_KEY`; every event is walked against the bytes present (`proto::props`) |
-| A compressed batch (`walk`) | the decompressed block, on the size the batch states | 4 × `MAX_BATCH_BYTES` (32 MiB), stated by ~60 bytes: transient, per batch decoded |
+| A compressed batch (`walk`) | the decompressed block, on the size the batch states | 4 × `MAX_BATCH_BYTES` (32 MiB), stated by ~60 bytes: transient, per batch decoded. A client's append on its way in is charged it against `inflight_bytes` first (`decompressed_bytes`); the Community node's glibc malloc unmaps it when freed (`large_blocks_back_at_once`: left to raise its mmap threshold, each worker thread's arena kept one) |
 | `Control` and friends (JSON) | vectors as long as the frame holds | `MAX_FRAME_BYTES` |
 | Summaries, the checkpoint, snapshots, floors | as they read | the value's bytes: nothing is allocated on a claimed count (`summary::props`, `node::props`) |
 | `record::decode` | nothing (borrows) | `MAX_RECORD`, `MAX_KEY` (Kani: `decode_is_total_and_bounded`) |
 
-### Added by the open pull requests (#44, #45, #46; read on their branches)
+### Added by the open pull requests (an earlier change, an earlier change; read on their branches)
 
 | Structure | Grows with | Bound | At the bound |
 |---|---|---|---|
-| A relayed feed (`relay_feed`, #44): a dialed connection of its own per carried feed, with a 4,096-frame writer queue and a 1,024-frame queue of batches | client feeds of streams the node does not hold | `MAX_FEEDS_PER_CONN` per client connection, nothing per node | **weak**: 1,024 frames of up to 8 MiB a feed. It should take the connection's `CONN_OUT_BYTES` as a local feed now does |
-| A forwarded append (`forward`, #44) | appends for streams held elsewhere | the connection's requests in flight; it does not pass `inflight` | by admission (`inflight_bytes` covers it: the body is admitted before it is forwarded) |
-| The streams being handed off (`Node::leaving`, #45) | streams the new list places elsewhere | nothing | **unbounded** in streams (names only) |
-| The scan after a list changes (`hand_off`, #45): `frontiers(None)` | every writer log on the node | nothing | **unbounded**, as `Status` is |
-| The hand-off's pages (`HAND_OFF_PAGE`, #45) | 4,096 batch ids a page | the constant | a next page |
-| `Control::Lacks { batches }` (#45) | the ids in one request | the frame (about a million) | by the frame |
+| A relayed feed (`relay_feed`): a dialed connection of its own per carried feed, with a 4,096-frame writer queue and a 1,024-frame queue of batches | client feeds of streams the node does not hold | `MAX_FEEDS_PER_CONN` per client connection, nothing per node | **weak**: 1,024 frames of up to 8 MiB a feed. It should take the connection's `CONN_OUT_BYTES` as a local feed now does |
+| A forwarded append (`forward`) | appends for streams held elsewhere | the connection's requests in flight; it does not pass `inflight` | by admission (`inflight_bytes` covers it: the body is admitted before it is forwarded) |
+| The streams being handed off (`Node::leaving`) | streams the new list places elsewhere | nothing | **unbounded** in streams (names only) |
+| The scan after a list changes (`hand_off`): `frontiers(None)` | every writer log on the node | nothing | **unbounded**, as `Status` is |
+| The hand-off's pages (`HAND_OFF_PAGE`) | 4,096 batch ids a page | the constant | a next page |
+| `Control::Lacks { batches }` | the ids in one request | the frame (about a million) | by the frame |
 
 ## Findings
 
@@ -123,10 +125,10 @@ Each was reproduced by a scenario before it was fixed; "The suite" has the numbe
 6. **A node of many writer logs cannot answer `Status`.** The harness, the CLI and anything
    else that asks gets no answer past ~150k logs: the answer is over the frame limit, and the
    client drops the connection.
-7. **`Status`, a feed of every stream and `frontiers(None)` build a list of every writer log**
+7. **`Status` and `frontiers(None)` build a list of every writer log**
    on the node, dormant ones included.
 8. **One stream of many writer logs** is in RAM whole or not at all. *Fixed for logs that hold
-   nothing* (precog#55): they retire to records on disk; a stream of many writers that each
+   nothing*: they retire to records on disk; a stream of many writers that each
    still hold a batch is still in RAM whole.
 9. **A gap in a writer log** made every live feed of its stream hold what followed, whole:
    8 writers that wrote 240 MB behind gaps and 4 feeds took a node to 987 MiB. *Fixed*: a feed
@@ -151,12 +153,12 @@ Each was reproduced by a scenario before it was fixed; "The suite" has the numbe
     decide.
 
 16. **A capped log under producers that restart grows by its writer logs, and by nothing else
-    in the index** (precog#55; "A log at its cap", below). *Fixed*: the room a log kept for
-    ranges it no longer has, and then (`spec/store/Retire.tla`) the writer logs that hold
+    in the index** ("A log at its cap", below). *Fixed*: the room a log kept for
+    ranges it no longer has, and then (`Retire` (`private:crates/models/src/store.rs`)) the writer logs that hold
     nothing: they retire to records on disk at the checkpoint, so the logs in RAM are those
     of the last few starts, whatever the history.
 
-17. **A peer serving a replaced node's full repair held every stream in RAM** (precog#301; "A
+17. **A peer serving a replaced node's full repair held every stream in RAM** ("A
     replaced node pulls everything", 896 / 902 / 439 MiB against 768). Its inventory and each
     FetchLog (the stream's expiry, then its log) woke every stream they named, and the
     retention pass meanwhile vacated every stream the cleaner had copied in one call (gdb: 200,000
@@ -166,8 +168,8 @@ Each was reproduced by a scenario before it was fixed; "The suite" has the numbe
 
 18. **The allocator.** glibc keeps what it frees in step: at 50,000 streams the per-stream vectors
     a retention pass grows together (`Inner::absorb`) double at once, and each step frees blocks
-    it does not give back (finding 15). `precog-node` uses mimalloc (the `mimalloc` feature of
-    `precog-cluster`, on by default; perf/agent-appends-mimalloc). On the agent benchmark at
+    it does not give back (finding 15). `fiber-node` uses mimalloc (the `mimalloc` feature of
+    `fiber-cluster`, on by default). On the many-streams benchmark at
     50,000 streams (three nodes on one 4-vCPU VM, 60 rounds), a node's anonymous memory peaked at
     823-838 MiB against 956-1,034 with glibc, and ended at 774-787 against 971-1,017. Its cost:
     a small node starts higher (the suite's small scenarios peak 8-33 MiB above glibc's, within
@@ -175,9 +177,9 @@ Each was reproduced by a scenario before it was fixed; "The suite" has the numbe
     against 734 (bound 1,536). A build without the feature uses glibc.
     **The purge delay.** mimalloc keeps the pages it frees for its purge delay (1 s in this
     build) before it gives them back. Under a memory cgroup the kernel takes them sooner, but a
-    node without one keeps them, and its peak climbs: after #412, CI (no cgroup, debug build)
+    node without one keeps them, and its peak climbs: after an earlier change, CI (no cgroup, debug build)
     peaked at 120-133 MiB in "Many streams of one batch" against 82-84 with glibc, and failed
-    its 128 MiB bound (#426 reverted it). `precog-node` sets the delay to 0 at its start
+    its 128 MiB bound (an earlier change reverted it). `fiber-node` sets the delay to 0 at its start
     (`purge_at_once`); without a cgroup its peaks are then below glibc's in every non-stress
     scenario (60-62, 50-52, 88-91, 161, 98-99, 47 MiB against 70-73, 63-66, 100, 164, 110-131,
     49 on a 4-vCPU VM).
@@ -193,8 +195,8 @@ the node survives, and listed in the pull request with what a fix would be.
 
 ## The suite
 
-`crates/mesh/tests/acceptance/features/memory.feature` (steps in `tests/acceptance/memory.rs`).
-Each scenario starts real `precog-node` processes in a memory cgroup of their own (v2
+`private:crates/cluster/tests/acceptance/features/memory.feature` (steps in `tests/acceptance/memory.rs`).
+Each scenario starts real `fiber-node` processes in a memory cgroup of their own (v2
 `memory.max`, or v1 `memory.limit_in_bytes`; no swap), so a node that outgrows its limit is
 killed by the kernel, and ends with one check: no node was killed or exited, every node still
 answers, and no node's peak resident memory (`VmHWM`, the kernel's high-water mark, kept across
@@ -203,7 +205,7 @@ counts the page cache too, the bound is the process's own memory.
 
 - Every pull request runs the scenarios not tagged `@stress` (about 30 s; without root there is no
   cgroup, and they check the peak alone).
-- `nightly.yml` runs all of them as root, release build, with `PRECOG_MEMORY_CGROUP=require`.
+- `nightly.yml` runs all of them as root, release build, with `FIBER_MEMORY_CGROUP=require`.
 
 Run on a 4-vCPU, 15 GiB VM (Linux 6.18, cgroup v1 memory controller, release build), limit
 enforced in every row. "Before" is the same scenario (or the smaller one named) on the node
@@ -217,7 +219,7 @@ before this change.
 | 2 connections × 1,024 feeds of a 100 MiB stream, never read | 384 | 256 | **killed** (limit 512) | passed, 148 |
 | Frames claiming 4 GiB; 100 first frames of 15 MiB; a read of everything; a cursor, a fetch and a position of 100,000 entries | 256 | 160 | 1,486 MiB (the first frames alone) | passed, 109; the position refused |
 | A 4 MiB cap turned over ten times by 4 writers that start 30 times each (240 writer logs), one stream kept through the cap by the cleaner | 256 | 96 | (no count of the index) | passed, 32; 240 writer logs, 102 entries for the segments kept |
-| `@stress` 1,000,000 streams of one batch, 200,000 read in random order, a restart | 1,024 | 640 | 908 MiB at 300,000 streams | passed, 452; 577 after the restart. Since then (#293): 274 MiB, then killed restarting (2,868 MiB without a limit); passed, 275 with the restart |
+| `@stress` 1,000,000 streams of one batch, 200,000 read in random order, a restart | 1,024 | 640 | 908 MiB at 300,000 streams | passed, 452; 577 after the restart. Since then: 274 MiB, then killed restarting (2,868 MiB without a limit); passed, 275 with the restart |
 | `@stress` one stream of 300,000 writer logs, hostile reads of it, `Status`, a restart | 2,048 | 1,024 | 674 | passed, 691 (not a bound: finding 8) |
 | `@stress` 8 writers appending 3,000 batches each in reverse order, 4 live feeds | 256 | 192 | 987 MiB | passed, 72 |
 | `@stress` 16 connections × 64 batches of 8,000 KiB (8 GiB in flight), `inflight_bytes` 64 MiB | 512 | 448 | **killed** | passed, 387 |
@@ -238,14 +240,14 @@ Not run, and why:
   are a field tests set in process), and a throttled block device was not set up. Appends in
   flight were instead made to queue by sending more than the disk takes (8 GiB at once): the
   queue is what `inflight_bytes` bounds, whatever makes it long.
-- **Tens of millions of streams**, and retention of the 74 GiB live-ingestion keeps: the
+- **Tens of millions of streams**, and retention of the 74 GiB a market-data deployment keeps: the
   largest run is a million streams and a few GiB of log.
-- **The open pull requests' additions** (#44 to #46: relayed feeds, the hand-off): read, not run.
+- **The open pull requests' additions** (an earlier change to an earlier change: relayed feeds, the hand-off): read, not run.
 - **A cgroup v2 host**: the suite's v2 path (`memory.max`, `memory.events`) is what the nightly
   job on GitHub's runners uses; it was written against the kernel's documentation and has not
   run yet.
 
-## A log at its cap (finding 16, precog#55)
+## A log at its cap (finding 16)
 
 On staging a node's anonymous memory rose 13 to 15 MiB an hour for 22 hours after its log had
 reached the node cap (74 segments of 1 GiB, one dropped every 3 to 4 minutes, the cleaner
@@ -259,7 +261,7 @@ position and repair) with a counting allocator in the test binary, small segment
 8 to 64 of them, fast streams the cap drops and slow ones the cleaner copies forward at every
 pass, and writers replaced by new epochs every few passes. It counts the live heap, resident
 memory and the index's entries (`Store::index_stats`) as it goes. The soaks below are its
-knobs (`PRECOG_SOAK_*`), release build, 4 threads.
+knobs (`FIBER_SOAK_*`), release build, 4 threads.
 
 **What the counts say** (1,500 passes, 7M appends, no writer replaced): the heap is flat to
 within 20 KB (3.41 MB at pass 250 and at pass 1,500) and so is every count. With writers
@@ -325,16 +327,16 @@ A second part is bounded and was not a leak: the batches of the active segment a
 the cleaner's copies in it included, until it is sealed and absorbed (150 B each as
 `tests/memory.rs` measures them; 490 B by the first table's rows, the segment's index entry
 and its key included). A node at its cap holds its retained batches in 74 segments, so about
-`precog_batches` / 74 of them are in RAM as a segment fills: 54,000 at the 4.0M batches the
+`fiber_batches` / 74 of them are in RAM as a segment fills: 54,000 at the 4.0M batches the
 issue starts from, 243,000 at the 18M it reached as streams retained more small batches
 through the cap. That is 28 to 93 MB of the 280 MiB rise, more as the allocator holds it, and
-it stops where `precog_batches` does; `precog_index_entries{kind="batch"}` is its count. It
+it stops where `fiber_batches` does; `fiber_index_entries{kind="batch"}` is its count. It
 does not explain memory rising while the batch count is flat.
 
 The rest was not reproduced: no count and no heap grew in
 any run without new writer logs, in one node or three. What was not run is staging's size
 (1 GiB segments, 18M retained batches, 245 MiB of copies a pass) and its dedup ids, whose
-freed tables the allocator may also keep. `precog_index_entries{kind="writer_log"}` on
+freed tables the allocator may also keep. `fiber_index_entries{kind="writer_log"}` on
 staging settles the first in a scrape: its slope times 1 KB (3 KB on the image before this
 change) is what writer logs take. If that is not the creep, `process_resident_memory_bytes`
 of one node restarted with `MALLOC_ARENA_MAX=1` against its peers settles the allocator.
@@ -347,7 +349,7 @@ once it forgets: retention would not end. No floor the node has stands in for it
 first LSN is this node's own, a stream's epoch floor covers every writer below it (a
 producer that has not restarted has a lower epoch than one that has, and its log is live),
 and a batch's time resolves nothing by the identity rule. So the frontier must be kept; it
-need not be kept in RAM. *Built since* (precog#55, `spec/store/Retire.tla`): a writer log that
+need not be kept in RAM. *Built since* (`Retire` (`private:crates/models/src/store.rs`)): a writer log that
 holds nothing leaves RAM at the checkpoint for a record of its own in the summaries'
 transaction (`streams.redb`'s `retired` table, about 40 B), read back when a batch, a
 frontier, a cursor or a list of the stream's logs names it; the summary says it has retired
@@ -390,7 +392,7 @@ says, until the active segment fills. The options:
   with every append behind it. Each early seal costs the preallocator one spare's zero-fill.
 - The storage log's manifest holds 1,149 segments (57 bytes each of 64 KiB), and a roll past
   them fails. With 1,000 in the log, full or cut, the node seals none early; while it is then
-  over the budget (`precog_streams_crowded` is 1), an append to a stream that is not in RAM
+  over the budget (`fiber_streams_crowded` is 1), an append to a stream that is not in RAM
   is answered `Unknown` with no copy, which a client retries, and appends to the streams in
   RAM go on. Once the node is under its budget (the segment filled, or retention dropped
   segments) it takes new streams again. A log whose cap is 1,000 segments or more of

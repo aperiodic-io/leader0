@@ -1,13 +1,13 @@
-//! Wall-clock throughput of the segment log under the group-commit workload precog runs:
+//! Wall-clock throughput of the segment log under the group-commit workload fiber runs:
 //! P producer threads each append one record and wait until it is durable; one writer thread
 //! drains every queued record into one `Log::append`. Prints one JSON line.
 //!
-//! cargo run --release -p precog-storage --example throughput -- <dir> [producers] [size] [secs]
+//! cargo run --release -p fiber-storage --example throughput -- <dir> [producers] [size] [secs]
 
 // (it runs on the real clock: the seam is the crate's own code)
 #![allow(clippy::disallowed_methods)]
-use precog_storage::record::Meta;
-use precog_storage::{Config, Log};
+use fiber_storage::record::Meta;
+use fiber_storage::{Config, Log};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,7 @@ fn main() {
                             count: 1,
                             tag: 0,
                             time_ms: 0,
+                            accept_ms: 0,
                         },
                         &p[..],
                     )

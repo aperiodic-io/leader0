@@ -1,6 +1,6 @@
-//! The object-store layer the packs (`packs.rs`) and the archive (`archive.rs`) share: a
-//! store's calls, each with its owner's deadline, and the envelope and log-run codecs of
-//! their objects.
+//! The object-store layer of the uploader (`tier.rs`) and the archive (`archive.rs`): a store
+//! opened by its URL, its calls each with its owner's deadline, and the envelope and log-run
+//! codecs of their objects.
 
 use crate::proto::{Batch, LogId};
 use anyhow::{Context, Result, ensure};
@@ -8,10 +8,37 @@ use bytes::Bytes;
 use futures::TryStreamExt;
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
+/// The object store at `url` (`object_store::parse_url_opts`) and the prefix within it, with
+/// `options` over the `AWS_*` variables of the environment.
+pub fn open_store(
+    url: &str,
+    options: &BTreeMap<String, String>,
+) -> Result<(Arc<dyn ObjectStore>, Path)> {
+    // (an https store's TLS is rustls on ring, as the node's own: results/packs.md)
+    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    let parsed: reqwest::Url = url
+        .parse()
+        .with_context(|| format!("object store: {url}"))?;
+    // the environment's credentials and region, as the SDKs read them
+    let env = std::env::vars().filter(|(k, _)| k.starts_with("AWS_"));
+    let env = env.map(|(k, v)| (k.to_ascii_lowercase(), v));
+    let (store, prefix) = object_store::parse_url_opts(&parsed, env.chain(options.clone()))
+        .with_context(|| format!("object store: {url}"))?;
+    // a file store answers a PUT once the object and its directories are on disk, as a
+    // remote one does (a node drops its batches on that answer: "Ack means durable");
+    // `parse_url_opts` makes one that syncs nothing
+    let store: Arc<dyn ObjectStore> = match parsed.scheme() {
+        "file" => Arc::new(object_store::local::LocalFileSystem::new().with_fsync(true)),
+        _ => store.into(),
+    };
+    Ok((store, prefix))
+}
+
 /// A store, and its calls each given up at the owner's deadline (and a test's faults): the
-/// packs' (`Packs`) and an archive destination's (`archive::Dest`).
+/// uploader's and an archive destination's (`archive::Dest`).
 #[allow(async_fn_in_trait)] // (implemented in this workspace only: no caller needs its bounds)
 pub trait Bucket: Sync {
     fn store(&self) -> &Arc<dyn ObjectStore>;
@@ -165,7 +192,7 @@ mod props {
     use proptest::prelude::*;
 
     proptest! {
-        /// Why: every object of the packs and the archive is in this envelope, read by
+        /// Why: every object of the uploader and the archive is in this envelope, read by
         /// another node from a store that may hand back anything. Its body comes back, an
         /// empty one too, and a byte flipped or cut, another kind or another version is
         /// refused.
@@ -181,6 +208,43 @@ mod props {
                 prop_assert!(unseal(b"TEST", version, &d).is_err(), "byte {} flipped", i);
                 prop_assert!(unseal(b"TEST", version, &sealed[..i]).is_err(), "cut at {}", i);
             }
+        }
+    }
+    /// Why: a file store answers a PUT from the page cache unless told to sync, and the
+    /// node drops its batches on that answer: after a power loss the name holds nothing.
+    /// The node's file store syncs the object and its directories before it answers, as a
+    /// remote store does ("Ack means durable"; review finding 1a).
+    #[test]
+    fn a_file_store_syncs_what_it_answers_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", dir.path().display());
+        let (store, _) = open_store(&url, &BTreeMap::new()).unwrap();
+        assert!(format!("{store:?}").contains("fsync: true"));
+    }
+
+    /// Why: the uploader and the archive open their stores by one function, from a URL an
+    /// operator wrote: the prefix after the bucket is where the objects go (two clusters
+    /// share a bucket by it), and a URL that names no store stops the node at its start.
+    #[tokio::test]
+    async fn a_store_is_opened_by_its_url_with_its_prefix() {
+        let none = BTreeMap::new();
+        let (store, prefix) = open_store("memory:///cluster-a/packs", &none).unwrap();
+        assert_eq!(prefix.as_ref(), "cluster-a/packs");
+        let name = prefix.clone().join("x");
+        store
+            .put(&name, Bytes::from_static(b"object").into())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get(&name).await.unwrap().bytes().await.unwrap(),
+            "object"
+        );
+        let options = BTreeMap::from([("aws_region".to_string(), "eu-central-1".to_string())]);
+        let (_, prefix) = open_store("s3://bucket/fiber/archive", &options).unwrap();
+        assert_eq!(prefix.as_ref(), "fiber/archive");
+        for bad in ["not a url", "gopher://x/y"] {
+            let e = open_store(bad, &none).err().unwrap();
+            assert!(format!("{e:#}").contains(bad), "{e:#}");
         }
     }
 }

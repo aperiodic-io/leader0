@@ -3,8 +3,8 @@
 // (it runs on the real clock: the seam is the crate's own code)
 #![allow(clippy::disallowed_methods)]
 
-use precog_storage::record::{self, Meta};
-use precog_storage::{Config, Error, Log};
+use fiber_storage::record::{self, Meta};
+use fiber_storage::{Config, Error, Log};
 use std::path::{Path, PathBuf};
 
 const KB: u64 = 1024;
@@ -23,6 +23,7 @@ fn meta(i: u64) -> Meta {
         count: 1,
         tag: i as u32,
         time_ms: 1_000 + i,
+        accept_ms: 1_000 + i,
     }
 }
 
@@ -486,7 +487,7 @@ mod props {
         }
     }
 
-    /// Why (a case CI found on #205): record 4 of 901 bytes ends in a zero byte, and a cut
+    /// Why (a case CI found on an earlier change): record 4 of 901 bytes ends in a zero byte, and a cut
     /// that zeroes only that byte leaves the record whole on disk: recovery keeps it.
     #[test]
     fn a_cut_that_zeroes_only_zero_bytes_leaves_the_record_whole() {
@@ -560,24 +561,14 @@ fn damaged_sealed_segment_without_index_fails_closed() {
 }
 
 #[test]
-fn segments_missing_at_the_head_count_as_retained() {
-    // a retention that recycled files but crashed before its manifest write was durable
+fn a_segment_missing_in_the_middle_is_refused() {
+    // (one missing at the head is refused too: `a_damaged_or_missing_head_segment_is_refused`)
     let d = tempfile::tempdir().unwrap();
     {
         let mut log = Log::open(cfg(d.path(), 64 * KB)).unwrap();
         fill(&mut log, 0, 150, 2, 1000);
     }
-    let segs = segment_files(d.path());
-    std::fs::remove_file(&segs[0]).unwrap();
-    std::fs::remove_file(&segs[1]).unwrap();
-    let log = Log::open(cfg(d.path(), 64 * KB)).unwrap();
-    assert!(log.first_lsn() > 0);
-    assert_eq!(log.next_lsn(), 300);
-    check_all(&log, log.first_lsn(), 300, 1000);
-    // a hole in the middle is not retention
-    drop(log);
-    let segs = segment_files(d.path());
-    std::fs::remove_file(&segs[1]).unwrap();
+    std::fs::remove_file(&segment_files(d.path())[1]).unwrap();
     assert!(matches!(
         Log::open(cfg(d.path(), 64 * KB)),
         Err(Error::Corrupt(_))
@@ -1070,129 +1061,6 @@ fn retention_recycles_at_most_two_files_per_spare_slot() {
 }
 
 #[test]
-fn a_scrub_leaves_no_old_record_in_a_spare_or_the_active_segment_s_tail() {
-    // Why: a recycled spare holds the records of the segment it was until a roll writes over
-    // them, and so does a recycled active segment past what it holds; the owner's deletion
-    // bound needs a deleted stream's bytes off the disk. A scrub zeroes both in place: the
-    // pool keeps its spares (no roll waits for a zero-fill) and the log goes on.
-    let d = tempfile::tempdir().unwrap();
-    let mut c = cfg(d.path(), 64 * KB);
-    c.spares = 0; // no preallocator: the pool holds only recycled files
-    let mut log = Log::open(c).unwrap();
-    // (each record's bytes say which it is)
-    let put = |log: &mut Log, from: u64, n: u64| {
-        for i in from..from + n {
-            let p = format!("<record {i:06}>").repeat(60).into_bytes();
-            log.append(&[(meta(i), &p[..])]).unwrap();
-        }
-    };
-    put(&mut log, 0, 400);
-    log.retain(Some(64 * KB), None).unwrap();
-    let gone = log.first_lsn();
-    // (the next roll takes a recycled spare: the active segment holds old records past its own)
-    put(&mut log, 400, 60);
-    // (the index the roll writes after it returns is in place: its tmp file goes meanwhile)
-    log.wait_index().unwrap();
-    let names = |prefix: &str| {
-        let files = std::fs::read_dir(d.path())
-            .unwrap()
-            .flatten()
-            .map(|e| e.path());
-        files
-            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(prefix))
-            .count()
-    };
-    let held = || {
-        let all: Vec<u8> = (std::fs::read_dir(d.path()).unwrap().flatten())
-            .flat_map(|e| std::fs::read(e.path()).unwrap())
-            .collect();
-        let text = String::from_utf8_lossy(&all);
-        (0..gone)
-            .filter(|i| text.contains(&format!("<record {i:06}>")))
-            .count()
-    };
-    assert!(
-        held() > 0,
-        "spares and the active tail hold dropped records"
-    );
-    let spares = names("spare-");
-    log.scrub(false).unwrap();
-    assert_eq!(held(), 0, "none after the scrub");
-    assert_eq!(names("spare-"), spares, "the pool keeps its spares");
-    put(&mut log, 460, 60);
-}
-
-#[test]
-fn a_scrub_cuts_what_a_sealed_segment_holds_past_its_records() {
-    // Why: a roll seals a recycled file and then cuts what it held past its records; a crash
-    // between (and every segment sealed before cuts were made) leaves a sealed segment with
-    // old records past its end, and the owner's deletion bound needs them off the disk too
-    // (review of #140; FollowedDisk.tla, SlackCut). The next scrub cuts every segment the
-    // open found.
-    let d = tempfile::tempdir().unwrap();
-    let mut c = cfg(d.path(), 64 * KB);
-    c.spares = 0; // no preallocator: the pool holds only recycled files
-    // (records of `size` repeats: the old ones smaller, so a file they filled holds them past
-    // where larger ones end)
-    let put = |log: &mut Log, from: u64, n: u64, size: usize| {
-        for i in from..from + n {
-            let p = format!("<record {i:06}>").repeat(size).into_bytes();
-            if log.append(&[(meta(i), &p[..])]).is_err() {
-                return i;
-            }
-        }
-        from + n
-    };
-    let mut log = Log::open(c.clone()).unwrap();
-    put(&mut log, 0, 1200, 20);
-    log.retain(Some(64 * KB), None).unwrap();
-    let gone = log.first_lsn();
-    // (the next roll takes a recycled spare into the active segment)
-    let (sealed, mut next) = (log.segments().0.len(), 1200);
-    while log.segments().0.len() == sealed {
-        next = put(&mut log, next, 1, 60);
-    }
-    next = put(&mut log, next, 5, 60);
-    drop(log);
-    // (the roll that seals it fails after the manifest names it sealed, before the cut)
-    let mut failing = c.clone();
-    failing.failpoints.fail_at = Some("roll:after_manifest");
-    let mut log = Log::open(failing).unwrap();
-    next = put(&mut log, next, 400, 60);
-    assert!(log.is_fenced(), "the roll failed");
-    drop(log);
-    let segs_hold = |prefix: &str| {
-        let all: Vec<u8> = (std::fs::read_dir(d.path()).unwrap().flatten())
-            .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
-            .flat_map(|e| std::fs::read(e.path()).unwrap())
-            .collect();
-        let text = String::from_utf8_lossy(&all);
-        (0..gone)
-            .filter(|i| text.contains(&format!("<record {i:06}>")))
-            .count()
-    };
-    let mut log = Log::open(c).unwrap();
-    assert!(
-        segs_hold("seg-") > 0,
-        "a sealed segment holds dropped records past its end"
-    );
-    log.scrub(false).unwrap();
-    assert_eq!(segs_hold(""), 0, "none after the scrub");
-    let r = log.reader();
-    for i in log.first_lsn()..log.next_lsn() {
-        let rec = r.read(i).unwrap().unwrap();
-        assert!(
-            rec.payload
-                .starts_with(format!("<record {i:06}>").as_bytes()),
-            "{i}"
-        );
-    }
-    assert!(next >= log.next_lsn());
-    let at = log.next_lsn();
-    assert_eq!(put(&mut log, at, 60, 60), at + 60, "the log goes on");
-}
-
-#[test]
 fn a_segment_a_drop_left_unlisted_is_removed_by_the_next_open() {
     // Why: a drop writes the manifest, then removes the files; a crash between leaves a
     // segment no manifest lists, with every record it held, for good: the next open removes it.
@@ -1253,35 +1121,33 @@ fn a_header_with_a_valid_checksum_but_the_wrong_identity_is_refused() {
 }
 
 #[test]
-fn a_recycled_head_segment_moves_the_floor_exactly() {
-    // retention renamed the oldest segment's file away but its manifest write was lost: the
-    // file now holds another header (here: zeros)
+fn a_damaged_or_missing_head_segment_is_refused() {
+    // Why: retention writes the manifest without the dropped segments, durably, before it
+    // removes or recycles a file (`Log::begin_drop`, then `DropFiles::finish`), so a head
+    // segment the manifest lists is never legitimately gone. One whose header does not read
+    // (here: zeros) or whose file is missing is damage followed by later groups: recovery
+    // fails closed (Records are self-validating), never moves the floor past it in silence.
     let d = tempfile::tempdir().unwrap();
-    let second_base;
     {
         let mut log = Log::open(cfg(d.path(), 64 * KB)).unwrap();
         fill(&mut log, 0, 100, 2, 1000);
-        let e = log.reader().entries(0, 1000).unwrap();
-        second_base = e.iter().find(|x| x.segment != e[0].segment).unwrap().lsn;
     }
     let segs = segment_files(d.path());
     patch(&segs[0], 0, &[0u8; 64]);
-    let log = Log::open(cfg(d.path(), 64 * KB)).unwrap();
-    assert_eq!(log.first_lsn(), second_base);
-    assert!(log.reader().read(second_base - 1).unwrap().is_none());
-    check_all(&log, second_base, 200, 1000);
-    drop(log);
-    // a missing head file (not just a recycled one) gives the same floor
+    assert!(matches!(
+        Log::open(cfg(d.path(), 64 * KB)),
+        Err(Error::Corrupt(_))
+    ));
     let d2 = tempfile::tempdir().unwrap();
     {
         let mut log = Log::open(cfg(d2.path(), 64 * KB)).unwrap();
         fill(&mut log, 0, 100, 2, 1000);
     }
     std::fs::remove_file(&segment_files(d2.path())[0]).unwrap();
-    assert_eq!(
-        Log::open(cfg(d2.path(), 64 * KB)).unwrap().first_lsn(),
-        second_base
-    );
+    assert!(matches!(
+        Log::open(cfg(d2.path(), 64 * KB)),
+        Err(Error::Corrupt(_))
+    ));
 }
 
 /// Writes a well-formed record of the active segment's generation right after its last record.
@@ -1680,7 +1546,7 @@ mod props_spares {
     }
 
     /// Why: `fallocate` reserves a spare's blocks without writing 64 MiB of zeros, which
-    /// doubled a growing log's disk writes and competed with its fsyncs (the agent benchmark:
+    /// doubled a growing log's disk writes and competed with its fsyncs (the many-streams benchmark:
     /// 15-20% of the POC's appends/s). The blocks must be taken all the same, or a full disk
     /// would fail a write within the segment. A filesystem without `fallocate` (the failpoint
     /// here: `EOPNOTSUPP`) gets a zero-filled spare, as does a log that asks for one.
@@ -1731,7 +1597,7 @@ mod props_spares {
     }
 
     /// Why: a group commit over a `fallocate`d extent converts it, which journals metadata: at
-    /// high throughput that is most of an fsync (#414: the perf gate's storage group commit fell
+    /// high throughput that is most of an fsync (the perf gate's storage group commit fell
     /// from 449.5 to 148.9 MB/s with `fallocate` the default). A log zero-fills its spares
     /// unless asked.
     #[test]
@@ -1774,7 +1640,7 @@ fn paced(fallocate: bool) {
     let d = tempfile::tempdir().unwrap();
     let mut c = cfg(d.path(), 4 << 20);
     (c.prealloc_bytes_per_s, c.fallocate_spares) = (4 << 20, fallocate);
-    let _log = Log::open(c).unwrap();
+    let log = Log::open(c).unwrap();
     let spares = || {
         std::fs::read_dir(d.path())
             .unwrap()
@@ -1798,6 +1664,13 @@ fn paced(fallocate: bool) {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert_eq!(spares(), 1, "{fallocate}: ready within a few seconds");
+    // (the open's first segment, made on its own roll, is not paced: only the background's)
+    let s = log.stats();
+    assert_eq!(
+        (s.spares_made - s.roll_stalls, s.spares_paced),
+        (1, 1),
+        "{s:?}"
+    );
 }
 
 fn deferred(dir: &Path, segment_size: u64, bytes: u64) -> Config {
@@ -1809,7 +1682,7 @@ fn deferred(dir: &Path, segment_size: u64, bytes: u64) -> Config {
 
 #[test]
 fn deferred_flush_never_fsyncs_in_append_and_falls_due_at_once_past_the_bytes_threshold() {
-    // Why: Redpanda's write caching (live-ingestion runs it) acks after replication and fsyncs on a
+    // Why: Redpanda's write caching (as market-data ingestion runs it) acks after replication and fsyncs on a
     // 100 ms / 256 KiB cadence; matching it means a group is acknowledged once written, and the
     // fsync cost is paid per threshold, not per group. Under write caching the append runs on the
     // caller's network thread under the log's lock, so the fsync is never in it: past the
@@ -1868,7 +1741,7 @@ fn unsynced_bytes_stay_bounded_while_a_flush_is_out() {
     let c = deferred(d.path(), 1 << 20, 4 * KB);
     assert_eq!(
         Log::unsynced_bound(&c),
-        8 * KB + precog_storage::log::MAX_GROUP as u64
+        8 * KB + fiber_storage::log::MAX_GROUP as u64
     );
     let mut log = Log::open(c).unwrap();
     fill(&mut log, 0, 5, 1, 1000); // past flush_bytes: the flush is due, the append does not sync
@@ -2142,23 +2015,20 @@ fn an_unpaced_spare_is_ready_at_once_and_exactly_a_segment_long() {
 
 #[test]
 fn a_roll_that_finds_no_spare_fills_one_at_full_speed() {
-    // the append path waits for this spare: pacing it would stall writes for seconds
+    // the append path waits for this spare: pacing it would stall writes for seconds (said by
+    // the stats, not a wall-clock bound: 80 group commits took 37 s on a CI runner's disk)
     let d = tempfile::tempdir().unwrap();
     let mut c = cfg(d.path(), 4 << 20);
     c.spares = 0; // nothing prepared: every segment is made when it is needed
     c.prealloc_bytes_per_s = 1 << 20; // a paced 4 MiB spare would take 4 s
-    let t = std::time::Instant::now();
     let mut log = Log::open(c).unwrap();
     let rec = vec![1u8; 64 << 10];
     for i in 0..80 {
         log.append(&[(meta(i), &rec[..])]).unwrap(); // 5 MiB: one roll
     }
-    assert!(log.stats().segments >= 2, "{:?}", log.stats());
-    assert!(
-        t.elapsed() < std::time::Duration::from_secs(3),
-        "{:?}",
-        t.elapsed()
-    );
+    let s = log.stats();
+    assert!(s.segments >= 2 && s.roll_stalls >= 1, "{s:?}");
+    assert_eq!(s.spares_paced, 0, "{s:?}");
 }
 
 #[test]
@@ -2390,6 +2260,136 @@ fn a_record_stays_readable_while_its_segment_is_sealed() {
     }
 }
 
+/// A power loss under write caching, at the code: `SegmentLog`'s writeback in any order
+/// (spec/README.md, "the SegmentLog model"), which `scan`'s unsynced bound keeps.
+mod props_caching_crash {
+    use super::*;
+    use proptest::prelude::*;
+
+    const SECTOR: u64 = 512;
+
+    /// Why: recovery tells a lost unsynced tail (dropped) from damage (refused) by whether
+    /// anything of the segment's generation is written past the damage plus the unsynced
+    /// bound. With `flush_bytes` of 24 MiB or more that bound passes the 80 MiB a torn group
+    /// can span, and the scan stopped there: synced records past it went unseen and the log
+    /// opened without them, after an fsync had covered them. Whatever the bound, a record
+    /// past it fails closed and one within it is a tail; with a record between or not.
+    #[test]
+    fn the_unsynced_bound_holds_past_the_window_a_torn_group_spans() {
+        for flush_bytes in [4096, 40 << 20] {
+            for (between, past, opens) in [(true, 0u64, true), (true, 8, false), (false, 8, false)]
+            {
+                let d = tempfile::tempdir().unwrap();
+                let c = || deferred(d.path(), 256 << 20, flush_bytes);
+                {
+                    let mut log = Log::open(c()).unwrap();
+                    fill(&mut log, 0, 2, 1, 100);
+                    log.flush().unwrap();
+                }
+                let (active, generation, lsn, x) = active_end(d.path());
+                let mut torn = vec![];
+                record::encode(&mut torn, generation, x, lsn, &meta(lsn), &[1; 100]);
+                torn[80] ^= 0xff;
+                patch(&active, x, &torn);
+                let bound = Log::unsynced_bound(&c());
+                let last = x + bound - record::HEADER as u64 + past;
+                let at = [(x + 1024, lsn + 1), (last, lsn + 2)];
+                for &(at, l) in &at[usize::from(!between)..] {
+                    let mut r = vec![];
+                    record::encode(&mut r, generation, at, l, &meta(l), &[2; 100]);
+                    patch(&active, at, &r);
+                }
+                let case = format!("flush_bytes {flush_bytes}, between {between}, {past} past");
+                match Log::open(c()) {
+                    Ok(log) => {
+                        assert!(opens, "{case}: must fail closed");
+                        assert_eq!(log.next_lsn(), 2, "{case}: the unsynced tail is dropped");
+                    }
+                    Err(Error::Corrupt(msg)) => assert!(!opens, "{case}: within the bound: {msg}"),
+                    Err(e) => panic!("{case}: wrong error: {e}"),
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+
+        /// Why: under write caching a group is acknowledged before its fsync, on the replicas'
+        /// copies ("ack means durable", its one exception), and the kernel writes the
+        /// unsynced groups' sectors back in any order. A power loss then keeps any subset of
+        /// them. The node must come back with everything an fsync covered and a prefix of what
+        /// followed, each record as written, and not refuse to start (repair brings the rest);
+        /// the remains it dropped must not come back after the next, shorter write.
+        #[test]
+        fn a_power_loss_keeps_what_was_synced_and_a_prefix_of_the_rest(
+            groups in proptest::collection::vec((1u64..4, any::<bool>()), 1..40),
+            size in 50usize..1500,
+            small_segments in any::<bool>(),
+            flush_kb in 1u64..8,
+            kept in proptest::collection::vec(any::<bool>(), 1..256),
+        ) {
+            let d = tempfile::tempdir().unwrap();
+            let segment = if small_segments { 64 * KB } else { 1 << 20 };
+            let c = || deferred(d.path(), segment, flush_kb * KB);
+            let (written, synced);
+            {
+                let mut log = Log::open(c()).unwrap();
+                let (mut n, mut s, mut syncs) = (0, 0, log.stats().syncs);
+                for (per, flush) in groups {
+                    n += fill(&mut log, n, 1, per, size);
+                    if flush {
+                        log.flush().unwrap();
+                    }
+                    // (an fsync, ours or the log's own past twice `flush_bytes` or at a roll,
+                    // covers every byte of the active segment written before it)
+                    if log.stats().syncs != syncs {
+                        (s, syncs) = (n, log.stats().syncs);
+                    }
+                }
+                written = n;
+                synced = s;
+                if synced < written {
+                    let r = log.reader();
+                    let first = &r.entries(synced, 1).unwrap()[0];
+                    let last = &r.entries(written - 1, 1).unwrap()[0];
+                    prop_assert_eq!(first.segment, last.segment, "a roll syncs what it seals");
+                    let end = last.offset + record::HEADER as u64 + last.meta.key.len() as u64 + size as u64;
+                    prop_assert!(end - first.offset <= Log::unsynced_bound(&c()));
+                    // each sector holding unsynced bytes reached disk, or kept what it had at
+                    // the last fsync: the synced bytes before `first.offset`, zeroes after
+                    let active = segment_files(d.path()).pop().unwrap();
+                    let mut sector = first.offset / SECTOR * SECTOR;
+                    let mut i = 0;
+                    while sector < end {
+                        let from = sector.max(first.offset);
+                        let to = (sector + SECTOR).min(end);
+                        if !kept[i % kept.len()] {
+                            patch(&active, from, &vec![0u8; (to - from) as usize]);
+                        }
+                        sector += SECTOR;
+                        i += 1;
+                    }
+                }
+            }
+            let mut log = Log::open(c()).map_err(|e| TestCaseError::fail(format!("refused to start: {e}")))?;
+            let k = log.next_lsn();
+            prop_assert!(synced <= k && k <= written, "kept {} of {} written, {} synced", k, written, synced);
+            if kept.iter().all(|&b| b) {
+                prop_assert_eq!(k, written, "nothing lost: everything is kept");
+            }
+            check_all(&log, 0, k, size);
+            // the next write is shorter than what was dropped: none of it may follow it
+            fill(&mut log, k, 1, 1, 10);
+            log.flush().unwrap();
+            drop(log);
+            let log = Log::open(c()).unwrap();
+            prop_assert_eq!(log.next_lsn(), k + 1);
+            check_all(&log, 0, k, size);
+        }
+    }
+}
+
 /// Appends `groups` groups of `per` records without asking for a sync; returns the offset of
 /// the first record.
 fn unsynced_groups(log: &mut Log, start: u64, groups: u64, per: u64, size: usize) -> u64 {
@@ -2399,11 +2399,11 @@ fn unsynced_groups(log: &mut Log, start: u64, groups: u64, per: u64, size: usize
 
 #[test]
 fn a_power_loss_under_write_caching_drops_the_unsynced_tail_whatever_reached_disk() {
-    // Why: with write caching (live-ingestion's setting) several groups are unsynced at once and
+    // Why: with write caching (as market-data ingestion runs it) several groups are unsynced at once and
     // the kernel writes their pages back in any order, so a power loss can keep a later group and
     // lose an earlier one. None of them was relied on locally (acks rested on the replicas), so
     // the node must come back with its synced prefix and repair the rest, not refuse to start.
-    // Found by spec/storage (MC_caching_unfixed.cfg).
+    // Found by crates/models/src/storage.rs (MC_caching_unfixed).
     let d = tempfile::tempdir().unwrap();
     let c = || deferred(d.path(), 1 << 20, 1 << 20);
     let lost;
@@ -2445,7 +2445,7 @@ fn under_write_caching_damage_before_more_than_the_unsynced_bound_still_fails_cl
         early = log.reader().entries(1, 1).unwrap()[0].offset;
         // past MAX_GROUP + flush_bytes of synced groups after the damage
         let big = (record::MAX_RECORD - 4096) as u64;
-        let n = (precog_storage::log::MAX_GROUP as u64 + 64 * KB) / big + 2;
+        let n = (fiber_storage::log::MAX_GROUP as u64 + 64 * KB) / big + 2;
         for i in 0..n {
             let m = meta(4 + i);
             log.append(&[(m, &vec![7u8; big as usize][..])]).unwrap();
@@ -2609,7 +2609,7 @@ mod model {
         Reopen,
         /// the active segment is sealed before it is full (`Log::seal_active`)
         Seal,
-        /// `Seal` with the index write held: the log is checked before it is written (#60)
+        /// `Seal` with the index write held: the log is checked before it is written
         SealHeld,
     }
 
@@ -2697,7 +2697,7 @@ mod model {
             "the active segment has no index"
         );
         let active: usize = (m.recs[at.max(m.first) as usize..].iter())
-            .map(|(meta, p)| precog_storage::record::encoded_len(meta.key.len(), p.len()))
+            .map(|(meta, p)| fiber_storage::record::encoded_len(meta.key.len(), p.len()))
             .sum();
         prop_assert_eq!(
             log.active_bytes(),
@@ -2738,6 +2738,7 @@ mod model {
                                 count: 1,
                                 tag: i as u32,
                                 time_ms: m.time,
+                                accept_ms: m.time,
                             };
                             (meta, payload(i, n))
                         })
@@ -2912,7 +2913,7 @@ mod model {
         }
     }
 
-    /// Why (#60): a roll returns once the new segment is ready, and the sealed segment's index
+    /// Why: a roll returns once the new segment is ready, and the sealed segment's index
     /// is written after it. A crash before that index is synced leaves a segment the manifest
     /// calls sealed with no index: the open rebuilds it from the segment, and reads and the
     /// point lookup by key find every acknowledged batch.
@@ -2998,7 +2999,7 @@ mod model {
         assert!(matches!(log.flush(), Err(Error::Fatal(m)) if m.contains("index")));
     }
 
-    /// Why (#60): appends wait for their own group's write and fsync, not for the index of the
+    /// Why: appends wait for their own group's write and fsync, not for the index of the
     /// segment a roll sealed. With that index write held, appends commit into the new segment,
     /// and the sealed one is read, and looked up by key, from RAM meanwhile.
     #[test]
@@ -3121,6 +3122,170 @@ mod model {
         assert_eq!(segment_files(d.path()).len(), files);
     }
 
+    /// Why: an fsync error is fatal wherever it happens (ack means durable): after one the
+    /// kernel may have dropped dirty pages and cleared the error, so a later sync that
+    /// succeeds proves nothing. A scrub's sync of a spare or a segment it cut is one: the log
+    /// is fenced, and the append after it is refused.
+    #[test]
+    fn a_scrub_whose_sync_fails_fences_the_log() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = cfg(d.path(), 64 * KB);
+        c.spares = 0; // no preallocator: the pool holds only recycled files
+        c.failpoints.fail_at = Some("scrub:sync");
+        let mut log = Log::open(c).unwrap();
+        fill(&mut log, 0, 400, 1, 1000);
+        log.retain(Some(64 * KB), None).unwrap();
+        // (a recycled spare for the scrub to cut and sync)
+        let next = log.next_lsn();
+        fill(&mut log, next, 60, 1, 1000);
+        assert!(matches!(log.scrub(false), Err(Error::Fatal(_))));
+        assert!(log.is_fenced());
+        let next = log.next_lsn();
+        let (m, p) = (meta(next), payload(next, 100));
+        assert!(matches!(log.append(&[(m, &p[..])]), Err(Error::Fatal(_))));
+    }
+
+    #[test]
+    fn a_scrub_leaves_no_old_record_in_a_spare_or_the_active_segment_s_tail() {
+        // Why: a recycled spare holds the records of the segment it was until a roll writes over
+        // them, and so does a recycled active segment past what it holds; the owner's deletion
+        // bound needs a deleted stream's bytes off the disk. A scrub zeroes both in place: the
+        // pool keeps its spares (no roll waits for a zero-fill) and the log goes on.
+        let d = tempfile::tempdir().unwrap();
+        let mut c = cfg(d.path(), 64 * KB);
+        c.spares = 0; // no preallocator: the pool holds only recycled files
+        let mut log = Log::open(c).unwrap();
+        // (each record's bytes say which it is)
+        let put = |log: &mut Log, from: u64, n: u64| {
+            for i in from..from + n {
+                let p = format!("<record {i:06}>").repeat(60).into_bytes();
+                log.append(&[(meta(i), &p[..])]).unwrap();
+            }
+        };
+        put(&mut log, 0, 400);
+        log.retain(Some(64 * KB), None).unwrap();
+        let gone = log.first_lsn();
+        // (the next roll takes a recycled spare: the active segment holds old records past its own)
+        put(&mut log, 400, 60);
+        // (the index the roll writes after it returns is in place: its tmp file goes meanwhile)
+        log.wait_index().unwrap();
+        let names = |prefix: &str| {
+            let files = std::fs::read_dir(d.path())
+                .unwrap()
+                .flatten()
+                .map(|e| e.path());
+            files
+                .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(prefix))
+                .count()
+        };
+        let held = || {
+            let all: Vec<u8> = (std::fs::read_dir(d.path()).unwrap().flatten())
+                .flat_map(|e| std::fs::read(e.path()).unwrap())
+                .collect();
+            let text = String::from_utf8_lossy(&all);
+            (0..gone)
+                .filter(|i| text.contains(&format!("<record {i:06}>")))
+                .count()
+        };
+        assert!(
+            held() > 0,
+            "spares and the active tail hold dropped records"
+        );
+        let spares = names("spare-");
+        log.scrub(false).unwrap();
+        assert_eq!(held(), 0, "none after the scrub");
+        assert_eq!(names("spare-"), spares, "the pool keeps its spares");
+        put(&mut log, 460, 60);
+    }
+
+    #[test]
+    fn a_scrub_cuts_what_a_sealed_segment_holds_past_its_records() {
+        // Why: a roll seals a recycled file and then cuts what it held past its records; a crash
+        // between (and every segment sealed before cuts were made) leaves a sealed segment with
+        // old records past its end, and the owner's deletion bound needs them off the disk too
+        // (review of an earlier change; FollowedDisk.tla, SlackCut). The next scrub cuts every segment the
+        // open found.
+        let d = tempfile::tempdir().unwrap();
+        let mut c = cfg(d.path(), 64 * KB);
+        c.spares = 0; // no preallocator: the pool holds only recycled files
+        // (records of `size` repeats: the old ones smaller, so a file they filled holds them past
+        // where larger ones end)
+        let put = |log: &mut Log, from: u64, n: u64, size: usize| {
+            for i in from..from + n {
+                let p = format!("<record {i:06}>").repeat(size).into_bytes();
+                if log.append(&[(meta(i), &p[..])]).is_err() {
+                    return i;
+                }
+            }
+            from + n
+        };
+        let mut log = Log::open(c.clone()).unwrap();
+        put(&mut log, 0, 1200, 20);
+        log.retain(Some(64 * KB), None).unwrap();
+        let gone = log.first_lsn();
+        // (the next roll takes a recycled spare into the active segment)
+        let (sealed, mut next) = (log.segments().0.len(), 1200);
+        while log.segments().0.len() == sealed {
+            next = put(&mut log, next, 1, 60);
+        }
+        next = put(&mut log, next, 5, 60);
+        drop(log);
+        // (the roll that seals it fails after the manifest names it sealed, before the cut)
+        let mut failing = c.clone();
+        failing.failpoints.fail_at = Some("roll:after_manifest");
+        let mut log = Log::open(failing).unwrap();
+        next = put(&mut log, next, 400, 60);
+        assert!(log.is_fenced(), "the roll failed");
+        drop(log);
+        let segs_hold = |prefix: &str| {
+            let all: Vec<u8> = (std::fs::read_dir(d.path()).unwrap().flatten())
+                .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
+                .flat_map(|e| std::fs::read(e.path()).unwrap())
+                .collect();
+            let text = String::from_utf8_lossy(&all);
+            (0..gone)
+                .filter(|i| text.contains(&format!("<record {i:06}>")))
+                .count()
+        };
+        let mut log = Log::open(c).unwrap();
+        assert!(
+            segs_hold("seg-") > 0,
+            "a sealed segment holds dropped records past its end"
+        );
+        // (a scrub that cannot open that segment's file fails, not fatally: no sync failed, and
+        // the slack is kept for the next scrub)
+        let mut segs: Vec<_> = (std::fs::read_dir(d.path()).unwrap().flatten())
+            .map(|e| e.path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("seg-"))
+            .collect();
+        segs.sort();
+        segs.pop(); // (the active segment's)
+        let holds = |p: &std::path::PathBuf| {
+            let text = String::from_utf8_lossy(&std::fs::read(p).unwrap()).into_owned();
+            (0..gone).any(|i| text.contains(&format!("<record {i:06}>")))
+        };
+        let held = segs.into_iter().find(holds).unwrap();
+        let aside = d.path().join("aside");
+        std::fs::rename(&held, &aside).unwrap();
+        assert!(matches!(log.scrub(false), Err(Error::Io(_))));
+        assert!(!log.is_fenced());
+        std::fs::rename(&aside, &held).unwrap();
+        log.scrub(false).unwrap();
+        assert_eq!(segs_hold(""), 0, "none after the scrub");
+        let r = log.reader();
+        for i in log.first_lsn()..log.next_lsn() {
+            let rec = r.read(i).unwrap().unwrap();
+            assert!(
+                rec.payload
+                    .starts_with(format!("<record {i:06}>").as_bytes()),
+                "{i}"
+            );
+        }
+        assert!(next >= log.next_lsn());
+        let at = log.next_lsn();
+        assert_eq!(put(&mut log, at, 60, 60), at + 60, "the log goes on");
+    }
+
     proptest! {
 
         #[test]
@@ -3219,7 +3384,7 @@ mod props_lock {
         ONE.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn refused(r: precog_storage::Result<Log>) -> bool {
+    fn refused(r: fiber_storage::Result<Log>) -> bool {
         matches!(r, Err(Error::Locked(_)))
     }
 
@@ -3268,7 +3433,7 @@ mod props_lock {
     }
 
     /// Where `child_opens_the_log_named_in_its_environment` finds its directory.
-    const CHILD: &str = "PRECOG_STORAGE_LOCK_CHILD";
+    const CHILD: &str = "FIBER_STORAGE_LOCK_CHILD";
 
     /// Run as a child of the test below (this binary again, with `CHILD` set; otherwise it
     /// does nothing): opens the directory and appends LSN 2, exiting 0; 3 if the open is
@@ -3418,6 +3583,7 @@ mod props_by_key_from {
                     count,
                     tag: count,
                     time_ms: first_seq,
+                    accept_ms: first_seq,
                 };
                 log.append(&[(m, b"payload".as_slice())]).unwrap();
             }
@@ -3469,6 +3635,7 @@ mod props_by_key_from {
                 count,
                 tag: count,
                 time_ms: first_seq,
+                accept_ms: first_seq,
             };
             log.append(&[(m, b"p".as_slice())]).unwrap();
         }
@@ -3732,5 +3899,210 @@ mod props_read_raw_many {
             );
         }
         assert!(got[3].is_err(), "truncated last record must error");
+    }
+}
+
+/// A write-caching log's roll that finds no spare (the preallocator behind the log) reserves
+/// its segment rather than zero-filling it on the caller's thread: zeros there are a whole
+/// segment's write in the WAL thread's way, every append waiting it out, while no ack waits
+/// for the fsync they would make cheaper (an earlier change's zero-fill default, 256 MiB segments: a 1.2 s
+/// roll on all three nodes at once, acks stalled 1.3-2.2 s). A log that fsyncs every group
+/// keeps its fill: there the zeros pay for themselves in the fsyncs the acks wait for.
+mod model_roll_without_spare {
+    use super::*;
+
+    /// The spares a roll that found none zero-filled: `fill`, `flush_delay_ms`.
+    fn zeroed_on_roll(fallocate: bool, flush_delay_ms: u64) -> u64 {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = cfg(d.path(), 64 * KB);
+        // (a spare at 1 byte/s is never ready: every roll finds none)
+        (c.prealloc_bytes_per_s, c.fallocate_spares, c.flush_delay_ms) =
+            (1, fallocate, flush_delay_ms);
+        let mut log = Log::open(c).unwrap();
+        let n = fill(&mut log, 0, 40, 2, 1000); // ~80 KiB: past a segment
+        log.flush().unwrap();
+        check_all(&log, 0, n, 1000);
+        let s = log.stats();
+        assert!(s.roll_stalls >= 2, "rolls found no spare: {s:?}");
+        s.spares_zeroed
+    }
+
+    #[test]
+    fn a_write_caching_log_s_roll_that_finds_no_spare_writes_no_segment_of_zeros() {
+        assert_eq!(zeroed_on_roll(false, 100), 0, "zero-fill, write caching");
+        assert_eq!(zeroed_on_roll(true, 100), 0, "fallocate, write caching");
+        assert!(
+            zeroed_on_roll(false, 0) >= 2,
+            "zero-fill, fsync per group: its fill"
+        );
+        assert_eq!(zeroed_on_roll(true, 0), 0, "fallocate, fsync per group");
+    }
+
+    /// Where the filesystem has no `fallocate`, zeros are the only reservation there is.
+    #[test]
+    fn without_fallocate_a_write_caching_roll_still_zero_fills_its_segment() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = cfg(d.path(), 64 * KB);
+        (c.prealloc_bytes_per_s, c.fallocate_spares, c.flush_delay_ms) = (1, true, 100);
+        c.failpoints.fail_at = Some("spare:fallocate");
+        let mut log = Log::open(c).unwrap();
+        let n = fill(&mut log, 0, 40, 2, 1000);
+        log.flush().unwrap();
+        check_all(&log, 0, n, 1000);
+        let s = log.stats();
+        assert!(s.roll_stalls >= 2 && s.spares_zeroed >= 2, "{s:?}");
+    }
+}
+
+mod model_drop_files {
+    use super::*;
+
+    /// Why: a removal that fails partway through `DropFiles::finish` still syncs the directory
+    /// and pools the files it already recycled: they are spares on disk, and a pool that missed
+    /// them would make (zero-fill) segments it has, until the next open.
+    #[test]
+    fn a_drop_whose_finish_fails_partway_pools_what_it_recycled() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = cfg(d.path(), 64 * KB);
+        c.spares = 0; // no preallocator; max_pool = 2
+        let mut log = Log::open(c).unwrap();
+        let big = payload(0, 40 * KB as usize);
+        let mut seq = 0u64;
+        while log.segments().0.len() < 3 {
+            log.append(&[(meta(seq), big.as_slice())]).unwrap();
+            seq += 1;
+        }
+        log.wait_index().unwrap();
+        let before = log.stats().spares_ready;
+        let (segs, _) = log.segments();
+        let (_, files) = log.begin_drop(segs[1].end, true).unwrap();
+        // the second dropped segment's file is gone: its removal fails, after the first's recycle
+        let mut seg_logs: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                let n = p.file_name().unwrap().to_string_lossy();
+                n.starts_with("seg-") && n.ends_with(".log")
+            })
+            .collect();
+        seg_logs.sort();
+        std::fs::remove_file(&seg_logs[1]).unwrap();
+        assert!(files.finish().is_err(), "a removal that failed");
+        let s = log.stats();
+        assert_eq!((s.recycled, s.spares_ready), (1, before + 1), "{s:?}");
+    }
+
+    /// Why: the open returns a roll that crashed before its header was durable to the pool
+    /// through `DropFiles::finish`, as a drop does: the file is a spare again (and one that
+    /// held another segment's bytes), and the records acked before the crash all read.
+    #[test]
+    fn a_roll_that_crashed_before_its_header_goes_back_to_the_pool_at_the_open() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = cfg(d.path(), 64 * KB);
+        c.spares = 0; // no preallocator: the pool holds only what goes back to it
+        c.failpoints.fail_at = Some("roll:after_spare_rename");
+        let mut log = Log::open(c.clone()).unwrap();
+        let mut acked = 0;
+        while log
+            .append(&[(meta(acked), payload(acked, 1000).as_slice())])
+            .is_ok()
+        {
+            acked += 1;
+        }
+        drop(log);
+        c.failpoints.fail_at = None;
+        let log = Log::open(c).unwrap();
+        let s = log.stats();
+        assert_eq!((s.recycled, s.spares_ready), (1, 1), "{s:?}");
+        assert_eq!(log.next_lsn(), acked);
+        check_all(&log, 0, acked, 1000);
+    }
+
+    /// Why: `Log::begin_drop` makes the drop durable in the manifest so `DropFiles::finish` can
+    /// unlink/recycle the segment files off the WAL lock (an earlier change). A crash before `finish`
+    /// sweeps the orphaned files on reopen; `finish` recycles up to the pool cap, removes past
+    /// it, and counts failed removals when `recycle` is false.
+    #[test]
+    fn begin_drop_and_finish_recycle_remove_and_recover_without_holding_the_log() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = cfg(d.path(), 64 * KB);
+        c.spares = 0; // no background preallocator; max_pool = 2
+        let mut log = Log::open(c.clone()).unwrap();
+        // Roll 4 full-size sealed segments naturally so we cover recycle (<= max_pool) and
+        // pool-full remove (> max_pool).
+        let big = payload(0, 40 * KB as usize);
+        let mut seq = 0u64;
+        while log.segments().0.len() < 4 {
+            log.append(&[(meta(seq), big.as_slice())]).unwrap();
+            seq += 1;
+        }
+        log.wait_index().unwrap();
+        // No-op drop (end == 0) returns empty DropFiles.
+        let (floor0, empty) = log.begin_drop(0, true).unwrap();
+        assert_eq!(floor0, 0);
+        assert_eq!(empty.finish().unwrap(), 0);
+
+        // Drop 3 sealed segments with recycle=true: 2 recycled into pool, 1 removed (pool full).
+        let (segs, _) = log.segments();
+        assert!(segs.len() >= 4);
+        let end3 = segs[2].end;
+        let (floor, files) = log.begin_drop(end3, true).unwrap();
+        assert_eq!(floor, end3);
+        assert_eq!(log.first_lsn(), end3);
+        // Appends work even before `files.finish()` runs.
+        let p = payload(99, 512);
+        log.append(&[(meta(99), p.as_slice())]).unwrap();
+        assert_eq!(files.finish().unwrap(), 0);
+        assert!(log.stats().recycled >= 1);
+
+        // Drop 1 more sealed segment with recycle=false, after pre-removing its file to exercise
+        // the `removes_failed` branch.
+        let (segs, _) = log.segments();
+        let end1 = segs[0].end;
+        let (floor2, files2) = log.begin_drop(end1, false).unwrap();
+        assert_eq!(floor2, end1);
+        let mut seg_logs: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                let n = p.file_name().unwrap().to_string_lossy();
+                n.starts_with("seg-") && n.ends_with(".log")
+            })
+            .collect();
+        seg_logs.sort();
+        std::fs::remove_file(&seg_logs[0]).unwrap();
+        assert_eq!(files2.finish().unwrap(), 1);
+        assert_eq!(log.stats().removes_failed, 1);
+
+        // Crash before `finish`: reopen sweeps orphaned segment files below manifest.first_lsn.
+        let p2 = payload(100, 512);
+        log.append(&[(meta(100), p2.as_slice())]).unwrap();
+        assert!(log.seal_active().unwrap());
+        log.wait_index().unwrap();
+        let (segs, _) = log.segments();
+        let end_crash = segs[0].end;
+        let segs_on_disk = || {
+            let mut v: Vec<String> = std::fs::read_dir(d.path())
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("seg-") && n.ends_with(".log"))
+                .collect();
+            v.sort();
+            v
+        };
+        let before = segs_on_disk();
+        let (floor3, unrun) = log.begin_drop(end_crash, false).unwrap();
+        assert_eq!(floor3, end_crash);
+        std::mem::forget(unrun); // the crash: the manifest is durable, the files stay
+        drop(log);
+        assert_eq!(segs_on_disk(), before, "a file went before `finish`");
+
+        let reopened = Log::open(c).unwrap();
+        assert_eq!(reopened.first_lsn(), end_crash);
+        // the dropped segment's file is swept, the rest stay
+        assert_eq!(segs_on_disk(), before[1..], "not swept: {before:?}");
     }
 }

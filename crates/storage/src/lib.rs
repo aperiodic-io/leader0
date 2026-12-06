@@ -1,12 +1,17 @@
-//! Node-local durable segment log (docs/PLAN.md §5).
+//! Node-local durable segment log (the design notes §5).
 
 #![forbid(unsafe_code)]
+
+// (README.md, Build, test, run: fallocate, /proc and /sys, and durability tested on Linux alone)
+#[cfg(not(target_os = "linux"))]
+compile_error!("the fiber node runs on Linux only (README.md); the client SDKs build anywhere");
 mod clock;
 pub mod log;
 pub mod record;
 
 pub use log::{
-    Config, Entry, Failpoints, Flush, Log, Progress, Reader, Record, SEG_HEADER, Sealed, Stats,
+    Config, DropFiles, Entry, Failpoints, Flush, Log, Progress, Reader, Record, SEG_HEADER, Sealed,
+    Stats,
 };
 
 /// Node-local log sequence number: one per record, contiguous, never reused.
@@ -18,6 +23,9 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("corrupt: {0}")]
     Corrupt(String),
+    /// A file of a format newer than this build reads: a newer release wrote it.
+    #[error("newer format: {0}")]
+    Newer(String),
     #[error("fatal: log refused further writes after: {0}")]
     Fatal(String),
     #[error("invalid argument: {0}")]

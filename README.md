@@ -1,21 +1,28 @@
-# Precog Core
+# Fiber
 
-The open core of Precog: a durable event broker that runs as one node. Each writer numbers its own
-events, a batch is acknowledged only once it is fsynced, and a byte-identical retry is a duplicate.
+Fiber is a durable, leaderless message broker for market data. Collectors append, archivers read,
+and nothing changes under either: every append is fsynced before it is acknowledged, a standby
+collector's duplicates are dropped by the broker, a reader's cursor is valid on every node, and
+compacted streams keep the newest value of every key.
 
-- `crates/storage`: segment log, group commit, recovery, retention
-- `crates/node`: the Community node (`precog-node-community`): streams, dedup, compaction, cursors and reader groups
-- `crates/wire`, `crates/extents`: the wire protocol and the extents codec
-- `crates/gateway`: the gateway (frames and HTTP)
-- `clients/`: the SDKs (Rust, Go, Python, TypeScript)
+This repository is Fiber's open core (Apache-2.0): the single-node Community server, its storage,
+the wire protocol and the Rust and Go SDKs.
 
-```bash
-cargo build --release -p precog-node --bin precog-node-community
+| Path | What |
+|---|---|
+| `crates/storage` | The segment log: group commit, indexes, recovery, retention |
+| `crates/node` | The node: streams, dedup, packs, and the Community binary (`fiber-node-community`) |
+| `crates/wire` | The wire protocol, framing and transport |
+| `clients/` | The Rust and Go SDKs ([clients/rust/README.md](clients/rust/README.md)) |
+| `fuzz/` | Fuzz targets of the decoders |
+
+The design and its guarantees are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), memory use in
+[docs/MEMORY.md](docs/MEMORY.md), what is verified and how in [spec/README.md](spec/README.md).
+
+```sh
+cargo build --release -p fiber-node --bin fiber-node-community
+cargo test --workspace
 ```
 
-Getting started: [docs/QUICKSTART.md](docs/QUICKSTART.md). Design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-What is formally verified: [spec/README.md](spec/README.md).
-
-Clustering, replication and the tenant control plane are in Precog Enterprise.
-
-Licensed under [Apache-2.0](LICENSE).
+This repository is exported from Fiber's main repository, so it takes no pull requests: please
+open an issue.

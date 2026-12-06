@@ -1,7 +1,7 @@
-//! Precog's Rust SDK.
+//! Fiber's Rust SDK.
 //!
-//! - [`Producer`]: batches events of one writer log, each with a dedup key (live-ingestion's
-//!   `redpanda-dedup-key`), and appends them durably on 2 nodes. A stream's producers all prefer
+//! - [`Producer`]: batches events of one writer log, each with a dedup key (a Redpanda dedup
+//!   fork's `redpanda-dedup-key`), and appends them durably on 2 nodes. A stream's producers all prefer
 //!   the same node, so two producer replicas' copies of an event meet one dedup index. A failed
 //!   append is retried with the same bytes on the next node, which is idempotent.
 //! - [`Consumer`]: reads a stream from a cursor that is valid on every node, failing over between
@@ -10,44 +10,39 @@
 //! - Events larger than a batch: a producer and a consumer that are both `set_chunked` carry an
 //!   event of any size up to [`MAX_EVENT_BYTES`] as several events of the stream, each with a
 //!   one-byte tag; the broker stores them as any others.
-//! - Re-sent context stored once: a producer and a consumer that are both `set_extents` store an
-//!   event as what it adds to what its writer log already holds ([`extents`]).
-//! - Agents ([`agent`]): mailboxes, request/reply, sessions and checkpoints, as conventions
-//!   over the above.
 //! - Owned streams ([`owned`], Enterprise; `Client::own`): one owner numbers a stream's events
 //!   densely, and an owner that takes over stops the one it supersedes at its next batch.
 #![forbid(unsafe_code)]
 
-pub mod agent;
 mod clock;
 pub mod owned;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 
-pub use precog_wire::chunks;
-pub use precog_wire::client as mesh;
-pub use precog_wire::control;
-pub use precog_wire::cursor;
-pub use precog_wire::extents;
-pub use precog_wire::placement;
-pub use precog_wire::proto;
-pub use precog_wire::rpc;
-pub use precog_wire::transport;
+pub use fiber_wire::chunks;
+pub use fiber_wire::client as mesh;
+pub use fiber_wire::control;
+pub use fiber_wire::cursor;
+pub use fiber_wire::placement;
+pub use fiber_wire::proto;
+pub use fiber_wire::rpc;
+pub use fiber_wire::transport;
 
 pub use proto::LogId;
 pub use transport::Addr;
 
-use crate::chunks::{ABORT, Assembly, WHOLE, chunks, tagged};
+use crate::chunks::{Assembly, WHOLE, chunks};
 pub use crate::chunks::{CHUNK_BYTES, MAX_EVENT_BYTES};
 
 use crate::cursor::{FOLDED, cursor_from_wire, cursor_to_wire, position};
 use crate::mesh::MeshClient;
-use crate::proto::{Batch, Control, ControlResp, Kind};
+use crate::proto::{Batch, BatchCodec, Control, ControlResp, Kind};
 use anyhow::{Context, Result, bail};
 use bytes::{Buf, Bytes};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+pub use crate::clock::epoch_nanos;
 pub use crate::cursor::{Cursor, now_ms};
 pub use crate::proto::Event;
 
@@ -55,6 +50,12 @@ pub use crate::proto::Event;
 pub const MAX_IN_FLIGHT: usize = 8;
 
 /// A dedup id as it travels: its 8-byte xxh3 (an empty id stays empty: never deduplicated).
+///
+/// The broker knows an id only by this 64-bit digest (indexed seeded by the stream's name):
+/// two ids with the same digest within the window are one, and the later event is dropped. With
+/// n ids in a stream's window a new one collides with probability about n / 2^64. xxh3 is not
+/// keyed, so a producer that chooses ids can craft one that drops another producer's event:
+/// dedup ids are for producers trusted with the stream.
 pub fn dedup_key(id: &[u8]) -> Vec<u8> {
     if id.is_empty() {
         vec![]
@@ -104,6 +105,39 @@ fn moved(home: (usize, u32), answered: usize, holders: u32) -> bool {
         .is_some_and(|bit| holders & bit == 0);
     answered != home.0 || left
 }
+
+/// Nodes' answers of a compacted stream's newest values, merged: each key's newest by the
+/// order its node answers with it (`Control::Latest`), the smaller value of two of one order
+/// (a conflicting retry), and none of a writer log below the highest floor among the answers
+/// (crates/models/src/latest.rs, `floors`), with that floor. An answer without its order (a node of
+/// peer protocol 4, during an upgrade) is not merged by a guess: the first answer is then taken
+/// alone, as before.
+fn merge_latest(answers: Vec<LatestAnswer>) -> LatestAnswer {
+    let unordered = |a: &LatestAnswer| a.1.len() != a.0.len();
+    if answers.iter().any(unordered) {
+        return answers.into_iter().next().unwrap_or_default();
+    }
+    let floor = answers.iter().map(|a| a.2).max().unwrap_or(0);
+    let mut m: BTreeMap<Vec<u8>, (LatestOrder, Vec<u8>)> = BTreeMap::new();
+    for (entries, order, _) in answers {
+        for ((k, v), o) in entries.into_iter().zip(order) {
+            // (below the floor: a deleted value, from a node behind the delete; of one order,
+            // the smaller value, whichever node answered first)
+            let newer = |x: &(LatestOrder, Vec<u8>)| x.0 < o || (x.0 == o && v < x.1);
+            if o.2 >= floor && m.get(&k).is_none_or(newer) {
+                m.insert(k, (o, v));
+            }
+        }
+    }
+    let (entries, order) = m.into_iter().map(|(k, (o, v))| ((k, v), o)).unzip();
+    (entries, order, floor)
+}
+
+/// A node's answer to `Control::Latest`: its entries, their order, and its floor.
+pub type LatestAnswer = (Vec<(Vec<u8>, Vec<u8>)>, Vec<LatestOrder>, u64);
+
+/// A compacted value's order on its node, newest last: (time, writer, epoch, seq).
+pub type LatestOrder = (u64, String, u64, u64);
 
 /// The nodes a consumer reads from, the one it last read from first: the stream's nodes,
 /// or all `n` the client has if the cluster's nodes do not say which they are.
@@ -206,25 +240,9 @@ impl Client {
         &self.mc
     }
 
-    /// The standby of an A/B pair of collectors writing `stream`, as writer log `writer`
-    /// (`Standby`).
-    pub fn standby(&self, stream: &str, writer: &str) -> Standby {
-        Standby {
-            client: self.clone(),
-            log: LogId {
-                stream: stream.into(),
-                writer: writer.into(),
-                epoch: crate::clock::epoch_nanos(),
-            },
-            next_seq: 0,
-            held: Default::default(),
-            fills: vec![],
-        }
-    }
-
     /// A writer log of `stream` named `writer`, with a new epoch (time-based) per producer.
     /// A writer name is one producer at a time: once a node stores a batch of the newer, it
-    /// takes none of an older producer's (spec/cursor/CursorBound.tla, Fence).
+    /// takes none of an older producer's (the CursorBound model in crates/models/src/cursor.rs, Fence).
     pub fn producer(&self, stream: &str, writer: &str) -> Producer {
         let epoch = crate::clock::epoch_nanos();
         self.producer_at(stream, writer, epoch, 0)
@@ -253,9 +271,8 @@ impl Client {
             unsent: vec![],
             flying: Default::default(),
             dedups: false,
-            compress: true,
+            compress: Some(BatchCodec::Zstd),
             chunked: false,
-            extents: None,
             refused: None,
             failed: None,
             open: false,
@@ -269,7 +286,7 @@ impl Client {
         Ok(c)
     }
 
-    /// A consumer from a cursor the caller kept (brrrrr keeps it in its own checkpoints).
+    /// A consumer from a cursor the caller kept (an archiver keeps it in its own checkpoints).
     pub fn consumer_at(&self, stream: &str, cursor: Cursor) -> Consumer {
         Consumer {
             client: self.clone(),
@@ -283,8 +300,10 @@ impl Client {
             nodes: None,
             chunked: None,
             deltas: false,
-            extents: None,
             refused: None,
+            seen: None,
+            rebuilt: false,
+            dedup_cap: DEDUP_MAX_ENTRIES,
         }
     }
 
@@ -335,10 +354,10 @@ impl Client {
     /// `copies` (2) nodes, so one node's end can be short (a node just restarted, or repairing);
     /// the ends of any nodes - copies + 1 nodes, merged per writer log, include one of its copies
     /// (2 of 3 nodes, 3 of 4). A node that lost its disk can make the end short until repair:
-    /// a reader starting there then reads a few acked events again (spec/mesh, EndCoversAcked).
+    /// a reader starting there then reads a few acked events again (crates/models/src/mesh_b.rs, EndCoversAcked).
     pub async fn end(&self, stream: &str) -> Result<Cursor> {
         // the stream's nodes are asked themselves: a node that does not hold the stream passes
-        // the question on, and two such answers can be one node's end (spec/mesh/End.tla).
+        // the question on, and two such answers can be one node's end (the End model in crates/models/src/mesh_b.rs).
         // Nodes of a version that does not say where a stream is: an error, not a guess
         let its = self.mc.nodes_of(stream, self.preferred(stream)).await?;
         let its: Vec<usize> = its.into_iter().map(|n| n.0).collect();
@@ -419,17 +438,32 @@ impl Client {
     /// name; one created before is refused.
     ///
     /// Sent to one node at most: a delete applied again would also delete a writer that
-    /// started in between (precog#206). When the node it was sent to does not answer, the
+    /// started in between. When the node it was sent to does not answer, the
     /// stream's floor is asked of another: risen since before the delete was sent, the delete
     /// took effect (or another one did) and that is the answer. Otherwise the outcome is
     /// unknown: the node may still apply it, and `deleted_below` tells when it has.
     pub async fn delete(&self, stream: &str) -> Result<u64> {
-        let node = self.preferred(stream);
-        // (asked of the next node: the delete's own may be the one that fails it)
-        let before = self.floor_at(node + 1, stream).await.ok();
         let c = Control::Delete {
             stream: stream.into(),
         };
+        self.delete_with(stream, c).await
+    }
+
+    /// `delete` by the stream's owner of `epoch` (`Control::DeleteOwned`): refused, deleting
+    /// nothing, if a node of the stream promised a newer owner (the error says `fenced`).
+    pub async fn delete_owned(&self, stream: &str, epoch: u64) -> Result<u64> {
+        let c = Control::DeleteOwned {
+            stream: stream.into(),
+            epoch,
+        };
+        self.delete_with(stream, c).await
+    }
+
+    /// `delete`'s request `c`, sent to one node and no more.
+    async fn delete_with(&self, stream: &str, c: Control) -> Result<u64> {
+        let node = self.preferred(stream);
+        // (asked of the next node: the delete's own may be the one that fails it)
+        let before = self.floor_at(node + 1, stream).await.ok();
         let body = Bytes::from(serde_json::to_vec(&c)?);
         let f = match self.mc.once(node, Kind::Control, body).await {
             Ok((_, f)) => f,
@@ -472,6 +506,7 @@ impl Client {
         let epoch = crate::clock::epoch_nanos();
         owned::Owner::takeover(self.mesh().clone(), stream, epoch).await
     }
+
 
     /// The names of the streams with `prefix` that hold something, in order. Not a snapshot:
     /// a stream created or deleted meanwhile may or may not be named.
@@ -535,7 +570,7 @@ impl Client {
         Err(last.expect("at least one node")).context("no node took the feed")
     }
 
-    /// A live feed of a set of streams (`MeshClient::subscribe_many`, #273), through the first
+    /// A live feed of a set of streams (`MeshClient::subscribe_many`), through the first
     /// node that takes it from the first stream's preferred one: one feed for any number of
     /// streams, where `tail`s are one feed each. The node carries the members it does not
     /// hold. When it ends, open it again with `Many::members`. A feed is live and has no
@@ -556,70 +591,71 @@ impl Client {
         Err(last.expect("at least one node")).context("no node took the feed")
     }
 
-    /// One event of an extents stream, rebuilt by a node: for a reader that does not hold
-    /// the stream's arena (a debugger opening one request). `seq` is the event's sequence
-    /// number as a consumer yields it. `None`: retention took the event, or the start of the
-    /// arena it is stored against. An event over about 16 MiB, or one whose arena is over
-    /// `extents::REBUILD_BYTES`, is refused: read it with a consumer.
-    pub async fn event(
-        &self,
-        stream: &str,
-        writer: &str,
-        epoch: u64,
-        seq: u64,
-    ) -> Result<Option<Bytes>> {
-        let log = LogId {
-            stream: stream.into(),
-            writer: writer.into(),
-            epoch,
-        };
-        let body = Bytes::from(serde_json::to_vec(&Control::ReadEvent { log, seq })?);
-        let (n, start) = (self.mc.node_count(), self.preferred(stream));
-        let mut last = anyhow::anyhow!("no node holds all of the event");
-        // a node that does not hold all of it may be behind (an acked batch is on 2 of 3)
-        for i in 0..n {
-            match self
-                .mc
-                .call((start + i) % n, Kind::Control, body.clone())
-                .await
-            {
-                Ok(f) if f.kind == Kind::Batches => return Ok(Some(f.body)),
-                // gone for good; or this node does not hold all of it, and the next may
-                Ok(f) => {
-                    if let Ok(ControlResp::Event { gone: true }) = serde_json::from_slice(&f.body) {
-                        return Ok(None);
-                    }
-                }
-                Err(e) => last = e,
-            }
-        }
-        Err(last).with_context(|| format!("{stream}/{writer} seq {seq}"))
+
+    /// A compacted stream's newest value of every key, by key: merged from as many of the
+    /// stream's nodes as meet every two that acknowledged a put (a consumer's `need`), each
+    /// key's newest by the order its node answers with it (crates/models/src/latest.rs, rules
+    /// `quorum` and `ordered`). One node's answer missed a put the other two acknowledged.
+    pub async fn latest(&self, stream: &str) -> Result<Vec<(Vec<u8>, Bytes)>> {
+        let (entries, ..) = self.latest_ordered(stream).await?;
+        Ok(entries
+            .into_iter()
+            .map(|(k, v)| (k, Bytes::from(v)))
+            .collect())
     }
 
-    /// A compacted stream's newest value of every key, by key.
-    pub async fn latest(&self, stream: &str) -> Result<Vec<(Vec<u8>, Bytes)>> {
-        match self
-            .control(
-                self.preferred(stream),
-                &Control::Latest {
-                    stream: stream.into(),
-                },
-            )
-            .await?
-            .1
-        {
-            ControlResp::Latest { entries } => Ok(entries
-                .into_iter()
-                .map(|(k, v)| (k, Bytes::from(v)))
-                .collect()),
-            r => bail!("unexpected {r:?}"),
+    /// `latest`, with each value's order (`ControlResp::Latest`'s): what a door that is one
+    /// node to its clients answers them (the gateway's frames door).
+    pub async fn latest_ordered(&self, stream: &str) -> Result<LatestAnswer> {
+        let start = self.preferred(stream);
+        let nodes = readers(
+            self.mc.nodes_of(stream, start).await,
+            self.mc.node_count(),
+            start,
+        );
+        let n = nodes.len();
+        let need = n - n.min(2) + 1; // the producers' copies: n.min(2)
+        let c = Control::Latest {
+            stream: stream.into(),
+        };
+        // the `need` nodes at once, and the next for each that fails
+        let (mut answers, mut last) = (vec![], None);
+        let mut asking = tokio::task::JoinSet::new();
+        let mut next = nodes.into_iter();
+        let ask = |asking: &mut tokio::task::JoinSet<_>, node| {
+            let (mc, c) = (self.mc.clone(), c.clone());
+            asking.spawn(async move { mc.control(node, &c).await });
+        };
+        for node in next.by_ref().take(need) {
+            ask(&mut asking, node);
         }
+        while let Some(r) = asking.join_next().await {
+            match r.context("a latest ask")? {
+                Ok(ControlResp::Latest {
+                    entries,
+                    order,
+                    floor,
+                }) => answers.push((entries, order, floor)),
+                Ok(r) => last = Some(anyhow::anyhow!("unexpected {r:?}")),
+                Err(e) => last = Some(e),
+            }
+            if answers.len() == need {
+                return Ok(merge_latest(answers));
+            }
+            if answers.len() + asking.len() < need
+                && let Some(node) = next.next()
+            {
+                ask(&mut asking, node);
+            }
+        }
+        let e = last.unwrap_or_else(|| anyhow::anyhow!("no node of {stream}"));
+        Err(e).with_context(|| format!("{} of the {need} nodes needed answered", answers.len()))
     }
 }
 
 /// Events of one writer log, appended in batches. A writer log is dense from sequence 0 within
 /// an epoch: a cursor reads it only as far as it goes on without a gap, and stops at a gap until
-/// it fills (#417). A producer never leaves one: a batch whose outcome is unknown is sent again
+/// it fills. A producer never leaves one: a batch whose outcome is unknown is sent again
 /// as it was, and after one refused the producer goes on in a new epoch of its writer from 0.
 pub struct Producer {
     client: Client,
@@ -638,15 +674,12 @@ pub struct Producer {
     in_flight: tokio::task::JoinSet<(Vec<u64>, Bytes, Result<()>)>,
     flying: std::collections::HashSet<u64>,
     /// Batches whose outcome is unknown (their deadline passed), with their dedup ids: sent
-    /// again as they are, in order, before anything newer (#417: a cursor reads a writer log
+    /// again as they are, in order, before anything newer (a cursor reads a writer log
     /// only as far as it goes on without a gap, so a log never skips a sequence of its own).
     unsent: Vec<(Vec<u64>, Bytes)>,
     dedups: bool,
-    compress: bool,
+    compress: Option<BatchCodec>,
     chunked: bool,
-    /// An extents producer: the log's encoder, an event it refused (reported by the next
-    /// `flush`), and the append that failed (the producer sends nothing after it).
-    extents: Option<extents::Encoder>,
     refused: Option<anyhow::Error>,
     failed: Option<String>,
     /// An appendable message is open (`begin`).
@@ -660,10 +693,20 @@ impl Producer {
         (&self.log, self.next_seq + self.events.len() as u64)
     }
 
-    /// Payloads go as one lz4 block per batch (the default: about a third of the bytes to send,
-    /// store and replicate, at ~0.2 us/record of client CPU); the broker never decompresses.
+    /// Payloads go as one compressed block per batch (on by default, zstd: `set_batch_codec`).
+    /// The broker stores and replicates the block as sent and deduplicates without
+    /// decompressing it; it decompresses it once on the way in, to refuse a block that does
+    /// not decompress, and on reads that look into events. Off, payloads go as they are.
     pub fn set_compression(&mut self, on: bool) {
-        self.compress = on;
+        self.compress = on.then_some(BatchCodec::Zstd);
+    }
+
+    /// Compresses each batch's block with `codec`, zstd by default: it stores traces
+    /// and market data in about 1.5 times fewer bytes than `Lz4`, which takes about half its
+    /// client CPU and a third of its decode CPU (`results/codecs.md`): the fallback where the
+    /// client's CPU is scarcer than bytes. Readers and nodes read both.
+    pub fn set_batch_codec(&mut self, codec: BatchCodec) {
+        self.compress = Some(codec);
     }
 
     /// Sends events of any size up to `MAX_EVENT_BYTES`: each event carries a one-byte tag,
@@ -675,40 +718,12 @@ impl Producer {
         self.chunked = on;
     }
 
-    /// Stores each event as what it adds to what this producer's writer log already holds (an
-    /// agent's request that repeats the conversation costs what is new in it): see
-    /// [`extents`]. Every producer and consumer of the stream must agree; set it before the
-    /// first `send`. It includes `set_chunked`. What it changes for the caller:
-    ///
-    /// - **No dedup ids and no `put`**: an event the broker drops or compacts away takes with
-    ///   it bytes that later events name. Both are refused: the next `flush` reports it.
-    /// - **After an append failed** (`flush` or `sync` returned its error) the producer sends
-    ///   nothing more: what it encoded since names bytes the stream may not hold, and the
-    ///   broker serves nothing of a writer log past a missing batch. Events sent since the
-    ///   last `sync` that returned `Ok` are unknown, as without this mode; a new producer
-    ///   (a new writer log, a new arena) sends them again.
-    /// - **Memory**: the producer holds its arena, up to `Extents::arena_bytes` and one
-    ///   event's new bytes, about 0.4 times that for its index, and its last event
-    ///   (`extent_bytes`). `park` lets go of it.
-    /// - **Retention**: a trim that cuts this writer log inside an arena leaves the rest of
-    ///   that arena's events unreadable (readers pass over them): up to
-    ///   `Extents::reset_events - 1` events past the trim.
-    pub fn set_extents(&mut self, on: Option<extents::Extents>) {
-        self.extents = on.map(extents::Encoder::new);
-        self.chunked |= self.extents.is_some();
-    }
 
-    /// The bytes an extents producer holds for its writer log (0: none).
-    pub fn extent_bytes(&self) -> usize {
-        self.extents.as_ref().map_or(0, |e| e.bytes())
-    }
 
-    /// An extents producer lets go of its arena: its next event starts a new one. For a
-    /// stream that has gone idle (a producer does not notice by itself).
-    pub fn park(&mut self) {
-        if let Some(e) = self.extents.as_mut() {
-            e.park();
-        }
+
+    /// An extents producer (`set_extents`): none without `agents`.
+    fn extents_on(&self) -> bool {
+        false
     }
 
     /// An event this producer cannot send in its mode: the next `flush` says so.
@@ -722,7 +737,7 @@ impl Producer {
         self.refused = self.refused.take().or(Some(e));
     }
 
-    /// Buffers an event with its dedup id (live-ingestion's `redpanda-dedup-key`; empty: never
+    /// Buffers an event with its dedup id (a Redpanda dedup fork's `redpanda-dedup-key`; empty: never
     /// deduplicated), sent as its 8-byte hash. `flush` sends it; flush when `is_full`.
     pub fn send(&mut self, time_us: u64, dedup_id: &[u8], payload: &[u8]) {
         if self.open {
@@ -730,23 +745,6 @@ impl Producer {
         }
         let key = dedup_key(dedup_id);
         self.dedups |= !key.is_empty();
-        if self.extents.is_some() {
-            if self.failed.is_some() {
-                return; // the next `flush` says so
-            }
-            if !key.is_empty() {
-                return self.refuse("an extents stream takes no dedup ids");
-            }
-            // (the event's first chunk gets the next sequence number)
-            let seq = self.next_seq + self.events.len() as u64;
-            match self.extents.as_mut().unwrap().encode(seq, payload) {
-                Ok(stored) => {
-                    (chunks(&stored, CHUNK_BYTES)).for_each(|c| self.push(time_us, &[], c))
-                }
-                Err(e) => self.refuse(&e.to_string()),
-            }
-            return;
-        }
         if !self.chunked {
             return self.push(time_us, &key, payload.to_vec());
         }
@@ -763,7 +761,7 @@ impl Producer {
         if self.open {
             return self.refuse("a message is open: commit or abort it first");
         }
-        if self.extents.is_some() {
+        if self.extents_on() {
             return self.refuse("an extents stream is not compacted");
         }
         match self.chunked {
@@ -772,51 +770,10 @@ impl Producer {
         }
     }
 
-    /// Begins an appendable message with its first part (an LLM's first tokens): one event
-    /// whose end is not known yet, sent as it is written. `append` adds to it, `commit` ends
-    /// it, `abort` drops it; nothing else is sent while it is open. A consumer that is
-    /// `set_chunked` gets it whole at its commit, one that is `set_deltas` each part as it
-    /// arrives (`chunks`, appendable messages). A chunked producer only, without extents; no
-    /// dedup id. Each part is buffered as any event: `flush` sends it.
-    pub fn begin(&mut self, time_us: u64, part: &[u8]) {
-        self.part(time_us, true, false, part)
-    }
 
-    /// Adds a part to the open message.
-    pub fn append(&mut self, time_us: u64, part: &[u8]) {
-        self.part(time_us, false, false, part)
-    }
 
-    /// Ends the open message with its last part (may be empty): readers get it whole.
-    pub fn commit(&mut self, time_us: u64, part: &[u8]) {
-        self.part(time_us, false, true, part)
-    }
 
-    /// Ends the open message without a commit: readers of whole events never see it, and
-    /// readers of deltas are told.
-    pub fn abort(&mut self, time_us: u64) {
-        match self.open {
-            true => self.push(time_us, &[], vec![ABORT]),
-            false => self.refuse("no message is open"),
-        }
-        self.open = false;
-    }
 
-    /// A part of an appendable message, as `chunks::tagged`: `opens` begins it, `closes`
-    /// commits it.
-    fn part(&mut self, time_us: u64, opens: bool, closes: bool, part: &[u8]) {
-        if !self.chunked || self.extents.is_some() {
-            return self.refuse("an appendable message takes a chunked producer, not extents");
-        }
-        if self.open == opens {
-            return self.refuse(match opens {
-                true => "a message is open: commit or abort it first",
-                false => "no message is open",
-            });
-        }
-        self.open = !closes;
-        tagged(part, CHUNK_BYTES, opens, closes).for_each(|c| self.push(time_us, &[], c));
-    }
 
     fn push(&mut self, time_us: u64, key: &[u8], payload: Vec<u8>) {
         self.bytes += 14 + key.len() + payload.len();
@@ -841,15 +798,15 @@ impl Producer {
     /// longer, whatever became of it. An extents producer whose append failed sends nothing
     /// more. Another's batch whose outcome is unknown is sent again, as it is, at the next
     /// `flush`; one refused (none of it stored) leaves its log a gap no batch fills, so the
-    /// producer goes on in a new epoch of its writer from sequence 0 (#417).
-    // ponytail: batches of the old epoch in flight when one is refused stay past its gap; a
+    /// producer goes on in a new epoch of its writer from sequence 0.
+    // Limitation: batches of the old epoch in flight when one is refused stay past its gap; a
     // refusal of an SDK batch is the stream's (a token, a class), and refuses those too
     fn acked(&mut self, (ids, b, r): (Vec<u64>, Bytes, Result<()>)) -> Result<()> {
         for id in &ids {
             self.flying.remove(id);
         }
         let Err(e) = r else { return Ok(()) };
-        if self.extents.is_some() {
+        if self.extents_on() {
             self.failed = Some(format!("{e:#}"));
             self.events.clear();
             self.bytes = 0;
@@ -924,10 +881,9 @@ impl Producer {
             let evs: Vec<(u64, &[u8], &[u8])> = (self.events[..n].iter())
                 .map(|(t, k, p)| (*t, &k[..], &p[..]))
                 .collect();
-            let b = if self.compress {
-                Batch::encode_compressed(&self.log, self.next_seq, &evs)?
-            } else {
-                Batch::encode_keyed(&self.log, self.next_seq, &evs)?
+            let b = match self.compress {
+                Some(c) => Batch::encode_with(c, &self.log, self.next_seq, &evs)?,
+                None => Batch::encode_keyed(&self.log, self.next_seq, &evs)?,
             };
             self.put_batch(ids, b).await;
             self.next_seq += n as u64;
@@ -970,11 +926,6 @@ impl Producer {
     }
 }
 
-/// About the most bytes of events an extents consumer rebuilds in one `poll` (and one event
-/// whatever its size): `max_bytes` bounds the stored bytes a poll looks at, and an event stored
-/// as a few bytes rebuilds to megabytes. Twice the largest read of stored bytes a node gives,
-/// so a stream that shares nothing reads as fast as before.
-pub const POLL_REBUILT_BYTES: usize = 16 << 20;
 
 /// A cursor this long is folded before a read (`Consumer::fold`); a shorter one costs no
 /// request.
@@ -1002,8 +953,8 @@ fn next_fold(len: usize, folded: bool, now: std::time::Instant) -> (usize, std::
 /// per writer the epoch it fences below.
 type Ends = (BTreeMap<LogId, (u64, u64)>, BTreeMap<String, u64>);
 
-/// Folds `cursor` of `stream` by what each of its nodes says (`Client::ends`; spec/cursor/
-/// CursorBound.tla, Fold). Per writer, an epoch below the one every node fences below takes
+/// Folds `cursor` of `stream` by what each of its nodes says (`Client::ends`; the
+/// CursorBound model, Fold). Per writer, an epoch below the one every node fences below takes
 /// no new batch (AllNewer); one the cursor stands at the end of on every node (AllEnds,
 /// Pending) is read for good. The newest of those it names becomes the writer's mark, and
 /// every epoch at or below it is dropped from the cursor, or named at its position if it is
@@ -1066,7 +1017,7 @@ fn fold(cursor: &mut Cursor, stream: &str, answers: &[Ends]) {
 }
 
 /// The logs `cursor` names above their writer's mark that retention took all of on every
-/// node, up to its end (spec/cursor/CursorBound.tla, Forget: ForgetAll, ForgetTaken). A node
+/// node, up to its end (the CursorBound model in crates/models/src/cursor.rs, Forget: ForgetAll, ForgetTaken). A node
 /// that does not know one holds nothing of it; no answer says nothing is gone.
 fn gone(cursor: &Cursor, answers: &[Ends]) -> std::collections::BTreeSet<LogId> {
     let took = |l: &LogId, a: &Ends| a.0.get(l).is_none_or(|&(trim, end)| trim >= end);
@@ -1090,7 +1041,7 @@ fn gone(cursor: &Cursor, answers: &[Ends]) -> std::collections::BTreeSet<LogId> 
 }
 
 /// Drops from `cursor` the logs of writers that are not fenced (a writer that never comes
-/// back, precog#234) that every one of `rounds`, asked one after the other with no read
+/// back) that every one of `rounds`, asked one after the other with no read
 /// between (AskThenRead), says are `gone`, if there are more rounds than nodes (Rounds: a
 /// node takes a batch once, but after it starts with nothing, so a copy can hide from a round
 /// by hopping to a node already asked at most once a node, and once more for a wipe).
@@ -1113,108 +1064,8 @@ fn forget(cursor: &mut Cursor, rounds: &[Vec<Ends>]) {
     }
 }
 
-/// The standby of an A/B pair of collectors that see the same events (crates/models/src/
-/// ab_dedup.rs): it sends each event's 8-byte dedup hash (a shadow) instead of the event, and
-/// the event in full only when the nodes want it, as an ordinary append (a fill). The active
-/// one is an ordinary `Producer` of the stream sending the same dedup ids. The stream's nodes
-/// must keep dedup (`dedup_window_ms`), and speak protocol 3. What it holds grows while its
-/// flushes keep failing (rule Keep: an event only it saw is let go of only once settled):
-/// `held` says how much.
-pub struct Standby {
-    client: Client,
-    /// Its fills' writer log, and the sequence the next fill takes.
-    log: LogId,
-    next_seq: u64,
-    /// Each event by its digest (`dedup_digest` of its key): its time, id and payload, held
-    /// until its shadow is answered and its fill, if wanted, acknowledged (rule Keep). What a
-    /// flush did not settle, the next sends again (rule Retry).
-    held: std::collections::HashMap<u64, (u64, Vec<u8>, Vec<u8>)>,
-    /// Fill batches sent and not acknowledged, with the digests each carries: settled only by
-    /// their own acknowledgement, on `copies` nodes, the same bytes sent again (rule
-    /// FillSettles); never by a shadow, which a node could match against the fill's copy while
-    /// it is on that node alone.
-    fills: Vec<(Bytes, Vec<u64>)>,
-}
-
-impl Standby {
-    /// Holds an event until a `flush` settles it. An event with no dedup id has no hash to
-    /// send: a `Producer` sends it.
-    pub fn send(&mut self, time_us: u64, dedup_id: &[u8], payload: &[u8]) -> Result<()> {
-        anyhow::ensure!(!dedup_id.is_empty(), "a standby's event needs a dedup id");
-        let h = proto::dedup_digest(&self.log.stream, &dedup_key(dedup_id));
-        (self.held).insert(h, (time_us, dedup_id.to_vec(), payload.to_vec()));
-        Ok(())
-    }
-
-    /// Events held, not yet settled.
-    pub fn held(&self) -> usize {
-        self.held.len()
-    }
-
-    /// Sends again any fill not yet acknowledged, then the shadow of every other event held,
-    /// appends those the nodes want, and lets go of each once it is settled: matched by a
-    /// stored copy, or filled and acknowledged. How many were filled anew. On an error what is
-    /// held stays held, and the next flush goes on from there.
-    // ponytail: one shadow at a time, each answered after the nodes' `shadow_wait_ms`; shadows
-    // in flight side by side if a standby's rate needs more than MAX_SHADOW events a wait
-    pub async fn flush(&mut self) -> Result<usize> {
-        let mc = self.client.mc.clone();
-        let stream = self.log.stream.clone();
-        // where the active's appends go (`home`): the stream's first node, so a shadow meets
-        // the dedup index its copies were checked in
-        let hashed = self.client.preferred(&stream);
-        let its = mc.nodes_of(&stream, hashed).await;
-        // (as many copies as the stream's nodes say, two at most, as a producer asks: more is
-        // refused, fewer settles a fill on one node, rule FillSettles)
-        let copies = match its.as_deref() {
-            Ok(its) if !its.is_empty() => its.len(),
-            _ => mc.node_count(),
-        };
-        let copies = copies.min(2) as u8;
-        let first = home(its, hashed).0;
-        while let Some((bytes, _)) = self.fills.first() {
-            mc.append(first, bytes, copies).await?;
-            self.settle_fill();
-        }
-        let hashes: Vec<u64> = self.held.keys().copied().collect();
-        let mut filled = 0;
-        for shadowed in hashes.chunks(proto::MAX_SHADOW) {
-            let (_, want) = mc.shadow(first, &stream, shadowed).await?;
-            let want: std::collections::HashSet<u64> = (want.into_iter())
-                .filter(|h| self.held.contains_key(h))
-                .collect();
-            // the rest matched a stored copy: settled
-            for h in shadowed.iter().filter(|h| !want.contains(h)) {
-                self.held.remove(h);
-            }
-            let want: Vec<u64> = want.into_iter().collect();
-            for part in want.chunks(MAX_BATCH_EVENTS) {
-                let keys: Vec<Vec<u8>> =
-                    (part.iter()).map(|h| dedup_key(&self.held[h].1)).collect();
-                let events: Vec<(u64, &[u8], &[u8])> = (part.iter().zip(&keys))
-                    .map(|(h, k)| (self.held[h].0, &k[..], &self.held[h].2[..]))
-                    .collect();
-                let bytes = Batch::encode_keyed(&self.log, self.next_seq, &events)?;
-                self.next_seq += part.len() as u64;
-                self.fills.push((bytes.clone(), part.to_vec()));
-                mc.append(first, &bytes, copies).await?;
-                self.settle_fill();
-                filled += part.len();
-            }
-        }
-        Ok(filled)
-    }
-
-    /// The oldest fill is acknowledged: its events are settled.
-    fn settle_fill(&mut self) {
-        let (_, hs) = self.fills.remove(0);
-        for h in hs {
-            self.held.remove(&h);
-        }
-    }
-}
-
-/// A reader of one stream.
+/// A reader of one stream. Where its nodes keep a dedup window, it delivers a dedup id once
+/// within it, by when each batch was accepted.
 pub struct Consumer {
     client: Client,
     stream: String,
@@ -1232,13 +1083,319 @@ pub struct Consumer {
     chunked: Option<std::collections::HashMap<LogId, Assembly>>,
     /// A chunked consumer that yields appendable messages' parts (`set_deltas`).
     deltas: bool,
-    /// An extents consumer: each writer log's arena and event in the making.
-    extents: Option<extents::Readers>,
     resume: Cursor,
     refused: Option<anyhow::Error>,
+    /// The ids it delivered within the stream's dedup window, once a node said the window
+    ///: a later copy of one is skipped. `rebuilt`: it indexed what its cursor is past.
+    seen: Option<Seen>,
+    rebuilt: bool,
+    /// The most ids its window holds (`set_dedup_max_entries`), below its nodes' cap.
+    dedup_cap: u64,
+}
+
+/// The most ids a consumer's dedup window holds by default (about 45 B each, about 45 MB), or
+/// its nodes' cap if lower (`Consumer::set_dedup_max_entries`).
+pub const DEDUP_MAX_ENTRIES: u64 = 1_000_000;
+
+/// The ids a consumer delivered within its stream's dedup window (/// crates/models/src/dedup_read.rs, rule `window`). A stream's log may hold an id twice (dedup at
+/// the write path is each node's, and best effort): its consumer skips a later copy. At its cap
+/// the oldest quarter goes, and the window shortens past them (`overflowed`: not exact there).
+/// The window goes by when a node took each batch (ms, `ReadCursor::times`), never the
+/// consumer's clock or event time (an earlier change's review): a node before times says none, and the
+/// consumer's wall clock stands in, counted in `untimed`.
+/// Limitation: ids leave from the oldest held, in the order held; an id held from a node whose
+/// clock runs behind another's waits for those held before it
+struct Seen {
+    window: std::time::Duration,
+    cap: usize,
+    /// Each id it holds, by the time of the copy it kept.
+    ids: std::collections::HashMap<u64, u64>,
+    order: std::collections::VecDeque<(u64, u64)>,
+    skipped: u64,
+    overflowed: u64,
+    /// Its rebuild stopped at its read bound: what it did not read back is not indexed.
+    stopped: bool,
+    /// Batches a node said no time of: held by the newest node time seen, before any by the
+    /// consumer's clock.
+    untimed: u64,
+    /// The newest time a node said (ms).
+    last: Option<u64>,
+    /// While a rebuild reads back: the time of the batch past its cursor, the first a poll
+    /// reads next; no id is let go by a later time meanwhile (u64::MAX: none).
+    hold: u64,
+}
+
+/// The consumer's wall clock (ms), where a node said no time.
+fn wall_ms() -> u64 {
+    (crate::clock::system_now().duration_since(std::time::UNIX_EPOCH))
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+impl Seen {
+    fn new(window_ms: u64, cap: u64) -> Seen {
+        Seen {
+            window: std::time::Duration::from_millis(window_ms),
+            cap: (cap as usize).max(1),
+            ids: Default::default(),
+            order: Default::default(),
+            skipped: 0,
+            overflowed: 0,
+            stopped: false,
+            untimed: 0,
+            last: None,
+            hold: u64::MAX,
+        }
+    }
+
+    /// When a batch came, as its node said (`times`, the batch's place). One it said no time of
+    /// (a pack's, a node's before times), counted, goes by the newest node time seen, before
+    /// any by the consumer's clock; and those take the first node time that comes (an earlier change's
+    /// review: the consumer's clock held them past the window by node time).
+    fn at(&mut self, times: Option<&[u64]>, i: usize) -> u64 {
+        match times.and_then(|t| t.get(i)).copied().filter(|&t| t > 0) {
+            Some(t) => {
+                if self.last.is_none() {
+                    self.order.iter_mut().for_each(|e| e.1 = t);
+                }
+                self.last = Some(self.last.map_or(t, |l| l.max(t)));
+                t
+            }
+            None => {
+                self.untimed += 1;
+                self.last.unwrap_or_else(wall_ms)
+            }
+        }
+    }
+
+    /// Whether `key` is new within the window: then it is kept. A copy skipped is counted.
+    fn admit(&mut self, key: &[u8], now: u64) -> bool {
+        let new = self.index(key, now);
+        self.skipped += !new as u64;
+        new
+    }
+
+    /// `admit` that counts no copy: a rebuild's, which indexes what it reads back.
+    /// Rule `window gap` (crates/models/src/dedup_read.rs): a copy is one within the window of
+    /// the one held, whichever came first (a node's batches past the cursor may be older than
+    /// ones read back before it, of other logs). Ids are let go by the time read now, never by
+    /// one past the cursor's while a rebuild reads back (`hold`).
+    /// Limitation: an id holds the newest copy it kept; a third copy within the window of an older
+    /// kept one, read out of order, is kept too
+    fn index(&mut self, key: &[u8], now: u64) -> bool {
+        let w = self.window.as_millis() as u64;
+        let by = now.min(self.hold);
+        while let Some(&(id, at)) = self.order.front() {
+            if by.saturating_sub(at) < w {
+                break;
+            }
+            self.order.pop_front();
+            if self.ids.get(&id) == Some(&at) {
+                self.ids.remove(&id);
+            }
+        }
+        let id = xxhash_rust::xxh3::xxh3_64(key);
+        if self.ids.get(&id).is_some_and(|&at| now.abs_diff(at) < w) {
+            return false;
+        }
+        self.ids.insert(id, now);
+        self.order.push_back((id, now));
+        if self.ids.len() > self.cap {
+            let n = (self.ids.len() / 4).max(1);
+            for (id, at) in self.order.drain(..n) {
+                if self.ids.get(&id) == Some(&at) {
+                    self.ids.remove(&id);
+                }
+            }
+            self.overflowed += n as u64;
+        }
+        true
+    }
 }
 
 impl Consumer {
+    /// The copies of an id already delivered that this consumer skipped.
+    pub fn duplicates_skipped(&self) -> u64 {
+        self.seen.as_ref().map_or(0, |s| s.skipped)
+    }
+
+    /// The ids its window let go before their time, at its cap (the lower of its nodes'
+    /// `dedup_max_entries` and its own): a later copy of one is not skipped.
+    pub fn dedup_overflowed(&self) -> u64 {
+        self.seen.as_ref().map_or(0, |s| s.overflowed)
+    }
+
+    /// Batches whose node said no time of them (a node of a version before times): its window
+    /// went by its own clock for those, which is not exact for a reader behind or catching up.
+    pub fn dedup_untimed(&self) -> u64 {
+        self.seen.as_ref().map_or(0, |s| s.untimed)
+    }
+
+    /// Whether its rebuild stopped at its bound (a cap's worth of events read past its cursor)
+    /// before it read back the window: a later copy of an id it did not reach is not skipped.
+    pub fn dedup_rebuild_stopped(&self) -> bool {
+        self.seen.as_ref().is_some_and(|s| s.stopped)
+    }
+
+    /// The most ids its dedup window holds, if fewer than its nodes keep: set it before the
+    /// first `poll`. `DEDUP_MAX_ENTRIES` by default; past it `dedup_overflowed` counts.
+    pub fn set_dedup_max_entries(&mut self, n: u64) {
+        self.dedup_cap = n;
+    }
+
+    /// Rule `rebuild` (crates/models/src/dedup_read.rs): a consumer that starts past events of
+    /// the window (a committed cursor, a kept one) first indexes their ids without delivering
+    /// them, so that a later copy of one is skipped. It reads back the logs it is past, from
+    /// where each stood a window ago to its cursor; every other log is left out (its position
+    /// past its end). Rule `whole`: it reads a node that holds every log up to the cursor's
+    /// position, and is false with none up (it waits: one lacking a copy it delivered would
+    /// let the other through). At the window's cap it stops, counted in `overflowed`.
+    /// Limitation: whole batches are read back, a request for keys only would cost less
+    async fn rebuild(
+        &mut self,
+        window: std::time::Duration,
+        nodes: &[usize],
+        max_bytes: u32,
+    ) -> bool {
+        let whole = self.read_back(window, nodes, max_bytes).await;
+        if let Some(s) = self.seen.as_mut() {
+            s.hold = u64::MAX;
+        }
+        whole
+    }
+
+    /// `rebuild`'s read back, ids let go by no time past the cursor's meanwhile (`Seen::hold`).
+    async fn read_back(
+        &mut self,
+        window: std::time::Duration,
+        nodes: &[usize],
+        max_bytes: u32,
+    ) -> bool {
+        if self.cursor.is_empty() {
+            return true;
+        }
+        let end = Control::CursorAt {
+            stream: self.stream.clone(),
+            time_ms: u64::MAX,
+        };
+        let mut whole = None;
+        for &n in nodes {
+            let Ok(ControlResp::Cursor { cursor: Some(w) }) = self.client.mc.control(n, &end).await
+            else {
+                continue;
+            };
+            let ends = cursor_from_wire(w, &self.stream);
+            // (a folded entry is a writer's older epochs read to their end: not read back)
+            let named = self.cursor.iter().filter(|&(_, &to)| to != FOLDED);
+            if named
+                .into_iter()
+                .all(|(log, &to)| ends.get(log).is_some_and(|&e| e >= to))
+            {
+                whole = Some(n);
+                break;
+            }
+        }
+        let Some(node) = whole else {
+            return false;
+        };
+        // (from the window before where it stands, in the node's time: when the node took the
+        // first batch past its cursor; none past it, or a node that says no time, now by the
+        // consumer's clock, an earlier change's review)
+        let probe = Control::ReadCursor {
+            stream: self.stream.clone(),
+            cursor: cursor_to_wire(&self.cursor, &self.stream),
+            max_bytes: 1,
+            times: true,
+        };
+        let body = serde_json::to_vec(&probe).expect("a control request encodes");
+        let said = match self.client.mc.call(node, Kind::Control, body.into()).await {
+            Ok(f) if f.kind == Kind::TimedBatches => crate::proto::decode_timed_batches(f.body)
+                .ok()
+                .map(|(t, _)| t.first().copied().filter(|&t| t > 0)),
+            _ => None,
+        };
+        // (no time said, as a batch without one: counted, an earlier change's review)
+        let seen = self.seen.as_mut().unwrap();
+        seen.untimed += said.is_none() as u64;
+        let stands = (said.flatten().or(seen.last)).unwrap_or_else(wall_ms);
+        seen.hold = stands;
+        let from = stands.saturating_sub(window.as_millis() as u64);
+        let at = Control::CursorAt {
+            stream: self.stream.clone(),
+            time_ms: from,
+        };
+        let back = match self.client.mc.control(node, &at).await {
+            Ok(ControlResp::Cursor { cursor: Some(w) }) => cursor_from_wire(w, &self.stream),
+            _ => return false,
+        };
+        // (the consumer's own cursor, a valid one, with the logs it is past in the window set
+        // back: the rest it reads past its position, nothing it indexes, and it stops once the
+        // logs it reads back reach the cursor or it read a cap's worth past it, counted)
+        let mut req = self.cursor.clone();
+        let mut back_to: std::collections::BTreeMap<LogId, u64> = Default::default();
+        for (log, &to) in self.cursor.iter().filter(|&(_, &to)| to != FOLDED) {
+            if let Some(&at) = back.get(log).filter(|&&at| at < to) {
+                req.insert(log.clone(), at);
+                back_to.insert(log.clone(), to);
+            }
+        }
+        let mut past = 0usize;
+        while !back_to.is_empty() {
+            let read = Control::ReadCursor {
+                stream: self.stream.clone(),
+                cursor: cursor_to_wire(&req, &self.stream),
+                max_bytes,
+                times: true,
+            };
+            let body = serde_json::to_vec(&read).expect("a control request encodes");
+            let asked = self.client.mc.call(node, Kind::Control, body.into()).await;
+            // (nothing more, or no batches, before the logs it reads back reach the cursor: the
+            // node does not hold what it said, and the rebuild is not whole)
+            let (times, mut body) = match asked.map(|f| (f.kind, f.body)) {
+                Ok((Kind::TimedBatches, b)) => match crate::proto::decode_timed_batches(b) {
+                    Ok((t, b)) => (Some(t), b),
+                    Err(_) => return false,
+                },
+                Ok((Kind::Batches, b)) => (None, b),
+                _ => return false,
+            };
+            if body.remaining() < 4 {
+                return false;
+            }
+            let seen = self.seen.as_mut().unwrap();
+            let mut nth = 0..;
+            while body.remaining() >= 4 {
+                let nth = nth.next().unwrap_or(0);
+                let len = body.get_u32_le() as usize;
+                if body.remaining() < len {
+                    return false;
+                }
+                let Ok(b) = Batch::parse(body.split_to(len)) else {
+                    return false;
+                };
+                req.insert(b.id.log.clone(), b.end_seq());
+                match back_to.get(&b.id.log) {
+                    None => past += b.count as usize,
+                    Some(&to) => {
+                        let now = seen.at(times.as_deref(), nth);
+                        for (i, key) in b.keys().enumerate() {
+                            if let Some(k) = key.filter(|_| b.id.first_seq + (i as u64) < to) {
+                                seen.index(k, now);
+                            }
+                        }
+                        if b.end_seq() >= to {
+                            back_to.remove(&b.id.log);
+                        }
+                    }
+                }
+                if past >= seen.cap {
+                    seen.stopped = true;
+                    return true;
+                }
+            }
+        }
+        true
+    }
+
     /// Puts back together the events a chunked producer cut (`Producer::set_chunked`): set it
     /// before the first `poll`. `cursor` and `commit` then give a position at the start of an
     /// event, so a consumer that resumes reads the event it was inside from its first chunk.
@@ -1249,38 +1406,15 @@ impl Consumer {
         self.resume = self.cursor.clone();
     }
 
-    /// Reads appendable messages (`Producer::begin`) part by part as they arrive: set it
-    /// before the first `poll`. It includes `set_chunked`, and `poll` yields each stored event
-    /// still tagged (`chunks::WHOLE`, `FIRST`, `MIDDLE`, `LAST` or `ABORT`, then its bytes)
-    /// with the sequence of its message's first part: an event a chunked producer cut reads
-    /// as a message committed. `cursor` and `commit` give the start of the message being
-    /// read, so a consumer that resumes gets its parts again from the first.
-    pub fn set_deltas(&mut self, on: bool) {
-        self.set_chunked(on);
-        self.deltas = on;
-    }
 
-    /// Reads the events an extents producer stored (`Producer::set_extents`): set it before
-    /// the first `poll`. Wherever the consumer starts, it yields whole events: one in the
-    /// middle of an arena first reads the log again from the arena's start (at most
-    /// `Extents::reset_events` events, or `Extents::arena_bytes`), and `cursor` and `commit`
-    /// give the position after the last event yielded, as without this mode. Events whose
-    /// arena's start retention has trimmed are passed over (`passed_over` counts them); a
-    /// damaged event, or one that is not of this mode, is an error of the next `poll`, and
-    /// its log is read on from its next reset. It holds each writer log's arena and last
-    /// event, at most about `extents::READER_BYTES` over the stream's logs.
-    pub fn set_extents(&mut self, on: bool) {
-        self.extents = on.then(Default::default);
-        self.resume = self.cursor.clone();
-    }
 
-    /// Events an extents consumer passed over.
-    pub fn passed_over(&self) -> u64 {
-        self.extents.as_ref().map_or(0, |r| r.passed_over)
-    }
 
     /// The next events (about `max_bytes` of batches), per writer in sequence order; empty when
-    /// caught up. Fails over to the next node on an error.
+    /// caught up. Fails over to the next node on an error. A consumer with a dedup window that
+    /// starts past events (a committed or kept cursor) first reads back its window from a node
+    /// that holds everything its cursor is past; while none does (one is down, or behind, till
+    /// repair), it returns an error saying it "waits", delivering nothing: transient, poll again
+    /// after a moment.
     pub async fn poll(&mut self, max_bytes: u32) -> Result<Vec<Event>> {
         // a batch can hold no event for this reader (dedup dropped them all, or the cursor is
         // past them): read on, so an empty poll still means caught up
@@ -1293,6 +1427,13 @@ impl Consumer {
                 evs => return Ok(evs.unwrap_or_default()),
             }
         }
+    }
+
+    /// An event this poll's reads refused (one it cannot decode or put together), said by
+    /// the next poll: for a reader that hands its events on with its position (the HTTP
+    /// door), and must say the refusal instead of a position past it.
+    pub fn take_refused(&mut self) -> Option<anyhow::Error> {
+        self.refused.take()
     }
 
     /// One read: None when no node had a batch past the cursor.
@@ -1317,18 +1458,12 @@ impl Consumer {
         }
         // a cursor still over what a node reads from is not sent, as every node would refuse
         // it: the poll gets nothing, and the next folds again, a `FOLD_RETRY` on, till
-        // retention took enough of it on every node (spec/cursor/CursorBound.tla, Hold).
+        // retention took enough of it on every node (the CursorBound model in crates/models/src/cursor.rs, Hold).
         // While more writer logs than that are live, or a node down holds the fold up, the
         // reader reads nothing (spec/README.md, Not verified)
         if self.cursor.len() > crate::proto::MAX_CURSOR_LOGS {
             return Ok(None);
         }
-        let req = Control::ReadCursor {
-            stream: self.stream.clone(),
-            cursor: cursor_to_wire(&self.cursor, &self.stream),
-            max_bytes,
-        };
-        let body = Bytes::from(serde_json::to_vec(&req)?);
         let mc = self.client.mc.clone();
         // (until when they are good for: no later than that)
         let now = crate::clock::now();
@@ -1336,21 +1471,66 @@ impl Consumer {
         let nodes = match self.nodes.take().filter(good) {
             Some(nodes) => nodes,
             None => {
-                let its = mc.nodes_of(&self.stream, self.node).await;
-                let its = readers(its, mc.node_count(), self.node);
+                let its = mc.nodes_and_dedup(&self.stream, self.node).await;
+                if let Ok((_, Some((window_ms, cap)))) = &its {
+                    let cap = (*cap).min(self.dedup_cap);
+                    self.seen.get_or_insert_with(|| Seen::new(*window_ms, cap));
+                }
+                let its = readers(its.map(|i| i.0), mc.node_count(), self.node);
                 (its, now + NODES_AGE)
             }
         };
-        let (mut last, mut answered) = (None, false);
+        // (before its first delivery: what its cursor is past, indexed, rule `rebuild`)
+        if let Some(window) = self
+            .seen
+            .as_ref()
+            .map(|s| s.window)
+            .filter(|_| !self.rebuilt)
+        {
+            // (not caught up: it waits for a node that holds what its cursor covers)
+            if !self.rebuild(window, &nodes.0, max_bytes).await {
+                self.nodes = Some(nodes);
+                anyhow::bail!(
+                    "a read of {} waits for a node that holds what its cursor is past, to read \
+                     back its dedup window",
+                    self.stream
+                );
+            }
+            self.rebuilt = true;
+        }
+        // (a consumer with a window asks when the nodes took each batch: its window's time)
+        let req = Control::ReadCursor {
+            stream: self.stream.clone(),
+            cursor: cursor_to_wire(&self.cursor, &self.stream),
+            max_bytes,
+            times: self.seen.is_some(),
+        };
+        let body = Bytes::from(serde_json::to_vec(&req)?);
+        let (mut last, mut answered) = (None, 0);
         // a node with nothing past the cursor may be behind (an acked batch is on 2 of 3): caught
-        // up only when none of the stream's nodes has more. ponytail: an empty poll asks each of
-        // them; ask the merged end (`Client::end`) first if tailing readers' empty polls cost
-        // too much
+        // up only when none of the stream's nodes has more, and enough of them said so that one
+        // holds a copy of every acked batch, as `end` counts them (`EndCoversAcked`: any
+        // n - copies + 1). Limitation: an empty poll asks each of them; ask the merged end
+        // (`Client::end`) first if tailing readers' empty polls cost too much
+        let n = nodes.0.len();
+        let need = n - n.min(2) + 1; // the producers' copies: n.min(2)
         for &node in &nodes.0 {
             match mc.call(node, Kind::Control, body.clone()).await {
-                Ok(f) if f.kind == Kind::Batches => {
-                    answered = true;
-                    if let Some(evs) = self.take(f.body)? {
+                Ok(f) if matches!(f.kind, Kind::Batches | Kind::TimedBatches) => {
+                    // (an answer whose times do not read: the next node, as one that does not
+                    // answer, an earlier change's review)
+                    let (times, body) = match f.kind {
+                        Kind::TimedBatches => match crate::proto::decode_timed_batches(f.body) {
+                            Ok((t, b)) => (Some(t), b),
+                            Err(e) => {
+                                last = Some(e);
+                                continue;
+                            }
+                        },
+                        _ => (None, f.body),
+                    };
+                    answered += 1;
+                    if let Some(evs) = self.take(body, times.as_deref())? {
                         self.node = node;
                         self.nodes = Some(nodes);
                         return Ok(Some(evs));
@@ -1362,53 +1542,48 @@ impl Consumer {
         }
         // (a node that did not answer may be one the stream has left: asked for again)
         self.nodes = last.is_none().then_some(nodes);
-        if answered {
+        if answered >= need {
             return Ok(None);
         }
-        Err(last.unwrap()).context("no node answered")
+        Err(last.unwrap_or_else(|| anyhow::anyhow!("no nodes"))).with_context(|| {
+            format!(
+                "a read of {} needs {need} nodes, {answered} answered",
+                self.stream
+            )
+        })
     }
 
-    fn take(&mut self, mut body: Bytes) -> Result<Option<Vec<Event>>> {
+    /// The events of a read's batches; `times`: when the node took each (`TimedBatches`).
+    fn take(&mut self, mut body: Bytes, times: Option<&[u64]>) -> Result<Option<Vec<Event>>> {
         if body.remaining() < 4 {
             return Ok(None);
         }
         let mut out = vec![];
         // writer logs an extents reader goes back in: the rest of this read is not theirs
-        let mut rewound = std::collections::HashSet::new();
-        let mut room = POLL_REBUILT_BYTES;
+        let mut nth = 0..;
         while body.remaining() >= 4 {
             let len = body.get_u32_le() as usize;
             anyhow::ensure!(body.remaining() >= len, "truncated batches");
             let b = Batch::parse(body.split_to(len))?;
-            if rewound.contains(&b.id.log) {
-                continue;
-            }
+            let nth = nth.next().unwrap_or(0);
             let from = self.cursor.get(&b.id.log).copied().unwrap_or(0);
             let events = b.try_events()?.into_iter().filter(|e| e.seq >= from);
             self.cursor.insert(b.id.log.clone(), b.end_seq());
-            if let Some(readers) = self.extents.as_mut() {
-                let back = readers.batch(&b.id.log, events, &mut out, &mut room);
-                if let Some(to) = back {
-                    self.cursor.insert(b.id.log.clone(), to);
-                    rewound.insert(b.id.log.clone());
+            // (an owner's log holds its events raw, whoever wrote it: never an extents log)
+            let owned = b.id.log.writer == crate::proto::OWNER;
+            let Some(logs) = self.chunked.as_mut().filter(|_| !owned) else {
+                // (an extents reader's position is `resume`)
+                self.resume.insert(b.id.log.clone(), b.end_seq());
+                match self.seen.as_mut() {
+                    // (each event's key is the batch's at its place)
+                    Some(seen) => {
+                        let keys: Vec<Option<&[u8]>> = b.keys().collect();
+                        let now = seen.at(times, nth);
+                        let key = |e: &Event| keys[(e.seq - b.id.first_seq) as usize];
+                        out.extend(events.filter(|e| key(e).is_none_or(|k| seen.admit(k, now))));
+                    }
+                    None => out.extend(events),
                 }
-                // (a reader that goes back for an arena resumes where it did before)
-                if back.is_none() || room == 0 {
-                    let at = readers.resume(&b.id.log).unwrap_or(b.end_seq());
-                    // (a consumer that starts past a batch's last event reads none of it)
-                    let resume = self.resume.entry(b.id.log.clone()).or_insert(0);
-                    *resume = at.max(*resume);
-                }
-                self.refused = self.refused.take().or(readers.take_error());
-                if room == 0 {
-                    // rebuilt enough: the batches after this one were not looked at, and the
-                    // next poll reads them
-                    break;
-                }
-                continue;
-            }
-            let Some(logs) = self.chunked.as_mut() else {
-                out.extend(events);
                 continue;
             };
             let deltas = self.deltas;
@@ -1433,7 +1608,8 @@ impl Consumer {
 
     /// Where the consumer is: a position valid on every node.
     pub fn cursor(&self) -> &Cursor {
-        match self.chunked.is_some() || self.extents.is_some() {
+        let extents = false;
+        match self.chunked.is_some() || extents {
             true => &self.resume,
             false => &self.cursor,
         }
@@ -1495,9 +1671,11 @@ mod props {
                 let mut buf = bytes::BytesMut::new();
                 while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
                     let out = match f.kind {
-                        Kind::Hello => {
-                            Frame::new(Kind::Ack, f.req_id, 3u32.to_le_bytes().to_vec().into())
-                        }
+                        Kind::Hello => Frame::new(
+                            Kind::Ack,
+                            f.req_id,
+                            crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
+                        ),
                         _ => {
                             let ch: SubscribeMany = serde_json::from_slice(&f.body).unwrap();
                             let done = FeedChanged {
@@ -1569,7 +1747,7 @@ mod props {
                                 Kind::Hello => Frame::new(
                                     Kind::Ack,
                                     f.req_id,
-                                    3u32.to_le_bytes().to_vec().into(),
+                                    crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
                                 ),
                                 _ => match serde_json::from_slice(&f.body).unwrap() {
                                     Control::Floor { .. } if node == 0 => {
@@ -1600,7 +1778,7 @@ mod props {
     }
 
     /// Why: a delete applied twice deletes a writer that started in between, so the SDK sends
-    /// it to one node at most (precog#206). When that node does not answer, the stream's floor
+    /// it to one node at most. When that node does not answer, the stream's floor
     /// asked of another says whether it took effect: risen since before the delete was sent,
     /// the delete's answer; not risen, the outcome is unknown and the error says what to ask.
     #[tokio::test]
@@ -1650,7 +1828,7 @@ mod props {
         assert_eq!(p.flying, [3].into());
     }
 
-    /// Why (#417): a cursor reads a writer log only as far as it goes on without a gap. A batch
+    /// Why: a cursor reads a writer log only as far as it goes on without a gap. A batch
     /// whose outcome is unknown is sent again as it was, before anything newer (it may be
     /// stored: the same bytes are a duplicate, never a second copy); one refused is stored
     /// nowhere, and the producer goes on in a new epoch of its writer from sequence 0, so no
@@ -1698,14 +1876,6 @@ mod props {
         let refused = Err(mesh::Refused(ack).into());
         assert!(p.acked((vec![], Bytes::new(), refused)).is_err());
         assert_eq!(p.log.epoch, u64::MAX / 2 + 1);
-        let mut x = client.producer("s", "x");
-        x.set_extents(Some(Default::default()));
-        let down = Err(anyhow::anyhow!("down"));
-        assert!(x.acked((vec![], Bytes::new(), down)).is_err());
-        assert!(
-            x.failed.is_some() && x.unsent.is_empty(),
-            "an extents producer stops"
-        );
     }
 
     /// Why: a producer whose nodes do not say where its stream is (here, none answers)
@@ -1725,6 +1895,39 @@ mod props {
             e.contains("outcome unknown") && !e.contains("after 1 attempts"),
             "{e}"
         );
+    }
+
+    /// Why: a producer's batches go with the block it is set to (zstd by default: PCZ3, lz4:
+    /// PCZ2, none), and read back as sent: a producer set to zstd that wrote lz4 would store 1.5 times the
+    /// bytes it was asked to save.
+    #[tokio::test]
+    async fn a_producer_compresses_its_batches_as_it_is_set_to() {
+        let mut client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+        (client.set_append_deadline(std::time::Duration::from_millis(50))).unwrap();
+        // (zstd unless set otherwise)
+        let mut p = client.producer("s", "w");
+        p.send(1, b"", b"x");
+        assert!(p.sync().await.is_err());
+        assert_eq!(&p.unsent[0].1[..4], proto::BATCH_MAGIC_ZSTD);
+        for (codec, magic) in [
+            (None, proto::BATCH_MAGIC),
+            (Some(BatchCodec::Lz4), proto::BATCH_MAGIC_Z),
+            (Some(BatchCodec::Zstd), proto::BATCH_MAGIC_ZSTD),
+        ] {
+            let mut p = client.producer("s", "w");
+            match codec {
+                None => p.set_compression(false),
+                Some(c) => p.set_batch_codec(c),
+            }
+            p.send(1, b"", &[7; 300]);
+            p.send(2, b"k", b"x");
+            // (no node answers: the batch waits in `unsent` as it was encoded)
+            assert!(p.sync().await.is_err());
+            let b = Batch::parse(p.unsent[0].1.clone()).unwrap();
+            assert_eq!(&b.bytes[..4], magic, "{codec:?}");
+            let evs: Vec<_> = b.events().map(|e| (e.event_time_us, e.payload)).collect();
+            assert_eq!(evs, [(1, Bytes::from(vec![7; 300])), (2, Bytes::from("x"))]);
+        }
     }
 
     /// Why: a takeover's epoch (`Client::own`) is the clock's when it is asked for, as a
@@ -1753,7 +1956,7 @@ mod props {
                             Kind::Hello => Frame::new(
                                 Kind::Hello,
                                 f.req_id,
-                                3u32.to_le_bytes().to_vec().into(),
+                                crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
                             ),
                             _ => match serde_json::from_slice::<Control>(&f.body).unwrap() {
                                 Control::Nodes { .. } => {
@@ -1762,12 +1965,18 @@ mod props {
                                         domain: String::new(),
                                         addr: String::new(),
                                     };
-                                    json(ControlResp::Nodes { nodes: vec![m] })
+                                    json(ControlResp::Nodes {
+                                        nodes: vec![m],
+                                        dedup: None,
+                                    })
                                 }
                                 Control::Promise { epoch, .. } => {
                                     p.lock().push(epoch);
                                     // (no copy: the takeover is refused, its promise is read)
-                                    json(ControlResp::Nodes { nodes: vec![] })
+                                    json(ControlResp::Nodes {
+                                        nodes: vec![],
+                                        dedup: None,
+                                    })
                                 }
                                 other => panic!("{other:?}"),
                             },
@@ -1815,7 +2024,7 @@ mod props {
                             Kind::Hello => Frame::new(
                                 Kind::Hello,
                                 f.req_id,
-                                3u32.to_le_bytes().to_vec().into(),
+                                crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
                             ),
                             Kind::Control => {
                                 a.fetch_add(1, Ordering::SeqCst);
@@ -1824,7 +2033,10 @@ mod props {
                                     domain: String::new(),
                                     addr: String::new(),
                                 };
-                                let r = ControlResp::Nodes { nodes: vec![m] };
+                                let r = ControlResp::Nodes {
+                                    nodes: vec![m],
+                                    dedup: None,
+                                };
                                 let body = serde_json::to_vec(&r).unwrap();
                                 Frame::new(Kind::ControlResp, f.req_id, body.into())
                             }
@@ -1893,7 +2105,7 @@ mod props {
                             Kind::Hello => Frame::new(
                                 Kind::Hello,
                                 f.req_id,
-                                3u32.to_le_bytes().to_vec().into(),
+                                crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
                             ),
                             // (the copies asked are read; the append is never answered)
                             Kind::Append => {
@@ -1908,7 +2120,8 @@ mod props {
                                     addr: addr.into(),
                                 };
                                 let nodes = vec![member(0, ""), member(1, "tcp://127.0.0.1:1")];
-                                let body = serde_json::to_vec(&ControlResp::Nodes { nodes });
+                                let body =
+                                    serde_json::to_vec(&ControlResp::Nodes { nodes, dedup: None });
                                 Frame::new(Kind::ControlResp, f.req_id, body.unwrap().into())
                             }
                         };
@@ -1935,117 +2148,36 @@ mod props {
         );
     }
 
-    /// What a consumer in `mode` yields of what `p` buffered, read as one batch of its log.
-    fn read_back(p: &Producer, mode: fn(&mut Consumer)) -> (Vec<Event>, Option<u64>) {
-        let evs: Vec<(u64, &[u8], &[u8])> = (p.events.iter())
-            .map(|(t, k, v)| (*t, &k[..], &v[..]))
-            .collect();
-        let b = Batch::encode_keyed(&p.log, p.next_seq, &evs).unwrap();
+
+    /// Why: an owned stream holds its events raw, whoever wrote it (the SDK's `Owner`, the
+    /// HTTP door's), so a consumer reads an owner's log raw whatever it reads other logs as:
+    /// an extents reader (the HTTP door's) or a chunked one would refuse every owner event,
+    /// or hand back its bytes cut. Its position goes past what it read.
+    #[test]
+    fn a_consumer_reads_an_owner_s_log_raw_whatever_it_reads_other_logs_as() {
+        let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+        let log = LogId {
+            stream: "s".into(),
+            writer: crate::proto::OWNER.into(),
+            epoch: 7,
+        };
+        let b = Batch::encode(&log, 3, &[(1, b"raw"), (2, b"\x01also raw")]).unwrap();
         let mut body = (b.len() as u32).to_le_bytes().to_vec();
         body.extend_from_slice(&b);
-        let mut c = p.client.consumer_at("s", Default::default());
-        mode(&mut c);
-        let got = c.take(body.into()).unwrap().unwrap();
-        assert!(c.refused.is_none());
-        (got, c.cursor().get(&p.log).copied())
-    }
-
-    /// Why: an appendable message is what a producer of an LLM's answer sends as it is
-    /// written: a reader of whole events gets it once, whole, at its commit, and nothing of
-    /// one aborted; a reader of deltas gets each part as it was appended (a part over a chunk
-    /// cut, and put back), with its message's sequence and how it ended.
-    #[test]
-    fn an_appendable_message_reads_back_whole_or_as_its_deltas() {
-        let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
-        let mut p = client.producer("s", "w");
-        p.set_chunked(true);
-        let big = vec![7u8; CHUNK_BYTES + 3];
-        p.begin(1, b"Hel");
-        p.append(2, b"lo, ");
-        p.append(3, &big);
-        p.commit(4, b"world");
-        p.send(5, &[], b"an event");
-        p.begin(6, b"never mind");
-        p.abort(7);
-        let start = p.position().1;
-        p.begin(8, b"still writing");
-        assert!(p.refused.is_none());
-        let (whole, at) = read_back(&p, |c| c.set_chunked(true));
-        assert_eq!(
-            at,
-            Some(start),
-            "a resumed reader starts at the open message"
-        );
-        let payloads: Vec<Vec<u8>> = whole.iter().map(|e| e.payload.to_vec()).collect();
-        let message = [&b"Hello, "[..], &big, b"world"].concat();
-        assert_eq!(payloads, [message.clone(), b"an event".to_vec()]);
-        assert_eq!((whole[0].seq, whole[0].event_time_us), (0, 1));
-        let (mut deltas, at) = read_back(&p, |c| c.set_deltas(true));
-        assert_eq!(at, Some(start));
-        assert_eq!(
-            deltas.pop().map(|e| (e.seq, e.payload.to_vec())),
-            Some((start, b"\x01still writing".to_vec()))
-        );
-        let (mut shown, mut ends) = (std::collections::BTreeMap::<u64, Vec<u8>>::new(), vec![]);
-        for e in &deltas {
-            shown
-                .entry(e.seq)
-                .or_default()
-                .extend_from_slice(&e.payload[1..]);
-            if e.payload[0] != chunks::FIRST && e.payload[0] != chunks::MIDDLE {
-                ends.push((e.seq, e.payload[0]));
-            }
-        }
-        let seqs: Vec<u64> = shown.keys().copied().collect();
-        assert_eq!(shown[&0], message);
-        assert_eq!(&shown[&seqs[1]], b"an event");
-        assert_eq!(&shown[&seqs[2]], b"never mind");
-        let ended = [
-            (0, chunks::LAST),
-            (seqs[1], chunks::WHOLE),
-            (seqs[2], chunks::ABORT),
-        ];
-        assert_eq!(ends, ended);
-    }
-
-    /// Why: one message is open at a time in a writer log, and nothing else goes while it is
-    /// (an event between its parts would end it for every reader); a part with no message
-    /// open, or on a producer whose streams are not chunked or are extents, would be read as
-    /// something it is not. Each is refused, and the next `flush` says so.
-    #[tokio::test]
-    async fn a_part_out_of_place_is_refused_and_nothing_of_it_is_sent() {
-        let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
-        let fresh = |chunked: bool| {
-            let mut p = client.producer("s", "w");
-            p.set_chunked(chunked);
-            p
-        };
-        type Misuse = (&'static str, fn(&mut Producer));
-        let misuse: [Misuse; 8] = [
-            ("not chunked", |p| p.set_chunked(false)),
-            ("extents", |p| p.set_extents(Some(Default::default()))),
-            ("append, none open", |p| p.append(0, b"x")),
-            ("commit, none open", |p| p.commit(0, b"x")),
-            ("abort, none open", |p| p.abort(0)),
-            ("begin twice", |p| p.begin(0, b"x")),
-            ("send while open", |p| p.send(0, &[], b"x")),
-            ("put while open", |p| p.put(0, b"k", b"x")),
-        ];
-        for (i, (what, before)) in misuse.into_iter().enumerate() {
-            let mut p = fresh(true);
-            if i >= 5 {
-                p.begin(0, b"open");
-            }
-            let held = p.events.len();
-            before(&mut p);
-            if i < 2 {
-                p.begin(0, b"x");
-            }
-            assert_eq!(p.events.len(), held, "{what}: nothing more buffered");
-            let e = p.flush().await.expect_err(what).to_string();
-            assert!(e.contains("was not sent"), "{what}: {e}");
+        let mut modes: Vec<fn(&mut Consumer)> = vec![];
+        modes.push(|c| c.set_chunked(true));
+        for mode in modes {
+            let mut c = client.consumer_at("s", Default::default());
+            mode(&mut c);
+            let got = c.take(body.clone().into(), None).unwrap().unwrap();
+            assert!(c.refused.is_none(), "{:?}", c.refused);
+            let got: Vec<_> = got.iter().map(|e| (e.seq, &e.payload[..])).collect();
+            assert_eq!(got, [(3, &b"raw"[..]), (4, b"\x01also raw")]);
+            assert_eq!(c.cursor().get(&log), Some(&5));
         }
     }
+
+
 
     fn log(w: u8, epoch: u64) -> LogId {
         LogId {
@@ -2098,7 +2230,7 @@ mod props {
                             Kind::Hello => Frame::new(
                                 Kind::Hello,
                                 f.req_id,
-                                3u32.to_le_bytes().to_vec().into(),
+                                crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
                             ),
                             _ => match serde_json::from_slice::<Control>(&f.body).unwrap() {
                                 Control::Nodes { .. } => {
@@ -2107,7 +2239,10 @@ mod props {
                                         domain: String::new(),
                                         addr: String::new(),
                                     };
-                                    json(ControlResp::Nodes { nodes: vec![m] })
+                                    json(ControlResp::Nodes {
+                                        nodes: vec![m],
+                                        dedup: None,
+                                    })
                                 }
                                 Control::Ends { .. } => {
                                     e.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2155,7 +2290,7 @@ mod props {
     /// Why: `poll` forgets what retention took before it reads (`poll_batches`): a round of
     /// `Ends` per node and one more (`Client::rounds`), and no more, then the read, with a
     /// cursor that names none of it, and its events. A reader that forgot nothing was stuck
-    /// at the cap (precog#234); one that asked rounds for ever never read.
+    /// at the cap; one that asked rounds for ever never read.
     #[tokio::test]
     async fn a_poll_forgets_what_retention_took_by_a_round_per_node_and_one_then_reads() {
         let n = FOLD_AT;
@@ -2197,7 +2332,7 @@ mod props {
     /// and a reader's cursor stays over that while retention has not taken enough of them on
     /// every node (more writers live than the cap, a node behind or down: the cursor-writers
     /// scenario's "a cursor names at most 4096 writer logs: 4160"). Such a read is never sent
-    /// (spec/cursor/CursorBound.tla, Hold): the poll gets nothing till a fold takes it under.
+    /// (the CursorBound model in crates/models/src/cursor.rs, Hold): the poll gets nothing till a fold takes it under.
     #[tokio::test]
     async fn a_cursor_over_the_cap_is_held_not_sent() {
         let max = crate::proto::MAX_CURSOR_LOGS;
@@ -2233,9 +2368,9 @@ mod props {
     }
 
     /// Why: a writer that never comes back (a pod renamed on every rollout) is never fenced,
-    /// so its log stayed named for good and the cursor passed the cap (precog#234). Once
+    /// so its log stayed named for good and the cursor passed the cap. Once
     /// retention took all of it on every node, by a round of answers per node and one more in
-    /// a row (spec/cursor/CursorBound.tla, Forget), it is dropped; a node that never held it
+    /// a row (the CursorBound model in crates/models/src/cursor.rs, Forget), it is dropped; a node that never held it
     /// (a node down while the writer wrote) holds nothing of it, and is no reason to keep it.
     /// On one node's word, or fewer rounds, or a batch still held, it is not.
     #[test]
@@ -2340,14 +2475,14 @@ mod props {
     }
 
     proptest! {
-        /// Why: a fold drops what a cursor says of a writer's older epochs (spec/cursor/
-        /// CursorBound.tla, Fold), so it must change where the cursor reads a log only to
+        /// Why: a fold drops what a cursor says of a writer's older epochs (the
+        /// CursorBound model, Fold), so it must change where the cursor reads a log only to
         /// "nowhere", and only for an epoch below the one every node fences below (one node's
         /// word, and the others take the older epoch's batch), that the cursor stood at the end
         /// of on every node (one node's end, and an acknowledged batch on the others is passed
         /// over). And it must fold what it may: of a writer it folded, nothing it names under
         /// its mark is at its end, and the old mark is gone. A log retention took to its end
-        /// on every node is at its end (TrimDone): named, it would never move (precog#131).
+        /// on every node is at its end (TrimDone): named, it would never move.
         #[test]
         fn a_fold_reads_on_from_where_the_cursor_stood_but_epochs_read_to_their_end_everywhere(
             named in prop::collection::btree_map((0u8..2, 1u64..7), prop_oneof![0u64..4, Just(FOLDED)], 0..8),
@@ -2479,104 +2614,292 @@ mod props {
     }
 }
 
-/// The SDK's `Standby` against a node that keeps a dedup index, as the node does
-/// (crates/models/src/ab_dedup.rs): rules Keep, Retry and FillSettles at the client.
 #[cfg(test)]
-mod model_standby {
+mod props_seen {
     use super::*;
-    use crate::proto::{Ack, AckStatus, Frame, Member};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use proptest::prelude::*;
 
-    /// What the fake node saw: the shadows it answered, and each append's batch and copies.
-    #[derive(Default)]
-    struct Seen {
-        shadows: usize,
-        appends: Vec<Bytes>,
-        copies: Vec<u8>,
+    proptest! {
+        /// Why: a consumer skips a later copy of an id by this window: it lets an id
+        /// through once while it holds it, again once the window is past, and at its cap the
+        /// oldest quarter goes first. Against a reference that keeps the ids in order.
+        #[test]
+        fn the_window_lets_an_id_through_once_while_it_holds_it(
+            // (a step of `None`: exactly the window, where an id is let through again)
+            ops in proptest::collection::vec((0u8..6, proptest::option::of(0u64..1500)), 1..80),
+            window_ms in 1u64..2000,
+            cap in 1u64..8,
+        ) {
+            let mut seen = Seen::new(window_ms, cap);
+            let mut t = 0u64;
+            let mut kept: Vec<(u8, u64)> = vec![];
+            let (mut skipped, mut overflowed) = (0, 0);
+            for (k, dt) in ops {
+                t += dt.unwrap_or(window_ms);
+                kept.retain(|&(_, at)| t - at < window_ms);
+                let fresh = !kept.iter().any(|&(x, _)| x == k);
+                if fresh {
+                    kept.push((k, t));
+                    if kept.len() as u64 > cap {
+                        let n = (kept.len() / 4).max(1);
+                        kept.drain(..n);
+                        overflowed += n as u64;
+                    }
+                } else {
+                    skipped += 1;
+                }
+                prop_assert_eq!(seen.admit(&[k], t), fresh);
+            }
+            prop_assert_eq!((seen.skipped, seen.overflowed), (skipped, overflowed));
+        }
+    }
+}
+
+#[cfg(test)]
+mod model_rebuild {
+    use super::*;
+    use crate::proto::{Frame, Member};
+    use tokio::io::AsyncWriteExt;
+
+    /// What the scripted node answers a read of the stream (`ReadCursor`).
+    #[derive(Clone, Copy)]
+    enum Read {
+        /// the batches past the cursor, a copy of "x" by "a" at 0 and one by "b" at 0
+        Batches,
+        /// a length past the answer's end
+        Truncated,
+        /// bytes that are no batch
+        Garbage,
+        /// the connection closed, no answer
+        Gone,
+        /// nothing to the read back (a's copy set back), though the node said it holds it;
+        /// the later copies to a read past it
+        Empty,
+        /// as `Batches`, but its log's end says it lacks "a"'s copy (not yet repaired)
+        Lacks,
+        /// as `Batches`, but "a"'s copy is older than the window (it began past it)
+        Old,
+        /// "a"'s batch at 1 holds x and then z, the cursor between them (at 2): `resumed_at(2)`
+        Straddles,
+        /// as `Batches`, by a node that says when it took each (`TIMED_AT`, 1 s apart): a's
+        /// copy two hours ago, so a cursor past it lags by more than the window
+        Timed,
+        /// an answer with times that says five and holds none
+        TimedTorn,
+        /// as `Timed`, but each batch's time 0: none known (a pack's)
+        TimedZero,
+        /// a read answered by a kind that is no read's
+        Unexpected,
     }
 
-    /// A node of protocol 3 holding `stored` ids of stream "s": it answers a shadow with the
-    /// hashes it holds no copy of, stores an append's keys, and acknowledges it, or answers
-    /// `Unknown` (fewer copies than asked) while `refuse` is set.
-    async fn node(
-        stored: &[&[u8]],
-        refuse: Arc<AtomicBool>,
-    ) -> (String, Arc<parking_lot::Mutex<Seen>>) {
-        node_saying(stored, refuse, true).await
+    /// When the timed node took "a"'s copy (ms), "b"'s a second later, "c"'s y a second after.
+    fn timed_at(w: &str) -> u64 {
+        let t0 = crate::clock::system_now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            - 7_200_000;
+        t0 + match w {
+            "a" => 0,
+            "b" => 1_000,
+            _ => 2_000,
+        }
     }
 
-    /// `node`, naming itself as the stream's node or (`placed` false) none, as a cluster does
-    /// before it knows the stream's members.
-    async fn node_saying(
-        stored: &[&[u8]],
-        refuse: Arc<AtomicBool>,
-        placed: bool,
-    ) -> (String, Arc<parking_lot::Mutex<Seen>>) {
-        use tokio::io::AsyncWriteExt;
+    fn keyed(writer: &str, key: &[u8]) -> Bytes {
+        let log = LogId {
+            stream: "s".into(),
+            writer: writer.into(),
+            epoch: 1,
+        };
+        Batch::encode_keyed(&log, 0, &[(1, key, b"p")]).unwrap()
+    }
+
+    /// "a"'s batch at 1: x, then z.
+    fn straddling() -> Bytes {
+        let log = LogId {
+            stream: "s".into(),
+            writer: "a".into(),
+            epoch: 1,
+        };
+        Batch::encode_keyed(&log, 1, &[(1, b"x", b"p"), (1, b"z", b"p")]).unwrap()
+    }
+
+    /// One node holding "a"'s copy of x then "b"'s (both at seq 0) and "c"'s y: its dedup window
+    /// is (60 s, `cap`); a read past the start answers as `read` says, a read of a cursor past
+    /// "a" and "b" answers nothing. `back`: whether it says where the window began.
+    async fn node(cap: u64, read: Read, back: bool) -> String {
+        node_also(cap, read, back, None).await
+    }
+
+    /// `node`, whose list of the stream's nodes has `also` after it.
+    async fn node_also(cap: u64, read: Read, back: bool, also: Option<String>) -> String {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("tcp://{}", l.local_addr().unwrap());
-        let index: std::collections::HashSet<u64> = (stored.iter())
-            .map(|id| proto::dedup_digest("s", &dedup_key(id)))
-            .collect();
-        let index = Arc::new(parking_lot::Mutex::new(index));
-        let seen = Arc::new(parking_lot::Mutex::new(Seen::default()));
-        let s = seen.clone();
         tokio::spawn(async move {
             while let Ok((mut c, _)) = l.accept().await {
-                let (index, s, refuse) = (index.clone(), s.clone(), refuse.clone());
+                let also = also.clone();
                 tokio::spawn(async move {
                     let mut buf = bytes::BytesMut::new();
                     while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                        let json = |r: ControlResp| {
+                            let body = serde_json::to_vec(&r).unwrap();
+                            Frame::new(Kind::ControlResp, f.req_id, body.into())
+                        };
+                        let batches = |bs: &[Bytes]| {
+                            let mut out = vec![];
+                            for b in bs {
+                                out.extend((b.len() as u32).to_le_bytes());
+                                out.extend_from_slice(b);
+                            }
+                            Frame::new(Kind::Batches, f.req_id, out.into())
+                        };
                         let out = match f.kind {
-                            Kind::Hello => {
-                                Frame::new(Kind::Ack, f.req_id, 3u32.to_le_bytes().to_vec().into())
-                            }
-                            Kind::Control => {
-                                let m = Member {
-                                    id: 0,
-                                    domain: String::new(),
-                                    addr: String::new(),
-                                };
-                                let nodes = if placed { vec![m] } else { vec![] };
-                                let r = ControlResp::Nodes { nodes };
-                                Frame::new(
-                                    Kind::ControlResp,
-                                    f.req_id,
-                                    serde_json::to_vec(&r).unwrap().into(),
-                                )
-                            }
-                            Kind::Shadow => {
-                                s.lock().shadows += 1;
-                                let (_, hs) = proto::decode_shadow(&f.body).unwrap();
-                                let want: Vec<u64> = (hs.into_iter())
-                                    .filter(|h| !index.lock().contains(h))
-                                    .collect();
-                                Frame::new(Kind::Want, f.req_id, proto::encode_want(&want))
-                            }
-                            _ => {
-                                let (copies, batch) = proto::decode_append(f.body.clone()).unwrap();
-                                s.lock().appends.push(batch.clone());
-                                s.lock().copies.push(copies);
-                                let b = Batch::parse(batch.clone()).unwrap();
-                                let refused = refuse.load(Ordering::SeqCst);
-                                if !refused {
-                                    for k in b.keys().flatten() {
-                                        index.lock().insert(proto::dedup_digest("s", k));
+                            Kind::Hello => Frame::new(
+                                Kind::Hello,
+                                f.req_id,
+                                crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
+                            ),
+                            _ => match serde_json::from_slice::<Control>(&f.body).unwrap() {
+                                Control::Nodes { .. } => {
+                                    let m = |id, addr: &str| Member {
+                                        id,
+                                        domain: String::new(),
+                                        addr: addr.into(),
+                                    };
+                                    let others = also.iter().map(|a| m(1, a));
+                                    json(ControlResp::Nodes {
+                                        nodes: std::iter::once(m(0, "")).chain(others).collect(),
+                                        dedup: Some((60_000, cap)),
+                                    })
+                                }
+                                Control::CursorAt { time_ms, .. } => {
+                                    let at = |w: &str, s| (w.to_string(), 1, s);
+                                    match (time_ms == u64::MAX, back) {
+                                        (true, _) if matches!(read, Read::Lacks) => {
+                                            json(ControlResp::Cursor {
+                                                cursor: Some(vec![at("b", 1), at("c", 1)]),
+                                            })
+                                        }
+                                        (true, _) if matches!(read, Read::Straddles) => {
+                                            json(ControlResp::Cursor {
+                                                cursor: Some(vec![
+                                                    at("a", 3),
+                                                    at("b", 1),
+                                                    at("c", 1),
+                                                ]),
+                                            })
+                                        }
+                                        (true, _) => json(ControlResp::Cursor {
+                                            cursor: Some(vec![at("a", 1), at("b", 1), at("c", 1)]),
+                                        }),
+                                        (false, true) if matches!(read, Read::Timed) => {
+                                            let by =
+                                                |w: &str| at(w, (timed_at(w) < time_ms) as u64);
+                                            json(ControlResp::Cursor {
+                                                cursor: Some(vec![by("a"), by("b"), by("c")]),
+                                            })
+                                        }
+                                        // (a window from the epoch: a time of 0 gone by)
+                                        (false, _) if time_ms == 0 => panic!("a window from 0"),
+                                        (false, true) if matches!(read, Read::Old) => {
+                                            json(ControlResp::Cursor {
+                                                cursor: Some(vec![
+                                                    at("a", 1),
+                                                    at("b", 0),
+                                                    at("c", 0),
+                                                ]),
+                                            })
+                                        }
+                                        (false, true) => json(ControlResp::Cursor {
+                                            cursor: Some(vec![at("a", 0), at("b", 0), at("c", 0)]),
+                                        }),
+                                        (false, false) => {
+                                            json(ControlResp::Cursor { cursor: None })
+                                        }
                                     }
                                 }
-                                let status = if refused {
-                                    AckStatus::Unknown
-                                } else {
-                                    AckStatus::Ok
-                                };
-                                let ack = Ack {
-                                    status,
-                                    copies: 2,
-                                    nodes: 1,
-                                    crc: proto::batch_crc(&batch),
-                                };
-                                Frame::new(Kind::Ack, f.req_id, ack.encode())
-                            }
+                                Control::ReadCursor { cursor, times, .. } => {
+                                    let stamp = |w: &str| match read {
+                                        Read::TimedZero => 0,
+                                        _ => timed_at(w),
+                                    };
+                                    // (asked for times, a timed node says each batch's)
+                                    let timed = |bs: &[Bytes]| {
+                                        let mut out = vec![];
+                                        let mut ts = vec![];
+                                        for b in bs {
+                                            out.extend((b.len() as u32).to_le_bytes());
+                                            out.extend_from_slice(b);
+                                            let w = Batch::parse(b.clone()).unwrap().id.log.writer;
+                                            ts.push(stamp(&w));
+                                        }
+                                        let body = crate::proto::encode_timed_batches(&ts, &out);
+                                        Frame::new(Kind::TimedBatches, f.req_id, body)
+                                    };
+                                    let past =
+                                        |w: &str| cursor.iter().any(|(x, _, s)| x == w && *s >= 1);
+                                    let a_at =
+                                        cursor.iter().find(|(x, _, _)| x == "a").map_or(0, |c| c.2);
+                                    match read {
+                                        Read::Straddles if a_at >= 3 && past("b") => batches(&[]),
+                                        Read::Straddles if a_at >= 3 => {
+                                            batches(&[keyed("b", b"x"), keyed("c", b"y")])
+                                        }
+                                        Read::Straddles => batches(&[
+                                            straddling(),
+                                            keyed("b", b"x"),
+                                            keyed("c", b"y"),
+                                        ]),
+                                        Read::Timed | Read::TimedZero if past("a") && past("b") => {
+                                            timed(&[])
+                                        }
+                                        Read::Timed if !times => panic!("a read without times"),
+                                        Read::Timed | Read::TimedZero if past("a") => {
+                                            timed(&[keyed("b", b"x"), keyed("c", b"y")])
+                                        }
+                                        Read::Timed | Read::TimedZero => timed(&[
+                                            keyed("a", b"x"),
+                                            keyed("b", b"x"),
+                                            keyed("c", b"y"),
+                                        ]),
+                                        Read::TimedTorn => Frame::new(
+                                            Kind::TimedBatches,
+                                            f.req_id,
+                                            vec![5, 0, 0, 0].into(),
+                                        ),
+                                        _ if past("a") && past("b") => batches(&[]),
+                                        Read::Batches | Read::Lacks | Read::Old if past("a") => {
+                                            batches(&[keyed("b", b"x"), keyed("c", b"y")])
+                                        }
+                                        Read::Batches | Read::Lacks | Read::Old => batches(&[
+                                            keyed("a", b"x"),
+                                            keyed("b", b"x"),
+                                            keyed("c", b"y"),
+                                        ]),
+                                        Read::Truncated => Frame::new(
+                                            Kind::Batches,
+                                            f.req_id,
+                                            vec![9, 0, 0, 0, 1].into(),
+                                        ),
+                                        Read::Garbage => {
+                                            let mut out =
+                                                crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec();
+                                            out.extend([1, 2, 3]);
+                                            Frame::new(Kind::Batches, f.req_id, out.into())
+                                        }
+                                        Read::Gone => return,
+                                        Read::Unexpected => {
+                                            json(ControlResp::Cursor { cursor: None })
+                                        }
+                                        Read::Empty if past("a") => {
+                                            batches(&[keyed("b", b"x"), keyed("c", b"y")])
+                                        }
+                                        Read::Empty => batches(&[]),
+                                    }
+                                }
+                                other => panic!("{other:?}"),
+                            },
                         };
                         let mut b = bytes::BytesMut::new();
                         out.encode_into(&mut b);
@@ -2587,97 +2910,581 @@ mod model_standby {
                 });
             }
         });
-        (addr, seen)
+        addr
     }
 
-    /// Why: a fill asks for as many copies as the stream's nodes say, two at most, as a
-    /// producer's append does: a node refuses an append asking more copies than the stream has
-    /// nodes, so a standby of a stream kept on one node, by a client of several, asked two and
-    /// could never fill (its events held for good, rule Keep).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_standby_fills_with_the_copies_its_stream_s_nodes_say() {
-        let (addr, seen) = node(&[], Arc::new(AtomicBool::new(false))).await;
-        let mut c = Client::connect(&[addr, "tcp://127.0.0.1:1".into()], "t").unwrap();
-        c.set_append_window(0).unwrap();
-        let mut b = c.standby("s", "b");
-        b.send(0, b"e0", &[0]).unwrap();
-        assert_eq!(b.flush().await.unwrap(), 1);
-        let copies = seen.lock().copies.clone();
-        assert!(
-            !copies.is_empty() && copies.iter().all(|&c| c == 1),
-            "{copies:?}"
-        );
+    /// A consumer resumed past "a"'s copy of x (another process delivered it): what it delivers.
+    async fn resumed(addr: &str) -> (Vec<Event>, Consumer) {
+        resumed_at(addr, 1).await
     }
 
-    /// Why: a stream's nodes not named yet (an empty answer) say nothing of its copies: a fill
-    /// asks as many as the client's nodes, two at most, as a producer does, never none, which
-    /// would settle a fill no node keeps (FillSettles).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_standby_of_a_stream_no_node_names_yet_fills_with_the_client_s_copies() {
-        let (addr, seen) = node_saying(&[], Arc::new(AtomicBool::new(false)), false).await;
-        let mut c = Client::connect(&[addr, "tcp://127.0.0.1:1".into()], "t").unwrap();
-        c.set_append_window(0).unwrap();
-        let mut b = c.standby("s", "b");
-        b.send(0, b"e0", &[0]).unwrap();
-        let _ = b.flush().await;
-        let copies = seen.lock().copies.clone();
-        assert!(
-            !copies.is_empty() && copies.iter().all(|&c| c == 2),
-            "{copies:?}"
-        );
+    /// The same, resumed at `a_at` in "a"'s log.
+    async fn resumed_at(addr: &str, a_at: u64) -> (Vec<Event>, Consumer) {
+        let mut r = opened_at(addr, a_at);
+        let evs = r.poll(1 << 20).await.unwrap();
+        (evs, r)
     }
 
-    /// Why: a standby sends its events' hashes and its payloads only of what the node wants
-    /// (`Union`, `Once`): it holds each event until it is settled (Keep), fills only what no copy
-    /// holds, in sequence, and lets go of the rest; a fill whose outcome is unknown is sent
-    /// again byte for byte, and its events never shadowed again (FillSettles), however many
-    /// flushes it takes (Retry).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_standby_holds_until_settled_and_sends_an_unknown_fill_again_as_it_was() {
-        let refuse = Arc::new(AtomicBool::new(false));
-        let (addr, seen) = node(&[b"e0", b"e1"], refuse.clone()).await;
-        let mut c = Client::connect(&[addr], "t").unwrap();
-        c.set_append_window(0).unwrap();
-        c.set_append_deadline(std::time::Duration::from_millis(300))
-            .unwrap();
-        let mut b = c.standby("s", "b");
-        for e in 0..4u8 {
-            b.send(u64::from(e), format!("e{e}").as_bytes(), &[e])
-                .unwrap();
-        }
-        assert_eq!(b.held(), 4);
-        assert_eq!(b.flush().await.unwrap(), 2, "e2 and e3: no copy holds them");
-        assert_eq!(b.held(), 0);
-        let keys = |batch: &Bytes| {
-            let b = Batch::parse(batch.clone()).unwrap();
-            let mut ks: Vec<Vec<u8>> = b.keys().flatten().map(|k| k.to_vec()).collect();
-            ks.sort();
-            (b.id.first_seq, ks)
+    /// A consumer at `at` (writer, sequence) in each log named, not yet polled.
+    fn opened_with(addr: &str, at: &[(&str, u64)]) -> Consumer {
+        let client = Client::connect(&[addr], "tok").unwrap();
+        let log = |w: &str| LogId {
+            stream: "s".into(),
+            writer: w.into(),
+            epoch: 1,
         };
-        let mut want = vec![dedup_key(b"e2"), dedup_key(b"e3")];
-        want.sort();
-        assert_eq!(keys(&seen.lock().appends[0]), (0, want));
-        // a fill the node does not acknowledge: held, and sent again as it was
-        b.send(5, b"e5", &[5]).unwrap();
-        refuse.store(true, Ordering::SeqCst);
-        assert!(b.flush().await.is_err());
-        assert_eq!(b.held(), 1);
-        refuse.store(false, Ordering::SeqCst);
-        assert_eq!(b.flush().await.unwrap(), 0, "the fill again, not a new one");
-        assert_eq!(b.held(), 0);
-        let s = seen.lock();
-        assert_eq!(s.shadows, 2, "no shadow of a filled event");
-        let fills: Vec<&Bytes> = s.appends.iter().skip(1).collect();
-        assert!(
-            fills.len() >= 2 && fills.iter().all(|f| *f == fills[0]),
-            "byte for byte"
-        );
+        let cursor: Cursor = at.iter().map(|&(w, s)| (log(w), s)).collect();
+        client.consumer_at("s", cursor)
+    }
+
+    /// A consumer at `a_at` in "a"'s log, not yet polled.
+    fn opened_at(addr: &str, a_at: u64) -> Consumer {
+        let client = Client::connect(&[addr], "tok").unwrap();
+        let log = |w: &str| LogId {
+            stream: "s".into(),
+            writer: w.into(),
+            epoch: 1,
+        };
+        let cursor: Cursor = [(log("a"), a_at)].into();
+        client.consumer_at("s", cursor)
+    }
+
+    /// Why (rule `rebuild`): read back, the copy it is past is indexed and "b"'s later copy of
+    /// x skipped, counted; "c"'s y, a new id, delivered.
+    #[tokio::test]
+    async fn a_rebuild_read_back_skips_the_later_copy_and_counts_it() {
+        let (evs, r) = resumed(&node(100, Read::Batches, true).await).await;
         assert_eq!(
-            keys(fills[0]),
-            (2, vec![dedup_key(b"e5")]),
-            "after the first fill's 2"
+            evs.iter().map(|e| e.writer.as_str()).collect::<Vec<_>>(),
+            ["c"]
         );
-        drop(s);
-        assert!(b.send(0, b"", b"x").is_err());
+        assert_eq!((r.duplicates_skipped(), r.dedup_overflowed()), (1, 0));
+        assert!(!r.dedup_rebuild_stopped(), "it read back the window");
+    }
+
+    /// Why (rule `whole`): a read back that does not come whole (no answer, a truncated answer,
+    /// bytes that are no batch, times that are not there, nothing where the node said it held more, no position for the
+    /// window, a node that lacks the copy it is past) indexes nothing it can trust: the
+    /// consumer delivers nothing, and asks again, rather than let the later copy through.
+    #[tokio::test]
+    async fn a_rebuild_that_reads_back_nothing_whole_delivers_nothing() {
+        for (read, back) in [
+            (Read::Truncated, true),
+            (Read::Garbage, true),
+            (Read::Gone, true),
+            (Read::TimedTorn, true),
+            (Read::Empty, true),
+            (Read::Lacks, true),
+            (Read::Batches, false),
+        ] {
+            // (and says it waits: an empty poll would say it is caught up)
+            let mut r = opened_at(&node(100, read, back).await, 1);
+            let e = r.poll(1 << 20).await.unwrap_err();
+            assert!(format!("{e:#}").contains("waits"), "{e:#}");
+            assert_eq!(
+                r.duplicates_skipped(),
+                0,
+                "nothing delivered, nothing skipped"
+            );
+        }
+    }
+
+    /// Why: of a batch the cursor stands inside, only the events before it are indexed: "a"'s
+    /// z, past the cursor, is delivered, and "b"'s x, a copy of the x before it, skipped.
+    #[tokio::test]
+    async fn a_rebuild_indexes_a_batch_only_up_to_the_cursor_inside_it() {
+        let (evs, r) = resumed_at(&node(100, Read::Straddles, true).await, 2).await;
+        let got: Vec<_> = evs.iter().map(|e| (e.writer.as_str(), e.seq)).collect();
+        // (z is "a"'s at 2)
+        assert_eq!(got, [("a", 2), ("c", 0)]);
+        assert_eq!(r.duplicates_skipped(), 1);
+    }
+
+    /// Why: a node of a version before `ReadCursor::times` says no node time, and the rebuild
+    /// reads back the window by the consumer's clock (the fallback, counted; spec/README "Not
+    /// verified"): "a"'s copy, older than the window by now, is not read back, and "b"'s x is
+    /// delivered. "c"'s y too. (And a log with nothing in the window read back would find no
+    /// end, and the consumer wait for ever.)
+    #[tokio::test]
+    async fn an_untimed_node_s_copy_older_than_the_consumer_s_window_is_not_read_back() {
+        let (evs, r) = resumed(&node(100, Read::Old, true).await).await;
+        assert_eq!(
+            evs.iter().map(|e| e.writer.as_str()).collect::<Vec<_>>(),
+            ["b", "c"]
+        );
+        assert_eq!(r.duplicates_skipped(), 0);
+        assert!(r.dedup_untimed() > 0);
+    }
+
+    /// Why (an earlier change's review, finding 1): a consumer restarted from a cursor that lags by more than
+    /// the window reads back the window before its cursor in the nodes' time: "a"'s copy, taken
+    /// two hours ago, is read back and indexed, and "b"'s, taken a second later, is skipped.
+    #[tokio::test]
+    async fn a_lagging_restart_reads_back_the_window_before_its_cursor_by_node_time() {
+        let (evs, r) = resumed(&node(100, Read::Timed, true).await).await;
+        assert_eq!(
+            evs.iter().map(|e| e.writer.as_str()).collect::<Vec<_>>(),
+            ["c"]
+        );
+        assert_eq!((r.duplicates_skipped(), r.dedup_untimed()), (1, 0));
+    }
+
+    /// Why (an earlier change's review; rule `window gap`): a node's batches past the cursor may be older
+    /// than ones it read back before it, of other logs. A copy within the window of the one
+    /// held is skipped, whichever came first; one a window or more before it is another event.
+    #[test]
+    fn an_id_a_window_before_the_one_held_is_another_event() {
+        let mut s = Seen::new(60_000, 100);
+        assert!(s.admit(b"x", 200_000));
+        assert!(!s.admit(b"x", 150_000), "a copy half a window before");
+        assert!(s.admit(b"x", 100_000), "an event a window and more before");
+        // (a window apart exactly: another event; a millisecond less, a copy)
+        let mut s = Seen::new(60_000, 100);
+        assert!(s.admit(b"x", 200_000));
+        assert!(!s.admit(b"x", 140_001), "a copy within the window");
+        assert!(s.admit(b"x", 140_000), "an event a window before");
+    }
+
+    /// Why (an earlier change's review): a node says no time (0) for a batch it read from a pack. A rebuild
+    /// whose probe gets 0 at its cursor has no node time to go by: counted untimed, as a batch
+    /// without one is, and gone by the newest node time seen, never by 0 (a window from the
+    /// epoch: every id read back held for good).
+    #[tokio::test]
+    async fn a_rebuild_whose_probe_gets_no_time_counts_it_untimed() {
+        let addr = node(100, Read::TimedZero, true).await;
+        let (want, timed) = resumed(&node(100, Read::Timed, true).await).await;
+        let (evs, r) = resumed(&addr).await;
+        assert_eq!(evs, want, "b's x a copy of a's, read back");
+        assert_eq!(timed.dedup_untimed(), 0);
+        // (the probe's, and each batch it went on to index with none)
+        assert_eq!(r.dedup_untimed(), 3);
+    }
+
+    /// Why: a node that answers a read with a kind no read has is not counted among those
+    /// that answered it: counted, it would say nothing past the cursor, and a poll of too few
+    /// nodes that did take it for caught up. The poll fails, naming what came.
+    #[tokio::test]
+    async fn a_read_answered_by_another_kind_is_not_an_answer() {
+        let mut r = opened_with(&node(100, Read::Unexpected, true).await, &[]);
+        let e = r.poll(1 << 20).await.unwrap_err();
+        assert!(format!("{e:#}").contains("unexpected ControlResp"), "{e:#}");
+    }
+
+    /// Why (an earlier change's review): a rebuild reads back, by sequence, what its cursor is past, which in
+    /// another log may be far later than the batch past its cursor that a poll reads next. No id
+    /// is let go by those later times while it reads back: "x", at the cursor's time, is held
+    /// for the copy of it the poll reads after.
+    #[test]
+    fn a_rebuild_lets_no_id_go_by_a_time_past_the_cursor_s() {
+        let mut s = Seen::new(60_000, 100);
+        s.hold = 1_000;
+        assert!(s.index(b"x", 1_000));
+        assert!(s.index(b"y", 600_000));
+        s.hold = u64::MAX;
+        assert!(!s.admit(b"x", 1_500), "x's copy");
+    }
+
+    /// Why (an earlier change's review): a node whose answer with times does not read (damaged, or times
+    /// that are not one a batch) is passed over for the stream's next node, as one that does not
+    /// answer is, rather than the poll failing on it: the next node's batches are delivered.
+    #[tokio::test]
+    async fn a_poll_passes_over_a_node_whose_timed_answer_does_not_read() {
+        let good = node(100, Read::Timed, true).await;
+        let torn = node_also(100, Read::TimedTorn, true, Some(good)).await;
+        let mut r = opened_with(&torn, &[]);
+        let evs = r.poll(1 << 20).await.unwrap();
+        assert_eq!(
+            evs.iter().map(|e| e.writer.as_str()).collect::<Vec<_>>(),
+            ["a", "c"]
+        );
+    }
+
+    /// Why (an earlier change's review): a rebuild whose probe of when the node took the batch at its cursor
+    /// gets no time goes by the consumer's clock, counted as a batch without one is.
+    #[tokio::test]
+    async fn a_rebuild_that_gets_no_time_at_its_cursor_counts_it_untimed() {
+        let mut r = opened_at(&node(100, Read::TimedTorn, true).await, 1);
+        assert!(r.poll(1 << 20).await.is_err(), "it waits");
+        assert_eq!(r.dedup_untimed(), 1);
+    }
+
+    /// Why (an earlier change's review): a node's answer with times has none for a batch it read from a pack
+    /// (0). Taken by the consumer's clock, such a batch read before the node's older ones (a
+    /// consumer catching up hours behind) held its id far past the window by node time, and a
+    /// send of it after the window was dropped. It goes by the newest node time seen; read
+    /// before any, by the first that comes.
+    #[test]
+    fn a_batch_with_no_time_goes_by_the_nodes_time_not_the_consumers() {
+        let mut s = Seen::new(60_000, 100);
+        let hours_ago = wall_ms() - 7_200_000;
+        let at = s.at(Some(&[0]), 0);
+        assert!(s.index(b"x", at));
+        let at = s.at(Some(&[hours_ago]), 0);
+        assert!(s.index(b"y", at));
+        let at = s.at(Some(&[hours_ago + 61_000]), 0);
+        assert!(s.index(b"x", at), "x held by the consumer's clock");
+        assert_eq!(s.at(Some(&[0]), 0), hours_ago + 61_000);
+        assert_eq!(s.untimed, 2);
+    }
+
+    /// Why (an earlier change's review, finding 1): the window goes by when the node took each batch: an id
+    /// sent again an hour after its first copy, past the window, is new to the write path, and
+    /// a consumer catching up that reads both at once delivers both. Untimed (a node before
+    /// times), it goes by the consumer's clock: read at once, the later is skipped, and both
+    /// are counted untimed.
+    #[test]
+    fn an_id_sent_again_after_the_window_by_node_time_is_delivered() {
+        let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+        let mut c = client.consumer_at("s", Default::default());
+        c.seen = Some(Seen::new(60_000, 100));
+        let mut body = vec![];
+        for (seq, w) in [(0, "a"), (1, "a")] {
+            let log = LogId {
+                stream: "s".into(),
+                writer: w.into(),
+                epoch: 1,
+            };
+            // (the two an hour apart by event time, which decides nothing)
+            let t = seq * 3_600_000_000;
+            let b = Batch::encode_keyed(&log, seq, &[(t, b"x", b"p")]).unwrap();
+            body.extend((b.len() as u32).to_le_bytes());
+            body.extend_from_slice(&b);
+        }
+        let body = Bytes::from(body);
+        let evs = c
+            .take(body.clone(), Some(&[1_000, 3_601_000]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (evs.len(), c.duplicates_skipped(), c.dedup_untimed()),
+            (2, 0, 0)
+        );
+        c.seen = Some(Seen::new(60_000, 100));
+        c.cursor = Default::default();
+        let evs = c.take(body, None).unwrap().unwrap();
+        assert_eq!(
+            (evs.len(), c.duplicates_skipped(), c.dedup_untimed()),
+            (1, 1, 2)
+        );
+    }
+
+    /// Why: past a cap's worth of what it reads beyond the cursor the rebuild stops, and says
+    /// so: what it did not read back is not exact.
+    #[tokio::test]
+    async fn a_rebuild_at_its_cap_stops_and_says_so() {
+        let (_, r) = resumed(&node(1, Read::Batches, true).await).await;
+        assert!(r.dedup_rebuild_stopped());
+        // (the window's own cap of 1, as "c"'s y comes: an id, x, let go)
+        assert_eq!(r.dedup_overflowed(), 1);
+    }
+
+    /// Why (an earlier change's review): at the window's cap the rebuild lets the oldest ids go, as the
+    /// live path does, and keeps the newest: of x, z (a's), x (b's) and y (c's), read back in
+    /// that order under a cap of 1, y is held, and the ids let go are counted.
+    #[tokio::test]
+    async fn a_rebuild_at_its_id_cap_keeps_the_newest_ids() {
+        let past = [("a", 3), ("b", 1), ("c", 1)];
+        let mut r = opened_with(&node(1, Read::Straddles, true).await, &past);
+        r.poll(1 << 20).await.unwrap();
+        let s = r.seen.as_ref().unwrap();
+        let held = |k: &[u8]| s.ids.contains_key(&xxhash_rust::xxh3::xxh3_64(k));
+        assert!(held(b"y") && !held(b"x") && !held(b"z"));
+        assert_eq!(r.dedup_overflowed(), 3);
+    }
+
+    /// Why (an earlier change's review): what the rebuild reads back is indexed, not delivered: an id it
+    /// meets twice there (both copies below the cursor) is no copy it skipped.
+    #[tokio::test]
+    async fn a_rebuild_counts_no_id_it_reads_back_twice_as_skipped() {
+        let mut r = opened_with(&node(100, Read::Batches, true).await, &[("a", 1), ("b", 1)]);
+        r.poll(1 << 20).await.unwrap();
+        assert_eq!(r.duplicates_skipped(), 0);
+    }
+
+    /// Why (an earlier change's review): a consumer's window holds no more ids than its own cap (1M by
+    /// default, about 45 MB) or a lower one it is set to, whatever its nodes keep.
+    #[tokio::test]
+    async fn a_consumer_s_window_is_capped_by_its_own_setting_too() {
+        let mut r = opened_at(&node(100, Read::Batches, true).await, 1);
+        r.set_dedup_max_entries(1);
+        r.poll(1 << 20).await.unwrap();
+        assert_eq!(r.seen.as_ref().unwrap().cap, 1);
+        let mut r = opened_at(&node(u64::MAX, Read::Batches, true).await, 1);
+        r.poll(1 << 20).await.unwrap();
+        assert_eq!(r.seen.as_ref().unwrap().cap, DEDUP_MAX_ENTRIES as usize);
+    }
+
+    /// Why: what the rebuild reads past the cursor (the logs it does not read back) counts
+    /// towards the cap too: at a cap of 2, "b"'s x and "c"'s y past it stop it, counted, though
+    /// it indexed one id.
+    #[tokio::test]
+    async fn a_rebuild_stops_at_its_cap_of_what_it_read_past_the_cursor() {
+        let (evs, r) = resumed(&node(2, Read::Batches, true).await).await;
+        assert_eq!(
+            evs.iter().map(|e| e.writer.as_str()).collect::<Vec<_>>(),
+            ["c"]
+        );
+        assert_eq!((r.duplicates_skipped(), r.dedup_overflowed()), (1, 0));
+        assert!(r.dedup_rebuild_stopped());
+    }
+}
+
+#[cfg(test)]
+mod props_latest {
+    use super::*;
+    use proptest::prelude::*;
+    use std::time::Duration;
+
+    proptest! {
+        /// Why: a put is acknowledged on two of three nodes, and a node behind answers without
+        /// it: the newest values are merged from enough nodes' answers, each key's newest by
+        /// the order its node answers with it (crates/models/src/latest.rs, `NewestAcked`), the
+        /// smaller value of two of one order (a conflicting retry), and nothing below the
+        /// highest floor among them: a node that has not heard of a delete gives what it took
+        /// (`NotResurrected`). Here against a reference: every key's newest over every answer
+        /// above that floor, whatever the order the answers come in.
+        #[test]
+        fn the_newest_values_are_each_key_s_newest_over_every_answer_above_the_floor(
+            puts in prop::collection::vec((0u8..3, 0u64..3, 0u64..3, any::<u8>()), 0..8),
+            holders in prop::collection::vec(1u8..8, 8),
+            floors in prop::collection::vec(0u64..3, 3),
+            asked in prop::sample::subsequence(vec![0usize, 1, 2], 1..=3),
+        ) {
+            // put i: key, time, epoch, value; its order (time, writer, epoch, seq i % 2): two
+            // puts may share one
+            let newer = |a: &(LatestOrder, u8), b: &(LatestOrder, u8)| a.0 > b.0 || (a.0 == b.0 && a.1 < b.1);
+            let answer = |n: usize| {
+                let mut m: BTreeMap<u8, (LatestOrder, u8)> = BTreeMap::new();
+                for (i, &(k, t, e, v)) in puts.iter().enumerate() {
+                    let x = ((t, "w".to_string(), e, i as u64 % 2), v);
+                    if holders[i] & (1 << n) != 0 && e >= floors[n] && m.get(&k).is_none_or(|y| newer(&x, y)) {
+                        m.insert(k, x);
+                    }
+                }
+                m
+            };
+            let answers: Vec<LatestAnswer> = (asked.iter())
+                .map(|&n| {
+                    let (entries, order) = (answer(n).into_iter())
+                        .map(|(k, (o, v))| ((vec![k], vec![v]), o))
+                        .unzip();
+                    (entries, order, floors[n])
+                })
+                .collect();
+            let floor = asked.iter().map(|&n| floors[n]).max().unwrap();
+            let mut want: BTreeMap<u8, (LatestOrder, u8)> = BTreeMap::new();
+            for &n in &asked {
+                for (k, x) in answer(n) {
+                    if x.0.2 >= floor && want.get(&k).is_none_or(|w| newer(&x, w)) {
+                        want.insert(k, x);
+                    }
+                }
+            }
+            let (entries, order) = (want.into_iter())
+                .map(|(k, (o, v))| ((vec![k], vec![v]), o))
+                .unzip();
+            let want: LatestAnswer = (entries, order, floor);
+            prop_assert_eq!(merge_latest(answers.clone()), want.clone());
+            let mut back = answers;
+            back.reverse();
+            prop_assert_eq!(merge_latest(back), want);
+        }
+    }
+
+    /// A stand-in node: no list of the stream's nodes (the client asks them all), and
+    /// `answer` to `Latest`.
+    async fn latest_node(answer: ControlResp) -> String {
+        latest_node_after(answer, Duration::ZERO, Default::default()).await
+    }
+
+    /// `latest_node`, answering a `Latest` after `wait`, counted in `asked`.
+    async fn latest_node_after(
+        answer: ControlResp,
+        wait: Duration,
+        asked: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> String {
+        use crate::proto::Frame;
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("tcp://{}", l.local_addr().unwrap());
+        let body = Bytes::from(serde_json::to_vec(&answer).unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let (body, asked) = (body.clone(), asked.clone());
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                        let out = match f.kind {
+                            Kind::Hello => Frame::new(
+                                Kind::Ack,
+                                f.req_id,
+                                crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
+                            ),
+                            _ => match serde_json::from_slice(&f.body).unwrap() {
+                                Control::Latest { .. } => {
+                                    asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    tokio::time::sleep(wait).await;
+                                    Frame::new(Kind::ControlResp, f.req_id, body.clone())
+                                }
+                                _ => Frame::new(Kind::Error, f.req_id, Bytes::from_static(b"no")),
+                            },
+                        };
+                        let mut b = bytes::BytesMut::new();
+                        out.encode_into(&mut b);
+                        c.write_all(&b).await.unwrap();
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// Why: one node's answer, the stream's preferred node's, missed a put the other two
+    /// acknowledged (CI run 47244843651): the client asks as many as meet every two, wherever
+    /// the node behind is among them.
+    #[tokio::test]
+    async fn the_newest_values_hold_a_put_the_preferred_node_missed() {
+        let behind = latest_node(ControlResp::Latest {
+            entries: vec![(vec![1], vec![1])],
+            order: vec![(1, "w".into(), 1, 0)],
+            floor: 0,
+        })
+        .await;
+        let held = || ControlResp::Latest {
+            entries: vec![(vec![1], vec![2]), (vec![2], vec![9])],
+            order: vec![(2, "w".into(), 1, 1), (0, "w".into(), 1, 2)],
+            floor: 0,
+        };
+        let (a, b) = (latest_node(held()).await, latest_node(held()).await);
+        for nodes in [[&behind, &a, &b], [&a, &behind, &b], [&a, &b, &behind]] {
+            let client = Client::connect(&nodes, "tok").unwrap();
+            let got = client.latest("state").await.unwrap();
+            let want = vec![
+                (vec![1], Bytes::from_static(&[2])),
+                (vec![2], Bytes::from_static(&[9])),
+            ];
+            assert_eq!(
+                got,
+                want,
+                "the node behind at {:?}",
+                nodes.iter().position(|n| *n == &behind)
+            );
+        }
+    }
+
+    /// Why: fewer answers than meet every two copies could miss an acknowledged put: the read
+    /// fails, saying how many answered, rather than give one node's values as the newest (a
+    /// node down, one answering something else).
+    #[tokio::test]
+    async fn the_newest_values_are_refused_when_too_few_nodes_answer() {
+        let down = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("tcp://{}", l.local_addr().unwrap())
+        };
+        let other = latest_node(ControlResp::Committed).await;
+        let one = latest_node(ControlResp::Latest {
+            entries: vec![],
+            order: vec![],
+            floor: 0,
+        })
+        .await;
+        let client = Client::connect(&[down, other, one], "tok").unwrap();
+        let e = client.latest("state").await.unwrap_err();
+        assert!(
+            format!("{e:#}").contains("1 of the 2 nodes needed answered"),
+            "{e:#}"
+        );
+    }
+
+    /// Why: the nodes a read needs are asked at once, as a consumer's are not: one after
+    /// another, each answer's time adds to the read's.
+    #[tokio::test]
+    async fn the_nodes_a_read_of_the_newest_values_needs_are_asked_at_once() {
+        let wait = Duration::from_millis(150);
+        let answer = || ControlResp::Latest {
+            entries: vec![],
+            order: vec![],
+            floor: 0,
+        };
+        let mut nodes = vec![];
+        for _ in 0..3 {
+            nodes.push(latest_node_after(answer(), wait, Default::default()).await);
+        }
+        let client = Client::connect(&nodes, "tok").unwrap();
+        client.latest("state").await.unwrap(); // (the connections, dialled)
+        let start = crate::clock::now();
+        client.latest("state").await.unwrap();
+        let took = crate::clock::now() - start;
+        assert!(took < wait * 2, "{took:?}");
+    }
+
+    /// Why: a read asks the nodes it needs and no more while they answer, and the next for one
+    /// that fails (a node down): it reads as long as enough of the stream's nodes answer.
+    #[tokio::test]
+    async fn a_read_of_the_newest_values_asks_the_next_node_for_one_that_fails_and_no_more() {
+        let answer = || ControlResp::Latest {
+            entries: vec![(vec![1], vec![2])],
+            order: vec![(2, "w".into(), 1, 1)],
+            floor: 0,
+        };
+        // (the stream's preferred node, asked first, answers at once, the others in 100 ms: an
+        // ask beyond the two needed would reach one before the read ends)
+        use std::sync::atomic::Ordering::Relaxed;
+        let asked: Arc<std::sync::atomic::AtomicUsize> = Default::default();
+        let mut nodes = vec![];
+        for i in 0..3 {
+            let wait = Duration::from_millis(if i == 2 { 0 } else { 100 });
+            nodes.push(latest_node_after(answer(), wait, asked.clone()).await);
+        }
+        let client = Client::connect(&nodes, "tok").unwrap();
+        assert_eq!(client.preferred("state"), 2);
+        let want = vec![(vec![1], Bytes::from_static(&[2]))];
+        client.latest("state").await.unwrap(); // (the connections, dialled)
+        asked.store(0, Relaxed);
+        assert_eq!(client.latest("state").await.unwrap(), want);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(asked.load(Relaxed), 2, "asked");
+        for down in 0..3 {
+            let mut nodes = nodes.clone();
+            nodes[down] = {
+                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                format!("tcp://{}", l.local_addr().unwrap())
+            };
+            let client = Client::connect(&nodes, "tok").unwrap();
+            assert_eq!(
+                client.latest("state").await.unwrap(),
+                want,
+                "node {down} down"
+            );
+        }
+    }
+
+    /// Why: a cluster of one node keeps one copy, and its node's answer is the newest values
+    /// (the Community node runs alone).
+    #[tokio::test]
+    async fn the_newest_values_of_a_cluster_of_one_are_its_node_s() {
+        let one = latest_node(ControlResp::Latest {
+            entries: vec![(vec![1], vec![2])],
+            order: vec![(2, "w".into(), 1, 1)],
+            floor: 0,
+        })
+        .await;
+        let client = Client::connect(&[one], "tok").unwrap();
+        let got = client.latest("state").await.unwrap();
+        assert_eq!(got, vec![(vec![1], Bytes::from_static(&[2]))]);
+    }
+
+    /// Why: a node from before the order was answered gives keys and values only: its answer
+    /// is taken alone, as before, never mixed with others by a guess.
+    #[test]
+    fn an_answer_without_its_order_is_taken_alone() {
+        let old = (vec![(b"k".to_vec(), b"old".to_vec())], vec![], 0);
+        let new = (
+            vec![(b"k".to_vec(), b"new".to_vec())],
+            vec![(9, "w".into(), 1, 0)],
+            0,
+        );
+        assert_eq!(merge_latest(vec![old.clone(), new.clone()]), old);
+        assert_eq!(merge_latest(vec![new.clone(), old]), new);
     }
 }

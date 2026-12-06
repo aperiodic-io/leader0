@@ -1,4 +1,4 @@
-//! Fixed-bucket histograms for `/metrics` (docs/METRICS.md, Conventions): an observation is two
+//! Fixed-bucket histograms for `/metrics` (the design notes, Conventions): an observation is two
 //! relaxed atomic adds, so the append path can afford one per batch.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
