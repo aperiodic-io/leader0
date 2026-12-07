@@ -391,6 +391,7 @@ dependencies = [
  "crc32c",
  "fiber-client",
  "fiber-node",
+ "fiber-wire",
  "libfuzzer-sys",
  "serde",
  "serde_json",

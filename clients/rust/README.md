@@ -43,7 +43,6 @@ Add the crate (pin a commit of this repository):
 [dependencies]
 fiber-client = { git = "https://github.com/aperiodic-io/fiber-core", rev = "<commit>" }
 tokio = { version = "1", features = ["full"] }
-anyhow = "1"
 ```
 
 Write events, then read them:
@@ -52,7 +51,7 @@ Write events, then read them:
 use fiber_client::{Client, Start};
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> fiber_client::Result<()> {
     // The nodes to connect to. The client fails over between them.
     let client = Client::connect(&["tcp://node-0:7000", "tcp://node-1:7000"], "my-token")?;
 
@@ -92,8 +91,10 @@ code keeps working.
 | List or delete streams | `client.streams(prefix)`, `client.delete(stream)` |
 | Own a stream: one writer, fenced by a newer one | `client.own(stream)`, then `append`; `told()` waits (best effort, `TOLD_WAIT`) until readers read the last append |
 
-The types worth keeping around are `fiber_client::{LogId, Addr, Cursor}`: a writer log's id, a
-node address and a reader's position.
+The types worth keeping around are `fiber_client::{LogId, Cursor, Error}`: a writer log's id, a
+reader's position and what a call failed with (`Error::refused` says an owner was refused). A
+producer's `sync` that fails with `Error::append_refused` stored none of that batch and does not
+send it again: send those events again. Any other failed append is sent again for you.
 
 ### Testing against a real cluster
 

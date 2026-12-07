@@ -21,6 +21,7 @@ pub mod owned;
 mod smallmap;
 pub use fiber_wire::proto;
 pub use fiber_wire::rpc;
+pub mod sigterm;
 pub mod store;
 pub mod summary;
 #[cfg(any(test, feature = "test-util"))]

@@ -143,6 +143,9 @@ pub enum Kind {
     String,
     Long,
     Double,
+    /// A JSON object's members, each value as text (a string as it is, any other as its JSON,
+    /// null as null): Parquet's `MAP<string, string>`.
+    Map,
 }
 
 /// A promoted column's value.
@@ -151,6 +154,7 @@ pub enum Val {
     Str(String),
     Long(i64),
     Double(f64),
+    Map(Vec<(String, Option<String>)>),
 }
 
 impl Val {
@@ -182,6 +186,7 @@ impl Source {
 }
 
 
+
 /// A value as text: a string as it is, any other as its JSON.
 fn text(v: &serde_json::Value) -> String {
     match v {
@@ -200,14 +205,23 @@ impl Kind {
                 .as_f64()
                 .or_else(|| parsed().parse().ok())
                 .map(Val::Double),
+            Kind::Map => Some(Val::Map(
+                (v.as_object()?.iter())
+                    .map(|(k, v)| (k.clone(), (!v.is_null()).then(|| text(v))))
+                    .collect(),
+            )),
         }
     }
 
-    fn delta(self) -> &'static str {
+    /// Its type as Delta's schema says it.
+    fn delta(self) -> serde_json::Value {
         match self {
-            Kind::String => "string",
-            Kind::Long => "long",
-            Kind::Double => "double",
+            Kind::String => "string".into(),
+            Kind::Long => "long".into(),
+            Kind::Double => "double".into(),
+            Kind::Map => serde_json::json!({
+                "type": "map", "keyType": "string", "valueType": "string", "valueContainsNull": true,
+            }),
         }
     }
 }
@@ -651,12 +665,33 @@ const ENVELOPE: [(&str, &str); 8] = [
 impl ExportConfig {
     /// The table's schema, as Delta says it: the envelope, the promoted columns, then the
     /// partitions (strings).
+    /// Refuses a table partitioned or typed otherwise than this export's: they are fixed.
+    fn fits(&self, table: &Table) -> Result<()> {
+        // (an `otel_traces` table of E3's, its attributes strings: by name, with what to do;
+        // review of an earlier change)
+        ensure!(
+            table.layout == Some(self.layout())
+                && table.schema.as_deref() == Some(&self.schema_string()),
+            "the Delta table at {} is partitioned or typed otherwise than export's hour, key and \
+             columns say: they are fixed for a table",
+            self.url
+        );
+        Ok(())
+    }
+
     fn schema_string(&self) -> String {
-        let field = |name: &str, t: &str| serde_json::json!({"name": name, "type": t, "nullable": true, "metadata": {}});
-        let mut fields: Vec<serde_json::Value> =
-            ENVELOPE.iter().map(|(n, t)| field(n, t)).collect();
+        let field = |name: &str, t: serde_json::Value| serde_json::json!({"name": name, "type": t, "nullable": true, "metadata": {}});
+        let mut fields: Vec<serde_json::Value> = ENVELOPE
+            .iter()
+            .map(|(n, t)| field(n, (*t).into()))
+            .collect();
         fields.extend(self.columns.iter().map(|c| field(&c.name, c.kind.delta())));
-        fields.extend(self.layout().columns().iter().map(|c| field(c, "string")));
+        fields.extend(
+            self.layout()
+                .columns()
+                .iter()
+                .map(|c| field(c, "string".into())),
+        );
         serde_json::json!({"type": "struct", "fields": fields}).to_string()
     }
 }
@@ -1112,13 +1147,7 @@ impl Exporter {
             .await?;
             table.apply(&bytes)?;
         }
-        ensure!(
-            table.layout == Some(self.cfg.layout())
-                && table.schema.as_deref() == Some(&self.cfg.schema_string()),
-            "the Delta table at {} is partitioned or typed otherwise than export's hour, key and \
-             columns say: they are fixed for a table",
-            self.cfg.url
-        );
+        self.cfg.fits(&table)?;
         Ok(table)
     }
 
@@ -1602,6 +1631,15 @@ fn schema(cols: &[Column]) -> String {
             Kind::String => "BYTE_ARRAY",
             Kind::Long => "INT64",
             Kind::Double => "DOUBLE",
+            Kind::Map => {
+                s.push_str(&format!(
+                    "    OPTIONAL group {} (MAP) {{\n      REPEATED group key_value {{\n        \
+                     REQUIRED BYTE_ARRAY key (UTF8);\n        OPTIONAL BYTE_ARRAY value (UTF8);\n      \
+                     }}\n    }}\n",
+                    c.name
+                ));
+                continue;
+            }
         };
         let utf8 = if c.kind == Kind::String {
             " (UTF8)"
@@ -1643,6 +1681,14 @@ pub fn write_rows(rows: &[Row], cols: &[Column]) -> Result<Vec<u8>> {
     let long = |c: &mut SerializedColumnWriter<'_>, v: Vec<i64>, d: Option<&[i16]>| {
         c.typed::<Int64Type>().write_batch(&v, d, None).map(drop)
     };
+    // (each leaf after the envelope's: its promoted column, and which of a map's two it is)
+    let leaves: Vec<(usize, bool)> = (cols.iter().enumerate())
+        .flat_map(|(i, c)| {
+            [(i, false)]
+                .into_iter()
+                .chain((c.kind == Kind::Map).then_some((i, true)))
+        })
+        .collect();
     let mut n = 0;
     while let Some(mut col) = g.next_column()? {
         let c = &mut col;
@@ -1655,18 +1701,20 @@ pub fn write_rows(rows: &[Row], cols: &[Column]) -> Result<Vec<u8>> {
             5 => long(c, longs(|r| r.accept_ms), None)?,
             6 => text(c, bytes(|r| &r.key), None)?,
             7 => text(c, bytes(|r| &r.payload), None)?,
-            i => {
+            leaf => {
                 // (a promoted column: its values where a row has one, and each row's level)
-                let vals = rows.iter().map(|r| r.cols.get(i - 8).cloned().flatten());
+                let (i, values) = leaves[leaf - 8];
+                let vals = rows.iter().map(|r| r.cols.get(i).cloned().flatten());
                 let defs: Vec<i16> = vals.clone().map(|v| i16::from(v.is_some())).collect();
-                let (vals, d) = (vals.flatten(), Some(&defs[..]));
-                match cols[i - 8].kind {
-                    Kind::String => text(c, vals.filter_map(Val::text).collect(), d)?,
-                    Kind::Long => long(c, vals.filter_map(Val::long).collect(), d)?,
+                let d = Some(&defs[..]);
+                match cols[i].kind {
+                    Kind::String => text(c, vals.flatten().filter_map(Val::text).collect(), d)?,
+                    Kind::Long => long(c, vals.flatten().filter_map(Val::long).collect(), d)?,
                     Kind::Double => {
-                        let v: Vec<f64> = vals.filter_map(Val::double).collect();
+                        let v: Vec<f64> = vals.flatten().filter_map(Val::double).collect();
                         c.typed::<DoubleType>().write_batch(&v, d, None)?;
                     }
+                    Kind::Map => map_leaf(c, vals, values)?,
                 }
             }
         };
@@ -1675,6 +1723,42 @@ pub fn write_rows(rows: &[Row], cols: &[Column]) -> Result<Vec<u8>> {
     }
     g.close()?;
     Ok(w.into_inner()?)
+}
+
+/// A map column's leaf, its keys' or its `values`': a row's members repeat (level 1 after its
+/// first), defined to 0 for a null map, 1 an empty one, 2 a key (or a null value), 3 a value.
+fn map_leaf(
+    c: &mut parquet::file::writer::SerializedColumnWriter<'_>,
+    vals: impl Iterator<Item = Option<Val>>,
+    values: bool,
+) -> Result<()> {
+    use parquet::data_type::{ByteArray, ByteArrayType};
+    let (mut out, mut defs, mut reps) = (Vec::<ByteArray>::new(), vec![], vec![]);
+    for v in vals {
+        let m = match v {
+            Some(Val::Map(m)) => Some(m),
+            _ => None,
+        };
+        match m.as_deref() {
+            None | Some([]) => {
+                defs.push(i16::from(m.is_some()));
+                reps.push(0);
+            }
+            Some(m) => {
+                for (j, (k, v)) in m.iter().enumerate() {
+                    reps.push(i16::from(j > 0));
+                    match (values, v) {
+                        (false, _) => (out.push(k.as_bytes().into()), defs.push(2)),
+                        (true, Some(v)) => (out.push(v.as_bytes().into()), defs.push(3)),
+                        (true, None) => ((), defs.push(2)),
+                    };
+                }
+            }
+        }
+    }
+    c.typed::<ByteArrayType>()
+        .write_batch(&out, Some(&defs), Some(&reps))?;
+    Ok(())
 }
 
 /// The rows of a Parquet file this module wrote (`write_rows`), or why it is none.
@@ -1702,6 +1786,17 @@ pub fn rows_of(bytes: Bytes) -> Result<Vec<Row>> {
                     Field::Str(s) => Some(Val::Str(s.clone())),
                     Field::Long(l) => Some(Val::Long(*l)),
                     Field::Double(d) => Some(Val::Double(*d)),
+                    Field::MapInternal(m) => Some(Val::Map(
+                        (m.entries().iter())
+                            .map(|(k, v)| {
+                                let text = |f: &Field| match f {
+                                    Field::Str(s) => Some(s.clone()),
+                                    _ => None,
+                                };
+                                (text(k).unwrap_or_default(), text(v))
+                            })
+                            .collect(),
+                    )),
                     _ => None,
                 })
                 .collect(),
@@ -1832,6 +1927,37 @@ mod props {
         });
         c
     }
+
+    /// Why (E4): an operator's `kind: map` column (on every build) is typed in the
+    /// table's schema as Delta's `map<string, string>` of nullable values, so a reader of the
+    /// table takes it as one; the table it makes is one this export fits.
+    #[test]
+    fn a_map_column_is_typed_as_delta_s_map() {
+        let mut o = config(&Layout {
+            key: None,
+            hour: false,
+        });
+        o.columns = vec![Column {
+            name: "m".into(),
+            from: Source::DedupKey,
+            kind: Kind::Map,
+        }];
+        let schema: serde_json::Value = serde_json::from_str(&o.schema_string()).unwrap();
+        let m = (schema["fields"].as_array().unwrap().iter())
+            .find(|f| f["name"] == "m")
+            .unwrap();
+        let want = serde_json::json!({
+            "type": "map", "keyType": "string", "valueType": "string", "valueContainsNull": true,
+        });
+        assert_eq!(m["type"], want);
+        let table = Table {
+            layout: Some(o.layout()),
+            schema: Some(o.schema_string()),
+            ..Table::default()
+        };
+        assert!(o.fits(&table).is_ok());
+    }
+
 
     fn add() -> impl Strategy<Value = (Part, u64, u64, u64)> {
         (part(), any::<u64>(), any::<u64>(), any::<u64>())
@@ -2005,12 +2131,13 @@ mod props {
         /// Why: a file holds the envelope as read; any rows come back as written, and a file
         /// cut short is refused.
         #[test]
-        fn a_parquet_file_round_trips_and_a_cut_one_is_refused(rows in prop::collection::vec((".{0,6}", "[a-z]{0,4}", any::<u64>(), any::<u64>(), any::<u64>(), any::<u64>(), prop::collection::vec(any::<u8>(), 0..8), prop::collection::vec(any::<u8>(), 0..40), (prop::option::of(".{0,4}"), prop::option::of(any::<i64>()), prop::option::of(-1e9f64..1e9))), 1..20), cut in any::<prop::sample::Index>()) {
-            let cols: Vec<Column> = [("s", Kind::String), ("l", Kind::Long), ("d", Kind::Double)]
+        fn a_parquet_file_round_trips_and_a_cut_one_is_refused(rows in prop::collection::vec((".{0,6}", "[a-z]{0,4}", any::<u64>(), any::<u64>(), any::<u64>(), any::<u64>(), prop::collection::vec(any::<u8>(), 0..8), prop::collection::vec(any::<u8>(), 0..40), (prop::option::of(".{0,4}"), prop::option::of(any::<i64>()), prop::option::of(-1e9f64..1e9), prop::option::of(prop::collection::vec((".{0,4}", prop::option::of(".{0,4}")), 0..4)))), 1..20), cut in any::<prop::sample::Index>()) {
+            // (and a map column, E4's attributes: null, empty, or members whose values may be null)
+            let cols: Vec<Column> = [("s", Kind::String), ("l", Kind::Long), ("d", Kind::Double), ("m", Kind::Map)]
                 .map(|(n, kind)| Column { name: n.into(), from: Source::DedupKey, kind }).to_vec();
-            let rows: Vec<Row> = rows.into_iter().map(|(stream, writer, epoch, seq, event_time_us, accept_ms, key, payload, (s, l, d))| Row {
+            let rows: Vec<Row> = rows.into_iter().map(|(stream, writer, epoch, seq, event_time_us, accept_ms, key, payload, (s, l, d, m))| Row {
                 stream, writer, epoch, seq, event_time_us, accept_ms, key, payload,
-                cols: vec![s.map(Val::Str), l.map(Val::Long), d.map(Val::Double)],
+                cols: vec![s.map(Val::Str), l.map(Val::Long), d.map(Val::Double), m.map(Val::Map)],
             }).collect();
             let file = write_rows(&rows, &cols).unwrap();
             prop_assert_eq!(rows_of(Bytes::from(file.clone())).unwrap(), rows);
@@ -2065,6 +2192,11 @@ mod props {
             prop_assert_eq!(Kind::Long.of(&doc["n"]), Some(Val::Long(n)), "a number in a string");
             prop_assert_eq!(Kind::Long.of(&doc["s"]), None);
             prop_assert_eq!(Kind::String.of(&doc["p"]), Some(Val::Str(doc["p"].to_string())));
+            // (a map column: an object's members, each value as text, null as null; E4)
+            let m = serde_json::json!({"a": sym, "b": n, "c": null, "d": {"e": 1}});
+            let want = vec![("a".into(), Some(sym.clone())), ("b".into(), Some(n.to_string())), ("c".into(), None), ("d".into(), Some(r#"{"e":1}"#.into()))];
+            prop_assert_eq!(Kind::Map.of(&m), Some(Val::Map(want)));
+            prop_assert_eq!(Kind::Map.of(&doc["s"]), None);
             let k = KeyConfig { name: "k".into(), from: Source::Json("/s".into()), hash: None };
             prop_assert_eq!(k.value(b"", Some(&doc)), Some(sym));
         }

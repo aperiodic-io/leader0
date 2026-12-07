@@ -534,7 +534,7 @@ mod model {
     /// the caller reads, within the client's timeout: not a panic, and not a wait for ever.
     #[tokio::test]
     async fn a_node_that_answers_a_list_with_something_else_or_takes_no_feed_is_an_error() {
-        use fiber_client::proto::{ControlResp, Frame, Kind};
+        use fiber_wire::proto::{ControlResp, Frame, Kind};
         use tokio::io::AsyncWriteExt;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = format!("tcp://{}", l.local_addr().unwrap());
@@ -545,12 +545,12 @@ mod model {
                 tokio::spawn(async move {
                     let (mut r, mut w) = s.into_split();
                     let mut buf = bytes::BytesMut::new();
-                    while let Ok(Some(f)) = fiber_client::rpc::read_frame(&mut r, &mut buf).await {
+                    while let Ok(Some(f)) = fiber_wire::rpc::read_frame(&mut r, &mut buf).await {
                         let deleted = ControlResp::Deleted { epoch: 7 };
                         let (kind, body) = match f.kind {
                             Kind::Hello => (
                                 Kind::Ack,
-                                fiber_client::proto::PEER_PROTOCOL.to_le_bytes().to_vec(),
+                                fiber_wire::proto::PEER_PROTOCOL.to_le_bytes().to_vec(),
                             ),
                             Kind::Control => {
                                 (Kind::ControlResp, serde_json::to_vec(&deleted).unwrap())
@@ -568,12 +568,14 @@ mod model {
         let client = Client::connect_with_timeout(&[at], "tok", timeout).unwrap();
         let e = client.streams_page("acme/", "", 10).await.unwrap_err();
         assert!(format!("{e:#}").contains("unexpected Deleted"), "{e:#}");
+        #[cfg(feature = "wire")]
         let Err(e) = client.tail("acme/s", &Default::default()).await else {
             panic!("a feed no node confirmed")
         };
-        let e = format!("{e:#}");
+        #[cfg(feature = "wire")]
         assert!(
-            e.starts_with("no node took the feed: ") && e.contains("did not confirm"),
+            format!("{e:#}").starts_with("no node took the feed: ")
+                && format!("{e:#}").contains("did not confirm"),
             "{e}"
         );
     }
@@ -608,7 +610,7 @@ mod model {
     /// than a node takes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_reader_reads_on_past_more_writer_starts_than_a_cursor_names() {
-        use fiber_client::proto::MAX_CURSOR_LOGS;
+        use fiber_wire::proto::MAX_CURSOR_LOGS;
         let dir = tempfile::tempdir().unwrap();
         let Some(c) = Cluster::new(dir.path(), None).await else {
             return;

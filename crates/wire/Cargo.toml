@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 version.workspace = true
 rust-version = "1.90"
+documentation = "https://docs.rs/fiber-wire"
+keywords = ["streaming", "broker", "protocol"]
+categories = ["network-programming", "encoding"]
 
 [features]
 default = []

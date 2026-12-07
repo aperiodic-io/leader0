@@ -2641,6 +2641,22 @@ lists.
 | Deadline | `MC_archive_no_deadline` | Sound | a node goes by its look after its heartbeat went stale, while another took over and pruned |
 | TornNamed | `archive/MC_archive_torn_unnamed` | Listed | a restore leaves an object cut short (its size not its name's) out of the log's names: the newest chunk cut short lowers where the log ends, the only one hides the log, and a strict restore says it restored all (finding 7) |
 | Bound | `MC_archive_no_bound` (under Caching) | Synced | under write caching a pass puts a batch written after its sync: the archive holds what a crash before the deferred fsync takes back from the node |
+| Settle | `MC_archive_leave_unsettled` | NoResurrect | a node that drains (SIGTERM, Leave) removes its heartbeat with a put still in flight: the next node takes over at once and prunes or removes, and the late put lands under it |
+
+Leave (added before the code: the config with Settle off ran with no violation, 173,539,880
+states, until Leave was a step): a node that drains stops and removes its heartbeat, so the
+next node of the list takes over at its next Beat rather than at Expire. It is Crash with the
+heartbeat gone; with Settle (the node leaves only once no put of its is in flight) every
+invariant holds, `MC_archive` with Leave at 18,391,176 states (65 s), `MC_archive_caching` at
+30,256,656; the PR configs all pass (`fiber-models -- pr`, 514 cases). At the code,
+`Archive::leave` takes the lock each pass holds for its whole length (`Archive::pass`), so
+the pass in flight ends first and none begins after, then removes the heartbeat and clears the
+look the export goes by (`archive::model::a_node_that_drains_hands_its_streams_on_at_the_next_look`,
+failed first: the drain did not wait for the pass); `features/drain.feature` has the archiver
+sent SIGTERM under a 60 s takeover bound and another node taking over within 20 s. The export
+needs no rule of its own: in `ExportTakeover` the lease is not a safety rule (any node may
+export at any time), and a drain only moves it sooner. A call that timed out may still land
+after the node left, as after any lapse: the Deadline rule's assumption, unchanged.
 
 `MC_archive_per_pass` (`\* expect: Fresh`) keeps the trace of a node that puts by a
 look that no longer holds (another came, and waits for it): the overlap of a takeover,
@@ -3364,6 +3380,57 @@ Community node for want of something the edition boundary promises.
 Enterprise crates alone (`private:crates/cluster` but its scenarios, its `Cargo.toml` and
 `src/history.rs`, which the steps use); the Community
 build's unit tests still run, as a change there can break them (`community` in its self-check).
+
+## A node's drain on SIGTERM: `node::model_drain`, the cluster's `node::model_drain`, `Archive`'s Leave
+
+SIGTERM drains a node: it takes no connection and no request more, answers each request
+it took before that request's connection closes, hands its streams' archive and export on, and
+exits 0, `drain_timeout_ms` (10 s) after the signal at the latest; a second SIGTERM, and the
+first while the node recovers, end it at once (fiber-node's `sigterm`). What is checked:
+
+- `node::model_drain::every_request_taken_before_a_drain_is_answered_before_its_connection_closes`
+  (proptest, 1 to 4 appends held in the log's fsync when the drain begins): a connection after
+  the drain began is refused, the drain does not end while they are held, each is answered
+  acknowledged, a frame sent after the drain began is not taken, and the connection ends at the
+  end of a frame (the node reads and lets go what the client sent since, so the socket is not
+  reset with answers unsent). It failed first on the stub drain (a connection was taken).
+- `node::model_drain::a_drain_whose_log_does_not_sync_says_so` (failed first: the drain logged
+  the failed sync and said it had drained): the drain's last step syncs the log, and a sync that
+  fails is a storage fault, `run` says false and the process exits 70, as at any other fault;
+  the metrics port closes with the rest (`a_client_that_reads_its_answer_after_the_drain_gets_it_whole`).
+- The cluster's `node::model_drain::a_node_told_to_stop_drains_and_its_run_says_so`: `Node::run`
+  drains on `stop` and says so (true), where a storage fault says false
+  (`a_node_run_returns_once_its_storage_faults`, now checking false). A heartbeat the store
+  will not remove is left to lapse, and the drain goes on
+  (`archive::model::a_node_whose_heartbeat_is_not_removed_still_drains`).
+- The archive's handover: the Archive model's Leave and Settle, above, and
+  `archive::model::a_node_that_drains_hands_its_streams_on_at_the_next_look`.
+- `features/drain.feature` on real processes: a client's 3000 appends back to back with SIGTERM
+  sent after 200 acknowledgements (every answer an acknowledgement, the connection closed at a
+  frame's end, the other two nodes holding exactly what was acknowledged: none lost, none stored
+  and left unanswered); the archiver sent SIGTERM under a 60 s takeover bound, taken over within
+  20 s; a client that reads no answer holding the drain until a 3 s deadline and no longer; and
+  a second SIGTERM; the control plane's leader held in its drain past the lease, a tenant's key
+  still taken through each other node (failed first: refused, the followers' copies lapsed); and
+  a deferred fsync that fails during a drain held to its deadline, the node exiting 70 (failed
+  first: 0). `features/stop.feature` and the SIGTERM-in-recovery scenario still hold.
+- The control plane (an earlier change's review): a draining node's peers no longer reach it (its inbound
+  connections close) while its own heartbeats go on, so a leader that drained kept its
+  followers from both reaching it and electing another, and a lease later every node refused
+  every tenant's key. `Consensus::leave` hands the leadership to another voter (`handoff`),
+  waits a quarter of a lease at most for another to lead, and stops the node's part
+  (`props_control::a_leader_that_drains_hands_the_control_plane_on`, failed first: a command
+  through a follower unanswered, "peer marked down"; it is answered within half a lease, and
+  each follower's copy stays confirmed).
+
+Not verified: the signal thread itself (`sigterm.rs`, process setup outside the gate: the
+acceptance scenarios alone); a connection that has not sent its hello (or finished its TLS
+handshake) holds the drain up to its 5 s bound, inside the deadline; a node holds no owned
+stream's owner (its clients and the gateway do), so it has none to hand on: an owner's requests
+in flight are answered as any other's. The control plane's hand-off is not modelled in
+`private:crates/models`: it is the library's own leader transfer (openraft's `transfer_leader`), with
+the election timer as the fallback, as `clear_local`'s hand-off; the signal thread's exit
+status at the deadline (70 on a storage fault) is checked by the acceptance scenario alone.
 
 ## Not verified, and why
 

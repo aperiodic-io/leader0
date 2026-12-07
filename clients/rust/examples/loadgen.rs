@@ -9,8 +9,8 @@
 // (it runs on the real clock: the seam is the crate's own code)
 #![allow(clippy::disallowed_methods)]
 use fiber_client::dedup_key;
-use fiber_client::mesh::MeshClient;
-use fiber_client::proto::{Batch, Control, ControlResp, LogId};
+use fiber_wire::client::MeshClient;
+use fiber_wire::proto::{Batch, Control, ControlResp, LogId};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
