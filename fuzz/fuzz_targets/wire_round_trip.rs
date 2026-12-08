@@ -5,10 +5,10 @@
 use arbitrary::Arbitrary;
 use bytes::{Bytes, BytesMut};
 use libfuzzer_sys::fuzz_target;
-use fiber_node::proto::{
+use darkfiber_node::proto::{
     Batch, BatchCodec, Frame, Kind, LogId, decode_append, decode_replicate, encode_append, encode_replicate,
 };
-use fiber_node::rpc::read_frame;
+use darkfiber_node::rpc::read_frame;
 use std::task::{Context, Poll, Waker};
 
 #[derive(Arbitrary, Debug)]
@@ -95,7 +95,7 @@ fuzz_target!(|i: Input| {
     let mut drop = i.drop;
     drop.resize(ev.len(), false);
     let q = Batch::parse(p.without(&drop).unwrap()).expect("a batch with events dropped parses");
-    assert!(q.id == p.id && q.ident == p.ident && q.count == p.count);
+    assert!(q.id == p.id && q.ident() == p.ident() && q.count == p.count);
     let kept: Vec<_> = want
         .into_iter()
         .zip(&drop)

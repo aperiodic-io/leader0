@@ -308,6 +308,92 @@ dependencies = [
 ]
 
 [[package]]
+name = "darkfiber-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "darkfiber-wire",
+ "serde_json",
+ "tokio",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "darkfiber-fuzz"
+version = "0.0.0"
+dependencies = [
+ "arbitrary",
+ "bytes",
+ "crc32c",
+ "darkfiber-client",
+ "darkfiber-node",
+ "darkfiber-wire",
+ "libfuzzer-sys",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "darkfiber-node"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "crc32c",
+ "darkfiber-storage",
+ "darkfiber-wire",
+ "futures",
+ "libc",
+ "litemap",
+ "object_store",
+ "parking_lot",
+ "rand 0.9.5",
+ "redb",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "darkfiber-storage"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "crc32c",
+ "rustix",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "darkfiber-wire"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "crc32c",
+ "futures",
+ "lz4_flex",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "xxhash-rust",
+ "zstd",
+]
+
+[[package]]
 name = "derive_arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -368,92 +454,6 @@ checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "fiber-client"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "fiber-wire",
- "serde_json",
- "tokio",
- "xxhash-rust",
-]
-
-[[package]]
-name = "fiber-fuzz"
-version = "0.0.0"
-dependencies = [
- "arbitrary",
- "bytes",
- "crc32c",
- "fiber-client",
- "fiber-node",
- "fiber-wire",
- "libfuzzer-sys",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "fiber-node"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "clap",
- "crc32c",
- "fiber-storage",
- "fiber-wire",
- "futures",
- "libc",
- "litemap",
- "object_store",
- "parking_lot",
- "rand 0.9.5",
- "redb",
- "reqwest",
- "ring",
- "serde",
- "serde_json",
- "tokio",
- "tokio-rustls",
- "tracing",
- "tracing-subscriber",
- "xxhash-rust",
- "zstd",
-]
-
-[[package]]
-name = "fiber-storage"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "crc32c",
- "rustix",
- "thiserror",
-]
-
-[[package]]
-name = "fiber-wire"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "crc32c",
- "futures",
- "lz4_flex",
- "parking_lot",
- "serde",
- "serde_json",
- "tokio",
- "tokio-rustls",
- "tracing",
- "xxhash-rust",
- "zstd",
 ]
 
 [[package]]
@@ -1595,9 +1595,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

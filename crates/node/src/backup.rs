@@ -4,7 +4,7 @@
 //! refused by the archive's own decoders (`pack_index`, `decode_chunk`; Kani: `walk_index`).
 //! A reader group's position is a batch of the positions' log, and comes back with the rest.
 //!
-//! The restore keeps fiber-models `restore` (`Restore`), a rule each: `verify` (every chunk
+//! The restore keeps darkfiber-models `restore` (`Restore`), a rule each: `verify` (every chunk
 //! read before the node is written), `mark` (`RESTORING` durable before the first batch),
 //! `unmark_last` (it goes only once all is taken and checkpointed), `refuse` (`unfinished`:
 //! `LocalNode::start` does not serve a marked node) and `resume` (a restore runs again into a
@@ -153,7 +153,7 @@ async fn write(node: &LocalNode, to: &Path, body_path: &Path, part: &Path) -> Re
     let mut body = File::open(body_path)?;
     {
         let mut out = std::io::BufWriter::new(File::create(part)?);
-        out.write_all(&pack_head(&index))?;
+        out.write_all(&pack_head(&index, false))?;
         std::io::copy(&mut body, &mut out)?;
         out.into_inner()?.sync_all()?;
     }
@@ -444,7 +444,7 @@ mod props {
         }
 
         /// Why: a restore killed in the middle leaves part of the backup on the node. Killed
-        /// after any chunk (fiber-models `restore`'s `Crash` at each step), the node refuses
+        /// after any chunk (darkfiber-models `restore`'s `Crash` at each step), the node refuses
         /// to start (rule `refuse`), and the restore run again (rule `resume`) gives back all
         /// of it; a node that holds data without the marker is refused a restore.
         #[test]
@@ -494,7 +494,7 @@ mod props {
 
     #[tokio::test]
     async fn a_node_shut_down_lets_its_directory_go_though_its_tasks_still_hold_it() {
-        // Why: `fiber dev` (and a test) starts a node again in its process once the first is
+        // Why: `darkfiber dev` (and a test) starts a node again in its process once the first is
         // shut down, while the first's last tasks still hold it: the directory is free then.
         let d = tempfile::tempdir().unwrap();
         let node = LocalNode::start(cfg(d.path())).await.unwrap();
@@ -509,7 +509,7 @@ mod props {
     #[tokio::test]
     async fn a_backup_or_restore_of_a_running_node_s_directory_is_refused() {
         // Why: a backup or restore of a directory the node serves from would write under it
-        // and read what it changes. The node's log holds its directory (`fiber_storage::LOCK`),
+        // and read what it changes. The node's log holds its directory (`darkfiber_storage::LOCK`),
         // and each is refused, by the words a second node is (features/storage.feature).
         let d = tempfile::tempdir().unwrap();
         let node = LocalNode::start(cfg(d.path())).await.unwrap();
@@ -599,7 +599,7 @@ mod props {
             epoch: 1,
         };
         let file = d.path().join("f");
-        let pack = crate::archive::encode_pack(&[(log, crate::archive::Item::Tomb)]);
+        let pack = crate::archive::encode_pack(&[(log, crate::archive::Item::Tomb)], false);
         std::fs::write(&file, pack).unwrap();
         let e = verify(&file).unwrap_err();
         assert!(format!("{e:#}").contains("a mark"), "{e:#}");

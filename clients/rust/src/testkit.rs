@@ -1,16 +1,16 @@
-//! A Fiber cluster in Docker, for tests (feature `testkit`): nodes of the published image
-//! (`ghcr.io/aperiodic-io/fiber`), each a container on a network of its own, each in a failure
+//! A Darkfiber cluster in Docker, for tests (feature `testkit`): nodes of the published image
+//! (`ghcr.io/aperiodic-io/darkfiber`), each a container on a network of its own, each in a failure
 //! domain of its own. Nodes can be stopped and started again with their data, or started late.
 //!
 //! Nodes tell clients where a stream is by the addresses they know each other by, so a client
 //! must reach every node at the address its peers use. Where the test runs decides what that is:
 //! - on the host (the default): the nodes share the host's network (`--network host`), each on
 //!   a port of its own on 127.0.0.1 (Linux hosts);
-//! - in a container on a docker network (`FIBER_TESTKIT_NETWORK=<network>`): the nodes join that
+//! - in a container on a docker network (`DARKFIBER_TESTKIT_NETWORK=<network>`): the nodes join that
 //!   network and are reached by their container names.
 //!
-//! The image is `FIBER_TESTKIT_IMAGE`, else [`IMAGE`]. Every container is labelled
-//! `fiber-testkit=<cluster>` and removed when the [`Cluster`] is dropped.
+//! The image is `DARKFIBER_TESTKIT_IMAGE`, else [`IMAGE`]. Every container is labelled
+//! `darkfiber-testkit=<cluster>` and removed when the [`Cluster`] is dropped.
 
 use crate::Error;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -20,8 +20,8 @@ use std::net::{TcpListener, TcpStream};
 use std::process::Command;
 use std::time::Duration;
 
-/// The node image the tests run by default: the fiber commit this client's protocol is of.
-pub const IMAGE: &str = "ghcr.io/aperiodic-io/fiber:sha-40419f3078578aa5a21f9b3e678adff991d58c00";
+/// The node image the tests run by default: the darkfiber commit this client's protocol is of.
+pub const IMAGE: &str = "ghcr.io/aperiodic-io/darkfiber:sha-64b53869a7206265416fc47085cb4ab752f79100";
 /// The token every node takes, unless [`Options::token`] says otherwise.
 pub const TOKEN: &str = "testkit";
 const RPC: u16 = 7000;
@@ -174,7 +174,7 @@ impl std::fmt::Display for NeedsEnterprise {
 impl std::error::Error for NeedsEnterprise {}
 
 /// The Community node's refusal of a cluster (`--nodes 3`, `peers (2 given)`) in a node's last
-/// lines, when the run asks for the Community node (`community`: `FIBER_EDITION=community`,
+/// lines, when the run asks for the Community node (`community`: `DARKFIBER_EDITION=community`,
 /// which only CI's sdk-community sets). Elsewhere it is an Enterprise binary that lost its
 /// edition, and its other refusals (write caching, an archive) a single-node test's failure.
 fn needs_enterprise(logs: &str, community: bool) -> Option<NeedsEnterprise> {
@@ -190,7 +190,7 @@ fn needs_enterprise(logs: &str, community: bool) -> Option<NeedsEnterprise> {
 
 /// The run asks for the Community node: a test of what several nodes do skips.
 fn community() -> bool {
-    std::env::var("FIBER_EDITION").is_ok_and(|e| e == "community")
+    std::env::var("DARKFIBER_EDITION").is_ok_and(|e| e == "community")
 }
 
 fn unique() -> String {
@@ -221,12 +221,12 @@ impl Cluster {
     fn new_(o: Options) -> Result<Cluster> {
         ensure!(o.nodes >= 1, "a cluster has a node at least");
         let id = unique();
-        let image = std::env::var("FIBER_TESTKIT_IMAGE").unwrap_or_else(|_| IMAGE.into());
-        let network = std::env::var("FIBER_TESTKIT_NETWORK")
+        let image = std::env::var("DARKFIBER_TESTKIT_IMAGE").unwrap_or_else(|_| IMAGE.into());
+        let network = std::env::var("DARKFIBER_TESTKIT_NETWORK")
             .ok()
             .filter(|n| !n.is_empty());
         let names: Vec<String> = (0..o.nodes)
-            .map(|i| format!("fiber-testkit-{id}-n{i}"))
+            .map(|i| format!("darkfiber-testkit-{id}-n{i}"))
             .collect();
         let ports: Vec<Option<(u16, u16)>> = match network {
             Some(_) => vec![None; o.nodes],
@@ -277,8 +277,8 @@ impl Cluster {
             docker(&["start", &self.names[i]])?;
             return Ok(());
         }
-        let label = format!("fiber-testkit={}", self.id);
-        let cfg = format!("FIBER_TESTKIT_CONFIG={}", self.configs[i]);
+        let label = format!("darkfiber-testkit={}", self.id);
+        let cfg = format!("DARKFIBER_TESTKIT_CONFIG={}", self.configs[i]);
         let mut args: Vec<String> = [
             "run",
             "-d",
@@ -300,7 +300,7 @@ impl Cluster {
         args.push(self.image.clone());
         args.extend([
             "-c".into(),
-            "printf '%s' \"$FIBER_TESTKIT_CONFIG\" > /tmp/node.json && exec fiber-node serve --config /tmp/node.json".into(),
+            "printf '%s' \"$DARKFIBER_TESTKIT_CONFIG\" > /tmp/node.json && exec darkfiber-node serve --config /tmp/node.json".into(),
         ]);
         docker(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
         self.created[i] = true;
@@ -420,7 +420,7 @@ impl Drop for Cluster {
     }
 }
 
-/// Node `i`'s config: what `fiber-node init` writes, with the testkit's addresses (`nodes`, by
+/// Node `i`'s config: what `darkfiber-node init` writes, with the testkit's addresses (`nodes`, by
 /// id, as clients and peers reach them; `listen`, rpc and metrics) and `o`'s fields over it.
 fn config(o: &Options, i: usize, nodes: &[String], listen: &(String, String)) -> Value {
     let peers: Vec<Value> = (0..nodes.len())
@@ -430,7 +430,7 @@ fn config(o: &Options, i: usize, nodes: &[String], listen: &(String, String)) ->
     let mut c = json!({
         "id": i,
         "domain": format!("d{i}"),
-        "data_dir": "/tmp/fiber",
+        "data_dir": "/tmp/darkfiber",
         "token": o.token,
         "tokens": [],
         "peer_token": null,
@@ -483,7 +483,7 @@ mod props {
 
     proptest! {
         /// Why: a cluster's containers are named by its id, and a name another cluster holds
-        /// refuses `docker run` (CI's rust-client, an earlier change's run: `fiber-testkit-30e73ac808-n1`
+        /// refuses `docker run` (CI's rust-client, an earlier change's run: `darkfiber-testkit-30e73ac808-n1`
         /// already in use), so different parts never make one id: `{pid:x}{t:x}` had pid 0x1a
         /// with t 0x2b and pid 0x1 with t 0xa2b both `1a2b`.
         #[test]
@@ -508,7 +508,7 @@ mod props {
     }
 
     /// Why: a test skips on the Community node only for its refusal of a cluster, said in its
-    /// words, and only on the run that asks for the Community node (`FIBER_EDITION=community`):
+    /// words, and only on the run that asks for the Community node (`DARKFIBER_EDITION=community`):
     /// elsewhere the refusal is an Enterprise binary that lost its edition, a failure. Its other
     /// refusals (write caching, an archive, `--tenant`) are a single-node test's failure.
     #[test]

@@ -1,5 +1,5 @@
 //! Tenants' keys as a connection presents them, and the names a tenant's streams have: what
-//! a node reads of the control plane's terms without keeping the plane (`fiber-cluster`'s
+//! a node reads of the control plane's terms without keeping the plane (`darkfiber-cluster`'s
 //! `control` builds the plane on these).
 
 /// The usage ledgers' streams (the gateway's, one a tenant: `_usage/<prefix>`). No token
@@ -50,7 +50,7 @@ pub const LEASE_MS: u64 = 10_000;
 pub const CONFIRM_MS: u64 = LEASE_MS / 4;
 /// How long a node waits to confirm its copy before it says there is no such key (the KeyLease model,
 /// CheckNo), after which it cannot say: well below a gateway's timeout for the question
-/// (`fiber_gateway::Config::rpc_timeout_ms`, 1.5 s by default), so that a node whose leader is slow
+/// (`darkfiber_gateway::Config::rpc_timeout_ms`, 1.5 s by default), so that a node whose leader is slow
 /// or gone does not hold the gateway's question, and the other keys' questions behind it.
 pub const SAY_NO_MS: u64 = 500;
 

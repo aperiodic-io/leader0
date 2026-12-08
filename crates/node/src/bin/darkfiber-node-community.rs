@@ -1,18 +1,18 @@
 //! The Community node and its admin CLI: one node, one copy, no cluster (the design notes,
-//! "Edition boundary"). The Enterprise node is fiber-cluster's `fiber-node`, with the same
+//! "Edition boundary"). The Enterprise node is darkfiber-cluster's `darkfiber-node`, with the same
 //! commands and more; their configs and `cluster.json` are the same files.
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use fiber_node::backup;
-use fiber_node::client::MeshClient;
-use fiber_node::node::{LocalNode, NodeConfig};
-use fiber_node::proto::Control;
-use fiber_node::transport::Addr;
+use darkfiber_node::backup;
+use darkfiber_node::client::MeshClient;
+use darkfiber_node::node::{LocalNode, NodeConfig};
+use darkfiber_node::proto::Control;
+use darkfiber_node::transport::Addr;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(about = "Fiber Community node and admin CLI")]
+#[command(about = "Darkfiber Community node and admin CLI")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -118,7 +118,7 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Result<T
 fn client_from(path: &std::path::Path) -> Result<std::sync::Arc<MeshClient>> {
     let c: ClusterFile = read_json(path)?;
     if let Some(ca) = &c.ca {
-        fiber_node::transport::trust(ca)?;
+        darkfiber_node::transport::trust(ca)?;
     }
     let addrs = (c.nodes.iter().map(|s| s.parse())).collect::<Result<Vec<Addr>>>()?;
     MeshClient::new(addrs, c.token)
@@ -134,6 +134,8 @@ fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
+    // (a panic on a core thread ends the process; a request's fails the request)
+    darkfiber_node::panics::abort_on_core_panic();
     let mut b = match &cli.cmd {
         Cmd::Serve {
             threads: Some(t), ..
@@ -146,7 +148,7 @@ fn main() -> Result<()> {
         _ => tokio::runtime::Builder::new_current_thread(),
     };
     // (before the runtime starts a thread: each takes SIGTERM's mask)
-    let stop = matches!(cli.cmd, Cmd::Serve { .. }).then(fiber_node::sigterm::watch);
+    let stop = matches!(cli.cmd, Cmd::Serve { .. }).then(darkfiber_node::sigterm::watch);
     b.enable_all().build()?.block_on(run(cli.cmd, stop))
 }
 
@@ -180,7 +182,7 @@ fn large_blocks_back_at_once() {
     }
 }
 
-async fn run(cmd: Cmd, stop: Option<fiber_node::sigterm::Stop>) -> Result<()> {
+async fn run(cmd: Cmd, stop: Option<darkfiber_node::sigterm::Stop>) -> Result<()> {
     match cmd {
         Cmd::Serve { config, .. } => {
             let bytes = std::fs::read(&config).context("read config")?;
@@ -210,9 +212,9 @@ async fn run(cmd: Cmd, stop: Option<fiber_node::sigterm::Stop>) -> Result<()> {
             segment_mb,
             retention_mb,
         } => {
-            fiber_node::node::edition_command(nodes, false, false)?;
-            fiber_node::node::private_dir(&dir)?;
-            let token = fiber_node::proto::hex_encode(&rand::random::<[u8; 16]>());
+            darkfiber_node::node::edition_command(nodes, false, false)?;
+            darkfiber_node::node::private_dir(&dir)?;
+            let token = darkfiber_node::proto::hex_encode(&rand::random::<[u8; 16]>());
             let mut cfg = NodeConfig::single(
                 0,
                 "domain-0",
@@ -220,20 +222,20 @@ async fn run(cmd: Cmd, stop: Option<fiber_node::sigterm::Stop>) -> Result<()> {
                 token.clone(),
             );
             // (the Community edition's copies, whatever this build's features)
-            cfg.target_copies = fiber_node::node::copies_of(false);
+            cfg.target_copies = darkfiber_node::node::copies_of(false);
             cfg.listen_tcp = Some(format!("127.0.0.1:{base_port}").parse()?);
             cfg.segment_size = segment_mb << 20;
             cfg.retention_bytes = retention_mb.map(|m| m << 20);
-            fiber_node::node::private_file(
+            darkfiber_node::node::private_file(
                 &dir.join("node-0.json"),
-                &serde_json::to_vec_pretty(&cfg)?,
+                &serde_json::to_vec_pretty(&cfg.as_written())?,
             )?;
             let cluster = ClusterFile {
                 token,
                 nodes: vec![format!("tcp://127.0.0.1:{base_port}")],
                 ca: None,
             };
-            fiber_node::node::private_file(
+            darkfiber_node::node::private_file(
                 &dir.join("cluster.json"),
                 &serde_json::to_vec_pretty(&cluster)?,
             )?;
@@ -277,7 +279,7 @@ async fn run(cmd: Cmd, stop: Option<fiber_node::sigterm::Stop>) -> Result<()> {
         }
         Cmd::Backup { config, to } => {
             let cfg = NodeConfig::parse(&std::fs::read(&config)?, false).context("read config")?;
-            fiber_node::node::edition(&cfg, false)?;
+            darkfiber_node::node::edition(&cfg, false)?;
             backup::holds_a_log(&cfg.data_dir)?;
             let node = LocalNode::open_with(cfg, Default::default(), false).await?;
             let d = backup::backup(&node, &to).await?;
@@ -300,10 +302,10 @@ async fn run(cmd: Cmd, stop: Option<fiber_node::sigterm::Stop>) -> Result<()> {
             from,
             tenant,
         } => {
-            fiber_node::node::edition_command(1, tenant.is_some(), false)?;
+            darkfiber_node::node::edition_command(1, tenant.is_some(), false)?;
             let from = from.context("--from: the backup file")?;
             let cfg = NodeConfig::parse(&std::fs::read(&config)?, false).context("read config")?;
-            fiber_node::node::edition(&cfg, false)?;
+            darkfiber_node::node::edition(&cfg, false)?;
             // (every chunk read before the node is written: a damaged file leaves it as it was)
             backup::verify(&from)?;
             let node = LocalNode::open_restoring(cfg).await?;

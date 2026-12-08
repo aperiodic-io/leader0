@@ -7,7 +7,7 @@
 use arbitrary::Arbitrary;
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
-use fiber_node::proto::{
+use darkfiber_node::proto::{
     Batch, BatchCodec, LogId, decode_append, decode_replicate, encode_append, encode_replicate,
 };
 
@@ -98,5 +98,5 @@ fuzz_target!(|i: Input| {
         .without(&drop)
         .expect("a parsed batch drops any of its events");
     let q = Batch::parse(w).expect("a batch with events dropped parses");
-    assert!(q.id == p.id && q.count == p.count && q.ident == p.ident);
+    assert!(q.id == p.id && q.count == p.count && q.ident() == p.ident());
 });

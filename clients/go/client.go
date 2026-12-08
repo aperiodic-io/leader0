@@ -1,5 +1,5 @@
-// Package fiber is a Go client for Fiber's native protocol, mirroring the Rust SDK
-// (fiber's crates/client):
+// Package darkfiber is a Go client for Darkfiber's native protocol, mirroring the Rust SDK
+// (darkfiber's crates/client):
 //
 //   - Producer: batches events of one writer log, each with a dedup id, and appends them durably
 //     on 2 nodes. A stream's producers all prefer the same node (xxh3(stream) % nodes), so two
@@ -12,17 +12,20 @@
 //   - Client.Latest: a compacted stream's newest value of every key.
 //   - Client.Own: an owned stream's owner, who numbers its events densely and fences the one it
 //     takes over from (owned.go, a port of the Rust SDK's owner).
-package fiber
+package darkfiber
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
+	"math/rand/v2"
 	"net"
 	"sort"
 	"strings"
@@ -33,8 +36,14 @@ import (
 )
 
 const (
-	// MaxInFlight is how many batches a producer keeps waiting for their acks.
-	MaxInFlight = 8
+	// MaxInFlight is how many batches a producer keeps waiting for their acks, within
+	// MaxInFlightBytes: one writer log's throughput is its window over the round trip, so a log
+	// of small batches keeps many (the Pipeline model in crates/models/src/client.rs takes any
+	// window).
+	MaxInFlight = 128
+	// MaxInFlightBytes is how many bytes of batches a producer keeps waiting for their acks
+	// (eight full batches); a batch alone goes whatever its size.
+	MaxInFlightBytes = 8 * MaxBatchBytes
 	// MaxBatchEvents is the events per batch before IsFull asks for a flush.
 	MaxBatchEvents = 4096
 	// MaxBatchBytes is the bytes per batch before IsFull asks for a flush.
@@ -57,13 +66,30 @@ const (
 	nodesAge = 10 * time.Second
 )
 
-// DedupKey is a dedup id as it travels: its 8-byte xxh3 (an empty id stays empty: never
-// deduplicated).
+// DedupKey is a dedup id as it travels: itself up to 1024 bytes (an empty id stays empty: never
+// deduplicated), a longer one its 16-byte xxh3, as the Rust SDK's dedup_key. Each node hashes
+// ids by a secret of its own, drawn at its start, so no producer crafts two ids of
+// one digest; an id hashed here first, by a hash anyone computes, would collide before the
+// nodes saw it.
 func DedupKey(id []byte) []byte {
-	if len(id) == 0 {
+	switch {
+	case len(id) == 0:
 		return nil
+	case len(id) <= maxKey:
+		return bytes.Clone(id)
 	}
-	return binary.LittleEndian.AppendUint64(nil, xxh3.Hash(id))
+	h := xxh3.Hash128(id)
+	return binary.LittleEndian.AppendUint64(binary.LittleEndian.AppendUint64(nil, h.Lo), h.Hi)
+}
+
+// idSeed seeds idDigest: drawn when the process starts.
+var idSeed = maphash.MakeSeed()
+
+// idDigest is a dedup id's digest for an index in this process's memory alone (a consumer's
+// window, the batches in flight): keyed by a secret of the process, so no producer crafts two
+// ids of one digest against it.
+func idDigest(key []byte) uint64 {
+	return maphash.Bytes(idSeed, key)
 }
 
 // Event is one event read from a stream.
@@ -198,7 +224,7 @@ func dial(ctx context.Context, addr, token string, tlsCfg *tls.Config) (*conn, e
 	f, err := c.call(ctx, kindHello, body)
 	if err != nil {
 		c.fail(err)
-		return nil, fmt.Errorf("fiber: hello to %s: %w", addr, err)
+		return nil, fmt.Errorf("darkfiber: hello to %s: %w", addr, err)
 	}
 	var proto uint32
 	if len(f.body) >= 4 {
@@ -222,7 +248,7 @@ func (c *conn) readLoop() {
 		}
 		n := binary.LittleEndian.Uint32(hdr[:4])
 		if n < 9 || n > maxFrameBytes {
-			c.fail(fmt.Errorf("fiber: bad frame length %d", n))
+			c.fail(fmt.Errorf("darkfiber: bad frame length %d", n))
 			return
 		}
 		if _, err := io.ReadFull(r, hdr[4:13]); err != nil {
@@ -256,7 +282,7 @@ func (c *conn) fail(err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.err == nil {
-		c.err = fmt.Errorf("fiber: connection closed: %w", err)
+		c.err = fmt.Errorf("darkfiber: connection closed: %w", err)
 		close(c.done)
 		c.nc.Close()
 	}
@@ -296,7 +322,7 @@ func (c *conn) call(ctx context.Context, kind byte, body []byte) (frame, error) 
 	select {
 	case f := <-ch:
 		if f.kind == kindError {
-			return f, fmt.Errorf("fiber: remote error: %s", f.body)
+			return f, fmt.Errorf("darkfiber: remote error: %s", f.body)
 		}
 		return f, nil
 	case <-c.done:
@@ -351,7 +377,7 @@ type link struct {
 // nodes that serve TLS: see TLS). It dials nothing yet.
 func Connect(nodes []string, token string) (*Client, error) {
 	if len(nodes) == 0 {
-		return nil, errors.New("fiber: no nodes")
+		return nil, errors.New("darkfiber: no nodes")
 	}
 	cl := &Client{token: token, links: make([]link, len(nodes)), AppendWindow: 8,
 		RPCTimeout: rpcTimeout, AppendDeadline: appendDeadline}
@@ -362,7 +388,7 @@ func Connect(nodes []string, token string) (*Client, error) {
 			a, ok = strings.CutPrefix(n, "tls://")
 		}
 		if _, _, err := net.SplitHostPort(a); !ok || err != nil {
-			return nil, fmt.Errorf("fiber: bad address (want tcp://host:port or tls://host:port): %s", n)
+			return nil, fmt.Errorf("darkfiber: bad address (want tcp://host:port or tls://host:port): %s", n)
 		}
 		cl.addrs = append(cl.addrs, n)
 	}
@@ -468,7 +494,7 @@ func (cl *Client) drop(i int, c *conn, err error) {
 
 // appendOnce sends one attempt of an append to node i, and its answer: in the next AppendMany
 // frame to it, with every append waiting when that frame goes, at most AppendWindow frames
-// unanswered (fiber's crates/models/src/append_many.rs); alone, as an Append, with a window
+// unanswered (darkfiber's crates/models/src/append_many.rs); alone, as an Append, with a window
 // of 0.
 func (cl *Client) appendOnce(ctx context.Context, i int, body []byte) (frame, error) {
 	ctx, cancel := context.WithTimeout(ctx, cl.rpcTimeout())
@@ -542,7 +568,7 @@ func (cl *Client) flush(i int, c *conn) {
 		acks := [][]byte{f.body}
 		if err == nil && kind == kindAppendMany {
 			if f.kind != kindAck {
-				err = fmt.Errorf("fiber: unexpected frame kind %d", f.kind)
+				err = fmt.Errorf("darkfiber: unexpected frame kind %d", f.kind)
 			} else {
 				acks, err = decodeAcks(f.body, n)
 			}
@@ -570,7 +596,7 @@ func (cl *Client) control(ctx context.Context, start int, req control) (int, con
 		if f, err = cl.call(ctx, node, kindControl, body); err == nil {
 			var r controlResp
 			if f.kind != kindControlResp {
-				err = fmt.Errorf("fiber: unexpected frame kind %d", f.kind)
+				err = fmt.Errorf("darkfiber: unexpected frame kind %d", f.kind)
 			} else if err = json.Unmarshal(f.body, &r); err == nil {
 				return node, r, nil
 			}
@@ -579,21 +605,47 @@ func (cl *Client) control(ctx context.Context, start int, req control) (int, con
 			break
 		}
 	}
-	return 0, controlResp{}, fmt.Errorf("fiber: no node answered: %w", err)
+	return 0, controlResp{}, fmt.Errorf("darkfiber: no node answered: %w", err)
 }
 
 // ErrOldProtocol is a node whose hello answer says a peer protocol below this client's: it would
 // close the connection on a frame of appends, and no release kept is one.
-var ErrOldProtocol = errors.New("fiber: an older node")
+var ErrOldProtocol = errors.New("darkfiber: an older node")
 
 // ErrClosed is a request to a client after its Close.
-var ErrClosed = errors.New("fiber: client closed")
+var ErrClosed = errors.New("darkfiber: client closed")
+
+// backoff is the wait after `round` rounds of an append's attempts over every node, none
+// settling it: 25 ms, doubled each round to 1 s, each drawn between half of it and all of it
+// (jitter: the batches in flight of every producer do not come back together), so a node that
+// answers Unknown at once, a full one, is not sent it as fast (crates/wire's `backoff`).
+func backoff(round int) time.Duration {
+	d := min(25*time.Millisecond<<min(max(round-1, 0), 6), time.Second)
+	return d/2 + rand.N(d/2+1)
+}
 
 // ErrRefused is an append a node refused (a conflict, a rejection): none of the batch is stored.
-var ErrRefused = errors.New("fiber: append refused")
+// A batch sent after a refused one in its epoch is told refused too: stored or not, it lies past
+// the refused one's gap, and no reader reads it (send its events again under new dedup ids:
+// its copy past the gap may hold the old ones).
+var ErrRefused = errors.New("darkfiber: append refused")
+
+// ErrOutcomeUnknown is a batch whose outcome cannot be known and that is not sent again: refused
+// after an attempt whose outcome was unknown (that attempt may be stored), or sent after such a
+// batch in its epoch. Its events may be read once already, or never: sending them again may store
+// them twice, and under their old dedup ids a node may drop them for a copy no reader reads.
+var ErrOutcomeUnknown = errors.New("darkfiber: append outcome unknown, not sent again")
+
+// ErrStillInFlight is the oldest batch's outcome unknown at its append deadline: it is sent
+// again in its place, the oldest still, and no ack of a batch after it is told before it settles
+// (Reap does not count it, Flush and Sync say it). A cursor reads a writer log only as far as it
+// goes on without a gap.
+var ErrStillInFlight = errors.New("darkfiber: append outcome unknown so far, sent again")
 
 // append sends batch bytes, starting at `preferred` and failing over round-robin on transport
 // errors, timeouts or Unknown outcomes until AppendDeadline. Retrying the same bytes is safe.
+// Refused after an attempt whose outcome was unknown, its error is ErrOutcomeUnknown: that
+// attempt may have stored it (the Pipeline model's `unsure`).
 func (cl *Client) append(ctx context.Context, preferred int, batch []byte, copies byte) error {
 	ctx, cancel := context.WithTimeout(ctx, cl.appendDeadline())
 	defer cancel()
@@ -610,28 +662,32 @@ func (cl *Client) append(ctx context.Context, preferred int, batch []byte, copie
 			// a deployment to fix, not a node to fail over from (it was sent nothing); the
 			// answer only if no attempt before may have stored it
 			if unknown {
-				return fmt.Errorf("fiber: append outcome unknown after %d attempts: %v, then %w", attempt, last, err)
+				return fmt.Errorf("%w after %d attempts: %v, then %v", ErrOutcomeUnknown, attempt, last, err)
 			}
 			return err
 		case err != nil:
 			last, unknown = err, true
 		case f.kind != kindAck || len(f.body) != 10:
-			last = fmt.Errorf("fiber: bad ack (kind %d, %d bytes)", f.kind, len(f.body))
+			last = fmt.Errorf("darkfiber: bad ack (kind %d, %d bytes)", f.kind, len(f.body))
 		case f.body[0] <= 1: // Ok, Duplicate
 			return nil
-		case f.body[0] == 2 || f.body[0] == 4: // Conflict, Rejected
+		// Conflict, Rejected: none of it stored, unless an attempt before whose outcome was unknown
+		// stored it (the Pipeline model's `unsure`)
+		case (f.body[0] == 2 || f.body[0] == 4) && unknown:
+			return fmt.Errorf("%w after %d attempts: %v, then refused (status %d)", ErrOutcomeUnknown, attempt, last, f.body[0])
+		case f.body[0] == 2 || f.body[0] == 4:
 			return fmt.Errorf("%w (status %d)", ErrRefused, f.body[0])
 		default: // Unknown: fewer copies than asked; retry
 			unknown = true
-			last = fmt.Errorf("fiber: append outcome unknown (status %d, %d copies)", f.body[0], f.body[1])
+			last = fmt.Errorf("darkfiber: append outcome unknown (status %d, %d copies)", f.body[0], f.body[1])
 		}
 		if ctx.Err() != nil {
-			return fmt.Errorf("fiber: append outcome unknown after %d attempts: %w", attempt, last)
+			return fmt.Errorf("darkfiber: append outcome unknown after %d attempts: %w", attempt, last)
 		}
 		node = (node + 1) % n
 		if attempt%n == 0 {
 			select {
-			case <-time.After(50 * time.Millisecond):
+			case <-time.After(backoff(attempt / n)):
 			case <-ctx.Done():
 			}
 		}
@@ -692,7 +748,7 @@ func (cl *Client) resolve(ctx context.Context, stream, group string, s Start) (C
 	case r.Op == "cursor" && s.kind == startCommitted:
 		return cl.resolve(ctx, stream, group, *s.or)
 	}
-	return nil, fmt.Errorf("fiber: unexpected %s response", r.Op)
+	return nil, fmt.Errorf("darkfiber: unexpected %s response", r.Op)
 }
 
 // Latest is a compacted stream's newest value of every key.
@@ -718,9 +774,9 @@ func (cl *Client) Latest(ctx context.Context, stream string) ([]Entry, error) {
 		switch {
 		case err != nil:
 		case f.kind != kindControlResp:
-			err = fmt.Errorf("fiber: unexpected frame kind %d", f.kind)
+			err = fmt.Errorf("darkfiber: unexpected frame kind %d", f.kind)
 		case json.Unmarshal(f.body, &r) != nil || r.Op != "latest":
-			err = fmt.Errorf("fiber: unexpected answer to latest: %.100s", f.body)
+			err = fmt.Errorf("darkfiber: unexpected answer to latest: %.100s", f.body)
 		}
 		results <- result{latestAnswer{r.entries(), r.Order, r.Floor}, err}
 	}
@@ -748,7 +804,7 @@ func (cl *Client) Latest(ctx context.Context, stream string) ([]Entry, error) {
 			next++
 		}
 	}
-	return nil, fmt.Errorf("fiber: %d of the %d nodes needed answered: %w", len(answers), need, last)
+	return nil, fmt.Errorf("darkfiber: %d of the %d nodes needed answered: %w", len(answers), need, last)
 }
 
 // nodesOf is the stream's nodes (Control::Nodes), as the first node that answers from `start`
@@ -766,7 +822,7 @@ func (cl *Client) nodesAndDedup(ctx context.Context, stream string, start int) (
 		return nil, 0, nil, err
 	}
 	if r.Op != "nodes" {
-		return nil, 0, nil, fmt.Errorf("fiber: unexpected %s response", r.Op)
+		return nil, 0, nil, fmt.Errorf("darkfiber: unexpected %s response", r.Op)
 	}
 	var its []int
 	for _, m := range r.Nodes {
@@ -781,7 +837,7 @@ func (cl *Client) nodesAndDedup(ctx context.Context, stream string, start int) (
 		}
 	}
 	if len(its) == 0 {
-		return nil, 0, nil, fmt.Errorf("fiber: no node of stream %q is one this client has", stream)
+		return nil, 0, nil, fmt.Errorf("darkfiber: no node of stream %q is one this client has", stream)
 	}
 	return its, len(r.Nodes), r.Dedup, nil
 }
@@ -823,7 +879,7 @@ func (cl *Client) ends(ctx context.Context, stream string) ([]ends, error) {
 			return nil, err
 		}
 		if f.kind != kindControlResp {
-			return nil, fmt.Errorf("fiber: a node's answer to ends is of frame kind %d", f.kind)
+			return nil, fmt.Errorf("darkfiber: a node's answer to ends is of frame kind %d", f.kind)
 		}
 		var r controlResp
 		if err := json.Unmarshal(f.body, &r); err != nil {
@@ -960,20 +1016,24 @@ type Producer struct {
 	asked    bool
 	codec    BatchCodec
 	inFlight []flight // oldest first
+	// the bytes of the batches in flight (MaxInFlightBytes)
+	flyingBytes int
 	// the dedup ids of the batches in flight, and whether this producer sent any (Send with an id)
 	flying map[uint64]bool
-	// batches whose outcome is unknown (their deadline passed): sent again as they are, in
-	// order, before anything newer (a cursor reads a writer log only as far as it goes on
-	// without a gap, so a log never skips a sequence of its own)
-	unsent []flight
+	// the epoch before this one ended at a batch whose outcome is unknown, not at a refused one:
+	// its younger batches are told the same (the Pipeline model's `unsure`)
+	unsure bool
 	dedups bool
 }
 
-// flight is a batch sent: its outcome, and the dedup ids it carried.
+// flight is a batch sent: its outcome, the dedup ids it carried, its epoch, and whether an
+// attempt of it had its outcome unknown at its deadline (it is sent again).
 type flight struct {
-	ack   chan error
-	ids   []uint64
-	batch []byte
+	ack     chan error
+	ids     []uint64
+	batch   []byte
+	epoch   uint64
+	retried bool
 }
 
 // SetCompression turns payload compression (one zstd block per batch, the default) on or off.
@@ -989,7 +1049,7 @@ func (p *Producer) SetCompression(on bool) {
 func (p *Producer) SetBatchCodec(c BatchCodec) { p.codec = c }
 
 // Send buffers an event with its dedup id (a Redpanda dedup fork's redpanda-dedup-key; empty: never
-// deduplicated), sent as its 8-byte hash. Flush sends it; flush when IsFull.
+// deduplicated), sent as DedupKey says. Flush sends it; flush when IsFull.
 func (p *Producer) Send(timeUs uint64, dedupID, payload []byte) {
 	p.dedups = p.dedups || len(dedupID) > 0
 	p.Put(timeUs, DedupKey(dedupID), payload)
@@ -1009,22 +1069,14 @@ func (p *Producer) IsFull() bool {
 // InFlight is the number of batches sent and not yet acknowledged.
 func (p *Producer) InFlight() int { return len(p.inFlight) }
 
-// Flush sends the buffered events as one batch, keeping up to MaxInFlight batches waiting for
-// their acks (it waits for the oldest beyond that); Sync waits for all of them. An append
-// keeps retrying the same bytes for up to AppendDeadline whatever ctx does, until the
-// client's Close; ctx bounds only the wait.
+// Flush sends the buffered events as one batch, keeping up to MaxInFlight batches of up to
+// MaxInFlightBytes waiting for their acks (it waits for the oldest beyond that); Sync waits for
+// all of them. An append keeps retrying the same bytes for up to AppendDeadline whatever ctx
+// does, and the oldest is sent again in its place past it (ErrStillInFlight), until the client's
+// Close; ctx bounds only the wait.
 func (p *Producer) Flush(ctx context.Context) error {
-	// (what failed with its outcome unknown first, in order: its sequences are the log's)
 	if p.flying == nil {
 		p.flying = map[uint64]bool{}
-	}
-	for len(p.unsent) > 0 {
-		f := p.unsent[0]
-		p.unsent = p.unsent[1:]
-		for _, id := range f.ids {
-			p.flying[id] = true
-		}
-		p.put(ctx, f.ids, f.batch)
 	}
 	if len(p.events) == 0 {
 		return nil
@@ -1036,8 +1088,8 @@ func (p *Producer) Flush(ctx context.Context) error {
 	var ids []uint64
 	if p.dedups {
 		for _, e := range p.events {
-			if len(e.key) == 8 {
-				ids = append(ids, binary.LittleEndian.Uint64(e.key))
+			if len(e.key) > 0 {
+				ids = append(ids, idDigest(e.key))
 			}
 		}
 	}
@@ -1047,14 +1099,16 @@ func (p *Producer) Flush(ctx context.Context) error {
 			most = 1
 		}
 	}
-	for len(p.inFlight) >= most {
-		if err := p.waitOldest(ctx); err != nil {
-			return err
-		}
-	}
+	// (encoded before the wait, which changes nothing it holds: an outcome that moves the
+	// epoch or the sequence returns here)
 	b, err := encodeBatch(p.log, p.nextSeq, p.events, p.codec)
 	if err != nil {
 		return err
+	}
+	for len(p.inFlight) >= most || (len(p.inFlight) > 0 && p.flyingBytes+len(b) > MaxInFlightBytes) {
+		if err := p.waitOldest(ctx); err != nil {
+			return err
+		}
 	}
 	if p.flying == nil {
 		p.flying = map[uint64]bool{}
@@ -1072,18 +1126,19 @@ func (p *Producer) Flush(ctx context.Context) error {
 		}
 		p.asked = true
 	}
-	p.put(ctx, ids, b)
+	p.put(ctx, ids, b, p.log.Epoch)
 	p.nextSeq += uint64(len(p.events))
 	p.events, p.bytes = nil, 0
 	return nil
 }
 
-// put sends batch b, carrying dedup ids `ids`, as one more in flight.
-func (p *Producer) put(ctx context.Context, ids []uint64, b []byte) {
+// put sends batch b of `epoch`, carrying dedup ids `ids`, as one more in flight.
+func (p *Producer) put(ctx context.Context, ids []uint64, b []byte, epoch uint64) {
 	ch := make(chan error, 1)
 	cl, node, copies := p.cl, p.home, p.copies
 	go func() { ch <- cl.append(cl.ctx, node, b, copies) }()
-	p.inFlight = append(p.inFlight, flight{ch, ids, b})
+	p.inFlight = append(p.inFlight, flight{ch, ids, b, epoch, false})
+	p.flyingBytes += len(b)
 }
 
 // Sync flushes and waits until every batch sent so far is acknowledged (durable on 2 nodes).
@@ -1102,7 +1157,8 @@ func (p *Producer) Sync(ctx context.Context) error {
 func (p *Producer) waitOldest(ctx context.Context) error {
 	select {
 	case err := <-p.inFlight[0].ack:
-		return p.finishOldest(err)
+		_, err = p.finish(err)
+		return err
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -1110,8 +1166,8 @@ func (p *Producer) waitOldest(ctx context.Context) error {
 
 // Reap takes the outcomes of the batches in flight that have arrived, oldest first, without
 // waiting: the number of batches finished, and the first error among them (a batch refused
-// starts a new epoch, one whose outcome is unknown is sent again at the next Flush, as after
-// Flush and Sync). Flush reports a batch only when it needs its slot and Sync waits for all
+// starts a new epoch; one whose outcome is unknown at its deadline is sent again in its place,
+// ErrStillInFlight, and not counted: Reap stops there, as Flush and Sync do). Flush reports a batch only when it needs its slot and Sync waits for all
 // of them; Reap lets a caller learn of each ack as soon as it is there.
 func (p *Producer) Reap() (int, error) {
 	n := 0
@@ -1119,10 +1175,14 @@ func (p *Producer) Reap() (int, error) {
 	for len(p.inFlight) > 0 {
 		select {
 		case err := <-p.inFlight[0].ack:
-			n++
-			if err := p.finishOldest(err); err != nil && first == nil {
+			done, err := p.finish(err)
+			if err != nil && first == nil {
 				first = err
 			}
+			if !done {
+				return n, first
+			}
+			n++
 		default:
 			return n, first
 		}
@@ -1139,32 +1199,59 @@ func (p *Producer) Oldest() <-chan error {
 	return p.inFlight[0].ack
 }
 
-// Reaped finishes the oldest batch in flight with the outcome received from Oldest.
-func (p *Producer) Reaped(err error) error { return p.finishOldest(err) }
+// Reaped finishes the oldest batch in flight with the outcome received from Oldest; but for
+// ErrStillInFlight, which leaves it the oldest, sent again.
+func (p *Producer) Reaped(err error) error {
+	_, err = p.finish(err)
+	return err
+}
 
-// finishOldest retires the oldest batch in flight with its outcome.
-func (p *Producer) finishOldest(err error) error {
-	{
-		// (its ids are in flight no longer, whatever became of it)
-		f := p.inFlight[0]
-		for _, id := range f.ids {
-			delete(p.flying, id)
-		}
-		p.inFlight = p.inFlight[1:]
-		switch {
-		case err == nil:
-		// refused: none of it is stored, and its log is left a gap no batch fills; the producer
-		// goes on in a new epoch of its writer from sequence 0
-		case errors.Is(err, ErrRefused):
-			p.log.Epoch = max(uint64(time.Now().UnixNano()), p.log.Epoch+1)
-			p.nextSeq = 0
-		// unknown: sent again as it is at the next Flush (it may be stored: the same bytes are a
-		// duplicate, never a second copy)
-		default:
-			p.unsent = append(p.unsent, f)
-		}
-		return err
+// finish takes the oldest batch's outcome, and whether it is done. One unknown at its deadline is
+// sent again in its place (ErrStillInFlight): the oldest still, so no ack after it is told
+// before it settles. A refused batch leaves its epoch a gap no batch fills: the producer
+// goes on in a new epoch from sequence 0, and the younger batches of the old one, stored or not
+// past it and never read, are told refused. A refusal after an attempt of the batch whose
+// outcome was unknown is no refusal (that attempt may be stored): ErrOutcomeUnknown, for the
+// younger too (the Pipeline model in crates/models/src/client.rs, `oldest_first`,
+// `fails_younger`, `unsure`).
+func (p *Producer) finish(err error) (bool, error) {
+	f := &p.inFlight[0]
+	dead := f.epoch != p.log.Epoch
+	// (what settles a batch: a refusal; a node of an older protocol, which was sent nothing and
+	// says so to every attempt; the client's Close; nothing else does, and it is sent again)
+	nothing := errors.Is(err, ErrRefused) || errors.Is(err, ErrOldProtocol)
+	closed := p.cl != nil && p.cl.ctx.Err() != nil
+	if !dead && err != nil && !nothing && !errors.Is(err, ErrOutcomeUnknown) && !closed {
+		ch := make(chan error, 1)
+		cl, node, copies, b := p.cl, p.home, p.copies, f.batch
+		go func() { ch <- cl.append(cl.ctx, node, b, copies) }()
+		f.ack, f.retried = ch, true
+		return false, fmt.Errorf("%w: %w", ErrStillInFlight, err)
 	}
+	// (its ids are in flight no longer, whatever became of it)
+	for _, id := range f.ids {
+		delete(p.flying, id)
+	}
+	p.flyingBytes -= len(f.batch)
+	retried := f.retried
+	p.inFlight = p.inFlight[1:]
+	switch {
+	case dead && p.unsure:
+		return true, fmt.Errorf("%w: past a batch of its epoch whose outcome is unknown", ErrOutcomeUnknown)
+	case dead:
+		return true, fmt.Errorf("%w: past a refused batch of its epoch", ErrRefused)
+	case err == nil:
+		return true, nil
+	}
+	// (nothing of it stored, unless an attempt before was of an outcome unknown; past it the
+	// epoch may hold a gap)
+	if !errors.Is(err, ErrOutcomeUnknown) && (retried || !nothing) {
+		err = fmt.Errorf("%w (an attempt before was of an outcome unknown, or the client closed): %v", ErrOutcomeUnknown, err)
+	}
+	p.log.Epoch = max(uint64(time.Now().UnixNano()), p.log.Epoch+1)
+	p.nextSeq = 0
+	p.unsure = errors.Is(err, ErrOutcomeUnknown)
+	return true, err
 }
 
 // Consumer reads one stream. It is not safe for concurrent use. Where its nodes keep a dedup
@@ -1293,7 +1380,7 @@ func (s *seen) index(key []byte, now uint64) bool {
 		n++
 	}
 	s.order = s.order[n:]
-	id := xxh3.Hash(key)
+	id := idDigest(key)
 	if at, ok := s.ids[id]; ok && max(now, at)-min(now, at) < w {
 		return false
 	}
@@ -1387,7 +1474,7 @@ func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, err
 	if c.seen != nil && !c.rebuilt {
 		if !c.rebuild(ctx, nodes, maxBytes) {
 			c.nodes = nodes
-			return nil, 0, fmt.Errorf("fiber: a read of %s waits for a node that holds what its cursor is past, to read back its dedup window", c.stream)
+			return nil, 0, fmt.Errorf("darkfiber: a read of %s waits for a node that holds what its cursor is past, to read back its dedup window", c.stream)
 		}
 		c.rebuilt = true
 	}
@@ -1408,7 +1495,7 @@ func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, err
 		case err != nil:
 			last = err
 		case f.kind != kindBatches && f.kind != kindTimedBatches:
-			last = fmt.Errorf("fiber: unexpected frame kind %d", f.kind)
+			last = fmt.Errorf("darkfiber: unexpected frame kind %d", f.kind)
 		default:
 			var times []uint64
 			body := f.body
@@ -1439,7 +1526,7 @@ func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, err
 	if answered >= need {
 		return nil, 0, nil
 	}
-	return nil, 0, fmt.Errorf("fiber: a read of %s needs %d nodes, %d answered: %w", c.stream, need, answered, last)
+	return nil, 0, fmt.Errorf("darkfiber: a read of %s needs %d nodes, %d answered: %w", c.stream, need, answered, last)
 }
 
 // fold folds the cursor by what each of the stream's nodes says (fold): an error, and nothing
@@ -1546,7 +1633,7 @@ func (c *Consumer) take(body []byte, times []uint64) ([]Event, int, error) {
 	for len(body) >= 4 {
 		n := int(binary.LittleEndian.Uint32(body))
 		if len(body)-4 < n {
-			return nil, 0, errors.New("fiber: truncated batches")
+			return nil, 0, errors.New("darkfiber: truncated batches")
 		}
 		b, err := parseBatch(body[4 : 4+n])
 		if err != nil {
@@ -1734,14 +1821,14 @@ func (c *Consumer) Cursor() Cursor {
 // Commit stores the position as the group's (after the caller has made what it read durable).
 func (c *Consumer) Commit(ctx context.Context) error {
 	if c.group == "" {
-		return errors.New("fiber: a ConsumerAt has no group to commit to")
+		return errors.New("darkfiber: a ConsumerAt has no group to commit to")
 	}
 	_, r, err := c.cl.control(ctx, c.node, control{Op: "commit", Group: c.group, Stream: c.stream, Cursor: c.cursor.wire()})
 	if err != nil {
 		return err
 	}
 	if r.Op != "committed" {
-		return fmt.Errorf("fiber: unexpected %s response", r.Op)
+		return fmt.Errorf("darkfiber: unexpected %s response", r.Op)
 	}
 	return nil
 }
@@ -1776,7 +1863,7 @@ func (cl *Client) Follow(ctx context.Context, streams []string) (*Follow, error)
 		}
 		last = err
 	}
-	return nil, fmt.Errorf("fiber: no node took the feed: %w", last)
+	return nil, fmt.Errorf("darkfiber: no node took the feed: %w", last)
 }
 
 func (cl *Client) follow(ctx context.Context, i int, body []byte) (*Follow, error) {
@@ -1835,7 +1922,7 @@ func (f *Follow) Next(ctx context.Context) ([]Event, *Changed, error) {
 		f.mu.Unlock()
 		return nil, &ch, nil
 	}
-	return nil, nil, fmt.Errorf("fiber: feed ended: %s", fr.body)
+	return nil, nil, fmt.Errorf("darkfiber: feed ended: %s", fr.body)
 }
 
 // Members is the feed's set, as its answers so far say.

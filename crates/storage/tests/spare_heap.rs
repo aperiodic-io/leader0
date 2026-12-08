@@ -1,7 +1,7 @@
 //! What making a spare segment allocates, counted by this binary's own allocator.
 #![allow(clippy::disallowed_methods)]
 
-use fiber_storage::{Config, Log};
+use darkfiber_storage::{Config, Log};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 

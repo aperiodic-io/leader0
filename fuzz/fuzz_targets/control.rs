@@ -4,7 +4,7 @@
 //! without a panic, and what decodes encodes to JSON that decodes to the same value.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use fiber_node::proto::{Control, ControlResp, FeedChanged, Hello, Subscribe, SubscribeMany};
+use darkfiber_node::proto::{Control, ControlResp, FeedChanged, Hello, Subscribe, SubscribeMany};
 use serde::{Serialize, de::DeserializeOwned};
 
 fn again<T: Serialize + DeserializeOwned>(data: &[u8]) {

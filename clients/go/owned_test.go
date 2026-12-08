@@ -1,4 +1,4 @@
-package fiber
+package darkfiber
 
 // The owner's tests, as clients/rust/src/owned.rs's props: the copy a takeover takes, the log
 // it makes of it, and its answers from fake nodes over TCP.
@@ -541,7 +541,7 @@ func TestAnAppendWithoutAMajorityPoisonsTheOwner(t *testing.T) {
 	}
 }
 
-// Against real nodes (needs fiber-node, as integration_test.go): an owner numbers its events
+// Against real nodes (needs darkfiber-node, as integration_test.go): an owner numbers its events
 // densely; one that takes over with a node down holds every acknowledged event at its number,
 // and the owner it superseded, still running, is refused at its next batch as fenced; a third,
 // with the node that was down back behind and another down, holds them all too.

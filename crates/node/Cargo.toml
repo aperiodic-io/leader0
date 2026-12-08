@@ -1,5 +1,5 @@
 [package]
-name = "fiber-node"
+name = "darkfiber-node"
 description = "The local node: the segment log's WAL, the stream store and its summaries, the object-store uploader, dedup (Linux only)"
 edition.workspace = true
 license.workspace = true
@@ -13,19 +13,19 @@ version.workspace = true
 default = []
 test-util = []
 # The derived Parquet + Delta Log export (`export`): the `parquet` crate's writer, off by
-# default (its build time and size); fiber-cluster's `export` turns it on for the binary.
-export = ["dep:parquet"]
-# The Enterprise edition's defaults (three copies of a stream: `node::copies`); fiber-cluster's
+# default (its build time and size); darkfiber-cluster's `export` turns it on for the binary.
+export = ["dep:parquet", "dep:blake3"]
+# The Enterprise edition's defaults (three copies of a stream: `node::copies`); darkfiber-cluster's
 # `enterprise` turns it on.
 enterprise = []
 # Dev-only, for the deterministic simulation (crates/cluster/tests/sim.rs): turmoil's sockets
 # (`transport`), a WAL answer waited for in no virtual time (`Wal::durable`), and the log on
-# the simulated host's disk (`fiber-storage`'s).
-sim = ["fiber-wire/sim", "fiber-storage/sim"]
+# the simulated host's disk (`darkfiber-storage`'s).
+sim = ["darkfiber-wire/sim", "darkfiber-storage/sim"]
 
 [dependencies]
-fiber-storage = { path = "../storage" }
-fiber-wire = { path = "../wire", default-features = false }
+darkfiber-storage = { path = "../storage" }
+darkfiber-wire = { path = "../wire", default-features = false }
 anyhow = "1"
 bytes = "1"
 crc32c = "0.6"
@@ -45,14 +45,14 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 litemap = "0.8"
 # The object store (results/packs.md): the object-store client, TLS and signing on rustls and ring
-# as the rest of the node (`fs`: a mounted filesystem as the store, `file:///dir`), and the
-# pack's compression.
+# as the rest of the node (`fs`: a mounted filesystem as the store, `file:///dir`).
 object_store = { version = "0.14.2", default-features = false, features = ["aws-base", "reqwest", "ring", "fs"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
-# (no `legacy`: Cargo unifies features, and a node would decode legacy frames in PCZ3 blocks)
-zstd = { version = "0.14.4", default-features = false }
 # (the export's Parquet files, zstd as the node's own; no `arrow`: the file writer takes columns)
-parquet = { version = "60.2.0", default-features = false, features = ["zstd"], optional = true }
+# (`json`: a Delta checkpoint read back as its actions)
+parquet = { version = "60.2.0", default-features = false, features = ["zstd", "json"], optional = true }
+# (an exported message's hash, BLAKE3-128 of its role and content)
+blake3 = { version = "1.8.7", default-features = false, optional = true }
 
 [dev-dependencies]
 proptest = "1"

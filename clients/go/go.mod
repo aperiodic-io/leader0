@@ -1,4 +1,4 @@
-module github.com/aperiodic-io/fiber-core/clients/go
+module github.com/aperiodic-io/darkfiber-core/clients/go
 
 go 1.25
 

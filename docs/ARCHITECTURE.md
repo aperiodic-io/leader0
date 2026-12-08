@@ -1,4 +1,4 @@
-# Fiber mesh POC: architecture and guarantees
+# Darkfiber mesh POC: architecture and guarantees
 
 ## The idea in one paragraph
 
@@ -15,7 +15,7 @@ merge logs by **event time**, a timestamp the source supplies. Offsets assigned
 on arrival play no part in read order.
 
 ```
-        Iggy VSR (per partition)                     fiber mesh (per writer log)
+        Iggy VSR (per partition)                     darkfiber mesh (per writer log)
 
  client ──► primary(P) ──prepare──► backup         client ──► any node ─┬─► WAL fsync (local)
               │ fsync  ◄─prepare_ok─ │ fsync                             ├─► peer B: WAL fsync ─► ack
@@ -88,6 +88,36 @@ Measured (`tests/memory.rs`, 200k batches, heap per retained batch): 1092 B befo
 layout, 338 B with interned logs and waiters only while pending, 6 B with sealed segments on
 disk. The active segment's batches still cost ~340 B each: with 1 GiB segments and 2 KiB
 batches that is ~170 MB, independent of retention.
+
+## The write gate: refused before the disk is full
+
+A write or an fsync that fails is fatal ("ack means durable"): the log refuses every later
+write and the node exits for its supervisor to restart it (diskfull.feature). A disk that fills
+up must therefore not be how a node finds out it is full. The write gate (`darkfiber_node::gate`;
+the WriteGate model, `private:crates/models/src/gate.rs`) refuses new writes before then:
+
+- a client's append, and a peer's fresh replicate of one (a new write here too), is refused
+  while the data directory's volume has less than `disk_reserve_bytes` free (default: two
+  segments, what a roll that finds no spare ready, its seal's index and the checkpoints take),
+  as the node looks at it every 100 ms, less what was written since and what the writes
+  admitted and not yet written will take (`count_pending`), or while the
+  memory available is under `memory_reserve_bytes` (the cgroup's limit less what the node
+  holds resident; default a tenth of the limit, none without one). The refusal comes before any
+  side effect and is the answer a client retries (`Unknown`, no copy: the SDK fails over and
+  retries until its deadline); the origin of a refused replicate answers its client `Unknown`
+  as for any copy short, so an ack still means `copies` durable copies (`short_is_unknown`);
+- repair and a hand-off's copies (of what is acknowledged already) pass the gate, and wait
+  only if their copy would leave less than half the reserve, counted as an admission is
+  (`repair_floor`): what is under it is for retention, which
+  needs room to copy forward and write its checkpoint;
+- retention and deletes are never refused, and free what reopens the gate.
+
+The model checks that no write finds the disk full while another writer on the volume takes
+no more than the margin between the reserve and the floor (`MC_gate`), and that each rule is
+needed (a config without it fails). Write caching (`flush_delay_ms`) changes nothing here: a
+batch's room is taken when it is written, not when it is synced. `/metrics` says whether the
+gate is closed and what it refused, by resource (`darkfiber_write_gate_closed`,
+`darkfiber_write_gate_refused_total`). `0` turns either half off.
 
 ## Dormant streams
 
@@ -171,8 +201,8 @@ lose an unsynced tail in a crash and log other records at those LSNs: it keeps i
 lowest open since (`Store::rejoin`, `Inventory` (`private:crates/models/src/mesh_a.rs`)). `Status` still lists every log
 (reading every summary): nodes no longer poll it.
 
-**Metrics**: `fiber_streams_hot`, `fiber_streams_dormant`, `fiber_stream_loads_total`,
-`fiber_stream_evictions_total`, `fiber_stream_load_microseconds_total` (its rate over the
+**Metrics**: `darkfiber_streams_hot`, `darkfiber_streams_dormant`, `darkfiber_stream_loads_total`,
+`darkfiber_stream_evictions_total`, `darkfiber_stream_load_microseconds_total` (its rate over the
 loads' is the mean load time); `Status` has `streams_hot` and `streams_dormant`.
 
 **Config**: `dormant_after_ms` (default 600,000), `hot_streams_bytes` (268,435,456),
@@ -244,9 +274,9 @@ once.
 `recovery_progress_ms` (default 5,000; 0: none) while it runs, from a thread of its own:
 
 ```
-INFO fiber_mesh::store: recovering phase="index replay" done=12058624 total=24056415 unit="records" per_s=431022
-INFO fiber_mesh::store: recovered phase="index replay" steps=24056415 unit="records" ms=55817
-INFO fiber_mesh::node: recovered log node=2 batches=24056415
+INFO darkfiber_mesh::store: recovering phase="index replay" done=12058624 total=24056415 unit="records" per_s=431022
+INFO darkfiber_mesh::store: recovered phase="index replay" steps=24056415 unit="records" ms=55817
+INFO darkfiber_mesh::node: recovered log node=2 batches=24056415
 ```
 
 `per_s` is the rate since the line before, so a phase that stalls says 0.
@@ -261,7 +291,7 @@ INFO fiber_mesh::node: recovered log node=2 batches=24056415
 | `/metrics` | 503, the same body | the metrics | the metrics |
 
 `/health` keeps its meaning: 200 only from a node that serves. On Kubernetes
-(`private:deploy/k8s/fiber.yaml`): the readiness probe asks `/health`, so a recovering node gets no
+(`private:deploy/k8s/darkfiber.yaml`): the readiness probe asks `/health`, so a recovering node gets no
 traffic, and the liveness probe asks `/live`, so a node is restarted when its process answers
 nothing or its storage is fenced, and never for how long its recovery takes. No startup probe
 is needed and none has to be sized: a startup probe can only wait for a success, so it cannot
@@ -318,7 +348,7 @@ form of the rule, with the credit counted since the node's start and no cap on i
   only ever cut from its oldest batch on (`Node::fit`, `Store::cut`), and its oldest batches
   are its earlier copies, near the head, not the ones in the segment being dropped: it
   falls back to about what one turn of the log holds of it, and grows again as credit comes
-  in. `fiber_retention_forced_total{stream}` counts the cuts.
+  in. `darkfiber_retention_forced_total{stream}` counts the cuts.
 - **What fits depends on the ratio.** A stream of share `s` of the cap has `s` of the cap
   copied each time the log turns over, while the node takes in `1 - s` of it: the copies
   fit while `s <= copy_ratio / (1 + copy_ratio)`: half the cap at 1, a third at 0.5, a
@@ -364,9 +394,9 @@ What an operator can size. A log's run in one segment is still filtered in one h
 and a roll still writes the sealed segment's index on the WAL thread, with the log held: about
 0.3 s for 373k records (1.2 s before an earlier change), during which no append is acknowledged. Both grow
 with the records a segment holds, so a smaller `segment_size` bounds them (the copies of a
-pass do not: they are written in 4 MiB groups whatever the segment). `fiber_append_seconds`
-shows an append's wait, `fiber_retention_seconds` the pass, and
-`fiber_retention_copied_bytes_total` what it copied.
+pass do not: they are written in 4 MiB groups whatever the segment). `darkfiber_append_seconds`
+shows an append's wait, `darkfiber_retention_seconds` the pass, and
+`darkfiber_retention_copied_bytes_total` what it copied.
 
 Streams without a retention of their own keep what the node cap leaves, as before. A compacted
 stream is not copied: it keeps its newest value per key in its snapshot, as before. The node's
@@ -405,7 +435,7 @@ copies need room for (a group's bytes plus a segment header per group, at most).
 retain exceeds the cap, the cap wins: it cuts the oldest batches of the stream furthest over its
 share (the cap divided equally among the streams with a retention of their own: the one retaining
 the most bytes, down to the next one, then both), counted in
-`fiber_retention_forced_total{stream}`. A sealed segment not absorbed yet (it holds a batch not
+`darkfiber_retention_forced_total{stream}`. A sealed segment not absorbed yet (it holds a batch not
 marked durable yet) waits a pass; its bytes take no room from the copies, so the log can be over
 the cap by them for that pass, but nothing retained is cut for them. A retained record that does
 not read back (a checksum failure) goes with its segment, logged, as before copying: the pass
@@ -413,8 +443,8 @@ goes on and the cap keeps dropping. Copy volume per pass is at most what streams
 the dropped segments, written in groups of at most 4 MiB, so no write holds the log longer than
 an ordinary group. Steady state, a retained batch is copied once per turnover of the log: copy
 volume is about what streams retain beyond the newest segments per cap's worth written. Metrics:
-`fiber_retention_copied_bytes_total`, `fiber_retention_copied_batches_total`,
-`fiber_log_bytes`.
+`darkfiber_retention_copied_bytes_total`, `darkfiber_retention_copied_batches_total`,
+`darkfiber_log_bytes`.
 
 RAM: the copies of a pass stay in RAM as the active segment's batches do, until absorbed; the
 old records' LSNs are held until their segment is dropped (the same pass).
@@ -454,9 +484,9 @@ Limits.
   the cap, the cap wins as before, cutting the stream furthest over its share, but then every
   pass takes every absorbed segment, loads every class stream in them, cuts in a loop that is
   quadratic in the streams being cut, and rewrites what is left. Nothing limits what a class
-  holds in all (a per-class quota is not built): watch `fiber_retention_forced_total`.
+  holds in all (a per-class quota is not built): watch `darkfiber_retention_forced_total`.
 - The cleaner reads the whole index of each segment it is about to drop for the class streams
-  in it, and loads each of them (about 1.6 KB of RAM until the pass ends). `fiber_retention_forced_total` counts a class's cuts under the class's key, one
+  in it, and loads each of them (about 1.6 KB of RAM until the pass ends). `darkfiber_retention_forced_total` counts a class's cuts under the class's key, one
 series however many streams it has.
 
 Tests: `node::props_classes` (the lookup against the rule; every read of an idle stream past its
@@ -523,7 +553,9 @@ summary only when its stream changes, so a data directory from before an earlier
 dormant streams' summaries of 2 or 3: each is refused when its stream is read, and a walk of
 every summary (repair's inventory, retention's cut) visits the rest and logs each it passed
 over (`Db::each`). Remove `streams.redb` before upgrading such a node: the start rebuilds
-every summary from the log in the current format.
+every summary from the log in the current format. (From format 11 on, `streams.redb` also holds
+the owned streams' fences and a cluster's adopted list, which no log rebuilds: a node with
+either is replaced empty instead, and a rebuild that finds owner logs is refused.)
 
 Limits.
 - **Bytes stay on disk until their segments are dropped** (the node cap or age limit): a delete
@@ -634,7 +666,7 @@ restart, and refused everything outside it).
 
 With `control: true` in every node's config, the nodes keep the tenants and their keys among
 themselves (service plan, C1 and C2; `control.rs`, `consensus.rs`). An operator changes them
-through any node (`fiber-node tenant`, `key`, `class`, `tenants`; `Control::Tenant`), with no
+through any node (`darkfiber-node tenant`, `key`, `class`, `tenants`; `Control::Tenant`), with no
 file edited and no node restarted.
 
 - **A log of commands**, replicated by Raft (`openraft`, chosen in `private:results/control.md`) over
@@ -652,7 +684,7 @@ file edited and no node restarted.
 - **A tenant's streams are those under `<id>/`.** The service names the prefix, and ids hold
   no `/`, so no tenant's prefix reaches another's.
 - **Deleting a tenant** stops its keys and drops its class. Its streams stay as they are,
-  with no class any more (nothing trims them): `fiber-node streams --prefix <id>/` names
+  with no class any more (nothing trims them): `darkfiber-node streams --prefix <id>/` names
   them, and whoever deleted the tenant deletes each as any stream is deleted
   (`Control::Delete`, with the cluster's token). So the id is kept as deleted and is no
   tenant's again: a tenant created under it would read what the other left.
@@ -687,7 +719,7 @@ file edited and no node restarted.
   tenant is confined to `<tenant>/` as a config's token is to its prefixes, counted and
   metered to that prefix's ledger (`GET /v1/usage` answers for it), and held to its class's
   `append_bytes_per_s` across the cluster (Fair shares).
-- **A tenant's quota** is its class's `stored_bytes` (`fiber-node class --stored-bytes`):
+- **A tenant's quota** is its class's `stored_bytes` (`darkfiber-node class --stored-bytes`):
   the bytes its streams hold on the nodes' disks, every copy counted (a tenant on three
   copies stores three times its events, and is billed so). A gateway sums what each node
   says the tenant's prefix holds (`Control::Stored`), goes by the sum for 10 s
@@ -701,7 +733,7 @@ file edited and no node restarted.
   one (`Rejected` over frames, which a producer otherwise reads as a conflict), so a producer
   at its quota cannot learn that its last batch was stored until the tenant deletes. A
   config's token has no quota.
-- **A tenant's quota of streams** is its class's `streams` (`fiber-node class --streams`):
+- **A tenant's quota of streams** is its class's `streams` (`darkfiber-node class --streams`):
   a gateway takes no append that would start a stream past it (507, "holds n of q streams",
   at the HTTP door; `Rejected` over frames), and appends to the streams it holds go on. The
   gateway lists the tenant's streams from the nodes (`Control::Streams`) every 10 s
@@ -817,7 +849,7 @@ How (Audit (private:crates/models/src/control.rs), every rule switched off once 
 - **Skip.** Each tenant's records go in order, and one that cannot be stored now (its
   stream's nodes are down) holds up that tenant's alone until the next pass. One the store
   refuses for good (another batch under its identity, written before the audit log was on;
-  a floor above it) is dropped: counted in `fiber_audit_dropped_total`, logged as an error,
+  a floor above it) is dropped: counted in `darkfiber_audit_dropped_total`, logged as an error,
   and drained, never retried in front of the others. The first version went in order over
   every tenant and stopped at such a record, so all records waited behind it
   (`MC_audit_wedged`).
@@ -833,7 +865,7 @@ How (Audit (private:crates/models/src/control.rs), every rule switched off once 
   as many copies as the stream's placement holds (one, for a tenant kept on one copy), and
   only a conflict (other bytes under its identity, a floor or retention past it) drops it; a
   rejected append waits.
-  `fiber_audit_pending` says how many wait.
+  `darkfiber_audit_pending` says how many wait.
 - The audit stream is kept by its tenant's class (its age limit), as plain events, never
   packed.
 
@@ -862,15 +894,15 @@ runs. Three things did: a metric series per reader group and stream, a reader's 
 group and stream, and nothing said who wrote how much.
 
 **Readers, per class** (`Node::metrics`). A position on a class's stream is counted under the
-class: `fiber_class_positions{stream="acme/*"}` and `fiber_class_lag_events{stream="acme/*"}`,
+class: `darkfiber_class_positions{stream="acme/*"}` and `darkfiber_class_lag_events{stream="acme/*"}`,
 one series each however many streams and groups the class has. The lag is that of the class's
 streams in RAM: a scrape loads no stream from disk, and an idle stream's readers are either
 caught up or will show when it is next written or read. A stream the config names keeps
-`fiber_group_lag_events{group,stream}` and `fiber_group_commit_age_seconds`, as
+`darkfiber_group_lag_events{group,stream}` and `darkfiber_group_commit_age_seconds`, as
 a Kafka deployment's alerts expect, and so does a stream no config covers: a deployment with
 sessions gives them a class (`"*"` covers every stream).
 
-**Traffic, per token.** `fiber_token_{appends,append_bytes,requests,sent_bytes,refused}_total`,
+**Traffic, per token.** `darkfiber_token_{appends,append_bytes,requests,sent_bytes,refused}_total`,
 labelled with the token's prefixes (`token="acme/"`; the unscoped token is `token="*"`), never
 the token: it is a secret, and `/metrics` is not behind one. Tokens with the same prefixes count
 together, as two tokens of one tenant do during a rotation. `append_bytes` counts acknowledged
@@ -878,9 +910,9 @@ appends' batches as sent; `sent_bytes` what reads and live feeds returned. A pee
 are the cluster's own and are counted under no token. These are per node: a tenant's total is
 the sum over nodes.
 
-**What retention and deletes did.** `fiber_retention_trimmed_batches_total{stream}` counts the
+**What retention and deletes did.** `darkfiber_retention_trimmed_batches_total{stream}` counts the
 batches a stream's own retention forgot, under its config key (its name, or its class), and
-`fiber_stream_deletes_total` the deletes this node accepted that deleted something.
+`darkfiber_stream_deletes_total` the deletes this node accepted that deleted something.
 
 **A position expires with its stream's age limit** (`Node::expire_positions`, every retention
 pass). A position older than the limit points at nothing the stream still holds, since
@@ -922,8 +954,8 @@ charged nothing, with the answer a client already retries (`Unknown`, no copy): 
 the mesh client's retry loops need no change. What a token can have waiting on a node is so
 bounded by half a second of its rate.
 
-**It shows** in `/metrics`: `fiber_token_rate_wait_microseconds_total` and
-`fiber_token_over_rate_total`, under the token's prefixes.
+**It shows** in `/metrics`: `darkfiber_token_rate_wait_microseconds_total` and
+`darkfiber_token_over_rate_total`, under the token's prefixes.
 
 Limits.
 - **One counter for the cluster** (`Node::admit_rate`, modelled in
@@ -1013,7 +1045,7 @@ event was acknowledged on two nodes that held 54 bytes of it).
 - **On the wire and on disk, a large event is several events** of its writer log, in sequence,
   each at most 512 KiB (`CHUNK_BYTES`) with a one-byte tag in front: whole, first, middle or
   last chunk. The broker stores, replicates, repairs and trims them as any events. A chunked
-  producer sends what it has buffered as batches of about 1 MiB, up to 8 in flight.
+  producer sends what it has buffered as batches of about 1 MiB, up to 128 (8 MiB) in flight.
 - **A chunked consumer yields an event only whole**, with its first chunk's sequence and time.
   Chunks whose first it did not see are passed over (it started inside the event, or retention
   cut it), and an event with a chunk missing is dropped (a producer that died between two
@@ -1040,7 +1072,7 @@ Limits.
 - The bytes of a 64 MiB event are in the producer's memory twice while it is sent (the
   caller's and the buffered chunks), and once in the consumer's.
 
-Tests: `fiber-client`'s `props` (any events round-trip in chunks of any size; a reader from
+Tests: `darkfiber-client`'s `props` (any events round-trip in chunks of any size; a reader from
 anywhere yields whole events and resumes at an event's start; whatever chunks are missing, it
 yields only events that were sent; the bound), `model` (a 3-node cluster with a node down or
 not: events of up to 3.5 MiB whole, once and in order, a duplicate dropped, a reader that
@@ -1069,7 +1101,7 @@ the nodes and not on all. A stream is on `target_copies` nodes (3), or as many a
   answer: appends, reads by cursor or by time, the end of a stream, a compacted stream's
   values, a delete, and a live feed of the stream (carried over a connection of its own, and
   ended when the client goes). A request that a peer passed on is never passed on again. An
-  append through such a node costs one more hop; `fiber_forwarded_total` counts them.
+  append through such a node costs one more hop; `darkfiber_forwarded_total` counts them.
 - **The nodes' own streams are on every node** (`__positions`, `__floors`): a reader's
   position is committed on any node, durable on a majority of the copies it makes at once and
   taken to the rest by repair (a read of it on another node a moment later may be the one
@@ -1086,7 +1118,7 @@ Limits.
   nothing is lost, and appends through the disagreeing nodes are not acknowledged. A request
   a peer passes to a node that, by its own list, does not hold the stream is answered with an
   error, not as if the stream were empty (except where the stream ends, which a delete asks
-  of every node on its own account). A list given by `fiber-node place` says how many nodes
+  of every node on its own account). A list given by `darkfiber-node place` says how many nodes
   a stream is on, so nodes that go by one list agree ("Changing the list of nodes", below);
   the command stops if the configs it would take that from differ.
 - **The stream's first node that answers is the one a request passed on gets**, as a client
@@ -1102,7 +1134,7 @@ Limits.
   node before relying on reads through any node.
 - **A class of one copy** (`copies: 1`) takes appends that ask for one copy. The SDK's
   producer asks for two; such a class is for writers that set their own.
-- **The list changes only by `fiber-node place`** ("Changing the list of nodes", below), or
+- **The list changes only by `darkfiber-node place`** ("Changing the list of nodes", below), or
   by the control plane's leader with `replace_after_ms` ("Replacing a node that stays
   unreachable"). A
   node whose config alone names more nodes than its peers' do takes its share of new appends
@@ -1194,7 +1226,7 @@ processes: the reader's node stopped under it).
 ## Listing streams
 
 A tenant has a stream per session and may hold no other record of them. `Control::Streams`
-(`MeshClient::streams`, `Client::streams`, `fiber-node streams --prefix`) answers with the
+(`MeshClient::streams`, `Client::streams`, `darkfiber-node streams --prefix`) answers with the
 names of the streams under a prefix that hold something, in order, a page at a time
 (`Node::streams`, `Store::streams`).
 
@@ -1247,7 +1279,7 @@ a stream past its age limit are not named) and `features/list.feature` (real nod
 
 ### What a prefix stores
 
-`Control::Stored` (`MeshClient::stored`, `fiber-node stored --prefix`) is the usage meter's
+`Control::Stored` (`MeshClient::stored`, `darkfiber-node stored --prefix`) is the usage meter's
 sample: how many streams under a prefix hold something on the node that answers, and the bytes
 of their batches (`Store::stored`). A node answers for itself and the asker asks each: a
 stream's bytes are on each of its nodes, so a tenant's stored bytes are the nodes' answers
@@ -1265,14 +1297,15 @@ and `/metrics` has no such series (the design notes).
 ## Changing the list of nodes: streams move
 
 An operator adds nodes to a cluster that holds data, or takes one out, by giving every node a
-new list of the cluster's nodes: `fiber-node place --cluster cluster.json --nodes nodes.json`
+new list of the cluster's nodes: `darkfiber-node place --cluster cluster.json --nodes nodes.json`
 (`Control::Place`, `Node::adopt`; Placement (private:crates/models/src/mesh_b.rs)). Streams then move by themselves: to
 the nodes the list adds, and off the nodes it leaves out.
 
 - **A list has a version**, one above the newest any node goes by. A node goes by the newest
   list it has seen: the operator's command sends it to every node, and a node it did not reach
   takes it from a peer in its next repair pass. Of two lists given one version, every node
-  ends on the same one. The list is in `<data_dir>/placement.json` (format 2) before a node
+  ends on the same one. The list is in `<data_dir>/streams.redb` (format 2, `Db::placement`;
+  `placement.json` before streams.redb 11, carried into it at the first start) before a node
   goes by it, and replaces the peers of its config from then on, across restarts.
 - **A list says how it places streams** (`proto::Rules`): `target_copies`, the `copies` of
   each class, and the number of its placement scheme (1: `placement::nodes_of`). They no
@@ -1307,7 +1340,7 @@ the nodes the list adds, and off the nodes it leaves out.
   delete of the stream still holds, and what the node keeps of the stream outside its log
   goes too (dedup ids, a compacted stream's values). A crash before the next checkpoint may
   bring back what the checkpoint held: the node finds it at its start and hands it off
-  again, because `placement.json` says it is done only after a checkpoint that has what was
+  again, because the placement says it is done only after a checkpoint that has what was
   given up, and after a repair pass that followed every peer under the list with no error.
   Until then every start looks through the streams and follows the peers from their start.
 - **The stream is given up under the list it was handed off under**: a newer list adopted
@@ -1318,8 +1351,8 @@ the nodes the list adds, and off the nodes it leaves out.
   that leaves hands off after they no longer do.
 - **A delete during a move** asks every node for the stream's writers and counts the answers
   of the stream's nodes: a leaving node may hold writers the new nodes do not yet.
-- **Operators see** `fiber_placement_version`, `fiber_streams_leaving` (streams a node is
-  handing off) and `fiber_streams_released_total`.
+- **Operators see** `darkfiber_placement_version`, `darkfiber_streams_leaving` (streams a node is
+  handing off) and `darkfiber_streams_released_total`.
 
 Limits.
 - **Clients are not told, but find out.** A client that asks where a stream is learns the
@@ -1389,8 +1422,8 @@ then put each of its streams back on `target_copies` nodes. Off by default.
   holds (some of it may be the only copy of a batch acknowledged with it) and stores nothing.
   An operator adds it again with `place`. Adding it back by itself would move streams onto a
   node that just failed, and back off it at its next failure.
-- **Operators see** `fiber_nodes_replaced_total` on the leader that did it, a warning in its
-  log naming the node and the version, and `fiber_placement_version` move on every node.
+- **Operators see** `darkfiber_nodes_replaced_total` on the leader that did it, a warning in its
+  log naming the node and the version, and `darkfiber_placement_version` move on every node.
 
 Limits.
 - **Only a list an operator gave** (`place`, version 1 or more) is ever replaced: the lists of
@@ -1495,7 +1528,7 @@ The release rule:
    summary of stream ... does not decode`); the checkpoint is version 4 unless a delete is
    still to be followed to the disk (stage 12b, "Deletes followed to every copy"): then it is
    version 8, which the releases before refuse, so a node cannot be rolled back while
-   anything is doomed (`fiber_deleted_oldest_seconds{copy="disk"}` reads 0 when it can). A
+   anything is doomed (`darkfiber_deleted_oldest_seconds{copy="disk"}` reads 0 when it can). A
    summary of version 8 (a writer log out of order with its highest LSN, stage 12b) is
    refused the same way as one of version 6 when its stream wakes. Rolled back with its `streams.redb` rebuilt, a node starts with nothing doomed: the
    deletes its log holds are applied again only where their floor is not in a summary
@@ -1503,7 +1536,9 @@ The release rule:
    streams again.
 3. **Rolling a node back across a format change needs that format's file rebuilt.** For the
    stream summaries: remove the node's `streams.redb` and start it; the older release rebuilds
-   the summaries from its log (they are a cache of it) and serves. A change to the segment,
+   the summaries from its log (they are a cache of it) and serves. Not across format 11:
+   `streams.redb` then holds the owned streams' fences and the adopted list too, which no log
+   rebuilds, so such a node is replaced empty instead. A change to the segment,
    index or manifest format cannot be rolled back this way: such a change ships in one release
    that reads it before the release that writes it, so that the release before can still be
    returned to.
@@ -1526,6 +1561,17 @@ The release rule:
    Once producers write them, a node rolled back to a release before them cannot read the
    zstd batches it holds: roll back the producers first (`set_batch_codec(Lz4)`), and
    the nodes only once retention has taken every zstd batch.
+   Batch format 3 (`PCB3`, `PCZ4`, `PCZ5`: a 64-bit identity) is one too, with no
+   rollback: a node before it refuses one (`bad batch magic`), and its log of segment format 3
+   (a record's 64-bit tag) is refused by a node before it, by name. Roll every node, then the
+   producers. A node of this release reads the batches and records of formats before it, each
+   named by its 32-bit identity as it was.
+   The SDKs of the same release send a dedup id as itself (up to 1 KiB; a longer one as its
+   16-byte xxh3), where those before sent its 8-byte xxh3: the two are other keys to a
+   node, so an event an SDK before sent and one of this release sends again under the same id
+   are both stored, and nothing says so. Switch a producer's SDK once nothing it sent is still
+   to be retried: drain it (`sync`, every send acknowledged) and stop it, or wait out the
+   stream's dedup window (`dedup_window_ms`), before it starts on the new SDK.
 5. **A config section renamed is read under its old name for one release.** `archive`,
    merged into `object_store` (the design notes, U5), is read as `object_store`
    field for field (its `pack` dropped: the store always packs), and the node warns `archive:
@@ -1544,9 +1590,9 @@ plane while neither version has a majority.
 Config defaults that changed (a config that names the field keeps what it says):
 - **`fallocate_spares`**: unset, a write-caching node (`flush_delay_ms` > 0) reserves its
   spare segments by `fallocate`, a node that fsyncs every group zero-fills them. Configs
-  that `fiber-node init` wrote before carry `"fallocate_spares": false`: on a write-caching
+  that `darkfiber-node init` wrote before carry `"fallocate_spares": false`: on a write-caching
   node that keeps the zeros between its deferred fsyncs (ack p99 up to 2x), the node warns of
-  it at the start, and `fiber_spares_zeroed_total` keeps rising. Remove the line from each
+  it at the start, and `darkfiber_spares_zeroed_total` keeps rising. Remove the line from each
   write-caching node's config. Whatever it says, a write-caching roll that finds no spare
   reserves its segment by `fallocate` (an earlier change zero-filled it on the WAL thread: 1.3-2.2 s stalls).
   On a fast NVMe-class disk, `fallocate_spares: false` buys write-caching throughput back (CI's
@@ -1569,7 +1615,7 @@ a rollback with streams out of RAM at scale.
 
 ## Session packs (retired)
 
-The `PCPK` packs store (fiber-node's `packs.rs`, `NodeConfig::packs`, a class that said
+The `PCPK` packs store (darkfiber-node's `packs.rs`, `NodeConfig::packs`, a class that said
 `pack`) is gone (the design notes, U6, decision O3): a class's streams leave the
 nodes' disks for the object store as tiered streams ("The off-site archive, and a restore",
 "Tiered streams"). A config that still names `packs`, or a class that says `pack`, is refused at
@@ -1646,9 +1692,10 @@ The nodes of a cluster are in one place. The archive is what is left when the cl
 
 ```json
 "object_store": {
-  "url": "s3://backups/fiber-prod",
-  "destinations": { "eu": { "url": "s3://acme-eu/fiber" } },
-  "interval_ms": 5000, "timeout_ms": 10000, "takeover_ms": 30000, "compact_grace_ms": 60000
+  "url": "s3://backups/darkfiber-prod",
+  "destinations": { "eu": { "url": "s3://acme-eu/darkfiber" } },
+  "interval_ms": 5000, "timeout_ms": 10000, "takeover_ms": 30000, "compact_grace_ms": 60000,
+  "split_stream_bytes": 2097152, "upload_bytes_per_sec": 52428800, "upload_burst_bytes": 16777216
 }
 ```
 
@@ -1677,23 +1724,41 @@ of one pack), judging from the marks alone: at its look at everything a pack wit
 goes, and one with fewer live bytes than `pack_live_percent` (50) is put again with them; a
 node's own packs with a deleted log's chunk are put again at once once its tomb is in the
 store, and while a node is away the first fresh node looks at its packs' scopes each pass, so
-the deletion bound holds with packs (`delete.feature`). `fiber_archive_pack_live_ratio` is
+the deletion bound holds with packs (`delete.feature`). `darkfiber_archive_pack_live_ratio` is
 the packs' share of live bytes: 0.90 at 50k quiet streams under a minute's retention, the packs
 1.11 times what a restore takes.
 
 **A node alone's object store** (`object_store`; the design notes, U3; the
 `Tiered` model, `private:crates/models/src/tiered.rs`). The packs, their read-back and compaction are
-`fiber-node`'s (`crates/node/src/tier.rs`, a `Packer` the archive's destination is too). A
+`darkfiber-node`'s (`crates/node/src/tier.rs`, a `Packer` the archive's destination is too). A
 node with no cluster (the Community node) puts its streams' durable batches in packs of the
 same layout by passes of its own (`interval_ms`), and records each chunk in `REMOTE`, a table
 of `streams.redb` (the log, the chunk's end: its pack's number in `PACK_NAMES`, its range and
 offset, its generation, when its last batch was accepted), only once its pack reads back. It
-looks at all the store holds at its first pass and an hour apart: a replaced node, and a pack
-whose answer a crash took, are taken into `REMOTE` from the packs whose index reads and whose
-chunks decode. A delete and retention are marks in its next pack, their rows dropped once it
-reads back, and the packs holding those logs are compacted at once; an old pack goes
+looks at all the store holds at its first pass, after a PUT it does not know landed (torn, or
+its answer lost), and an hour apart: a replaced node, and a pack whose answer a crash or the
+network took, are taken into `REMOTE` from the packs whose index reads and whose chunks decode,
+and the rows of a pack whose index no longer reads go (what it held is put again). A delete and
+retention are marks in its next pack, their rows dropped once it reads back; a pack the delete
+leaves holding the deleted log's bytes is put again at once, one with nothing live left goes at
+once, and one put again for space alone waits for the look at everything; an old pack goes
 `compact_grace_ms` (60 s) after `REMOTE` moved to its rewrite. A backup of the node's disk
 says the store is not in it.
+
+**One sync loop** (the design notes §6.2; the `SyncLoop` model,
+`private:crates/models/src/sync.rs`, written first). A node alone's passes and a cluster's
+destinations' are one loop (`tier::Sync`): each log, the packs it fills, the compaction its
+marks call for, the old packs reaped; what differs is the owner (`tier::Owner`): a node alone
+owns every log of its one store, a destination the streams it is the first fresh node of,
+within its look, and drops a copy of a dedup id it holds. **Stream splitting** (§7.2): a
+stream that puts at least `split_stream_bytes` (2 MiB; 0: never) in a pass's pack goes to a
+pack of its own, marked so in its head (`PCAP` 3, `SPLIT`; a pack of 2 still reads, as shared),
+which compaction never puts again for space: the stream's retention removes it whole, and the
+quiet streams' packs are left as they were. **The upload limit** (§7.2): every background PUT
+of the node (packs, compaction, the export's files) keeps to `upload_bytes_per_sec` past a
+burst of `upload_burst_bytes` (two chunks), so a backlog does not take ingest's disk and
+network; it is lifted while the disk write gate is closed, as a tiered stream's disk then
+drains only by uploading. None (the default): no limit.
 
 **In a cluster** (U5) the archive's pass is the uploader: the first fresh node of each
 stream's list puts it, and the node's own uploader puts nothing (`LocalNode::uploads`; it
@@ -1774,7 +1839,7 @@ without `object_store`, and the node's own `retention_ms` beside a tier class. `
 - **A takeover's overlap is bounded, and counted.** While a node is taken for gone and is
   not, two nodes may put the same sequences under different names, until the first looks
   again: one pass at most, since a pass begins with the heartbeat
-  (`fiber_archive_takeovers_total` counts each time a node looked at everything again).
+  (`darkfiber_archive_takeovers_total` counts each time a node looked at everything again).
   A restore takes a batch once whichever chunk it reads it from.
 - **The archive follows the nodes.** A chunk whose every sequence the archiver has
   trimmed is said dead by a floor in its next pack, the lowest first (Lowest: so that what a
@@ -1786,13 +1851,13 @@ without `object_store`, and the node's own `retention_ms` beside a tier class. `
 - **Nothing waits for the store.** A pass is a task of its own. An append is acknowledged
   as before, retention never waits (a full disk stops appends), and a store that is away
   costs the recovery point, not availability. What a node drops before any chunk held it
-  is counted (`fiber_archive_skipped_total`), and the log goes on in the store from
+  is counted (`darkfiber_archive_skipped_total`), and the log goes on in the store from
   where the node has it. The count starts where the store's chunks of the log end, or,
   with none, where the node held the log when a pass first looked at it, so a log's first
   chunk counts too; a log the node had trimmed before then, with nothing in the store,
-  begins where the archive cannot vouch for (`fiber_archive_unknown_starts_total`).
+  begins where the archive cannot vouch for (`darkfiber_archive_unknown_starts_total`).
 - **A destination per tenant.** A tenant's record in the control plane names a
-  destination (`fiber-node tenant --id T --archive NAME`; a name, never a url or a
+  destination (`darkfiber-node tenant --id T --archive NAME`; a name, never a url or a
   credential: the state is replicated and logged). Its streams go there, under
   `<tenant>/`, with its part of the control plane's state beside them (`<tenant>/tenant`:
   its class, its keys' digests, its revoked keys' ids), put by the first node that is
@@ -1802,7 +1867,7 @@ without `object_store`, and the node's own `retention_ms` beside a tier class. `
   A node refuses the command that names a destination its config lacks; one that finds
   such a name all the same (a config that lost the entry) archives that tenant's streams
   nowhere, never in another's place, and says so
-  (`fiber_archive_unconfigured_total`). A node archives no tenant's stream before it has
+  (`darkfiber_archive_unconfigured_total`). A node archives no tenant's stream before it has
   confirmed its copy of the tenants: it cannot say where it goes. Name the destination
   before the tenant's first key is issued: a node takes a key only from a copy that has
   the name too.
@@ -1836,19 +1901,19 @@ without `object_store`, and the node's own `retention_ms` beside a tier class. `
   (an earlier change's review). A node that takes the stream over rebuilds the index from the archive's
   chunks, each id timed by when it took the batch (never when it was put); one it does not hold
   yet it cannot time, and holds none (a copy may be kept). Every bound is a copy kept, never an
-  event lost. `fiber_archive_late_copies_total`, and at the index's cap
-  `fiber_archive_ids_dropped_total`.
+  event lost. `darkfiber_archive_late_copies_total`, and at the index's cap
+  `darkfiber_archive_ids_dropped_total`.
 - **What an operator reads** (the design notes), each by `destination`:
-  `fiber_archive_lag_seconds` (how long ago the oldest batch was logged that this node is
-  to archive there and has not), `fiber_archive_failures_total`,
-  `fiber_archive_skipped_total`, `fiber_archive_unknown_starts_total`,
-  `fiber_archive_late_copies_total`, `fiber_archive_ids_dropped_total`,
-  `fiber_archive_takeovers_total`, chunks and bytes; the
-  alerts `FiberArchiveBehind`, `FiberArchiveFailing`, `FiberArchiveSkipped` and
-  `FiberArchiveUnconfigured`; the design notes.
+  `darkfiber_archive_lag_seconds` (how long ago the oldest batch was logged that this node is
+  to archive there and has not), `darkfiber_archive_failures_total`,
+  `darkfiber_archive_skipped_total`, `darkfiber_archive_unknown_starts_total`,
+  `darkfiber_archive_late_copies_total`, `darkfiber_archive_ids_dropped_total`,
+  `darkfiber_archive_takeovers_total`, chunks and bytes; the
+  alerts `DarkfiberArchiveBehind`, `DarkfiberArchiveFailing`, `DarkfiberArchiveSkipped` and
+  `DarkfiberArchiveUnconfigured`; the design notes.
 
-**A restore** (`fiber-node restore --config node.json [--tenant T]`, on every node of an
-empty cluster before it is started; then `fiber-node restore-tenants` once;
+**A restore** (`darkfiber-node restore --config node.json [--tenant T]`, on every node of an
+empty cluster before it is started; then `darkfiber-node restore-tenants` once;
 the design notes) reads the store alone, every destination of the config, or
 one tenant's prefix:
 
@@ -1894,7 +1959,7 @@ Limits.
   is lost may be in no chunk. A delete within that time is not in the archive either: the
   stream is back after a restore. So may what was acknowledged on the other nodes and
   not yet brought to the stream's archiver by repair: no node's lag shows it, the others'
-  `fiber_under_replicated_batches` does (the scenarios wait for both).
+  `darkfiber_under_replicated_batches` does (the scenarios wait for both).
 - **One PUT a writer log with something new a pass**: with ten thousand live sessions and
   a pass every 5 s, two thousand PUTs a second. `interval_ms` is the knob (the recovery
   point grows with it); chunks of several logs in one object would not be per stream.
@@ -2004,10 +2069,10 @@ rules do to them meanwhile), a rule per switch and a config per rule that fails 
    look at everything (Sweep; stage 12a). A deleted tenant's chunks go the same way, every
    log under its scope. A delete stays noted until the node has looked at everything since
    it started; the deletes a start notes again are counted from the start.
-4. **The gauge and the alert.** `fiber_deleted_oldest_seconds{copy="disk"|"archive"}`
+4. **The gauge and the alert.** `darkfiber_deleted_oldest_seconds{copy="disk"|"archive"}`
    is how long ago the oldest delete was made that each copy this node keeps may still hold
    bytes of (for the disk, the oldest step or the residue: a spare or a tail not scrubbed
-   counts), `fiber_delete_within_seconds` the bound, and `FiberDeleteOverdue` fires on a
+   counts), `darkfiber_delete_within_seconds` the bound, and `DarkfiberDeleteOverdue` fires on a
    copy past it (the design notes). Run in `features/delete.feature`: a
    delete while a node is down, gone from every file of every node and the archive within a
    bound of 20 s, and from the node that was down soon after it is back.
@@ -2025,7 +2090,7 @@ rules do to them meanwhile), a rule per switch and a config per rule that fails 
      (removed there by hand); objects the store itself keeps (versioning, replication);
    - **a deleted tenant**: `tenant --delete` stops its keys and drops its class, and deletes
      none of its streams (above, "Deleting a tenant"): a leaving customer's bytes reach the
-     bound only once each stream under `<id>/` is deleted (`fiber-node streams --prefix
+     bound only once each stream under `<id>/` is deleted (`darkfiber-node streams --prefix
      <id>/` names them). A delete of every stream under a prefix in one request is not built;
    - **deletes made before the upgrade to stage 12b** are not doomed: their floors are in
      the summaries, and nothing applies them again. Their bytes go with their segments, as
@@ -2037,7 +2102,7 @@ rules do to them meanwhile), a rule per switch and a config per rule that fails 
    reads every one below it, and each value is written as the oldest format that says it.
    The checkpoint is format 8 while anything is doomed or to be scrubbed, 4 byte for byte
    when nothing is; the releases before refuse 8, so a node cannot be rolled back while
-   `fiber_deleted_oldest_seconds{copy="disk"}` reads more than 0 (Upgrading and rolling
+   `darkfiber_deleted_oldest_seconds{copy="disk"}` reads more than 0 (Upgrading and rolling
    back, above). A stream's summary is format 8 while one of its logs is out of order with
    its top known (copied forward or repaired since the upgrade), 4 to 7 as before when none
    is; the releases before refuse 8, so a node that copies forward or repairs cannot be

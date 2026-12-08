@@ -1,5 +1,5 @@
-//! Wire types of the control plane (`Command`, `Class`, `Scope`), shared by `fiber-cluster`
-//! and `fiber-client`.
+//! Wire types of the control plane (`Command`, `Class`, `Scope`), shared by `darkfiber-cluster`
+//! and `darkfiber-client`.
 
 use crate::proto::{Member, Rules};
 use serde::{Deserialize, Serialize};

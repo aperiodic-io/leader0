@@ -2,7 +2,7 @@
 //! and an owner that takes over fences the one it supersedes, which stops at its next batch.
 //! The protocol is `crates/models/src/owned.rs` (`OwnedStreams`): `Owner::takeover` is its
 //! `Promise` and `Own` actions, `Owner::append` its `Append` and `Adopt`; each node's side is
-//! `fiber_cluster::owned::Copy`.
+//! `darkfiber_cluster::owned::Copy`.
 //!
 //! An owner talks to each of the stream's nodes itself. Its log is runs of (owner epoch, first
 //! sequence number): the log of the copy it took over, cut where that copy held it, then its

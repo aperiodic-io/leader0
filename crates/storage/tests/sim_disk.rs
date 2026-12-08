@@ -5,11 +5,11 @@
 //! next crash. The deterministic simulation's disk
 //! (spec/README.md, "Deterministic simulation") on the log alone, where a failure is small.
 //!
-//! `cargo test -p fiber-storage --features sim --test sim_disk` (`FIBER_SIM_SEEDS=<n>`, 64 by
-//! default; `FIBER_SIM_SEED=<s>` replays seed `s` alone).
+//! `cargo test -p darkfiber-storage --features sim --test sim_disk` (`DARKFIBER_SIM_SEEDS=<n>`, 64 by
+//! default; `DARKFIBER_SIM_SEED=<s>` replays seed `s` alone).
 mod model_crash {
-    use fiber_storage::record::Meta;
-    use fiber_storage::{Config, Log};
+    use darkfiber_storage::record::Meta;
+    use darkfiber_storage::{Config, Log};
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
     use std::path::Path;
@@ -141,12 +141,12 @@ mod model_crash {
     /// crash tore, and what it serves must not be lost at the next crash.
     #[test]
     fn what_the_log_acknowledged_survives_its_crashes_and_nothing_torn_is_read() {
-        let n = std::env::var("FIBER_SIM_SEEDS").map_or(64, |n| n.parse().expect("a number"));
-        let seeds = match std::env::var("FIBER_SIM_SEED") {
+        let n = std::env::var("DARKFIBER_SIM_SEEDS").map_or(64, |n| n.parse().expect("a number"));
+        let seeds = match std::env::var("DARKFIBER_SIM_SEED") {
             Ok(s) => s
                 .parse()
                 .map(|s| s..s + 1)
-                .expect("FIBER_SIM_SEED is a number"),
+                .expect("DARKFIBER_SIM_SEED is a number"),
             Err(_) => 0..n,
         };
         let (mut torn, mut lost) = (0, 0);
@@ -156,7 +156,7 @@ mod model_crash {
                     assert!(opens > 1, "seed {seed}: no restart");
                     (torn, lost) = (torn + t, lost + l);
                 }
-                Err(e) => panic!("seed {seed} (replay: FIBER_SIM_SEED={seed}): {e}"),
+                Err(e) => panic!("seed {seed} (replay: DARKFIBER_SIM_SEED={seed}): {e}"),
             }
         }
         // (the faults reached what they are for, over a sweep)
