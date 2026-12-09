@@ -3,10 +3,10 @@ use super::*;
 use proptest::prelude::*;
 
 /// A store over a log with no tail cache: every read reads the disk.
-fn open(dir: &tempfile::TempDir) -> (darkfiber_storage::Log, Store) {
-    let mut c = darkfiber_storage::Config::new(dir.path().join("log"));
+fn open(dir: &tempfile::TempDir) -> (leader0_storage::Log, Store) {
+    let mut c = leader0_storage::Config::new(dir.path().join("log"));
     (c.segment_size, c.spares, c.tail_cache_bytes) = (1 << 20, 0, 0);
-    let log = darkfiber_storage::Log::open(c).unwrap();
+    let log = leader0_storage::Log::open(c).unwrap();
     let db = Db::open(&dir.path().join("streams.redb"), 1 << 20).unwrap();
     let s = Store::open(log.reader(), db).unwrap();
     (log, s)
@@ -135,9 +135,9 @@ proptest! {
 #[test]
 fn tail_raw_covers_cold_segments_budget_caps_and_errors() {
     let d = tempfile::tempdir().unwrap();
-    let mut c = darkfiber_storage::Config::new(d.path().join("log"));
+    let mut c = leader0_storage::Config::new(d.path().join("log"));
     (c.segment_size, c.spares, c.tail_cache_bytes) = (64 << 10, 0, 0);
-    let mut log = darkfiber_storage::Log::open(c).unwrap();
+    let mut log = leader0_storage::Log::open(c).unwrap();
     let db = Db::open(&d.path().join("streams.redb"), 1 << 20).unwrap();
     let s = Store::open(log.reader(), db).unwrap();
     let id = LogId {

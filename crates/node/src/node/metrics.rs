@@ -9,57 +9,57 @@ impl LocalNode {
         let w = &self.wal.stats;
         let h = self.store.hot_stats();
         let rows: [(&str, &str, u64); 20] = [
-            ("darkfiber_batches", "gauge", s.batches),
-            ("darkfiber_events", "gauge", s.events),
-            ("darkfiber_bytes", "gauge", s.bytes),
-            ("darkfiber_wal_bytes", "gauge", s.wal_bytes),
-            ("darkfiber_fsyncs_total", "counter", s.fsyncs),
-            ("darkfiber_segments", "gauge", s.segments),
+            ("leader0_batches", "gauge", s.batches),
+            ("leader0_events", "gauge", s.events),
+            ("leader0_bytes", "gauge", s.bytes),
+            ("leader0_wal_bytes", "gauge", s.wal_bytes),
+            ("leader0_fsyncs_total", "counter", s.fsyncs),
+            ("leader0_segments", "gauge", s.segments),
             (
-                "darkfiber_spares_zeroed_total",
+                "leader0_spares_zeroed_total",
                 "counter",
                 w.spares_zeroed.load(Ordering::Relaxed),
             ),
             (
-                "darkfiber_recovery_scanned_bytes",
+                "leader0_recovery_scanned_bytes",
                 "gauge",
                 s.recovery_scanned_bytes,
             ),
-            ("darkfiber_dedup_window_seconds", "gauge", s.dedup_window_s),
+            ("leader0_dedup_window_seconds", "gauge", s.dedup_window_s),
             (
-                "darkfiber_dedup_rebuild_unread_total",
+                "leader0_dedup_rebuild_unread_total",
                 "counter",
                 self.dedup_rebuild_unread,
             ),
-            ("darkfiber_fatal", "gauge", self.is_fatal() as u64),
+            ("leader0_fatal", "gauge", self.is_fatal() as u64),
             (
-                "darkfiber_log_bytes",
+                "leader0_log_bytes",
                 "gauge",
                 w.log_bytes.load(Ordering::Relaxed),
             ),
             (
-                "darkfiber_retention_copied_bytes_total",
+                "leader0_retention_copied_bytes_total",
                 "counter",
                 self.copied_bytes.load(Ordering::Relaxed),
             ),
             (
-                "darkfiber_retention_copied_batches_total",
+                "leader0_retention_copied_batches_total",
                 "counter",
                 self.copied_batches.load(Ordering::Relaxed),
             ),
-            ("darkfiber_streams_hot", "gauge", h.hot),
-            ("darkfiber_streams_dormant", "gauge", h.dormant),
+            ("leader0_streams_hot", "gauge", h.hot),
+            ("leader0_streams_dormant", "gauge", h.dormant),
             // 1: over the streams' budget with no room to make; streams not in RAM wait
             (
-                "darkfiber_streams_crowded",
+                "leader0_streams_crowded",
                 "gauge",
                 self.crowded.load(Ordering::Relaxed) as _,
             ),
-            ("darkfiber_stream_loads_total", "counter", h.loads),
-            ("darkfiber_stream_evictions_total", "counter", h.evictions),
+            ("leader0_stream_loads_total", "counter", h.loads),
+            ("leader0_stream_evictions_total", "counter", h.evictions),
             // the time of the loads, in µs (a rate of it over the loads' is their mean)
             (
-                "darkfiber_stream_load_microseconds_total",
+                "leader0_stream_load_microseconds_total",
                 "counter",
                 h.load_ns / 1000,
             ),
@@ -70,7 +70,7 @@ impl LocalNode {
         }
         // what the index holds in RAM, by kind (docs/MEMORY.md, finding 16)
         let x = self.store.index_stats();
-        out.push_str("# TYPE darkfiber_index_entries gauge\n");
+        out.push_str("# TYPE leader0_index_entries gauge\n");
         for (kind, n) in [
             ("writer_log", x.logs),
             ("log_segment", x.log_segments),
@@ -79,38 +79,41 @@ impl LocalNode {
             ("pending", x.pending),
             ("dead", x.dead),
         ] {
-            out.push_str(&format!("darkfiber_index_entries{{kind=\"{kind}\"}} {n}\n"));
+            out.push_str(&format!("leader0_index_entries{{kind=\"{kind}\"}} {n}\n"));
         }
         self.render_ops(&mut out);
-        out.push_str("# TYPE darkfiber_retention_forced_total counter\n");
+        out.push_str("# TYPE leader0_retention_forced_total counter\n");
         for (stream, n) in self.forced.lock().iter() {
             let stream = label(stream);
             out.push_str(&format!(
-                "darkfiber_retention_forced_total{{stream=\"{stream}\"}} {n}\n"
+                "leader0_retention_forced_total{{stream=\"{stream}\"}} {n}\n"
             ));
         }
-        out.push_str("# TYPE darkfiber_retention_vacate_errors_total counter\n");
+        out.push_str("# TYPE leader0_retention_vacate_errors_total counter\n");
         out.push_str(&format!(
-            "darkfiber_retention_vacate_errors_total {}\n",
+            "leader0_retention_vacate_errors_total {}\n",
             self.vacate_errors.load(Ordering::Relaxed)
         ));
-        out.push_str("# TYPE darkfiber_retention_trimmed_batches_total counter\n");
+        out.push_str("# TYPE leader0_retention_trimmed_batches_total counter\n");
         for (key, n) in self.trimmed.lock().iter() {
             let key = label(key);
             out.push_str(&format!(
-                "darkfiber_retention_trimmed_batches_total{{stream=\"{key}\"}} {n}\n"
+                "leader0_retention_trimmed_batches_total{{stream=\"{key}\"}} {n}\n"
             ));
         }
-        // the write gate: whether it is closed now, and what it refused, for what
+        // the write gate: whether it is closed now, what it refused, for what, and what it does
+        // not know (a volume of no size, no memory figure: that half open)
         let closed = self.gate.closed();
         for (name, kind) in [
-            ("darkfiber_write_gate_closed", "gauge"),
-            ("darkfiber_write_gate_refused_total", "counter"),
+            ("leader0_write_gate_closed", "gauge"),
+            ("leader0_write_gate_refused_total", "counter"),
+            ("leader0_write_gate_unknown", "gauge"),
         ] {
             out.push_str(&format!("# TYPE {name} {kind}\n"));
             for (i, r) in crate::gate::RESOURCES.iter().enumerate() {
-                let v = match kind {
-                    "gauge" => (closed == Some(i)) as u64,
+                let v = match name {
+                    "leader0_write_gate_closed" => (closed == Some(i)) as u64,
+                    "leader0_write_gate_unknown" => self.gate.unknown(i) as u64,
                     _ => self.gate.refused[i].load(Ordering::Relaxed),
                 };
                 out.push_str(&format!("{name}{{resource=\"{r}\"}} {v}\n"));
@@ -118,7 +121,7 @@ impl LocalNode {
         }
         let deletes = self.deletes.load(Ordering::Relaxed);
         out.push_str(&format!(
-            "# TYPE darkfiber_stream_deletes_total counter\ndarkfiber_stream_deletes_total {deletes}\n"
+            "# TYPE leader0_stream_deletes_total counter\nleader0_stream_deletes_total {deletes}\n"
         ));
         if let Some(x) = self.ext() {
             x.metrics(&mut out);
@@ -136,21 +139,21 @@ impl LocalNode {
         let now = crate::store::now_ms();
         let archive = (self.ext().and_then(|x| x.oldest_deleted()))
             .or_else(|| self.uploads().and_then(|u| u.oldest_deleted()));
-        out.push_str("# TYPE darkfiber_deleted_oldest_seconds gauge\n");
+        out.push_str("# TYPE leader0_deleted_oldest_seconds gauge\n");
         for (copy, at) in [("disk", self.store.oldest_doomed()), ("archive", archive)] {
             let age = at.map_or(0.0, |t| now.saturating_sub(t).max(1) as f64 / 1000.0);
             out.push_str(&format!(
-                "darkfiber_deleted_oldest_seconds{{copy=\"{copy}\"}} {age}\n"
+                "leader0_deleted_oldest_seconds{{copy=\"{copy}\"}} {age}\n"
             ));
         }
         let within = self.cfg.delete_within_ms as f64 / 1000.0;
         out.push_str(&format!(
-            "# TYPE darkfiber_delete_within_seconds gauge\ndarkfiber_delete_within_seconds {within}\n"
+            "# TYPE leader0_delete_within_seconds gauge\nleader0_delete_within_seconds {within}\n"
         ));
         let waits = self.rewrite_waits.load(Ordering::Relaxed);
         out.push_str(&format!(
-            "# TYPE darkfiber_deleted_rewrite_waiting_bytes gauge\n\
-             darkfiber_deleted_rewrite_waiting_bytes {waits}\n"
+            "# TYPE leader0_deleted_rewrite_waiting_bytes gauge\n\
+             leader0_deleted_rewrite_waiting_bytes {waits}\n"
         ));
         // per client token, under its prefixes (never the token: a secret); tokens with the
         // same prefixes count together
@@ -184,11 +187,11 @@ impl LocalNode {
             "rate_wait_microseconds",
         ];
         for (i, what) in names.iter().enumerate() {
-            out.push_str(&format!("# TYPE darkfiber_token_{what}_total counter\n"));
+            out.push_str(&format!("# TYPE leader0_token_{what}_total counter\n"));
             for (name, v) in &by_token {
                 let (name, v) = (label(name), v[i]);
                 out.push_str(&format!(
-                    "darkfiber_token_{what}_total{{token=\"{name}\"}} {v}\n"
+                    "leader0_token_{what}_total{{token=\"{name}\"}} {v}\n"
                 ));
             }
         }
@@ -206,7 +209,7 @@ impl LocalNode {
                     .collect()
             });
         out.push_str(
-            "# TYPE darkfiber_group_lag_events gauge\n# TYPE darkfiber_group_commit_age_seconds gauge\n",
+            "# TYPE leader0_group_lag_events gauge\n# TYPE leader0_group_commit_age_seconds gauge\n",
         );
         let now = crate::store::now_ms();
         let in_ram: HashSet<String> = match self.classes {
@@ -258,7 +261,7 @@ impl LocalNode {
                 continue;
             }
             let labels = format!("group=\"{}\",stream=\"{}\"", label(group), label(stream));
-            out.push_str(&format!("darkfiber_group_lag_events{{{labels}}} {lag}\n"));
+            out.push_str(&format!("leader0_group_lag_events{{{labels}}} {lag}\n"));
             let at = self.wal.reader.entries(lsn, 1).unwrap_or_else(|e| {
                 tracing::error!("reading the log's index at lsn {lsn}: {e}");
                 vec![]
@@ -266,16 +269,16 @@ impl LocalNode {
             if let Some(e) = at.first().filter(|e| e.lsn == lsn) {
                 let age = now.saturating_sub(e.meta.time_ms) / 1000;
                 out.push_str(&format!(
-                    "darkfiber_group_commit_age_seconds{{{labels}}} {age}\n"
+                    "leader0_group_commit_age_seconds{{{labels}}} {age}\n"
                 ));
             }
         }
-        out.push_str("# TYPE darkfiber_class_positions gauge\n# TYPE darkfiber_class_lag_events gauge\n");
+        out.push_str("# TYPE leader0_class_positions gauge\n# TYPE leader0_class_lag_events gauge\n");
         for (class, (n, lag)) in classes {
             let class = label(&class);
             out.push_str(&format!(
-                "darkfiber_class_positions{{stream=\"{class}\"}} {n}\n\
-                 darkfiber_class_lag_events{{stream=\"{class}\"}} {lag}\n"
+                "leader0_class_positions{{stream=\"{class}\"}} {n}\n\
+                 leader0_class_lag_events{{stream=\"{class}\"}} {lag}\n"
             ));
         }
         out
@@ -286,32 +289,32 @@ impl LocalNode {
     fn render_ops(&self, out: &mut String) {
         use std::fmt::Write;
         let w = &self.wal.stats;
-        out.push_str("# TYPE darkfiber_append_seconds histogram\n");
+        out.push_str("# TYPE leader0_append_seconds histogram\n");
         for (h, o) in self.append_seconds.iter().zip(OUTCOMES) {
             h.render(
                 out,
-                "darkfiber_append_seconds",
+                "leader0_append_seconds",
                 &format!("outcome=\"{o}\""),
                 1e9,
             );
         }
-        out.push_str("# TYPE darkfiber_fsync_seconds histogram\n");
+        out.push_str("# TYPE leader0_fsync_seconds histogram\n");
         w.commits
             .seconds
-            .render(out, "darkfiber_fsync_seconds", "", 1e9);
-        out.push_str("# TYPE darkfiber_fsync_batch_bytes histogram\n");
+            .render(out, "leader0_fsync_seconds", "", 1e9);
+        out.push_str("# TYPE leader0_fsync_batch_bytes histogram\n");
         w.commits
             .bytes
-            .render(out, "darkfiber_fsync_batch_bytes", "", 1.0);
+            .render(out, "leader0_fsync_batch_bytes", "", 1.0);
         let waits = [(&w.waits, ""), (&w.waits_out, "_out")];
         for (n, which) in waits {
-            let name = format!("darkfiber_commit_delay_waits{which}_total");
+            let name = format!("leader0_commit_delay_waits{which}_total");
             let n = n.load(Ordering::Relaxed);
             let _ = writeln!(out, "# TYPE {name} counter\n{name} {n}");
         }
-        out.push_str("# TYPE darkfiber_retention_seconds histogram\n");
+        out.push_str("# TYPE leader0_retention_seconds histogram\n");
         self.retention_seconds
-            .render(out, "darkfiber_retention_seconds", "", 1e9);
+            .render(out, "leader0_retention_seconds", "", 1e9);
         // per stream, under its config key
         type Field = fn(&StreamCounts) -> u64;
         let fields: [(&str, Field); 6] = [
@@ -327,10 +330,10 @@ impl LocalNode {
             let mut keys: Vec<&String> = g.keys().collect();
             keys.sort_unstable();
             for (what, f) in fields {
-                let _ = writeln!(out, "# TYPE darkfiber_{what}_total counter");
+                let _ = writeln!(out, "# TYPE leader0_{what}_total counter");
                 for k in &keys {
                     let (k, v) = (label(k), f(&g[*k]));
-                    let _ = writeln!(out, "darkfiber_{what}_total{{stream=\"{k}\"}} {v}");
+                    let _ = writeln!(out, "leader0_{what}_total{{stream=\"{k}\"}} {v}");
                 }
             }
         }
@@ -342,20 +345,20 @@ impl LocalNode {
         let dir = &self.cfg.data_dir;
         let _ = writeln!(
             out,
-            "# TYPE darkfiber_data_dir_bytes gauge\ndarkfiber_data_dir_bytes {}",
+            "# TYPE leader0_data_dir_bytes gauge\nleader0_data_dir_bytes {}",
             du(dir)
         );
         if let Some((free, capacity)) = volume(dir) {
             let _ = writeln!(
                 out,
-                "# TYPE darkfiber_data_dir_free_bytes gauge\ndarkfiber_data_dir_free_bytes {free}\n\
-                 # TYPE darkfiber_data_dir_capacity_bytes gauge\ndarkfiber_data_dir_capacity_bytes {capacity}"
+                "# TYPE leader0_data_dir_free_bytes gauge\nleader0_data_dir_free_bytes {free}\n\
+                 # TYPE leader0_data_dir_capacity_bytes gauge\nleader0_data_dir_capacity_bytes {capacity}"
             );
         }
         if let Some(limit) = self.cfg.retention_bytes {
             let _ = writeln!(
                 out,
-                "# TYPE darkfiber_retention_bytes_limit gauge\ndarkfiber_retention_bytes_limit {limit}"
+                "# TYPE leader0_retention_bytes_limit gauge\nleader0_retention_bytes_limit {limit}"
             );
         }
         // writer logs held at a gap for at least `gap_held_ms`
@@ -372,17 +375,22 @@ impl LocalNode {
         };
         let _ = writeln!(
             out,
-            "# TYPE darkfiber_logs_held_at_gap gauge\ndarkfiber_logs_held_at_gap {held}"
+            "# TYPE leader0_logs_held_at_gap gauge\nleader0_logs_held_at_gap {held}"
         );
         // memory
-        let ((indexed, pending), memory) =
-            (self.dedup.lock().as_ref()).map_or(((0, 0), 0), |d| (d.entries(), d.memory_bytes()));
+        let ((indexed, pending), memory, (window, second)) = (self.dedup.lock().as_ref())
+            .map_or(((0, 0), 0, (0, 0)), |d| {
+                (d.entries(), d.memory_bytes(), d.capped)
+            });
         let _ = writeln!(
             out,
-            "# TYPE darkfiber_dedup_entries gauge\n\
-             darkfiber_dedup_entries{{state=\"indexed\"}} {indexed}\n\
-             darkfiber_dedup_entries{{state=\"pending\"}} {pending}\n\
-             # TYPE darkfiber_dedup_memory_bytes gauge\ndarkfiber_dedup_memory_bytes {memory}"
+            "# TYPE leader0_dedup_entries gauge\n\
+             leader0_dedup_entries{{state=\"indexed\"}} {indexed}\n\
+             leader0_dedup_entries{{state=\"pending\"}} {pending}\n\
+             # TYPE leader0_dedup_memory_bytes gauge\nleader0_dedup_memory_bytes {memory}\n\
+             # TYPE leader0_dedup_capped_ids_total counter\n\
+             leader0_dedup_capped_ids_total{{dropped=\"window\"}} {window}\n\
+             leader0_dedup_capped_ids_total{{dropped=\"second\"}} {second}"
         );
         if let Some((cpu, rss, fds)) = process() {
             let _ = writeln!(
@@ -399,36 +407,36 @@ impl LocalNode {
             .map(|c| c.load(Ordering::Relaxed));
         let _ = writeln!(
             out,
-            "# TYPE darkfiber_connections gauge\n\
-             darkfiber_connections{{role=\"client\"}} {clients}\n\
-             darkfiber_connections{{role=\"peer\"}} {peers}"
+            "# TYPE leader0_connections gauge\n\
+             leader0_connections{{role=\"client\"}} {clients}\n\
+             leader0_connections{{role=\"peer\"}} {peers}"
         );
         let frames = self.replicate_frames.load(Ordering::Relaxed);
         let _ = writeln!(
             out,
-            "# TYPE darkfiber_replicate_frames_total counter\ndarkfiber_replicate_frames_total {frames}"
+            "# TYPE leader0_replicate_frames_total counter\nleader0_replicate_frames_total {frames}"
         );
         let frames = self.append_frames.load(Ordering::Relaxed);
         let _ = writeln!(
             out,
-            "# TYPE darkfiber_append_frames_total counter\ndarkfiber_append_frames_total {frames}"
+            "# TYPE leader0_append_frames_total counter\nleader0_append_frames_total {frames}"
         );
-        out.push_str("# TYPE darkfiber_requests_total counter\n");
+        out.push_str("# TYPE leader0_requests_total counter\n");
         for (kind, by) in KINDS.iter().zip(&self.requests) {
             for (outcome, n) in RESULTS.iter().zip(by) {
                 let n = n.load(Ordering::Relaxed);
                 let _ = writeln!(
                     out,
-                    "darkfiber_requests_total{{kind=\"{kind}\",outcome=\"{outcome}\"}} {n}"
+                    "leader0_requests_total{{kind=\"{kind}\",outcome=\"{outcome}\"}} {n}"
                 );
             }
         }
         // identity
-        let commit = option_env!("DARKFIBER_COMMIT").unwrap_or("unknown");
+        let commit = option_env!("LEADER0_COMMIT").unwrap_or("unknown");
         let _ = writeln!(
             out,
-            "# TYPE darkfiber_build_info gauge\ndarkfiber_build_info{{version=\"{}\",commit=\"{}\"}} 1\n\
-             # TYPE darkfiber_node_info gauge\ndarkfiber_node_info{{node=\"{}\",domain=\"{}\"}} 1",
+            "# TYPE leader0_build_info gauge\nleader0_build_info{{version=\"{}\",commit=\"{}\"}} 1\n\
+             # TYPE leader0_node_info gauge\nleader0_node_info{{node=\"{}\",domain=\"{}\"}} 1",
             env!("CARGO_PKG_VERSION"),
             label(commit),
             self.cfg.id,

@@ -1,6 +1,6 @@
 use super::*;
 use crate::proto::{batch_ident, encode_log_key};
-use darkfiber_storage::record::Meta;
+use leader0_storage::record::Meta;
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 
@@ -66,10 +66,10 @@ proptest! {
     #[test]
     fn the_store_follows_the_identity_rules_and_frontier_arithmetic(small: bool, ops in ops()) {
         let dir = tempfile::tempdir().unwrap();
-        let mut c = darkfiber_storage::Config::new(dir.path());
+        let mut c = leader0_storage::Config::new(dir.path());
         // tiny segments seal every few batches: absorbed, then out of RAM when dozing
         c.segment_size = if small { 4096 + 200 } else { 1 << 20 };
-        let mut log = darkfiber_storage::Log::open(c).unwrap();
+        let mut log = leader0_storage::Log::open(c).unwrap();
         let mut s = Store::load(log.reader()).unwrap();
         let mut r = Ref::new();
         let mut pending: Vec<Batch> = vec![];

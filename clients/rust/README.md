@@ -1,15 +1,15 @@
-# darkfiber-client
+# leader0-client
 
 **Fast, durable event streaming with no leader to fail over.** These are the official clients for
-[Darkfiber](https://github.com/aperiodic-io/darkfiber-core), a leaderless event broker. Send events, read
+[Leader0](https://github.com/aperiodic-io/leader0-core), a leaderless event broker. Send events, read
 them back from any node, and pick up where you left off after a crash.
 
-> This repository is mirrored from Darkfiber's `clients/` folder. Please open issues here.
+> This repository is mirrored from Leader0's `clients/` folder. Please open issues here.
 
 ## Why use it
 
 - **No duplicates.** Every event has a dedup id. A retry of the same batch is stored once. If two
-  producer replicas send the same event, Darkfiber drops the second copy, and when a failover lets
+  producer replicas send the same event, Leader0 drops the second copy, and when a failover lets
   both into the log, a `Consumer` (Rust or Go) still delivers it once within the dedup window,
   across node moves and a restart from its cursor. Its window goes by when each batch was
   accepted, a time every node keeps with it. Readers through the HTTP door get the write path's
@@ -33,7 +33,7 @@ them back from any node, and pick up where you left off after a crash.
 | **Rust** | the nodes directly (native protocol) | [below](#rust-quickstart) |
 | **Go** | the nodes directly (native protocol) | [below](#go-quickstart) |
 
-Use Rust or Go when you run your own Darkfiber cluster.
+Use Rust or Go when you run your own Leader0 cluster.
 
 ## Rust quickstart
 
@@ -41,17 +41,17 @@ Add the crate (pin a commit of this repository):
 
 ```toml
 [dependencies]
-darkfiber-client = { git = "https://github.com/aperiodic-io/darkfiber-core", rev = "<commit>" }
+leader0-client = { git = "https://github.com/aperiodic-io/leader0-core", rev = "<commit>" }
 tokio = { version = "1", features = ["full"] }
 ```
 
 Write events, then read them:
 
 ```rust
-use darkfiber_client::{Client, Start};
+use leader0_client::{Client, Start};
 
 #[tokio::main]
-async fn main() -> darkfiber_client::Result<()> {
+async fn main() -> leader0_client::Result<()> {
     // The nodes to connect to. The client fails over between them.
     let client = Client::connect(&["tcp://node-0:7000", "tcp://node-1:7000"], "my-token")?;
 
@@ -91,7 +91,7 @@ code keeps working.
 | List or delete streams | `client.streams(prefix)`, `client.delete(stream)` |
 | Own a stream: one writer, fenced by a newer one | `client.own(stream)`, then `append`; `told()` waits (best effort, `TOLD_WAIT`) until readers read the last append |
 
-The types worth keeping around are `darkfiber_client::{LogId, Cursor, Error}`: a writer log's id, a
+The types worth keeping around are `leader0_client::{LogId, Cursor, Error}`: a writer log's id, a
 reader's position and what a call failed with (`Error::refused` says an owner was refused; a
 producer's failed batches, below).
 
@@ -123,15 +123,15 @@ that answers "not now" is not flooded.
 
 ### Testing against a real cluster
 
-Turn on the `testkit` feature to start a real Darkfiber cluster in Docker from your tests:
+Turn on the `testkit` feature to start a real Leader0 cluster in Docker from your tests:
 
 ```toml
 [dev-dependencies]
-darkfiber-client = { git = "https://github.com/aperiodic-io/darkfiber-core", rev = "<commit>", features = ["testkit"] }
+leader0-client = { git = "https://github.com/aperiodic-io/leader0-core", rev = "<commit>", features = ["testkit"] }
 ```
 
 ```rust
-use darkfiber_client::testkit::{Cluster, Options};
+use leader0_client::testkit::{Cluster, Options};
 use serde_json::json;
 
 let mut c = Cluster::new(
@@ -148,23 +148,23 @@ c.stop(0)?;  // node 0 keeps its data for its next start
 The containers are removed when the `Cluster` is dropped. You need `docker` on the `PATH` and a
 Linux host.
 - By default the nodes use the host's network, each on its own port.
-- If your tests run in a container on a docker network, set `DARKFIBER_TESTKIT_NETWORK=<network>`.
+- If your tests run in a container on a docker network, set `LEADER0_TESTKIT_NETWORK=<network>`.
   The nodes join it and are reached by name.
-- To test against a different node image, set `DARKFIBER_TESTKIT_IMAGE`.
+- To test against a different node image, set `LEADER0_TESTKIT_IMAGE`.
 
 ## Go quickstart
 
-The Go module is published from [aperiodic-io/darkfiber-core](https://github.com/aperiodic-io/darkfiber-core)
+The Go module is published from [aperiodic-io/leader0-core](https://github.com/aperiodic-io/leader0-core)
 (its `clients/go` folder; a release is a tag `clients/go/vX.Y.Z`):
 
 ```sh
-go get github.com/aperiodic-io/darkfiber-core/clients/go
+go get github.com/aperiodic-io/leader0-core/clients/go
 ```
 
 ```go
-import darkfiber "github.com/aperiodic-io/darkfiber-core/clients/go"
+import leader0 "github.com/aperiodic-io/leader0-core/clients/go"
 
-cl, err := darkfiber.Connect([]string{"tcp://node-0:7000", "tcp://node-1:7000"}, "my-token")
+cl, err := leader0.Connect([]string{"tcp://node-0:7000", "tcp://node-1:7000"}, "my-token")
 
 // Write
 p := cl.Producer("orders", "checkout-service")
@@ -172,7 +172,7 @@ p.Send(timeUs, []byte("order-1001"), payload) // (time, dedup id, payload)
 err = p.Sync(ctx) // waits until every event sent so far is durable
 
 // Read, resuming from the group's last commit
-c, err := cl.Consumer(ctx, "orders", "billing", darkfiber.Committed(darkfiber.Beginning()))
+c, err := cl.Consumer(ctx, "orders", "billing", leader0.Committed(leader0.Beginning()))
 events, err := c.Poll(ctx, 1<<20)
 err = c.Commit(ctx)
 ```
@@ -182,8 +182,8 @@ Compacted streams work the same way: `p.Put(timeUs, key, value)` to write and
 
 ## Compatibility: upgrade nodes first
 
-Each version of these clients is tested against one Darkfiber build: the commit named in
-`testkit::IMAGE`, published as `ghcr.io/aperiodic-io/darkfiber:sha-<commit>`. A newer client may send
+Each version of these clients is tested against one Leader0 build: the commit named in
+`testkit::IMAGE`, published as `ghcr.io/aperiodic-io/leader0:sha-<commit>`. A newer client may send
 requests an older node rejects. **Upgrade your nodes before you upgrade your readers.**
 
 ## Contributing
@@ -197,10 +197,10 @@ Running the tests here:
 
 ```sh
 cargo test --all-features              # unit, property and model tests; clusters need Docker
-cd go && DARKFIBER_NODE=/path/to/darkfiber-node go test ./...
+cd go && LEADER0_NODE=/path/to/leader0-node go test ./...
 ```
 
-The Go tests start real `darkfiber-node` processes from the binary at `$DARKFIBER_NODE`. CI copies it
+The Go tests start real `leader0-node` processes from the binary at `$LEADER0_NODE`. CI copies it
 out of the published image.
 
 ## License

@@ -69,7 +69,7 @@ fn a_feed_of_one_stream_behind_the_absorbed_segments_reads_only_its_own() {
     let dir = tempfile::tempdir().unwrap();
     let (mut log, s) = open(&dir, true);
     let mut seq = HashMap::new();
-    let mut put = |log: &mut darkfiber_storage::Log, stream: &str| {
+    let mut put = |log: &mut leader0_storage::Log, stream: &str| {
         let id = LogId {
             stream: stream.into(),
             writer: "w".into(),
@@ -118,7 +118,7 @@ fn a_feed_of_one_stream_behind_the_absorbed_segments_reads_only_its_own() {
     }
     put(&mut log, "z");
     let a2 = put(&mut log, "a");
-    let seg = |log: &darkfiber_storage::Log| {
+    let seg = |log: &leader0_storage::Log| {
         let v = log.reader().sealed();
         v.into_iter().find(|&(b, e)| b <= a2 && a2 < e)
     };
@@ -148,7 +148,7 @@ fn a_feed_past_its_stream_s_absorbed_batches_reads_no_run_of_them() {
     let dir = tempfile::tempdir().unwrap();
     let (mut log, s) = open(&dir, true);
     let mut seq = HashMap::new();
-    let mut put = |log: &mut darkfiber_storage::Log, stream: &str| {
+    let mut put = |log: &mut leader0_storage::Log, stream: &str| {
         let id = LogId {
             stream: stream.into(),
             writer: "w".into(),

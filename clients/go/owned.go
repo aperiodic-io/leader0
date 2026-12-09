@@ -1,10 +1,10 @@
-package darkfiber
+package leader0
 
 // Owned streams: one owner per stream gives its events dense sequence numbers, and an owner
 // that takes over fences the one it supersedes, which stops at its next batch. A port of the
 // Rust SDK's owner (clients/rust/src/owned.rs), which is the reference; the protocol is
-// darkfiber's crates/models/src/owned.rs (`OwnedStreams`): Takeover is its `Promise` and `Own`
-// actions, Append its `Append` and `Adopt`; each node's side is darkfiber_node::owned::Copy.
+// leader0's crates/models/src/owned.rs (`OwnedStreams`): Takeover is its `Promise` and `Own`
+// actions, Append its `Append` and `Adopt`; each node's side is leader0_node::owned::Copy.
 //
 // An owner talks to each of the stream's nodes itself. Its log is runs of (owner epoch, first
 // sequence number): the log of the copy it took over, cut where that copy held it, then its
@@ -45,11 +45,11 @@ type Refused struct {
 func (r *Refused) Error() string {
 	switch r.Kind {
 	case RefusedFenced:
-		return fmt.Sprintf("darkfiber: fenced: an owner of epoch %d took over", r.Epoch)
+		return fmt.Sprintf("leader0: fenced: an owner of epoch %d took over", r.Epoch)
 	case RefusedDeleted:
-		return fmt.Sprintf("darkfiber: the stream is deleted below epoch %d", r.Epoch)
+		return fmt.Sprintf("leader0: the stream is deleted below epoch %d", r.Epoch)
 	}
-	return "darkfiber: not a log of the owner's"
+	return "leader0: not a log of the owner's"
 }
 
 // UnmarshalJSON reads serde's form: {"fenced":9}, {"deleted":7} or "malformed".
@@ -66,7 +66,20 @@ func (r *Refused) UnmarshalJSON(b []byte) error {
 			}
 		}
 	}
-	return fmt.Errorf("darkfiber: a refusal of %s", b)
+	return fmt.Errorf("leader0: a refusal of %s", b)
+}
+
+// notTaken is the error of an append fewer than need of the stream's nodes took: a refusal only
+// when every node refused it or was sent nothing (down: notSent), and one refused, for then
+// none holds it and no takeover can keep it. A node that took it, or was sent it and did not
+// answer, may hold it, and a newer owner's takeover may take that copy as the best and
+// acknowledge it: the outcome is unknown (RefusedNotAcked, crates/models/src/owned.rs, rule
+// refuse_unheld; found by the Jepsen suite; Rust's not_taken).
+func notTaken(why []*Refused, unsent, nodes, got, need int) error {
+	if len(why) > 0 && len(why)+unsent == nodes {
+		return refused(why, got, need)
+	}
+	return fmt.Errorf("leader0: %d of the %d nodes needed took the log, %d of %d refused it: outcome unknown", got, need, len(why), nodes)
 }
 
 // refused is a node's refusal at a majority as its error: of several, a delete before a fence,
@@ -88,9 +101,9 @@ func refused(why []*Refused, got, need int) error {
 		}
 	}
 	if worst == nil {
-		return fmt.Errorf("darkfiber: %d of the %d nodes needed answered", got, need)
+		return fmt.Errorf("leader0: %d of the %d nodes needed answered", got, need)
 	}
-	return fmt.Errorf("darkfiber: %d of the %d nodes needed: %w", got, need, worst)
+	return fmt.Errorf("leader0: %d of the %d nodes needed: %w", got, need, worst)
 }
 
 // nodeCopy is a node's copy as it answered: its index, its runs, how far it holds them.
@@ -151,7 +164,7 @@ func runOf(log [][2]uint64, seq uint64) (uint64, uint64) {
 			return log[i][0], ^uint64(0)
 		}
 	}
-	panic("darkfiber: a log starts at 0")
+	panic("leader0: a log starts at 0")
 }
 
 // OwnedEvent is an event an owner appends: its time in µs and its payload.
@@ -198,14 +211,14 @@ func (cl *Client) Own(ctx context.Context, stream string) (*Owner, error) {
 func (cl *Client) Takeover(ctx context.Context, stream string, epoch uint64) (*Owner, error) {
 	_, r, err := cl.control(ctx, 0, control{Op: "nodes", Stream: stream})
 	if err == nil && r.Op != "nodes" {
-		err = fmt.Errorf("darkfiber: unexpected %s response", r.Op)
+		err = fmt.Errorf("leader0: unexpected %s response", r.Op)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("darkfiber: no node said which nodes the stream has: %w", err)
+		return nil, fmt.Errorf("leader0: no node said which nodes the stream has: %w", err)
 	}
 	need := len(r.Nodes)/2 + 1
 	promise, _ := json.Marshal(ownReq{Op: "promise", Stream: stream, Epoch: epoch})
-	answers, err := cl.copies(ctx, promise)
+	answers, _, err := cl.copies(ctx, promise)
 	if err != nil {
 		return nil, err
 	}
@@ -272,7 +285,7 @@ func (cl *Client) Takeover(ctx context.Context, stream string, epoch uint64) (*O
 			return o, nil
 		}
 		if deleted <= floor {
-			return nil, fmt.Errorf("darkfiber: %d of the %d nodes needed took the log", synced, need)
+			return nil, fmt.Errorf("leader0: %d of the %d nodes needed took the log", synced, need)
 		}
 		floor = deleted
 	}
@@ -284,14 +297,16 @@ func (o *Owner) Epoch() uint64 { return o.epoch }
 func (o *Owner) Len() uint64 { return o.len }
 
 // Append appends events at the next sequence numbers: the first of them, once a majority of
-// the stream's nodes hold the log through it. An owner superseded at a majority is refused (a
-// *Refused of kind fenced) and stores nothing a reader will read. An outcome that is not known
-// leaves the owner to take over again (a new Owner).
+// the stream's nodes hold the log through it. An append every node refused or could not be
+// dialled for (a newer owner promised them, or the stream was deleted; a node down) is refused
+// (a *Refused) and stores nothing a reader will read. Any other failure, one node's refusal
+// among them while another took the batch or was sent it and did not answer, is an outcome not
+// known, which leaves the owner to take over again (a new Owner).
 func (o *Owner) Append(ctx context.Context, events []OwnedEvent) (uint64, error) {
 	return o.append(ctx, events, false)
 }
 
-// ControlEvent is an owned stream's control event (darkfiber's the design notes, "Control
+// ControlEvent is an owned stream's control event (leader0's the design notes, "Control
 // events"; Rust's owned::ControlEvent): an event whose payload is JSON with a "type". Type
 // "checkpoint": State, the owner's state; "handoff": the owner of epoch FromEpoch hands the
 // stream to To, with Note (advisory: it fences no one); "fork": a fork of From at At.
@@ -372,7 +387,7 @@ func (o *Owner) ReadCheckpoint(ctx context.Context) (seq uint64, state json.RawM
 	}
 	c, isCkpt := ParseControlEvent(e)
 	if e == nil || !isCkpt || c.Type != "checkpoint" {
-		return 0, nil, false, fmt.Errorf("darkfiber: no checkpoint at %d", k)
+		return 0, nil, false, fmt.Errorf("leader0: no checkpoint at %d", k)
 	}
 	return k, c.State, true, nil
 }
@@ -400,7 +415,7 @@ func (o *Owner) eventAt(ctx context.Context, node int, seq uint64) ([]byte, erro
 		}
 	}
 	if node < 0 {
-		return nil, errors.New("darkfiber: no node holds the log")
+		return nil, errors.New("leader0: no node holds the log")
 	}
 	got, err := o.fetch(ctx, node, seq, 1, true)
 	if err != nil {
@@ -418,7 +433,7 @@ func (o *Owner) eventAt(ctx context.Context, node int, seq uint64) ([]byte, erro
 
 func (o *Owner) append(ctx context.Context, events []OwnedEvent, ckpt bool) (uint64, error) {
 	if o.poisoned {
-		return 0, errors.New("darkfiber: an earlier append's outcome is unknown: take over again")
+		return 0, errors.New("leader0: an earlier append's outcome is unknown: take over again")
 	}
 	seq := o.len
 	ps := make([]pending, len(events))
@@ -430,12 +445,16 @@ func (o *Owner) append(ctx context.Context, events []OwnedEvent, ckpt bool) (uin
 		return 0, err
 	}
 	end := seq + uint64(len(events))
-	// (a refusal of the request, said as itself unless a majority took the batch all the same)
-	answers, err := o.cl.copies(ctx, o.own(b))
-	got, why := 0, []*Refused(nil)
+	// (a refusal of the request is said as itself, unless a majority took the batch all the same)
+	answers, errs, err := o.cl.copies(ctx, o.own(b))
+	got, why, unsent := 0, []*Refused(nil), 0
 	for i, a := range answers {
+		var ns notSent
 		switch {
 		case a == nil:
+			if errors.As(errs[i], &ns) {
+				unsent++
+			}
 		case a.Refused != nil:
 			why = append(why, a.Refused)
 		default:
@@ -467,7 +486,7 @@ func (o *Owner) append(ctx context.Context, events []OwnedEvent, ckpt bool) (uin
 		if err != nil {
 			return 0, err
 		}
-		return 0, refused(why, got, o.need)
+		return 0, notTaken(why, unsent, len(o.held), got, o.need)
 	}
 	o.len, o.acked = end, end
 	if ckpt {
@@ -488,7 +507,7 @@ func (o *Owner) Read(ctx context.Context, from uint64, maxBytes uint32) ([]Event
 		}
 	}
 	if node < 0 {
-		return nil, errors.New("darkfiber: no node holds the log")
+		return nil, errors.New("leader0: no node holds the log")
 	}
 	var out []Event
 	bytes := 0
@@ -500,7 +519,7 @@ func (o *Owner) Read(ctx context.Context, from uint64, maxBytes uint32) ([]Event
 			return nil, err
 		}
 		if len(got) == 0 {
-			return nil, fmt.Errorf("darkfiber: node %d holds nothing at %d", node, seq)
+			return nil, fmt.Errorf("leader0: node %d holds nothing at %d", node, seq)
 		}
 		for _, b := range got {
 			bytes += len(b.raw)
@@ -555,6 +574,8 @@ type fetchLog struct {
 	} `json:"log"`
 	FromSeq  uint64 `json:"from_seq"`
 	MaxBytes uint32 `json:"max_bytes"`
+	// End is the end of what sync takes what the node lacks below as gone.
+	End uint64 `json:"end"`
 }
 
 // own is the owner's Control::Own, with batch if any.
@@ -605,21 +626,21 @@ func (cl *Client) ask(ctx context.Context, node int, body []byte) (*controlResp,
 	}
 	var r controlResp
 	if f.kind != kindControlResp {
-		return nil, fmt.Errorf("darkfiber: unexpected frame kind %d", f.kind)
+		return nil, fmt.Errorf("leader0: unexpected frame kind %d", f.kind)
 	}
 	if err := json.Unmarshal(f.body, &r); err != nil {
 		return nil, err
 	}
 	if r.Op != "copy" {
-		return nil, fmt.Errorf("darkfiber: unexpected %s response", r.Op)
+		return nil, fmt.Errorf("leader0: unexpected %s response", r.Op)
 	}
 	return &r, nil
 }
 
 // copies asks every node at once: each one's copy as it answered (nil: no answer, or not one
-// of the stream's), and the request's own refusal (a door's, a token's), said as it is, not as
+// of the stream's), each one's error, and the request's own refusal (a door's, a token's), said as it is, not as
 // nodes that did not answer.
-func (cl *Client) copies(ctx context.Context, body []byte) ([]*controlResp, error) {
+func (cl *Client) copies(ctx context.Context, body []byte) ([]*controlResp, []error, error) {
 	out := make([]*controlResp, len(cl.addrs))
 	errs := make([]error, len(cl.addrs))
 	var wg sync.WaitGroup
@@ -633,10 +654,10 @@ func (cl *Client) copies(ctx context.Context, body []byte) ([]*controlResp, erro
 	wg.Wait()
 	for _, err := range errs {
 		if err != nil && strings.Contains(err.Error(), "forbidden") {
-			return out, err
+			return out, errs, err
 		}
 	}
-	return out, nil
+	return out, errs, nil
 }
 
 // fetched is a batch of the log as a node sent it.
@@ -657,10 +678,10 @@ func fetchBound(log [][2]uint64, len, seq uint64) (uint64, uint64) {
 // from the one that holds seq if holding, else from the first that starts at seq or past it.
 func (o *Owner) fetch(ctx context.Context, from int, seq uint64, maxBytes uint32, holding bool) ([]fetched, error) {
 	if seq < o.log[0][1] { // (a log handed over by a copy need not start at 0: runOf has no run)
-		return nil, fmt.Errorf("darkfiber: %d is below the log, which starts at %d", seq, o.log[0][1])
+		return nil, fmt.Errorf("leader0: %d is below the log, which starts at %d", seq, o.log[0][1])
 	}
 	epoch, end := fetchBound(o.log, o.len, seq)
-	req := fetchLog{Op: "fetch_log", FromSeq: seq, MaxBytes: maxBytes}
+	req := fetchLog{Op: "fetch_log", FromSeq: seq, MaxBytes: maxBytes, End: end}
 	req.Log.Stream, req.Log.Writer, req.Log.Epoch = o.stream, ownerWriter, epoch
 	body, _ := json.Marshal(req)
 	f, err := o.cl.call(ctx, from, kindControl, body)
@@ -668,13 +689,13 @@ func (o *Owner) fetch(ctx context.Context, from int, seq uint64, maxBytes uint32
 		return nil, err
 	}
 	if f.kind != kindBatches {
-		return nil, fmt.Errorf("darkfiber: %s", f.body)
+		return nil, fmt.Errorf("leader0: %s", f.body)
 	}
 	var out []fetched
 	for b := f.body; len(b) >= 4; {
 		n := int(binary.LittleEndian.Uint32(b))
 		if len(b)-4 < n {
-			return nil, errors.New("darkfiber: truncated batches")
+			return nil, errors.New("leader0: truncated batches")
 		}
 		x, err := parseBatch(b[4 : 4+n])
 		if err != nil {
@@ -723,7 +744,7 @@ func (o *Owner) sync(ctx context.Context, i, from int) (uint64, error) {
 				return 0, r.Refused
 			}
 			if r.Held < first {
-				return 0, fmt.Errorf("darkfiber: node %d took nothing at %d", i, held)
+				return 0, fmt.Errorf("leader0: node %d took nothing at %d", i, held)
 			}
 			held = r.Held
 			continue
@@ -741,7 +762,7 @@ func (o *Owner) sync(ctx context.Context, i, from int) (uint64, error) {
 				return 0, r.Refused
 			}
 			if r.Held < b.end {
-				return 0, fmt.Errorf("darkfiber: node %d took nothing at %d", i, held)
+				return 0, fmt.Errorf("leader0: node %d took nothing at %d", i, held)
 			}
 			held = r.Held
 		}
@@ -767,9 +788,9 @@ type ForkRefused struct {
 
 func (r *ForkRefused) Error() string {
 	if r.Kind == ForkBeyondEnd {
-		return fmt.Sprintf("darkfiber: fork refused: %s (the stream has %d events)", r.Kind, r.Len)
+		return fmt.Sprintf("leader0: fork refused: %s (the stream has %d events)", r.Kind, r.Len)
 	}
-	return "darkfiber: fork refused: " + r.Kind
+	return "leader0: fork refused: " + r.Kind
 }
 
 // forkEvent is the event a fork of from at at writes at at: serde_json's bytes of Rust's
@@ -800,7 +821,7 @@ func forkEvent(from string, at uint64) []byte {
 const forkBatchBytes = 256 << 10
 
 // Fork forks owned stream from at sequence number at to owned stream to (Rust's Client::fork
-// and owned::fork; the model is darkfiber's crates/models/src/fork.rs, Forks): to reads as from's
+// and owned::fork; the model is leader0's crates/models/src/fork.rs, Forks): to reads as from's
 // first at events, times and bytes alike, then forkEvent at at. It returns to's owner, at the
 // wall clock's epoch, whose events go on at at+1; nil and no error if to already is this fork
 // whole (a retry after it finished), whose owner keeps it. Asked again after a fork cut short,
@@ -811,7 +832,7 @@ const forkBatchBytes = 256 << 10
 func (cl *Client) Fork(ctx context.Context, from string, at uint64, to string) (*Owner, error) {
 	owned := func(stream string) ([]nodeCopy, error) {
 		req, _ := json.Marshal(map[string]string{"op": "owned", "stream": stream})
-		answers, err := cl.copies(ctx, req)
+		answers, _, err := cl.copies(ctx, req)
 		var cs []nodeCopy
 		for n, a := range answers {
 			if a != nil && a.Refused == nil && fromZero(a.Log) {
@@ -891,7 +912,7 @@ func (cl *Client) Fork(ctx context.Context, from string, at uint64, to string) (
 				return nil, err
 			}
 			if len(got) == 0 {
-				return nil, fmt.Errorf("darkfiber: node %d holds nothing of %s at %d", c.node, to, k)
+				return nil, fmt.Errorf("leader0: node %d holds nothing of %s at %d", c.node, to, k)
 			}
 			for _, f := range got {
 				for _, e := range f.events {
@@ -909,7 +930,7 @@ func (cl *Client) Fork(ctx context.Context, from string, at uint64, to string) (
 	// B's owner holds what was compared, no more and no less: an append past the look (a
 	// writer's, raced) is no fork's, and the next ask compares it
 	if o.Len() != k {
-		return nil, fmt.Errorf("darkfiber: %s changed as it was compared: ask again", to)
+		return nil, fmt.Errorf("leader0: %s changed as it was compared: ask again", to)
 	}
 	// Copy(c): A's events from B's length (rule `resume_len`), a batch an append; fenced by a
 	// newer claim of B (rule `fence`)
@@ -980,7 +1001,7 @@ func (s *seqs) peek(ctx context.Context) (*Event, error) {
 			}
 		}
 		if s.bytes > aheadBytes {
-			return nil, fmt.Errorf("darkfiber: read %d bytes ahead of %d", s.bytes, s.at)
+			return nil, fmt.Errorf("leader0: read %d bytes ahead of %d", s.bytes, s.at)
 		}
 	}
 	if e, ok := s.ahead[s.at]; ok {

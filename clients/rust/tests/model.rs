@@ -1,15 +1,15 @@
 //! Model-based test of the whole path (SDK, mesh client, RPC, node, store, WAL) on a 3-node
-//! cluster of the published node image (`testkit`). Ported from darkfiber's
+//! cluster of the published node image (`testkit`). Ported from leader0's
 //! `crates/client/tests/model.rs`, the same models, with one difference: a node that joins
-//! repairs on its own (every 200 ms, waited for), where darkfiber's in-process test ran its
-//! repair pass and checked it. The repair itself is darkfiber's to test, not the client's: two producer replicas send the same events with dedup ids,
+//! repairs on its own (every 200 ms, waited for), where leader0's in-process test ran its
+//! repair pass and checked it. The repair itself is leader0's to test, not the client's: two producer replicas send the same events with dedup ids,
 //! a compacted stream takes puts, and readers read from the beginning, resume from a committed
 //! position, start at the end and ask for the latest values, against a model of what was acked,
 //! with one node down from the start until it joins and repairs.
 
 mod model {
-    use darkfiber_client::testkit;
-    use darkfiber_client::{Client, Event, Start};
+    use leader0_client::testkit;
+    use leader0_client::{Client, Event, Start};
     use proptest::prelude::*;
     use serde_json::json;
     use std::collections::{BTreeMap, BTreeSet};
@@ -94,7 +94,7 @@ mod model {
     /// A commit, asked again until it is acknowledged, as a caller does: the test's peers
     /// time out after 300 ms, and on a busy machine a replicate of the position can take
     /// longer (the commit is then not acknowledged; committing the same position again is).
-    async fn commit(c: &darkfiber_client::Consumer) {
+    async fn commit(c: &leader0_client::Consumer) {
         let mut r = c.commit().await;
         for _ in 0..50 {
             if r.is_ok() {
@@ -106,7 +106,7 @@ mod model {
         r.unwrap();
     }
 
-    async fn drain(c: &mut darkfiber_client::Consumer) -> Vec<Event> {
+    async fn drain(c: &mut leader0_client::Consumer) -> Vec<Event> {
         let mut out = vec![];
         loop {
             let evs = c.poll(4096).await.unwrap();
@@ -423,7 +423,7 @@ mod model {
         );
         // not chunked: the stored events, each with its tag
         let raw = drain(&mut client.consumer_at("big", Default::default())).await;
-        let cut = sizes.iter().any(|&n| n > darkfiber_client::CHUNK_BYTES);
+        let cut = sizes.iter().any(|&n| n > leader0_client::CHUNK_BYTES);
         prop_assert_eq!(raw.len() > sizes.len(), cut);
         prop_assert!(raw.iter().all(|e| e.payload[0] <= 3));
         Ok(())
@@ -534,7 +534,7 @@ mod model {
     /// the caller reads, within the client's timeout: not a panic, and not a wait for ever.
     #[tokio::test]
     async fn a_node_that_answers_a_list_with_something_else_or_takes_no_feed_is_an_error() {
-        use darkfiber_wire::proto::{ControlResp, Frame, Kind};
+        use leader0_wire::proto::{ControlResp, Frame, Kind};
         use tokio::io::AsyncWriteExt;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = format!("tcp://{}", l.local_addr().unwrap());
@@ -545,12 +545,12 @@ mod model {
                 tokio::spawn(async move {
                     let (mut r, mut w) = s.into_split();
                     let mut buf = bytes::BytesMut::new();
-                    while let Ok(Some(f)) = darkfiber_wire::rpc::read_frame(&mut r, &mut buf).await {
+                    while let Ok(Some(f)) = leader0_wire::rpc::read_frame(&mut r, &mut buf).await {
                         let deleted = ControlResp::Deleted { epoch: 7 };
                         let (kind, body) = match f.kind {
                             Kind::Hello => (
                                 Kind::Ack,
-                                darkfiber_wire::proto::PEER_PROTOCOL.to_le_bytes().to_vec(),
+                                leader0_wire::proto::PEER_PROTOCOL.to_le_bytes().to_vec(),
                             ),
                             Kind::Control => {
                                 (Kind::ControlResp, serde_json::to_vec(&deleted).unwrap())
@@ -582,7 +582,7 @@ mod model {
 
     /// Every start of a producer is a new writer log. Starts at one event each, `n` of them,
     /// with `read` polling the stream every 64; the ids sent, in order.
-    async fn starts(client: &Client, n: usize, read: &mut darkfiber_client::Consumer) -> Vec<String> {
+    async fn starts(client: &Client, n: usize, read: &mut leader0_client::Consumer) -> Vec<String> {
         let (mut sent, mut got) = (vec![], vec![]);
         for i in 0..n {
             let mut p = client.producer("churn", "crash-looping");
@@ -610,7 +610,7 @@ mod model {
     /// than a node takes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_reader_reads_on_past_more_writer_starts_than_a_cursor_names() {
-        use darkfiber_wire::proto::MAX_CURSOR_LOGS;
+        use leader0_wire::proto::MAX_CURSOR_LOGS;
         let dir = tempfile::tempdir().unwrap();
         let Some(c) = Cluster::new(dir.path(), None).await else {
             return;

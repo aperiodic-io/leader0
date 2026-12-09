@@ -70,7 +70,7 @@ fn a_prefix_that_reaches_past_its_name_is_warned_of() {
 
 /// Why: a cursor reads a writer log only as far as it goes on without a gap, so a
 /// log held at a gap for long is a writer whose later batches no reader gets (a writer that
-/// left the gap, or a node whose repair does not come). `darkfiber_logs_held_at_gap` counts
+/// left the gap, or a node whose repair does not come). `leader0_logs_held_at_gap` counts
 /// the logs this node holds past a gap for at least `gap_held_ms`, and lets go of one once
 /// its gap fills.
 #[tokio::test]
@@ -94,7 +94,7 @@ async fn a_log_held_at_a_gap_for_long_is_counted_until_it_fills() {
         let m = node.metrics();
         let line = m
             .lines()
-            .find(|l| l.starts_with("darkfiber_logs_held_at_gap "));
+            .find(|l| l.starts_with("leader0_logs_held_at_gap "));
         line.and_then(|l| l.rsplit(' ').next()?.parse::<u64>().ok())
     };
     let batch = |seq: u64| Batch::encode(&log, seq, &[(seq, &b"x"[..])]).unwrap();

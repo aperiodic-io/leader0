@@ -1,4 +1,4 @@
-//! A socket whose writes are bounded in time (`Stalled`): the HTTP door's (darkfiber-gateway) and
+//! A socket whose writes are bounded in time (`Stalled`): the HTTP door's (leader0-gateway) and
 //! the node's native listener's (`LocalNode::listen`).
 use std::io;
 use std::pin::Pin;

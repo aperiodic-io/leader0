@@ -1,22 +1,22 @@
-# Darkfiber Go client
+# Leader0 Go client
 
-The Go client for [Darkfiber](https://github.com/aperiodic-io/darkfiber-core): it speaks the nodes' native
+The Go client for [Leader0](https://github.com/aperiodic-io/leader0-core): it speaks the nodes' native
 protocol, to every node of one cluster. It is published from that repository's `clients/go`, which
 takes no pull requests: please open issues there.
 
 ```sh
-go get github.com/aperiodic-io/darkfiber-core/clients/go
+go get github.com/aperiodic-io/leader0-core/clients/go
 ```
 
 A release of the module is a tag of that repository named for its directory:
-`clients/go/vX.Y.Z` (`go get github.com/aperiodic-io/darkfiber-core/clients/go@vX.Y.Z`).
+`clients/go/vX.Y.Z` (`go get github.com/aperiodic-io/leader0-core/clients/go@vX.Y.Z`).
 
 ## Usage
 
 ```go
-import darkfiber "github.com/aperiodic-io/darkfiber-core/clients/go"
+import leader0 "github.com/aperiodic-io/leader0-core/clients/go"
 
-cl, err := darkfiber.Connect([]string{"tcp://node-0:7000", "tcp://node-1:7000"}, "my-token")
+cl, err := leader0.Connect([]string{"tcp://node-0:7000", "tcp://node-1:7000"}, "my-token")
 defer cl.Close()
 
 // Write
@@ -25,7 +25,7 @@ p.Send(timeUs, []byte("order-1001"), payload) // (time, dedup id, payload)
 err = p.Sync(ctx) // waits until every event sent so far is durable
 
 // Read, resuming from the group's last commit
-c, err := cl.Consumer(ctx, "orders", "billing", darkfiber.Committed(darkfiber.Beginning()))
+c, err := cl.Consumer(ctx, "orders", "billing", leader0.Committed(leader0.Beginning()))
 events, err := c.Poll(ctx, 1<<20)
 err = c.Commit(ctx)
 ```
@@ -73,7 +73,7 @@ ca, _ := os.ReadFile("ca.pem")
 roots := x509.NewCertPool()
 roots.AppendCertsFromPEM(ca)
 
-cl, err := darkfiber.Connect([]string{"tls://node-0:7000", "tls://node-1:7000"}, "my-token")
+cl, err := leader0.Connect([]string{"tls://node-0:7000", "tls://node-1:7000"}, "my-token")
 cl.TLS = &tls.Config{RootCAs: roots}
 ```
 
@@ -95,8 +95,8 @@ settles or `Close`.
 ## Tests
 
 ```sh
-DARKFIBER_NODE=/path/to/darkfiber-node go test -race ./...
+LEADER0_NODE=/path/to/leader0-node go test -race ./...
 ```
 
-The integration tests start real `darkfiber-node` processes from `$DARKFIBER_NODE` (in darkfiber:
-`cargo build --release -p darkfiber-cluster --bin darkfiber-node`), and are skipped without it.
+The integration tests start real `leader0-node` processes from `$LEADER0_NODE` (in leader0:
+`cargo build --release -p leader0-cluster --bin leader0-node`), and are skipped without it.

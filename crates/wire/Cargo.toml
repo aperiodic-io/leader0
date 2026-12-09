@@ -1,12 +1,12 @@
 [package]
-name = "darkfiber-wire"
-description = "Wire protocol, RPC framing, TLS transport, placement, chunking and low-level client shared by darkfiber-cluster and darkfiber-client"
+name = "leader0-wire"
+description = "Wire protocol, RPC framing, TLS transport, placement, chunking and low-level client shared by leader0-cluster and leader0-client"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 version.workspace = true
 rust-version = "1.90"
-documentation = "https://docs.rs/darkfiber-wire"
+documentation = "https://docs.rs/leader0-wire"
 keywords = ["streaming", "broker", "protocol"]
 categories = ["network-programming", "encoding"]
 

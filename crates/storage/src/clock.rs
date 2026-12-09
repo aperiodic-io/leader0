@@ -1,7 +1,7 @@
 //! The workspace's clock: the one place it calls `Instant::now` and the like (clippy.toml
 //! refuses them everywhere else), and so the seam a deterministic simulator replaces. The
-//! node's crates re-export it (`darkfiber_node::clock`, `darkfiber_cluster::clock`, ...), so one
-//! clock is read under `sim` (an earlier change P0-4). `darkfiber-wire` and `darkfiber-client` keep their own:
+//! node's crates re-export it (`leader0_node::clock`, `leader0_cluster::clock`, ...), so one
+//! clock is read under `sim` (an earlier change P0-4). `leader0-wire` and `leader0-client` keep their own:
 //! the SDK builds anywhere, and this crate on Linux alone.
 #![allow(clippy::disallowed_methods)]
 

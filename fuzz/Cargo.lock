@@ -308,92 +308,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "darkfiber-client"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "darkfiber-wire",
- "serde_json",
- "tokio",
- "xxhash-rust",
-]
-
-[[package]]
-name = "darkfiber-fuzz"
-version = "0.0.0"
-dependencies = [
- "arbitrary",
- "bytes",
- "crc32c",
- "darkfiber-client",
- "darkfiber-node",
- "darkfiber-wire",
- "libfuzzer-sys",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "darkfiber-node"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "clap",
- "crc32c",
- "darkfiber-storage",
- "darkfiber-wire",
- "futures",
- "libc",
- "litemap",
- "object_store",
- "parking_lot",
- "rand 0.9.5",
- "redb",
- "reqwest",
- "ring",
- "serde",
- "serde_json",
- "tokio",
- "tokio-rustls",
- "tracing",
- "tracing-subscriber",
- "xxhash-rust",
-]
-
-[[package]]
-name = "darkfiber-storage"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "crc32c",
- "rustix",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "darkfiber-wire"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "crc32c",
- "futures",
- "lz4_flex",
- "parking_lot",
- "serde",
- "serde_json",
- "tokio",
- "tokio-rustls",
- "tracing",
- "xxhash-rust",
- "zstd",
-]
-
-[[package]]
 name = "derive_arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -995,6 +909,93 @@ name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
+
+[[package]]
+name = "leader0-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "leader0-wire",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "leader0-fuzz"
+version = "0.0.0"
+dependencies = [
+ "arbitrary",
+ "bytes",
+ "crc32c",
+ "leader0-client",
+ "leader0-node",
+ "leader0-wire",
+ "libfuzzer-sys",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "leader0-node"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "crc32c",
+ "futures",
+ "leader0-storage",
+ "leader0-wire",
+ "libc",
+ "litemap",
+ "object_store",
+ "parking_lot",
+ "rand 0.9.5",
+ "redb",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "leader0-storage"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "crc32c",
+ "rustix",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "leader0-wire"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "crc32c",
+ "futures",
+ "lz4_flex",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "xxhash-rust",
+ "zstd",
+]
 
 [[package]]
 name = "libc"

@@ -1,6 +1,6 @@
-package darkfiber
+package leader0
 
-// Darkfiber's native wire formats, as darkfiber's crates/wire/src/proto.rs and rpc.rs define them (src/proto.rs and src/rpc.rs here).
+// Leader0's native wire formats, as leader0's crates/wire/src/proto.rs and rpc.rs define them (src/proto.rs and src/rpc.rs here).
 //
 //	frame := u32 len | u8 kind | u64 req_id | body           (len covers kind..body)
 //	batch := "PCB3" | u16 len | stream | u16 len | writer | u64 epoch | u64 first_seq
@@ -22,6 +22,8 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
+	"net"
 	"sort"
 
 	"github.com/klauspost/compress/zstd"
@@ -40,22 +42,24 @@ const (
 	// a live feed of a set of streams: its first frame opens it, later ones on its req_id
 	// change the set
 	kindSubscribeMany = 12
-	// several appends to one node in one frame, one ack each in order (darkfiber's
+	// several appends to one node in one frame, one ack each in order (leader0's
 	// crates/models/src/append_many.rs)
 	kindAppendMany = 14
 	// a read's answer with each batch's node time, to a read that asked
 	kindTimedBatches = 17
-	// the peer protocol this client speaks, as darkfiber's PEER_PROTOCOL (crates/wire/src/proto.rs):
+	// the peer protocol this client speaks, as leader0's PEER_PROTOCOL (crates/wire/src/proto.rs):
 	// 5, a Latest answer says each value's order; 6, a feed of one stream needs a cursor (which
-	// this client does not open); 7, a read may ask for its batches' node times (kindTimedBatches)
-	peerProtocol = 7
-	// the oldest it takes, the one before: a node of 6 speaks every kind this client sends, and
-	// answers a read that asks for times without them, taken by the consumer's clock (counted,
-	// DedupUntimed), as darkfiber's OLDEST_PEER_PROTOCOL (a Latest answer without the order, of a
-	// node before 5, is still taken alone: mergeLatest)
+	// this client does not open); 7, a read may ask for its batches' node times (kindTimedBatches);
+	// 8, a position says its record's order (newestPosition)
+	peerProtocol = 8
+	// the oldest it takes: a node of 6 speaks every kind this client sends, and answers a read
+	// that asks for times without them, taken by the consumer's clock (counted, DedupUntimed),
+	// and a node of 6 or 7 a position without its order, ranked below one with it
+	// (newestPosition), as leader0's OLDEST_PEER_PROTOCOL (a Latest answer without the order, of
+	// a node before 5, is still taken alone: mergeLatest)
 	oldestPeerProtocol = 6
 
-	// the most appends one AppendMany frame carries, as darkfiber's MAX_PARTS_PER_FRAME: a node
+	// the most appends one AppendMany frame carries, as leader0's MAX_PARTS_PER_FRAME: a node
 	// refuses a frame of more
 	maxPartsPerFrame = 4096
 
@@ -69,6 +73,18 @@ const (
 )
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
+
+// writeFrame writes a frame of body to w: its header, then body as it is (one writev on a
+// connection), not a copy of up to 1 MiB behind 13 bytes.
+func writeFrame(w io.Writer, kind byte, reqID uint64, body []byte) error {
+	hdr := make([]byte, 13)
+	binary.LittleEndian.PutUint32(hdr, uint32(9+len(body)))
+	hdr[4] = kind
+	binary.LittleEndian.PutUint64(hdr[5:], reqID)
+	bufs := net.Buffers{hdr, body}
+	_, err := bufs.WriteTo(w)
+	return err
+}
 
 func encodeFrame(kind byte, reqID uint64, body []byte) []byte {
 	b := make([]byte, 13, 13+len(body))
@@ -85,7 +101,11 @@ func encodeAppend(copies byte, batch []byte) []byte {
 
 // encodeAppendMany is an AppendMany body: repeated (u32 len | append), each an Append body.
 func encodeAppendMany(appends [][]byte) []byte {
-	var b []byte
+	size := 0
+	for _, a := range appends {
+		size += 4 + len(a)
+	}
+	b := make([]byte, 0, size)
 	for _, a := range appends {
 		b = binary.LittleEndian.AppendUint32(b, uint32(len(a)))
 		b = append(b, a...)
@@ -97,7 +117,7 @@ func encodeAppendMany(appends [][]byte) []byte {
 // of the frame's n appends.
 func decodeAcks(body []byte, n int) ([][]byte, error) {
 	if len(body) != 10*n {
-		return nil, fmt.Errorf("darkfiber: %d bytes of acks for %d appends", len(body), n)
+		return nil, fmt.Errorf("leader0: %d bytes of acks for %d appends", len(body), n)
 	}
 	acks := make([][]byte, n)
 	for i := range acks {
@@ -135,20 +155,54 @@ func encodeBatch(log logID, firstSeq uint64, events []pending, codec BatchCodec)
 	compress := codec != Uncompressed
 	switch {
 	case len(events) == 0 || len(events) > maxEvents:
-		return nil, fmt.Errorf("darkfiber: %d events in a batch", len(events))
+		return nil, fmt.Errorf("leader0: %d events in a batch", len(events))
 	case log.Stream == "" || log.Writer == "" || len(log.Stream) > maxName || len(log.Writer) > maxName:
-		return nil, errors.New("darkfiber: stream and writer names must be 1..255 bytes")
+		return nil, errors.New("leader0: stream and writer names must be 1..255 bytes")
 	case firstSeq+uint64(len(events)) < firstSeq:
-		return nil, errors.New("darkfiber: sequence overflow")
+		return nil, errors.New("leader0: sequence overflow")
 	}
 	le := binary.LittleEndian
-	b := []byte("PCB3")
+	// the payloads compressed first, so that the batch's size is known before its first byte:
+	// one allocation, not a 1 MiB batch grown by doubling; and a compressed batch holds its own
+	// size, not its payloads' (it is held in flight, counted by its length)
+	var block []byte
+	payloads := 0
+	for _, e := range events {
+		payloads += len(e.payload)
+	}
+	if compress {
+		raw := make([]byte, 0, payloads)
+		for _, e := range events {
+			raw = append(raw, e.payload...)
+		}
+		if codec == Zstd {
+			block = zstdEnc.EncodeAll(raw, nil)
+		} else {
+			block = make([]byte, lz4.CompressBlockBound(len(raw)))
+			n, err := lz4.CompressBlock(raw, block, nil)
+			if err != nil {
+				return nil, err
+			}
+			block = block[:n]
+		}
+	}
+	size := 4 + 2 + len(log.Stream) + 2 + len(log.Writer) + 8 + 8 + 4 + 8 + 4
+	for _, e := range events {
+		size += 14 + len(e.key)
+	}
+	if compress {
+		size += 4 + 4 + len(block)
+	} else {
+		size += payloads
+	}
+	magic := "PCB3"
 	switch codec {
 	case LZ4:
-		b = []byte("PCZ4")
+		magic = "PCZ4"
 	case Zstd:
-		b = []byte("PCZ5")
+		magic = "PCZ5"
 	}
+	b := append(make([]byte, 0, size), magic...)
 	for _, n := range []string{log.Stream, log.Writer} {
 		b = le.AppendUint16(b, uint16(len(n)))
 		b = append(b, n...)
@@ -157,16 +211,12 @@ func encodeBatch(log logID, firstSeq uint64, events []pending, codec BatchCodec)
 	b = le.AppendUint64(b, firstSeq)
 	b = le.AppendUint32(b, uint32(len(events)))
 	b = le.AppendUint64(b, 0) // ident 0: the batch is its own identity
-	var raw []byte
 	if compress {
-		for _, e := range events {
-			raw = append(raw, e.payload...)
-		}
-		b = le.AppendUint32(b, uint32(len(raw)))
+		b = le.AppendUint32(b, uint32(payloads))
 	}
 	for _, e := range events {
 		if len(e.key) > maxKey || len(e.payload) >= dropped {
-			return nil, errors.New("darkfiber: dedup key or payload too long")
+			return nil, errors.New("leader0: dedup key or payload too long")
 		}
 		b = le.AppendUint64(b, e.time)
 		b = le.AppendUint16(b, uint16(len(e.key)))
@@ -176,21 +226,12 @@ func encodeBatch(log logID, firstSeq uint64, events []pending, codec BatchCodec)
 			b = append(b, e.payload...)
 		}
 	}
-	if codec == Zstd {
-		block := zstdEnc.EncodeAll(raw, nil)
+	if compress {
 		b = le.AppendUint32(b, uint32(len(block)))
 		b = append(b, block...)
-	} else if compress {
-		block := make([]byte, lz4.CompressBlockBound(len(raw)))
-		n, err := lz4.CompressBlock(raw, block, nil)
-		if err != nil {
-			return nil, err
-		}
-		b = le.AppendUint32(b, uint32(n))
-		b = append(b, block[:n]...)
 	}
 	if len(b)+4 > maxBatchBytes {
-		return nil, fmt.Errorf("darkfiber: batch too large (%d bytes)", len(b)+4)
+		return nil, fmt.Errorf("leader0: batch too large (%d bytes)", len(b)+4)
 	}
 	return le.AppendUint32(b, crc32.Checksum(b, castagnoli)), nil
 }
@@ -216,7 +257,7 @@ var zeros [8]byte
 
 func (r *reader) take(n int) []byte {
 	if r.err != nil || n < 0 || len(r.b) < n {
-		r.err = errors.New("darkfiber: truncated batch")
+		r.err = errors.New("leader0: truncated batch")
 		if n >= 0 && n <= len(zeros) {
 			return zeros[:n]
 		}
@@ -235,7 +276,7 @@ func (r *reader) u64() uint64 { return binary.LittleEndian.Uint64(r.take(8)) }
 var unzstd, _ = zstd.NewReader(nil, zstd.WithDecoderConcurrency(0), zstd.WithDecoderMaxMemory(4*maxBatchBytes))
 
 // oneZstdFrame says whether b is one standard zstd frame that says it holds rawLen bytes, and
-// nothing else, as the nodes and the Rust SDK take (darkfiber's proto.rs, BatchCodec::decompress):
+// nothing else, as the nodes and the Rust SDK take (leader0's proto.rs, BatchCodec::decompress):
 // no skippable or legacy frame, no second frame, no frame without its length, which
 // allocates no more than rawLen before decoding.
 func oneZstdFrame(b []byte, rawLen uint32) bool {
@@ -272,18 +313,18 @@ func oneZstdFrame(b []byte, rawLen uint32) bool {
 // without dropped ones.
 func parseBatch(b []byte) (*batch, error) {
 	if len(b) < 32 || len(b) > maxBatchBytes {
-		return nil, errors.New("darkfiber: bad batch length")
+		return nil, errors.New("leader0: bad batch length")
 	}
 	body := b[:len(b)-4]
 	if crc32.Checksum(body, castagnoli) != binary.LittleEndian.Uint32(b[len(b)-4:]) {
-		return nil, errors.New("darkfiber: batch checksum mismatch")
+		return nil, errors.New("leader0: batch checksum mismatch")
 	}
 	magic := string(body[:4])
 	v1, zst := magic == "PCB1", magic == "PCZ3" || magic == "PCZ5"
 	z := zst || magic == "PCZ2" || magic == "PCZ4"
 	wide := magic == "PCB3" || magic == "PCZ4" || magic == "PCZ5"
 	if !v1 && !z && !wide && magic != "PCB2" {
-		return nil, fmt.Errorf("darkfiber: bad batch magic %q", magic)
+		return nil, fmt.Errorf("leader0: bad batch magic %q", magic)
 	}
 	r := &reader{b: body[4:]}
 	stream := string(r.take(r.u16()))
@@ -296,11 +337,17 @@ func parseBatch(b []byte) (*batch, error) {
 	} else if !v1 {
 		r.u32() // ident
 	}
-	if r.err == nil && (stream == "" || writer == "" || count == 0 || count > maxEvents ||
-		first+uint64(count) < first) {
-		return nil, errors.New("darkfiber: bad batch header")
+	// (refused before anything is sized from count: a batch cut short after it, from a node or the
+	// network, must not size 2^32 events)
+	if r.err != nil {
+		return nil, r.err
+	}
+	if stream == "" || writer == "" || count == 0 || count > maxEvents ||
+		first+uint64(count) < first {
+		return nil, errors.New("leader0: bad batch header")
 	}
 	p.first, p.end = first, first+uint64(count)
+	p.events, p.keys = make([]Event, 0, count), make([][]byte, 0, count)
 	ev := func(i int, t uint64, key, payload []byte) {
 		p.events = append(p.events, Event{Stream: stream, Writer: writer, Epoch: p.log.Epoch,
 			Seq: first + uint64(i), EventTimeUs: t, Payload: payload})
@@ -324,7 +371,7 @@ func parseBatch(b []byte) (*batch, error) {
 			ev(i, t, key, payload)
 		}
 		if r.err == nil && len(r.b) != 0 {
-			return nil, errors.New("darkfiber: trailing bytes in batch")
+			return nil, errors.New("leader0: trailing bytes in batch")
 		}
 		return p, r.err
 	}
@@ -345,20 +392,20 @@ func parseBatch(b []byte) (*batch, error) {
 	}
 	blockLen := int(r.u32())
 	if r.err != nil || sum != uint64(rawLen) || rawLen > 4*maxBatchBytes || blockLen != len(r.b) {
-		return nil, errors.New("darkfiber: bad compressed batch")
+		return nil, errors.New("leader0: bad compressed batch")
 	}
 	p.blockOff = len(body) - blockLen
 	raw := make([]byte, rawLen)
 	if zst {
 		var err error
 		if !oneZstdFrame(r.b, rawLen) {
-			return nil, errors.New("darkfiber: damaged compressed block: not one zstd frame of its length")
+			return nil, errors.New("leader0: damaged compressed block: not one zstd frame of its length")
 		}
 		if raw, err = unzstd.DecodeAll(r.b, raw[:0]); err != nil || len(raw) != int(rawLen) {
-			return nil, fmt.Errorf("darkfiber: damaged compressed block: %v", err)
+			return nil, fmt.Errorf("leader0: damaged compressed block: %v", err)
 		}
 	} else if n, err := lz4.UncompressBlock(r.b, raw); err != nil || n != len(raw) {
-		return nil, fmt.Errorf("darkfiber: damaged compressed block: %v", err)
+		return nil, fmt.Errorf("leader0: damaged compressed block: %v", err)
 	}
 	at := 0
 	for i, c := range cols {
@@ -389,22 +436,22 @@ type control struct {
 // whole.
 func decodeTimedBatches(b []byte) ([]uint64, []byte, error) {
 	if len(b) < 4 {
-		return nil, nil, errors.New("darkfiber: timed batches without their count")
+		return nil, nil, errors.New("leader0: timed batches without their count")
 	}
 	n := uint64(binary.LittleEndian.Uint32(b))
 	if n > uint64(len(b)-4)/8 {
-		return nil, nil, fmt.Errorf("darkfiber: timed batches of %d bytes for %d times", len(b), n)
+		return nil, nil, fmt.Errorf("leader0: timed batches of %d bytes for %d times", len(b), n)
 	}
 	// (one batch a time, each whole with its length before it, and nothing after: an earlier change's review)
 	rest := b[4+8*n:]
 	for i := uint64(0); i < n; i++ {
 		if len(rest) < 4 || uint64(binary.LittleEndian.Uint32(rest)) > uint64(len(rest)-4) {
-			return nil, nil, fmt.Errorf("darkfiber: timed batches whose batches are not one for each of %d times", n)
+			return nil, nil, fmt.Errorf("leader0: timed batches whose batches are not one for each of %d times", n)
 		}
 		rest = rest[4+binary.LittleEndian.Uint32(rest):]
 	}
 	if len(rest) > 0 {
-		return nil, nil, fmt.Errorf("darkfiber: timed batches with %d bytes after their %d batches", len(rest), n)
+		return nil, nil, fmt.Errorf("leader0: timed batches with %d bytes after their %d batches", len(rest), n)
 	}
 	times := make([]uint64, n)
 	for i := range times {
@@ -478,7 +525,7 @@ type ends struct {
 func (r *controlResp) ends() (ends, error) {
 	a := ends{logs: map[Log][2]uint64{}, fences: map[string]uint64{}}
 	if r.Op != "ends" {
-		return a, fmt.Errorf("darkfiber: a node's answer to ends is %s", r.Op)
+		return a, fmt.Errorf("leader0: a node's answer to ends is %s", r.Op)
 	}
 	for _, e := range r.Ends {
 		var l Log
@@ -601,7 +648,7 @@ func (b *wireBytes) UnmarshalJSON(j []byte) error {
 	*b = make([]byte, len(nums))
 	for i, x := range nums {
 		if x > 255 {
-			return fmt.Errorf("darkfiber: a byte of %d", x)
+			return fmt.Errorf("leader0: a byte of %d", x)
 		}
 		(*b)[i] = byte(x)
 	}
@@ -627,7 +674,7 @@ func (e *wireEntry) UnmarshalJSON(b []byte) error {
 		return err
 	}
 	if len(a) != 3 {
-		return fmt.Errorf("darkfiber: bad cursor entry %s", b)
+		return fmt.Errorf("leader0: bad cursor entry %s", b)
 	}
 	return errors.Join(json.Unmarshal(a[0], &e.Writer), json.Unmarshal(a[1], &e.Epoch),
 		json.Unmarshal(a[2], &e.Seq))

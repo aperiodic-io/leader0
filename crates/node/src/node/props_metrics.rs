@@ -111,10 +111,10 @@ proptest! {
             count.entry(format!("stream=\"{class}\"")).or_insert(0);
             lag.entry(format!("stream=\"{class}\"")).or_insert(0);
         }
-        prop_assert_eq!(series(&m, "darkfiber_group_lag_events"), own.clone());
-        prop_assert_eq!(series(&m, "darkfiber_group_commit_age_seconds").len(), own.len());
-        prop_assert_eq!(series(&m, "darkfiber_class_positions"), count);
-        prop_assert_eq!(series(&m, "darkfiber_class_lag_events"), lag);
+        prop_assert_eq!(series(&m, "leader0_group_lag_events"), own.clone());
+        prop_assert_eq!(series(&m, "leader0_group_commit_age_seconds").len(), own.len());
+        prop_assert_eq!(series(&m, "leader0_class_positions"), count);
+        prop_assert_eq!(series(&m, "leader0_class_lag_events"), lag);
     }
 
     /// Why: a reader's position is kept in RAM and in a snapshot, one per group and stream,
@@ -180,6 +180,34 @@ proptest! {
     }
 }
 
+/// Why: a group reopens from several nodes' positions and keeps the newest by the order each
+/// node keeps its record by (the client's `newest_position`, the Resume model's
+/// `quorum_read`): a node answers a position with that order, the newest commit's, and a
+/// group with none with neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_position_is_answered_with_the_order_its_node_keeps_it_by() {
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    write(&node, "named", 3).await;
+    let ask = |group: &str| Control::Position {
+        group: group.into(),
+        stream: "named".into(),
+    };
+    let answer = async |group: &str| match node.control(ask(group), Ident::Client).await {
+        Ok(ControlResp::Cursor { cursor, order }) => (cursor, order),
+        r => panic!("{r:?}"),
+    };
+    for at in [1, 2] {
+        commit(&node, "g", "named", at).await;
+        let kept = node.compact.lock()[POSITIONS][&position_key("g", "named")]
+            .0
+            .clone();
+        let want = (Some(vec![("w".to_string(), 1, at)]), vec![kept]);
+        assert_eq!(answer("g").await, want);
+    }
+    assert_eq!(answer("h").await, (None, vec![]));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn as_many_series_at_ten_sessions_as_at_seventy_and_a_scrape_loads_no_idle_stream() {
     // Why: `/metrics` is read every few seconds. Its size must not grow with the sessions,
@@ -204,8 +232,8 @@ async fn as_many_series_at_ten_sessions_as_at_seventy_and_a_scrape_loads_no_idle
     assert_eq!(lines[0], lines[1], "as many series at 10 streams as at 70");
     let class = r#"stream="s/*""#.to_string();
     let m = node.metrics();
-    assert_eq!(series(&m, "darkfiber_class_positions")[&class], 70);
-    assert_eq!(series(&m, "darkfiber_class_lag_events")[&class], 70 * 3);
+    assert_eq!(series(&m, "leader0_class_positions")[&class], 70);
+    assert_eq!(series(&m, "leader0_class_lag_events")[&class], 70 * 3);
     // sealed, absorbed and out of RAM
     for seq in 0..8 {
         let b = Batch::encode(&log("filler"), seq, &[(seq, &[0u8; 5_000][..])]).unwrap();
@@ -217,22 +245,32 @@ async fn as_many_series_at_ten_sessions_as_at_seventy_and_a_scrape_loads_no_idle
     let loads = node.store.hot_stats().loads;
     let m = node.metrics();
     assert_eq!(node.store.hot_stats().loads, loads, "no stream loaded");
-    assert_eq!(series(&m, "darkfiber_class_positions")[&class], 70);
-    assert_eq!(series(&m, "darkfiber_class_lag_events")[&class], 0);
+    assert_eq!(series(&m, "leader0_class_positions")[&class], 70);
+    assert_eq!(series(&m, "leader0_class_lag_events")[&class], 0);
     // one of them written to again: in RAM, and its readers' lag counted
     let b = Batch::encode(&log("s/10-3"), 4, &[(4, b"x")]).unwrap();
     assert!(node.append(1, b).await.is_success());
     assert_eq!(
-        series(&node.metrics(), "darkfiber_class_lag_events")[&class],
+        series(&node.metrics(), "leader0_class_lag_events")[&class],
         4
     );
 }
 
 #[test]
 fn a_path_gone_since_it_was_listed_holds_nothing_and_has_no_volume() {
-    let gone = std::path::Path::new("/nonexistent/darkfiber");
+    let gone = std::path::Path::new("/nonexistent/leader0");
     assert_eq!(du(gone), 0);
     assert_eq!(volume(gone), None);
+}
+
+/// Why (found by the Jepsen suite, jepsen/README.md): a filesystem with no statfs (LazyFS
+/// 0.3.0, some FUSE ones) reports a volume of 0 blocks; taken as 0 bytes free it closed the
+/// write gate for good. A volume of no size is not known (the gate's disk half then open).
+#[test]
+fn a_volume_of_no_size_is_not_known() {
+    assert_eq!(volume_of(0, 0, 4096), None);
+    assert_eq!(volume_of(0, 10, 4096), Some((0, 40960)));
+    assert_eq!(volume_of(3, 10, 512), Some((1536, 5120)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -241,7 +279,7 @@ async fn a_retention_pass_is_timed() {
     // staging run): how often passes run and how long they take shows it.
     let d = tempfile::tempdir().unwrap();
     let node = Node::open(config(d.path())).await.unwrap();
-    let count = |n: &Node| value(&n.metrics(), "darkfiber_retention_seconds_count").unwrap();
+    let count = |n: &Node| value(&n.metrics(), "leader0_retention_seconds_count").unwrap();
     assert_eq!(count(&node), 0.0);
     node.apply_retention().await.unwrap();
     node.apply_retention().await.unwrap();
@@ -267,13 +305,13 @@ async fn trims_and_deletes_are_counted() {
     let m = node.metrics();
     // (a delete is the node's own record: counted under its stream's own name)
     assert_eq!(
-        series(&m, "darkfiber_appended_events_total")[r#"stream="__floors""#],
+        series(&m, "leader0_appended_events_total")[r#"stream="__floors""#],
         1
     );
-    let trimmed = series(&m, "darkfiber_retention_trimmed_batches_total");
+    let trimmed = series(&m, "leader0_retention_trimmed_batches_total");
     assert_eq!(trimmed, [(r#"stream="s/*""#.to_string(), 6)].into());
     assert!(
-        m.lines().any(|l| l == "darkfiber_stream_deletes_total 1"),
+        m.lines().any(|l| l == "leader0_stream_deletes_total 1"),
         "{m}"
     );
 }
@@ -336,7 +374,7 @@ async fn the_index_s_entries_are_counted_by_kind() {
     ]
     .map(|(k, n)| (format!("kind=\"{k}\""), n))
     .into();
-    assert_eq!(series(&node.metrics(), "darkfiber_index_entries"), want);
+    assert_eq!(series(&node.metrics(), "leader0_index_entries"), want);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -353,7 +391,7 @@ async fn an_append_the_node_cannot_take_is_timed_as_rejected_or_an_error() {
     );
     node.wal.fatal.store(true, Ordering::Release);
     assert_eq!(node.append(1, b).await.status, AckStatus::Unknown);
-    let n = series(&node.metrics(), "darkfiber_append_seconds_count");
+    let n = series(&node.metrics(), "leader0_append_seconds_count");
     let want: BTreeMap<String, u64> = [("duplicate", 0), ("error", 1), ("ok", 0), ("rejected", 2)]
         .map(|(o, n)| (format!("outcome=\"{o}\""), n))
         .into();
@@ -378,10 +416,10 @@ async fn each_group_commit_is_timed_with_its_bytes_with_write_caching_or_without
         let node = Node::open(c).await.unwrap();
         let m = node.metrics();
         let (syncs0, bytes0) = (
-            value(&m, "darkfiber_fsyncs_total").unwrap(),
-            value(&m, "darkfiber_log_bytes").unwrap(),
+            value(&m, "leader0_fsyncs_total").unwrap(),
+            value(&m, "leader0_log_bytes").unwrap(),
         );
-        let seconds0 = value(&m, "darkfiber_fsync_seconds_count").unwrap();
+        let seconds0 = value(&m, "leader0_fsync_seconds_count").unwrap();
         for seq in 0..5 {
             let b = Batch::encode(&log("free"), seq, &[(seq, &[7u8; 900][..])]).unwrap();
             assert!(node.append(1, b).await.is_success());
@@ -390,36 +428,36 @@ async fn each_group_commit_is_timed_with_its_bytes_with_write_caching_or_without
             node.wal.sync().await.unwrap();
         }
         let m = node.metrics();
-        let syncs = value(&m, "darkfiber_fsyncs_total").unwrap() - syncs0;
+        let syncs = value(&m, "leader0_fsyncs_total").unwrap() - syncs0;
         assert!(syncs >= 1.0, "{m}");
         assert_eq!(
-            value(&m, "darkfiber_fsync_seconds_count").unwrap() - seconds0,
+            value(&m, "leader0_fsync_seconds_count").unwrap() - seconds0,
             syncs,
             "{m}"
         );
         assert_eq!(
-            value(&m, "darkfiber_fsync_batch_bytes_count").unwrap() - seconds0,
+            value(&m, "leader0_fsync_batch_bytes_count").unwrap() - seconds0,
             syncs,
             "{m}"
         );
         if delay == 0 {
             assert_eq!(syncs, 5.0, "one group commit an append: {m}");
         }
-        let grew = value(&m, "darkfiber_log_bytes").unwrap() - bytes0;
+        let grew = value(&m, "leader0_log_bytes").unwrap() - bytes0;
         assert!(grew > 5.0 * 900.0, "{m}");
         assert_eq!(
-            value(&m, "darkfiber_fsync_batch_bytes_sum").unwrap(),
+            value(&m, "leader0_fsync_batch_bytes_sum").unwrap(),
             grew,
             "{m}"
         );
         let bucket = |le: &str| {
             m.lines()
                 .find_map(|l| {
-                    l.strip_prefix(&format!("darkfiber_fsync_seconds_bucket{{le=\"{le}\"}} "))
+                    l.strip_prefix(&format!("leader0_fsync_seconds_bucket{{le=\"{le}\"}} "))
                 })
                 .map(|v| v.parse::<f64>().unwrap())
         };
-        assert_eq!(bucket("+Inf"), value(&m, "darkfiber_fsync_seconds_count"));
+        assert_eq!(bucket("+Inf"), value(&m, "leader0_fsync_seconds_count"));
     }
 }
 
@@ -442,7 +480,7 @@ fn du_says(dir: &std::path::Path) -> u64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_data_directory_s_bytes_are_what_du_counts_and_its_volume_what_statvfs_says() {
     // Why: on local-path, the kubelet's volume stats are the whole node filesystem, shared
-    // with Redpanda's volume: Darkfiber's own growth was a `du` in the pod. The gauge is that
+    // with Redpanda's volume: Leader0's own growth was a `du` in the pod. The gauge is that
     // `du`, and the volume's free and total bytes are statvfs's, beside the node's cap.
     let d = tempfile::tempdir().unwrap();
     let mut c = config(d.path());
@@ -452,9 +490,9 @@ async fn the_data_directory_s_bytes_are_what_du_counts_and_its_volume_what_statv
     // (the preallocator may be making a spare: wait for a quiet directory)
     let t = crate::clock::now();
     loop {
-        let a = value(&node.metrics(), "darkfiber_data_dir_bytes").unwrap() as u64;
+        let a = value(&node.metrics(), "leader0_data_dir_bytes").unwrap() as u64;
         let want = du_says(d.path());
-        let b = value(&node.metrics(), "darkfiber_data_dir_bytes").unwrap() as u64;
+        let b = value(&node.metrics(), "leader0_data_dir_bytes").unwrap() as u64;
         if a == want && b == want {
             break;
         }
@@ -466,12 +504,12 @@ async fn the_data_directory_s_bytes_are_what_du_counts_and_its_volume_what_statv
     }
     let m = node.metrics();
     assert!(
-        value(&m, "darkfiber_data_dir_bytes").unwrap() > 16.0 * 1024.0,
+        value(&m, "leader0_data_dir_bytes").unwrap() > 16.0 * 1024.0,
         "{m}"
     );
     let (free, cap) = (
-        value(&m, "darkfiber_data_dir_free_bytes").unwrap(),
-        value(&m, "darkfiber_data_dir_capacity_bytes").unwrap(),
+        value(&m, "leader0_data_dir_free_bytes").unwrap(),
+        value(&m, "leader0_data_dir_capacity_bytes").unwrap(),
     );
     let df = std::process::Command::new("df")
         .args(["--block-size=1", "--output=size,avail"])
@@ -492,7 +530,7 @@ async fn the_data_directory_s_bytes_are_what_du_counts_and_its_volume_what_statv
         "{free} {df}"
     );
     assert_eq!(
-        value(&m, "darkfiber_retention_bytes_limit"),
+        value(&m, "leader0_retention_bytes_limit"),
         Some((1u64 << 30) as f64)
     );
 }
@@ -557,7 +595,7 @@ async fn a_subscription_is_counted_by_how_it_went() {
     assert_eq!(rd.recv().await.unwrap().kind, Kind::Push);
     let m = node.metrics();
     let n = |outcome: &str| {
-        series(&m, "darkfiber_requests_total")[&format!("kind=\"subscribe\",outcome=\"{outcome}\"")]
+        series(&m, "leader0_requests_total")[&format!("kind=\"subscribe\",outcome=\"{outcome}\"")]
     };
     assert_eq!((n("ok"), n("forbidden"), n("error")), (2, 1, 1), "{m}");
     c.abort();

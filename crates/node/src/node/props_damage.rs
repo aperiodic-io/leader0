@@ -230,7 +230,7 @@ async fn a_restart_refuses_a_dedup_window_it_cannot_read_for_an_io_error() {
         .err()
         .expect("a start that cannot read its window");
     assert!(
-        matches!(e.downcast_ref(), Some(darkfiber_storage::Error::Io(_))),
+        matches!(e.downcast_ref(), Some(leader0_storage::Error::Io(_))),
         "{e:#}"
     );
 }
@@ -247,7 +247,7 @@ async fn a_restart_skips_a_batch_of_its_dedup_window_that_does_not_read() {
     let node = Node::open(c).await.unwrap();
     assert!(
         node.metrics()
-            .contains("\ndarkfiber_dedup_rebuild_unread_total 1\n"),
+            .contains("\nleader0_dedup_rebuild_unread_total 1\n"),
         "{}",
         node.metrics()
     );
@@ -320,7 +320,7 @@ async fn a_damaged_batch_is_restored_only_with_the_bytes_this_node_acknowledged(
     let [(id, lsn)] = &damaged[..] else {
         panic!("{damaged:?}")
     };
-    let at = |r: &darkfiber_storage::Reader| {
+    let at = |r: &leader0_storage::Reader| {
         (r.sealed().iter()).any(|&(base, end)| base <= *lsn && *lsn < end)
     };
     assert!(!at(&node.wal.reader), "in the active segment");

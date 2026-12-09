@@ -45,7 +45,7 @@ proptest! {
                 node.free_seen.store(free, Ordering::Relaxed);
                 node.look(Some(memory));
                 let short = if free < 2048 { Some(0) } else { (memory < 2048).then_some(1) };
-                let closed = |r: &str| metric(&node, &format!("darkfiber_write_gate_closed{{resource=\"{r}\"}}"));
+                let closed = |r: &str| metric(&node, &format!("leader0_write_gate_closed{{resource=\"{r}\"}}"));
                 prop_assert_eq!(closed("disk"), (free < 2048) as u64);
                 prop_assert_eq!(closed("memory"), (short == Some(1)) as u64);
                 let ack = append(&node, seq).await;
@@ -61,7 +61,7 @@ proptest! {
                     }
                 }
                 for (r, n) in crate::gate::RESOURCES.iter().zip(refused) {
-                    prop_assert_eq!(metric(&node, &format!("darkfiber_write_gate_refused_total{{resource=\"{r}\"}}")), n);
+                    prop_assert_eq!(metric(&node, &format!("leader0_write_gate_refused_total{{resource=\"{r}\"}}")), n);
                 }
             }
             Ok(())

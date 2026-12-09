@@ -1,11 +1,11 @@
 use super::*;
 use crate::proto::{batch_ident, encode_log_key};
 use bytes::Bytes;
-use darkfiber_storage::record::Meta;
+use leader0_storage::record::Meta;
 
 struct T {
     _dir: tempfile::TempDir,
-    log: darkfiber_storage::Log,
+    log: leader0_storage::Log,
     s: Store,
 }
 
@@ -875,9 +875,9 @@ fn an_empty_sealed_segment_hides_none_of_the_batches_after_it() {
     // of the next, though all of it was on disk.
     let dir = tempfile::tempdir().unwrap();
     let open = |size| {
-        let mut c = darkfiber_storage::Config::new(dir.path());
+        let mut c = leader0_storage::Config::new(dir.path());
         (c.segment_size, c.spares) = (size, 0);
-        darkfiber_storage::Log::open(c).unwrap()
+        leader0_storage::Log::open(c).unwrap()
     };
     drop(open(TINY));
     let log = open(1 << 20);
@@ -1413,10 +1413,10 @@ const TINY: u64 = 4096 + 600;
 
 fn store_with(segment_size: u64) -> T {
     let dir = tempfile::tempdir().unwrap();
-    let mut c = darkfiber_storage::Config::new(dir.path());
+    let mut c = leader0_storage::Config::new(dir.path());
     c.segment_size = segment_size;
     c.spares = 0;
-    let log = darkfiber_storage::Log::open(c).unwrap();
+    let log = leader0_storage::Log::open(c).unwrap();
     let s = Store::load(log.reader()).unwrap();
     T { _dir: dir, log, s }
 }
@@ -1518,10 +1518,10 @@ fn an_append_waits_for_a_slice_of_an_absorb_not_for_all_of_it() {
     // segment's batches out of RAM under one hold of it: 150 to 220 ms for the 400k batches
     // of a 512 MiB segment, with no append acknowledged meanwhile.
     let dir = tempfile::tempdir().unwrap();
-    let mut c = darkfiber_storage::Config::new(dir.path());
+    let mut c = leader0_storage::Config::new(dir.path());
     // (write caching: the test's appends need no fsync each)
     (c.segment_size, c.flush_delay_ms, c.flush_bytes) = (8 << 20, 60_000, 1 << 30);
-    let log = darkfiber_storage::Log::open(c).unwrap();
+    let log = leader0_storage::Log::open(c).unwrap();
     let s = Store::load(log.reader()).unwrap();
     let mut t = T { _dir: dir, log, s };
     let log = LogId {
@@ -2145,7 +2145,7 @@ fn clean(t: &mut T, n: usize, keeps: &[&str], drop: bool) -> usize {
     for k in &all {
         let r = t.log.reader().read(k.lsn).unwrap().unwrap();
         assert!(
-            k.cost >= darkfiber_storage::record::encoded_len(r.meta.key.len(), r.payload.len()) as u64
+            k.cost >= leader0_storage::record::encoded_len(r.meta.key.len(), r.payload.len()) as u64
         );
         let lsn = t.log.append(&[(r.meta.clone(), &r.payload[..])]).unwrap();
         t.s.moved([(k.lsn, lsn, &r.meta, r.payload.len() as u32)]);

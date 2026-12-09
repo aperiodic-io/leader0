@@ -1,6 +1,6 @@
 use super::*;
 use crate::proto::{batch_ident, encode_log_key, encode_replacing_key};
-use darkfiber_storage::record::Meta;
+use leader0_storage::record::Meta;
 use proptest::prelude::*;
 
 fn log_id(w: usize) -> LogId {
@@ -16,14 +16,14 @@ fn batch(w: usize, seq: u64, v: u8) -> Batch {
 }
 
 /// A log of segments of a few batches each.
-fn open(dir: &tempfile::TempDir) -> darkfiber_storage::Log {
-    let mut c = darkfiber_storage::Config::new(dir.path());
+fn open(dir: &tempfile::TempDir) -> leader0_storage::Log {
+    let mut c = leader0_storage::Config::new(dir.path());
     c.segment_size = 4096 + 600;
     c.spares = 0;
-    darkfiber_storage::Log::open(c).unwrap()
+    leader0_storage::Log::open(c).unwrap()
 }
 
-fn write(log: &mut darkfiber_storage::Log, b: &Batch, replacing: bool) -> Lsn {
+fn write(log: &mut leader0_storage::Log, b: &Batch, replacing: bool) -> Lsn {
     let m = Meta {
         key: match replacing {
             true => encode_replacing_key(&b.id.log),
@@ -285,7 +285,7 @@ fn a_copy_of_a_batch_absorbed_after_its_segment_s_run_was_read_is_a_duplicate() 
         let mut log = open(&dir);
         let db = Db::memory();
         let live = Store::open(log.reader(), db.share()).unwrap();
-        let put = |log: &mut darkfiber_storage::Log, w: usize, seq: u64| {
+        let put = |log: &mut leader0_storage::Log, w: usize, seq: u64| {
             let b = batch(w, seq, 0);
             assert!(matches!(live.reserve(&b), Reserve::New));
             let lsn = write(log, &b, false);
@@ -314,7 +314,7 @@ fn a_replay_of_a_pass_s_copies_before_its_drop_reads_each_segment_s_index_once()
     let mut log = open(&dir);
     let db = Db::memory();
     let live = Store::open(log.reader(), db.share()).unwrap();
-    let put = |log: &mut darkfiber_storage::Log, w: usize, seq: u64| {
+    let put = |log: &mut leader0_storage::Log, w: usize, seq: u64| {
         let b = batch(w, seq, 0);
         assert!(matches!(live.reserve(&b), Reserve::New));
         let lsn = write(log, &b, false);
@@ -455,10 +455,10 @@ fn a_replay_reads_only_the_index_of_a_segment_whose_range_holds_the_late_batch()
 fn absorb_waits_for_the_index_of_a_segment_and_appends_go_on() {
     let dir = tempfile::tempdir().unwrap();
     let hold = Arc::new(std::sync::Mutex::new(()));
-    let mut c = darkfiber_storage::Config::new(dir.path());
+    let mut c = leader0_storage::Config::new(dir.path());
     (c.segment_size, c.spares) = (4096 + 600, 0);
     c.failpoints.hold_index = Some(hold.clone());
-    let mut log = darkfiber_storage::Log::open(c).unwrap();
+    let mut log = leader0_storage::Log::open(c).unwrap();
     let s = Arc::new(Store::open(log.reader(), Db::memory()).unwrap());
     let held = hold.lock().unwrap();
     let mut seq = 0;
@@ -493,9 +493,9 @@ fn absorb_waits_for_the_index_of_a_segment_and_appends_go_on() {
 #[test]
 fn absorb_leaves_the_store_s_lock_free_between_slices() {
     let dir = tempfile::tempdir().unwrap();
-    let mut c = darkfiber_storage::Config::new(dir.path());
+    let mut c = leader0_storage::Config::new(dir.path());
     c.segment_size = 64 << 10;
-    let mut log = darkfiber_storage::Log::open(c).unwrap();
+    let mut log = leader0_storage::Log::open(c).unwrap();
     let s = Arc::new(Store::open(log.reader(), Db::memory()).unwrap());
     for round in 0..20u64 {
         let bs: Vec<Batch> = (0..300).map(|i| batch(0, round * 300 + i, 0)).collect();
@@ -614,7 +614,7 @@ fn a_restart_carries_a_log_on_past_a_batch_a_dropped_segment_trimmed_it_up_to() 
     let mut log = open(&dir);
     let db = Db::memory();
     let live = Store::open(log.reader(), db.share()).unwrap();
-    let put = |log: &mut darkfiber_storage::Log, w: usize, seq: u64| {
+    let put = |log: &mut leader0_storage::Log, w: usize, seq: u64| {
         let b = batch(w, seq, 0);
         assert!(matches!(live.reserve(&b), Reserve::New));
         let lsn = write(log, &b, false);
@@ -652,8 +652,8 @@ fn a_trim_that_cannot_read_the_index_forgets_only_what_was_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let mut log = open(&dir);
         let s = Store::load(log.reader()).unwrap();
-        let sealed = |log: &darkfiber_storage::Log| log.segments().0.len();
-        let put = |log: &mut darkfiber_storage::Log, w: usize, seq: u64| {
+        let sealed = |log: &leader0_storage::Log| log.segments().0.len();
+        let put = |log: &mut leader0_storage::Log, w: usize, seq: u64| {
             let b = batch(w, seq, 0);
             assert!(matches!(s.reserve(&b), Reserve::New));
             let lsn = write(log, &b, false);

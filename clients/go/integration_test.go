@@ -1,10 +1,10 @@
-package darkfiber
+package leader0
 
-// The Go client end to end against a real 3-node cluster of darkfiber-node processes, as
+// The Go client end to end against a real 3-node cluster of leader0-node processes, as
 // What a market-data deployment moving off Redpanda needs: two producer replicas send
 // the same events with a dedup id; a reader resumes from a committed position on another
 // node, or starts at a time; a compacted stream serves its newest values. Needs
-// target/release/darkfiber-node (or $DARKFIBER_NODE); skipped without it.
+// target/release/leader0-node (or $LEADER0_NODE); skipped without it.
 
 import (
 	"context"
@@ -28,7 +28,7 @@ type cluster struct {
 	bin, dir string
 }
 
-// node is a running darkfiber-node, and closed once it exited (its one Wait).
+// node is a running leader0-node, and closed once it exited (its one Wait).
 type node struct {
 	cmd    *exec.Cmd
 	exited chan struct{}
@@ -43,15 +43,15 @@ func (c *cluster) kill(i int) {
 }
 
 func nodeBinary(t *testing.T) string {
-	bin := os.Getenv("DARKFIBER_NODE")
+	bin := os.Getenv("LEADER0_NODE")
 	if _, err := os.Stat(bin); bin != "" && err != nil {
-		t.Fatalf("DARKFIBER_NODE=%s: %v", bin, err) // CI sets it: never skip there
+		t.Fatalf("LEADER0_NODE=%s: %v", bin, err) // CI sets it: never skip there
 	}
 	if bin == "" {
-		bin = "../../target/release/darkfiber-node" // darkfiber's own build, from clients/go
+		bin = "../../target/release/leader0-node" // leader0's own build, from clients/go
 	}
 	if _, err := os.Stat(bin); err != nil {
-		t.Skipf("no darkfiber-node at %s (in darkfiber: cargo build --release -p darkfiber-cluster --bin darkfiber-node; else set DARKFIBER_NODE: the binary is in ghcr.io/aperiodic-io/darkfiber at /usr/local/bin/darkfiber-node)", bin)
+		t.Skipf("no leader0-node at %s (in leader0: cargo build --release -p leader0-cluster --bin leader0-node; else set LEADER0_NODE: the binary is in ghcr.io/aperiodic-io/leader0 at /usr/local/bin/leader0-node)", bin)
 	}
 	abs, _ := filepath.Abs(bin)
 	return abs
@@ -60,11 +60,11 @@ func nodeBinary(t *testing.T) string {
 // nextBase is where freeBase looks next: below the kernel's ephemeral ports (32768 on), which
 // any connection on the host may be given between a probe and the node's bind (CI's "node 1
 // exited before it listened: bind 127.0.0.1:33710", a probe of port 0 released), and clear of
-// the acceptance shards' bases (12100 and up, `DARKFIBER_ACCEPTANCE_PORT_BASE`); a run starts at
+// the acceptance shards' bases (12100 and up, `LEADER0_ACCEPTANCE_PORT_BASE`); a run starts at
 // a place of its own in 7100..10100, so two runs on one runner seldom probe the same ports.
 var nextBase = 7100 + 3*(os.Getpid()%1000)
 
-// freeBase is a port p with p, p+1 and p+2 free (darkfiber-node init numbers ports from a base).
+// freeBase is a port p with p, p+1 and p+2 free (leader0-node init numbers ports from a base).
 func freeBase(t *testing.T) int {
 	for range 200 {
 		base := nextBase
@@ -123,7 +123,7 @@ var errCommunity = errors.New("the Community node runs alone")
 
 // communityRefusal: the Community node's refusal of a cluster (`--nodes 3 needs the Enterprise
 // edition`) in init's output, as errCommunity, when the run asks for the Community node
-// (community: DARKFIBER_EDITION=community, which only CI's sdk-community sets). Elsewhere, or for
+// (community: LEADER0_EDITION=community, which only CI's sdk-community sets). Elsewhere, or for
 // its other refusals, nil: the init error is the test's failure.
 func communityRefusal(out string, community bool) error {
 	if !community {
@@ -147,7 +147,7 @@ func initCluster(t *testing.T, n int) (*cluster, error) {
 	out, err := exec.Command(bin, "init", "--nodes", fmt.Sprint(n), "--dir", dir, "--base-port", fmt.Sprint(base),
 		"--segment-mb", "1").CombinedOutput()
 	if err != nil {
-		if refused := communityRefusal(string(out), os.Getenv("DARKFIBER_EDITION") == "community"); refused != nil {
+		if refused := communityRefusal(string(out), os.Getenv("LEADER0_EDITION") == "community"); refused != nil {
 			return nil, refused
 		}
 		return nil, fmt.Errorf("init: %v %s", err, out)
@@ -690,7 +690,7 @@ func TestAFollowOfSeveralStreamsGoesOnWhenItsNodeIsKilled(t *testing.T) {
 }
 
 // Why: a test skips only for the Community node's refusal of a cluster, and only on the run that
-// asks for the Community node (DARKFIBER_EDITION=community): elsewhere that refusal is an Enterprise
+// asks for the Community node (LEADER0_EDITION=community): elsewhere that refusal is an Enterprise
 // binary that lost its edition, a failure. Its other refusals (write caching, an archive,
 // --tenant) are a failure on any run.
 func TestOnlyTheClusterRefusalSkipsAndOnlyOnTheCommunityRun(t *testing.T) {

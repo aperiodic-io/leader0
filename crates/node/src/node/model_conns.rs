@@ -257,5 +257,5 @@ async fn the_admin_reads_wait_for_their_own_places_and_data_reads_and_probes_do_
     let status = node.control(Control::Status, Ident::Client).await.unwrap();
     assert!(matches!(status, ControlResp::Status(s) if s.logs.len() == 1));
     let scrape = get("/metrics").await.unwrap();
-    assert!(scrape.contains("darkfiber_batches"), "{scrape}");
+    assert!(scrape.contains("leader0_batches"), "{scrape}");
 }

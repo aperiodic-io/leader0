@@ -5,10 +5,10 @@
 use arbitrary::Arbitrary;
 use bytes::{Bytes, BytesMut};
 use libfuzzer_sys::fuzz_target;
-use darkfiber_node::proto::{
+use leader0_node::proto::{
     Batch, BatchCodec, Frame, Kind, LogId, decode_append, decode_replicate, encode_append, encode_replicate,
 };
-use darkfiber_node::rpc::read_frame;
+use leader0_node::rpc::read_frame;
 use std::task::{Context, Poll, Waker};
 
 #[derive(Arbitrary, Debug)]

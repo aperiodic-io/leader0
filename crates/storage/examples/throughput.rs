@@ -1,13 +1,13 @@
-//! Wall-clock throughput of the segment log under the group-commit workload darkfiber runs:
+//! Wall-clock throughput of the segment log under the group-commit workload leader0 runs:
 //! P producer threads each append one record and wait until it is durable; one writer thread
 //! drains every queued record into one `Log::append`. Prints one JSON line.
 //!
-//! cargo run --release -p darkfiber-storage --example throughput -- <dir> [producers] [size] [secs]
+//! cargo run --release -p leader0-storage --example throughput -- <dir> [producers] [size] [secs]
 
 // (it runs on the real clock: the seam is the crate's own code)
 #![allow(clippy::disallowed_methods)]
-use darkfiber_storage::record::Meta;
-use darkfiber_storage::{Config, Log};
+use leader0_storage::record::Meta;
+use leader0_storage::{Config, Log};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 

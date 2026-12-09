@@ -79,10 +79,10 @@ fn a_recovery_says_its_phase_how_far_it_is_how_fast_and_what_each_phase_took() {
 #[test]
 fn a_replay_says_how_many_records_it_read_from_nothing_and_from_a_checkpoint() {
     let dir = tempfile::tempdir().unwrap();
-    let mut c = darkfiber_storage::Config::new(dir.path());
+    let mut c = leader0_storage::Config::new(dir.path());
     c.segment_size = 4096 + 600;
     c.spares = 0;
-    let mut log = darkfiber_storage::Log::open(c).unwrap();
+    let mut log = leader0_storage::Log::open(c).unwrap();
     let db = Db::memory();
     let live = Store::open(log.reader(), db.share()).unwrap();
     let id = LogId {

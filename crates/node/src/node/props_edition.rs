@@ -8,7 +8,7 @@ fn community(d: &std::path::Path) -> NodeConfig {
 
 #[tokio::test]
 async fn a_node_on_its_own_refuses_what_only_a_cluster_keeps() {
-    // Why: a tenant's destination is darkfiber-cluster's (`Archive`), so a node on its own
+    // Why: a tenant's destination is leader0-cluster's (`Archive`), so a node on its own
     // (the Community binary, `LocalNode::start`) would take one and put nothing there: an
     // operator would believe the tenant's log is kept where its record says. It is refused
     // before anything is written, whatever the build's edition.
@@ -21,7 +21,7 @@ async fn a_node_on_its_own_refuses_what_only_a_cluster_keeps() {
     assert!(e.contains("object_store.destinations"), "{e}");
     assert!(!c.data_dir.exists());
     c.object_store = None;
-    // Why: a workspace build unifies darkfiber-cluster's `enterprise` into this crate, and the
+    // Why: a workspace build unifies leader0-cluster's `enterprise` into this crate, and the
     // Community binary with it; a node alone must still refuse write caching on one copy
     // (an ack before fsync, lost to a power cut: lostwrites.feature), whatever the build
     c.flush_delay_ms = 5;
@@ -35,7 +35,7 @@ async fn a_node_on_its_own_refuses_what_only_a_cluster_keeps() {
 #[tokio::test]
 async fn a_node_on_its_own_serves_as_the_community_edition_whatever_the_build() {
     // Why: the binary picks the edition, not the build's features. A workspace build
-    // unifies darkfiber-cluster's `enterprise` into this crate, and the Community binary
+    // unifies leader0-cluster's `enterprise` into this crate, and the Community binary
     // with it; its node must still answer an Enterprise-only request by saying so.
     let d = tempfile::tempdir().unwrap();
     let node = LocalNode::start(community(d.path())).await.unwrap();
@@ -211,7 +211,7 @@ async fn an_owner_is_refused_a_stream_whose_class_retention_cuts_another_way() {
         f(&mut s);
         s
     };
-    // (extents only in a build with agents: Darkfiber's has none)
+    // (extents only in a build with agents: Leader0's has none)
     c.streams.insert(
         "kv".into(),
         StreamConfig {
@@ -221,7 +221,7 @@ async fn an_owner_is_refused_a_stream_whose_class_retention_cuts_another_way() {
     );
     c.streams.insert("plain/*".into(), class(|_| {}));
     let node = LocalNode::start(c).await.unwrap();
-    // (a statement, not `cfg!`: the Darkfiber export strips gated items, never a macro's body)
+    // (a statement, not `cfg!`: the Leader0 export strips gated items, never a macro's body)
     #[allow(unused_mut)]
     let mut refused = vec!["kv"];
     for s in refused {
@@ -710,6 +710,7 @@ async fn a_peer_fetches_what_readers_do_not_read_yet() {
         from_seq: 0,
         max_bytes: 1 << 20,
         times: false,
+        end: None,
     };
     assert!(matches!(need(&by_seq), Need::Write("session")));
     let plain = Control::FetchLog {
@@ -720,6 +721,7 @@ async fn a_peer_fetches_what_readers_do_not_read_yet() {
         from_seq: 0,
         max_bytes: 1 << 20,
         times: false,
+        end: None,
     };
     assert!(matches!(need(&plain), Need::Read("session")));
 }

@@ -1,4 +1,4 @@
-package darkfiber
+package leader0
 
 import (
 	"context"
@@ -86,7 +86,7 @@ func TestPastARefusedBatchTheYoungerOfItsEpochAreToldRefused(t *testing.T) {
 	epoch := p.log.Epoch
 	chs[0] <- refusal
 	chs[1] <- nil
-	chs[2] <- errors.New("darkfiber: append outcome unknown")
+	chs[2] <- errors.New("leader0: append outcome unknown")
 	for i := range chs {
 		if err := p.Reaped(<-p.Oldest()); !errors.Is(err, ErrRefused) {
 			t.Fatalf("batch %d: %v; want refused", i, err)
@@ -173,7 +173,7 @@ func TestOutcomesThatNeverSettleEndTheBatch(t *testing.T) {
 		p, chs := inFlight(t, 2)
 		epoch := p.log.Epoch
 		p.inFlight[0].retried = retried
-		chs[0] <- fmt.Errorf("darkfiber: hello: %w", ErrOldProtocol)
+		chs[0] <- fmt.Errorf("leader0: hello: %w", ErrOldProtocol)
 		chs[1] <- nil
 		err := p.Reaped(<-p.Oldest())
 		if errors.Is(err, ErrStillInFlight) || errors.Is(err, ErrOutcomeUnknown) != retried {
@@ -189,7 +189,7 @@ func TestOutcomesThatNeverSettleEndTheBatch(t *testing.T) {
 	}
 	p, chs := inFlight(t, 1)
 	p.cl.Close()
-	cause := errors.New("darkfiber: append outcome unknown after 3 attempts: context canceled")
+	cause := errors.New("leader0: append outcome unknown after 3 attempts: context canceled")
 	chs[0] <- cause
 	if err := p.Reaped(<-p.Oldest()); !errors.Is(err, ErrOutcomeUnknown) || len(p.inFlight) != 0 {
 		t.Fatalf("closed: %v, %d in flight", err, len(p.inFlight))
@@ -200,7 +200,7 @@ func TestOutcomesThatNeverSettleEndTheBatch(t *testing.T) {
 // still in flight, the cause stays in the chain.
 func TestStillInFlightKeepsItsCause(t *testing.T) {
 	p, chs := inFlight(t, 1)
-	cause := errors.New("darkfiber: append outcome unknown after 3 attempts")
+	cause := errors.New("leader0: append outcome unknown after 3 attempts")
 	chs[0] <- cause
 	if err := p.Reaped(<-p.Oldest()); !errors.Is(err, ErrStillInFlight) || !errors.Is(err, cause) {
 		t.Fatalf("%v", err)

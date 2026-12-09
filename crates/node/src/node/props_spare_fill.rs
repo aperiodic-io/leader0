@@ -55,7 +55,7 @@ fn a_write_caching_node_whose_config_names_zeros_is_warned_and_no_other() {
         let w = c.spare_fill_warning();
         prop_assert_eq!(w.is_some(), flush > 0 && named == Some(false), "{:?}", w);
         if let Some(w) = w {
-            for said in ["fallocate_spares", "flush_delay_ms", "darkfiber_spares_zeroed_total", "remove"] {
+            for said in ["fallocate_spares", "flush_delay_ms", "leader0_spares_zeroed_total", "remove"] {
                 prop_assert!(w.contains(said), "{said:?} not in {w:?}");
             }
         }

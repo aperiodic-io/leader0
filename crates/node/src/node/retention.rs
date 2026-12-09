@@ -46,7 +46,7 @@ impl LocalNode {
     /// Limitation: decodes every record's key; a segment's key table would name each log once
     async fn class_streams(
         &self,
-        seg: &darkfiber_storage::Sealed,
+        seg: &leader0_storage::Sealed,
         now: u64,
         relief: &mut usize,
     ) -> Result<Vec<String>> {
@@ -82,7 +82,7 @@ impl LocalNode {
     /// (`the_cap_s_vacate_and_trim_hold_no_worker`).
     /// The streams out of RAM it wakes go a few hundred at a time, RAM relieved between
     /// (`relieve_in_pass`): the cleaner's copies make every stream of a class one.
-    pub(super) async fn vacate(&self, bases: Vec<u64>) -> Result<darkfiber_storage::Result<()>> {
+    pub(super) async fn vacate(&self, bases: Vec<u64>) -> Result<leader0_storage::Result<()>> {
         let (store, b) = (self.store.clone(), bases.clone());
         let asleep = blocking(move || store.vacate_ram(&b)).await?;
         let mut relief = 0;
@@ -236,7 +236,7 @@ impl LocalNode {
         }
         // (the copies need room until the segments are dropped: with less than twice what
         // they take free on the volume, the rewrite waits, said in the log and in
-        // `darkfiber_deleted_oldest_seconds`, rather than fill the disk)
+        // `leader0_deleted_oldest_seconds`, rather than fill the disk)
         if whole_cost > 0 && self.free_bytes().is_some_and(|free| free < 2 * whole_cost) {
             self.rewrite_waits.store(whole_cost, Ordering::Relaxed);
             tracing::warn!(
@@ -348,7 +348,7 @@ impl LocalNode {
     /// not, is an error (the Followed model, Abort), never a batch left to go with the segment.
     async fn whole(
         &self,
-        seg: &darkfiber_storage::Sealed,
+        seg: &leader0_storage::Sealed,
         min_time: u64,
         relief: &mut usize,
     ) -> Result<std::result::Result<HashMap<String, Vec<Kept>>, String>> {
@@ -376,7 +376,7 @@ impl LocalNode {
     /// early).
     fn streams_read(
         &self,
-        seg: &darkfiber_storage::Sealed,
+        seg: &leader0_storage::Sealed,
     ) -> (std::collections::BTreeSet<String>, Option<String>) {
         let (mut names, mut err) = (std::collections::BTreeSet::new(), None);
         for from in (seg.base..seg.end).step_by(1 << 16) {
@@ -400,7 +400,7 @@ impl LocalNode {
     /// The streams the segment's index names, all of them (`streams_read`) or an error.
     fn streams_in(
         &self,
-        seg: &darkfiber_storage::Sealed,
+        seg: &leader0_storage::Sealed,
     ) -> std::result::Result<std::collections::BTreeSet<String>, String> {
         match self.streams_read(seg) {
             (names, None) => Ok(names),
@@ -538,7 +538,7 @@ impl LocalNode {
                 tracing::warn!(
                     "retention: the node cut stream {key} short of its retention: it retains \
                      more than the cap (retention_bytes) and the copies it allows (copy_ratio) \
-                     hold; darkfiber_retention_forced_total counts the cuts \
+                     hold; leader0_retention_forced_total counts the cuts \
                      (the design notes)"
                 );
             }
@@ -598,7 +598,7 @@ impl LocalNode {
                     .await?;
                 let bytes: usize = recs
                     .iter()
-                    .map(|r| darkfiber_storage::record::encoded_len(r.meta.key.len(), r.payload.len()))
+                    .map(|r| leader0_storage::record::encoded_len(r.meta.key.len(), r.payload.len()))
                     .sum();
                 let count = recs.len() as u64;
                 let store = self.store.clone();

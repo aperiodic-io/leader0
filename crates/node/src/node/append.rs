@@ -161,7 +161,7 @@ impl LocalNode {
 }
 
 impl LocalNode {
-    /// Accepts a batch, acknowledged at `copies` (`darkfiber_append_seconds` times it): the
+    /// Accepts a batch, acknowledged at `copies` (`leader0_append_seconds` times it): the
     /// cluster's append, else this node's copy, which is all there is (`copies` 1).
     pub async fn append(self: &Arc<Self>, copies: u8, bytes: Bytes) -> Ack {
         // an owner log takes a batch only through its owner's fence (`Control::Own`), in
@@ -183,7 +183,7 @@ impl LocalNode {
         ack
     }
 
-    /// An append's answer, timed from `t` (`darkfiber_append_seconds`).
+    /// An append's answer, timed from `t` (`leader0_append_seconds`).
     pub fn appended(&self, ack: &Ack, dup: bool, t: Instant) {
         let outcome = match ack.status {
             AckStatus::Ok if !dup => 0,

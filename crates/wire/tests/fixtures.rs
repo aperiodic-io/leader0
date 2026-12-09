@@ -5,7 +5,7 @@
 include!("../../../clients/fixtures/corpus.rs");
 
 use bytes::Bytes;
-use darkfiber_wire::proto::{Batch, BatchCodec, LogId};
+use leader0_wire::proto::{Batch, BatchCodec, LogId};
 
 const FILE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -96,11 +96,11 @@ fn every_batch_format_reads_as_it_did_and_today_s_writes_its_pinned_bytes() {
 }
 
 /// Why (an earlier change's review): a corpus file that does not parse (a comma left over from pasting old
-/// bytes in) is refused naming why, never read as empty: as empty, `DARKFIBER_WRITE_FIXTURES=1`
+/// bytes in) is refused naming why, never read as empty: as empty, `LEADER0_WRITE_FIXTURES=1`
 /// would write today's entries over it and the old formats' bytes would be gone.
 #[test]
 fn a_corpus_file_that_does_not_parse_is_refused_not_read_as_empty() {
-    let file = std::env::temp_dir().join(format!("darkfiber-corpus-{}.json", std::process::id()));
+    let file = std::env::temp_dir().join(format!("leader0-corpus-{}.json", std::process::id()));
     std::fs::write(&file, "{ \"PCB2\": { \"hex\": \"00\" }, }").unwrap();
     let path = file.to_str().unwrap().to_string();
     let e = std::panic::catch_unwind(|| check(&path, &[], &[], |_| json!(null), |_, _| false))
@@ -119,7 +119,7 @@ fn checked(
 ) -> Option<String> {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let file = std::env::temp_dir().join(format!(
-        "darkfiber-corpus-{}-{}.json",
+        "leader0-corpus-{}-{}.json",
         std::process::id(),
         N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));

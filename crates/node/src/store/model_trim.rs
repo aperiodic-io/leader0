@@ -1,6 +1,6 @@
 use super::*;
 use crate::proto::{batch_ident, encode_log_key};
-use darkfiber_storage::record::Meta;
+use leader0_storage::record::Meta;
 use proptest::prelude::*;
 
 #[derive(Clone, Debug)]
@@ -44,9 +44,9 @@ fn ops() -> impl Strategy<Value = Vec<Op>> {
 /// copy is not served from the copy, and holds no reader up.
 fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
     let dir = tempfile::tempdir().unwrap();
-    let mut c = darkfiber_storage::Config::new(dir.path().join("log"));
+    let mut c = leader0_storage::Config::new(dir.path().join("log"));
     (c.segment_size, c.spares) = (4096 + 400, 0);
-    let mut log = darkfiber_storage::Log::open(c).unwrap();
+    let mut log = leader0_storage::Log::open(c).unwrap();
     let db = Db::open(&dir.path().join("streams.redb"), 1 << 20).unwrap();
     let s = Store::open(log.reader(), db).unwrap();
     let id = LogId {

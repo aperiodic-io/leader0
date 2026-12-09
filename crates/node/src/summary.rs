@@ -14,7 +14,7 @@
 
 use crate::store::{Age, Cold, ColdStream};
 use anyhow::Context;
-use darkfiber_storage::Lsn;
+use leader0_storage::Lsn;
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use std::sync::{Arc, Mutex};
 
@@ -786,7 +786,7 @@ impl Db {
     }
 
     /// Carries a file of a node before version 11 into the database, once (`owned::Copies::open`,
-    /// darkfiber-cluster's placement): `put` writes what it held in one durable commit, then the
+    /// leader0-cluster's placement): `put` writes what it held in one durable commit, then the
     /// file is removed and its directory synced (Directory entries are durable). A crash before
     /// the removal finds the file again at the next start, which writes the same again.
     pub(crate) fn carry(
@@ -808,7 +808,7 @@ impl Db {
         Ok(())
     }
 
-    /// The list of nodes a cluster adopted, as darkfiber-cluster encodes it (`set_placement`).
+    /// The list of nodes a cluster adopted, as leader0-cluster encodes it (`set_placement`).
     pub fn placement(&self) -> anyhow::Result<Option<Vec<u8>>> {
         let tx = self.redb().begin_read()?;
         let got = tx.open_table(META)?.get(PLACEMENT)?;
@@ -1142,7 +1142,7 @@ impl Db {
     }
 
     /// A look at all the object store holds went through (`tier::Uploader::adopt`, or every
-    /// destination's in darkfiber-cluster's archive): recorded once, durable.
+    /// destination's in leader0-cluster's archive): recorded once, durable.
     pub fn set_adopted(&self) -> Result<()> {
         if self.adopted()? {
             return Ok(());

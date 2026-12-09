@@ -1,4 +1,4 @@
-//! Reader cursor and time helpers shared by `darkfiber-cluster` and `darkfiber-client`.
+//! Reader cursor and time helpers shared by `leader0-cluster` and `leader0-client`.
 
 use crate::proto::{LogId, WireCursor};
 use std::collections::BTreeMap;

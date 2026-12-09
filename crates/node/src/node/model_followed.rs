@@ -77,7 +77,7 @@ fn disk_gauge(node: &Node) -> String {
     let m = node.metrics();
     let line = m
         .lines()
-        .find(|l| l.starts_with("darkfiber_deleted_oldest_seconds{copy=\"disk\"}"));
+        .find(|l| l.starts_with("leader0_deleted_oldest_seconds{copy=\"disk\"}"));
     line.unwrap().rsplit(' ').next().unwrap().to_string()
 }
 
@@ -218,7 +218,7 @@ fn follow(steps: Vec<Step>) -> Result<(), TestCaseError> {
             );
             prop_assert!(
                 node.metrics()
-                    .contains("\ndarkfiber_delete_within_seconds 60\n")
+                    .contains("\nleader0_delete_within_seconds 60\n")
             );
         }
         Ok(())
@@ -602,7 +602,7 @@ async fn a_dropped_file_whose_removal_fails_fails_no_pass() {
 async fn a_long_rewrite_goes_a_pass_s_worth_at_a_time_and_waits_for_room() {
     let waiting = |n: &Node| {
         let m = n.metrics();
-        let name = "darkfiber_deleted_rewrite_waiting_bytes ";
+        let name = "leader0_deleted_rewrite_waiting_bytes ";
         m.lines()
             .find_map(|l| l.strip_prefix(name)?.parse::<u64>().ok())
             .unwrap()
@@ -685,7 +685,7 @@ async fn a_rewrite_that_waits_for_room_lets_the_cap_drop_with_its_copies() {
     node.apply_retention_at(T0 + WITHIN).await.unwrap();
     let waiting = node.metrics();
     assert!(
-        !waiting.contains("darkfiber_deleted_rewrite_waiting_bytes 0\n"),
+        !waiting.contains("leader0_deleted_rewrite_waiting_bytes 0\n"),
         "the rewrite waits"
     );
     assert!(node.wal.reader.first_lsn() > first, "the cap dropped");

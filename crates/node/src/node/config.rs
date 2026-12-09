@@ -65,7 +65,7 @@ pub struct NodeConfig {
     /// A bound on what the node copies forward (the copies of what streams retain in the
     /// segments the cap drops; docs/ARCHITECTURE.md, the segment cleaner): this many bytes
     /// for each byte it takes in, with a cap's worth in hand. Past it the streams' oldest
-    /// batches are cut instead (`darkfiber_retention_forced_total`). 1: over any stretch the
+    /// batches are cut instead (`leader0_retention_forced_total`). 1: over any stretch the
     /// node writes each byte at most once more. 0: the node copies a cap's worth after each
     /// start and nothing after. None (the default) is 1: streams that may retain more than
     /// half of the cap are cut. 1e18 or more (`1e300`) is no bound, every stream keeping its
@@ -80,7 +80,7 @@ pub struct NodeConfig {
     /// deleted stream's bytes leave this node's disk within this long of its delete (the
     /// cleaner rewrites the segments that hold them once half of it has passed), its pack
     /// objects at the next retention pass and its chunks in the archive at its archiver's
-    /// next pass. `darkfiber_deleted_oldest_seconds` is how far each copy is behind.
+    /// next pass. `leader0_deleted_oldest_seconds` is how far each copy is behind.
     #[serde(default = "delete_within_ms")]
     pub delete_within_ms: u64,
     /// Write caching, as Redpanda's `write_caching_default` runs it: 0 fsyncs
@@ -107,7 +107,7 @@ pub struct NodeConfig {
     /// node at once (acks stalled 1.3-2.2 s). `fallocate` also spares the disk a segment of
     /// writes per roll, which pays where many small streams share a disk (the many-streams
     /// benchmark, three nodes on one disk: 1.17-1.35x). Either way the space is taken before
-    /// a roll needs it (`darkfiber_spares_zeroed_total` counts the zero-filled ones). Under write
+    /// a roll needs it (`leader0_spares_zeroed_total` counts the zero-filled ones). Under write
     /// caching a roll that finds no spare ready always reserves its segment by `fallocate`,
     /// whatever this says (zeros only where the filesystem has none). On a fast NVMe-class disk
     /// `false` buys write-caching throughput back (CI's perf gate: about 16%), the zeros
@@ -130,7 +130,7 @@ pub struct NodeConfig {
     pub replicate_frames_in_flight: usize,
     /// Recent batches kept in memory for subscribers.
     /// How long a writer log is held at a gap (a cursor stops there until it fills: an earlier change)
-    /// before `darkfiber_logs_held_at_gap` counts it. Repair fills a node's gaps behind its peers
+    /// before `leader0_logs_held_at_gap` counts it. Repair fills a node's gaps behind its peers
     /// well within it. Default 300000.
     #[serde(default = "gap_held_ms")]
     pub gap_held_ms: u64,
@@ -179,7 +179,7 @@ pub struct NodeConfig {
     /// the control plane's leader gives every node the list without it, one version up, and
     /// the streams it held go back to their copies on the others (`Node::replace`;
     /// docs/ARCHITECTURE.md, "Replacing a node that stays unreachable"). None: never (an
-    /// operator does it with `darkfiber-node place`). Needs `control`, and a list given by
+    /// operator does it with `leader0-node place`). Needs `control`, and a list given by
     /// `place`; every node of the cluster runs a version that knows `Command::Replace`.
     #[serde(default)]
     pub replace_after_ms: Option<u64>,
@@ -249,7 +249,7 @@ pub struct NodeConfig {
     pub entitlement: Option<EntitlementConfig>,
     /// Fault injection for tests.
     #[serde(skip)]
-    pub storage_failpoints: darkfiber_storage::Failpoints,
+    pub storage_failpoints: leader0_storage::Failpoints,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -313,7 +313,7 @@ pub fn classed<'a>(
 impl NodeConfig {
     /// A node's config file, read by a binary of the edition `enterprise`: a file that does
     /// not say how many copies takes that edition's default (`copies_of`), whatever this
-    /// build's features (a workspace build unifies darkfiber-cluster's `enterprise` into this
+    /// build's features (a workspace build unifies leader0-cluster's `enterprise` into this
     /// crate, and the Community binary with it).
     pub fn parse(bytes: &[u8], enterprise: bool) -> Result<NodeConfig> {
         let mut v: serde_json::Value = serde_json::from_slice(bytes)?;
@@ -517,7 +517,7 @@ impl NodeConfig {
         (self.flush_delay_ms > 0 && self.fallocate_spares == Some(false)).then(|| {
             "fallocate_spares is false with write caching (flush_delay_ms > 0): spares are \
              zero-filled, the zeros landing between the deferred fsyncs (on a slow disk ack p99 \
-             up to 2x; darkfiber_spares_zeroed_total counts them). On a fast NVMe-class disk that \
+             up to 2x; leader0_spares_zeroed_total counts them). On a fast NVMe-class disk that \
              buys write-caching throughput (about 16%); otherwise remove the field to reserve \
              them by fallocate, the default with write caching"
                 .into()
@@ -539,7 +539,7 @@ impl NodeConfig {
         Some(format!(
             "streams may retain {}% of the node's cap (retention_bytes): at its cap the node \
              copies forward what copy_ratio lets it and cuts these streams short of their \
-             retention (darkfiber_retention_forced_total); keep it under {}% \
+             retention (leader0_retention_forced_total); keep it under {}% \
              (docs/ARCHITECTURE.md, the segment cleaner)",
             (share * 100.0).round(),
             (fits * 100.0).round()
@@ -556,8 +556,8 @@ impl NodeConfig {
         }
     }
 
-    pub fn storage(&self) -> darkfiber_storage::Config {
-        let mut c = darkfiber_storage::Config::new(self.data_dir.join("log"));
+    pub fn storage(&self) -> leader0_storage::Config {
+        let mut c = leader0_storage::Config::new(self.data_dir.join("log"));
         c.segment_size = self.segment_size;
         c.tail_cache_bytes = self.tail_cache_bytes;
         c.flush_delay_ms = self.flush_delay_ms;
@@ -618,14 +618,14 @@ fn replicate_frames_in_flight() -> usize {
 }
 
 fn flush_bytes() -> u64 {
-    256 << 10 // Redpanda's raft_replica_max_pending_flush_bytes
+    8 << 20 // node-wide shared WAL (256 KiB per-partition caps a node WAL at ~128 MB/s)
 }
 
 fn segment_size() -> u64 {
     1 << 30
 }
 
-/// A StatefulSet pod's ordinal from its hostname (`darkfiber-2` -> 2).
+/// A StatefulSet pod's ordinal from its hostname (`leader0-2` -> 2).
 pub fn ordinal(hostname: &str) -> Result<u32> {
     let (_, n) = hostname
         .rsplit_once('-')
@@ -986,7 +986,7 @@ pub fn private_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// What a Community `darkfiber-node` refuses on its command line, before it writes (step G):
+/// What a Community `leader0-node` refuses on its command line, before it writes (step G):
 /// `init --nodes` for more than one node, and `restore --tenant`, a tenants' feature.
 pub fn edition_command(nodes: u32, tenant: bool, enterprise: bool) -> Result<()> {
     let what = match () {

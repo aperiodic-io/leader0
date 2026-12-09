@@ -1,13 +1,13 @@
 //! The object store's packs, shared by the Core uploader and the Enterprise archive
 //! (the design notes, Part 1; the Tiered model, crates/models/src/tiered.rs, and
-//! darkfiber-models `archive_pack`).
+//! leader0-models `archive_pack`).
 //!
 //! A pass puts the new chunks of every log of a scope in one object, a pack (`encode_pack`),
 //! with marks of what it decided (a log's delete, its retention floor), named for when, by whom
 //! and how long, `<url>/<scope>/pack/<ms>-<node>-<n>.<bytes>`. What this module holds is the
 //! part that is no cluster's: a pack put and read back (`Packer::put_pack`), its index read
 //! (`Packer::read_index`), a chunk read by its range (`Packer::get_packed`), and compaction
-//! (`Packer::compact`, `Packs::kept`). darkfiber-cluster's archive (`Dest`) is one `Packer`; the
+//! (`Packer::compact`, `Packs::kept`). leader0-cluster's archive (`Dest`) is one `Packer`; the
 //! Core uploader (`Uploader`) of a node alone is the other.
 //!
 //! The uploader keeps the node's `REMOTE` table in `streams.redb` (`summary::Remote`): each
@@ -90,7 +90,7 @@ pub struct ObjectStoreConfig {
     #[serde(default = "timeout_ms")]
     pub timeout_ms: u64,
     /// How often a pass runs: with the time a pack takes to upload, the recovery point while
-    /// the store answers (`darkfiber_archive_lag_seconds`).
+    /// the store answers (`leader0_archive_lag_seconds`).
     #[serde(default = "interval_ms")]
     pub interval_ms: u64,
     /// A pack whose live chunks are fewer bytes than this percent of it is put again with
@@ -119,7 +119,7 @@ pub struct ObjectStoreConfig {
     /// takes. None: 30 s.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takeover_ms: Option<u64>,
-    /// Enterprise: the destinations a tenant's record can name (`darkfiber-node tenant
+    /// Enterprise: the destinations a tenant's record can name (`leader0-node tenant
     /// --archive`), by name: 1 to 32 of a-z, 0-9 and `-`, and not `default`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub destinations: BTreeMap<String, Destination>,
@@ -271,7 +271,7 @@ impl<K: Ord + Clone> Dirty<K> {
     }
 }
 
-/// Packs and what their indexes say, by an id each (darkfiber-models `archive_pack`).
+/// Packs and what their indexes say, by an id each (leader0-models `archive_pack`).
 #[derive(Default)]
 pub struct Packs {
     /// By id; None: gone.
@@ -368,7 +368,7 @@ impl Packs {
         Ok(self.add(path, pack.len() as u64, (index, pack_split(pack))))
     }
 
-    /// Of pack `id`'s entries, those compaction keeps (darkfiber-models `archive_pack`: a chunk
+    /// Of pack `id`'s entries, those compaction keeps (leader0-models `archive_pack`: a chunk
     /// not `dead`, a mark still `needed`), the bytes of chunks among them, and whether a chunk
     /// it drops is of a log whose delete the store holds (the deletion bound waits on it).
     ///
@@ -558,7 +558,7 @@ pub trait Packer: Bucket {
         Ok(())
     }
 
-    /// Puts a pack of `items` (`split`: one stream's alone) under the scope (darkfiber-models
+    /// Puts a pack of `items` (`split`: one stream's alone) under the scope (leader0-models
     /// `archive_pack`, `confirm`): the
     /// logs' chunks and marks in it count only once the store gives these bytes back under its
     /// name, which says who put it, when, and how long it is.
@@ -706,7 +706,7 @@ pub trait Packer: Bucket {
 
 /// The Core uploader: a node's log, in packs in its object store, and what they hold in its
 /// `REMOTE` table. A node alone's passes put its log (`Uploader::pass`); in a cluster the
-/// archive's do (darkfiber-cluster's `Dest`, through `record`, `take` and `compact_marked`), and
+/// archive's do (leader0-cluster's `Dest`, through `record`, `take` and `compact_marked`), and
 /// this one serves cold reads and deletes alone (`LocalNode::uploads`).
 pub struct Uploader {
     store: Arc<dyn ObjectStore>,
@@ -722,7 +722,7 @@ pub struct Uploader {
     /// Logs appended to since a pass put them.
     pub dirty: Dirty,
     /// Streams deleted since a pass followed them, each with when its oldest delete not yet
-    /// followed was made (ms): `darkfiber_deleted_oldest_seconds{copy="archive"}`.
+    /// followed was made (ms): `leader0_deleted_oldest_seconds{copy="archive"}`.
     deleted: Dirty<String>,
     pub stats: Stats,
     pub faults: Hooks,
@@ -824,14 +824,14 @@ pub type Run = (u64, u64, Vec<(Batch, Option<u64>)>);
 
 /// The next run of `log`'s batches the node holds durable (below `synced`) from `at`, and
 /// from where the log begins here (`local`), up to its first hole below `contiguous`, of
-/// about `CHUNK_BYTES`: a chunk's (`Uploader::upload_log`, darkfiber-cluster's
+/// about `CHUNK_BYTES`: a chunk's (`Uploader::upload_log`, leader0-cluster's
 /// `Dest::archive_log`). Each batch with when the node took it (ms, if known). None:
 /// nothing past `at`.
 pub fn next_run(
     node: &LocalNode,
     log: &LogId,
     (at, local, contiguous): (u64, u64, u64),
-    synced: darkfiber_storage::Lsn,
+    synced: leader0_storage::Lsn,
 ) -> Result<Option<Run>> {
     let (mut range, mut run) = (None, vec![]);
     let below = node
@@ -936,7 +936,7 @@ impl Uploader {
         // (an earlier change's rule, `look_first`: what the store holds is taken before anything is put, at
         // the first pass after a start above all: a node behind it puts none of what it holds)
         if sweep {
-            self.adopt(node, &mut p.doomed, &self.prefix).await?;
+            self.adopt(node, &mut p.doomed, &self.prefix, true).await?;
             // (and every log the node holds: what was appended before a restart and not put
             // waits in no dirty set)
             let held = node.store.frontiers(None).into_iter().map(|f| f.log);
@@ -1308,12 +1308,15 @@ impl Uploader {
     /// archive's (`Dest::sweep`), and this look takes the tier streams' chunks alone.
     ///
     /// `within`: the prefix looked at, all the store's or a scope's (a cold read's or a
-    /// delete's).
+    /// delete's). `pass`: the look is a pass's, whose compaction failing fails it; any other
+    /// look (a read's or a delete's, of a scope or of everything at a first cold read) has
+    /// what it came for once the packs are taken.
     pub async fn adopt(
         &self,
         node: &LocalNode,
         doomed: &mut Vec<(Instant, Path)>,
         within: &Path,
+        pass: bool,
     ) -> Result<()> {
         let alone = node.alone();
         let all = self.list_objects(within).await?;
@@ -1345,11 +1348,11 @@ impl Uploader {
                     self.moved(self, node.store.db(), &packs, moved).await?;
                     doomed.append(&mut packs.doomed);
                 }
-                // a scope's look (a delete's, `epochs`, or a cold read's) has what it came
-                // for once the packs are taken: a compaction that failed (a torn rewrite) moves
+                // a look not a pass's (a delete's, `epochs`, or a cold read's, `adopted`'s of
+                // everything included) has what it came for once the packs are taken: a compaction that failed (a torn rewrite) moves
                 // nothing and dooms no pack, as a pass that fails, and the next pass compacts
                 // again (the Tiered model's Delete and Read never compact)
-                Err(e) if within != &self.prefix => {
+                Err(e) if !pass => {
                     tracing::warn!("object store: compacting {within}: {e:#}; the next pass will")
                 }
                 Err(e) => return Err(e),
@@ -1373,7 +1376,7 @@ impl Uploader {
         if !self.adopted.load(Relaxed) {
             let mut p = self.pass.lock().await;
             if !self.adopted.load(Relaxed) {
-                self.adopt(node, &mut p.doomed, &self.prefix).await?;
+                self.adopt(node, &mut p.doomed, &self.prefix, false).await?;
             }
         }
         Ok(())
@@ -1417,7 +1420,7 @@ impl Uploader {
                 looked = true;
                 let within = self.prefix.clone().join(scope(&log.stream));
                 let mut p = self.pass.lock().await;
-                self.adopt(node, &mut p.doomed, &within).await?;
+                self.adopt(node, &mut p.doomed, &within, false).await?;
                 continue;
             }
             #[cfg(any(test, feature = "test-util"))]
@@ -1499,7 +1502,7 @@ impl Uploader {
     /// above it, to be read again.
     pub async fn epochs(&self, node: &LocalNode, stream: &str) -> Result<Vec<u64>> {
         let within = self.prefix.clone().join(scope(stream));
-        self.adopt(node, &mut self.pass.lock().await.doomed, &within)
+        self.adopt(node, &mut self.pass.lock().await.doomed, &within, false)
             .await?;
         let logs = node.store.db().remote_logs(&of_stream(stream));
         let mut epochs: Vec<u64> = (logs.map_err(anyhow::Error::msg)?.into_iter())
@@ -1545,8 +1548,8 @@ impl Uploader {
         for (name, of) in series {
             let v = of(&self.stats).load(Relaxed);
             out.push_str(&format!(
-                "# TYPE darkfiber_archive_{name}_total counter\n\
-                 darkfiber_archive_{name}_total{{destination=\"default\"}} {v}\n"
+                "# TYPE leader0_archive_{name}_total counter\n\
+                 leader0_archive_{name}_total{{destination=\"default\"}} {v}\n"
             ));
         }
         let now = crate::store::now_ms();
@@ -1561,16 +1564,16 @@ impl Uploader {
         }
         let ratio = self.stats.live_permille.load(Relaxed) as f64 / 1000.0;
         out.push_str(&format!(
-            "# TYPE darkfiber_archive_lag_seconds gauge\n\
-             darkfiber_archive_lag_seconds{{destination=\"default\"}} {lag}\n\
-             # TYPE darkfiber_archive_pack_live_ratio gauge\n\
-             darkfiber_archive_pack_live_ratio{{destination=\"default\"}} {ratio}\n"
+            "# TYPE leader0_archive_lag_seconds gauge\n\
+             leader0_archive_lag_seconds{{destination=\"default\"}} {lag}\n\
+             # TYPE leader0_archive_pack_live_ratio gauge\n\
+             leader0_archive_pack_live_ratio{{destination=\"default\"}} {ratio}\n"
         ));
     }
 }
 
 /// Of all the bytes of `packs` (a look at everything), the thousandths that compaction by
-/// node `me` keeps live (`darkfiber_archive_pack_live_ratio`).
+/// node `me` keeps live (`leader0_archive_pack_live_ratio`).
 pub fn live_permille(me: u32, packs: &Packs) -> u64 {
     let (mut live, mut all) = (0, 0);
     for (id, pack) in packs.all.iter().enumerate() {
@@ -1678,7 +1681,7 @@ pub fn first_seen(floor: u64) -> (u64, bool) {
 
 /// What decides, of the one sync loop (`Sync`), what is no node alone's business: a
 /// destination's ownership and what it does to a batch. A node alone (`Alone`, Core) owns every
-/// log of its one store; a cluster's destination (darkfiber-cluster's `Dest`, Enterprise) owns the
+/// log of its one store; a cluster's destination (leader0-cluster's `Dest`, Enterprise) owns the
 /// streams it is the first fresh node of, within its look, and drops a copy of a dedup id it
 /// holds. The SyncLoop model (crates/models/src/sync.rs) is the loop with both.
 #[allow(async_fn_in_trait)] // (implemented in this workspace only: no caller needs its bounds)
@@ -1693,7 +1696,7 @@ pub trait Owner {
     /// Rule `look_after_fail`: a PUT not known put (torn, its answer lost) may have landed: the
     /// owner looks at all the store holds before it puts again.
     fn forget(&mut self);
-    /// Whether this node compacts `pack` (darkfiber-models `archive_pack`, `owners`).
+    /// Whether this node compacts `pack` (leader0-models `archive_pack`, `owners`).
     fn compacts(&self, _pack: &Pack) -> bool {
         true
     }
@@ -1761,7 +1764,7 @@ pub struct Ran {
 
 /// The one object-store sync loop (the design notes §6.2; the SyncLoop model,
 /// crates/models/src/sync.rs): what a node alone's pass (`Uploader::pass`) and a cluster
-/// destination's (darkfiber-cluster's `Dest::pass`) both do of each log, then of the packs it
+/// destination's (leader0-cluster's `Dest::pass`) both do of each log, then of the packs it
 /// fills, then of what their marks killed. Its rules, and the function that keeps each:
 ///
 ///   confirm          `flush`: a chunk is recorded once its pack reads back (`Packer::put_pack`)
@@ -1774,7 +1777,7 @@ pub struct Ran {
 pub struct Sync<'a> {
     node: &'a LocalNode,
     up: &'a Uploader,
-    synced: darkfiber_storage::Lsn,
+    synced: leader0_storage::Lsn,
     /// Remote retention's clock (ms).
     now: u64,
     pending: Pending,
@@ -1785,7 +1788,7 @@ impl<'a> Sync<'a> {
     pub fn new(
         node: &'a LocalNode,
         up: &'a Uploader,
-        synced: darkfiber_storage::Lsn,
+        synced: leader0_storage::Lsn,
         now: u64,
     ) -> Self {
         Sync {
@@ -1865,7 +1868,7 @@ impl<'a> Sync<'a> {
         };
         // (the highest first: what is left is the log's chunks up to the replaced batch, and
         // the log is put again from there by what follows; a pack's bytes stay, and a restore
-        // takes the newest of each sequence, darkfiber-models `archive_pack` `era_wins`)
+        // takes the newest of each sequence, leader0-models `archive_pack` `era_wins`)
         if let Some(seq) = o.again(log) {
             let rows = db.remote_rows(log).map_err(anyhow::Error::msg)?;
             let later: Vec<u64> = rows.iter().map(|r| r.0).filter(|&to| to > seq).collect();
@@ -1932,7 +1935,7 @@ impl<'a> Sync<'a> {
         // what was put but what retention took, as a batch it took before any pass, the store
         // away; a batch durable past the pass's sync waits for the next)
         let left = (node.store)
-            .log_batches_below(log, at.max(local), 1, darkfiber_storage::Lsn::MAX)
+            .log_batches_below(log, at.max(local), 1, leader0_storage::Lsn::MAX)
             .map_err(anyhow::Error::msg)?;
         Ok(contiguous >= high && left.iter().all(|b| b.1 < self.synced))
     }
@@ -2279,12 +2282,12 @@ mod model_tiered {
             node.upload_pass().await.unwrap();
             let m = node.metrics();
             prop_assert!(
-                m.contains("darkfiber_archive_lag_seconds{destination=\"default\"} 0\n"),
+                m.contains("leader0_archive_lag_seconds{destination=\"default\"} 0\n"),
                 "{}",
                 m
             );
             prop_assert!(
-                m.contains("darkfiber_deleted_oldest_seconds{copy=\"archive\"} 0\n"),
+                m.contains("leader0_deleted_oldest_seconds{copy=\"archive\"} 0\n"),
                 "{}",
                 m
             );
@@ -2294,7 +2297,7 @@ mod model_tiered {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(24))]
-        /// Why (the Tiered model, `confirm` and `reads`; darkfiber-models `archive_pack`,
+        /// Why (the Tiered model, `confirm` and `reads`; leader0-models `archive_pack`,
         /// `compact_confirms`): the node records a chunk as the store's only once its pack
         /// reads back, through torn PUTs, lost answers, a store away, restarts, deletes and
         /// retention; a later read (U4's cold read, a restore) finds there what was
@@ -2452,7 +2455,7 @@ mod props_tier {
         let lag = |m: &str| -> f64 {
             let l = m
                 .lines()
-                .find(|l| l.starts_with("darkfiber_archive_lag_seconds"));
+                .find(|l| l.starts_with("leader0_archive_lag_seconds"));
             l.unwrap().rsplit(' ').next().unwrap().parse().unwrap()
         };
         let behind = lag(&node.metrics());
@@ -2479,7 +2482,7 @@ mod props_tier {
         serving.abort();
         // (all the packs live, as the look at everything found the store: none)
         let m = node.metrics();
-        let ratio = "darkfiber_archive_pack_live_ratio{destination=\"default\"} 1\n";
+        let ratio = "leader0_archive_pack_live_ratio{destination=\"default\"} 1\n";
         assert!(m.contains(ratio), "{m}");
         // (and a node with no store has no pass to make)
         let d = tempfile::tempdir().unwrap();
@@ -2493,7 +2496,7 @@ mod props_tier {
             .unwrap();
         assert!(
             node.metrics()
-                .contains("darkfiber_archive_chunks_total{destination=\"default\"} 1\n")
+                .contains("leader0_archive_chunks_total{destination=\"default\"} 1\n")
         );
     }
 
@@ -2558,7 +2561,7 @@ mod props_tier {
     }
 
     /// Why: in a cluster the archive's pass of each stream's first fresh node puts its logs
-    /// (`darkfiber_cluster::archive`), and the node's own uploader puts none (`uploads`): two
+    /// (`leader0_cluster::archive`), and the node's own uploader puts none (`uploads`): two
     /// would put every batch twice.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_node_in_a_cluster_leaves_its_logs_to_the_archive_s_pass() {
@@ -2632,7 +2635,7 @@ mod props_tier {
         assert_eq!(files(store.path()).len(), 2);
     }
 
-    /// Why (darkfiber-models `archive_pack`, `dedupe`, with `REMOTE`): a crash between a
+    /// Why (leader0-models `archive_pack`, `dedupe`, with `REMOTE`): a crash between a
     /// rewrite's put and `REMOTE`'s move leaves the chunk in the old pack, which `REMOTE` names,
     /// and in the rewrite, which it does not. The look at everything drops the older copies, and
     /// the row moves to the copy left: never dropped with the pack it named while the store
@@ -2666,7 +2669,7 @@ mod props_tier {
         assert_eq!(format!("/{name}"), newer.display().to_string());
     }
 
-    /// Why (darkfiber-models `archive_pack`, `marks_kept`): a delete's mark stays while a pack holds
+    /// Why (leader0-models `archive_pack`, `marks_kept`): a delete's mark stays while a pack holds
     /// a chunk it kills, and goes at the look at everything once none does: the store is rid of
     /// a deleted stream for good, not left with its marks.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2684,7 +2687,7 @@ mod props_tier {
         assert!(node.append(1, b).await.is_success());
         node.upload_pass().await.unwrap();
         node.delete_stream("gone/x").await.unwrap();
-        let late = "darkfiber_deleted_oldest_seconds{copy=\"archive\"} 0\n";
+        let late = "leader0_deleted_oldest_seconds{copy=\"archive\"} 0\n";
         assert!(!node.metrics().contains(late), "a delete to follow");
         node.upload_pass().await.unwrap();
         // (the chunk's pack is gone at once, the tomb's stays)
@@ -2829,10 +2832,10 @@ mod props_tier {
         let m = node.metrics();
         let waited = m
             .lines()
-            .find_map(|l| l.strip_prefix("darkfiber_upload_waited_seconds_total "))
+            .find_map(|l| l.strip_prefix("leader0_upload_waited_seconds_total "))
             .unwrap();
         assert!(waited.parse::<f64>().unwrap() >= 0.15, "{m}");
-        assert!(m.contains("darkfiber_upload_limit_lifted 0\n"));
+        assert!(m.contains("leader0_upload_limit_lifted 0\n"));
         // the disk short: the write gate closed, and the pass's PUT waits for nothing
         node.gate.look(Some(0), None);
         // (an append is refused now: a repair's batch is taken)
@@ -2840,7 +2843,7 @@ mod props_tier {
         let u = node.uploader.as_ref().unwrap().uploads.clone().unwrap();
         let before = u.waited_ns.load(Relaxed);
         node.upload_pass().await.unwrap();
-        assert!(node.metrics().contains("darkfiber_upload_limit_lifted 1\n"));
+        assert!(node.metrics().contains("leader0_upload_limit_lifted 1\n"));
         assert_eq!(u.waited_ns.load(Relaxed), before);
     }
 
@@ -3043,7 +3046,7 @@ mod props_tier {
 
     /// One run of the node alone's loop over log `w` as of `synced`: what it was done with,
     /// and what it holds with something left.
-    async fn run_w(node: &LocalNode, synced: darkfiber_storage::Lsn) -> (Vec<LogId>, Vec<LogId>) {
+    async fn run_w(node: &LocalNode, synced: leader0_storage::Lsn) -> (Vec<LogId>, Vec<LogId>) {
         let u = node.uploader.as_ref().unwrap();
         let mut p = u.pass.lock().await;
         let mut sync = Sync::new(node, u, synced, crate::store::now_ms());
@@ -3229,7 +3232,7 @@ mod props_tier {
         assert_eq!(files(store.path()).len(), 2);
         u.faults.lock().tear = true;
         let mut doomed = vec![];
-        assert!(u.adopt(&node, &mut doomed, &u.prefix).await.is_err());
+        assert!(u.adopt(&node, &mut doomed, &u.prefix, true).await.is_err());
         assert!(doomed.is_empty());
     }
 
@@ -3578,7 +3581,7 @@ mod props_tier {
         let got = [0, 1, 2, 3].map(trimmed);
         assert_eq!(got, [true, true, false, false]);
         let m = node.metrics();
-        let counted = "darkfiber_retention_trimmed_batches_total{stream=\"s\"} 2\n";
+        let counted = "leader0_retention_trimmed_batches_total{stream=\"s\"} 2\n";
         assert!(m.contains(counted), "{m}");
     }
 
@@ -3965,7 +3968,7 @@ mod props_tier {
         let m = node.metrics();
         let l = m
             .lines()
-            .find(|l| l.starts_with("darkfiber_archive_pack_live_ratio"))
+            .find(|l| l.starts_with("leader0_archive_pack_live_ratio"))
             .unwrap();
         let ratio: f64 = l.rsplit(' ').next().unwrap().parse().unwrap();
         assert!(ratio > 0.1 && ratio < 0.9, "{ratio}");
@@ -4027,7 +4030,7 @@ mod props_tier {
 
     /// Why: a stream deleted again while a pass follows its delete has logs the pass may have
     /// put untombed; that delete waits for the next pass, not for the hourly look at
-    /// everything (`darkfiber_deleted_oldest_seconds` would read 0 meanwhile).
+    /// everything (`leader0_deleted_oldest_seconds` would read 0 meanwhile).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stream_deleted_again_during_a_pass_waits_for_the_next() {
         let (d, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -4063,7 +4066,7 @@ mod props_tier {
         assert_eq!(u.oldest_deleted(), None);
     }
 
-    /// Why: `darkfiber_archive_pack_live_ratio` is of all the store's packs, as the look at
+    /// Why: `leader0_archive_pack_live_ratio` is of all the store's packs, as the look at
     /// everything finds them: a look at one scope (a delete's) does not set it from that
     /// scope's packs alone.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4089,7 +4092,7 @@ mod props_tier {
             let m = node.metrics();
             let l = m
                 .lines()
-                .find(|l| l.starts_with("darkfiber_archive_pack_live_ratio"));
+                .find(|l| l.starts_with("leader0_archive_pack_live_ratio"));
             l.unwrap().to_string()
         };
         let all = ratio(&node);
@@ -4469,6 +4472,27 @@ mod model_tier_reads {
             Pass(false),
             Tear,
             Delete(0),
+        ];
+        run(ops).unwrap();
+    }
+
+    /// The case test-community found on main (seed `016412c5...` in
+    /// proptest-regressions/tier.txt, shrunk): a node replaced empty, alone, looks at all the
+    /// store holds at its first cold read (`adopted`), and that look compacts; a torn rewrite
+    /// failed the read ("did not answer; try again") with the store up. The Tiered model's
+    /// Read never compacts: a read has what it came for once the packs are taken.
+    #[test]
+    fn a_first_cold_read_after_a_replace_is_not_failed_by_a_torn_compaction() {
+        use Op::*;
+        let ops = vec![
+            Append(0, 1),
+            Append(1, 1),
+            Append(0, 1),
+            Replace,
+            Pass(true),
+            Replace,
+            Tear,
+            Read(0),
         ];
         run(ops).unwrap();
     }

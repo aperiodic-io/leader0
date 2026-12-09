@@ -1,4 +1,4 @@
-//! Group commit on top of `darkfiber-storage`.
+//! Group commit on top of `leader0-storage`.
 //!
 //! One OS thread owns the segment log. Every append queued while the previous group's
 //! `fdatasync` runs joins the next group, so syncs per second are bounded by the disk, not
@@ -10,7 +10,7 @@
 //! queued to the thread (`Wal::gate`), in submit order. What is queued to the thread is logged a
 //! tenant at a time in byte-fair turns (`Fair`): a tenant's backlog of several groups does not
 //! stand before another tenant's batch, and a writer log's batches keep their order. A storage fault
-//! (`darkfiber_storage::Error::Fatal`) sets `fatal`: every later append fails, and the node
+//! (`leader0_storage::Error::Fatal`) sets `fatal`: every later append fails, and the node
 //! must restart and recover.
 
 use crate::metrics::Histogram;
@@ -18,8 +18,8 @@ use crate::proto::{Batch, encode_log_key, encode_replacing_key};
 use anyhow::{Result, bail};
 #[cfg(not(all(test, shuttle)))]
 use parking_lot::{Mutex, MutexGuard};
-use darkfiber_storage::record::Meta;
-use darkfiber_storage::{Config, Lsn, Reader, Sealed};
+use leader0_storage::record::Meta;
+use leader0_storage::{Config, Lsn, Reader, Sealed};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -135,14 +135,14 @@ pub struct WalStats {
     #[cfg(any(test, feature = "test-util"))]
     pub commit: Mutex<()>,
     /// The commit delay's waits begun, and those that ran to their end (`Delay`):
-    /// `darkfiber_commit_delay_waits_total`, `darkfiber_commit_delay_waits_out_total`.
+    /// `leader0_commit_delay_waits_total`, `leader0_commit_delay_waits_out_total`.
     pub waits: AtomicU64,
     pub waits_out: AtomicU64,
     pub bytes: AtomicU64,
     pub syncs: AtomicU64,
     pub segments: AtomicU64,
     /// Spare segments written with zeros, not reserved by `fallocate`
-    /// (`darkfiber_spares_zeroed_total`).
+    /// (`leader0_spares_zeroed_total`).
     pub spares_zeroed: AtomicU64,
     pub recovery_scanned_bytes: AtomicU64,
     /// Bytes of records in the log now (what the node cap bounds).
@@ -197,7 +197,7 @@ enum Job {
     Drop(
         Lsn,
         bool,
-        oneshot::Sender<Result<(Lsn, darkfiber_storage::DropFiles), String>>,
+        oneshot::Sender<Result<(Lsn, leader0_storage::DropFiles), String>>,
     ),
     /// Write caching: syncs what is unsynced now (before a checkpoint covers it).
     Sync,
@@ -207,10 +207,15 @@ enum Job {
     Scrub(bool),
 }
 
+tokio::task_local! {
+    /// Set while a task polls a frame's first poll under `Wal::held` (`Wal::is_held`).
+    static HELD: ();
+}
+
 #[derive(Clone)]
 pub struct Wal {
     tx: mpsc::Sender<Req>,
-    log: Arc<Mutex<darkfiber_storage::Log>>,
+    log: Arc<Mutex<leader0_storage::Log>>,
     /// Write caching: set while the WAL thread runs a slow step (a roll, retention), during which
     /// callers queue their batches to it instead of waiting for the log. Taken before `log`.
     gate: Arc<Mutex<bool>>,
@@ -240,7 +245,7 @@ impl Drop for Hold<'_> {
 }
 
 #[cfg(feature = "sim")]
-struct Closes(Arc<Mutex<darkfiber_storage::Log>>);
+struct Closes(Arc<Mutex<leader0_storage::Log>>);
 
 #[cfg(feature = "sim")]
 impl Drop for Closes {
@@ -262,13 +267,13 @@ impl Wal {
     /// Opens (and recovers) the segment log and starts the writer thread.
     pub fn open(cfg: Config) -> Result<Wal> {
         let caching = cfg.flush_delay_ms > 0;
-        let room = (cfg.segment_size.saturating_sub(darkfiber_storage::SEG_HEADER)) as usize;
+        let room = (cfg.segment_size.saturating_sub(leader0_storage::SEG_HEADER)) as usize;
         let room = room.min(MAX_GROUP_BYTES);
         let delay = Delay {
             wait: std::time::Duration::from_micros(cfg.commit_delay_us),
             siblings: cfg.commit_siblings,
         };
-        let log = darkfiber_storage::Log::open(cfg)?;
+        let log = leader0_storage::Log::open(cfg)?;
         let reader = log.reader();
         let (tx, rx) = mpsc::channel::<Req>();
         let stats = Arc::new(WalStats::default());
@@ -291,8 +296,8 @@ impl Wal {
             let stats = stats.clone();
             let fatal = fatal.clone();
             let w = move || writer(log, gate, rx, stats, fatal, room, delay);
-            let w = darkfiber_storage::log::on_this_disk(w);
-            thread::Builder::new().name("darkfiber-wal".into()).spawn(w)?;
+            let w = leader0_storage::log::on_this_disk(w);
+            thread::Builder::new().name("leader0-wal".into()).spawn(w)?;
         }
         Ok(Wal {
             tx,
@@ -309,7 +314,7 @@ impl Wal {
         })
     }
 
-    /// Closes the log (`darkfiber_storage::Log::close`) once the write under way is done: every
+    /// Closes the log (`leader0_storage::Log::close`) once the write under way is done: every
     /// later append fails, and the directory is free for the next open, whoever still holds
     /// this WAL.
     pub fn close(&self) {
@@ -380,12 +385,13 @@ impl Wal {
                 meta(&batch, replaces, stamp(&self.stats)),
                 batch.bytes.clone(),
             )];
-            if !log.rolls(&item) {
+            // (a slow step, a roll or a sync, goes to the thread: the WalGate model's `Rolls`)
+            if !log.rolls(&item) && !log.would_sync(&item) {
                 drop(gate);
                 let _ = done.send(self.write(log, &item));
                 return Ok(rx);
             }
-            **g = true; // the WAL thread rolls; the batches after this one queue behind it
+            **g = true; // the WAL thread rolls or syncs; the batches after this one queue behind it
         }
         self.tx
             .send(Req::Append {
@@ -412,6 +418,13 @@ impl Wal {
         Hold(self)
     }
 
+    /// Whether the calling task is in `Wal::held`'s first poll (a frame's batches submitting
+    /// as one group): its own, not another task's (`Node::replicate_to` coalesces the frame's
+    /// replicates then).
+    pub fn is_held(&self) -> bool {
+        HELD.try_with(|_| ()).is_ok()
+    }
+
     /// `f`'s first poll under a hold scope: the batches it submits then are one group, and the
     /// rest of `f` runs without one (a frame of appends or replicates: each submits before its
     /// first wait).
@@ -419,7 +432,10 @@ impl Wal {
         let mut f = std::pin::pin!(f);
         let first = {
             let _h = self.hold();
-            futures::poll!(f.as_mut())
+            std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(HELD.sync_scope((), || f.as_mut().poll(cx)))
+            })
+            .await
         };
         match first {
             std::task::Poll::Ready(v) => v,
@@ -467,9 +483,9 @@ impl Wal {
         let items: Vec<(Meta, bytes::Bytes)> = (stash.iter())
             .map(|(b, replaces, _)| (meta(b, *replaces, t), b.bytes.clone()))
             .collect();
-        if log.rolls(&items) {
+        if log.rolls(&items) || log.would_sync(&items) {
             drop(log);
-            *gated = true; // the WAL thread rolls; what comes after queues behind the stash
+            *gated = true; // the WAL thread rolls or syncs; what comes after queues behind the stash
             return queue(stash);
         }
         match self.write(log, &items) {
@@ -486,13 +502,12 @@ impl Wal {
         }
     }
 
-    /// Write caching: appends a batch that does not roll on the calling thread, and wakes the WAL
-    /// thread only when the flush deadline moves (the first unsynced write, or `flush_bytes`
-    /// crossed). Limitation: past twice `flush_bytes` unsynced the append syncs here, on the caller
-    /// (an fsync of at most that much); queue it too if p99 shows it.
+    /// Write caching: appends a batch that neither rolls nor crosses twice `flush_bytes` on the
+    /// calling thread, and wakes the WAL thread only when the flush deadline moves (the first
+    /// unsynced write, or `flush_bytes` crossed).
     fn write(
         &self,
-        mut log: MutexGuard<'_, darkfiber_storage::Log>,
+        mut log: MutexGuard<'_, leader0_storage::Log>,
         item: &[(Meta, bytes::Bytes)],
     ) -> Result<Lsn, String> {
         let due = log.flush_due();
@@ -640,7 +655,7 @@ impl Wal {
 /// (`encode_replacing_key`).
 fn cost(b: &Batch) -> usize {
     let key = 13 + b.id.log.stream.len() + b.id.log.writer.len();
-    darkfiber_storage::record::encoded_len(key, b.bytes.len())
+    leader0_storage::record::encoded_len(key, b.bytes.len())
 }
 
 fn meta(b: &Batch, replaces: bool, time_ms: u64) -> Meta {
@@ -662,7 +677,7 @@ fn meta(b: &Batch, replaces: bool, time_ms: u64) -> Meta {
 /// Publishes the log's stats; `took`: how long the step that ran just now took, an fsync's
 /// time if it synced.
 fn publish(
-    log: &darkfiber_storage::Log,
+    log: &leader0_storage::Log,
     stats: &WalStats,
     fatal: &AtomicBool,
     took: std::time::Duration,
@@ -703,17 +718,17 @@ fn say_unremoved(before: u64, now: u64) {
 /// scrub queued before the fence was set runs no more than an append does (`submit_as`).
 fn slow(
     gate: &Mutex<bool>,
-    log: &Mutex<darkfiber_storage::Log>,
+    log: &Mutex<leader0_storage::Log>,
     stats: &WalStats,
     fatal: &AtomicBool,
-    f: &mut dyn FnMut(&mut darkfiber_storage::Log) -> darkfiber_storage::Result<Lsn>,
-) -> darkfiber_storage::Result<Lsn> {
+    f: &mut dyn FnMut(&mut leader0_storage::Log) -> leader0_storage::Result<Lsn>,
+) -> leader0_storage::Result<Lsn> {
     *gate.lock() = true;
     #[cfg(any(test, feature = "test-util"))]
     drop(stats.step.lock());
     let mut log = log.lock();
     if fatal.load(Ordering::Acquire) {
-        return Err(darkfiber_storage::Error::Fatal("storage is fenced".into()));
+        return Err(leader0_storage::Error::Fatal("storage is fenced".into()));
     }
     let t = crate::clock::now();
     let r = f(&mut log);
@@ -722,17 +737,17 @@ fn slow(
 }
 
 /// Runs the due deferred fsync without holding the log, so writers go on meanwhile.
-fn flush(log: &Mutex<darkfiber_storage::Log>, stats: &WalStats, fatal: &AtomicBool) {
+fn flush(log: &Mutex<leader0_storage::Log>, stats: &WalStats, fatal: &AtomicBool) {
     if let Err(e) = flush_res(log, stats, fatal) {
         tracing::error!("storage flush failed: {e}");
     }
 }
 
 fn flush_res(
-    log: &Mutex<darkfiber_storage::Log>,
+    log: &Mutex<leader0_storage::Log>,
     stats: &WalStats,
     fatal: &AtomicBool,
-) -> darkfiber_storage::Result<Lsn> {
+) -> leader0_storage::Result<Lsn> {
     // (the LSN as the fsync is taken out: a batch written while it runs is not covered)
     let (f, lsn) = {
         let mut l = log.lock();
@@ -772,7 +787,7 @@ impl Delay {
 }
 
 fn writer(
-    log: Arc<Mutex<darkfiber_storage::Log>>,
+    log: Arc<Mutex<leader0_storage::Log>>,
     gate: Arc<Mutex<bool>>,
     rx: mpsc::Receiver<Req>,
     stats: Arc<WalStats>,
@@ -1142,6 +1157,38 @@ mod tests {
     use super::*;
     use crate::proto::{LogId, decode_record_key};
 
+    /// Why: a batch `submit` takes is one its caller has admitted (`inflight_bytes` holds its
+    /// bytes until the ack, docs/MEMORY.md) and may have claimed dedup ids for: refused here, the
+    /// node fences (`begin_local`). However long the disk stalls, every batch queues and commits,
+    /// in order; the queue's bound is `inflight_bytes`, in bytes, not a count here.
+    #[tokio::test]
+    async fn a_stalled_disk_queues_every_admitted_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let sync = Arc::new(std::sync::Mutex::new(()));
+        let mut c = Config::new(dir.path());
+        c.failpoints.hold_data_sync = Some(sync.clone());
+        let wal = Wal::open(c).unwrap();
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let held = sync.lock().unwrap();
+        let rxs: Vec<_> = (0..70_000)
+            .map(|seq| {
+                let b = Batch::parse(Batch::encode(&log, seq, &[(1, b"e")]).unwrap()).unwrap();
+                wal.submit(b).unwrap()
+            })
+            .collect();
+        drop(held);
+        let mut last = None;
+        for rx in rxs {
+            let lsn = Wal::durable(rx).await.unwrap();
+            assert!(last < Some(lsn), "in submit order");
+            last = Some(lsn);
+        }
+    }
+
     #[tokio::test]
     async fn only_a_replacement_is_logged_with_a_replacing_key() {
         // through the WAL thread (fsync per ack) and on the caller (write caching)
@@ -1168,7 +1215,7 @@ mod tests {
             let at = |seq| Batch::parse(Batch::encode(&log, seq, &[(1, b"e")]).unwrap()).unwrap();
             let ahead = now_ms() + 3_600_000;
             {
-                let mut l = darkfiber_storage::Log::open(c.clone()).unwrap();
+                let mut l = leader0_storage::Log::open(c.clone()).unwrap();
                 let b = at(0);
                 l.append(&[(meta(&b, false, ahead), &b.bytes[..])]).unwrap();
                 l.flush().unwrap();
@@ -1396,7 +1443,7 @@ mod model {
         };
         let len = (0..200).find(|&len| cost(&at(0, len)) == 256).unwrap();
         assert_eq!(cost(&at(0, len + 8)), 264, "a record is its bytes, to 8");
-        let room = (32 << 10) - darkfiber_storage::SEG_HEADER as usize;
+        let room = (32 << 10) - leader0_storage::SEG_HEADER as usize;
         assert_eq!(room, 112 * 256);
         // the writer is held on the log with a first batch; two segments' worth queue behind
         let held = wal.log.lock();
@@ -2265,7 +2312,7 @@ mod props_steps {
         assert!(wal.retirable(None, None).0.is_empty());
     }
 
-    /// Why: `darkfiber_wal_commit_seconds` and `_bytes` are one observation per fsync, of the
+    /// Why: `leader0_wal_commit_seconds` and `_bytes` are one observation per fsync, of the
     /// bytes it made durable; a step that synced nothing is no commit.
     #[tokio::test]
     async fn each_fsync_is_one_commit_of_the_bytes_it_made_durable() {
@@ -2348,6 +2395,92 @@ mod props_steps {
         assert!(wal.fatal.load(Ordering::Acquire), "not fenced");
         assert!(wal.sync().await.is_err(), "a second sync retried the fsync");
         assert!(wal.append(at(1, 64)).await.is_err(), "appended after it");
+    }
+
+    /// Why: a frame's stash that crosses twice `flush_bytes` is queued to the WAL thread at its
+    /// hold's end (`Wal::drain`), not synced on the caller under the log's lock, with the gate
+    /// down as it is when nothing else is queued (the test above reaches `drain` gated).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_held_frame_past_twice_flush_bytes_queues_off_caller_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let hold = Arc::new(std::sync::Mutex::new(()));
+        let wal = wal(dir.path(), |c| {
+            (c.flush_delay_ms, c.flush_bytes) = (60_000, 256);
+            c.failpoints.hold_data_sync = Some(hold.clone());
+        });
+        let held = hold.lock().unwrap();
+        let w = wal.clone();
+        let rx = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            tokio::task::spawn_blocking(move || {
+                let _h = w.hold();
+                w.submit(at(0, 1024)).unwrap()
+            }),
+        )
+        .await
+        .expect("drain blocked the caller thread in fdatasync")
+        .unwrap();
+        drop(held);
+        assert_eq!(Wal::durable(rx).await.unwrap(), 0);
+    }
+
+    /// Why: a frame's replicates coalesce while its own first poll holds the WAL
+    /// (`Node::replicate_to` reads `is_held`); a node-wide flag deferred every other task's
+    /// replicates too while any frame was polled (on a multi-thread runtime: no inline send,
+    /// one sender per peer), so the hold is the polling task's alone, and ends with the poll.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_the_frame_being_polled_sees_its_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = wal(dir.path(), |c| c.flush_delay_ms = 100);
+        let (mine, other) = wal
+            .held(async {
+                let other = std::thread::scope(|s| s.spawn(|| wal.is_held()).join().unwrap());
+                (wal.is_held(), other)
+            })
+            .await;
+        assert!(mine, "the frame's own poll does not see its hold");
+        assert!(!other, "another thread sees a hold it is not in");
+        assert!(!wal.is_held(), "the hold outlived its poll");
+    }
+
+    /// Why: under write caching, an append (single or held frame) that crosses `2 * flush_bytes`
+    /// must queue to the WAL thread rather than calling `sync_active()` synchronously on the
+    /// Tokio runtime thread while holding `log.lock()`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_write_caching_append_past_twice_flush_bytes_queues_off_caller_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let hold = Arc::new(std::sync::Mutex::new(()));
+        let wal = wal(dir.path(), |c| {
+            (c.flush_delay_ms, c.flush_bytes) = (60_000, 256);
+            c.failpoints.hold_data_sync = Some(hold.clone());
+        });
+        let held = hold.lock().unwrap();
+        // Single submit path (`submit_as`)
+        let w = wal.clone();
+        let rx0 = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            tokio::task::spawn_blocking(move || w.submit(at(0, 1024)).unwrap()),
+        )
+        .await
+        .expect("submit_as blocked caller thread in fdatasync")
+        .unwrap();
+        // Held frame path (`drain`)
+        let w = wal.clone();
+        let rx1 = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            tokio::task::spawn_blocking(move || {
+                let _h = w.hold();
+                w.submit(at(1, 1024)).unwrap()
+            }),
+        )
+        .await
+        .expect("drain blocked caller thread in fdatasync")
+        .unwrap();
+        drop(held);
+        assert_eq!(Wal::durable(rx0).await.unwrap(), 0);
+        assert_eq!(Wal::durable(rx1).await.unwrap(), 1);
     }
 }
 

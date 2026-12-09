@@ -7,7 +7,7 @@
 use arbitrary::Arbitrary;
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
-use darkfiber_node::proto::{
+use leader0_node::proto::{
     Batch, BatchCodec, LogId, decode_append, decode_replicate, encode_append, encode_replicate,
 };
 

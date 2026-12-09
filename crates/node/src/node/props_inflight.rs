@@ -48,7 +48,7 @@ fn batch(stream: &str, writer: &str, seq: u64, size: usize) -> Bytes {
 }
 
 /// Why: as `props_memory::compressed_appends_in_flight_are_charged_their_raw_length`
-/// (darkfiber-cluster) over TCP, on one connection: while its fsync waits, a client's
+/// (leader0-cluster) over TCP, on one connection: while its fsync waits, a client's
 /// compressed append holds its frame and what its block decompresses to, and gives it all
 /// back once answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

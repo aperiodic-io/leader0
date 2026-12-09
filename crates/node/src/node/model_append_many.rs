@@ -38,7 +38,7 @@ async fn node(d: &std::path::Path) -> Arc<Node> {
 
 fn appends(m: &str) -> Vec<&str> {
     m.lines()
-        .filter(|l| l.starts_with("darkfiber_requests_total{kind=\"append\""))
+        .filter(|l| l.starts_with("leader0_requests_total{kind=\"append\""))
         .collect()
 }
 
@@ -228,11 +228,11 @@ proptest! {
             let sent: usize = frames.iter().map(|f| f.len() + 1).sum();
             prop_assert_eq!(counted, sent as u64);
             // (and no append, alone or in a frame, as a token's control request)
-            let control = m.lines().filter(|l| l.starts_with("darkfiber_token_requests_total"));
+            let control = m.lines().filter(|l| l.starts_with("leader0_token_requests_total"));
             for l in control {
                 prop_assert!(l.ends_with(" 0"), "{}", l);
             }
-            let line = format!("darkfiber_append_frames_total {}\n", frames.len());
+            let line = format!("leader0_append_frames_total {}\n", frames.len());
             prop_assert!(m.contains(&line), "{}", line);
             for s in ["t/0", "t/1", "u/0", "__x"] {
                 let held = |n: &Node| {

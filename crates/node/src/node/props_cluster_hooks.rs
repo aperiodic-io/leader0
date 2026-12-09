@@ -1,6 +1,6 @@
 use super::fake_ext::Fake;
 use super::*;
-use darkfiber_wire::proto::encode_append;
+use leader0_wire::proto::encode_append;
 
 fn config(dir: &std::path::Path) -> NodeConfig {
     let mut c = NodeConfig::single(0, "a", dir.into(), "tok".into());
@@ -118,7 +118,7 @@ async fn an_append_waits_the_turn_its_token_s_rate_gives_or_is_refused() {
 #[cfg(feature = "enterprise")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replicate_is_a_peer_s_own_and_a_hand_off_s_copy_is_not_fenced() {
-    use darkfiber_wire::proto::{encode_replicate, encode_replicate_many};
+    use leader0_wire::proto::{encode_replicate, encode_replicate_many};
     let d = tempfile::tempdir().unwrap();
     let node = Node::open(config(d.path())).await.unwrap();
     let x = Fake::default().attach(&node);
@@ -155,6 +155,7 @@ async fn a_peer_s_repair_does_not_wait_for_the_tenants_classes() {
         from_seq: 0,
         max_bytes: 1 << 10,
         times: false,
+        end: None,
     };
     assert!(control(&node, Ident::Peer(1, 7), &fetch).await.is_ok());
     let e = control(&node, Ident::Client, &fetch).await.unwrap_err();

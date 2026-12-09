@@ -347,12 +347,12 @@ async fn new_streams_are_taken_again_once_the_node_is_under_its_budget() {
         assert!(node.append(1, batch(&log(i), 0)).await.is_success());
     }
     assert_eq!(node.relieve().await.unwrap(), Some(0));
-    assert!(node.metrics().contains("darkfiber_streams_crowded 1\n"));
+    assert!(node.metrics().contains("leader0_streams_crowded 1\n"));
     // room made without a relief: the segment sealed, then a retention pass
     node.wal.seal_when_ready().await.unwrap();
     node.retention_pass(crate::store::now_ms()).await.unwrap();
     assert_eq!(node.relieve().await.unwrap(), None, "under the budget");
-    assert!(node.metrics().contains("darkfiber_streams_crowded 0\n"));
+    assert!(node.metrics().contains("leader0_streams_crowded 0\n"));
     let body = encode_append(1, &batch(&log(1001), 0));
     let r = node
         .handle(Frame::new(Kind::Append, 1, body), Ident::Client)

@@ -1,6 +1,6 @@
 use super::*;
 use crate::proto::{batch_ident, encode_log_key};
-use darkfiber_storage::record::Meta;
+use leader0_storage::record::Meta;
 use proptest::prelude::*;
 
 #[derive(Clone, Debug)]
@@ -38,7 +38,7 @@ pub(super) fn batch(stream: &str, epoch: u64, seq: u64) -> Batch {
     Batch::parse(Batch::encode(&log, seq, &[(seq, &[7u8; 30][..])]).unwrap()).unwrap()
 }
 
-pub(super) fn write(log: &mut darkfiber_storage::Log, b: &Batch) -> (Lsn, Meta) {
+pub(super) fn write(log: &mut leader0_storage::Log, b: &Batch) -> (Lsn, Meta) {
     let m = Meta {
         key: encode_log_key(&b.id.log),
         first_seq: b.id.first_seq,
@@ -50,17 +50,17 @@ pub(super) fn write(log: &mut darkfiber_storage::Log, b: &Batch) -> (Lsn, Meta) 
     (log.append(&[(m.clone(), &b.bytes[..])]).unwrap(), m)
 }
 
-pub(super) fn log_it(log: &mut darkfiber_storage::Log, s: &Store, b: &Batch) -> (Lsn, Meta) {
+pub(super) fn log_it(log: &mut leader0_storage::Log, s: &Store, b: &Batch) -> (Lsn, Meta) {
     let (lsn, m) = write(log, b);
     s.mark_durable(b, lsn);
     (lsn, m)
 }
 
-pub(super) fn open(dir: &tempfile::TempDir, small: bool) -> (darkfiber_storage::Log, Store) {
-    let mut c = darkfiber_storage::Config::new(dir.path().join("log"));
+pub(super) fn open(dir: &tempfile::TempDir, small: bool) -> (leader0_storage::Log, Store) {
+    let mut c = leader0_storage::Config::new(dir.path().join("log"));
     c.segment_size = if small { 4096 + 400 } else { 1 << 20 };
     c.spares = 0;
-    let log = darkfiber_storage::Log::open(c).unwrap();
+    let log = leader0_storage::Log::open(c).unwrap();
     let db = Db::open(&dir.path().join("streams.redb"), 1 << 20).unwrap();
     let s = Store::open(log.reader(), db).unwrap();
     (log, s)

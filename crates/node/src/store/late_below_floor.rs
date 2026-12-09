@@ -13,7 +13,7 @@ fn late_then_drop(late: &[u64], doze: bool) -> (tempfile::TempDir, Store, LogId)
     let dir = tempfile::tempdir().unwrap();
     let (mut log, s) = open(&dir, true);
     let mut other = 0;
-    let put = |log: &mut darkfiber_storage::Log, b: Batch| {
+    let put = |log: &mut leader0_storage::Log, b: Batch| {
         assert!(matches!(s.reserve(&b), Reserve::New));
         log_it(log, &s, &b);
     };

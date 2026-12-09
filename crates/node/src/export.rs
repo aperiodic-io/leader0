@@ -2,7 +2,7 @@
 //! crates/models/src/export.rs): a node alone writes the events of each export class
 //! (`StreamConfig::export`) to an object store as Parquet files, Hive-partitioned by topic and
 //! event time, and commits them in a Delta log of its own that DuckDB (`delta_scan`), DataFusion,
-//! Spark or Trino read with no Darkfiber decoder. It reads the node's log behind what is durable,
+//! Spark or Trino read with no Leader0 decoder. It reads the node's log behind what is durable,
 //! and `PCAP` (`Uploader::read_cold`) where a tier class's log left the disk first; it never
 //! gates local trim, never serves a cursor read, and changes nothing of `tier.rs`.
 //!
@@ -10,7 +10,7 @@
 //! remove, txn: nothing else is written) and the files
 //! `topic=<stream>/dt=<YYYY-MM-DD>/[hr=<HH>/]<min_ts>-<max_ts>-<node>-<version>_<n>.parquet`,
 //! each written once. Each writer log's watermark is a `txn` (`appId`
-//! `darkfiber:<stream>:<writer>:<epoch>`, `version` the sequence it is exported to), in the same
+//! `leader0:<stream>:<writer>:<epoch>`, `version` the sequence it is exported to), in the same
 //! version as the files that take it there.
 //!
 //! The model's rules, and the code each is:
@@ -597,7 +597,7 @@ pub fn un_uri(uri: &str) -> Result<String, &'static str> {
 /// in a name cuts no other log's.
 pub fn app_id(log: &LogId) -> String {
     let (s, w, e) = (&log.stream, &log.writer, log.epoch);
-    format!("darkfiber:{}:{s}:{w}:{e}", s.len())
+    format!("leader0:{}:{s}:{w}:{e}", s.len())
 }
 
 /// One line of a Delta commit: one action (or, read, one this node does not write, ignored).
@@ -1354,7 +1354,7 @@ impl Exporter {
         now: u64,
         st: &mut State,
         logs: &mut std::collections::BTreeSet<LogId>,
-        synced: darkfiber_storage::Lsn,
+        synced: leader0_storage::Lsn,
     ) -> Result<()> {
         // (an E4 table where E5's two go, `<scope>/_delta_log`: refused, as its VACUUM would
         // delete them; review of an earlier change)
@@ -1492,7 +1492,7 @@ impl Exporter {
         &self,
         node: &LocalNode,
         log: &LogId,
-        synced: darkfiber_storage::Lsn,
+        synced: leader0_storage::Lsn,
         now: u64,
         st: &mut State,
     ) -> Result<bool> {
@@ -2094,7 +2094,7 @@ impl Exporter {
         for (name, of) in series {
             let v = of(&self.stats).load(Relaxed);
             out.push_str(&format!(
-                "# TYPE darkfiber_export_{name}_total counter\ndarkfiber_export_{name}_total {v}\n"
+                "# TYPE leader0_export_{name}_total counter\nleader0_export_{name}_total {v}\n"
             ));
         }
         let now = crate::store::now_ms();
@@ -2104,7 +2104,7 @@ impl Exporter {
             Some(since) => now.saturating_sub(since).max(1) as f64 / 1000.0,
         };
         out.push_str(&format!(
-            "# TYPE darkfiber_export_lag_seconds gauge\ndarkfiber_export_lag_seconds {lag}\n"
+            "# TYPE leader0_export_lag_seconds gauge\nleader0_export_lag_seconds {lag}\n"
         ));
     }
 }
@@ -2128,7 +2128,7 @@ fn row(log: &LogId, seq: u64, t: u64, accept: u64, key: Vec<u8>, payload: Vec<u8
 /// then the promoted columns, optional.
 fn schema(cols: &[Column]) -> String {
     let mut s = String::from(
-        "message darkfiber {
+        "message leader0 {
     REQUIRED BYTE_ARRAY stream (UTF8);
     REQUIRED BYTE_ARRAY writer (UTF8);
     REQUIRED INT64 epoch;
@@ -3518,10 +3518,10 @@ mod model_export {
         }
         let m = node.metrics();
         for series in [
-            "darkfiber_export_rows_total 1",
-            "darkfiber_export_commits_total",
-            "darkfiber_export_lag_seconds",
-            "darkfiber_export_skipped_total 0",
+            "leader0_export_rows_total 1",
+            "leader0_export_commits_total",
+            "leader0_export_lag_seconds",
+            "leader0_export_skipped_total 0",
         ] {
             assert!(m.contains(series), "{series} in {m}");
         }
@@ -3580,7 +3580,7 @@ mod model_export {
         let m = node.metrics();
         let lag = m
             .lines()
-            .find(|l| l.starts_with("darkfiber_export_lag_seconds "));
+            .find(|l| l.starts_with("leader0_export_lag_seconds "));
         let lag: f64 = lag.unwrap().split(' ').nth(1).unwrap().parse().unwrap();
         assert!(lag > 0.0, "{m}");
         // (caught up: the version after theirs, and no pass failed)
@@ -3627,7 +3627,7 @@ mod model_export {
         c.streams.clear();
         let plain = LocalNode::open(c).await.unwrap();
         plain.export_pass_at(crate::store::now_ms()).await.unwrap();
-        assert!(!plain.metrics().contains("darkfiber_export_"));
+        assert!(!plain.metrics().contains("leader0_export_"));
     }
 
     /// Why: with `remote_retention_ms`, a file goes from the table once its newest row is past
@@ -3923,7 +3923,7 @@ mod model_export {
         let mut m = String::new();
         x.metrics(&mut m);
         let lag: f64 = (m.lines())
-            .find_map(|l| l.strip_prefix("darkfiber_export_lag_seconds "))
+            .find_map(|l| l.strip_prefix("leader0_export_lag_seconds "))
             .unwrap()
             .parse()
             .unwrap();
@@ -4078,7 +4078,7 @@ mod model_export {
         assert_eq!(x.stats.untimed.load(Relaxed), 1);
         let mut m = String::new();
         x.metrics(&mut m);
-        assert!(m.contains("darkfiber_export_untimed_total 1"), "{m}");
+        assert!(m.contains("leader0_export_untimed_total 1"), "{m}");
     }
 
     /// Why (review of an earlier change; the ExportWindow model's `at_end` and `all_times`): a pass reads a
@@ -4277,7 +4277,7 @@ mod model_export {
         let lag = |x: &Exporter| {
             let mut m = String::new();
             x.metrics(&mut m);
-            m.contains("darkfiber_export_lag_seconds 0\n")
+            m.contains("leader0_export_lag_seconds 0\n")
         };
         assert!(lag(x), "no lag of a stream another node exports");
         mine.store(true, Relaxed);
@@ -4467,7 +4467,7 @@ mod model_export {
         x.metrics(&mut m);
         let lag = m
             .lines()
-            .find_map(|l| l.strip_prefix("darkfiber_export_lag_seconds "));
+            .find_map(|l| l.strip_prefix("leader0_export_lag_seconds "));
         let lag: f64 = lag.unwrap().parse().unwrap();
         assert!(lag >= 5.0, "the log still waits: {m}");
     }

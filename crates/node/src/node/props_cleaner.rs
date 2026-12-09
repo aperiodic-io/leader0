@@ -25,7 +25,7 @@ proptest! {
             prop_assert!(size(&w[0]) + next > limit, "as few groups as fit: the next did not");
         }
         let cost: u64 = costs.iter().sum();
-        prop_assert!(copy_bytes(cost, limit) >= cost + darkfiber_storage::SEG_HEADER * gs.len() as u64);
+        prop_assert!(copy_bytes(cost, limit) >= cost + leader0_storage::SEG_HEADER * gs.len() as u64);
     }
 }
 
@@ -51,7 +51,7 @@ async fn a_pass_checkpoints_once_whether_or_not_the_cap_drops() {
         let m = node.metrics();
         let l = m
             .lines()
-            .find(|l| l.starts_with("darkfiber_segments "))
+            .find(|l| l.starts_with("leader0_segments "))
             .unwrap();
         l.split(' ').nth(1).unwrap().parse::<u64>().unwrap()
     };
@@ -345,7 +345,7 @@ async fn a_summary_that_does_not_read_holds_the_cap_a_few_passes_and_no_more() {
     node.store.set_failpoint(Some("summary:read"));
     let errors = |n: &Node| {
         let m = n.metrics();
-        let name = "darkfiber_retention_vacate_errors_total ";
+        let name = "leader0_retention_vacate_errors_total ";
         m.lines()
             .find_map(|l| l.strip_prefix(name)?.parse::<f64>().ok())
     };
@@ -507,13 +507,13 @@ fn copies_of_just_over_half_a_group_each_take_a_group_and_the_reserve_holds() {
     assert_eq!(groups(&kept, 1000).len(), 10);
     assert_eq!(
         copy_bytes(5010, 1000),
-        5010 + darkfiber_storage::SEG_HEADER * 11
+        5010 + leader0_storage::SEG_HEADER * 11
     );
     assert_eq!(copy_bytes(0, 1000), 0, "nothing to copy reserves nothing");
-    assert_eq!(copy_bytes(1, 1000), 1 + darkfiber_storage::SEG_HEADER);
+    assert_eq!(copy_bytes(1, 1000), 1 + leader0_storage::SEG_HEADER);
     // a copy fits exactly when the room is what it reserves
-    assert!(fits(1, 1000, 1 + darkfiber_storage::SEG_HEADER));
-    assert!(!fits(1, 1000, darkfiber_storage::SEG_HEADER));
+    assert!(fits(1, 1000, 1 + leader0_storage::SEG_HEADER));
+    assert!(!fits(1, 1000, leader0_storage::SEG_HEADER));
 }
 
 proptest! {
@@ -884,7 +884,7 @@ fn run(caching: bool, doze: bool, classes: bool, ops: Vec<Op>) -> Result<(), Tes
             // a segment waiting to be absorbed may keep the log over the cap for a pass
             prop_assert!(waiting || bytes <= cap, "log {bytes} over the cap {cap}");
             let metrics = node.metrics();
-            prop_assert!(metrics.contains("darkfiber_retention_copied_batches_total"));
+            prop_assert!(metrics.contains("leader0_retention_copied_batches_total"));
             prop_assert_eq!(node.status().logs, node.store.frontiers(None));
             // (the metric starts again with the process)
             cut.extend(node.forced.lock().keys().cloned());

@@ -1,5 +1,5 @@
 [package]
-name = "darkfiber-node"
+name = "leader0-node"
 description = "The local node: the segment log's WAL, the stream store and its summaries, the object-store uploader, dedup (Linux only)"
 edition.workspace = true
 license.workspace = true
@@ -13,19 +13,19 @@ version.workspace = true
 default = []
 test-util = []
 # The derived Parquet + Delta Log export (`export`): the `parquet` crate's writer, off by
-# default (its build time and size); darkfiber-cluster's `export` turns it on for the binary.
+# default (its build time and size); leader0-cluster's `export` turns it on for the binary.
 export = ["dep:parquet", "dep:blake3"]
-# The Enterprise edition's defaults (three copies of a stream: `node::copies`); darkfiber-cluster's
+# The Enterprise edition's defaults (three copies of a stream: `node::copies`); leader0-cluster's
 # `enterprise` turns it on.
 enterprise = []
 # Dev-only, for the deterministic simulation (crates/cluster/tests/sim.rs): turmoil's sockets
 # (`transport`), a WAL answer waited for in no virtual time (`Wal::durable`), and the log on
-# the simulated host's disk (`darkfiber-storage`'s).
-sim = ["darkfiber-wire/sim", "darkfiber-storage/sim"]
+# the simulated host's disk (`leader0-storage`'s).
+sim = ["leader0-wire/sim", "leader0-storage/sim"]
 
 [dependencies]
-darkfiber-storage = { path = "../storage" }
-darkfiber-wire = { path = "../wire", default-features = false }
+leader0-storage = { path = "../storage" }
+leader0-wire = { path = "../wire", default-features = false }
 anyhow = "1"
 bytes = "1"
 crc32c = "0.6"

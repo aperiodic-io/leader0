@@ -1,4 +1,4 @@
-//! Darkfiber's counterpart of a Redpanda dedup benchmark's loadgen (franz-go): the
+//! Leader0's counterpart of a Redpanda dedup benchmark's loadgen (franz-go): the
 //! same JSON trade records (~230 bytes), producers x symbols, per-event dedup ids, a resend rate
 //! (a producer resends one of its 64 latest records byte for byte) and a cap on records in
 //! flight. Records are timed from creation to their batch's ack. `--rate` paces the offered load
@@ -8,9 +8,9 @@
 
 // (it runs on the real clock: the seam is the crate's own code)
 #![allow(clippy::disallowed_methods)]
-use darkfiber_client::dedup_key;
-use darkfiber_wire::client::MeshClient;
-use darkfiber_wire::proto::{Batch, Control, ControlResp, LogId};
+use leader0_client::dedup_key;
+use leader0_wire::client::MeshClient;
+use leader0_wire::proto::{Batch, Control, ControlResp, LogId};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};

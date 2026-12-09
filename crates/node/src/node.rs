@@ -1,5 +1,5 @@
 //! The local node (`LocalNode`): accepts appends for *any* writer log and stores them in its
-//! group-commit WAL; a cluster (`darkfiber-cluster`'s `Node`, through `ext::Ext`) replicates them
+//! group-commit WAL; a cluster (`leader0-cluster`'s `Node`, through `ext::Ext`) replicates them
 //! directly to peers in other failure domains and acknowledges once `copies` distinct
 //! domains hold a durable copy.
 //!
@@ -25,7 +25,7 @@ mod rpc;
 mod status;
 
 use crate::keys::Presented;
-use darkfiber_wire::control::Scope;
+use leader0_wire::control::Scope;
 
 use crate::dedup::{self, Streams};
 
@@ -204,7 +204,7 @@ fn write_timeout_ms() -> u64 {
     300_000
 }
 
-/// As the gateway's frames door's (`darkfiber_gateway::frames::MAX_CONNS`).
+/// As the gateway's frames door's (`leader0_gateway::frames::MAX_CONNS`).
 fn max_conns() -> usize {
     16_384
 }
@@ -220,10 +220,10 @@ pub struct StreamCounts {
     pub read_bytes: u64,
 }
 
-/// An append's answer, as `darkfiber_append_seconds` labels it.
+/// An append's answer, as `leader0_append_seconds` labels it.
 const OUTCOMES: [&str; 4] = ["ok", "duplicate", "rejected", "error"];
 
-/// Requests by kind and outcome (`darkfiber_requests_total`).
+/// Requests by kind and outcome (`leader0_requests_total`).
 const KINDS: [&str; 8] = [
     "hello",
     "append",
@@ -490,7 +490,7 @@ pub struct LocalNode {
     /// claimed them (the log commits in order and fences on any write error).
     pub dedup: parking_lot::Mutex<Option<Streams>>,
     pub dedup_dropped: AtomicU64,
-    /// Each log held at a gap, and when this node first saw it so (`darkfiber_logs_held_at_gap`).
+    /// Each log held at a gap, and when this node first saw it so (`leader0_logs_held_at_gap`).
     gaps: parking_lot::Mutex<HashMap<LogId, u64>>,
     /// Records the dedup window's rebuild at this start could not read (and skipped).
     pub dedup_rebuild_unread: u64,
@@ -538,7 +538,7 @@ pub struct LocalNode {
     /// The write gate (`crate::gate`, `disk_reserve_bytes`, `memory_reserve_bytes`).
     pub gate: crate::gate::Gate,
     /// What the rewrite for a delete would copy, while it waits for room on the volume (0:
-    /// it does not wait): `darkfiber_deleted_rewrite_waiting_bytes`.
+    /// it does not wait): `leader0_deleted_rewrite_waiting_bytes`.
     pub rewrite_waits: AtomicU64,
     /// This boot, for peers following its log (`Control::Inventory`; `Store::boot`).
     pub incarnation: u64,
@@ -549,9 +549,9 @@ pub struct LocalNode {
     pub append_seconds: [Histogram; 4],
     pub per_stream: parking_lot::Mutex<HashMap<String, StreamCounts>>,
     pub requests: [[AtomicU64; RESULTS.len()]; KINDS.len()],
-    /// `Kind::ReplicateMany` frames taken from peers (`darkfiber_replicate_frames_total`).
+    /// `Kind::ReplicateMany` frames taken from peers (`leader0_replicate_frames_total`).
     pub replicate_frames: AtomicU64,
-    /// `Kind::AppendMany` frames taken from clients (`darkfiber_append_frames_total`).
+    /// `Kind::AppendMany` frames taken from clients (`leader0_append_frames_total`).
     pub append_frames: AtomicU64,
     /// Open connections: clients', peers'.
     pub connections: [AtomicU64; 2],
@@ -680,15 +680,15 @@ impl Drop for Stopping {
 /// How long a node's start waits for another to let go of its data directory's log.
 const WAL_PATIENCE: Duration = Duration::from_secs(10);
 
-/// The node's WAL, once its log's directory is the node's alone (`darkfiber_storage::LOCK`). A
+/// The node's WAL, once its log's directory is the node's alone (`leader0_storage::LOCK`). A
 /// node opened again in one process waits up to `patience` for the one before to let go (its
 /// WAL thread ends after the node is dropped), as for the control plane's log
 /// (`consensus::hold`); a second process given the same data directory then refuses to start.
-pub async fn open_wal(cfg: darkfiber_storage::Config, patience: Duration) -> Result<Wal> {
+pub async fn open_wal(cfg: leader0_storage::Config, patience: Duration) -> Result<Wal> {
     let until = crate::clock::tokio_now() + patience;
     loop {
         match Wal::open(cfg.clone()) {
-            Err(e) if matches!(e.downcast_ref(), Some(darkfiber_storage::Error::Locked(_))) => {
+            Err(e) if matches!(e.downcast_ref(), Some(leader0_storage::Error::Locked(_))) => {
                 if crate::clock::tokio_now() >= until {
                     bail!("another node holds this data directory: {e:#}");
                 }
@@ -809,7 +809,7 @@ fn copy_limit_for(cfg: &NodeConfig) -> u64 {
     } else {
         COPY_CHUNK
     };
-    cap.min(cfg.segment_size - darkfiber_storage::SEG_HEADER)
+    cap.min(cfg.segment_size - leader0_storage::SEG_HEADER)
 }
 
 /// What copying `cost` bytes of records in groups of at most `limit` adds to the log at most: a
@@ -819,7 +819,7 @@ fn copy_bytes(cost: u64, limit: u64) -> u64 {
     if cost == 0 {
         return 0;
     }
-    cost + darkfiber_storage::SEG_HEADER * (2 * cost / limit + 1)
+    cost + leader0_storage::SEG_HEADER * (2 * cost / limit + 1)
 }
 
 /// The most credit to copy a node holds (`Node::copy_room`): its cap's worth, and a segment
@@ -1313,9 +1313,15 @@ pub fn volume(path: &std::path::Path) -> Option<(u64, u64)> {
     if unsafe { libc::statvfs(p.as_ptr(), &mut v) } != 0 {
         return None;
     }
-    let unit = v.f_frsize as u64;
+    volume_of(v.f_bavail, v.f_blocks, v.f_frsize as u64)
+}
+
+/// A volume's (free, size) in bytes from statvfs's blocks; None for a volume of no size (a
+/// filesystem with no statfs, as some FUSE ones: taken as 0 bytes free, it closed the write
+/// gate for good, found by the Jepsen suite on LazyFS).
+pub fn volume_of(avail: u64, blocks: u64, unit: u64) -> Option<(u64, u64)> {
     let bytes = |blocks: u64| blocks.saturating_mul(unit);
-    Some((bytes(v.f_bavail), bytes(v.f_blocks)))
+    (blocks > 0).then(|| (bytes(avail), bytes(blocks)))
 }
 
 /// This process's CPU seconds, resident bytes and open descriptors, from /proc (Linux).
@@ -1352,7 +1358,7 @@ pub use crate::proto::parse_frame_ack;
 
 /// Where the dedup window's batches start in the log: past the last sealed segment whose newest
 /// batch is older than `since` (append times never go back, so none before it is newer).
-pub fn window_start(segs: &[darkfiber_storage::Sealed], first: u64, since: u64) -> u64 {
+pub fn window_start(segs: &[leader0_storage::Sealed], first: u64, since: u64) -> u64 {
     segs.iter()
         .rev()
         .find(|s| s.max_time < since)
@@ -1407,6 +1413,9 @@ mod props_recovery;
 /// against a reference of what each stream holds and what each delete doomed.
 #[cfg(test)]
 mod model_followed;
+
+#[cfg(test)]
+mod model_live_feed;
 
 /// How a node reserves its spare segments, as an operator writes it and as the log gets it.
 #[cfg(test)]
@@ -1479,11 +1488,11 @@ mod props_ident;
 mod props_copy_limit;
 
 /// The config's own answers: what an operator's file means for the node (a formal check of
-/// the pure functions only darkfiber-cluster's tests ran: step M of the design notes).
+/// the pure functions only leader0-cluster's tests ran: step M of the design notes).
 #[cfg(test)]
 mod props_config;
 
-/// A cluster for the node's own tests (`ext::Ext`): what darkfiber-cluster's `Node` answers, as
+/// A cluster for the node's own tests (`ext::Ext`): what leader0-cluster's `Node` answers, as
 /// the test sets it, so the code a cluster reaches in this crate is run by this crate's tests
 /// (step M of the design notes). What a test does not set answers as a node alone would.
 #[cfg(test)]

@@ -1,12 +1,12 @@
-//! Any bytes a store hands back as a chunk of the off-site archive (`darkfiber_node::archive`)
+//! Any bytes a store hands back as a chunk of the off-site archive (`leader0_node::archive`)
 //! are decoded or refused: no panic. Two ways in, since a checksum stands before the parser:
 //! the bytes as they are, and behind a valid magic, version and checksum (the log, the
 //! range, where the log begins and the batches are the fuzzer's). The archive's control-plane
 //! parts are the Enterprise edition's, fuzzed with it.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use darkfiber_node::archive::{CHUNK, VERSION, decode_chunk};
-use darkfiber_node::proto::LogId;
+use leader0_node::archive::{CHUNK, VERSION, decode_chunk};
+use leader0_node::proto::LogId;
 
 fn sealed(parts: &[&[u8]]) -> Vec<u8> {
     let mut v = parts.concat();

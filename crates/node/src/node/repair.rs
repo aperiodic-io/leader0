@@ -84,7 +84,7 @@ impl LocalNode {
         anyhow::ensure!(self.store.restorable(&theirs), "no longer held here");
         // a damaged record of the active segment, anything logged after it, stops the
         // log's recovery at the next start: sealed first (`seal_before_restore`)
-        let sealed = |r: &darkfiber_storage::Reader| {
+        let sealed = |r: &leader0_storage::Reader| {
             (r.sealed().iter()).any(|&(base, end)| base <= lsn && lsn < end)
         };
         if !sealed(&self.wal.reader) {

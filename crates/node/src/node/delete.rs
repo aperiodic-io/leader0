@@ -190,7 +190,7 @@ impl LocalNode {
     }
 
     /// The uploader whose passes put this node's logs: a node alone's. In a cluster the
-    /// archive's pass of each stream's first fresh node puts them (`darkfiber_cluster::archive`),
+    /// archive's pass of each stream's first fresh node puts them (`leader0_cluster::archive`),
     /// and the uploader serves cold reads and deletes alone: two would put every batch twice.
     pub fn uploads(&self) -> Option<&crate::tier::Uploader> {
         self.uploader.as_ref().filter(|_| self.alone())

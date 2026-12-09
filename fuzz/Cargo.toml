@@ -4,7 +4,7 @@
 #   cargo +nightly fuzz run frame -- -max_total_time=60
 # Its own workspace: libFuzzer and the sanitizer are not part of the product's build.
 [package]
-name = "darkfiber-fuzz"
+name = "leader0-fuzz"
 version = "0.0.0"
 edition = "2024"
 publish = false
@@ -16,9 +16,9 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-darkfiber-client = { path = "../clients/rust" }
-darkfiber-wire = { path = "../crates/wire" }
-darkfiber-node = { path = "../crates/node" }
+leader0-client = { path = "../clients/rust" }
+leader0-wire = { path = "../crates/wire" }
+leader0-node = { path = "../crates/node" }
 # (the archive and batch targets seal what they hand the decoders)
 crc32c = "0.6"
 # (the wire targets: frames read from a socket, JSON bodies)

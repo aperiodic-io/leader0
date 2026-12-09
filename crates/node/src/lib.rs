@@ -1,15 +1,15 @@
-//! Darkfiber's local node: the WAL over the segment log, the stream store and its summaries, the
-//! object-store uploader, dedup. `darkfiber-cluster` builds the cluster on it (the design notes, step F).
+//! Leader0's local node: the WAL over the segment log, the stream store and its summaries, the
+//! object-store uploader, dedup. `leader0-cluster` builds the cluster on it (the design notes, step F).
 
 // (README.md, Build, test, run: fallocate, /proc and /sys, and durability tested on Linux alone)
 #[cfg(not(target_os = "linux"))]
-compile_error!("the darkfiber node runs on Linux only (README.md); the client SDKs build anywhere");
+compile_error!("the leader0 node runs on Linux only (README.md); the client SDKs build anywhere");
 
 pub mod archive;
 pub mod backup;
-pub use darkfiber_storage::clock;
-pub use darkfiber_wire::chunks;
-pub use darkfiber_wire::client;
+pub use leader0_storage::clock;
+pub use leader0_wire::chunks;
+pub use leader0_wire::client;
 pub mod dedup;
 #[cfg(feature = "export")]
 pub mod export;
@@ -21,8 +21,8 @@ pub mod obj;
 pub mod owned;
 pub mod panics;
 mod smallmap;
-pub use darkfiber_wire::proto;
-pub use darkfiber_wire::rpc;
+pub use leader0_wire::proto;
+pub use leader0_wire::rpc;
 pub mod sigterm;
 pub mod stalled;
 pub mod store;
@@ -30,7 +30,7 @@ pub mod summary;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 pub mod tier;
-pub use darkfiber_wire::transport;
+pub use leader0_wire::transport;
 pub mod wal;
 
 /// Allocations a call makes on this thread (`allocs::of`): what a test counts work by where

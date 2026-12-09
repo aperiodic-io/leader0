@@ -16,7 +16,7 @@ checks them). An entry is never changed or removed: old bytes must still read, o
 loudly. Each test pins every entry of its file by a digest of its bytes and reading (`PINS`), so
 an entry gone, edited, or added without its pin fails the check. Today's encoders must write
 exactly the bytes of their entry (for zstd blocks, the same reading). A new format version gets
-a new name. `DARKFIBER_WRITE_FIXTURES=1` adds the new entry and fills in the reading of any entry
+a new name. `LEADER0_WRITE_FIXTURES=1` adds the new entry and fills in the reading of any entry
 that has none yet, such as old bytes pasted in from history; it never rewrites an existing
 entry, and the check then names the pin to add. A node reads one archive version, so after an
 archive version bump the last version's entries may read as refused, naming their version

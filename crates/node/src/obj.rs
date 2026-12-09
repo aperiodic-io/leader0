@@ -91,12 +91,12 @@ impl Uploads {
         let waited = self.waited_ns.load(Relaxed) as f64 / 1e9;
         let (bytes, lifted) = (self.bytes.load(Relaxed), self.lifted.load(Relaxed) as u8);
         out.push_str(&format!(
-            "# TYPE darkfiber_upload_waited_seconds_total counter\n\
-             darkfiber_upload_waited_seconds_total {waited}\n\
-             # TYPE darkfiber_upload_bytes_total counter\n\
-             darkfiber_upload_bytes_total {bytes}\n\
-             # TYPE darkfiber_upload_limit_lifted gauge\n\
-             darkfiber_upload_limit_lifted {lifted}\n"
+            "# TYPE leader0_upload_waited_seconds_total counter\n\
+             leader0_upload_waited_seconds_total {waited}\n\
+             # TYPE leader0_upload_bytes_total counter\n\
+             leader0_upload_bytes_total {bytes}\n\
+             # TYPE leader0_upload_limit_lifted gauge\n\
+             leader0_upload_limit_lifted {lifted}\n"
         ));
     }
 }
@@ -465,12 +465,12 @@ mod props {
         let mut m = String::new();
         u.metrics(&mut m);
         let waited: f64 = (m.lines())
-            .find_map(|l| l.strip_prefix("darkfiber_upload_waited_seconds_total "))
+            .find_map(|l| l.strip_prefix("leader0_upload_waited_seconds_total "))
             .unwrap()
             .parse()
             .unwrap();
         assert!((0.2..1.0).contains(&waited), "{m}");
-        assert!(m.contains("darkfiber_upload_bytes_total 1000\n"), "{m}");
+        assert!(m.contains("leader0_upload_bytes_total 1000\n"), "{m}");
     }
 
     /// Why: a file store answers a PUT from the page cache unless told to sync, and the
@@ -503,8 +503,8 @@ mod props {
             "object"
         );
         let options = BTreeMap::from([("aws_region".to_string(), "eu-central-1".to_string())]);
-        let (_, prefix) = open_store("s3://bucket/darkfiber/archive", &options).unwrap();
-        assert_eq!(prefix.as_ref(), "darkfiber/archive");
+        let (_, prefix) = open_store("s3://bucket/leader0/archive", &options).unwrap();
+        assert_eq!(prefix.as_ref(), "leader0/archive");
         for bad in ["not a url", "gopher://x/y"] {
             let e = open_store(bad, &none).err().unwrap();
             assert!(format!("{e:#}").contains(bad), "{e:#}");

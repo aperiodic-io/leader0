@@ -467,96 +467,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "darkfiber-client"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "darkfiber-wire",
- "parking_lot",
- "proptest",
- "rcgen",
- "serde_json",
- "tempfile",
- "tokio",
- "xxhash-rust",
-]
-
-[[package]]
-name = "darkfiber-node"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "bytes",
- "clap",
- "crc32c",
- "darkfiber-storage",
- "darkfiber-wire",
- "futures",
- "libc",
- "litemap",
- "object_store",
- "parking_lot",
- "parquet",
- "proptest",
- "rand 0.9.5",
- "redb",
- "reqwest",
- "ring",
- "serde",
- "serde_json",
- "shuttle",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "tracing",
- "tracing-subscriber",
- "xxhash-rust",
-]
-
-[[package]]
-name = "darkfiber-storage"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "crc32c",
- "gungraun",
- "proptest",
- "rand 0.9.5",
- "rustix",
- "serde_json",
- "shuttle",
- "tempfile",
- "thiserror",
- "tokio",
- "turmoil",
-]
-
-[[package]]
-name = "darkfiber-wire"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "crc32c",
- "futures",
- "lz4_flex",
- "parking_lot",
- "proptest",
- "rcgen",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "tracing",
- "turmoil",
- "xxhash-rust",
- "zstd",
-]
-
-[[package]]
 name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1254,6 +1164,97 @@ name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
+
+[[package]]
+name = "leader0-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "leader0-wire",
+ "parking_lot",
+ "proptest",
+ "rcgen",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "leader0-node"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "bytes",
+ "clap",
+ "crc32c",
+ "futures",
+ "leader0-storage",
+ "leader0-wire",
+ "libc",
+ "litemap",
+ "object_store",
+ "parking_lot",
+ "parquet",
+ "proptest",
+ "rand 0.9.5",
+ "redb",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "shuttle",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "leader0-storage"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "crc32c",
+ "gungraun",
+ "proptest",
+ "rand 0.9.5",
+ "rustix",
+ "serde_json",
+ "shuttle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "turmoil",
+]
+
+[[package]]
+name = "leader0-wire"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "crc32c",
+ "futures",
+ "lz4_flex",
+ "parking_lot",
+ "proptest",
+ "rcgen",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "turmoil",
+ "xxhash-rust",
+ "zstd",
+]
 
 [[package]]
 name = "libc"

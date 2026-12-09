@@ -39,8 +39,8 @@ use anyhow::Context;
 use model_shuttle::sync::Mutex;
 #[cfg(not(all(test, shuttle)))]
 use parking_lot::Mutex;
-use darkfiber_storage::record::Meta;
-use darkfiber_storage::{Lsn, Reader};
+use leader0_storage::record::Meta;
+use leader0_storage::{Lsn, Reader};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -376,11 +376,28 @@ struct Inner {
 /// before its read, which takes the store's lock, is woken by any change after that read).
 type Watchers = HashMap<String, Watched>;
 
-/// A stream's feeds: those of it alone (`Store::watch`, counted) and the feeds of several
-/// streams it is a member of (`Store::watch_many`).
+/// Capacity of a watched stream's direct-multicast broadcast ring (`Watched::live`).
+/// A caught-up single-stream feed (`cursor_feed`) receives newly contiguous batches straight
+/// from `Store::mark_durable` without re-locking `Store::inner` or reading the tail cache; a
+/// slow subscriber that falls further behind gets `RecvError::Lagged` and catches up from
+/// `Store` without blocking ingest.
+pub const LIVE_BROADCAST_CAP: usize = 256;
+
+/// A newly contiguous batch multicast directly to caught-up single-stream feeds (`Watch::live`).
+#[derive(Clone, Debug)]
+pub struct LiveBatch {
+    pub log: LogId,
+    pub first_seq: u64,
+    pub end_seq: u64,
+    pub bytes: bytes::Bytes,
+}
+
+/// A stream's feeds: those of it alone (`Store::watch`, counted, and their ring while there
+/// are any) and the feeds of several streams it is a member of (`Store::watch_many`).
 #[derive(Default)]
 struct Watched {
     notify: Arc<tokio::sync::Notify>,
+    live: Option<tokio::sync::broadcast::Sender<LiveBatch>>,
     feeds: usize,
     many: Vec<Arc<ManyWake>>,
 }
@@ -390,6 +407,18 @@ impl Watched {
     /// member of, with the stream marked ready there.
     fn fire(&self, stream: &str) {
         self.notify.notify_waiters();
+        for m in &self.many {
+            m.ready(stream);
+        }
+    }
+
+    /// Multicasts a newly contiguous batch directly to caught-up single-stream feeds, and marks
+    /// multi-stream feeds ready. Does not fire `notify`, so caught-up feeds stay on `live`
+    /// without re-reading `Store`.
+    fn push(&self, stream: &str, batch: LiveBatch) {
+        if let Some(live) = &self.live {
+            let _ = live.send(batch);
+        }
         for m in &self.many {
             m.ready(stream);
         }
@@ -599,18 +628,18 @@ pub enum Reserve {
 
 /// A reader's position in a stream, valid on every node: per writer log, the next sequence to
 /// read. A log missing from it is read from its start, or not at all under a fold (`position`).
-pub use darkfiber_wire::cursor::{
+pub use leader0_wire::cursor::{
     Cursor, Ends, FOLDED, cursor_from_wire, cursor_to_wire, now_ms, position,
 };
 
-type Res<T> = darkfiber_storage::Result<T>;
+type Res<T> = leader0_storage::Result<T>;
 
 /// Batches a pass moves out of RAM in one hold of the store's lock (`Store::absorb`); a few
 /// in tests, so that every test that absorbs does it in slices.
 const ABSORB_SLICE: usize = if cfg!(test) { 3 } else { 4096 };
 
 /// The log's records in the sealed segment at `base` (two index reads; no lock of the store's).
-fn read_run(r: &Reader, id: &LogId, base: Lsn) -> Res<Vec<darkfiber_storage::Entry>> {
+fn read_run(r: &Reader, id: &LogId, base: Lsn) -> Res<Vec<leader0_storage::Entry>> {
     read_run_from(r, id, base, 0)
 }
 
@@ -620,7 +649,7 @@ fn read_run_from(
     id: &LogId,
     base: Lsn,
     from_seq: u64,
-) -> Res<Vec<darkfiber_storage::Entry>> {
+) -> Res<Vec<leader0_storage::Entry>> {
     // a replacement is logged under the log's replacing key (its own run)
     let mut v = r.by_key_from(base, &encode_log_key(id), from_seq)?;
     v.extend(r.by_key_from(base, &encode_replacing_key(id), from_seq)?);
@@ -681,8 +710,8 @@ fn clear_of(runs: &[(u64, u64)], lo: u64, hi: u64) -> bool {
     runs.get(i).is_none_or(|r| r.0 >= hi)
 }
 
-fn corrupt(e: String) -> darkfiber_storage::Error {
-    darkfiber_storage::Error::Corrupt(e)
+fn corrupt(e: String) -> leader0_storage::Error {
+    leader0_storage::Error::Corrupt(e)
 }
 
 /// Takes the stream's totals of the segment at `base` (it went), and their room once most of
@@ -945,7 +974,7 @@ pub struct Recovery {
     /// The phase the recovery is in: its name, what it counts, and when it began.
     phase: Mutex<Option<(&'static str, &'static str, std::time::Instant)>>,
     /// How far the phase is, and its end (`Log::open` counts its segments here itself).
-    pub steps: Arc<darkfiber_storage::Progress>,
+    pub steps: Arc<leader0_storage::Progress>,
 }
 
 impl Recovery {
@@ -1025,6 +1054,7 @@ pub struct Watch<'a> {
     store: &'a Store,
     stream: String,
     pub notify: Arc<tokio::sync::Notify>,
+    pub live: tokio::sync::broadcast::Receiver<LiveBatch>,
 }
 
 impl Drop for Watch<'_> {
@@ -1035,8 +1065,11 @@ impl Drop for Watch<'_> {
         // saw the other's)
         if let Some(w) = g.get_mut(&self.stream) {
             w.feeds -= 1;
-            if w.feeds == 0 && w.many.is_empty() {
-                g.remove(&self.stream);
+            if w.feeds == 0 {
+                w.live = None;
+                if w.many.is_empty() {
+                    g.remove(&self.stream);
+                }
             }
         }
     }
@@ -1155,10 +1188,14 @@ impl Store {
         let w = g.entry(stream.into()).or_default();
         w.feeds += 1;
         let notify = w.notify.clone();
+        let live = (w.live)
+            .get_or_insert_with(|| tokio::sync::broadcast::channel(LIVE_BROADCAST_CAP).0)
+            .subscribe();
         Watch {
             store: self,
             stream: stream.into(),
             notify,
+            live,
         }
     }
 
@@ -1310,7 +1347,7 @@ impl Store {
                     kept.extend(v.iter().filter(|x| x.time >= min_time).map(|x| Kept {
                         lsn: x.lsn,
                         time: x.time,
-                        cost: darkfiber_storage::record::encoded_len(k, x.e.len as usize) as u64,
+                        cost: leader0_storage::record::encoded_len(k, x.e.len as usize) as u64,
                     }));
                 });
                 if whole {
@@ -1414,7 +1451,7 @@ impl Store {
             inner.order.insert(lsn, (ix, len, m.first_seq));
             new.push(lsn);
         }
-        inner.advance_contiguous(&self.watchers);
+        inner.advance_contiguous(&self.watchers, None);
         let c = inner.contiguous;
         inner.copied.extend(new.into_iter().filter(|&l| l >= c));
     }

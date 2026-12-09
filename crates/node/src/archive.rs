@@ -1,7 +1,7 @@
 //! The off-site archive's format, as a Community node reads it back (a restore of the node
 //! from its archive): a chunk of a writer log, its name, and the scope a stream's objects are
 //! under. Whose node puts what, and the control plane's part of the archive, are
-//! darkfiber-cluster's `archive`.
+//! leader0-cluster's `archive`.
 
 use crate::obj;
 use crate::proto::LogId;
@@ -216,7 +216,7 @@ pub fn scope(stream: &str) -> &str {
 }
 
 /// A pack: the chunks of many logs in one object, and the marks of what their archivers
-/// decided (darkfiber-models `archive_pack`, results/archive-packing.md). Bumped on any change.
+/// decided (leader0-models `archive_pack`, results/archive-packing.md). Bumped on any change.
 /// (1: of chunks of `VERSION` 2, never released: a node of 1 refuses a pack of 3's chunks at its
 /// index, before it reads any. 2: no flags; still read, as shared. 3: a flags byte, `SPLIT`.)
 pub const PACK: &[u8; 4] = b"PCAP";
@@ -356,7 +356,7 @@ pub fn pack_head(entries: &[(LogId, Entry)], split: bool) -> Vec<u8> {
 }
 
 /// The items of a pack put again with `keep` of the entries of `pack` (its bytes): each chunk
-/// its bytes in `pack`, each mark as it was (compaction, darkfiber-cluster's `Dest::compact`).
+/// its bytes in `pack`, each mark as it was (compaction, leader0-cluster's `Dest::compact`).
 pub fn rewrite_items(pack: &Bytes, keep: &[(LogId, Entry)]) -> Vec<(LogId, Item)> {
     let item = |e: &Entry| match *e {
         Entry::Chunk {
@@ -435,7 +435,7 @@ pub fn pack_index(b: &[u8], size: u64) -> Result<Vec<(LogId, Entry)>> {
 /// whose chunks begin at `end`, given to `f` with its log's stream and writer names (bytes not
 /// yet read as text) and epoch: each chunk within the pack, in order, the last ending at its
 /// end, each of a sequence at least and begun no later than its first. None: no such index.
-/// (Plain options and no allocation: Kani proves it, `proofs` in darkfiber-cluster's archive.)
+/// (Plain options and no allocation: Kani proves it, `proofs` in leader0-cluster's archive.)
 pub fn walk_index<'a>(
     index: &'a [u8],
     end: u64,
@@ -507,7 +507,7 @@ pub fn parse_index(index: &[u8], end: u64, size: u64) -> Option<Vec<(LogId, Entr
         .collect()
 }
 
-/// A chunk of a log as the store holds it, for judging what is live (darkfiber-models
+/// A chunk of a log as the store holds it, for judging what is live (leader0-models
 /// `archive_pack`): its sequences, where the log began when it was put, its generation, and
 /// the object it is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -576,7 +576,7 @@ impl Stored {
     }
 }
 
-/// The judge of what is live against darkfiber-models `archive_pack`'s, sequence by sequence:
+/// The judge of what is live against leader0-models `archive_pack`'s, sequence by sequence:
 /// the same chunks and marks, judged as the model judges them.
 #[cfg(test)]
 mod model_pack {

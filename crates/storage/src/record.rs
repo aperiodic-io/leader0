@@ -14,7 +14,7 @@
 //! 32     8   lsn
 //! 40     8   first_seq    (caller metadata, indexed)
 //! 48     4   count        (caller metadata, indexed)
-//! 52     8   tag          (caller metadata, indexed; darkfiber stores the batch's identity)
+//! 52     8   tag          (caller metadata, indexed; leader0 stores the batch's identity)
 //! 60     8   time_ms      (append time, for retention by age)
 //! 68     8   accept_ms    (when the batch was accepted, carried with it to every node: an earlier change)
 //! 76     -   key, payload, zero padding to an 8-byte boundary
@@ -137,6 +137,7 @@ pub fn encode_in(
     encode_as(buf, format, (generation, group_start, lsn), meta, payload);
 }
 
+/// The bounds asserted are internal: `Log::append_with` refuses an oversized key or record first.
 fn encode_as(
     buf: &mut Vec<u8>,
     format: u8,
@@ -146,6 +147,8 @@ fn encode_as(
 ) {
     let head = head_of(format);
     let len = head + meta.key.len() + payload.len();
+    assert!(meta.key.len() <= MAX_KEY, "record key over {MAX_KEY}");
+    assert!(len <= MAX_RECORD, "record len {len} > {MAX_RECORD}");
     let start = buf.len();
     let magic = match format {
         1 => MAGIC_V1,

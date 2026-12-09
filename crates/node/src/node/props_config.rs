@@ -65,10 +65,10 @@ fn peer(id: u32) -> PeerConfig {
 /// peers. A wrong ordinal or entry is a node that answers for another.
 #[test]
 fn a_member_takes_its_ordinal_and_its_own_entry_of_the_peer_list() {
-    assert_eq!(ordinal("darkfiber-2").unwrap(), 2);
-    assert_eq!(ordinal("darkfiber-node-12").unwrap(), 12);
-    assert!(ordinal("darkfiber").is_err());
-    assert!(ordinal("darkfiber-x").is_err());
+    assert_eq!(ordinal("leader0-2").unwrap(), 2);
+    assert_eq!(ordinal("leader0-node-12").unwrap(), 12);
+    assert!(ordinal("leader0").is_err());
+    assert!(ordinal("leader0-x").is_err());
     let mut c = NodeConfig::single(0, "", "/tmp/x".into(), "tok".into());
     c.peers = (0..3).map(peer).collect();
     let m = c.clone().for_member(1).unwrap();
@@ -373,4 +373,15 @@ fn the_defaults_an_operator_leaves_out_and_the_audit_stream_s_name() {
     let audit = crate::keys::audit_stream("acme");
     assert_eq!(audit, "acme/_audit");
     assert!(crate::keys::is_audit(audit.as_bytes()));
+}
+
+/// Why: one WAL holds every partition of a node, so Redpanda's per-partition 256 KiB of
+/// unsynced bytes made a write-caching node fsync every 256 KiB, inline past twice that on
+/// the runtime thread: the benchmark's saturation went from 512k to 746k records/s at 16 MiB
+/// (the design notes). A config that does not name `flush_bytes` holds 8 MiB.
+#[test]
+fn a_config_that_does_not_name_flush_bytes_holds_8_mib_unsynced() {
+    let json = r#"{"id":0,"domain":"a","data_dir":"/x","token":"t","listen_tcp":null,"peers":[],"flush_delay_ms":100}"#;
+    let c: NodeConfig = serde_json::from_str(json).unwrap();
+    assert_eq!(c.storage().flush_bytes, 8 << 20);
 }

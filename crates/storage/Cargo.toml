@@ -1,6 +1,6 @@
 [package]
-name = "darkfiber-storage"
-description = "Node-local durable segment log for the Darkfiber broker (Linux only)"
+name = "leader0-storage"
+description = "Node-local durable segment log for the Leader0 broker (Linux only)"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

@@ -1,6 +1,6 @@
 use super::*;
 use crate::proto::{batch_ident, encode_log_key};
-use darkfiber_storage::record::Meta;
+use leader0_storage::record::Meta;
 use proptest::prelude::*;
 
 #[derive(Clone, Debug)]
@@ -39,7 +39,7 @@ fn batch(stream: &str, epoch: u64, seq: u64) -> Batch {
 }
 
 /// Writes the batch to the log, under its log's key or its replacing key.
-fn write(log: &mut darkfiber_storage::Log, b: &Batch, replacing: bool) -> (Lsn, Meta) {
+fn write(log: &mut leader0_storage::Log, b: &Batch, replacing: bool) -> (Lsn, Meta) {
     let m = Meta {
         key: match replacing {
             true => crate::proto::encode_replacing_key(&b.id.log),
@@ -54,7 +54,7 @@ fn write(log: &mut darkfiber_storage::Log, b: &Batch, replacing: bool) -> (Lsn, 
     (log.append(&[(m.clone(), &b.bytes[..])]).unwrap(), m)
 }
 
-fn log_it(log: &mut darkfiber_storage::Log, s: &Store, b: &Batch) -> (Lsn, Meta) {
+fn log_it(log: &mut leader0_storage::Log, s: &Store, b: &Batch) -> (Lsn, Meta) {
     let (lsn, m) = write(log, b, false);
     s.mark_durable(b, lsn);
     (lsn, m)
@@ -78,9 +78,9 @@ fn a_delete_counts_what_it_forgot_and_the_cleaner_copies_nothing_of_a_deleted_lo
     // be copied into a newer segment, where it would outlive the bytes the delete left to
     // be dropped; one at or above the floor still is.
     let dir = tempfile::tempdir().unwrap();
-    let mut c = darkfiber_storage::Config::new(dir.path().join("log"));
+    let mut c = leader0_storage::Config::new(dir.path().join("log"));
     c.spares = 0;
-    let mut log = darkfiber_storage::Log::open(c).unwrap();
+    let mut log = leader0_storage::Log::open(c).unwrap();
     let db = Db::open(&dir.path().join("streams.redb"), 1 << 20).unwrap();
     let s = Store::open(log.reader(), db).unwrap();
     let mut at = vec![];
@@ -105,9 +105,9 @@ fn a_delete_dooms_the_log_to_the_stream_s_last_record_or_all_of_it_if_it_holds_n
     // batches trimmed or deleted before) may have records anywhere in the log,
     // and dooms all of it. Each with the delete's time, the oldest first.
     let dir = tempfile::tempdir().unwrap();
-    let mut c = darkfiber_storage::Config::new(dir.path().join("log"));
+    let mut c = leader0_storage::Config::new(dir.path().join("log"));
     (c.segment_size, c.spares) = (1 << 20, 0);
-    let mut log = darkfiber_storage::Log::open(c).unwrap();
+    let mut log = leader0_storage::Log::open(c).unwrap();
     let db = Db::open(&dir.path().join("streams.redb"), 1 << 20).unwrap();
     let s = Store::open(log.reader(), db).unwrap();
     let mut at = vec![];
@@ -160,9 +160,9 @@ fn a_log_that_holds_nothing_and_was_not_seen_since_the_start_dooms_all_of_the_lo
     // records anywhere in the log; nothing in RAM says where, so its delete dooms the
     // log so far, and no more than that.
     let dir = tempfile::tempdir().unwrap();
-    let mut c = darkfiber_storage::Config::new(dir.path().join("log"));
+    let mut c = leader0_storage::Config::new(dir.path().join("log"));
     (c.segment_size, c.spares) = (1 << 20, 0);
-    let mut log = darkfiber_storage::Log::open(c).unwrap();
+    let mut log = leader0_storage::Log::open(c).unwrap();
     let db = Db::open(&dir.path().join("streams.redb"), 1 << 20).unwrap();
     let s = Store::open(log.reader(), db).unwrap();
     for (stream, seq) in [("s", 0), ("t", 0), ("t", 1)] {
@@ -192,9 +192,9 @@ fn a_batch_of_a_deleted_log_durable_after_the_delete_is_doomed_from_then() {
     // forgotten as it is indexed (the Delete model in crates/models/src/mesh_a.rs, Recheck); its bytes are in the
     // log all the same, past what the delete doomed, and must go within the bound too.
     let dir = tempfile::tempdir().unwrap();
-    let mut c = darkfiber_storage::Config::new(dir.path().join("log"));
+    let mut c = leader0_storage::Config::new(dir.path().join("log"));
     (c.segment_size, c.spares) = (1 << 20, 0);
-    let mut log = darkfiber_storage::Log::open(c).unwrap();
+    let mut log = leader0_storage::Log::open(c).unwrap();
     let db = Db::open(&dir.path().join("streams.redb"), 1 << 20).unwrap();
     let s = Store::open(log.reader(), db).unwrap();
     // (another stream deleted earlier: the late batch is doomed at its own delete's time,
@@ -238,10 +238,10 @@ fn a_delete_of_a_stream_out_of_ram_dooms_the_log_to_its_last_segment_s_end() {
 }
 
 /// A store over tiny segments with `n` batches of s/w epoch 1, all absorbed and out of RAM.
-fn dormant(dir: &tempfile::TempDir, n: u64) -> (darkfiber_storage::Log, Store) {
-    let mut c = darkfiber_storage::Config::new(dir.path().join("log"));
+fn dormant(dir: &tempfile::TempDir, n: u64) -> (leader0_storage::Log, Store) {
+    let mut c = leader0_storage::Config::new(dir.path().join("log"));
     (c.segment_size, c.spares) = (4096 + 400, 0);
-    let mut log = darkfiber_storage::Log::open(c).unwrap();
+    let mut log = leader0_storage::Log::open(c).unwrap();
     let db = Db::open(&dir.path().join("streams.redb"), 1 << 20).unwrap();
     let s = Store::open(log.reader(), db).unwrap();
     // (then another stream's, so the segments holding all of s/w are sealed)
@@ -369,9 +369,9 @@ fn a_replacement_logged_across_a_delete_is_deleted_with_its_log() {
     // (`replaceable`), awaits the replacement's write, then indexes it (`replace`). A
     // delete in between forgot the batch; the replacement must not bring it back.
     let dir = tempfile::tempdir().unwrap();
-    let mut c = darkfiber_storage::Config::new(dir.path().join("log"));
+    let mut c = leader0_storage::Config::new(dir.path().join("log"));
     c.spares = 0;
-    let mut log = darkfiber_storage::Log::open(c).unwrap();
+    let mut log = leader0_storage::Log::open(c).unwrap();
     let s = Store::load(log.reader()).unwrap();
     let (old, kept) = (batch("s", 1, 0), batch("s", 2, 0));
     for b in [&old, &kept] {
@@ -532,10 +532,10 @@ proptest! {
     #[test]
     fn a_delete_forgets_the_logs_below_its_epoch_for_good_and_nothing_else(small: bool, ops in ops()) {
         let dir = tempfile::tempdir().unwrap();
-        let mut c = darkfiber_storage::Config::new(dir.path().join("log"));
+        let mut c = leader0_storage::Config::new(dir.path().join("log"));
         c.segment_size = if small { 4096 + 400 } else { 1 << 20 };
         c.spares = 0;
-        let mut log_ = darkfiber_storage::Log::open(c).unwrap();
+        let mut log_ = leader0_storage::Log::open(c).unwrap();
         let db = Db::open(&dir.path().join("streams.redb"), 1 << 20).unwrap();
         let mut s = Store::open(log_.reader(), db).unwrap();
         // another stream, never deleted

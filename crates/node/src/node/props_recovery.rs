@@ -349,7 +349,7 @@ fn a_metrics_client_that_sends_nothing_is_let_go_and_others_are_answered() {
     drop(held);
 }
 
-/// Why: `darkfiber-node serve` starts a node this way. Its metrics port answers through the
+/// Why: `leader0-node serve` starts a node this way. Its metrics port answers through the
 /// recovery and after it without a gap (the same listener), `/health` and `/live` then say
 /// the node serves, and a start that fails gives the port back.
 #[test]
@@ -376,7 +376,7 @@ fn a_started_node_answers_its_probes_as_serving_and_a_failed_start_frees_the_por
         get(addr, "/metrics")
             .unwrap()
             .1
-            .contains("darkfiber_build_info")
+            .contains("leader0_build_info")
     );
     // fenced: neither alive nor serving (it exits and restarts)
     node.wal.fatal.store(true, Ordering::Release);

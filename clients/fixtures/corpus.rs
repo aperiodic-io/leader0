@@ -38,7 +38,7 @@ pub fn digest(entry: &Value) -> String {
 /// `retired(name, reading)` allows it, as refused (a version a node reads no more, as an archive
 /// node reads one); and each of `made` (`(name, bytes, exact)`: today's encoders' bytes) is the
 /// entry of its name, byte for byte where `exact` (a zstd level is no format: else by its
-/// reading). `DARKFIBER_WRITE_FIXTURES=1` adds a `made` entry the file does not hold (a new
+/// reading). `LEADER0_WRITE_FIXTURES=1` adds a `made` entry the file does not hold (a new
 /// format's, its name new as its version is) and the reading of one with none yet (an old
 /// format's bytes pasted in), and never changes or removes one; the check then names the pin
 /// to add.
@@ -57,7 +57,7 @@ pub fn check(
     };
     let mut all: Map<String, Value> =
         serde_json::from_str(&text).unwrap_or_else(|e| panic!("{file} does not parse: {e}"));
-    if std::env::var_os("DARKFIBER_WRITE_FIXTURES").is_some() {
+    if std::env::var_os("LEADER0_WRITE_FIXTURES").is_some() {
         for (name, b, _) in made {
             all.entry(name.clone())
                 .or_insert_with(|| json!({ "hex": hex(b) }));
@@ -90,7 +90,7 @@ pub fn check(
     }
     for (name, b, exact) in made {
         let v = all.get(name).unwrap_or_else(|| {
-            panic!("{file}: no {name}, a new format's: DARKFIBER_WRITE_FIXTURES=1 adds it")
+            panic!("{file}: no {name}, a new format's: LEADER0_WRITE_FIXTURES=1 adds it")
         });
         match exact {
             true => assert_eq!(

@@ -71,9 +71,9 @@ impl Recovering {
 
 impl LocalNode {
     /// One node on its own (the Community binary) and its listeners: the metrics port
-    /// answers from before the recovery, as `darkfiber-cluster`'s `Node::start` (docs/ARCHITECTURE.md,
+    /// answers from before the recovery, as `leader0-cluster`'s `Node::start` (docs/ARCHITECTURE.md,
     /// "Recovery"). It takes the Community edition's config whatever this build's features: a
-    /// workspace build unifies darkfiber-cluster's `enterprise` into this crate, and a node with
+    /// workspace build unifies leader0-cluster's `enterprise` into this crate, and a node with
     /// no cluster must still refuse what only a cluster keeps (`edition`).
     pub async fn start(cfg: NodeConfig) -> Result<Arc<LocalNode>> {
         edition(&cfg, false)?;
@@ -125,7 +125,7 @@ impl LocalNode {
     /// The local node of `Node::open_with`: `enterprise`, whether this build takes the
     /// Enterprise edition's config (`edition`).
     /// A directory a restore did not finish is refused, by either edition's node: it holds
-    /// part of a backup (darkfiber-models `restore`, rules `refuse`, `refuse_enterprise`).
+    /// part of a backup (leader0-models `restore`, rules `refuse`, `refuse_enterprise`).
     pub async fn open_with(
         cfg: NodeConfig,
         rec: Arc<Recovery>,
@@ -405,7 +405,7 @@ impl LocalNode {
                     // expires (Scrub model, `rebuild_skips_unread`)
                     // (damage only: an I/O error, a dying disk's, still refuses the start)
                     let r = match wal.reader.read(e.lsn) {
-                        Err(darkfiber_storage::Error::Corrupt(err)) => {
+                        Err(leader0_storage::Error::Corrupt(err)) => {
                             let key = String::from_utf8_lossy(&e.meta.key);
                             let seq = e.meta.first_seq;
                             tracing::warn!(lsn = e.lsn, %key, first_seq = seq, "dedup window: a batch that does not read is skipped: {err}");
@@ -443,6 +443,7 @@ impl LocalNode {
             volume(&cfg.data_dir).map(|v| v.0),
             crate::gate::available_memory(),
         );
+        gate.warn_unknown(cfg.id, &cfg.data_dir);
         // a class's streams the replay loaded, trimmed before this start's checkpoint covers
         // them: a later start replays nothing of them, and a pass trims only the class's
         // streams in RAM, so one over its retention would stay so on disk until read or written

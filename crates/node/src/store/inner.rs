@@ -217,7 +217,7 @@ impl Inner {
     }
 
     /// A batch in RAM at the checkpoint, back in RAM (it is counted in the summaries already).
-    pub(super) fn put_back(&mut self, db: &Db, r: &Reader, e: &darkfiber_storage::Entry) -> Res<()> {
+    pub(super) fn put_back(&mut self, db: &Db, r: &Reader, e: &leader0_storage::Entry) -> Res<()> {
         let (log, _) = decode_record_key(&e.meta.key).map_err(|x| corrupt(x.to_string()))?;
         self.wake_log(db, r, &log, false)?;
         let ix = self.intern(&log);
@@ -298,6 +298,14 @@ impl Inner {
         let first = r.first_lsn();
         let mut gone = l.cold.iter().take_while(|c| c.base < first);
         l.went(lo, hi) || gone.any(|c| c.lo < hi && lo < c.hi)
+    }
+
+    /// From `at`, past the range of the log it forgot that holds `at` (`Log::gone`).
+    // Limitation: a segment retention dropped before `trim` heard of it counts as held, not gone,
+    // so an owner's fetch across it is refused till the trim (liveness, for a moment); add
+    // `Log::cold`'s dropped ranges if that shows up.
+    pub(super) fn past_gone(&self, log: &LogId, at: u64) -> u64 {
+        self.log(log).map_or(at, |(_, l)| l.past_gone(at))
     }
 
     /// The epoch floor of a stream in RAM (0: never deleted, or not in RAM).
@@ -383,7 +391,7 @@ impl Inner {
     }
 
     /// Of `run` (log `ix`'s records in an absorbed segment, `read_run`), what the log retains.
-    pub(super) fn kept(&self, ix: u32, run: Vec<darkfiber_storage::Entry>) -> Vec<Rec> {
+    pub(super) fn kept(&self, ix: u32, run: Vec<leader0_storage::Entry>) -> Vec<Rec> {
         let (epoch, floors) = (self.logs[ix as usize].id.epoch, self.stream_of(ix).floors());
         run.into_iter()
             // (an absorb under way: the rest of its segment is in RAM yet)
@@ -796,7 +804,11 @@ impl Inner {
         Ok(())
     }
 
-    pub(super) fn advance_contiguous(&mut self, watchers: &Mutex<Watchers>) {
+    pub(super) fn advance_contiguous(
+        &mut self,
+        watchers: &Mutex<Watchers>,
+        just: Option<(Lsn, &Batch)>,
+    ) {
         let w = watchers.lock();
         loop {
             // a cursor read serves what is below `contiguous`: a batch is readable when the
@@ -805,9 +817,28 @@ impl Inner {
             // (the CursorFeed model in crates/models/src/livefeed.rs, WakeOnReadable).
             match self.order.get(&self.contiguous) {
                 Some(&(ix, ..)) if !w.is_empty() => {
-                    let stream = &self.logs[ix as usize].id.stream;
+                    let l = &self.logs[ix as usize];
+                    let stream = &l.id.stream;
                     if let Some(n) = w.get(stream) {
-                        n.fire(stream);
+                        match just {
+                            Some((lsn, b))
+                                if lsn == self.contiguous
+                                    && n.live.is_some()
+                                    && b.end_seq() == l.contiguous()
+                                    && l.contiguous() == l.high =>
+                            {
+                                n.push(
+                                    stream,
+                                    LiveBatch {
+                                        log: b.id.log.clone(),
+                                        first_seq: b.id.first_seq,
+                                        end_seq: b.end_seq(),
+                                        bytes: b.bytes.clone(),
+                                    },
+                                );
+                            }
+                            _ => n.fire(stream),
+                        }
                     }
                 }
                 Some(_) => {}

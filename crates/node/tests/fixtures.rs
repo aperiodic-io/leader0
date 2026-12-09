@@ -5,12 +5,12 @@
 include!("../../../clients/fixtures/corpus.rs");
 
 use bytes::Bytes;
-use darkfiber_node::archive::{
+use leader0_node::archive::{
     CHUNK, Entry, Item, PACK, VERSION, decode_chunk, encode_chunk, encode_pack, pack_index,
     pack_split, walk_chunk,
 };
-use darkfiber_node::obj;
-use darkfiber_node::proto::{Batch, LogId};
+use leader0_node::obj;
+use leader0_node::proto::{Batch, LogId};
 
 const FILE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),

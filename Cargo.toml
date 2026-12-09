@@ -19,9 +19,9 @@ edition = "2024"
 license = "Apache-2.0"
 version = "0.1.0"
 # (the public core's, which publishes the SDKs too: each brand's export renames it)
-repository = "https://github.com/aperiodic-io/darkfiber-core"
-# the toolchain's (rust-toolchain.toml), the only one these crates are built with; darkfiber-wire and
-# darkfiber-client say the older one CI also builds them with
+repository = "https://github.com/aperiodic-io/leader0-core"
+# the toolchain's (rust-toolchain.toml), the only one these crates are built with; leader0-wire and
+# leader0-client say the older one CI also builds them with
 rust-version = "1.97"
 
 # (a batch's identity is xxh3 of its whole body, an earlier change: unoptimised, 155x slower, a core's worth

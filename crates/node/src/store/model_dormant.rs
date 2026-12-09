@@ -1,6 +1,6 @@
 use super::*;
 use crate::proto::{batch_ident, encode_log_key};
-use darkfiber_storage::record::Meta;
+use leader0_storage::record::Meta;
 use proptest::prelude::*;
 
 #[derive(Clone, Debug)]
@@ -208,11 +208,11 @@ fn answers(s: &Store) -> Vec<String> {
     v
 }
 
-fn open(dir: &tempfile::TempDir, name: &str) -> (darkfiber_storage::Log, Store) {
-    let mut c = darkfiber_storage::Config::new(dir.path().join(name));
+fn open(dir: &tempfile::TempDir, name: &str) -> (leader0_storage::Log, Store) {
+    let mut c = leader0_storage::Config::new(dir.path().join(name));
     c.segment_size = 4096 + 700; // sealed every few batches
     c.spares = 0;
-    let log = darkfiber_storage::Log::open(c).unwrap();
+    let log = leader0_storage::Log::open(c).unwrap();
     let db = Db::open(&dir.path().join(format!("{name}.redb")), 1 << 20).unwrap();
     let s = Store::open(log.reader(), db).unwrap();
     (log, s)

@@ -12,7 +12,7 @@ proptest! {
         c.segment_size = seg_kib << 10;
         c.flush_delay_ms = if caching { 100 } else { 0 };
         c.flush_bytes = flush_bytes;
-        let (limit, room) = (copy_limit_for(&c), c.segment_size - darkfiber_storage::SEG_HEADER);
+        let (limit, room) = (copy_limit_for(&c), c.segment_size - leader0_storage::SEG_HEADER);
         prop_assert!(limit > 0 && limit <= room, "a group fits a segment: {limit} of {room}");
         if !caching {
             prop_assert_eq!(limit, COPY_CHUNK.min(room), "fsync per group: large groups");

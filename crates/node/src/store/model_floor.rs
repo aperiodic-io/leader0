@@ -47,7 +47,7 @@ fn ops() -> impl Strategy<Value = Vec<Op>> {
 fn vacate_reads_a_log_in_ram_only_where_it_holds_batches_outside_the_segment() {
     let dir = tempfile::tempdir().unwrap();
     let (mut log, s) = open(&dir, false);
-    let put = |log: &mut darkfiber_storage::Log, b: &Batch| {
+    let put = |log: &mut leader0_storage::Log, b: &Batch| {
         assert!(matches!(s.reserve(b), Reserve::New));
         log_it(log, &s, b);
     };
@@ -260,7 +260,7 @@ fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
 fn a_segment_dropped_before_the_store_trims_refuses_its_range_and_no_more() {
     let dir = tempfile::tempdir().unwrap();
     let (mut log, s) = open(&dir, true);
-    let put = |log: &mut darkfiber_storage::Log, b: Batch| {
+    let put = |log: &mut leader0_storage::Log, b: Batch| {
         assert!(matches!(s.reserve(&b), Reserve::New));
         log_it(log, &s, &b);
     };
@@ -296,7 +296,7 @@ fn a_segment_dropped_before_the_store_trims_refuses_its_range_and_no_more() {
 fn a_segment_dropped_before_the_store_trims_refuses_nothing_below_its_range() {
     let dir = tempfile::tempdir().unwrap();
     let (mut log, s) = open(&dir, true);
-    let put = |log: &mut darkfiber_storage::Log, b: Batch| {
+    let put = |log: &mut leader0_storage::Log, b: Batch| {
         assert!(matches!(s.reserve(&b), Reserve::New));
         log_it(log, &s, &b);
     };

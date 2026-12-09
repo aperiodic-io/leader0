@@ -1,5 +1,5 @@
-// Package darkfiber is a Go client for Darkfiber's native protocol, mirroring the Rust SDK
-// (darkfiber's crates/client):
+// Package leader0 is a Go client for Leader0's native protocol, mirroring the Rust SDK
+// (leader0's crates/client):
 //
 //   - Producer: batches events of one writer log, each with a dedup id, and appends them durably
 //     on 2 nodes. A stream's producers all prefer the same node (xxh3(stream) % nodes), so two
@@ -12,7 +12,7 @@
 //   - Client.Latest: a compacted stream's newest value of every key.
 //   - Client.Own: an owned stream's owner, who numbers its events densely and fences the one it
 //     takes over from (owned.go, a port of the Rust SDK's owner).
-package darkfiber
+package leader0
 
 import (
 	"bufio"
@@ -224,7 +224,7 @@ func dial(ctx context.Context, addr, token string, tlsCfg *tls.Config) (*conn, e
 	f, err := c.call(ctx, kindHello, body)
 	if err != nil {
 		c.fail(err)
-		return nil, fmt.Errorf("darkfiber: hello to %s: %w", addr, err)
+		return nil, fmt.Errorf("leader0: hello to %s: %w", addr, err)
 	}
 	var proto uint32
 	if len(f.body) >= 4 {
@@ -248,7 +248,7 @@ func (c *conn) readLoop() {
 		}
 		n := binary.LittleEndian.Uint32(hdr[:4])
 		if n < 9 || n > maxFrameBytes {
-			c.fail(fmt.Errorf("darkfiber: bad frame length %d", n))
+			c.fail(fmt.Errorf("leader0: bad frame length %d", n))
 			return
 		}
 		if _, err := io.ReadFull(r, hdr[4:13]); err != nil {
@@ -282,7 +282,7 @@ func (c *conn) fail(err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.err == nil {
-		c.err = fmt.Errorf("darkfiber: connection closed: %w", err)
+		c.err = fmt.Errorf("leader0: connection closed: %w", err)
 		close(c.done)
 		c.nc.Close()
 	}
@@ -309,7 +309,7 @@ func (c *conn) call(ctx context.Context, kind byte, body []byte) (frame, error) 
 	if ok {
 		_ = c.nc.SetWriteDeadline(d)
 	}
-	_, err := c.nc.Write(encodeFrame(kind, id, body))
+	err := writeFrame(c.nc, kind, id, body)
 	if ok { // (this request's, not the shared connection's later writes')
 		_ = c.nc.SetWriteDeadline(time.Time{})
 	}
@@ -322,7 +322,7 @@ func (c *conn) call(ctx context.Context, kind byte, body []byte) (frame, error) 
 	select {
 	case f := <-ch:
 		if f.kind == kindError {
-			return f, fmt.Errorf("darkfiber: remote error: %s", f.body)
+			return f, fmt.Errorf("leader0: remote error: %s", f.body)
 		}
 		return f, nil
 	case <-c.done:
@@ -337,7 +337,7 @@ func (c *conn) call(ctx context.Context, kind byte, body []byte) (frame, error) 
 func (c *conn) send(kind byte, id uint64, body []byte) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	_, err := c.nc.Write(encodeFrame(kind, id, body))
+	err := writeFrame(c.nc, kind, id, body)
 	if err != nil {
 		c.fail(err)
 	}
@@ -377,7 +377,7 @@ type link struct {
 // nodes that serve TLS: see TLS). It dials nothing yet.
 func Connect(nodes []string, token string) (*Client, error) {
 	if len(nodes) == 0 {
-		return nil, errors.New("darkfiber: no nodes")
+		return nil, errors.New("leader0: no nodes")
 	}
 	cl := &Client{token: token, links: make([]link, len(nodes)), AppendWindow: 8,
 		RPCTimeout: rpcTimeout, AppendDeadline: appendDeadline}
@@ -388,7 +388,7 @@ func Connect(nodes []string, token string) (*Client, error) {
 			a, ok = strings.CutPrefix(n, "tls://")
 		}
 		if _, _, err := net.SplitHostPort(a); !ok || err != nil {
-			return nil, fmt.Errorf("darkfiber: bad address (want tcp://host:port or tls://host:port): %s", n)
+			return nil, fmt.Errorf("leader0: bad address (want tcp://host:port or tls://host:port): %s", n)
 		}
 		cl.addrs = append(cl.addrs, n)
 	}
@@ -472,7 +472,7 @@ func (cl *Client) call(ctx context.Context, i int, kind byte, body []byte) (fram
 	defer cancel()
 	c, err := cl.link(ctx, i)
 	if err != nil {
-		return frame{}, err
+		return frame{}, notSent{err}
 	}
 	f, err := c.call(ctx, kind, body)
 	if err != nil {
@@ -480,6 +480,12 @@ func (cl *Client) call(ctx context.Context, i int, kind byte, body []byte) (fram
 	}
 	return f, err
 }
+
+// notSent is a request's error when node i could not be dialled: it was sent nothing, unlike
+// one sent and not answered, which it may have applied (Rust's leader0_wire NotSent).
+type notSent struct{ error }
+
+func (e notSent) Unwrap() error { return e.error }
 
 // drop takes c off link i, if it is still there, and fails it.
 func (cl *Client) drop(i int, c *conn, err error) {
@@ -494,7 +500,7 @@ func (cl *Client) drop(i int, c *conn, err error) {
 
 // appendOnce sends one attempt of an append to node i, and its answer: in the next AppendMany
 // frame to it, with every append waiting when that frame goes, at most AppendWindow frames
-// unanswered (darkfiber's crates/models/src/append_many.rs); alone, as an Append, with a window
+// unanswered (leader0's crates/models/src/append_many.rs); alone, as an Append, with a window
 // of 0.
 func (cl *Client) appendOnce(ctx context.Context, i int, body []byte) (frame, error) {
 	ctx, cancel := context.WithTimeout(ctx, cl.rpcTimeout())
@@ -568,7 +574,7 @@ func (cl *Client) flush(i int, c *conn) {
 		acks := [][]byte{f.body}
 		if err == nil && kind == kindAppendMany {
 			if f.kind != kindAck {
-				err = fmt.Errorf("darkfiber: unexpected frame kind %d", f.kind)
+				err = fmt.Errorf("leader0: unexpected frame kind %d", f.kind)
 			} else {
 				acks, err = decodeAcks(f.body, n)
 			}
@@ -596,7 +602,7 @@ func (cl *Client) control(ctx context.Context, start int, req control) (int, con
 		if f, err = cl.call(ctx, node, kindControl, body); err == nil {
 			var r controlResp
 			if f.kind != kindControlResp {
-				err = fmt.Errorf("darkfiber: unexpected frame kind %d", f.kind)
+				err = fmt.Errorf("leader0: unexpected frame kind %d", f.kind)
 			} else if err = json.Unmarshal(f.body, &r); err == nil {
 				return node, r, nil
 			}
@@ -605,15 +611,15 @@ func (cl *Client) control(ctx context.Context, start int, req control) (int, con
 			break
 		}
 	}
-	return 0, controlResp{}, fmt.Errorf("darkfiber: no node answered: %w", err)
+	return 0, controlResp{}, fmt.Errorf("leader0: no node answered: %w", err)
 }
 
 // ErrOldProtocol is a node whose hello answer says a peer protocol below this client's: it would
 // close the connection on a frame of appends, and no release kept is one.
-var ErrOldProtocol = errors.New("darkfiber: an older node")
+var ErrOldProtocol = errors.New("leader0: an older node")
 
 // ErrClosed is a request to a client after its Close.
-var ErrClosed = errors.New("darkfiber: client closed")
+var ErrClosed = errors.New("leader0: client closed")
 
 // backoff is the wait after `round` rounds of an append's attempts over every node, none
 // settling it: 25 ms, doubled each round to 1 s, each drawn between half of it and all of it
@@ -628,19 +634,19 @@ func backoff(round int) time.Duration {
 // A batch sent after a refused one in its epoch is told refused too: stored or not, it lies past
 // the refused one's gap, and no reader reads it (send its events again under new dedup ids:
 // its copy past the gap may hold the old ones).
-var ErrRefused = errors.New("darkfiber: append refused")
+var ErrRefused = errors.New("leader0: append refused")
 
 // ErrOutcomeUnknown is a batch whose outcome cannot be known and that is not sent again: refused
 // after an attempt whose outcome was unknown (that attempt may be stored), or sent after such a
 // batch in its epoch. Its events may be read once already, or never: sending them again may store
 // them twice, and under their old dedup ids a node may drop them for a copy no reader reads.
-var ErrOutcomeUnknown = errors.New("darkfiber: append outcome unknown, not sent again")
+var ErrOutcomeUnknown = errors.New("leader0: append outcome unknown, not sent again")
 
 // ErrStillInFlight is the oldest batch's outcome unknown at its append deadline: it is sent
 // again in its place, the oldest still, and no ack of a batch after it is told before it settles
 // (Reap does not count it, Flush and Sync say it). A cursor reads a writer log only as far as it
 // goes on without a gap.
-var ErrStillInFlight = errors.New("darkfiber: append outcome unknown so far, sent again")
+var ErrStillInFlight = errors.New("leader0: append outcome unknown so far, sent again")
 
 // append sends batch bytes, starting at `preferred` and failing over round-robin on transport
 // errors, timeouts or Unknown outcomes until AppendDeadline. Retrying the same bytes is safe.
@@ -668,7 +674,7 @@ func (cl *Client) append(ctx context.Context, preferred int, batch []byte, copie
 		case err != nil:
 			last, unknown = err, true
 		case f.kind != kindAck || len(f.body) != 10:
-			last = fmt.Errorf("darkfiber: bad ack (kind %d, %d bytes)", f.kind, len(f.body))
+			last = fmt.Errorf("leader0: bad ack (kind %d, %d bytes)", f.kind, len(f.body))
 		case f.body[0] <= 1: // Ok, Duplicate
 			return nil
 		// Conflict, Rejected: none of it stored, unless an attempt before whose outcome was unknown
@@ -679,10 +685,10 @@ func (cl *Client) append(ctx context.Context, preferred int, batch []byte, copie
 			return fmt.Errorf("%w (status %d)", ErrRefused, f.body[0])
 		default: // Unknown: fewer copies than asked; retry
 			unknown = true
-			last = fmt.Errorf("darkfiber: append outcome unknown (status %d, %d copies)", f.body[0], f.body[1])
+			last = fmt.Errorf("leader0: append outcome unknown (status %d, %d copies)", f.body[0], f.body[1])
 		}
 		if ctx.Err() != nil {
-			return fmt.Errorf("darkfiber: append outcome unknown after %d attempts: %w", attempt, last)
+			return fmt.Errorf("leader0: append outcome unknown after %d attempts: %w", attempt, last)
 		}
 		node = (node + 1) % n
 		if attempt%n == 0 {
@@ -737,7 +743,13 @@ func (cl *Client) resolve(ctx context.Context, stream, group string, s Start) (C
 	case startTime:
 		req.TimeMs = &s.timeMs
 	case startCommitted:
-		req = control{Op: "position", Group: group, Stream: stream}
+		switch w, err := cl.position(ctx, stream, group); {
+		case err != nil:
+			return nil, err
+		case w != nil:
+			return cursorFromWire(*w), nil
+		}
+		return cl.resolve(ctx, stream, group, *s.or)
 	}
 	_, r, err := cl.control(ctx, cl.preferred(stream), req)
 	switch {
@@ -745,10 +757,8 @@ func (cl *Client) resolve(ctx context.Context, stream, group string, s Start) (C
 		return nil, err
 	case r.Op == "cursor" && r.Cursor != nil:
 		return cursorFromWire(*r.Cursor), nil
-	case r.Op == "cursor" && s.kind == startCommitted:
-		return cl.resolve(ctx, stream, group, *s.or)
 	}
-	return nil, fmt.Errorf("darkfiber: unexpected %s response", r.Op)
+	return nil, fmt.Errorf("leader0: unexpected %s response", r.Op)
 }
 
 // Latest is a compacted stream's newest value of every key.
@@ -761,31 +771,51 @@ func (cl *Client) Latest(ctx context.Context, stream string) ([]Entry, error) {
 	its, _, err := cl.nodesOf(ctx, stream, start)
 	nodes := readers(its, err, len(cl.addrs), start)
 	need := len(nodes) - min(len(nodes), 2) + 1 // the producers' copies: two at most
-	body, _ := json.Marshal(control{Op: "latest", Stream: stream})
-	// the need nodes at once, and the next for each that fails
+	answers, err := cl.askQuorum(ctx, nodes, need, control{Op: "latest", Stream: stream}, "latest")
+	if err != nil {
+		return nil, err
+	}
+	as := make([]latestAnswer, len(answers))
+	for i, a := range answers {
+		as[i] = latestAnswer{a.r.entries(), a.r.Order, a.r.Floor}
+	}
+	return mergeLatest(as).entries, nil
+}
+
+// placed is a node's answer, with the node's place in the order asked.
+type placed struct {
+	at int
+	r  controlResp
+}
+
+// askQuorum asks the first need of nodes at once, and the next for each that fails or answers
+// other than op: the answers, once need have; with fewer, once every node was asked, those it
+// has and an error (Rust's Client::ask_quorum).
+func (cl *Client) askQuorum(ctx context.Context, nodes []int, need int, req control, op string) ([]placed, error) {
+	body, _ := json.Marshal(req)
 	type result struct {
-		a   latestAnswer
+		a   placed
 		err error
 	}
 	results := make(chan result, len(nodes))
-	ask := func(node int) {
-		f, err := cl.call(ctx, node, kindControl, body)
+	ask := func(at int) {
+		f, err := cl.call(ctx, nodes[at], kindControl, body)
 		var r controlResp
 		switch {
 		case err != nil:
 		case f.kind != kindControlResp:
-			err = fmt.Errorf("darkfiber: unexpected frame kind %d", f.kind)
-		case json.Unmarshal(f.body, &r) != nil || r.Op != "latest":
-			err = fmt.Errorf("darkfiber: unexpected answer to latest: %.100s", f.body)
+			err = fmt.Errorf("leader0: unexpected frame kind %d", f.kind)
+		case json.Unmarshal(f.body, &r) != nil || r.Op != op:
+			err = fmt.Errorf("leader0: unexpected answer to %s: %.100s", req.Op, f.body)
 		}
-		results <- result{latestAnswer{r.entries(), r.Order, r.Floor}, err}
+		results <- result{placed{at, r}, err}
 	}
 	next, asking := 0, 0
 	for ; next < min(need, len(nodes)); next++ {
 		asking++
-		go ask(nodes[next])
+		go ask(next)
 	}
-	var answers []latestAnswer
+	var answers []placed
 	var last error
 	for asking > 0 {
 		r := <-results
@@ -796,15 +826,69 @@ func (cl *Client) Latest(ctx context.Context, stream string) ([]Entry, error) {
 			answers = append(answers, r.a)
 		}
 		if len(answers) == need {
-			return mergeLatest(answers).entries, nil
+			return answers, nil
 		}
 		if len(answers)+asking < need && next < len(nodes) {
 			asking++
-			go ask(nodes[next])
+			go ask(next)
 			next++
 		}
 	}
-	return nil, fmt.Errorf("darkfiber: %d of the %d nodes needed answered: %w", len(answers), need, last)
+	// (and the answers it has: a reader that can settle for fewer takes them)
+	return answers, fmt.Errorf("leader0: %d of the %d nodes needed answered: %w", len(answers), need, last)
+}
+
+// position is group's committed position on stream, read from as many of the client's nodes
+// as meet every two copies of a commit (n - 1 of n), the newest by newestPosition (the Resume
+// model in leader0's crates/models/src/consumers.rs, `quorum_read`; Rust's Client::position):
+// one node, down while a commit was acknowledged and not yet repaired, answers an older one, or
+// none. That holds when a commit is acknowledged on two nodes (target_copies 2 or more, in two
+// failure domains), and when that many answer: with fewer up, the newest of those that answer,
+// no worse than one node's (this client logs nothing: the SDK's doc and the spec say so).
+// Limitation: the nodes the client was given, not the cluster's list; given fewer, it reads
+// n - 1 of those.
+func (cl *Client) position(ctx context.Context, stream, group string) (*wireCursor, error) {
+	n, start := len(cl.addrs), cl.preferred(stream)
+	nodes := make([]int, n)
+	for i := range nodes {
+		nodes[i] = (start + i) % n
+	}
+	need := n - min(n, 2) + 1 // meets every two nodes a commit is acknowledged on (Node::majority)
+	req := control{Op: "position", Group: group, Stream: stream}
+	answers, err := cl.askQuorum(ctx, nodes, need, req, "cursor")
+	if len(answers) == 0 {
+		return nil, err
+	}
+	return newestPosition(answers), nil
+}
+
+// newestPosition is the newest of nodes' answers to a position (Rust's newest_position): by
+// the order its node keeps its record by when every answer that holds a position says it, of
+// equals the first asked's. An order says only that its node is of peer protocol 8, not that
+// its record is newer than one a node of 7 answers without it (a node just restarted into 8 is
+// the one behind): with such an answer among them, the first asked's is taken (the stream's
+// preferred node's, the one answer taken before). An answer of no position says nothing of
+// the others.
+func newestPosition(answers []placed) *wireCursor {
+	var held []placed
+	keyed := true
+	for _, a := range answers {
+		if a.r.Cursor != nil {
+			held = append(held, a)
+			keyed = keyed && len(a.r.Order) > 0
+		}
+	}
+	if len(held) == 0 {
+		return nil
+	}
+	sort.Slice(held, func(i, j int) bool { return held[i].at < held[j].at })
+	best := held[0]
+	for _, a := range held[1:] {
+		if keyed && best.r.Order[0].less(a.r.Order[0]) {
+			best = a
+		}
+	}
+	return best.r.Cursor
 }
 
 // nodesOf is the stream's nodes (Control::Nodes), as the first node that answers from `start`
@@ -822,7 +906,7 @@ func (cl *Client) nodesAndDedup(ctx context.Context, stream string, start int) (
 		return nil, 0, nil, err
 	}
 	if r.Op != "nodes" {
-		return nil, 0, nil, fmt.Errorf("darkfiber: unexpected %s response", r.Op)
+		return nil, 0, nil, fmt.Errorf("leader0: unexpected %s response", r.Op)
 	}
 	var its []int
 	for _, m := range r.Nodes {
@@ -837,7 +921,7 @@ func (cl *Client) nodesAndDedup(ctx context.Context, stream string, start int) (
 		}
 	}
 	if len(its) == 0 {
-		return nil, 0, nil, fmt.Errorf("darkfiber: no node of stream %q is one this client has", stream)
+		return nil, 0, nil, fmt.Errorf("leader0: no node of stream %q is one this client has", stream)
 	}
 	return its, len(r.Nodes), r.Dedup, nil
 }
@@ -879,7 +963,7 @@ func (cl *Client) ends(ctx context.Context, stream string) ([]ends, error) {
 			return nil, err
 		}
 		if f.kind != kindControlResp {
-			return nil, fmt.Errorf("darkfiber: a node's answer to ends is of frame kind %d", f.kind)
+			return nil, fmt.Errorf("leader0: a node's answer to ends is of frame kind %d", f.kind)
 		}
 		var r controlResp
 		if err := json.Unmarshal(f.body, &r); err != nil {
@@ -1116,19 +1200,24 @@ func (p *Producer) Flush(ctx context.Context) error {
 	for _, id := range ids {
 		p.flying[id] = true
 	}
-	// once: the stream's first node, and as many copies as its nodes say, two at most (not the
-	// one of a cluster of one, for a client given one node of many; nor more than a stream on
-	// one node takes)
+	// once: the stream's nodes, and as many copies as they say, two at most (not the one of a
+	// cluster of one, for a client given one node of many; nor more than a stream on one node
+	// takes). Without a dedup window, independent writer logs spread across all holders so one
+	// node does not take every origin append; with dedup, all writers stay on its[0].
 	if !p.asked {
 		p.home = p.cl.preferred(p.log.Stream)
-		if its, n, err := p.cl.nodesOf(ctx, p.log.Stream, p.home); err == nil {
-			p.home, p.copies = its[0], byte(min(n, 2))
+		if its, n, dedup, err := p.cl.nodesAndDedup(ctx, p.log.Stream, p.home); err == nil {
+			home := its[0]
+			if dedup == nil && len(its) > 1 {
+				home = its[xxh3.HashString(p.log.Stream+"\x00"+p.log.Writer)%uint64(len(its))]
+			}
+			p.home, p.copies = home, byte(min(n, 2))
 		}
 		p.asked = true
 	}
 	p.put(ctx, ids, b, p.log.Epoch)
 	p.nextSeq += uint64(len(p.events))
-	p.events, p.bytes = nil, 0
+	p.events, p.bytes = p.events[:0], 0 // (its room kept for the next batch)
 	return nil
 }
 
@@ -1474,7 +1563,7 @@ func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, err
 	if c.seen != nil && !c.rebuilt {
 		if !c.rebuild(ctx, nodes, maxBytes) {
 			c.nodes = nodes
-			return nil, 0, fmt.Errorf("darkfiber: a read of %s waits for a node that holds what its cursor is past, to read back its dedup window", c.stream)
+			return nil, 0, fmt.Errorf("leader0: a read of %s waits for a node that holds what its cursor is past, to read back its dedup window", c.stream)
 		}
 		c.rebuilt = true
 	}
@@ -1495,7 +1584,7 @@ func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, err
 		case err != nil:
 			last = err
 		case f.kind != kindBatches && f.kind != kindTimedBatches:
-			last = fmt.Errorf("darkfiber: unexpected frame kind %d", f.kind)
+			last = fmt.Errorf("leader0: unexpected frame kind %d", f.kind)
 		default:
 			var times []uint64
 			body := f.body
@@ -1526,7 +1615,7 @@ func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, err
 	if answered >= need {
 		return nil, 0, nil
 	}
-	return nil, 0, fmt.Errorf("darkfiber: a read of %s needs %d nodes, %d answered: %w", c.stream, need, answered, last)
+	return nil, 0, fmt.Errorf("leader0: a read of %s needs %d nodes, %d answered: %w", c.stream, need, answered, last)
 }
 
 // fold folds the cursor by what each of the stream's nodes says (fold): an error, and nothing
@@ -1633,7 +1722,7 @@ func (c *Consumer) take(body []byte, times []uint64) ([]Event, int, error) {
 	for len(body) >= 4 {
 		n := int(binary.LittleEndian.Uint32(body))
 		if len(body)-4 < n {
-			return nil, 0, errors.New("darkfiber: truncated batches")
+			return nil, 0, errors.New("leader0: truncated batches")
 		}
 		b, err := parseBatch(body[4 : 4+n])
 		if err != nil {
@@ -1821,14 +1910,14 @@ func (c *Consumer) Cursor() Cursor {
 // Commit stores the position as the group's (after the caller has made what it read durable).
 func (c *Consumer) Commit(ctx context.Context) error {
 	if c.group == "" {
-		return errors.New("darkfiber: a ConsumerAt has no group to commit to")
+		return errors.New("leader0: a ConsumerAt has no group to commit to")
 	}
 	_, r, err := c.cl.control(ctx, c.node, control{Op: "commit", Group: c.group, Stream: c.stream, Cursor: c.cursor.wire()})
 	if err != nil {
 		return err
 	}
 	if r.Op != "committed" {
-		return fmt.Errorf("darkfiber: unexpected %s response", r.Op)
+		return fmt.Errorf("leader0: unexpected %s response", r.Op)
 	}
 	return nil
 }
@@ -1863,7 +1952,7 @@ func (cl *Client) Follow(ctx context.Context, streams []string) (*Follow, error)
 		}
 		last = err
 	}
-	return nil, fmt.Errorf("darkfiber: no node took the feed: %w", last)
+	return nil, fmt.Errorf("leader0: no node took the feed: %w", last)
 }
 
 func (cl *Client) follow(ctx context.Context, i int, body []byte) (*Follow, error) {
@@ -1922,7 +2011,7 @@ func (f *Follow) Next(ctx context.Context) ([]Event, *Changed, error) {
 		f.mu.Unlock()
 		return nil, &ch, nil
 	}
-	return nil, nil, fmt.Errorf("darkfiber: feed ended: %s", fr.body)
+	return nil, nil, fmt.Errorf("leader0: feed ended: %s", fr.body)
 }
 
 // Members is the feed's set, as its answers so far say.

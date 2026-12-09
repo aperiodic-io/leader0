@@ -39,6 +39,15 @@ impl Store {
                 .is_some_and(|e| e.crc == crc)
     }
 
+    /// From `seq`, past the range of the log that went here and holds it (retention, or an
+    /// owner's word of its source's, `gone_below`): `seq` itself if it did not go. What `has`
+    /// vouches for without a batch.
+    pub fn past_gone(&self, log: &LogId, seq: u64) -> u64 {
+        let mut g = self.inner.lock();
+        self.wake_log(&mut g, log, false);
+        g.past_gone(log, seq)
+    }
+
     /// The batch at `lsn`. None: the log has dropped it since its index was read (retention,
     /// a trim confirmed meanwhile), and a read passes over it; `Err`: its record does not read
     /// (a disk read error, damage), and a read stops at it (the CursorFeed model in crates/models/src/livefeed.rs,
@@ -52,7 +61,7 @@ impl Store {
         // (none: gone since; a record that does not read, or no batch: damage)
         let r = self.reader.read(lsn).map_err(|e| damaged(e.to_string()))?;
         // (with when it was accepted, its record's: a batch sent on from here carries it)
-        let batch = |r: darkfiber_storage::Record| {
+        let batch = |r: leader0_storage::Record| {
             let mut b = Batch::parse(r.payload)?;
             b.accept_ms = Some(r.meta.accept_ms);
             Ok::<_, anyhow::Error>(b)
@@ -61,7 +70,7 @@ impl Store {
     }
 
     /// Raw batch bytes for `lsns`, in order, without server-side `Batch::parse` (every disk read
-    /// is still validated by `darkfiber_storage`'s per-record CRC-32C). Same `Ok(None)` vs `Err`
+    /// is still validated by `leader0_storage`'s per-record CRC-32C). Same `Ok(None)` vs `Err`
     /// contract as `read_batch`.
     pub(super) fn read_raw_many(&self, lsns: &[Lsn]) -> Vec<Result<Option<bytes::Bytes>, String>> {
         self.reader
@@ -94,7 +103,7 @@ impl Store {
     }
 
     /// Raw batch bytes for `id` without `Batch::parse`, keeping `try_get`'s `Ok(None)` vs `Err`
-    /// contract (per-record CRC-32C still validated by `darkfiber_storage`).
+    /// contract (per-record CRC-32C still validated by `leader0_storage`).
     pub fn try_get_raw(&self, id: &BatchId) -> Result<Option<bytes::Bytes>, String> {
         let mut g = self.inner.lock();
         self.wake_log(&mut g, &id.log, true);
@@ -154,7 +163,7 @@ impl Store {
     }
 
     /// Like `tail`, returning `(LogId, first_seq, end_seq, raw_bytes)` without server-side
-    /// `Batch::parse` (every disk read is still validated by `darkfiber_storage`'s per-record
+    /// `Batch::parse` (every disk read is still validated by `leader0_storage`'s per-record
     /// CRC-32C) and stopping at any batch that does not read (`TailWatch`, `StopAtDamage`).
     pub fn tail_raw(
         &self,
@@ -227,7 +236,7 @@ impl Store {
         let read = match &own {
             Some((lsns, _)) => (lsns.iter())
                 .map(|&lsn| self.reader.entries(lsn, 1))
-                .collect::<darkfiber_storage::Result<Vec<_>>>()
+                .collect::<leader0_storage::Result<Vec<_>>>()
                 .map(|v| v.concat()),
             None => self.reader.entries(at, n),
         };

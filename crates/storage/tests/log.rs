@@ -3,8 +3,8 @@
 // (it runs on the real clock: the seam is the crate's own code)
 #![allow(clippy::disallowed_methods)]
 
-use darkfiber_storage::record::{self, Meta};
-use darkfiber_storage::{Config, Error, Log};
+use leader0_storage::record::{self, Meta};
+use leader0_storage::{Config, Error, Log};
 use std::path::{Path, PathBuf};
 
 const KB: u64 = 1024;
@@ -1742,7 +1742,7 @@ fn unsynced_bytes_stay_bounded_while_a_flush_is_out() {
     let c = deferred(d.path(), 1 << 20, 4 * KB);
     assert_eq!(
         Log::unsynced_bound(&c),
-        8 * KB + darkfiber_storage::log::MAX_GROUP as u64
+        8 * KB + leader0_storage::log::MAX_GROUP as u64
     );
     let mut log = Log::open(c).unwrap();
     fill(&mut log, 0, 5, 1, 1000); // past flush_bytes: the flush is due, the append does not sync
@@ -2446,7 +2446,7 @@ fn under_write_caching_damage_before_more_than_the_unsynced_bound_still_fails_cl
         early = log.reader().entries(1, 1).unwrap()[0].offset;
         // past MAX_GROUP + flush_bytes of synced groups after the damage
         let big = (record::MAX_RECORD - 4096) as u64;
-        let n = (darkfiber_storage::log::MAX_GROUP as u64 + 64 * KB) / big + 2;
+        let n = (leader0_storage::log::MAX_GROUP as u64 + 64 * KB) / big + 2;
         for i in 0..n {
             let m = meta(4 + i);
             log.append(&[(m, &vec![7u8; big as usize][..])]).unwrap();
@@ -2699,7 +2699,7 @@ mod model {
             "the active segment has no index"
         );
         let active: usize = (m.recs[at.max(m.first) as usize..].iter())
-            .map(|(meta, p)| darkfiber_storage::record::encoded_len(meta.key.len(), p.len()))
+            .map(|(meta, p)| leader0_storage::record::encoded_len(meta.key.len(), p.len()))
             .sum();
         prop_assert_eq!(
             log.active_bytes(),
@@ -3386,7 +3386,7 @@ mod props_lock {
         ONE.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn refused(r: darkfiber_storage::Result<Log>) -> bool {
+    fn refused(r: leader0_storage::Result<Log>) -> bool {
         matches!(r, Err(Error::Locked(_)))
     }
 
@@ -3435,7 +3435,7 @@ mod props_lock {
     }
 
     /// Where `child_opens_the_log_named_in_its_environment` finds its directory.
-    const CHILD: &str = "DARKFIBER_STORAGE_LOCK_CHILD";
+    const CHILD: &str = "LEADER0_STORAGE_LOCK_CHILD";
 
     /// Run as a child of the test below (this binary again, with `CHILD` set; otherwise it
     /// does nothing): opens the directory and appends LSN 2, exiting 0; 3 if the open is

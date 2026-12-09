@@ -1,18 +1,19 @@
 [package]
-name = "darkfiber-client"
+name = "leader0-client"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Rust SDK for Darkfiber: producers with dedup keys, readers with cursors valid on every node"
+description = "Rust SDK for Leader0: producers with dedup keys, readers with cursors valid on every node"
 repository.workspace = true
 rust-version = "1.90"
 readme = "README.md"
-documentation = "https://docs.rs/darkfiber-client"
+documentation = "https://docs.rs/leader0-client"
 keywords = ["streaming", "broker", "log", "dedup", "sdk"]
 categories = ["network-programming", "asynchronous", "database"]
 
 [dependencies]
-darkfiber-wire = { path = "../../crates/wire", version = "0.1.0", default-features = false }
+leader0-wire = { path = "../../crates/wire", version = "0.1.0", default-features = false }
+tracing = "0.1"
 anyhow = "1"
 bytes = "1"
 serde_json = "1"
@@ -21,11 +22,11 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [features]
 default = []
-# A Darkfiber cluster in Docker for tests (`testkit`): the published node image, nodes stopped and
+# A Leader0 cluster in Docker for tests (`testkit`): the published node image, nodes stopped and
 # started at will.
 testkit = []
 # The low-level wire client under the SDK (`Client::mesh`, `Client::tail`, `Owner::takeover` at
-# an epoch of the caller's): darkfiber-wire's API and its errors, outside this crate's.
+# an epoch of the caller's): leader0-wire's API and its errors, outside this crate's.
 wire = []
 
 [dev-dependencies]

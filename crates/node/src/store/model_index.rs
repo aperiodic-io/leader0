@@ -41,9 +41,9 @@ type Held = (usize, LogId, u64);
 
 fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
     let dir = tempfile::tempdir().unwrap();
-    let mut c = darkfiber_storage::Config::new(dir.path().join("log"));
+    let mut c = leader0_storage::Config::new(dir.path().join("log"));
     (c.segment_size, c.spares) = (4096 + 400, 0);
-    let mut log = darkfiber_storage::Log::open(c).unwrap();
+    let mut log = leader0_storage::Log::open(c).unwrap();
     let s = Store::load(log.reader()).unwrap();
     // the reference: the retained batches by LSN, every record the log still has, the
     // logs ever seen, and the LSNs never served again

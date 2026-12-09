@@ -1,4 +1,4 @@
-package darkfiber
+package leader0
 
 import (
 	"bytes"
@@ -16,7 +16,7 @@ import (
 	"github.com/zeebo/xxh3"
 )
 
-// golden is ../fixtures/wire.json, written by darkfiber's crates/cluster/tests/go_fixtures.rs from the Rust
+// golden is ../fixtures/wire.json, written by leader0's crates/cluster/tests/go_fixtures.rs from the Rust
 // encoders: the Go client must produce and accept exactly these bytes.
 type golden struct {
 	PCB2         string            `json:"pcb2"`
@@ -262,9 +262,9 @@ func TestOddZstdBlocksAreRefusedAsRustRefusesThem(t *testing.T) {
 }
 
 // The Go producer's PCZ5 batches (klauspost's zstd, not libzstd) as ../fixtures/go_zstd.json
-// holds them, which darkfiber's go_fixtures.rs reads back with the Rust readers the nodes run:
+// holds them, which leader0's go_fixtures.rs reads back with the Rust readers the nodes run:
 // a batch of payloads, and one of an empty payload (a frame of nothing). Regenerate it with
-// DARKFIBER_WRITE_FIXTURES=1 go test -run TestGoZstdBatchesForRust.
+// LEADER0_WRITE_FIXTURES=1 go test -run TestGoZstdBatchesForRust.
 func TestGoZstdBatchesForRust(t *testing.T) {
 	enc := func(evs []pending) string {
 		b, err := encodeBatch(fixtureLog, 0, evs, Zstd)
@@ -280,7 +280,7 @@ func TestGoZstdBatchesForRust(t *testing.T) {
 		"matches": enc(matchEvents()),
 		"empty":   enc([]pending{{time: 1}}),
 	}, "", "  ")
-	if os.Getenv("DARKFIBER_WRITE_FIXTURES") != "" {
+	if os.Getenv("LEADER0_WRITE_FIXTURES") != "" {
 		if err := os.WriteFile("../fixtures/go_zstd.json", append(want, '\n'), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -359,6 +359,9 @@ func TestFramesAndControlJSONMatchRust(t *testing.T) {
 	var r controlResp
 	if err := json.Unmarshal([]byte(g.Responses["cursor"]), &r); err != nil || r.Op != "cursor" || r.Cursor == nil || len(*r.Cursor) != 2 || (*r.Cursor)[0] != cur[0] {
 		t.Errorf("cursor: %+v %v", r, err)
+	}
+	if o := r.Order; len(o) != 1 || o[0] != (latestOrder{9, "w", 1, 2}) {
+		t.Errorf("cursor's order: %+v", o)
 	}
 	r = controlResp{}
 	if err := json.Unmarshal([]byte(g.Responses["no_cursor"]), &r); err != nil || r.Cursor != nil {
@@ -500,7 +503,7 @@ func TestABatchOfFormat2StillReads(t *testing.T) {
 }
 
 // TestBatchCorpusReads reads every batch format of the golden corpus (../fixtures/batch.json,
-// darkfiber's crates/wire/tests/fixtures.rs pins it) as the nodes read it: an old format's batch
+// leader0's crates/wire/tests/fixtures.rs pins it) as the nodes read it: an old format's batch
 // from a node's log reads here as it always did.
 func TestBatchCorpusReads(t *testing.T) {
 	b, err := os.ReadFile("../fixtures/batch.json")

@@ -4,7 +4,7 @@
 
 // (README.md, Build, test, run: fallocate, /proc and /sys, and durability tested on Linux alone)
 #[cfg(not(target_os = "linux"))]
-compile_error!("the darkfiber node runs on Linux only (README.md); the client SDKs build anywhere");
+compile_error!("the leader0 node runs on Linux only (README.md); the client SDKs build anywhere");
 pub mod clock;
 pub mod log;
 pub mod record;

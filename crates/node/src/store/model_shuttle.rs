@@ -30,11 +30,11 @@ fn owner() -> LogId {
 }
 
 /// An owner log's four batches, logged once: each run loads a store of them afresh.
-fn logged() -> (tempfile::TempDir, darkfiber_storage::Log) {
+fn logged() -> (tempfile::TempDir, leader0_storage::Log) {
     let dir = tempfile::tempdir().unwrap();
-    let mut c = darkfiber_storage::Config::new(dir.path());
+    let mut c = leader0_storage::Config::new(dir.path());
     c.spares = 0;
-    let mut log = darkfiber_storage::Log::open(c).unwrap();
+    let mut log = leader0_storage::Log::open(c).unwrap();
     for seq in 0..4 {
         let b = Batch::encode(&owner(), seq, &[(1, b"e")]).unwrap();
         let m = Meta {
