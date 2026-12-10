@@ -164,6 +164,15 @@ pub struct NodeConfig {
     /// ones leave RAM before their idle time.
     #[serde(default = "hot_streams_bytes")]
     pub hot_streams_bytes: u64,
+    /// The most writer logs one stream may hold that a client's append opens on this node
+    /// (`LocalNode::logs_full`, docs/MEMORY.md finding 8): an append that would open one more is
+    /// refused (`Rejected`), before any side effect. A log the stream holds, a retry of a batch
+    /// stored, a peer's copy and repair are never refused, so nothing acknowledged is dropped,
+    /// and a log that holds nothing any more leaves the count. A stream in RAM is whole or not
+    /// at all, so this bounds what one stream costs. Limitation: the count is this node's; copies
+    /// of logs other nodes accepted are not refused, so a node may hold up to the cap from each.
+    #[serde(default = "max_writer_logs_per_stream")]
+    pub max_writer_logs_per_stream: u64,
     /// The node keeps the control plane with its peers (`consensus`, `control`): tenants and
     /// their keys are the cluster's own state, and a tenant's key is a token here. Every node
     /// of a cluster has it or none does.
@@ -210,7 +219,8 @@ pub struct NodeConfig {
     #[serde(default = "recovery_progress_ms")]
     pub recovery_progress_ms: u64,
     /// Bytes of requests held in memory while they are served (appends above all), for clients;
-    /// peers' replication has as much again. Past it a connection is not read until there is
+    /// peers' replication has as much again, and an Enterprise node's copies that go on after
+    /// their append's ack as much again (`Node::tail`). Past it a connection is not read until there is
     /// room, so its sender waits (docs/MEMORY.md).
     #[serde(default = "inflight_bytes")]
     pub inflight_bytes: usize,
@@ -380,7 +390,7 @@ impl NodeConfig {
             .map_or(0, |_| self.dedup_max_total_entries as u64 * DEDUP_ID_BYTES);
         let parts = [
             self.tail_cache_bytes as u64,
-            2 * self.inflight_bytes as u64,
+            3 * self.inflight_bytes as u64,
             self.hot_streams_bytes,
             self.summary_cache_bytes,
             dedup,
@@ -389,8 +399,8 @@ impl NodeConfig {
         let sum: u64 = parts.iter().sum();
         let [tail, flight, hot, summaries, ids, reserve] = parts.map(|b| b >> 20);
         let said = format!(
-            "memory plan: limit {} MiB; tail cache {tail}, requests in flight {flight} (clients \
-             and peers), streams in RAM {hot}, summaries {summaries}, dedup ids {ids}, write gate \
+            "memory plan: limit {} MiB; tail cache {tail}, requests in flight {flight} (clients, \
+             peers, copies after an ack), streams in RAM {hot}, summaries {summaries}, dedup ids {ids}, write gate \
              reserve {reserve}: {} MiB in all",
             limit >> 20,
             sum >> 20,
@@ -427,6 +437,7 @@ impl NodeConfig {
             streams: HashMap::new(),
             dormant_after_ms: dormant_after_ms(),
             hot_streams_bytes: hot_streams_bytes(),
+            max_writer_logs_per_stream: max_writer_logs_per_stream(),
             control: false,
             audit: false,
             replace_after_ms: None,
@@ -871,6 +882,10 @@ fn dormant_after_ms() -> u64 {
 
 fn hot_streams_bytes() -> u64 {
     256 << 20
+}
+
+fn max_writer_logs_per_stream() -> u64 {
+    1_000_000
 }
 
 fn summary_cache_bytes() -> u64 {

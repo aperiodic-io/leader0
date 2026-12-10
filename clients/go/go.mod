@@ -1,4 +1,4 @@
-module github.com/aperiodic-io/leader0-core/clients/go
+module github.com/aperiodic-io/leader0/clients/go
 
 go 1.25
 

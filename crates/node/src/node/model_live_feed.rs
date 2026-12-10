@@ -63,6 +63,19 @@ async fn recv_confirm(rx: &mut mpsc::Receiver<Frame>) {
     assert!(f.body.is_empty(), "confirm frame must be empty");
 }
 
+/// Waits until a feed has parked more often than `since` (`feed_idles`): caught up, its reads
+/// done, and on the direct-multicast ring.
+async fn parked(node: &LocalNode, since: u64) {
+    let deadline = crate::clock::tokio_now() + Duration::from_secs(30);
+    while node.feed_idles.load(Ordering::Relaxed) <= since {
+        assert!(
+            crate::clock::tokio_now() < deadline,
+            "the feed never parked"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 async fn recv_batch(rx: &mut mpsc::Receiver<Frame>) -> Batch {
     let f = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
@@ -270,6 +283,9 @@ impl ext::Ext for ToggleExt {
     fn passes_on(&self, _: Ident, _: &str) -> bool {
         false
     }
+    fn peer_holds(&self, _: u32, _: &str) -> bool {
+        true
+    }
     fn forward(
         self: Arc<Self>,
         _: String,
@@ -366,6 +382,9 @@ async fn direct_multicast_enforces_holds_and_key_revocation() {
     let (tx1, mut rx1) = mpsc::channel(16);
     let f1 = tokio::spawn(node.clone().push_loop(sub_frame("s", vec![], 1), key, tx1));
     recv_confirm(&mut rx1).await;
+    // (parked, past its first read: a batch that lands before it reads goes out with that read,
+    // read before the key was refused, `feed_goes_on`; CI: a Push, not the Error)
+    parked(&node, 0).await;
 
     ext.allowed.store(false, Ordering::Release);
     let b0 = Batch::parse(make_batch("s", "w1", 1, 0, b"a")).unwrap();
@@ -379,6 +398,8 @@ async fn direct_multicast_enforces_holds_and_key_revocation() {
 
     // 2. Stream no longer held while parked on direct multicast.
     ext.allowed.store(true, Ordering::Release);
+    // (counted before it opens: it can park on its own before the test reads b0)
+    let idles = node.feed_idles.load(Ordering::Relaxed);
     let (tx2, mut rx2) = mpsc::channel(16);
     let f2 = tokio::spawn(
         node.clone()
@@ -387,6 +408,7 @@ async fn direct_multicast_enforces_holds_and_key_revocation() {
     recv_confirm(&mut rx2).await;
     // Drain b0 so feed is caught up and parked in direct-multicast loop.
     assert_eq!(recv_batch(&mut rx2).await.id.first_seq, 0);
+    parked(&node, idles).await;
 
     ext.held.store(false, Ordering::Release);
     let b1 = Batch::parse(make_batch("s", "w1", 1, 1, b"b")).unwrap();
@@ -526,4 +548,51 @@ async fn a_slow_feed_sends_a_batch_replaced_since_its_multicast_as_replaced() {
     assert_eq!(node.per_stream.lock()["*"].read_bytes, sent);
     drop(rx);
     let _ = feed.await;
+}
+
+/// Why (an earlier change with an earlier change, the LivePush model's `CapEach`): a caught-up feed takes a writer log's
+/// next batch from the ring when it starts where the feed is, but a batch contested since
+/// (`contest`, which wakes nothing) caps its log for readers: what follows it is read by no
+/// one until it is settled. Without `owner_end`'s check on a batch from the ring, the feed
+/// pushed batch 2 past the contested batch 1 (which it had before the conflict was known: the
+/// one-round-trip window).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caught_up_feed_holds_a_batch_past_a_contested_one_until_it_is_settled() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = NodeConfig::single(0, "a", dir.path().to_path_buf(), "tok".into());
+    cfg.segment_size = 1 << 20;
+    let node = LocalNode::open_with(cfg, Arc::default(), true)
+        .await
+        .unwrap();
+    let (tx, mut rx) = mpsc::channel(64);
+    let feed = tokio::spawn(
+        node.clone()
+            .push_loop(sub_frame("s", vec![], 1), Ident::Client, tx),
+    );
+    recv_confirm(&mut rx).await;
+    let mut batches = vec![];
+    for seq in 0..3 {
+        batches.push(make_batch("s", "w1", 1, seq, b"payload"));
+    }
+    for (seq, b) in batches[..2].iter().enumerate() {
+        assert_eq!(node.append(1, b.clone()).await.status, AckStatus::Ok);
+        assert_eq!(recv_batch(&mut rx).await.id.first_seq, seq as u64);
+    }
+    let contested = Batch::parse(batches[1].clone()).unwrap();
+    node.contest(&contested);
+    assert_eq!(
+        node.append(1, batches[2].clone()).await.status,
+        AckStatus::Ok
+    );
+    let early = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+    assert!(
+        early.is_err(),
+        "pushed past the contested batch: {:?}",
+        early.map(|f| f.map(|f| Batch::parse(f.body).map(|b| b.id.first_seq)))
+    );
+    node.settle(&contested.id);
+    assert_eq!(recv_batch(&mut rx).await.id.first_seq, 2);
+    let again = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+    assert!(again.is_err(), "pushed twice");
+    feed.abort();
 }

@@ -19,7 +19,7 @@ edition = "2024"
 license = "Apache-2.0"
 version = "0.1.0"
 # (the public core's, which publishes the SDKs too: each brand's export renames it)
-repository = "https://github.com/aperiodic-io/leader0-core"
+repository = "https://github.com/aperiodic-io/leader0"
 # the toolchain's (rust-toolchain.toml), the only one these crates are built with; leader0-wire and
 # leader0-client say the older one CI also builds them with
 rust-version = "1.97"

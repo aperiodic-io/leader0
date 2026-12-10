@@ -1,7 +1,7 @@
 # leader0-client
 
 **Fast, durable event streaming with no leader to fail over.** These are the official clients for
-[Leader0](https://github.com/aperiodic-io/leader0-core), a leaderless event broker. Send events, read
+[Leader0](https://github.com/aperiodic-io/leader0), a leaderless event broker. Send events, read
 them back from any node, and pick up where you left off after a crash.
 
 > This repository is mirrored from Leader0's `clients/` folder. Please open issues here.
@@ -41,7 +41,7 @@ Add the crate (pin a commit of this repository):
 
 ```toml
 [dependencies]
-leader0-client = { git = "https://github.com/aperiodic-io/leader0-core", rev = "<commit>" }
+leader0-client = { git = "https://github.com/aperiodic-io/leader0", rev = "<commit>" }
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -127,7 +127,7 @@ Turn on the `testkit` feature to start a real Leader0 cluster in Docker from you
 
 ```toml
 [dev-dependencies]
-leader0-client = { git = "https://github.com/aperiodic-io/leader0-core", rev = "<commit>", features = ["testkit"] }
+leader0-client = { git = "https://github.com/aperiodic-io/leader0", rev = "<commit>", features = ["testkit"] }
 ```
 
 ```rust
@@ -154,15 +154,15 @@ Linux host.
 
 ## Go quickstart
 
-The Go module is published from [aperiodic-io/leader0-core](https://github.com/aperiodic-io/leader0-core)
+The Go module is published from [aperiodic-io/leader0](https://github.com/aperiodic-io/leader0)
 (its `clients/go` folder; a release is a tag `clients/go/vX.Y.Z`):
 
 ```sh
-go get github.com/aperiodic-io/leader0-core/clients/go
+go get github.com/aperiodic-io/leader0/clients/go
 ```
 
 ```go
-import leader0 "github.com/aperiodic-io/leader0-core/clients/go"
+import leader0 "github.com/aperiodic-io/leader0/clients/go"
 
 cl, err := leader0.Connect([]string{"tcp://node-0:7000", "tcp://node-1:7000"}, "my-token")
 

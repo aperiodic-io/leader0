@@ -1,20 +1,20 @@
 # Leader0 Go client
 
-The Go client for [Leader0](https://github.com/aperiodic-io/leader0-core): it speaks the nodes' native
+The Go client for [Leader0](https://github.com/aperiodic-io/leader0): it speaks the nodes' native
 protocol, to every node of one cluster. It is published from that repository's `clients/go`, which
 takes no pull requests: please open issues there.
 
 ```sh
-go get github.com/aperiodic-io/leader0-core/clients/go
+go get github.com/aperiodic-io/leader0/clients/go
 ```
 
 A release of the module is a tag of that repository named for its directory:
-`clients/go/vX.Y.Z` (`go get github.com/aperiodic-io/leader0-core/clients/go@vX.Y.Z`).
+`clients/go/vX.Y.Z` (`go get github.com/aperiodic-io/leader0/clients/go@vX.Y.Z`).
 
 ## Usage
 
 ```go
-import leader0 "github.com/aperiodic-io/leader0-core/clients/go"
+import leader0 "github.com/aperiodic-io/leader0/clients/go"
 
 cl, err := leader0.Connect([]string{"tcp://node-0:7000", "tcp://node-1:7000"}, "my-token")
 defer cl.Close()

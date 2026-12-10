@@ -15,6 +15,7 @@ pub mod dedup;
 pub mod export;
 pub mod gate;
 pub mod keys;
+pub mod manifest;
 pub mod metrics;
 pub mod node;
 pub mod obj;
