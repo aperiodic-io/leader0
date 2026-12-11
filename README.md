@@ -12,7 +12,7 @@ the Rust and Go SDKs. Multi-tenancy (tenants, keys, quotas, usage) is the Enterp
 | Path | What |
 |---|---|
 | `crates/storage` | The segment log: group commit, indexes, recovery, retention |
-| `crates/node` | The node: streams, dedup, packs, and the one-node binary (`leader0-node-community`) |
+| `crates/node` | The node: streams, dedup, and the one-node binary (`leader0-node-community`) |
 | `crates/cluster` | The clustered node (`leader0-node`): replication, repair, placement, moves and the control plane. For a cluster run this binary |
 | `crates/wire` | The wire protocol, framing and transport |
 | `clients/` | The Rust and Go SDKs ([clients/rust/README.md](clients/rust/README.md)) |

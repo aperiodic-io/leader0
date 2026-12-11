@@ -86,6 +86,15 @@ lz4_flex = { version = "0.13", default-features = false, features = ["std"] }
 zstd = { version = "0.14.4", default-features = false }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
+# Feature files under tests/acceptance/features driven against real leader0-node processes.
+# Not a default test target (minutes, and its runner has no `--list` for nextest):
+# run it with `cargo test -p leader0-cluster --test acceptance`.
+[[test]]
+name = "acceptance"
+path = "tests/acceptance/main.rs"
+harness = false
+test = false
+
 [[bench]]
 name = "gate"
 harness = false

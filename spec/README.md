@@ -54,6 +54,7 @@ the clients, the Kani proofs in `crates/storage` and `crates/node`, and the fuzz
 | Cold reads coalesced, and the object store's two lanes (audit §7.1): concurrent reads of one chunk in one lane make one ranged GET (`obj::Inflight`, `Uploader::get_cold`: keyed by the lane too, so a cursor's read never waits in the export's); a cursor's cold reads take `obj::FOREGROUND`'s room, every other call (a pass, compaction, the archive, the export) `obj::BACKGROUND`'s, the wait for room within the call's deadline (`obj::bounded`) | proptest (model-based), unit | `obj::model_inflight`: callers ask for keys, fetches answer with a value or an error, callers are woken or give up, in any order, against a reference: a key has one fetch while a caller waits for it and none otherwise, the fetches made are the reference's, a caller woken has its own fetch's answer (an error alike) or none yet, a fetch every caller gave up on is dropped. Each of its rules turned off fails it (the drop when all give up, the end of a fetch once its answer is taken). At the uploader, two cursors' cold reads of one chunk make one GET and both get it, and they go while every background permit is held, a pass and an export's read of the same chunk waiting meanwhile; a call that finds no room fails at its deadline (`obj::props::a_call_that_finds_no_room_fails_at_its_deadline`). Not verified: the lanes' sizes (64 and 32, fixed: no bench of an S3 store); sequential readahead is not built: no cold-replay bench exists to show it gains | `obj::model_inflight`, `obj::props`, `tier::props_tier::cold_reads_of_one_chunk_make_one_get_and_go_while_background_calls_wait` |
 | RPC frame reader | proptest, libFuzzer | Any byte stream, cut into any reads | `rpc::props`, `fuzz` (`frame`) |
 | A frame's room in the budget before its body (finding 3): a node's and a gateway's connections read a frame's length, take room for it in the shared budget (`Meter`, `inflight_bytes`), then read its body within `deadline(BODY_WAIT, len)`; a body past a read's 64 KiB holds half the budget's room too while it is on its way | model tests at the code, acceptance | A frame waits for room before a byte of its body is reserved (its connection's buffer stays at a read's size); a body that trickles past its deadline fails the read and frees its room; stalled bodies hold half the budget at most and a small frame finds room in the rest; `features/memory.feature` (`@stress`): 200 connections that said hello each 15 MiB into a 16 MiB frame, the node in 256 MiB, peaks at 55 MiB and answers (main's node does not take the connections). Not verified: fairness between tenants inside the budget (one tenant's stalled bodies hold half of it for a deadline; per-tenant shares are not built: accepted risk) | `rpc::props::model_admitted_*` |
+| A relayed feed within its client's room (docs/MEMORY.md, the relayed feed's row): a node that carries a feed of a stream it does not hold reads each frame of it off its link to the stream's node only once the frame has room in the client connection's `CONN_OUT_BYTES` (`RpcClient::feed_admitted`), and the feeds of one client connection share one link to a node (`relay_link`), which gives them one connection's room there, not one each | model tests at the code, acceptance | An admitted feed holds no more than its meter however far its reader lags, and every frame comes whole and in order, giving its room back; a client connection's feeds through a node take one link, held by its feeds, gone with them. Before: 256 feeds of one connection that read nothing killed the stream's node at 384 MiB, and with a link of their own, without the meter, the relaying node (`features/memory.feature`, failed first). Not verified: a feed of several streams (`relay_many`) still dials a pipe a feed, a connection's room each at the members' nodes (docs/MEMORY.md); a relayed feed this node ends for a refused key goes on at its node until its client's connection closes (`Limitation:` at `relay_link`) | `rpc::props::model_an_admitted_feed_holds_no_more_than_its_meter`, `node::props_relay::model_a_client_connection_s_relayed_feeds_share_one_link_to_a_node`, `features/memory.feature` (`@memory @enterprise`) |
 | Three real nodes and a client under network faults, crashes and restarts from a two-layer disk: appends with retries, tenants created on the control plane, repair, what every node serves after it; a seed replays | Deterministic simulation (turmoil, its `unstable-fs`), `leader0_cluster::history::check` | The bugs between nodes are interleavings of messages, timeouts and crashes; one seed fixes them all, so a failure replays | `private:crates/cluster/tests/sim.rs`, `crates/storage/tests/sim_disk.rs` (below) |
 | The real threads of the WAL's hand-off (callers, the gate, the WAL thread's groups, rolls and retention) and of the storage tail cache (the appender's publish, readers, a clear) | shuttle (random and PCT schedules) | The code `WalGate` and the log's publish order abstract: N appenders pipelining, retention and a reader on the real log; a thousand schedules a scheduler on a PR, twenty thousand nightly | `wal::model_shuttle`, `log::model_shuttle` |
 | The segment log's read APIs through appends, rolls, retention, lost index files and reopens | proptest, model-based | The code against a list of records, after every step | `model` in `crates/storage/tests/log.rs` |
@@ -65,7 +66,7 @@ the clients, the Kani proofs in `crates/storage` and `crates/node`, and the fuzz
 | Summaries and the checkpoint on disk | proptest | Round trips, every damage refused, any bytes, a number in one LEB128 form only, a commit read back after a reopen | `summary::props` |
 | Repair following a peer's log (`Control::Inventory`) through peer crashes that lose an unsynced tail and reuse its LSNs, follower crashes and lost disks, and the list of nodes changing under it | `leader0-models`, proptest | A cursor into another node's log is only as good as that log's history, and as the lists it was reached under | `Inventory` (`private:crates/models/src/mesh_a.rs`), `store::props_rejoin`, `props_move`, `store::props_inventory` (a page: a run of records from the cursor, at most so many records and logs) |
 | The WAL: group commit, ack order, a failed fsync | proptest, model-based | Grouping and the fsync rule at the code | `wal::model` |
-| A failed write of the node's database (`streams.redb`: the checkpoint, the owned streams' copies, the placement, `REMOTE`) is fatal, as the log's fsync is | unit, acceptance | A commit whose fsync fails (a redb backend that fails `sync_data`, the real commit path) sets the log's fatal flag: the node acknowledges nothing after and its `until_fault` exits 70 (`node::props_restart::a_failed_commit_of_the_streams_database_fences_the_node`, failed first: the checkpoint failed and the node went on). `features/diskfull.feature`: the shim fails only `streams.redb`'s fsyncs, the node exits 70 and restarts holding every batch it acknowledged. Nothing trusts a checkpoint whose commit failed: every caller of `checkpoint` returns before it drops a segment, trims or evicts, and `end_checkpoint` marks its streams changed again. Not modelled in `leader0-models` (no step of a protocol changes: a fault ends the node as the log's does). Not covered: the control plane's `state.redb` (`leader0-cluster`'s consensus), whose failed commit is the raft library's storage error | `node::props_restart`, `features/diskfull.feature` |
+| A failed write of the node's database (`streams.redb`: the checkpoint, the owned streams' copies, the placement, `REMOTE`, the compacted streams' snapshots) is fatal, as the log's fsync is | unit, acceptance | A commit whose fsync fails (a redb backend that fails `sync_data`, the real commit path) sets the log's fatal flag: the node acknowledges nothing after and its `until_fault` exits 70 (`node::props_restart::a_failed_commit_of_the_streams_database_fences_the_node`, failed first: the checkpoint failed and the node went on). `features/diskfull.feature`: the shim fails only `streams.redb`'s fsyncs, the node exits 70 and restarts holding every batch it acknowledged. Nothing trusts a checkpoint whose commit failed: every caller of `checkpoint` returns before it drops a segment, trims or evicts, and `end_checkpoint` marks its streams changed again. Not modelled in `leader0-models` (no step of a protocol changes: a fault ends the node as the log's does). The control plane's `state.redb` is not fenced: its failed commit is the raft library's storage error, which stops this node's part of the control plane for good (the core is opened once, at `Node::listen`, and kept in a `OnceLock`: nothing opens it again in the process, so nothing retries after the failed fsync) while the node serves its streams on; `leader0_control_stopped` is 1 and `/health` answers 503 (`node::tests::props_control_stopped`, failed first: no such gauge; `features/control.feature`: the shim fails node 2's `state.redb` fsyncs, its part stops, it says so and serves on, and a restart takes its part again) | `node::props_restart`, `features/diskfull.feature` |
 | A tenant's appends at a node's log (`Fair`, byte-fair turns of `QUANTUM`): a tenant with more queued than a group holds waits for its own backlog, and the tenant beside it does not | proptest model-based, unit, acceptance | `wal::model_fair`: every item out once, a tenant's in its order, groups that fit and are full, two tenants with a backlog within a quantum and a batch of each other; `wal::model::a_tenant_s_batch_is_not_logged_behind_another_tenant_s_backlog` (and `_and_a_step`) at the writer. `features/single-node.feature` (`@fair`): 160 writers of 100 KiB under one tenant (16 MiB queued, more than a group holds), each on a connection of its own, beside one writer of 500 bytes under another; while the small writer waits for an acknowledgement (its median), fewer of the many's appends are acknowledged than they are writers: it is not behind their backlog. Counted, not timed, and on a disk (`@disk`, CI's on-disk step): on two cores shared with four busy loops, 12 runs each, 20 to 30 with the turns on, 254 to 2,730 with them off (`QUANTUM` = 2^40); a ratio of waits there, 0.11 to 0.18 against 1.4 to 17. On a tmpfs a runner short of CPU is bound by its intake, where no tenant has turns: there a ratio of waits came to 0.56 with the turns on (CI: 0.55 and 0.78), and the count to 93 against 119 with them off. Over one shared connection the many's waits were that connection's queue, and the check held with the turns off. Not verified: the path between nodes. A node passes an append on to the stream's nodes over its one connection to each, first come first served, and a client hedges an append to another node after 25 ms; on three nodes, with hedging off and the turns on, the small writer waited 0.58 to 0.81 of the many's (1.0 to 2.2 with them off), and with hedging on the turns made no difference that could be measured. Tenant-fair turns between nodes are product work, to be modelled first | `wal::model_fair`, `wal::model` (`crates/node`), `features/single-node.feature` |
 | The WAL's write-caching gate: callers write under the log's lock, a roll or retention diverts them to the WAL thread | `leader0-models` | Its bugs are interleavings of worker threads and the WAL thread over two locks and a queue | `WalGate` (`private:crates/models/src/wal.rs`) |
 | The segment cleaner: each stream's own retention under the node cap, through slow batches and restarts | proptest | After every pass: the log within the cap, every log the newest suffix of what was written to it (no hole, once, byte for byte), a stream within its own retention (and within one batch of it unless the cap cut it) | `node::props_cleaner` |
@@ -110,7 +111,7 @@ the clients, the Kani proofs in `crates/storage` and `crates/node`, and the fuzz
 | TLS: which addresses parse and how they are dialed; who a node serves; a certificate replaced on disk | proptest, examples | An address keeps its scheme, host and port and nothing else parses (property); 3 nodes over TLS, a plain client, another CA and another name refused, half a pair not served (examples: the handshake itself is rustls's) | `transport::props`, `props_tls` in `tests/cluster.rs` |
 | Events larger than a batch: the SDK's chunk codec and the reader's reassembly | proptest, model-based | Any events round-trip in chunks of any size; a reader from any position yields exactly the events that begin at or after it and resumes at an event's start; whatever chunks are missing it yields only events that were sent, in order; on a cluster against the events sent | `leader0-client`: `props`, `model` |
 | A producer's retry of an event beside its first copy in flight | `leader0-models` | The node keeps the copy of a dedup id that reaches it first, and batches in flight reach it in any order: `MC_retry` (4 batches, 2 ids, 3 in flight) keeps `FirstSentIsKept` (of the copies that did not fail) with the rule of `Producer::flush` (a batch repeating an id in flight waits), `MC_retry_pipelined` fails it without, and `MC_retry_forgets` fails it for a producer that forgot every id in flight when one batch failed (a review found it; `a_failed_batch_frees_its_own_ids_and_no_others`). In code: the client's model test `events_larger_than_a_batch_come_back_whole_once_and_in_order` (a nightly run of 2,000 cases found it). Not modelled: two producers of one stream sending the same id, where the first to arrive is kept by design; a failed batch of unknown outcome that reaches the node after its retry (no producer can order that) | `Retry` (`private:crates/models/src/client.rs`) |
-| A hedged append: one batch sent to the next node while the first has not answered (`MeshClient::append`) | Rust model (`private:crates/models`), model test | Attempts that arrive, are answered, or are given up on and arrive later, at any nodes in any order, the batch spreading between nodes: `client/MC_hedge` keeps `AckedOnce`, `HedgeNeverConflicts` and `RefusedStoresNothing`; `client/MC_hedge_encoded_again` (each attempt encoded anew) fails `AckedOnce`, and on one node (`_one_node`) `HedgeNeverConflicts`, `MC_hedge_refuses_in_flight` (a refusal said while another attempt flies) and `MC_hedge_forgets_silence` (a refusal said after an attempt given up on) fail `RefusedStoresNothing`. The mesh side, two attempts of a batch at any two of 3 nodes at once, crashes and a lost disk: `mesh/MC_append_hedged` (one batch; two batches outgrow 15 GB). The code against a reference that tries the nodes in turn: `client::props::a_hedged_append_settles_as_the_nodes_tried_in_turn_say`. Which node is next is the model's free choice (any node, any order), so a producer's, hedged among the stream's nodes and failed over to the client's others once none of those flies (`MeshClient::append_to`, `tries` in `clients/rust`), keeps the same invariants; that it is that order: `client::props::a_hedge_goes_to_the_next_node_it_is_told_to_try`, `client::props::a_slow_stream_s_node_is_not_hedged_to_another_but_one_down_is_failed_over`, `props::an_append_is_hedged_among_the_stream_s_nodes_or_all_if_none_say` | `private:crates/models/src/client.rs` (`hedge`), `private:crates/models/src/mesh_a.rs` |
+| A hedged append: one batch sent to the next node while the first has not answered (`MeshClient::append`) | Rust model (`private:crates/models`), model test | Attempts that arrive, are answered, or are given up on and arrive later, at any nodes in any order, the batch spreading between nodes, and the append deadline passing at any step with attempts in flight (an outcome unknown; that it is said by the deadline, not an attempt's `rpc_timeout` after it, is timing the model has no clock for: `client::props::an_attempt_in_flight_does_not_outlast_the_append_deadline`): `client/MC_hedge` keeps `AckedOnce`, `HedgeNeverConflicts` and `RefusedStoresNothing`; `client/MC_hedge_encoded_again` (each attempt encoded anew) fails `AckedOnce`, and on one node (`_one_node`) `HedgeNeverConflicts`, `MC_hedge_refuses_in_flight` (a refusal said while another attempt flies) and `MC_hedge_forgets_silence` (a refusal said after an attempt given up on) fail `RefusedStoresNothing`. The mesh side, two attempts of a batch at any two of 3 nodes at once, crashes and a lost disk: `mesh/MC_append_hedged` (one batch; two batches outgrow 15 GB). The code against a reference that tries the nodes in turn: `client::props::a_hedged_append_settles_as_the_nodes_tried_in_turn_say`. Which node is next is the model's free choice (any node, any order), so a producer's, hedged among the stream's nodes and failed over to the client's others once none of those flies (`MeshClient::append_to`, `tries` in `clients/rust`), keeps the same invariants; that it is that order: `client::props::a_hedge_goes_to_the_next_node_it_is_told_to_try`, `client::props::a_slow_stream_s_node_is_not_hedged_to_another_but_one_down_is_failed_over`, `props::an_append_is_hedged_among_the_stream_s_nodes_or_all_if_none_say` | `private:crates/models/src/client.rs` (`hedge`), `private:crates/models/src/mesh_a.rs` |
 | The dedup window and its cap; an idle stream's index swept | proptest, model-based | Against a map of each id's last-kept second | `dedup::model` |
 | Restarts: a compacted stream's newest values, a rebuild beside an older node's `floors` file refused, naming it; a restart within the dedup window holds the hot budget and indexes only streams with ids, and wakes a stream over the budget once, not once a record | proptest | | `node::props_restart` |
 | One log a directory: a second open of a segment log's directory, in the same process or another, refused before it reads or changes anything; the holder goes on; a successor opens it once the holder is dropped or its process ends; a second node on a data directory refuses to start, and a node opened again in one process waits for the one before; a node shut down in place (`Node::shutdown`) lets its directory and ports go at once, whoever still holds it, and takes no write after, nor answers a request on a connection it took before | proptest (model-based), examples | Two handles opening, appending and dropping in any order against a model of who holds the directory and what was appended (the codebase audit of 2026-11-27, finding 2: two handles both acknowledged LSN 1). Not in a protocol model: the lock is the operating system's, with no protocol of the log's | `props_lock` in `crates/storage/tests/log.rs`, `node::props_restart`, `node::model_append_many::a_stopped_node_answers_nothing_on_a_connection_it_took_before`, `features/storage.feature`, the restarts in `crates/cluster/tests/cluster.rs` |
@@ -222,16 +223,18 @@ it). Older versions are refused, naming the format found and the ones read:
 
 | Format | Read | Refused | Test |
 |---|---|---|---|
-| Stream summary, checkpoint; `REMOTE` rows and `PACK_NAMES` (10 on); the owned streams' copies and the placement (11 on) | 4 to 11 (a summary of 10 or 11 is one of 9, and none is written; the checkpoint is written as 11, which a release before refuses) | 2, 3; a row of another format, by name | `summary::props::summaries_of_version_4_still_read_and_older_or_another_is_refused`, `summary::props::a_value_that_does_not_read_is_refused_naming_its_format_or_damage`, `summary::props_remote::a_row_of_a_newer_format_is_refused_naming_it` |
+| Stream summary, checkpoint; `REMOTE` rows and `PACK_NAMES` (10 on); the owned streams' copies and the placement (11 on); the compacted streams' snapshots (`compact`, 12 on) | 4 to 12 (a summary of 10 to 12 is one of 9, and none is written; the checkpoint is written as 12, which a release before refuses) | 2, 3; a row of another format, by name | `summary::props::summaries_of_version_4_still_read_and_older_or_another_is_refused`, `summary::props::a_value_that_does_not_read_is_refused_naming_its_format_or_damage`, `summary::props_remote::a_row_of_a_newer_format_is_refused_naming_it` |
 | Control-plane snapshot (`control::VERSION`) | 1 to 7, written in the lowest that holds the state (6: `Class::streams`; 7: `Class::remote_retention_ms`, a tier class's remote retention; `Class::tier` keeps its JSON name `pack`, so a state without it is byte for byte as before). A Core state (`NoTenants`) is an Enterprise state of no tenant to the byte; a Core node refuses one that holds anything of a tenant's, or a field it does not know | 8 on, naming the format found | `tenants::model::a_list_takes_its_room_once_and_an_older_snapshot_reads_without_one`, `tenants::model::a_snapshot_that_is_not_one_is_refused`, `tenants::model_audit::a_snapshot_is_of_format_3_once_it_holds_anything_of_the_audit_log`, `control::props_core` (`crates/cluster`) |
 | `owned.redb` and `placement.json` (a node before streams.redb 11) | carried into `streams.redb` once at the first start, then removed and the directory synced; a crash before, after the commit or after the removal is carried again, or found done | a file that does not open, or a list of another format, by name, and the file kept; a rebuild from the log (`streams.redb` removed) that finds owner logs and no copies (`node::props_edition::a_rebuild_that_finds_owner_batches_and_no_copies_is_refused`). Not verified: a removed `streams.redb` whose owners took a promise and wrote no batch, or whose cluster adopted a list, is rebuilt without them, undetected (the runbooks say not to remove it from 11 on) | `owned::props_carry`, `props_export::an_export_reads_a_placement_file_not_yet_carried`, `props_move::a_placement_file_of_the_release_before_is_carried_once_whatever_step_a_crash_stops`, `features/upgrade.feature` (owned streams and the list read back after an upgrade and a restart) |
-| Compacted-stream snapshot | `PCS2` | `PCS1` | `node::props_snapshot::a_format_1_snapshot_is_refused_naming_its_format` |
+| Compacted-stream snapshot (a row of `streams.redb`'s `compact`, 12 on) | `PCS2` | `PCS1` | `node::props_snapshot::a_format_1_snapshot_is_refused_naming_its_format` |
+| `compact/<hex>.snap` (a node before streams.redb 12) | carried into `streams.redb`'s `compact` once at the first start, then removed and the directory synced; a crash before, after the commit or after the removal is carried again, or found done; the row and the file decode to the same map | a file that does not read or decode, by its path, and the file kept, nothing carried; a rebuild from the log (`streams.redb` removed or lost) once retention cut it, a compacted stream's snapshot not in it (`node::props_snapshot::carry::a_rebuild_from_a_cut_log_with_a_compacted_stream_is_refused`). Not verified: `__positions` is not held to that refusal (a rebuild of a cut log brings reader groups' positions back to what the log holds, as before 12 for every other summary) | `node::props_snapshot::carry` (`pcs2_snapshots_carry_into_the_table_as_they_were_and_a_crash_at_any_step_recovers`, `a_damaged_pcs2_snapshot_is_refused_loudly_and_kept`, `a_snapshot_is_a_row_of_the_streams_database_and_a_write_killed_before_its_commit_leaves_the_last`), `features/upgrade.feature` (a compacted stream's newest values read back after an upgrade and a restart) |
 | Retention floors file | none | a rebuild of `streams.redb` beside `PCF1` | `node::props_restart::a_rebuild_beside_a_floors_file_is_refused_naming_it` |
 | Repair inventory | binary, `INVENTORY_FORMAT` 1 | JSON answers; asks for format 0 | `proto::props::an_inventory_reads_back_in_binary_and_json_or_damage_is_refused`, `node::tests::props::an_inventory_is_answered_in_binary_and_an_ask_for_another_format_is_refused` |
 | Usage ledger record | 2 | 1 (no `v`) | `usage::props::a_record_of_format_1_is_refused_naming_its_format` (`private:crates/tenancy`) |
 | Owned stream's copy record (`owned::Copy`) | 1 (no mark), 2 (no checkpoint), 3 (no gone point), 4 | another version, damaged, a checkpoint at or past its mark | `owned::props_owned::a_version_1_record_reads_with_no_mark`, `a_version_2_record_reads_with_no_checkpoint`, `a_version_3_record_reads_with_no_gone_point`, `owned::proofs` |
 | Community backup file and the archive's packs and chunks (the design notes, U1) | pack `PCAP` 2, chunks `PCAR` 3 (each batch with its `accept_ms`; its batches raw, or one zstd frame from 4 KiB) | `PCAP` 1 and `PCAR` 2 (neither released: no archive or backup of them is read), another version, an encoding this node does not know, batches said to decode past `MAX_CHUNK` or to another length than they do, damaged, cut short; the control plane's `PCAC` keeps its own version, 2 | `backup::props::a_backup_with_any_byte_changed_or_cut_short_is_refused`, `archive::props::a_chunk_round_trips_and_nothing_else_is_one`, `archive::props::a_chunk_s_encoding_and_length_are_checked`, `archive::props::a_pack_s_index_round_trips_and_nothing_else_is_one`, Kani `archive::proofs::any_chunk_head_is_refused_or_holds` (`leader0-node`) |
-| Storage segment (its records) and its index | segment 1 (`PCR1`, the accept time its append time), 2 (`PCR2`, each record with its batch's accept time) and 3 (`PCR3`, its tag, the batch's identity, 64 bits, and its checksum over its magic too); index 2 (a segment of format 1's, so a release of format 1 reads it as it wrote it), 3 (format 2's) and 4 (format 3's). A record of format 2 or 1 reads with its 32-bit tag as it was. A log opened on an active segment of an older format rolls before it appends (an empty one takes this format in place) | a newer segment or manifest, by name, writing nothing (`features/formats.feature`, `features/upgrade.feature`'s rollbacks) | `log::model_format::a_log_of_format_1_still_reads_and_appends_in_format_2`, `log::model_format::a_log_of_format_2_still_reads_its_32_bit_tags_and_appends_in_format_3`, `log::model_format::an_empty_segment_of_format_1_is_of_format_2_in_place`, `record::tests::a_record_carries_its_accept_time_and_one_of_format_1_still_reads`, `record::tests::a_record_carries_a_64_bit_tag_and_one_of_format_2_still_reads`, Kani `record::proofs::padded_record_of_format_1_roundtrips`, `padded_record_of_format_2_roundtrips`, `log::props_newer_format` |
+| A Community restore's `restoring` marker | 2 (`leader0-restore 2 blake3 <hex>`: the backup file's whole digest) | 1 (its size and its index's CRC-32C, which cannot tell two files of one length apart) and any other: refused, saying to empty the directory and restore again | `backup::props::a_restore_into_a_node_marked_by_the_older_marker_is_refused_saying_what_to_do` |
+| Storage segment (its records) and its index | segment 1 (`PCR1`, the accept time its append time), 2 (`PCR2`, each record with its batch's accept time) and 3 (`PCR3`, its tag, the batch's identity, 64 bits, and its checksum over its magic too); index 2 (a segment of format 1's, so a release of format 1 reads it as it wrote it), 3 (format 2's) and 4 (format 3's). A record of format 2 or 1 reads with its 32-bit tag as it was. A log opened on an active segment of an older format rolls before it appends (an empty one takes this format in place) | a newer segment or manifest, by name, writing nothing (`features/formats.feature`, `features/upgrade.feature`'s rollbacks) | `log::model_format::a_log_of_format_1_still_reads_and_appends_in_format_2`, `log::model_format::a_log_of_format_2_still_reads_its_32_bit_tags_and_appends_in_format_3`, `log::model_format::an_empty_segment_of_format_1_is_of_format_2_in_place`, `log::model_format::damage_followed_by_a_later_group_of_an_older_format_fails_closed` (an older format's active segment fails closed on damage followed by a later group, as this format's does), `record::tests::a_record_carries_its_accept_time_and_one_of_format_1_still_reads`, `record::tests::a_record_carries_a_64_bit_tag_and_one_of_format_2_still_reads`, Kani `record::proofs::padded_record_of_format_1_roundtrips`, `padded_record_of_format_2_roundtrips`, `log::props_newer_format` |
 | Batch (`proto::BATCH_MAGIC`) | `PCB3`, `PCZ4`, `PCZ5` (format 3: a 64-bit identity in the header, a batch's own `xxh3_64` of its body), and `PCB1`, `PCB2`, `PCZ2`, `PCZ3` (formats 1 and 2, each named by its CRC or its header's 32-bit identity, as before). A dedup rewrite keeps the batch's format and identity (`proto::props::a_rewrite_keeps_the_batch_s_format_and_identity`), so a node of the release before reads a rewrite of a batch of format 2 in a rollout | `PCB4` and any other magic, as a bad batch (`features/formats.feature`) | `proto::props::two_batches_of_one_crc_are_two_identities`, `proto::props::a_batch_s_own_identity_is_read_from_any_bytes_and_shorter_bytes_give_0`, the Go SDK's `TestABatchOfFormat2StillReads` |
 
 The golden corpus (`clients/fixtures/`, its README; audit §7.2) pins these formats' bytes
@@ -351,7 +354,9 @@ them clean, so a later fsync succeeds without them; the log then refuses everyth
 restart, `Error::Fatal`), and the recovery scan of `scan()` step for step: the forward scan with its LSN
 and group checks, the search past the stop for a later group (fail closed) or the torn group's
 own records (truncate), and the zeroing of every leftover record before the log goes on. A
-recycled file starts with records of an older generation in any slot.
+recycled file starts with records of an older generation in any slot. A kill of the process
+alone (`kills`), after which the unsynced records stay in the page cache and the next open
+reads them, and a later power loss can still drop them.
 Not modelled: two fsyncs of one open file description at once (the deferred flush and an
 inline sync share the active segment's, `try_clone`), of which Linux reports a writeback error to
 one only (errseq), so the other succeeded and a group appended meanwhile was taken as synced.
@@ -371,6 +376,8 @@ or damaged record; the Kani proofs cover the decoder itself), and other segments
   read).
 - `AckedSurvive`: without write caching and without media damage, every acknowledged record
   survives any sequence of power losses.
+- `SyncedOnDisk`: what the log counts as synced (a node's checkpoint, a replica's ack rest on
+  it) is on disk, not only in the page cache. Checked in the `kills` configs.
 - `NoFalseAlarm`: recovery refuses to open only after real media damage.
 - `FailClosed`: media damage is refused, or costs at most the newest acknowledged group (damage
   there followed only by writes the power loss discarded is indistinguishable from a torn tail;
@@ -386,6 +393,9 @@ or damaged record; the Kani proofs cover the decoder itself), and other segments
 | `Nightly_caching` | 6 | ≤ 2 | 2 | flush at 2, bound 6, media faults (`Prefix`) | 33,850,249 |
 | `MC_caching_onebound` (expect) | 6 | ≤ 2 | 1 | bound 4 (`flush + group`, before an earlier change): `NoFalseAlarm` fails | |
 | `MC_sync_retry` (expect) | 4 | ≤ 2 | 1 | a failed fsync retried instead of fatal: `AckedSurvive` fails | |
+| `MC_kill` | 4 | ≤ 2 | 2 | kills and power losses | 8,683 |
+| `MC_kill_caching` | 4 | ≤ 2 | 2 | kills and power losses, flush at 2, bound 4 | 288,240 |
+| `MC_kill_noopensync` (expect) | 4 | ≤ 2 | 2 | kills, the open syncing only a torn tail's zeros: `SyncedOnDisk` fails | |
 
 `MC_sync_retry` is the rule never to retry an fsync and then ack, as a model: the
 retry succeeds without the pages the failure dropped and acknowledges them.
@@ -413,6 +423,15 @@ not bring back what it dropped after a shorter write. With `scan`'s unsynced bou
 (`MC_caching_unfixed`) it fails at once: "damage ... followed by a later group". Before it, no
 test the formal gate counts reached the bound's branch (`written_end`), and CI's coverage
 reported it as run by no test at all (below, "Formal coverage").
+
+**Found (Jepsen, 2026-12-11).** The open synced the active segment only when it zeroed a torn
+tail. After a kill, the unsynced tail was still in the page cache: the open read it, counted it
+as synced, and the node's startup checkpoint covered it. A second kill whose writes LazyFS
+dropped left the log one record short of the checkpoint, and the node refused to start for good
+(`write caching × the composed nemesis`, `append` and `owned`). The model's crash was a power
+loss only. Fixed: `Log::open` fsyncs the active segment (`sync_on_open`; off, `MC_kill_noopensync`).
+Test: `sim_disk`'s `model_crash`, now with kills and starts that append nothing (failed first:
+"acknowledged 320 records, the open has 317", seed 8).
 
 ### `SegmentRoll`: a segment roll and the restart after it
 
@@ -488,7 +507,11 @@ failpoint) and by zeros (it fails on a fallocate without the fallback, and on a 
 `set_len`). The space is reserved 4 MiB at a time at the zeros' pace
 (`spares_are_filled_at_a_paced_rate_in_the_background`, both fills): reserved at once, a node
 took two segments of disk at its open, and the cluster crate's three-node tests ran out of
-disk. Under write caching a roll that finds no spare reserves its segment by `fallocate`
+disk. A spare that fails before its rename (no room, a write or sync error, the log closing)
+removes its `spare-tmp-*` file: the preallocator retries every 100 ms, and on a full disk each
+retry left a file (and the blocks it had taken) until a restart swept them
+(`props_spare_cleanup::a_spare_that_fails_leaves_no_file`, the preallocator's retries and a
+roll's own spare, checked after a close and before any open). Under write caching a roll that finds no spare reserves its segment by `fallocate`
 whichever fill is set, and zero-fills it only where the filesystem has none: zeros there are a
 segment's write on the WAL thread, every append waiting (256 MiB: 1.2 s on all three nodes at
 once), and no ack waits for the fsync they make cheaper. `model_roll_without_spare`
@@ -749,7 +772,7 @@ up (`Store::release`).
 | `MC_move_lostdisk` | the move with one disk lost (the node returns empty, on its config's list) | `AckedDurable` |
 | `Nightly_move` | 5 nodes, {a, b, c} becomes {c, d, e}, 2 batches; the nodes in the same placements ({a, b}, {d, e}) taken as alike (`SYMMETRY Alike`) | `AckedDurable`, `Settled`: 108,925,216 distinct states, 92 min on celesto-memory (the nightly job's tla shard 2: 2 h) |
 | `MC_move_novouch` | a node gives the stream up as soon as it is not its own | expects `AckedDurable` to fail: the two leaving nodes held the only copies |
-| `MC_move_end` | 4 nodes, {a, b, c} becomes {b, c, d}, 1 batch, copies 2, crashes; the reader's end (`EndCoversAckedMoved`: a reader asking the stream's nodes by the list some up node goes by finds every acknowledged batch in any `n - copies + 1` of the nodes that answer for themselves) and `QuiesceSettles` (once faults stop, every up node settles under the newest list), with `AckedDurable`, `Settled` | 3,651,596 distinct states |
+| `MC_move_end` | 4 nodes, {a, b, c} becomes {b, c, d}, 1 batch, copies 2, crashes; the reader's end (`EndCoversAckedMoved`: a reader asking the stream's nodes by the list some up node goes by finds every acknowledged batch in any `n - copies + 1` of the nodes that answer for themselves) and `QuiesceSettles` (once faults stop, every up node settles under the newest list), with `AckedDurable`, `Settled` | 5,412,124 distinct states |
 | `MC_move_end_heard` | rule `gained_unheard` off | expects `EndCoversAckedMoved` to fail: d, new and empty, and c, not yet repaired, say they hold nothing more |
 | `MC_move_end_passed_on` | rule `own_end` off | expects it to fail: d, still on the list before, passes the read to c, and c's answer counts for both |
 | `MC_move_end_single_ack` | rule `joint_ack` off | expects it to fail: d acknowledges on {b, d} by the new list; a reader by the old one asks {a, b, c}, of which {a, c} hold nothing |
@@ -758,7 +781,13 @@ up (`Store::release`).
 | `MC_move_end_no_look` | rule `restart_looks` off | expects it to fail: a node forgotten when the list dropped it comes back on its old list and answers by it |
 | `MC_move_end_cut` | partitions (a node cut off is up and answers readers on its side, heard by no other node), and forgetting | expects `EndCoversAckedMoved` to fail: the partition case below |
 | `Nightly_move_end_cut_unforgotten` | partitions, no node forgotten | holds: 13,719,776 distinct states, 133 s |
-| `MC_move_join` | d joins with a config list naming it, then the list moves the stream to {b, c, d} | expects `EndCoversAckedMoved` to fail: the known limit below (a joiner answers before it takes the list) |
+| `MC_move_join` | d joins with a config list naming it, then the list moves the stream to {b, c, d} (rule `config_agree`) | holds: 5,071,316 distinct states |
+| `MC_move_join_unagreed` | rule `config_agree` off | expects `EndCoversAckedMoved` to fail: d, on its config's list, answers a reader of that list holding nothing (the known limit of an earlier change) |
+| `MC_move_join_three` | copies 3: a reader needs one "nothing more", and d with b and c down hears no node of its list | holds: 1,010,814 distinct states |
+| `MC_move_join_three_alone` | rule `config_majority` off | expects it to fail: d hears none of its list, so none goes by another, and answers alone |
+| `MC_move_join_two` | 5 nodes, {a, b, c}; d and e join with the config list {c, d, e}, then the list moves the stream there; c never crashes; no node forgotten (the list drops a and b, which may hold the only copies) | holds: 10,255,560 distinct states, 160 s |
+| `MC_move_join_two_agreed` | rule `config_disagree` off | expects it to fail: d and e, a majority of their list, agree with each other and answer though c goes by another list |
+| `MC_move_join_two_down` | `MC_move_join_two` with c down | expects it to fail: the known limit below |
 | `MC_move_join_config_settled` | rule `config_unsettled` off | expects it to fail: d went by its config's list, which names it, and counts holding nothing |
 | `MC_move_notown` | a node vouches for a stream that is not its own by its own version | expects it to fail: {a, b} leave under version 1 on the word of {c, d}, which are on version 2 and leave on the word of {a, b} |
 | `MC_conflict_unmoved` | 4 nodes, {a, b, c} placed, copies 2, the two batches two variants of one identity (`no_conflicting_acks`: a node refuses one while it holds the other, and vouches by identity) | `NoConflictingAcks` (both are never acknowledged while no disk is lost) |
@@ -819,6 +848,26 @@ each is in the code:
   every node only an earlier list since names, goes by its list or a newer one
   (`Node::peers_go_by`; `leader0_settle_waits_for{node}`); `forget_dropped`: one the newest list
   drops that does not answer is forgotten, one that answers is asked as any.
+- `config_agree`: a node on its config's list (placement version 0) says nothing more till the
+  nodes of that list it heard at its last ask go by the same list, none by another
+  (`config_disagree`), and a majority of the list, itself among them, does (`config_majority`)
+  (`Node::config_agrees`, which `Ext::unsettled` checks; a read with nothing more asks its peers
+  again while it does not agree, `Node::look`, and stops at the first answer that agrees). A
+  joiner's config list names other nodes than the old nodes' own, so it hears them on another
+  list, or hears no majority of its own. It gates reads only: what a node acknowledges is
+  `joint_ack`'s. The lists are compared by their nodes' ids, domains and rules
+  (`list_key`): a node's config names itself with no address. A node on a config list of more
+  than one node that hears none of them says so once in its log (a `WARN` line, "hears none of
+  the others").
+  Once it agreed it stays agreed till it restarts (`Node::agreed`, the model's `agreed`, its
+  `Agree` step; a crash forgets it): a joiner never hears a majority of its list go by it, so a
+  node that did is one of the cluster's, and answers by its list with that list's nodes down,
+  as it did before an earlier change. A cluster never given a list (`place`), version 0 throughout, serves a
+  reader caught up with a node down (mesh.feature, "A two-node cluster that was never given a
+  list ..."). A restarted node hears a peer first anyway (`restart_looks`). A read while the
+  node does not agree asks its peers again at most once a down mark's time (250 ms,
+  `Node::look`), and the refusal names the cause: "goes by its config's list of nodes and has
+  not heard a majority of that list go by it".
 - `restart_looks`: a node restarted with what it held acknowledges nothing and says nothing more
   till it heard a peer's list and goes by the newest (`Node::look`, `leader0_looked`). The model
   needs one peer at its bound (a stream's list of three, whose majority is the node and one
@@ -830,10 +879,23 @@ temporarily down during a move holds every settle up till it returns (reads say 
 writes to a stream whose old and new nodes share fewer than `copies` wait).
 
 Not verified:
-- a node added with a config naming it answers reads by that list before it adopts the
-  operator's (`MC_move_join`, a known limit; a replaced node with an empty disk is the same
-  case): a read that carries the list version its reader goes by closes it (the next pull
-  request, protocol 11);
+- what the code knows of its peers' lists: `config_agrees` goes by the list each peer named at
+  this node's last ask (a repair pass, a look, a read's re-ask), and the model by each peer's
+  list now. A peer that took another list since this node last asked is seen at the next ask;
+  till then the node may agree by a list the peer has left. That is the window every list
+  change has (a node learns a newer list at its next ask, the Placement model's `Learn`), and
+  reaches only the known limit below: an old node a joiner hears takes no new list but by an
+  operator's `place`, which moves the joiner off version 0 too;
+- joiners that are a majority of their config list and hear only each other
+  (`MC_move_join_two_down`, a known limit): d and e join with {c, d, e} while c, the one old
+  node it names, is down. A fresh node on a config list is one of a new cluster as well, so they
+  cannot tell they are joiners, and answer by their list holding nothing. The operator's flow
+  keeps it out of reach: a node added to a cluster names the cluster's current nodes in its
+  config (the design notes), so the old nodes are a majority of its list. A read
+  that carries the list its reader goes by (a rank of version and list) closes it at the cost of
+  a wire change, peer protocol 11: the branch `claude/read-list-version` keeps that work and its
+  model rule (`read_version`), the path if a case ever needs it. Partitions with two joiners (5
+  nodes, cuts) did not finish in 15 GB and are not checked;
 - partitions, one case: a node dropped by the newest list and forgotten while it was down comes
   back, looks before its peers took the newest list, and is then cut off on its old list,
   answering readers on its side by it (`MC_move_end_cut`, which keeps the counterexample). With
@@ -1862,6 +1924,19 @@ check path keeps a second's ids: the cap is soft within a second). It now raises
 floor past what it drops, and never drops the current second. Test:
 `at_the_cap_dedup_is_sound_and_keeps_its_effective_window` (failed first: an id recorded at 100
 missed at 100 within a reported 0 s window).
+
+**Found and fixed (a market's open).** At its own cap a stream's window lost a quarter of the
+time from the window's start, not from its oldest id: a burst of seconds in a window of minutes,
+on a real clock, stepped through seconds that held no id, a walk of every id under the node's
+dedup lock each batch, about 20 batches before any id went, and the stream grew past its cap
+meanwhile. It now cuts from the oldest second it holds, as the cross-stream cap does. And the
+ids a stream's own cap drops within the window are counted, as the cross-stream cap's are
+(`leader0_dedup_capped_ids_total{dropped="window"}`), and the stream named in the log. Tests:
+`dedup::tests::past_its_cap_a_stream_drops_its_oldest_ids_at_the_next_batch_whatever_its_window`
+(failed first: all 30 ids of 3 seconds kept at a cap of 10) and
+`dedup::model::past_a_stream_s_own_cap_every_id_it_drops_is_counted` (failed first: none
+counted); `features/dedup.feature`, "A burst past a stream's dedup cap shortens its window at
+once" (failed first: none counted, and 4,000 ids kept at a cap of 1,000).
 
 ### The whole path: `crates/cluster/tests/sdk_model.rs`
 
@@ -3576,7 +3651,8 @@ step (2 crashes) and run again with either file, and the node started at any poi
 edition. Invariants `OneBackup` (the node never holds chunks of two files), `NoPartialServe`
 (it never serves some of a backup's chunks and not the others), `EmptyOnDamage` (a damaged
 backup writes nothing) and `Finishes` (no end where the node neither serves nor restores).
-379 distinct states, under a second.
+The two files are of one length, so a name that is the length alone cannot tell them apart.
+Under a second.
 
 | Rule | Config that turns it off | Fails | What goes wrong |
 |---|---|---|---|
@@ -3587,11 +3663,15 @@ backup writes nothing) and `Finishes` (no end where the node neither serves nor 
 | refuse_enterprise | `restore/MC_restore_no_refuse_enterprise` | NoPartialServe | killed in the middle, then the same directory started by the Enterprise node (found in review of an earlier change) |
 | resume | `restore/MC_restore_no_resume` | Finishes | killed in the middle: the node is not empty, refuses to serve, and is refused a restore |
 | named | `restore/MC_restore_unnamed` | OneBackup | killed in the middle of one file, run again with another: the node holds both (found in review of an earlier change) |
+| digest | `restore/MC_restore_named_by_length` | OneBackup | the marker before the audit of 2026-12-10, the file's length and a CRC-32C of its sealed index (the same for every index: a CRC over a message and its own CRC): killed in the middle of one file, run again with the other of the same length, the node holds both. Kept as that bug's counterexample |
 
 The code (`leader0_node::backup`) names each rule where it keeps it: `verify` (the binary
 checks every chunk before it opens the node), `restore` (the `restoring` marker written
-durably first, naming the file by its size and its index's checksum, and removed after the
-checkpoint; a marked node is refused a restore of another file), `unfinished` (in
+durably first, naming the file by its BLAKE3 digest, which `verify` computes over the whole
+file and hands the restore with the open file and its index (`Verified`), and removed after
+the checkpoint; a marked node is refused a restore of another file, and one marked by the
+older marker (version 1, without the `leader0-restore 2` prefix) is refused saying to empty the
+directory), `unfinished` (in
 `LocalNode::open_with`, which the Community `LocalNode::start` and leader0-cluster's
 `Node::open_with` both take; the restore alone opens a marked directory, through
 `LocalNode::open_restoring`). `backup::props` takes the model's steps at the real node: a
@@ -3599,6 +3679,14 @@ restore killed after any chunk is refused a start by either edition and a restor
 file, and finishes when run again with its own
 (`a_restore_killed_after_any_chunk_is_refused_a_start_and_finishes_when_run_again`); any byte
 changed or the file cut anywhere is refused (`a_backup_with_any_byte_changed_or_cut_short_is_refused`);
+a restore killed and run again with another file of the same length, of other streams or of
+the same layout with other bytes, is refused and then finishes with its own file's streams alone
+(`a_restore_run_again_with_another_backup_of_the_same_length_is_refused`, failed first: audit
+2026-12-10), and a node marked by the older marker is refused any restore
+(`a_restore_into_a_node_marked_by_the_older_marker_is_refused_saying_what_to_do`). No Kani proof
+is added: no decoder of bytes from disk changed (the marker is compared whole, not decoded, and
+the file's decoders are the archive's, as before); the digest is BLAKE3's (`blake3`, already
+leader0-node's for `export`, now always);
 an empty node restored holds every batch byte for byte and the reader group's position,
 through a restart (`a_restored_node_holds_every_batch_and_position_of_its_backup`); a delete
 holds across a backup and restore (the floors' log is in the backup:
@@ -3889,9 +3977,9 @@ With no linger a batch grew only while the window was full, so at 128 batches a 
 send-then-flush went as thousands of tiny batches and saturated each node's runtime thread (the
 market-data benchmark: live replay p99 18 → 76 ms, saturation 684k → 54k msg/s). A window of 8
 fixed that and gave back what 128 was for (one record a send: 16k → 47k batches/s). So the window
-stays, and while 8 of a producer's appends are unanswered (`COALESCE_AT`, Go's `CoalesceAt`) what
-a flush is given joins one batch held, sent by the answer that leaves fewer unanswered; below 8 a
-flush sends at once.
+stays, and while any of a producer's appends is unanswered (`COALESCE_AT`, Go's `CoalesceAt`, 1 since an earlier change:
+it was 8) what a flush is given joins one batch held, sent by the answer that leaves none
+unanswered; with none unanswered a flush sends at once.
 
 **Model.** `Producer::hold`, `Producer::attempt` and `Gate::launch` (Rust); `Producer.hold`,
 `gate.send` and `gate.launch` (Go). Five single-event flushes and `k` 2; an attempt's answer on

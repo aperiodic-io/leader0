@@ -165,7 +165,7 @@ Linux host.
 ## Go quickstart
 
 The Go module is published from [aperiodic-io/leader0](https://github.com/aperiodic-io/leader0)
-(its `clients/go` folder; a release is a tag `clients/go/vX.Y.Z`):
+(its `clients/go` folder; a release is a tag `clients/go/vX.Y.Z`; Go 1.25 or later):
 
 ```sh
 go get github.com/aperiodic-io/leader0/clients/go
