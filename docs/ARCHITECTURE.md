@@ -48,14 +48,14 @@ on arrival play no part in read order.
 | `transport.rs` | TCP. |
 | `client.rs` | `Writer` owns the sequence numbers. On a timeout, a transport error or an `Unknown` ack it retries the **same bytes** on the next node until a deadline. Failover sticks to the node that answered. |
 
-Tests are in `private:crates/{storage,wire,node,cluster}/src` (unit) and `private:crates/cluster/tests/cluster.rs`
+Tests are in `crates/{storage,wire,node,cluster}/src` (unit) and `crates/cluster/tests/cluster.rs`
 (multi-node over real TCP sockets). Run them with `cargo test`.
 
 ## What a node keeps in RAM
 
 A node retains tens of millions of small batches (a market-data deployment keeps ~74 GiB per node, and
 its producers flush one batch per writer log every 100 ms), so RAM per retained batch decides
-whether it fits its pod. `private:crates/cluster/tests/memory.rs` measures it and fails past a budget.
+whether it fits its pod. `crates/cluster/tests/memory.rs` measures it and fails past a budget.
 
 | Kept in RAM | Why |
 |---|---|
@@ -1168,7 +1168,7 @@ Limits.
 
 Tests: `placement::props` (one node per domain whatever the list's order; a node added moves
 no stream between the others; the spread over five nodes; the answers this version gives, which
-every version must), `props_placement` in `private:crates/cluster/tests/cluster.rs` (five nodes: a stream
+every version must), `props_placement` in `crates/cluster/tests/cluster.rs` (five nodes: a stream
 on its three and served through all five, with one of its nodes down and after it returns, a
 class's own copies, a replicate and a peer's append refused by a node that does not hold the
 stream, a delete and a tenant's commit through such a node, a feed carried and ended with its
@@ -1221,7 +1221,7 @@ Limits.
 
 Tests: `store::model_watch` (any order of writes, durable batches and trims of two streams:
 a feed registered before a read is woken whenever the read would give more; the entry goes
-with the last feed), `props_tail` in `private:crates/cluster/tests/cluster.rs` (a tail resumed on
+with the last feed), `props_tail` in `crates/cluster/tests/cluster.rs` (a tail resumed on
 another node misses and repeats nothing, gets nothing of another stream, and leaves nothing
 behind; refused outside a token's prefix and without a stream; carried by nodes that do not
 hold the stream), `CursorFeed` (`private:crates/models/src/livefeed.rs`) and `features/tail.feature` (real node
@@ -1276,7 +1276,7 @@ Limits.
 Tests: `store::model_list` (the list against the set of streams that hold a batch, through
 writes, deletes, absorbed segments, streams out of RAM and restarts, at every page size and
 prefix; a summary that does not read is an error), `node::props_list` (paging through any
-nodes' pages names every stream once, in order), `props_list` in `private:crates/cluster/tests/cluster.rs`
+nodes' pages names every stream once, in order), `props_list` in `crates/cluster/tests/cluster.rs`
 (five nodes: every node lists a tenant's streams, in pages, with two nodes down; refused with
 three down, outside the token's prefix and to a token that only writes; a deleted stream and
 a stream past its age limit are not named) and `features/list.feature` (real node processes).
@@ -1408,7 +1408,7 @@ Limits.
 
 Tests: `store::model_release` (a stream given up is gone by identity, feed, read and to the
 cleaner, in RAM, absorbed and out of RAM, through crashes; taken again whole; only as it was
-found), `props_move` in `private:crates/cluster/tests/cluster.rs` (three nodes grown to five, a node
+found), `props_move` in `crates/cluster/tests/cluster.rs` (three nodes grown to five, a node
 taken out, the vouching rule, the list across a restart, and a model test: appends, lists
 that reach some nodes, repairs and hand-offs in any order against `AckedDurable` and
 `Settled`), and `features/moves.feature` (real node processes: nodes added, a node killed on
@@ -1713,7 +1713,7 @@ from it.
 ## The off-site archive, and a restore
 
 The nodes of a cluster are in one place. The archive is what is left when the cluster is gone (the design notes, O3;
-`Archive` (`private:crates/models/src/archive.rs`) is the model, written first; `private:crates/cluster/src/archive.rs`).
+`Archive` (`private:crates/models/src/archive.rs`) is the model, written first; `crates/cluster/src/archive.rs`).
 
 ```json
 "object_store": {
@@ -1729,8 +1729,8 @@ destination, and `destinations` those a tenant can name, by `object_store`'s url
 (anything `object_store::parse_url_opts` takes; `file:///dir` for a mounted filesystem, which
 the node has sync each object and its directories before a PUT is answered), credentials in the
 options or the `AWS_*` variables. Every node of a cluster has the same. With no
-`object_store` nothing changes on any path. A Community node takes `object_store` and refuses
-`takeover_ms` and `destinations` by name: they are a cluster's.
+`object_store` nothing changes on any path. The one-node binary (`leader0-node-community`) takes `object_store` and refuses
+`takeover_ms` and `destinations` by name: they are a cluster's, and a cluster is `leader0-node`'s (Core).
 
 **Packs** (private:results/archive-packing.md, `private:crates/models/src/archive_pack.rs` is the model,
 written first; the archive's only objects). A pass puts one object a
