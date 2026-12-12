@@ -101,6 +101,14 @@ impl Error {
         self.downcast_ref::<StillInFlight>().is_some()
     }
 
+    /// The node that runs an owner's claim holds it no more (it restarted: `reclaim`), or
+    /// cannot be reached (it was sent nothing): nothing of the request was stored, and the
+    /// caller claims again (`Client::own`), which fences the old claim.
+    pub fn reclaim(&self) -> bool {
+        let code = self.downcast_ref::<owned::OwnerAnswer>().map(|a| a.0);
+        code == Some(proto::OwnerCode::Reclaim) || self.downcast_ref::<mesh::NotSent>().is_some()
+    }
+
 }
 
 /// `Error::outcome_unknown`.
@@ -810,8 +818,7 @@ impl Client {
     /// Takes the stream over as its owner (Enterprise; `owned`), at the clock's epoch in
     /// nanoseconds: above every owner before it, as a producer's epoch is.
     pub async fn own(&self, stream: &str) -> Result<owned::Owner> {
-        let epoch = crate::clock::epoch_nanos();
-        owned::Owner::takeover_(self.mc.clone(), stream, epoch)
+        owned::own(self.mc.clone(), self.preferred(stream), stream)
             .await
             .map_err(Error)
     }
@@ -2923,7 +2930,7 @@ mod props {
     /// every node, or fence off nothing.
     #[tokio::test]
     async fn a_takeover_promises_the_clock_s_epoch() {
-        use crate::proto::{Frame, Member};
+        use crate::proto::Frame;
         use tokio::io::AsyncWriteExt;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("tcp://{}", l.local_addr().unwrap());
@@ -2935,38 +2942,23 @@ mod props {
                 tokio::spawn(async move {
                     let mut buf = bytes::BytesMut::new();
                     while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
-                        let json = |r: ControlResp| {
-                            let body = serde_json::to_vec(&r).unwrap();
-                            Frame::new(Kind::ControlResp, f.req_id, body.into())
-                        };
                         let out = match f.kind {
                             Kind::Hello => Frame::new(
                                 Kind::Hello,
                                 f.req_id,
                                 crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
                             ),
-                            _ => match serde_json::from_slice::<Control>(&f.body).unwrap() {
-                                Control::Nodes { .. } => {
-                                    let m = Member {
-                                        id: 0,
-                                        domain: String::new(),
-                                        addr: String::new(),
-                                    };
-                                    json(ControlResp::Nodes {
-                                        nodes: vec![m],
-                                        dedup: None,
-                                    })
-                                }
-                                Control::Promise { epoch, .. } => {
-                                    p.lock().push(epoch);
-                                    // (no copy: the takeover is refused, its promise is read)
-                                    json(ControlResp::Nodes {
-                                        nodes: vec![],
-                                        dedup: None,
-                                    })
-                                }
-                                other => panic!("{other:?}"),
-                            },
+                            // (the node that runs the owner is asked the claim's epoch)
+                            Kind::Owner => {
+                                let (req, _): (crate::proto::OwnerReq, Bytes) =
+                                    crate::proto::decode_owner(&f.body).unwrap();
+                                let crate::proto::OwnerReq::Claim { epoch, .. } = req else {
+                                    panic!("{req:?}")
+                                };
+                                p.lock().push(epoch);
+                                Frame::new(Kind::Error, f.req_id, Bytes::from("refused"))
+                            }
+                            k => panic!("{k:?}"),
                         };
                         let mut b = bytes::BytesMut::new();
                         out.encode_into(&mut b);

@@ -20,6 +20,7 @@ pub mod metrics;
 pub mod node;
 pub mod obj;
 pub mod owned;
+pub mod owner;
 pub mod panics;
 mod smallmap;
 pub use leader0_wire::proto;
