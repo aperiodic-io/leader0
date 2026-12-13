@@ -76,8 +76,9 @@ fn now_us() -> u64 {
 }
 ```
 
-That's it. Send the same dedup id twice and a consumer gets it once. Kill a node and the same
-code keeps working.
+That's it. Send the same dedup id twice and a consumer gets it once (once the nodes have a dedup
+window: `dedup_window_ms` in their configs, off by default). Kill a node and the same code keeps
+working.
 
 ### The main pieces
 
