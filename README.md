@@ -106,7 +106,7 @@ exact), the Kafka protocol, or cross-stream transactions. See
 | `crates/node` | Streams, dedup and retention, and the single-node build `leader0-node-community` |
 | `crates/storage` | The segment log: group commit, indexes, recovery |
 | `crates/wire` | The wire protocol, framing and transport |
-| `clients/` | The [Rust](clients/rust/README.md) and [Go](clients/go/README.md) SDKs |
+| `clients/` | The [Rust](clients/rust/README.md), [Go](clients/go/README.md), [C](clients/c/README.md) and [C++](clients/cpp/README.md) SDKs |
 | `fuzz/` | Fuzz targets for the decoders |
 
 Deep dives: [architecture and guarantees](docs/ARCHITECTURE.md), [memory](docs/MEMORY.md), and

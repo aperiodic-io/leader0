@@ -1,0 +1,154 @@
+/* What the library's files share: not installed. */
+#ifndef LEADER0_INTERNAL_H
+#define LEADER0_INTERNAL_H
+
+#include "leader0.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* frame kinds (leader0's proto.rs, Kind) */
+enum {
+    K_HELLO = 1,
+    K_APPEND = 2,
+    K_ACK = 4,
+    K_CONTROL = 5,
+    K_CONTROL_RESP = 6,
+    K_ERROR = 7,
+    K_BATCHES = 8,
+    K_SUBSCRIBE = 9,
+    K_PUSH = 10,
+    K_APPEND_MANY = 14,
+    K_TIMED_BATCHES = 17,
+    K_OWNER = 19
+};
+
+/* the peer protocol this client speaks, and the oldest it takes (the Go SDK's, wire.go) */
+#define PEER_PROTOCOL 11u
+#define OLDEST_PEER_PROTOCOL 9u
+#define MAX_FRAME_BYTES (16u << 20)
+#define MAX_BATCH_BYTES (8u << 20)
+#define MAX_EVENTS 65536u
+#define MAX_KEY 1024u
+#define MAX_NAME 255u
+#define MAX_PARTS_PER_FRAME 4096u
+#define MAX_CURSOR_LOGS 4096u
+
+static inline uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+static inline uint32_t rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+static inline uint64_t rd64(const uint8_t *p) { return (uint64_t)rd32(p) | (uint64_t)rd32(p + 4) << 32; }
+
+/* A growable byte buffer: a failed growth sets oom and every later append does nothing. */
+typedef struct buf {
+    uint8_t *p;
+    size_t len, cap;
+    bool oom;
+} buf;
+void buf_free(buf *b);
+bool buf_reserve(buf *b, size_t more);
+void buf_put(buf *b, const void *p, size_t n);
+void buf_u8(buf *b, uint8_t v);
+void buf_u16(buf *b, uint16_t v);
+void buf_u32(buf *b, uint32_t v);
+void buf_u64(buf *b, uint64_t v);
+void buf_str(buf *b, const char *s);
+/* s as a JSON string, as serde_json writes it */
+void buf_json_str(buf *b, const char *s, size_t n);
+void buf_json_u64(buf *b, uint64_t v);
+
+uint32_t crc32c(const uint8_t *p, size_t n);
+
+/* frame := u32 len | u8 kind | u64 req_id | body (len covers kind..body) */
+void frame_encode(buf *b, uint8_t kind, uint64_t id, const uint8_t *body, size_t n);
+/* A frame's header: its length (9 + body), refused outside 9..MAX_FRAME_BYTES. */
+l0_status frame_header(const uint8_t h[13], uint8_t *kind, uint64_t *id, uint32_t *body_len);
+
+/* LZ4 block: decodes exactly out_len bytes from src, or fails. */
+bool lz4_decode(const uint8_t *src, size_t n, uint8_t *out, size_t out_len);
+
+/* ---- JSON: a parse into a tree, for the nodes' answers ---- */
+typedef enum { J_NULL, J_BOOL, J_NUM, J_STR, J_ARR, J_OBJ } jtype;
+typedef struct jval jval;
+struct jval {
+    jtype t;
+    bool b;
+    const char *s; /* J_STR: the string (NUL-terminated, unescaped); J_NUM: its text */
+    size_t len;    /* J_STR: its bytes; J_NUM: its text's */
+    jval *kids;    /* J_ARR, J_OBJ: their values */
+    const char **keys; /* J_OBJ: each value's key */
+    size_t n;
+};
+typedef struct jdoc {
+    jval root;
+    void *arena;
+} jdoc;
+/* Parses n bytes of JSON (at most 64 deep): false if they are not one JSON value. */
+bool json_parse(const char *text, size_t n, jdoc *out);
+void json_free(jdoc *d);
+const jval *json_get(const jval *obj, const char *key);
+/* a number that is a whole u64 */
+bool json_u64(const jval *v, uint64_t *out);
+/* a string's value, or NULL */
+const char *json_str(const jval *v);
+/* serde's Vec<u8>: an array of numbers 0..255, written to *out (malloc'd) */
+bool json_bytes(const jval *v, uint8_t **out, size_t *len);
+
+/* ---- cursors ---- */
+typedef struct centry {
+    char *writer;
+    uint64_t epoch, seq;
+} centry;
+struct l0_cursor {
+    centry *e;
+    size_t n, cap;
+};
+centry *cursor_find(const l0_cursor *c, const char *writer, size_t wlen, uint64_t epoch);
+/* the cursor as JSON: [[writer, epoch, seq], ...] */
+void cursor_json(buf *b, const l0_cursor *c);
+/* a cursor from JSON (an array of [writer, epoch, seq]) */
+bool cursor_from_json(const jval *v, l0_cursor *out);
+void cursor_clear(l0_cursor *c);
+
+/* ---- batches ---- */
+/* Reads the batches of a Batches body (repeated u32 len | batch), or of a TimedBatches body
+ * (u32 n | n u64 times | the same), into out, keeping each event past `skip`'s position and moving
+ * `skip` past each batch; *batches their number. */
+l0_status batches_take(const uint8_t *body, size_t n, bool timed, l0_cursor *skip, l0_events *out,
+                       size_t *batches);
+/* Splits an AppendMany's answer into its n acks of 10 bytes. */
+bool acks_split(const uint8_t *body, size_t len, size_t n);
+
+/* a JSON object's parts as serde writes them: {"op":name, ,"k":"v" ,"k":n */
+void ctl_op(buf *b, const char *name);
+void ctl_str(buf *b, const char *k, const char *v);
+void ctl_u64(buf *b, const char *k, uint64_t v);
+
+/* ---- control requests, byte for byte as serde writes leader0's proto.rs Control ---- */
+void ctl_hello(buf *b, const char *token);
+/* {"op":op,"stream":stream}: latest, nodes, ends, floor, delete */
+void ctl_stream(buf *b, const char *op, const char *stream);
+void ctl_cursor_at(buf *b, const char *stream, uint64_t time_ms);
+void ctl_position(buf *b, const char *group, const char *stream);
+void ctl_commit(buf *b, const char *group, const char *stream, const l0_cursor *c, uint64_t generation);
+void ctl_read_cursor(buf *b, const char *stream, const l0_cursor *c, uint32_t max_bytes, bool times);
+void ctl_streams(buf *b, const char *prefix, const char *after, uint32_t limit);
+void ctl_subscribe(buf *b, const char *stream, const l0_cursor *c);
+/* an owner's request (proto's encode_owner): u32 len | its JSON head | tail */
+void owner_req(buf *b, const char *head, size_t n, const uint8_t *tail, size_t tn);
+
+l0_status latest_merge(const jdoc *docs, size_t n, l0_entries *out);
+
+/* the clock as a producer's epoch: ns, above every epoch this process took */
+uint64_t epoch_now(void);
+
+/* sets a client's message */
+void seterr(l0_client *c, const char *fmt, ...)
+#if defined(__GNUC__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    ;
+
+#endif

@@ -1,0 +1,107 @@
+# libleader0: the C client
+
+A C11 client for Leader0's native protocol: the same wire, batches and retry rules as the Rust
+and Go SDKs, written natively (no FFI, no Rust toolchain). It needs libc and POSIX sockets;
+TLS (OpenSSL) and zstd batches (libzstd) are optional, taken when the build finds them.
+
+```sh
+cmake -S clients/c -B build && cmake --build build && cmake --install build
+cc app.c $(pkg-config --cflags --libs leader0)
+```
+
+| CMake option | Default | |
+|---|---|---|
+| `LEADER0_TLS` | `AUTO` | `tls://` nodes, by OpenSSL. `ON` requires it, `OFF` leaves it out (a `tls://` node is `L0_UNSUPPORTED`) |
+| `LEADER0_ZSTD` | `AUTO` | PCZ3 and PCZ5 batches (every Go and Rust producer's default), by libzstd. Without it a zstd batch read is `L0_UNSUPPORTED`; a producer writes PCB3 |
+| `LEADER0_SANITIZE` | `OFF` | ASan and UBSan |
+| `LEADER0_FUZZ` | `OFF` | the libFuzzer targets (clang) |
+
+`l0_features()` says what a build has.
+
+## Use
+
+```c
+#include <leader0.h>
+
+const char *nodes[] = {"tcp://10.0.0.1:7000", "tcp://10.0.0.2:7000", "tcp://10.0.0.3:7000"};
+l0_client *c;
+l0_connect(nodes, 3, token, NULL, &c);
+
+/* a producer: a writer log of the stream at a new epoch; a dedup id an event */
+l0_producer *p;
+l0_producer_new(c, "raw.trades.x", "feed-a", &p);
+l0_producer_send(p, time_us, "trade-1", 7, payload, payload_len);
+if (l0_producer_flush(p) != L0_OK) fprintf(stderr, "%s\n", l0_errmsg(c));
+
+/* a reader group, from its committed position */
+l0_consumer *r;
+l0_events ev = {0};
+l0_consumer_open(c, "raw.trades.x", "archiver", L0_START_COMMITTED_OR_BEGINNING, 0, &r);
+while (l0_consumer_poll(r, 1 << 20, &ev) == L0_OK && ev.n)
+    for (size_t i = 0; i < ev.n; i++) handle(&ev.ev[i]);
+l0_consumer_commit(r);
+
+/* a live feed from there: on any error, open another from l0_tail_cursor(t) */
+l0_tail *t;
+l0_tail_open(c, "raw.trades.x", l0_consumer_cursor(r), &t);
+while (l0_tail_next(t, 1000, &ev) != L0_IO) ...;
+```
+
+[`examples/produce.c`](examples/produce.c) and [`examples/consume.c`](examples/consume.c) are
+whole programs. The header documents every call.
+
+| | |
+|---|---|
+| Appends | `l0_append` (a batch of an identity you choose: stream, writer, epoch, first sequence), `l0_append_many` (several, one AppendMany frame a node, an ack each), `l0_producer_*` (numbers its log; a batch whose outcome was unknown at its deadline is sent again, the same bytes, by the next flush) |
+| Reads | `l0_consumer_*` (from the beginning, the end, a time, a group's position; caught up only when enough of the stream's nodes say so), `l0_position`, `l0_rewind`, `l0_tail_*` |
+| Streams | `l0_latest` (a compacted stream, merged from enough nodes), `l0_streams`, `l0_delete`, `l0_deleted_below` |
+| Owned streams | `l0_own`, `l0_takeover`, `l0_owner_*` (append with the number expected, checkpoint, handoff, read, told; a takeover fences the owner before) |
+
+## How it behaves
+
+- **Routing.** A stream's requests go first to its preferred node, `xxh3(stream) % nodes`, as
+  every SDK picks it; a failed append goes to the next node, the same bytes (a retry the node
+  takes as a duplicate), with backoff after each round, until `append_deadline_ms` (30 s).
+  Reads ask the stream's nodes as a node lists them (`nodes`), the one read last first.
+- **Errors.** Every call returns an `l0_status` and leaves why in `l0_errmsg(client)`. They
+  name what the other SDKs' errors name:
+
+  | C | Go | Rust |
+  |---|---|---|
+  | `L0_REFUSED` | `ErrRefused` | `Error::append_refused()` |
+  | `L0_OUTCOME_UNKNOWN` | `ErrOutcomeUnknown` | `Error::outcome_unknown()` |
+  | `L0_OLD_PROTOCOL` | `ErrOldProtocol` | the hello's protocol error |
+  | `L0_CLOSED` | `ErrClosed` | |
+  | `L0_REFUSED` + `l0_owner_refusal` "fenced" / "deleted" | `*Refused` | `Error::refused()` |
+
+- **Threads.** Every call is synchronous; a client, and what it made, is one thread's. Give each
+  thread its own client: a node serves many connections.
+- **Not here (yet)**, which the Go and Rust SDKs have: the producer's window of batches in
+  flight and its coalescing (a flush here waits for its ack), a reader's dedup window of ids it
+  delivered, the fold of a cursor of more than 1024 writer logs (past 4096 a poll
+  is refused), a feed of a set of streams (`Follow`), and a producer's lz4 (PCZ4 batches read).
+
+## Tests
+
+```sh
+cmake -S clients/c -B build -DLEADER0_SANITIZE=ON -DCMAKE_C_COMPILER=clang
+cmake --build build && (cd build && LEADER0_NODE=$PWD/../target/release/leader0-node ctest)
+clients/c/ci.sh          # what CI runs: sanitizers, valgrind, libc alone, coverage floors, C++, pkg-config, fuzz
+clients/c/fuzz/run.sh 60 # the fuzz targets, a minute each
+```
+
+- `test_wire`: the shared golden corpus (`clients/fixtures`): every batch format reads as its
+  entry says, today's encoder writes Rust's and Go's bytes, frames and control requests byte
+  for byte, answers, xxh3 and dedup keys.
+- `test_props`: property and model tests, seeded (`L0_SEED` replays one): batches round-trip and
+  refuse any flipped bit or cut; a read's batches against a reference of what a cursor takes;
+  JSON; LZ4 blocks; the merge of nodes' newest values against a reference; xxh3 against the
+  reference implementation at a length of each of its branches.
+- `test_client`: the client against fake nodes in the process: every ack status, a node's
+  error, silence, a closed connection; AppendMany's acks; quorum reads; tails; deletes; owners.
+- `test_acceptance`: real `leader0-node` processes (`$LEADER0_NODE`): a round trip with a
+  committed position resumed through another client, large events, a token refused, replicas'
+  duplicates dropped, an owned stream taken over and the old owner fenced, a node killed
+  mid-append, a tail across its node's restart, and a cluster over TLS.
+- `fuzz/`: libFuzzer targets for every decoder of bytes from a node (batches, a read's
+  answers and frames, JSON answers, the newest values' merge), seeded from the corpus.

@@ -130,6 +130,23 @@ jobs:
             env -u RUSTFLAGS cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$t" "corpus/$t" $(ls -d "seeds/$t" 2>/dev/null) -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048 -max_len=4096
           done
 
+  # The C and C++ SDKs (clients/c, clients/cpp) against real leader0-node processes on loopback:
+  # clients/c/ci.sh (ASan and UBSan, valgrind, the build on libc alone, the coverage floors, the
+  # C++ types, an install read by pkg-config, the fuzz targets 30 s each).
+  c-client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: node-release }
+      - run: cargo build --release --locked --bin leader0-node
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends \
+            cmake clang libclang-rt-dev g++ pkg-config libssl-dev libzstd-dev valgrind gcovr openssl
+      - env: { LEADER0_NODE: "${{ github.workspace }}/target/release/leader0-node", C_FUZZ_SECONDS: "30" }
+        run: clients/c/ci.sh "$RUNNER_TEMP/c"
+
   # The acceptance scenarios (crates/cluster/tests/acceptance/features) against the node's
   # binaries: the one-node binary's (`@community`), then the cluster's. Not the scenarios that need
   # a cgroup, root, a previous release's build or hours (`@memory`, `@lostwrites`, `@disk`,

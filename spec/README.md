@@ -203,6 +203,32 @@ and after it:
 The gate applies to new code; the "not reached" column is what the next model extensions
 should take (node restarts in the cluster model need a `Node` that can stop).
 
+### The C and C++ SDKs (`clients/c`, `clients/cpp`)
+
+The C client implements the wire again, natively, so it is held to the same corpus and rules as
+the Rust and Go SDKs; the C++ types wrap it and add no wire code. `formal-gate.py` and
+cargo-mutants read Rust alone: these checks stand in for them (`clients/c/ci.sh`, CI's
+`c-client`).
+
+| What | Tool | Checks |
+|---|---|---|
+| Every batch format, frame, control request and answer, xxh3 and dedup key | golden corpus (`clients/fixtures`) | `test_wire`: `batch.json` read entry by entry, PCB3 written byte for byte; `wire.json`'s frames, AppendMany frame and acks, control requests byte for byte, answers, timed batches cut anywhere refused, every bit of a batch flipped refused, the six odd zstd blocks refused; `go_zstd.json` read |
+| Batches, a read's batches against a cursor, JSON, LZ4 blocks | property tests (seeded, `L0_SEED`) | `test_props`: round trips of either codec, any flipped bit or cut refused; a read's events against a reference of what the cursor takes and where it moves it, nothing moved by a damaged answer (failed first: a cut at a batch's end is a valid shorter read, the test's error) |
+| The newest values merged from nodes' answers | model test against a reference | `test_props` `latest_model`: random answers of 1 to 3 nodes with floors and ties (failed first: UBSan, `qsort` of no entries) |
+| xxh3-64 and -128 | the reference implementation | `test_props`: a length of each branch (0 to 5000 bytes), both widths |
+| Every decoder of bytes from a node | libFuzzer, ASan and UBSan | `fuzz_batch` (and a batch that reads, written again, reads the same), `fuzz_frame` (Batches and TimedBatches bodies, frame headers, acks; a refused answer moves no cursor), `fuzz_json`, `fuzz_answers`; seeded from the corpus, 30 s each a run |
+| Retries, refusals, quorum reads, tails, deletes, owners | fake nodes in the process | `test_client`: every ack status, an error frame, silence, a closed connection; a retry the same bytes on the next node; a refusal after an attempt that may have stored it is unknown (failed first under ASan: an owner's refusal read after its answer was freed) |
+| What an application sees | real nodes (`test_acceptance`, `cpp_test_acceptance`) | a node killed mid-append, a tail across its node's restart, a token refused, TLS, 900 KiB events, replicas' duplicates, an owned stream's takeover fencing its owner |
+| Memory | ASan, UBSan, LSan; valgrind | every test under the sanitizers; the unit, property and client tests under memcheck |
+
+Not verified, and why: Kani (C, not Rust: the fuzz targets and property tests take its place);
+the protocol models (`crates/models`) model the Rust SDK's code, and the C client's retry,
+quorum and owner rules are ports of the Go SDK's, checked here by the fake-node tests and the
+acceptance scenarios, not by a model of their own; mutation testing (cargo-mutants reads Rust;
+the coverage floors in `clients/c/ci.sh`, 90% of lines and 70% of branches of `clients/c/src`,
+keep the suites from shrinking). The Go and Rust SDKs' reader dedup window, cursor fold,
+producer window and `Follow` are not ported (`clients/c/README.md`).
+
 ### Core's mutants, caught by Core's tests
 
 The nightly mutation run tests `leader0-node`'s mutants against `leader0-node`'s tests alone

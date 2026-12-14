@@ -1,0 +1,725 @@
+/* The client against fake nodes in this process: what it sends, and what it makes of every
+ * answer a node can give (an ack of each status, an error, silence, a closed connection). */
+#include "../src/internal.h"
+#include "check.h"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+/* what a fake node does with a request */
+typedef enum { REPLY, HANG, CLOSE } action;
+
+typedef struct fake fake;
+/* answers a frame: its kind and body into *kind and out, or another action */
+typedef action (*handler)(fake *f, uint8_t kind, const uint8_t *body, size_t n, uint8_t *rkind, buf *out);
+
+struct fake {
+    int lfd;
+    uint16_t port;
+    char addr[32];
+    uint32_t proto;    /* the hello's answer (0: close the connection) */
+    handler on;
+    pthread_mutex_t mu;
+    int appends;       /* Append and AppendMany frames taken */
+    uint8_t kinds[64]; /* their kinds, in order */
+    buf bodies[64];    /* their bodies */
+    int state;         /* the test's */
+    const char *json;  /* a control answer */
+    int pushes;        /* a tail: batches to push after its confirmation */
+    buf push[4];
+};
+
+static bool rd_all(int fd, uint8_t *p, size_t n) {
+    while (n) {
+        ssize_t r = read(fd, p, n);
+        if (r <= 0) return false;
+        p += r;
+        n -= (size_t)r;
+    }
+    return true;
+}
+
+static void wr_frame(int fd, uint8_t kind, uint64_t id, const uint8_t *body, size_t n) {
+    buf f = {0};
+    frame_encode(&f, kind, id, body, n);
+    if (write(fd, f.p, f.len) != (ssize_t)f.len) {
+    }
+    buf_free(&f);
+}
+
+typedef struct cargs {
+    fake *f;
+    int fd;
+} cargs;
+
+static void *serve_conn(void *arg) {
+    cargs a = *(cargs *)arg;
+    free(arg);
+    fake *f = a.f;
+    buf body = {0}, out = {0};
+    for (;;) {
+        uint8_t h[13], kind;
+        uint64_t id;
+        uint32_t n;
+        if (!rd_all(a.fd, h, 13) || frame_header(h, &kind, &id, &n)) break;
+        body.len = 0;
+        buf_reserve(&body, n + 1);
+        if (!rd_all(a.fd, body.p, n)) break;
+        body.len = n;
+        if (kind == K_HELLO) {
+            if (!f->proto) break;
+            uint8_t p[4] = {(uint8_t)f->proto, (uint8_t)(f->proto >> 8), 0, 0};
+            wr_frame(a.fd, K_ACK, id, p, 4);
+            continue;
+        }
+        if (kind == K_SUBSCRIBE) {
+            wr_frame(a.fd, f->json ? K_ERROR : K_PUSH, id, (const uint8_t *)f->json, f->json ? strlen(f->json) : 0);
+            if (f->json) continue;
+            for (int i = 0; i < f->pushes; i++) wr_frame(a.fd, K_PUSH, id, f->push[i].p, f->push[i].len);
+            if (f->state == 1) break; /* (the node dies after its pushes) */
+            continue;
+        }
+        pthread_mutex_lock(&f->mu);
+        if (kind == K_APPEND || kind == K_APPEND_MANY) {
+            if (f->appends < 64) {
+                f->kinds[f->appends] = kind;
+                f->bodies[f->appends].len = 0;
+                buf_put(&f->bodies[f->appends], body.p, body.len);
+            }
+            f->appends++;
+        }
+        uint8_t rkind = K_CONTROL_RESP;
+        out.len = 0;
+        action act = f->on(f, kind, body.p, body.len, &rkind, &out);
+        pthread_mutex_unlock(&f->mu);
+        if (act == CLOSE) break;
+        if (act == HANG) continue;
+        wr_frame(a.fd, rkind, id, out.p, out.len);
+    }
+    close(a.fd);
+    buf_free(&body);
+    buf_free(&out);
+    return NULL;
+}
+
+static void *accept_loop(void *arg) {
+    fake *f = arg;
+    for (;;) {
+        int fd = accept(f->lfd, NULL, NULL);
+        if (fd < 0) return NULL;
+        cargs *a = malloc(sizeof *a);
+        *a = (cargs){f, fd};
+        pthread_t t;
+        pthread_create(&t, NULL, serve_conn, a);
+        pthread_detach(t);
+    }
+}
+
+static fake *fake_new(handler on) {
+    fake *f = calloc(1, sizeof *f);
+    f->on = on;
+    f->proto = PEER_PROTOCOL;
+    pthread_mutex_init(&f->mu, NULL);
+    f->lfd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa = {0};
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    REQUIRE(bind(f->lfd, (struct sockaddr *)&sa, sizeof sa) == 0 && listen(f->lfd, 16) == 0);
+    socklen_t sl = sizeof sa;
+    getsockname(f->lfd, (struct sockaddr *)&sa, &sl);
+    f->port = ntohs(sa.sin_port);
+    snprintf(f->addr, sizeof f->addr, "tcp://127.0.0.1:%u", f->port);
+    pthread_t t;
+    pthread_create(&t, NULL, accept_loop, f);
+    pthread_detach(t);
+    return f;
+}
+
+/* (the listener stays open till the process ends: a node's accept thread holds it) */
+
+static void ack(buf *out, uint8_t status) {
+    uint8_t a[10] = {status, 2, 3, 0, 0, 0, 0, 0, 0, 0};
+    buf_put(out, a, 10);
+}
+
+static action acks_ok(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
+    (void)f;
+    if (kind == K_CONTROL) {
+        buf_str(out, "{\"op\":\"nodes\",\"nodes\":[]}");
+        return REPLY;
+    }
+    *rk = K_ACK;
+    if (kind == K_APPEND_MANY) {
+        size_t parts = 0;
+        for (size_t at = 0; at + 4 <= n; at += 4 + rd32(b + at)) parts++;
+        for (size_t i = 0; i < parts; i++) ack(out, 0);
+    } else {
+        ack(out, 0);
+    }
+    return REPLY;
+}
+static action acks_unknown(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
+    (void)f, (void)kind, (void)b, (void)n;
+    *rk = K_ACK;
+    ack(out, 3);
+    return REPLY;
+}
+static action acks_conflict(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
+    (void)f, (void)kind, (void)b, (void)n;
+    *rk = K_ACK;
+    ack(out, 2);
+    return REPLY;
+}
+static action hangs(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
+    (void)f, (void)kind, (void)b, (void)n, (void)rk, (void)out;
+    return HANG;
+}
+static action closes(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
+    (void)f, (void)kind, (void)b, (void)n, (void)rk, (void)out;
+    return CLOSE;
+}
+/* a control answer: f->json; an Error frame if it starts with '!' */
+static action answers(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
+    (void)kind, (void)b, (void)n;
+    if (!f->json) return HANG;
+    if (f->json[0] == '!') {
+        *rk = K_ERROR;
+        buf_str(out, f->json + 1);
+    } else {
+        buf_str(out, f->json);
+    }
+    return REPLY;
+}
+
+static l0_client *client_of(fake **fs, size_t n, uint32_t rpc_ms, uint32_t append_ms) {
+    const char *addrs[8];
+    for (size_t i = 0; i < n; i++) addrs[i] = fs[i]->addr;
+    l0_options o = {rpc_ms, append_ms, NULL, NULL};
+    l0_client *c;
+    REQUIRE(l0_connect(addrs, n, "tok", &o, &c) == L0_OK);
+    return c;
+}
+
+static const l0_event_in EV = {7, (const uint8_t *)"id-1", 4, (const uint8_t *)"hello", 5};
+
+/* the stream whose preferred node, of n, is `node` */
+static const char *stream_at(l0_client *c, size_t node) {
+    static char s[32];
+    for (int i = 0;; i++) {
+        snprintf(s, sizeof s, "s%d", i);
+        if (l0_preferred(c, s) == node) return s;
+    }
+}
+
+static void connect_and_hello(void) {
+    const char *bad[] = {"127.0.0.1:1", "http://x:1", "tcp://:1", "tcp://h:", "tcp://h:x", "tcp://[::1:1"};
+    l0_client *c;
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) CHECK(l0_connect(&bad[i], 1, "t", NULL, &c) == L0_INVALID);
+    CHECK(l0_connect(bad, 0, "t", NULL, &c) == L0_INVALID);
+    const char *v6 = "tcp://[::1]:1";
+    REQUIRE(l0_connect(&v6, 1, "t", NULL, &c) == L0_OK);
+    l0_close(c);
+
+    fake *old = fake_new(acks_ok);
+    old->proto = 8;
+    c = client_of(&old, 1, 500, 500);
+    CHECK(l0_append(c, "s", "w", 1, 0, &EV, 1, L0_CODEC_NONE, 0) == L0_OLD_PROTOCOL);
+    CHECK(strstr(l0_errmsg(c), "older node") != NULL);
+    l0_close(c);
+
+    fake *shut = fake_new(acks_ok);
+    shut->proto = 0; /* (a token the node does not take: it closes the connection) */
+    c = client_of(&shut, 1, 300, 300);
+    uint64_t below;
+    CHECK(l0_deleted_below(c, "s", &below) == L0_IO);
+    CHECK(strstr(l0_errmsg(c), "token") != NULL);
+    l0_close(c);
+
+    /* nobody listening: never sent, so not unknown */
+    const char *dead = "tcp://127.0.0.1:1";
+    l0_options o = {100, 300, NULL, NULL};
+    REQUIRE(l0_connect(&dead, 1, "t", &o, &c) == L0_OK);
+    CHECK(l0_append(c, "s", "w", 1, 0, &EV, 1, L0_CODEC_NONE, 0) == L0_IO);
+    l0_close(c);
+#ifndef LEADER0_TLS_TESTED
+    if (!(l0_features() & L0_FEATURE_TLS)) {
+        const char *t = "tls://127.0.0.1:1";
+        CHECK(l0_connect(&t, 1, "t", NULL, &c) == L0_UNSUPPORTED);
+    }
+#endif
+    CHECK(strcmp(l0_status_name(L0_REFUSED), "L0_REFUSED") == 0);
+    CHECK(strcmp(l0_status_name((l0_status)99), "L0_UNKNOWN_STATUS") == 0);
+}
+
+/* A failed attempt is sent again, the very bytes, to the next node: a retry the node takes as a
+ * duplicate; a refusal settles it, unless an attempt before may have stored it. */
+static void append_retries(void) {
+    fake *fs[3] = {fake_new(acks_unknown), fake_new(acks_ok), fake_new(acks_ok)};
+    l0_client *c = client_of(fs, 3, 500, 5000);
+    const char *s = stream_at(c, 0);
+    CHECK(l0_append(c, s, "w", 9, 0, &EV, 1, L0_CODEC_NONE, 0) == L0_OK);
+    CHECK(fs[0]->appends == 1 && fs[1]->appends == 1 && fs[2]->appends == 0);
+    CHECK(fs[0]->bodies[0].len == fs[1]->bodies[0].len &&
+          !memcmp(fs[0]->bodies[0].p, fs[1]->bodies[0].p, fs[0]->bodies[0].len));
+    CHECK(fs[0]->bodies[0].p[0] == 2); /* (two copies) */
+    l0_close(c);
+
+    fake *ref[2] = {fake_new(acks_conflict), fake_new(acks_ok)};
+    c = client_of(ref, 2, 500, 5000);
+    CHECK(l0_append(c, stream_at(c, 0), "w", 9, 0, &EV, 1, L0_CODEC_NONE, 0) == L0_REFUSED);
+    CHECK(ref[1]->appends == 0);
+    l0_close(c);
+
+    /* a connection closed once the append was sent: it may be stored, so a refusal after is unknown */
+    fake *unk[2] = {fake_new(closes), fake_new(acks_conflict)};
+    c = client_of(unk, 2, 500, 5000);
+    CHECK(l0_append(c, stream_at(c, 0), "w", 9, 0, &EV, 1, L0_CODEC_NONE, 0) == L0_OUTCOME_UNKNOWN);
+    CHECK(strstr(l0_errmsg(c), "outcome was unknown") != NULL);
+    l0_close(c);
+
+    /* no answer from any node: unknown at the deadline */
+    fake *mute[2] = {fake_new(hangs), fake_new(hangs)};
+    c = client_of(mute, 2, 100, 400);
+    CHECK(l0_append(c, "s", "w", 9, 0, &EV, 1, L0_CODEC_NONE, 1) == L0_OUTCOME_UNKNOWN);
+    CHECK(mute[0]->appends + mute[1]->appends >= 2);
+    l0_close(c);
+
+    c = client_of(fs, 1, 100, 100);
+    CHECK(l0_append(c, "", "w", 1, 0, &EV, 1, L0_CODEC_NONE, 0) == L0_INVALID);
+    l0_close(c);
+}
+
+/* Batches of one node go in one AppendMany frame, an ack each; one not settled there is retried
+ * alone on the next node. */
+static action many_ok_then_unknown(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
+    (void)f, (void)b, (void)n;
+    *rk = K_ACK;
+    if (kind == K_APPEND_MANY) {
+        ack(out, 0);
+        ack(out, 3);
+    } else {
+        ack(out, 0);
+    }
+    return REPLY;
+}
+
+static void append_many(void) {
+    fake *fs[2] = {fake_new(many_ok_then_unknown), fake_new(acks_ok)};
+    l0_client *c = client_of(fs, 2, 500, 5000);
+    const char *s = stream_at(c, 0);
+    char s0[32];
+    strcpy(s0, s);
+    l0_batch_in b[3] = {{s0, "a", 1, 0, &EV, 1, L0_OK}, {s0, "b", 1, 0, &EV, 1, L0_OK}, {"", "c", 1, 0, &EV, 1, L0_OK}};
+    CHECK(l0_append_many(c, b, 3, L0_CODEC_NONE, 0) == L0_INVALID);
+    CHECK(b[0].status == L0_OK && b[1].status == L0_OK && b[2].status == L0_INVALID);
+    CHECK(fs[0]->appends == 1 && fs[0]->kinds[0] == K_APPEND_MANY);
+    CHECK(fs[1]->appends == 1 && fs[1]->kinds[0] == K_APPEND);
+    /* (the retry is the second part's bytes) */
+    const buf *m = &fs[0]->bodies[0];
+    size_t first = rd32(m->p);
+    CHECK(rd32(m->p + 4 + first) == fs[1]->bodies[0].len &&
+          !memcmp(m->p + 8 + first, fs[1]->bodies[0].p, fs[1]->bodies[0].len));
+    l0_close(c);
+
+    fake *bad[2] = {fake_new(acks_unknown), fake_new(acks_ok)};
+    c = client_of(bad, 2, 500, 5000);
+    s = stream_at(c, 0);
+    strcpy(s0, s);
+    l0_batch_in two[2] = {{s0, "a", 1, 0, &EV, 1, L0_OK}, {s0, "b", 1, 0, &EV, 1, L0_OK}};
+    /* (one ack for two appends: refused whole, each retried) */
+    CHECK(l0_append_many(c, two, 2, L0_CODEC_NONE, 0) == L0_OK);
+    CHECK(bad[1]->appends == 2);
+    l0_close(c);
+}
+
+/* A producer numbers its batches on; one refused stops its log; one unknown at its deadline is
+ * sent again, the same bytes, by the next flush. */
+static action producer_node(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
+    (void)b, (void)n;
+    if (kind == K_CONTROL) {
+        char j[256];
+        snprintf(j, sizeof j, "{\"op\":\"nodes\",\"nodes\":[{\"id\":0,\"domain\":\"a\",\"addr\":\"\"}],\"dedup\":[1000,10]}");
+        buf_str(out, j);
+        return REPLY;
+    }
+    *rk = K_ACK;
+    switch (f->state) {
+    case 1: return HANG;
+    case 2: ack(out, 2); break;
+    default: ack(out, 0);
+    }
+    return REPLY;
+}
+
+static void producers(void) {
+    fake *f = fake_new(producer_node);
+    l0_client *c = client_of(&f, 1, 100, 300);
+    l0_producer *p;
+    CHECK(l0_producer_new(c, "", "w", &p) == L0_INVALID);
+    REQUIRE(l0_producer_new(c, "s", "w", &p) == L0_OK);
+    uint64_t e = l0_producer_epoch(p);
+    l0_producer *q;
+    REQUIRE(l0_producer_new(c, "s", "w", &q) == L0_OK);
+    CHECK(l0_producer_epoch(q) > e); /* (two producers never share an epoch) */
+    l0_producer_free(q);
+    l0_producer_set_codec(p, L0_CODEC_NONE);
+    CHECK(l0_producer_flush(p) == L0_OK && l0_producer_next_seq(p) == 0);
+    for (int i = 0; i < 3; i++) CHECK(l0_producer_send(p, 1, "id", 2, "x", 1) == L0_OK);
+    CHECK(!l0_producer_full(p));
+    CHECK(l0_producer_flush(p) == L0_OK && l0_producer_next_seq(p) == 3);
+    /* (a copy for a stream of one node: the nodes said so) */
+    CHECK(f->bodies[0].p[0] == 1);
+    f->state = 1;
+    CHECK(l0_producer_put(p, 1, "k", 1, "v", 1) == L0_OK);
+    CHECK(l0_producer_flush(p) == L0_OUTCOME_UNKNOWN && l0_producer_next_seq(p) == 3);
+    int sent = f->appends;
+    f->state = 0;
+    CHECK(l0_producer_flush(p) == L0_OK && l0_producer_next_seq(p) == 4);
+    CHECK(f->appends == sent + 1 && f->bodies[sent].len == f->bodies[sent - 1].len &&
+          !memcmp(f->bodies[sent].p, f->bodies[sent - 1].p, f->bodies[sent].len));
+    f->state = 2;
+    CHECK(l0_producer_send(p, 1, NULL, 0, "x", 1) == L0_OK);
+    CHECK(l0_producer_flush(p) == L0_REFUSED);
+    f->state = 0;
+    CHECK(l0_producer_send(p, 1, NULL, 0, "x", 1) == L0_OK);
+    CHECK(l0_producer_flush(p) == L0_REFUSED);
+    uint8_t big[1025];
+    CHECK(l0_producer_put(p, 1, big, sizeof big, NULL, 0) == L0_INVALID);
+    l0_producer_free(p);
+    REQUIRE(l0_producer_at(c, "s", "w", 5, 100, &p) == L0_OK);
+    for (int i = 0; i < 4096; i++) l0_producer_put(p, 1, NULL, 0, NULL, 0);
+    CHECK(l0_producer_full(p));
+    CHECK(l0_producer_flush(p) == L0_OK && l0_producer_next_seq(p) == 4196);
+    l0_producer_free(p);
+    l0_close(c);
+}
+
+/* reads: answers of a stream's nodes, batches from some */
+static uint8_t *one_batch(const char *writer, uint64_t first, size_t n, size_t *len) {
+    l0_event_in ev[8];
+    for (size_t i = 0; i < n; i++) ev[i] = (l0_event_in){100 + i, NULL, 0, (const uint8_t *)"p", 1};
+    uint8_t *b;
+    REQUIRE(l0_batch_encode("s", writer, 1, first, ev, n, L0_CODEC_NONE, &b, len) == L0_OK);
+    return b;
+}
+
+static action reader_node(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
+    (void)kind;
+    if (f->state == 9) return CLOSE;
+    jdoc d;
+    REQUIRE(json_parse((const char *)b, n, &d));
+    const char *op = json_str(json_get(&d.root, "op"));
+    if (!strcmp(op, "nodes")) {
+        buf_str(out, f->json);
+    } else if (!strcmp(op, "read_cursor")) {
+        *rk = K_BATCHES;
+        if (f->state == 1 && json_get(&d.root, "cursor")->n == 0) {
+            size_t len;
+            uint8_t *bt = one_batch("w", 0, 3, &len);
+            buf_u32(out, (uint32_t)len);
+            buf_put(out, bt, len);
+            free(bt);
+        }
+    } else if (!strcmp(op, "cursor_at")) {
+        buf_str(out, "{\"op\":\"cursor\",\"cursor\":[[\"w\",1,3]]}");
+    } else if (!strcmp(op, "position")) {
+        buf_str(out, f->state == 2 ? "{\"op\":\"cursor\",\"cursor\":[[\"w\",1,2]],\"generation\":4}"
+                                   : "{\"op\":\"cursor\",\"cursor\":null}");
+    } else if (!strcmp(op, "commit")) {
+        uint64_t g = 0;
+        json_u64(json_get(&d.root, "generation"), &g);
+        f->appends = (int)g; /* (the generation committed, for the test) */
+        buf_str(out, "{\"op\":\"committed\"}");
+    }
+    json_free(&d);
+    return REPLY;
+}
+
+static void consumers(void) {
+    fake *fs[3] = {fake_new(reader_node), fake_new(reader_node), fake_new(reader_node)};
+    char nodes[512];
+    snprintf(nodes, sizeof nodes,
+             "{\"op\":\"nodes\",\"nodes\":[{\"id\":0,\"domain\":\"a\",\"addr\":\"%s\"},{\"id\":1,\"domain\":\"b\",\"addr\":\"%s\"},"
+             "{\"id\":2,\"domain\":\"c\",\"addr\":\"%s\"}]}",
+             fs[0]->addr, fs[1]->addr, fs[2]->addr);
+    for (int i = 0; i < 3; i++) fs[i]->json = nodes;
+    l0_client *c = client_of(fs, 3, 200, 1000);
+    l0_consumer *r;
+    l0_events ev = {0};
+    REQUIRE(l0_consumer_open(c, "s", "g", L0_START_BEGINNING, 0, &r) == L0_OK);
+    /* every node empty: caught up */
+    CHECK(l0_consumer_poll(r, 1 << 20, &ev) == L0_OK && ev.n == 0);
+    /* one node of three with the batch: read from it, whichever is asked first */
+    fs[2]->state = 1;
+    CHECK(l0_consumer_poll(r, 1 << 20, &ev) == L0_OK && ev.n == 3 && ev.ev[2].seq == 2 && ev.ev[0].time_us == 100);
+    uint64_t seq;
+    CHECK(l0_cursor_get(l0_consumer_cursor(r), "w", 1, &seq) && seq == 3);
+    /* the cursor past it: none of it again */
+    CHECK(l0_consumer_poll(r, 1 << 20, &ev) == L0_OK && ev.n == 0);
+    /* two of three down: one empty answer is not the end */
+    fs[0]->state = fs[1]->state = 9;
+    fs[2]->state = 0;
+    CHECK(l0_consumer_poll(r, 1 << 20, &ev) != L0_OK);
+    CHECK(strstr(l0_errmsg(c), "needs 2 nodes") != NULL);
+    fs[0]->state = fs[1]->state = 0;
+    /* a commit: under the generation the nodes have (none committed: 0) */
+    CHECK(l0_consumer_commit(r) == L0_OK);
+    l0_consumer_free(r);
+    REQUIRE(l0_consumer_at(c, "s", NULL, &r) == L0_OK);
+    CHECK(l0_consumer_commit(r) == L0_INVALID);
+    l0_consumer_free(r);
+    /* the end, a time, a committed position of generation 4, a rewind to 5 */
+    REQUIRE(l0_consumer_open(c, "s", "g", L0_START_END, 0, &r) == L0_OK);
+    CHECK(l0_cursor_get(l0_consumer_cursor(r), "w", 1, &seq) && seq == 3);
+    l0_consumer_free(r);
+    REQUIRE(l0_consumer_open(c, "s", "g", L0_START_TIME, 5, &r) == L0_OK);
+    l0_consumer_free(r);
+    REQUIRE(l0_consumer_open(c, "s", "g", L0_START_COMMITTED_OR_END, 0, &r) == L0_OK);
+    CHECK(l0_cursor_get(l0_consumer_cursor(r), "w", 1, &seq) && seq == 3);
+    l0_consumer_free(r);
+    for (int i = 0; i < 3; i++) fs[i]->state = 2;
+    REQUIRE(l0_consumer_open(c, "s", "g", L0_START_COMMITTED_OR_BEGINNING, 0, &r) == L0_OK);
+    CHECK(l0_cursor_get(l0_consumer_cursor(r), "w", 1, &seq) && seq == 2);
+    CHECK(l0_consumer_commit(r) == L0_OK);
+    int committed = fs[0]->appends + fs[1]->appends + fs[2]->appends;
+    CHECK(committed == 4);
+    l0_consumer_free(r);
+    l0_cursor *pos;
+    CHECK(l0_position(c, "s", "g", &pos) == L0_OK && l0_cursor_len(pos) == 1);
+    l0_cursor_free(pos);
+    for (int i = 0; i < 3; i++) fs[i]->appends = 0;
+    CHECK(l0_rewind(c, "s", "g", NULL) == L0_OK);
+    CHECK(fs[0]->appends + fs[1]->appends + fs[2]->appends == 5);
+    for (int i = 0; i < 3; i++) fs[i]->state = 0;
+    CHECK(l0_position(c, "s", "g", &pos) == L0_NOT_FOUND);
+    CHECK(l0_consumer_open(c, "s", NULL, L0_START_COMMITTED_OR_END, 0, &r) == L0_INVALID);
+    CHECK(l0_consumer_open(c, "s", "g", (l0_start)42, 0, &r) == L0_INVALID);
+    l0_events_free(&ev);
+    l0_close(c);
+}
+
+/* A tail: confirmed by an empty push, then each push's events past its cursor; its end an error,
+ * its cursor kept to open another from. */
+static void tails(void) {
+    fake *f = fake_new(acks_ok);
+    l0_client *c = client_of(&f, 1, 300, 300);
+    size_t len;
+    uint8_t *b = one_batch("w", 0, 3, &len);
+    buf_put(&f->push[0], b, len);
+    free(b);
+    b = one_batch("w", 2, 2, &len); /* (one of it seen already) */
+    buf_put(&f->push[1], b, len);
+    free(b);
+    f->pushes = 2;
+    f->state = 1;
+    l0_tail *t;
+    l0_events ev = {0};
+    REQUIRE(l0_tail_open(c, "s", NULL, &t) == L0_OK);
+    CHECK(l0_tail_next(t, 2000, &ev) == L0_OK && ev.n == 3);
+    CHECK(l0_tail_next(t, 2000, &ev) == L0_OK && ev.n == 0 + 1 && ev.ev[0].seq == 3);
+    CHECK(l0_tail_next(t, 2000, &ev) == L0_IO); /* (the node closed the feed) */
+    uint64_t seq;
+    CHECK(l0_cursor_get(l0_tail_cursor(t), "w", 1, &seq) && seq == 4);
+    CHECK(l0_tail_next(t, 10, &ev) == L0_CLOSED);
+    l0_tail_close(t);
+    /* a quiet tail times out and stays open */
+    f->state = 0;
+    f->pushes = 0;
+    REQUIRE(l0_tail_open(c, "s", NULL, &t) == L0_OK);
+    CHECK(l0_tail_next(t, 50, &ev) == L0_TIMEOUT);
+    l0_tail_close(t);
+    /* refused */
+    f->json = "a feed is of one stream from a cursor";
+    CHECK(l0_tail_open(c, "s", NULL, &t) == L0_REMOTE);
+    CHECK(strstr(l0_errmsg(c), "refused the tail") != NULL);
+    l0_events_free(&ev);
+    l0_close(c);
+}
+
+/* streams: pages; delete: once, its floor asked when it does not answer; latest: merged */
+static int deleted; /* a delete's node closed the connection having applied it */
+static action stream_node(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
+    (void)kind, (void)rk;
+    jdoc d;
+    REQUIRE(json_parse((const char *)b, n, &d));
+    const char *op = json_str(json_get(&d.root, "op"));
+    action a = REPLY;
+    if (!strcmp(op, "streams")) {
+        bool first = !strcmp(json_str(json_get(&d.root, "after")), "");
+        buf_str(out, first ? "{\"op\":\"streams\",\"names\":[\"a\",\"b\"],\"more\":true}"
+                           : "{\"op\":\"streams\",\"names\":[\"c\"],\"more\":false}");
+    } else if (!strcmp(op, "floor")) {
+        buf_str(out, deleted ? "{\"op\":\"deleted\",\"epoch\":77}" : "{\"op\":\"deleted\",\"epoch\":5}");
+    } else if (!strcmp(op, "delete")) {
+        if (f->state == 1) {
+            buf_str(out, "{\"op\":\"deleted\",\"epoch\":77}");
+        } else {
+            deleted = f->state == 0;
+            a = CLOSE;
+        }
+    } else if (!strcmp(op, "nodes")) {
+        buf_str(out, "{\"op\":\"nodes\",\"nodes\":[]}");
+    } else if (!strcmp(op, "latest")) {
+        buf_str(out, f->json);
+    }
+    json_free(&d);
+    return a;
+}
+
+static void streams(void) {
+    fake *fs[2] = {fake_new(stream_node), fake_new(stream_node)};
+    l0_client *c = client_of(fs, 2, 300, 300);
+    char **names;
+    size_t n;
+    CHECK(l0_streams(c, "", &names, &n) == L0_OK && n == 3 && !strcmp(names[2], "c"));
+    l0_strings_free(names, n);
+    uint64_t below;
+    fs[0]->state = fs[1]->state = 1;
+    CHECK(l0_delete(c, "s", &below) == L0_OK && below == 77);
+    /* its node closes on the delete; the other's floor rose: it took effect */
+    fs[0]->state = fs[1]->state = 0;
+    below = 0;
+    CHECK(l0_delete(c, "s", &below) == L0_OK && below == 77);
+    /* it did not rise: unknown, and said how to tell later */
+    deleted = 0;
+    fs[0]->state = fs[1]->state = 3;
+    CHECK(l0_delete(c, "s", &below) == L0_OUTCOME_UNKNOWN && strstr(l0_errmsg(c), "deleted below 5") != NULL);
+    CHECK(l0_deleted_below(c, "s", &below) == L0_OK && below == 5);
+    l0_close(c);
+    /* latest: two of three nodes' answers (each acknowledged put is on two), merged */
+    fake *ls[3] = {fake_new(stream_node), fake_new(stream_node), fake_new(stream_node)};
+    c = client_of(ls, 3, 300, 300);
+    size_t at = l0_preferred(c, "s");
+    ls[at]->json = "{\"op\":\"latest\",\"entries\":[[[1],[9]],[[2],[1]]],\"order\":[[5,\"w\",1,1],[5,\"w\",1,1]],\"floor\":0}";
+    ls[(at + 1) % 3]->json = "{\"op\":\"latest\",\"entries\":[[[1],[3]]],\"order\":[[6,\"w\",1,2]],\"floor\":0}";
+    ls[(at + 2) % 3]->json = "!not asked";
+    l0_entries e = {0};
+    CHECK(l0_latest(c, "s", &e) == L0_OK);
+    CHECK(e.n == 2 && e.e[0].key[0] == 1 && e.e[0].value[0] == 3 && e.e[1].key[0] == 2);
+    ls[at]->json = ls[(at + 1) % 3]->json = "!no such stream";
+    CHECK(l0_latest(c, "s", &e) == L0_IO);
+    l0_entries_free(&e);
+    l0_close(c);
+    /* a node's Error frame to a control request */
+    fake *err = fake_new(answers);
+    err->json = "!refused: the key opens no such stream";
+    c = client_of(&err, 1, 300, 300);
+    CHECK(l0_deleted_below(c, "s", &below) == L0_REMOTE && strstr(l0_errmsg(c), "the key opens") != NULL);
+    l0_close(c);
+}
+
+/* an owner's node: claims, appends (checking the number expected and the owner's log), reads,
+ * control; f->state picks a refusal */
+static void owner_answer(buf *out, const char *head, const uint8_t *tail, size_t tn) {
+    buf_u32(out, (uint32_t)strlen(head));
+    buf_str(out, head);
+    buf_put(out, tail, tn);
+}
+
+static action owner_node(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
+    REQUIRE(kind == K_OWNER && n >= 4);
+    *rk = K_OWNER;
+    uint32_t hl = rd32(b);
+    jdoc d;
+    REQUIRE(json_parse((const char *)b + 4, hl, &d));
+    const char *op = json_str(json_get(&d.root, "op"));
+    uint64_t epoch = 0, expect = 0;
+    json_u64(json_get(&d.root, "epoch"), &epoch);
+    if (!strcmp(op, "claim")) {
+        owner_answer(out, f->state == 3 ? "{\"is\":\"refused\",\"code\":\"fenced\",\"at\":99,\"why\":\"newer\"}"
+                                        : "{\"is\":\"claimed\",\"epoch\":7,\"len\":5,\"ckpt\":null}",
+                     NULL, 0);
+    } else if (!strcmp(op, "append")) {
+        l0_batch bt;
+        REQUIRE(json_u64(json_get(&d.root, "expect"), &expect));
+        REQUIRE(l0_batch_decode(b + 4 + hl, n - 4 - hl, &bt) == L0_OK);
+        CHECK(!strcmp(bt.writer, "__owner") && bt.epoch == epoch && bt.first_seq == expect);
+        l0_batch_free(&bt);
+        char a[96];
+        switch (f->state) {
+        case 1: owner_answer(out, "{\"is\":\"refused\",\"code\":\"fenced\",\"at\":99,\"why\":\"an owner of 99\"}", NULL, 0); break;
+        case 2: owner_answer(out, "{\"is\":\"refused\",\"code\":\"unknown\",\"why\":\"lost\"}", NULL, 0); break;
+        case 4: owner_answer(out, "{\"is\":\"refused\",\"code\":\"seq_mismatch\",\"at\":3,\"why\":\"at 3\"}", NULL, 0); break;
+        default:
+            snprintf(a, sizeof a, "{\"is\":\"stored\",\"seq\":%llu}", (unsigned long long)expect);
+            owner_answer(out, a, NULL, 0);
+        }
+    } else if (!strcmp(op, "read")) {
+        size_t len;
+        uint8_t *bt = one_batch("__owner", 5, 2, &len);
+        owner_answer(out, "{\"is\":\"events\"}", f->state == 5 ? NULL : bt, f->state == 5 ? 0 : len);
+        free(bt);
+    } else if (!strcmp(op, "control")) {
+        owner_answer(out, f->state == 5 ? "{\"is\":\"control\",\"ckpt\":null,\"handoff\":null}"
+                                        : "{\"is\":\"control\",\"ckpt\":[6,{\"n\":[1,\"x\"]}],\"handoff\":[7,7,\"b\",\"bye\"]}",
+                     NULL, 0);
+    } else if (!strcmp(op, "current")) {
+        owner_answer(out, "{\"is\":\"current\",\"owns\":true}", NULL, 0);
+    }
+    json_free(&d);
+    return REPLY;
+}
+
+static void owners(void) {
+    fake *f = fake_new(owner_node);
+    l0_client *c = client_of(&f, 1, 300, 300);
+    l0_owner *o;
+    REQUIRE(l0_takeover(c, "o", 7, &o) == L0_OK);
+    CHECK(l0_owner_epoch(o) == 7 && l0_owner_len(o) == 5);
+    uint64_t seq, from;
+    CHECK(!l0_owner_checkpoint_seq(o, &seq));
+    l0_event_in ev[2] = {{1, NULL, 0, (const uint8_t *)"a", 1}, {2, NULL, 0, (const uint8_t *)"b", 1}};
+    CHECK(l0_owner_append(o, ev, 2, &seq) == L0_OK && seq == 5 && l0_owner_len(o) == 7);
+    CHECK(l0_owner_checkpoint(o, 3, "{\"n\":1}", &seq) == L0_OK && seq == 7 && l0_owner_checkpoint_seq(o, &seq) && seq == 7);
+    CHECK(l0_owner_checkpoint(o, 3, "{not json", &seq) == L0_INVALID);
+    CHECK(l0_owner_handoff(o, 4, "b", "bye \"now\"", &seq) == L0_OK && seq == 8);
+    l0_event_in keyed = {1, (const uint8_t *)"k", 1, NULL, 0};
+    CHECK(l0_owner_append(o, &keyed, 1, &seq) == L0_INVALID);
+    l0_events out = {0};
+    CHECK(l0_owner_read(o, 5, 1 << 20, &out) == L0_OK && out.n == 2 && out.ev[1].seq == 6);
+    char *state, *to, *note;
+    CHECK(l0_owner_read_checkpoint(o, &seq, &state) == L0_OK && seq == 6 && !strcmp(state, "{\"n\":[1,\"x\"]}"));
+    free(state);
+    CHECK(l0_owner_last_handoff(o, &seq, &from, &to, &note) == L0_OK && seq == 7 && from == 7 && !strcmp(to, "b") &&
+          !strcmp(note, "bye"));
+    free(to);
+    free(note);
+    CHECK(l0_owner_told(o) == L0_OK);
+    /* a seq mismatch, then fenced: refused, nothing stored, and said why */
+    f->state = 4;
+    CHECK(l0_owner_append(o, ev, 1, &seq) == L0_REMOTE && !strcmp(l0_owner_refusal(c, &from), "seq_mismatch") && from == 3);
+    f->state = 1;
+    CHECK(l0_owner_append(o, ev, 1, &seq) == L0_REFUSED && !strcmp(l0_owner_refusal(c, &from), "fenced") && from == 99);
+    /* unknown: no other append till taken over again */
+    f->state = 2;
+    CHECK(l0_owner_append(o, ev, 1, &seq) == L0_OUTCOME_UNKNOWN);
+    f->state = 0;
+    CHECK(l0_owner_append(o, ev, 1, &seq) == L0_OUTCOME_UNKNOWN && strstr(l0_errmsg(c), "take over again"));
+    f->state = 5;
+    CHECK(l0_owner_read(o, 9, 1 << 20, &out) == L0_OK && out.n == 0);
+    CHECK(l0_owner_read_checkpoint(o, &seq, &state) == L0_NOT_FOUND);
+    CHECK(l0_owner_last_handoff(o, &seq, &from, &to, &note) == L0_NOT_FOUND);
+    l0_owner_free(o);
+    f->state = 3;
+    CHECK(l0_own(c, "o", &o) == L0_REFUSED && !strcmp(l0_owner_refusal(c, NULL), "fenced"));
+    CHECK(l0_takeover(c, "", 1, &o) == L0_INVALID);
+    l0_events_free(&out);
+    l0_close(c);
+}
+
+int main(void) {
+    connect_and_hello();
+    owners();
+    append_retries();
+    append_many();
+    producers();
+    consumers();
+    tails();
+    streams();
+    if (check_failed) return 1;
+    printf("test_client: ok\n");
+    return 0;
+}
