@@ -65,6 +65,7 @@ jobs:
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: llvm-cov }
       - uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
         with: { tool: "cargo-nextest,cargo-llvm-cov" }
+      - run: cat /sys/kernel/mm/transparent_hugepage/enabled /sys/kernel/mm/transparent_hugepage/defrag /proc/sys/vm/overcommit_memory; nproc; free -m; uname -r; env | grep -i mimalloc || true
       - run: scripts/formal-gate.py test && scripts/coverage-gate.sh test
       - run: $RUN -E "$FORMAL" && cargo llvm-cov report --lcov --output-path formal.lcov
       - if: github.event_name == 'pull_request'
