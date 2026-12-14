@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 
+RENAME = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rename-precog.sh")
 # Every crate's src/ in crates/ and clients/ (whatever an export holds of them), but the protocol
 # models' (their tests are the formal checks), the benches' and the harness's
 GATED = ("crates/*/src/", "clients/*/src/")
@@ -105,9 +106,9 @@ def added(base):
     # A hunk the monorepo's rename made (scripts/rename-precog.sh), rustfmt's reflow of it
     # included, is no change: its removed lines renamed are its added ones but for whitespace.
     removed = [l for h in hunks for l in h[1]]
-    renamed = subprocess.run([os.path.join(os.path.dirname(os.path.abspath(__file__)), "rename-precog.sh"), "--filter"],
-                             input="".join(l + "\n" for l in removed), check=True, capture_output=True,
-                             text=True).stdout.splitlines() if removed else []
+    # (a tree without the rename's script, a public export, had no rename: nothing is one)
+    renamed = subprocess.run([RENAME, "--filter"], input="".join(l + "\n" for l in removed), check=True,
+                             capture_output=True, text=True).stdout.splitlines() if removed and os.path.exists(RENAME) else removed
     # (rustfmt's vertical layout ends a list with a comma, at a line's end before its closing bracket)
     bare = lambda ls: re.sub(r"\s", "", re.sub(r",[ \t]*\n(?=\s*[)\]}])", "\n", "\n".join(ls)))
     out, i = {}, 0
@@ -328,6 +329,9 @@ def test():
          lcov_a.replace("{n}", "0") + "SF:{root}/crates/cluster/src/b.rs\nDA:1,1\nend_of_record"
          + lcov_a.replace("{n}", "1").rstrip("\n"), True),
     ]
+    if not os.path.exists(RENAME):
+        # (a tree without the rename's script: a line the rename changed is a changed line there)
+        cases = [c for c in cases if not ("rename changed" in c[0] and c[3])]
     failed = 0
     for what, files, lcov, passes, *args in cases:
         with tempfile.TemporaryDirectory() as root:
