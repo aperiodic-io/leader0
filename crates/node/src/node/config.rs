@@ -837,13 +837,9 @@ pub struct StreamConfig {
     /// Every node of a cluster needs the same value, or they disagree on where the stream is.
     #[serde(default)]
     pub copies: Option<u8>,
-    /// The stream's events are context extents (`crate::extents`): each is stored as what it
-    /// adds to its writer log's arena, and is rebuilt from the arena's first event on. The
-    /// node then keeps a rebuilt event's arena with it (the ExtentsTrim model in crates/models/src/extents.rs):
-    /// retention cuts a writer log only where an arena starts (`trim_arenas`), an append to
-    /// a writer log gone idle is refused (`Node::class_refuses`: its writer starts a new
-    /// log), and so is an event with a dedup id. Kept by age only: `retention_bytes` and
-    /// `compacted` are refused with it.
+    /// A setting every build reads and not every build has (arenas, kept by age only, where
+    /// it is): a build without it refuses a class that sets
+    /// it, by its key, before the node writes anything (`open_with`).
     #[serde(default)]
     pub extents: bool,
     /// The stream stays in the object store past `retention_ms`, and is read from there: its

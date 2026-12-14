@@ -54,13 +54,13 @@ Feature: The Community edition is one node that keeps one copy
 
   Scenario: A Community node serves an owned stream, one node being a majority of one, and keeps its fence across a restart
     Given a 1-node cluster with 1 MiB segments
-    When agent "first" takes stream "session-1" over
-    And agent "first" appends 5 events to stream "session-1"
-    And agent "second" takes stream "session-1" over
+    When owner "first" takes stream "session-1" over
+    And owner "first" appends 5 events to stream "session-1"
+    And owner "second" takes stream "session-1" over
     And node 0 is killed and restarted
-    Then agent "first"'s next append to stream "session-1" is refused, as another owner took over
-    When agent "second" appends 3 events to stream "session-1"
-    Then agent "second" reads every acknowledged event of stream "session-1" at its number, 8 of them
+    Then owner "first"'s next append to stream "session-1" is refused, as another owner took over
+    When owner "second" appends 3 events to stream "session-1"
+    Then owner "second" reads every acknowledged event of stream "session-1" at its number, 8 of them
 
   Scenario: The operator backs up a stopped Community node, wipes it, and restores it: every acknowledged event and the saved positions come back
     Given a 1-node cluster with 1 MiB segments

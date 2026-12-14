@@ -94,7 +94,7 @@ fn vacate_reads_a_log_in_ram_only_where_it_holds_batches_outside_the_segment() {
 /// byte-identical retry of an acknowledged batch is never refused), and one it never held
 /// is taken, wherever it lies (a repair brings it). A cursor reads every held batch, passes
 /// over what went and stops at what never came, whatever pass copied what and wherever the
-/// stream was. An extents arena goes by the floor: below the end of the highest batch
+/// stream was. An arena goes by the floor: below the end of the highest batch
 /// forgotten, an arena may have lost one (`Node::orphan`).
 fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
     let dir = tempfile::tempdir().unwrap();

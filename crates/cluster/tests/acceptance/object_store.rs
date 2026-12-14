@@ -202,16 +202,14 @@ async fn tiers(
     tier: String,
     remote: String,
 ) {
-    // as an operator writes it (and retention every second, not ten); sessions as extents
+    // as an operator writes it (and retention every second, not ten)
     edit_config(w, i, |v| {
         v["retention_interval_ms"] = 1000.into();
         v["streams"][&stream] = serde_json::json!({ "retention_ms": secs * 1000 });
         if !tier.is_empty() {
             v["streams"][&stream]["tier"] = true.into();
         }
-        if what == "sessions under" {
-            v["streams"][&stream]["extents"] = true.into();
-        }
+        let _ = &what;
         if let Ok(r) = remote.parse::<u64>() {
             v["streams"][&stream]["remote_retention_ms"] = (r * 1000).into();
         }

@@ -14,7 +14,7 @@ enum Op {
     Sync(prop::sample::Index),
     /// the stream's own retention takes all it holds
     Trim(usize),
-    /// an extents class's retention takes all it holds (`trim_stream_below`)
+    /// an arena class's retention takes all it holds (`trim_stream_below`)
     TrimBelow(usize),
 }
 

@@ -6,7 +6,7 @@ Feature: A cluster's export: each stream's archiver exports it, and another take
   node's heartbeat is the first fresh one, and it exports from the table's watermark on: each
   event is in the table once, the dead node's last commit and the new exporter's alike. Spans
   the gateway stored can be exported as an `otel_traces` table, which DuckDB queries by trace
-  id and service name: every attribute a map, the GenAI ones typed, events and links as
+  id and service name: every attribute a map (a convention's typed), events and links as
   columns, and log records found with their spans by trace and span id. A tenant's traces are
   two tables, `<tenant>/spans` and `<tenant>/messages`: each call's span names its messages by
   hash, in order, and each distinct message of a conversation is stored once a day, so a

@@ -592,7 +592,7 @@ impl<T: Tenancy> RaftStateMachine<Types> for Machine<T> {
                     Ok(())
                 }
             };
-            // (a node without `agents`, the design notes §4.3: it applies every entry as every build
+            // (a build without a class setting, the design notes §4.3: it applies every entry as every build
             // does, so no plane differs by build, and stops at a class it cannot serve; a
             // stopped plane is a crashed node to its peers: crates/models/src/brands.rs, the
             // rules `same` and `stop`)
@@ -2463,13 +2463,13 @@ mod model {
         });
     }
 
-    /// Why: a node without `agents` (the design notes §4.3) applies every command as
-    /// a node with it does, so planes never hold different states by build; but it cannot
-    /// serve an extents class. Once one is committed, its state machine stops, saying so, and
+    /// Why: a build without a class setting (the design notes §4.3) applies every command
+    /// as a build with it does, so planes never hold different states by build; but it cannot
+    /// serve a class that sets it. Once one is committed, its state machine stops, saying so, and
     /// the node forgets its copy of the classes, rather than serve the tenant's streams as a
     /// plain class's (trimmed mid-arena) from the copy it last confirmed.
     #[test]
-    fn a_plane_without_agents_stops_once_an_extents_class_is_committed() {
+    fn a_plane_stops_once_a_class_this_build_has_not_is_committed() {
         paused(async {
             let c = Cluster::start(1).await;
             c.commit(1, &probe::command("acme")).await.unwrap();

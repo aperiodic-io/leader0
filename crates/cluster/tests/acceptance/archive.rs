@@ -54,7 +54,6 @@ async fn archived_cluster(
         none(),
         none(),
         none(),
-        none(),
         control,
         none(),
         none(),
@@ -981,13 +980,11 @@ async fn restore_refuses(w: &mut Mesh) {
     regex = r#"^the nodes keep (stream|sessions under) "([\w/*-]+)" (\d+) seconds and tier (?:it|them)$"#
 )]
 async fn nodes_tier(w: &mut Mesh, what: String, stream: String, secs: u64) {
-    // as an operator writes it (and retention every second, not ten); sessions as extents
+    // as an operator writes it (and retention every second, not ten)
     reconfigure(w, |v| {
         v["retention_interval_ms"] = 1000.into();
         v["streams"][&stream] = serde_json::json!({ "retention_ms": secs * 1000, "tier": true });
-        if what == "sessions under" {
-            v["streams"][&stream]["extents"] = true.into();
-        }
+        let _ = &what;
     })
     .await;
     start_all(w).await;

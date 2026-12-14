@@ -40,7 +40,7 @@ const TOMBSTONE: u32 = u32::MAX;
 /// (time u64, key len u16, payload len u32, key) per event, block len u32, block, CRC-32C.
 pub const BATCH_MAGIC_Z: &[u8; 4] = b"PCZ4";
 /// PCZ4 with the block one zstd frame (level 3) instead of lz4: about 1.5 times fewer bytes
-/// than lz4 on agent traces and market data, at half its encode speed (results/codecs.md).
+/// than lz4 on traces and market data, at half its encode speed (results/codecs.md).
 pub const BATCH_MAGIC_ZSTD: &[u8; 4] = b"PCZ5";
 /// PCZ4 and PCZ5 of format 2 (a 32-bit identity), which still parse.
 const BATCH_MAGIC_Z_V2: &[u8; 4] = b"PCZ2";
@@ -3038,13 +3038,12 @@ mod props {
         assert!(serde_json::from_slice::<Control>(unknown).is_err());
     }
 
-    /// Why: a node built without `agents` (the design notes §4.3) uses this crate so, and it
-    /// serves beside a Leader0 node as a peer. `Control` is tagged by variant name, so taking
-    /// the agent requests out must leave every shared request's bytes as they are, with the
-    /// feature on and off; and a node without them refuses one as an unknown request, never
-    /// reads it as another.
+    /// Why: a build with fewer requests (the design notes §4.3) uses this crate so, and it
+    /// serves beside a build with more as a peer. `Control` is tagged by variant name, so
+    /// taking requests out must leave every shared request's bytes as they are, in each build;
+    /// and a node without a request refuses it as an unknown one, never reads it as another.
     #[test]
-    fn a_shared_request_has_the_same_bytes_with_or_without_agents() {
+    fn a_shared_request_has_the_same_bytes_in_every_build() {
         let shared = [
             r#"{"op":"status"}"#,
             r#"{"op":"read","stream":"s","from_time_us":1,"limit":2}"#,
@@ -3082,8 +3081,8 @@ mod props {
             let back = serde_json::to_string(&c);
             assert_eq!(back.unwrap(), json);
         }
-        let agents = r#"{"op":"read_event","log":{"stream":"s","writer":"w","epoch":1},"seq":2}"#;
-        serde_json::from_str::<Control>(agents).unwrap_err();
+        let other = r#"{"op":"read_event","log":{"stream":"s","writer":"w","epoch":1},"seq":2}"#;
+        serde_json::from_str::<Control>(other).unwrap_err();
     }
 
     fn ack() -> impl Strategy<Value = Ack> {

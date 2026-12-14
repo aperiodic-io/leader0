@@ -1218,8 +1218,9 @@ impl Producer {
         self.chunked = on;
     }
 
-    /// An extents producer (`set_extents`): none without `agents`.
-    fn extents_on(&self) -> bool {
+    /// A producer that encodes its events before it sends them: never in a build without
+    /// that encoding.
+    fn encodes(&self) -> bool {
         false
     }
 
@@ -1258,9 +1259,6 @@ impl Producer {
         if self.open {
             return self.refuse("a message is open: commit or abort it first");
         }
-        if self.extents_on() {
-            return self.refuse("an extents stream is not compacted");
-        }
         match self.chunked {
             true => self.push(time_us, key, [&[WHOLE][..], payload].concat()),
             false => self.push(time_us, key, payload.to_vec()),
@@ -1297,7 +1295,7 @@ impl Producer {
     }
 
     /// Waits for the oldest batch's outcome. Its dedup ids are in flight no longer, whatever
-    /// became of it. An extents producer whose append failed sends nothing more. Another's
+    /// became of it. An encoding producer whose append failed sends nothing more. Another's
     /// batch whose outcome is unknown at its deadline is sent again in its place, the oldest
     /// still (`StillInFlight`): no ack after it is told before it settles. A refused one leaves
     /// its log a gap no batch fills: the producer goes on in a new epoch of its writer
@@ -1307,7 +1305,7 @@ impl Producer {
     /// Pipeline model in crates/models/src/client.rs, `oldest_first`, `fails_younger`,
     /// `unsure`).
     async fn take_oldest(&mut self) -> anyhow::Result<()> {
-        let extents = self.extents_on();
+        let encodes = self.encodes();
         let f = self.in_flight.front_mut().expect("a batch in flight");
         let r = match &mut f.task {
             None => Ok(()), // (a rider: past its batch's first, refused or not by its epoch)
@@ -1331,7 +1329,7 @@ impl Producer {
         if let Err(e) = &r
             && !settles(e)
             && !dead
-            && !extents
+            && !encodes
         {
             // (in its place first an append that says it is to be sent again: a wait dropped
             // while the next is spawned takes this one again, never the finished one)
@@ -1361,14 +1359,14 @@ impl Producer {
             });
         }
         let Err(e) = r else { return Ok(()) };
-        if self.extents_on() {
+        if encodes {
             self.failed = Some(format!("{e:#}"));
             self.events.clear();
             self.bytes = 0;
         }
         // (nothing of it stored, unless an attempt before was of an outcome unknown; a panicked
         // task's may be: its outcome unknown for good, and past it the epoch may hold a gap. An
-        // extents producer's new epoch is never used: it sends nothing more)
+        // encoding producer's new epoch is never used: it sends nothing more)
         self.unsure = !nothing(&e) || f.retried;
         self.log.epoch = crate::clock::epoch_nanos().max(self.log.epoch + 1);
         self.next_seq = 0;
@@ -2287,7 +2285,7 @@ impl Consumer {
             return Ok(None);
         }
         let mut out = vec![];
-        // writer logs an extents reader goes back in: the rest of this read is not theirs
+        // writer logs a reader that rebuilds events goes back in: the rest of this read is not theirs
         let mut nth = 0..;
         while body.remaining() >= 4 {
             let len = body.get_u32_le() as usize;
@@ -2297,10 +2295,10 @@ impl Consumer {
             let from = self.cursor.get(&b.id.log).copied().unwrap_or(0);
             let events = b.try_events()?.into_iter().filter(|e| e.seq >= from);
             self.cursor.insert(b.id.log.clone(), b.end_seq());
-            // (an owner's log holds its events raw, whoever wrote it: never an extents log)
+            // (an owner's log holds its events raw, whoever wrote it: never a log of encoded events)
             let owned = b.id.log.writer == crate::proto::OWNER;
             let Some(logs) = self.chunked.as_mut().filter(|_| !owned) else {
-                // (an extents reader's position is `resume`)
+                // (a rebuilding reader's position is `resume`)
                 self.resume.insert(b.id.log.clone(), b.end_seq());
                 match self.seen.as_mut() {
                     // (each event's key is the batch's at its place)
@@ -2336,8 +2334,8 @@ impl Consumer {
 
     /// Where the consumer is: a position valid on every node.
     pub fn cursor(&self) -> &Cursor {
-        let extents = false;
-        match self.chunked.is_some() || extents {
+        let rebuilds = false;
+        match self.chunked.is_some() || rebuilds {
             true => &self.resume,
             false => &self.cursor,
         }
@@ -2809,7 +2807,7 @@ mod props {
     /// whose outcome is unknown is sent again as it was, in its place (it may be stored: the
     /// same bytes are a duplicate, never a second copy); one refused is stored nowhere, and the
     /// producer goes on in a new epoch of its writer from sequence 0, so no batch it sends after
-    /// lies past a gap. An extents producer still stops at a failure.
+    /// lies past a gap. An encoding producer still stops at a failure.
     #[tokio::test]
     async fn a_failed_batch_is_sent_again_or_its_log_left_for_a_new_epoch() {
         let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
@@ -3135,7 +3133,7 @@ mod props {
 
     /// Why: an owned stream holds its events raw, whoever wrote it (the SDK's `Owner`, the
     /// HTTP door's), so a consumer reads an owner's log raw whatever it reads other logs as:
-    /// an extents reader (the HTTP door's) or a chunked one would refuse every owner event,
+    /// a rebuilding reader (the HTTP door's) or a chunked one would refuse every owner event,
     /// or hand back its bytes cut. Its position goes past what it read.
     #[test]
     fn a_consumer_reads_an_owner_s_log_raw_whatever_it_reads_other_logs_as() {

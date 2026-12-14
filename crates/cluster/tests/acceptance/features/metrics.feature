@@ -1,6 +1,6 @@
 @metrics
 Feature: A node's metrics and its readers' positions do not grow with the number of sessions
-  With a stream per agent session, a series per reader group and stream would grow for as long
+  With a stream per session, a series per reader group and stream would grow for as long
   as the node runs, and so would a position per group and stream. Readers of a class's streams
   are counted under the class, each tenant's traffic under its token's prefixes, and a position
   expires with its stream's age limit.

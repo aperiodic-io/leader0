@@ -279,7 +279,7 @@ async fn an_owner_s_write_holds_no_worker_while_the_disk_is_slow() {
 
 #[tokio::test]
 async fn an_owner_is_refused_a_stream_whose_class_retention_cuts_another_way() {
-    // Why: a pack, extents or compacted class trims by its own path (`Packs::trim`,
+    // Why: a pack, arena or compacted class trims by its own path (`Packs::trim`,
     // `trim_arenas`, compaction), none of which keeps an owned stream's checkpoint or its
     // numbering (F1-2, F1-4): an owner there would be told a checkpoint retention then took.
     // Such a stream is refused an owner, saying so; a plain class's is not.
@@ -293,7 +293,7 @@ async fn an_owner_is_refused_a_stream_whose_class_retention_cuts_another_way() {
         f(&mut s);
         s
     };
-    // (extents only in a build with agents: Leader0's has none)
+    // (arenas only in a build that has them)
     c.streams.insert(
         "kv".into(),
         StreamConfig {
@@ -1837,7 +1837,7 @@ fn every_control_command_and_frame_kind_names_the_edition_it_needs() {
     ];
     for (j, want) in table {
         let Ok(c) = serde_json::from_str::<Control>(&j) else {
-            // (without `agents` such a request is an unknown one)
+            // (in a build without it such a request is an unknown one)
             if j.contains("read_event") {
                 continue;
             }

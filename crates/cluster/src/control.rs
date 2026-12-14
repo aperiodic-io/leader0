@@ -688,7 +688,7 @@ pub(crate) mod test_edition {
         fn bytes(&self) -> usize {
             TENANT * self.tenants.len() + 40 * self.deleted.len() + 80 * self.keys.len()
         }
-        /// A tenant of an extents class, in a build without `agents` (the design notes §4.3).
+        /// A tenant of a class this build has not (the design notes §4.3).
         fn unserved(&self) -> Option<String> {
             if self.tenants.values().any(|c| c.extents) {
                 return Some("an extents class, and extents is not in this build".into());

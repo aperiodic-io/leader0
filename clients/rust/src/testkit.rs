@@ -21,7 +21,7 @@ use std::process::Command;
 use std::time::Duration;
 
 /// The node image the tests run by default: the leader0 commit this client's protocol is of.
-pub const IMAGE: &str = "ghcr.io/aperiodic-io/leader0:sha-8413e31bf3103062eeef1bd7ac5b5262b59a78bb";
+pub const IMAGE: &str = "ghcr.io/aperiodic-io/leader0:sha-8fd13b2657474e59a1c372aba5f7329e7d6412d7";
 /// The token every node takes, unless [`Options::token`] says otherwise.
 pub const TOKEN: &str = "testkit";
 const RPC: u16 = 7000;
@@ -36,7 +36,7 @@ pub struct Options {
     pub up: Option<Vec<usize>>,
     pub token: String,
     /// Each stream's config by name (a node's `streams`: `retention_bytes`, `retention_ms`,
-    /// `compacted`, `copies`, `extents`, `pack`).
+    /// `compacted`, `copies`, `pack`).
     pub streams: Map<String, Value>,
     /// Any other field of a node's config, over the defaults (`rpc_timeout_ms`,
     /// `repair_interval_ms`, `segment_size`, `dedup_window_ms`, ...).

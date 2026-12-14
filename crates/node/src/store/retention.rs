@@ -104,7 +104,7 @@ impl Store {
     /// Owned stream `stream`'s checkpoint is at sequence number `ckpt` (None: it has none):
     /// its retention (`trim_stream`) keeps the log from the batch that holds it. Limitation: one
     /// number a stream, any of its logs (a writer log beside the owner's is kept the same);
-    /// packs', extents' and compaction's retention do not look (`LocalNode::owned_control`
+    /// packs', arenas' and compaction's retention do not look (`LocalNode::owned_control`
     /// refuses an owner on those classes).
     pub fn keep(&self, stream: &str, ckpt: Option<u64>) {
         let mut g = self.inner.lock();
@@ -376,8 +376,8 @@ impl Store {
     }
 
     /// `trim_stream` by age, but of each writer log only the batches that end at or before
-    /// `below[log]` (a log `below` does not name keeps everything): retention on an extents
-    /// stream, which cuts a log only where an arena starts (`node::extents::trim_arenas`). The
+    /// `below[log]` (a log `below` does not name keeps everything): retention on an arena
+    /// stream, which cuts a log only where an arena starts (`trim_arenas`). The
     /// batches go oldest first, and the first that stays ends the trim.
     pub fn trim_stream_below(
         &self,

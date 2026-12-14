@@ -53,12 +53,11 @@ async fn within(w: &Mesh, secs: u64, stream: &str, ok: impl Fn(&[Row]) -> bool) 
 }
 
 #[given(
-    regex = r#"^the operator exports (extents )?class "([\w./*-]+)" of node (\d+) to a directory every (\d+) ms(?:, partitioned by the JSON field "([^"]+)" as "(\w+)" with at most (\d+) partitions a commit, with the double "(\w+)" from "([^"]+)")?(?:, merging a partition's files once it holds (\d+))?(, with a checkpoint every commit)?$"#
+    regex = r#"^the operator exports class "([\w./*-]+)" of node (\d+) to a directory every (\d+) ms(?:, partitioned by the JSON field "([^"]+)" as "(\w+)" with at most (\d+) partitions a commit, with the double "(\w+)" from "([^"]+)")?(?:, merging a partition's files once it holds (\d+))?(, with a checkpoint every commit)?$"#
 )]
 #[allow(clippy::too_many_arguments)]
 async fn exports(
     w: &mut Mesh,
-    extents: String,
     class: String,
     i: usize,
     ms: u64,
@@ -90,10 +89,7 @@ async fn exports(
         v["export"]["columns"] =
             serde_json::json!([{ "name": col, "from": { "json": col_from }, "type": "double" }]);
     }
-    v["streams"][&class] = match extents.is_empty() {
-        true => serde_json::json!({ "export": true }),
-        false => serde_json::json!({ "export": true, "extents": true, "retention_ms": 3_600_000 }),
-    };
+    v["streams"][&class] = serde_json::json!({ "export": true });
     std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
     w.kill(i);
     w.start(i);
@@ -467,8 +463,6 @@ async fn every_node_exports(w: &mut Mesh, spans: String, class: String, ms: u64)
         if !spans.is_empty() {
             // (the gateway stores the spans encoded, as every event it writes)
             v["export"]["kind"] = "otel_traces".into();
-            v["streams"][&class]["extents"] = true.into();
-            v["streams"][&class]["retention_ms"] = 3_600_000.into();
         }
     })
     .await;

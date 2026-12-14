@@ -158,8 +158,8 @@ fn a_class_of_every_stream_leaves_the_node_s_own_alone() {
     assert_eq!(c.stream(POSITIONS).map(|x| x.0), Some(POSITIONS));
 }
 
-/// Why: a node whose storage is fenced (a fatal error; a plane without `agents` stopped at a
-/// class it cannot keep) changes nothing on its disk until it restarts: a retention pass
+/// Why: a node whose storage is fenced (a fatal error; a plane stopped at a class this build
+/// cannot keep) changes nothing on its disk until it restarts: a retention pass
 /// would trim and drop by what it can no longer tell is kept, and a fsync it cannot trust.
 #[tokio::test]
 async fn a_fenced_node_runs_no_retention_pass() {
@@ -179,7 +179,7 @@ async fn a_fenced_node_runs_no_retention_pass() {
     assert_eq!(node.store.stream_bytes("s"), held);
 }
 
-/// Why: a fence set while a pass runs (a plane without `agents` stops from another task) holds
+/// Why: a fence set while a pass runs (a plane that stops from another task) holds
 /// the pass's drop: the segments it would have dropped stay on disk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_node_fenced_while_its_retention_pass_runs_drops_no_segment() {
@@ -247,11 +247,11 @@ async fn a_node_fenced_while_its_drop_waits_on_the_wal_drops_no_segment() {
     assert_eq!(node.status().segments, before);
 }
 
-/// Why: without `agents` no extents class reaches retention (`open_with` and the control
-/// plane refuse one); were one to, its stream is kept whole, never trimmed as a plain
+/// Why: in a build without the class no such class reaches retention (`open_with` and the
+/// control plane refuse one); were one to, its stream is kept whole, never trimmed as a plain
 /// stream's mid-arena.
 #[tokio::test]
-async fn a_node_without_agents_trims_nothing_of_an_extents_class() {
+async fn a_node_trims_nothing_of_a_class_this_build_has_not() {
     let d = tempfile::tempdir().unwrap();
     let node = Node::open(config(&d, &[])).await.unwrap();
     write(&node, "s", 0, 64).await;
@@ -263,12 +263,12 @@ async fn a_node_without_agents_trims_nothing_of_an_extents_class() {
     assert_eq!(trim(&node.store, "s", &class, u64::MAX / 2), 0);
 }
 
-/// Why: a node built without `agents` (the design notes §4.3) has no extents
-/// class. Run as a plain class, its streams would be trimmed mid-arena and their events
+/// Why: a build without a class setting (the design notes §4.3) cannot keep a class that
+/// sets it. Run as a plain class, its streams would be trimmed mid-arena and their events
 /// never rebuilt: the setting is refused by name at startup, before the data directory
 /// is touched.
 #[tokio::test]
-async fn a_node_without_agents_refuses_an_extents_class_before_touching_its_data() {
+async fn a_class_this_build_has_not_is_refused_before_the_data_is_touched() {
     let d = tempfile::tempdir().unwrap();
     let class = StreamConfig {
         retention_ms: Some(60_000),

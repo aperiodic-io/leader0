@@ -454,7 +454,7 @@ impl LocalNode {
     /// next, so it is quadratic in the streams being cut. Fine for the handful a config names;
     /// with a class's streams by the thousand, size the cap above what they retain (a
     /// per-class byte quota would keep them from reaching it: the design notes).
-    /// An extents stream is cut only where an arena starts (`trim_arenas`), so it may stay
+    /// A stream of arenas is cut only where an arena starts (`trim_arenas`), so it may stay
     /// over: then the others are cut, and what is left is copied all the same.
     pub(super) fn fit(
         &self,
@@ -463,11 +463,11 @@ impl LocalNode {
         bases: &[u64],
         min: u64,
     ) {
-        // (an extents class's: `cut_arenas`)
+        // (an arena class's: `cut_arenas`)
         let _ = (bases, min);
         let limit = self.copy_limit();
         let mut cost: u64 = keep.values().flatten().map(|k| k.cost).sum();
-        // (extents streams that cannot be cut short of an arena's start this pass)
+        // (arena streams that cannot be cut short of an arena's start this pass)
         let mut whole = std::collections::HashSet::new();
         while !fits(cost, limit, budget) {
             // (never a tier class's: what it keeps is not in the store yet, and the cap
@@ -483,7 +483,7 @@ impl LocalNode {
             if most.is_empty() {
                 tracing::error!(
                     "retention: over the cap by what pack classes have yet to pack, by \
-                     extents arenas that are not cut short of their start, or by owned \
+                     arenas that are not cut short of their start, or by owned \
                      streams' checkpoints and what follows them"
                 );
                 break;

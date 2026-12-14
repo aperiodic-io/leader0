@@ -108,7 +108,7 @@ struct Log {
     batches: SmallMap<u64, Entry>,
     /// The sealed segments holding its other batches, oldest first.
     cold: Vec<Cold>,
-    /// The end of the highest batch it forgot (retention, the cap): what an extents arena goes
+    /// The end of the highest batch it forgot (retention, the cap): what an arena goes
     /// by (`Store::trimmed`).
     trimmed: u64,
     /// The ranges of sequences it forgot below `trimmed`, ascending and apart (empty: all of
@@ -743,7 +743,7 @@ fn retained(s: &StreamSum, floor: Lsn) -> u64 {
 /// Whether every batch a stream out of RAM retains is older than `age` at `now_ms`, by its
 /// summary: each absorbed segment's newest append time of the stream (at least that of
 /// what it still retains there). What its own retention would take whole when the stream
-/// is next loaded (`trim_stream`, `node::extents::trim_arenas`), known without loading it.
+/// is next loaded (`trim_stream`, `trim_arenas`), known without loading it.
 fn expired(s: &StreamSum, floor: Lsn, age: Option<u64>, now_ms: u64) -> bool {
     let kept = s
         .cold

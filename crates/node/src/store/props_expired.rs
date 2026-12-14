@@ -35,7 +35,7 @@ fn a_stream_is_expired_by_the_segments_it_still_retains_something_in() {
     assert!(!expired(&sum(vec![(6, seg(10, 1, 900))]), floor, age, now));
 }
 
-/// Why: an extents class keeps an arena while its log was written within the idle time,
+/// Why: an arena class keeps an arena while its log was written within the idle time,
 /// and asks when the log's newest batch was appended. The answer is the newest batch's
 /// time while RAM holds it, and none for a log the node knows nothing of.
 #[test]

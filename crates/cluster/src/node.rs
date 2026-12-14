@@ -1119,7 +1119,7 @@ impl<T: Tenancy> NodeOf<T> {
     /// node has confirmed no copy of the tenants since it started. Until it has, it answers
     /// nothing about the stream that a client asks (`allow`, `serve_write`) and trims nothing
     /// of it (`class` is None): taken for a stream with no class, it would store what an
-    /// extents class refuses and serve what an age limit has ended.
+    /// arena class refuses and serve what an age limit has ended.
     ///
     /// Once the node has a copy, it goes by it however old (`class`): a class is not
     /// lease-gated as a key is. A node cut off from the leader keeps the last class it

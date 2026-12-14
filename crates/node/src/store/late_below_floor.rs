@@ -96,7 +96,7 @@ fn a_batch_never_held_below_the_floor_stops_a_cursor_and_a_repair_brings_it() {
     }
 }
 
-/// Why (extents, `Node::orphan` and the ExtentsTrim model in crates/models/src/extents.rs, HoldArena): batch 9 of an
+/// Why (arenas, `Node::orphan` and the arena trim model's HoldArena): batch 9 of an
 /// arena that starts at 0 is gone here, so the node can never rebuild an event of that arena
 /// past 9. It must count the arena's start as trimmed.
 #[test]

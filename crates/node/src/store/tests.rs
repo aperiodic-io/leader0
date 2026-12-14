@@ -1406,7 +1406,7 @@ fn a_batch_exactly_its_streams_age_limit_old_is_kept() {
         0,
         "exactly 500 ms old"
     );
-    // and an extents class's retention, which cuts a log only where an arena starts
+    // and an arena class's retention, which cuts a log only where an arena starts
     let all = BTreeMap::from([(a.id.log.clone(), u64::MAX)]);
     assert_eq!(
         s.trim_stream_below("a", 500, 1_500, &all),

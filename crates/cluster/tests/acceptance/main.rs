@@ -177,7 +177,6 @@ pub struct Mesh {
     noted_us: u64,
     /// Packs a scenario noted (object_store.rs), to look at again.
     packs_seen: Vec<PathBuf>,
-    producer: Option<leader0_client::Producer>,
     /// The most batches the SDK's producer had in flight at once (features/mesh.feature).
     most_in_flight: usize,
     /// What a producer was told of each event it sent, one a batch, in order: acked, refused,
@@ -210,7 +209,7 @@ pub struct Mesh {
     previous: Option<PathBuf>,
     upgraded: std::collections::HashSet<usize>,
     /// `previous` is a release before batch format 3 (not a build of this one: the Community
-    /// node's, the build with agents): writers begun beside it write format 2.
+    /// node's, or another build): writers begun beside it write format 2.
     older: bool,
     /// The nodes' filesystem loses unsynced writes at a power cut (features/lostwrites.feature),
     /// and the writes and directory entries the cuts so far took back.
@@ -231,8 +230,6 @@ pub struct Mesh {
     /// Connections a scenario holds open and reads nothing of: to the HTTP door, having sent a
     /// request's head and no more; to a node, having sent requests (drain.rs).
     idle: Vec<std::net::TcpStream>,
-    /// The session as a client with the codec sent it: each request's key and encoded body.
-    encoded: Vec<(String, Vec<u8>)>,
     /// A writer that starts again and again, and its reader (churn.rs).
     churn: churn::Churn,
     owned: owned::Owned,
@@ -509,7 +506,7 @@ fn patch(path: &Path, offset: u64, bytes: &[u8]) {
 // ---------------------------------------------------------------------------
 
 #[given(
-    regex = r#"^a (\d+)-node cluster with (\d+) MiB segments(?: and (\d+) MiB retention)?(?:, where stream "([\w/*-]+)" (?:retains (\d+) MiB|keeps (\d+) seconds( as an extents class)?|has (\d+) copies|is (compacted)))?((?:, where (?:a batch is acknowledged once written|idle streams leave RAM|the nodes keep the control plane|the nodes keep an audit log|the nodes serve TLS|its copies are not bounded|a log held at a gap counts after a second|the nodes keep a dedup window|only a scenario's repair runs|a stream holds at most \d+ writer logs|a feed holds at most \d+ batches behind gaps|a compacted stream holds at most \d+ bytes))*)(?:, with (\d+) KiB for streams in RAM)?(?:, where a node unreachable for (\d+) seconds is replaced)?(?:, where tenant "(\w+)" holds a token for "([\w/]+)"(?: at (\d+) KiB a second)? and peers have their own token)?$"#
+    regex = r#"^a (\d+)-node cluster with (\d+) MiB segments(?: and (\d+) MiB retention)?(?:, where stream "([\w/*-]+)" (?:retains (\d+) MiB|keeps (\d+) seconds|has (\d+) copies|is (compacted)))?((?:, where (?:a batch is acknowledged once written|idle streams leave RAM|the nodes keep the control plane|the nodes keep an audit log|the nodes serve TLS|its copies are not bounded|a log held at a gap counts after a second|the nodes keep a dedup window|only a scenario's repair runs|a stream holds at most \d+ writer logs|a feed holds at most \d+ batches behind gaps|a compacted stream holds at most \d+ bytes))*)(?:, with (\d+) KiB for streams in RAM)?(?:, where a node unreachable for (\d+) seconds is replaced)?(?:, where tenant "(\w+)" holds a token for "([\w/]+)"(?: at (\d+) KiB a second)? and peers have their own token)?$"#
 )]
 #[allow(clippy::too_many_arguments)]
 async fn cluster(
@@ -520,7 +517,6 @@ async fn cluster(
     stream: String,
     stream_mb: String,
     stream_s: String,
-    extents: String,
     stream_copies: String,
     compacted: String,
     flags: String,
@@ -653,9 +649,6 @@ async fn cluster(
         }
         if let Ok(s) = stream_s.parse::<u64>() {
             v["streams"] = serde_json::json!({ stream.clone(): { "retention_ms": s * 1000 } });
-            if !extents.is_empty() {
-                v["streams"][&stream]["extents"] = true.into();
-            }
         }
         if let Ok(n) = stream_copies.parse::<u64>() {
             v["streams"] = serde_json::json!({ stream.clone(): { "copies": n } });
@@ -1135,20 +1128,10 @@ async fn token_prefix(w: &mut Mesh, i: usize, tenant: String, prefix: String) {
 }
 
 #[when(
-    regex = r#"^node (\d+)'s config asks for (?:(\d+) copies|(the control plane)|an object store (with a tenant's destination|with a takeover bound)|an extents class "([\w/*-]+)"), with a data directory that does not exist yet$"#
+    regex = r#"^node (\d+)'s config asks for (?:(\d+) copies|(the control plane)|an object store (with a tenant's destination|with a takeover bound)), with a data directory that does not exist yet$"#
 )]
-async fn ask_enterprise(
-    w: &mut Mesh,
-    i: usize,
-    copies: String,
-    control: String,
-    archive: String,
-    extents: String,
-) {
+async fn ask_enterprise(w: &mut Mesh, i: usize, copies: String, control: String, archive: String) {
     let (p, mut v) = node_config(w, i);
-    if !extents.is_empty() {
-        v["streams"][&extents] = serde_json::json!({ "retention_ms": 60_000, "extents": true });
-    }
     if let Ok(n) = copies.parse::<u8>() {
         v["target_copies"] = n.into();
     }
@@ -3682,8 +3665,7 @@ async fn key_appends_and_reads(w: &mut Mesh, key: String, n: u64, stream: String
 }
 
 /// Node `node` serves the tenant's stream nothing: an append is not taken and a read refused
-/// (features/no-agents.feature: a node without agents whose plane stopped knows no class of the
-/// tenant's).
+/// (a node whose plane stopped knows no class of the tenant's).
 /// The cluster's token (`the cluster's token`), which takes no key's lease, or a tenant's key.
 #[then(
     regex = r#"^node (\d+) refuses (?:the cluster's token|key "(\w+)") an append and a read of stream "([\w/-]+)"$"#
@@ -6307,22 +6289,6 @@ async fn gateway_logged(w: &mut Mesh, what: String) {
     assert!(log.contains(&what), "{log}");
 }
 
-#[when(
-    regex = r#"^a client with no SDK posts a session of (\d+) requests to stream "([\w/-]+)" with key "(\w+)"$"#
-)]
-async fn http_posts_with_key(w: &mut Mesh, calls: usize, stream: String, key: String) {
-    // (a node takes a key once it has confirmed its copy of the control plane: seconds)
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while curl(w, &key, &[], "/v1/streams").0 != 200 {
-        assert!(
-            Instant::now() < deadline,
-            "the gateway does not take key {key}"
-        );
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-    http_posts(w, calls, stream, key).await;
-}
-
 #[then(
     regex = r#"^a client with no SDK reads the session's requests from stream "([\w/-]+)" with key "(\w+)", each whole$"#
 )]
@@ -6623,7 +6589,7 @@ async fn prober_fails(w: &mut Mesh, tenant: String, status: String) {
 
 /// The requests of a session as text, each the conversation so far and one more message.
 fn text_session(calls: usize) -> Vec<Vec<u8>> {
-    let mut context = String::from("{\"system\":\"you are an agent\",\"messages\":[");
+    let mut context = String::from("{\"system\":\"you are a writer\",\"messages\":[");
     (0..calls)
         .map(|i| {
             let words: String = (0..1500)
@@ -6633,60 +6599,6 @@ fn text_session(calls: usize) -> Vec<Vec<u8>> {
             context.clone().into_bytes()
         })
         .collect()
-}
-
-#[when(
-    regex = r#"^a client with no SDK posts a session of (\d+) requests to stream "([\w/-]+)" as tenant "(\w+)"$"#
-)]
-async fn http_posts(w: &mut Mesh, calls: usize, stream: String, tenant: String) {
-    w.session = text_session(calls);
-    let file = w.root().join("request.json");
-    for (i, body) in w.session.iter().enumerate() {
-        std::fs::write(&file, body).unwrap();
-        let data = format!("@{}", file.display());
-        let args = [
-            "-X",
-            "POST",
-            "-H",
-            "Content-Type: application/json",
-            "--data-binary",
-            &data,
-        ];
-        let (status, said) = curl(w, &tenant, &args, &format!("/v1/streams/{stream}/events"));
-        assert_eq!(status, 200, "request {i}: {said}");
-    }
-}
-
-/// Posts each of the session's encoded requests with its key, as a client with the codec
-/// does: every one must be stored (a retry finds it stored).
-fn post_encoded(w: &Mesh, stream: &str, tenant: &str) {
-    let file = w.root().join("request.bin");
-    for (key, body) in &w.encoded {
-        std::fs::write(&file, body).unwrap();
-        let (data, key) = (
-            format!("@{}", file.display()),
-            format!("Idempotency-Key: {key}"),
-        );
-        let args = [
-            "-X",
-            "POST",
-            "-H",
-            "Content-Type: application/x-leader0-extents",
-            "-H",
-            &key,
-            "--data-binary",
-            &data,
-        ];
-        let (status, said) = curl(w, tenant, &args, &format!("/v1/streams/{stream}/events"));
-        assert_eq!(status, 200, "{key}: {said}");
-    }
-}
-
-#[when(
-    regex = r#"^the client with the codec posts the session's requests to stream "([\w/-]+)" as tenant "(\w+)" again with their keys$"#
-)]
-async fn http_posts_encoded_again(w: &mut Mesh, stream: String, tenant: String) {
-    post_encoded(w, &stream, &tenant);
 }
 
 /// The bodies of the events of a page (`{"events": [{"text": ...}], "cursor": ...}`).
@@ -7810,7 +7722,7 @@ async fn goes_by(w: &mut Mesh, version: u64) {
     }
 }
 
-// Re-sent context stored once, through the SDK (features/extents.feature)
+// Re-sent context stored once, through the SDK
 
 #[then(regex = r#"^stream "([\w/-]+)" holds less than a tenth of the bytes the session sent$"#)]
 async fn stored_a_tenth(w: &mut Mesh, stream: String) {
@@ -7826,41 +7738,6 @@ async fn stored_a_tenth(w: &mut Mesh, stream: String) {
     }
     let sent: usize = w.session.iter().map(|e| e.len()).sum();
     assert!(stored > 0 && stored * 10 < sent, "{stored} of {sent}");
-}
-
-#[then(
-    regex = r"^the extents producer's next request fails, and it refuses every request after it$"
-)]
-async fn extents_producer_stops(w: &mut Mesh) {
-    let p = w.producer.as_mut().unwrap();
-    p.send(0, b"", &w.session[0]);
-    let e = p.sync().await.unwrap_err();
-    assert!(!format!("{e:#}").contains("sends nothing more"), "{e:#}");
-    p.send(0, b"", &w.session[1]);
-    let e = p.sync().await.unwrap_err();
-    assert!(format!("{e:#}").contains("sends nothing more"), "{e:#}");
-}
-
-/// A request as an SDK of the extents codec's format version 1 (arena recipes) stored it: a
-/// root of one request, made by that codec's encoder (`leader0_extents::Encoder`) before the
-/// trace codec (version 2) replaced it.
-const V1_REQUEST: &str = "010001000032320a2e50d3033872d67b2273797374656d223a22796f752061726520616e206167656e74222c226d65737361676573223a5b2268656c6c6f225d7d";
-
-/// `V1_REQUEST` as that SDK stored it: a whole event's chunk tag, then the encoded request.
-fn v1_stored_event() -> Vec<u8> {
-    let v1 = (0..V1_REQUEST.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&V1_REQUEST[i..i + 2], 16).unwrap());
-    std::iter::once(leader0_wire::chunks::WHOLE)
-        .chain(v1)
-        .collect()
-}
-
-#[when(regex = r#"^stream "([\w/-]+)" holds a request an SDK of format version 1 stored$"#)]
-async fn v1_stored(w: &mut Mesh, stream: String) {
-    let mut p = sdk(w).producer(&stream, "agent");
-    p.send(0, b"", &v1_stored_event());
-    p.sync().await.unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -7919,15 +7796,6 @@ async fn base_release(w: &mut Mesh) {
     w.older = true;
 }
 
-/// The nodes start on the build with `agents` (this test's own `leader0-node`), and
-/// `node N is restarted on the build without agents` moves one to `LEADER0_NODE_BIN`, the build
-/// without it (features/no-agents.feature, and ci.yml's shard of nodes without it): `previous` and
-/// `upgraded` as a release's.
-#[given(regex = r"^nodes of the build with agents$")]
-async fn leader0_build(w: &mut Mesh) {
-    w.previous = Some(built_node());
-}
-
 /// The Core node, leader0-cluster's own binary (`LEADER0_CORE_NODE_BIN`, else `leader0-node`).
 fn core_bin() -> PathBuf {
     std::env::var_os("LEADER0_CORE_NODE_BIN")
@@ -7942,51 +7810,6 @@ async fn restart_on_core(w: &mut Mesh, i: usize) {
     w.previous = Some(core_bin());
     w.upgraded = (0..w.n).filter(|&j| j != i).collect();
     w.start(i);
-}
-
-#[when(regex = r"^node (\d+) is restarted on the build without agents$")]
-async fn restart_without_agents(w: &mut Mesh, i: usize) {
-    on_release(w, i, "this");
-    w.wait_ready(i).await;
-}
-
-/// Through the nodes with `agents` alone (a node without agents refuses it before it proposes): a copy of
-/// cluster.json that names only them.
-#[when(
-    regex = r#"^the operator gives tenant "(\w+)" an extents class through the nodes with agents$"#
-)]
-async fn give_extents_class(w: &mut Mesh, tenant: String) {
-    let p = w.root().join("cluster.json");
-    let mut cf: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-    let nodes = cf["nodes"].as_array().unwrap().iter().enumerate();
-    let leader0 = nodes
-        .filter(|(i, _)| !w.upgraded.contains(i))
-        .map(|(_, a)| a.clone());
-    cf["nodes"] = leader0.collect();
-    let file = w.root().join("cluster-leader0.json");
-    std::fs::write(&file, serde_json::to_vec(&cf).unwrap()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let out = Command::new(node_bin())
-            .args([
-                "class",
-                "--tenant",
-                &tenant,
-                "--retention-s",
-                "60",
-                "--extents",
-            ])
-            .arg("--cluster")
-            .arg(&file)
-            .output()
-            .unwrap();
-        if out.status.success() {
-            return;
-        }
-        let said = String::from_utf8_lossy(&out.stderr);
-        assert!(Instant::now() < deadline, "{said}");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
 }
 
 /// The nodes start on the Community binary (`community_bin`, as `previous`), until `node N is
@@ -8425,15 +8248,13 @@ async fn timed_read_through_previous(w: &mut Mesh, stream: String) {
 
 /// A rollout as an operator does it, with a client writing all the while. While a node is
 /// down every acknowledged batch is served by a node that is up (in the writer's order, once);
-/// once it is back and repair has run, by every node. A release's or a build's: the build without
-/// `agents` is rolled out as this release is (features/no-agents.feature, the design notes
-/// §7.1.3), over nodes of the build with it.
+/// once it is back and repair has run, by every node.
 #[when(
-    regex = r"^(each node in turn|node (\d+)) is restarted on (this release|the previous release|the build without agents|the build with agents) while a writer appends with (\d+) copies$"
+    regex = r"^(each node in turn|node (\d+)) is restarted on (this release|the previous release) while a writer appends with (\d+) copies$"
 )]
 async fn roll(w: &mut Mesh, _which: String, node: String, release: String, copies: u8) {
     let release = match release.as_str() {
-        "this release" | "the build without agents" => "this",
+        "this release" => "this",
         _ => "previous",
     };
     let i = match w.writers.last() {
@@ -9262,40 +9083,6 @@ async fn entitlement_metrics(w: &mut Mesh, what: String, more: String, secs: u64
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
-}
-
-#[then(
-    regex = r#"^the operator giving tenant "(\w+)" an extents class is refused, told "([^"]+)"$"#
-)]
-async fn extents_class_refused(w: &mut Mesh, tenant: String, why: String) {
-    let args = [
-        "class",
-        "--tenant",
-        &tenant,
-        "--retention-s",
-        "60",
-        "--extents",
-    ];
-    let (ok, said) = operator(w, &args).await;
-    assert!(!ok && said.contains(&why), "{said}");
-}
-
-#[then(
-    regex = r#"^a client asking node (\d+) for one event of stream "([\w/-]+)" is told the request is unknown$"#
-)]
-async fn read_event_unknown(w: &mut Mesh, i: usize, stream: String) {
-    // (as a build with agents encodes `Control::ReadEvent`: the suite builds without it too)
-    let body = serde_json::json!({
-        "op": "read_event",
-        "log": { "stream": stream, "writer": "w", "epoch": 1 },
-        "seq": 1,
-    });
-    let body = Bytes::from(serde_json::to_vec(&body).unwrap());
-    let e = (w.client().call(i, Kind::Control, body).await).expect_err("refused");
-    assert!(
-        e.to_string().contains("unknown variant `read_event`"),
-        "{e}"
-    );
 }
 
 #[then(regex = r#"^the operator creating tenant "(\w+)" is refused, told "([^"]+)"$"#)]

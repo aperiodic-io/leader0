@@ -1,7 +1,7 @@
 //! Events larger than a batch (docs/ARCHITECTURE.md): an event of any size up to
 //! `MAX_EVENT_BYTES` travels as several events of its writer log, each with a one-byte tag. The
-//! SDK cuts and reassembles them (`Producer::set_chunked`, `Consumer::set_chunked`); a node
-//! reassembles them to rebuild one event of an extents stream (`crate::extents::rebuild`).
+//! SDK cuts and reassembles them (`Producer::set_chunked`, `Consumer::set_chunked`); a node of
+//! the build with arenas reassembles them to rebuild one event of an arena stream.
 //!
 //! **Appendable messages** ride on the same tags: a producer begins an event before it
 //! knows its end (a reply generated as it is read), appends to it as it is written, and commits or aborts it.
@@ -15,8 +15,8 @@
 //! its first chunk (`boundary`): a delta reader gets the message's parts again from its start,
 //! so it rebuilds what it shows. Coalescing is the reader's, in the SDK as for A4, not at the
 //! HTTP door: the door reads with the SDK's `Consumer`, so one reassembly serves both, where
-//! coalescing at the door would leave SDK readers without it. Not yet on extents streams
-//! (every stream of the HTTP door): an extents event is encoded against its arena whole.
+//! coalescing at the door would leave SDK readers without it. Not yet on arena streams
+//! (every stream of the HTTP door): an arena stream's event is encoded against its arena whole.
 
 use crate::proto::Event;
 use anyhow::{Result, bail};

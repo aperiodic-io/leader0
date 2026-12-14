@@ -58,8 +58,8 @@ impl LocalNode {
     }
 
     /// The fence `is_fatal` reads: set, the node takes no write or replicate and runs no
-    /// retention pass until it restarts. A node without `agents` sets it as its control plane
-    /// stops at a class it cannot keep (leader0-cluster's `Plane::stop`).
+    /// retention pass until it restarts. A node sets it as its control plane stops at a
+    /// class this build cannot keep (leader0-cluster's `Plane::stop`).
     pub fn fence(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         self.wal.fatal.clone()
     }

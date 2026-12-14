@@ -93,12 +93,12 @@ pub(crate) async fn s3_store(
     extra
 }
 
-/// A session's writer state, as the SDK's extents producer wrote it: its log's epoch as a
+/// A session's writer state, as the SDK's producer wrote it: its log's epoch as a
 /// reader sees it, every request of it acknowledged.
 async fn session(w: &Mesh, stream: &str) -> WriterState {
     WriterState {
         stream: stream.into(),
-        name: "agent".into(),
+        name: "session".into(),
         epoch: session_epoch(w, stream).await,
         acked: w.session.len() as u64,
         size: 0,

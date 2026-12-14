@@ -19,7 +19,6 @@ async fn followed_cluster(w: &mut Mesh, class: String, secs: u64, within: u64) {
         class.clone(),
         none(),
         s,
-        "x".into(),
         none(),
         none(),
         none(),
@@ -66,7 +65,7 @@ async fn session_tiered(w: &mut Mesh, secs: u64, stream: String) {
     let n = w.session.len() as u64;
     let ws = WriterState {
         stream: stream.clone(),
-        name: "agent".into(),
+        name: "session".into(),
         epoch,
         acked: n,
         size: 0,
@@ -75,7 +74,7 @@ async fn session_tiered(w: &mut Mesh, secs: u64, stream: String) {
     };
     let log = LogId {
         stream: stream.clone(),
-        writer: "agent".into(),
+        writer: "session".into(),
         epoch,
     };
     let seqs: Vec<u64> = (0..n).collect();

@@ -829,7 +829,7 @@ fn trim(store: &Store, stream: &str, c: &StreamConfig, now: u64) -> usize {
         // (only what the store holds: the Tiered model's `tier_gate`)
         (_, Some(age)) if c.tier => crate::tier::trim_tiered(store, stream, age, now),
         (false, _) => store.trim_stream(stream, c.retention_bytes, c.retention_ms, now),
-        // (none without `agents`: `open_with` refuses the class)
+        // (none in a build without it: `open_with` refuses the class)
         (true, _) => 0,
     }
 }

@@ -173,7 +173,7 @@ impl LocalNode {
         if let Some((k, _)) = (cfg.streams.iter()).find(|(k, c)| k.ends_with('*') && c.compacted) {
             bail!("stream class {k:?} cannot be compacted: name each compacted stream");
         }
-        // (a node without `agents`: the design notes §4.3)
+        // (a build without the setting: the design notes §4.3)
         if let Some((k, _)) = cfg.streams.iter().find(|(_, c)| c.extents) {
             bail!("stream class {k:?}: extents is not in this build");
         }

@@ -44,5 +44,6 @@ gate 'crates/storage/src/' leader0-storage 95 "$@"
 gate 'crates/cluster/src/' leader0-cluster 83 "$@"
 # the local node, out of the mesh (crates/node): at the mesh's level, which it was part of
 gate 'crates/node/src/' leader0-node 83 "$@"
-# the trace codec and the SDKs' C ABI over it (clients/codec): at the mesh's level
-gate 'clients/codec/src/' leader0-codec 83 "$@"
+# the trace codec and the SDKs' C ABI over it (clients/codec): at the mesh's level, where the tree
+# holds it (Leader0's export does not: no codec there)
+if [ -f clients/codec/Cargo.toml ]; then gate 'clients/codec/src/' leader0-codec 83 "$@"; fi
