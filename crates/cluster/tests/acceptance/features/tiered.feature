@@ -1,4 +1,4 @@
-@object_store @enterprise
+@object_store @enterprise @core
 Feature: A tiered class's streams leave the nodes' disks past their age limit, and read back from the object store
   An operator gives the nodes an object store (`object_store`) and marks a class to stay there
   past its age limit on the nodes (`tier: true`). One node of each stream puts its batches in the

@@ -672,7 +672,6 @@ impl LocalNode {
         })?;
         x.peer_owner(id, c).await
     }
-
 }
 
 /// How often the node checks what its streams in RAM cost (`Node::relieve`), in ms.
@@ -1761,7 +1760,6 @@ pub(crate) mod fake_ext;
 /// a cluster reaches in this crate, run by this crate's tests (step M of the design notes).
 #[cfg(test)]
 mod props_cluster_hooks;
-
 
 #[cfg(test)]
 mod props_inflight;

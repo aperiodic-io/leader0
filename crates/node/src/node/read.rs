@@ -25,7 +25,6 @@ impl LocalNode {
         }
     }
 
-
     /// `read_cursor_cold` of a tier stream (the Tiered model's Read): the first of its logs in
     /// `REMOTE` not deleted whose cursor stands where the node does not
     /// hold the log (trimmed, or never held), its batches from the cursor on from the chunk the

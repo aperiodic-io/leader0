@@ -595,7 +595,9 @@ impl LocalNode {
                     .await?;
                 let bytes: usize = recs
                     .iter()
-                    .map(|r| leader0_storage::record::encoded_len(r.meta.key.len(), r.payload.len()))
+                    .map(|r| {
+                        leader0_storage::record::encoded_len(r.meta.key.len(), r.payload.len())
+                    })
                     .sum();
                 let count = recs.len() as u64;
                 let store = self.store.clone();

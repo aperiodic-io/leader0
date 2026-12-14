@@ -37,13 +37,14 @@ pub use leader0_node::keys::{
     is_id, parse_key,
 };
 pub use leader0_wire::control::{Class, Command, Scope};
-// (the Enterprise edition's, and Core's answers where Core has none: `tenants`)
+/// This crate's edition: Core's, no tenant (the Enterprise edition's `Tenants` is
+/// leader0-tenancy's).
 pub type Edition = NoTenants;
 /// The state and the plane of a node.
 pub type State = StateOf<Edition>;
 pub type Plane = PlaneOf<Edition>;
 
-pub(crate) const LEASE: std::time::Duration = std::time::Duration::from_millis(LEASE_MS);
+pub const LEASE: std::time::Duration = std::time::Duration::from_millis(LEASE_MS);
 
 /// The list of nodes the control plane gave last (`Command::Replace`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,8 +62,8 @@ pub struct List {
 /// Limitation: send a snapshot in parts when a cluster has more tenants than this holds.
 pub const MAX_STATE_BYTES: usize = 12 << 20;
 /// A list of nodes at its longest (`Command::Replace`): 32 nodes of some 500 bytes.
-pub(crate) const LIST_BYTES: usize = 16 << 10;
-pub(crate) const FULL: &str = "the state is full: delete a tenant";
+pub const LIST_BYTES: usize = 16 << 10;
+pub const FULL: &str = "the state is full: delete a tenant";
 
 /// What an edition adds to the control plane's state: every command but the cluster's own
 /// (`Command::Replace`), and the fields they make, which the snapshot holds beside the
@@ -95,6 +96,58 @@ pub trait Tenancy:
     /// Why this build cannot serve the state, if it cannot: its plane stops at it, and a
     /// snapshot that holds it is refused.
     fn unserved(&self) -> Option<String>;
+
+    // What a node reads of its copy of the state (`node::NodeOf`, `archive::Scopes`).
+    /// The audit records not yet in their streams, oldest first (`NodeOf::drain_audit`).
+    fn pending(&self) -> &[Pending];
+    /// The class of the tenant whose stream this is, if it is a tenant's.
+    fn class(&self, stream: &str) -> Option<Class>;
+    /// The tenants' ids, in order, with how many keys each holds.
+    fn tenants(&self) -> Vec<(String, usize)>;
+    /// The deleted tenants' ids.
+    fn deleted(&self) -> Vec<String>;
+    /// Whether the tenant was deleted (its id is never a tenant's again).
+    fn is_deleted(&self, tenant: &str) -> bool;
+    /// The archive's destination a tenant names; None: the default, or no such tenant.
+    fn archive_of(&self, tenant: &str) -> Option<&str>;
+    /// The tenants that name a destination, each with it.
+    fn archives(&self) -> Vec<(String, String)>;
+    /// What a node's copy says of a presented key (`KeyLease::said_at`).
+    fn said_at(
+        plane: &PlaneOf<Self>,
+        k: &Presented,
+        at: Instant,
+        since: Option<Instant>,
+        now_ms: u64,
+    ) -> Option<Option<Scope>>;
+
+    // What a node asks of the edition beside its state.
+    /// What the node keeps of the edition, opened with it (`NodeConfig::entitlement`'s file).
+    type Local: Send + Sync + 'static;
+    /// Opens it, or refuses the node's config.
+    fn open(cfg: &crate::node::NodeConfig) -> anyhow::Result<Self::Local>;
+    /// Its lines of the node's `/metrics`.
+    fn metrics(local: &Self::Local, out: &mut String);
+    /// A tenant's request (`Control::Tenant`, `Tenants`, `Scope` and `ScopeOf`).
+    fn request(
+        node: &std::sync::Arc<crate::node::NodeOf<Self>>,
+        c: crate::proto::Control,
+    ) -> futures::future::BoxFuture<'_, anyhow::Result<crate::proto::ControlResp>>;
+    /// Whether the archive goes by the node's copy of the tenants: it has one (`Scopes::has_copy`).
+    fn has_copy(plane: &PlaneOf<Self>) -> bool;
+    /// The parts of the state the archive puts beside the tenants' streams (`Scopes::parts`).
+    fn parts(plane: &PlaneOf<Self>) -> Option<Vec<(String, Vec<u8>)>>;
+    /// What a restore goes by of the tenants the archive holds (`Archive::restore`).
+    fn homes<'a>(
+        archive: &'a crate::archive::Archive,
+        tenant: Option<&'a str>,
+        lossy: bool,
+    ) -> futures::future::BoxFuture<'a, anyhow::Result<crate::archive::Homes>>;
+    /// The deleted tenants' ids an archive holds (`restore --from` takes them beside what the
+    /// store it reads holds).
+    fn deleted_in(
+        archive: &crate::archive::Archive,
+    ) -> futures::future::BoxFuture<'_, anyhow::Result<std::collections::BTreeSet<String>>>;
 }
 
 /// Core's: no tenant. It serves no command but the cluster's, and writes the fields of an
@@ -107,7 +160,7 @@ pub struct NoTenants {
     held: Option<String>,
 }
 
-pub(crate) const NEEDS_ENTERPRISE: &str = "a tenant's command needs the Enterprise edition";
+pub const NEEDS_ENTERPRISE: &str = "a tenant's command needs the Enterprise edition";
 
 impl Tenancy for NoTenants {
     fn serves(_: &Command) -> bool {
@@ -126,6 +179,80 @@ impl Tenancy for NoTenants {
         (self.held.as_ref()).map(|k| {
             format!("a state that holds {k}: its control plane needs the Enterprise edition")
         })
+    }
+    // (none: what an empty Enterprise state answers)
+    fn pending(&self) -> &[Pending] {
+        &[]
+    }
+    fn class(&self, _: &str) -> Option<Class> {
+        None
+    }
+    fn tenants(&self) -> Vec<(String, usize)> {
+        vec![]
+    }
+    fn deleted(&self) -> Vec<String> {
+        vec![]
+    }
+    fn is_deleted(&self, _: &str) -> bool {
+        false
+    }
+    fn archive_of(&self, _: &str) -> Option<&str> {
+        None
+    }
+    fn archives(&self) -> Vec<(String, String)> {
+        vec![]
+    }
+    /// No such key, as of any copy of its own (Core's clients present the operator's tokens,
+    /// which a node checks itself).
+    fn said_at(
+        _: &PlaneOf<Self>,
+        _: &Presented,
+        _: Instant,
+        _: Option<Instant>,
+        _: u64,
+    ) -> Option<Option<Scope>> {
+        Some(None)
+    }
+
+    /// No entitlement: a node told to read one refuses to start, rather than run without what
+    /// the operator thinks it enforces.
+    type Local = ();
+    fn open(cfg: &crate::node::NodeConfig) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            cfg.entitlement.is_none(),
+            "an entitlement file is the Enterprise edition's: remove `entitlement`"
+        );
+        Ok(())
+    }
+    fn metrics(_: &(), _: &mut String) {}
+    /// None of a tenant's requests (`edition_serves` says so first).
+    fn request(
+        _: &std::sync::Arc<crate::node::NodeOf<Self>>,
+        _: crate::proto::Control,
+    ) -> futures::future::BoxFuture<'_, anyhow::Result<crate::proto::ControlResp>> {
+        Box::pin(async { anyhow::bail!("a tenant's request needs the Enterprise edition") })
+    }
+    /// The archive goes by no copy of tenants: every stream to the default destination, and
+    /// nothing put beside its packs.
+    fn has_copy(_: &PlaneOf<Self>) -> bool {
+        false
+    }
+    fn parts(_: &PlaneOf<Self>) -> Option<Vec<(String, Vec<u8>)>> {
+        None
+    }
+    /// None known: a restore takes every scope as it is.
+    fn homes<'a>(
+        _: &'a crate::archive::Archive,
+        _: Option<&'a str>,
+        _: bool,
+    ) -> futures::future::BoxFuture<'a, anyhow::Result<crate::archive::Homes>> {
+        Box::pin(async { Ok(Default::default()) })
+    }
+    /// None: a cluster without tenants has deleted none.
+    fn deleted_in(
+        _: &crate::archive::Archive,
+    ) -> futures::future::BoxFuture<'_, anyhow::Result<std::collections::BTreeSet<String>>> {
+        Box::pin(async { Ok(Default::default()) })
     }
 }
 
@@ -232,7 +359,16 @@ impl<T: Tenancy> StateOf<T> {
         self.ext.bytes() + self.list_bytes()
     }
 
+    /// The edition's part, to change: a test's.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn ext_mut(&mut self) -> &mut T {
+        &mut self.ext
+    }
 
+    /// A state of the edition's part `ext` alone, with no list.
+    pub fn of(ext: T) -> Self {
+        StateOf { ext, list: None }
+    }
 
     /// The state as a snapshot: its version, then the state. Until 1.0 a node reads the
     /// formats of its release and the one before: a state is written as format 7 (the release
@@ -255,7 +391,7 @@ impl<T: Tenancy> StateOf<T> {
 
     /// `decode` by a version of the node that knows the formats up to `newest`: each holds
     /// what those below it hold, and a newer one is refused, never read without what it adds.
-    pub(crate) fn decode_as(bytes: &[u8], newest: u8) -> Result<Self, String> {
+    pub fn decode_as(bytes: &[u8], newest: u8) -> Result<Self, String> {
         let state = Self::read_as(bytes, newest)?;
         // (a state this build cannot serve is refused, never served without what it holds)
         match state.ext.unserved() {
@@ -321,57 +457,48 @@ pub trait KeyLease {
     ) -> Option<Option<Scope>>;
 }
 
-/// What a node of a cluster without tenants says of a key: no such key, as of any copy of its
-/// own (Core's clients present the operator's tokens, which a node checks itself).
-impl KeyLease for PlaneOf<NoTenants> {
+impl<T: Tenancy> KeyLease for PlaneOf<T> {
     fn said_at(
         &self,
-        _: &Presented,
-        _: Instant,
-        _: Option<Instant>,
-        _: u64,
+        k: &Presented,
+        at: Instant,
+        since: Option<Instant>,
+        now_ms: u64,
     ) -> Option<Option<Scope>> {
-        Some(None)
+        T::said_at(self, k, at, since, now_ms)
     }
 }
 
-/// What a cluster without tenants answers of them: none, as an empty Enterprise state does.
-impl NoTenants {
-    pub fn pending(&self) -> &[Pending] {
-        &[]
-    }
-    pub fn scope(&self, _: &str, _: &str, _: &[u8; 32], _: u64) -> Option<Scope> {
-        None
-    }
-    pub fn class(&self, _: &str) -> Option<Class> {
-        None
-    }
-    pub fn tenants(&self) -> Vec<(String, usize)> {
-        vec![]
-    }
-    pub fn deleted(&self) -> Vec<String> {
-        vec![]
-    }
-    pub fn is_deleted(&self, _: &str) -> bool {
-        false
-    }
-    pub fn archive_of(&self, _: &str) -> Option<&str> {
-        None
-    }
-    pub fn archives(&self) -> Vec<(String, String)> {
-        vec![]
-    }
-}
-
-/// An audit record is a tenant's: a cluster without tenants has none to hold.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// An audit record the state holds until it is in its tenant's stream (`Command::Drained`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pending {
     pub tenant: String,
+    /// Its place in the tenant's stream: the tenant's records before it.
     pub seq: u64,
+    pub at_ms: u64,
+    /// The command as JSON, with `at_ms` and without a key's digest.
+    pub record: String,
 }
 
-pub fn audit_batch(_: &Pending) -> anyhow::Result<bytes::Bytes> {
-    anyhow::bail!("an audit record is a tenant's: this edition has none")
+/// The writer of every audit stream: one writer log, numbered by the state.
+pub const AUDIT_WRITER: &str = "audit";
+/// Its epoch: the last but one. A `<tenant>/_audit` stream a client wrote and deleted while
+/// the audit log was off has a delete floor (the highest epoch it had, and one), which is
+/// below this unless a client used one of the last two epochs; and the floor this one leaves,
+/// if the stream is deleted with the audit log off again, is still a number (`delete_floor`).
+/// A record the store refuses all the same is dropped, not retried (`Node::drain_audit`).
+pub const AUDIT_EPOCH: u64 = u64::MAX - 1;
+
+/// The record's batch: the same bytes whoever builds it, whenever (the Audit model, Same).
+pub fn audit_batch(p: &Pending) -> anyhow::Result<bytes::Bytes> {
+    let log = crate::proto::LogId {
+        stream: audit_stream(&p.tenant),
+        writer: AUDIT_WRITER.into(),
+        epoch: AUDIT_EPOCH,
+    };
+    let time = p.at_ms.saturating_mul(1000);
+    // (format 1, the bytes a leader of the release before 3 built: the Audit model, Same)
+    crate::proto::Batch::encode_v1(&log, p.seq, &[(time, p.record.as_bytes())])
 }
 
 /// A node's copy of the control plane's state, and the latest question to the leader that
@@ -410,6 +537,10 @@ impl<T: Tenancy> PlaneOf<T> {
         }
     }
 
+    /// The node's copy and the question it was confirmed as of.
+    pub fn copy(&self) -> (std::sync::Arc<StateOf<T>>, Option<Instant>) {
+        self.copy.read().clone()
+    }
 
     pub fn state(&self) -> std::sync::Arc<StateOf<T>> {
         self.copy.read().0.clone()
@@ -432,7 +563,7 @@ impl<T: Tenancy> PlaneOf<T> {
     /// The plane that stopped at what it cannot serve (`consensus::Machine::apply`): its copy
     /// is no state, confirmed by nothing, as a node's that has started and asked none
     /// (crates/models/src/brands.rs, `forget`; crates/models/src/editions.rs, `fence`).
-    pub(crate) fn stop(&self) {
+    pub fn stop(&self) {
         *self.copy.write() = Default::default();
         // and fences the node's storage as a fatal error does: it takes no write or replicate
         // and runs no retention pass, and the node exits (`LocalNode::until_fault`, 70), so it
@@ -449,7 +580,21 @@ impl<T: Tenancy> PlaneOf<T> {
         let _ = self.fence.set(fence);
     }
 
+    /// A test's node that has confirmed nothing since it started.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn forget(&self) {
+        *self.copy.write() = Default::default();
+    }
 
+    /// A test's node whose copy, whatever it is, is confirmed again as of a second ago, as a
+    /// node of a cluster confirms its own every few seconds (`Consensus::confirm`). (Not as of
+    /// now: a test's own `confirmed` of a newer copy, asked just before, would be refused.)
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn renew(&self) {
+        let ago = crate::clock::tokio_now().checked_sub(std::time::Duration::from_secs(1));
+        let mut copy = self.copy.write();
+        copy.1 = copy.1.map(|held| ago.map_or(held, |ago| held.max(ago)));
+    }
 
     /// When the node asked the latest question its copy was confirmed as of; None if it has
     /// confirmed none since it started, and its copy is no state at all.
@@ -458,12 +603,177 @@ impl<T: Tenancy> PlaneOf<T> {
     }
 }
 
+/// A test's edition beside Core's, for the tests of what is generic over the edition (the control
+/// plane's log, `consensus`): tenants by id, each with a class, and their keys' ids. It serves
+/// every command, refuses the same way on every node, and is held to `MAX_STATE_BYTES` as an
+/// edition is. Its snapshot names its tenants as an Enterprise state does, so a Core node
+/// refuses it. (The Enterprise edition's own is leader0-tenancy's.)
+#[cfg(test)]
+pub(crate) mod test_edition {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    const TENANT: usize = 320;
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub(crate) struct Tenanted {
+        tenants: BTreeMap<String, Class>,
+        #[serde(default)]
+        deleted: BTreeSet<String>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        keys: BTreeSet<(String, String)>,
+    }
+
+    impl Tenanted {
+        /// What a key opens: its tenant's streams, if the tenant holds it (whatever its digest).
+        pub(crate) fn scope(&self, tenant: &str, key: &str, _: &[u8; 32], _: u64) -> Option<Scope> {
+            let class = *self.tenants.get(tenant)?;
+            let held = self.keys.contains(&(tenant.to_string(), key.to_string()));
+            held.then(|| Scope {
+                prefix: format!("{tenant}/"),
+                read: true,
+                write: true,
+                class,
+            })
+        }
+    }
+
+    impl Tenancy for Tenanted {
+        fn serves(_: &Command) -> bool {
+            true
+        }
+        fn apply(&mut self, c: &Command, base: usize) -> Result<(), &'static str> {
+            let has = |t: &Self, id: &str| t.tenants.contains_key(id);
+            match c {
+                Command::CreateTenant { id } if has(self, id) || self.deleted.contains(id) => {
+                    Err("the tenant exists")
+                }
+                Command::CreateTenant { .. } if base + self.bytes() + TENANT > MAX_STATE_BYTES => {
+                    Err(FULL)
+                }
+                Command::CreateTenant { id } => {
+                    self.tenants.insert(id.clone(), Class::default());
+                    Ok(())
+                }
+                Command::DeleteTenant { id } if self.tenants.remove(id).is_some() => {
+                    self.keys.retain(|(t, _)| t != id);
+                    self.deleted.insert(id.clone());
+                    Ok(())
+                }
+                Command::IssueKey { tenant, key, .. } if has(self, tenant) => {
+                    match self.keys.insert((tenant.clone(), key.clone())) {
+                        true => Ok(()),
+                        false => Err("the key exists"),
+                    }
+                }
+                Command::RevokeKey { tenant, key } => {
+                    match self.keys.remove(&(tenant.clone(), key.clone())) {
+                        true => Ok(()),
+                        false => Err("no such key"),
+                    }
+                }
+                Command::SetClass { tenant, class } if has(self, tenant) => {
+                    self.tenants.insert(tenant.clone(), *class);
+                    Ok(())
+                }
+                Command::Replace { .. } => Err("not a tenant's command"),
+                _ => Err("no such tenant"),
+            }
+        }
+        fn format(&self) -> u8 {
+            7
+        }
+        /// (At their longest, as the Enterprise edition counts them: a tenant with its class, a
+        /// deleted id, a key's ids.)
+        fn bytes(&self) -> usize {
+            TENANT * self.tenants.len() + 40 * self.deleted.len() + 80 * self.keys.len()
+        }
+        /// A tenant of an extents class, in a build without `agents` (the design notes §4.3).
+        fn unserved(&self) -> Option<String> {
+            if self.tenants.values().any(|c| c.extents) {
+                return Some("an extents class, and extents is not in this build".into());
+            }
+            None
+        }
+        fn pending(&self) -> &[Pending] {
+            &[]
+        }
+        fn class(&self, stream: &str) -> Option<Class> {
+            self.tenants.get(stream.split_once('/')?.0).copied()
+        }
+        fn tenants(&self) -> Vec<(String, usize)> {
+            let keys = |id: &String| self.keys.iter().filter(|k| &k.0 == id).count();
+            self.tenants
+                .keys()
+                .map(|id| (id.clone(), keys(id)))
+                .collect()
+        }
+        fn deleted(&self) -> Vec<String> {
+            self.deleted.iter().cloned().collect()
+        }
+        fn is_deleted(&self, tenant: &str) -> bool {
+            self.deleted.contains(tenant)
+        }
+        fn archive_of(&self, _: &str) -> Option<&str> {
+            None
+        }
+        fn archives(&self) -> Vec<(String, String)> {
+            vec![]
+        }
+        /// As the Enterprise edition's: what the copy says of a key, within the lease, and a
+        /// no only from a copy confirmed as of a question asked after `since`.
+        fn said_at(
+            plane: &PlaneOf<Self>,
+            k: &Presented,
+            at: Instant,
+            since: Option<Instant>,
+            _: u64,
+        ) -> Option<Option<Scope>> {
+            let (state, asked) = plane.copy();
+            let asked = asked?;
+            if at.saturating_duration_since(asked) >= LEASE {
+                return None;
+            }
+            let (tenant, key) = k.ids();
+            let said = state.scope(tenant, key, &k.digest, 0);
+            (said.is_some() || since.is_none_or(|since| asked >= since)).then_some(said)
+        }
+        type Local = ();
+        fn open(_: &crate::node::NodeConfig) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn metrics(_: &(), _: &mut String) {}
+        fn request(
+            _: &std::sync::Arc<crate::node::NodeOf<Self>>,
+            _: crate::proto::Control,
+        ) -> futures::future::BoxFuture<'_, anyhow::Result<crate::proto::ControlResp>> {
+            Box::pin(async { anyhow::bail!("a test's edition takes no request") })
+        }
+        fn has_copy(_: &PlaneOf<Self>) -> bool {
+            false
+        }
+        fn parts(_: &PlaneOf<Self>) -> Option<Vec<(String, Vec<u8>)>> {
+            None
+        }
+        fn homes<'a>(
+            _: &'a crate::archive::Archive,
+            _: Option<&'a str>,
+            _: bool,
+        ) -> futures::future::BoxFuture<'a, anyhow::Result<crate::archive::Homes>> {
+            Box::pin(async { Ok(Default::default()) })
+        }
+        fn deleted_in(
+            _: &crate::archive::Archive,
+        ) -> futures::future::BoxFuture<'_, anyhow::Result<BTreeSet<String>>> {
+            Box::pin(async { Ok(Default::default()) })
+        }
+    }
+}
+
 #[cfg(test)]
 mod props_core {
     use super::*;
-
     type Core = StateOf<NoTenants>;
-
     fn replace(from: u64, n: u32) -> Command {
         Command::Replace {
             from,
@@ -481,9 +791,48 @@ mod props_core {
             },
         }
     }
-
-
-
+    /// Why: a Core node (`NodeOf<NoTenants>`, in any build) has no entitlement and no tenant.
+    /// Told to read an entitlement file it refuses to start, rather than run without what the
+    /// operator thinks it enforces; asked a tenant's request it says that needs the Enterprise
+    /// edition; and its copy answers no tenant, key, class, audit record or destination, as an
+    /// empty Enterprise state does (its archive's: `a_core_node_has_no_tenants_for_the_archive`).
+    #[tokio::test]
+    async fn a_core_node_holds_no_entitlement_and_answers_no_tenant() {
+        use crate::node::NodeOf;
+        use crate::proto::Control;
+        let data = tempfile::tempdir().unwrap();
+        let c = leader0_node::test_util::single(0, "a", data.path().into(), "t".into());
+        let mut told = c.clone();
+        told.entitlement = Some(crate::node::EntitlementConfig {
+            path: "x".into(),
+            reload_ms: 1,
+        });
+        let e = NodeOf::<NoTenants>::open(told).await.err().unwrap();
+        assert!(e.to_string().contains("Enterprise"), "{e}");
+        let node = NodeOf::<NoTenants>::open(c).await.unwrap();
+        for c in [
+            Control::Tenants,
+            Control::Scope {
+                token: "pk_a_b_c".into(),
+            },
+        ] {
+            let e = NoTenants::request(&node, c).await.unwrap_err();
+            assert!(
+                e.to_string().contains("needs the Enterprise edition"),
+                "{e}"
+            );
+        }
+        let mut out = String::new();
+        NoTenants::metrics(&node.tenancy, &mut out);
+        assert_eq!(out, "");
+        let state = node.plane.state();
+        assert!(state.pending().is_empty() && state.tenants().is_empty());
+        assert!(state.deleted().is_empty() && state.archives().is_empty());
+        assert!(!state.is_deleted("acme") && state.archive_of("acme").is_none());
+        assert_eq!(state.class("acme/s"), None);
+        let key = Presented::of("acme", "k", [0; 32]).unwrap();
+        assert_eq!(node.plane.said(&key, None, 0), Some(None));
+    }
     /// Why: a later edition's field (a grant, a role) that Core read without would leave it
     /// running on a state that lacks it: refused, as a tenant is.
     #[test]

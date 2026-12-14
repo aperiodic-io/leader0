@@ -1,0 +1,152 @@
+# The public repository's gates (AGENTS.md): every job on GitHub's hosted `ubuntu-latest`, and only
+# there (the export that writes this file fails on any other `runs-on`). A pull request from a fork
+# runs with a read-only token and no secrets.
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions: { contents: read }
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  FORMAL: "test(/(^|::)(props|model)(_[a-z_]+)?::/)"
+jobs:
+  # Every commit of a pull request carries a Developer Certificate of Origin sign-off
+  # (CONTRIBUTING.md): `git commit -s`.
+  dco:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { fetch-depth: 0 }
+      - env: { BASE: "${{ github.event.pull_request.base.sha }}", HEAD: "${{ github.event.pull_request.head.sha }}" }
+        run: |
+          bad=0
+          for c in $(git rev-list --no-merges "$BASE..$HEAD"); do
+            git log -1 --format=%B "$c" | grep -qiE '^Signed-off-by: .+ <.+>$' \
+              || { echo "::error::$(git log -1 --format='%h %s' "$c"): no Signed-off-by (git commit -s)"; bad=1; }
+          done
+          exit $bad
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with: { save-if: "${{ github.ref == 'refs/heads/main' }}" }
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
+        with: { tool: cargo-deny }
+      - run: cargo deny check advisories bans licenses sources
+
+  # Unit, property and model tests. The property and model tests run first, for the
+  # formal-coverage gate (scripts/formal-gate.py: every changed line a formal check runs), then
+  # the rest over the same counts, for the line-coverage gate.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUN: cargo llvm-cov nextest --workspace --exclude leader0-models --no-report
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { fetch-depth: 0 }
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: llvm-cov }
+      - uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
+        with: { tool: "cargo-nextest,cargo-llvm-cov" }
+      - run: scripts/formal-gate.py test && scripts/coverage-gate.sh test
+      - run: $RUN -E "$FORMAL" && cargo llvm-cov report --lcov --output-path formal.lcov
+      - if: github.event_name == 'pull_request'
+        run: scripts/formal-gate.py formal.lcov "origin/${{ github.base_ref }}"
+      - run: $RUN -E "not ($FORMAL)" && cargo llvm-cov report --lcov --output-path lcov.info
+      - run: scripts/coverage-gate.sh lcov.info
+
+  # The protocol models (crates/models), their configs at the pull request's bounds
+  models:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: models }
+      - run: cargo build --release --locked -p leader0-models
+      - run: target/release/leader0-models test
+      - run: target/release/leader0-models pr
+      - run: cargo test --release --locked -p leader0-models
+
+  # The WAL's and the segment log's real threads under shuttle's scheduler
+  shuttle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: shuttle }
+      - env: { RUSTFLAGS: "-D warnings --cfg shuttle", SHUTTLE_ITERATIONS: "1000" }
+        run: cargo test --locked -p leader0-storage -p leader0-node --lib model_shuttle
+
+  kani:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: ["leader0-storage -Z stubbing", leader0-wire, leader0-cluster --lib, leader0-node --lib --features export]
+    name: kani (${{ matrix.crate }})
+    env: { KANI: 0.68.0 }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: kani }
+      - run: rustup set auto-self-update disable && cargo install --locked kani-verifier --version "$KANI" && cargo kani setup
+      - run: env -u RUSTFLAGS cargo kani -p ${{ matrix.crate }}
+
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env: { FUZZ_SECONDS: 20 }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: fuzz, workspaces: fuzz }
+      - uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
+        with: { tool: cargo-fuzz }
+      - run: rustup toolchain install nightly --profile minimal --no-self-update
+      - working-directory: fuzz
+        run: |
+          for t in $(cargo fuzz list); do
+            mkdir -p "corpus/$t"
+            env -u RUSTFLAGS cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$t" "corpus/$t" $(ls -d "seeds/$t" 2>/dev/null) -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048 -max_len=4096
+          done
+
+  # The acceptance scenarios (crates/cluster/tests/acceptance/features) against the node's
+  # binaries: the one-node binary's (`@community`), then the cluster's. Not the scenarios that need
+  # a cgroup, root, a previous release's build or hours (`@memory`, `@lostwrites`, `@disk`,
+  # `@upgrade`, `@nightly`, `@stress`): those are the dispatched `nightly` workflow's to add.
+  acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env: { LEADER0_ACCEPTANCE_PORT_BASE: "16100" }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: acceptance }
+      - run: cargo build --locked && cargo test --locked -p leader0-cluster --test acceptance --no-run
+      - run: scripts/duckdb.sh
+      - working-directory: crates/cluster
+        env: { SKIP: "not @nightly and not @stress and not @memory and not @lostwrites and not @disk and not @upgrade" }
+        run: |
+          suite=$(ls ../../target/debug/deps/acceptance-* | grep -v '\.d$' | head -1)
+          LEADER0_NODE_BIN=$PWD/../../target/debug/leader0-node-community "$suite" --tags "@community and $SKIP and not @community_build"
+          LEADER0_NODE_BIN=$PWD/../../target/debug/leader0-node "$suite" --tags "(@core or @enterprise) and $SKIP"

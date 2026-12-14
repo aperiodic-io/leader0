@@ -523,15 +523,6 @@ mod model {
         }
     }
 
-
-
-
-
-
-
-
-
-
     /// Why: the SDK talks to nodes it does not run: one of another version, one that hangs.
     /// A node that answers a list with something else, or takes no feed, must be an error
     /// the caller reads, within the client's timeout: not a panic, and not a wait for ever.

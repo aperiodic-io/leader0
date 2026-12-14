@@ -2195,7 +2195,8 @@ fn clean(t: &mut T, n: usize, keeps: &[&str], drop: bool) -> usize {
     for k in &all {
         let r = t.log.reader().read(k.lsn).unwrap().unwrap();
         assert!(
-            k.cost >= leader0_storage::record::encoded_len(r.meta.key.len(), r.payload.len()) as u64
+            k.cost
+                >= leader0_storage::record::encoded_len(r.meta.key.len(), r.payload.len()) as u64
         );
         let lsn = t.log.append(&[(r.meta.clone(), &r.payload[..])]).unwrap();
         t.s.moved([(k.lsn, lsn, &r.meta, r.payload.len() as u32)]);

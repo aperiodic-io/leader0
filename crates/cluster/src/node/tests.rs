@@ -172,11 +172,8 @@ mod props_lists {
 mod props_tokens {
     // Most of these tests are of the Enterprise edition; its helpers go unused without it.
     #![cfg_attr(not(feature = "enterprise"), allow(dead_code, unused_imports))]
-
     use super::*;
-
     use proptest::prelude::*;
-
     fn token(token: &str, prefixes: &[&str], read: bool, write: bool) -> TokenConfig {
         TokenConfig {
             token: token.into(),
@@ -186,7 +183,6 @@ mod props_tokens {
             append_bytes_per_s: None,
         }
     }
-
     fn config(dir: &std::path::Path, peer_token: Option<&str>) -> NodeConfig {
         let mut c = leader0_node::test_util::single(0, "a", dir.into(), "admin".into());
         c.peer_token = peer_token.map(Into::into);
@@ -202,7 +198,6 @@ mod props_tokens {
         c.rpc_timeout_ms = 50; // nobody listens there
         c
     }
-
     #[cfg(feature = "enterprise")]
     #[test]
     fn a_connection_is_who_its_token_says_and_only_the_peers_token_makes_a_peer() {
@@ -243,7 +238,6 @@ mod props_tokens {
         assert_eq!(shared.local.peer_token(), "admin");
         assert!(own.local.authenticate(b"not json").is_err());
     }
-
     fn batch(stream: &str, seq: u64) -> Bytes {
         let log = LogId {
             stream: stream.into(),
@@ -252,17 +246,14 @@ mod props_tokens {
         };
         Batch::encode(&log, seq, &[(seq, b"x")]).unwrap()
     }
-
     async fn append(node: &Arc<Node>, ident: Ident, batch: Bytes) -> Ack {
         let f = Frame::new(Kind::Append, 1, encode_append(1, &batch));
         parse_frame_ack(&node.handle(f, ident).await.unwrap()).unwrap()
     }
-
     async fn control(node: &Arc<Node>, ident: Ident, c: &Control) -> Result<Frame> {
         let body = Bytes::from(serde_json::to_vec(c).unwrap());
         node.handle(Frame::new(Kind::Control, 1, body), ident).await
     }
-
     /// How long a test waiting for a node's control plane to take a commit has waited with no
     /// leader known and nothing of its log or vote on its way to the disk
     /// (`Consensus::commit_wait`): "no leader" once that is `limit`. A commit the disk holds is
@@ -278,7 +269,6 @@ mod props_tokens {
         backstop: Duration,
         start: Instant,
     }
-
     impl NoLeader {
         fn new(limit: Duration, backstop: Duration) -> Self {
             let (waited, since, start) = (Duration::ZERO, Instant::now(), Instant::now());
@@ -308,7 +298,6 @@ mod props_tokens {
             self.waited >= self.limit
         }
     }
-
     /// Why: a test's guard against a node that elects no leader must still end, in bounded
     /// time, for a node that can have none (its one peer is nowhere): the guard counts only
     /// time not spent on the disk, and a guard that never counted would hang the test instead.
@@ -331,7 +320,6 @@ mod props_tokens {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
-
     /// Why: a node whose disk holds its commits has a leader, or is electing one, and is slow;
     /// the guard took the stall for no leader (CI run 46993911269: "no leader" after 20 s, the
     /// tests beside it 7 to 30 times their time). While a commit is held, none of the time
@@ -346,6 +334,9 @@ mod props_tokens {
         c.hold_control_commit = Some(disk.clone());
         let node = Node::open(c).await.unwrap();
         node.spawn_listeners().await.unwrap();
+        // (a node that keeps a control plane has one to diagnose)
+        let said = node.control_diagnosis().unwrap();
+        assert!(said.contains("ago, started"), "{said}");
         // (the disk held on a thread of its own until told: a guard is not held across awaits)
         let (held, release) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
         std::thread::spawn(move || {
@@ -371,7 +362,6 @@ mod props_tokens {
         release.0.send(()).unwrap();
         drop(asking);
     }
-
     /// Why: a commit the disk holds for good, or a node that knows a leader and whose commits
     /// keep failing, is not "no leader", and would hold the test for ever: past the backstop,
     /// by the clock, it ends the test, saying so (the review of an earlier change).
@@ -414,9 +404,6 @@ mod props_tokens {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
-
-
-
     /// Why: the control plane's messages travel on the peers' connections, which replication
     /// shares. One that a frame cannot carry must not be sent (its receiver would drop the
     /// connection, and replication's requests with it); every other must be.
@@ -435,19 +422,6 @@ mod props_tokens {
         assert!(sent(100).await && sent(crate::proto::MAX_FRAME_BYTES - 64).await);
         assert!(!sent(crate::proto::MAX_FRAME_BYTES - 63).await);
     }
-
-
-
-
-
-
-
-
-
-
-
-
-
     /// A label's value as a Prometheus parser reads it back, and what follows its closing quote.
     fn unescape(s: &str) -> Option<(String, &str)> {
         let (mut out, mut it) = (String::new(), s.char_indices());
@@ -465,7 +439,6 @@ mod props_tokens {
         }
         None
     }
-
     /// Why: the wall is `allow`, called where each kind of request enters. A call missing, or
     /// made after the request was served (a fetch by ids answers before the other control
     /// requests are looked at), is a hole no test of `allow` itself would see. Every kind of
@@ -571,19 +544,16 @@ mod props_tokens {
             }
         });
     }
-
     /// The tokens' node with no peer: what it commits is acknowledged by itself.
     fn alone(dir: &std::path::Path) -> NodeConfig {
         let mut c = config(dir, Some("peers"));
         c.peers = vec![];
         c
     }
-
     fn cursor_of(stream: &str, writer: &str, epoch: u64, next: u64) -> WireCursor {
         let _ = stream;
         vec![(writer.into(), epoch, next)]
     }
-
     async fn commit(
         node: &Arc<Node>,
         ident: Ident,
@@ -599,7 +569,6 @@ mod props_tokens {
         };
         control(node, ident, &c).await
     }
-
     #[cfg(feature = "enterprise")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reader_s_names_stay_inside_their_labels() {
@@ -639,7 +608,6 @@ mod props_tokens {
         let (group, rest) = unescape(lag[0]).unwrap();
         assert_eq!((group.as_str(), rest), (evil, ",stream=\"acme/1\"} 1"));
     }
-
     /// Why: a compressed batch is parsed without being decompressed (its CRC covers the
     /// block), so one whose block does not decompress to its length was acknowledged, stored
     /// and replicated, and every read of it gave nothing. A client's is refused
@@ -686,7 +654,6 @@ mod props_tokens {
         assert!(append(&node, Ident::Client, good(0)).await.is_success());
         assert_eq!(node.local.store.read("s", 0, 10).unwrap().0.len(), 1);
     }
-
     #[cfg(feature = "enterprise")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_scoped_reader_s_commit_holds_no_more_than_its_stream_does() {
@@ -1965,22 +1932,15 @@ mod props_since {
 mod model_archive {
     // Most of these tests are of the Enterprise edition; its helpers go unused without it.
     #![cfg_attr(not(feature = "enterprise"), allow(dead_code, unused_imports))]
-
     use super::*;
-
     use crate::archive::{Archive, DEFAULT, Dest, ObjectStoreConfig, Restored};
-
     use proptest::prelude::*;
-
-
     /// The first keeps a retention of its own; the others what the node's cap leaves.
     const STREAMS: [&str; 3] = ["kept", "plain", "other"];
-
     /// The tests' takeover bound: longer than any run on any machine, so a heartbeat lapses
     /// only when a test moves the store's clock on (`Faults::ahead`), and a look ends only
     /// when one moves the look's (`Faults::lag`). A starved runner is slow, never late.
     const BOUND: u64 = 3_600_000;
-
     fn at(store: &std::path::Path) -> ObjectStoreConfig {
         let url = format!("file://{}", store.display());
         // (no stream split to a pack of its own: these count a pass's packs; splitting is
@@ -1990,7 +1950,6 @@ mod model_archive {
         });
         serde_json::from_value(c).unwrap()
     }
-
     /// Node `id` of a cluster of two (its peer is listed, and never answers).
     fn config(id: u32, data: &std::path::Path, store: &std::path::Path) -> NodeConfig {
         let mut c =
@@ -2009,7 +1968,6 @@ mod model_archive {
         c.object_store = Some(at(store));
         c
     }
-
     fn log_of(stream: &str, epoch: u64) -> LogId {
         LogId {
             stream: stream.into(),
@@ -2017,11 +1975,9 @@ mod model_archive {
             epoch,
         }
     }
-
     fn batch(log: &LogId, seq: u64) -> Bytes {
         Batch::encode(log, seq, &[(seq, &payload(log, seq)[..])]).unwrap()
     }
-
     fn payload(log: &LogId, seq: u64) -> Vec<u8> {
         // (bytes no compression shrinks: a chunk's are put compressed, and the tests count
         // packs' sizes and find a batch's bytes in them)
@@ -2036,7 +1992,6 @@ mod model_archive {
             .collect();
         payload
     }
-
     /// The node is given the log's batches `from..to`, as replication or repair gives them.
     async fn give(node: &Node, log: &LogId, seqs: std::ops::Range<u64>) {
         let batches: Vec<Batch> = seqs
@@ -2046,7 +2001,6 @@ mod model_archive {
             assert_eq!(held, Ok(true));
         }
     }
-
     /// The node is given the stream's delete below `epoch`, as its record reaches a node of
     /// the stream (`Node::delete_stream` on another, which this one's peer is not here to
     /// acknowledge).
@@ -2060,7 +2014,6 @@ mod model_archive {
         let record = Batch::parse(record.unwrap()).unwrap();
         assert_eq!(node.local.take(&[record]).await.unwrap(), [Ok(true)]);
     }
-
     /// Why: an archive pass puts chunks, deletes a tenant's objects and compacts packs: a
     /// fenced node changes nothing it stores until it restarts (an earlier change's review), off-site
     /// neither. Unfenced, the same pass puts the stream's chunks.
@@ -2080,7 +2033,6 @@ mod model_archive {
         node.archive_pass().await.unwrap();
         assert!(files() > 0);
     }
-
     #[cfg(feature = "enterprise")]
     fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
@@ -2088,7 +2040,6 @@ mod model_archive {
             .flat_map(|p| if p.is_dir() { walk(&p) } else { vec![p] })
             .collect()
     }
-
     /// The stream's batches as the node serves them to a reader from the start.
     fn read(node: &Node, stream: &str) -> Vec<Bytes> {
         let (mut out, mut cursor) = (vec![], Default::default());
@@ -2105,7 +2056,6 @@ mod model_archive {
             cursor = next;
         }
     }
-
     /// An empty node of its own restored from what `store` holds.
     async fn restored(
         store: &std::path::Path,
@@ -2119,15 +2069,12 @@ mod model_archive {
         let did = (Archive::open(&at(store))?.restore(&node, tenant, lossy)).await?;
         Ok((data, node, did))
     }
-
     fn dest(node: &Node) -> &Dest {
         &node.archive.as_ref().unwrap().dests[DEFAULT]
     }
-
     fn stat(node: &Node, of: impl Fn(&crate::archive::Stats) -> &AtomicU64) -> u64 {
         of(&dest(node).packer.stats).load(Ordering::Relaxed)
     }
-
     /// The packs under `dir` (a store, or a scope of it), by their paths, in order.
     fn packs(dir: &std::path::Path) -> Vec<PathBuf> {
         fn walk(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
@@ -2144,7 +2091,6 @@ mod model_archive {
         out.sort();
         out
     }
-
     /// The sequences of each log's live chunks under `dir`, by the packs' indexes and marks
     /// (`Stored::dead`: a chunk a tomb, a floor or a newer generation says is dead is none, as
     /// a restore takes it). A pack whose index does not read (a torn PUT, gone at the next look
@@ -2190,7 +2136,6 @@ mod model_archive {
         }
         out
     }
-
     /// The node put no heartbeat for ten minutes: the others take it for gone.
     fn stale(store: &std::path::Path, id: u32) {
         let then = std::time::SystemTime::now() - Duration::from_millis(2 * BOUND);
@@ -2199,7 +2144,6 @@ mod model_archive {
             beat.set_modified(then).unwrap();
         }
     }
-
     /// A byte of the pack's last chunk changed (not of its index: the pack is still named).
     fn flip(path: &std::path::Path) {
         let mut b = std::fs::read(path).unwrap();
@@ -2207,7 +2151,6 @@ mod model_archive {
         b[at] ^= 1;
         std::fs::write(path, b).unwrap();
     }
-
     /// A pack of one chunk of `log`, `from..to` put where the log began at `begin`, under
     /// scope `_` of `store` as node 9 names its `n`th.
     fn put_pack(
@@ -2235,7 +2178,6 @@ mod model_archive {
         std::fs::write(&path, pack).unwrap();
         path
     }
-
     /// Two nodes of one list over one store, in the order of `stream`'s list.
     async fn pair(
         stream: &str,
@@ -2247,7 +2189,6 @@ mod model_archive {
     ) {
         pair_with(stream, |_| {}).await
     }
-
     /// `pair`, each node's config changed by `edit`.
     async fn pair_with(
         stream: &str,
@@ -2270,7 +2211,6 @@ mod model_archive {
         let (a, b) = (nodes[first].clone(), nodes[1 - first].clone());
         (dirs, store, a, b)
     }
-
     /// Why: the archive is one place, and its bytes are the owner's to pay for. Every node
     /// of a stream holds its batches, and one of them archives it: the first of the
     /// stream's list whose heartbeat is fresh. The store holds each batch once, however
@@ -2309,7 +2249,6 @@ mod model_archive {
         assert!(read(&twin, STREAMS[1]) == read(&a, STREAMS[1]));
         assert_eq!((did.logs, did.unread.len()), (1, 0));
     }
-
     /// Why: there is no failure detector but the store. When the archiver's heartbeat is
     /// older than the bound, the next node of the list archives the stream from where the
     /// store's chunks end, not from the log's start; and the first, back, goes on from
@@ -2358,7 +2297,6 @@ mod model_archive {
         let (_d, twin, _) = restored(store.path(), None, false).await.unwrap();
         assert_eq!(read(&twin, STREAMS[1]).len(), 12);
     }
-
     /// Why: the deletion bound with packs (docs/ARCHITECTURE.md, "Deletes followed to every
     /// copy"). A log's chunks can be in the packs of a node that archived it once and does not
     /// now (the first of the list came back: Handover), and is fresh. The archiver's tomb must
@@ -2397,7 +2335,6 @@ mod model_archive {
         }
         assert_eq!(chunks_of(&log), 0, "a deleted log's chunks left in a pack");
     }
-
     /// Why: compaction drops a log's chunks only once the store holds its delete (leader0-models
     /// `archive_pack`, `by_record`). A node that holds the delete and packed the log before
     /// puts the tomb itself, then compacts: with the archiver away, a restore still leaves the
@@ -2431,7 +2368,6 @@ mod model_archive {
             "{did:?}"
         );
     }
-
     /// Why: a node knows a chunk is in the store only by the store's answer and by reading
     /// its pack back. A PUT whose answer is lost, one that left less than the pack, and a store
     /// that is away each fail the pass and are counted, the lag shows what waits, and the
@@ -2483,7 +2419,6 @@ mod model_archive {
         let (_d, twin, _) = restored(store.path(), None, false).await.unwrap();
         assert!(read(&twin, STREAMS[1]) == read(&a, STREAMS[1]));
     }
-
     /// Why: retention never waits for the archive (a full disk stops appends, and a store
     /// that is away would fill it). What a node drops before any chunk holds it is lost to
     /// the archive, and the node says how much: the log goes on in the store from where
@@ -2516,7 +2451,6 @@ mod model_archive {
         assert!(read(&twin, STREAMS[1]) == ours);
         assert_eq!((did.starts, did.unread.len()), (1, 0));
     }
-
     /// Why: a store away from a log's first batch on lost what retention dropped before the
     /// first chunk, and nothing counted it: the count went by where the store's chunks ended,
     /// and there were none (the codebase audit of 2026-11-27, finding 5). A node knows where
@@ -2537,7 +2471,6 @@ mod model_archive {
         assert_eq!(stat(&a, |s| &s.unknown_starts), 0);
         assert_eq!(stat(&a, |s| &s.skipped), 0);
     }
-
     #[cfg(feature = "enterprise")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn what_retention_drops_before_the_first_chunk_is_counted_or_said_unknown() {
@@ -2580,7 +2513,6 @@ mod model_archive {
         assert_eq!(stat(&a, |s| &s.skipped), kept + lost);
         assert_eq!(stat(&a, |s| &s.unknown_starts), 1);
     }
-
     /// Why: under write caching a batch is written, and served, before its fsync, and a power
     /// cut takes back what was not fsynced. A pass syncs first and read on past that: a batch
     /// written while it put was put too, and could be in the archive and on no node (the
@@ -2627,12 +2559,10 @@ mod model_archive {
         a.archive_pass().await.unwrap();
         assert_eq!(held(), [vec![(0, 2)], vec![(0, 2), (2, 4)]]);
     }
-
     /// The chunk of `log`'s sequences 4..6, as a node puts it.
     fn encode_top(log: &LogId) -> Vec<u8> {
         crate::archive::encode_chunk(log, 4, 6, 0, &[batch(log, 4), batch(log, 5)], &[0, 0])
     }
-
     /// Why: a restore must not give back less than the archive should hold and say it is
     /// all. A chunk that does not read, an object that is missing under chunks that are
     /// there, and a name that is not the archive's each fail it, naming what; told to go
@@ -2717,7 +2647,6 @@ mod model_archive {
         let e = a.archive.as_ref().unwrap().restore(&a, None, true).await;
         assert!(e.is_err());
     }
-
     /// Why: where a restored log begins is said by its newest chunks alone (those that
     /// reach furthest; of two, the one put after a trim), and a chunk that lies below
     /// where the log began is passed over, with no hole (the Archive model: Begin).
@@ -2763,7 +2692,6 @@ mod model_archive {
             );
         }
     }
-
     /// Why: a node that held bytes no majority held logs the majority's in their place
     /// (`yield_to_majority`). If it had archived its own, the archive would give back
     /// what the cluster had replaced: the log's chunks are put again.
@@ -2785,7 +2713,6 @@ mod model_archive {
         assert!(read(&twin, STREAMS[2]) == read(&a, STREAMS[2]));
         assert!(read(&twin, STREAMS[2])[0] == theirs.bytes);
     }
-
     /// Why: a replaced batch is put again from the chunk that holds it, and no lower: the
     /// chunk that ends where the replaced batch begins holds none of it, and stays. A
     /// delete that a pass reached is done with (nor is it looked at at every pass after).
@@ -2815,7 +2742,6 @@ mod model_archive {
         a.archive_pass().await.unwrap();
         assert!(dest(&a).deleted.all().is_empty());
     }
-
     /// Why: a stream deleted again while a pass follows its delete has logs the pass may
     /// have put untombed: that delete waits for the next pass, not for a look at everything
     /// (`leader0_deleted_oldest_seconds` would read 0 meanwhile).
@@ -2849,7 +2775,6 @@ mod model_archive {
         a.archive_pass().await.unwrap();
         assert_eq!(oldest(), None);
     }
-
     /// Why: the deletion bound (docs/ARCHITECTURE.md, "Deletes followed to every copy"). A
     /// deleted stream's chunks go at its archiver's next pass, and until then the node says
     /// how long ago the delete was made; a restart notes the deletes its log holds again,
@@ -2909,7 +2834,6 @@ mod model_archive {
         }
         assert_eq!(late(&a), 0.0);
     }
-
     /// Why (audit §7.2, stream splitting in the one loop; the diff's mutants): a destination
     /// puts a stream at `split_stream_bytes` in a pack of its own, marked split.
     #[cfg(feature = "enterprise")]
@@ -2934,7 +2858,6 @@ mod model_archive {
             assert_eq!(streams.len(), 1, "{p:?}");
         }
     }
-
     /// Why (the one loop's `Sync::run`, the destination's rule; the diff's mutants): a log that
     /// fails by itself fails the pass and holds up no other: the others are put in it.
     #[cfg(feature = "enterprise")]
@@ -2954,7 +2877,6 @@ mod model_archive {
         a.archive_pass().await.unwrap();
         assert!(stored(store.path(), &bad, 0), "looked at again");
     }
-
     /// Why (audit §7.2): a cluster's destinations put through the node's one upload limit,
     /// the uploader's and the export's (`Archive::share`): a pass's packs wait their turn, and
     /// the node's metrics say how long.
@@ -2977,7 +2899,6 @@ mod model_archive {
             .unwrap_or_else(|| panic!("{m}"));
         assert!(waited.parse::<f64>().unwrap() > 0.0, "{m}");
     }
-
     /// Why: a quiet stream costs a PUT a pass while each log has an object of its own (results/
     /// archive-packing.md). Packed, a pass puts one object of every log's new chunk, no object
     /// of any log's own, and a restore gives every log back from the packs alone, each batch
@@ -3019,7 +2940,6 @@ mod model_archive {
         }
         assert_eq!((did.logs, did.chunks, did.unread.len()), (3, 6, 0));
     }
-
     /// Why: a pack holds other logs' chunks, so no archiver removes a log's bytes from one
     /// (leader0-models `archive_pack`). A delete and a trim reach a packed archive as marks in
     /// the next pack: a restore leaves the deleted log out (`gone_filter`), and gives the
@@ -3059,7 +2979,6 @@ mod model_archive {
         a.archive_pass().await.unwrap();
         assert_eq!(stat(&a, |s| &s.packs), put);
     }
-
     /// Why: a log that retention trims and nothing is appended to gets no new chunk to say
     /// where it begins. The look at everything reaches it, and the next pack says so with a
     /// floor mark: a restore gives back what the node holds, not what retention dropped. And
@@ -3089,7 +3008,6 @@ mod model_archive {
         // (the four, less the two all dead, and the floor's own)
         assert_eq!(packs(store.path()).len(), 3, "the floor's own pack");
     }
-
     /// Why: a restore reads nothing larger than a chunk into memory, and a pack's read-back is
     /// a GET of all of it. A pass cuts its packs at the bound (a test's: 32 KiB), puts what waits
     /// before a chunk that would pass it, and a restore reads every pack's index, a second read
@@ -3121,7 +3039,6 @@ mod model_archive {
         }
         assert_eq!((did.logs, did.unread.len()), (8, 0));
     }
-
     /// Why: a pack is read back whole, by a GET that takes nothing past `MAX_PACK`. Marks are
     /// entries too: a pass that deletes or trims many logs at once put all their marks in one
     /// pack past the bound (past `MAX_PACK`, its read-back was refused, the pass failed and
@@ -3145,7 +3062,6 @@ mod model_archive {
         let (_d, twin, _) = restored(store.path(), None, false).await.unwrap();
         assert!(read(&twin, STREAMS[1]).is_empty(), "a deleted log restored");
     }
-
     /// Why: what a node knows of the packs is all it goes by (leader0-models `archive_pack`,
     /// `resume_reads`). One that packs archives nothing until it has looked at everything; then
     /// it goes by the packs' indexes, marks too (a delete marked once is not marked again), and a
@@ -3191,7 +3107,6 @@ mod model_archive {
         assert!(read(&twin, STREAMS[0]) == read(&a, STREAMS[0]));
         assert_eq!(did.unread.len(), 1, "{did:?}");
     }
-
     /// Why: a pack cut short holds sequences no index names, and a restore without them may be
     /// short: it says so, and goes on only when told to. A name under `pack/` the archive did
     /// not write is not passed over.
@@ -3214,7 +3129,6 @@ mod model_archive {
         let e = restored(store.path(), None, true).await.err().unwrap();
         assert!(format!("{e:#}").contains("not the archive's"), "{e:#}");
     }
-
     /// Whether any object under `dir` holds the bytes of `log`'s batch at `seq` (a window of
     /// its payload, which no other batch has).
     fn stored(dir: &std::path::Path, log: &LogId, seq: u64) -> bool {
@@ -3225,7 +3139,6 @@ mod model_archive {
             all.windows(window.len()).any(|w| w == window)
         })
     }
-
     /// Why: the deletion bound (`delete.feature`: the archive rid of a deleted stream's bytes
     /// within seconds). Its archiver puts the delete as a tomb, and once the store holds it,
     /// rewrites its own packs without the log at once (leader0-models `archive_pack`, `owners`):
@@ -3260,7 +3173,6 @@ mod model_archive {
         let (_d, twin, _) = restored(store.path(), None, false).await.unwrap();
         assert!(read(&twin, STREAMS[1]) == read(&a, STREAMS[1]));
     }
-
     /// Why: space. Retention leaves a pack's chunks dead (leader0-models `archive_pack`): at the
     /// look at everything a pack with nothing live goes, and one whose live bytes are under
     /// `pack_live_percent` of it is put again with them alone; the packs' live share says so,
@@ -3345,7 +3257,6 @@ mod model_archive {
         assert!(read(&twin, STREAMS[1]) == read(&a, STREAMS[1]));
         assert_eq!(did.unread.len(), 0);
     }
-
     /// Why: a node that is gone leaves its packs (leader0-models `archive_pack`, `owners`): the
     /// first fresh node compacts them, so a delete reaches what the gone node put.
     #[cfg(feature = "enterprise")]
@@ -3367,7 +3278,6 @@ mod model_archive {
         assert!(!stored(store.path(), &gone, 0) && !stored(store.path(), &gone, 1));
         assert!(stat(&b, |s| &s.compacted) >= 1);
     }
-
     /// Why: a replaced batch's old bytes stay in their pack (an archiver may not touch another
     /// log's bytes there), and its new ones go in the next pack as the log's next generation:
     /// a restore takes the newest generation of each sequence, and finds no conflict
@@ -3391,7 +3301,6 @@ mod model_archive {
         assert!(read(&twin, STREAMS[2]) == read(&a, STREAMS[2]));
         assert!(read(&twin, STREAMS[2])[0] == theirs.bytes);
     }
-
     /// Why: a pack counts only once the store gives it back (leader0-models `archive_pack`,
     /// `confirm`). One torn or unanswered counts for nothing: the node forgets what it knew
     /// of the store's packs, looks at everything again, and puts its logs' chunks again; a
@@ -3417,15 +3326,6 @@ mod model_archive {
         assert_eq!(read(&twin, STREAMS[1]).len(), 9);
         assert_eq!(did.unread.len(), 0, "{did:?}");
     }
-
-
-
-
-
-
-
-
-
     /// Why: the archive is a task of the node that serves, started with its listeners and
     /// run for as long as it does: an operator configures it and does nothing more. A pass
     /// that fails is tried again, and counted. A node without a control plane archives a
@@ -3476,8 +3376,6 @@ mod model_archive {
         c.data_dir = d.path().into();
         Node::open(c).await.unwrap().archive_pass().await.unwrap();
     }
-
-
     /// Why: an operator's config is read strictly (a misspelt field must not be a default),
     /// the defaults are the documented recovery point and takeover bound, and a
     /// destination cannot take the default's name.
@@ -3510,7 +3408,6 @@ mod model_archive {
             assert_eq!(Archive::open(&c).is_ok(), ok, "{name:?}");
         }
     }
-
     /// Why: one config of the store (the design notes, U5): an Enterprise node
     /// takes `object_store` as its archive, and the archive's passes are the only ones that
     /// put. The node's own uploader (a node alone's passes) puts nothing: it knows nothing of
@@ -3546,7 +3443,6 @@ mod model_archive {
             .count();
         assert_eq!(said, 1, "{m}");
     }
-
     #[derive(Clone, Debug)]
     enum Op {
         /// Batches appended to a stream, and given to node 0, node 1, or both (2).
@@ -3567,7 +3463,6 @@ mod model_archive {
         /// A restore of what the store holds now, whatever the passes got to.
         Check,
     }
-
     fn ops() -> impl Strategy<Value = Vec<Op>> {
         let (s, n) = (|| 0..STREAMS.len(), || 0..2usize);
         prop::collection::vec(
@@ -3586,14 +3481,12 @@ mod model_archive {
             1..30,
         )
     }
-
     /// What the test knows beside the nodes: each stream's writer (its epoch, the next
     /// sequence, and how far each node was given the log), and every batch appended.
     struct Known {
         writers: [(u64, u64, [u64; 2]); STREAMS.len()],
         appended: BTreeMap<(LogId, u64), Bytes>,
     }
-
     /// The store's objects named as chunks whose size is not their name's (a PUT torn).
     fn torn(store: &std::path::Path) -> usize {
         let len = |p: &PathBuf| p.to_str()?.rsplit('.').next()?.parse::<u64>().ok();
@@ -3601,7 +3494,6 @@ mod model_archive {
             .filter(|p| len(p) != std::fs::metadata(p).ok().map(|m| m.len()))
             .count()
     }
-
     /// Restores an empty node from the store and holds it against what was appended
     /// (the Archive model: Sound, Loud, Joined, Listed): the restore is not refused unless the
     /// store holds a torn object, which a lossy one lists; every batch is one that was
@@ -3638,7 +3530,6 @@ mod model_archive {
         }
         Ok(twin)
     }
-
     async fn run(ops: Vec<Op>) -> std::result::Result<(), TestCaseError> {
         let store = tempfile::tempdir().unwrap();
         let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
@@ -3767,7 +3658,6 @@ mod model_archive {
         }
         Ok(())
     }
-
     /// Why: the lag is the recovery point. A batch durable while a pass is on its way may
     /// be past what the pass read of its log: the log waits for the next pass, and its
     /// lag is not 0 meanwhile (the review of 4c1465c: it was taken for done).
@@ -3804,7 +3694,6 @@ mod model_archive {
         archive.dirty.settle([&log], &noted);
         assert!(!archive.dirty.noted().1.contains_key(&log));
     }
-
     /// Why: a restore takes a healthy archive (the Archive model: Sound, Handover). A node new
     /// to the heartbeats (started, or back from a lapse) may find another in a pass by a
     /// look that did not have it: that one would put under what the new archiver prunes,
@@ -3847,7 +3736,6 @@ mod model_archive {
             a.local.metrics()
         );
     }
-
     /// Why: a node that starts finds the logs it holds by looking at everything (nothing
     /// is noted in memory yet). A node that waits (Handover) must not take that look while
     /// it archives nothing: the logs it is first for would then wait for the hour's.
@@ -3870,7 +3758,6 @@ mod model_archive {
         let held: Vec<_> = ranges(store.path()).into_values().flatten().collect();
         assert_eq!(held, [(0, 4)]);
     }
-
     /// Why: a node forgets what it knew of the store when its own heartbeat lapsed (by the
     /// store's clock: another may have gone on) or when a node went stale or came, and
     /// counts it a takeover; but not at its first look, and not again for a node that
@@ -3904,7 +3791,6 @@ mod model_archive {
         }
         assert_eq!(took(&a), before + 1);
     }
-
     /// Why: an object under the archive's prefix that it did not write is not taken for
     /// one of its own: a heartbeat's name is a node's id, and a chunk is listed as its log's
     /// only under its log's scope and its epoch's spelling. Neither fails a pass; a restore
@@ -3941,7 +3827,6 @@ mod model_archive {
         let e = restored(store.path(), None, false).await.err().unwrap();
         assert!(format!("{e:#}").contains("not the archive's"), "{e:#}");
     }
-
     /// Why: a pass with nothing new puts nothing; and a restore says how many chunks it
     /// passed over below where a log begins.
     #[cfg(feature = "enterprise")]
@@ -3963,8 +3848,6 @@ mod model_archive {
         assert_eq!(did.below, 1, "{did:?}");
         assert_eq!(read(&twin, STREAMS[1]).len(), 2);
     }
-
-
     /// Why: what a pass is told to look at (a batch replaced, a stream deleted) must not
     /// be lost to a pass that waits (Handover): it is looked at once the node acts, and
     /// once only.
@@ -3993,7 +3876,6 @@ mod model_archive {
         a.archive_pass().await.unwrap();
         assert_eq!(stat(&a, |s| &s.chunks), put);
     }
-
     /// Why: a node goes by its look only while its heartbeat is fresh (the Archive model:
     /// Deadline): past that another may have taken over and pruned, and a chunk put then
     /// would be under it. A pass that outlives half the bound puts nothing more, fails,
@@ -4028,11 +3910,6 @@ mod model_archive {
             assert!(at(&f) <= beat + Duration::from_millis(BOUND), "{f:?}");
         }
     }
-
-
-
-
-
     /// Why: a node goes by what the packs' indexes say of its logs (leader0-models
     /// `archive_pack`, `resume_reads`): a look at everything that fails is taken again at the
     /// next pass, and its logs wait for it, not lost; once it ends they are archived.
@@ -4062,12 +3939,6 @@ mod model_archive {
         node.archive_pass().await.unwrap();
         assert_eq!(stat(&node, |s| &s.sweeps), 2, "and again an hour on");
     }
-
-
-
-
-
-
     /// Why (CI's mutants at d6349cf): a look at everything begun before a takeover is not
     /// the look after: another node may have archived meanwhile (it came), or this one's
     /// heartbeat lapsed. Its listing is thrown away, and the next pass looks again.
@@ -4114,8 +3985,6 @@ mod model_archive {
             assert_eq!(swept(), before + 1, "came {came}");
         }
     }
-
-
     /// Why: a node with no copy of the tenants (no control plane, or one it has not heard
     /// from) touches nothing of theirs in the store: a `moved` mark a cluster of tenants left
     /// is not its to remove, though its streams all go to the default destination
@@ -4140,25 +4009,28 @@ mod model_archive {
             "a mark of a tenant the node does not know was removed"
         );
     }
-
-    /// Why: a Core node (no `tenants`) answers the archive no tenant: nothing routes
-    /// elsewhere than the default destination, nothing is deleted or known, and no part of
-    /// the tenants' state is put beside the packs.
+    /// Why: a Core node (`NoTenants`, in any build) answers the archive no tenant: nothing
+    /// routes elsewhere than the default destination, nothing is deleted or known, no part of
+    /// the tenants' state is put beside the packs, and a restore takes every scope as it is.
+    /// (Its copy confirmed: a Core cluster's plane keeps the list of nodes.)
     #[cfg(feature = "enterprise")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_core_node_has_no_tenants_for_the_archive() {
         use crate::archive::Scopes;
+        use crate::control::{NoTenants, Tenancy};
         let (d, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let node = Node::open(config(0, d.path(), store.path())).await.unwrap();
+        let c = config(0, d.path(), store.path());
+        let node = crate::node::NodeOf::<NoTenants>::open(c).await.unwrap();
+        node.plane
+            .confirmed(crate::clock::tokio_now(), Default::default());
         assert_eq!(node.routes(), (vec![], vec![]));
         assert!(!node.is_deleted("acme") && !node.knows("acme") && !node.has_copy());
         assert!(node.parts().is_none());
         let archive = node.archive.as_ref().unwrap();
-        assert!(archive.deleted().await.unwrap().is_empty());
-        let homes = archive.homes(Some("acme"), true).await.unwrap();
+        assert!(NoTenants::deleted_in(archive).await.unwrap().is_empty());
+        let homes = NoTenants::homes(archive, Some("acme"), true).await.unwrap();
         assert!(homes.named.is_empty() && homes.deleted.is_empty());
     }
-
     /// Why: a `moved` mark is a tenant's, and only a tenant's id names one. Any other
     /// object of that name is not the archive's, and a restore says so.
     #[cfg(feature = "enterprise")]
@@ -4177,8 +4049,6 @@ mod model_archive {
             "{refused:#}"
         );
     }
-
-
     /// Why (the review of d9ca169): a deleted log's chunks all go, whoever put them. B archives `log` by a look that does not have A; A's listing
     /// is taken before the beat at which its wait clears, while B's last PUT lands. The
     /// stream is then deleted: A removes what it listed; B's chunk must not survive.
@@ -4247,7 +4117,6 @@ mod model_archive {
             "a deleted log's chunk B put is still in the archive"
         );
     }
-
     /// Why (the review of d9ca169): logs found only by the look at everything (after a restart) are all
     /// archived though the store fails their pack at that pass.
     #[cfg(feature = "enterprise")]
@@ -4270,7 +4139,6 @@ mod model_archive {
             .collect();
         assert_eq!(held, ["other", "plain"]);
     }
-
     /// Why (the review of d9ca169): two nodes, a destination whose listing outlives `takeover_ms` (not only
     /// the look): once a look at everything is due, is a new batch still archived?
     #[cfg(feature = "enterprise")]
@@ -4312,7 +4180,6 @@ mod model_archive {
             "not archived; takeovers {took}, sweeps {swept}"
         );
     }
-
     /// Why: a destination grows, and listing all of it outlives a look; that must not
     /// leave a pass no room to put, nor send every pass back to listing it all again (the
     /// third review of fb71cd1: the destination was archived no more).
@@ -4356,7 +4223,6 @@ mod model_archive {
         node.archive_pass().await.unwrap();
         assert_eq!(swept(), before + 1);
     }
-
     /// Why: a restore reads a log of any length. It holds one chunk of it in memory at a
     /// time, not all of them (the review of 4c1465c: a long log's chunks were all held
     /// until the last was read).
@@ -4383,7 +4249,6 @@ mod model_archive {
             did.held
         );
     }
-
     /// CI's counterexample (mutants' baseline at 4c1465c): node 0 is the stream's first,
     /// its heartbeat goes stale, node 1 archives the log, node 0 comes back, and the
     /// stream is deleted. Node 0's first pass after must see that its heartbeat lapsed,
@@ -4408,7 +4273,6 @@ mod model_archive {
             .unwrap();
         rt.block_on(run(ops)).unwrap();
     }
-
     proptest! {
         /// Why: the archive is what is left when the cluster is gone. Whatever two nodes
         /// of a list, their retention, a delete, a store that is away or loses an answer
@@ -4425,7 +4289,6 @@ mod model_archive {
 
         }
     }
-
     /// Why: a restore tells a log where it begins so that a reader from the start is
     /// served. Told wrongly, it would hide batches the node holds: a log is only moved up
     /// to a sequence the node holds nothing below, never back, and not a deleted one; and
@@ -4472,7 +4335,6 @@ mod model_archive {
         assert!(node.local.begin_at(&new, 4).await.unwrap());
         assert_eq!(read(&node, "late").len(), 1);
     }
-
     /// CI's counterexample (formal-coverage at 245c2b9): node 1's PUT of a chunk is torn,
     /// and a later chunk of the same log covers its sequences. The torn object stays until
     /// the next look at everything, and is no chunk meanwhile: a restore takes it for
@@ -4497,7 +4359,6 @@ mod model_archive {
             .unwrap();
         rt.block_on(run(ops)).unwrap();
     }
-
     /// Writer `w`'s batch at `seq` of the stream, holding one event under dedup id `key`.
     fn keyed(stream: &str, w: &str, seq: u64, key: &str) -> Batch {
         let log = LogId {
@@ -4509,7 +4370,6 @@ mod model_archive {
         let b = Batch::encode_keyed(&log, seq, &[(1, key.as_bytes(), payload.as_bytes())]);
         Batch::parse(b.unwrap()).unwrap()
     }
-
     /// The events a restore of `store` gives back of the stream, kept (not dropped), as their
     /// payloads, in order.
     async fn restored_events(store: &std::path::Path, stream: &str) -> Vec<String> {
@@ -4524,7 +4384,6 @@ mod model_archive {
         out.sort();
         out
     }
-
     /// Two nodes of one list over one store, each with a dedup window.
     async fn dedup_pair(
         stream: &str,
@@ -4536,7 +4395,6 @@ mod model_archive {
     ) {
         pair_with(stream, |c| c.dedup_window_ms = Some(60_000)).await
     }
-
     /// Why (rule `index`, crates/models/src/dedup_read.rs): the log may hold a dedup
     /// id twice (two producers' copies after a failover), and the archive holds it once. A
     /// copy that reaches the node after the first was archived is put with its event
@@ -4564,7 +4422,6 @@ mod model_archive {
         assert_eq!(restored_events(store.path(), s).await, ["a:x", "c:y"]);
         assert_eq!(stat(&a, |s| &s.late_copies), 1);
     }
-
     /// Why (rule `index`; the diff's mutants): a pass holds its index of the stream's ids from
     /// one log to the next, built once an archive epoch: two writers' copies of one id taken
     /// before one pass are put once, though neither is in the store when the second is read.
@@ -4584,7 +4441,6 @@ mod model_archive {
         assert_eq!(restored_events(store.path(), s).await, ["a:x"]);
         assert_eq!(stat(&a, |s| &s.late_copies), 1);
     }
-
     /// Why (rule `from_archive`): a node that takes a stream over holds no index of what the
     /// old one put; it rebuilds it from what the archive holds, each id from when this node
     /// took its batch (an earlier change's review: never when it was put, which may be long after, and
@@ -4632,7 +4488,6 @@ mod model_archive {
             }
         }
     }
-
     /// Why (an earlier change's review, finding 1, as the archive meets it): the archive measures the
     /// window in the node's time (when it took each batch), not when it puts them. An id sent
     /// again more than the window after its first copy is new to the write path, and an
@@ -4655,7 +4510,6 @@ mod model_archive {
         assert_eq!(restored_events(store.path(), s).await, ["a:x", "b:x"]);
         assert_eq!(stat(&a, |s| &s.late_copies), 0);
     }
-
     /// Writer `w`'s batch at `seq` of the stream, an event per key (payload `w:key`).
     fn keyed_many(stream: &str, w: &str, seq: u64, keys: &[&str]) -> Batch {
         let log = LogId {
@@ -4669,7 +4523,6 @@ mod model_archive {
             .collect();
         Batch::parse(Batch::encode_keyed(&log, seq, &events).unwrap()).unwrap()
     }
-
     /// Why (rule `identity`): an event's copy is its log and its own sequence (its batch's
     /// first plus its place), so a later copy of an id in the same writer's log, at another
     /// sequence, is another copy: skipped, as the archive puts it and as a takeover reads it
@@ -4705,7 +4558,6 @@ mod model_archive {
             assert_eq!(stat(&by, |s| &s.late_copies), 1, "takeover {takeover}");
         }
     }
-
     /// Why (rule `gap`, an earlier change's review): a pass archives a stream's logs one after another, so it
     /// meets an id's copies in no order of time. Writer "b" sends x, and "a" sends x again more
     /// than a window later (two events: the node keeps both); an archive behind puts both at
@@ -4728,7 +4580,6 @@ mod model_archive {
         assert_eq!(restored_events(store.path(), s).await, ["a:x", "b:x"]);
         assert_eq!(stat(&a, |s| &s.late_copies), 0);
     }
-
     /// Why (an earlier change's review): around a takeover one batch may be archived twice under its
     /// identity, whole by one node and with a copy's event dropped by another (`Batch::without`:
     /// the same sequences). A restore takes the first and reads the other as that batch again,
@@ -4755,7 +4606,6 @@ mod model_archive {
         let events: usize = held.map(|b| b.kept() as usize).sum();
         assert_eq!(events, 2, "{events} events");
     }
-
     /// Why (rule `from_archive`, its bound): a takeover reads back only the chunks put within
     /// twice the window (an id older than that is no copy's to skip), and passes over one
     /// that does not read rather than fail the pass. Here "a"'s copy is older, and then
@@ -4797,7 +4647,6 @@ mod model_archive {
             }
         }
     }
-
     /// Why (rule `identity`): a PUT that tore (the store holds less than was sent) fails the
     /// log's pass, and the next pass puts the chunk again. Its ids are indexed already, as its
     /// own: the chunk is put as it was, not with its events dropped as copies of themselves.
@@ -4817,7 +4666,6 @@ mod model_archive {
         assert_eq!(restored_events(store.path(), s).await, ["a:x"]);
         assert_eq!(stat(&a, |s| &s.late_copies), 0);
     }
-
     /// A tier stream on a cluster of three over one object store (the design notes,
     /// U5; the Tiered model's rules on Enterprise nodes): the archive's owner pass is the only
     /// uploader, and every node records what the store holds of the tier logs it holds in its
@@ -4826,10 +4674,8 @@ mod model_archive {
     #[cfg(feature = "enterprise")]
     mod model_tiered {
         use super::*;
-
         const TIER: &str = "t";
         const PLAIN: &str = "p";
-
         /// Node `id` of three (its peers listed, and never answering), with tier stream `t`.
         fn config3(id: u32, data: &std::path::Path, store: &std::path::Path) -> NodeConfig {
             let names = ["a", "b", "c"];
@@ -4853,7 +4699,6 @@ mod model_archive {
             c.object_store = Some(at(store));
             c
         }
-
         /// What node `node` serves a reader of `stream` from the start, through its frames: from
         /// its disk and, below what it holds, the store.
         async fn served(node: &Node, stream: &str) -> Result<Vec<Bytes>> {
@@ -4897,13 +4742,11 @@ mod model_archive {
                 }
             }
         }
-
         /// Retention past every batch the node holds (its tier logs to what `REMOTE` names).
         async fn trim(node: &Node) {
             let later = crate::store::now_ms() + 7_200_000;
             node.local.apply_retention_at(later).await.unwrap();
         }
-
         async fn three(store: &std::path::Path, dirs: &[tempfile::TempDir]) -> Vec<Arc<Node>> {
             let mut nodes = vec![];
             for (i, d) in dirs.iter().enumerate() {
@@ -4915,7 +4758,6 @@ mod model_archive {
             }
             nodes
         }
-
         #[derive(Clone, Debug)]
         enum Op {
             /// Batches of the tier log appended, given to the nodes of a mask (the others
@@ -4928,7 +4770,6 @@ mod model_archive {
             Restart(usize),
             Read(usize),
         }
-
         fn ops() -> impl Strategy<Value = Vec<Op>> {
             let n = || 0..3usize;
             prop::collection::vec(
@@ -4943,7 +4784,6 @@ mod model_archive {
                 1..30,
             )
         }
-
         /// A read from the start on a node is what was appended, byte for byte, in order, from
         /// the first batch on: at least all the node was given (from its disk or the store), and
         /// at most what was appended (what a peer put of the rest, from the store).
@@ -4970,7 +4810,6 @@ mod model_archive {
             );
             Ok(())
         }
-
         async fn run(ops: Vec<Op>) -> std::result::Result<(), TestCaseError> {
             let store = tempfile::tempdir().unwrap();
             let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -5041,7 +4880,6 @@ mod model_archive {
             }
             Ok(())
         }
-
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(12))]
             /// Why (the Tiered model's `confirm`, `reads`, `tier_gate`, `adopt_first` on a
@@ -5060,8 +4898,6 @@ mod model_archive {
                 rt.block_on(run(ops))?;
             }
         }
-
-
         /// Why (an earlier change's rule, the Tiered model's `adopt_first`): a node restarted behind its
         /// peers (stopped while the producer's batches were acknowledged by the others) that
         /// takes the log over must take the pack its peer put, which reaches past all it holds,
@@ -5099,7 +4935,6 @@ mod model_archive {
             let want: Vec<Bytes> = (0..12).map(|s| batch(&log, s)).collect();
             assert!(served(b, TIER).await.unwrap() == want);
         }
-
         /// Why: a node restarted with the object store away reads a tier stream it holds from
         /// its disk. Its archive's passes looked at everything in every destination before
         /// the restart, which its disk keeps (`Db::adopted`): no look at the store comes
@@ -5128,8 +4963,6 @@ mod model_archive {
             let want: Vec<Bytes> = (0..4).map(|s| batch(&log, s)).collect();
             assert!(served(&node, TIER).await.unwrap() == want);
         }
-
-
         /// Why (`Dest::owns`, the Archive model's `by_record`): every node holds rows of a tier
         /// log deleted on all of them, but only the node whose packs hold its chunks puts the
         /// tomb; the others' rows name packs they do not compact, and a tomb of theirs would be
@@ -5168,7 +5001,6 @@ mod model_archive {
             }
             assert!(ranges(store.path()).get(&log).is_none_or(|r| r.is_empty()));
         }
-
         /// Why (the Tiered model's `read_retry` and `compact_confirms`, on a node that does not
         /// put): a node that trimmed a tier log below what its `REMOTE` names reads it from a
         /// pack another node put. That node's compaction (a delete of a stream in the same
@@ -5219,7 +5051,6 @@ mod model_archive {
             let want: Vec<Bytes> = (0..2).map(|s| batch(&log, s)).collect();
             assert!(reading.await.unwrap().unwrap() == want);
         }
-
         /// Why (O5, results/archive-packing.md): at 50k quiet streams a pass puts a pack a
         /// `PACK_BYTES` of what is new (one in a release build, 8 MiB; a test's are 32 KiB), not
         /// an object a stream, and a pass with nothing new puts nothing; what the store holds of
@@ -5274,7 +5105,6 @@ mod model_archive {
             assert_eq!(stat(&node, |s| &s.packs), packs, "nothing new: nothing put");
             println!("quiet pass: 0 packs, RSS {before} -> {} KiB", rss());
         }
-
         /// Why (O4): a tier stream's chunks are its cold reads, which must match what the disk
         /// served byte for byte. The archive's index of dedup ids (`Ids`) drops a copy's
         /// event in a plain stream's chunk; never in a tier stream's.
@@ -5310,7 +5140,6 @@ mod model_archive {
 mod props_audit {
     use super::*;
     use crate::control::Command;
-
     /// Why: a node with the audit log sends a command about a tenant to the log as `Logged`,
     /// so it is recorded; a command about no tenant (a list of nodes, `Command::Replace`) is
     /// in no tenant's audit log and is sent as it is (as `Logged` it is refused: nothing to
@@ -5356,9 +5185,6 @@ mod props_audit {
         assert_eq!(off.logged(tenant()), tenant());
         assert_eq!(off.logged(list()), list());
     }
-
-
-
 }
 
 /// The controller at the code (the Replace model in crates/models/src/mesh_b.rs): `replacement` and `Command::Replace`
@@ -5771,7 +5597,6 @@ mod model_replace {
     }
 }
 
-
 // (a control plane needs the Enterprise edition)
 #[cfg(all(test, feature = "enterprise"))]
 /// `leader0_control_commit_wait_seconds`, read from `/metrics` as an operator reads it.
@@ -6100,7 +5925,6 @@ mod props_restart {
         });
     }
 }
-
 
 /// Why: an inventory may leave out a log only when the peer asking holds all of it, so what
 /// `Acked` says the peer holds must be what it was sent and acknowledged, in the incarnation
@@ -6869,6 +6693,102 @@ mod model_acked {
         assert_eq!(left.1, 0, "node 1 names to node 0 what node 0 sent it");
     }
 
+    /// Why: the records grew by one entry a log a node ever sent or took, never dropped: at 1M
+    /// streams ~0.5 GiB a node and a third of its appends' throughput. A stream that
+    /// leaves RAM drops its logs' records at the next repair pass (RepairSkip's `prune`), which
+    /// costs no skip while it sleeps (a page judges only logs written since) and only names it
+    /// again once written: never hides it (`Hidden`).
+    #[tokio::test]
+    async fn a_stream_that_leaves_ram_drops_its_records_and_is_named_again_once_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = linked_pair(dir.path()).await;
+        let named = |at: usize| how_many_named(&nodes, at);
+        named(0).await;
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let append = |seq: u64| {
+            let (node, log) = (nodes[0].clone(), log.clone());
+            async move {
+                let bytes = Batch::encode(&log, seq, &[(seq, b"x")]).unwrap();
+                let targets = node.targets("s");
+                assert_eq!(
+                    node.append_timed(1, bytes, targets).await.0.status,
+                    AckStatus::Ok
+                );
+            }
+        };
+        // the stream out of RAM, as `relieve` puts it: out of the active segment first (its
+        // streams cannot leave), till nothing in flight holds it
+        let put_out = |n: Arc<Node>| async move {
+            for now in 1u64 << 40.. {
+                n.local.wal.seal().await.unwrap();
+                let st = &n.local.store;
+                st.absorb();
+                st.checkpoint().unwrap();
+                let all_out = leader0_node::store::Dormancy {
+                    idle_ms: 0,
+                    budget: 0,
+                };
+                st.evict(all_out, now);
+                if !st.in_ram("s") {
+                    return;
+                }
+                assert!(now < (1 << 40) + 500, "the stream stays in RAM");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        for seq in 0..2 {
+            append(seq).await;
+        }
+        for _ in 0..1000 {
+            if (named(0).await, named(1).await) == (0, 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            (named(0).await, named(1).await),
+            (0, 0),
+            "the records cover the log"
+        );
+        for n in &nodes {
+            put_out(n.clone()).await;
+            let (_, errors) = n.repair_pass().await;
+            assert!(errors.is_empty(), "{errors:?}");
+            assert!(
+                n.acked.lock().is_empty(),
+                "node {} keeps its record",
+                n.local.cfg.id
+            );
+        }
+        // written again: its record starts mid-log, so it is named, not skipped
+        append(2).await;
+        assert_eq!(
+            named(0).await,
+            1,
+            "node 0 leaves the log out on a record of node 1 that starts mid-log"
+        );
+        // a second look within PRUNE_EVERY_MS drops nothing: the stream out of RAM again keeps
+        // its new record till the next
+        put_out(nodes[0].clone()).await;
+        nodes[0].repair_pass().await;
+        assert!(
+            !nodes[0].acked.lock().is_empty(),
+            "a look within PRUNE_EVERY_MS dropped a record"
+        );
+        // and the next look, PRUNE_EVERY_MS on, drops it (the pass's repair records it again)
+        put_out(nodes[0].clone()).await;
+        nodes[0].pruned_ms.store(1, Ordering::Relaxed);
+        nodes[0].prune_acked();
+        assert!(
+            nodes[0].acked.lock().is_empty(),
+            "a look after PRUNE_EVERY_MS kept a record"
+        );
+    }
+
     /// Why: an append answers once its own copy is durable (copies 1) and its fan-out's
     /// replies land after, in any order. A record of one range lost the lower run when an ack
     /// above a gap came first (0, then 2, then 1: `[1, 3)`), and the log was named to the peer
@@ -7210,55 +7130,6 @@ mod model_replicate_many {
                 _ => assert_eq!(got, t),
             }
         }
-    }
-}
-
-/// A node built without `agents` (the design notes §4.3) and the control plane.
-mod props_no_agents {
-    use super::*;
-    use crate::control::{Class, Command};
-
-    /// Why: the plane applies an extents class alike in every build (planes must not differ by
-    /// build), so the node an operator sends one to refuses it itself, by name, before it is
-    /// proposed: nothing reaches the log.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_node_without_agents_refuses_an_extents_class_before_it_is_proposed() {
-        let d = tempfile::tempdir().unwrap();
-        let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "admin".into());
-        c.control = true;
-        let node = Node::open(c).await.unwrap();
-        node.spawn_listeners().await.unwrap();
-        let end = Instant::now() + Duration::from_secs(90);
-        while node.consensus.get().and_then(|c| c.leader()) != Some(0) {
-            assert!(Instant::now() < end, "no leader");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let tenant = |command| Control::Tenant { command };
-        let create = tenant(Command::CreateTenant { id: "acme".into() });
-        node.control(create, Ident::Client).await.unwrap();
-        let class = Class {
-            retention_ms: Some(60_000),
-            extents: true,
-            ..Default::default()
-        };
-        let set = Command::SetClass {
-            tenant: "acme".into(),
-            class,
-        };
-        // (alone, and in a restore of the tenants from an archive Leader0 wrote)
-        let restore = Command::Restore {
-            commands: vec![set.clone()],
-        };
-        for command in [set, restore] {
-            let refused = match node.control(tenant(command), Ident::Client).await.unwrap() {
-                ControlResp::Tenant { refused } => refused,
-                r => panic!("{r:?}"),
-            };
-            let not_here = Some("an extents class is not in this build");
-            assert_eq!(refused.as_deref(), not_here);
-        }
-        let held = node.plane.state().class("acme/s");
-        assert!(held.is_none_or(|c| !c.extents), "{held:?}");
     }
 }
 

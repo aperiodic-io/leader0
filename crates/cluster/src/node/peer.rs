@@ -28,7 +28,7 @@ pub(super) struct Peer {
 /// A replicate waiting for its frame: its batch, when it was accepted, and where its ack goes.
 pub(super) type Waiting = (Bytes, u64, oneshot::Sender<Result<Ack>>);
 
-impl Node {
+impl<T: Tenancy> NodeOf<T> {
     /// One batch's replicate to `p`, and its ack: in the next `ReplicateTimed` frame to it, with
     /// every replicate waiting when that frame goes (crates/models/src/replicate_many.rs).
     pub(super) async fn replicate_to(
@@ -136,9 +136,9 @@ fn done(p: &Peer) -> bool {
 /// what waits (`send_waiting`): the other replicates in it are answered, and the slot is never
 /// lost with replicates waiting for it (the model's `hand_on_frame`). With no runtime to run
 /// it, the frame is dropped, failing its replicates, and the slot given back.
-struct Inline(Option<BoxFuture<'static, ()>>, Arc<Node>, Arc<Peer>);
+struct Inline<T: Tenancy>(Option<BoxFuture<'static, ()>>, Arc<NodeOf<T>>, Arc<Peer>);
 
-impl Future for Inline {
+impl<T: Tenancy> Future for Inline<T> {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Cx<'_>) -> Poll<()> {
@@ -149,7 +149,7 @@ impl Future for Inline {
     }
 }
 
-impl Drop for Inline {
+impl<T: Tenancy> Drop for Inline<T> {
     fn drop(&mut self) {
         let Some(frame) = self.0.take() else { return };
         let (node, p) = (self.1.clone(), self.2.clone());
@@ -184,7 +184,7 @@ fn take_frame<T>(
     group.extend(queue.drain(..n));
 }
 
-impl Node {
+impl<T: Tenancy> NodeOf<T> {
     pub(super) async fn peer_client(&self, p: &Peer) -> Result<Arc<RpcClient>> {
         if let Some(c) = p.link.lock().as_ref()
             && !c.is_closed()

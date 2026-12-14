@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Line-coverage gates over lcov reports of the unit, property and integration tests
+# (the acceptance scenarios run separately and are not counted).
+#   scripts/coverage-gate.sh <lcov>...   # several: the test job's shards, read as one run
+#   scripts/coverage-gate.sh test        # its own check (the coverage job runs it first)
+# A line is counted once, covered if any report ran it (its `DA:` records, as `lcov -a` merges):
+# the shards each report every file, so their LF/LH summaries do not add up.
+# A gate that finds no instrumented lines fails: a moved path must not silently disable it.
+set -euo pipefail
+gate() { # <path regex> <name> <minimum %> <lcov>...
+  local re=$1 name=$2 min=$3
+  shift 3
+  awk -F'[:,]' -v re="$re" -v name="$name" -v min="$min" '
+    /^SF:/ { mine = ($2 ~ re); file = $2 }
+    mine && /^DA:/ { k = file ":" $2; seen[k] = 1; if ($3 > 0) hit[k] = 1 }
+    END {
+      lf = length(seen); lh = length(hit)
+      if (lf == 0) { print name ": no instrumented lines under " re; exit 1 }
+      pct = 100 * lh / lf
+      printf "%s line coverage: %.2f%% (%d/%d), gate %s%%\n", name, pct, lh, lf, min
+      if (pct < min) { print name ": below the gate"; exit 1 }
+    }' "$@"
+}
+
+if [ "${1:-}" = test ]; then
+  d=$(mktemp -d)
+  trap 'rm -rf "$d"' EXIT
+  # two shards, each running one of a file's two lines: covered whole, not half
+  printf 'SF:/w/crates/storage/src/a.rs\nDA:1,1\nDA:2,0\nend_of_record\n' > "$d/1"
+  printf 'SF:/w/crates/storage/src/a.rs\nDA:1,0\nDA:2,3\nend_of_record\n' > "$d/2"
+  gate 'crates/storage/src/' t 100 "$d/1" "$d/2" > /dev/null
+  # one alone is half, under the gate; no lines under the path fails
+  # (`if`, not `!`: errexit ignores a negated command)
+  if gate 'crates/storage/src/' t 100 "$d/1" > /dev/null; then echo "FAIL half passed"; exit 1; fi
+  if gate 'crates/none/src/' t 0 "$d/1" > /dev/null; then echo "FAIL no lines passed"; exit 1; fi
+  echo "coverage-gate: ok"
+  exit 0
+fi
+
+[ "$#" -gt 0 ] || set -- lcov.info
+# measured at 96.5% when the gate was set; raise it as tests grow
+gate 'crates/storage/src/' leader0-storage 95 "$@"
+# the CLI binary is exercised by the acceptance suite only (85% overall when set)
+gate 'crates/cluster/src/' leader0-cluster 83 "$@"
+# the local node, out of the mesh (crates/node): at the mesh's level, which it was part of
+gate 'crates/node/src/' leader0-node 83 "$@"
+# the trace codec and the SDKs' C ABI over it (clients/codec): at the mesh's level
+gate 'clients/codec/src/' leader0-codec 83 "$@"

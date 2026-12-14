@@ -1,0 +1,36 @@
+(ns jepsen.leader0-test
+  (:require [clojure.test :refer [deftest is]]
+            [jepsen.checker :as checker]
+            [jepsen.leader0 :as d]))
+
+;; A run in which the sidecar never started answered every op :info, and its checkers, finding
+;; nothing acknowledged to lose, all said valid: "Everything looks good" of a run that tested
+;; nothing. A run must acknowledge some writes before its verdict means anything.
+(defn- op [type f value] {:type type :process 0 :f f :value value})
+
+(deftest a-run-that-acknowledged-too-few-writes-is-unknown
+  (let [c       (d/acked-checker)
+        check   (fn [history least] (:valid? (checker/check c {:min-acked least} history {})))
+        reads   (repeat 20 (op :ok :read {:stream "s"}))
+        infos   (repeat 20 (op :info :send {:id 1}))
+        sends   (repeat 3 (op :ok :send {:id 1}))
+        appends (repeat 3 (op :ok :txn [[:append 1 2]]))
+        nemesis [{:type :info :process :nemesis :f :kill}]]
+    (is (= :unknown (check (concat reads infos nemesis) 1)) "reads alone acknowledge nothing")
+    (is (= :unknown (check sends 4)) "below the minimum")
+    (is (true? (check sends 3)))
+    (is (true? (check appends 3)) "a txn that appends is a write")
+    (is (= :unknown (check (repeat 3 (op :ok :txn [[:r 1 nil]])) 1)) "one that only reads is not")))
+
+;; LazyFS acknowledges an fsync it could not write back on a full disk, and a later "lose what
+;; was not fsynced" then drops bytes the node was told were durable: a snapshot written whole
+;; on a full disk read back as zeros, and the node refused to start (a false failure). With the
+;; disk fault, a kill loses nothing; without it, the policy stands.
+(deftest kills-lose-nothing-when-the-disk-fault-runs-on-lazyfs
+  (is (= :none (d/lose-policy {:lazyfs true :faults #{:disk :kill} :durability :fsync})))
+  (is (= :none (d/lose-policy {:lazyfs true :faults #{:disk} :durability :cache :lose :one})))
+  (is (= :all (d/lose-policy {:lazyfs true :faults #{:kill} :durability :fsync})))
+  (is (= :one (d/lose-policy {:lazyfs true :faults #{:kill} :durability :cache})))
+  (is (= :one (d/lose-policy {:lazyfs true :faults #{:kill} :durability :fsync :lose :one})))
+  (is (= :all (d/lose-policy {:lazyfs false :faults #{:disk :kill} :durability :fsync}))
+      "without LazyFS nothing is lost anyway: the policy is left as it is"))

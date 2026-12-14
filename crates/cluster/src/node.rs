@@ -4,8 +4,8 @@
 //! replication and repair, hand-off and replacement, the control plane, tenants, rates and
 //! the archive.
 
-use crate::consensus::Consensus;
-use crate::control::{KeyLease, Plane, Presented, Scope};
+use crate::consensus::ConsensusOf;
+use crate::control::{KeyLease, PlaneOf, Presented, Scope, Tenancy};
 use crate::metrics::{Histogram, SECONDS};
 use crate::proto::*;
 use crate::rpc::{Out, RpcClient};
@@ -477,6 +477,12 @@ const ACKED_RUNS: usize = 16;
 /// wait for the next pass.
 const RESEND_BATCHES: usize = 256;
 
+/// How often a repair pass drops the records of streams that left RAM at most
+/// (`Node::prune_acked`): a look clones the names of the streams in RAM under the store's lock,
+/// which at every pass cost 5% of appends at 50k streams all written; streams leave RAM after
+/// minutes idle.
+const PRUNE_EVERY_MS: u64 = 30_000;
+
 /// The contested batches a repair pass tries to settle at most (`Node::settle_contested`).
 const CONTESTED_PER_PASS: usize = 16;
 
@@ -527,12 +533,17 @@ fn rate_order(nodes: &[Member], key: &str) -> Vec<u32> {
     ids
 }
 
-/// A node of a cluster: the local node (`local`) and what the cluster adds. No `Deref` to it:
-/// each call down names `local` (§6.3).
-pub struct Node {
+/// A node of this build's edition (`control::Edition`).
+pub type Node = NodeOf<crate::control::Edition>;
+
+/// A node of a cluster: the local node (`local`) and what the cluster adds, of an edition `T`
+/// (its tenants, or none: `control::Tenancy`). No `Deref` to it: each call down names `local`
+/// (§6.3).
+pub struct NodeOf<T: Tenancy> {
     pub local: Arc<LocalNode>,
-    /// What the node's entitlement file allows (`NodeConfig::entitlement`).
-    entitlement: Option<crate::entitlement::Entitlement>,
+    /// What the node keeps of its edition: the entitlement its file allows
+    /// (`NodeConfig::entitlement`).
+    pub tenancy: T::Local,
     /// The off-site archive of this node's log, and its cold tier (`NodeConfig::object_store`).
     pub archive: Option<crate::archive::Archive>,
     /// Requests for a stream this node does not hold, passed to one of the stream's nodes.
@@ -552,8 +563,8 @@ pub struct Node {
     rates: parking_lot::Mutex<HashMap<String, Arc<Limiter>>>,
     /// The node's copy of the control plane's state, and the log that keeps it (`cfg.control`;
     /// opened with the listeners, since it speaks to the peers).
-    pub(crate) plane: Arc<Plane>,
-    consensus: std::sync::OnceLock<Arc<Consensus>>,
+    pub plane: Arc<PlaneOf<T>>,
+    pub consensus: std::sync::OnceLock<Arc<ConsensusOf<T>>>,
     /// The list of nodes the node goes by (`adopt` replaces it; `adopting` orders them).
     members: parking_lot::RwLock<Arc<Members>>,
     /// (tokio's: its holder writes the placement (streams.redb), and a waiter waits off its
@@ -611,10 +622,12 @@ pub struct Node {
     /// `inflight_bytes`: with no room, an append waits for its copies before its ack.
     tail: Arc<tokio::sync::Semaphore>,
     /// What each peer acknowledged of a log, by replicate (`Acked`): what a peer's repair
-    /// need not be told of (crates/models/src/repairskip.rs). Limitation: an entry a log this node
-    /// sent a batch of since it started, both peers' in it; dropped with `under`'s logs in
-    /// `forget_gone` if logs that go idle make it grow.
+    /// need not be told of (crates/models/src/repairskip.rs). An entry a log of a stream in RAM,
+    /// both peers' in it: a stream that leaves RAM drops its logs' within `PRUNE_EVERY_MS`
+    /// (`prune_acked`).
     acked: parking_lot::Mutex<HashMap<LogId, Vec<(u32, Acked)>>>,
+    /// When `prune_acked` last looked (ms; 0: not yet).
+    pruned_ms: AtomicU64,
     /// Streams this node gave up (`Store::release`), in its `asker`.
     gave_up: AtomicU64,
     /// Batches a repair pass sent a peer again (`resend_unconfirmed`,
@@ -626,22 +639,21 @@ pub struct Node {
     askers: parking_lot::Mutex<HashMap<u32, u64>>,
 }
 
-impl Node {
+impl<T: Tenancy> NodeOf<T> {
     /// `Consensus::diagnosis`, and what `leader0_control_confirm_age_seconds` is read from
     /// (the last question a leader answered, or the node's start): None without a control plane.
     pub fn control_diagnosis(&self) -> Option<String> {
         let asked = self.plane.asked().map(|at| crate::clock::tokio_now() - at);
         let started = crate::clock::elapsed(self.local.started);
-        let said = |c: &Arc<Consensus>| c.diagnosis();
+        let said = |c: &Arc<ConsensusOf<T>>| c.diagnosis();
         let said = self.consensus.get().map(said);
         said.map(|c| format!("{c} confirmed {asked:?} ago, started {started:?} ago"))
     }
 }
 
-
 /// the Audit model's Drain: the drains of the records a pass stored (`Node::drain_audit`), each
 /// once its append was acknowledged. Err: the first not drained, and why.
-async fn propose_drains(c: &Consensus, stored: Vec<(String, u64)>) -> Result<()> {
+async fn propose_drains<T: Tenancy>(c: &ConsensusOf<T>, stored: Vec<(String, u64)>) -> Result<()> {
     let mut first = None;
     for (tenant, seq) in stored {
         // (a drain is never refused: it applies to a record that is gone too)
@@ -698,9 +710,9 @@ const INVENTORY_FEW: usize = 1024;
 const INVENTORY_RECORDS: u32 = 16 << 10;
 
 /// One request to a peer and its answer, for the control plane's log.
-struct PeerWire(std::sync::Weak<Node>);
+struct PeerWire<T: Tenancy>(std::sync::Weak<NodeOf<T>>);
 
-impl crate::consensus::Wire for PeerWire {
+impl<T: Tenancy> crate::consensus::Wire for PeerWire<T> {
     fn send(
         &self,
         to: u64,
@@ -725,13 +737,13 @@ impl crate::consensus::Wire for PeerWire {
     }
 }
 
-impl Node {
-    pub async fn open(cfg: NodeConfig) -> Result<Arc<Node>> {
+impl<T: Tenancy> NodeOf<T> {
+    pub async fn open(cfg: NodeConfig) -> Result<Arc<Self>> {
         Self::open_with(cfg, Arc::default()).await
     }
 
     /// `open`, saying in `rec` how far its recovery is (and in the log, as it goes).
-    pub async fn open_with(cfg: NodeConfig, rec: Arc<Recovery>) -> Result<Arc<Node>> {
+    pub async fn open_with(cfg: NodeConfig, rec: Arc<Recovery>) -> Result<Arc<Self>> {
         let enterprise = cfg!(feature = "enterprise");
         // (before anything is written: what the local node checks first, then the cluster's
         // config and files, read only)
@@ -778,10 +790,8 @@ impl Node {
             true => local.store.deletes()?,
             false => vec![],
         };
-        let node = Arc::new(Node {
-            entitlement: (local.cfg.entitlement.as_ref())
-                .map(crate::entitlement::Entitlement::open)
-                .transpose()?,
+        let node = Arc::new(NodeOf {
+            tenancy: T::open(&local.cfg)?,
             archive,
             forwarded: AtomicU64::new(0),
             relays: Default::default(),
@@ -816,6 +826,7 @@ impl Node {
                 (local.cfg.inflight_bytes).min(tokio::sync::Semaphore::MAX_PERMITS),
             )),
             acked: Default::default(),
+            pruned_ms: AtomicU64::new(0),
             gave_up: AtomicU64::new(0),
             resent: AtomicU64::new(0),
             contested_from: AtomicUsize::new(0),
@@ -837,17 +848,6 @@ impl Node {
                 a.note_deleted(stream, (*at).max(started));
             }
         }
-        // the entitlement file is read again every `reload_ms`, while the node is open
-        if let Some(every) = node.local.cfg.entitlement.as_ref().map(|e| e.reload_ms) {
-            let weak = Arc::downgrade(&node);
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(every.max(10))).await;
-                    let Some(n) = weak.upgrade() else { break };
-                    n.entitlement.iter().for_each(|e| e.reload());
-                }
-            });
-        }
         // a cluster's export follows the archive: a stream's archiver exports it, to its
         // tenant's table (a node alone exports to its one table, as a Core node does)
         #[cfg(feature = "export")]
@@ -862,17 +862,17 @@ impl Node {
     }
 }
 
-impl Node {
+impl<T: Tenancy> NodeOf<T> {
     /// Opens the node and its listeners. The metrics port answers from before the recovery:
     /// `/live` that the node is alive, everything else that it is not serving yet, both with
     /// how far the recovery is (docs/ARCHITECTURE.md, "Recovery").
-    pub async fn start(cfg: NodeConfig) -> Result<Arc<Node>> {
+    pub async fn start(cfg: NodeConfig) -> Result<Arc<Self>> {
         let rec = Arc::<Recovery>::default();
         let early = match cfg.listen_metrics {
             Some(addr) => Some(Recovering::listen(addr, rec.clone())?),
             None => None,
         };
-        let opened = Node::open_with(cfg, rec).await;
+        let opened = Self::open_with(cfg, rec).await;
         // the same listener: a probe that connects meanwhile waits for the node's answer
         let metrics = early.map(Recovering::stop);
         let node = opened?;
@@ -881,7 +881,7 @@ impl Node {
     }
 }
 
-impl Node {
+impl<T: Tenancy> NodeOf<T> {
     /// Opens the node and serves until its storage faults (`Ok(false)`: the process exits 70,
     /// so that it restarts and recovers) or `stop` completes, polled first once the node
     /// serves (SIGTERM: it drains, `Ok(true)`, or false if the drain's sync failed). An error:
@@ -890,7 +890,7 @@ impl Node {
         cfg: NodeConfig,
         stop: impl FnOnce(Arc<std::sync::atomic::AtomicBool>) -> F,
     ) -> Result<bool> {
-        let node = Node::start(cfg).await?;
+        let node = Self::start(cfg).await?;
         // (given the WAL's fault flag: a drain cut at its deadline says whether it faulted)
         let stop = stop(node.local.wal.fatal.clone());
         let n = node.clone();
@@ -929,7 +929,7 @@ impl Node {
     }
 }
 
-impl Node {
+impl<T: Tenancy> NodeOf<T> {
     /// The nodes that take a copy of a record of the node's own: itself and its targets.
     fn copies(&self) -> u8 {
         (1 + self.targets(POSITIONS).len()) as u8
@@ -941,7 +941,7 @@ impl Node {
     }
 }
 
-impl Node {
+impl<T: Tenancy> NodeOf<T> {
     /// `LocalNode::streams` of every node: `here` is this node's page.
     async fn streams_of_all(
         self: &Arc<Self>,
@@ -982,13 +982,12 @@ impl Node {
     }
 }
 
-
-impl Node {
+impl<T: Tenancy> NodeOf<T> {
     /// `LocalNode::delete_stream` on the cluster: every node is asked for the stream's
     /// writers, and the delete is durable on a majority of its nodes and on every node this
     /// one reaches before this returns.
     pub async fn delete_stream(self: &Arc<Self>, stream: &str) -> Result<u64> {
-        Node::delete_as(self, stream, None).await
+        Self::delete_as(self, stream, None).await
     }
 
     /// `delete_stream`, fenced at the owner epoch `owner` if one is named
@@ -1057,7 +1056,7 @@ impl Node {
     }
 }
 
-impl Node {
+impl<T: Tenancy> NodeOf<T> {
     /// One pass of the off-site archive (`Archive::pass`): this node's log, and the control
     /// plane's state if this node's copy is confirmed within the lease. Nothing waits for it.
     pub async fn archive_pass(&self) -> Result<()> {
@@ -1088,7 +1087,7 @@ impl Node {
 
     /// The nodes of a stream in the order of its list: the first of them whose heartbeat
     /// in the archive is fresh archives it (`Dest::pass`).
-    pub(crate) fn archive_list(&self, stream: &str) -> Vec<u32> {
+    pub fn archive_list(&self, stream: &str) -> Vec<u32> {
         self.nodes_of(stream)
     }
 
@@ -1114,7 +1113,7 @@ impl Node {
     }
 }
 
-impl Node {
+impl<T: Tenancy> NodeOf<T> {
     /// Whether what the stream is kept by is not known yet: the node keeps the control plane,
     /// the stream may be a tenant's (`<id>/...`, and the config has no class for it), and the
     /// node has confirmed no copy of the tenants since it started. Until it has, it answers
@@ -1142,7 +1141,7 @@ impl Node {
     }
 }
 
-impl Node {
+impl<T: Tenancy> NodeOf<T> {
     /// Opens the control plane's log and keeps this node's copy of its state confirmed
     /// (the KeyLease model in crates/models/src/control.rs: a question to the leader every quarter of a lease).
     async fn open_control(self: &Arc<Self>) -> Result<()> {
@@ -1157,7 +1156,7 @@ impl Node {
         };
         let wire = Arc::new(PeerWire(Arc::downgrade(self)));
         self.plane.fence_with(self.local.fence());
-        let c = Consensus::open(cfg, wire, self.plane.clone()).await?;
+        let c = ConsensusOf::open(cfg, wire, self.plane.clone()).await?;
         let _ = self.consensus.set(c.clone());
         // (on every node, audit or not: a leader drains what any node recorded)
         let (node, leader) = (Arc::downgrade(self), c.clone());
@@ -1227,7 +1226,7 @@ impl Node {
 
     /// `c` as the control plane is sent it: recorded in its tenant's audit stream with the
     /// time it was asked, on a node that keeps the audit log.
-    fn logged(&self, c: crate::control::Command) -> crate::control::Command {
+    pub fn logged(&self, c: crate::control::Command) -> crate::control::Command {
         // (a command about no tenant, a list of nodes, is in no tenant's audit log)
         match self.local.cfg.audit && c.tenant().is_some() {
             true => crate::control::Command::Logged {
@@ -1246,7 +1245,7 @@ impl Node {
     /// until the next pass (Skip). One stored whose drain does not commit holds up none
     /// (the Audit model, `NoWaitOnStored`): no drain is waited for here. Err: the first that waits,
     /// and why.
-    async fn drain_audit(self: &Arc<Self>, c: &Consensus) -> (Vec<(String, u64)>, Result<()>) {
+    async fn drain_audit(self: &Arc<Self>, c: &ConsensusOf<T>) -> (Vec<(String, u64)>, Result<()>) {
         let state = c.state();
         let (mut waits, mut first, mut stored) = (HashSet::new(), None, vec![]);
         for p in state.pending() {
@@ -1313,7 +1312,7 @@ impl Node {
 /// A client connection's link to a node (`Node::relay_link`), dialed under its lock.
 type RelaySlot = Arc<tokio::sync::Mutex<Weak<RpcClient>>>;
 
-impl Node {
+impl<T: Tenancy> NodeOf<T> {
     /// The link to `p` that carries the relayed feeds of the client connection `tx` is
     /// (`relay_feed`): one a client connection and node, dialed by its first feed and closed
     /// with its last. With a link a feed, each feed had a connection's `CONN_OUT_BYTES` at the
@@ -1403,7 +1402,7 @@ impl Node {
     }
 }
 
-impl Node {
+impl<T: Tenancy> NodeOf<T> {
     /// The members of a feed of several streams this node does not hold (MultiRelay:
     /// crates/models/src/multirelay.rs). Each member's changes go to one of its nodes, the
     /// first that takes them, over a feed of several streams this node opens there (a pipe:
@@ -1540,7 +1539,6 @@ impl Node {
         }
     }
 
-
     /// The requests `LocalNode::control` passes to the cluster.
     async fn control_cluster(self: &Arc<Self>, c: Control, ident: Ident) -> Result<ControlResp> {
         let _ = ident;
@@ -1552,8 +1550,6 @@ impl Node {
                 errors.extend(self.hand_off().await.1);
                 ControlResp::Repair { fetched, errors }
             }
-            // (a key by its token, or by its tenant, id and digest: a share link's, which holds
-            // no secret; one rule for both)
             Control::Admit {
                 key,
                 rate,
@@ -1563,11 +1559,11 @@ impl Node {
                 let wait_ns = self.admit_rate(&key, rate, bytes, local).await;
                 ControlResp::Admit { wait_ns }
             }
-            // (a cluster without tenants takes none of their requests: `edition_serves` says so first)
-            Control::Tenant { .. }
+            // (a tenant's: the edition's, and none in Core, where `edition_serves` says so first)
+            c @ (Control::Tenant { .. }
             | Control::Tenants
             | Control::Scope { .. }
-            | Control::ScopeOf { .. } => bail!("a tenant's request needs the Enterprise edition"),
+            | Control::ScopeOf { .. }) => T::request(self, c).await?,
             Control::Nodes { stream } => {
                 let m = self.members();
                 let member = |id| m.nodes.iter().find(|n| n.id == id).cloned();
@@ -1670,7 +1666,7 @@ impl Node {
                     recorded.map_err(|why| anyhow!("the delete is not recorded: {why}"))?;
                 }
                 ControlResp::Deleted {
-                    epoch: Node::delete_as(self, &stream, owner).await?,
+                    epoch: Self::delete_as(self, &stream, owner).await?,
                 }
             }
             c @ (Control::Promise { .. } | Control::Own { .. } | Control::Owned { .. }) => {
@@ -1743,6 +1739,14 @@ impl Node {
     /// `settle_pulls`). An error: a list of which fewer than a majority answered.
     async fn pull_copies(&self) -> Result<()> {
         let since = self.since.lock().clone();
+        // (no list since it settled, its config's included: no stream is new to it, `gained`,
+        // and the walk of every frontier, ~1.3 s under the store's lock at 1M streams, is
+        // skipped; OwnedLists rule `walk`)
+        // Limitation: after a list change the walk still holds the store's lock for all of it; a
+        // walk of the owned streams alone if a move at 1M streams shows in appends' p99
+        if since.is_empty() {
+            return Ok(());
+        }
         let mut streams: Vec<String> = (self.local.store.frontiers(None).into_iter())
             .filter(|f| f.log.writer == OWNER)
             .map(|f| f.log.stream)
@@ -1804,7 +1808,7 @@ impl Node {
     }
 }
 
-impl Node {
+impl<T: Tenancy> NodeOf<T> {
     /// The stream's nodes, in the order a request for it tries them (`placement::nodes_of`;
     /// the Placement model in crates/models/src/mesh_b.rs): as many as its config's `copies`, else `target_copies`.
     /// The nodes' own streams (`__...`: reader positions and deletes) are on every node.
@@ -2598,7 +2602,7 @@ impl Node {
     }
 }
 
-impl Node {
+impl<T: Tenancy> NodeOf<T> {
     pub async fn append(self: &Arc<Self>, copies: u8, bytes: Bytes) -> Ack {
         let targets = match Batch::stream_of(&bytes).map(std::str::from_utf8) {
             Some(Ok(stream)) => self.targets(stream),
@@ -2617,7 +2621,7 @@ impl Node {
     }
 }
 
-impl Node {
+impl<T: Tenancy> NodeOf<T> {
     /// A peer holds other bytes than `ours` under its identity (this node was down while they
     /// were acknowledged, then a writer reused the identity here). Repair cannot
     /// see this: the frontiers agree. If a strict majority of the stream's nodes hold one other batch
@@ -2710,7 +2714,7 @@ impl Node {
     }
 }
 
-impl Node {
+impl<T: Tenancy> NodeOf<T> {
     /// Logs in the place of `id`'s copy here (at `lsn`), which does not read, the bytes a peer
     /// holds of it, if they are those this node acknowledged (the Scrub model, Restore:
     /// `same_ident`). Till then the damaged copy stays where it is (`keep_until_replaced`): it
@@ -2746,12 +2750,13 @@ impl Node {
     }
 }
 
-impl Node {
+impl<T: Tenancy> NodeOf<T> {
     /// Anti-entropy: pull every batch a peer made durable since our cursor that
     /// we lack. Peers' inventories are their local WAL order, so after a
     /// restart (cursor 0) this is a full scan, otherwise an incremental tail.
     pub async fn repair_pass(&self) -> (u64, Vec<String>) {
         let _g = self.repair_lock.lock().await;
+        self.prune_acked();
         self.look(false).await;
         let mut fetched = 0;
         let mut errors = Vec::new();
@@ -2964,7 +2969,7 @@ impl Node {
     }
 }
 
-impl Node {
+impl<T: Tenancy> NodeOf<T> {
     pub async fn spawn_listeners(self: &Arc<Self>) -> Result<()> {
         self.listen(None).await
     }
@@ -3028,7 +3033,7 @@ impl Node {
     }
 }
 
-impl ext::Ext for Node {
+impl<T: Tenancy> ext::Ext for NodeOf<T> {
     fn domain(&self) -> String {
         self.members().domain.clone()
     }
@@ -3079,15 +3084,15 @@ impl ext::Ext for Node {
     }
 
     fn holds(&self, stream: &str) -> bool {
-        Node::holds(self, stream)
+        Self::holds(self, stream)
     }
 
     fn majority(&self) -> u8 {
-        Node::majority(self)
+        Self::majority(self)
     }
 
     fn append(self: Arc<Self>, copies: u8, bytes: Bytes) -> BoxFuture<'static, Ack> {
-        Box::pin(async move { Node::append(&self, copies, bytes).await })
+        Box::pin(async move { Self::append(&self, copies, bytes).await })
     }
 
     fn streams(
@@ -3137,11 +3142,11 @@ impl ext::Ext for Node {
     }
 
     fn class_unknown(&self, stream: &str) -> bool {
-        Node::class_unknown(self, stream)
+        Self::class_unknown(self, stream)
     }
 
     fn passes_on(&self, ident: Ident, stream: &str) -> bool {
-        Node::passes_on(self, ident, stream)
+        Self::passes_on(self, ident, stream)
     }
 
     fn unsettled(&self, stream: &str) -> bool {
@@ -3149,7 +3154,7 @@ impl ext::Ext for Node {
     }
 
     fn look(self: Arc<Self>) -> BoxFuture<'static, bool> {
-        Box::pin(async move { Node::look(&self, true).await })
+        Box::pin(async move { Self::look(&self, true).await })
     }
 
     fn peer_holds(&self, peer: u32, stream: &str) -> bool {
@@ -3165,8 +3170,8 @@ impl ext::Ext for Node {
     ) -> BoxFuture<'static, Result<Frame>> {
         Box::pin(async move {
             match kind {
-                Kind::Append => Node::forward(&self, &stream, kind, body, ack_unknown, once).await,
-                _ => Node::forward(&self, &stream, kind, body, |_| false, once).await,
+                Kind::Append => Self::forward(&self, &stream, kind, body, ack_unknown, once).await,
+                _ => Self::forward(&self, &stream, kind, body, |_| false, once).await,
             }
         })
     }
@@ -3180,7 +3185,7 @@ impl ext::Ext for Node {
     ) -> BoxFuture<'static, ()> {
         Box::pin(async move {
             let traffic = self.local.traffic(ident);
-            Node::relay_feed(&self, &stream, req, ident, traffic, tx).await
+            Self::relay_feed(&self, &stream, req, ident, traffic, tx).await
         })
     }
 
@@ -3193,7 +3198,7 @@ impl ext::Ext for Node {
     ) -> BoxFuture<'static, Option<String>> {
         Box::pin(async move {
             let traffic = self.local.traffic(ident);
-            Node::relay_many(&self, req_id, ident, traffic, tx, changes).await
+            Self::relay_many(&self, req_id, ident, traffic, tx, changes).await
         })
     }
 
@@ -3213,7 +3218,7 @@ impl ext::Ext for Node {
         rate: u64,
         bytes: u64,
     ) -> BoxFuture<'static, Option<u64>> {
-        Box::pin(async move { Node::admit_rate(&self, &key, rate, bytes, false).await })
+        Box::pin(async move { Self::admit_rate(&self, &key, rate, bytes, false).await })
     }
 
     fn replicate(
@@ -3223,7 +3228,7 @@ impl ext::Ext for Node {
         from: (u32, u64),
         accept: Option<u64>,
     ) -> BoxFuture<'static, Ack> {
-        Box::pin(async move { Node::replicate(&self, batch, fenced, from, accept).await })
+        Box::pin(async move { Self::replicate(&self, batch, fenced, from, accept).await })
     }
 
     fn raft(self: Arc<Self>, from: u32, body: Bytes) -> BoxFuture<'static, Result<Bytes>> {
@@ -3242,7 +3247,7 @@ impl ext::Ext for Node {
     }
 
     fn restore(self: Arc<Self>, id: BatchId, lsn: u64) -> BoxFuture<'static, Result<()>> {
-        Box::pin(async move { Node::restore(&self, &id, lsn).await })
+        Box::pin(async move { Self::restore(&self, &id, lsn).await })
     }
 
     fn replaced(&self, log: &LogId, first_seq: u64) {
@@ -3255,13 +3260,7 @@ impl ext::Ext for Node {
         if let Some(a) = &self.archive {
             a.metrics(self, out);
         }
-        if let Some(e) = &self.entitlement {
-            let left = e.expires_seconds(crate::store::now_ms());
-            out.push_str(&format!(
-                "# TYPE leader0_entitlement_expires_seconds gauge\n\
-                 leader0_entitlement_expires_seconds {left}\n"
-            ));
-        }
+        T::metrics(&self.tenancy, out);
         // the list of nodes the node goes by, and the streams it is handing off under it
         let (version, leaving) = (self.members().version, self.leaving.lock().len());
         let released = self.released.load(Ordering::Relaxed);

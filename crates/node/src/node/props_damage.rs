@@ -433,4 +433,3 @@ async fn a_feed_ends_with_the_error_at_a_held_batch_that_stopped_reading() {
     assert_eq!(got.last().map(|f| f.kind), Some(Kind::Error));
     feed.await.unwrap();
 }
-

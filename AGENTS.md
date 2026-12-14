@@ -1,0 +1,150 @@
+# Contributor instructions
+
+Everyone who changes this repository, a person or a coding assistant, develops test first, covers
+every feature with an acceptance scenario, verifies every new feature formally, respects the
+storage and protocol invariants, and keeps every CI gate green. Keep changes small: the code that
+was never written needs no review. How a pull request is signed and lands:
+[CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Test-driven development
+
+Every change is test-driven, fixes and review findings included:
+
+1. **Write the test first.** It should encode why the behaviour matters: a unit test, a
+   property test (`proptest`), or an acceptance scenario (`crates/cluster/tests/acceptance/features/*.feature`),
+   whichever reaches it.
+2. **Run it and watch it fail** for the reason you expect, on the code before the change. A test
+   that passes before the change proves nothing about it.
+3. **Then change the code** until it passes. Then run the suites the change touches.
+
+Say in the commit or pull request which test failed first. Where a test cannot fail first (a pure
+refactor, a performance change), say so and say what covers it. Performance changes are covered by
+the bench and perf gates.
+
+## Acceptance tests
+
+Every feature a client or an operator can observe has an acceptance scenario, in the same pull
+request: a request or an answer on the wire, a config field, what a node does across a crash, a
+restart or a peer's absence, what an operator reads in `/metrics` or the node's log. The scenarios
+are `crates/cluster/tests/acceptance/features/*.feature`, run against real `leader0-node` processes
+(`cargo test -p leader0-cluster --test acceptance`); their steps are in `tests/acceptance/main.rs`.
+
+1. **Write the scenario with the feature's first test**, in the words of whoever uses it (what
+   they configure, do and see), and watch it fail before the feature exists.
+2. **One scenario per promise**, with the fault that would break it where there is one: the node
+   killed, a peer down during the step, a file damaged, the log turned over by retention.
+3. **Use the real path**: the node binary, its config file as an operator writes it, the client
+   over TCP. A step never reaches into a node's memory.
+4. **Slow or large scenarios** are tagged `@nightly` or `@stress`; the rest run on every pull
+   request and must stay in the `acceptance` job's minutes.
+
+Unit, property and model tests are what mutation testing runs, so a scenario is never the only
+test of a branch in the code. A change no scenario can observe (a refactor, an internal
+optimisation) says so in the pull request, and says which scenarios would notice if it broke
+what they cover.
+
+## Formal verification
+
+Every new feature, and every change to a protocol, a file or wire format, or an invariant below,
+comes with formal verification, in the same pull request. `spec/README.md` is the record: what
+is checked, with which tool, to what bound, what is not and why.
+
+1. **A property or model test reaches the new code** (`proptest` or deterministic invariant/model
+   check, in a module named `props` or `model`, or `props_*` / `model_*`): a codec round-trips and
+   refuses damage, a state machine agrees with a reference model after every step. CI's
+   `formal-coverage` job fails if a line the pull request adds or changes in
+   any crate's `src/` (`crates/*/src`, `clients/*/src`) is not run by one
+   (`scripts/formal-gate.py`).
+2. **A protocol model covers a protocol** (messages, crashes, retries, concurrent steps across
+   threads or nodes, anything whose bugs are interleavings): extend the model in `crates/models`
+   with the new action or fault, add the invariant it must keep, and run
+   `cargo run --release --locked -p leader0-models -- pr`. Bounds the PR job finishes in minutes
+   go in `pr`, bigger ones in `nightly`.
+3. **A Kani proof covers a decoder of bytes from disk or the network** where Kani finishes
+   (`#[cfg(kani)] mod proofs`): it never panics and accepts only what it should.
+4. **A bug a model finds keeps its counterexample**: a config with `expect: Some("<Invariant>")`
+   with the old behaviour, plus the failing test first (above).
+5. **A protocol is modelled before it is built.** Write the model in `crates/models` and its
+   invariants first, with a switch per rule of the design, and a config that turns each rule off
+   and must fail: the model then says which rules the code needs and what each is for. Name the
+   code in the model's comments (the function each action is) and the model in the code's (the
+   rule each check keeps), and give the code a model test against a reference that takes the same
+   steps.
+6. **Run the gates before pushing**: the formal-coverage gate against the pull request's base
+   (Commands, below), `cargo run --release --locked -p leader0-models -- pr`, and the diff's
+   mutants (`scripts/mutants.sh`). It runs them from a checkout nothing else touches (a
+   `git worktree` of its own): a branch switched under cargo-mutants makes mutants fail to
+   build, which it reports as unviable, not as missed. Each mutant's killed tests leave their
+   temp directories behind (tens of GB a run); the script gives them a `TMPDIR` it removes.
+7. **A gate's finding is a finding about the code first.** A line no formal check runs, a
+   mutant no test catches and a model test's counterexample have each been real defects here;
+   read the line before writing the test that covers it.
+
+Where a part cannot be verified this way, say so in `spec/README.md` (Not verified, and why) and
+in the pull request.
+
+## Commands
+
+| What | Command |
+|---|---|
+| Format, lint | `cargo fmt --all` then `cargo clippy --workspace --all-targets -- -D warnings` |
+| Unit and integration tests | `cargo nextest run --workspace` (or `cargo test --workspace`) |
+| Acceptance scenarios | `cargo build && cargo test -p leader0-cluster --test acceptance` (filter: `-- --tags '@storage'`; `LEADER0_NODE_BIN` names another node binary, `leader0-node-community` for the `@community` ones) |
+| Protocol models (`crates/models`) | `cargo run --release --locked -p leader0-models -- pr` (`nightly` for the bigger bounds) |
+| The real threads under shuttle | `RUSTFLAGS='-D warnings --cfg shuttle' cargo test -p leader0-storage -p leader0-node --lib model_shuttle` |
+| Kani proofs | `env -u RUSTFLAGS cargo kani -p leader0-storage -Z stubbing` (also `-p leader0-wire`, `-p leader0-cluster --lib`, `-p leader0-node --lib --features export`; kani-verifier 0.68.0) |
+| Fuzz targets (nightly toolchain, cargo-fuzz) | `cd fuzz && cargo +nightly fuzz run <target> -- -max_total_time=60` (`cargo fuzz list`) |
+| Formal-coverage gate | `cargo llvm-cov nextest --workspace --exclude leader0-models -E 'test(/(^\|::)(props\|model)(_[a-z_]+)?::/)' --lcov --output-path formal.lcov && scripts/formal-gate.py formal.lcov origin/main` |
+| Coverage gate | `cargo llvm-cov nextest --workspace --lcov --output-path lcov.info && scripts/coverage-gate.sh lcov.info` |
+| Mutants of a diff | `scripts/mutants.sh` (in a worktree of its own; result in `./mutants.out`) |
+| Jepsen suite (Docker, privileged containers) | `jepsen/run.sh build && jepsen/run.sh up 5 && jepsen/run.sh test --workload append --nemesis partition,kill --time-limit 300` (`down` after; jepsen/README.md) |
+
+## Invariants you must not break
+
+Each invariant has tests that fail if it breaks. Keep them failing for the right reasons.
+
+- **Ack means durable.** Nothing is acknowledged before the bytes are on stable storage: the
+  storage group commit returns only after `fdatasync` succeeds. An fsync error is fatal: the log
+  refuses all further writes (`Error::Fatal`), and the node must restart and recover. Never retry
+  an fsync and then ack. This covers the node's database (`streams.redb`: its checkpoint, the
+  owned streams' copies, the placement) as well as its log: a failed write of it fences the node
+  the same way (`summary::Db::fence_with`).
+  The one exception is opt-in write caching (`flush_delay_ms > 0`, Redpanda's
+  `write_caching_default`). A batch is acknowledged once written on
+  `target_copies` nodes, durability rests on the replicas until the deferred fsync (within the
+  delay, before a segment is sealed), and a failed deferred fsync is just as fatal. The default
+  (`0`) keeps the rule above.
+- **Records are self-validating.** Every record carries magic, length, CRC-32C, the segment
+  generation and the start offset of its group. Recovery truncates only a torn final group and
+  fails closed on damage that is followed by a later group.
+- **Directory entries are durable.** Fsync the directory after creating, renaming or removing a
+  segment, index or manifest file.
+- **Batch identity is `(stream, writer, epoch, first_seq)`.** A byte-identical retry is a duplicate.
+  Any other overlap is a conflict. Event time never resolves anything.
+- **A replicate request is accepted only from an authenticated peer** and never fans out further.
+- **Formats are versioned.** A change to the segment, index, manifest or wire format bumps its
+  version constant. Old data either reads or is refused loudly, never silently truncated.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `crates/storage` | `leader0-storage`: segment log, group commit, index files, manifest, recovery, retention |
+| `crates/wire` | `leader0-wire`: the wire protocol, RPC framing, transport, the control plane's commands |
+| `crates/node` | `leader0-node`: the local node (WAL, stream store, summaries, tiering, dedup) and the one-node binary `leader0-node-community` |
+| `crates/cluster` | `leader0-cluster`: replication, repair, placement, moves, the Raft control plane, the archive, the clustered `leader0-node`, and the acceptance suite |
+| `crates/models` | `leader0-models`: the protocol models and their checker |
+| `clients/` | the SDKs (Rust, Go) |
+| `fuzz/`, `jepsen/` | fuzz targets; the Jepsen suite |
+| `spec/README.md` | what is verified, how, to what bound, and what is not |
+
+## Pull requests
+
+- One logical change per commit, signed off (`git commit -s`). Messages: `area: what changed`,
+  plus the test that failed first.
+- Titles: `<type>(<scope>): <summary>`, type one of `feat`, `fix`, `perf`, `refactor`, `test`,
+  `docs`, `build`, `ci`, `chore`; summary in the imperative, lower case, no final period.
+- **Docs follow the code in the same pull request**: a change that makes a doc's description of
+  the code wrong fixes the description.
+- Every CI job is green. The diff's mutants (`scripts/mutants.sh`) are run by the author and the
+  result is in the pull request, each missed mutant given a test or a reason.

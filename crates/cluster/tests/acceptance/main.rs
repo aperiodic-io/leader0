@@ -36,10 +36,15 @@ mod tiered;
 /// The node's binary: `LEADER0_NODE_BIN`, else the one cargo built for this test.
 fn node_bin() -> &'static Path {
     static BIN: LazyLock<PathBuf> = LazyLock::new(|| {
-        std::env::var_os("LEADER0_NODE_BIN")
-            .map_or_else(|| env!("CARGO_BIN_EXE_leader0-node").into(), PathBuf::from)
+        std::env::var_os("LEADER0_NODE_BIN").map_or_else(built_node, PathBuf::from)
     });
     &BIN
+}
+
+/// The Enterprise node built beside this suite: leader0-tenancy's `leader0-node`, beside
+/// leader0-cluster's own binary (`leader0-node`, Core's; the one node of a public export).
+fn built_node() -> PathBuf {
+    Path::new(env!("CARGO_BIN_EXE_leader0-node")).with_file_name("leader0-node")
 }
 
 /// The service gateway's binary: `LEADER0_GATEWAY_BIN`, else `leader0-gateway` beside the node's.
@@ -3266,7 +3271,7 @@ async fn restore_refused(w: &mut Mesh, i: usize, file: String, msg: String) {
 async fn enterprise_refuses_dir(w: &mut Mesh, i: usize, msg: String) {
     // (the Enterprise node cargo built for the suite: the Community job's LEADER0_NODE_BIN is
     // the Community one, and acceptance.tar holds this one at its path)
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_leader0-node"));
+    let bin = built_node();
     let out = Command::new(&bin)
         .args(["serve", "--config"])
         .arg(w.root().join(format!("node-{i}.json")))
@@ -3812,9 +3817,9 @@ async fn key_refused_stream(w: &mut Mesh, key: String, stream: String) {
                 leader0_cluster::proto::encode_append(1, &tenant_batch(&stream, 0, 100)),
             )
             .await;
-        let refused = e
-            .as_ref()
-            .is_ok_and(|f| leader0_cluster::node::parse_frame_ack(f).is_ok_and(|a| !a.is_success()));
+        let refused = e.as_ref().is_ok_and(|f| {
+            leader0_cluster::node::parse_frame_ack(f).is_ok_and(|a| !a.is_success())
+        });
         assert!(refused || e.is_err(), "node {node} took it");
         assert!(
             tenant_read(&mc, node, &stream).await.is_err(),
@@ -4391,7 +4396,6 @@ async fn holds_nothing(w: &mut Mesh, stream: String, node: String) {
     }
 }
 
-
 #[then(
     regex = r#"^the tenant "(\w+)"'s delete of stream "([\w/-]+)" is said to be of unknown outcome$"#
 )]
@@ -4406,7 +4410,6 @@ async fn tenant_delete_unknown(w: &mut Mesh, tenant: String, stream: String) {
     let e = mc.unwrap().control(0, &c).await.unwrap_err();
     assert!(format!("{e:#}").contains("outcome unknown"), "{e:#}");
 }
-
 
 #[then(regex = r#"^within (\d+) seconds stream "([\w/-]+)" holds no batch on any node$"#)]
 async fn within_holds_nothing(w: &mut Mesh, secs: u64, stream: String) {
@@ -4928,7 +4931,37 @@ async fn scrape(w: &Mesh, node: usize) -> String {
     s.write_all(b"GET /metrics HTTP/1.0\r\n\r\n").await.unwrap();
     let mut body = String::new();
     s.read_to_string(&mut body).await.unwrap();
-    body
+    current_names(body)
+}
+
+/// A scrape with its series under this release's names: a node of a release from before the
+/// monorepo's rename (scripts/rename-precog.sh; the upgrade scenarios' previous release) names
+/// each series by its old prefix, which its `_build_info` series gives.
+fn current_names(body: String) -> String {
+    let prefix = body.lines().find_map(|l| {
+        let name = l.strip_prefix("# TYPE ").unwrap_or(l);
+        let p = name.split(['{', ' ']).next()?.strip_suffix("_build_info")?;
+        (!p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| p.to_owned())
+    });
+    match prefix {
+        Some(p) if p != "leader0" => body
+            .lines()
+            .map(|l| {
+                let (head, rest) = match l.strip_prefix("# TYPE ") {
+                    Some(r) => ("# TYPE ", r),
+                    None => match l.strip_prefix("# HELP ") {
+                        Some(r) => ("# HELP ", r),
+                        None => ("", l),
+                    },
+                };
+                match rest.strip_prefix(&format!("{p}_")) {
+                    Some(r) => format!("{head}leader0_{r}\n"),
+                    None => format!("{l}\n"),
+                }
+            })
+            .collect(),
+        _ => body,
+    }
 }
 
 #[then(
@@ -5893,8 +5926,6 @@ async fn raw_reader(w: &mut Mesh, n: usize, stream: String) {
 
 // Appendable messages, through the SDK (features/messages.feature)
 
-
-
 #[then(
     regex = r#"^a whole SDK reader sees (nothing|the message once) in stream "([\w/-]+)"(, with event "after")?$"#
 )]
@@ -5909,7 +5940,6 @@ async fn message_whole(w: &mut Mesh, what: String, stream: String, after: String
     }
     assert_eq!(got, want);
 }
-
 
 // ---------------------------------------------------------------------------
 // The gateway
@@ -5974,16 +6004,12 @@ async fn gateway(w: &mut Mesh, tenant: String, prefix: String) {
     w.tenants.insert(tenant, Arc::new(t));
 }
 
-
 #[then(regex = r#"^the gateway's log warns that token prefix "([^"]+)" reaches past its name$"#)]
 async fn gateway_warns_prefix(w: &mut Mesh, prefix: String) {
     let log = std::fs::read_to_string(w.root().join("gateway.log")).unwrap();
     let want = format!("token prefix {prefix:?} ends in neither");
     assert!(log.contains(&want), "{want} in {log}");
 }
-
-
-
 
 #[when(
     regex = r#"^clients with no SDK post events of 1 KiB as tenant "(\w+)" through both gateways at once for (\d+) seconds$"#
@@ -6075,7 +6101,6 @@ async fn held_to_one_rate(w: &mut Mesh, kib: u64) {
     );
 }
 
-
 #[when(
     regex = r#"^the operator starts the service's gateway with only its HTTP door and tenant "(\w+)"'s token given twice$"#
 )]
@@ -6131,7 +6156,6 @@ async fn gateway_refuses(w: &mut Mesh, msg: String) {
     assert!(listening.is_err(), "something listens on {port}");
 }
 
-
 #[when(
     regex = r#"^the operator starts the Community gateway with tenant "(\w+)"'s token at (\d+) KiB a second$"#
 )]
@@ -6164,7 +6188,6 @@ async fn usage_refused(w: &mut Mesh, tenant: String, status: u16, why: String) {
     assert_eq!(got, status, "{said}");
     assert!(said.contains(&why), "{said}");
 }
-
 
 #[then(
     regex = r#"^a client that tails stream "([\w/-]+)" as tenant "(\w+)" has its tail end whole within (\d+) seconds, and coming back with its last id gets the (\d+) events appended since, each once$"#
@@ -6659,7 +6682,6 @@ fn post_encoded(w: &Mesh, stream: &str, tenant: &str) {
     }
 }
 
-
 #[when(
     regex = r#"^the client with the codec posts the session's requests to stream "([\w/-]+)" as tenant "(\w+)" again with their keys$"#
 )]
@@ -6787,7 +6809,6 @@ async fn http_tails(w: &mut Mesh, stream: String, from: String, tenant: String) 
     );
     assert!(got == w.session, "not the requests sent");
 }
-
 
 #[when(
     regex = r#"^a client sends the head of a 1 MiB append to stream "([\w/-]+)" as tenant "(\w+)" and no body$"#
@@ -7089,7 +7110,6 @@ async fn follow_lingers(w: &mut Mesh, ms: u64) {
     let took = t.elapsed();
     assert!(took >= Duration::from_millis(ms), "came after {took:?}");
 }
-
 
 #[when(regex = r#"^a client follows stream "([\w/-]+)" with one feed$"#)]
 async fn client_follows(w: &mut Mesh, stream: String) {
@@ -7792,11 +7812,6 @@ async fn goes_by(w: &mut Mesh, version: u64) {
 
 // Re-sent context stored once, through the SDK (features/extents.feature)
 
-
-
-
-
-
 #[then(regex = r#"^stream "([\w/-]+)" holds less than a tenth of the bytes the session sent$"#)]
 async fn stored_a_tenth(w: &mut Mesh, stream: String) {
     // what a reader without the mode is served: the events as they are stored
@@ -7813,7 +7828,6 @@ async fn stored_a_tenth(w: &mut Mesh, stream: String) {
     assert!(stored > 0 && stored * 10 < sent, "{stored} of {sent}");
 }
 
-
 #[then(
     regex = r"^the extents producer's next request fails, and it refuses every request after it$"
 )]
@@ -7826,9 +7840,6 @@ async fn extents_producer_stops(w: &mut Mesh) {
     let e = p.sync().await.unwrap_err();
     assert!(format!("{e:#}").contains("sends nothing more"), "{e:#}");
 }
-
-
-
 
 /// A request as an SDK of the extents codec's format version 1 (arena recipes) stored it: a
 /// root of one request, made by that codec's encoder (`leader0_extents::Encoder`) before the
@@ -7851,10 +7862,6 @@ async fn v1_stored(w: &mut Mesh, stream: String) {
     p.send(0, b"", &v1_stored_event());
     p.sync().await.unwrap();
 }
-
-
-
-
 
 // ---------------------------------------------------------------------------
 // Upgrade and rollback (features/upgrade.feature)
@@ -7918,16 +7925,13 @@ async fn base_release(w: &mut Mesh) {
 /// `upgraded` as a release's.
 #[given(regex = r"^nodes of the build with agents$")]
 async fn leader0_build(w: &mut Mesh) {
-    w.previous = Some(env!("CARGO_BIN_EXE_leader0-node").into());
+    w.previous = Some(built_node());
 }
 
-/// The Core node, the cluster binary without the `tenants` feature (`LEADER0_CORE_NODE_BIN`, else
-/// the one `scripts/acceptance-bins.sh` leaves in `target/core`).
+/// The Core node, leader0-cluster's own binary (`LEADER0_CORE_NODE_BIN`, else `leader0-node`).
 fn core_bin() -> PathBuf {
-    std::env::var_os("LEADER0_CORE_NODE_BIN").map_or_else(
-        || Path::new(env!("CARGO_BIN_EXE_leader0-node")).with_file_name("../core/debug/leader0-node"),
-        PathBuf::from,
-    )
+    std::env::var_os("LEADER0_CORE_NODE_BIN")
+        .map_or_else(|| env!("CARGO_BIN_EXE_leader0-node").into(), PathBuf::from)
 }
 
 /// `node N is restarted on the Core build`: the others stay on the node they were (features/
@@ -8095,10 +8099,10 @@ fn on_release(w: &mut Mesh, i: usize, release: &str) {
     w.start(i);
 }
 
-/// A rollback across streams.redb 12: the previous release reads its checkpoint up to 11
-/// alone. Node `i`, restarted on it, exits, saying the checkpoint is of format 12, and leaves
-/// every file of its data directory but streams.redb as it was (its log above all); it is
-/// restarted on this release then.
+/// A rollback across streams.redb 12 and the log's MANIFEST 2: the previous release
+/// reads a checkpoint up to 11 and MANIFEST 1 alone. Node `i`, restarted on it, exits, saying
+/// which it does not read, and leaves every file of its data directory but streams.redb as it
+/// was (its log above all); it is restarted on this release then.
 #[when(
     regex = r"^node (\d+) is restarted on the previous release, which refuses its log loudly and changes nothing, and then on this release$"
 )]
@@ -8132,12 +8136,15 @@ async fn rollback_refused(w: &mut Mesh, i: usize) {
         "the previous release exited successfully: {log}"
     );
     assert!(
-        // (streams.redb 12, an earlier change: a checkpoint past 11 the previous release reads none of)
-        log.contains("the checkpoint does not decode (format 12: this node reads 4 to 11)"),
+        // (streams.redb 12, an earlier change: a checkpoint past 11 the previous release reads none of; and
+        // the log's MANIFEST of format 2, an earlier change, once this release has rewritten it, at a roll or
+        // a drop, which the previous release refuses first)
+        log.contains("the checkpoint does not decode (format 12: this node reads 4 to 11)")
+            || log.contains("MANIFEST is format 2: this node reads format 1"),
         "{log}"
     );
     // (but streams.redb: the previous release opens the database (redb's own recovery after
-    // the kill may write it) before it reads the checkpoint it refuses; this release opens it
+    // the kill may write it) before it refuses the log; this release opens it
     // again after, and the steps that follow read every batch through it)
     let after = files_of(&dir);
     let changed: Vec<_> = (before.keys().chain(after.keys()))
@@ -9110,7 +9117,46 @@ async fn replaced_node_is_out(w: &mut Mesh, version: u64) {
 // ---------------------------------------------------------------------------
 // The Enterprise edition's entitlement (features/entitlement.feature)
 
+/// The seed of the key the tests sign entitlement files with (leader0-tenancy's
+/// `entitlement::TEST_SEED`), which a build for tests trusts. (As numbers: an export renames
+/// the words of a byte string, and the key with them.)
+const ENTITLEMENT_TEST_SEED: [u8; 32] = [
+    112, 114, 101, 99, 111, 103, 45, 101, 110, 116, 105, 116, 108, 101, 109, 101, 110, 116, 45,
+    116, 101, 115, 116, 45, 107, 101, 121, 45, 111, 110, 108, 121,
+];
 
+/// Writes the entitlement file the nodes read, signed with the tests' key: `expires_s`
+/// seconds from now (below zero: ago). Its bytes as the vendor's tool writes them (leader0-tenancy's
+/// `entitlement::Policy::sign`: magic, format 1, the expiry, the nodes, the tenants, the
+/// customer's name, then the signature of all of it).
+fn write_entitlement(w: &Mesh, tenants: u32, nodes: u32, expires_s: i64) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let expires_ms = (now.as_millis() as i64 + expires_s * 1000) as u64;
+    let customer = b"acme corp";
+    let mut b = b"PENT".to_vec();
+    b.push(1);
+    b.extend_from_slice(&expires_ms.to_le_bytes());
+    b.extend_from_slice(&nodes.to_le_bytes());
+    b.extend_from_slice(&tenants.to_le_bytes());
+    b.push(customer.len() as u8);
+    b.extend_from_slice(customer);
+    let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&ENTITLEMENT_TEST_SEED).unwrap();
+    b.extend_from_slice(key.sign(&b).as_ref());
+    std::fs::write(w.root().join("entitlement"), b).unwrap();
+}
+
+#[given(
+    regex = r"^the nodes go by an entitlement for (\d+) tenants and (\d+) nodes that (?:expires in (\d+) seconds|expired (\d+) seconds ago)$"
+)]
+async fn entitlement(w: &mut Mesh, tenants: u32, nodes: u32, left: String, ago: String) {
+    let s = left
+        .parse::<i64>()
+        .unwrap_or_else(|_| -ago.parse::<i64>().unwrap());
+    write_entitlement(w, tenants, nodes, s);
+    go_by_entitlement(w).await;
+}
 
 /// Names the entitlement file in every node's config and restarts them on it.
 #[given(regex = r"^the nodes go by the vendor's entitlement$")]
@@ -9130,9 +9176,63 @@ async fn go_by_entitlement(w: &mut Mesh) {
     }
 }
 
+/// The vendor signs a file as a vendor does, with `leader0-node entitlement sign` and its PEM
+/// key: the tests' key as openssl writes it, which a build for tests trusts.
+fn vendor_signs(w: &Mesh, tenants: u32, nodes: u32, expires_s: i64) -> std::process::Output {
+    // PKCS#8 v1, as `openssl genpkey -algorithm ed25519` writes it (entitlement::props)
+    let v1 = [
+        0x30, 0x2e, 2, 1, 0, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 4, 0x22, 4, 0x20,
+    ];
+    let der = [&v1[..], &ENTITLEMENT_TEST_SEED].concat();
+    let key = w.root().join("vendor-key");
+    let pem = rcgen::KeyPair::try_from(der.as_slice())
+        .unwrap()
+        .serialize_pem();
+    std::fs::write(&key, pem).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let expires = now.as_millis() as i64 + expires_s * 1000;
+    Command::new(node_bin())
+        .args(["entitlement", "sign", "--customer", "acme corp", "--key"])
+        .arg(&key)
+        .args(["--expires", &expires.to_string()])
+        .args(["--max-nodes", &nodes.to_string()])
+        .args(["--max-tenants", &tenants.to_string(), "--out"])
+        .arg(w.root().join("entitlement"))
+        .output()
+        .unwrap()
+}
 
+#[given(
+    regex = r"^the vendor signs an entitlement for (\d+) tenants and (\d+) nodes that expires in (\d+) seconds with its key$"
+)]
+async fn vendor_signs_ok(w: &mut Mesh, tenants: u32, nodes: u32, secs: i64) {
+    let out = vendor_signs(w, tenants, nodes, secs);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    // the key it says it signed with is the one the vendor builds the nodes to trust
+    assert!(said.contains("LEADER0_ENTITLEMENT_KEY=58cadbe9"), "{said}");
+}
 
+#[then(
+    regex = r#"^the vendor signing an entitlement that expired (\d+) seconds ago is refused, told "([^"]+)"$"#
+)]
+async fn vendor_signs_refused(w: &mut Mesh, ago: i64, why: String) {
+    let before = std::fs::read(w.root().join("entitlement")).ok();
+    let out = vendor_signs(w, 2, 3, -ago);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains(&why), "{said}");
+    // and the file it would have written is left as it was
+    assert_eq!(std::fs::read(w.root().join("entitlement")).ok(), before);
+}
 
+#[when(
+    regex = r"^the entitlement is replaced by one for (\d+) tenants and (\d+) nodes that expired (\d+) seconds ago$"
+)]
+async fn entitlement_expired(w: &mut Mesh, tenants: u32, nodes: u32, ago: i64) {
+    write_entitlement(w, tenants, nodes, -ago);
+}
 
 #[when(regex = r"^the entitlement file can no longer be read$")]
 async fn entitlement_gone(w: &mut Mesh) {

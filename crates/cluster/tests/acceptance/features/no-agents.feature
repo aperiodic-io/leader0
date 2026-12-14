@@ -1,6 +1,6 @@
 # Run against nodes built without the `agents` feature (ci.yml's shard of nodes without it): `@no_agents`
-# keeps them out of the shards, whose nodes have it. `@tenants`: the public exports leave them out
-# (scripts/core-strip.toml), with the tenants.
+# keeps them out of the shards, whose nodes have it. `@tenants`: the Enterprise edition's, which
+# ci.yml's acceptance-core does not run on a public export's Core node.
 @enterprise @no_agents
 Feature: A node built without agents refuses agent settings and requests, by name
   A node built without the `agents` feature (the design notes §4.3) has no

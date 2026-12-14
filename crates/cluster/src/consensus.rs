@@ -22,8 +22,6 @@
 //! other, and `open` taking the voters from the log.
 
 use crate::control::{Command, Edition, PlaneOf, StateOf, Tenancy};
-#[cfg(test)]
-use crate::control::{Plane, State};
 use anyhow::{Context, bail};
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -79,7 +77,7 @@ const SNAPSHOT_EVERY: u64 = if cfg!(test) { 8 } else { 1024 };
 /// message on the peers' connection.
 const SNAPSHOT_MS: u64 = 30_000;
 /// How long a proposal or a confirmation looks for a leader that answers.
-pub(crate) const PATIENCE: Duration = Duration::from_secs(5);
+pub const PATIENCE: Duration = Duration::from_secs(5);
 /// A node rejoining asks its peers again after this.
 const RETRY: Duration = Duration::from_millis(200);
 
@@ -1551,52 +1549,35 @@ impl<T: Tenancy> ConsensusOf<T> {
 
 /// The files: what is read back is what was written and synced, whatever happened to the end
 /// of the file, and damage is never read as data.
-/// The commands the log's tests commit, by edition: the Enterprise edition creates a tenant, a
-/// Core cluster is given a list of one node. Either is applied once and refused the second time,
-/// and `seen` says whether a state holds it. (`acme` is the first, `bolt` the second.)
+/// The commands the log's tests commit, of the test's edition (`control::test_edition`): a
+/// tenant created, applied once and refused the second time, and `seen` says whether a state
+/// holds it (`acme` is the first, `bolt` the second); and a list of one node.
 #[cfg(test)]
 mod probe {
     use super::*;
-
+    use crate::control::test_edition::Tenanted;
 
     pub fn command(name: &str) -> Command {
-        let from = ["acme", "bolt"].iter().position(|n| *n == name).unwrap() as u64;
-        list_of(from, name)
+        Command::CreateTenant { id: name.into() }
     }
 
-
-    fn list_of(from: u64, name: &str) -> Command {
-        Command::Replace {
-            from,
-            nodes: vec![crate::proto::Member {
-                id: 1,
-                domain: "d".into(),
-                addr: format!("tcp://{name}:7000"),
-            }],
-            rules: crate::proto::Rules {
-                scheme: 1,
-                target_copies: 3,
-                copies: Default::default(),
-            },
-        }
+    pub fn seen(state: &StateOf<Tenanted>, name: &str) -> bool {
+        state.tenants().iter().any(|(t, _)| t == name)
     }
 
-
-    pub fn seen(state: &crate::control::State, name: &str) -> bool {
-        let at = ["acme", "bolt"].iter().position(|n| *n == name).unwrap() as u64;
-        let addr = format!("tcp://{name}:7000");
-        state
-            .list()
-            .is_some_and(|l| l.version > at && l.nodes[0].addr == addr)
+    /// How many the state holds.
+    pub fn count(state: &StateOf<Tenanted>) -> usize {
+        state.tenants().len()
     }
-
-
 }
 
 #[cfg(test)]
 mod props {
     use super::*;
-    type Machine = super::Machine<Edition>;
+    use crate::control::test_edition::Tenanted;
+    type Machine = super::Machine<Tenanted>;
+
+    type State = StateOf<Tenanted>;
 
     /// Why: the library's core is a task of tokio's, so a panic in it fails no thread the
     /// panic hook could name, and left a node that answered reads with no control plane
@@ -2080,7 +2061,14 @@ mod props {
 #[cfg(test)]
 mod model {
     use super::*;
-    type Machine = super::Machine<Edition>;
+    use crate::control::KeyLease;
+    use crate::control::test_edition::Tenanted;
+    type Machine = super::Machine<Tenanted>;
+    type Consensus = ConsensusOf<Tenanted>;
+    type Plane = PlaneOf<Tenanted>;
+    type State = StateOf<Tenanted>;
+    use crate::control::{Class, LEASE_MS, NoTenants, Presented};
+    use crate::store::now_ms;
     use proptest::prelude::*;
     use std::collections::{HashMap, HashSet};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2291,6 +2279,13 @@ mod model {
         }
     }
 
+    /// The history tests' case count: 24, or the nightly run's `PROPTEST_CASES` up to 400.
+    fn history_cases() -> u32 {
+        let asked = std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|v| v.parse().ok());
+        asked.map_or(24, |n: u32| n.min(400))
+    }
 
     /// `id` stands for election now, and again until `won`: a test whose steps run within one
     /// proposal's `PATIENCE` does not wait on an election timer's random end (seconds of the
@@ -2366,6 +2361,70 @@ mod model {
         });
     }
 
+    /// Why: a snapshot of the control plane's state is committed to `state.redb` (an fsync),
+    /// and it was committed on a worker of the runtime, under the lock every reader of the
+    /// state takes (`Consensus::state`: the audit drain, `confirm`, the next apply). Under a
+    /// loaded disk a commit takes seconds (CI: 20 s), and the node stood that long. A snapshot
+    /// stalled on its disk holds a blocking thread and no reader. (The disk: a lock every
+    /// commit waits for, held until the runtime and a reader have gone on, or for 5 s.)
+    #[test]
+    fn a_snapshot_stalled_on_its_disk_holds_no_worker_and_no_reader() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let c = Cluster::start(1).await;
+            c.commit(1, &acme()[0]).await.unwrap(); // (a leader, and its first commits)
+            c.stop(1).await;
+            let disk = Arc::new(std::sync::Mutex::new(()));
+            let cfg = Config {
+                id: 1,
+                dir: c.dir.path().join("1"),
+                voters: vec![1],
+                hold_commit: Some(disk.clone()),
+                ..Default::default()
+            };
+            let wire = Arc::new(Link(1, c.net.clone()));
+            let node = Consensus::open(cfg, wire, c.planes[0].clone())
+                .await
+                .unwrap();
+            c.net.nodes.lock().insert(1, node.clone());
+            node.propose(acme()[1].clone()).await.unwrap().unwrap();
+            let (went_on, ran) = std::sync::mpsc::channel();
+            let (held, holding) = std::sync::mpsc::channel();
+            let stalled = std::thread::spawn(move || {
+                let _g = disk.lock().unwrap();
+                held.send(()).unwrap();
+                ran.recv_timeout(Duration::from_secs(5)).is_err()
+            });
+            holding.recv().unwrap();
+            let n = node.clone();
+            let snapshot = tokio::spawn(async move { n.raft.trigger().snapshot().await });
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            // a reader of the state, on a thread of its own, while the snapshot is held
+            let (read, reading) = std::sync::mpsc::channel();
+            let n = node.clone();
+            std::thread::spawn(move || read.send(probe::count(&n.state())).unwrap());
+            let tenants = reading.recv_timeout(Duration::from_secs(2));
+            let _ = went_on.send(());
+            assert!(
+                !stalled.join().unwrap(),
+                "the runtime stood while a snapshot waited on its disk"
+            );
+            assert_eq!(
+                tenants,
+                Ok(1),
+                "a reader of the state waited on the snapshot"
+            );
+            snapshot.await.unwrap().unwrap();
+            // (and a shutdown with no commit under way waits for none)
+            let t = crate::clock::now();
+            node.shutdown().await;
+            let took = crate::clock::elapsed(t);
+            assert!(took < Duration::from_secs(2), "{took:?}");
+        });
+    }
 
     /// Why: a proposal whose entry was discarded and never committed (it was on a deposed
     /// leader alone) is asked again, and that ask's answer is the command's: done, not an
@@ -2404,11 +2463,234 @@ mod model {
         });
     }
 
+    /// Why: a node without `agents` (the design notes §4.3) applies every command as
+    /// a node with it does, so planes never hold different states by build; but it cannot
+    /// serve an extents class. Once one is committed, its state machine stops, saying so, and
+    /// the node forgets its copy of the classes, rather than serve the tenant's streams as a
+    /// plain class's (trimmed mid-arena) from the copy it last confirmed.
+    #[test]
+    fn a_plane_without_agents_stops_once_an_extents_class_is_committed() {
+        paused(async {
+            let c = Cluster::start(1).await;
+            c.commit(1, &probe::command("acme")).await.unwrap();
+            // (a copy the node confirmed, which it serves the tenant's streams from)
+            assert!(c.confirmed(1).await.class("acme/s").is_some());
+            // (the node's storage fence: `LocalNode::fence`)
+            let fence = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            c.planes[0].fence_with(fence.clone());
+            let class = Class {
+                retention_ms: Some(60_000),
+                extents: true,
+                ..Default::default()
+            };
+            let set = Command::SetClass {
+                tenant: "acme".into(),
+                class,
+            };
+            let e = c.node(1).unwrap().propose(set).await.unwrap_err();
+            assert!(
+                format!("{e:#}").contains("extents is not in this build"),
+                "{e:#}"
+            );
+            let create = probe::command("bolt");
+            assert!(c.node(1).unwrap().propose(create).await.is_err(), "stopped");
+            // and the node serves no tenant from the copy it held: it has confirmed none
+            // (`class_unknown`: a tenant's streams wait), so it keeps no class's retention
+            let plane = &c.planes[0];
+            assert_eq!((plane.asked(), plane.state().class("acme/s")), (None, None));
+            // nor keeps or cuts the tenant's data: its storage is fenced as at a fatal error
+            // (no write, replicate or retention pass until it restarts, which `decode` refuses)
+            assert!(fence.load(std::sync::atomic::Ordering::Acquire));
+            c.stop(1).await;
+        });
+    }
 
+    /// Nodes of either edition on one net (`mixed_editions`): what `Link` hands a message to.
+    trait Receive: Send + Sync {
+        fn take(
+            self: Arc<Self>,
+            from: u64,
+            msg: Bytes,
+        ) -> BoxFuture<'static, anyhow::Result<Bytes>>;
+    }
 
+    impl<T: Tenancy> Receive for ConsensusOf<T> {
+        fn take(
+            self: Arc<Self>,
+            from: u64,
+            msg: Bytes,
+        ) -> BoxFuture<'static, anyhow::Result<Bytes>> {
+            Box::pin(async move { self.receive(from, msg).await })
+        }
+    }
 
+    #[derive(Default)]
+    struct MixedNet(Mutex<HashMap<u64, Arc<dyn Receive>>>);
+    struct MixedLink(u64, Arc<MixedNet>);
 
+    impl Wire for MixedLink {
+        fn send(
+            &self,
+            to: u64,
+            msg: Bytes,
+            _: Option<Duration>,
+        ) -> BoxFuture<'static, anyhow::Result<Bytes>> {
+            let (from, net) = (self.0, self.1.clone());
+            Box::pin(async move {
+                let node = net.0.lock().get(&to).cloned().context("stopped")?;
+                tokio::time::timeout(PATIENCE, node.take(from, msg)).await?
+            })
+        }
+    }
 
+    /// Why: a Core node (`NoTenants`) cannot serve a tenant's command, and an Enterprise
+    /// cluster may hold one beside it (an upgrade to Enterprise, a rollback). Against the
+    /// Editions model (crates/models/src/editions.rs), step for step: the Core node applies
+    /// the cluster's commands as its peers do; at a tenant's it stops before it applies it
+    /// (`halt`: its state stays the log's prefix, so a snapshot of it is one) and fences its
+    /// storage (`fence`), while its peers go on; started again it stops again, and started
+    /// empty it stops at the snapshot a leader sends, never reading it without the tenant
+    /// (`refuse`).
+    #[test]
+    fn a_core_node_stops_at_a_tenant_s_command_and_its_peers_go_on() {
+        paused(async {
+            let dir = tempfile::tempdir().unwrap();
+            let net = Arc::new(MixedNet::default());
+            let cfg = |id: u64| Config {
+                id,
+                dir: dir.path().join(id.to_string()),
+                voters: vec![1, 2, 3],
+                ..Default::default()
+            };
+            let link = |id| Arc::new(MixedLink(id, net.clone()));
+            let mut ent = vec![];
+            for id in [1, 2] {
+                let node = Consensus::open(cfg(id), link(id), Arc::default())
+                    .await
+                    .unwrap();
+                net.0.lock().insert(id, node.clone());
+                ent.push(node);
+            }
+            let open_core = || async {
+                let (plane, fence) = (Arc::new(PlaneOf::<NoTenants>::default()), Arc::default());
+                plane.fence_with(Arc::clone(&fence));
+                let node = ConsensusOf::open(cfg(3), link(3), plane.clone())
+                    .await
+                    .unwrap();
+                net.0.lock().insert(3, node.clone());
+                (node, plane, fence)
+            };
+            let (core, plane, fence) = open_core().await;
+            let fenced = |f: &Arc<std::sync::atomic::AtomicBool>| f.load(Ordering::Acquire);
+            let commit = |c: Command| {
+                let ent = ent.clone();
+                async move {
+                    for _ in 0..30 {
+                        for n in &ent {
+                            if let Ok(answer) = n.propose(c.clone()).await {
+                                return answer;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    panic!("no leader took {c:?}");
+                }
+            };
+            let replace = |from| Command::Replace {
+                from,
+                nodes: vec![crate::proto::Member {
+                    id: 1,
+                    domain: "d".into(),
+                    addr: "tcp://n1:7000".into(),
+                }],
+                rules: crate::proto::Rules {
+                    scheme: 1,
+                    target_copies: 3,
+                    copies: Default::default(),
+                },
+            };
+            // (formed: every node has confirmed its copy)
+            for n in [&ent[0], &ent[1]] {
+                while n.confirm().await.is_err() {}
+            }
+            while core.confirm().await.is_err() {}
+            // the cluster's own command: every edition applies it alike
+            commit(replace(0)).await.unwrap();
+            // (each has applied what was committed when it asks: `confirm`)
+            while core.confirm().await.is_err() {}
+            while ent[0].confirm().await.is_err() {}
+            assert_eq!(core.state().list(), ent[0].state().list());
+            assert_eq!(core.state().encode(), ent[0].state().encode());
+            assert!(!fenced(&fence));
+            // a tenant's: the Core node stops before it, its peers go on (its answer may be
+            // lost, and the command sent again refused as done, if the Core node led)
+            let created = commit(probe::command("acme")).await;
+            assert!(created.is_ok() || created == Err("the tenant exists".into()));
+            for _ in 0..50 {
+                if fenced(&fence) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(fenced(&fence), "the Core node fenced its storage");
+            assert_eq!(plane.asked(), None, "and forgot its copy");
+            let prefix = core.state();
+            assert_eq!(prefix.list().map(|l| l.version), Some(1));
+            assert_eq!(
+                StateOf::<NoTenants>::decode(&prefix.encode()).as_ref(),
+                Some(&*prefix)
+            );
+            assert!(core.propose(replace(1)).await.is_err(), "its part stopped");
+            commit(probe::command("bolt")).await.unwrap();
+            while ent[0].confirm().await.is_err() {}
+            assert_eq!(ent[0].state().tenants().len(), 2);
+            core.shutdown().await;
+            net.0.lock().remove(&3);
+            // started again on its directory: it replays the entry and stops again
+            let (core, _, fence) = open_core().await;
+            for _ in 0..50 {
+                if fenced(&fence) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(fenced(&fence), "stopped again");
+            core.shutdown().await;
+            net.0.lock().remove(&3);
+            // started empty, past a snapshot of the tenants: it stops at the snapshot
+            for from in 1..=SNAPSHOT_EVERY * 2 {
+                commit(replace(from)).await.unwrap();
+            }
+            // (the leaders' logs begin past the tenant's entry: what the node is sent is a
+            // snapshot that holds it)
+            for n in &ent {
+                let snapshot = n.applied.lock().snapshot.as_ref().map(|s| s.0.last_log_id);
+                assert!(
+                    snapshot.flatten().is_some_and(|l| l.index > SNAPSHOT_EVERY),
+                    "{snapshot:?}"
+                );
+            }
+            std::fs::remove_dir_all(dir.path().join("3")).unwrap();
+            let (core, plane, fence) = open_core().await;
+            for _ in 0..100 {
+                if fenced(&fence) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(fenced(&fence), "stopped at the snapshot");
+            assert_eq!(plane.asked(), None);
+            assert!(
+                core.state()
+                    .list()
+                    .is_none_or(|l| l.version < 2 * SNAPSHOT_EVERY)
+            );
+            core.shutdown().await;
+            for n in ent {
+                n.shutdown().await;
+            }
+        });
+    }
 
     /// Why: a node whose directory was emptied takes a first start only if every other node
     /// answers its probe that it never heard from a leader (`told`, WipedVoter). A node
@@ -2496,6 +2778,90 @@ mod model {
         });
     }
 
+    /// Why: a proposal whose entry the library discards (`LogEntryDiscarded`: another leader's
+    /// log took its place here) may be committed yet, through a node that holds it. Read as
+    /// "not the leader, nothing done", it was proposed again, and the node answered the second
+    /// time's refusal, "the tenant exists", for a create its own first time did. It is asked
+    /// again still, but its refusal is an outcome unknown, and said so (spec/README.md,
+    /// Propose: `MC_propose_reask`).
+    #[test]
+    fn an_entry_discarded_and_committed_elsewhere_is_no_refusal() {
+        paused(async {
+            let c = Cluster::start(5).await;
+            let leads = |id: u64| c.node(id).is_some_and(|n| n.leader() == Some(id));
+            let link = |a: u64, b: u64| c.net.cut.lock().remove(&(a.min(b), a.max(b)));
+            let until = async |what: &str, ok: &dyn Fn() -> bool| {
+                for _ in 0..10_000 {
+                    if ok() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                panic!("{what}");
+            };
+            until("a leader", &|| (1..=5).any(leads)).await;
+            let l = (1..=5).find(|&id| leads(id)).unwrap();
+            let f: Vec<u64> = (1..=5).filter(|&id| id != l).collect();
+            for a in 1..=5 {
+                for b in a + 1..=5 {
+                    c.cut(a, b);
+                }
+            }
+            // the leader's entry reaches f[0] alone: on two nodes of five, not committed
+            link(l, f[0]);
+            let asked = c.node(l).unwrap();
+            let create = probe::command("acme");
+            let answer = tokio::spawn(async move { asked.propose(create).await });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            c.cut(l, f[0]);
+            // one of the three others is elected (`w`) and cut off from the two that voted for
+            // it before its entry at that index reaches them (the messages are slow): it is on
+            // `w` alone
+            let three = [f[1], f[2], f[3]];
+            c.net.delay_ms.store(30, Ordering::Relaxed);
+            let pairs = [(f[1], f[2]), (f[1], f[3]), (f[2], f[3])];
+            for (a, b) in pairs {
+                link(a, b);
+            }
+            elect(&c, f[1], || three.iter().any(|&id| leads(id))).await;
+            let w = three.into_iter().find(|&id| leads(id)).unwrap();
+            let v: Vec<u64> = three.into_iter().filter(|&id| id != w).collect();
+            for (a, b) in pairs {
+                c.cut(a, b);
+            }
+            // (and stopped, so that they stand in no election until f[0]'s below)
+            for &id in &v {
+                c.stop(id).await;
+            }
+            c.net.delay_ms.store(0, Ordering::Relaxed);
+            // past its lease, `w` takes no proposal; its entry replaces the old leader's, which
+            // is discarded there, and the old leader asks `w`: refused, before an append
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            link(w, l);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            // f[0], which holds the entry, is elected by the two (none else can be: their logs
+            // are behind its) and commits it; the old leader, which asked `w` until then, asks
+            // f[0]
+            for b in [v[0], v[1], l] {
+                link(f[0], b);
+            }
+            for &id in &v {
+                c.open(id).await;
+            }
+            elect(&c, f[0], || leads(f[0])).await;
+            let answer = answer.await.unwrap();
+            // (before: Ok(Err("the tenant exists")))
+            let unknown = answer.as_ref().err().map(|e| format!("{e:#}"));
+            let mine = |e: String| e.contains("discarded") && e.contains("the tenant exists");
+            assert!(unknown.is_some_and(mine), "{answer:?}");
+            c.mend().await;
+            let state = c.confirmed(f[0]).await;
+            assert!(probe::seen(&state, "acme"));
+            for id in 1..=5 {
+                c.stop(id).await;
+            }
+        });
+    }
 
     /// Why: the control plane's directory took no lock. A node dropped and opened again in one
     /// process while its old control plane was still stopping (it notices a quarter of a lease
@@ -2537,11 +2903,225 @@ mod model {
         });
     }
 
+    #[derive(Clone, Debug)]
+    enum Op {
+        Propose(u64, Command),
+        Cut(u64, u64),
+        Mend,
+        Stop(u64),
+        Start(u64),
+        Slow(u64),
+        /// The node's directory replaced by an empty one (one node at a time: WipedVoter's).
+        Wipe(u64),
+    }
 
+    fn command() -> impl Strategy<Value = Command> {
+        let tenant = || (0..3usize).prop_map(|i| ["acme", "bolt", "c-3"][i].to_string());
+        let key = || (0..2usize).prop_map(|i| ["k1", "k2"][i].to_string());
+        prop_oneof![
+            3 => tenant().prop_map(|id| Command::CreateTenant { id }),
+            1 => tenant().prop_map(|id| Command::DeleteTenant { id }),
+            4 => (tenant(), key(), any::<u8>(), any::<bool>()).prop_map(|(tenant, key, d, read)| {
+                Command::IssueKey { tenant, key, digest: [d; 32], read, write: !read, expires_ms: None }
+            }),
+            2 => (tenant(), key()).prop_map(|(tenant, key)| Command::RevokeKey { tenant, key }),
+            1 => (tenant(), prop::option::of(1u64..9)).prop_map(|(tenant, retention_ms)| {
+                Command::SetClass { tenant, class: Class { retention_ms, ..Default::default() } }
+            }),
+        ]
+    }
 
+    fn ops() -> impl Strategy<Value = Vec<Op>> {
+        let node = || 1u64..=5;
+        prop::collection::vec(
+            prop_oneof![
+                12 => (node(), command()).prop_map(|(via, c)| Op::Propose(via, c)),
+                2 => (node(), node()).prop_map(|(a, b)| Op::Cut(a, b)),
+                1 => Just(Op::Mend),
+                1 => node().prop_map(Op::Stop),
+                1 => node().prop_map(Op::Start),
+                1 => (0u64..60).prop_map(Op::Slow),
+                1 => node().prop_map(Op::Wipe),
+            ],
+            1..60,
+        )
+    }
 
+    /// One history on `n` nodes. Commands are proposed one at a time, so the order they are
+    /// answered in is the order they are committed in, and `reference` is the state that
+    /// order gives. A proposal with no answer may be committed or not: the cluster is mended
+    /// and the command proposed again until it is answered, after which it has been applied
+    /// once either way (a second application of any command here is refused or changes
+    /// nothing, and a proposal that got no answer is not on its way any more).
+    async fn history(n: u64, ops: Vec<Op>) {
+        let cluster = Cluster::start(n).await;
+        let mut reference = State::default();
+        let id = |seed: u64| (seed - 1) % n + 1;
+        for op in ops {
+            match op {
+                Op::Propose(via, c) => {
+                    let via = (0..n)
+                        .map(|i| id(via + i))
+                        .find(|&i| cluster.node(i).is_some());
+                    let answer = match via {
+                        Some(via) => cluster.node(via).unwrap().propose(c.clone()).await.ok(),
+                        None => None,
+                    };
+                    match answer {
+                        Some(answer) => {
+                            assert_eq!(answer, reference.apply(&c).map_err(String::from), "{c:?}")
+                        }
+                        None => {
+                            cluster.mend().await;
+                            let _ = cluster.commit(1, &c).await;
+                            let _ = reference.apply(&c);
+                        }
+                    }
+                }
+                Op::Cut(a, b) => cluster.cut(id(a), id(b)),
+                Op::Mend => cluster.mend().await,
+                Op::Stop(i) => cluster.stop(id(i)).await,
+                Op::Start(i) if cluster.node(id(i)).is_none() => cluster.open(id(i)).await,
+                Op::Start(_) => {}
+                Op::Slow(ms) => cluster.net.delay_ms.store(ms, Ordering::Relaxed),
+                Op::Wipe(i) => {
+                    // (once no other node rejoins: two directories lost at once may be all
+                    // the copies of an entry)
+                    let delay = cluster.net.delay_ms.load(Ordering::Relaxed);
+                    let cut = cluster.net.cut.lock().clone();
+                    let stopped: Vec<u64> =
+                        (1..=n).filter(|&i| cluster.node(i).is_none()).collect();
+                    cluster.mend().await;
+                    cluster.settled().await;
+                    for s in stopped {
+                        cluster.stop(s).await;
+                    }
+                    *cluster.net.cut.lock() = cut;
+                    cluster.net.delay_ms.store(delay, Ordering::Relaxed);
+                    if cluster.node(id(i)).is_some() {
+                        cluster.wipe(id(i)).await;
+                    }
+                }
+            }
+        }
+        cluster.mend().await;
+        cluster.settled().await;
+        for id in 1..=n {
+            assert_eq!(*cluster.confirmed(id).await, reference, "node {id}");
+        }
+        for id in 1..=n {
+            cluster.stop(id).await;
+        }
+    }
 
+    proptest! {
+        // (each case is a cluster with real fsyncs: 24 on a PR; the nightly run's
+        // PROPTEST_CASES, at most 400, the count that once passed by hand)
+        #![proptest_config(ProptestConfig { cases: history_cases(), ..ProptestConfig::default() })]
 
+        /// Why: this log is where a key is revoked and a tenant deleted, and every node
+        /// answers from its own copy. Whatever is cut, slowed, stopped and started, a command
+        /// that was answered must be in every node's state for good, in the one order all of
+        /// them applied; one that was refused must have changed nothing anywhere; a node
+        /// back from its directory must hold what it held; and a node whose directory was
+        /// replaced by an empty one must come back with all of it, as a voter.
+        #[test]
+        fn three_nodes_agree_with_what_was_answered(ops in ops()) {
+            paused(history(3, ops));
+        }
+
+        #[test]
+        fn five_nodes_agree_with_what_was_answered(ops in ops()) {
+            paused(history(5, ops));
+        }
+    }
+
+    /// Why: WipedVoter's counterexample (MC_wiped_voter) on the code, step by step. The entry
+    /// is on the leader and one node only (Append, Replicate, Commit); that node's directory
+    /// is replaced by an empty one (Wipe); the leader is out of reach. The two others must
+    /// not elect a leader that lacks the entry: the code before the learner rule did, the
+    /// wiped node voting for the one that never got it. Then (MC_wiped_learner: Demote,
+    /// Check, Promote, Ungate, with the leader stopped in the middle) it comes back as a
+    /// voter, and counts: with another node stopped, it and the third commit.
+    #[test]
+    fn a_wiped_node_helps_elect_no_leader_that_lacks_what_it_answered_for() {
+        paused(async {
+            let c = Cluster::start(3).await;
+            c.commit(1, &acme()[0]).await.unwrap();
+            let l = c.node(1).unwrap().leader().unwrap();
+            let [w, b] = [1, 2, 3]
+                .map(|i| i)
+                .into_iter()
+                .filter(|&i| i != l)
+                .collect::<Vec<_>>()[..]
+            else {
+                unreachable!()
+            };
+            let mut both = State::default();
+            acme().iter().for_each(|cmd| both.apply(cmd).unwrap());
+            // Append, Replicate(w), Commit: on the leader and w, not b
+            c.cut(l, b);
+            c.commit(l, &acme()[1]).await.unwrap();
+            // Wipe(w), and the leader out of reach
+            c.wipe(w).await;
+            c.cut(l, w);
+            // Elect(b, {b, w}) must not happen: whoever answers holds the key
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                for id in [w, b] {
+                    if c.node(id).unwrap().confirm().await.is_ok() {
+                        let state = c.planes[id as usize - 1].state();
+                        assert_eq!(*state, both, "node {id} answers without the entry");
+                    }
+                }
+            }
+            // Demote, then the leader stopped while w is a learner (every message slowed, so
+            // that it is one for a while), then Check, Promote and Ungate by whoever leads
+            use openraft::async_runtime::watch::WatchReceiver;
+            let learner_of = |id: u64| {
+                let node = c.node(id)?;
+                let m = node.raft.metrics().borrow_watched().clone();
+                let members = m.membership_config.membership();
+                let learner = members.non_write_voter_ids().any(|v| v == w);
+                (learner && m.current_leader == Some(id)).then_some(id)
+            };
+            c.net.delay_ms.store(40, Ordering::Relaxed);
+            c.net.cut.lock().clear();
+            let mut demoted_by = None;
+            for _ in 0..6000 {
+                demoted_by = [l, b].into_iter().find_map(learner_of);
+                if demoted_by.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let demoted_by = demoted_by.expect("no leader made the wiped node a learner");
+            assert_ne!(
+                *c.node(w).unwrap().gate.lock(),
+                Gate::Open,
+                "a learner that votes"
+            );
+            c.stop(demoted_by).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            c.mend().await;
+            c.settled().await;
+            for id in [1, 2, 3] {
+                let node = c.node(id).unwrap();
+                let m = node.raft.metrics().borrow_watched().clone();
+                let voters: BTreeSet<u64> = m.membership_config.membership().voter_ids().collect();
+                assert_eq!(voters, BTreeSet::from([1, 2, 3]), "node {id}'s voters");
+            }
+            // it counts, and votes: with the node that led first stopped, it and the third
+            // elect a leader and commit
+            c.stop(l).await;
+            let more = probe::command("bolt");
+            c.commit(w, &more).await.unwrap();
+            both.apply(&more).unwrap();
+            for id in [w, b] {
+                assert_eq!(*c.confirmed(id).await, both, "node {id}");
+            }
+        });
+    }
 
     /// Why: `MC_wiped_known_by_vote` on the code. The entry is on the leader and the wiped
     /// node only; the two others then stand for election (the leader restarted, cut off from
@@ -2849,6 +3429,66 @@ mod model {
         });
     }
 
+    /// Why: a late node of a first start is promoted however its first rejoin went. One
+    /// whose rejoin failed (its leader out of reach past `PATIENCE`) asks to be cleared again,
+    /// while it takes that leader's entries and commands keep coming: CI's second dump had a
+    /// node rejoining for good beside a leader all knew.
+    #[test]
+    fn a_late_node_whose_rejoin_failed_is_promoted_while_commands_keep_coming() {
+        paused(async {
+            let n = 3;
+            let planes = (0..n).map(|_| Arc::new(Plane::default())).collect();
+            let c = Arc::new(Cluster {
+                n,
+                net: Arc::default(),
+                dir: tempfile::tempdir().unwrap(),
+                planes,
+            });
+            *c.net.slow.lock() = Some((n, crate::clock::tokio_now() + Duration::from_millis(700)));
+            for id in 1..=n {
+                c.open(id).await;
+            }
+            let late = c.node(n).unwrap();
+            // cleared by a leader, then cut off from it past its patience
+            let leader = loop {
+                if let Gate::Floor {
+                    leader: Some(l), ..
+                } = *late.gate.lock()
+                {
+                    break l.leader_id().node_id;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            };
+            c.net.cut.lock().insert((leader.min(n), leader.max(n)));
+            c.net.delay_ms.store(3, Ordering::Relaxed);
+            let going = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let commands = tokio::spawn({
+                let (c, going) = (c.clone(), going.clone());
+                async move {
+                    let mut i = 0;
+                    while going.load(Ordering::Relaxed) {
+                        let id = format!("t{i}");
+                        let _ = c
+                            .node(leader)
+                            .unwrap()
+                            .propose(Command::CreateTenant { id })
+                            .await;
+                        i += 1;
+                    }
+                }
+            });
+            tokio::time::sleep(PATIENCE + Duration::from_secs(1)).await;
+            c.net.cut.lock().clear();
+            let t = crate::clock::tokio_now();
+            while late.rejoining() && crate::clock::tokio_now() - t < Duration::from_secs(60) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            going.store(false, Ordering::Relaxed);
+            let _ = commands.await;
+            let said: Vec<String> = (1..=n).map(|i| c.node(i).unwrap().diagnosis()).collect();
+            assert!(!late.rejoining(), "never promoted: {said:#?}");
+        });
+    }
 
     /// Why: a follower that held the log is wiped and starts on nothing, with no fault
     /// beside it. The leader's replication to it went further than its log does now: cleared
@@ -2905,10 +3545,72 @@ mod model {
 
     /// Two commands to begin with: a tenant and its key, or in Core two lists of a node.
     fn acme() -> [Command; 2] {
-        let second = probe::command("bolt");
+        let second = Command::IssueKey {
+            tenant: "acme".into(),
+            key: "k1".into(),
+            digest: [6; 32],
+            read: true,
+            write: true,
+            expires_ms: None,
+        };
         [probe::command("acme"), second]
     }
 
+    /// Why: a node that missed more than the log still holds must get the state itself, and
+    /// a cluster stopped whole must come back from its snapshots and logs with everything
+    /// that was answered. This is also what keeps the log's file from growing for ever.
+    #[test]
+    fn a_node_far_behind_gets_a_snapshot_and_a_restart_recovers_it() {
+        paused(async {
+            let cluster = Cluster::start(3).await;
+            let mut reference = State::default();
+            cluster.stop(3).await;
+            let class = |n: u64| Class {
+                retention_ms: Some(n),
+                ..Default::default()
+            };
+            let busy = (0..40).map(|n| Command::SetClass {
+                tenant: "acme".into(),
+                class: class(n),
+            });
+            for c in acme().into_iter().chain(busy) {
+                assert_eq!(
+                    cluster.commit(1, &c).await,
+                    reference.apply(&c).map_err(String::from)
+                );
+            }
+            // (the purge waits for the replication to the node stopped to let the log go)
+            let purged = cluster.node(1).unwrap().raft.wait(Some(PATIENCE));
+            let purged = purged.metrics(|m| m.purged.is_some(), "a purge").await;
+            purged.expect("nothing was purged after 42 entries");
+            cluster.open(3).await;
+            assert_eq!(*cluster.confirmed(3).await, reference);
+            assert!(
+                cluster.node(3).unwrap().applied.lock().snapshot.is_some(),
+                "node 3 caught up without a snapshot"
+            );
+            for id in 1..=3 {
+                cluster.stop(id).await;
+            }
+            cluster.mend().await;
+            let refused = cluster.commit(2, &acme()[0]).await;
+            assert_eq!(
+                refused,
+                Err("the tenant exists".to_string()),
+                "the tenant was lost in the restart"
+            );
+            for id in 1..=3 {
+                assert_eq!(*cluster.confirmed(id).await, reference, "node {id}");
+            }
+            // a node that was stopped answers nothing, and says so
+            let stopped = cluster.node(1).unwrap();
+            cluster.stop(1).await;
+            assert!(stopped.propose(acme()[0].clone()).await.is_err());
+            assert!(stopped.confirm().await.is_err());
+            // (nor does it name the leader it knew: its part in the log is over)
+            assert_eq!(stopped.leader(), None);
+        });
+    }
 
     /// Why: a node that missed more than the log holds can only catch up by the state
     /// itself, sent in one message. The largest state there can be must fit that message,
@@ -3256,6 +3958,119 @@ mod model {
         });
     }
 
+    /// A node cut off cannot learn of the revocation, so it must stop taking keys by itself,
+    /// a lease after it last asked; a leader that was deposed without knowing must not be
+    /// able to tell anyone, itself included, that its copy is current.
+    #[test]
+    fn a_node_cut_off_stops_taking_keys_and_a_deposed_leader_cannot_confirm() {
+        paused(async {
+            let cluster = Cluster::start(3).await;
+            for c in acme() {
+                assert_eq!(cluster.commit(2, &c).await, Ok(()));
+            }
+            let key = Presented::parse("pk_acme_k1_s", |_| [6; 32]).unwrap();
+            let leader = cluster.node(1).unwrap().leader().unwrap();
+            let lone = if leader == 3 { 2 } else { 3 };
+            let (node, plane) = (
+                cluster.node(lone).unwrap(),
+                &cluster.planes[lone as usize - 1],
+            );
+            assert!(
+                plane.scope(&key, 0).is_none(),
+                "a key was taken on a copy never confirmed"
+            );
+            let (lease, ms) = (Duration::from_millis(LEASE_MS), Duration::from_millis(1));
+            // the leader's answer is 3 s on its way: it says what was committed when it was
+            // given, so the lease runs from the question, not from the answer or its
+            // application (the KeyLease model, FromAsk; MC_lease_from_apply is the other)
+            *cluster.net.late.lock() = (lone, 3_000);
+            let asked = crate::clock::tokio_now();
+            node.confirm().await.unwrap();
+            let applied = crate::clock::tokio_now();
+            *cluster.net.late.lock() = (0, 0);
+            assert!(
+                applied - asked >= Duration::from_secs(3),
+                "the answer was not late"
+            );
+            assert!(plane.scope_at(&key, asked + lease - ms, 0).is_some());
+            assert!(
+                plane.scope_at(&key, asked + lease, 0).is_none(),
+                "the lease was counted from the answer, not from the question"
+            );
+            // cut off: it cannot confirm, and its lease ends where it would have anyway
+            (1..=3)
+                .filter(|&other| other != lone)
+                .for_each(|other| cluster.cut(lone, other));
+            assert!(node.confirm().await.is_err());
+            assert!(plane.scope_at(&key, asked + lease - ms, 0).is_some());
+            assert!(
+                plane.scope_at(&key, asked + lease, 0).is_none(),
+                "the lease outlived the question"
+            );
+            // the others revoke the key; it is taken nowhere once the cut node asks again
+            let revoke = Command::RevokeKey {
+                tenant: "acme".into(),
+                key: "k1".into(),
+            };
+            assert_eq!(cluster.commit(leader, &revoke).await, Ok(()));
+            assert!(node.confirm().await.is_err());
+            cluster.mend().await;
+            cluster.confirmed(lone).await;
+            assert!(
+                plane.scope(&key, now_ms()).is_none(),
+                "a revoked key was taken after a confirmation"
+            );
+            // the leader alone: the others elect one of them, and the old one can confirm
+            // nothing, though it may still think it leads
+            let leader = cluster.node(lone).unwrap().leader().unwrap();
+            let old = cluster.node(leader).unwrap();
+            let others: Vec<u64> = (1..=3).filter(|&other| other != leader).collect();
+            // (the term a node leads in: the leader's alone, the one its audit drain counts)
+            let led = |id: u64| cluster.node(id).unwrap().led_term();
+            let term = led(leader).expect("the leader leads a term");
+            assert!(others.iter().all(|&o| led(o).is_none()), "a follower leads");
+            others.iter().for_each(|&other| cluster.cut(leader, other));
+            let new = cluster.node(others[0]).unwrap();
+            while new.leader().is_none_or(|l| l == leader) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let next = new.leader().unwrap();
+            assert!(led(next) > Some(term), "the new leader leads a later term");
+            let follower = others.iter().find(|&&o| o != next).unwrap();
+            assert_eq!(led(*follower), None, "a follower leads");
+            let second = Command::IssueKey {
+                tenant: "acme".into(),
+                key: "k2".into(),
+                digest: [6; 32],
+                read: true,
+                write: true,
+                expires_ms: None,
+            };
+            assert_eq!(
+                cluster.commit(others[1], &second).await,
+                Ok(()),
+                "another key, issued"
+            );
+            assert!(
+                old.confirm().await.is_err(),
+                "a deposed leader confirmed its copy"
+            );
+            assert!(old.propose(revoke.clone()).await.is_err());
+            let stale = cluster.planes[leader as usize - 1].state();
+            assert!(
+                stale.scope("acme", "k2", &[6; 32], 0).is_none(),
+                "it took what it could not have learnt"
+            );
+            cluster.mend().await;
+            assert!(
+                cluster
+                    .confirmed(leader)
+                    .await
+                    .scope("acme", "k2", &[6; 32], 0)
+                    .is_some()
+            );
+        });
+    }
 
     proptest! {
         #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
@@ -3300,5 +4115,6 @@ mod model {
                 .await
                 .unwrap()
         });
+        assert_eq!(acme()[0].to_string(), r#"CreateTenant { id: "acme" }"#);
     }
 }

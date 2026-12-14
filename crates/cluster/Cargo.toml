@@ -1,10 +1,7 @@
 [package]
 name = "leader0-cluster"
-description = "The clustered node: replication, repair, placement, moves, the control plane and the archive's owner and takeover; with `tenants`, the Enterprise edition's tenants (Linux only)"
+description = "The clustered node: replication, repair, placement, moves, the control plane and the archive's owner and takeover, generic over an edition's tenancy (`control::Tenancy`; Core's none, the Enterprise edition's leader0-tenancy) (Linux only)"
 edition.workspace = true
-# Apache-2.0, but the files of the `tenants` feature (tenants.rs, entitlement.rs, archive/tenants.rs)
-# carry their own licence in their headers (the design notes). A public export leaves them out
-# (scripts/core-strip.toml) and fails if one of their headers is left.
 license.workspace = true
 # (never published to a registry: its exports are source, the design notes)
 publish = false
@@ -31,6 +28,9 @@ mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
 # acceptance suite and the simulation (a dev-dependency below) and the harness. Never in a build
 # that ships.
 history = []
+# The test hooks the Enterprise edition's tests (leader0-tenancy's) use on a node: a plane's copy
+# forgotten or renewed, the archive's refresh aged. Never in a build that ships.
+test-util = ["leader0-node/test-util"]
 
 [dependencies]
 mimalloc = { version = "0.1", default-features = false, optional = true, features = ["no_thp"] }

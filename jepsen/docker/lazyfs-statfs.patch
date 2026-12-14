@@ -1,0 +1,33 @@
+diff --git a/lazyfs/include/lazyfs/lazyfs.hpp b/lazyfs/include/lazyfs/lazyfs.hpp
+index 8f37918..98b262f 100644
+--- a/lazyfs/include/lazyfs/lazyfs.hpp
++++ b/lazyfs/include/lazyfs/lazyfs.hpp
+@@ -267,6 +267,8 @@ class LazyFS : public Fusepp::Fuse<LazyFS> {
+ 
+     static int lfs_readlink (const char* path, char* buf, size_t size);
+ 
++    static int lfs_statfs (const char* path, struct statvfs* stbuf);
++
+     static int lfs_unlink (const char* path);
+ 
+     static int lfs_rename (const char* from, const char* to, unsigned int flags);
+diff --git a/lazyfs/src/lazyfs.cpp b/lazyfs/src/lazyfs.cpp
+index 5c3ace9..09ce0e9 100644
+--- a/lazyfs/src/lazyfs.cpp
++++ b/lazyfs/src/lazyfs.cpp
+@@ -1792,6 +1792,15 @@ int LazyFS::lfs_readlink (const char* path, char* buf, size_t size) {
+     return 0;
+ }
+ 
++int LazyFS::lfs_statfs (const char* path, struct statvfs* stbuf) {
++
++    int res = statvfs (path, stbuf);
++    if (res == -1)
++        return -errno;
++
++    return 0;
++}
++
+ int LazyFS::lfs_release (const char* path, struct fuse_file_info* fi) {
+ 
+     std::shared_lock<std::shared_mutex> lock (cache_command_lock);

@@ -17,10 +17,12 @@ Feature: A node refuses data of a newer format than it reads, before it writes a
     Then every acknowledged batch is readable from node 0
 
     # (a segment is of format 2 from an earlier change, each record with its batch's accept time, and of 3 from
-    # an earlier change, each record with its batch's 64-bit identity)
+    # an earlier change, each record with its batch's 64-bit identity; a MANIFEST of format 2 from an earlier change lists
+    # segments with holes between them, and one of format 1 still opens)
     Examples:
       | file          | newer | reads | said                                            |
-      | MANIFEST      | 2     | 1     | MANIFEST is format 2: this node reads format 1  |
+      | MANIFEST      | 3     | 2     | MANIFEST is format 3: this node reads format 2  |
+      | MANIFEST      | 3     | 1     | MANIFEST is format 3: this node reads format 2  |
       | first segment | 4     | 3     | segment 1 is format 4: this node reads format 3 |
 
   Scenario: A node refuses a batch of a newer format and stores nothing of it

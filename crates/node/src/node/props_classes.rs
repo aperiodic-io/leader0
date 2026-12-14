@@ -247,7 +247,6 @@ async fn a_node_fenced_while_its_drop_waits_on_the_wal_drops_no_segment() {
     assert_eq!(node.status().segments, before);
 }
 
-
 /// Why: without `agents` no extents class reaches retention (`open_with` and the control
 /// plane refuse one); were one to, its stream is kept whole, never trimmed as a plain
 /// stream's mid-arena.

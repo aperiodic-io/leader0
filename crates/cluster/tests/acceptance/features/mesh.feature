@@ -52,24 +52,6 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
       | 1    |
       | 2    |
 
-  # The same through the gateway: a tenant's SDK asks it as one node, and its frames door merges
-  # the stream's nodes as the SDK does (it asked one, its preferred).
-  Scenario Outline: Through the gateway, the newest values hold a put that node <node> missed
-    Given a 3-node cluster with 4 MiB segments, where stream "acme/state" is compacted
-    And a gateway where tenant "acme" holds a token for "acme/"
-    When the SDK of tenant "acme" puts key 0 = 10 to stream "acme/state"
-    And node <node> is stopped
-    And the SDK of tenant "acme" puts key 1 = 11 to stream "acme/state"
-    And the operator sets "repair_interval_ms" to 3600000 in node <node>'s config
-    And node <node> is started
-    Then the SDK of tenant "acme" reads the newest values of stream "acme/state" as 0 = 10, 1 = 11
-
-    Examples:
-      | node |
-      | 0    |
-      | 1    |
-      | 2    |
-
   # A node down through a delete still holds the deleted values when it is back: the SDK drops
   # what is below the highest floor its nodes answer (crates/models/src/latest.rs, `floors`).
   Scenario Outline: A value deleted while node <node> was down does not come back

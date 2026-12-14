@@ -596,7 +596,9 @@ mod props_nodes {
     fn forwarded(c: &Cluster) -> u64 {
         let of = |n: &Arc<Node>| {
             let m = n.local.metrics();
-            let line = m.lines().find(|l| l.starts_with("leader0_forwarded_total "));
+            let line = m
+                .lines()
+                .find(|l| l.starts_with("leader0_forwarded_total "));
             line.unwrap()
                 .rsplit(' ')
                 .next()

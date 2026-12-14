@@ -9,7 +9,7 @@
 # Model checker cache
 .models-pass/
 __pycache__/
-clients/python/libprecog_codec.*
+clients/python/libleader0_codec.*
 clients/typescript/codec.wasm
 clients/python/build/
 clients/python/*.egg-info/

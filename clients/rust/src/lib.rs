@@ -108,7 +108,6 @@ impl Error {
         let code = self.downcast_ref::<owned::OwnerAnswer>().map(|a| a.0);
         code == Some(proto::OwnerCode::Reclaim) || self.downcast_ref::<mesh::NotSent>().is_some()
     }
-
 }
 
 /// `Error::outcome_unknown`.
@@ -823,7 +822,6 @@ impl Client {
             .map_err(Error)
     }
 
-
     /// The names of the streams with `prefix` that hold something, in order. Not a snapshot:
     /// a stream created or deleted meanwhile may or may not be named.
     pub async fn streams(&self, prefix: &str) -> Result<Vec<String>> {
@@ -921,8 +919,6 @@ impl Client {
         }
         Err(last.expect("at least one node")).context("no node took the feed")
     }
-
-
 
     /// A compacted stream's newest value of every key, by key: merged from as many of the
     /// stream's nodes as meet every two that acknowledged a put (a consumer's `need`), each
@@ -1222,9 +1218,6 @@ impl Producer {
         self.chunked = on;
     }
 
-
-
-
     /// An extents producer (`set_extents`): none without `agents`.
     fn extents_on(&self) -> bool {
         false
@@ -1273,11 +1266,6 @@ impl Producer {
             false => self.push(time_us, key, payload.to_vec()),
         }
     }
-
-
-
-
-
 
     fn push(&mut self, time_us: u64, key: &[u8], payload: Vec<u8>) {
         self.bytes += 14 + key.len() + payload.len();
@@ -1649,7 +1637,6 @@ impl Producer {
         })
     }
 }
-
 
 /// A cursor this long is folded before a read (`Consumer::fold`); a shorter one costs no
 /// request.
@@ -2133,9 +2120,6 @@ impl Consumer {
         self.chunked = on.then(Default::default);
         self.resume = self.cursor.clone();
     }
-
-
-
 
     /// The next events (about `max_bytes` of batches), per writer in sequence order; empty when
     /// caught up. Fails over to the next node on an error. A consumer with a dedup window that
@@ -3127,7 +3111,6 @@ mod props {
         );
     }
 
-
     /// Why: an event a chunked reader cannot read (one without its chunk tag) is said, never
     /// passed over: `take_refused` hands it, once, to a reader that passes events on with its
     /// position (the HTTP door), which must say it rather than a position past it.
@@ -3177,8 +3160,6 @@ mod props {
             assert_eq!(c.cursor().get(&log), Some(&5));
         }
     }
-
-
 
     fn log(w: u8, epoch: u64) -> LogId {
         LogId {

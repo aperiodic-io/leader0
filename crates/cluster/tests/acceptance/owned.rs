@@ -188,8 +188,9 @@ async fn reader_reads_handoff(w: &mut Mesh, secs: u64, from: String, to: String,
             let last = got
                 .last_key_value()
                 .map(|(_, p)| leader0_client::owned::ControlEvent::parse(p));
-            if let Some(Some(leader0_client::owned::ControlEvent::Handoff { from, to: t, .. })) =
-                &last
+            if let Some(Some(leader0_client::owned::ControlEvent::Handoff {
+                from, to: t, ..
+            })) = &last
             {
                 assert_eq!((*from, t), (epoch, &to), "node {i}'s handoff");
                 break;
@@ -660,6 +661,3 @@ async fn killed_mid_takeover(w: &mut Mesh, node: usize, agent: String, stream: S
         w.owned.owners.insert(agent, o);
     }
 }
-
-
-

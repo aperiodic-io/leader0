@@ -350,9 +350,6 @@ type ControlParts = (
     Option<(u64, u64, String, String)>,
 );
 
-
-
-
 /// A coordinator's answer, or its refusal as an error: `Refused` for a node's refusal at a
 /// majority, `ForkRefused` for a fork's, `OwnerAnswer` for any other.
 fn refusal(r: OwnerResp) -> Result<OwnerResp> {

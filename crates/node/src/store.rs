@@ -35,12 +35,12 @@ use crate::proto::{
 use crate::smallmap::SmallMap;
 use crate::summary::{Checkpoint, Db, LogSum, StreamSum, encode_checkpoint};
 use anyhow::Context;
+use leader0_storage::record::Meta;
+use leader0_storage::{Lsn, Reader};
 #[cfg(all(test, shuttle))]
 use model_shuttle::sync::Mutex;
 #[cfg(not(all(test, shuttle)))]
 use parking_lot::Mutex;
-use leader0_storage::record::Meta;
-use leader0_storage::{Lsn, Reader};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};

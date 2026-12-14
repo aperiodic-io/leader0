@@ -3,7 +3,7 @@
 
 use super::*;
 
-impl Node {
+impl<T: Tenancy> NodeOf<T> {
     /// `fenced` false: a hand-off's copy, taken as repair takes one (the
     /// CursorBound model, Repair). `from`: the peer that sent it and its incarnation.
     /// `accept`: when its origin accepted it, which it is logged with (None: a peer of a
@@ -373,6 +373,28 @@ impl Node {
         peers[i].1.record(inc, id.first_seq, end);
     }
 
+    /// Drops the records of the logs whose streams left RAM (RepairSkip's `prune`): they grew
+    /// by one a log ever sent or taken (~0.5 GiB a node at 1M streams, and a third of its
+    /// appends' throughput: an earlier change). A dropped record only names its log again (`Hidden` holds);
+    /// a dormant stream is in no page meanwhile (a page judges what was logged since).
+    /// Limitation: a stream written again after it is named at each write (its record starts
+    /// mid-log), as with no skip; keep a covered-to mark if revived streams cost repair.
+    /// At most every `PRUNE_EVERY_MS`, and nothing to do while there are no more records than
+    /// streams in RAM (a count, not a walk).
+    pub(super) fn prune_acked(&self) {
+        let now = crate::store::now_ms();
+        let last = self.pruned_ms.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < PRUNE_EVERY_MS {
+            return;
+        }
+        self.pruned_ms.store(now, Ordering::Relaxed);
+        if self.acked.lock().len() <= self.local.store.hot_stats().hot as usize {
+            return;
+        }
+        let hot: HashSet<String> = self.local.store.streams_in_ram().into_iter().collect();
+        self.acked.lock().retain(|log, _| hot.contains(&log.stream));
+    }
+
     /// Whether `peer`, at its boot `asker`, acknowledged every sequence of the log below `end`
     /// from the first: an inventory for it leaves the log out of the page (RepairSkip.Hidden:
     /// not one it may lack). From the first, not from what retention left here: what this node
@@ -682,7 +704,7 @@ mod model_fanout {
         LocalExpired,
         LocalClosed,
         LocalErr,
-        Peer(usize, u8), // (its index, 0=confirm, 1=conflict, 2=other_ack, 3=err)
+        Peer(usize, u8), // (its index, 0=confirm, 1=conflict, 2=other_ack, 3=err, 4..=6=bad confirm)
     }
 
     /// The local write's step and one per peer (`peers` of them), in an arrival order.
@@ -695,7 +717,7 @@ mod model_fanout {
             Just(Step::LocalClosed),
             Just(Step::LocalErr),
         ];
-        (local, prop::collection::vec(0u8..4, peers))
+        (local, prop::collection::vec(0u8..7, peers))
             .prop_map(|(l, ps)| {
                 let peers = ps.into_iter().enumerate().map(|(i, k)| Step::Peer(i, k));
                 std::iter::once(l).chain(peers).collect::<Vec<_>>()
@@ -706,36 +728,60 @@ mod model_fanout {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(512))]
 
-        /// Why: one fan-out (`Fanout` + `domain_bits`) serves every append, of any number of
-        /// peers. It must produce the exact same `(Ack, held)` reply, early-return trigger,
-        /// `mine`, and `peer_conflict` flags as a `HashSet<&str>` reference model, which counts
-        /// failure domains by name, for every arrival order, domain layout, peer count and
-        /// copy count.
+        /// Why: one fan-out (`Fanout` + `domain_bits` + `joint_met`) serves every append, of
+        /// any number of peers up to the 32-node cap. It must produce the exact same
+        /// `(Ack, held)` reply, early-return trigger, `mine`, and `peer_conflict` flags as a
+        /// reference model that counts failure domains by name and nodes by id in sets, for
+        /// every arrival order, domain layout (duplicates included), peer count (0–31), copy
+        /// count and joint placement (Placement rule `joint_ack`). A peer's Ok that is not
+        /// exactly its own confirm of these bytes (another crc, another node's bit, more than
+        /// its bit) earns no copy.
         #[test]
         fn the_fanout_agrees_with_reference_model(
-            (seq, doms) in (0usize..=5).prop_flat_map(|n| (steps(n), prop::collection::vec(0u8..3, n + 1))),
-            copies in 1u8..=4,
-            my_id in 0u32..8,
+            (seq, doms, lists) in (0usize..=31).prop_flat_map(|n| (
+                steps(n),
+                prop::collection::vec(0u8..6, n + 1),
+                prop::collection::vec((prop::collection::vec(any::<bool>(), n + 1), 0u32..=3), 0..3),
+            )),
+            copies in 1u8..=8,
+            my_id in 0u32..32,
         ) {
-            let names = ["d0", "d1", "d2"];
+            let names = ["d0", "d1", "d2", "d3", "d4", "d5"];
             let domains: Vec<String> = doms.iter().map(|&d| names[d as usize].to_string()).collect();
             let me_d = domains[0].as_str();
-            let ids: Vec<u32> = (1..domains.len() as u32).map(|i| (my_id + i) % 8).collect();
+            // (this node's id first, then its peers', all distinct below 32)
+            let all: Vec<u32> = (0..domains.len() as u32).map(|i| (my_id + i) % 32).collect();
+            let ids = &all[1..];
+            // each list since this node settled: some of the fan-out's nodes and how many of
+            // them must confirm (`Node::joint`)
+            let ref_lists: Vec<(HashSet<u32>, usize)> = lists
+                .iter()
+                .map(|(on, need)| {
+                    let on: HashSet<u32> = all.iter().zip(on).filter(|p| *p.1).map(|p| *p.0).collect();
+                    let need = (*need as usize).min(on.len());
+                    (on, need)
+                })
+                .collect();
             let ident = 0x1234_5678_9abc_def0u64;
             let crc = ack_crc(ident);
 
-            // Reference model (a set of the domains' names)
+            // Reference model (sets of the domains' names and of the nodes' ids)
             let mut ref_domains: HashSet<&str> = HashSet::new();
-            let mut ref_nodes = 0u32;
+            let mut ref_nodes: HashSet<u32> = HashSet::new();
             let mut ref_mine = false;
             let mut ref_held = false;
             let mut ref_peer_conflict = false;
             let mut ref_reply: Option<(Ack, bool)> = None;
+            let ref_mask = |s: &HashSet<u32>| s.iter().fold(0u32, |m, &i| m | 1 << i);
 
             // System under test
             let bits = domain_bits(&domains);
             let b_me = bits[0];
             let mut sut = Fanout::new(my_id, copies, ident);
+            sut.joint = ref_lists
+                .iter()
+                .map(|(on, need)| (ref_mask(on), *need as u32))
+                .collect();
             let mut sut_reply: Option<(Ack, bool)> = None;
 
             for step in seq {
@@ -744,7 +790,7 @@ mod model_fanout {
                         ref_mine = true;
                         ref_held = false;
                         ref_domains.insert(me_d);
-                        ref_nodes |= 1 << my_id;
+                        ref_nodes.insert(my_id);
                         if let Some(r) = sut.on_local(Ok(Local::Stored), b_me) && sut_reply.is_none() {
                             sut_reply = Some(r);
                         }
@@ -753,7 +799,7 @@ mod model_fanout {
                         ref_mine = true;
                         ref_held = true;
                         ref_domains.insert(me_d);
-                        ref_nodes |= 1 << my_id;
+                        ref_nodes.insert(my_id);
                         if let Some(r) = sut.on_local(Ok(Local::Duplicate), b_me) && sut_reply.is_none() {
                             sut_reply = Some(r);
                         }
@@ -789,34 +835,44 @@ mod model_fanout {
                     }
                     Step::Peer(idx, kind) => {
                         let (pid, pdom, pbit) = (ids[idx], domains[idx + 1].as_str(), bits[idx + 1]);
+                        let other = (pid + 1) % 32;
+                        let ok = |crc, nodes| Ok(Ack { status: AckStatus::Ok, copies: 1, nodes, crc });
                         let res = match kind {
-                            0 => Ok(Ack { status: AckStatus::Ok, copies: 1, nodes: 1 << pid, crc }),
+                            0 => ok(crc, 1 << pid),
                             1 => Ok(Ack { status: AckStatus::Conflict, copies: 0, nodes: 0, crc }),
                             2 => Ok(Ack { status: AckStatus::Unknown, copies: 0, nodes: 0, crc }),
-                            _ => Err(anyhow!("timeout")),
+                            3 => Err(anyhow!("timeout")),
+                            4 => ok(crc ^ 1, 1 << pid),                // another batch's crc
+                            5 => ok(crc, 1 << other),                  // another node's confirm
+                            _ => ok(crc, (1 << pid) | (1 << other)),   // more than its own
                         };
-                        match &res {
-                            Ok(a) if a.confirms(ident, pid) => {
+                        // (only its own confirm of these bytes counts; a conflict is flagged)
+                        match kind {
+                            0 => {
                                 ref_domains.insert(pdom);
-                                ref_nodes |= 1 << pid;
+                                ref_nodes.insert(pid);
                             }
-                            Ok(a) => ref_peer_conflict |= a.status == AckStatus::Conflict,
-                            Err(_) => {}
+                            1 => ref_peer_conflict = true,
+                            _ => {}
                         }
                         if let Some(r) = sut.on_remote(pid, pbit, res) && sut_reply.is_none() {
                             sut_reply = Some(r);
                         }
                     }
                 }
+                let joint_ok = ref_lists
+                    .iter()
+                    .all(|(on, need)| on.intersection(&ref_nodes).count() >= *need);
                 if ref_domains.len() >= copies as usize
-                    && ref_nodes & (1 << my_id) != 0
+                    && ref_nodes.contains(&my_id)
+                    && joint_ok
                     && ref_reply.is_none()
                 {
                     ref_reply = Some((
                         Ack {
                             status: AckStatus::Ok,
                             copies: ref_domains.len() as u8,
-                            nodes: ref_nodes,
+                            nodes: ref_mask(&ref_nodes),
                             crc,
                         },
                         ref_held,
@@ -828,7 +884,7 @@ mod model_fanout {
                 Ack {
                     status: AckStatus::Unknown,
                     copies: ref_domains.len() as u8,
-                    nodes: ref_nodes,
+                    nodes: ref_mask(&ref_nodes),
                     crc,
                 },
                 false,
