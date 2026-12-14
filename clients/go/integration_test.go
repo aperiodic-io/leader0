@@ -7,6 +7,7 @@ package leader0
 // target/release/leader0-node (or $LEADER0_NODE); skipped without it.
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -844,5 +845,82 @@ func TestATailResumesFromItsPositionThroughAnotherNode(t *testing.T) {
 	take(tl, 5)
 	if want := "e0 e1 e2 e3 e4"; strings.Join(got, " ") != want {
 		t.Fatalf("got %v, want %s", got, want)
+	}
+}
+
+// The streams that hold something are listed by prefix; one deleted reads nothing, and its floor
+// is the epoch its delete answered (the Rust SDK's streams, delete and deleted_below).
+func TestStreamsAreListedAndADeletedOneReadsNothing(t *testing.T) {
+	c := startAny(t)
+	cl := connect(t, c)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, s := range []string{"ls.b", "ls.a", "other"} {
+		p := cl.Producer(s, "w")
+		p.Send(1, nil, []byte("x"))
+		if err := p.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if names, err := cl.Streams(ctx, "ls."); err != nil || strings.Join(names, ",") != "ls.a,ls.b" {
+		t.Fatalf("%v %v", names, err)
+	}
+	below, err := cl.Delete(ctx, "ls.a")
+	if err != nil || below == 0 {
+		t.Fatalf("%d %v", below, err)
+	}
+	if floor, err := cl.DeletedBelow(ctx, "ls.a"); err != nil || floor != below {
+		t.Fatalf("%d %v, deleted below %d", floor, err, below)
+	}
+	r, err := cl.Consumer(ctx, "ls.a", "g", Beginning())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := drain(t, ctx, r, 1<<20); len(got) != 0 {
+		t.Fatalf("a deleted stream read %d events", len(got))
+	}
+}
+
+// A token the nodes do not take is refused at once (the node closes the connection at the hello),
+// and nothing is stored; an event of 900 KiB is read back byte for byte.
+func TestATokenRefusedStoresNothingAndALargeEventReadsBack(t *testing.T) {
+	c := startAny(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	bad, err := Connect(c.addrs, "not-the-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bad.Close()
+	bad.AppendDeadline = 2 * time.Second
+	p := bad.Producer("auth.s", "w")
+	p.Send(1, nil, []byte("x"))
+	if err := p.Sync(ctx); err == nil {
+		t.Fatal("a refused token's append was acknowledged")
+	}
+	cl := connect(t, c)
+	r, err := cl.Consumer(ctx, "auth.s", "g", Beginning())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := drain(t, ctx, r, 1<<20); len(got) != 0 {
+		t.Fatalf("read %d events of a refused token's", len(got))
+	}
+	big := make([]byte, 900<<10)
+	for i := range big {
+		big[i] = byte(i*7 + i/251)
+	}
+	lp := cl.Producer("large.s", "w")
+	lp.Send(1, []byte("big-1"), big)
+	if err := lp.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r, err = cl.Consumer(ctx, "large.s", "g", Beginning())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := drain(t, ctx, r, 1<<20)
+	if len(got) != 1 || !bytes.Equal(got[0].Payload, big) {
+		t.Fatalf("%d events", len(got))
 	}
 }

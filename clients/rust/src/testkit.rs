@@ -21,7 +21,7 @@ use std::process::Command;
 use std::time::Duration;
 
 /// The node image the tests run by default: the leader0 commit this client's protocol is of.
-pub const IMAGE: &str = "ghcr.io/aperiodic-io/leader0:sha-8fd13b2657474e59a1c372aba5f7329e7d6412d7";
+pub const IMAGE: &str = "ghcr.io/aperiodic-io/leader0:sha-12936ea57ff582944380dc1134b20f3c375b0cd6";
 /// The token every node takes, unless [`Options::token`] says otherwise.
 pub const TOKEN: &str = "testkit";
 const RPC: u16 = 7000;

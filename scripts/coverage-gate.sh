@@ -47,3 +47,6 @@ gate 'crates/node/src/' leader0-node 83 "$@"
 # the trace codec and the SDKs' C ABI over it (clients/codec): at the mesh's level, where the tree
 # holds it (Leader0's export does not: no codec there)
 if [ -f clients/codec/Cargo.toml ]; then gate 'clients/codec/src/' leader0-codec 83 "$@"; fi
+# the Rust SDK (clients/rust): its lib, property and model tests reached 85.5% when the gate was
+# set (its testkit suites, against nodes in containers, add to it where they run)
+gate 'clients/rust/src/' leader0-client 85 "$@"

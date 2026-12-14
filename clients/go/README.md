@@ -36,6 +36,10 @@ Compacted streams work the same way: `p.Put(timeUs, key, value)` to write and
 `cl.Latest(ctx, stream)` to read the newest value of every key. `cl.Follow` is a live feed of
 any number of streams: each stream is fed from its preferred node, so subscribers spread over
 the nodes, and their feeds are merged (in order per stream, in no order across streams).
+`cl.Streams(ctx, prefix)` lists the streams that hold something; `cl.Delete(ctx, stream)` deletes
+one, sent to one node only (a delete applied twice would delete a writer that started in
+between): unanswered, it is `ErrOutcomeUnknown` unless the stream's floor rose, and
+`cl.DeletedBelow` tells later.
 
 ### Which read
 
