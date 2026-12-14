@@ -39,18 +39,6 @@ Feature: A node sent SIGTERM drains before it exits
     Then node 1 sent SIGTERM still runs 2 seconds later
     And node 1 sent SIGTERM again exits with status 0 within 1 second
 
-  Scenario: The node that leads the control plane is held in its drain, and a tenant's key is still taken on the others
-    A draining node's peers no longer reach it: it hands its leadership on, so the other
-    nodes go on confirming their copies, and no tenant's key is refused past the lease.
-    Given a 3-node cluster with 1 MiB segments, where the nodes keep the control plane
-    And every node's config gives a drain at most 30000 ms
-    When the operator creates tenant "acme" and issues it key "k1"
-    Then key "k1" appends 3 batches to stream "acme/session-1" and reads them from every node
-    When a writer appends 40 batches of 100000 bytes to stream "session-1" with 3 copies
-    And a client asks the node that leads the control plane for stream "session-1" 50 times, and reads none of the answers
-    Then the node that leads the control plane sent SIGTERM still runs 15 seconds later
-    And key "k1" appends a batch to stream "acme/session-2" through each other node, and reads it there
-
   Scenario: A node whose fsync fails while a client holds its drain exits 70 at the deadline
     A storage fault during the drain is the fault it is at any other time: the node exits
     70, and recovers at its next start. Here it is the deferred fsync of a write it cached.

@@ -1,0 +1,20 @@
+[package]
+name = "leader0-models"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish = false
+
+# Two features, each a set of modules, on here, which the public exports strip (brands/,
+# scripts/core-strip.toml)
+[features]
+default = []
+
+[dependencies]
+# the workspace's clock
+leader0-storage = { path = "../storage" }
+rustc-hash = "2"
+sha2 = "0.10"
+
+[lints]
+workspace = true

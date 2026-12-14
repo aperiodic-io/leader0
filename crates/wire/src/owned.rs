@@ -2,7 +2,6 @@
 //! events"; decision 7, forks), and a fork's refusals: the words an SDK and the node that runs
 //! the stream's owner (`leader0_node::owner`) share.
 
-
 /// A control event of an owned stream (the design notes, "Control events"): an event
 /// whose payload is `{"type": "checkpoint" | "handoff" | "fork", ..}`, which readers read as
 /// any other and SDKs type (`parse`).
@@ -57,12 +56,6 @@ impl ControlEvent {
         }
     }
 }
-
-
-
-
-
-
 
 #[cfg(test)]
 mod props {
@@ -128,6 +121,4 @@ mod props {
             );
         }
     }
-
-
 }

@@ -20,12 +20,3 @@ Feature: A cluster's export: each stream's archiver exports it, and another take
     And the node that exports stream "raw.trades.binance" is killed once the export table holds a file of it
     And the writer appends 60 more batches within 30 seconds
     Then within 60 seconds the export table holds the writer's 120 events of stream "raw.trades.binance", each once
-
-  Scenario: A deleted tenant's table is emptied, its files deleted from the export directory
-    Given a 3-node cluster with 1 MiB segments, where the nodes keep the control plane, archived every second to a directory
-    And every node exports class "acme/*" to the export table every 200 ms
-    When the operator creates tenant "acme" and issues it key "k1"
-    Then key "k1" appends 5 batches to stream "acme/session-1" and reads them from every node
-    When within 60 seconds the export table holds 5 events of stream "acme/session-1"
-    And the operator deletes tenant "acme"
-    Then within 60 seconds no Parquet file of stream "acme/session-1" is left in the export directory

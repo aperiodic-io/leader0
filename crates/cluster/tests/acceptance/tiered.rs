@@ -167,8 +167,6 @@ async fn served(w: &Mesh, i: usize, stream: &str) -> anyhow::Result<Vec<Bytes>> 
     }
 }
 
-
-
 #[then(
     regex = r#"^a delete of stream "([\w/-]+)" through node (\d+) is refused, to be tried again$"#
 )]

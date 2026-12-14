@@ -16,10 +16,10 @@
 use crate::metrics::Histogram;
 use crate::proto::{Batch, encode_log_key, encode_replacing_key};
 use anyhow::{Result, bail};
-#[cfg(not(all(test, shuttle)))]
-use parking_lot::{Mutex, MutexGuard};
 use leader0_storage::record::Meta;
 use leader0_storage::{Config, Lsn, Reader, Sealed};
+#[cfg(not(all(test, shuttle)))]
+use parking_lot::{Mutex, MutexGuard};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

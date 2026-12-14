@@ -28,16 +28,3 @@ Feature: A tenant lists its streams
     And node 0 is stopped
     And node 1 is stopped
     Then a list of the streams under "acme/" through node 2 names "acme/session-1" or is refused
-
-  # The session leaves RAM before its age limit (its segment sealed by the writer's batches),
-  # so a node lists it from its summary on disk, by the age the tenant's class gives it.
-  @list-expired
-  Scenario: A tenant's session past the age its class keeps is not listed, idle on disk
-    Given a 3-node cluster with 1 MiB segments, where idle streams leave RAM, where the nodes keep the control plane
-    When the operator creates tenant "acme" and issues it key "k1"
-    And the operator has tenant "acme" keep its streams 15 seconds
-    Then key "k1" appends 5 batches to stream "acme/session-1" and reads them from every node
-    And the operator's command lists streams "acme/session-1"
-    When a writer appends 1100 batches of 1000 bytes to stream "s" with 3 copies
-    And 17 seconds pass
-    Then the operator's command lists streams "s"

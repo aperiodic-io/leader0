@@ -51,18 +51,21 @@
 //! Every call to the store has a deadline (`ObjectStoreConfig::timeout_ms`), and none is made
 //! on the append path.
 
+use crate::control::Tenancy;
+#[cfg(test)]
 use crate::node::Node;
+use crate::node::NodeOf;
 use crate::obj::{self, Bucket};
 use crate::proto::{Batch, LogId};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
-use object_store::path::Path;
-use object_store::{ObjectMeta, ObjectStore, PutMode};
 use leader0_node::node::LocalNode;
 use leader0_node::tier::{
     Owner, Sync, Uploader, first_seen, live_permille, of_stream, owner_of, pack_of, reap_doomed,
 };
 use leader0_storage::Lsn;
+use object_store::path::Path;
+use object_store::{ObjectMeta, ObjectStore, PutMode};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -76,13 +79,15 @@ pub use leader0_node::archive::{
 use leader0_node::tier::CHUNK_BYTES;
 #[cfg(all(test, feature = "enterprise"))]
 pub(crate) use leader0_node::tier::Gate;
-#[cfg(test)]
-use leader0_node::tier::lost;
-pub use leader0_node::tier::{Destination, ObjectStoreConfig, Stats};
 use leader0_node::tier::MAX_OBJECT;
 pub(crate) use leader0_node::tier::Pack;
+#[cfg(any(test, feature = "test-util"))]
+use leader0_node::tier::gate;
+#[cfg(any(test, feature = "test-util"))]
+use leader0_node::tier::lost;
+pub use leader0_node::tier::{Destination, ObjectStoreConfig, Stats};
 #[cfg(test)]
-pub(crate) use leader0_node::tier::{Faults, MAX_PACK, gate};
+pub(crate) use leader0_node::tier::{Faults, MAX_PACK};
 use leader0_node::tier::{Packer, Packs, passed};
 
 /// The default destination's name.
@@ -122,42 +127,34 @@ pub(crate) trait Scopes {
 /// What a restore learned of the tenants from the archive (`Archive::tenants`): none in a
 /// cluster without them.
 #[derive(Debug, Default)]
-pub(crate) struct Homes {
+pub struct Homes {
     /// The tenants the archive holds a part of, and the destination each names.
-    pub(crate) named: BTreeMap<String, Option<String>>,
-    pub(crate) deleted: BTreeSet<String>,
+    pub named: BTreeMap<String, Option<String>>,
+    pub deleted: BTreeSet<String>,
 }
 
-/// A cluster without tenants (Core's) answers the archive none of them: every stream goes to
-/// the default destination, and nothing is put beside its packs (`tenants` is the Enterprise
-/// edition's answer).
-impl Scopes for Node {
+/// The node's copy of its edition's tenants: none in Core (`NoTenants`), where every stream
+/// goes to the default destination and nothing is put beside its packs.
+impl<T: Tenancy> Scopes for NodeOf<T> {
     fn routes(&self) -> (Vec<(String, String)>, Vec<String>) {
-        (vec![], vec![])
+        (self.plane.state().archives(), self.plane.state().deleted())
     }
-    fn is_deleted(&self, _: &str) -> bool {
-        false
+
+    fn is_deleted(&self, scope: &str) -> bool {
+        self.plane.state().is_deleted(scope)
     }
-    fn knows(&self, _: &str) -> bool {
-        false
+
+    fn knows(&self, scope: &str) -> bool {
+        let state = self.plane.state();
+        state.is_deleted(scope) || state.tenants().iter().any(|x| x.0 == scope)
     }
+
     fn has_copy(&self) -> bool {
-        false
+        T::has_copy(&self.plane)
     }
+
     fn parts(&self) -> Option<Vec<(String, Vec<u8>)>> {
-        None
-    }
-}
-
-impl Archive {
-    /// None: a cluster without tenants has deleted none.
-    pub async fn deleted(&self) -> Result<BTreeSet<String>> {
-        Ok(BTreeSet::new())
-    }
-
-    /// None known: a restore takes every scope as it is.
-    pub(crate) async fn homes(&self, _: Option<&str>, _: bool) -> Result<Homes> {
-        Ok(Homes::default())
+        T::parts(&self.plane)
     }
 }
 
@@ -377,7 +374,7 @@ impl Bucket for Dest {
 }
 
 /// The node's uploader: its `REMOTE` table, which the archive writes through.
-fn up(node: &Node) -> &Uploader {
+fn up<T: Tenancy>(node: &NodeOf<T>) -> &Uploader {
     let up = node.local.uploader.as_ref();
     up.expect("a node with an archive has its object store's uploader")
 }
@@ -391,7 +388,7 @@ impl Dest {
         // (a test's calls are never given up: an answer lost is a fault's (`Faults`), never
         // the clock's, and a hang is a test that does not end; CI an earlier change's runner froze for
         // minutes. The look's arithmetic keeps the configured deadline (`Packer::may_write`))
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         {
             packer.patient = true;
         }
@@ -416,7 +413,7 @@ impl Dest {
     }
 
     /// A tenant's part of the state, or under "" the cluster's (the deleted tenants' ids).
-    fn state_path(&self, tenant: &str) -> Path {
+    pub fn state_path(&self, tenant: &str) -> Path {
         match tenant {
             "" => self.packer.prefix.clone().join("_").join("control"),
             id => self.packer.prefix.clone().join(id).join("tenant"),
@@ -429,13 +426,13 @@ impl Dest {
     fn list_all(&self) -> tokio::task::JoinHandle<object_store::Result<Vec<ObjectMeta>>> {
         let packer = self.packer.clone();
         tokio::spawn(async move {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             if packer.faults.lock().sweep_down {
                 return Err(lost());
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             let held = packer.faults.lock().held.clone();
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             if let Some(held) = held {
                 held.notified().await;
             }
@@ -445,18 +442,28 @@ impl Dest {
 
     /// The object at `path`, whole; None: the store holds none. Nothing larger than a chunk
     /// is read into memory.
-    #[cfg_attr(not(test), allow(dead_code))] // (the tenants' restore reads their parts with it)
-    async fn get(&self, path: &Path) -> Result<Option<Bytes>> {
+    /// (The tenants' restore reads their parts with it.)
+    pub async fn get(&self, path: &Path) -> Result<Option<Bytes>> {
         Ok(self.get_at(path).await?.map(|got| got.1))
     }
 
     /// An object, and when it was put by the store's clock (ms).
-    #[cfg_attr(not(test), allow(dead_code))] // (the tenants' restore reads their parts with it)
-    async fn get_at(&self, path: &Path) -> Result<Option<(i64, Bytes)>> {
+    pub async fn get_at(&self, path: &Path) -> Result<Option<(i64, Bytes)>> {
         let got = self.get_object(path, MAX_OBJECT).await?;
         Ok(got.map(|(m, bytes)| (m.last_modified.timestamp_millis(), bytes)))
     }
 
+    /// The scopes the destination holds anything under (tenants' ids, and `_`), by one
+    /// listing of its top level.
+    pub async fn scopes(&self) -> Result<Vec<String>> {
+        let top = self
+            .packer
+            .store
+            .list_with_delimiter(Some(&self.packer.prefix));
+        let top = self.call("LIST", top).await?;
+        let name = |p: &Path| p.filename().map(String::from);
+        Ok(top.common_prefixes.iter().filter_map(name).collect())
+    }
 
     /// All the store holds under `dir` (the whole destination: the prefix), by what each
     /// object's name says it is.
@@ -477,7 +484,7 @@ impl Dest {
             let parts: Vec<String> = parts.map(|p| p.as_ref().to_string()).collect();
             let parts: Vec<&str> = parts.iter().map(|p| &**p).collect();
             let at = m.last_modified.timestamp_millis();
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             let at = at + self.packer.faults.lock().ahead.as_millis() as i64;
             match &parts[..] {
                 ["_", "nodes", node] if node.parse::<u32>().is_ok() => {
@@ -520,7 +527,12 @@ impl Dest {
     /// everything: a delete another node marked since reaches the gone node's packs within a
     /// pass (the deletion bound), not at the next look.
     // Limitation: a LIST and every pack's index of each such scope a pass, while a node is away
-    async fn refresh_stale(&self, node: &Node, me: u32, p: &mut Pass) -> Result<()> {
+    async fn refresh_stale<T: Tenancy>(
+        &self,
+        node: &NodeOf<T>,
+        me: u32,
+        p: &mut Pass,
+    ) -> Result<()> {
         // (Handover: a node that waits for the others' heartbeats compacts nothing)
         if p.fresh.first() != Some(&me) || !p.wait.is_empty() {
             return Ok(());
@@ -556,7 +568,7 @@ impl Dest {
     /// packs listed, those `PACK_NAMES` does not name read, and what they hold of those logs
     /// taken into `REMOTE` (`Uploader::take`), until it names all the node holds of each.
     // Limitation: a LIST of each such scope a pass, and a GET of each chunk the other node put
-    async fn refresh_tier(&self, node: &Node, p: &mut Pass) -> Result<()> {
+    async fn refresh_tier<T: Tenancy>(&self, node: &NodeOf<T>, p: &mut Pass) -> Result<()> {
         let db = node.local.store.db();
         let names: BTreeSet<String> = (db.pack_names().map_err(anyhow::Error::msg)?)
             .into_iter()
@@ -599,9 +611,9 @@ impl Dest {
     /// `ObjectStoreConfig::pack_live_percent` of its size, is put again with what it keeps, read
     /// back whole, `compact_confirms`), `REMOTE` moved (`Uploader::moved`), and the old packs
     /// removed once their grace is out (`reap_doomed`).
-    async fn compact_view(
+    async fn compact_view<T: Tenancy>(
         &self,
-        node: &Node,
+        node: &NodeOf<T>,
         me: u32,
         p: &mut Pass,
         view: &mut Packs,
@@ -624,7 +636,7 @@ impl Dest {
         let began = self.packer.now();
         let path = self.beat_path(node);
         (self.put_now(&path, node.to_string().into(), PutMode::Overwrite)).await?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         gate(&self.packer.faults, "beat").await;
         let dir = self.packer.prefix.clone().join("_").join("nodes");
         let beats = self.list(&dir).await?.beats;
@@ -637,7 +649,7 @@ impl Dest {
             .collect();
         // Lapse: this node's own heartbeat was stale meanwhile, and another went on
         let lapsed = (p.seen.get(&node)).is_some_and(|was| mine - was > takeover_ms);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         let lapsed = std::mem::take(&mut self.packer.faults.lock().away) || lapsed;
         // Yield: a node that was not fresh has put a heartbeat since: it may have been
         // the archiver of a stream of this node's in between, fresh now or not
@@ -684,7 +696,7 @@ impl Dest {
     /// Where `REMOTE`'s chunks of `log` end, the first and the last, as this destination's:
     /// rows naming another destination's packs (its tenant named this one since, and they
     /// are not its archive here) go first.
-    async fn ends(&self, node: &Node, log: &LogId) -> Result<Option<(u64, u64)>> {
+    async fn ends<T: Tenancy>(&self, node: &NodeOf<T>, log: &LogId) -> Result<Option<(u64, u64)>> {
         let db = node.local.store.db();
         let ends = db.remote_ends(log).map_err(anyhow::Error::msg)?;
         let dest = |pack: u32| -> Result<bool> {
@@ -719,9 +731,9 @@ impl Dest {
     // Limitation: reads back three windows of chunks whole at each archive epoch (a takeover, a
     // change of a tenant's destination); keys alone, in an index object of its own, if that
     // costs
-    async fn index(
+    async fn index<T: Tenancy>(
         &self,
-        node: &Node,
+        node: &NodeOf<T>,
         stream: &str,
         d: (Duration, usize),
         p: &Pass,
@@ -771,7 +783,12 @@ impl Dest {
     /// node's own logs, when which nodes are fresh has changed, or an hour has passed),
     /// then the control plane's state. Returns the logs of `work` that are done with, as
     /// archived or as another node's.
-    async fn pass(&self, node: &Node, takeover_ms: i64, work: &Noted) -> Result<Vec<LogId>> {
+    async fn pass<T: Tenancy>(
+        &self,
+        node: &NodeOf<T>,
+        takeover_ms: i64,
+        work: &Noted,
+    ) -> Result<Vec<LogId>> {
         let mut p = self.pass.lock().await;
         let p = &mut *p;
         let me = node.local.cfg.id;
@@ -830,7 +847,7 @@ impl Dest {
             .unwrap_or_default()
             .saturating_sub(self.packer.deadline * 2);
         // (a test's listing that is held outlives any room the look leaves)
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         let room = match self.packer.faults.lock().held.is_some() {
             true => Duration::ZERO,
             false => room,
@@ -957,7 +974,7 @@ impl Dest {
 
     /// Whether a pack this node compacts (`compacts`) holds a chunk of `log`, as `REMOTE`
     /// names it.
-    fn owns(&self, node: &Node, log: &LogId, p: &Pass) -> Result<bool> {
+    fn owns<T: Tenancy>(&self, node: &NodeOf<T>, log: &LogId, p: &Pass) -> Result<bool> {
         let db = node.local.store.db();
         for (_, r) in db.remote_rows(log).map_err(anyhow::Error::msg)? {
             let name = db.pack_name(r.pack).map_err(anyhow::Error::msg)?;
@@ -974,9 +991,9 @@ impl Dest {
     /// its record names elsewhere is noted stale; what the packs' indexes say is taken into
     /// `REMOTE` (Resume) for the logs this node archives here and the tier logs it holds; and
     /// the packs this node compacts are compacted on the whole view, which then goes.
-    async fn sweep(
+    async fn sweep<T: Tenancy>(
         &self,
-        node: &Node,
+        node: &NodeOf<T>,
         me: u32,
         mine: &impl Fn(&str) -> bool,
         todo: &mut BTreeSet<LogId>,
@@ -1063,7 +1080,7 @@ impl Dest {
     /// A tenant's parts here that its record names another destination for, once that
     /// destination holds this node's part of it (or the tenant is deleted): removed. Not
     /// before: while the new destination is away the old part is all the archive holds.
-    async fn remove_stale(&self, node: &Node, archive: &Archive) -> Result<()> {
+    async fn remove_stale<T: Tenancy>(&self, node: &NodeOf<T>, archive: &Archive) -> Result<()> {
         let (stale, until) = {
             let mut p = self.pass.lock().await;
             (std::mem::take(&mut p.stale), p.until)
@@ -1106,19 +1123,24 @@ impl Dest {
     }
 
     /// A test's hour gone by since this node last looked at everything.
-    #[cfg(all(test, feature = "enterprise"))]
-    pub(crate) async fn age_sweep(&self) {
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn age_sweep(&self) {
         let ago = crate::clock::now().checked_sub(SWEEP);
         self.pass.lock().await.swept = ago;
     }
 
+    /// A test's minute gone by since the control plane's state was last put.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn age_refresh(&self) {
+        self.pass.lock().await.refreshed = None;
+    }
 
     /// Puts the parts of the control plane's state that go to this destination and are not
     /// what this node put last (`Scopes::parts`): each tenant's beside its streams, the
     /// deleted tenants' ids in the default destination.
-    async fn put_control(
+    async fn put_control<T: Tenancy>(
         &self,
-        node: &Node,
+        node: &NodeOf<T>,
         parts: Vec<(String, Vec<u8>)>,
         p: &mut Pass,
     ) -> Result<()> {
@@ -1152,9 +1174,9 @@ impl Dest {
     }
 
     /// One writer log of a restore (`Archive::restore`).
-    async fn restore_log(
+    async fn restore_log<T: Tenancy>(
         &self,
-        node: &Node,
+        node: &NodeOf<T>,
         log: &LogId,
         chunks: &[(Name, Src)],
         view: &Stored,
@@ -1277,9 +1299,9 @@ impl Dest {
 /// the streams it is first fresh node of within its look (`deadline`), a takeover's look first
 /// (`look_first`: `Dest::pass` runs no log until `sweep`), and a copy of a dedup id the archive
 /// holds put with its event dropped.
-struct Own<'a> {
+struct Own<'a, T: Tenancy> {
     d: &'a Dest,
-    node: &'a Node,
+    node: &'a NodeOf<T>,
     p: &'a mut Pass,
     /// The logs with a batch replaced as the pass began (`Dest::again`).
     again: BTreeMap<LogId, u64>,
@@ -1288,7 +1310,7 @@ struct Own<'a> {
 }
 
 impl Dest {
-    fn owner<'a>(&'a self, node: &'a Node, p: &'a mut Pass) -> Own<'a> {
+    fn owner<'a, T: Tenancy>(&'a self, node: &'a NodeOf<T>, p: &'a mut Pass) -> Own<'a, T> {
         Own {
             d: self,
             node,
@@ -1299,7 +1321,7 @@ impl Dest {
     }
 }
 
-impl Owner for Own<'_> {
+impl<T: Tenancy> Owner for Own<'_, T> {
     fn packer(&self) -> &Packer {
         &self.d.packer
     }
@@ -1501,7 +1523,7 @@ impl Archive {
 
     /// One pass: every destination by itself, so that one that does not answer holds up
     /// no other. The first error of any is returned, and counted where it was.
-    pub async fn pass(&self, node: &Node) -> Result<()> {
+    pub async fn pass<T: Tenancy>(&self, node: &NodeOf<T>) -> Result<()> {
         // (Settle: none once the node left, and `leave` waits for this one)
         let left = self.left.lock().await;
         if *left {
@@ -1569,7 +1591,7 @@ impl Archive {
     }
 
     /// The archive's series (the design notes), one sample a destination.
-    pub fn metrics(&self, node: &Node, out: &mut String) {
+    pub fn metrics<T: Tenancy>(&self, node: &NodeOf<T>, out: &mut String) {
         let now = crate::store::now_ms();
         type Of = fn(&Stats) -> &AtomicU64;
         let series: [(&str, Of); 12] = [
@@ -1590,7 +1612,8 @@ impl Archive {
             out.push_str(&format!("# TYPE leader0_archive_{name}_total counter\n"));
             for d in self.dests.values() {
                 let (dest, v) = (&d.name, of(&d.packer.stats).load(Relaxed));
-                let sample = format!("leader0_archive_{name}_total{{destination=\"{dest}\"}} {v}\n");
+                let sample =
+                    format!("leader0_archive_{name}_total{{destination=\"{dest}\"}} {v}\n");
                 out.push_str(&sample);
             }
         }
@@ -1656,9 +1679,9 @@ impl Archive {
     /// a run whose lowest chunk says the log began below it while the store lists chunks
     /// under the hole (an object is missing). `lossy`: it goes on, and `Restored::unread`
     /// lists what it passed over. An error that is the store's own fails it either way.
-    pub async fn restore(
+    pub async fn restore<T: Tenancy>(
         &self,
-        node: &Node,
+        node: &NodeOf<T>,
         tenant: Option<&str>,
         lossy: bool,
     ) -> Result<Restored> {
@@ -1676,7 +1699,7 @@ impl Archive {
         // A store given by url alone (`restore --from`) is the destination of whatever it
         // holds. A scope no tenant has is a stream of no tenant's (a client's token may
         // name `<id>/...` for any id), and is taken; a deleted tenant's never.
-        let homes = self.homes(tenant, lossy).await?;
+        let homes = T::homes(self, tenant, lossy).await?;
         // (`homes.deleted` holds the config's too: `Archive::tenants`)
         let gone = |t: &str| homes.deleted.contains(t);
         let from = |d: &Dest, log: &LogId, moved: &BTreeMap<String, Path>| match scope(&log.stream)
@@ -1771,6 +1794,87 @@ impl Archive {
 mod model {
     use super::*;
 
+    /// Why (E3, of the test's edition, `control::test_edition`): a stream's exporter is its archiver: the export goes by its destination's
+    /// last look, the first fresh node of the stream's list and not while it waits for a
+    /// Handover (the ExportTakeover model's `lease`), to its tenant's table (`_`: the root's).
+    /// A cluster's export needs the archive's heartbeats: one with peers and no object_store is
+    /// refused.
+    #[cfg(feature = "export")]
+    #[tokio::test]
+    async fn a_stream_s_exporter_is_its_archiver_by_the_last_look() {
+        use crate::control::test_edition::Tenanted;
+        let (data, store, table) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let mut c = leader0_node::test_util::single(0, "a", data.path().into(), "t".into());
+        let url = |d: &tempfile::TempDir| format!("file://{}", d.path().display());
+        let x = serde_json::json!({ "url": url(&table) });
+        c.export = Some(serde_json::from_value(x).unwrap());
+        let class = leader0_node::node::StreamConfig {
+            export: true,
+            ..Default::default()
+        };
+        c.streams.insert("s".into(), class.clone());
+        c.streams.insert("acme/*".into(), class);
+        let o = serde_json::json!({ "url": url(&store) });
+        let o: ObjectStoreConfig = serde_json::from_value(o).unwrap();
+        // (a node alone exports to its one table at the url, as a Core node does: review of an earlier change)
+        let mut alone = c.clone();
+        alone.object_store = Some(o.clone());
+        let node = NodeOf::<Tenanted>::open(alone).await.unwrap();
+        assert!(node.local.exporter.as_ref().unwrap().route.get().is_none());
+        drop(node);
+        c.peers = vec![crate::node::PeerConfig {
+            id: 1,
+            domain: "d1".into(),
+            addr: "tcp://127.0.0.1:7001".parse().unwrap(),
+        }];
+        // (a cluster's export with no object_store is refused before anything is written)
+        let d2 = tempfile::tempdir().unwrap();
+        let mut bare = c.clone();
+        bare.data_dir = d2.path().into();
+        let e = NodeOf::<Tenanted>::open(bare).await.err().unwrap();
+        assert!(format!("{e:#}").contains("object_store"), "{e:#}");
+        let left = std::fs::read_dir(d2.path()).unwrap().count();
+        assert_eq!(left, 0, "nothing written");
+        let d3 = tempfile::tempdir().unwrap();
+        (c.data_dir, c.object_store) = (d3.path().into(), Some(o));
+        let node = NodeOf::<Tenanted>::open(c).await.unwrap();
+        assert!(node.local.exporter.as_ref().unwrap().route.get().is_some());
+        assert_eq!(node.export_route("s"), None, "no look yet");
+        let d = &node.archive.as_ref().unwrap().dests[DEFAULT];
+        d.beat(0, 30_000, &mut Pass::default()).await.unwrap();
+        let mine = |t: &str| Some((t.to_string(), false));
+        assert_eq!(node.export_route("s"), mine("_"), "its first fresh node");
+        assert_eq!(node.export_route("acme/x"), mine("acme"), "its tenant's");
+        // (a look that outlived its heartbeat says nothing: another node may be first since)
+        d.packer.faults.lock().skew = Duration::from_secs(30);
+        assert_eq!(node.export_route("s"), None, "the look's deadline passed");
+        d.packer.faults.lock().skew = Duration::ZERO;
+        let until = Some(crate::clock::now() + Duration::from_secs(60));
+        *d.look.lock() = ([1].into(), false, until);
+        assert_eq!(node.export_route("s"), None, "not fresh");
+        *d.look.lock() = ([0].into(), true, until);
+        assert_eq!(node.export_route("s"), None, "waiting for a Handover");
+        *d.look.lock() = ([0].into(), false, until);
+        // (a deleted tenant's streams go to no destination: its table is emptied, by the
+        // default destination's archiver)
+        let mut state = crate::control::StateOf::<Tenanted>::default();
+        let acme = || "acme".to_string();
+        (state.apply(&crate::control::Command::CreateTenant { id: acme() })).unwrap();
+        (state.apply(&crate::control::Command::DeleteTenant { id: acme() })).unwrap();
+        (state.apply(&crate::control::Command::CreateTenant { id: "beta".into() })).unwrap();
+        node.plane
+            .confirmed(crate::clock::tokio_now(), std::sync::Arc::new(state));
+        assert_eq!(node.export_route("acme/x"), Some((acme(), true)));
+        assert_eq!(node.export_route("s"), mine("_"));
+        // (the scopes the archive knows: a deleted tenant's and a live one's, not a stranger's)
+        let scopes: &dyn Scopes = &*node;
+        assert!(scopes.is_deleted("acme") && !scopes.is_deleted("beta"));
+        assert!(scopes.knows("acme") && scopes.knows("beta") && !scopes.knows("zed"));
+    }
 
     /// Why (the Archive model's Leave, rule Settle): a node told to stop (SIGTERM) held its
     /// streams' archive and export for `takeover_ms` after it was gone, until its heartbeat
@@ -1837,7 +1941,6 @@ mod model {
             look.1
         );
     }
-
     /// Why: a drain that cannot remove its heartbeat (the store refuses) still drains: the
     /// heartbeat lapses as a crashed node's does, and the next node takes over by the bound.
     #[cfg(feature = "enterprise")]
@@ -1861,7 +1964,6 @@ mod model {
         assert!(matches!(drained, Ok(Ok(()))), "{drained:?}");
         assert!(store.path().join("_/nodes/0").exists(), "left to lapse");
     }
-
     /// Why: in a test, an answer is lost only by a test's fault (`Faults`). A local store
     /// answers late only when the machine stalls: CI an earlier change's runner froze ~2 minutes, a
     /// call outlived the 120 s guard, and model_archive took the late answer for a lost one.
@@ -1881,7 +1983,6 @@ mod model {
         let answer = dest.call("GET", late).await;
         assert_eq!(answer.ok(), Some(7));
     }
-
     /// A store's config with `timeout_ms`, and compaction's old packs removed at once.
     fn timed(timeout_ms: u64) -> ObjectStoreConfig {
         let c = serde_json::json!({
@@ -1889,7 +1990,6 @@ mod model {
         });
         serde_json::from_value(c).unwrap()
     }
-
     fn chunk(log: &LogId, payload: &[u8]) -> (Name, Bytes) {
         let batch = Batch::encode(log, 0, &[(0, payload)]).unwrap();
         let bytes = encode_chunk(log, 0, 1, 0, &[batch], &[0]);
@@ -1900,9 +2000,6 @@ mod model {
         };
         (name, bytes.into())
     }
-
-
-
     /// Why: a restore reads a chunk whole into memory. It takes nothing larger than a
     /// chunk can be (`CHUNK_BYTES` and the batch that ends past it, at most a frame),
     /// whatever lies under a name, and refuses nothing a chunk can be.
@@ -1925,7 +2022,6 @@ mod model {
             }
         }
     }
-
     /// Why (the SyncLoop model's `deadline`, the review's find): a pack's PUT may wait its
     /// turn under the upload limit, so the look is asked once the turn comes, not before: a
     /// PUT whose turn comes after the look stops holding is not made (another node may archive
@@ -1971,7 +2067,6 @@ mod model {
             .count();
         assert_eq!(packs, 1, "the late one is not put");
     }
-
     /// Why: a call that puts or removes may last its whole deadline, so it is made only
     /// if now plus that deadline ends before the look stops holding: a look that holds
     /// for less than a deadline more refuses it, one that holds well past it does not,
@@ -1989,7 +2084,6 @@ mod model {
         assert!(dest.packer.may_write(Some(now + minute / 2)).is_err());
         assert!(dest.packer.may_write(Some(now + minute * 3)).is_ok());
     }
-
     /// Why: compaction judges from what the packs it knows hold (`Packs::view`): a pack removed
     /// takes its chunks and its marks with it, or a tomb or a floor of a pack that is gone would
     /// go on deciding what is dead.
@@ -2024,7 +2118,6 @@ mod model {
         packs.remove(b);
         assert!(packs.view[&log].chunks.is_empty());
     }
-
     /// Why: the deletion bound with a node gone (leader0-models `archive_pack`, `owners`). Its
     /// packs are the first fresh node's to compact, and a tomb another node puts after that
     /// node's look at everything reaches them at its next pass: it looks at their scopes' packs,
@@ -2105,7 +2198,6 @@ mod model {
         assert_eq!(index.len(), 1);
         assert_eq!(index[0].0, kept);
     }
-
     /// Why: a crash between a rewrite's put and the old pack's delete leaves the old pack's
     /// live chunks in both, and its next rewrite puts them a third time (leader0-models
     /// `archive_pack`, `dedupe`). Compaction drops a chunk a later pack of this node's holds as
@@ -2187,10 +2279,6 @@ mod model {
 mod props {
     use super::*;
     use proptest::prelude::*;
-
-
-
-
     proptest! {
         /// Why: a restore told to go on past what does not read (`lossy`) must still stop
         /// when the store itself does not answer: that says nothing of what it holds.

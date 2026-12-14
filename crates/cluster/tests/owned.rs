@@ -95,9 +95,10 @@ fn batch(stream: &str, epoch: u64, seq: u64) -> Bytes {
 /// Node `n`'s answer to an owner's request `c`, asked as a peer (a coordinator) asks it: a
 /// client's is refused since the owner runs on a node (`OWNER_MOVED`).
 async fn ask(cl: &Cluster, n: usize, c: Control) -> (u64, Vec<(u64, u64)>, u64, Option<Refused>) {
-    let addr: leader0_cluster::transport::Addr = format!("tcp://{}", cl.cfgs[n].listen_tcp.unwrap())
-        .parse()
-        .unwrap();
+    let addr: leader0_cluster::transport::Addr =
+        format!("tcp://{}", cl.cfgs[n].listen_tcp.unwrap())
+            .parse()
+            .unwrap();
     let conn = leader0_cluster::transport::connect(&addr, PATIENCE)
         .await
         .unwrap();
@@ -1420,7 +1421,6 @@ mod model_fenced_delete {
     }
 }
 
-
 /// The owner on a node against `OwnerRpc` (crates/models/src/owner_rpc.rs): a client claims
 /// through any node, its node is killed or restarted, a request is given up on mid-flight, and
 /// the client claims again through another node and sends again at the number it expected.
@@ -1534,7 +1534,10 @@ mod model_owner_rpc {
                             prop_assert_eq!(seq, at);
                             acked.insert(seq, p);
                         }
-                        Err(e) if e.downcast_ref::<leader0_cluster::proto::Refused>().is_some() => {
+                        Err(e)
+                            if e.downcast_ref::<leader0_cluster::proto::Refused>()
+                                .is_some() =>
+                        {
                             refused.push(p);
                             client = None;
                         }

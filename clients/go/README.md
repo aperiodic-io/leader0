@@ -120,4 +120,4 @@ LEADER0_NODE=/path/to/leader0-node go test -race ./...
 ```
 
 The integration tests start real `leader0-node` processes from `$LEADER0_NODE` (in leader0:
-`cargo build --release -p leader0-cluster --bin leader0-node`), and are skipped without it.
+`cargo build --release -p leader0-tenancy --bin leader0-node`), and are skipped without it.

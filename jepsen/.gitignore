@@ -1,0 +1,14 @@
+# built by run.sh
+/docker/lazyfs/
+/docker/lazyfs-deps/
+/docker/leader0-node-*
+/docker/id_rsa
+/docker/id_rsa.pub
+/docker/compose.yml
+/nodes
+/sidecar/target/
+# Leiningen and Jepsen's results
+/target/
+/store/
+/.lein-*
+/.nrepl-port

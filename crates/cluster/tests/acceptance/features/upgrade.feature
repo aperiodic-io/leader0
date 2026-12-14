@@ -171,16 +171,3 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
     And a consumer of stream "session-1" reading while the cluster settles is caught up only once it delivered every acknowledged batch
     And a cursor reads every batch of stream "session-1" from every node
     And every node's metrics say it goes by list 1 and hands off no stream
-
-  # A Core cluster upgrades to Enterprise in place (its control log is an Enterprise one of no
-  # tenant, byte for byte), but the way back is refused while the log holds a tenant: a Core node
-  # cannot serve the tenant's command, so its control plane stops, saying so, instead of going on
-  # without what the operator thinks it enforces (the Editions model, rules `halt` and `refuse`).
-  # The Enterprise node opens the same directory again as it was.
-  Scenario: A Core node stops at the control log of a cluster that holds a tenant, saying so, and the Enterprise node opens it again
-    Given a 3-node cluster with 1 MiB segments, where the nodes keep the control plane
-    When the operator creates tenant "acme" and issues it key "k1"
-    And node 0 is restarted on the Core build
-    Then node 0's log says "needs the Enterprise edition" within 60 seconds
-    When node 0 is restarted on the Enterprise edition
-    Then key "k1" appends 5 batches to stream "acme/session-1" and reads them from every node

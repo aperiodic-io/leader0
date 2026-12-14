@@ -300,7 +300,8 @@ async fn each_declared_stream_keeps_its_own_retention() {
 #[test]
 fn one_cluster_config_serves_every_statefulset_member() {
     // a ConfigMap lists every node; each pod takes its own id (from its hostname's ordinal)
-    let mut c = leader0_node::test_util::single(0, "unused", "/var/lib/leader0".into(), "tok".into());
+    let mut c =
+        leader0_node::test_util::single(0, "unused", "/var/lib/leader0".into(), "tok".into());
     c.peers = (0..3)
         .map(|i| leader0_cluster::node::PeerConfig {
             id: i,

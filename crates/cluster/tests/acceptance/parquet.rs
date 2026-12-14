@@ -475,8 +475,6 @@ async fn every_node_exports(w: &mut Mesh, spans: String, class: String, ms: u64)
     crate::archive::start_all(w).await;
 }
 
-
-
 /// The rows a node's `/metrics` says it exported.
 async fn exported_rows(w: &Mesh, i: usize) -> u64 {
     let m = crate::scrape(w, i).await;
@@ -501,7 +499,6 @@ async fn exporter_killed(w: &mut Mesh, stream: String) {
     w.killed = Some(exporters[0]);
 }
 
-
 /// DuckDB's answer to `sql`, as JSON rows (none while the table has no log yet).
 fn duckdb(sql: &str) -> Vec<serde_json::Value> {
     let out = Command::new("duckdb")
@@ -510,9 +507,3 @@ fn duckdb(sql: &str) -> Vec<serde_json::Value> {
         .expect("the duckdb CLI on PATH (scripts/duckdb.sh)");
     serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap_or_default()
 }
-
-
-
-
-
-

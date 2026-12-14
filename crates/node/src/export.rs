@@ -194,8 +194,6 @@ impl Source {
     }
 }
 
-
-
 /// A value as text: a string as it is, any other as its JSON.
 fn text(v: &serde_json::Value) -> String {
     match v {
@@ -246,9 +244,6 @@ pub struct Message {
     pub first_seen_ns: i64,
     pub conversation_id: Option<String>,
 }
-
-
-
 
 /// The overflow's key value (`max_open_partitions`), and the directory of a null one (Hive's).
 pub const OTHER: &str = "_other";
@@ -1218,7 +1213,6 @@ impl Bucket for Exporter {
 /// About what one read of a log asks for.
 const READ_BYTES: usize = 8 << 20;
 
-
 impl Exporter {
     pub fn open(cfg: &ExportConfig) -> Result<Exporter> {
         let mut cfg = cfg.clone();
@@ -1568,8 +1562,6 @@ impl Exporter {
         })
     }
 
-
-
     /// When batch `b` was accepted: as the store (`t`) or the batch says, else (none on
     /// record: a `PCAP` chunk from before the node kept them) its newest event's time, counted.
     fn accept_of(&self, b: &Batch, t: Option<u64>) -> u64 {
@@ -1851,10 +1843,6 @@ impl Exporter {
         Ok(())
     }
 
-
-
-
-
     /// Compaction (E5, the ExportCompact model): each partition of the table (or `messages`
     /// table) holding `compact_files` files under `target_file_bytes` has them merged into one,
     /// the smallest first up to `target_file_bytes`, and committed as one version that removes
@@ -1953,6 +1941,8 @@ impl Exporter {
         let v = Self::table_of(st, messages).1.context("no table")?.next;
         let r = rand::random::<u64>();
         let times = |t: Vec<u64>| (t.iter().min().copied(), t.iter().max().copied());
+        // (one arm in a build that cuts the other, which clippy reads as a match to drop)
+        #[allow(clippy::match_single_binding)]
         let (bytes, (min, max)) = match messages {
             _ => {
                 let t = rows.iter().map(|r| r.event_time_us).collect();
@@ -2300,7 +2290,6 @@ fn map_leaf(
     Ok(())
 }
 
-
 /// The rows of a Parquet file this module wrote (`write_rows`), or why it is none.
 pub fn rows_of(bytes: Bytes) -> Result<Vec<Row>> {
     use parquet::file::reader::{FileReader, SerializedFileReader};
@@ -2346,11 +2335,6 @@ pub fn rows_of(bytes: Bytes) -> Result<Vec<Row>> {
     Ok(out)
 }
 
-
-
-
-
-
 /// What a reader of the table at `url` reads: every live file's rows, each with the file's
 /// partition (a check, and the acceptance scenarios' reader where they do not run DuckDB).
 pub async fn scan(url: &str) -> Result<Vec<(Part, Row)>> {
@@ -2376,7 +2360,6 @@ pub async fn live_files(url: &str) -> Result<Vec<String>> {
         .into_keys()
         .collect())
 }
-
 
 impl Exporter {
     /// The table as its log says: from the newest checkpoint in `_delta_log/` (if any), then
@@ -2424,7 +2407,6 @@ impl Exporter {
 mod props {
     use super::*;
     use proptest::prelude::*;
-
 
     /// Why (E3, mutants of an earlier change): the Bloom filter is the trace_id column's, a table promoting
     /// it alone gets one, and a column of another name none.
@@ -2530,7 +2512,6 @@ mod props {
         };
         assert!(o.fits(&table).is_ok());
     }
-
 
     fn add() -> impl Strategy<Value = (Part, u64, u64, u64)> {
         (part(), any::<u64>(), any::<u64>(), any::<u64>())
@@ -2720,7 +2701,6 @@ mod props {
         }
     }
 
-
     proptest! {
         /// Why (E5): a checkpoint holds the table it was made of: a reader that starts from it
         /// finds the files, the removed ones, the watermarks, the partitions and the schema one
@@ -2805,7 +2785,6 @@ mod props {
             prop_assert_eq!(k.value(b"", Some(&doc)), Some(sym));
         }
     }
-
 
     /// Why (E2): names a column cannot take are refused at the start, and a table made with
     /// another key, hour or columns is refused by its metaData, never written otherwise.
@@ -3469,7 +3448,6 @@ mod model_export {
 
     const AGE: u64 = 60_000;
 
-
     /// Why: a `tier: false` class's sequences that local retention took before the export read
     /// them are not in the table, and are counted (the model's `count_skipped`), and what
     /// follows them is exported.
@@ -3799,8 +3777,6 @@ mod model_export {
             "old was never indexed"
         );
     }
-
-
 
     /// Why: a commit the store refuses (not a version taken: its own error) fails the pass,
     /// which forgets what it read; once the store takes commits again, the table holds every
@@ -4224,7 +4200,6 @@ mod model_export {
         assert!(st.rows.is_empty() && st.bytes == 0);
     }
 
-
     /// Why (E3, the ExportTakeover model's `lease` off): two nodes hold one log, as a stream's
     /// replicas do, and both export it to one table whoever owns it, an old owner still in
     /// its pass after the lease moved: PutMode::Create of the version after the one read,
@@ -4622,19 +4597,6 @@ mod model_export {
         out
     }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
     /// Why (mutants of an earlier change): what waits is counted with its messages, each its content and
     /// 64 bytes, as its payload and key are: what triggers a commit at `target_file_bytes`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4675,7 +4637,6 @@ mod model_export {
         x.hold(vec![r], 7, &mut st);
         assert_eq!(st.bytes, (7 + 3 + 64) + 2 * (4 + 64));
     }
-
 
     /// Why (E5, the ExportCompact model's `live_check`, on every build): a compaction refused
     /// because another node committed meanwhile reads the versions it missed, and finding a
@@ -4739,8 +4700,6 @@ mod model_export {
         assert_eq!(seqs, [0, 1, 2], "each event once");
     }
 
-
-
     /// Why (mutants of an earlier change's review): a checkpoint keeps the tombstones of files removed
     /// within `compact_grace_ms`, as a reader of the version before still reads them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4781,8 +4740,6 @@ mod model_export {
             "the merge's two, within grace"
         );
     }
-
-
 
     proptest! {
         #![proptest_config(ProptestConfig { cases: 24, ..ProptestConfig::default() })]

@@ -114,7 +114,6 @@ async fn a_stopped_node_s_port_is_held_until_it_starts_again() {
     }
 }
 
-
 async fn client(c: &Cluster) -> Arc<MeshClient> {
     let mc = MeshClient::new(c.addrs.clone(), "secret-token".into()).unwrap();
     // keep failing tests fast
@@ -785,7 +784,11 @@ async fn a_live_subscriber_gets_a_logs_batches_that_land_out_of_order() {
 
 /// A live feed of `stream` from now on node `node` (a feed of several streams, of one): it
 /// joins each writer log at its live start (`Node::many_feed`, `in_log_order`).
-async fn live_from_now(mc: &MeshClient, node: usize, stream: &str) -> leader0_cluster::client::Many {
+async fn live_from_now(
+    mc: &MeshClient,
+    node: usize,
+    stream: &str,
+) -> leader0_cluster::client::Many {
     let mut feed = mc.subscribe_many(node, &[stream.into()]).await.unwrap();
     match feed.next().await {
         Some(Ok(leader0_cluster::client::Fed::Changed(c))) => assert_eq!(c.added, [stream]),
@@ -1240,8 +1243,9 @@ mod props_majority {
         // keeping Y, and passed 300 runs here; RUST_LOG for more)
         let _ = tracing_subscriber::fmt()
             .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("leader0_cluster=debug")),
+                tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                    tracing_subscriber::EnvFilter::new("leader0_cluster=debug")
+                }),
             )
             .with_test_writer()
             .try_init();
@@ -3588,7 +3592,6 @@ mod props_placement {
         assert_eq!(r.deleted(), Some(2));
         assert_eq!(nodes[its[1]].as_ref().unwrap().local.store.floor(stream), 2);
     }
-
 
     /// Why: a client that asks a stream's nodes itself pays no hop, and can tell two nodes'
     /// answers from one node's passed on twice. It can only if every node names the same
@@ -7221,7 +7224,12 @@ mod model_metrics {
         assert_eq!(one(&m, "leader0_connections", "role=\"peer\""), 0.0, "{m}");
         drop((sub, mc, bad));
         let t = std::time::Instant::now();
-        while one(&n0.local.metrics(), "leader0_connections", "role=\"client\"") > 0.0 {
+        while one(
+            &n0.local.metrics(),
+            "leader0_connections",
+            "role=\"client\"",
+        ) > 0.0
+        {
             assert!(
                 t.elapsed() < Duration::from_secs(10),
                 "a closed connection is not counted"
@@ -8474,8 +8482,6 @@ mod props_tail {
         assert_eq!(t.cursor(), vec![("w".to_string(), 1, 3)]);
     }
 }
-
-
 
 /// What `MeshClient::append` says of an append its nodes did not acknowledge.
 mod props_refused {

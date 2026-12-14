@@ -57,7 +57,6 @@ impl Mesh {
         node.owner_call(self.ids[i], c.clone()).await
     }
 
-
     async fn control(&self, i: usize, c: &Control) -> Result<ControlResp> {
         let f = self.call(i, c).await?;
         anyhow::ensure!(
@@ -351,7 +350,6 @@ impl Owner {
             .all(|&(f, d)| f <= self.epoch && d <= self.epoch))
     }
 
-
     /// The stream's latest checkpoint the owner knows, read: (sequence number, its state),
     /// from the node that handed it over at the takeover, which keeps it (retention takes
     /// no other node's checkpoint either, but one with none may have taken it), or for the
@@ -388,7 +386,6 @@ impl Owner {
             _ => None,
         })
     }
-
 
     /// Appends `b`, a batch of this owner's log at its next sequence number (`serve` checks
     /// it is), the first of its events once a majority of the stream's nodes hold the log
@@ -653,11 +650,6 @@ impl Owner {
         Ok(held)
     }
 }
-
-
-
-
-
 
 /// The batches of owner log `epoch` of `stream` that node `from` holds from `seq`, below
 /// `end` (`Control::FetchLog`: what a node holds, read or not).
@@ -1423,10 +1415,6 @@ mod props_serve {
         o.append(&batch("s", 1, 1, &ev), true).await.unwrap();
         assert_eq!(o.read_checkpoint().await.unwrap(), Some((1, state)));
     }
-
-
-
-
 }
 
 #[cfg(test)]

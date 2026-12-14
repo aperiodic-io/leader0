@@ -51,7 +51,7 @@ func nodeBinary(t *testing.T) string {
 		bin = "../../target/release/leader0-node" // leader0's own build, from clients/go
 	}
 	if _, err := os.Stat(bin); err != nil {
-		t.Skipf("no leader0-node at %s (in leader0: cargo build --release -p leader0-cluster --bin leader0-node; else set LEADER0_NODE: the binary is in ghcr.io/aperiodic-io/leader0 at /usr/local/bin/leader0-node)", bin)
+		t.Skipf("no leader0-node at %s (in leader0: cargo build --release -p leader0-tenancy --bin leader0-node; else set LEADER0_NODE: the binary is in ghcr.io/aperiodic-io/leader0 at /usr/local/bin/leader0-node)", bin)
 	}
 	abs, _ := filepath.Abs(bin)
 	return abs

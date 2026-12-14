@@ -23,11 +23,11 @@ How to read the last column:
 |---|---|---|---|
 | Streams in RAM (`Inner::streams`, `logs`, `ix`): ~1.6 KB a stream, 512 B a writer log | streams appended to, read, subscribed to, listed by repair (`inventory`, `fetch_missing`) | `hot_streams_bytes` (256 MiB), `dormant_after_ms` | **evicted** (`Store::evict`: a summary in `streams.redb`) once over the budget: every 100 ms (`Node::relieve`), within a retention pass as it wakes streams (`relieve_in_pass`), and at the end of each pass. Before this audit: only at the end of a pass (`retention_interval_ms`, 10 s), so the budget did not hold in between, nor during a pass (finding 4) |
 | Streams that cannot leave: one with a batch in RAM, or changed since the last checkpoint | streams written since the active segment began | `hot_streams_bytes`: over it, the node seals the active segment early so its batches are absorbed (`Node::relieve`, `Log::seal_active`), once the segment holds a 64th of `segment_size` (16 MiB at most) | **bounded**: the budget plus what a 64th of a segment can introduce; at 1,000 segments in the log nothing is sealed early and streams not in RAM are refused with the answer a client retries (finding 5) |
-| A stream's writer logs: those that hold something are in RAM while the stream is | writers × epochs of one stream that still hold a batch (the SDK's epoch is its clock at start: one log per producer start) | the stream's cost counts them, but a stream leaves whole or not at all. About 0.8 KB of heap a log, 24 B more per sealed segment it has batches in; counted by `leader0_index_entries{kind="writer_log"}`. A log that holds nothing any more retires at the next checkpoint: a record of its own in `streams.redb` (about 40 B), read back when something names it (`Inner::restore`, `Retire` (`private:crates/models/src/store.rs`)) | **evicted** once it holds nothing; **bounded** per stream in logs that each hold a batch by `max_writer_logs_per_stream` (finding 8), as many from each node that accepts its writers. Before an earlier change: every log ever seen stayed (finding 16) |
+| A stream's writer logs: those that hold something are in RAM while the stream is | writers × epochs of one stream that still hold a batch (the SDK's epoch is its clock at start: one log per producer start) | the stream's cost counts them, but a stream leaves whole or not at all. About 0.8 KB of heap a log, 24 B more per sealed segment it has batches in; counted by `leader0_index_entries{kind="writer_log"}`. A log that holds nothing any more retires at the next checkpoint: a record of its own in `streams.redb` (about 40 B), read back when something names it (`Inner::restore`, `Retire` (`crates/models/src/store.rs`)) | **evicted** once it holds nothing; **bounded** per stream in logs that each hold a batch by `max_writer_logs_per_stream` (finding 8), as many from each node that accepts its writers. Before an earlier change: every log ever seen stayed (finding 16) |
 | Batches in RAM (`Log::batches`, `Inner::order`, `StreamLog::order`): ~340 B each | batches of the active segment and of sealed ones not yet absorbed | `segment_size` / the smallest record (64 B header + key + batch): ~3 GB per 1 GiB segment of minimal batches | **evicted** at the next pass after the segment seals (`Store::absorb`) |
 | Waiters of pending batches (`Inner::pending`) | concurrent duplicates of batches in flight | the appends in flight | dropped when the batch is durable |
 | `dead`, `superseded`, `copied` LSN sets | replacements, duplicates logged twice, batches copied forward | until their segments are dropped | pruned by `trim` |
-| Totals per absorbed segment (`Inner::segs`) | sealed segments | the manifest's ~1,336 segments | (the log fences past that) |
+| Totals per absorbed segment (`Inner::segs`) | sealed segments | the manifest's 1,149 segments | (the log fences past that) |
 | A replay's kept runs (`Inner::ran`, during `Store::replay` only): a log's batches in one absorbed segment, ~40 B each | batches of the log that are not clear of what the replay met (a copy of a pass that died before its drop, a batch logged twice), each keeping its log's runs in the segments it overlaps | nothing but the log: at most the runs of the segments those batches' originals are in (a pass's: about the segments it was dropping) | **weak**, freed when the replay ends; `absorb` evicts a run whose segment it adds to |
 | The checkpoint in flight (`begin_checkpoint`): every changed stream's summary, encoded, at once | streams changed since the last pass | nothing (~100 B a stream, transient) | **weak** |
 | The event-time read (`Store::read`, `Control::Read`) | before: every event of the stream, decoded, sorted, then cut to `limit`. Now: `limit` events (10,000) and `READ_BYTES` (4 MiB) of them | `READ_BYTES`, `limit` | a shorter page (finding 1) |
@@ -144,10 +144,11 @@ Each was reproduced by a scenario before it was fixed; "The suite" has the numbe
 4. **`hot_streams_bytes` held only every `retention_interval_ms`.** 300,000 streams written in
    under a pass took a node with a 16 MiB budget to 908 MiB; so do reads of dormant streams
    in random order, and repair's pages. *Fixed* for streams that can leave: `Store::relieve`.
-5. **Streams of the active segment cannot leave** (not fixed: a choice for the owner, below).
+5. **Streams of the active segment cannot leave.** *Fixed*: the node seals its active
+   segment early ("What to do when streams cannot leave RAM", below).
 6. **A node of many writer logs cannot answer `Status`.** The harness, the CLI and anything
    else that asks gets no answer past ~150k logs: the answer is over the frame limit, and the
-   client drops the connection.
+   client drops the connection. *Fixed*: finding 7.
 7. **`Status` and `frontiers(None)` build a list of every writer log**
    on the node, dormant ones included. *Fixed for `Status`* (peer protocol 10): it names the
    first 4096 logs and says how many there are, so it fits a frame
@@ -182,7 +183,8 @@ Each was reproduced by a scenario before it was fixed; "The suite" has the numbe
     so commits of new groups in flight together on different nodes can pass the quota by as
     many as are in flight. None by default (no limit), as a tenant's other quotas; the cluster's
     own tokens are not held to it (`features/control.feature`).
-12. **A damaged index entry** can ask `Reader::read` for 4 GiB.
+12. **A damaged index entry** could ask `Reader::read` for 4 GiB. *Fixed*: every entry
+    read from an index file is checked against `MAX_RECORD` and its segment (`Seg::check_span`).
 
 13. **A first frame could be any frame.** Before its hello a connection could send (and the
     node hold, for the 5 s a hello may take) a frame of 16 MiB: 100 connections without a
@@ -201,7 +203,7 @@ Each was reproduced by a scenario before it was fixed; "The suite" has the numbe
 
 16. **A capped log under producers that restart grows by its writer logs, and by nothing else
     in the index** ("A log at its cap", below). *Fixed*: the room a log kept for
-    ranges it no longer has, and then (`Retire` (`private:crates/models/src/store.rs`)) the writer logs that hold
+    ranges it no longer has, and then (`Retire` (`crates/models/src/store.rs`)) the writer logs that hold
     nothing: they retire to records on disk at the checkpoint, so the logs in RAM are those
     of the last few starts, whatever the history.
 
@@ -237,8 +239,9 @@ Each was reproduced by a scenario before it was fixed; "The suite" has the numbe
     is within noise. THP for throughput at the cost of the memory bounds is a choice left
     open; it would need the bounds, or the scenarios' limits, raised.
 
-Findings 6, 7, 8, 10, 11, 12 and 15 are not fixed here: each is measured by the suite at a size
-the node survives, and listed in the pull request with what a fix would be.
+Finding 15, and finding 7's `frontiers(None)` callers, are not fixed: each is measured by the
+suite at a size the node survives. 6 and 7 (`Status`) and 12 are fixed; 8,
+10 and 11 are bounded.
 
 ## The suite
 
@@ -397,7 +400,7 @@ once it forgets: retention would not end. No floor the node has stands in for it
 first LSN is this node's own, a stream's epoch floor covers every writer below it (a
 producer that has not restarted has a lower epoch than one that has, and its log is live),
 and a batch's time resolves nothing by the identity rule. So the frontier must be kept; it
-need not be kept in RAM. *Built since* (`Retire` (`private:crates/models/src/store.rs`)): a writer log that
+need not be kept in RAM. *Built since* (`Retire` (`crates/models/src/store.rs`)): a writer log that
 holds nothing leaves RAM at the checkpoint for a record of its own in the summaries'
 transaction (`streams.redb`'s `retired` table, about 40 B), read back when a batch, a
 frontier, a cursor or a list of the stream's logs names it; the summary says it has retired
@@ -424,7 +427,7 @@ says, until the active segment fills. The options:
    the next pass. The data moves to disk and nothing is refused. It needs two things from the
    storage layer that it does not have: a roll on request, and a sealed segment's file cut to
    what it holds (segments are preallocated at `segment_size`, so early seals would otherwise
-   cost disk, and the manifest holds ~1,336 segments).
+   cost disk, and the manifest holds 1,149 segments).
 
 **Built: 3, with 2 as its backstop** (service plan, stage 10).
 

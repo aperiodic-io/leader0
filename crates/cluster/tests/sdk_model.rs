@@ -501,7 +501,6 @@ mod model {
         Ok(())
     }
 
-
     /// Why: a node keeps the copy of a dedup id that reaches it first, and batches in flight
     /// reach it in any order, so a retry sent beside its first copy could be the one kept and
     /// the event read out of order (the Retry model in crates/models/src/client.rs). A batch that repeats an id of one
@@ -588,15 +587,6 @@ mod model {
             rt.block_on(large(down, sizes, polls))?;
         }
     }
-
-
-
-
-
-
-
-
-
 
     /// Why: the SDK talks to nodes it does not run: one of another version, one that hangs.
     /// A node that answers a list with something else, or takes no feed, must be an error

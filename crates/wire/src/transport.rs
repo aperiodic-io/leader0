@@ -225,7 +225,10 @@ mod tests {
             assert_eq!(a.to_string(), ok);
         }
         let secure: Addr = "tls://leader0-1.example:7000".parse().unwrap();
-        assert_eq!((secure.is_tls(), secure.host()), (true, "leader0-1.example"));
+        assert_eq!(
+            (secure.is_tls(), secure.host()),
+            (true, "leader0-1.example")
+        );
         assert_eq!("tls://[::1]:7000".parse::<Addr>().unwrap().host(), "::1");
         for bad in [
             "tcp://leader0-1",

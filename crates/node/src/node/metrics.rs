@@ -273,7 +273,9 @@ impl LocalNode {
                 ));
             }
         }
-        out.push_str("# TYPE leader0_class_positions gauge\n# TYPE leader0_class_lag_events gauge\n");
+        out.push_str(
+            "# TYPE leader0_class_positions gauge\n# TYPE leader0_class_lag_events gauge\n",
+        );
         for (class, (n, lag)) in classes {
             let class = label(&class);
             out.push_str(&format!(

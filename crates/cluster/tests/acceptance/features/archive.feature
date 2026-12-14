@@ -53,100 +53,6 @@ Feature: Each stream is archived off-site once, to its tenant's destination, and
     And 5 seconds pass
     Then the archive holds every acknowledged batch once: its bytes are the batches', not one copy a node
 
-  Scenario: Two tenants with a destination each: each store holds its tenant's batches alone, one that is away holds up no other, and one tenant is restored alone, then all of them
-    Given a 3-node cluster with 1 MiB segments, where the nodes keep the control plane, archived every second to a directory and to the destinations "eu" and "us"
-    When the operator archives tenant "acme" to destination "eu"
-    And the operator archives tenant "beta" to destination "us"
-    And the operator creates tenant "acme" and issues it key "k1"
-    And the operator creates tenant "beta" and issues it key "k2"
-    Then the operator is refused when it archives tenant "beta" to destination "nowhere", which no node's config names
-    And key "k1" appends 20 batches to stream "acme/session-1" and reads them from every node
-    And key "k2" appends 20 batches to stream "beta/session-1" and reads them from every node
-    And within 30 seconds every node's metrics say destination "eu" holds all it is to archive
-    And within 30 seconds every node's metrics say destination "us" holds all it is to archive
-    And destination "eu" holds the batches of tenant "acme" and of no other, once
-    And destination "us" holds the batches of tenant "beta" and of no other, once
-    When destination "us" is unreachable
-    Then key "k1" appends 20 batches to stream "acme/session-2" and reads them from every node
-    And key "k2" appends 20 batches to stream "beta/session-2" and reads them from every node
-    And within 30 seconds every node's metrics say destination "eu" holds all it is to archive
-    And within 15 seconds every node's metrics count failed passes of destination "us", and how far it is behind
-    When destination "us" is back
-    Then within 30 seconds every node's metrics say destination "us" holds all it is to archive
-    When the cluster is lost, and tenant "acme" alone is restored into an empty one
-    Then key "k1" reads 20 batches of stream "acme/session-1" from every node
-    And key "k1" reads 20 batches of stream "acme/session-2" from every node
-    And stream "beta/session-1" holds no batch on any node
-    And key "k2" is refused by every node that is up within 15 seconds
-    When the cluster is lost again, and all of it is restored into an empty one
-    Then key "k1" reads 20 batches of stream "acme/session-2" from every node
-    And key "k2" reads 20 batches of stream "beta/session-1" from every node
-    And key "k2" reads 20 batches of stream "beta/session-2" from every node
-
-  Scenario: A deleted tenant is not restored: not alone, not with the others, neither its keys nor its streams
-    Given a 3-node cluster with 1 MiB segments, where the nodes keep the control plane, archived every second to a directory and to the destinations "eu" and "us"
-    When the operator archives tenant "acme" to destination "eu"
-    And the operator creates tenant "acme" and issues it key "k1"
-    And the operator creates tenant "beta" and issues it key "k2"
-    Then key "k1" appends 5 batches to stream "acme/session-1" and reads them from every node
-    And key "k2" appends 5 batches to stream "beta/session-1" and reads them from every node
-    And within 30 seconds every node's metrics say the archive holds all it is to archive
-    When the operator deletes tenant "acme"
-    Then key "k1" is refused by every node that is up within 15 seconds
-    And within 15 seconds the archive holds that tenant "acme" is deleted
-    When the cluster is lost, and tenant "acme" alone is restored into an empty one, where the nodes list no tenant
-    Then key "k1" is refused by every node that is up within 15 seconds
-    And stream "acme/session-1" holds no batch on any node
-    When the cluster is lost again, and all of it is restored into an empty one, where the nodes list tenant "beta" alone
-    Then key "k2" reads 5 batches of stream "beta/session-1" from every node
-    And key "k1" is refused by every node that is up within 15 seconds
-    And stream "acme/session-1" holds no batch on any node
-    And the operator is refused another tenant "acme", as its id was a deleted tenant's
-
-  Scenario: A tenant's part in the archive gives that tenant alone: one that also holds another tenant is refused
-    Given a 3-node cluster with 1 MiB segments, where the nodes keep the control plane, archived every second to a directory
-    When the operator creates tenant "acme" and issues it key "k1"
-    And the part of tenant "acme" in the archive is replaced by one that also holds tenant "mallory" with a key
-    Then a restore of the tenants is refused, naming the part of tenant "acme"
-
-  Scenario: A restore of the tenants from another store does not bring back a tenant the archive says is deleted
-    Given a 3-node cluster with 1 MiB segments, where the nodes keep the control plane, archived every second to a directory
-    When the operator creates tenant "acme" and issues it key "k1"
-    And the operator creates tenant "beta" and issues it key "k2"
-    Then key "k1" appends 5 batches to stream "acme/session-1" and reads them from every node
-    When the operator keeps a copy of the archive
-    And the operator deletes tenant "acme"
-    Then within 15 seconds the archive holds that tenant "acme" is deleted
-    When the cluster is lost, and all of it is restored into an empty one, its tenants from the copy, where the nodes list tenant "beta" alone
-    Then key "k1" is refused by every node that is up within 15 seconds
-    And stream "acme/session-1" holds no batch on any node
-
-  Scenario: An empty cluster restored from the archive serves every acknowledged batch, a stream of no tenant's among them, its tenants' keys, and no deleted stream or revoked key, though the lost nodes were started again on empty disks first
-    Given a 3-node cluster with 1 MiB segments, where the nodes keep the control plane, archived every second to a directory
-    When the operator creates tenant "acme" and issues it key "k1"
-    Then key "k1" appends 5 batches to stream "acme/session-1" and reads them from every node
-    And key "k1" appends 5 batches to stream "acme/gone" and reads them from every node
-    When stream "acme/gone" is deleted through node 0
-    And the operator issues tenant "acme" key "k2"
-    And the operator revokes key "k2" of tenant "acme"
-    Then key "k2" is refused by every node that is up within 15 seconds
-    When a writer appends 20 batches of 4000 bytes to stream "app/events" with 2 copies
-    And a writer appends 2000 batches of 4000 bytes with 2 copies while node 1 is killed 3 times
-    Then within 30 seconds every node's metrics say the archive holds all it is to archive
-    When every node's disk is lost, and the nodes are started again on their old config for 8 seconds
-    And the cluster is lost, and an empty one of the same nodes is restored from the archive
-    Then the restore took less than 120 seconds
-    And every acknowledged batch is held by all 3 nodes
-    And every acknowledged batch is readable from node 0
-    And a producer's retry of a batch it was acknowledged before the loss stores nothing, and other bytes under its identity are refused
-    And stream "acme/gone" holds no batch on any node
-    And a cursor reads every batch of stream "app/events" from every node
-    And key "k1" reads 5 batches of stream "acme/session-1" from every node
-    And key "k1" appends 5 batches to stream "acme/session-2" and reads them from every node
-    And key "k1" is refused stream "other/session-1" on every node
-    And key "k2" is refused by every node that is up within 15 seconds
-    And within 30 seconds every node's metrics say the archive holds all it is to archive
-
   Scenario Outline: A restore refuses an archive with a chunk <how>, and says which sequences it cannot read
     Given a 3-node cluster with 1 MiB segments, archived every second to a directory
     When a writer appends 50 batches of 4000 bytes with 3 copies
@@ -174,31 +80,6 @@ Feature: Each stream is archived off-site once, to its tenant's destination, and
     Then within 60 seconds every node's metrics say the archive holds all it is to archive
     And the nodes' metrics count sequences the archive never held
     And the newest 100 batches are readable from node 0
-
-  # Packs: a pass puts one object a scope of every log's new chunk, and the marks of what it
-  # decided (leader0-models archive_pack, results/archive-packing.md).
-  Scenario: A packed archive holds a pass's chunks of many streams in few objects, and an empty cluster restored from it serves every acknowledged batch, though a node was killed
-    Given a 3-node cluster with 1 MiB segments, where the nodes keep the control plane, archived every second to a directory
-    When 60 writers each append 10 batches of 1000 bytes with 2 copies
-    Then within 30 seconds every node's metrics say the archive holds all it is to archive
-    And the archive holds the writers' chunks in packs, fewer than the writers, and no object of a writer log's own
-    When node 1 is killed and restarted
-    And 60 writers each append 10 batches of 1000 bytes with 2 copies
-    Then within 30 seconds every node's metrics say the archive holds all it is to archive
-    When the cluster is lost, and all of it is restored into an empty one, where the nodes list no tenant
-    Then every acknowledged batch is held by all 3 nodes
-
-  Scenario: A stream deleted from a packed archive is not restored, and the others are
-    Given a 3-node cluster with 1 MiB segments, where the nodes keep the control plane, archived every second to a directory
-    When a writer appends 20 batches of 4000 bytes to stream "app/events" with 2 copies
-    And a writer appends 20 batches of 4000 bytes to stream "app/gone" with 2 copies
-    Then within 30 seconds every node's metrics say the archive holds all it is to archive
-    When stream "app/gone" is deleted through node 0
-    Then within 15 seconds stream "app/gone" holds no batch on any node
-    And within 30 seconds every node's metrics say no delete is left to follow in the archive
-    When the cluster is lost, and all of it is restored into an empty one, where the nodes list no tenant
-    Then stream "app/gone" holds no batch on any node
-    And a cursor reads every batch of stream "app/events" from every node
 
   @object_store
   Scenario: A tiered stream leaves every node's disk past its age limit, and every node reads it whole from the store, the one that does not put it too

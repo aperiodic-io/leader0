@@ -740,6 +740,33 @@ async fn lists<T: PartialEq + std::fmt::Debug>(
     }
 }
 
+/// A part of the control plane's state in the archive (leader0-tenancy's `decode_control`): a
+/// sealed object (`PCAC`, version 2) of the state's snapshot, its format's byte then its JSON.
+fn control_part(b: &[u8]) -> Option<(u8, serde_json::Value)> {
+    let snapshot = leader0_node::obj::unseal(b"PCAC", 2, b).ok()?;
+    let (&format, json) = snapshot.split_first()?;
+    Some((format, serde_json::from_slice(json).ok()?))
+}
+
+#[then(regex = r#"^within (\d+) seconds the archive holds that tenant "(\w+)" is deleted$"#)]
+async fn archived_deleted(w: &mut Mesh, secs: u64, tenant: String) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let path = store(w).join("_").join("control");
+    loop {
+        let read = std::fs::read(&path).ok();
+        let state = read.and_then(|b| control_part(&b));
+        let deleted = |s: &serde_json::Value| {
+            s["deleted"]
+                .as_array()
+                .is_some_and(|d| d.contains(&tenant.clone().into()))
+        };
+        if state.is_some_and(|(_, s)| deleted(&s)) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{path:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
 
 #[when(
     regex = r"^every node's disk is lost, and the nodes are started again on their old config for (\d+) seconds$"
@@ -861,6 +888,31 @@ fn copy_objects(from: &Path, to: &Path) {
     }
 }
 
+#[when(
+    regex = r#"^the part of tenant "(\w+)" in the archive is replaced by one that also holds tenant "(\w+)" with a key$"#
+)]
+async fn forge_part(w: &mut Mesh, tenant: String, other: String) {
+    let path = store(w).join(&tenant).join("tenant");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "{path:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // (the nodes stopped: none puts it again)
+    for i in 0..w.n {
+        w.kill(i);
+    }
+    // (another tenant in it, with a key of its own: the forger's part, as the state writes one)
+    let (format, mut state) = control_part(&std::fs::read(&path).unwrap()).unwrap();
+    let mut planted = state["tenants"][&tenant].clone();
+    let digest = vec![7u8; 32];
+    planted["keys"] = serde_json::json!({
+        "planted": { "digest": digest, "read": true, "write": true, "expires_ms": null }
+    });
+    state["tenants"][&other] = planted;
+    let snapshot = [vec![format], serde_json::to_vec(&state).unwrap()].concat();
+    std::fs::write(&path, leader0_node::obj::seal(b"PCAC", 2, &snapshot)).unwrap();
+}
 
 #[then(regex = r#"^a restore of the tenants is refused, naming the part of tenant "(\w+)"$"#)]
 async fn restore_tenants_refused(w: &mut Mesh, tenant: String) {
