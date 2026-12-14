@@ -1237,7 +1237,8 @@ mod model_allocator {
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(
             said.contains("1 passed"),
-            "the check ran in no child:\n{said}"
+            "the check ran in no child:\n{said}{}",
+            String::from_utf8_lossy(&out.stderr)
         );
         assert!(
             out.status.success(),
