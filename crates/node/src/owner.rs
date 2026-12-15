@@ -328,7 +328,8 @@ impl<A: Addon> Owner<A> {
             let (mut synced, mut deleted) = (vec![], floor);
             for i in 0..o.held.len() {
                 match o.sync(i, b.node).await {
-                    Ok(h) => synced.extend((h >= o.len).then_some(i)),
+                    // (`sync` answers once the node holds the log through `o.len`)
+                    Ok(_) => synced.push(i),
                     Err(e) => {
                         if let Some(Refused::Deleted(f)) = e.downcast_ref::<Refused>() {
                             deleted = deleted.max(*f);
