@@ -5,4 +5,3 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc e3716fc883798a790d3cd453c80966d2e948eb437702063295634b26dc740079 # shrinks to taken = 2
-cc 563b35545e99d537411c13f5fdc895e80eb85f4b4b8dfe5005d778b68341f826 # shrinks to taken = 2
