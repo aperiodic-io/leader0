@@ -66,6 +66,10 @@ jobs:
       - uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
         with: { tool: "cargo-nextest,cargo-llvm-cov" }
       - run: scripts/formal-gate.py test && scripts/coverage-gate.sh test
+      # (the restored cache holds the workspace's test binaries as main built them: a report
+      # over them maps main's lines onto this tree's, each 0, and the gates count a declaration
+      # the change added where main had code as a line no test runs)
+      - run: cargo llvm-cov clean --workspace
       - run: $RUN -E "$FORMAL" && cargo llvm-cov report --lcov --output-path formal.lcov
       - if: github.event_name == 'pull_request'
         run: scripts/formal-gate.py formal.lcov "origin/${{ github.base_ref }}"

@@ -5316,6 +5316,8 @@ mod props_manifest {
     }
 
     proptest! {
+        // (each case makes a log of four segments)
+        #![proptest_config(ProptestConfig::with_cases(32))]
         /// Why: recovery decides a lost tail by how the active segment was written
         /// (`Manifest::caching`, version 3), so it must read back what was written, and a
         /// manifest cut short, or of version 2 (no `caching`), must not be read as caching:
