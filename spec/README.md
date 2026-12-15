@@ -231,6 +231,33 @@ keep the suites from shrinking). The Go and Rust SDKs' reader dedup window, curs
 producer's coalescing of flushes are not ported (`clients/c/README.md`); the window is not
 modelled for C (the Pipeline model in `crates/models/src/client.rs` is the Rust SDK's).
 
+### The TypeScript client (`clients/typescript-native`)
+
+The TypeScript client implements the wire again, natively (Node's `net`, `tls` and `zlib`, no
+addon), a port of the C client's rules, so it is held to the same corpus and checks. Its tests
+run under Node and again under Bun (`clients/typescript-native/ci.sh`, CI's `ts-native-client`);
+`formal-gate.py` and cargo-mutants read Rust alone.
+
+| What | Tool | Checks |
+|---|---|---|
+| Every batch format, frame, control request and answer, xxh3 and dedup key | golden corpus (`clients/fixtures`) | `fixtures.test.ts`: `batch.json` entry by entry, PCB3 written byte for byte; `wire.json`'s frames, AppendMany frame and acks, control requests byte for byte, answers (a u64 read exact), timed batches cut anywhere refused, every bit of a batch flipped refused, the six odd zstd blocks refused; `go_zstd.json` read; today's zstd and LZ4 batches read |
+| Batches, a read's batches against a cursor, JSON, LZ4 and zstd blocks, frames, cursors | property tests (fast-check, `FC_SEED`) | `props.test.ts`: round trips of every codec, any flipped bit, cut or added byte refused; a read's events against a reference of what the cursor takes and where it moves it, the cursor given not moved; JSON of any shape with exact u64s; LZ4 and zstd round trips, a zstd block only as one frame of its length |
+| The newest values merged; an append's attempts settled | model tests against references | `props.test.ts`: random answers of 1 to 3 nodes with floors and ties; any sequence of attempt answers settles as the Pipeline model's `unsure` says (a refusal after an attempt that may have stored the batch is unknown) |
+| xxh3-64 and -128 | the C client's port of the reference | `props.test.ts`: a length of each branch (0 to 3000 bytes), both widths (`tests/xxh3_vectors.json`, written by `clients/c/src/xxh3.c`) |
+| Every decoder of bytes from a node | a seeded mutation fuzzer | `fuzz.test.ts`: batches, Batches and TimedBatches bodies, frame headers, acks, owners' answers, JSON answers and the newest values' merge, over mutations of the corpus (`FUZZ_ITERS`, 200,000 in CI): each reads or is refused with a `ProtocolError`, nothing else |
+| Retries, refusals, quorum reads, the producer's window, tails, follows, deletes, owners | fake nodes in the process | `client.test.ts`: every ack status, an error frame, silence, a closed connection, an old protocol, a refused token (not sent); a retry the same bytes on the next node; the window of 128 through 300 flushes; one unanswered at its deadline kept and sent again the same bytes; a delete to the first node that takes the dial, unknown unanswered unless the floor rose; an owner's append taken and not answered unknown, and none after it |
+| What an application sees | real nodes (`acceptance.test.ts`) | append and read back, a group resumed through another client, large events, a token refused, replicas' duplicates and a retry deduplicated, an owned stream's takeover fencing its owner, a node killed mid-append, the window across its node's kill, outcome unknown at a stalled (SIGSTOP) node for a producer's batch, a delete and an owner's append, a delete whose node is down, a tail and a follow across a node's kill, TLS |
+
+The floors in `ci.sh` (Node's coverage over every suite): 90% of the lines and functions and
+80% of the branches of `clients/typescript-native/src`.
+
+Not verified, and why: as for C, the protocol models model the Rust SDK's code, and the
+TypeScript client's retry, quorum and owner rules are ports of the C and Go clients', checked by
+the fake-node tests and the acceptance scenarios, not by a model of their own; mutation testing
+(cargo-mutants reads Rust: the coverage floors keep the suites from shrinking); Kani (the fuzz
+test and property tests take its place). What the C client does not port, it does not either
+(`clients/typescript-native/README.md`).
+
 ### Core's mutants, caught by Core's tests
 
 The nightly mutation run tests `leader0-node`'s mutants against `leader0-node`'s tests alone
