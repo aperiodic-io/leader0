@@ -66,8 +66,8 @@ cmake -S "$here/../cpp" -B "$b/relpp" -DBUILD_SHARED_LIBS=ON -DLEADER0_SYSTEM_C=
   -DCMAKE_INSTALL_PREFIX="$b/prefix" > /dev/null
 cmake --build "$b/relpp" -j"$(nproc)"
 cmake --install "$b/relpp" > /dev/null
-cc -std=c11 -Wall -Werror "$here/examples/produce.c" -o "$b/produce" $(pkg-config --cflags --libs leader0)
-c++ -std=c++17 -Wall -Werror "$here/../cpp/examples/tail.cpp" -o "$b/tail" $(pkg-config --cflags --libs leader0++)
+cc -std=c11 -Wall -Werror "$here/examples/produce.c" -o "$b/produce" $(pkg-config --cflags --libs leader0-client)
+c++ -std=c++17 -Wall -Werror "$here/../cpp/examples/tail.cpp" -o "$b/tail" $(pkg-config --cflags --libs leader0-client++)
 (LD_LIBRARY_PATH="$b/prefix/lib:$b/prefix/lib64" "$b/produce" 2>&1 || true) | grep -q usage
 done_
 

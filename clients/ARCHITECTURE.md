@@ -1,8 +1,8 @@
 # One architecture for every client
 
 Every Leader0 client of the native protocol (Rust `clients/rust`, Go `clients/go`, C and C++
-`clients/c` and `clients/cpp`, TypeScript `clients/typescript-native`, Python
-`clients/python-native`) has the same layers, the same error classes and the same rules, each
+`clients/c` and `clients/cpp`, TypeScript `clients/typescript`, Python
+`clients/python`) has the same layers, the same error classes and the same rules, each
 held by a test. This file records what the Rust, Go and C clients do today, and names it. Where
 a client differs, it is listed under [Gaps](#gaps), each gap with its own issue. The language
 changes the spelling (`OutcomeUnknownError`, `ErrOutcomeUnknown`, `L0_OUTCOME_UNKNOWN`), never the
@@ -52,7 +52,7 @@ or a scenario names the rule it holds by its id (`R6`, `C14`).
 
 Each rule and the test in each client that holds it (`—`: none, a gap).
 
-| | Rule | Rust | Go | C (`tests/`) | TypeScript (`tests/`) | Python (`clients/python-native/tests`) |
+| | Rule | Rust | Go | C (`tests/`) | TypeScript (`tests/`) | Python (`clients/python/tests`) |
 |---|---|---|---|---|---|---|
 | R1 | A batch's bytes are its identity; a retry carries its very bytes, and a node takes it as a duplicate | `a_producer_at_a_log_it_names_continues_it_and_its_retry_is_a_duplicate` | `TestAppendsWaitingForANodeShareAFrameAndAnUnknownOneIsRetried` | `test_client` `append_retries`, `test_acceptance` `replicas_dedup` | `client.test.ts` "Unknown (fewer copies) is retried…", acceptance "dedup on retry" | `test_r1_r4_an_unknown_ack_is_retried_on_the_next_node_the_same_bytes`, `test_model` `ModelMesh`, acceptance `test_c09` |
 | R2 | An append fails over to the next node round-robin, backing off after each round, until its deadline | `an_append_every_node_answers_unknown_backs_off_between_rounds` | `TestAnAppendEveryNodeAnswersUnknownBacksOffBetweenRounds` | `append_retries` | "nodes that never answer…", `model.test.ts` mesh model | `test_r2_silence_and_closes_then_the_deadline`, `ModelMesh` |

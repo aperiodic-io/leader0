@@ -1,0 +1,1067 @@
+"""The client against fake nodes in this process: what it sends, and what it makes of every answer
+a node can give (an ack of each status, an error, silence, a closed connection)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Awaitable, Callable
+from typing import Any, TypeVar
+
+import pytest
+
+from leader0_client import BatchIn, Changed, Client, OwnedEvent, Start, codec, errors
+from leader0_client.codec import Codec, Cursor, EventIn
+
+from .fakenode import CLOSE, HANG, FakeNode, Reply, ack, acks_ok, ctl, nodes, owner
+
+T = TypeVar("T")
+
+
+def run(f: Callable[[], Awaitable[T]]) -> T:
+    return asyncio.run(asyncio.wait_for(f(), 60))
+
+
+def client(ns: list[FakeNode], **kw: Any) -> Client:
+    kw.setdefault("rpc_timeout", 0.3)
+    kw.setdefault("append_deadline", 1.5)
+    return Client([n.addr for n in ns], "tok", **kw)
+
+
+EV = [EventIn(1, b"id-1", b"x")]
+
+
+# ---- connections ----
+
+
+def test_addresses_are_checked_and_nothing_is_dialled() -> None:
+    for bad in [[], ["http://a:1"], ["tcp://a"], ["tcp://:1"], ["tcp://a:x"], ["tcp://[::1:1"]]:
+        with pytest.raises(errors.InvalidArgument):
+            Client(bad, "t")
+    c = Client(["tcp://[::1]:7000", "tls://h:1", "tcp://h:2"], "t")
+    assert 0 <= c.preferred("s") < 3
+    assert c.preferred("raw.trades.x") == codec.xxh3_64(b"raw.trades.x") % 3
+
+
+def test_one_node_asks_one_copy() -> None:
+    async def go() -> None:
+        [n] = await nodes(1)
+        async with client([n]) as c:
+            await c.append("s", "w", 1, 0, EV)
+        assert n.of(codec.K_APPEND)[0][0] == 1
+
+    run(go)
+
+
+def test_r10_an_old_node_is_refused_and_a_refused_hello_was_sent_nothing() -> None:
+    async def go() -> None:
+        [n] = await nodes(1)
+        n.proto = 8
+        async with client([n]) as c:
+            with pytest.raises(errors.OldProtocol):
+                await c.append("s", "w", 1, 0, EV)
+            with pytest.raises(errors.OldProtocol):
+                await c.deleted_below("s")
+        n.proto = 0  # (a token it does not take: it closes the connection)
+        async with client([n], append_deadline=0.3) as c:
+            with pytest.raises(errors.NotSent, match="token"):
+                await c.append("s", "w", 1, 0, EV)
+            with pytest.raises(errors.NotSent):
+                await c.deleted_below("s")
+        n.proto = -1
+        async with client([n]) as c:
+            with pytest.raises(errors.NotSent, match="refused"):
+                await c.deleted_below("s")
+        assert n.frames == []
+
+    run(go)
+
+
+def test_r5_a_node_that_cannot_be_dialled_was_sent_nothing() -> None:
+    async def go() -> None:
+        [n] = await nodes(1)
+        await n.stop()
+        async with client([n], append_deadline=0.3) as c:
+            with pytest.raises(errors.NotSent) as e:
+                await c.append("s", "w", 1, 0, EV)
+            assert not e.value.sent
+
+    run(go)
+
+
+def test_closed_client_refuses_requests() -> None:
+    async def go() -> None:
+        [n] = await nodes(1)
+        c = client([n])
+        await c.close()
+        with pytest.raises(errors.Closed):
+            await c.append("s", "w", 1, 0, EV)
+        await c.close()
+
+    run(go)
+
+
+def test_an_answer_to_a_request_given_up_on_is_skipped() -> None:
+    async def go() -> None:
+        [n] = await nodes(1, lambda n, k, b: [(-1, b"zz"), ack()])
+        async with client([n]) as c:
+            await c.append("s", "w", 1, 0, EV)
+
+    run(go)
+
+
+# ---- appends ----
+
+
+def test_append_statuses() -> None:
+    async def go() -> None:
+        for status, reason in [(0, None), (1, None), (2, "conflict"), (4, "rejected")]:
+            [n] = await nodes(1, lambda n, k, b, s=status: [ack(s)])  # type: ignore[misc]
+            async with client([n]) as c:
+                if reason is None:
+                    await c.append("s", "w", 1, 0, EV)
+                else:
+                    with pytest.raises(errors.Refused) as r:
+                        await c.append("s", "w", 1, 0, EV)
+                    assert r.value.reason == reason
+
+    run(go)
+
+
+def test_r1_r4_an_unknown_ack_is_retried_on_the_next_node_the_same_bytes() -> None:
+    async def go() -> None:
+        ns = await nodes(3)
+        async with client(ns) as c:
+            p = c.preferred("s")
+            ns[p].handler = lambda n, k, b: [ack(3, 1)]
+            await c.append("s", "w", 1, 0, EV, copies=3)
+            sent = ns[p].of(codec.K_APPEND)[0]
+            assert sent[0] == 3 and ns[(p + 1) % 3].of(codec.K_APPEND) == [sent]
+
+    run(go)
+
+
+def test_r3_refused_after_an_unknown_attempt_is_outcome_unknown() -> None:
+    async def go() -> None:
+        ns = await nodes(2, lambda n, k, b: [ack(2)])
+        async with client(ns) as c:
+            ns[c.preferred("s")].handler = lambda n, k, b: [ack(3)]
+            with pytest.raises(errors.OutcomeUnknown):
+                await c.append("s", "w", 1, 0, EV)
+
+    run(go)
+
+
+def test_r2_silence_and_closes_then_the_deadline() -> None:
+    async def go() -> None:
+        ns = await nodes(2, lambda n, k, b: HANG)
+        async with client(ns, append_deadline=0.8) as c:
+            with pytest.raises(errors.OutcomeUnknown, match="attempts"):
+                await c.append("s", "w", 1, 0, EV)
+            # a hung node's connection is dropped, not reused: the next request dials again
+            ns[0].handler = ns[1].handler = acks_ok
+            await c.append("s", "w", 1, 0, EV)
+        ns = await nodes(2, lambda n, k, b: CLOSE)
+        async with client(ns, append_deadline=0.5) as c:
+            with pytest.raises(errors.OutcomeUnknown):
+                await c.append("s", "w", 1, 0, EV)
+        # bad acks: retried till the deadline, never sent anywhere else stored
+        ns = await nodes(1, lambda n, k, b: [(codec.K_ACK, b"short")])
+        async with client(ns, append_deadline=0.3) as c:
+            with pytest.raises(errors.NotSent):
+                await c.append("s", "w", 1, 0, EV)
+        # an error answer: the node may have taken it (as the C SDK: L0_REMOTE, sent)
+        ns = await nodes(1, lambda n, k, b: [(codec.K_ERROR, b"busy")])
+        async with client(ns, append_deadline=0.3) as c:
+            with pytest.raises(errors.OutcomeUnknown, match="busy"):
+                await c.append("s", "w", 1, 0, EV)
+
+    run(go)
+
+
+def test_append_refuses_what_cannot_be_sent() -> None:
+    async def go() -> None:
+        [n] = await nodes(1)
+        async with client([n]) as c:
+            with pytest.raises(errors.InvalidArgument):
+                await c.append("", "w", 1, 0, EV)
+            with pytest.raises(errors.InvalidArgument):
+                await c.append("s", "w", 1, 0, [EventIn(1, b"", bytes(9 << 20))])
+        assert n.frames == []
+
+    run(go)
+
+
+def test_append_many_goes_as_one_frame_a_node_an_ack_each() -> None:
+    async def go() -> None:
+        ns = await nodes(2)
+        async with client(ns) as c:
+            streams = [f"s{i}" for i in range(6)]
+            out = await c.append_many([BatchIn(s, "w", 1, 0, EV) for s in streams] + [BatchIn("", "w", 1, 0, EV)])
+            assert out[:6] == [None] * 6 and isinstance(out[6], errors.InvalidArgument)
+            for i, n in enumerate(ns):
+                mine = [s for s in streams if c.preferred(s) == i]
+                kinds = [k for k, _ in n.frames if k != codec.K_CONTROL]
+                assert kinds == ([] if not mine else [codec.K_APPEND] if len(mine) == 1 else [codec.K_APPEND_MANY])
+            # acks of the wrong count: retried alone, on the next node
+            bad: Reply = [(codec.K_ACK, ack()[1])]
+            for n in ns:
+                n.frames.clear()
+                n.handler = lambda n, k, b: bad if k == codec.K_APPEND_MANY else acks_ok(n, k, b)
+            out = await c.append_many([BatchIn(s, "w", 1, 0, EV) for s in streams])
+            assert out == [None] * 6
+            # refused, unknown and fine in one frame
+            for n in ns:
+                n.handler = lambda n, k, b: (
+                    [(codec.K_ACK, ack(0)[1] + ack(2)[1] + ack(3)[1])] if k == codec.K_APPEND_MANY else [ack(0)]
+                )
+            three = [s for s in [f"t{i}" for i in range(40)] if c.preferred(s) == 0][:3]
+            out = await c.append_many([BatchIn(s, "w", 1, 0, EV) for s in three])
+            assert out[0] is None and isinstance(out[1], errors.Refused) and out[2] is None
+            assert await c.append_many([]) == []
+
+    run(go)
+
+
+# ---- producers ----
+
+
+def test_r9_producer_numbers_its_log_and_keeps_a_window() -> None:
+    async def go() -> None:
+        ns = await nodes(3)
+        async with client(ns) as c:
+            p = c.producer("s", "w")
+            assert p.epoch > 0 and p.next_seq == 0 and not p.full
+            for i in range(10):
+                p.send(i, f"id-{i}".encode(), b"x")
+            p.put(10, b"k", b"v")
+            await p.flush()
+            assert p.next_seq == 11 and p.in_flight == 1
+            await p.sync()
+            assert p.in_flight == 0
+            await p.flush()  # (nothing buffered: nothing sent)
+            appends = [b for n in ns for b in n.of(codec.K_APPEND)]
+            assert len(appends) == 1
+            b = codec.decode_batch(appends[0][1:])
+            assert b.writer == "w" and b.first_seq == 0 and b.count == 11 and b.events[0].key == b"id-0"
+            q = c.producer("s", "w2", epoch=5, next_seq=7)
+            q.codec = Codec.NONE
+            q.send(1, bytes(2000), b"")  # (a long id: its hash)
+            await q.flush()
+            await q.sync()
+            last = [x for n in ns for x in n.of(codec.K_APPEND)][-1]
+            got = codec.decode_batch(last[1:])
+            assert (got.epoch, got.first_seq, got.events[0].key) == (5, 7, codec.dedup_key(bytes(2000)))
+            with pytest.raises(errors.InvalidArgument):
+                q.put(1, bytes(1025), b"")
+            with pytest.raises(errors.InvalidArgument):
+                c.producer("", "w")
+            for _ in range(4096):
+                q.send(1, b"", b"")
+            assert q.full
+
+    run(go)
+
+
+def test_r9_producer_home_is_the_streams_nodes() -> None:
+    async def go() -> None:
+        ns = await nodes(3)
+
+        def placed(n: FakeNode, k: int, b: bytes) -> Reply:
+            if k == codec.K_CONTROL:
+                return [ctl({"op": "nodes", "nodes": [{"id": i, "addr": ns[i].addr} for i in (2, 1)], "dedup": [1, 2]})]
+            return acks_ok(n, k, b)
+
+        for n in ns:
+            n.handler = placed
+        async with client(ns) as c:
+            p = c.producer("s", "w")
+            p.send(1, b"", b"x")
+            await p.flush()
+            await p.sync()
+            # (with a dedup window: the first node the answer names, or the one asked first)
+            assert sum(len(n.of(codec.K_APPEND)) for n in ns) == 1
+            assert ns[0].of(codec.K_APPEND) == []
+
+    run(go)
+
+
+def test_r9_producer_window_across_a_lost_connection() -> None:
+    async def go() -> None:
+        ns = await nodes(3)
+        async with client(ns) as c:
+            p = c.producer("s", "w")
+            home = c.preferred("s")
+            p.send(1, b"", b"a")
+            await p.flush()
+            await p.sync()
+            ns[home].handler = lambda n, k, b: CLOSE if k == codec.K_APPEND else acks_ok(n, k, b)
+            for i in range(5):
+                p.send(i, b"", b"b")
+                await p.flush()
+            await p.sync()
+            assert p.in_flight == 0
+            others = [b for i, n in enumerate(ns) if i != home for b in n.of(codec.K_APPEND)]
+            assert sorted(codec.decode_batch(b[1:]).first_seq for b in others) == [1, 2, 3, 4, 5]
+
+    run(go)
+
+
+def test_r9_producer_window_waits_for_the_oldest_when_full() -> None:
+    async def go() -> None:
+        ns = await nodes(1)
+        async with client(ns) as c:
+            p = c.producer("s", "w")
+            for i in range(130):
+                p.send(i, b"", b"x")
+                await p.flush()
+            assert p.in_flight <= 128
+            await p.sync()
+
+    run(go)
+
+
+def test_r9_producer_refused_refuses_every_batch_after() -> None:
+    async def go() -> None:
+        ns = await nodes(1, lambda n, k, b: [ack(2)] if k == codec.K_APPEND else acks_ok(n, k, b))
+        async with client(ns) as c:
+            p = c.producer("s", "w")
+            p.send(1, b"", b"x")
+            await p.flush()
+            p.send(2, b"", b"y")
+            await p.flush()
+            with pytest.raises(errors.Refused):
+                await p.sync()
+            assert p.in_flight == 0
+            p.send(3, b"", b"z")
+            with pytest.raises(errors.Refused, match="another producer"):
+                await p.flush()
+            with pytest.raises(errors.Refused):
+                await p.sync()
+
+    run(go)
+
+
+def test_r9_producer_still_in_flight_is_kept_and_sent_again() -> None:
+    async def go() -> None:
+        ns = await nodes(1, lambda n, k, b: HANG if k == codec.K_APPEND else acks_ok(n, k, b))
+        async with client(ns, append_deadline=0.6) as c:
+            p = c.producer("s", "w")
+            p.send(1, b"", b"x")
+            await p.flush()
+            with pytest.raises(errors.StillInFlight) as e:
+                await p.sync()
+            assert e.value.sent and p.in_flight == 1
+            ns[0].handler = acks_ok
+            await p.sync()
+            assert p.in_flight == 0
+            bodies = ns[0].of(codec.K_APPEND)
+            assert len(set(bodies)) == 1 and len(bodies) >= 2  # (the very bytes, again)
+            # a node down: never sent
+            await ns[0].stop()
+            p.send(2, b"", b"y")
+            await p.flush()
+            with pytest.raises(errors.StillInFlight) as e:
+                await p.sync()
+            assert not e.value.sent
+
+    run(go)
+
+
+def test_r9_producer_outcome_unknown_when_refused_after_unknown() -> None:
+    async def go() -> None:
+        ns = await nodes(2)
+        async with client(ns) as c:
+            home = c.preferred("s")
+            ns[home].handler = lambda n, k, b: [ack(3)] if k == codec.K_APPEND else acks_ok(n, k, b)
+            ns[1 - home].handler = lambda n, k, b: [ack(2)] if k == codec.K_APPEND else acks_ok(n, k, b)
+            p = c.producer("s", "w")
+            p.send(1, b"", b"x")
+            await p.flush()
+            with pytest.raises(errors.OutcomeUnknown):
+                await p.sync()
+
+    run(go)
+
+
+def test_r9_producer_bad_ack_is_retried() -> None:
+    async def go() -> None:
+        ns = await nodes(2)
+        async with client(ns) as c:
+            home = c.preferred("s")
+            ns[home].handler = lambda n, k, b: [(codec.K_ERROR, b"x")] if k == codec.K_APPEND else acks_ok(n, k, b)
+            p = c.producer("s", "w")
+            p.send(1, b"", b"x")
+            await p.flush()
+            await p.sync()
+            assert len(ns[1 - home].of(codec.K_APPEND)) == 1
+
+    run(go)
+
+
+# ---- reads ----
+
+
+def batches(*bs: bytes) -> bytes:
+    return b"".join(len(b).to_bytes(4, "little") + b for b in bs)
+
+
+def batch(first: int, n: int, w: str = "w", e: int = 1) -> bytes:
+    return codec.encode_batch("s", w, e, first, [EventIn(first + i, b"", f"e{first + i}".encode()) for i in range(n)])
+
+
+def reader(store: list[bytes]) -> Callable[[FakeNode, int, bytes], Reply]:
+    """A node holding `store`'s batches: a read answers those its cursor has not passed."""
+
+    def on(n: FakeNode, k: int, body: bytes) -> Reply:
+        req = json.loads(body)
+        op = req.get("op")
+        if op == "read_cursor":
+            cur = Cursor.from_json(req["cursor"])
+            out = [b for b in store if codec.decode_batch(b).first_seq + codec.decode_batch(b).count > cur.get("w", 1)]
+            if req.get("times"):
+                return [(codec.K_TIMED_BATCHES, len(out).to_bytes(4, "little") + bytes(8 * len(out)) + batches(*out))]
+            return [(codec.K_BATCHES, batches(*out[:1]))]
+        if op == "nodes":
+            return [ctl({"op": "nodes", "nodes": []})]
+        if op == "position":
+            return [ctl((n.state or {}).get(req["group"]) or {"op": "cursor", "cursor": None})]
+        if op == "commit":
+            n.state = n.state or {}
+            n.state[req["group"]] = {"op": "cursor", "cursor": req["cursor"], "generation": req.get("generation", 0)}
+            return [ctl({"op": "committed"})]
+        if op == "cursor_at":
+            return [ctl({"op": "cursor", "cursor": [["w", 1, 9 if req["time_ms"] == codec.U64 else 2]]})]
+        return [(codec.K_ERROR, b"no")]
+
+    return on
+
+
+def test_r11_consumer_reads_from_enough_nodes() -> None:
+    async def go() -> None:
+        store = [batch(0, 2), batch(2, 3)]
+        ns = await nodes(3, reader(store))
+        async with client(ns) as c:
+            r = await c.consumer("s")
+            got = []
+            while evs := await r.poll(1 << 20):
+                got += [e.payload for e in evs]
+            assert got == [b"e0", b"e1", b"e2", b"e3", b"e4"] and r.cursor.get("w", 1) == 5
+            # caught up only when enough nodes say so: one down of three is enough still
+            await ns[0].stop()
+            assert await r.poll() == []
+            await ns[1].stop()
+            with pytest.raises(errors.TransportError, match="needs 2 nodes"):
+                await r.poll()
+            r2 = c.consumer_at("s", Cursor([("w", 1, 3)]))
+            assert [e.seq for e in await r2.poll()] == [3, 4]
+            with pytest.raises(errors.InvalidArgument):
+                await r2.commit()
+            big = Cursor([(f"w{i}", 1, 0) for i in range(4097)])
+            with pytest.raises(errors.InvalidArgument):
+                await c.consumer_at("s", big).poll()
+
+    run(go)
+
+
+def test_consumer_skips_batches_it_has_passed() -> None:
+    async def go() -> None:
+        # (a node that answers a batch the cursor is past, then the next: read on)
+        store = [batch(0, 2), batch(2, 1)]
+        calls = {"n": 0}
+
+        def on(n: FakeNode, k: int, body: bytes) -> Reply:
+            req = json.loads(body)
+            if req["op"] != "read_cursor":
+                return [ctl({"op": "nodes", "nodes": []})]
+            calls["n"] += 1
+            return [(codec.K_BATCHES, batches(store[0] if calls["n"] == 1 else store[1]))]
+
+        [n] = await nodes(1, on)
+        async with client([n]) as c:
+            r = c.consumer_at("s", Cursor([("w", 1, 2)]))
+            assert [e.seq for e in await r.poll()] == [2]
+
+    run(go)
+
+
+def test_consumer_starts_and_groups() -> None:
+    async def go() -> None:
+        ns = await nodes(1, reader([batch(0, 5)]))
+        async with client(ns) as c:
+            assert await c.position("s", "g") is None
+            r = await c.consumer("s", "g", Start.COMMITTED_OR_BEGINNING)
+            await r.poll()
+            await r.commit()
+            assert (await c.position("s", "g")) == Cursor([("w", 1, 5)])
+            r = await c.consumer("s", "g", Start.COMMITTED_OR_END)
+            assert r.cursor.get("w", 1) == 5
+            r = await c.consumer("s", "h", Start.COMMITTED_OR_END)
+            assert r.cursor.get("w", 1) == 9
+            r = await c.consumer("s", None, Start.END)
+            assert r.cursor.get("w", 1) == 9
+            r = await c.consumer("s", None, Start.TIME, time_ms=5)
+            assert r.cursor.get("w", 1) == 2
+            with pytest.raises(errors.InvalidArgument):
+                await c.consumer("s", None, Start.COMMITTED_OR_BEGINNING)
+            r = await c.consumer("s", "g2")
+            await r.poll()
+            await r.commit()  # (asks the generation first)
+            await c.rewind("s", "g", Cursor([("w", 1, 1)]))
+            assert ns[0].state["g"]["generation"] == 1
+            await c.rewind("s", "g", None)
+            assert ns[0].state["g"]["generation"] == 2 and ns[0].state["g"]["cursor"] == []
+
+    run(go)
+
+
+def test_positions_join_across_nodes() -> None:
+    async def go() -> None:
+        answers = [
+            {"op": "cursor", "cursor": [["a", 1, 3], ["b", 1, 1]], "generation": 1},
+            {"op": "cursor", "cursor": [["a", 1, 2], ["b", 1, 4]], "generation": 1},
+            {"op": "cursor", "cursor": [["a", 1, 0]]},
+        ]
+        ns = await nodes(3)
+        for i, n in enumerate(ns):
+            n.handler = lambda n, k, b, a=answers[i]: [ctl(a)]  # type: ignore[misc]
+        async with client(ns) as c:
+            pos = await c.position("x", "g")
+            assert pos is not None and pos.get("a", 1) in (3, 2) and len(pos) >= 1
+        ns = await nodes(1, lambda n, k, b: [ctl({"op": "cursor", "cursor": [[1, 2]]})])
+        async with client(ns) as c:
+            with pytest.raises(errors.ProtocolError):
+                await c.position("x", "g")
+        ns = await nodes(1, lambda n, k, b: HANG)
+        async with client(ns) as c:
+            with pytest.raises(errors.TransportError):
+                await c.position("x", "g")
+        ns = await nodes(1, lambda n, k, b: [ctl({"op": "nope"})])
+        async with client(ns) as c:
+            with pytest.raises(errors.Leader0Error):
+                await c.rewind("x", "g", None)
+
+    run(go)
+
+
+def test_reads_refuse_answers_that_do_not_read() -> None:
+    async def go() -> None:
+        ns = await nodes(
+            1,
+            lambda n, k, b: (
+                [(codec.K_BATCHES, b"\x05\x00")] if b"read_cursor" in b else [ctl({"op": "nodes", "nodes": []})]
+            ),
+        )
+        async with client(ns) as c:
+            with pytest.raises(errors.ProtocolError):
+                await c.consumer_at("s", None).poll()
+        ns = await nodes(
+            1, lambda n, k, b: [(codec.K_ACK, b"")] if b"read_cursor" in b else [ctl({"op": "nodes", "nodes": []})]
+        )
+        async with client(ns) as c:
+            with pytest.raises(errors.ProtocolError):
+                await c.consumer_at("s", None).poll()
+        ns = await nodes(1, lambda n, k, b: [(codec.K_CONTROL_RESP, b"{")])
+        async with client(ns) as c:
+            with pytest.raises(errors.ProtocolError):
+                await c.consumer("s", None, Start.END)
+        ns = await nodes(1, lambda n, k, b: [ctl({"op": "cursor", "cursor": 3})])
+        async with client(ns) as c:
+            with pytest.raises(errors.ProtocolError):
+                await c.consumer("s", None, Start.END)
+
+    run(go)
+
+
+# ---- tails ----
+
+
+def subscriber(pushes: list[bytes], die: bool = False) -> Callable[[FakeNode, int, bytes], Reply]:
+    def on(n: FakeNode, k: int, body: bytes) -> Reply:
+        if k == codec.K_SUBSCRIBE:
+            out: list[tuple[int, bytes]] = [(codec.K_PUSH, b"")] + [(codec.K_PUSH, p) for p in pushes]
+            return out + ([(codec.K_ERROR, b"bye")] if die else [])
+        return acks_ok(n, k, body)
+
+    return on
+
+
+def test_tail_takes_pushes_past_its_cursor_and_ends_on_an_error() -> None:
+    async def go() -> None:
+        [n] = await nodes(1, subscriber([batch(0, 2), batch(1, 2), batch(3, 1)], die=True))
+        async with client([n]) as c:
+            t = await c.tail("s", Cursor())
+            got = []
+            with pytest.raises(errors.RemoteError, match="bye"):
+                while True:
+                    got += [e.seq for e in await t.next(2)]
+            assert got == [0, 1, 2, 3] and t.cursor.get("w", 1) == 4
+            with pytest.raises(errors.Closed):
+                await t.next()
+            await t.close()
+            sub = json.loads(n.of(codec.K_SUBSCRIBE)[0])
+            assert sub == {"stream": "s", "cursor": []}
+
+    run(go)
+
+
+def test_tail_waits_and_times_out_open() -> None:
+    async def go() -> None:
+        [n] = await nodes(1, subscriber([]))
+        async with client([n]) as c:
+            t = await c.tail("s")
+            assert await t.next(0.1) == []
+            async with t:
+                pass
+            with pytest.raises(errors.Closed):
+                await t.next(0.1)
+
+    run(go)
+
+
+def test_tail_refused_goes_to_the_next_node() -> None:
+    async def go() -> None:
+        ns = await nodes(2, subscriber([batch(0, 1)]))
+        async with client(ns) as c:
+            ns[c.preferred("s")].handler = lambda n, k, b: [(codec.K_ERROR, b"not here")]
+            t = await c.tail("s")
+            assert [e.seq for e in await t.next(2)] == [0]
+            for n in ns:
+                n.handler = lambda n, k, b: [(codec.K_ERROR, b"not here")]
+            with pytest.raises(errors.RemoteError, match="not here"):
+                await c.tail("s")
+            ns[0].handler = ns[1].handler = subscriber([b"garbage"])
+            t = await c.tail("s")
+            with pytest.raises(errors.ProtocolError):
+                await t.next(2)
+            ns[0].handler = ns[1].handler = lambda n, k, b: (
+                [(codec.K_PUSH, b""), (codec.K_PUSH, batch(0, 1))] if k == codec.K_SUBSCRIBE else CLOSE
+            )
+            t = await c.tail("s")
+            await t.next(2)
+            await ns[0].stop()
+            await ns[1].stop()
+            with pytest.raises(errors.TransportError):
+                await t.next(2)
+
+    run(go)
+
+
+# ---- streams ----
+
+
+def test_streams_list_pages() -> None:
+    async def go() -> None:
+        def on(n: FakeNode, k: int, b: bytes) -> Reply:
+            req = json.loads(b)
+            if req["after"] == "":
+                return [ctl({"op": "streams", "names": ["a", "b"], "more": True})]
+            return [ctl({"op": "streams", "names": ["c"], "more": False})]
+
+        ns = await nodes(1, on)
+        async with client(ns) as c:
+            assert await c.streams("") == ["a", "b", "c"]
+        ns = await nodes(1, lambda n, k, b: [ctl({"op": "streams", "names": [1]})])
+        async with client(ns) as c:
+            with pytest.raises(errors.ProtocolError):
+                await c.streams()
+
+    run(go)
+
+
+def deleter(state: dict[str, Any]) -> Callable[[FakeNode, int, bytes], Reply]:
+    def on(n: FakeNode, k: int, b: bytes) -> Reply:
+        req = json.loads(b)
+        if req["op"] == "floor":
+            return [ctl({"op": "deleted", "epoch": state["floor"]})]
+        if req["op"] == "delete":
+            state["deletes"] += 1
+            if state.get("apply_silently"):
+                state["floor"] = 77
+                return HANG
+            if state.get("hang"):
+                return HANG
+            state["floor"] = 77
+            return [ctl({"op": "deleted", "epoch": 77})]
+        return [ctl({"op": "nodes", "nodes": []})]
+
+    return on
+
+
+def test_r6_delete_rule() -> None:
+    async def go() -> None:
+        st: dict[str, Any] = {"floor": 5, "deletes": 0}
+        ns = await nodes(3, deleter(st))
+        async with client(ns) as c:
+            assert await c.deleted_below("s") == 5
+            assert await c.delete("s") == 77 and st["deletes"] == 1
+            assert await c.deleted_below("s") == 77
+            # unanswered, the floor risen: it took effect
+            st.update(floor=5, apply_silently=True)
+            assert await c.delete("s") == 77 and st["deletes"] == 2
+            # unanswered, the floor where it was: outcome unknown, sent to one node only
+            st.update(floor=5, apply_silently=False, hang=True)
+            with pytest.raises(errors.OutcomeUnknown, match="deleted below 5"):
+                await c.delete("s")
+            assert st["deletes"] == 3
+            # its node cannot be dialled: the next is sent it
+            st.update(hang=False)
+            await ns[c.preferred("s")].stop()
+            assert await c.delete("s") == 77 and st["deletes"] == 4
+        # no node can be dialled: not sent
+        for n in ns:
+            await n.stop()
+        async with client(ns) as c:
+            with pytest.raises(errors.NotSent):
+                await c.delete("s")
+        ns = await nodes(1, lambda n, k, b: [ctl({"op": "deleted"})])
+        async with client(ns) as c:
+            with pytest.raises(errors.ProtocolError):
+                await c.delete("s")
+        ns = await nodes(
+            1, lambda n, k, b: [(codec.K_ERROR, b"no")] if b"delete" in b else [ctl({"op": "deleted", "epoch": 1})]
+        )
+        async with client(ns) as c:
+            with pytest.raises(errors.RemoteError):
+                await c.delete("s")
+
+    run(go)
+
+
+def test_latest_merges_enough_nodes() -> None:
+    async def go() -> None:
+        ns = await nodes(3)
+        answers = [
+            {
+                "op": "latest",
+                "entries": [[[1], [9]], [[2], [1]]],
+                "order": [[5, "w", 1, 1], [5, "w", 1, 1]],
+                "floor": 0,
+            },
+            {"op": "latest", "entries": [[[1], [3]]], "order": [[6, "w", 1, 2]], "floor": 0},
+            {"op": "latest", "entries": [], "order": [], "floor": 0},
+        ]
+        async with client(ns) as c:
+            at = c.preferred("s")
+            for i in range(3):
+                ns[(at + i) % 3].handler = lambda n, k, b, a=answers[i]: (
+                    [ctl({"op": "nodes", "nodes": []})] if b"nodes" in b else [ctl(a)]
+                )  # type: ignore[misc]
+            assert await c.latest("s") == [(b"\x01", b"\x03"), (b"\x02", b"\x01")]
+            await ns[at].stop()
+            await ns[(at + 1) % 3].stop()
+            with pytest.raises(errors.TransportError):
+                await c.latest("s")
+
+    run(go)
+
+
+# ---- owners ----
+
+
+def owner_node(n: FakeNode, k: int, b: bytes) -> Reply:
+    if k != codec.K_OWNER:
+        return acks_ok(n, k, b)
+    hl = int.from_bytes(b[:4], "little")
+    head, tail = json.loads(b[4 : 4 + hl]), b[4 + hl :]
+    op, st = head["op"], n.state
+    if op == "claim":
+        if st == "fenced":
+            return [owner({"is": "refused", "code": "fenced", "at": 99, "why": "newer"})]
+        return [owner({"is": "claimed", "epoch": head["epoch"], "len": 5, "ckpt": None})]
+    if op == "append":
+        if st in ("fenced", "unknown", "seq", "reclaim"):
+            code = {"fenced": "fenced", "unknown": "unknown", "seq": "seq_mismatch", "reclaim": "reclaim"}[st]
+            return [owner({"is": "refused", "code": code, "at": 3, "why": code})]
+        if st == "hang":
+            return HANG
+        bt = codec.decode_batch(tail)
+        assert bt.writer == "__owner" and bt.first_seq == head["expect"]
+        return [owner({"is": "stored", "seq": head["expect"]})]
+    if op == "read":
+        if st == "empty":
+            return [owner({"is": "events"})]
+        return [owner({"is": "events"}, codec.encode_batch("s", "__owner", 7, 0, [EventIn(1, b"", b"a0")]))]
+    if op == "control":
+        if st == "empty":
+            return [owner({"is": "control", "ckpt": None, "handoff": None})]
+        return [owner({"is": "control", "ckpt": [6, {"n": [1, "x"]}], "handoff": [7, 7, "b", "bye"]})]
+    if op == "current":
+        return [owner({"is": "current", "owns": True})]
+    return [owner({"is": "what"})]
+
+
+def test_owner_appends_checkpoints_handoffs_reads() -> None:
+    async def go() -> None:
+        ns = await nodes(3, owner_node)
+        async with client(ns) as c:
+            o = await c.own("s")
+            assert o.len == 5 and o.checkpoint_seq is None and o.epoch > 0
+            assert await o.append([OwnedEvent(1, b"a"), OwnedEvent(2, b"b")]) == 5 and o.len == 7
+            assert await o.checkpoint(3, {"pos": 7}) == 7 and o.checkpoint_seq == 7
+            assert await o.handoff(4, "b", "bye") == 8
+            heads = [json.loads(b[4 : 4 + int.from_bytes(b[:4], "little")]) for n in ns for b in n.of(codec.K_OWNER)]
+            ck = [h for h in heads if h.get("ckpt") is True]
+            assert len(ck) == 1 and ck[0]["expect"] == 7
+            assert [e.payload for e in await o.read(0)] == [b"a0"]
+            assert await o.read_checkpoint() == (6, {"n": [1, "x"]})
+            h = await o.last_handoff()
+            assert h is not None and (h.seq, h.from_epoch, h.to, h.note) == (7, 7, "b", "bye")
+            await o.told()
+            for n in ns:
+                n.state = "empty"
+            assert await o.read(0) == [] and await o.read_checkpoint() is None and await o.last_handoff() is None
+            with pytest.raises(errors.InvalidArgument):
+                await o.checkpoint(1, {1, 2})
+
+    run(go)
+
+
+def test_r7_r8_owner_refusals_and_outcomes() -> None:
+    async def go() -> None:
+        ns = await nodes(1, owner_node)
+        async with client(ns) as c:
+            ns[0].state = "fenced"
+            with pytest.raises(errors.OwnerRefused) as r:
+                await c.takeover("s", 5)
+            assert (r.value.reason, r.value.kind, r.value.epoch) == ("fenced", "fenced", 99)
+            with pytest.raises(errors.OwnerRefused):
+                await c.own("s")
+            ns[0].state = None
+            o = await c.takeover("s", 5)
+            ns[0].state = "fenced"
+            with pytest.raises(errors.OwnerRefused):
+                await o.append([OwnedEvent(1, b"x")])
+            ns[0].state = "seq"
+            with pytest.raises(errors.OwnerAnswer) as a:
+                await o.append([OwnedEvent(1, b"x")])
+            assert a.value.code == "seq_mismatch" and a.value.at == 3 and not isinstance(a.value, errors.Reclaim)
+            ns[0].state = "reclaim"
+            with pytest.raises(errors.Reclaim) as rc:
+                await o.append([OwnedEvent(1, b"x")])
+            assert rc.value.code == "reclaim"
+            # (refused: not poisoned)
+            ns[0].state = None
+            await o.append([OwnedEvent(1, b"x")])
+            # answered unknown: outcome unknown, and every append after it till a takeover
+            ns[0].state = "unknown"
+            with pytest.raises(errors.OutcomeUnknown):
+                await o.append([OwnedEvent(1, b"x")])
+            ns[0].state = None
+            with pytest.raises(errors.OutcomeUnknown, match="take over again"):
+                await o.append([OwnedEvent(1, b"x")])
+            # taken and not answered (darkfiber#965): outcome unknown
+            o = await c.takeover("s", 6)
+            ns[0].state = "hang"
+            with pytest.raises(errors.OutcomeUnknown):
+                await o.append([OwnedEvent(1, b"x")])
+            # its node down, and no other: not sent, and not poisoned
+            o = await c.takeover("s", 7)
+            await ns[0].stop()
+            with pytest.raises(errors.NotSent):
+                await o.append([OwnedEvent(1, b"x")])
+            with pytest.raises(errors.NotSent):
+                await c.own("s")
+
+    run(go)
+
+
+def test_r8_owner_goes_to_the_next_node_when_its_own_cannot_be_dialled() -> None:
+    async def go() -> None:
+        ns = await nodes(2, owner_node)
+        async with client(ns) as c:
+            await ns[c.preferred("s")].stop()
+            o = await c.own("s")
+            assert await o.append([OwnedEvent(1, b"x")]) == 5
+            ns[1 - c.preferred("s")].state = "what"
+            ns[1 - c.preferred("s")].handler = lambda n, k, b: [owner({"is": "what"})]
+            with pytest.raises(errors.ProtocolError):
+                await o.append([OwnedEvent(1, b"x")])
+            ns[1 - c.preferred("s")].handler = lambda n, k, b: [(codec.K_OWNER, b"\x01")]
+            with pytest.raises(errors.ProtocolError):
+                await o.read_checkpoint()
+
+    run(go)
+
+
+# ---- follows ----
+
+
+def follower(state: dict[str, Any]) -> Callable[[FakeNode, int, bytes], Reply]:
+    def on(n: FakeNode, k: int, body: bytes) -> Reply:
+        if k != codec.K_SUBSCRIBE_MANY:
+            return acks_ok(n, k, body)
+        req = json.loads(body)
+        out: list[tuple[int, bytes]] = [
+            ctl(
+                {
+                    "added": req.get("add", []),
+                    "removed": req.get("remove", []),
+                    "refused": [["bad", "no"]] if "bad" in req.get("add", []) else [],
+                }
+            )
+        ]
+        for s in req.get("add", []):
+            if s != "bad":
+                out.append((codec.K_PUSH, codec.encode_batch(s, "w", 1, 0, [EventIn(1, b"", s.encode())])))
+        if state.get("die"):
+            out.append((codec.K_ERROR, b"gone"))
+        return out
+
+    return on
+
+
+def test_follow_a_set_and_change_it() -> None:
+    async def go() -> None:
+        st: dict[str, Any] = {}
+        ns = await nodes(2, follower(st))
+        async with client(ns) as c:
+            names = [f"f{i}" for i in range(6)]
+            f = await c.follow(names[:3])
+            added: list[str] = []
+            seen: list[bytes] = []
+            while len(seen) < 3 or len(added) < 3:
+                x = await f.next(2)
+                if isinstance(x, Changed):
+                    added += x.added
+                elif x:
+                    seen += [e.payload for e in x]
+            assert sorted(added) == names[:3] and sorted(seen) == [n.encode() for n in names[:3]]
+            assert f.members == sorted(names[:3])
+            await f.change(add=names[3:] + ["bad"], remove=[names[0], "unknown"])
+            removed: list[str] = []
+            refused: list[tuple[str, str]] = []
+            while len(removed) < 1 or len(added) < 6:
+                x = await f.next(2)
+                if isinstance(x, Changed):
+                    added += x.added
+                    removed += x.removed
+                    refused += x.refused
+            assert names[0] in removed and ("bad", "no") in refused
+            assert f.members == sorted(names[1:] + ["bad"]) or f.members == sorted(names[1:])
+            with pytest.raises(errors.InvalidArgument):
+                await f.change(add=[""])
+            await f.close()
+            with pytest.raises(errors.Closed):
+                await f.next(0.1)
+            with pytest.raises(errors.Closed):
+                await f.change(add=["x"])
+            # an empty set: one part, a change fills it
+            f = await c.follow([])
+            assert await f.next(2) == Changed()
+            await f.change(add=["g"])
+            x = await f.next(2)
+            assert isinstance(x, Changed) and x.added == ["g"]
+            await f.close()
+            # a part's node gone: the feed ends
+            st["die"] = True
+            f = await c.follow(["h"])
+            with pytest.raises(errors.RemoteError):
+                while True:
+                    await f.next(2)
+            with pytest.raises(errors.InvalidArgument):
+                await c.follow([""])
+        for n in ns:
+            await n.stop()
+        async with client(ns) as c:
+            with pytest.raises(errors.TransportError):
+                await c.follow(["x"])
+
+    run(go)
+
+
+def test_follow_refuses_what_does_not_read() -> None:
+    async def go() -> None:
+        for bad in [
+            [(codec.K_PUSH, b"junk")],
+            [(codec.K_CONTROL_RESP, b"{")],
+            [ctl({"added": 3})],
+            [ctl({"refused": [[1]]})],
+        ]:
+            [n] = await nodes(1, lambda n, k, b, x=bad: x if k == codec.K_SUBSCRIBE_MANY else acks_ok(n, k, b))  # type: ignore[misc]
+            async with client([n]) as c:
+                f = await c.follow(["a"])
+                with pytest.raises(errors.ProtocolError):
+                    await f.next(2)
+
+    run(go)
+
+
+# ---- the sync client ----
+
+
+def test_sync_client_mirrors_the_async_one() -> None:
+    from leader0_client import sync
+
+    loop = asyncio.new_event_loop()
+    ns = [loop.run_until_complete(FakeNode(_everything).start()) for _ in range(2)]
+
+    import threading
+
+    t = threading.Thread(target=loop.run_forever, daemon=True)
+    t.start()
+    try:
+        with sync.Client([n.addr for n in ns], "tok", rpc_timeout=0.5, append_deadline=2) as c:
+            assert 0 <= c.preferred("s") < 2
+            c.append("s", "w", 1, 0, EV)
+            assert c.append_many([BatchIn("s", "w", 1, 1, EV)]) == [None]
+            p = c.producer("s", "w")
+            p.send(1, b"i", b"x")
+            p.put(2, b"k", b"v")
+            assert not p.full and p.epoch > 0
+            p.flush()
+            assert p.in_flight in (0, 1)
+            p.sync()
+            assert p.next_seq == 2
+            p.codec = Codec.NONE
+            assert p.codec == Codec.NONE
+            r = c.consumer("s", "g")
+            assert [e.seq for e in r.poll()] == [0, 1, 2, 3, 4]
+            r.commit()
+            assert r.cursor.get("w", 1) == 5
+            assert c.position("s", "g") is not None
+            c.rewind("s", "g", None)
+            assert c.consumer_at("s", Cursor([("w", 1, 4)])).poll()[0].seq == 4
+            with c.tail("s") as tl:
+                assert tl.next(0.05) == [] and tl.cursor == Cursor()
+            with c.follow(["a"]) as f:
+                assert isinstance(f.next(2), Changed) and f.members == ["a"]
+                f.change(remove=["a"])
+            assert c.streams() == ["a"] and c.deleted_below("s") == 3 and c.delete("s") == 3
+            assert c.latest("s") == []
+            o = c.own("s")
+            assert o.append([OwnedEvent(1, b"x")]) == 5 and o.len == 6 and o.epoch > 0
+            assert o.checkpoint(1, {}) == 6 and o.checkpoint_seq == 6 and o.handoff(1, "b", "n") == 7
+            assert o.read(0) and o.read_checkpoint() is not None and o.last_handoff() is not None
+            o.told()
+            assert c.takeover("s", 9).epoch == 9
+    finally:
+
+        async def down() -> None:
+            for n in ns:
+                await n.stop()
+            await asyncio.sleep(0.1)  # (their connections' tasks end)
+
+        asyncio.run_coroutine_threadsafe(down(), loop).result()
+        loop.call_soon_threadsafe(loop.stop)
+        t.join()
+        loop.close()
+
+
+def _everything(n: FakeNode, k: int, body: bytes) -> Reply:
+    if k == codec.K_OWNER:
+        return owner_node(n, k, body)
+    if k == codec.K_SUBSCRIBE:
+        return [(codec.K_PUSH, b"")]
+    if k == codec.K_SUBSCRIBE_MANY:
+        return follower({})(n, k, body)
+    if k != codec.K_CONTROL:
+        return acks_ok(n, k, body)
+    op = json.loads(body)["op"]
+    if op == "streams":
+        return [ctl({"op": "streams", "names": ["a"], "more": False})]
+    if op in ("floor", "delete"):
+        return [ctl({"op": "deleted", "epoch": 3})]
+    if op == "latest":
+        return [ctl({"op": "latest", "entries": [], "order": [], "floor": 0})]
+    return reader([batch(0, 5)])(n, k, body)

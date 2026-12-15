@@ -147,8 +147,8 @@ jobs:
       - env: { LEADER0_NODE: "${{ github.workspace }}/target/release/leader0-node", C_FUZZ_SECONDS: "30" }
         run: clients/c/ci.sh "$RUNNER_TEMP/c"
 
-  # The TypeScript native client (clients/typescript-native) against real leader0-node processes
-  # on loopback: clients/typescript-native/ci.sh (types, the build, every suite with the coverage
+  # The TypeScript client (clients/typescript) against real leader0-node processes
+  # on loopback: clients/typescript/ci.sh (types, the build, every suite with the coverage
   # floors, the fuzz test, every suite again under Bun, the package and its exports).
   ts-native-client:
     runs-on: ubuntu-latest
@@ -159,13 +159,13 @@ jobs:
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: node-release }
       - run: cargo build --release --locked --bin leader0-node
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        with: { node-version: "22", cache: npm, cache-dependency-path: clients/typescript-native/package-lock.json }
+        with: { node-version: "22", cache: npm, cache-dependency-path: clients/typescript/package-lock.json }
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       - env: { LEADER0_NODE: "${{ github.workspace }}/target/release/leader0-node", TS_FUZZ_ITERS: "200000" }
-        run: clients/typescript-native/ci.sh
+        run: clients/typescript/ci.sh
 
-  # The native Python SDK (clients/python-native), pure Python, against real leader0-node
-  # processes on loopback: clients/python-native/ci.sh (ruff and mypy --strict, the corpus and
+  # The Python SDK (clients/python), pure Python, against real leader0-node
+  # processes on loopback: clients/python/ci.sh (ruff and mypy --strict, the corpus and
   # the conformance suite of clients/conformance, hypothesis's property, model and fuzz tests,
   # fake nodes, scenarios.json's acceptance scenarios, the coverage floors, the wheel). Python
   # 3.10 (the oldest it takes; zstd by zstandard) and 3.14 (the standard library's zstd), fetched
@@ -185,7 +185,7 @@ jobs:
       - run: cargo build --release --locked --bin leader0-node
       - run: pipx install uv==0.11.32
       - env: { LEADER0_NODE: "${{ github.workspace }}/target/release/leader0-node", PYTHON: "${{ matrix.python }}" }
-        run: clients/python-native/ci.sh "$RUNNER_TEMP/py"
+        run: clients/python/ci.sh "$RUNNER_TEMP/py"
 
   # The acceptance scenarios (crates/cluster/tests/acceptance/features) against the node's
   # binaries: the one-node binary's (`@community`), then the cluster's. Not the scenarios that need

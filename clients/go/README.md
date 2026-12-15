@@ -1,6 +1,7 @@
-# Leader0 Go client
+# leader0-client for Go
 
-The Go client for [Leader0](https://github.com/aperiodic-io/leader0): it speaks the nodes' native
+The Go client for [Leader0](https://github.com/aperiodic-io/leader0), `leader0-client` as every SDK is
+named (its module path is `github.com/aperiodic-io/leader0/clients/go`, package `leader0`): it speaks the nodes' native
 protocol, to every node of one cluster. It is developed in that repository's `clients/go`: open
 issues and pull requests there.
 
