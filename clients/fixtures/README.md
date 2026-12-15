@@ -5,12 +5,12 @@ of each decoder read it, so a format change has to update these files on purpose
 
 | File | Format | Pinned by | Also read by |
 |---|---|---|---|
-| `batch.json` | batches: PCB1, PCB2, PCB3, PCZ2 to PCZ5 | `crates/wire/tests/fixtures.rs` | Go (`TestBatchCorpusReads`), C (`clients/c/tests/test_wire.c`) |
+| `batch.json` | batches: PCB1, PCB2, PCB3, PCZ2 to PCZ5 | `crates/wire/tests/fixtures.rs` | Go (`TestBatchCorpusReads`), C (`clients/c/tests/test_wire.c`), Python (`clients/python-native/tests/test_wire.py`) |
 | `record.json` | storage records: PCR1 to PCR3 | `crates/storage/src/record.rs` (`props_fixtures`) | |
 | `archive.json` | the archive's chunk (`PCAR`) and pack (`PCAP`), and other versions refused | `crates/node/tests/fixtures.rs` | |
-| `wire.json` | frames, control JSON, xxh3, batches as the Go SDK writes them | `crates/cluster/tests/go_fixtures.rs` | Go, C |
+| `wire.json` | frames, control JSON, xxh3, batches as the Go SDK writes them | `crates/cluster/tests/go_fixtures.rs` | Go, C, Python |
 | `journal.json` | what a session journal replays as a recorded step | the Python and TypeScript SDKs' tests | |
-| `go_zstd.json` | the Go producer's PCZ5 batches | Go (`TestGoZstdBatchesForRust`) | `go_fixtures.rs`, C |
+| `go_zstd.json` | the Go producer's PCZ5 batches | Go (`TestGoZstdBatchesForRust`) | `go_fixtures.rs`, C, Python |
 
 `batch.json`, `record.json` and `archive.json` are named by format and version (`corpus.rs`
 checks them). An entry is never changed or removed: old bytes must still read, or be refused

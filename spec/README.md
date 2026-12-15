@@ -231,6 +231,32 @@ keep the suites from shrinking). The Go and Rust SDKs' reader dedup window, curs
 producer's coalescing of flushes are not ported (`clients/c/README.md`); the window is not
 modelled for C (the Pipeline model in `crates/models/src/client.rs` is the Rust SDK's).
 
+### The native Python SDK (`clients/python-native`)
+
+The Python client also implements the wire again, natively in pure Python, so it is held to the
+same corpus and rules as the C, Rust and Go SDKs. `formal-gate.py` and cargo-mutants read only
+Rust, so these checks stand in for them (`clients/python-native/ci.sh`, CI's `python-client`,
+on Python 3.10 and 3.14).
+
+| What | Tool | Checks |
+|---|---|---|
+| Every batch format, frame, control request and answer, xxh3 and dedup key | golden corpus (`clients/fixtures`) | `test_wire.py`: `batch.json` read entry by entry, PCB3 written byte for byte; `wire.json`'s frames, AppendMany frame and acks, control requests byte for byte, answers, timed batches cut anywhere refused, every bit of a batch flipped refused, the six odd zstd blocks refused, fork events read and written; `go_zstd.json` read (failed first: the module did not exist) |
+| Batches, a read's batches against a cursor, LZ4 blocks, cursors, control events | property tests (hypothesis) | `test_props.py`: round trips of either codec, any flipped bit or cut refused; a read's events against a reference of what the cursor takes and where it moves it, the cursor given not moved; LZ4 blocks against a reference encoder, one byte more or less refused; zstd frames read alone, a byte after refused |
+| The newest values merged from nodes' answers | model test against a reference | `test_props.py` `test_latest_merge_agrees_with_a_reference`: random answers of 1 to 3 nodes with floors and ties, in either order |
+| xxh3-64 and -128 | the reference implementation (`xxhash`) | `test_props.py`, `test_units.py`: random inputs, and each length 0 to 259 and up to 5000 bytes, both widths |
+| Every decoder of bytes from a node | fuzz-style (hypothesis) | `test_fuzz.py`: random bytes and mutations of the corpus into the batch decoder (with and without its checksum made good again), read answers, frame headers, owner answers, latest answers, cursors and control events; nothing but the client's own errors, and what reads keeps its bounds |
+| Retries, refusals, quorum reads, tails, feeds, deletes, owners, the producer's window | fake nodes in the process | `test_client.py`: every ack status, an error frame, silence, a closed connection; a retry with the same bytes on the next node; a refusal after an attempt that may have stored it is unknown; a delete sent to the first node that takes the dial, unknown when unanswered unless the floor rose, `NotSent` when no node is dialled; an owner's append taken and not answered is unknown and poisons the owner, one that reached no node is `NotSent` and does not (darkfiber#965); the window lost, full, refused, still in flight and sent again with its very bytes (failed first: `Client` did not exist) |
+| What an application sees | real nodes (`test_acceptance.py`) | a round trip with a group resumed, latest, streams and delete; 900 KiB events and a batch over 8 MiB refused before it is sent; a token refused (`NotSent`); replicas' and a retry's duplicates; an owned stream's takeover fencing its owner; a node killed between appends; a node that took an append, an owner's append and a delete, then froze and was killed (`OutcomeUnknown`), against one dead when dialled (`NotSent`); a tail across its node's restart; the window across a kill; a feed of a set across a kill; TLS |
+
+Not verified, and why: Kani (Python, not Rust: the fuzz and property tests take its place). The
+protocol models (`crates/models`) model the Rust SDK's code. The Python client's retry, quorum
+and owner rules are ports of the C and Go SDKs' and are checked here by the fake-node tests and
+the acceptance scenarios, not by a model of their own. Mutation testing is not run:
+cargo-mutants reads only Rust, and the coverage floor in `clients/python-native/ci.sh` (90% of
+the lines of `src/`, and 90% of lines and branches together) keeps the suites from shrinking.
+The Go SDK's reader dedup window, cursor fold, producer coalescing and per-node AppendMany
+window are not ported (`clients/python-native/README.md`).
+
 ### Core's mutants, caught by Core's tests
 
 The nightly mutation run tests `leader0-node`'s mutants against `leader0-node`'s tests alone
