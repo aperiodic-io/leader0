@@ -1690,22 +1690,21 @@ impl<T: Tenancy> NodeOf<T> {
                 } else {
                     None
                 };
-                let skip = |log: &LogId, end| {
-                    peer.is_some_and(|p| {
-                        self.acked_whole(p, asker, log, end)
-                            || lists.as_ref().is_some_and(|lists| {
-                                // Reader positions and deletes go to every node (nodes_of).
-                                !log.stream.starts_with("__")
-                                    && !lists.iter().any(|(nodes, rules)| {
-                                        placed_by(&log.stream, nodes, rules).contains(&p)
-                                    })
+                let skip =
+                    |log: &LogId, end| peer.is_some_and(|p| self.acked_whole(p, asker, log, end));
+                let keep = |log: &LogId| {
+                    // Reader positions and deletes go to every node (nodes_of).
+                    log.stream.starts_with("__")
+                        || peer.zip(lists.as_ref()).is_none_or(|(p, lists)| {
+                            lists.iter().any(|(nodes, rules)| {
+                                placed_by(&log.stream, nodes, rules).contains(&p)
                             })
-                    })
+                        })
                 };
                 let (next, end, logs) = self
                     .local
                     .store
-                    .inventory(from, max, page, skip)
+                    .inventory_for(from, max, page, skip, keep)
                     .map_err(anyhow::Error::msg)?;
                 ControlResp::Inventory(Inventory {
                     placement: key,

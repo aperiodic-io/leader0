@@ -320,6 +320,20 @@ impl Store {
         max_logs: usize,
         skip: impl Fn(&LogId, u64) -> bool,
     ) -> Result<(Lsn, Lsn, Vec<Frontier>), String> {
+        self.inventory_for(from, max, max_logs, skip, |_| true)
+    }
+
+    /// Check acknowledgement per record, then placement once per distinct log,
+    /// before taking the store lock. Excluded logs still count toward the page
+    /// bound, so filtering cannot turn a small page into an unbounded scan.
+    pub fn inventory_for(
+        &self,
+        from: Lsn,
+        max: usize,
+        max_logs: usize,
+        skip: impl Fn(&LogId, u64) -> bool,
+        keep: impl FnMut(&LogId) -> bool,
+    ) -> Result<(Lsn, Lsn, Vec<Frontier>), String> {
         let end = self.durable_len();
         let from = from.max(self.reader.first_lsn());
         let stop = end.min(from.saturating_add(max as u64));
@@ -357,6 +371,7 @@ impl Store {
                 next = e.lsn + 1;
             }
         }
+        logs.retain(keep);
         let mut g = self.inner.lock();
         let mut out = vec![];
         for log in logs {
