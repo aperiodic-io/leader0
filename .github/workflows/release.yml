@@ -23,7 +23,14 @@ on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   pull_request:
+  # by hand: a dry run of the ref, or with `tag`, that tag's release (a tag already pushed whose
+  # release did not run, or failed before publishing: docs/RELEASING.md)
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "optional: release this existing tag (vX.Y.Z, with clients/go/vX.Y.Z on its commit); empty: a dry run"
+        type: string
+        required: false
   workflow_call:
     inputs:
       tag:
@@ -91,9 +98,11 @@ jobs:
           [ "$(git rev-parse "refs/tags/v$V^{commit}" 2> /dev/null || git ls-remote origin "refs/tags/v$V^{}" | cut -f1)" = "$SHA" ] \
             || { echo "::error::the checkout is not tag v$V's commit"; exit 1; }
           git merge-base --is-ancestor "$SHA" origin/main || { echo "::error::v$V is not a commit of main"; exit 1; }
-          # (an annotated tag's commit is its peeled line, `^{}`; a lightweight tag's, its own)
-          refs=$(git ls-remote --tags origin "clients/go/v$V")
-          go=$(grep -F '^{}' <<< "$refs" | cut -f1); [ -n "$go" ] || go=$(cut -f1 <<< "$refs")
+          # (an annotated tag's commit is its peeled ref, `^{}`, asked for by name: a pattern
+          # `clients/go/vX` matches the tag's own ref only, its object, not the commit; a
+          # lightweight tag has no peeled ref, and its own is the commit)
+          go=$(git ls-remote origin "refs/tags/clients/go/v$V^{}" | cut -f1)
+          [ -n "$go" ] || go=$(git ls-remote origin "refs/tags/clients/go/v$V" | cut -f1)
           [ "$go" = "$SHA" ] || { echo "::error::no tag clients/go/v$V at $SHA (the Go module's release: push both tags)"; exit 1; }
           [ "${{ steps.v.outputs.python }}" = true ] || { echo "::error::no clients/python: the release publishes leader0-client"; exit 1; }
       # (whether each secret is set, never its value; a dry run reports, a tag requires them)

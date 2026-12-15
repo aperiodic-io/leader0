@@ -52,6 +52,12 @@ makes the draft the latest release.
 If a publishing job fails, the release stays a draft. Find out why and re-run only that job.
 Never re-run the whole workflow: crates.io and PyPI refuse a version they already have.
 
+If the run stops before anything publishes (its `check`, or a job of the dry-run phase), the
+tags stay. Fix the cause on `main`, then run **release** by hand (Actions, release, *Run
+workflow* on `main`, or `gh workflow run release.yml --ref main -f tag=vX.Y.Z`): `main`'s
+workflow releases the tag's commit. cut-release refuses a version that is tagged already, so it
+is not the way to retry.
+
 ## Secrets and settings
 
 | What | Where | For |
