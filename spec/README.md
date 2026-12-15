@@ -464,9 +464,10 @@ the ack, one group at a time; with write caching an ack once written, the deferr
 the log's lock while appends go on (`Log::begin_flush`, `Flush::sync`, `Log::end_flush`), and an
 inline sync once unsynced plus in-flight bytes reach twice `flush_bytes`), the kernel writing dirty pages back in any order, a
 power loss that keeps each unsynced record whole, torn or not at all, media damage to a
-persisted record, an fsync that fails (Linux may drop the pages it could not write and mark
-them clean, so a later fsync succeeds without them; the log then refuses everything until a
-restart, `Error::Fatal`), and the recovery scan of `scan()` step for step: the forward scan with its LSN
+persisted record, an fsync that fails (the pages it could not write are marked clean, so a
+later fsync succeeds without them; the log then refuses everything until a restart,
+`Error::Fatal`; with `stale_on_fail`, as on ext4 and XFS, the pages keep their new bytes in the
+page cache, where the next process of the same boot would read them), and the recovery scan of `scan()` step for step: the forward scan with its LSN
 and group checks, the search past the stop for a later group (fail closed) or the torn group's
 own records (truncate), and the zeroing of every leftover record before the log goes on. A
 recycled file starts with records of an older generation in any slot. A kill of the process
@@ -511,6 +512,8 @@ or damaged record; the Kani proofs cover the decoder itself), and other segments
 | `MC_kill` | 4 | ≤ 2 | 2 | kills and power losses | 8,683 |
 | `MC_kill_caching` | 4 | ≤ 2 | 2 | kills and power losses, flush at 2, bound 4 | 288,240 |
 | `MC_kill_noopensync` (expect) | 4 | ≤ 2 | 2 | kills, the open syncing only a torn tail's zeros: `SyncedOnDisk` fails | |
+| `MC_kill_syncfail` | 4 | ≤ 2 | 2 | kills and power losses, 1 failed fsync whose pages stay cached (`stale_on_fail`) | 21,306 |
+| `MC_kill_syncfail_trustcache` (expect) | 4 | ≤ 2 | 2 | the same, the open reading the page cache (`drop_cache_on_open` off): `SyncedOnDisk` fails | |
 
 `MC_sync_retry` is the rule never to retry an fsync and then ack, as a model: the
 retry succeeds without the pages the failure dropped and acknowledges them.
@@ -547,6 +550,26 @@ dropped left the log one record short of the checkpoint, and the node refused to
 loss only. Fixed: `Log::open` fsyncs the active segment (`sync_on_open`; off, `MC_kill_noopensync`).
 Test: `sim_disk`'s `model_crash`, now with kills and starts that append nothing (failed first:
 "acknowledged 320 records, the open has 317", seed 8).
+
+**Found (fsyncgate).** On ext4 and XFS a page whose writeback failed stays in the page cache
+with its new bytes, marked clean, and the error is reported once (Rebello et al., "Can
+Applications Recover from fsync Failures?", ATC'20, §4; btrfs reverts the page; PostgreSQL's
+fsyncgate, 2018). The log's fsync error is fatal and the node exits, but its restart in the same
+boot read the active segment through the cache: the group the failed fsync never wrote, then an
+fsync that wrote nothing and succeeded, and the node's checkpoint and replicas counted the group
+as durable. A power loss then took it, and the node refused to start for good (its checkpoint
+past its log) or found damage followed by a later group. `sync_on_open` reasoned about a killed
+process's *dirty* pages only, and the model dropped what a failed fsync had not written
+(`MC_kill_syncfail_trustcache`: `SyncedOnDisk`). Fixed: `Log::open` fsyncs the active segment
+and drops its clean pages (`POSIX_FADV_DONTNEED`, `read_from_disk`) before it scans it, and the
+node does the same to `streams.redb` before redb opens it (`drop_cached`). Tests:
+`props_page_cache::the_open_reads_the_active_segment_from_disk_not_from_the_page_cache`
+(`crates/storage/tests/log.rs`) and
+`summary::props::the_open_reads_the_database_from_disk_not_from_the_page_cache` (both failed
+first: the page was still cached after the open). Not verified: that the kernel drops the pages
+(`POSIX_FADV_DONTNEED` is advice; a page another process maps or locks stays, and nothing maps
+these files), and no acceptance scenario: the `lostwrites.c` shim fails an fsync without the
+kernel's page cache behaviour, which no process outside the kernel can show the node.
 
 ### `SegmentRoll`: a segment roll and the restart after it
 

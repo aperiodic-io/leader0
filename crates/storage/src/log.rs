@@ -1239,6 +1239,31 @@ fn has_holes(m: &Manifest) -> bool {
     m.segs.windows(2).any(|w| w[0].end_lsn < w[1].base_lsn)
 }
 
+/// Makes what the page cache holds of `file` durable, then drops the file's clean pages, so
+/// what is read of it next is what is on disk (fsyncgate). A failed fsync is fatal and the
+/// process exits, but on ext4 and XFS the pages it did not write stay in the cache with their
+/// new bytes, marked clean (Rebello et al., ATC'20, §4): the next process, in the same boot,
+/// would read them as if on disk, and its own fsync writes nothing of them and succeeds.
+/// `POSIX_FADV_DONTNEED` drops clean pages only, which the sync made of every dirty one. It is
+/// advice: a page another process maps or locks stays (nothing maps these files).
+/// (SegmentLog's `drop_cache_on_open`.)
+fn read_from_disk(file: &File) -> std::io::Result<()> {
+    file.sync_data()?;
+    // (the simulated disk has no page cache)
+    #[cfg(not(feature = "sim"))]
+    rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed)?;
+    Ok(())
+}
+
+/// `read_from_disk` of the file at `path`, before another opens it (the node's
+/// `streams.redb`, whose fsyncs a failure fences the node on as its log's).
+pub fn drop_cached(path: &Path) -> std::io::Result<()> {
+    let file = std::fs::File::open(path)?;
+    file.sync_data()?;
+    rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed)?;
+    Ok(())
+}
+
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(feature = "sim")]
     return fs::sync_dir(dir);
@@ -2270,6 +2295,7 @@ impl Log {
             && !last.sealed
         {
             let seg = segs.pop().unwrap();
+            read_from_disk(&seg.file)?;
             let s = scan(
                 &seg.file,
                 (seg.generation, seg.format),
@@ -2294,6 +2320,7 @@ impl Log {
                         && b == next_lsn
                         && g >= manifest.next_generation.saturating_sub(1) =>
                 {
+                    read_from_disk(&file)?;
                     let s = scan(&file, (g, format), b, None, unsynced)?;
                     log.stats.recovery_scanned_bytes += s.scanned;
                     if let Some((prev, ps)) = active.take() {
@@ -2344,10 +2371,10 @@ impl Log {
             if !zeros.is_empty() {
                 seg.file.write_all_at(&zeros, s.end)?;
             }
-            // and what the scan kept made durable before anything counts on it: a killed
-            // process's unsynced tail is still in the page cache, read as if on disk, and a
-            // node's checkpoint covers it from its start (SegmentLog's `sync_on_open`,
-            // `SyncedOnDisk`; the Jepsen run of 2026-12-11)
+            // and the zeros made durable before anything counts on what the scan kept (a
+            // killed process's unsynced tail, still in the page cache, was synced before the
+            // scan read it, `read_from_disk`: SegmentLog's `sync_on_open`, `SyncedOnDisk`; the
+            // Jepsen run of 2026-12-11)
             seg.file.sync_data()?;
             *seg.entries.write().unwrap() = s.entries;
             let file = seg.file.try_clone()?;

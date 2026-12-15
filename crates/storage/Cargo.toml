@@ -30,6 +30,8 @@ gungraun = "0.19.4"
 proptest = "1"
 rand = "0.9"
 tempfile = "3"
+# `mincore`: which pages of a file the page cache holds (`props_page_cache`)
+libc = "0.2"
 
 # The log on the simulated disk, crashed at random (the `sim` feature's seam)
 [[test]]

@@ -4118,3 +4118,87 @@ mod model_drop_files {
         assert_eq!(segs_on_disk(), before[1..], "not swept: {before:?}");
     }
 }
+
+mod props_page_cache {
+    use super::*;
+    use std::os::unix::fs::FileExt;
+
+    /// How many of the pages of `path` in `[at, at + len)` the page cache holds (`mincore`
+    /// over a mapping of them).
+    #[allow(unsafe_code)]
+    fn cached_pages(path: &Path, at: u64, len: usize) -> usize {
+        use std::os::fd::AsRawFd;
+        let f = std::fs::File::open(path).unwrap();
+        // SAFETY: a read-only shared mapping of a file this test owns, unmapped before return,
+        // and one byte per page of it for `mincore` to fill
+        unsafe {
+            let p = libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                f.as_raw_fd(),
+                at as libc::off_t,
+            );
+            assert_ne!(p, libc::MAP_FAILED, "mmap");
+            let mut v = vec![0u8; len.div_ceil(4096)];
+            assert_eq!(libc::mincore(p, len, v.as_mut_ptr()), 0, "mincore");
+            libc::munmap(p, len);
+            v.iter().filter(|b| **b & 1 == 1).count()
+        }
+    }
+
+    /// The newest segment file of the log in `dir`.
+    fn newest_segment(dir: &Path) -> PathBuf {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                let n = p.file_name().unwrap().to_string_lossy().to_string();
+                n.starts_with("seg-") && n.ends_with(".log")
+            })
+            .collect();
+        v.sort_by_key(|p| {
+            let n = p.file_name().unwrap().to_string_lossy().to_string();
+            n["seg-".len()..n.len() - ".log".len()]
+                .parse::<u64>()
+                .unwrap()
+        });
+        v.pop().unwrap()
+    }
+
+    /// Why: fsyncgate. On ext4 and XFS a page whose writeback failed stays in the page cache
+    /// with its new bytes, marked clean (Rebello et al., ATC'20, §4), and no later fsync writes
+    /// it: the error went once, to the process the failure killed (`Error::Fatal`). A restart
+    /// in the same boot that reads the active segment through the cache reads a group that is
+    /// not on disk, its fsync writes nothing and succeeds, and the node counts the group as
+    /// durable (SegmentLog's `drop_cache_on_open`, `SyncedOnDisk`). The open drops the
+    /// segment's clean pages before it reads it. A clean page the scan does not reach stands
+    /// for such a page here: once the log is open, the cache no longer holds it.
+    #[test]
+    fn the_open_reads_the_active_segment_from_disk_not_from_the_page_cache() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = || {
+            let mut c = cfg(d.path(), 128 << 20);
+            (c.spares, c.fallocate_spares) = (0, true);
+            c
+        };
+        let mut log = Log::open(cfg()).unwrap();
+        log.append(&[(meta(0), &b"x"[..])]).unwrap();
+        drop(log);
+        let seg = newest_segment(d.path());
+        let at = std::fs::metadata(&seg).unwrap().len() - 4096;
+        let f = std::fs::OpenOptions::new().write(true).open(&seg).unwrap();
+        f.write_all_at(&[0u8; 4096], at).unwrap();
+        f.sync_data().unwrap();
+        drop(f);
+        assert_eq!(cached_pages(&seg, at, 4096), 1, "the page is cached");
+        let log = Log::open(cfg()).unwrap();
+        assert_eq!(
+            cached_pages(&seg, at, 4096),
+            0,
+            "the open read the active segment through the page cache"
+        );
+        assert_eq!(log.next_lsn(), 1);
+    }
+}

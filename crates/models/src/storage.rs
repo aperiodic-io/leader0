@@ -37,6 +37,9 @@ struct LogState {
     flush_to: i8,
     fatal: bool,
     sync_fails: u8,
+    /// Slots whose writeback failed and whose page the kernel kept, its new bytes marked clean
+    /// (ext4 and XFS): in the page cache, not on disk, and no later fsync writes them.
+    stale: u8,
 }
 
 struct SegmentLog {
@@ -60,6 +63,17 @@ struct SegmentLog {
     /// the log counts it as synced. Off, it syncs only when it zeroes a torn tail (the code
     /// before the Jepsen run of 2026-12-11), and `SyncedOnDisk` fails.
     sync_on_open: bool,
+    /// A failed fsync leaves the pages it did not write in the page cache with their new bytes,
+    /// marked clean, as ext4 and XFS do (Rebello et al., ATC'20, §4; PostgreSQL's fsyncgate):
+    /// a process killed after it (`Error::Fatal`, exit 70) and restarted reads them, and its
+    /// fsync writes nothing of them. Off: the cache is lost with the failure (btrfs reverts
+    /// them), the model before this switch.
+    stale_on_fail: bool,
+    /// Rule: Recover (`Log::open`, `drop_cached`) fsyncs the active segment and then drops its
+    /// clean pages from the page cache (`POSIX_FADV_DONTNEED`) before it reads it, so it reads
+    /// what is on disk, never a page a failed fsync left behind. Off: it reads the cache, and
+    /// with `stale_on_fail` `SyncedOnDisk` fails.
+    drop_cache_on_open: bool,
 }
 
 impl SegmentLog {
@@ -80,6 +94,8 @@ impl SegmentLog {
         check_fail_closed: true,
         kills: true,
         sync_on_open: true,
+        stale_on_fail: false,
+        drop_cache_on_open: true,
     };
 
     fn written_at(c: Slot) -> bool {
@@ -119,6 +135,7 @@ impl Model for SegmentLog {
                 flush_to: -1,
                 fatal: false,
                 sync_fails: 0,
+                stale: 0,
             });
         }
         out
@@ -147,6 +164,7 @@ impl Model for SegmentLog {
                             };
                             ns.hist[i as usize] = id;
                             ns.dirty |= 1u8 << i;
+                            ns.stale &= !(1u8 << i);
                             group_mask |= 1u32 << id;
                         }
                         ns.last = group_mask;
@@ -219,6 +237,8 @@ impl Model for SegmentLog {
                 for (j, &slot) in dirty_slots.iter().enumerate().take(k) {
                     if (mask & (1 << j)) != 0 {
                         ns.disk[slot as usize] = s.mem[slot as usize];
+                    } else if self.stale_on_fail {
+                        ns.stale |= 1u8 << slot;
                     }
                 }
                 ns.dirty = 0;
@@ -242,6 +262,7 @@ impl Model for SegmentLog {
                 && !s.damaged
                 && matches!(s.disk[i as usize], Slot::Rec { .. })
                 && (s.dirty & bit) == 0
+                && (s.stale & bit) == 0
             {
                 let mut ns = *s;
                 ns.disk[i as usize] = Slot::Torn;
@@ -273,6 +294,7 @@ impl Model for SegmentLog {
                     code /= 3;
                 }
                 ns.dirty = 0;
+                ns.stale = 0;
                 ns.up = false;
                 ns.crashes = s.crashes + 1;
                 ns.flush_to = -1;
@@ -290,11 +312,12 @@ impl Model for SegmentLog {
         }
 
         // Recover (`Log::open`): it reads the page cache, the dirty slots' bytes where a kill
-        // left them
+        // left them, and the stale ones' unless it dropped them first
         if !s.up && !s.failed {
+            let stale = if self.drop_cache_on_open { 0 } else { s.stale };
             let mut view = s.disk;
             for i in 0..self.n {
-                if (s.dirty & (1u8 << i)) != 0 {
+                if ((s.dirty | stale) & (1u8 << i)) != 0 {
                     view[i as usize] = s.mem[i as usize];
                 }
             }
@@ -337,19 +360,31 @@ impl Model for SegmentLog {
                 ns.failed = true;
             } else {
                 let new_end = min_torn_own.unwrap_or(x);
-                let mut zeroed = false;
+                let mut zeroed = 0u8;
                 for i in new_end..self.n {
                     if Self::written_at(view[i as usize]) {
                         view[i as usize] = Slot::Zero;
-                        zeroed = true;
+                        zeroed |= 1u8 << i;
                     }
                 }
-                // (the zeros' `sync_data` syncs the whole file, the kept tail too)
-                if self.sync_on_open || zeroed {
-                    ns.disk = view;
+                // (the zeros' `sync_data` syncs the whole file, the kept tail too: every page
+                // but a stale one, which is clean)
+                if self.sync_on_open || zeroed != 0 {
+                    for i in 0..self.n {
+                        if (stale & !zeroed & (1u8 << i)) == 0 {
+                            ns.disk[i as usize] = view[i as usize];
+                        }
+                    }
                     ns.dirty = 0;
                 }
                 ns.mem = view;
+                ns.stale = 0;
+                for i in 0..self.n {
+                    let bit = 1u8 << i;
+                    if (ns.dirty & bit) == 0 && ns.disk[i as usize] != ns.mem[i as usize] {
+                        ns.stale |= bit;
+                    }
+                }
                 ns.end = new_end;
                 ns.synced = new_end;
                 ns.up = true;
@@ -818,6 +853,8 @@ pub fn cases() -> Vec<Case> {
                     check_fail_closed: false,
                     kills: false,
                     sync_on_open: true,
+                    stale_on_fail: false,
+                    drop_cache_on_open: true,
                 })
             },
         },
@@ -844,6 +881,8 @@ pub fn cases() -> Vec<Case> {
                     check_fail_closed: false,
                     kills: false,
                     sync_on_open: true,
+                    stale_on_fail: false,
+                    drop_cache_on_open: true,
                 })
             },
         },
@@ -870,6 +909,8 @@ pub fn cases() -> Vec<Case> {
                     check_fail_closed: false,
                     kills: false,
                     sync_on_open: true,
+                    stale_on_fail: false,
+                    drop_cache_on_open: true,
                 })
             },
         },
@@ -995,6 +1036,8 @@ pub fn cases() -> Vec<Case> {
                     check_fail_closed: true,
                     kills: false,
                     sync_on_open: true,
+                    stale_on_fail: false,
+                    drop_cache_on_open: true,
                 })
             },
         },
@@ -1021,6 +1064,8 @@ pub fn cases() -> Vec<Case> {
                     check_fail_closed: true,
                     kills: false,
                     sync_on_open: true,
+                    stale_on_fail: false,
+                    drop_cache_on_open: true,
                 })
             },
         },
@@ -1064,6 +1109,38 @@ pub fn cases() -> Vec<Case> {
                 })
             },
         },
+        // a failed fsync, then the process killed (`Error::Fatal`, exit 70) and restarted on
+        // the same boot: ext4 and XFS keep the pages the fsync did not write, clean, with their
+        // new bytes (fsyncgate). The open drops them before it reads.
+        Case {
+            name: "storage/MC_kill_syncfail",
+            spec: "SegmentLog",
+            source_file: file!(),
+            expect: None,
+            nightly: false,
+            run: || {
+                check_safety(&SegmentLog {
+                    sync_faults: true,
+                    stale_on_fail: true,
+                    ..SegmentLog::KILL
+                })
+            },
+        },
+        Case {
+            name: "storage/MC_kill_syncfail_trustcache",
+            spec: "SegmentLog",
+            source_file: file!(),
+            expect: Some("SyncedOnDisk"),
+            nightly: false,
+            run: || {
+                check_safety(&SegmentLog {
+                    sync_faults: true,
+                    stale_on_fail: true,
+                    drop_cache_on_open: false,
+                    ..SegmentLog::KILL
+                })
+            },
+        },
         Case {
             name: "storage/Nightly_caching",
             spec: "SegmentLog",
@@ -1087,6 +1164,8 @@ pub fn cases() -> Vec<Case> {
                     check_fail_closed: false,
                     kills: false,
                     sync_on_open: true,
+                    stale_on_fail: false,
+                    drop_cache_on_open: true,
                 })
             },
         },
@@ -1113,6 +1192,8 @@ pub fn cases() -> Vec<Case> {
                     check_fail_closed: true,
                     kills: false,
                     sync_on_open: true,
+                    stale_on_fail: false,
+                    drop_cache_on_open: true,
                 })
             },
         },
@@ -1127,7 +1208,7 @@ mod tests {
     /// without the CLI: each case keeps its verdict and its state count.
     #[test]
     fn the_design_holds_and_each_rule_is_needed() {
-        const DISTINCT: [(&str, usize); 16] = [
+        const DISTINCT: [(&str, usize); 18] = [
             ("storage/MC_caching", 1199742),
             ("storage/MC_caching_onebound", 35612),
             ("storage/MC_caching_unfixed", 19835),
@@ -1144,6 +1225,8 @@ mod tests {
             ("storage/MC_kill", 8683),
             ("storage/MC_kill_caching", 288240),
             ("storage/MC_kill_noopensync", 458),
+            ("storage/MC_kill_syncfail", 21306),
+            ("storage/MC_kill_syncfail_trustcache", 1273),
         ];
         let cases: Vec<Case> = cases().into_iter().filter(|c| !c.nightly).collect();
         assert_eq!(cases.len(), DISTINCT.len());
