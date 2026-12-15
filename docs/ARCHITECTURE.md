@@ -199,7 +199,7 @@ request's `format` asks for the answer in binary (`Inventory::encode`, PCI1): as
 node more than all its other control traffic at 50k streams. An ask without it (a node before it,
 which read JSON) is refused, and so is an answer in JSON.
 
-The optional request field `placement` carries its own format (1) and the follower's current
+The optional request field `placement` carries its own format (2) and the follower's current
 and unsettled list keys. Each key pairs the version with a digest of IDs, domains and rules.
 Reader positions and deletes (the internal `__` streams) still go to every node. For other
 streams a peer that resolves every key skips a log before frontier lookup if none of those lists
@@ -209,8 +209,30 @@ local placement before fetching. It reads its cursor and placement under the ado
 releases it for I/O and retries from the stored cursor if the placement snapshot changed,
 even at the same version.
 
-A pass
-costs what the peer logged since the last one; a caught-up pass wakes nothing. The cursor is in
+The outer request still asks for PCI1. A peer that understands the extension
+answers in PCI2, inserting the version and a 64-bit digest after the format byte.
+For configuration lists (version zero), the digest ignores addresses because each
+node omits its own. For adopted lists the digest includes addresses, matching the
+tie-break used for adoption. On the first page an exact match saves a separate
+`Placement` request. A mismatch, a PCI1 response or a failed page prompts the
+ordinary full-list request. Learning a newer list restarts the scan from the stored
+cursor. Startup checks and controller probes still request full lists.
+
+The server reads the index once per asker, checks acknowledgements per record and
+evaluates placement once per distinct remaining log on a page. An empty page can
+advance the cursor. A caught-up pass wakes nothing.
+
+| Repair metric | What it counts |
+| --- | --- |
+| `leader0_repair_pass_seconds` | Completed passes, including errors. Timing starts after acquiring the repair lock and excludes hand-off. |
+| `leader0_peer_requests_total{kind}` | Attempted Placement, Inventory and FetchLog calls, including errors and callers outside repair. Transport retries count once. |
+| `leader0_inventory_frontiers_total` | Entries on pages passed to the repair scan, including repeats. |
+| `leader0_inventory_frontiers_dropped_total` | Entries skipped during that scan because the follower does not hold the stream. An interrupted scan may leave entries unexamined. |
+
+A nonzero dropped count can reflect an older peer or a move between lists.
+See the [loopback results and reproduction steps](../results/repair.md).
+
+The cursor is in
 the follower's checkpoint (a new data directory follows every peer from its start). A peer may
 lose an unsynced tail in a crash and log other records at those LSNs: it keeps its boots
 (incarnation, where its log ended at the open) and answers a follower of an older boot from the
@@ -1514,8 +1536,8 @@ Left as they are, each for a reason:
   the ideal share when a node is added. It costs a hash per node per lookup: 0.8 µs at the
   32-node cap. A ring's one advantage, that a node shares streams with few others, does not
   appear below about 300 nodes.
-- **An operator's versioned list, spread by pull.** Every node asks every peer for its list
-  each repair pass, so a list given to one node reaches all within a repair interval. No
+- **An operator's versioned list, spread by pull.** Each repair pass checks the peer's list
+  key and requests the list if it differs or the peer supplies no key. No
   failure detector evicts a node by default: with acks on 2 of 3, a false positive would
   start copying a node's data. `replace_after_ms` turns one on, with a grace (below).
 - **The newest version wins.** Lists are not merged: a merged list is one no operator wrote,
