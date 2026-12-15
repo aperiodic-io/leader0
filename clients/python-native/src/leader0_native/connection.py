@@ -1,0 +1,116 @@
+"""The connection layer (clients/ARCHITECTURE.md): one socket to one node, TCP or TLS; its frames
+read and written; requests matched to their answers by request id; a live feed's frames queued.
+The hello is the mesh's dial (mesh.Mesh._dial): its failures are NotSent."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from dataclasses import dataclass
+from typing import Any
+
+from . import codec
+from .errors import (
+    InvalidArgument,
+    Leader0Error,
+    ProtocolError,
+    TransportError,
+)
+
+
+def text(b: bytes) -> str:
+    return bytes(b[:200]).decode(errors="replace")
+
+
+@dataclass(frozen=True)
+class Addr:
+    text: str
+    tls: bool
+    host: str
+    port: int
+
+
+def split_addr(a: str) -> Addr:
+    """ "tcp://host:port" or "tls://host:port" ([v6]:port too)."""
+    if not isinstance(a, str) or not a.startswith(("tcp://", "tls://")):
+        raise InvalidArgument(f"leader0: a node's address is tcp://host:port or tls://host:port: {a!r}")
+    rest = a[6:]
+    host, _, port = rest.rpartition(":")
+    if host.startswith("["):
+        if not host.endswith("]"):
+            raise InvalidArgument(f"leader0: a bad address: {a!r}")
+        host = host[1:-1]
+    if not host or not port.isdigit() or not 0 < int(port) < 65536:
+        raise InvalidArgument(f"leader0: a bad address: {a!r}")
+    return Addr(a, a.startswith("tls://"), host, int(port))
+
+
+async def read_frame(r: asyncio.StreamReader) -> tuple[int, int, bytes]:
+    kind, rid, n = codec.frame_header(await r.readexactly(13))
+    return kind, rid, await r.readexactly(n)
+
+
+def close_writer(w: asyncio.StreamWriter) -> None:
+    with contextlib.suppress(Exception):
+        w.close()
+
+
+class Link:
+    """A connection after its hello, its answers matched to its requests by id by a reader task."""
+
+    def __init__(self, r: asyncio.StreamReader, w: asyncio.StreamWriter, name: str) -> None:
+        self.r, self.w, self.name = r, w, name
+        self.next_id = 2  # (1: the hello's)
+        self.pending: dict[int, asyncio.Future[tuple[int, bytes]]] = {}
+        self.dead: Leader0Error | None = None
+        self.task = asyncio.get_running_loop().create_task(self._read())
+
+    async def _read(self) -> None:
+        try:
+            while True:
+                kind, rid, body = await read_frame(self.r)
+                f = self.pending.pop(rid, None)  # (an answer to a request given up on: skipped)
+                if f is not None and not f.done():
+                    f.set_result((kind, body))
+        except (asyncio.IncompleteReadError, OSError, ProtocolError):
+            self.fail(TransportError(f"leader0: {self.name}: connection closed"))
+        except asyncio.CancelledError:
+            self.fail(TransportError(f"leader0: {self.name}: connection closed"))
+            raise
+
+    def fail(self, e: Leader0Error) -> None:
+        if self.dead is None:
+            self.dead = e
+        for f in self.pending.values():
+            if not f.done():
+                f.set_exception(e)
+                f.exception()  # (retrieved: no warning for one nobody waits on)
+        self.pending.clear()
+        close_writer(self.w)
+
+    def close(self) -> None:
+        self.task.cancel()
+        self.fail(TransportError(f"leader0: {self.name}: connection closed"))
+
+    def start(self, kind: int, body: bytes) -> asyncio.Future[tuple[int, bytes]]:
+        """Writes a request: its answer's future."""
+        if self.dead is not None:
+            raise self.dead
+        rid = self.next_id
+        self.next_id += 1
+        f: asyncio.Future[tuple[int, bytes]] = asyncio.get_running_loop().create_future()
+        self.pending[rid] = f
+        self.w.write(codec.encode_frame(kind, rid, body))
+        return f
+
+
+Item = tuple[int, int, bytes] | Leader0Error
+
+
+async def pump(r: asyncio.StreamReader, q: asyncio.Queue[Any], tag: Any, why: str) -> None:
+    """Reads frames into q (each with tag), then the connection's end as an error."""
+    try:
+        while True:
+            q.put_nowait((tag, await read_frame(r)))
+    except (asyncio.IncompleteReadError, OSError, ProtocolError):
+        q.put_nowait((tag, TransportError(why)))

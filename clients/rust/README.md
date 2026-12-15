@@ -30,8 +30,9 @@ them back from any node, and pick up where you left off after a crash.
 |---|---|---|
 | **Rust** | the nodes directly (native protocol) | [below](#rust-quickstart) |
 | **Go** | the nodes directly (native protocol) | [below](#go-quickstart) |
+| **Python** | the nodes directly (native protocol), asyncio or blocking | [clients/python-native](../python-native/README.md) (`pip install leader0-native`) |
 
-Use Rust or Go when you run your own Leader0 cluster.
+Use Rust, Go or Python when you run your own Leader0 cluster.
 
 ## Rust quickstart
 
