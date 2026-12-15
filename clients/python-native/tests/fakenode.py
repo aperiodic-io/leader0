@@ -66,6 +66,13 @@ class FakeNode:
             self.server.close()
         await asyncio.sleep(0.05)  # (the client's readers see the connections end)
 
+    async def drop_conns(self) -> None:
+        """Ends every connection open to it, as a node that dies does (its listener stays)."""
+        for w in self.conns:
+            w.close()
+        self.conns.clear()
+        await asyncio.sleep(0.01)  # (the client's readers see the connections end)
+
     def of(self, kind: int) -> list[bytes]:
         return [b for k, b in self.frames if k == kind]
 
