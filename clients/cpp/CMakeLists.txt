@@ -1,10 +1,15 @@
 cmake_minimum_required(VERSION 3.16)
-project(leader0pp VERSION 0.1.0 LANGUAGES C CXX)
+project(leader0pp VERSION 0.9.0 LANGUAGES C CXX)
 
 # libleader0++: RAII types over libleader0 (clients/c), built with it from source here, or found
 # installed (pkg-config leader0) with LEADER0_SYSTEM_C=ON.
 option(LEADER0_SYSTEM_C "use an installed libleader0" OFF)
-option(LEADER0PP_TESTS "build the tests" ON)
+# (on where the tests are: a release tarball, docs/RELEASING.md, has none)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  option(LEADER0PP_TESTS "build the tests" ON)
+else()
+  option(LEADER0PP_TESTS "build the tests" OFF)
+endif()
 option(LEADER0_SANITIZE "build with ASan and UBSan" OFF)
 option(LEADER0_COVERAGE "build with coverage (gcov)" OFF)
 

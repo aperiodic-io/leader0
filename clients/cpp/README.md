@@ -12,6 +12,11 @@ c++ -std=c++17 app.cpp $(pkg-config --cflags --libs leader0++)
 
 With libleader0 installed already: `-DLEADER0_SYSTEM_C=ON`.
 
+A release's sources are `leader0-cpp-<version>.tar.gz` on its
+[GitHub release](https://github.com/aperiodic-io/leader0/releases), checked by its `SHA256SUMS`: it
+holds this directory (`cpp/`) and the C client beside it (`c/`), built with
+`cmake -S leader0-cpp-<version>/cpp -B build`.
+
 ```cpp
 #include <leader0.hpp>
 

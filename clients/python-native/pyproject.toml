@@ -1,0 +1,84 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "leader0-native"
+version = "0.9.0"
+description = "A pure-Python client of Leader0's native protocol: the nodes' binary wire over TCP or TLS, asyncio first"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Aperiodic" }]
+keywords = ["leader0", "streaming", "log", "client", "asyncio"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Framework :: AsyncIO",
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: Implementation :: CPython",
+  "Typing :: Typed",
+]
+# no dependencies: zstd batches (every Go and Rust producer's default) read with the standard
+# library's compression.zstd from Python 3.14, or with the `zstd` extra before it
+dependencies = []
+
+[project.optional-dependencies]
+zstd = ["zstandard>=0.22; python_version < '3.14'"]
+test = ["pytest>=8", "hypothesis>=6.100", "coverage[toml]>=7.4", "xxhash>=3.4"]
+dev = ["leader0-native[test,zstd]", "mypy>=1.10", "ruff>=0.5"]
+
+[project.urls]
+Homepage = "https://github.com/aperiodic-io/leader0"
+Source = "https://github.com/aperiodic-io/leader0/tree/main/clients/python-native"
+Issues = "https://github.com/aperiodic-io/leader0/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+leader0_native = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["acceptance: against real leader0-node processes ($LEADER0_NODE)"]
+filterwarnings = ["error::pytest.PytestUnraisableExceptionWarning"]
+
+[tool.coverage.run]
+source = ["leader0_native"]
+branch = true
+
+[tool.coverage.report]
+# the floor: lines of src/ the suites reach, as the C and Go clients' (90)
+fail_under = 90
+show_missing = true
+skip_covered = true
+exclude_also = ["raise AssertionError", "if TYPE_CHECKING:"]
+
+[tool.mypy]
+strict = true
+python_version = "3.10"
+files = ["src", "tests"]
+
+[[tool.mypy.overrides]]
+module = ["zstandard", "xxhash", "compression.*"]
+ignore_missing_imports = true
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003", "RUF005", "B904"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E501"]

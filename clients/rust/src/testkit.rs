@@ -20,8 +20,8 @@ use std::net::{TcpListener, TcpStream};
 use std::process::Command;
 use std::time::Duration;
 
-/// The node image the tests run by default: the leader0 commit this client's protocol is of.
-pub const IMAGE: &str = "ghcr.io/aperiodic-io/leader0:sha-7629021eb94a0e815f6d204399ce3ccc2edfc6b2";
+/// The node image the tests run by default: the Core image of this crate's release (release.yml).
+pub const IMAGE: &str = "ghcr.io/aperiodic-io/leader0:0.9.0";
 /// The token every node takes, unless [`Options::token`] says otherwise.
 pub const TOKEN: &str = "testkit";
 const RPC: u16 = 7000;
@@ -480,6 +480,15 @@ fn health(at: &str) -> Result<bool> {
 mod props {
     use super::*;
     use proptest::prelude::*;
+
+    /// Why: the published crate's tests ran a node image pinned by a commit of a private build,
+    /// which a user of the crate cannot pull: the default is the image of this crate's release
+    /// (release.yml publishes both from one tag).
+    #[test]
+    fn the_default_image_is_this_release() {
+        let release = env!("CARGO_PKG_VERSION");
+        assert_eq!(IMAGE, format!("ghcr.io/aperiodic-io/leader0:{release}"));
+    }
 
     proptest! {
         /// Why: a cluster's containers are named by its id, and a name another cluster holds

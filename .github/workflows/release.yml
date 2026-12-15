@@ -1,0 +1,298 @@
+# A release (docs/RELEASING.md): the node's images and binaries, and every SDK, at one version.
+# Every job runs on GitHub's hosted `ubuntu-latest`, as ci.yml's do.
+#
+# On a pull request (and by hand) it is a dry run: every artifact is built and checked, nothing is
+# published. On a tag `vX.Y.Z` (pushed with `clients/go/vX.Y.Z`, the Go module's) it publishes,
+# in two phases, so a failure before anything irreversible publishes nothing:
+#   1. check, build, crates, npm, python, go: the dry run, and the GitHub release as a draft with
+#      the binaries' and the C/C++ clients' tarballs and SHA256SUMS;
+#   2. images, crates-publish, npm-publish, pypi-publish (each only once every job of phase 1 is
+#      green), then the draft made the latest release. A publish that fails leaves the release a
+#      draft: re-run that job only, never the others (crates.io and PyPI refuse a version twice).
+#
+# Secrets: CRATES_IO_TOKEN (crates.io, publish-new and publish-update of leader0-wire and
+# leader0-client), NPM_TOKEN (npm, publish of @aperiodic-io/leader0-native; provenance by the
+# job's OIDC token). PyPI takes no secret: trusted publishing (a publisher on pypi.org for this
+# repository, workflow `release.yml`, environment `release`). The images push with GITHUB_TOKEN.
+name: release
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions: { contents: read }
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  # (the profile's line tables are 85% of a binary: a release ships its symbols without them)
+  CARGO_PROFILE_RELEASE_STRIP: debuginfo
+  CORE_IMAGE: ghcr.io/aperiodic-io/leader0
+  COMMUNITY_IMAGE: ghcr.io/aperiodic-io/leader0-community
+jobs:
+  # The version (the tag's, or the workspace's on a dry run), every manifest at it, and on a tag:
+  # the tag on main, the Go module's tag beside it, the Python client there, the secrets set.
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      minor: ${{ steps.v.outputs.minor }}
+      publish: ${{ steps.v.outputs.publish }}
+      python: ${{ steps.v.outputs.python }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { fetch-depth: 0 }
+      - id: v
+        env: { EVENT: "${{ github.event_name }}", REF_TYPE: "${{ github.ref_type }}", REF_NAME: "${{ github.ref_name }}" }
+        run: |
+          if [ "$EVENT" = push ] && [ "$REF_TYPE" = tag ]; then
+            version=${REF_NAME#v} publish=true
+          else
+            version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+            publish=false
+          fi
+          python=false; [ -f clients/python-native/pyproject.toml ] && python=true
+          { echo "version=$version"; echo "minor=${version%.*}"; echo "publish=$publish"; echo "python=$python"; } | tee -a "$GITHUB_OUTPUT"
+      - run: scripts/release.sh versions "${{ steps.v.outputs.version }}"
+      - if: steps.v.outputs.publish == 'true'
+        env: { V: "${{ steps.v.outputs.version }}" }
+        run: |
+          git fetch -q origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::v$V is not a commit of main"; exit 1; }
+          # (an annotated tag's commit is its peeled line, `^{}`; a lightweight tag's, its own)
+          refs=$(git ls-remote --tags origin "clients/go/v$V")
+          go=$(grep -F '^{}' <<< "$refs" | cut -f1); [ -n "$go" ] || go=$(cut -f1 <<< "$refs")
+          [ "$go" = "$GITHUB_SHA" ] || { echo "::error::no tag clients/go/v$V at $GITHUB_SHA (the Go module's release: push both tags)"; exit 1; }
+          [ "${{ steps.v.outputs.python }}" = true ] || { echo "::error::no clients/python-native: the release publishes leader0-native"; exit 1; }
+      # (whether each secret is set, never its value; a dry run reports, a tag requires them)
+      - env:
+          HAS_CRATES_IO_TOKEN: ${{ secrets.CRATES_IO_TOKEN != '' }}
+          HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
+          PUBLISH: ${{ steps.v.outputs.publish }}
+        run: |
+          missing=0
+          for s in CRATES_IO_TOKEN NPM_TOKEN; do
+            has=HAS_$s
+            if [ "${!has}" = true ]; then echo "secret $s: set"; else echo "secret $s: NOT SET"; missing=1; fi
+          done
+          echo "PyPI: trusted publishing (environment release), configured on pypi.org"
+          echo "ghcr.io: GITHUB_TOKEN (packages: write)"
+          if [ $missing = 1 ] && [ "$PUBLISH" = true ]; then echo "::error::a secret the release needs is not set"; exit 1; fi
+          if [ $missing = 1 ]; then echo "::warning::a secret a release needs is not set (a pull request from a fork has none)"; fi
+
+  # The binaries (x86_64, and aarch64 cross-compiled), their tarballs, the C and C++ clients'
+  # tarballs (each built and installed alone), SHA256SUMS, and both images for both platforms,
+  # each run (`--version`). On a tag: the draft release with every tarball.
+  build:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions: { contents: write }
+    env: { V: "${{ needs.check.outputs.version }}" }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: release }
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu cmake pkg-config libssl-dev libzstd-dev
+          rustup target add aarch64-unknown-linux-gnu
+      - run: cargo build --release --locked --target x86_64-unknown-linux-gnu --bin leader0-node --bin leader0-node-community
+      - env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+        run: cargo build --release --locked --target aarch64-unknown-linux-gnu --bin leader0-node --bin leader0-node-community
+      - run: |
+          for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do scripts/release.sh binaries "$V" "$t" dist; done
+          scripts/release.sh c-tarballs "$V" dist
+          scripts/release.sh c-check "$V" dist
+          scripts/release.sh sums dist
+          echo "glibc the binaries need: $(objdump -T target/x86_64-unknown-linux-gnu/release/leader0-node | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
+      # the images from the same binaries; nothing runs on the target platform but the check
+      - run: |
+          mkdir -p image/bin/amd64 image/bin/arm64
+          cp Dockerfile LICENSE NOTICE image/
+          for b in leader0-node leader0-node-community; do
+            cp "target/x86_64-unknown-linux-gnu/release/$b" image/bin/amd64/
+            cp "target/aarch64-unknown-linux-gnu/release/$b" image/bin/arm64/
+          done
+          docker run --privileged --rm tonistiigi/binfmt --install arm64
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - run: |
+          for target in core community; do
+            bin=leader0-node; [ $target = community ] && bin=leader0-node-community
+            for arch in amd64 arm64; do
+              docker buildx build -q --platform "linux/$arch" --target "$target" --load -t "check/$target:$arch" image
+              said=$(docker run --rm --platform "linux/$arch" "check/$target:$arch" --version)
+              [ "$said" = "$bin $V" ] || { echo "::error::$target ($arch) --version said '$said', not '$bin $V'"; exit 1; }
+              echo "image $target ($arch): $said"
+            done
+          done
+      - run: |
+          { echo "## v$V: what the release holds"; echo '```'; cat dist/SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          scripts/release.sh notes "$V" > notes.md
+      - if: needs.check.outputs.publish == 'true'
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          if gh release view "v$V" > /dev/null 2>&1; then
+            gh release upload "v$V" dist/* --clobber
+          else
+            gh release create "v$V" --draft --verify-tag --title "Leader0 $V" --notes-file notes.md dist/*
+          fi
+
+  crates:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: crates }
+      # (both at once: cargo builds leader0-client against the leader0-wire it packages)
+      - run: cargo publish --dry-run --locked -p leader0-wire -p leader0-client
+      # the testkit's default image is this release's (a feature no other job builds)
+      - run: cargo test --locked -p leader0-client --features testkit --lib testkit::props
+
+  npm:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults: { run: { working-directory: clients/typescript-native } }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with: { node-version: "22", cache: npm, cache-dependency-path: clients/typescript-native/package-lock.json }
+      - run: npm ci
+      - run: npm publish --dry-run --access public
+
+  python:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - if: needs.check.outputs.python == 'true'
+        env: { V: "${{ needs.check.outputs.version }}" }
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv" && . "$RUNNER_TEMP/venv/bin/activate"
+          pip install -q build twine
+          python -m build --outdir dist clients/python-native
+          twine check --strict dist/*
+          ls dist/
+          test -f "dist/leader0_native-$V-py3-none-any.whl" && test -f "dist/leader0_native-$V.tar.gz"
+      - if: needs.check.outputs.python != 'true'
+        run: 'echo "::notice::no clients/python-native on this commit, nothing to check"'
+
+  go:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults: { run: { working-directory: clients/go } }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with: { go-version-file: clients/go/go.mod, cache-dependency-path: clients/go/go.sum }
+      - run: |
+          [ "$(go list -m)" = github.com/aperiodic-io/leader0/clients/go ]
+          go build ./... && go vet ./...
+
+  # Phase 2, on a tag only: each once every check above is green.
+  images:
+    needs: [check, build, crates, npm, python, go]
+    if: needs.check.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: { contents: write, packages: write }
+    env: { V: "${{ needs.check.outputs.version }}", MINOR: "${{ needs.check.outputs.minor }}" }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      # the draft's binaries, the ones its tarballs hold
+      - env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh release download "v$V" --dir dist --pattern SHA256SUMS --pattern "leader0-$V-*-unknown-linux-gnu.tar.gz"
+          (cd dist && sha256sum -c --ignore-missing SHA256SUMS)
+          mkdir -p image/bin/amd64 image/bin/arm64
+          cp Dockerfile LICENSE NOTICE image/
+          tar -xzf "dist/leader0-$V-x86_64-unknown-linux-gnu.tar.gz" -C image/bin/amd64 --strip-components=1 --wildcards '*/leader0-node*'
+          tar -xzf "dist/leader0-$V-aarch64-unknown-linux-gnu.tar.gz" -C image/bin/arm64 --strip-components=1 --wildcards '*/leader0-node*'
+          docker run --privileged --rm tonistiigi/binfmt --install arm64
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
+      - run: |
+          for target in core community; do
+            image=$CORE_IMAGE bin=leader0-node
+            [ $target = community ] && image=$COMMUNITY_IMAGE bin=leader0-node-community
+            docker buildx build --platform linux/amd64,linux/arm64 --target "$target" --push \
+              --label "org.opencontainers.image.version=$V" --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              -t "$image:$V" -t "$image:$MINOR" -t "$image:latest" image
+            for arch in amd64 arm64; do
+              said=$(docker run --rm --pull always --platform "linux/$arch" "$image:$V" --version)
+              [ "$said" = "$bin $V" ] || { echo "::error::$image:$V ($arch) said '$said'"; exit 1; }
+              echo "$image:$V ($arch): $said"
+            done
+          done
+
+  crates-publish:
+    needs: [check, build, crates, npm, python, go]
+    if: needs.check.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - env: { CARGO_REGISTRY_TOKEN: "${{ secrets.CRATES_IO_TOKEN }}" }
+        run: cargo publish --locked -p leader0-wire -p leader0-client
+
+  npm-publish:
+    needs: [check, build, crates, npm, python, go]
+    if: needs.check.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions: { contents: read, id-token: write }
+    defaults: { run: { working-directory: clients/typescript-native } }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with: { node-version: "22", registry-url: "https://registry.npmjs.org" }
+      - run: npm ci
+      - env: { NODE_AUTH_TOKEN: "${{ secrets.NPM_TOKEN }}" }
+        run: npm publish --provenance --access public
+
+  # PyPI's trusted publishing, by hand (PyPI's documented exchange): the job's OIDC token for
+  # PyPI's audience, traded for a token of this upload alone.
+  pypi-publish:
+    needs: [check, build, crates, npm, python, go]
+    if: needs.check.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: { name: release, url: "https://pypi.org/project/leader0-native/" }
+    permissions: { contents: read, id-token: write }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/venv" && . "$RUNNER_TEMP/venv/bin/activate"
+          pip install -q build twine
+          python -m build --outdir dist clients/python-native
+          twine check --strict dist/*
+          audience=$(curl -fsS https://pypi.org/_/oidc/audience | jq -r .audience)
+          oidc=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$audience" | jq -r .value)
+          echo "::add-mask::$oidc"
+          token=$(jq -n --arg t "$oidc" '{token: $t}' | curl -fsS -X POST https://pypi.org/_/oidc/mint-token -d @- | jq -r .token)
+          [ -n "$token" ] && [ "$token" != null ] || { echo "::error::PyPI minted no token: is the trusted publisher configured?"; exit 1; }
+          echo "::add-mask::$token"
+          TWINE_USERNAME=__token__ TWINE_PASSWORD=$token twine upload --non-interactive dist/*
+
+  # The draft made the latest release, once everything is published
+  release:
+    needs: [check, images, crates-publish, npm-publish, pypi-publish]
+    if: needs.check.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: { contents: write }
+    env: { V: "${{ needs.check.outputs.version }}" }
+    steps:
+      - env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh release edit "v$V" --repo "$GITHUB_REPOSITORY" --draft=false --latest

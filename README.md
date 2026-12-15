@@ -16,6 +16,22 @@ strategies and archivers read them, and nothing changes under either of them whe
 [Docs](https://leader0.com/docs/) · [Quickstart](https://leader0.com/docs/quickstart) ·
 [Benchmarks](https://leader0.com/docs/benchmarks) · [Is it a good fit?](https://leader0.com/docs/fit)
 
+## Install
+
+Each release ([CHANGELOG.md](CHANGELOG.md), [releases](https://github.com/aperiodic-io/leader0/releases))
+publishes the node and every SDK at one version:
+
+| What | Where |
+|---|---|
+| The node, Core (the cluster) | `docker run ghcr.io/aperiodic-io/leader0:0.9.0 --help` (linux/amd64, linux/arm64) |
+| The node, Community (one node) | `docker run ghcr.io/aperiodic-io/leader0-community:0.9.0 --help` |
+| Both binaries, Linux x86_64 and aarch64 | `leader0-0.9.0-<arch>-unknown-linux-gnu.tar.gz` on the GitHub release, with `SHA256SUMS` |
+| Rust | `cargo add leader0-client` |
+| Go | `go get github.com/aperiodic-io/leader0/clients/go@v0.9.0` |
+| TypeScript (Node.js, Bun) | `npm install @aperiodic-io/leader0-native` |
+| Python | `pip install leader0-native` |
+| C, C++ | `leader0-c-0.9.0.tar.gz`, `leader0-cpp-0.9.0.tar.gz` on the GitHub release (CMake, pkg-config) |
+
 ## Try it (about ten minutes)
 
 You need Linux, [rustup](https://rustup.rs) and `jq`. The SDKs build anywhere; the node is
@@ -57,7 +73,7 @@ caught up from its peers by itself.
 Two collectors, one copy of every trade. The token is in `cluster/cluster.json`.
 
 ```rust
-// leader0-client = { git = "https://github.com/aperiodic-io/leader0" }
+// leader0-client = "0.9"
 use leader0_client::{Client, Start};
 
 let client = Client::connect(&["tcp://127.0.0.1:7000", "tcp://127.0.0.1:7001"], token)?;
@@ -108,7 +124,7 @@ exact), the Kafka protocol, or cross-stream transactions. See
 | `crates/storage` | The segment log: group commit, indexes, recovery |
 | `crates/wire` | The wire protocol, framing and transport |
 | `crates/kafka` | An experimental Kafka listener, `leader0-kafka`, off unless you run it ([what it serves and refuses](docs/KAFKA-COMPATIBILITY.md)) |
-| `clients/` | The [Rust](clients/rust/README.md), [Go](clients/go/README.md), [C](clients/c/README.md), [C++](clients/cpp/README.md) and [TypeScript](clients/typescript-native/README.md) SDKs |
+| `clients/` | The [Rust](clients/rust/README.md), [Go](clients/go/README.md), [C](clients/c/README.md), [C++](clients/cpp/README.md), [TypeScript](clients/typescript-native/README.md) and [Python](clients/python-native/README.md) SDKs |
 | `fuzz/` | Fuzz targets for the decoders |
 
 Deep dives: [architecture and guarantees](docs/ARCHITECTURE.md), [memory](docs/MEMORY.md), and
