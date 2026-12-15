@@ -611,6 +611,12 @@ pub struct NodeOf<T: Tenancy> {
     heard: parking_lot::Mutex<HashMap<u32, Heard>>,
     /// Nodes this node, as the control plane's leader, replaced.
     replaced: AtomicU64,
+    repair_pass_time: Histogram,
+    placement_requests: AtomicU64,
+    inventory_requests: AtomicU64,
+    fetch_requests: AtomicU64,
+    inventory_frontiers: AtomicU64,
+    dropped_frontiers: AtomicU64,
     repair_lock: tokio::sync::Mutex<()>,
     /// Batches this node accepted that a peer it sent them to has not confirmed, by log and
     /// first sequence: (end sequence, checksum, the peers' bits). A peer confirms by repair's
@@ -821,6 +827,12 @@ impl<T: Tenancy> NodeOf<T> {
             released: AtomicU64::new(0),
             heard: Default::default(),
             replaced: AtomicU64::new(0),
+            repair_pass_time: Histogram::new(SECONDS),
+            placement_requests: Default::default(),
+            inventory_requests: Default::default(),
+            fetch_requests: Default::default(),
+            inventory_frontiers: Default::default(),
+            dropped_frontiers: Default::default(),
             repair_lock: Default::default(),
             under: Default::default(),
             tail: Arc::new(tokio::sync::Semaphore::new(
@@ -2757,6 +2769,7 @@ impl<T: Tenancy> NodeOf<T> {
     /// restart (cursor 0) this is a full scan, otherwise an incremental tail.
     pub async fn repair_pass(&self) -> (u64, Vec<String>) {
         let _g = self.repair_lock.lock().await;
+        let started = crate::clock::now();
         self.prune_acked();
         self.look(false).await;
         let mut fetched = 0;
@@ -2804,6 +2817,7 @@ impl<T: Tenancy> NodeOf<T> {
             }
         }
         self.repair_waits.store(waits, Ordering::Release);
+        self.repair_pass_time.observe_since(started);
         (fetched, errors)
     }
 
@@ -2856,6 +2870,8 @@ impl<T: Tenancy> NodeOf<T> {
             };
             let f = self.peer_control(p, &req).await?;
             let inv = Inventory::decode(&f.body)?;
+            self.inventory_frontiers
+                .fetch_add(inv.logs.len() as u64, Ordering::Relaxed);
             self.confirm(id, &inv.logs);
             fetched += self.fetch_missing(p, inv.logs).await?;
             (incarnation, from) = (inv.incarnation, inv.next);
@@ -2880,6 +2896,7 @@ impl<T: Tenancy> NodeOf<T> {
         for t in theirs {
             // (the Placement model in crates/models/src/mesh_b.rs, Confine: a peer's log holds streams this node does not)
             if !self.holds(&t.log.stream) {
+                self.dropped_frontiers.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             // from the first sequence we lack up to the peer's high (nothing, if we lack none)
@@ -3337,6 +3354,37 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
             let peer = format!("peer=\"{}\"", p.cfg.id);
             p.replicate
                 .render(out, "leader0_replicate_seconds", &peer, 1e9);
+        }
+        out.push_str("# TYPE leader0_repair_pass_seconds histogram\n");
+        self.repair_pass_time
+            .render(out, "leader0_repair_pass_seconds", "", 1e9);
+        out.push_str("# TYPE leader0_peer_requests_total counter\n");
+        for (kind, count) in [
+            ("Placement", &self.placement_requests),
+            ("Inventory", &self.inventory_requests),
+            ("FetchLog", &self.fetch_requests),
+        ] {
+            let _ = writeln!(
+                out,
+                r#"leader0_peer_requests_total{{kind="{kind}"}} {}"#,
+                count.load(Ordering::Relaxed)
+            );
+        }
+        for (name, count) in [
+            (
+                "leader0_inventory_frontiers_total",
+                &self.inventory_frontiers,
+            ),
+            (
+                "leader0_inventory_frontiers_dropped_total",
+                &self.dropped_frontiers,
+            ),
+        ] {
+            let _ = writeln!(
+                out,
+                "# TYPE {name} counter\n{name} {}",
+                count.load(Ordering::Relaxed)
+            );
         }
         // (a batch whose replicates are in flight is not below target yet)
         let under: usize = (self.under.lock().values())

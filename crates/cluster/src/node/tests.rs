@@ -6355,6 +6355,17 @@ mod model_acked {
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(fetched, 2);
         assert!(held(1));
+        let m = nodes[1].local.metrics();
+        for line in [
+            "leader0_repair_pass_seconds_count 3",
+            "leader0_peer_requests_total{kind=\"Placement\"} 3",
+            "leader0_peer_requests_total{kind=\"Inventory\"} 3",
+            "leader0_peer_requests_total{kind=\"FetchLog\"} 3",
+            "leader0_inventory_frontiers_total 3",
+            "leader0_inventory_frontiers_dropped_total 0",
+        ] {
+            assert!(m.lines().any(|l| l == line), "missing {line}");
+        }
         // over the reserve: a fresh replicate is taken
         nodes[1].local.free_seen.store(reserve, Ordering::Relaxed);
         nodes[1].local.look(None);

@@ -205,6 +205,14 @@ lose an unsynced tail in a crash and log other records at those LSNs: it keeps i
 lowest open since (`Store::rejoin`, `Inventory` (`crates/models/src/mesh_a.rs`)). `Status` still lists every log
 (reading every summary): nodes no longer poll it.
 
+**What repair costs** (`NodeOf::repair_pass`, `peer_control`, `repair_peer`, `fetch_missing`):
+`leader0_repair_pass_seconds` (a histogram of completed passes, errors included, timed from
+taking the repair lock, the hand-off apart), `leader0_peer_requests_total{kind}` (outgoing
+`Placement`, `Inventory` (one per page) and `FetchLog` calls, failures included, from any caller),
+`leader0_inventory_frontiers_total` (frontiers decoded from peers' inventory pages, repeats
+included) and `leader0_inventory_frontiers_dropped_total` (of those, ones the fetch scan skipped
+because this node does not hold the stream; an interrupted scan leaves some unexamined).
+
 **Metrics**: `leader0_streams_hot`, `leader0_streams_dormant`, `leader0_stream_loads_total`,
 `leader0_stream_evictions_total`, `leader0_stream_load_microseconds_total` (its rate over the
 loads' is the mean load time); `Status` has `streams_hot` and `streams_dormant`.

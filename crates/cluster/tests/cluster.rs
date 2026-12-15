@@ -7046,6 +7046,38 @@ mod model_metrics {
         .unwrap()
     }
 
+    /// One frontier per holder reaches the fourth node. None is a reason to fetch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repair_counts_all_three_copies_discarded_outside_placement() {
+        let mut c = cluster(4, &["a", "b", "c", "d"]);
+        let mut nodes = vec![];
+        for i in 0..4 {
+            c.cfgs[i].rpc_timeout_ms = 10_000;
+            nodes.push(start(&c, i).await);
+        }
+        let ids: Vec<_> = c.cfgs.iter().map(|c| (c.id, c.domain.as_str())).collect();
+        let holders = leader0_cluster::placement::nodes_of("s", &ids, 3);
+        let other = (0..4u32).find(|i| !holders.contains(i)).unwrap();
+        assert!(
+            nodes[holders[0] as usize]
+                .append(3, batch("s", 0))
+                .await
+                .is_success()
+        );
+        let node = &nodes[other as usize];
+        assert_eq!(node.repair_pass().await, (0, vec![]));
+        let m = node.local.metrics();
+        assert_eq!(one(&m, "leader0_inventory_frontiers_total", ""), 3.0);
+        assert_eq!(
+            one(&m, "leader0_inventory_frontiers_dropped_total", ""),
+            3.0
+        );
+        assert_eq!(
+            one(&m, "leader0_peer_requests_total", r#"kind="FetchLog""#),
+            0.0
+        );
+    }
+
     /// Why: an ack needs 2 copies and the node tries for 3. A batch left at 2 (a peer down,
     /// repair behind) is one more fault from loss, and nothing showed it: Redpanda's
     /// under-replicated gauge is what a market-data deployment alerts on. It counts what the accepting
