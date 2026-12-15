@@ -28,7 +28,7 @@ publishes the node and every SDK at one version:
 | Both binaries, Linux x86_64 and aarch64 | `leader0-0.9.0-<arch>-unknown-linux-gnu.tar.gz` on the GitHub release, with `SHA256SUMS` |
 | Rust | `cargo add leader0-client` |
 | Go | `go get github.com/aperiodic-io/leader0/clients/go@v0.9.0` |
-| TypeScript (Node.js, Bun) | `npm install @aperiodic-io/leader0-client` |
+| TypeScript (Node.js, Bun) | from source, [`clients/typescript`](clients/typescript/README.md) (`@aperiodic-io/leader0-client`; on npm in a later release) |
 | Python | `pip install leader0-client` |
 | C, C++ | `leader0-client-c-0.9.0.tar.gz`, `leader0-client-cpp-0.9.0.tar.gz` on the GitHub release (CMake; pkg-config `leader0-client`, `leader0-client++`) |
 

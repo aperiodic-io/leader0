@@ -17,7 +17,7 @@ checked before anything is published.
 | Checksums | GitHub release | `SHA256SUMS` of every tarball |
 | Rust SDK | crates.io | `leader0-client`, and `leader0-wire` (its dependency) |
 | Go SDK | Go module proxy | `github.com/aperiodic-io/leader0/clients/go`, tag `clients/go/v<version>` |
-| TypeScript SDK | npm | `@aperiodic-io/leader0-client` (with provenance) |
+| TypeScript SDK | npm | `@aperiodic-io/leader0-client` (with provenance), only with the repository variable `NPM_PUBLISH` = `true`: off by default, and off for 0.9.0 |
 | Python SDK | PyPI | `leader0-client` (trusted publishing) |
 
 The crates `leader0-storage`, `leader0-node`, `leader0-cluster` and `leader0-models` are not
@@ -45,7 +45,8 @@ above and publishes nothing:
 On a tag `vX.Y.Z`, the same jobs run first. `check` also requires the tag on `main`, the tag
 `clients/go/vX.Y.Z` on the same commit, the Python client in the tree and the secrets set. `build`
 creates the GitHub release as a draft with every tarball. Only when all of them are green do the
-publishing jobs run: `images`, `crates-publish`, `npm-publish` and `pypi-publish`. Last, `release`
+publishing jobs run: `images`, `crates-publish`, `npm-publish` (only with `NPM_PUBLISH` = `true`;
+skipped otherwise, which keeps the release green) and `pypi-publish`. Last, `release`
 makes the draft the latest release.
 
 If a publishing job fails, the release stays a draft. Find out why and re-run only that job.
@@ -56,7 +57,8 @@ Never re-run the whole workflow: crates.io and PyPI refuse a version they alread
 | What | Where | For |
 |---|---|---|
 | `CRATES_IO_TOKEN` | repository secret | crates.io API token with `publish-new` and `publish-update` for `leader0-wire` and `leader0-client` |
-| `NPM_TOKEN` | repository secret | npm automation (or granular) token that can publish `@aperiodic-io/leader0-client`. The npm organisation `aperiodic-io` must exist. |
+| `NPM_PUBLISH` | repository variable | `true` to publish to npm (and then `NPM_TOKEN` is required); unset, npm is not published |
+| `NPM_TOKEN` | repository secret | only with `NPM_PUBLISH`: an npm automation (or granular) token that can publish `@aperiodic-io/leader0-client`. The npm organisation `aperiodic-io` must exist. |
 | PyPI trusted publisher | pypi.org | `leader0-client`: owner `aperiodic-io`, repository `leader0`, workflow `release.yml`, environment `release` (a pending publisher before the first upload) |
 | `GITHUB_TOKEN` | built in | `packages: write` for ghcr.io, `contents: write` for the release. A package that already exists must give this repository write access (package settings, *Manage Actions access*). |
 
@@ -81,7 +83,7 @@ Never re-run the whole workflow: crates.io and PyPI refuse a version they alread
    ```
 4. Watch the workflow. Then check that each artifact installs from its registry:
    - `cargo add leader0-client@X.Y.Z`, `go get github.com/aperiodic-io/leader0/clients/go@vX.Y.Z`,
-     `npm install @aperiodic-io/leader0-client@X.Y.Z` and `pip install leader0-client==X.Y.Z`;
+     `npm install @aperiodic-io/leader0-client@X.Y.Z` (with `NPM_PUBLISH`) and `pip install leader0-client==X.Y.Z`;
    - `docker run --rm ghcr.io/aperiodic-io/leader0:X.Y.Z --version` and the same for the Community image;
    - the tarballs: `sha256sum -c SHA256SUMS`.
 

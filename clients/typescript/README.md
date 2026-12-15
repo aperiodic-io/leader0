@@ -13,7 +13,7 @@ types.
 | Deno | not tested (its `node:` compatibility may well do) |
 
 ```sh
-npm install @aperiodic-io/leader0-client
+npm install @aperiodic-io/leader0-client   # (on npm from a later release; until then, build it here)
 ```
 
 ## Quickstart
@@ -148,4 +148,5 @@ branches of `src/`.
 
 ## Publishing
 
-`package.json` is ready for `npm publish` (`prepack` builds `dist/`); nothing publishes it yet.
+`package.json` is ready for `npm publish` (`prepack` builds `dist/`). The release workflow publishes
+it only with the repository variable `NPM_PUBLISH` set (docs/RELEASING.md): 0.9.0 is not on npm.

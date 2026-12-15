@@ -15,9 +15,11 @@ The first public release ([notes](docs/releases/0.9.0.md)).
 - `leader0-node` and `leader0-node-community` for Linux x86_64 and aarch64, as tarballs on the
   GitHub release with `SHA256SUMS`.
 - SDKs: `leader0-client` and `leader0-wire` (crates.io), `github.com/aperiodic-io/leader0/clients/go`
-  (`clients/go/v0.9.0`), `@aperiodic-io/leader0-client` (npm), `leader0-client` (PyPI), and the C
+  (`clients/go/v0.9.0`), `leader0-client` (PyPI), and the C
   and C++ clients as source tarballs on the GitHub release (`leader0-client-c-0.9.0.tar.gz`,
   `leader0-client-cpp-0.9.0.tar.gz`). Every SDK is named `leader0-client`.
+- Not published: the TypeScript client (`@aperiodic-io/leader0-client`) goes to npm in a later
+  release; 0.9.0's is built from `clients/typescript`.
 
 ### Added
 
