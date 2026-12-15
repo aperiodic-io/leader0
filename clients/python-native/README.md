@@ -14,7 +14,7 @@ zstd batches (PCZ3, PCZ5) are every Go and Rust producer's default. The client r
 them with the standard library's `compression.zstd` from Python 3.14, and with
 [`zstandard`](https://pypi.org/project/zstandard/) (the `zstd` extra) before it. Without either,
 a zstd batch read raises `Unsupported`, and a producer writes uncompressed batches (PCB3).
-`leader0_native.wire.HAS_ZSTD` says which one you have. LZ4 batches (PCZ2, PCZ4) are read in
+`leader0_native.codec.HAS_ZSTD` says which one you have. LZ4 batches (PCZ2, PCZ4) are read in
 pure Python.
 
 The package is `leader0-native`, imported as `leader0_native`. That keeps it apart from the HTTP
@@ -68,7 +68,24 @@ with sync.Client(nodes, "my-token") as c:
 | Reads | `consumer` (from the beginning, the end, a time, or a group's position; caught up only when enough of the stream's nodes say so), `consumer_at`, `position`, `rewind`, `tail` (a live feed of one stream from a cursor), `follow` (a live feed of a set of streams, one part on each stream's preferred node, changed while it runs) |
 | Streams | `latest` (a compacted stream's newest value of each key, merged from enough nodes), `streams`, `delete`, `deleted_below` |
 | Owned streams | `own`, `takeover`, `Owner.append` / `checkpoint` / `handoff` / `read` / `told` / `read_checkpoint` / `last_handoff` |
-| Codec | `leader0_native.wire`: batches, frames, cursors, control requests, xxh3, dedup keys |
+| Codec | `leader0_native.codec`: batches, frames, cursors, control requests, xxh3, dedup keys |
+
+## Layers
+
+The package follows [clients/ARCHITECTURE.md](../ARCHITECTURE.md), the one architecture every
+client of the native protocol shares (Rust, Go, C/C++, TypeScript, Python). Each layer is a
+module, and the rules (R1 to R17) and errors are named the same as in the other clients:
+
+| Module | Layer |
+|---|---|
+| `codec` (and `_xxh3`) | frames, batches, control JSON, owner frames, cursors, xxh3, dedup keys (R14, R16) |
+| `connection` | one socket to one node, requests matched to answers by id, a feed's frames queued |
+| `mesh` | routing (R17), a stream's nodes, the dial and its hello (R10), failover with backoff and the same bytes (R1 to R5), quorums (R11), an owner's request to the next node (R8) |
+| `producer` | a writer log's numbering and window, outcomes oldest first (R9) |
+| `reader` | consumers, cursors (R11, R12), tails (R13), follows |
+| `owner` | owned streams (R7, R8) |
+| `client` | `Client`: the mesh with every layer's calls on it; `sync`: the same, blocking |
+| `errors` | the taxonomy below |
 
 ## How it behaves
 
@@ -86,17 +103,19 @@ with sync.Client(nodes, "my-token") as c:
 
   | Python | Go | C | Means |
   |---|---|---|---|
-  | `Refused` | `ErrRefused` | `L0_REFUSED` | none of the batch is stored |
-  | `OwnerRefused` (`kind`, `epoch`) | `*Refused` | `L0_REFUSED` + `l0_owner_refusal` | fenced, deleted or malformed: nothing stored |
+  | `Refused` (`reason`: `conflict`, `rejected`) | `ErrRefused` | `L0_REFUSED` | none of the batch is stored |
+  | `OwnerRefused` (a `Refused`; `reason`: `fenced`, `deleted`, `malformed`; `epoch`) | `*Refused` | `L0_REFUSED` + `l0_owner_refusal` | nothing stored |
+  | `Reclaim` (an `OwnerAnswer`) | `*OwnerAnswer` "reclaim" | `L0_REMOTE` + "reclaim" | the owner's node holds the claim no more: own again |
   | `OutcomeUnknown` | `ErrOutcomeUnknown` | `L0_OUTCOME_UNKNOWN` | it may be stored; not sent again |
   | `StillInFlight` (`sent`) | `ErrStillInFlight` | `L0_OUTCOME_UNKNOWN` (kept) | the oldest batch is unsettled at its deadline; kept and sent again by the next `flush` / `sync` |
   | `NotSent` | `notSent` | `L0_IO`, never sent | no node could be dialled: the request did nothing |
   | `OldProtocol` | `ErrOldProtocol` | `L0_OLD_PROTOCOL` | the node is older than this client takes |
   | `Closed` | `ErrClosed` | `L0_CLOSED` | the client or feed is closed |
 
-  `TransportError` (a connection failed or closed, `sent` says whether the request may have
-  reached the node), `Timeout`, `ProtocolError` (bytes that do not read), `RemoteError` and
-  `OwnerAnswer` (`reclaim`, `seq_mismatch`), `InvalidArgument` and `Unsupported` complete it.
+  `TransportError` (sent, and the connection failed before its answer: it may have been
+  applied; `NotSent` and `Timeout` are kinds of it), `ProtocolError` (bytes that do not read),
+  `RemoteError` and `OwnerAnswer` (`seq_mismatch`), `InvalidArgument` and `Unsupported` complete
+  it, as clients/ARCHITECTURE.md names them.
 - **NotSent and OutcomeUnknown.** A request that reached no node (every dial failed, or a
   refused token: the node closes the connection at the hello) did nothing, and the call raises
   `NotSent`. A request a node took and did not answer may have been applied, and an append
@@ -138,6 +157,9 @@ LEADER0_NODE=../../target/release/leader0-node pytest   # and the acceptance sce
 LEADER0_NODE=../../target/release/leader0-node ./ci.sh  # what CI runs: lint, mypy, tests, coverage floor, wheel
 ```
 
+- `test_conformance.py`: [clients/conformance](../conformance): every entry of `damaged.json`
+  refused with `ProtocolError` and nothing else (R14), and the acceptance suite naming every
+  scenario of `scenarios.json` by id.
 - `test_wire.py`: the shared golden corpus (`clients/fixtures`). Every batch format reads as its
   entry says, and today's encoder writes Rust's and Go's bytes. Frames, AppendMany frames and
   acks, and control requests match byte for byte. Answers read, a timed read cut anywhere is
@@ -147,6 +169,11 @@ LEADER0_NODE=../../target/release/leader0-node ./ci.sh  # what CI runs: lint, my
   or cut. A read's events are checked against a reference of what a cursor takes, LZ4 blocks
   against a reference encoder, the latest merge against a reference model, and xxh3-64/128
   against the reference implementation. Cursors and control events round-trip.
+- `test_model.py` (hypothesis `RuleBasedStateMachine`): the mesh, the producer's window and the
+  reader's cursor, driven against fake nodes whose faults change between steps (down, silent
+  after storing, unknown, rejecting, conflicting, lagging, damaged), each checked against a
+  reference model after every step. Each model was shown to fail against a bug planted in the
+  client.
 - `test_fuzz.py`: every decoder of bytes from a node (batches, read answers, frame headers,
   owner answers, latest answers, cursors) against random and mutated corpus bytes. It never
   raises anything but this client's errors.
@@ -155,10 +182,8 @@ LEADER0_NODE=../../target/release/leader0-node ./ci.sh  # what CI runs: lint, my
   AppendMany's acks, the producer's window (lost connection, full window, refusal, still in
   flight, sent again with the same bytes), quorum reads and positions, tails, feeds, latest, the
   delete rule, owners and the blocking client.
-- `test_acceptance.py`: real `leader0-node` processes (`$LEADER0_NODE`). The scenarios are a
-  round trip with a group resumed through another client, latest, streams, delete, large events,
-  a refused token, replicas' duplicates and a retry's, an owned stream taken over and its old
-  owner fenced, the stream's node killed between appends, a node that took an append, an
-  owner's append and a delete and then froze and died (`OutcomeUnknown`) against one dead when
-  dialled (`NotSent`), a tail across its node's restart, a producer's window across a kill, a
-  feed of a set across a kill, the blocking client, and a cluster over TLS.
+- `test_acceptance.py`: real `leader0-node` processes (`$LEADER0_NODE`), one test per scenario
+  of [`scenarios.json`](../conformance/scenarios.json) (`test_c01_` to `test_c20_`). The faults
+  are a node killed (SIGKILL) mid-request, a node stalled (SIGSTOP) with a producer's batch, a
+  delete and an owner's append out, a peer down, and a refused token. C07 runs the codecs this
+  client writes (none, zstd); it writes no lz4.

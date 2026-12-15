@@ -23,9 +23,8 @@ from typing import Any, TypeVar
 
 import pytest
 
-from leader0_native import Client, Start, errors, sync
-from leader0_native.client import Changed, OwnedEvent, Producer
-from leader0_native.wire import Codec, Cursor, EventIn
+from leader0_native import Changed, Client, OwnedEvent, Producer, Start, codec, errors, sync
+from leader0_native.codec import Codec, Cursor, EventIn
 
 pytestmark = pytest.mark.acceptance
 T = TypeVar("T")
@@ -165,6 +164,12 @@ class Cluster:
         assert p is not None
         p.send_signal(signal.SIGSTOP)
 
+    def thaw(self, i: int) -> None:
+        """Lets a frozen node i run again (SIGCONT)."""
+        p = self.procs[i]
+        assert p is not None
+        p.send_signal(signal.SIGCONT)
+
     def stop(self) -> None:
         for i in range(len(self.procs)):
             p = self.procs[i]
@@ -232,34 +237,68 @@ async def flush_sync(p: Producer) -> None:
     await p.sync()
 
 
-def test_round_trip_groups_latest_streams_delete(cluster: Cluster) -> None:
-    """Written and read back in order; a committed position resumes a group through another
-    client; the end reads nothing; a compacted stream's newest values; the streams listed and one
-    deleted: gone from a read, its floor the delete's."""
+def test_c01_append_and_read_back(cluster: Cluster) -> None:
+    """R1, R17: 100 numbered events with dedup ids, flushed and synced in two halves, read once each
+    in order; the producer's next sequence is 100."""
 
     async def go() -> None:
-        async with cluster.client() as cl, cluster.client() as other:
-            p = cl.producer("py.trades", "feed-a")
+        async with cluster.client() as cl:
+            p = cl.producer("py.c01", "feed-a")
             send_numbered(p, 0, 50)
             await flush_sync(p)
             send_numbered(p, 50, 100)
             await flush_sync(p)
             assert p.next_seq == 100
-            assert await drain(cl, "py.trades") == numbered(0, 100)
+            assert await drain(cl, "py.c01") == numbered(0, 100)
 
-            r = await cl.consumer("py.trades", "g", Start.COMMITTED_OR_BEGINNING)
-            read = 0
-            while read < 30 and (evs := await r.poll(200)):
-                read += len(evs)
-            assert 0 < read < 100
+    run(go)
+
+
+def test_c02_a_groups_position_resumes_through_another_client(cluster: Cluster) -> None:
+    """R11: a group that read part of a stream and committed, opened from its position through
+    another client, reads the rest: every event once."""
+
+    async def go() -> None:
+        async with cluster.client() as cl, cluster.client() as other:
+            p = cl.producer("py.c02", "w")
+            for i in range(0, 100, 10):  # (batches of 10: a poll of 200 bytes stops among them)
+                send_numbered(p, i, i + 10)
+                await p.flush()
+            await p.sync()
+            r = await cl.consumer("py.c02", "g", Start.COMMITTED_OR_BEGINNING)
+            first: list[bytes] = []
+            while len(first) < 30 and (evs := await r.poll(200)):
+                first += [e.payload for e in evs]
+            assert 0 < len(first) < 100
             await r.commit()
-            r = await other.consumer("py.trades", "g", Start.COMMITTED_OR_BEGINNING)
-            rest = 0
+            r = await other.consumer("py.c02", "g", Start.COMMITTED_OR_BEGINNING)
+            rest: list[bytes] = []
             while evs := await r.poll():
-                rest += len(evs)
-            assert read + rest == 100
-            assert await (await other.consumer("py.trades", "h", Start.END)).poll() == []
+                rest += [e.payload for e in evs]
+            assert first + rest == numbered(0, 100)
 
+    run(go)
+
+
+def test_c03_a_reader_from_the_end(cluster: Cluster) -> None:
+    """R11: a reader opened at the end of a stream with events: its first poll is empty."""
+
+    async def go() -> None:
+        async with cluster.client() as cl:
+            p = cl.producer("py.c03", "w")
+            send_numbered(p, 0, 10)
+            await flush_sync(p)
+            assert await (await cl.consumer("py.c03", "h", Start.END)).poll() == []
+
+    run(go)
+
+
+def test_c04_the_newest_value_of_each_key(cluster: Cluster) -> None:
+    """R15: a compacted stream (streams.state.compacted) put k1=old, k2=v2, k1=new: latest is
+    [k1=new, k2=v2], by key."""
+
+    async def go() -> None:
+        async with cluster.client() as cl:
             s = cl.producer("state", "w")
             s.put(1, b"k1", b"old")
             s.put(2, b"k2", b"v2")
@@ -267,169 +306,309 @@ def test_round_trip_groups_latest_streams_delete(cluster: Cluster) -> None:
             await flush_sync(s)
             assert await cl.latest("state") == [(b"k1", b"new"), (b"k2", b"v2")]
 
-            assert await cl.streams("py.") == ["py.trades"]
-            below = await cl.delete("py.trades")
-            assert below > 0 and await cl.deleted_below("py.trades") == below
-            assert await drain(cl, "py.trades") == []
+    run(go)
+
+
+def test_c05_streams_listed_and_one_deleted(cluster: Cluster) -> None:
+    """R6: the list by prefix names the stream; the delete's floor is above 0 and deleted_below
+    says the same; a read from the beginning is empty."""
+
+    async def go() -> None:
+        async with cluster.client() as cl:
+            p = cl.producer("py.c05", "w")
+            send_numbered(p, 0, 10)
+            await flush_sync(p)
+            assert await cl.streams("py.c05") == ["py.c05"]
+            below = await cl.delete("py.c05")
+            assert below > 0 and await cl.deleted_below("py.c05") == below
+            assert await drain(cl, "py.c05") == []
 
     run(go)
 
 
-def test_large_events(cluster: Cluster) -> None:
-    """An event of 900 KiB and a batch of a thousand small ones, read back byte for byte; past
-    8 MiB a batch is refused here, before it is sent."""
+def test_c06_large_events(cluster: Cluster) -> None:
+    """R1: an event of 900 KiB reads back byte for byte; one of 9 MiB is InvalidArgument, sent to
+    no node."""
 
     async def go() -> None:
         async with cluster.client() as cl:
             big = bytes((i * 7 + i // 251) & 0xFF for i in range(900 << 10))
-            await cl.append("py.big", "w", 1, 0, [EventIn(1, b"", big)])
-            r = await cl.consumer("py.big")
-            evs = await r.poll(1 << 20)
+            await cl.append("py.c06", "w", 1, 0, [EventIn(1, b"", big)])
+            evs = await (await cl.consumer("py.c06")).poll(1 << 20)
             assert len(evs) == 1 and evs[0].payload == big
             with pytest.raises(errors.InvalidArgument):
-                await cl.append("py.big", "w", 1, 1, [EventIn(1, b"", bytes(9 << 20))])
-            p = cl.producer("py.many", "w")
-            send_numbered(p, 0, 1000)
-            await flush_sync(p)
-            assert await drain(cl, "py.many") == numbered(0, 1000)
+                await cl.append("py.c06", "w", 1, 1, [EventIn(1, b"", bytes(9 << 20))])
 
     run(go)
 
 
-def test_a_refused_token_is_refused_at_once_and_stores_nothing(cluster: Cluster) -> None:
+def test_c07_every_codecs_batches_read_back(cluster: Cluster) -> None:
+    """R14: a producer of each codec this client writes, 1000 numbered events each, read back once
+    each in order: none (PCB3) and zstd (PCZ5, where this install has zstd). lz4: skipped, this
+    client writes none (it reads PCZ2 and PCZ4; ARCHITECTURE.md's gaps)."""
+
+    async def go() -> None:
+        async with cluster.client() as cl:
+            for c in [Codec.NONE, Codec.ZSTD] if codec.HAS_ZSTD else [Codec.NONE]:
+                stream = f"py.c07.{c.name.lower()}"
+                p = cl.producer(stream, "w")
+                p.codec = c
+                send_numbered(p, 0, 1000)
+                await flush_sync(p)
+                assert await drain(cl, stream) == numbered(0, 1000)
+
+    run(go)
+
+
+def test_c08_a_refused_token(cluster: Cluster) -> None:
+    """R5: an append with a token the nodes do not take is NotSent, naming the token or the
+    refusal; a client with the right token reads nothing of it."""
+
     async def go() -> None:
         async with cluster.client("not-the-token", append_deadline=1.0) as bad:
             with pytest.raises(errors.NotSent, match=r"token|refused") as e:
-                await bad.append("py.auth", "w", 1, 0, [EventIn(1, b"", b"x")])
+                await bad.append("py.c08", "w", 1, 0, [EventIn(1, b"", b"x")])
             assert not e.value.sent
             with pytest.raises(errors.NotSent):
-                await bad.deleted_below("py.auth")
+                await bad.deleted_below("py.c08")
         async with cluster.client() as cl:
-            assert await drain(cl, "py.auth") == []
+            assert await drain(cl, "py.c08") == []
 
     run(go)
 
 
-def test_dedup_on_retry_and_across_replicas(cluster: Cluster) -> None:
-    """Two replicas of a feed handler send the same events with the same dedup ids, each its own
-    writer: a reader sees each event once. A retry of a batch, its very bytes, is a duplicate; the
-    same identity with other bytes is refused."""
+def test_c09_dedup_on_retry(cluster: Cluster) -> None:
+    """R1, R16: two writers of one stream send the same events with the same dedup ids: each is
+    read once. A batch's byte-identical retry is acked; another batch of its identity is Refused
+    (conflict)."""
 
     async def go() -> None:
         async with cluster.client() as cl:
-            a, b = cl.producer("py.dedup", "replica-a"), cl.producer("py.dedup", "replica-b")
+            a, b = cl.producer("py.c09", "replica-a"), cl.producer("py.c09", "replica-b")
             send_numbered(a, 0, 20)
             send_numbered(b, 0, 20)
             await flush_sync(a)
             await flush_sync(b)
             ev = [EventIn(1, b"x-1", b"x")]
-            await cl.append("py.dedup", "retry", 7, 0, ev)
-            await cl.append("py.dedup", "retry", 7, 0, ev)
-            with pytest.raises(errors.Refused):
-                await cl.append("py.dedup", "retry", 7, 0, [EventIn(1, b"x-2", b"y")])
-            got = await drain(cl, "py.dedup")
-            assert sorted(got) == sorted([*numbered(0, 20), b"x"])
+            await cl.append("py.c09", "retry", 7, 0, ev)
+            await cl.append("py.c09", "retry", 7, 0, ev)
+            with pytest.raises(errors.Refused) as r:
+                await cl.append("py.c09", "retry", 7, 0, [EventIn(1, b"x-2", b"y")])
+            assert r.value.reason == "conflict"
+            assert sorted(await drain(cl, "py.c09")) == sorted([*numbered(0, 20), b"x"])
 
     run(go)
 
 
-def test_an_owned_stream_taken_over_fences_the_old_owner(cluster: Cluster) -> None:
+def test_c10_an_owned_stream_taken_over(cluster: Cluster) -> None:
+    """R7, R8: an owner appends 3 events, a checkpoint and a handoff, and tells; another client
+    owns the stream: its next number is 5, it is handed the checkpoint (3) and the handoff (4);
+    the old owner's append is Refused (fenced, the new epoch), storing nothing; the new owner
+    appends at 5."""
+
     async def go() -> None:
         async with cluster.client() as cl, cluster.client() as other:
-            a = await cl.own("py.owned")
+            a = await cl.own("py.c10")
             assert a.len == 0
             assert await a.append([OwnedEvent(1, b"a0"), OwnedEvent(2, b"a1"), OwnedEvent(3, b"a2")]) == 0
             assert await a.checkpoint(4, {"pos": 3}) == 3
             assert await a.handoff(5, "owner-b", "rolling") == 4
             await a.told()
-            b = await other.own("py.owned")
+            b = await other.own("py.c10")
             assert b.epoch > a.epoch and b.len == 5 and b.checkpoint_seq == 3
             assert await b.read_checkpoint() == (3, {"pos": 3})
             h = await b.last_handoff()
             assert h is not None and (h.seq, h.from_epoch, h.to, h.note) == (4, a.epoch, "owner-b", "rolling")
             with pytest.raises(errors.OwnerRefused) as r:
                 await a.append([OwnedEvent(6, b"late")])
-            assert r.value.kind == "fenced" and r.value.epoch == b.epoch
+            assert r.value.reason == "fenced" and r.value.epoch == b.epoch
             assert await b.append([OwnedEvent(6, b"b0")]) == 5
             evs = await b.read(0)
-            assert evs[0].seq == 0 and evs[0].payload == b"a0"
+            assert [e.payload for e in evs][:3] == [b"a0", b"a1", b"a2"] and evs[-1].seq == 5
 
     run(go)
 
 
-def test_the_streams_node_killed_between_appends(cluster: Cluster) -> None:
-    """The stream's preferred node killed between appends: the next is acknowledged by the
-    others, and every event is read, from the nodes left, and once with it back."""
+def test_c11_a_node_killed_between_appends(cluster: Cluster) -> None:
+    """R2: the stream's preferred node killed (SIGKILL) after a sync; more sent and synced on the
+    nodes left; every event read once, in order, with the node down and again with it back."""
     three(cluster)
 
     async def go() -> None:
         async with cluster.client() as cl:
-            p = cl.producer("py.kill", "w")
+            p = cl.producer("py.c11", "w")
             send_numbered(p, 0, 10)
             await flush_sync(p)
-            pref = cl.preferred("py.kill")
+            pref = cl.preferred("py.c11")
             cluster.kill(pref)
             try:
                 send_numbered(p, 10, 20)
                 await flush_sync(p)
-                assert await drain(cl, "py.kill") == numbered(0, 20)
+                assert await drain(cl, "py.c11") == numbered(0, 20)
             finally:
                 cluster.start(pref)
-            assert await drain(cl, "py.kill") == numbered(0, 20)
+            assert await drain(cl, "py.c11") == numbered(0, 20)
 
     run(go)
 
 
-def test_outcome_unknown_when_a_node_took_it_and_died(cluster: Cluster) -> None:
-    """A node that took an append and died before it answered: the append's outcome is unknown
-    (it may be stored), not refused and not "not sent"; so is a delete it took, and an owner's
-    append (darkfiber#965), after which the owner takes no other until taken over again. A node
-    already dead when dialled was sent nothing: NotSent."""
+def test_c13_outcome_unknown_at_a_stalled_node_a_producers_batch(cluster: Cluster) -> None:
+    """R9: the producer's node stopped (SIGSTOP); a flush and a sync: StillInFlight, sent (it may
+    be stored), the batch kept in flight; the node continued (SIGCONT), the next sync settles it;
+    every event reads once. (Through a client of that node alone: with the others the batch
+    settles there.)"""
     three(cluster)
 
     async def go() -> None:
         async with cluster.client() as cl:
-            node = cl.preferred("py.unknown")
-            o = await cl.own("py.unknown.owned")
-        # (clients whose connection to that node is open: one each, as a request timed out drops
-        # its connection, and one dialled again to a node that does not answer was sent nothing)
-        opts: dict[str, Any] = {"rpc_timeout": 0.5, "append_deadline": 1.5}
-        async with (
-            cluster.client(nodes=[node], **opts) as one,
-            cluster.client(nodes=[node], **opts) as owner,
-            cluster.client(**opts) as all_,
-        ):
-            await one.append("py.unknown", "w", 1, 0, [EventIn(1, b"", b"x")])
-            own = await owner.takeover("py.unknown.owned", o.epoch + 1)
-            await own.append([OwnedEvent(1, b"o0")])
-            await all_.deleted_below("py.unknown")  # (its connection to the stream's node)
+            node = cl.preferred("py.c13")
+        async with cluster.client(nodes=[node], rpc_timeout=0.5, append_deadline=1.5) as one:
+            p = one.producer("py.c13", "w")
+            send_numbered(p, 0, 5)
+            await flush_sync(p)
+            cluster.freeze(node)
+            try:
+                send_numbered(p, 5, 10)
+                await p.flush()
+                with pytest.raises(errors.StillInFlight) as e:
+                    await p.sync()
+                assert e.value.sent and p.in_flight == 1
+            finally:
+                cluster.thaw(node)
+            await p.sync()
+            assert p.in_flight == 0
+            await p.close()
+        async with cluster.client() as cl:
+            assert await drain(cl, "py.c13") == numbered(0, 10)
+
+    run(go)
+
+
+def test_c14_outcome_unknown_at_a_stalled_node_a_delete(cluster: Cluster) -> None:
+    """R6: the stream's node stopped (SIGSTOP), the delete sent to it over its open connection:
+    OutcomeUnknown (the floor asked of another node has not risen); continued, deleted_below rises
+    above 0."""
+    three(cluster)
+
+    async def go() -> None:
+        async with cluster.client(rpc_timeout=0.5) as cl:
+            p = cl.producer("py.c14", "w")
+            send_numbered(p, 0, 5)
+            await flush_sync(p)
+            node = cl.preferred("py.c14")
+            assert await cl.deleted_below("py.c14") == 0  # (its connection to the stream's node open)
+            cluster.freeze(node)
+            try:
+                with pytest.raises(errors.OutcomeUnknown, match="deleted below 0"):
+                    await cl.delete("py.c14")
+            finally:
+                cluster.thaw(node)
+            until = time.monotonic() + 30
+            while await cl.deleted_below("py.c14") == 0:
+                assert time.monotonic() < until, "the delete never took effect"
+                await asyncio.sleep(0.1)
+
+    run(go)
+
+
+def test_c15_a_delete_whose_node_is_down(cluster: Cluster) -> None:
+    """R5, R6: the stream's preferred node killed; the delete goes to the next node and takes
+    effect: its floor above 0, a read empty."""
+    three(cluster)
+
+    async def go() -> None:
+        async with cluster.client() as cl:
+            p = cl.producer("py.c15", "w")
+            send_numbered(p, 0, 5)
+            await flush_sync(p)
+            node = cl.preferred("py.c15")
+        cluster.kill(node)
+        try:
+            async with cluster.client() as cl:
+                assert await cl.delete("py.c15") > 0
+                assert await drain(cl, "py.c15") == []
+        finally:
+            cluster.start(node)
+
+    run(go)
+
+
+def test_c16_outcome_unknown_at_a_stalled_node_an_owners_append(cluster: Cluster) -> None:
+    """R7: the owner's node stopped (SIGSTOP): its append is OutcomeUnknown; continued, the next
+    is OutcomeUnknown too, unsent (an earlier one's outcome unknown); the stream owned again reads
+    1 or 2 events, numbered densely, and appends after them."""
+    three(cluster)
+
+    async def go() -> None:
+        async with cluster.client(rpc_timeout=0.5) as cl:
+            o = await cl.own("py.c16")
+            await o.append([OwnedEvent(1, b"o0")])
+            node = o._node
             cluster.freeze(node)
             try:
                 with pytest.raises(errors.OutcomeUnknown):
-                    await one.append("py.unknown", "w", 1, 1, [EventIn(2, b"", b"y")])
-                with pytest.raises(errors.OutcomeUnknown):
-                    await own.append([OwnedEvent(2, b"o1")])
-                with pytest.raises(errors.OutcomeUnknown, match="take over again"):
-                    await own.append([OwnedEvent(3, b"o2")])
-                with pytest.raises(errors.OutcomeUnknown, match="deleted below"):
-                    await all_.delete("py.unknown")
+                    await o.append([OwnedEvent(2, b"o1")])
             finally:
-                cluster.kill(node)
-            # dead when dialled: sent nothing
-            with pytest.raises(errors.NotSent):
-                await one.append("py.unknown", "w", 1, 1, [EventIn(2, b"", b"y")])
-        cluster.start(node)
+                cluster.thaw(node)
+            with pytest.raises(errors.OutcomeUnknown, match="take over again"):
+                await o.append([OwnedEvent(3, b"o2")])
         async with cluster.client() as cl:
-            got = await drain(cl, "py.unknown")
-            assert got in ([], [b"x"], [b"x", b"y"])  # (y stored or not; the delete taken or not)
-            o2 = await cl.own("py.unknown.owned")
-            assert o2.len in (1, 2)  # (o1 stored, or not: either way the new owner goes on after it)
+            o2 = await cl.own("py.c16")
+            assert o2.len in (1, 2)
+            evs = await o2.read(0)
+            assert [e.seq for e in evs] == list(range(o2.len)) and evs[0].payload == b"o0"
             assert await o2.append([OwnedEvent(4, b"o3")]) == o2.len - 1
 
     run(go)
 
 
-def test_tail_across_its_nodes_restart(cluster: Cluster) -> None:
+def test_c17_an_owner_whose_node_was_killed(cluster: Cluster) -> None:
+    """R8: the owner's node killed; its append goes to the next node, which holds no owner of the
+    claim: Reclaim (or Refused, fenced), storing nothing; the owner is not stopped by it; owned
+    again, the next number is 1, and it appends there."""
+    three(cluster)
+
+    async def go() -> None:
+        async with cluster.client() as cl:
+            o = await cl.own("py.c17")
+            await o.append([OwnedEvent(1, b"o0")])
+            node = o._node
+            cluster.kill(node)
+            # (a node that died before the append: its connection seen closed. One killed in the
+            # very instant of a write is a write that may have reached it, OutcomeUnknown: R7)
+            await asyncio.sleep(0.2)
+            try:
+                with pytest.raises((errors.Reclaim, errors.OwnerRefused)):
+                    await o.append([OwnedEvent(2, b"o1")])
+                o2 = await cl.own("py.c17")
+                assert o2.len == 1
+                assert await o2.append([OwnedEvent(3, b"o2")]) == 1
+            finally:
+                cluster.start(node)
+
+    run(go)
+
+
+def test_a_node_dead_when_dialled_was_sent_nothing(cluster: Cluster) -> None:
+    """R5 (beside the scenarios): a client of one node, killed: an append is NotSent, never
+    OutcomeUnknown."""
+    three(cluster)
+
+    async def go() -> None:
+        async with cluster.client() as cl:
+            node = cl.preferred("py.dead")
+        cluster.kill(node)
+        try:
+            async with cluster.client(nodes=[node], append_deadline=0.5) as one:
+                with pytest.raises(errors.NotSent):
+                    await one.append("py.dead", "w", 1, 0, [EventIn(1, b"", b"x")])
+        finally:
+            cluster.start(node)
+
+    run(go)
+
+
+def test_c18_a_tail_across_its_nodes_kill(cluster: Cluster) -> None:
     """A tail gets each event as it is appended; its node killed, the tail ends, and one opened
     again from its cursor, on another node, goes on with neither a loss nor a repeat."""
     three(cluster)
@@ -471,7 +650,7 @@ def test_tail_across_its_nodes_restart(cluster: Cluster) -> None:
     run(go)
 
 
-def test_a_producers_window_across_a_kill(cluster: Cluster) -> None:
+def test_c12_the_producers_window_across_its_nodes_kill(cluster: Cluster) -> None:
     """A producer keeps a window of batches out: its home node killed while 200 are out, the sync
     settles every one on the nodes left, each read once, in order."""
     three(cluster)
@@ -496,7 +675,7 @@ def test_a_producers_window_across_a_kill(cluster: Cluster) -> None:
     run(go)
 
 
-def test_follow_a_set_across_a_kill(cluster: Cluster) -> None:
+def test_c19_a_follow_of_a_set_across_a_parts_nodes_kill(cluster: Cluster) -> None:
     """A feed of a set of streams: each stream's events as they are appended; a part's node
     killed, the feed ends, and one opened again from its members goes on."""
     three(cluster)
@@ -563,7 +742,7 @@ def test_the_blocking_client(cluster: Cluster) -> None:
         assert got == numbered(0, 10) and cl.position("py.sync", "g") == Cursor([("w", p.epoch, 10)])
 
 
-def test_over_tls() -> None:
+def test_c20_a_cluster_over_tls() -> None:
     """A cluster whose nodes serve TLS, written and read at its tls:// addresses, the nodes'
     certificate checked against the CA given; a client without that CA is refused, saying why."""
     if not BIN:

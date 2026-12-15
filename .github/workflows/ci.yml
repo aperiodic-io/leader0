@@ -148,9 +148,9 @@ jobs:
         run: clients/c/ci.sh "$RUNNER_TEMP/c"
 
   # The native Python SDK (clients/python-native), pure Python, against real leader0-node
-  # processes on loopback: clients/python-native/ci.sh (ruff and mypy --strict, the corpus,
-  # hypothesis's property and fuzz tests, fake nodes, the acceptance scenarios, the coverage
-  # floor, the wheel). Python 3.10 (the oldest it takes; zstd by zstandard) and 3.14 (the
+  # processes on loopback: clients/python-native/ci.sh (ruff and mypy --strict, the corpus and
+  # the conformance suite of clients/conformance, hypothesis's property, model and fuzz tests,
+  # fake nodes, scenarios.json's acceptance scenarios, the coverage floors, the wheel). Python 3.10 (the oldest it takes; zstd by zstandard) and 3.14 (the
   # standard library's zstd), fetched by uv.
   python-client:
     runs-on: ubuntu-latest
