@@ -342,20 +342,25 @@ def test_c06_large_events(cluster: Cluster) -> None:
     run(go)
 
 
-def test_c07_every_codecs_batches_read_back(cluster: Cluster) -> None:
+@pytest.mark.parametrize("name", ["none", "zstd", "lz4"])
+def test_c07_each_codec_the_client_writes_reads_back(cluster: Cluster, name: str) -> None:
     """R14: a producer of each codec this client writes, 1000 numbered events each, read back once
-    each in order: none (PCB3) and zstd (PCZ5, where this install has zstd). lz4: skipped, this
-    client writes none (it reads PCZ2 and PCZ4; ARCHITECTURE.md's gaps)."""
+    each in order: none (PCB3) and zstd (PCZ5). lz4 is skipped by name: this client writes none,
+    it reads PCZ2 and PCZ4 (ARCHITECTURE.md G14)."""
+    if name == "lz4":
+        pytest.skip("this client writes no lz4 batches (G14, leader0#21): it reads them")
+    if name == "zstd" and not codec.HAS_ZSTD:
+        pytest.skip("no zstd module in this install (pip install leader0-native[zstd])")
+    c = Codec.ZSTD if name == "zstd" else Codec.NONE
 
     async def go() -> None:
         async with cluster.client() as cl:
-            for c in [Codec.NONE, Codec.ZSTD] if codec.HAS_ZSTD else [Codec.NONE]:
-                stream = f"py.c07.{c.name.lower()}"
-                p = cl.producer(stream, "w")
-                p.codec = c
-                send_numbered(p, 0, 1000)
-                await flush_sync(p)
-                assert await drain(cl, stream) == numbered(0, 1000)
+            stream = f"py.c07.{name}"
+            p = cl.producer(stream, "w")
+            p.codec = c
+            send_numbered(p, 0, 1000)
+            await flush_sync(p)
+            assert await drain(cl, stream) == numbered(0, 1000)
 
     run(go)
 
