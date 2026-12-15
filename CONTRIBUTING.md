@@ -36,9 +36,8 @@ green.
 
 ## How a pull request lands
 
-This repository is published from the maintainers' upstream. A maintainer reviews your pull
-request here, applies it upstream with you credited as its author, and the next sync carries it
-back; the pull request is then closed, linking the commit that holds it.
+A maintainer reviews your pull request here; once every CI job is green and the review's
+changes are in, it is squash-merged here, with you as its author.
 
 ## Reporting security issues
 

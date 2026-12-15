@@ -1,8 +1,8 @@
 # Leader0 Go client
 
 The Go client for [Leader0](https://github.com/aperiodic-io/leader0): it speaks the nodes' native
-protocol, to every node of one cluster. It is published from that repository's `clients/go`, which
-takes no pull requests: please open issues there.
+protocol, to every node of one cluster. It is developed in that repository's `clients/go`: open
+issues and pull requests there.
 
 ```sh
 go get github.com/aperiodic-io/leader0/clients/go
