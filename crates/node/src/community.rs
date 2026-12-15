@@ -12,7 +12,11 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(about = "Leader0 Community node and admin CLI")]
+#[command(
+    name = "leader0-node-community",
+    version,
+    about = "Leader0 Community node and admin CLI"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -346,5 +350,21 @@ async fn run<A: crate::addon::Addon>(cmd: Cmd, stop: Option<crate::sigterm::Stop
             println!("{}", serde_json::to_string_pretty(&r)?);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod props_version {
+    use super::*;
+
+    /// Why: the release's check of its images and archives (release.yml), and an operator, ask
+    /// the binary which release it is; it answered `--version` with an unknown argument.
+    #[test]
+    fn the_binary_says_its_release() {
+        let argv = ["leader0-node-community", "--version"];
+        let e = Cli::try_parse_from(argv).err().unwrap();
+        assert_eq!(e.kind(), clap::error::ErrorKind::DisplayVersion);
+        let release = env!("CARGO_PKG_VERSION");
+        assert_eq!(e.to_string(), format!("leader0-node-community {release}\n"));
     }
 }

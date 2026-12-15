@@ -12,7 +12,11 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(about = "Leader0 mesh node and admin CLI")]
+#[command(
+    name = "leader0-node",
+    version,
+    about = "Leader0 mesh node and admin CLI"
+)]
 struct Cli<X: Subcommand> {
     #[command(subcommand)]
     cmd: Of<X>,
@@ -947,6 +951,18 @@ fn demo_time(i: u64, count: u64) -> u64 {
 mod props {
     use super::*;
     use proptest::prelude::*;
+
+    /// Why: the release's check of its images and archives (release.yml), and an operator, ask
+    /// the binary which release it is; it answered `--version` with an unknown argument.
+    #[test]
+    fn the_binary_says_its_release() {
+        let e = Cli::<NoCommands>::try_parse_from(["leader0-node", "--version"])
+            .err()
+            .unwrap();
+        assert_eq!(e.kind(), clap::error::ErrorKind::DisplayVersion);
+        let release = env!("CARGO_PKG_VERSION");
+        assert_eq!(e.to_string(), format!("leader0-node {release}\n"));
+    }
 
     proptest! {
         /// Why: `demo --count 2000` panicked in a debug build (the time went below zero
