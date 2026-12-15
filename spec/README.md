@@ -217,7 +217,8 @@ cargo-mutants read Rust alone: these checks stand in for them (`clients/c/ci.sh`
 | The newest values merged from nodes' answers | model test against a reference | `test_props` `latest_model`: random answers of 1 to 3 nodes with floors and ties (failed first: UBSan, `qsort` of no entries) |
 | xxh3-64 and -128 | the reference implementation | `test_props`: a length of each branch (0 to 5000 bytes), both widths |
 | Every decoder of bytes from a node | libFuzzer, ASan and UBSan | `fuzz_batch` (and a batch that reads, written again, reads the same), `fuzz_frame` (Batches and TimedBatches bodies, frame headers, acks; a refused answer moves no cursor), `fuzz_json`, `fuzz_answers`; seeded from the corpus, 30 s each a run |
-| Retries, refusals, quorum reads, tails, deletes, owners | fake nodes in the process | `test_client`: every ack status, an error frame, silence, a closed connection; a retry the same bytes on the next node; a refusal after an attempt that may have stored it is unknown (failed first under ASan: an owner's refusal read after its answer was freed) |
+| Retries, refusals, quorum reads, tails, deletes, owners | fake nodes in the process | `test_client`: every ack status, an error frame, silence, a closed connection; a retry the same bytes on the next node; a refusal after an attempt that may have stored it is unknown (failed first under ASan: an owner's refusal read after its answer was freed); a delete to the first node that takes the dial, unknown unanswered unless the floor rose (the rule the Rust and Go SDKs keep, each with its test) |
+| The producer's window and a feed of a set of streams | fake nodes; real nodes | `test_client`: 300 flushes through a window of 128, each acked in order; one unanswered kept, the oldest, and sent again the same bytes; a refusal refuses the window after it; `follows`: a part a node, changes to their parts, a part's end ending the feed. `test_acceptance`: the window across its home node's kill, every event read once in order; a feed across a part's node's kill, opened again from its members |
 | What an application sees | real nodes (`test_acceptance`, `cpp_test_acceptance`) | a node killed mid-append, a tail across its node's restart, a token refused, TLS, 900 KiB events, replicas' duplicates, an owned stream's takeover fencing its owner |
 | Memory | ASan, UBSan, LSan; valgrind | every test under the sanitizers; the unit, property and client tests under memcheck |
 
@@ -226,8 +227,9 @@ the protocol models (`crates/models`) model the Rust SDK's code, and the C clien
 quorum and owner rules are ports of the Go SDK's, checked here by the fake-node tests and the
 acceptance scenarios, not by a model of their own; mutation testing (cargo-mutants reads Rust;
 the coverage floors in `clients/c/ci.sh`, 90% of lines and 70% of branches of `clients/c/src`,
-keep the suites from shrinking). The Go and Rust SDKs' reader dedup window, cursor fold,
-producer window and `Follow` are not ported (`clients/c/README.md`).
+keep the suites from shrinking). The Go and Rust SDKs' reader dedup window, cursor fold and a
+producer's coalescing of flushes are not ported (`clients/c/README.md`); the window is not
+modelled for C (the Pipeline model in `crates/models/src/client.rs` is the Rust SDK's).
 
 ### Core's mutants, caught by Core's tests
 

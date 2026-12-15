@@ -15,6 +15,7 @@ int main(int argc, char **argv) {
         auto p = c.producer(argv[2], "tail-example");
         for (int i = 0; i < 3; i++) p.send(static_cast<std::uint64_t>(i), "tick-" + std::to_string(i), "hello " + std::to_string(i));
         p.flush();
+        p.sync();
         for (int seen = 0; seen < 3;)
             for (const auto &e : tail.next(std::chrono::seconds(5))) {
                 std::cout << e.writer << "/" << e.seq << " " << e.payload << "\n";

@@ -54,8 +54,8 @@ func (cl *Client) DeletedBelow(ctx context.Context, stream string) (uint64, erro
 // Delete deletes the stream, every writer log of it on every node, for good: the epoch it is
 // deleted below, which a writer of a new stream of the name needs (at or above it).
 //
-// Sent to one node at most: a delete applied again would also delete a writer that started in
-// between. When that node does not answer, the stream's floor is asked of another:
+// Sent to one node at most, the first from the stream's that takes the dial: a delete applied
+// again would also delete a writer that started in between. When it does not answer, the stream's floor is asked of another:
 // risen since before the delete was sent, the delete took effect. Otherwise the outcome is
 // unknown (ErrOutcomeUnknown): the node may still apply it, and DeletedBelow tells when it has.
 func (cl *Client) Delete(ctx context.Context, stream string) (uint64, error) {
@@ -63,7 +63,16 @@ func (cl *Client) Delete(ctx context.Context, stream string) (uint64, error) {
 	// (asked of the next node: the delete's own may be the one that fails it)
 	before, berr := cl.floorAt(ctx, node+1, stream)
 	body, _ := json.Marshal(control{Op: "delete", Stream: stream})
-	f, err := cl.call(ctx, node, kindControl, body)
+	// (a node that cannot be dialled was sent nothing: the next is, as the Rust SDK's
+	// MeshClient::once; one sent it and not answering may have applied it, and no other is)
+	var f frame
+	var err error
+	for i := range len(cl.addrs) {
+		var ns notSent
+		if f, err = cl.call(ctx, (node+i)%len(cl.addrs), kindControl, body); !errors.As(err, &ns) {
+			break
+		}
+	}
 	if err != nil {
 		var ns notSent
 		if berr == nil {

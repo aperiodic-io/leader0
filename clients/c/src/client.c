@@ -27,6 +27,9 @@
 #define NODES_AGE_MS 10000u
 #define MAX_BATCH_EVENTS 4096u
 #define MAX_PRODUCER_BYTES (1u << 20)
+/* the batches a producer keeps waiting for their acks, and their bytes (Go's MaxInFlight) */
+#define MAX_IN_FLIGHT 128u
+#define MAX_IN_FLIGHT_BYTES (8u * MAX_PRODUCER_BYTES)
 
 typedef struct conn {
     int fd;
@@ -673,10 +676,19 @@ struct l0_producer {
         size_t k, kl, p, pl;
     } *ev;
     size_t n, cap;
-    /* a batch whose outcome was unknown at its deadline: sent again, the same bytes, first */
-    uint8_t *held;
-    size_t held_len;
-    uint32_t held_n;
+    /* the batches flushed and not yet settled, oldest first (a ring of MAX_IN_FLIGHT): each its
+     * Append body, its attempts, and whether it waits on `pk` for its ack or for a send */
+    struct flight {
+        buf body;
+        uint64_t id, deadline;
+        tries t;
+        bool on_pk;
+        bool acked;
+        uint8_t ack[10];
+    } fl[MAX_IN_FLIGHT];
+    size_t head, nfl, fl_bytes;
+    /* its own connection to its home node, which the window's batches go out on */
+    conn *pk;
     bool refused;
     /* the node it sends to first, and the copies it asks for, once asked (home) */
     bool asked;
@@ -712,7 +724,8 @@ void l0_producer_free(l0_producer *p) {
     free(p->writer);
     buf_free(&p->mem);
     free(p->ev);
-    free(p->held);
+    for (size_t i = 0; i < p->nfl; i++) buf_free(&p->fl[(p->head + i) % MAX_IN_FLIGHT].body);
+    conn_free(p->pk);
     free(p);
 }
 
@@ -774,6 +787,127 @@ static void home(l0_producer *p) {
     free(its);
 }
 
+size_t l0_producer_in_flight(const l0_producer *p) { return p->nfl; }
+
+static struct flight *oldest(l0_producer *p) { return &p->fl[p->head]; }
+
+static void pop(l0_producer *p) {
+    struct flight *f = oldest(p);
+    p->fl_bytes -= f->body.len;
+    buf_free(&f->body);
+    p->head = (p->head + 1) % MAX_IN_FLIGHT;
+    p->nfl--;
+}
+
+/* every batch the window holds told refused: past a refused batch of its epoch, stored or not,
+ * none is read (Go's gate) */
+static l0_status refuse_all(l0_producer *p, l0_status st) {
+    while (p->nfl) pop(p);
+    p->refused = true;
+    return st;
+}
+
+/* The producer's connection gone: each batch waiting on it for its ack may be stored (it was
+ * sent), and is sent again alone, the same bytes, by settle. */
+static void pk_lost(l0_producer *p) {
+    conn_free(p->pk);
+    p->pk = NULL;
+    for (size_t i = 0; i < p->nfl; i++) {
+        struct flight *f = &p->fl[(p->head + i) % MAX_IN_FLIGHT];
+        if (f->on_pk && !f->acked) {
+            f->on_pk = false;
+            f->t.unknown = true;
+        }
+    }
+}
+
+/* Reads the producer's connection till the oldest batch's ack is in (those of later ones kept). */
+static void await_oldest(l0_producer *p) {
+    l0_client *c = p->c;
+    buf ans = {0};
+    while (p->pk && oldest(p)->on_pk && !oldest(p)->acked) {
+        uint8_t kind;
+        uint64_t id;
+        if (read_frame(p->pk, &kind, &id, &ans, now_ms() + c->rpc_ms)) {
+            seterr(c, "leader0: %s: no ack in time", c->addrs[p->home]);
+            pk_lost(p);
+            break;
+        }
+        for (size_t i = 0; i < p->nfl; i++) {
+            struct flight *f = &p->fl[(p->head + i) % MAX_IN_FLIGHT];
+            if (f->on_pk && f->id == id) {
+                f->acked = true;
+                /* (anything but an ack of 10 bytes: settled as a bad ack, and retried) */
+                memset(f->ack, 0xff, sizeof f->ack);
+                if (kind == K_ACK && ans.len == 10) memcpy(f->ack, ans.p, 10);
+                break;
+            }
+        }
+    }
+    buf_free(&ans);
+}
+
+/* Settles the oldest batch: its ack, else its attempts alone from the next node, the same bytes,
+ * till its deadline (`appendQueued`). L0_OK: settled and gone; L0_REFUSED and L0_OUTCOME_UNKNOWN
+ * (refused after an attempt that may have stored it): settled, and every one after with it;
+ * L0_OUTCOME_UNKNOWN or L0_IO with the batch kept: its deadline passed, unsettled. */
+static l0_status settle_oldest(l0_producer *p) {
+    l0_client *c = p->c;
+    struct flight *f = oldest(p);
+    await_oldest(p);
+    l0_status out = L0_OK;
+    if (f->acked) {
+        f->t.attempt++;
+        bool bad = f->ack[0] == 0xff;
+        f->on_pk = f->acked = false;
+        if (!bad && settle(c, &f->t, L0_OK, true, K_ACK, f->ack, 10, &out)) goto settled;
+        if (bad) seterr(c, "leader0: %s: a bad ack", c->addrs[p->home]);
+    }
+    if (now_ms() >= f->deadline) {
+        /* (never answered on the window: unknown at its deadline, sent again by the next sync) */
+        f->deadline = now_ms() + c->append_ms;
+        return f->t.unknown ? L0_OUTCOME_UNKNOWN : L0_IO;
+    }
+    out = append_from(c, (p->home + 1) % c->n, &f->body, &f->t, f->deadline);
+    if (f->t.expired) {
+        f->t.expired = false;
+        f->deadline = now_ms() + c->append_ms; /* (its next try's) */
+        return out;
+    }
+settled:
+    if (out != L0_OK) return refuse_all(p, out);
+    pop(p);
+    return L0_OK;
+}
+
+/* sends a batch's Append body on the producer's connection, or leaves it to settle's retries */
+static void launch(l0_producer *p, struct flight *f) {
+    l0_client *c = p->c;
+    if (!p->pk && dial(c, p->home, now_ms() + c->rpc_ms, &p->pk)) p->pk = NULL;
+    if (!p->pk) return;
+    f->id = p->pk->next_id++;
+    if (send_frame(p->pk, K_APPEND, f->id, f->body.p, f->body.len, now_ms() + c->rpc_ms)) {
+        f->t.unknown = true; /* (some of it may have gone) */
+        pk_lost(p);
+        return;
+    }
+    f->on_pk = true;
+}
+
+l0_status l0_producer_sync(l0_producer *p) {
+    p->c->err[0] = 0;
+    if (p->refused && !p->nfl) {
+        seterr(p->c, "leader0: a batch of this log was refused: a batch after it lies past the gap, and no reader "
+                     "reads it; open another producer");
+        return L0_REFUSED;
+    }
+    while (p->nfl) {
+        l0_status st = settle_oldest(p);
+        if (st) return st;
+    }
+    return L0_OK;
+}
+
 l0_status l0_producer_flush(l0_producer *p) {
     l0_client *c = p->c;
     c->err[0] = 0;
@@ -781,18 +915,6 @@ l0_status l0_producer_flush(l0_producer *p) {
         seterr(c, "leader0: a batch of this log was refused: a batch after it lies past the gap, and no reader "
                   "reads it; open another producer");
         return L0_REFUSED;
-    }
-    bool expired = false;
-    l0_status st;
-    if (p->held) {
-        st = append_bytes(c, p->home, p->held, p->held_len, p->copies, &expired);
-        if (st != L0_OK) {
-            p->refused = !expired;
-            return st;
-        }
-        p->next += p->held_n;
-        free(p->held);
-        p->held = NULL;
     }
     if (p->n == 0) return L0_OK;
     l0_event_in *in = malloc(p->n * sizeof *in);
@@ -803,29 +925,39 @@ l0_status l0_producer_flush(l0_producer *p) {
         in[i] = (l0_event_in){p->ev[i].t, base + p->ev[i].k, p->ev[i].kl, base + p->ev[i].p, p->ev[i].pl};
     uint8_t *b;
     size_t len;
-    st = l0_batch_encode(p->stream, p->writer, p->epoch, p->next, in, p->n, p->codec, &b, &len);
+    l0_status st = l0_batch_encode(p->stream, p->writer, p->epoch, p->next, in, p->n, p->codec, &b, &len);
     free(in);
     if (st) {
         seterr(c, "leader0: a batch that cannot be sent: %s", l0_status_name(st));
         return st;
     }
-    uint32_t n = (uint32_t)p->n;
+    home(p);
+    /* (room in the window: the oldest settled first, as many as it takes) */
+    while (p->nfl && (p->nfl == MAX_IN_FLIGHT || p->fl_bytes + len + 1 > MAX_IN_FLIGHT_BYTES))
+        if ((st = settle_oldest(p))) {
+            free(b);
+            return st;
+        }
+    struct flight *f = &p->fl[(p->head + p->nfl) % MAX_IN_FLIGHT];
+    memset(f, 0, sizeof *f);
+    buf_u8(&f->body, p->copies);
+    buf_put(&f->body, b, len);
+    free(b);
+    if (f->body.oom) {
+        buf_free(&f->body);
+        return L0_NOMEM;
+    }
+    f->deadline = now_ms() + c->append_ms;
+    p->nfl++;
+    p->fl_bytes += f->body.len;
+    p->next += p->n;
     p->n = 0;
     p->mem.len = 0;
-    home(p);
-    st = append_bytes(c, p->home, b, len, p->copies, &expired);
-    if (st == L0_OK) {
-        p->next += n;
-        free(b);
-    } else if (expired) {
-        p->held = b; /* (sent again, the same bytes, by the next flush) */
-        p->held_len = len;
-        p->held_n = n;
-    } else {
-        p->refused = true;
-        free(b);
-    }
-    return st;
+    /* (behind a batch waiting for a send, none goes ahead of it on the window) */
+    bool behind = false;
+    for (size_t i = 0; i + 1 < p->nfl; i++) behind = behind || !p->fl[(p->head + i) % MAX_IN_FLIGHT].on_pk;
+    if (!behind) launch(p, f);
+    return L0_OK;
 }
 
 /* ---- the stream's nodes ---- */
@@ -1541,8 +1673,9 @@ l0_status l0_deleted_below(l0_client *c, const char *stream, uint64_t *below) {
     return floor_at(c, l0_preferred(c, stream), stream, below);
 }
 
-/* `delete_with`: sent to one node and no more (a delete applied again would delete a writer that
- * started in between); if it does not answer, the floor rising since says it took effect */
+/* `delete_with`: sent to one node and no more, the first from the stream's that takes the dial (a
+ * delete applied again would delete a writer that started in between); if it does not answer,
+ * the floor rising since says it took effect */
 l0_status l0_delete(l0_client *c, const char *stream, uint64_t *below) {
     c->err[0] = 0;
     size_t node = l0_preferred(c, stream);
@@ -1552,7 +1685,15 @@ l0_status l0_delete(l0_client *c, const char *stream, uint64_t *below) {
     ctl_stream(&req, "delete", stream);
     uint8_t kind = 0;
     bool sent;
-    l0_status st = req.oom ? L0_NOMEM : call(c, node, K_CONTROL, req.p, req.len, &kind, &resp, &sent);
+    /* (a node that cannot be dialled was sent nothing: the next is, as Rust's MeshClient::once;
+     * one sent it and not answering may have applied it, and no other is) */
+    l0_status st = L0_NOMEM;
+    sent = false;
+    for (size_t k = 0; k < c->n && !req.oom; k++) {
+        node = (l0_preferred(c, stream) + k) % c->n;
+        st = call(c, node, K_CONTROL, req.p, req.len, &kind, &resp, &sent);
+        if (st == L0_OK || sent) break;
+    }
     buf_free(&req);
     if (st == L0_OK) {
         jdoc d;
@@ -1922,4 +2063,364 @@ l0_status l0_owner_last_handoff(l0_owner *o, uint64_t *seq, uint64_t *from, char
     }
     json_free(&d);
     return st;
+}
+
+/* ---- a feed of a set of streams (the Go SDK's Follow) ---- */
+
+typedef struct fpart {
+    size_t node; /* the preferred node of its streams (where it was asked to open) */
+    conn *k;
+    uint64_t id;
+} fpart;
+
+typedef struct froute {
+    char *stream;
+    size_t part;
+} froute;
+
+struct l0_follow {
+    l0_client *c;
+    fpart *parts;
+    size_t n_parts;
+    froute *routes; /* each stream added, to its part: its changes go there */
+    size_t n_routes;
+    char **members;
+    size_t n_members;
+    bool ended;
+    buf body;
+};
+
+void l0_changed_free(l0_changed *ch) {
+    if (!ch) return;
+    l0_strings_free(ch->added, ch->n_added);
+    l0_strings_free(ch->removed, ch->n_removed);
+    l0_strings_free(ch->refused, ch->n_refused);
+    l0_strings_free(ch->why, ch->n_refused);
+    memset(ch, 0, sizeof *ch);
+}
+
+static void follow_end(l0_follow *f) {
+    for (size_t i = 0; i < f->n_parts; i++) {
+        conn_free(f->parts[i].k);
+        f->parts[i].k = NULL;
+    }
+    f->ended = true;
+}
+
+void l0_follow_close(l0_follow *f) {
+    if (!f) return;
+    follow_end(f);
+    free(f->parts);
+    for (size_t i = 0; i < f->n_routes; i++) free(f->routes[i].stream);
+    free(f->routes);
+    l0_strings_free(f->members, f->n_members);
+    buf_free(&f->body);
+    free(f);
+}
+
+/* a change (SubscribeMany: removes first): {"add":[..],"remove":[..]}, each left out if empty */
+static void many_json(buf *b, const char *const *add, size_t na, const char *const *rem, size_t nr) {
+    buf_u8(b, '{');
+    if (na) {
+        buf_str(b, "\"add\":[");
+        for (size_t i = 0; i < na; i++) {
+            if (i) buf_u8(b, ',');
+            buf_json_str(b, add[i], strlen(add[i]));
+        }
+        buf_u8(b, ']');
+    }
+    if (nr) {
+        buf_str(b, na ? ",\"remove\":[" : "\"remove\":[");
+        for (size_t i = 0; i < nr; i++) {
+            if (i) buf_u8(b, ',');
+            buf_json_str(b, rem[i], strlen(rem[i]));
+        }
+        buf_u8(b, ']');
+    }
+    buf_u8(b, '}');
+}
+
+static l0_status route(l0_follow *f, const char *stream, size_t part) {
+    for (size_t i = 0; i < f->n_routes; i++)
+        if (!strcmp(f->routes[i].stream, stream)) {
+            f->routes[i].part = part;
+            return L0_OK;
+        }
+    froute *v = realloc(f->routes, (f->n_routes + 1) * sizeof *v);
+    if (!v) return L0_NOMEM;
+    f->routes = v;
+    if (!(v[f->n_routes].stream = strdup(stream))) return L0_NOMEM;
+    v[f->n_routes++].part = part;
+    return L0_OK;
+}
+
+static bool routed(const l0_follow *f, const char *stream, size_t *part) {
+    for (size_t i = 0; i < f->n_routes; i++)
+        if (!strcmp(f->routes[i].stream, stream)) {
+            *part = f->routes[i].part;
+            return true;
+        }
+    return false;
+}
+
+/* opens a part for node `node`'s streams `add` there, or on the next node that takes it */
+static l0_status follow_part(l0_follow *f, size_t node, const char *const *add, size_t na) {
+    l0_client *c = f->c;
+    buf req = {0};
+    many_json(&req, add, na, NULL, 0);
+    l0_status st = req.oom ? L0_NOMEM : L0_IO;
+    for (size_t k = 0; k < c->n && !req.oom; k++) {
+        conn *kc;
+        uint64_t deadline = now_ms() + c->rpc_ms;
+        if ((st = dial(c, (node + k) % c->n, deadline, &kc))) continue;
+        uint64_t id = kc->next_id++;
+        if ((st = send_frame(kc, K_SUBSCRIBE_MANY, id, req.p, req.len, deadline))) {
+            conn_free(kc);
+            continue;
+        }
+        fpart *v = realloc(f->parts, (f->n_parts + 1) * sizeof *v);
+        if (!v) {
+            conn_free(kc);
+            st = L0_NOMEM;
+            break;
+        }
+        f->parts = v;
+        v[f->n_parts] = (fpart){node, kc, id};
+        for (size_t i = 0; i < na && !st; i++) st = route(f, add[i], f->n_parts);
+        f->n_parts++;
+        break;
+    }
+    buf_free(&req);
+    return st;
+}
+
+l0_status l0_follow_open(l0_client *c, const char *const *streams, size_t n, l0_follow **out) {
+    *out = NULL;
+    c->err[0] = 0;
+    for (size_t i = 0; i < n; i++)
+        if (!streams || !streams[i] || !streams[i][0] || strlen(streams[i]) > MAX_NAME) return L0_INVALID;
+    l0_follow *f = calloc(1, sizeof *f);
+    const char **group = calloc(n ? n : 1, sizeof *group);
+    if (!f || !group) {
+        free(f);
+        free(group);
+        return L0_NOMEM;
+    }
+    f->c = c;
+    l0_status st = L0_OK;
+    /* each stream on its preferred node: a part for each node that has some, in their order */
+    for (size_t node = 0; node < c->n && !st; node++) {
+        size_t k = 0;
+        for (size_t i = 0; i < n; i++)
+            if (l0_preferred(c, streams[i]) == node) group[k++] = streams[i];
+        if (k) st = follow_part(f, node, group, k);
+    }
+    if (!st && f->n_parts == 0) st = follow_part(f, 0, NULL, 0); /* (an empty set: one, a change fills it) */
+    free(group);
+    if (st) {
+        if (!c->err[0]) seterr(c, "leader0: no node took the feed");
+        l0_follow_close(f);
+        return st;
+    }
+    *out = f;
+    return L0_OK;
+}
+
+l0_status l0_follow_change(l0_follow *f, const char *const *add, size_t na, const char *const *rem, size_t nr) {
+    l0_client *c = f->c;
+    c->err[0] = 0;
+    if (f->ended) return L0_CLOSED; /* (a part opened now would outlive it) */
+    for (size_t i = 0; i < na; i++)
+        if (!add[i] || !add[i][0] || strlen(add[i]) > MAX_NAME) return L0_INVALID;
+    for (size_t i = 0; i < nr; i++)
+        if (!rem[i]) return L0_INVALID;
+    /* per node: its streams' removes (any part answers one that is no member) and adds (a
+     * stream's part, else its preferred node's) */
+    const char **a = calloc(na ? na : 1, sizeof *a), **r = calloc(nr ? nr : 1, sizeof *r);
+    l0_status st = a && r ? L0_OK : L0_NOMEM;
+    for (size_t node = 0; node < c->n && !st; node++) {
+        size_t ka = 0, kr = 0, part = 0;
+        bool has = false;
+        for (size_t p = 0; p < f->n_parts; p++)
+            if (f->parts[p].node == node) {
+                part = p;
+                has = true;
+                break;
+            }
+        for (size_t i = 0; i < nr; i++) {
+            size_t p;
+            if (routed(f, rem[i], &p) ? f->parts[p].node == node : node == f->parts[0].node) r[kr++] = rem[i];
+        }
+        for (size_t i = 0; i < na; i++) {
+            size_t p;
+            if (routed(f, add[i], &p) ? f->parts[p].node == node : l0_preferred(c, add[i]) == node) a[ka++] = add[i];
+        }
+        if (!ka && !kr) continue;
+        if (!has) {
+            st = ka ? follow_part(f, node, a, ka) : L0_OK;
+            continue;
+        }
+        buf req = {0};
+        many_json(&req, a, ka, r, kr);
+        st = req.oom ? L0_NOMEM : send_frame(f->parts[part].k, K_SUBSCRIBE_MANY, f->parts[part].id, req.p, req.len,
+                                            now_ms() + c->rpc_ms);
+        buf_free(&req);
+        for (size_t i = 0; i < ka && !st; i++) st = route(f, a[i], part);
+        if (st == L0_IO || st == L0_TIMEOUT) {
+            seterr(c, "leader0: a change of the feed: its connection to %s closed", c->addrs[f->parts[part].node]);
+            follow_end(f);
+        }
+    }
+    free(a);
+    free(r);
+    return st;
+}
+
+/* the strings of a JSON array into *out (malloc'd), or false */
+static bool strings_of(const jval *v, char ***out, size_t *n) {
+    *out = NULL;
+    *n = 0;
+    if (!v) return true;
+    if (v->t != J_ARR) return false;
+    char **s = calloc(v->n ? v->n : 1, sizeof *s);
+    if (!s) return false;
+    for (size_t i = 0; i < v->n; i++)
+        if (!json_str(&v->kids[i]) || !(s[i] = strdup(json_str(&v->kids[i])))) {
+            l0_strings_free(s, i);
+            return false;
+        }
+    *out = s;
+    *n = v->n;
+    return true;
+}
+
+static int by_name(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+/* the members after a change's answer: its removes out, its adds in */
+static l0_status members_apply(l0_follow *f, const l0_changed *ch) {
+    for (size_t i = 0; i < ch->n_removed; i++)
+        for (size_t m = 0; m < f->n_members; m++)
+            if (!strcmp(f->members[m], ch->removed[i])) {
+                free(f->members[m]);
+                f->members[m] = f->members[--f->n_members];
+                break;
+            }
+    for (size_t i = 0; i < ch->n_added; i++) {
+        bool have = false;
+        for (size_t m = 0; m < f->n_members && !have; m++) have = !strcmp(f->members[m], ch->added[i]);
+        if (have) continue;
+        char **v = realloc(f->members, (f->n_members + 1) * sizeof *v);
+        if (!v) return L0_NOMEM;
+        f->members = v;
+        if (!(v[f->n_members] = strdup(ch->added[i]))) return L0_NOMEM;
+        f->n_members++;
+    }
+    return L0_OK;
+}
+
+l0_status l0_follow_next(l0_follow *f, int timeout_ms, l0_events *out, l0_changed *changed, int *changed_got) {
+    l0_client *c = f->c;
+    c->err[0] = 0;
+    *changed_got = 0;
+    if (f->ended) return L0_CLOSED;
+    uint64_t until = timeout_ms < 0 ? UINT64_MAX : now_ms() + (uint64_t)timeout_ms;
+    for (;;) {
+        /* a part with bytes now, else wait on them all */
+        size_t ready = f->n_parts;
+        for (size_t p = 0; p < f->n_parts && ready == f->n_parts; p++)
+            if (readable(f->parts[p].k)) ready = p;
+        if (ready == f->n_parts) {
+            struct pollfd fds[64];
+            size_t n = f->n_parts < 64 ? f->n_parts : 64;
+            for (size_t p = 0; p < n; p++) fds[p] = (struct pollfd){f->parts[p].k->fd, POLLIN, 0};
+            uint64_t now = now_ms();
+            if (now >= until) return L0_TIMEOUT;
+            uint64_t left = until - now;
+            int r = poll(fds, n, left > 60000 ? 60000 : (int)left);
+            if (r < 0 && errno != EINTR) return L0_IO;
+            for (size_t p = 0; r > 0 && p < n && ready == f->n_parts; p++)
+                if (fds[p].revents) ready = p;
+            if (ready == f->n_parts) continue;
+        }
+        fpart *pt = &f->parts[ready];
+        uint8_t kind;
+        uint64_t id;
+        l0_status st = read_frame(pt->k, &kind, &id, &f->body, now_ms() + c->rpc_ms + 30000);
+        if (st) {
+            seterr(c, "leader0: the feed ended: its connection to %s closed", c->addrs[pt->node]);
+            follow_end(f);
+            return st;
+        }
+        if (id != pt->id) continue;
+        if (kind == K_PUSH) {
+            l0_batch b;
+            if ((st = l0_batch_decode(f->body.p, f->body.len, &b))) {
+                seterr(c, "leader0: a push of the feed does not read");
+                follow_end(f);
+                return st;
+            }
+            l0_events_free(out);
+            *out = b.events;
+            if (out->n) return L0_OK;
+            continue;
+        }
+        jdoc d;
+        if (kind != K_CONTROL_RESP || !json_parse((const char *)f->body.p, f->body.len, &d)) {
+            seterr(c, "leader0: the feed ended: %.*s", (int)f->body.len, (const char *)f->body.p);
+            follow_end(f);
+            return kind == K_ERROR ? L0_REMOTE : L0_PROTOCOL;
+        }
+        l0_changed ch = {0};
+        const jval *refused = json_get(&d.root, "refused");
+        bool ok = strings_of(json_get(&d.root, "added"), &ch.added, &ch.n_added) &&
+                  strings_of(json_get(&d.root, "removed"), &ch.removed, &ch.n_removed) &&
+                  (!refused || refused->t == J_ARR);
+        if (ok && refused && refused->n) {
+            ch.refused = calloc(refused->n, sizeof *ch.refused);
+            ch.why = calloc(refused->n, sizeof *ch.why);
+            ok = ch.refused && ch.why;
+            for (size_t i = 0; ok && i < refused->n; i++) {
+                const jval *e = &refused->kids[i];
+                ok = e->t == J_ARR && e->n == 2 && json_str(&e->kids[0]) && json_str(&e->kids[1]) &&
+                     (ch.refused[i] = strdup(json_str(&e->kids[0]))) && (ch.why[i] = strdup(json_str(&e->kids[1])));
+                if (ok) ch.n_refused = i + 1;
+            }
+            if (!ok) { /* (each pair freed by l0_changed_free: the counts say how many) */
+                for (size_t i = ch.n_refused; i < refused->n; i++) {
+                    free(ch.refused[i]);
+                    free(ch.why[i]);
+                }
+            }
+        }
+        json_free(&d);
+        if (!ok) {
+            l0_changed_free(&ch);
+            seterr(c, "leader0: a change's answer that does not read");
+            follow_end(f);
+            return L0_PROTOCOL;
+        }
+        if ((st = members_apply(f, &ch))) {
+            l0_changed_free(&ch);
+            return st;
+        }
+        l0_changed_free(changed);
+        *changed = ch;
+        *changed_got = 1;
+        return L0_OK;
+    }
+}
+
+l0_status l0_follow_members(const l0_follow *f, char ***names, size_t *n) {
+    *names = calloc(f->n_members ? f->n_members : 1, sizeof **names);
+    *n = 0;
+    if (!*names) return L0_NOMEM;
+    for (size_t i = 0; i < f->n_members; i++)
+        if (!((*names)[i] = strdup(f->members[i]))) {
+            l0_strings_free(*names, i);
+            *names = NULL;
+            return L0_NOMEM;
+        }
+    *n = f->n_members;
+    qsort(*names, *n ? *n : 0, sizeof **names, by_name);
+    return L0_OK;
 }

@@ -147,9 +147,19 @@ l0_status l0_producer_put(l0_producer *p, uint64_t time_us, const void *key, siz
                           const void *payload, size_t len);
 /* Whether the buffered events make a full batch (4096 events or 1 MiB): flush. */
 int l0_producer_full(const l0_producer *p);
-/* Sends the buffered events as one batch (l0_append), and numbers on past them. A batch whose
- * outcome is unknown is kept and sent again by the next flush, its bytes the same. */
+/* Sends the buffered events as one batch and numbers on past them, without waiting for its ack:
+ * up to 128 batches (8 MiB) wait for theirs at once, on a connection of the producer's own, and
+ * past that a flush waits for the oldest. Its result is that of the batches it waited for (L0_OK
+ * if none). l0_producer_sync waits for every one. */
 l0_status l0_producer_flush(l0_producer *p);
+/* Waits for every batch flushed to settle, oldest first, each retried with its very bytes on the
+ * next node as l0_append retries. L0_OUTCOME_UNKNOWN (or L0_IO if never sent) at the oldest's
+ * deadline: it is kept, the oldest still, and the next flush or sync sends it again in its place;
+ * no batch after it is told acknowledged first. L0_REFUSED: a batch was refused, and every batch
+ * after it in its epoch with it (they lie past its gap, never read): open another producer. */
+l0_status l0_producer_sync(l0_producer *p);
+/* The batches flushed and not yet settled. */
+size_t l0_producer_in_flight(const l0_producer *p);
 void l0_producer_set_codec(l0_producer *p, l0_codec codec);
 uint64_t l0_producer_epoch(const l0_producer *p);
 uint64_t l0_producer_next_seq(const l0_producer *p);
@@ -228,6 +238,35 @@ l0_status l0_tail_open(l0_client *c, const char *stream, const l0_cursor *from, 
 l0_status l0_tail_next(l0_tail *t, int timeout_ms, l0_events *out);
 const l0_cursor *l0_tail_cursor(const l0_tail *t);
 void l0_tail_close(l0_tail *t);
+
+/* A live feed of a set of streams (Go's Follow, Rust's subscribe_many): a feed of each stream on its
+ * preferred node (or the next that takes it), one connection a node, merged here. A feed is live
+ * and has no position: one opened again starts from now, so it can miss what was written while
+ * none was open, and give again an event the last gave; read with a consumer for every event once.
+ * Events of one stream come in order; of two, in no order. */
+typedef struct l0_follow l0_follow;
+/* A change's answer, in parts (one a node): the streams added, removed, and refused with why. */
+typedef struct l0_changed {
+    char **added;
+    size_t n_added;
+    char **removed;
+    size_t n_removed;
+    char **refused;
+    char **why;
+    size_t n_refused;
+} l0_changed;
+void l0_changed_free(l0_changed *ch);
+l0_status l0_follow_open(l0_client *c, const char *const *streams, size_t n, l0_follow **out);
+/* Adds and removes streams (removes first, per node); l0_follow_next gives its answer's parts. */
+l0_status l0_follow_change(l0_follow *f, const char *const *add, size_t n_add, const char *const *remove,
+                           size_t n_remove);
+/* Waits up to timeout_ms (<0: for ever) for the next batch of one stream's events (into *out) or
+ * a part of a change's answer (into *changed, which is freed and set; *changed_got 1): one of the
+ * two. L0_TIMEOUT: neither yet. Any other error ends the feed: open another with its members. */
+l0_status l0_follow_next(l0_follow *f, int timeout_ms, l0_events *out, l0_changed *changed, int *changed_got);
+/* The feed's set as its answers so far say, sorted: *names an array of *n (l0_strings_free). */
+l0_status l0_follow_members(const l0_follow *f, char ***names, size_t *n);
+void l0_follow_close(l0_follow *f);
 
 /* ---- streams ---- */
 

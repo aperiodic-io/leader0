@@ -31,6 +31,7 @@ int main(int argc, char **argv) {
         if (l0_producer_full(p)) st = l0_producer_flush(p);
     }
     if (!st) st = l0_producer_flush(p);
+    if (!st) st = l0_producer_sync(p); /* (every batch acknowledged: durable) */
     if (st) fprintf(stderr, "flush: %s: %s\n", l0_status_name(st), l0_errmsg(c));
     else printf("appended %ld events to %s (epoch %llu)\n", n, argv[2], (unsigned long long)l0_producer_epoch(p));
     l0_producer_free(p);

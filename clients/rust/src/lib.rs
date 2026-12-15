@@ -90,7 +90,8 @@ impl Error {
     /// after an attempt whose outcome was unknown (that attempt may be stored), or sent after
     /// such a batch in its epoch. Its events may be read once already, or never: sent again
     /// they may be stored twice, and under their old dedup ids a node may drop them for a copy
-    /// no reader reads.
+    /// no reader reads. A delete whose node took it and did not answer, its floor not risen
+    /// since (`Client::delete`), is one too: `deleted_below` tells later.
     pub fn outcome_unknown(&self) -> bool {
         self.downcast_ref::<OutcomeUnknown>().is_some()
     }
@@ -116,11 +117,17 @@ pub struct OutcomeUnknown(String);
 
 impl std::fmt::Display for OutcomeUnknown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "append outcome unknown, not sent again: {}", self.0)
+        f.write_str(&self.0)
     }
 }
 
 impl std::error::Error for OutcomeUnknown {}
+
+impl OutcomeUnknown {
+    fn append(why: impl std::fmt::Display) -> OutcomeUnknown {
+        OutcomeUnknown(format!("append outcome unknown, not sent again: {why}"))
+    }
+}
 
 /// `Error::still_in_flight`.
 #[derive(Debug)]
@@ -786,9 +793,15 @@ impl Client {
                 {
                     return Ok(now);
                 }
-                return Err(e.context(format!(
-                    "the stream was deleted below {before:?} before: once deleted_below is above that, the delete took effect"
-                )));
+                // (never sent: nothing to be unknown; sent and not answered: it may apply, and
+                // is `outcome_unknown`, as Go's ErrOutcomeUnknown and C's L0_OUTCOME_UNKNOWN)
+                if e.downcast_ref::<mesh::NotSent>().is_some() {
+                    return Err(e);
+                }
+                return Err(OutcomeUnknown(format!(
+                    "delete outcome unknown: {e:#}: the stream was deleted below {before:?} before: once deleted_below is above that, the delete took effect"
+                ))
+                .into());
             }
         };
         let f = crate::rpc::RpcClient::answer(f)?;
@@ -1347,8 +1360,10 @@ impl Producer {
         self.riders -= usize::from(f.task.is_none());
         if dead {
             return Err(match self.unsure {
-                true => OutcomeUnknown("past a batch of its epoch whose outcome is unknown".into())
-                    .into(),
+                true => {
+                    OutcomeUnknown::append("past a batch of its epoch whose outcome is unknown")
+                        .into()
+                }
                 false => anyhow::Error::new(mesh::Refused(proto::Ack {
                     status: proto::AckStatus::Rejected,
                     copies: 0,
@@ -1371,7 +1386,7 @@ impl Producer {
         self.log.epoch = crate::clock::epoch_nanos().max(self.log.epoch + 1);
         self.next_seq = 0;
         match self.unsure {
-            true => Err(OutcomeUnknown(format!("{e:#}")).into()),
+            true => Err(OutcomeUnknown::append(format!("{e:#}")).into()),
             false => Err(e),
         }
     }
@@ -2771,14 +2786,21 @@ mod props {
         assert_eq!(c.delete(&s).await.unwrap(), 7);
         // not answered, the floor as it was: unknown
         let c = sdk(delete_nodes(None, 2, 3, 3).await);
-        let e = format!("{:#}", c.delete(&s).await.unwrap_err());
+        let err = c.delete(&s).await.unwrap_err();
+        let e = format!("{err:#}");
         assert!(
             e.contains("outcome unknown") && e.contains("deleted_below"),
             "{e}"
         );
+        // (as the Go and C SDKs say it: ErrOutcomeUnknown, L0_OUTCOME_UNKNOWN)
+        assert!(err.outcome_unknown(), "{e}");
         // nor lower
         let c = sdk(delete_nodes(None, 2, 3, 1).await);
-        assert!(c.delete(&s).await.is_err());
+        assert!(c.delete(&s).await.unwrap_err().outcome_unknown());
+        // never sent (no node took the dial): no outcome to be unknown
+        let gone = vec!["tcp://127.0.0.1:1".to_string(); 3];
+        let err = sdk(gone).delete(&s).await.unwrap_err();
+        assert!(!err.outcome_unknown(), "{err:#}");
     }
 
     /// Why: a failed append says nothing of the batches still in flight. Forgetting their ids

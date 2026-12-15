@@ -81,6 +81,8 @@ void Producer::put(std::uint64_t time_us, std::string_view key, std::string_view
 
 void Producer::flush() { check(l0_producer_flush(p_.get()), c_); }
 
+void Producer::sync() { check(l0_producer_sync(p_.get()), c_); }
+
 std::vector<Event> Consumer::poll(std::uint32_t max_bytes) {
     l0_events ev{};
     check(l0_consumer_poll(r_.get(), max_bytes, &ev), c_);
@@ -95,6 +97,52 @@ std::vector<Event> Tail::next(std::chrono::milliseconds wait) {
     if (st == L0_TIMEOUT) return {};
     check(st, c_);
     return take(ev);
+}
+
+namespace {
+std::vector<const char *> c_strs(const std::vector<std::string> &v) {
+    std::vector<const char *> out;
+    for (const auto &s : v) out.push_back(s.c_str());
+    return out;
+}
+} // namespace
+
+std::pair<std::vector<Event>, std::optional<Changed>> Follow::next(std::chrono::milliseconds wait) {
+    l0_events ev{};
+    l0_changed ch{};
+    int got = 0;
+    l0_status st = l0_follow_next(f_.get(), static_cast<int>(wait.count()), &ev, &ch, &got);
+    if (st == L0_TIMEOUT) return {};
+    check(st, c_);
+    if (!got) return {take(ev), std::nullopt};
+    Changed out;
+    out.added.assign(ch.added, ch.added + ch.n_added);
+    out.removed.assign(ch.removed, ch.removed + ch.n_removed);
+    for (std::size_t i = 0; i < ch.n_refused; i++) out.refused.emplace_back(ch.refused[i], ch.why[i]);
+    l0_changed_free(&ch);
+    l0_events_free(&ev);
+    return {{}, std::move(out)};
+}
+
+void Follow::change(const std::vector<std::string> &add, const std::vector<std::string> &remove) {
+    auto a = c_strs(add), r = c_strs(remove);
+    check(l0_follow_change(f_.get(), a.data(), a.size(), r.data(), r.size()), c_);
+}
+
+std::vector<std::string> Follow::members() const {
+    char **names;
+    std::size_t n;
+    check(l0_follow_members(f_.get(), &names, &n), c_);
+    std::vector<std::string> out(names, names + n);
+    l0_strings_free(names, n);
+    return out;
+}
+
+Follow Client::follow(const std::vector<std::string> &streams) {
+    auto s = c_strs(streams);
+    l0_follow *f;
+    check(l0_follow_open(c_.get(), s.data(), s.size(), &f), c_.get());
+    return Follow(c_.get(), f);
 }
 
 Client::Client(const std::vector<std::string> &nodes, const std::string &token, const Options &opts) {

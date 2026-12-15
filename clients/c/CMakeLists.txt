@@ -28,7 +28,9 @@ if(LEADER0_FUZZ)
   add_link_options(-fsanitize=address,undefined)
 endif()
 if(LEADER0_COVERAGE)
-  add_compile_options(--coverage -O0)
+  # (atomic counters: the tests run the library on several threads, whose counts raced to
+  # negative ones gcovr refuses, gcc bug 68080)
+  add_compile_options(--coverage -fprofile-update=atomic -O0)
   add_link_options(--coverage)
 endif()
 

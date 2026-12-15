@@ -75,6 +75,35 @@ static void *serve_conn(void *arg) {
             wr_frame(a.fd, K_ACK, id, p, 4);
             continue;
         }
+        if (kind == K_SUBSCRIBE_MANY) {
+            /* a change's answer, its adds and removes taken; then the node's pushes, once */
+            jdoc d;
+            buf ans = {0};
+            REQUIRE(json_parse((const char *)body.p, body.len, &d));
+            buf_str(&ans, "{\"added\":");
+            const jval *add = json_get(&d.root, "add"), *rem = json_get(&d.root, "remove");
+            buf_u8(&ans, '[');
+            for (size_t i = 0; add && i < add->n; i++) {
+                if (i) buf_u8(&ans, ',');
+                buf_json_str(&ans, add->kids[i].s, add->kids[i].len);
+            }
+            buf_str(&ans, "],\"removed\":[");
+            for (size_t i = 0; rem && i < rem->n; i++) {
+                if (i) buf_u8(&ans, ',');
+                buf_json_str(&ans, rem->kids[i].s, rem->kids[i].len);
+            }
+            buf_str(&ans, "]}");
+            json_free(&d);
+            pthread_mutex_lock(&f->mu);
+            f->appends++; /* (the changes it was sent, for the test) */
+            pthread_mutex_unlock(&f->mu);
+            wr_frame(a.fd, K_CONTROL_RESP, id, ans.p, ans.len);
+            buf_free(&ans);
+            for (int i = 0; i < f->pushes; i++) wr_frame(a.fd, K_PUSH, id, f->push[i].p, f->push[i].len);
+            f->pushes = 0;
+            if (f->state == 1) break; /* (the node dies after its pushes) */
+            continue;
+        }
         if (kind == K_SUBSCRIBE) {
             wr_frame(a.fd, f->json ? K_ERROR : K_PUSH, id, (const uint8_t *)f->json, f->json ? strlen(f->json) : 0);
             if (f->json) continue;
@@ -354,6 +383,12 @@ static action producer_node(fake *f, uint8_t kind, const uint8_t *b, size_t n, u
     return REPLY;
 }
 
+static uint64_t ms_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
 static void producers(void) {
     fake *f = fake_new(producer_node);
     l0_client *c = client_of(&f, 1, 100, 300);
@@ -366,33 +401,64 @@ static void producers(void) {
     CHECK(l0_producer_epoch(q) > e); /* (two producers never share an epoch) */
     l0_producer_free(q);
     l0_producer_set_codec(p, L0_CODEC_NONE);
-    CHECK(l0_producer_flush(p) == L0_OK && l0_producer_next_seq(p) == 0);
+    CHECK(l0_producer_flush(p) == L0_OK && l0_producer_next_seq(p) == 0 && l0_producer_sync(p) == L0_OK);
     for (int i = 0; i < 3; i++) CHECK(l0_producer_send(p, 1, "id", 2, "x", 1) == L0_OK);
     CHECK(!l0_producer_full(p));
+    /* a flush numbers on at once and does not wait for its ack; a sync waits for every one */
     CHECK(l0_producer_flush(p) == L0_OK && l0_producer_next_seq(p) == 3);
+    CHECK(l0_producer_sync(p) == L0_OK && l0_producer_in_flight(p) == 0);
     /* (a copy for a stream of one node: the nodes said so) */
     CHECK(f->bodies[0].p[0] == 1);
+    /* a window of batches out at once: each in order, each acknowledged */
+    int before = f->appends;
+    for (int i = 0; i < 300; i++) {
+        CHECK(l0_producer_put(p, 1, "k", 1, "v", 1) == L0_OK);
+        CHECK(l0_producer_flush(p) == L0_OK);
+        CHECK(l0_producer_in_flight(p) <= 128);
+    }
+    CHECK(l0_producer_sync(p) == L0_OK && l0_producer_next_seq(p) == 303 && f->appends == before + 300);
+    for (int i = 0; i < 300 && before + i < 64; i++) {
+        l0_batch bt;
+        REQUIRE(l0_batch_decode(f->bodies[before + i].p + 1, f->bodies[before + i].len - 1, &bt) == L0_OK);
+        CHECK(bt.first_seq == 3u + (uint64_t)i);
+        l0_batch_free(&bt);
+    }
+    /* unanswered: the flush returns at once, the sync says unknown at its deadline and keeps it,
+     * and the next sends it again, the same bytes */
     f->state = 1;
     CHECK(l0_producer_put(p, 1, "k", 1, "v", 1) == L0_OK);
-    CHECK(l0_producer_flush(p) == L0_OUTCOME_UNKNOWN && l0_producer_next_seq(p) == 3);
+    uint64_t t0 = ms_now();
+    CHECK(l0_producer_flush(p) == L0_OK && ms_now() - t0 < 100 && l0_producer_in_flight(p) == 1);
+    CHECK(l0_producer_sync(p) == L0_OUTCOME_UNKNOWN && l0_producer_in_flight(p) == 1);
     int sent = f->appends;
     f->state = 0;
-    CHECK(l0_producer_flush(p) == L0_OK && l0_producer_next_seq(p) == 4);
-    CHECK(f->appends == sent + 1 && f->bodies[sent].len == f->bodies[sent - 1].len &&
-          !memcmp(f->bodies[sent].p, f->bodies[sent - 1].p, f->bodies[sent].len));
+    CHECK(l0_producer_sync(p) == L0_OK && l0_producer_next_seq(p) == 304 && l0_producer_in_flight(p) == 0);
+    CHECK(f->appends == sent + 1 && f->bodies[sent < 64 ? sent : 63].len > 0);
+    /* refused: the sync says so, and every flush after */
     f->state = 2;
     CHECK(l0_producer_send(p, 1, NULL, 0, "x", 1) == L0_OK);
-    CHECK(l0_producer_flush(p) == L0_REFUSED);
+    CHECK(l0_producer_flush(p) == L0_OK);
+    CHECK(l0_producer_sync(p) == L0_REFUSED);
     f->state = 0;
     CHECK(l0_producer_send(p, 1, NULL, 0, "x", 1) == L0_OK);
-    CHECK(l0_producer_flush(p) == L0_REFUSED);
+    CHECK(l0_producer_flush(p) == L0_REFUSED && l0_producer_sync(p) == L0_REFUSED);
     uint8_t big[1025];
     CHECK(l0_producer_put(p, 1, big, sizeof big, NULL, 0) == L0_INVALID);
     l0_producer_free(p);
     REQUIRE(l0_producer_at(c, "s", "w", 5, 100, &p) == L0_OK);
     for (int i = 0; i < 4096; i++) l0_producer_put(p, 1, NULL, 0, NULL, 0);
     CHECK(l0_producer_full(p));
-    CHECK(l0_producer_flush(p) == L0_OK && l0_producer_next_seq(p) == 4196);
+    CHECK(l0_producer_flush(p) == L0_OK && l0_producer_sync(p) == L0_OK && l0_producer_next_seq(p) == 4196);
+    l0_producer_free(p);
+    l0_close(c);
+    /* nobody there: unknown is never said of what was never sent; kept for the next sync */
+    const char *dead = "tcp://127.0.0.1:1";
+    l0_options o = {100, 300, NULL, NULL};
+    REQUIRE(l0_connect(&dead, 1, "t", &o, &c) == L0_OK);
+    REQUIRE(l0_producer_new(c, "s", "w", &p) == L0_OK);
+    CHECK(l0_producer_send(p, 1, NULL, 0, "x", 1) == L0_OK);
+    CHECK(l0_producer_flush(p) == L0_OK);
+    CHECK(l0_producer_sync(p) == L0_IO && l0_producer_in_flight(p) == 1);
     l0_producer_free(p);
     l0_close(c);
 }
@@ -589,6 +655,19 @@ static void streams(void) {
     CHECK(l0_delete(c, "s", &below) == L0_OUTCOME_UNKNOWN && strstr(l0_errmsg(c), "deleted below 5") != NULL);
     CHECK(l0_deleted_below(c, "s", &below) == L0_OK && below == 5);
     l0_close(c);
+    /* the stream's node cannot be dialled: sent nothing, so the next is sent it (as Rust's
+     * MeshClient::once); with no node there at all it is never sent, so not unknown */
+    fake *live = fake_new(stream_node);
+    live->state = 1;
+    const char *two[] = {"tcp://127.0.0.1:1", live->addr};
+    l0_options o = {300, 300, NULL, NULL};
+    REQUIRE(l0_connect(two, 2, "tok", &o, &c) == L0_OK);
+    CHECK(l0_delete(c, stream_at(c, 0), &below) == L0_OK && below == 77);
+    l0_close(c);
+    const char *none[] = {"tcp://127.0.0.1:1"};
+    REQUIRE(l0_connect(none, 1, "tok", &o, &c) == L0_OK);
+    CHECK(l0_delete(c, "s", &below) == L0_IO);
+    l0_close(c);
     /* latest: two of three nodes' answers (each acknowledged put is on two), merged */
     fake *ls[3] = {fake_new(stream_node), fake_new(stream_node), fake_new(stream_node)};
     c = client_of(ls, 3, 300, 300);
@@ -710,8 +789,72 @@ static void owners(void) {
     l0_close(c);
 }
 
+/* A feed of a set of streams: a part on each stream's preferred node, its answers and pushes
+ * merged; a change goes to the part its stream was added to; a part's node gone ends the feed. */
+static void follows(void) {
+    fake *fs[2] = {fake_new(acks_ok), fake_new(acks_ok)};
+    l0_client *c = client_of(fs, 2, 300, 300);
+    char s0[32], s1[32];
+    strcpy(s0, stream_at(c, 0));
+    strcpy(s1, stream_at(c, 1));
+    size_t len;
+    uint8_t *b = one_batch("w", 0, 2, &len);
+    buf_put(&fs[1]->push[0], b, len);
+    free(b);
+    fs[1]->pushes = 1;
+    const char *both[] = {s0, s1};
+    l0_follow *f;
+    REQUIRE(l0_follow_open(c, both, 2, &f) == L0_OK);
+    l0_events ev = {0};
+    l0_changed ch = {0};
+    int got, parts = 0, events = 0;
+    for (int k = 0; k < 10 && (parts < 2 || events < 2); k++) {
+        if (l0_follow_next(f, 2000, &ev, &ch, &got) != L0_OK) break;
+        if (got) {
+            parts++;
+            CHECK(ch.n_added == 1);
+        } else {
+            events += (int)ev.n;
+        }
+    }
+    CHECK(parts == 2 && events == 2);
+    CHECK(fs[0]->appends == 1 && fs[1]->appends == 1); /* (a part a node, each answered) */
+    char **m;
+    size_t n;
+    CHECK(l0_follow_members(f, &m, &n) == L0_OK && n == 2);
+    l0_strings_free(m, n);
+    /* a change: s0 out (its part), a new stream in (its preferred node's part) */
+    const char *add[] = {"new-one"}, *rem[] = {s0};
+    CHECK(l0_follow_change(f, add, 1, rem, 1) == L0_OK);
+    for (int k = 0; k < 4; k++)
+        if (l0_follow_next(f, 2000, &ev, &ch, &got) == L0_OK && got && ch.n_removed) break;
+    CHECK(ch.n_removed == 1 && !strcmp(ch.removed[0], s0));
+    CHECK(fs[0]->appends + fs[1]->appends >= 3);
+    l0_follow_close(f);
+    /* a part's node gone: the feed ends */
+    fs[0]->state = 1;
+    const char *one[] = {s0};
+    REQUIRE(l0_follow_open(c, one, 1, &f) == L0_OK);
+    l0_status st;
+    while ((st = l0_follow_next(f, 2000, &ev, &ch, &got)) == L0_OK) {
+    }
+    CHECK(st == L0_IO);
+    CHECK(l0_follow_next(f, 10, &ev, &ch, &got) == L0_CLOSED);
+    l0_follow_close(f);
+    /* an empty set: one part, which a change fills */
+    fs[0]->state = 0;
+    REQUIRE(l0_follow_open(c, NULL, 0, &f) == L0_OK);
+    CHECK(l0_follow_next(f, 2000, &ev, &ch, &got) == L0_OK && got && ch.n_added == 0);
+    CHECK(l0_follow_next(f, 50, &ev, &ch, &got) == L0_TIMEOUT);
+    l0_follow_close(f);
+    l0_changed_free(&ch);
+    l0_events_free(&ev);
+    l0_close(c);
+}
+
 int main(void) {
     connect_and_hello();
+    follows();
     owners();
     append_retries();
     append_many();

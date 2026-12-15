@@ -523,9 +523,11 @@ impl MeshClient {
                 format!("outcome unknown: node {node} was sent the request and did not answer")
             });
         }
-        Err(last
+        // (sent nothing: `NotSent`, as `raw`'s dial failure is, its message the dial's)
+        let e = last
             .expect("at least one node")
-            .context("no node took the dial"))
+            .context("no node took the dial");
+        Err(anyhow::Error::new(NotSent(e)))
     }
 
     /// Opens a feed on node `node` over a connection of its own (`sub`: an encoded
@@ -2628,5 +2630,12 @@ mod model_nodes {
         // (said as the dial's error was: a caller that reads the message reads the same)
         assert!(e.to_string().contains("connect to"), "{e:#}");
         assert!(c.control(1, &q).await.is_ok());
+        // a request sent at most once (a delete) that no node took the dial for was sent
+        // nothing either: a caller tells it from one sent and not answered (`Client::delete`)
+        let none =
+            MeshClient::new(vec!["tcp://127.0.0.1:1".parse().unwrap()], String::new()).unwrap();
+        let e = none.once(0, Kind::Control, Bytes::new()).await.unwrap_err();
+        assert!(e.downcast_ref::<NotSent>().is_some(), "{e:#}");
+        assert!(e.to_string().contains("no node took the dial"), "{e:#}");
     }
 }

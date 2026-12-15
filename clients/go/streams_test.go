@@ -125,3 +125,29 @@ func TestAStreamsOrFloorAnswerThatIsNotOneIsAnError(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 }
+
+// Why: a node that could not be dialled was sent nothing, so a delete goes on to the next node,
+// as the Rust SDK's does (MeshClient::once): one node applies it, and none is left out for
+// a node that is down; with no node there at all it is never sent, so not unknown.
+func TestADeleteWhoseNodeCannotBeDialledGoesToTheNext(t *testing.T) {
+	var deletes atomic.Int32
+	live, _ := frameServer(t, func(_ byte, body []byte) (byte, []byte, bool) {
+		if strings.Contains(string(body), `"op":"delete"`) {
+			deletes.Add(1)
+		}
+		return kindControlResp, []byte(`{"op":"deleted","epoch":9}`), true
+	})
+	dead := "tcp://127.0.0.1:1"
+	cl, err := Connect([]string{dead, live}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	s := "s0"
+	for i := 0; cl.preferred(s) != 0; i++ {
+		s = "s" + string(rune('a'+i))
+	}
+	if below, err := cl.Delete(context.Background(), s); err != nil || below != 9 || deletes.Load() != 1 {
+		t.Fatalf("%d %v, %d deletes", below, err, deletes.Load())
+	}
+}

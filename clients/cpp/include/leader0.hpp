@@ -132,8 +132,12 @@ class Producer {
     // buffers an event of a compacted stream under its key
     void put(std::uint64_t time_us, std::string_view key, std::string_view payload);
     bool full() const noexcept { return l0_producer_full(p_.get()) != 0; }
-    // sends what is buffered as one batch: durable once it returns
+    // sends what is buffered as one batch, without waiting for its ack (up to 128 wait at once)
     void flush();
+    // waits for every batch flushed to be acknowledged: durable once it returns; an outcome
+    // unknown at the oldest's deadline throws, the batch kept and sent again by the next
+    void sync();
+    std::size_t in_flight() const noexcept { return l0_producer_in_flight(p_.get()); }
     void set_codec(Codec c) noexcept { l0_producer_set_codec(p_.get(), static_cast<l0_codec>(c)); }
     std::uint64_t epoch() const noexcept { return l0_producer_epoch(p_.get()); }
     std::uint64_t next_seq() const noexcept { return l0_producer_next_seq(p_.get()); }
@@ -213,6 +217,32 @@ class Owner {
     std::unique_ptr<l0_owner, Free> o_;
 };
 
+// A change's answer, one part a node: the streams added, removed, and refused with why.
+struct Changed {
+    std::vector<std::string> added, removed;
+    std::vector<std::pair<std::string, std::string>> refused;
+};
+
+// A live feed of a set of streams (l0_follow): a feed of each on its preferred node, merged.
+// Live, with no position: one opened again (from members()) starts from now.
+class Follow {
+  public:
+    // the next batch of one stream's events, or a part of a change's answer, within `wait`
+    // (neither: both empty); throws when the feed ends: open another from members()
+    std::pair<std::vector<Event>, std::optional<Changed>> next(std::chrono::milliseconds wait);
+    void change(const std::vector<std::string> &add, const std::vector<std::string> &remove);
+    std::vector<std::string> members() const;
+
+  private:
+    friend class Client;
+    struct Free {
+        void operator()(l0_follow *f) const noexcept { l0_follow_close(f); }
+    };
+    Follow(l0_client *c, l0_follow *f) : c_(c), f_(f) {}
+    l0_client *c_;
+    std::unique_ptr<l0_follow, Free> f_;
+};
+
 // A batch of append_many, and its outcome.
 struct BatchIn {
     std::string stream, writer;
@@ -241,6 +271,7 @@ class Client {
     Consumer consumer(const std::string &stream, const std::string &group, Start start, std::uint64_t time_ms = 0);
     Consumer consumer_at(const std::string &stream, const Cursor &cursor);
     Tail tail(const std::string &stream, const Cursor &from = Cursor());
+    Follow follow(const std::vector<std::string> &streams);
     std::optional<Cursor> position(const std::string &stream, const std::string &group);
     void rewind(const std::string &stream, const std::string &group, const Cursor &to = Cursor());
     // a compacted stream's newest value of every key, by key

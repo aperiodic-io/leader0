@@ -70,6 +70,8 @@ int main() {
         for (int i = 0; i < 10; i++) p.send(static_cast<std::uint64_t>(i), "id-" + std::to_string(i), "e" + std::to_string(i));
         p.flush();
         CHECK(p.next_seq() == 10);
+        p.sync();
+        CHECK(p.in_flight() == 0);
         std::size_t seen = 0;
         for (int k = 0; k < 50 && seen < 10; k++) seen += tail.next(std::chrono::milliseconds(200)).size();
         CHECK(seen == 10);
@@ -109,6 +111,18 @@ int main() {
         CHECK(b.append({{4, "", "z"}}) == 3);
         b.told();
         CHECK(b.read(0).size() >= 1);
+        // a feed of a set of streams: its answer, then an event appended to one of them
+        auto fl = c.follow({"cpp.f1", "cpp.f2"});
+        std::size_t added = 0;
+        for (int k = 0; k < 20 && added < 2; k++)
+            if (auto [ev, ch] = fl.next(std::chrono::milliseconds(250)); ch) added += ch->added.size();
+        CHECK(added == 2 && fl.members() == (std::vector<std::string>{"cpp.f1", "cpp.f2"}));
+        c.append("cpp.f2", "w", 1, 0, {{1, "", "hi"}});
+        std::string fed;
+        for (int k = 0; k < 20 && fed.empty(); k++)
+            for (auto &e : fl.next(std::chrono::milliseconds(250)).first) fed = e.payload;
+        CHECK(fed == "hi");
+        fl.change({}, {"cpp.f1"});
         CHECK(c.streams("cpp.s") == std::vector<std::string>{"cpp.s"});
         auto below = c.delete_stream("cpp.s");
         CHECK(below > 0 && c.deleted_below("cpp.s") == below);

@@ -18,7 +18,8 @@ With libleader0 installed already: `-DLEADER0_SYSTEM_C=ON`.
 leader0::Client c({"tcp://10.0.0.1:7000", "tcp://10.0.0.2:7000"}, token);
 auto p = c.producer("raw.trades.x", "feed-a");
 p.send(time_us, "trade-1", payload);
-p.flush();
+p.flush();   // sent: up to 128 batches wait for their acks at once
+p.sync();    // every one acknowledged
 
 auto r = c.consumer("raw.trades.x", "archiver", leader0::Start::CommittedOrBeginning);
 for (auto ev = r.poll(); !ev.empty(); ev = r.poll())
@@ -29,7 +30,8 @@ auto tail = c.tail("raw.trades.x", r.cursor());
 for (;;) for (const auto &e : tail.next(std::chrono::seconds(1))) handle(e.payload);
 ```
 
-- `Client`, `Producer`, `Consumer`, `Tail`, `Owner` move and do not copy; a `Cursor` copies.
+- `Client`, `Producer`, `Consumer`, `Tail`, `Follow`, `Owner` move and do not copy; a `Cursor`
+  copies.
 - Every failure throws `leader0::Error`: `code()` is the C status, `refused()` and
   `outcome_unknown()` what the Go and Rust SDKs name so, and an owner's `refusal()` and `at()`
   ("fenced" by an owner of `at()`, ...). `Tail::next` returns nothing on its wait's timeout.

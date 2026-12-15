@@ -71,7 +71,9 @@ int main() {
     CHECK(p.next_seq() == 0 && p.epoch() > 0 && !p.full());
     p.send(1, "id", "x");
     p.put(1, "k", "v");
-    CHECK(thrown([&] { p.flush(); }) == Status::Io);
+    p.flush(); // (queued: it does not wait for its ack)
+    CHECK(p.in_flight() == 1);
+    CHECK(thrown([&] { p.sync(); }) == Status::Io);
     CHECK(thrown([&] { p.put(1, std::string(1025, 'k'), "v"); }) == Status::Invalid);
     auto at = c.producer_at("s", "w", 7, 100);
     CHECK(at.epoch() == 7 && at.next_seq() == 100);

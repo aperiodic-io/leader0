@@ -31,7 +31,8 @@ l0_connect(nodes, 3, token, NULL, &c);
 l0_producer *p;
 l0_producer_new(c, "raw.trades.x", "feed-a", &p);
 l0_producer_send(p, time_us, "trade-1", 7, payload, payload_len);
-if (l0_producer_flush(p) != L0_OK) fprintf(stderr, "%s\n", l0_errmsg(c));
+l0_producer_flush(p);                       /* sent; up to 128 batches wait for acks at once */
+if (l0_producer_sync(p) != L0_OK) fprintf(stderr, "%s\n", l0_errmsg(c)); /* every one acknowledged */
 
 /* a reader group, from its committed position */
 l0_consumer *r;
@@ -52,8 +53,8 @@ whole programs. The header documents every call.
 
 | | |
 |---|---|
-| Appends | `l0_append` (a batch of an identity you choose: stream, writer, epoch, first sequence), `l0_append_many` (several, one AppendMany frame a node, an ack each), `l0_producer_*` (numbers its log; a batch whose outcome was unknown at its deadline is sent again, the same bytes, by the next flush) |
-| Reads | `l0_consumer_*` (from the beginning, the end, a time, a group's position; caught up only when enough of the stream's nodes say so), `l0_position`, `l0_rewind`, `l0_tail_*` |
+| Appends | `l0_append` (a batch of an identity you choose: stream, writer, epoch, first sequence), `l0_append_many` (several, one AppendMany frame a node, an ack each), `l0_producer_*` (numbers its log; `flush` sends without waiting, up to 128 batches out at once on a connection of its own, and `sync` waits for each, oldest first; a batch unknown at its deadline is kept, the oldest still, and sent again, the same bytes) |
+| Reads | `l0_consumer_*` (from the beginning, the end, a time, a group's position; caught up only when enough of the stream's nodes say so), `l0_position`, `l0_rewind`, `l0_tail_*`, `l0_follow_*` (a live feed of a set of streams, a part on each stream's preferred node, changed while it runs) |
 | Streams | `l0_latest` (a compacted stream, merged from enough nodes), `l0_streams`, `l0_delete`, `l0_deleted_below` |
 | Owned streams | `l0_own`, `l0_takeover`, `l0_owner_*` (append with the number expected, checkpoint, handoff, read, told; a takeover fences the owner before) |
 
@@ -76,10 +77,10 @@ whole programs. The header documents every call.
 
 - **Threads.** Every call is synchronous; a client, and what it made, is one thread's. Give each
   thread its own client: a node serves many connections.
-- **Not here (yet)**, which the Go and Rust SDKs have: the producer's window of batches in
-  flight and its coalescing (a flush here waits for its ack), a reader's dedup window of ids it
-  delivered, the fold of a cursor of more than 1024 writer logs (past 4096 a poll
-  is refused), a feed of a set of streams (`Follow`), and a producer's lz4 (PCZ4 batches read).
+- **Not here (yet)**, which the Go and Rust SDKs have: a producer's coalescing of flushes into
+  one batch while acks are out, a reader's dedup window of ids it delivered, the fold of a cursor
+  of more than 1024 writer logs (past 4096 a poll is refused), and a producer's lz4 (PCZ4
+  batches read).
 
 ## Tests
 
@@ -102,6 +103,7 @@ clients/c/fuzz/run.sh 60 # the fuzz targets, a minute each
 - `test_acceptance`: real `leader0-node` processes (`$LEADER0_NODE`): a round trip with a
   committed position resumed through another client, large events, a token refused, replicas'
   duplicates dropped, an owned stream taken over and the old owner fenced, a node killed
-  mid-append, a tail across its node's restart, and a cluster over TLS.
+  mid-append, a tail across its node's restart, a producer's window across its node's kill, a
+  feed of a set of streams across a node's kill, and a cluster over TLS.
 - `fuzz/`: libFuzzer targets for every decoder of bytes from a node (batches, a read's
   answers and frames, JSON answers, the newest values' merge), seeded from the corpus.

@@ -19,6 +19,7 @@ enum {
     K_BATCHES = 8,
     K_SUBSCRIBE = 9,
     K_PUSH = 10,
+    K_SUBSCRIBE_MANY = 12,
     K_APPEND_MANY = 14,
     K_TIMED_BATCHES = 17,
     K_OWNER = 19

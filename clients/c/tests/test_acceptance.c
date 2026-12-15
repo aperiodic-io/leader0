@@ -268,6 +268,12 @@ static void drain(l0_client *cl, const char *stream, buf *out) {
     l0_consumer_free(r);
 }
 
+/* a flush and the wait for its ack (a flush alone does not wait) */
+static l0_status flush_sync(l0_producer *p) {
+    l0_status st = l0_producer_flush(p);
+    return st ? st : l0_producer_sync(p);
+}
+
 static void send_numbered(l0_producer *p, int from, int to) {
     for (int i = from; i < to; i++) {
         char e[16];
@@ -296,9 +302,9 @@ static void round_trip(cluster *c) {
     l0_producer *p;
     REQUIRE(l0_producer_new(cl, "c.trades", "feed-a", &p) == L0_OK);
     send_numbered(p, 0, 50);
-    REQUIRE(l0_producer_flush(p) == L0_OK);
+    REQUIRE(flush_sync(p) == L0_OK);
     send_numbered(p, 50, 100);
-    CHECK(l0_producer_flush(p) == L0_OK && l0_producer_next_seq(p) == 100);
+    CHECK(flush_sync(p) == L0_OK && l0_producer_next_seq(p) == 100);
     buf got = {0};
     drain(cl, "c.trades", &got);
     CHECK(is_numbered(&got, 100));
@@ -329,7 +335,7 @@ static void round_trip(cluster *c) {
     l0_producer_put(s, 1, "k1", 2, "old", 3);
     l0_producer_put(s, 2, "k2", 2, "v2", 2);
     l0_producer_put(s, 3, "k1", 2, "new", 3);
-    CHECK(l0_producer_flush(s) == L0_OK);
+    CHECK(flush_sync(s) == L0_OK);
     l0_entries e = {0};
     CHECK(l0_latest(cl, "state", &e) == L0_OK);
     CHECK(e.n == 2 && e.e[0].value_len == 3 && !memcmp(e.e[0].value, "new", 3) && !memcmp(e.e[1].key, "k2", 2));
@@ -375,7 +381,7 @@ static void large_events(cluster *c) {
     l0_producer *p;
     REQUIRE(l0_producer_new(cl, "c.many", "w", &p) == L0_OK);
     send_numbered(p, 0, 1000);
-    CHECK(l0_producer_flush(p) == L0_OK);
+    CHECK(flush_sync(p) == L0_OK);
     buf got = {0};
     drain(cl, "c.many", &got);
     CHECK(is_numbered(&got, 1000));
@@ -413,8 +419,8 @@ static void replicas_dedup(cluster *c) {
     REQUIRE(l0_producer_new(cl, "c.dedup", "replica-b", &b) == L0_OK);
     send_numbered(a, 0, 20);
     send_numbered(b, 0, 20);
-    CHECK(l0_producer_flush(a) == L0_OK);
-    CHECK(l0_producer_flush(b) == L0_OK);
+    CHECK(flush_sync(a) == L0_OK);
+    CHECK(flush_sync(b) == L0_OK);
     l0_event_in ev = {1, (const uint8_t *)"x-1", 3, (const uint8_t *)"x", 1};
     CHECK(l0_append(cl, "c.dedup", "retry", 7, 0, &ev, 1, L0_CODEC_NONE, 0) == L0_OK);
     CHECK(l0_append(cl, "c.dedup", "retry", 7, 0, &ev, 1, L0_CODEC_NONE, 0) == L0_OK);
@@ -450,11 +456,11 @@ static void node_killed_mid_append(cluster *c) {
     l0_producer *p;
     REQUIRE(l0_producer_new(cl, "c.kill", "w", &p) == L0_OK);
     send_numbered(p, 0, 10);
-    REQUIRE(l0_producer_flush(p) == L0_OK);
+    REQUIRE(flush_sync(p) == L0_OK);
     size_t pref = l0_preferred(cl, "c.kill");
     kill_node(c, pref);
     send_numbered(p, 10, 20);
-    CHECK(l0_producer_flush(p) == L0_OK);
+    CHECK(flush_sync(p) == L0_OK);
     buf got = {0};
     drain(cl, "c.kill", &got);
     CHECK(is_numbered(&got, 20));
@@ -479,7 +485,7 @@ static void follow_across_restart(cluster *c) {
     l0_events ev = {0};
     CHECK(l0_tail_next(t, 100, &ev) == L0_TIMEOUT);
     send_numbered(p, 0, 5);
-    REQUIRE(l0_producer_flush(p) == L0_OK);
+    REQUIRE(flush_sync(p) == L0_OK);
     size_t seen = 0;
     while (seen < 5 && l0_tail_next(t, 5000, &ev) == L0_OK) seen += ev.n;
     CHECK(seen == 5);
@@ -492,7 +498,7 @@ static void follow_across_restart(cluster *c) {
     l0_cursor *at = l0_cursor_clone(l0_tail_cursor(t));
     l0_tail_close(t);
     send_numbered(p, 5, 10);
-    REQUIRE(l0_producer_flush(p) == L0_OK);
+    REQUIRE(flush_sync(p) == L0_OK);
     REQUIRE(l0_tail_open(cl, "c.tail", at, &t) == L0_OK);
     buf got = {0};
     while (seen < 10 && l0_tail_next(t, 5000, &ev) == L0_OK)
@@ -557,6 +563,85 @@ static void owned_takeover(cluster *c) {
     l0_close(cl);
 }
 
+/* A producer keeps a window of batches out (a flush does not wait for its ack): its home node
+ * killed while 200 are out, the sync settles every one on the nodes left, each read once, in
+ * order. */
+static void window_across_a_kill(cluster *c) {
+    l0_client *cl = connect_to(c, NULL);
+    l0_producer *p;
+    REQUIRE(l0_producer_new(cl, "c.window", "w", &p) == L0_OK);
+    l0_producer_set_codec(p, L0_CODEC_NONE);
+    for (int i = 0; i < 200; i++) {
+        send_numbered(p, i, i + 1);
+        CHECK(l0_producer_flush(p) == L0_OK);
+        if (i == 100) kill_node(c, l0_preferred(cl, "c.window"));
+    }
+    CHECK(l0_producer_sync(p) == L0_OK && l0_producer_in_flight(p) == 0);
+    buf got = {0};
+    drain(cl, "c.window", &got);
+    CHECK(is_numbered(&got, 200));
+    start(c, l0_preferred(cl, "c.window"));
+    buf_free(&got);
+    l0_producer_free(p);
+    l0_close(cl);
+}
+
+/* A feed of a set of streams: each stream's events as they are appended; a part's node killed,
+ * the feed ends, and one opened again from its members goes on. */
+static void follow_a_set(cluster *c) {
+    l0_client *cl = connect_to(c, NULL), *pc = connect_to(c, NULL);
+    char a[32] = "", b[32] = "";
+    for (int i = 0; !a[0] || !b[0]; i++) {
+        char s[32];
+        snprintf(s, sizeof s, "c.set.%d", i);
+        if (!a[0]) strcpy(a, s);
+        else if (l0_preferred(cl, s) != l0_preferred(cl, a)) strcpy(b, s);
+    }
+    const char *both[] = {a, b};
+    l0_follow *f;
+    REQUIRE(l0_follow_open(cl, both, 2, &f) == L0_OK);
+    l0_events ev = {0};
+    l0_changed ch = {0};
+    int got, added = 0;
+    while (added < 2 && l0_follow_next(f, 5000, &ev, &ch, &got) == L0_OK)
+        if (got) added += (int)ch.n_added;
+    CHECK(added == 2);
+    for (int k = 0; k < 2; k++) {
+        l0_event_in e = {1, NULL, 0, (const uint8_t *)"x", 1};
+        CHECK(l0_append(pc, both[k], "w", 1, 0, &e, 1, L0_CODEC_NONE, 0) == L0_OK);
+    }
+    size_t seen = 0;
+    while (seen < 2 && l0_follow_next(f, 5000, &ev, &ch, &got) == L0_OK) seen += got ? 0 : ev.n;
+    CHECK(seen == 2);
+    char **m;
+    size_t n;
+    CHECK(l0_follow_members(f, &m, &n) == L0_OK && n == 2);
+    size_t node = l0_preferred(cl, a);
+    kill_node(c, node);
+    l0_status st;
+    while ((st = l0_follow_next(f, 5000, &ev, &ch, &got)) == L0_OK) {
+    }
+    CHECK(st != L0_TIMEOUT);
+    l0_follow_close(f);
+    REQUIRE(l0_follow_open(cl, (const char *const *)m, n, &f) == L0_OK);
+    added = 0;
+    while (added < 2 && l0_follow_next(f, 5000, &ev, &ch, &got) == L0_OK)
+        if (got) added += (int)ch.n_added;
+    CHECK(added == 2);
+    l0_event_in e = {2, NULL, 0, (const uint8_t *)"y", 1};
+    CHECK(l0_append(pc, a, "w", 1, 1, &e, 1, L0_CODEC_NONE, 0) == L0_OK);
+    seen = 0;
+    while (!seen && l0_follow_next(f, 5000, &ev, &ch, &got) == L0_OK) seen += got ? 0 : ev.n;
+    CHECK(seen == 1 && ev.ev[0].payload[0] == 'y');
+    l0_follow_close(f);
+    start(c, node);
+    l0_strings_free(m, n);
+    l0_changed_free(&ch);
+    l0_events_free(&ev);
+    l0_close(pc);
+    l0_close(cl);
+}
+
 /* A cluster whose nodes serve TLS, written and read at its tls:// addresses, the nodes'
  * certificate checked against the CA given; a client without that CA is refused. */
 static void over_tls(cluster *c) {
@@ -578,7 +663,7 @@ static void over_tls(cluster *c) {
     l0_producer *p;
     REQUIRE(l0_producer_new(cl, "c.tls", "w", &p) == L0_OK);
     send_numbered(p, 0, 10);
-    CHECK(l0_producer_flush(p) == L0_OK);
+    CHECK(flush_sync(p) == L0_OK);
     buf got = {0};
     drain(cl, "c.tls", &got);
     CHECK(is_numbered(&got, 10));
@@ -637,6 +722,10 @@ int main(void) {
         fprintf(stderr, "node_killed_mid_append done\n");
         follow_across_restart(&c);
         fprintf(stderr, "follow_across_restart done\n");
+        window_across_a_kill(&c);
+        fprintf(stderr, "window_across_a_kill done\n");
+        follow_a_set(&c);
+        fprintf(stderr, "follow_a_set done\n");
     }
     stop(&c);
     if (l0_features() & L0_FEATURE_TLS) {
