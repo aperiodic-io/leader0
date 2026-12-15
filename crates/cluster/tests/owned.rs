@@ -32,23 +32,32 @@ struct Cluster {
 }
 
 async fn cluster() -> Cluster {
+    cluster_of(3, 3).await
+}
+
+/// `nodes` nodes, of a domain each, that put a stream on `copies` of them.
+async fn cluster_of(nodes: u32, copies: u8) -> Cluster {
+    const DOMAINS: [&str; 5] = ["a", "b", "c", "d", "e"];
     let dir = tempfile::tempdir().unwrap();
-    let (held, at): (Vec<_>, Vec<_>) = (0..3).map(|_| leader0_node::test_util::reserve()).unzip();
+    let (held, at): (Vec<_>, Vec<_>) = (0..nodes)
+        .map(|_| leader0_node::test_util::reserve())
+        .unzip();
     let addrs: Vec<String> = at.iter().map(|a| format!("tcp://{a}")).collect();
-    let cfgs: Vec<NodeConfig> = (0..3u32)
+    let cfgs: Vec<NodeConfig> = (0..nodes)
         .map(|i| {
             let mut c = leader0_node::test_util::single(
                 i,
-                ["a", "b", "c"][i as usize],
+                DOMAINS[i as usize],
                 dir.path().join(format!("n{i}")),
                 "t".into(),
             );
             c.listen_tcp = Some(at[i as usize]);
-            c.peers = (0..3u32)
+            c.target_copies = copies;
+            c.peers = (0..nodes)
                 .filter(|&j| j != i)
                 .map(|j| PeerConfig {
                     id: j,
-                    domain: ["a", "b", "c"][j as usize].into(),
+                    domain: DOMAINS[j as usize].into(),
                     addr: addrs[j as usize].clone(),
                 })
                 .collect();
@@ -1668,5 +1677,112 @@ mod model_owner_rpc {
                 r
             })?;
         }
+    }
+}
+
+/// An owner's majority as the stream's copies change (crates/models/src/owned.rs, OwnedCopies),
+/// and a newer owner's fence.
+mod model_owner_copies {
+    use super::*;
+    use leader0_client::owned::Owner;
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// Why: a node that answers an owner's append fenced promised a newer owner. The owner
+    /// acknowledged the append when the other two nodes took it, and appended on, beside the
+    /// newer owner taking over: it steps down instead (the outcome not known), as a Raft leader
+    /// does on a higher term.
+    #[test]
+    fn an_owner_a_node_answers_fenced_acknowledges_nothing_more() {
+        runtime().block_on(async {
+            let c = cluster().await;
+            let stream = "copies/fenced";
+            let mut o = Owner::takeover_on(c.mc.clone(), 0, stream, 1)
+                .await
+                .unwrap();
+            let p = Bytes::from_static(b"0");
+            o.append(&[(0, &p)]).await.unwrap();
+            // a newer owner's promise at node 2 alone (it takes over no further)
+            let promise = Control::Promise {
+                stream: stream.into(),
+                epoch: 2,
+            };
+            assert_eq!(ask(&c, 2, promise).await.3, None);
+            let e = o.append(&[(1, &p)]).await;
+            assert!(e.is_err(), "acknowledged beside a fenced answer: {e:?}");
+            for n in &c.nodes {
+                n.shutdown().await;
+            }
+        });
+    }
+
+    /// Why (OwnedCopies `MC_owned_copies_fixed_need`): an owner kept the majority it read at its
+    /// takeover. On three of five nodes it needs two; the copies raised to five, the two nodes
+    /// the list adds took its next append with the first three down, and it was acknowledged
+    /// on two of five: a newer owner promised by those three numbers over it. A majority of
+    /// each list the nodes name is needed (the old three's too, until they settle).
+    #[test]
+    fn an_append_two_of_five_nodes_took_is_not_acknowledged_as_the_copies_grow() {
+        runtime().block_on(async {
+            let c = cluster_of(5, 3).await;
+            let stream = "copies/raised";
+            let on: Vec<u32> = (c.mc.nodes_of(stream, 0).await.unwrap().into_iter())
+                .map(|n| n.1)
+                .collect();
+            assert_eq!(on.len(), 3);
+            let added: Vec<usize> = (0..5).filter(|i| !on.contains(&(*i as u32))).collect();
+            // (run by a node the list adds, which stays up)
+            let mut o = Owner::takeover_on(c.mc.clone(), added[0], stream, 1)
+                .await
+                .unwrap();
+            let p = Bytes::from_static(b"0");
+            o.append(&[(0, &p)]).await.unwrap();
+            let members: Vec<Member> = (0..5)
+                .map(|i| Member {
+                    id: i as u32,
+                    domain: c.cfgs[i].domain.clone(),
+                    addr: format!("tcp://{}", c.cfgs[i].listen_tcp.unwrap()),
+                })
+                .collect();
+            let five = Rules {
+                scheme: PLACEMENT_SCHEME,
+                target_copies: 5,
+                copies: Default::default(),
+            };
+            for n in &c.nodes {
+                assert!(
+                    n.adopt_list(2, members.clone(), five.clone())
+                        .await
+                        .unwrap()
+                );
+            }
+            // (all five up: the two added take the log, brought up by the owner's tell, and
+            // are what one more append needs)
+            o.append(&[(1, &p)]).await.unwrap();
+            let look = Control::Owned {
+                stream: stream.into(),
+            };
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            for &i in &added {
+                while ask(&c, i, look.clone()).await.2 < 2 {
+                    assert!(std::time::Instant::now() < end, "node {i} never caught up");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            for &i in &on {
+                c.nodes[i as usize].shutdown().await;
+            }
+            let e = o.append(&[(2, &p)]).await;
+            assert!(e.is_err(), "acknowledged on two of five: {e:?}");
+            for i in added {
+                c.nodes[i].shutdown().await;
+            }
+        });
     }
 }

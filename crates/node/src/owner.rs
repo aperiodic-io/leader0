@@ -98,6 +98,9 @@ pub struct Owner<A: Addon = NoAddon> {
     /// many make a majority of them.
     held: Vec<(usize, u64)>,
     need: usize,
+    /// The lists the nodes that answered this request named (`ControlResp::Copy`'s `lists`,
+    /// masks of node ids): the request is taken by a majority of each (`enough`).
+    heard: std::sync::Mutex<Vec<u32>>,
     /// An append's outcome is unknown: the owner takes no other until it takes over again.
     poisoned: bool,
     /// How much of its log the owner knows acknowledged, which it tells the nodes with every
@@ -260,20 +263,25 @@ impl<A: Addon> Owner<A> {
         let need = nodes / 2 + 1;
         let mut copies = vec![];
         let mut why = vec![];
+        let mut heard = vec![];
         for (node, a) in answers {
+            if let Some(a) = &a {
+                heard.extend(&a.4);
+            }
             match a {
-                Some((log, _, None, _)) if !from_zero(&log) => why.push(Refused::Malformed),
-                Some((log, held, None, ckpt)) => copies.push(Copy {
+                Some((log, _, None, _, _)) if !from_zero(&log) => why.push(Refused::Malformed),
+                Some((log, held, None, ckpt, _)) => copies.push(Copy {
                     node,
                     log,
                     held,
                     ckpt,
                 }),
-                Some((_, _, Some(r), _)) => why.push(r),
+                Some((_, _, Some(r), _, _)) => why.push(r),
                 None => {}
             }
         }
-        if copies.len() < need {
+        let promised: Vec<usize> = copies.iter().map(|c| c.node).collect();
+        if !enough(&mc.ids, &promised, need, &heard) {
             return Err(refused(why, copies.len(), need));
         }
         let (mc_nodes, live) = (mc.node_count(), mc.live());
@@ -286,6 +294,7 @@ impl<A: Addon> Owner<A> {
             // (every node: one down now takes the log when it is back)
             held: (0..mc_nodes).map(|n| (n, 0)).collect(),
             need,
+            heard: std::sync::Mutex::new(heard),
             poisoned: false,
             acked: 0,
             ckpt: None,
@@ -316,10 +325,11 @@ impl<A: Addon> Owner<A> {
             // a node's is acknowledged, so the owner's log holds it)
             let c = handed(&live, &o.log, o.len);
             (o.ckpt, o.ckpt_node) = (c.as_ref().and_then(|c| c.ckpt), c.map(|c| c.node));
-            let (mut synced, mut deleted) = (0, floor);
+            let (mut synced, mut deleted) = (vec![], floor);
             for i in 0..o.held.len() {
                 match o.sync(i, b.node).await {
-                    Ok(h) => synced += (h >= o.len) as usize,
+                    Ok(h) if h >= o.len => synced.push(i),
+                    Ok(_) => {}
                     Err(e) => {
                         if let Some(Refused::Deleted(f)) = e.downcast_ref::<Refused>() {
                             deleted = deleted.max(*f);
@@ -327,14 +337,18 @@ impl<A: Addon> Owner<A> {
                     }
                 }
             }
-            if synced >= need {
+            // (a majority of each list the syncs' answers named too: one the copies changed to
+            // since the promises names nodes that promised nothing, and an older owner that
+            // never heard of it may take them, OwnedCopies `MC_owned_copies` before the rule)
+            if o.enough(&synced) && o.enough(&promised) {
                 o.acked = o.len;
                 o.tell();
                 return Ok(o);
             }
             anyhow::ensure!(
                 deleted > floor,
-                "{synced} of the {need} nodes needed took the log"
+                "{} of the {need} nodes needed took the log, or the stream's nodes changed under the takeover",
+                synced.len()
             );
             floor = deleted;
         }
@@ -352,20 +366,25 @@ impl<A: Addon> Owner<A> {
         let floor = Control::Floor {
             stream: self.stream.clone(),
         };
+        self.heard.lock().expect("unpoisoned").clear();
         let asks = self.held.iter().map(|&(n, _)| {
             let (owned, floor) = (&owned, &floor);
             async move {
                 let fence = match self.mc.control(n, owned).await {
-                    Ok(ControlResp::Copy { fence, .. }) => fence,
+                    Ok(ControlResp::Copy { fence, lists, .. }) => {
+                        self.heard.lock().expect("unpoisoned").extend(lists);
+                        fence
+                    }
                     _ => return None,
                 };
                 let deleted = self.mc.control(n, floor).await.ok()?.deleted()?;
-                Some((fence, deleted))
+                Some((n, fence, deleted))
             }
         });
-        let said: Vec<(u64, u64)> = futures_lite(asks).await.into_iter().flatten().collect();
+        let said: Vec<(usize, u64, u64)> = futures_lite(asks).await.into_iter().flatten().collect();
+        let nodes: Vec<usize> = said.iter().map(|s| s.0).collect();
         anyhow::ensure!(
-            said.len() >= self.need,
+            self.enough(&nodes),
             "{} of the {} nodes needed answered",
             said.len(),
             self.need
@@ -373,7 +392,7 @@ impl<A: Addon> Owner<A> {
         // (deleted below `deleted`: an owner under it is deleted)
         Ok(said
             .iter()
-            .all(|&(f, d)| f <= self.epoch && d <= self.epoch))
+            .all(|&(_, f, d)| f <= self.epoch && d <= self.epoch))
     }
 
     /// The sequence number the next event takes: every one below it is acknowledged.
@@ -452,30 +471,44 @@ impl<A: Addon> Owner<A> {
         // (until the outcome is known: an append dropped mid-flight may be on some nodes, and
         // other bytes at its number would be a second log of the epoch)
         self.poisoned = true;
+        self.heard.lock().expect("unpoisoned").clear();
         let answers = futures_lite(self.held.iter().map(|&(n, _)| self.ask(n, &own))).await;
-        let (mut got, mut why, mut unsent) = (0, vec![], 0);
+        let (mut got, mut why, mut unsent) = (vec![], vec![], 0);
         for (i, a) in answers.into_iter().enumerate() {
             match a {
                 Ok((_, held, None)) => {
                     self.held[i].1 = held;
-                    got += (held >= end) as usize;
+                    if held >= end {
+                        got.push(i);
+                    }
                 }
                 Ok((_, _, Some(r))) => why.push(r),
                 Err(e) => unsent += e.downcast_ref::<NotSent>().is_some() as usize,
             }
         }
         // a node behind (down for a while) takes what it lacks from one that holds it
-        if got < self.need {
+        if !self.enough(&got) {
             let from = self.held.iter().position(|h| h.1 >= end);
             for i in 0..self.held.len() {
                 if let Some(f) = from.filter(|_| self.held[i].1 < end) {
                     let f = self.held[f].0;
-                    got += self.sync(i, f).await.is_ok_and(|h| h >= end) as usize;
+                    if self.sync(i, f).await.is_ok_and(|h| h >= end) {
+                        got.push(i);
+                    }
                 }
             }
         }
-        if got < self.need {
-            return Err(not_taken(why, unsent, self.held.len(), got, self.need));
+        // a node that answered fenced promised a newer owner: this one steps down whatever
+        // the others took (the outcome not known, as any refusal beside a node that took it)
+        let fenced = why.iter().any(|r| matches!(r, Refused::Fenced(_)));
+        if fenced || !self.enough(&got) {
+            return Err(not_taken(
+                why,
+                unsent,
+                self.held.len(),
+                got.len(),
+                self.need,
+            ));
         }
         (self.len, self.poisoned) = (end, false);
         self.acked = end;
@@ -545,6 +578,7 @@ impl<A: Addon> Owner<A> {
             tells: self.tells.clone(),
             live: self.live.clone(),
             ckpt_node: self.ckpt_node,
+            heard: Default::default(),
             ..*self
         };
         o.live.fetch_add(1, SeqCst);
@@ -615,10 +649,24 @@ impl<A: Addon> Owner<A> {
     ) -> Result<(Vec<(u64, u64)>, u64, Option<Refused>)> {
         match self.mc.control(node, c).await? {
             ControlResp::Copy {
-                log, held, refused, ..
-            } => Ok((log, held, refused)),
+                log,
+                held,
+                refused,
+                lists,
+                ..
+            } => {
+                self.heard.lock().expect("unpoisoned").extend(lists);
+                Ok((log, held, refused))
+            }
             r => bail!("unexpected {r:?}"),
         }
+    }
+
+    /// The nodes `took` (indices of the client's) are what a request of this owner needs:
+    /// `enough` of them by the lists its answers named.
+    fn enough(&self, took: &[usize]) -> bool {
+        let heard = self.heard.lock().expect("unpoisoned");
+        enough(&self.mc.ids, took, self.need, &heard)
     }
 
     /// The batches of the log from `seq` that node `from` holds, up to their run's end and no
@@ -751,8 +799,22 @@ pub fn batches(f: &leader0_wire::proto::Frame) -> Result<Vec<Batch>> {
     Ok(out)
 }
 
+/// Whether the nodes `took` (indices of `ids`, the client's node ids) are what an owner needs:
+/// `need` of them (a majority of the stream's nodes as one node said at the takeover), and a
+/// majority of each list of `lists` (masks of node ids) that the nodes that answered named
+/// (crates/models/src/owned.rs, OwnedCopies rule `joint`: as the copies change, a majority of
+/// the old number and one of the new may share no node, and two owners each acknowledge).
+fn enough(ids: &[u32], took: &[usize], need: usize, lists: &[u32]) -> bool {
+    let mask = (took.iter())
+        .filter_map(|&i| ids.get(i))
+        .fold(0u32, |m, &id| m | 1u32.checked_shl(id).unwrap_or(0));
+    took.len() >= need
+        && (lists.iter()).all(|&l| l == 0 || (mask & l).count_ones() * 2 > l.count_ones())
+}
+
 /// The stream's nodes the client reaches, each asked `c` at once: how many nodes the stream
-/// has, and each one's copy as it answered (None: not one of the stream's, or no answer).
+/// has, and each one's copy as it answered, with the lists it named (None: not one of the
+/// stream's, or no answer).
 #[doc(hidden)] // (an addon's fork: `addon::Addon::fork`)
 pub async fn ask_all<A: Addon>(
     mc: &Mesh<A>,
@@ -762,7 +824,7 @@ pub async fn ask_all<A: Addon>(
     usize,
     Vec<(
         usize,
-        Option<(Vec<(u64, u64)>, u64, Option<Refused>, Option<u64>)>,
+        Option<(Vec<(u64, u64)>, u64, Option<Refused>, Option<u64>, Vec<u32>)>,
     )>,
 )> {
     let ask_nodes = Control::Nodes {
@@ -783,8 +845,9 @@ pub async fn ask_all<A: Addon>(
                 held,
                 refused,
                 ckpt,
+                lists,
                 ..
-            }) => Ok((n, Some((log, held, refused, ckpt)))),
+            }) => Ok((n, Some((log, held, refused, ckpt, lists)))),
             // the request itself refused (a door's, a token's: the gateway serves no owner),
             // said as it is, not as a node that did not answer
             Err(e) if format!("{e:#}").contains("forbidden") => Err(e),

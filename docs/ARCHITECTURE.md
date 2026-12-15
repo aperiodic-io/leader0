@@ -1372,6 +1372,14 @@ the nodes the list adds, and off the nodes it leaves out.
   majority of the stream's nodes by each of those lists, the best as a hand-off's word
   (`Node::pull_copies`; a node the list leaves out answers a peer's look, `Control::Owned`).
   A majority of them unreachable for good keeps it refusing (runbooks/replace-a-node.md).
+- **An owner's majority is of every list its nodes name**: each node's answer to an owner
+  (`ControlResp::Copy`'s `lists`) names the stream's nodes by the list it goes by and by each
+  list since it last settled (`Node::owner_lists`), and an owner's takeover (its promises and
+  its sync) and each append are taken only by a majority of each of them, beside the majority
+  of the count it read at its takeover (`Owner::enough`; OwnedCopies in
+  crates/models/src/owned.rs). The count alone, read from one node, let the copies change
+  under it: raised from three to five, two of five took an append and it was acknowledged. An
+  append a node answers fenced is not acknowledged: the owner steps down.
 - **One list at a time**: `leader0-node place` refuses a new list while more than one
   node has not settled under the one the cluster goes by, as the controller replaces a node
   only while every other has (`--force` gives it anyway, and says what it can lose). Lists

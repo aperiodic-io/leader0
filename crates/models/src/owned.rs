@@ -1619,10 +1619,354 @@ fn run_lists(
     })
 }
 
+// ---------------------------------------------------------------------------
+// OwnedCopies: an owned stream's majority while its number of copies changes
+// ---------------------------------------------------------------------------
+//
+// The operator raises `target_copies`: the stream goes from three of the five nodes to all
+// five. One owner log; owners of epochs 1.. (`OwnedStreams`' rules on: a
+// promise fences, an owner takes the best copy by the epoch of the log it took, then its
+// length). What each node holds: its fence, the log it took (the epoch of each entry), that
+// log's owner epoch, and the lists it went by since it last settled.
+// - `ChangeCopies` (`Node::adopt_list` of a list with other `copies`, at every node at once,
+//   gated as the controller gives lists: every node settled under the one before): the stream
+//   on five nodes. A node the list adds is new to the stream (`gained`).
+// - `Begin(o)` (`Owner::takeover`'s `ask_all`): the owner reads how many nodes the stream has
+//   from one node, and keeps a majority of that number as `need`.
+// - `Promise(o, n)` (`owned::Copy::promise`, by `Node::owned_control`): a node of the stream not
+//   new to it (OwnedLists rule `gained_refuses`) raises its fence to the epoch and hands over
+//   its copy, and the lists it went by since it settled (`ControlResp::Copy`'s `lists`).
+// - `Own(o, S)` (`Owner::takeover`'s `sync`): with the promises it needs, the owner writes the
+//   best copy as its log to the nodes `S` (any of them: the others down or cut off); each node
+//   of the stream not fenced above the epoch takes it (`owned::Copy::accept`). It owns once
+//   the nodes it needs took it, and tries again otherwise.
+// - `Append(o, S)` (`Owner::append`): the owner's next entry, sent with its log to the nodes `S`;
+//   acknowledged if the nodes that took it are what it needs; else its outcome is unknown and
+//   the owner appends nothing more (its client claims again).
+// - `Settle(n)` (`Node::pull_copies`, then the node goes by its list alone): a node new to the
+//   stream takes the best copy of a majority of the stream's nodes by each list since it
+//   settled, as an owner's `Own` at that log's epoch: the fence it takes is that epoch, never a
+//   promise's (a takeover that promised and wrote nothing yet fences it at nothing).
+//
+// Invariant `NoLostAck`: an owner that owns holds, at its number, every entry an older owner
+// acknowledged, and no entry is acknowledged at a number another one was.
+//
+// Its rule, a switch:
+// - `joint`: what an owner needs is a majority of each list any node that answered the request
+//   went by since it last settled (`Owner::quorum`), beside the number read at the takeover.
+//   Off, as built: the number read at the takeover, from any nodes. Raised from three to five,
+//   a takeover at the old number promised by two (`MC_owned_copies_fixed_need`), or a newer
+//   takeover of three of the five, and the old owner acknowledged by the two added nodes: two
+//   quorums that share no node.
+// And the code's step-down, which `step_down` turns off with it for the code as built: a node
+// that answers fenced is a newer owner's, and an append it fenced is not acknowledged
+// (`Owner::append`). Not a rule (`joint` alone keeps `NoLostAck`, and the step-down alone does
+// not: cut off from the nodes that fence it, the old owner hears none of them,
+// `MC_owned_copies_step_down_only`).
+// - `promises_joint`: the takeover's promises are a majority of each list its sync's answers
+//   name too. Off (the first version of `joint`, which counted the sync alone): an owner
+//   promised by two of the three syncs once the copies are five, the nodes settled (the added
+//   ones pull a copy, whose fence is its log's epoch, never a promise's), and an older owner
+//   acknowledged by the third and the two added owns without that entry
+//   (`MC_owned_copies_sync_alone`).
+//
+// Not here: the copies lowered. A node the list leaves out hands its copy and batches off
+// before it gives the stream up (OwnedLists' `Release`, `handoff_copy`), which this model does
+// not take; the code's rule is the same either way (spec/README.md).
+
+const C_NODES: usize = 5;
+const C_LEN: usize = 2;
+const C_OWNERS: usize = 2;
+/// The stream's nodes by each list (bits of nodes): three copies, and five.
+const C_LISTS: [u8; 2] = [0b00111, 0b11111];
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+struct CNode {
+    fence: u8,
+    /// The epoch of the owner that wrote each entry of the log it took, its length, and the
+    /// epoch of that log's owner.
+    log: [u8; C_LEN],
+    len: u8,
+    log_epoch: u8,
+    /// The lists (bits of `C_LISTS`) it went by since it last settled, before the one it goes
+    /// by (`PlacementFile::since`).
+    since: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+struct COwner {
+    /// 0: not started, 1: taking over, 2: owning, 3: stopped (an outcome not known).
+    phase: u8,
+    need: u8,
+    promised: u8,
+    /// The lists the nodes promising it said (bits of `C_LISTS`).
+    lists: u8,
+    /// The best copy it was handed, ranked by (log epoch, length); then its log.
+    log: [u8; C_LEN],
+    len: u8,
+    rank: (u8, u8),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+struct CState {
+    nodes: [CNode; C_NODES],
+    owners: [COwner; C_OWNERS],
+    /// The list the nodes go by (an index of `C_LISTS`).
+    cur: u8,
+    /// The entry acknowledged at each number (its writer's epoch; 0: none), and the epoch of
+    /// the owner that acknowledged it first.
+    acked: [u8; C_LEN],
+    acked_by: [u8; C_LEN],
+    reused: bool,
+}
+
+struct OwnedCopies {
+    joint: bool,
+    /// With `joint`: the takeover's promises too are a majority of each list its sync's
+    /// answers named (off: the sync's acceptances alone are).
+    promises_joint: bool,
+    step_down: bool,
+    len: usize,
+}
+
+impl OwnedCopies {
+    fn holds(s: &CState, n: usize) -> bool {
+        C_LISTS[s.cur as usize] & (1 << n) != 0
+    }
+
+    /// The lists node `n` says it goes by: its own and those since it settled.
+    fn said(s: &CState, n: usize) -> u8 {
+        s.nodes[n].since | 1 << s.cur
+    }
+
+    /// New to the stream since it last settled: not one of its nodes by a list since.
+    fn gained(s: &CState, n: usize) -> bool {
+        Self::holds(s, n)
+            && (0..C_LISTS.len())
+                .any(|l| s.nodes[n].since & (1 << l) != 0 && C_LISTS[l] & (1 << n) == 0)
+    }
+
+    /// The nodes `took` are what an owner needs: `need` of them, and with `joint` a majority
+    /// of each list of `lists`.
+    fn enough(&self, took: u8, need: u8, lists: u8) -> bool {
+        let majority = |of: u8| (took & of).count_ones() * 2 > of.count_ones();
+        took.count_ones() >= need as u32
+            && (!self.joint
+                || (0..C_LISTS.len())
+                    .filter(|l| lists & (1 << l) != 0)
+                    .all(|l| majority(C_LISTS[l])))
+    }
+
+    /// Owner `o` sends `log` (of length `len`) to the nodes of `to`: those of the stream it
+    /// does not fence above the epoch take it. The nodes that took it, the lists the nodes
+    /// that answered said, and whether one answered fenced.
+    fn send(s: &mut CState, o: usize, to: u8, log: [u8; C_LEN], len: u8) -> (u8, u8, bool) {
+        let epoch = o as u8 + 1;
+        let (mut took, mut lists, mut fenced) = (0, 0, false);
+        let held = C_LISTS[s.cur as usize];
+        for n in (0..C_NODES).filter(|&n| to & held & (1 << n) != 0) {
+            lists |= Self::said(s, n);
+            let c = &mut s.nodes[n];
+            if c.fence > epoch {
+                fenced = true;
+                continue;
+            }
+            (c.log, c.len, c.log_epoch, c.fence) = (log, len, epoch, epoch);
+            took |= 1 << n;
+        }
+        (took, lists, fenced)
+    }
+}
+
+impl Model for OwnedCopies {
+    type State = CState;
+
+    fn init(&self) -> Vec<CState> {
+        vec![CState::default()]
+    }
+
+    /// The three nodes of both lists are alike, and so are the two the raise adds: each group
+    /// in order of its nodes' state (and which owners each promised).
+    fn canonicalize(&self, s: CState) -> CState {
+        let mut t = s;
+        let mut to = [0usize; C_NODES];
+        for group in [0..3, 3..C_NODES] {
+            let mut by: Vec<usize> = group.clone().collect();
+            let promised = |n: usize| s.owners.map(|o| o.promised >> n & 1);
+            by.sort_by_key(|&n| (s.nodes[n], promised(n)));
+            for (k, &n) in group.zip(&by) {
+                (t.nodes[k], to[n]) = (s.nodes[n], k);
+            }
+        }
+        for (w, o) in t.owners.iter_mut().zip(&s.owners) {
+            w.promised = (0..C_NODES)
+                .filter(|&n| o.promised >> n & 1 != 0)
+                .fold(0, |m, n| m | 1 << to[n]);
+        }
+        t
+    }
+
+    fn next(&self, s: &CState, out: &mut Vec<CState>) {
+        let settled = s.nodes.iter().all(|c| c.since == 0);
+        if s.cur == 0 && settled {
+            let mut t = *s;
+            for c in &mut t.nodes {
+                c.since |= 1 << s.cur;
+            }
+            t.cur = 1;
+            out.push(t);
+        }
+        for n in (0..C_NODES).filter(|&n| s.nodes[n].since != 0) {
+            if !Self::gained(s, n) {
+                let mut t = *s;
+                t.nodes[n].since = 0;
+                out.push(t);
+                continue;
+            }
+            // the copies of a majority of each list since (this node's own counted)
+            for from in 1u8..1 << C_NODES {
+                let lists = s.nodes[n].since;
+                let majority =
+                    |l: usize| (from & C_LISTS[l]).count_ones() * 2 > C_LISTS[l].count_ones();
+                if !(0..C_LISTS.len())
+                    .filter(|l| lists & (1 << l) != 0)
+                    .all(majority)
+                {
+                    continue;
+                }
+                let best = (0..C_NODES)
+                    .filter(|&m| from & (1 << m) != 0 && s.nodes[m].log_epoch > 0)
+                    .max_by_key(|&m| (s.nodes[m].log_epoch, s.nodes[m].len));
+                let mut t = *s;
+                if let Some(b) = best {
+                    let b = s.nodes[b];
+                    let c = &mut t.nodes[n];
+                    if b.log_epoch >= c.fence {
+                        (c.log, c.len, c.log_epoch, c.fence) =
+                            (b.log, b.len, b.log_epoch, b.log_epoch);
+                    }
+                }
+                t.nodes[n].since = 0;
+                out.push(t);
+            }
+        }
+        for o in 0..C_OWNERS {
+            let epoch = o as u8 + 1;
+            let ow = s.owners[o];
+            match ow.phase {
+                0 => {
+                    let mut t = *s;
+                    let nodes = C_LISTS[s.cur as usize].count_ones() as u8;
+                    (t.owners[o].phase, t.owners[o].need) = (1, nodes / 2 + 1);
+                    out.push(t);
+                }
+                1 => {
+                    for n in 0..C_NODES {
+                        let c = s.nodes[n];
+                        if ow.promised & (1 << n) != 0
+                            || !Self::holds(s, n)
+                            || Self::gained(s, n)
+                            || c.fence >= epoch
+                        {
+                            continue;
+                        }
+                        let mut t = *s;
+                        t.nodes[n].fence = epoch;
+                        let w = &mut t.owners[o];
+                        w.promised |= 1 << n;
+                        w.lists |= Self::said(s, n);
+                        if c.log_epoch > 0 && (c.log_epoch, c.len) > w.rank {
+                            (w.log, w.len, w.rank) = (c.log, c.len, (c.log_epoch, c.len));
+                        }
+                        out.push(t);
+                    }
+                    if !self.enough(ow.promised, ow.need, ow.lists) {
+                        continue;
+                    }
+                    for to in 1u8..1 << C_NODES {
+                        let mut t = *s;
+                        let (took, lists, _) = Self::send(&mut t, o, to, ow.log, ow.len);
+                        // (and the promises a majority of each list the sync's answers said:
+                        // one that changed since the promises names nodes that promised nothing)
+                        let lists = ow.lists | lists;
+                        let promised = match self.promises_joint {
+                            true => self.enough(ow.promised, ow.need, lists),
+                            false => true,
+                        };
+                        if self.enough(took, ow.need, lists) && promised {
+                            t.owners[o].phase = 2;
+                        }
+                        out.push(t);
+                    }
+                }
+                2 if (ow.len as usize) < self.len => {
+                    let mut log = ow.log;
+                    log[ow.len as usize] = epoch;
+                    for to in 1u8..1 << C_NODES {
+                        let mut t = *s;
+                        let (took, lists, fenced) = Self::send(&mut t, o, to, log, ow.len + 1);
+                        let acked = self.enough(took, ow.need, if self.joint { lists } else { 0 })
+                            && !(self.step_down && fenced);
+                        if !acked {
+                            t.owners[o].phase = 3;
+                            out.push(t);
+                            continue;
+                        }
+                        let acks = t.acked.iter_mut().zip(&mut t.acked_by).zip(log);
+                        for ((a, by), e) in acks.take(ow.len as usize + 1) {
+                            match *a {
+                                0 => (*a, *by) = (e, epoch),
+                                x if x != e => t.reused = true,
+                                _ => {}
+                            }
+                        }
+                        (t.owners[o].log, t.owners[o].len) = (log, ow.len + 1);
+                        out.push(t);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn check_inv(&self, s: &CState, _: bool) -> Result<(), &'static str> {
+        if s.reused {
+            return Err("NoLostAck");
+        }
+        for (o, w) in s.owners.iter().enumerate().filter(|w| w.1.phase >= 2) {
+            let epoch = o as u8 + 1;
+            for k in (0..C_LEN).filter(|&k| s.acked[k] != 0 && s.acked_by[k] < epoch) {
+                if w.len as usize <= k || w.log[k] != s.acked[k] {
+                    return Err("NoLostAck");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An owned stream while its copies are raised, at the owner log's length `len`.
+fn run_copies(joint: bool, step_down: bool, len: usize) -> CheckResult {
+    check_safety(&OwnedCopies {
+        joint,
+        promises_joint: true,
+        step_down,
+        len,
+    })
+}
+
 pub fn cases() -> Vec<Case> {
     let case = |name, expect, nightly, run| Case {
         name,
         spec: "OwnedStreams",
+        source_file: file!(),
+        expect,
+        nightly,
+        run,
+    };
+    let copies = |name, expect, nightly, run| Case {
+        name,
+        spec: "OwnedCopies",
         source_file: file!(),
         expect,
         nightly,
@@ -1637,6 +1981,45 @@ pub fn cases() -> Vec<Case> {
         run,
     };
     vec![
+        // the copies raised under an owned stream (OwnedCopies, above)
+        copies("owned/MC_owned_copies", None, false, || {
+            run_copies(true, true, 1)
+        }),
+        copies("owned/MC_owned_copies_large", None, true, || {
+            run_copies(true, true, 2)
+        }),
+        // as built: owner 1 takes over at three copies (needs two) and owns; the copies go to
+        // five, and D and E, new to the stream, take its log; owner 2 reads five (needs three),
+        // is promised by A, B and C and owns; owner 1, cut off from them, appends at D and E
+        // alone and acknowledges it: owner 2's log lacks it
+        copies(
+            "owned/MC_owned_copies_fixed_need",
+            Some("NoLostAck"),
+            false,
+            || run_copies(false, false, 1),
+        ),
+        // the promises not checked against the lists the sync's answers named (above)
+        copies(
+            "owned/MC_owned_copies_sync_alone",
+            Some("NoLostAck"),
+            false,
+            || {
+                check_safety(&OwnedCopies {
+                    joint: true,
+                    promises_joint: false,
+                    step_down: true,
+                    len: 1,
+                })
+            },
+        ),
+        // the step-down alone (a fenced answer stops the owner): cut off from A, B and C, owner
+        // 1 hears no fenced answer, and D and E acknowledge as above
+        copies(
+            "owned/MC_owned_copies_step_down_only",
+            Some("NoLostAck"),
+            false,
+            || run_copies(false, true, 1),
+        ),
         // the list changes under an owned stream (OwnedLists, above)
         lists("owned/MC_owned_lists", None, false, || {
             run_lists(2, true, (true, true), (true, true), ALL_MOVES, Some(0))
