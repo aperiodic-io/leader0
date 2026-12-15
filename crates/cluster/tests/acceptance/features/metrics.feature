@@ -53,3 +53,9 @@ Feature: A node's metrics and its readers' positions do not grow with the number
     When a writer appends 3 batches of 1000 bytes to stream "session-1" with 3 copies
     And repair has run on every node
     Then the repair metrics show peer requests and no discarded frontiers
+
+  @mesh-cost
+  Scenario: A caught-up repair asks for inventory without fetching matching lists
+    Given a 5-node cluster with 1 MiB segments, where only a scenario's repair runs
+    When repair has run on every node
+    Then the next repair asks each peer for inventory without asking for placement
