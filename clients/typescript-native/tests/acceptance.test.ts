@@ -351,6 +351,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     await o.append([{ timeUs: 1n, payload: "a" }]);
     const pref = cl.preferred("ts.own.kill");
     await c.kill(pref);
+    await sleep(200); // (the close seen: an append written in the instant of the kill may have reached it)
     try {
       await assert.rejects(o.append([{ timeUs: 2n, payload: "b" }]), (e: unknown) => e instanceof ReclaimError || (e instanceof RefusedError && e.reason === "fenced"));
       const again = await cl.own("ts.own.kill");
