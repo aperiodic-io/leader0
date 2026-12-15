@@ -294,8 +294,13 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with: { ref: "${{ env.RELEASE_REF }}" }
-      - env: { CARGO_REGISTRY_TOKEN: "${{ secrets.CRATES_IO_TOKEN }}" }
-        run: cargo publish --locked -p leader0-wire -p leader0-client
+      # (only what crates.io has not got: a re-run of a release whose crates published goes on)
+      - env: { CARGO_REGISTRY_TOKEN: "${{ secrets.CRATES_IO_TOKEN }}", V: "${{ needs.check.outputs.version }}" }
+        run: |
+          crates=$(scripts/release.sh crates-to-publish "$V" leader0-wire leader0-client)
+          if [ -z "$crates" ]; then echo "crates.io has every crate at $V"; exit 0; fi
+          args=(); while read -r c; do args+=(-p "$c"); done <<< "$crates"
+          cargo publish --locked "${args[@]}"
 
   # Off unless the repository variable NPM_PUBLISH is `true` (v0.9.0 does not publish to npm)
   npm-publish:
