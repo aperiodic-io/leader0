@@ -1,0 +1,224 @@
+// A producer (Go's Producer, the C client's l0_producer): one writer log of a stream, numbering
+// its events. A flush sends the events buffered as one batch without waiting for its ack: up to
+// 128 batches (8 MiB) wait for theirs at once, and past that a flush waits for the oldest. sync
+// waits for every one, oldest first, each retried with its very bytes on the next node.
+
+import { u64 } from "./bytes.ts";
+import type { Client, Settled, Tries } from "./client.ts";
+import { appendBody, newTries, settle } from "./client.ts";
+import { epochNow } from "./clock.ts";
+import type { Frame } from "./conn.ts";
+import { InvalidArgumentError, type Leader0Error, RefusedError, StillInFlightError } from "./errors.ts";
+import { Codec, type EventIn, K, MAX_EVENTS, encodeBatch } from "./wire.ts";
+import { hasZstd } from "./zstd.ts";
+import { MAX_KEY, dedupKey, xxh3_64 } from "./xxh3.ts";
+import { asBytes, utf8 } from "./bytes.ts";
+
+/** The events per batch before isFull asks for a flush. */
+export const MAX_BATCH_EVENTS = 4096;
+/** The bytes per batch before isFull asks for a flush. */
+export const MAX_PRODUCER_BYTES = 1 << 20;
+/** The batches a producer keeps waiting for their acks, and their bytes (Go's MaxInFlight). */
+export const MAX_IN_FLIGHT = 128;
+export const MAX_IN_FLIGHT_BYTES = 8 * MAX_PRODUCER_BYTES;
+
+export interface ProducerOptions {
+  /** The log's epoch (default: a new one, the clock in ns above every one this process took). */
+  epoch?: bigint | number;
+  /** The sequence its next event takes (default 0). */
+  nextSeq?: bigint | number;
+  /** How its batches' payloads are compressed (default zstd where the runtime has it, else none). */
+  codec?: Codec;
+}
+
+/** A batch flushed and not yet settled: its Append body, its attempts, and its first attempt's answer while it waits. */
+interface Flight {
+  body: Uint8Array;
+  t: Tries;
+  deadline: number;
+  first: Promise<{ f?: Frame; err?: unknown }> | null;
+}
+
+const REFUSED =
+  "leader0: a batch of this log was refused: a batch after it lies past the gap, and no reader reads it; open another producer";
+
+export class Producer {
+  readonly stream: string;
+  readonly writer: string;
+  readonly epoch: bigint;
+  codec: Codec;
+  readonly #c: Client;
+  #next: bigint;
+  #events: { timeUs: bigint; key: Uint8Array; payload: Uint8Array }[] = [];
+  #bytes = 0;
+  readonly #fl: Flight[] = [];
+  #flBytes = 0;
+  #refused = false;
+  #asked = false;
+  #home = 0;
+  #copies = 0;
+  #lock: Promise<unknown> = Promise.resolve();
+
+  /** @internal use Client.producer */
+  constructor(c: Client, stream: string, writer: string, o: ProducerOptions) {
+    for (const [what, n] of [
+      ["stream", stream],
+      ["writer", writer],
+    ]) {
+      const len = utf8(n).length;
+      if (len === 0 || len > 255) throw new InvalidArgumentError(`leader0: a ${what} name must be 1..255 bytes`);
+    }
+    this.#c = c;
+    this.stream = stream;
+    this.writer = writer;
+    this.epoch = o.epoch === undefined ? epochNow() : u64(o.epoch, "epoch");
+    this.#next = o.nextSeq === undefined ? 0n : u64(o.nextSeq, "nextSeq");
+    this.codec = o.codec ?? (hasZstd ? Codec.Zstd : Codec.None);
+  }
+
+  /** The sequence the next event buffered takes. */
+  get nextSeq(): bigint {
+    return this.#next + BigInt(this.#events.length);
+  }
+
+  /** The batches flushed and not yet settled. */
+  get inFlight(): number {
+    return this.#fl.length;
+  }
+
+  /** Buffers an event with its dedup id (empty: never deduplicated), sent as dedupKey says. */
+  send(timeUs: bigint | number, id: Uint8Array | string, payload: Uint8Array | string): void {
+    this.put(timeUs, dedupKey(id), payload);
+  }
+
+  /** Buffers an event of a compacted stream: key is its compaction key, kept as it is. */
+  put(timeUs: bigint | number, key: Uint8Array | string, payload: Uint8Array | string): void {
+    const k = asBytes(key);
+    const p = asBytes(payload);
+    if (k.length > MAX_KEY) throw new InvalidArgumentError("leader0: a key of more than 1024 bytes");
+    if (this.#events.length >= MAX_EVENTS) throw new InvalidArgumentError("leader0: a batch of more than 65536 events: flush");
+    this.#events.push({ timeUs: u64(timeUs, "timeUs"), key: k, payload: p });
+    this.#bytes += k.length + p.length;
+  }
+
+  /** Whether the buffered events make a full batch (4096 events or 1 MiB): flush. */
+  isFull(): boolean {
+    return this.#events.length >= MAX_BATCH_EVENTS || this.#bytes >= MAX_PRODUCER_BYTES;
+  }
+
+  /**
+   * Sends the buffered events as one batch and numbers on past them, without waiting for its
+   * ack; past a full window it first waits for the oldest (its outcome thrown if not stored).
+   */
+  flush(): Promise<void> {
+    return this.#serial(() => this.#flush());
+  }
+
+  /**
+   * Waits for every batch flushed to settle, oldest first. StillInFlightError at the oldest's
+   * deadline: it is kept, the oldest still, and the next flush or sync sends it again; no batch
+   * after it is told acknowledged first. RefusedError (or OutcomeUnknownError, refused after an
+   * attempt that may have stored it): that batch and every one after it in its epoch (they lie
+   * past its gap, never read): open another producer.
+   */
+  sync(): Promise<void> {
+    return this.#serial(async () => {
+      if (this.#refused && this.#fl.length === 0) throw new RefusedError(REFUSED);
+      while (this.#fl.length) await this.#settleOldest();
+    });
+  }
+
+  #serial<T>(fn: () => Promise<T>): Promise<T> {
+    const p = this.#lock.then(fn, fn);
+    this.#lock = p.catch(() => undefined);
+    return p;
+  }
+
+  async #flush(): Promise<void> {
+    if (this.#refused) throw new RefusedError(REFUSED);
+    if (this.#events.length === 0) return;
+    const b = encodeBatch(this.stream, this.writer, this.epoch, this.#next, this.#events as EventIn[], this.codec);
+    await this.#homeOf();
+    // (room in the window: the oldest settled first, as many as it takes)
+    while (this.#fl.length && (this.#fl.length === MAX_IN_FLIGHT || this.#flBytes + b.length + 1 > MAX_IN_FLIGHT_BYTES)) {
+      await this.#settleOldest();
+    }
+    const f: Flight = { body: appendBody(this.#copies, b), t: newTries(), deadline: Date.now() + this.#c.appendDeadlineMs, first: null };
+    // (behind a batch waiting for a send, none goes ahead of it)
+    const behind = this.#fl.some((x) => x.first === null);
+    this.#fl.push(f);
+    this.#flBytes += f.body.length;
+    this.#next += BigInt(this.#events.length);
+    this.#events = [];
+    this.#bytes = 0;
+    if (!behind) {
+      f.first = this.#c.call(this.#home, K.Append, f.body).then(
+        (fr) => ({ f: fr }),
+        (err: unknown) => ({ err }),
+      );
+    }
+  }
+
+  /**
+   * Once: the stream's nodes, and as many copies as they say, two at most. Without a dedup window
+   * a writer's log goes to a node of its own among them (xxh3 of stream NUL writer); with one,
+   * every writer's to the first, whose index meets each copy of an event (`Producer.Flush`).
+   */
+  async #homeOf(): Promise<void> {
+    if (this.#asked) return;
+    const c = this.#c;
+    this.#home = c.preferred(this.stream);
+    this.#copies = Math.min(c.size, 2);
+    const r = await c.readers(this.stream, this.#home);
+    if (!r.answered) return; // (asked again by the next flush)
+    const s = utf8(this.stream);
+    const w = utf8(this.writer);
+    const key = new Uint8Array(s.length + 1 + w.length);
+    key.set(s);
+    key.set(w, s.length + 1);
+    this.#home = r.dedup || r.its.length < 2 ? r.its[0] : r.its[Number(xxh3_64(key) % BigInt(r.its.length))];
+    this.#copies = Math.min(r.total, 2);
+    this.#asked = true;
+  }
+
+  /**
+   * Settles the oldest batch (`appendQueued`): its first attempt's answer, else its attempts alone
+   * from the next node, the same bytes, till its deadline.
+   */
+  async #settleOldest(): Promise<void> {
+    const f = this.#fl[0];
+    if (f.first) {
+      const a = await f.first;
+      f.first = null;
+      f.t.attempt++;
+      const out = settle(f.t, a.f, a.err);
+      if (out !== undefined) return this.#settled(out);
+    }
+    if (Date.now() >= f.deadline) {
+      // (never answered: unknown at its deadline, sent again by the next sync)
+      f.deadline = Date.now() + this.#c.appendDeadlineMs;
+      throw new StillInFlightError(`leader0: append outcome unknown so far, sent again: ${f.t.last?.message}`, f.t.unknown, { cause: f.t.last });
+    }
+    const out = await this.#c.appendFrom(this.#home + 1, f.body, f.t, f.deadline);
+    if (f.t.expired) {
+      f.t.expired = false;
+      f.deadline = Date.now() + this.#c.appendDeadlineMs; // (its next try's)
+      throw new StillInFlightError(`leader0: append outcome unknown so far, sent again: ${out?.message}`, f.t.unknown, { cause: out });
+    }
+    return this.#settled(out);
+  }
+
+  #settled(out: Settled): void {
+    if (out === null || out === undefined) {
+      const f = this.#fl.shift()!;
+      this.#flBytes -= f.body.length;
+      return;
+    }
+    // every batch the window holds told refused: past a refused batch of its epoch, stored or
+    // not, none is read (Go's gate)
+    this.#fl.length = 0;
+    this.#flBytes = 0;
+    this.#refused = true;
+    throw out as Leader0Error;
+  }
+}
