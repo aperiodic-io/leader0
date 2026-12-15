@@ -777,3 +777,127 @@ describe("the error taxonomy (clients/ARCHITECTURE.md)", () => {
     assert.equal(ns.name, "NotSentError");
   });
 });
+
+describe("edges (what mutation testing found the suites let live)", () => {
+  test("a frame split byte by byte across reads, and two frames in one read, each read whole", async () => {
+    const big = new Uint8Array(70000).fill(9);
+    const [n] = await cluster(1, (r) => {
+      if (r.json?.op === "floor") {
+        // (two answers in one write: one to a request given up on, then this one)
+        const a = new TextEncoder().encode('{"op":"deleted","epoch":4}');
+        const f1 = new Uint8Array(13 + 2);
+        new DataView(f1.buffer).setUint32(0, 9 + 2, true);
+        f1[4] = K.ControlResp;
+        new DataView(f1.buffer).setBigUint64(5, 999n, true);
+        const f2 = new Uint8Array(13 + a.length);
+        new DataView(f2.buffer).setUint32(0, 9 + a.length, true);
+        f2[4] = K.ControlResp;
+        new DataView(f2.buffer).setBigUint64(5, BigInt(r.id), true);
+        f2.set(a, 13);
+        const both = new Uint8Array(f1.length + f2.length);
+        both.set(f1);
+        both.set(f2, f1.length);
+        r.sock.write(both);
+        return;
+      }
+      // a frame of 70 KB, a byte a write for its header and first bytes, then the rest
+      const b = encodeBatch("s", "w", 1n, 0n, [{ timeUs: 1n, payload: big }]);
+      const ans = batches(b);
+      const f = new Uint8Array(13 + ans.length);
+      new DataView(f.buffer).setUint32(0, 9 + ans.length, true);
+      f[4] = K.Batches;
+      new DataView(f.buffer).setBigUint64(5, BigInt(r.id), true);
+      f.set(ans, 13);
+      let at = 0;
+      const step = (): void => {
+        if (at >= f.length || r.sock.destroyed) return;
+        const k = at < 40 ? 1 : 1 << 14;
+        r.sock.write(f.subarray(at, at + k));
+        at += k;
+        setImmediate(step);
+      };
+      if (r.json?.op === "read_cursor") step();
+      else if (r.json?.op === "nodes") return json({ op: "nodes", nodes: [] });
+    });
+    const c = client([n], { rpcTimeoutMs: 3000 });
+    assert.equal(await c.deletedBelow("s"), 4n);
+    const got = await c.consumerAt("s").poll(1 << 20);
+    assert.equal(got[0].payload.length, 70000);
+    assert.ok(got[0].payload.every((x) => x === 9));
+  });
+
+  test("a producer refuses a bad name, a key over 1024 bytes and a 65537th event; full by bytes too", async () => {
+    const c = client(await cluster(1));
+    assert.throws(() => c.producer("", "w"), /stream name/);
+    assert.throws(() => c.producer("s", "w".repeat(256)), /writer name/);
+    assert.equal(c.producer("s".repeat(255), "w".repeat(255)).stream.length, 255);
+    const p = c.producer("s", "w", { codec: Codec.None });
+    assert.throws(() => p.put(1n, new Uint8Array(1025), ""), /key/);
+    p.put(1n, new Uint8Array(1024), "");
+    assert.equal(p.nextSeq, 1n);
+    assert.equal(p.isFull(), false);
+    p.send(1n, "", new Uint8Array((1 << 20) - 1025));
+    assert.equal(p.isFull(), false);
+    p.send(1n, "", new Uint8Array(1));
+    assert.equal(p.isFull(), true);
+    const q = c.producer("s", "w");
+    for (let i = 0; i < 65536; i++) q.send(1n, "", "");
+    assert.throws(() => q.send(1n, "", ""), /65536/);
+    assert.equal(q.nextSeq, 65536n);
+    assert.equal(q.codec, Codec.Zstd);
+  });
+
+  test("a producer's copies and home are the stream's: two copies of three nodes, its own home without a dedup window", async () => {
+    const ns = await cluster(3);
+    const c = client(ns);
+    for (const n of ns) {
+      n.handler = (r) =>
+        r.kind === K.Control ? json({ op: "nodes", nodes: ns.map((m, i) => ({ id: i, domain: "", addr: m === n ? "" : m.addr })) }) : { kind: K.Ack, body: ack(0) };
+    }
+    // (writers whose xxh3(stream NUL writer) picks each node: each writer's batches all on its home)
+    const homes = new Set<number>();
+    for (let k = 0; k < 12; k++) {
+      const p = c.producer("s", `w${k}`, { codec: Codec.None });
+      for (let b = 0; b < 2; b++) {
+        p.send(1n, "", "x");
+        await p.flush();
+      }
+      await p.sync();
+      const at = ns.map((n) => n.of(K.Append).filter((r) => batchOf(r).writer === `w${k}`));
+      const home = at.findIndex((a) => a.length > 0);
+      assert.equal(at[home].length, 2, `w${k}: both batches on one node`);
+      assert.equal(at[home][0].body[0], 2);
+      homes.add(home);
+    }
+    assert.ok(homes.size > 1, "every writer on one node: no spread");
+    // a stream of one node: one copy asked
+    const two = await cluster(2, (r) => (r.kind === K.Control ? json({ op: "nodes", nodes: [{ id: 0, domain: "", addr: "" }] }) : { kind: K.Ack, body: ack(0) }));
+    const p = client(two).producer("t", "w", { codec: Codec.None });
+    p.send(1n, "", "x");
+    await p.flush();
+    await p.sync();
+    assert.equal(two.flatMap((n) => n.of(K.Append))[0].body[0], 1); // (the client's default would be 2)
+  });
+
+  test("a consumer refuses a bad name and a cursor over 4096 logs, and reads on past a batch that holds nothing for it", async () => {
+    let calls = 0;
+    const b0 = encodeBatch("s", "w", 1n, 0n, [ev("old")]);
+    const b1 = encodeBatch("s", "w", 1n, 1n, [ev("new")]);
+    const ns = await cluster(1, (r) => {
+      if (r.json?.op === "nodes") return json({ op: "nodes", nodes: [] });
+      calls++;
+      const cur = r.json?.cursor as [string, number, number][];
+      // (first a batch the cursor is past, then the next)
+      return { kind: K.Batches, body: cur.length === 0 || cur[0][2] === 0 ? batches(b0) : cur[0][2] === 1 ? batches(b1) : batches() };
+    });
+    const c = client(ns);
+    assert.throws(() => c.consumerAt(""), /stream name/);
+    const r = c.consumerAt("s", new Cursor().set("w", 1n, 1n));
+    const got = await r.poll();
+    assert.deepEqual(got.map((e) => dec.decode(e.payload)), ["new"]);
+    assert.equal(calls, 1);
+    const wide = new Cursor();
+    for (let i = 0; i < 4097; i++) wide.set(`w${i}`, 1n, 0n);
+    await assert.rejects(c.consumerAt("s", wide).poll(), /4097 writer logs/);
+  });
+});

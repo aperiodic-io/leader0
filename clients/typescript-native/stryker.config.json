@@ -9,6 +9,7 @@
     "testFiles": [
       "tests/fixtures.test.ts",
       "tests/props.test.ts",
+      "tests/props_edges.test.ts",
       "tests/model.test.ts",
       "tests/fuzz.test.ts",
       "tests/client.test.ts"

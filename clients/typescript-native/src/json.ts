@@ -31,7 +31,6 @@ class Parser {
   }
 
   value(depth: number): JsonValue {
-    if (depth > MAX_DEPTH) this.fail("too deep");
     this.ws();
     const c = this.s[this.i];
     switch (c) {
@@ -60,7 +59,13 @@ class Parser {
     return this.fail("a bad literal");
   }
 
+  /** a container at `depth` (0: the outermost): at most MAX_DEPTH of them nested */
+  deeper(depth: number): void {
+    if (depth >= MAX_DEPTH) this.fail("too deep");
+  }
+
   object(depth: number): JsonObject {
+    this.deeper(depth);
     const o: JsonObject = Object.create(null) as JsonObject;
     this.i++;
     this.ws();
@@ -83,6 +88,7 @@ class Parser {
   }
 
   array(depth: number): JsonValue[] {
+    this.deeper(depth);
     const a: JsonValue[] = [];
     this.i++;
     this.ws();
