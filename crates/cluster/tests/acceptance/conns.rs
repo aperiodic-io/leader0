@@ -4,7 +4,7 @@
 use super::*;
 
 /// Node `i` restarted with `field` set to `value` in its config.
-async fn reconfigured(w: &mut Mesh, i: usize, field: &str, value: u64) {
+pub async fn reconfigured(w: &mut Mesh, i: usize, field: &str, value: u64) {
     w.kill(i);
     let (p, mut v) = node_config(w, i);
     v[field] = value.into();
@@ -14,12 +14,12 @@ async fn reconfigured(w: &mut Mesh, i: usize, field: &str, value: u64) {
 }
 
 #[given(regex = r"^node (\d+)'s config gives a client (\d+) ms to take an answer$")]
-async fn write_timeout(w: &mut Mesh, i: usize, ms: u64) {
+pub async fn write_timeout(w: &mut Mesh, i: usize, ms: u64) {
     reconfigured(w, i, "write_timeout_ms", ms).await;
 }
 
 #[given(regex = r"^node (\d+)'s config serves at most (\d+) connections$")]
-async fn max_conns(w: &mut Mesh, i: usize, n: u64) {
+pub async fn max_conns(w: &mut Mesh, i: usize, n: u64) {
     reconfigured(w, i, "max_conns", n).await;
 }
 
@@ -27,7 +27,7 @@ async fn max_conns(w: &mut Mesh, i: usize, n: u64) {
 /// meanwhile (a read is progress, which keeps it), what was sent before its connection ended
 /// is read out, and then its end.
 #[then(regex = r"^(\d+) seconds later node \d+ has dropped that client$")]
-async fn dropped_client(w: &mut Mesh, secs: u64) {
+pub async fn dropped_client(w: &mut Mesh, secs: u64) {
     use std::io::Read;
     let mut s = w.idle.pop().expect("a client held unread");
     tokio::time::sleep(Duration::from_secs(secs)).await;
@@ -48,7 +48,7 @@ async fn dropped_client(w: &mut Mesh, secs: u64) {
 }
 
 /// A connection to node `i` and its hello: whether the node acknowledged it, and the socket.
-async fn connect(w: &Mesh, i: usize) -> (bool, std::net::TcpStream) {
+pub async fn connect(w: &Mesh, i: usize) -> (bool, std::net::TcpStream) {
     use tokio::io::AsyncWriteExt;
     let (at, token) = drain::addr_of(w, i);
     let mut s = tokio::net::TcpStream::connect(&at).await.unwrap();
@@ -71,7 +71,7 @@ async fn connect(w: &Mesh, i: usize) -> (bool, std::net::TcpStream) {
 /// Clients connect, each held open, until the node closes one at once: as many as its cap
 /// lets in beside the connections it serves already (the scenario's own client's).
 #[when(regex = r"^clients connect to node (\d+) until one is refused, at most (\d+) served$")]
-async fn connect_until_refused(w: &mut Mesh, i: usize, cap: usize) {
+pub async fn connect_until_refused(w: &mut Mesh, i: usize, cap: usize) {
     for _ in 0..=cap {
         let (served, s) = connect(w, i).await;
         if !served {
@@ -84,17 +84,17 @@ async fn connect_until_refused(w: &mut Mesh, i: usize, cap: usize) {
 }
 
 #[then(regex = r"^a scrape of node (\d+)'s metrics is answered$")]
-async fn scraped(w: &mut Mesh, i: usize) {
+pub async fn scraped(w: &mut Mesh, i: usize) {
     assert!(scrape(w, i).await.contains("leader0_build_info"));
 }
 
 #[when(regex = r"^one of those clients leaves$")]
-async fn one_leaves(w: &mut Mesh) {
+pub async fn one_leaves(w: &mut Mesh) {
     drop(w.idle.pop().expect("a client"));
 }
 
 #[then(regex = r"^a new client is served by node (\d+)$")]
-async fn new_client_served(w: &mut Mesh, i: usize) {
+pub async fn new_client_served(w: &mut Mesh, i: usize) {
     // (the node sees the one that left close when its read of it ends)
     let deadline = Instant::now() + Duration::from_secs(10);
     while !connect(w, i).await.0 {

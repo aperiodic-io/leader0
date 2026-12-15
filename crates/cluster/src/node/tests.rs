@@ -1301,7 +1301,7 @@ mod model_limiter {
     }
 
     /// Why: the rate of a key is counted on one node of the cluster, whichever node an append
-    /// reaches (crates/models/src/rate.rs, `forward`): a node that is not first in the key's
+    /// reaches (crates/models-private/src/rate.rs, `forward`): a node that is not first in the key's
     /// order passes the append to it, and a node asked that way counts it and passes it on
     /// to none. Three nodes, a call at each: only the first holds a counter. (Mutants of
     /// `admit_rate`: no forwarding, forwarding by the wrong comparison, and to the wrong peer.)
@@ -1375,7 +1375,7 @@ mod model_limiter {
     }
 
     /// Why: every node and gateway must pick the same node to count a rate, whatever order
-    /// its list is in, or the rate is counted twice (crates/models/src/rate.rs,
+    /// its list is in, or the rate is counted twice (crates/models-private/src/rate.rs,
     /// `shared_order`); and a key must pick its node by its digest, or every rate of the
     /// cluster is counted on the lowest node (a mutant of `rate_order`: `if !ids.is_empty()`
     /// without its `!`, which never turned a list, and divided by zero for none).
@@ -4027,8 +4027,10 @@ mod model_archive {
         assert!(!node.is_deleted("acme") && !node.knows("acme") && !node.has_copy());
         assert!(node.parts().is_none());
         let archive = node.archive.as_ref().unwrap();
-        assert!(NoTenants::deleted_in(archive).await.unwrap().is_empty());
-        let homes = NoTenants::homes(archive, Some("acme"), true).await.unwrap();
+        assert!(<NoTenants>::deleted_in(archive).await.unwrap().is_empty());
+        let homes = <NoTenants>::homes(archive, Some("acme"), true)
+            .await
+            .unwrap();
         assert!(homes.named.is_empty() && homes.deleted.is_empty());
     }
     /// Why: a `moved` mark is a tenant's, and only a tenant's id names one. Any other

@@ -482,7 +482,7 @@ impl<T: Tenancy> Machine<T> {
     }
 
     /// The plane stops at what this build cannot serve (`why`), and so does this node's part
-    /// in the log: a stopped plane is a crashed node to its peers (crates/models/src/brands.rs,
+    /// in the log: a stopped plane is a crashed node to its peers (crates/models-private/src/brands.rs,
     /// `stop`; crates/models/src/editions.rs, `halt` and `refuse`).
     fn stop(&self, why: String) -> io::Error {
         // (and the node serves no tenant from the copy it last confirmed: it waits as one
@@ -594,7 +594,7 @@ impl<T: Tenancy> RaftStateMachine<Types> for Machine<T> {
             };
             // (a build without a class setting, the design notes §4.3: it applies every entry as every build
             // does, so no plane differs by build, and stops at a class it cannot serve; a
-            // stopped plane is a crashed node to its peers: crates/models/src/brands.rs, the
+            // stopped plane is a crashed node to its peers: crates/models-private/src/brands.rs, the
             // rules `same` and `stop`)
             if let Some(why) = halt.or_else(|| applied.state.unserved()) {
                 return Err(self.stop(why));

@@ -448,7 +448,12 @@ fn set_purge_delay() {
 
 /// Core's binary (`leader0-node`): the cluster's commands, for a node of no tenant.
 pub fn core() -> Result<()> {
-    main::<NoTenants, NoCommands>(async |x| match x {})
+    core_as::<leader0_node::addon::NoAddon>()
+}
+
+/// `core` of a build whose node has addon `X` (the binary of a build with one).
+pub fn core_as<X: leader0_node::addon::Addon>() -> Result<()> {
+    main::<NoTenants<X>, NoCommands>(async |x| match x {})
 }
 
 /// The binary of an edition `T` with its own commands `X`, which `edition` runs.
@@ -600,8 +605,12 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             let cfg = load_node_config(&config, member_from_hostname)?;
             leader0_node::backup::holds_a_log(&cfg.data_dir)?;
             let enterprise = cfg!(feature = "enterprise");
-            let node =
-                crate::node::LocalNode::open_with(cfg, Default::default(), enterprise).await?;
+            let node = crate::node::LocalNode::<T::Addon>::open_with_as(
+                cfg,
+                Default::default(),
+                enterprise,
+            )
+            .await?;
             if let Some(why) = crate::node::short_export(&node)?.filter(|_| !partial) {
                 anyhow::bail!("refused: {why} (or --partial)");
             }

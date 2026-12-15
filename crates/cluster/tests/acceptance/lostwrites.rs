@@ -12,10 +12,8 @@ use std::process::Command;
 pub fn shim() -> PathBuf {
     static SO: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     SO.get_or_init(|| {
-        // (`cargo test` makes the directory; a suite binary run on its own, as CI's shards do, does not)
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
-        std::fs::create_dir_all(dir).unwrap();
-        let so = dir.join("lostwrites.so");
+        // (one a run: a library's build has no CARGO_TARGET_TMPDIR)
+        let so = std::env::temp_dir().join(format!("lostwrites-{}.so", std::process::id()));
         let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/acceptance/lostwrites.c");
         let out = Command::new("cc")
             .args(["-shared", "-fPIC", "-O1", "-Wall", "-Werror", "-o"])
@@ -45,7 +43,7 @@ pub fn preload(cmd: &mut Command, dir: &Path) {
         .env("LEADER0_LOST_WRITES_DIR", dir);
 }
 
-enum Op {
+pub enum Op {
     /// (inode, offset, what was there, the file's size before)
     Write(u64, u64, Vec<u8>, u64),
     Create(u64, PathBuf),
@@ -146,7 +144,7 @@ pub fn cut(dir: &Path, lose: Lose) -> (usize, usize) {
 /// What a journal says: each record with where it starts in it, and how far each file's and
 /// each directory's last sync reached.
 #[allow(clippy::type_complexity)]
-fn parse(
+pub fn parse(
     data: &[u8],
 ) -> (
     Vec<(usize, Op)>,
@@ -190,7 +188,7 @@ fn parse(
 }
 
 /// The writes no sync covered.
-fn unsynced_writes<'a>(
+pub fn unsynced_writes<'a>(
     ops: &'a [(usize, Op)],
     synced: &'a HashMap<u64, usize>,
 ) -> impl Iterator<Item = &'a Op> {
@@ -220,7 +218,7 @@ pub fn unsynced(dir: &Path) -> bool {
     })
 }
 
-fn walk(dir: &Path, paths: &mut HashMap<u64, PathBuf>) {
+pub fn walk(dir: &Path, paths: &mut HashMap<u64, PathBuf>) {
     for e in std::fs::read_dir(dir).unwrap() {
         let e = e.unwrap();
         let m = e.metadata().unwrap();

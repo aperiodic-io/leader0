@@ -247,6 +247,21 @@ async fn a_node_fenced_while_its_drop_waits_on_the_wal_drops_no_segment() {
     assert_eq!(node.status().segments, before);
 }
 
+/// Why: an extents event is answered as batches, by `serve_control`; `control` answers
+/// what fits a `ControlResp`, and one sent there is a caller's bug, never an answer
+/// taken for another.
+#[tokio::test]
+#[should_panic(expected = "unreachable")]
+async fn an_event_read_is_never_answered_as_a_control_response() {
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(config(&d, &[])).await.unwrap();
+    let read = Control::ReadEvent {
+        log: log("s"),
+        seq: 0,
+    };
+    let _ = node.control(read, Ident::Client).await;
+}
+
 /// Why: in a build without the class no such class reaches retention (`open_with` and the
 /// control plane refuse one); were one to, its stream is kept whole, never trimmed as a plain
 /// stream's mid-arena.
@@ -260,7 +275,7 @@ async fn a_node_trims_nothing_of_a_class_this_build_has_not() {
         extents: true,
         ..Default::default()
     };
-    assert_eq!(trim(&node.store, "s", &class, u64::MAX / 2), 0);
+    assert_eq!(trim::<NoAddon>(&node.store, "s", &class, u64::MAX / 2), 0);
 }
 
 /// Why: a build without a class setting (the design notes §4.3) cannot keep a class that
@@ -276,11 +291,12 @@ async fn a_class_this_build_has_not_is_refused_before_the_data_is_touched() {
         ..Default::default()
     };
     let opened = Node::open(config(&d, &[("acme/*", class)])).await;
-    {
-        let e = opened.err().unwrap().to_string();
-        assert!(e.contains("\"acme/*\"") && e.contains("extents"), "{e}");
-        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
-    }
+    let e = opened.err().unwrap().to_string();
+    assert!(
+        e.contains("\"acme/*\"") && e.contains("not in this build"),
+        "{e}"
+    );
+    assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
 }
 
 pub(super) fn config(dir: &tempfile::TempDir, streams: &[(&str, StreamConfig)]) -> NodeConfig {

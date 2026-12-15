@@ -6,10 +6,10 @@ use super::*;
 /// The reader of a scenario's churning writer, what was sent and read, and the polls refused.
 #[derive(Default)]
 pub struct Churn {
-    reader: Option<leader0_client::Consumer>,
-    sent: Vec<String>,
-    read: Vec<String>,
-    refused: Vec<String>,
+    pub reader: Option<leader0_client::Consumer>,
+    pub sent: Vec<String>,
+    pub read: Vec<String>,
+    pub refused: Vec<String>,
 }
 
 impl std::fmt::Debug for Churn {
@@ -25,7 +25,7 @@ impl std::fmt::Debug for Churn {
 
 impl Churn {
     /// Polls until caught up; a refused poll is noted, and polled again.
-    async fn drain(&mut self) {
+    pub async fn drain(&mut self) {
         let c = self.reader.as_mut().unwrap();
         for _ in 0..100_000 {
             match c.poll(1 << 20).await {
@@ -40,12 +40,12 @@ impl Churn {
     }
 }
 
-fn text(b: &[u8]) -> String {
+pub fn text(b: &[u8]) -> String {
     String::from_utf8(b.to_vec()).unwrap()
 }
 
 /// Sends one event as a new start of `writer`: a producer of its own, a new writer log.
-async fn start_once(w: &Mesh, stream: &str, writer: &str, id: &str) {
+pub async fn start_once(w: &Mesh, stream: &str, writer: &str, id: &str) {
     let mut p = sdk(w).producer(stream, writer);
     p.send(0, b"", id.as_bytes());
     p.sync().await.unwrap();
@@ -55,7 +55,7 @@ impl Churn {
     /// `start_once`, the reader reading along every second while it waits: a send held up
     /// for longer than the stream keeps its events (a loaded runner after a node's restart:
     /// 21 events sent before one such wait went with retention, unread) is no reader stalled.
-    async fn start_reading(&mut self, w: &Mesh, stream: &str, writer: &str) {
+    pub async fn start_reading(&mut self, w: &Mesh, stream: &str, writer: &str) {
         let id = format!("start-{}", self.sent.len());
         {
             let send = start_once(w, stream, writer, &id);
@@ -74,7 +74,7 @@ impl Churn {
 #[when(
     regex = r#"^writer "([\w-]+)" of stream "([\w/-]+)" starts (\d+) times, an event each start, while a reader of group "(\w+)" reads along$"#
 )]
-async fn churn(w: &mut Mesh, writer: String, stream: String, n: usize, group: String) {
+pub async fn churn(w: &mut Mesh, writer: String, stream: String, n: usize, group: String) {
     let mut ch = std::mem::take(&mut w.churn);
     if ch.reader.is_none() {
         let c = sdk(w);
@@ -94,7 +94,7 @@ async fn churn(w: &mut Mesh, writer: String, stream: String, n: usize, group: St
 #[when(
     regex = r#"^(\d+) writers "([\w-]+)-N" of stream "([\w/-]+)" send an event each, a new name each, while a reader of group "(\w+)" reads along$"#
 )]
-async fn churn_writers(w: &mut Mesh, n: usize, prefix: String, stream: String, group: String) {
+pub async fn churn_writers(w: &mut Mesh, n: usize, prefix: String, stream: String, group: String) {
     let mut ch = std::mem::take(&mut w.churn);
     if ch.reader.is_none() {
         let c = sdk(w);
@@ -113,7 +113,7 @@ async fn churn_writers(w: &mut Mesh, n: usize, prefix: String, stream: String, g
 }
 
 /// The writers of `prefix` in `from..=to` the reader's position still names.
-fn named(ch: &Churn, prefix: &str, from: usize, to: usize) -> usize {
+pub fn named(ch: &Churn, prefix: &str, from: usize, to: usize) -> usize {
     let c = ch.reader.as_ref().unwrap().cursor();
     let n = |w: &str| {
         w.strip_prefix(prefix)?
@@ -129,7 +129,13 @@ fn named(ch: &Churn, prefix: &str, from: usize, to: usize) -> usize {
 #[when(
     regex = r#"^writers "([\w-]+)-N" of stream "([\w/-]+)" go on sending, a new name each, until the reader's position names none of them for N from (\d+) to (\d+)$"#
 )]
-async fn churn_until_unnamed(w: &mut Mesh, prefix: String, stream: String, from: usize, to: usize) {
+pub async fn churn_until_unnamed(
+    w: &mut Mesh,
+    prefix: String,
+    stream: String,
+    from: usize,
+    to: usize,
+) {
     // (a fold comes as the position grows; retention takes those writers' logs in its time)
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut ch = std::mem::take(&mut w.churn);
@@ -144,7 +150,7 @@ async fn churn_until_unnamed(w: &mut Mesh, prefix: String, stream: String, from:
 }
 
 #[then(regex = r"^no poll of the reader was refused, and it read each start's event once$")]
-async fn churn_read(w: &mut Mesh) {
+pub async fn churn_read(w: &mut Mesh) {
     let ch = &mut w.churn;
     assert_eq!(ch.refused, Vec::<String>::new());
     let (mut read, mut sent) = (ch.read.clone(), ch.sent.clone());
@@ -154,7 +160,7 @@ async fn churn_read(w: &mut Mesh) {
 }
 
 #[when(regex = r"^the reader commits$")]
-async fn churn_commit(w: &mut Mesh) {
+pub async fn churn_commit(w: &mut Mesh) {
     let c = w.churn.reader.as_ref().unwrap();
     let mut r = c.commit().await;
     for _ in 0..50 {
@@ -170,7 +176,7 @@ async fn churn_commit(w: &mut Mesh) {
 #[then(
     regex = r#"^an event writer "([\w-]+)" of stream "([\w/-]+)" sends as a new start is read by the reader, and by a reader of group "(\w+)" resumed from its commit$"#
 )]
-async fn churn_after(w: &mut Mesh, writer: String, stream: String, group: String) {
+pub async fn churn_after(w: &mut Mesh, writer: String, stream: String, group: String) {
     start_once(w, &stream, &writer, "after").await;
     w.churn.read.clear();
     w.churn.drain().await;
@@ -190,7 +196,7 @@ async fn churn_after(w: &mut Mesh, writer: String, stream: String, group: String
 #[then(
     regex = r#"^a reader of stream "([\w/-]+)" from where it ended before the fold, past what a node takes, reads nothing while node (\d+) is killed, and reads an event writer "([\w-]+)" sent meanwhile once the node is started$"#
 )]
-async fn churn_kept(w: &mut Mesh, stream: String, i: usize, writer: String) {
+pub async fn churn_kept(w: &mut Mesh, stream: String, i: usize, writer: String) {
     // (every log at its end, as a reader that kept its position before this release does)
     let kept = sdk(w).end(&stream).await.unwrap();
     assert!(kept.len() > MAX_CURSOR_LOGS, "{} logs", kept.len());

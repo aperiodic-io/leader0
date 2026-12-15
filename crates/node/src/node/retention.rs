@@ -1,8 +1,9 @@
 //! Retention: stream classes, trims, vacated segments, checkpoints and the copy-forward of kept batches.
 
 use super::*;
+use crate::addon::Addon;
 
-impl LocalNode {
+impl<A: Addon> LocalNode<A> {
     /// What the stream is kept by: its own entry or its class in the config, else its
     /// tenant's class in the control plane (`control::Class`, under the key `<tenant>/*`).
     pub fn class(&self, stream: &str) -> Option<(String, StreamConfig)> {
@@ -442,7 +443,8 @@ impl LocalNode {
         credit as u64
     }
 
-    pub(super) fn copy_limit(&self) -> u64 {
+    #[doc(hidden)] // (an addon's tests)
+    pub fn copy_limit(&self) -> u64 {
         copy_limit_for(&self.cfg)
     }
 
@@ -456,15 +458,8 @@ impl LocalNode {
     /// per-class byte quota would keep them from reaching it: the design notes).
     /// A stream of arenas is cut only where an arena starts (`trim_arenas`), so it may stay
     /// over: then the others are cut, and what is left is copied all the same.
-    pub(super) fn fit(
-        &self,
-        keep: &mut HashMap<String, Vec<Kept>>,
-        budget: u64,
-        bases: &[u64],
-        min: u64,
-    ) {
-        // (an arena class's: `cut_arenas`)
-        let _ = (bases, min);
+    #[doc(hidden)] // (an addon's tests)
+    pub fn fit(&self, keep: &mut HashMap<String, Vec<Kept>>, budget: u64, bases: &[u64], min: u64) {
         let limit = self.copy_limit();
         let mut cost: u64 = keep.values().flatten().map(|k| k.cost).sum();
         // (arena streams that cannot be cut short of an arena's start this pass)
@@ -489,7 +484,22 @@ impl LocalNode {
                 break;
             }
             let (_, stream) = most.swap_remove(0);
-            let arenas = None;
+            // (a flagged class's: the addon's cut, `addon::Addon::cut`)
+            let flagged = A::ON && self.class(&stream).is_some_and(|(_, c)| c.extents);
+            let arenas = flagged.then(|| {
+                let (stream, cost) = (&stream, &mut cost);
+                let c = crate::addon::Cut {
+                    keep,
+                    stream,
+                    cost,
+                    limit,
+                    budget,
+                    next,
+                    bases,
+                    min,
+                };
+                A::cut(self, c)
+            });
             let cut = if let Some(cut) = arenas {
                 if cut == 0 {
                     whole.insert(stream);

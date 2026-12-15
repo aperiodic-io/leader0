@@ -27,7 +27,7 @@ Every feature a client or an operator can observe has an acceptance scenario, in
 request: a request or an answer on the wire, a config field, what a node does across a crash, a
 restart or a peer's absence, what an operator reads in `/metrics` or the node's log. The scenarios
 are `crates/cluster/tests/acceptance/features/*.feature`, run against real `leader0-node` processes
-(`cargo test -p leader0-cluster --test acceptance`); their steps are in `tests/acceptance/main.rs`.
+(`cargo test -p leader0-cluster --test acceptance`); their steps are in `tests/acceptance/lib.rs`.
 
 1. **Write the scenario with the feature's first test**, in the words of whoever uses it (what
    they configure, do and see), and watch it fail before the feature exists.

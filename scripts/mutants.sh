@@ -221,7 +221,8 @@ chmod +x "$run/runner" "$run/wrap"
 # (as cargo-mutants builds: `cap_lints`, deps at opt-level 2; and the models' checks at
 # opt-level 2, 5x faster (their suite: 1,290 s to 260 s), overflow checks and debug assertions
 # on all the same)
-build=(--config='profile.dev.package."*".opt-level=2' --config=profile.dev.package.leader0-models.opt-level=2)
+build=(--config='profile.dev.package."*".opt-level=2' --config=profile.dev.package.leader0-models.opt-level=2
+  --config=profile.dev.package.leader0-models-private.opt-level=2)
 mapfile -t testargs < <(cd "$run/tree" && python3 -c 'import tomllib, pathlib
 p = pathlib.Path(".cargo/mutants.toml")
 for a in tomllib.loads(p.read_text()).get("additional_cargo_test_args", []) if p.exists() else []:

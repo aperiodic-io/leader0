@@ -1,8 +1,9 @@
 //! `/metrics`: the Prometheus exposition and its HTTP port.
 
 use super::*;
+use crate::addon::Addon;
 
-impl LocalNode {
+impl<A: Addon> LocalNode<A> {
     /// Prometheus text exposition of `status()`.
     pub fn metrics(&self) -> String {
         let s = self.counters();
@@ -484,7 +485,7 @@ impl LocalNode {
     }
 }
 
-impl LocalNode {
+impl<A: Addon> LocalNode<A> {
     /// Counts towards a stream's series, under its config key (its name, or its class): a
     /// class is one series however many streams it has, and so are the streams no config
     /// covers (`*`, as a class of every stream would be). The node's own keep their names.

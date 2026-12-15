@@ -35,7 +35,7 @@ pub struct Owner {
 
 /// The coordinator's answer to `req` (with `tail`, an append's batch), on node `node`: its
 /// head and tail, or its refusal as an error (`Refused` for a node's refusal at a majority,
-/// `ForkRefused` for a fork's).
+/// `OwnerAnswer` for any other).
 async fn ask(
     mc: &MeshClient,
     node: usize,
@@ -76,7 +76,7 @@ fn answered(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Refused>().is_some() || e.downcast_ref::<OwnerAnswer>().is_some()
 }
 
-/// A coordinator's answer that is neither a node's refusal nor a fork's: `reclaim` (claim
+/// A coordinator's answer that is not a node's refusal: `reclaim` (claim
 /// again), `seq_mismatch` (the owner's next number, `at`), `unknown` (the outcome is not
 /// known).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,7 +138,21 @@ impl Owner {
             OwnerResp::Claimed { len, ckpt, .. } => (len, ckpt),
             r => bail!("unexpected {r:?}"),
         };
-        Ok(Owner {
+        Ok(Owner::held(mc, node, stream, epoch, len, ckpt))
+    }
+
+    /// The owner node `node` holds of `stream` at `epoch`, `len` events long, with its last
+    /// checkpoint `ckpt` (a crate built on this one makes one from its own request's answer).
+    #[doc(hidden)]
+    pub fn held(
+        mc: Arc<MeshClient>,
+        node: usize,
+        stream: &str,
+        epoch: u64,
+        len: u64,
+        ckpt: Option<u64>,
+    ) -> Owner {
+        Owner {
             mc,
             node,
             stream: stream.into(),
@@ -146,7 +160,7 @@ impl Owner {
             len,
             ckpt,
             poisoned: false,
-        })
+        }
     }
 
     pub fn epoch(&self) -> u64 {
@@ -356,8 +370,9 @@ type ControlParts = (
 );
 
 /// A coordinator's answer, or its refusal as an error: `Refused` for a node's refusal at a
-/// majority, `ForkRefused` for a fork's, `OwnerAnswer` for any other.
-fn refusal(r: OwnerResp) -> Result<OwnerResp> {
+/// majority, `OwnerAnswer` for any other (a crate built on this one reads its own codes first).
+#[doc(hidden)]
+pub fn refusal(r: OwnerResp) -> Result<OwnerResp> {
     let OwnerResp::Refused { code, at, why } = r else {
         return Ok(r);
     };
@@ -446,7 +461,7 @@ mod props {
     }
 
     /// Why: the SDK says what the node that runs the owner answered: a refusal at a majority
-    /// as `Refused`, a fork's as `ForkRefused`, any other as `OwnerAnswer` (whose words name
+    /// as `Refused`, any other as `OwnerAnswer` (whose words name
     /// its code); a claim, an append and a read given an answer of another request's kind
     /// are errors, never taken for their own.
     #[tokio::test]
@@ -516,6 +531,8 @@ mod props {
         assert_eq!(o.append(&[(0, b"x")]).await.unwrap(), 0);
         assert!(o.append(&[(0, b"y")]).await.is_err());
         assert!(Owner::takeover_(mc.clone(), 0, "s", 2).await.is_err());
+        let o = Owner::held(mc, 0, "b", 3, 1, None);
+        assert_eq!((o.stream.as_str(), o.epoch, o.len), ("b", 3, 1));
     }
 
     /// Why: an append sent to the owner's node, whose connection then closed unanswered (the

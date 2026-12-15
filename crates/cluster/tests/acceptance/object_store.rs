@@ -6,7 +6,7 @@ use super::*;
 use leader0_cluster::archive::{Entry, decode_chunk, pack_index};
 
 /// The store's directory: a cluster's archive (archive.rs), or a node's own.
-fn store(w: &Mesh) -> PathBuf {
+pub fn store(w: &Mesh) -> PathBuf {
     let archive = archive::store(w);
     match archive.exists() {
         true => archive,
@@ -17,7 +17,7 @@ fn store(w: &Mesh) -> PathBuf {
 #[given(
     regex = r"^node (\d+) puts its streams in an object store( on the S3 stand-in)? every second$"
 )]
-async fn object_store(w: &mut Mesh, i: usize, s3: String) {
+pub async fn object_store(w: &mut Mesh, i: usize, s3: String) {
     std::fs::create_dir_all(store(w)).unwrap();
     // as an operator writes it (a compacted pack goes a second after its rewrite)
     let mut o = serde_json::json!({
@@ -25,7 +25,7 @@ async fn object_store(w: &mut Mesh, i: usize, s3: String) {
         "interval_ms": 1000, "timeout_ms": 2000, "compact_grace_ms": 1000,
     });
     if !s3.is_empty() {
-        o = crate::tiered::s3_store(w, &store(w), o).await;
+        o = super::tiered::s3_store(w, &store(w), o).await;
     }
     w.kill(i);
     let p = w.root().join(format!("node-{i}.json"));
@@ -39,7 +39,7 @@ async fn object_store(w: &mut Mesh, i: usize, s3: String) {
 #[then(
     regex = r"^within (\d+) seconds node (\d+)'s metrics say the object store holds all it is to hold$"
 )]
-async fn caught_up(w: &mut Mesh, secs: u64, i: usize) {
+pub async fn caught_up(w: &mut Mesh, secs: u64, i: usize) {
     // (nothing waits, and the node has looked at all it holds since it started: until then
     // what it took before a restart is behind by as long as it has been up)
     let began = Instant::now();
@@ -64,7 +64,7 @@ async fn caught_up(w: &mut Mesh, secs: u64, i: usize) {
 }
 
 /// Every pack's index under the store, with its path.
-fn indexes(w: &Mesh) -> Vec<(PathBuf, Vec<(LogId, Entry)>)> {
+pub fn indexes(w: &Mesh) -> Vec<(PathBuf, Vec<(LogId, Entry)>)> {
     let (mut out, mut dirs) = (vec![], vec![store(w)]);
     while let Some(d) = dirs.pop() {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
@@ -84,7 +84,7 @@ fn indexes(w: &Mesh) -> Vec<(PathBuf, Vec<(LogId, Entry)>)> {
 #[then(
     regex = r"^the object store's packs hold every acknowledged batch byte for byte, each once$"
 )]
-async fn every_batch(w: &mut Mesh) {
+pub async fn every_batch(w: &mut Mesh) {
     let live = archive::chunks_in(&store(w));
     for ws in &w.writers {
         // (a deleted stream's are in no live chunk)
@@ -122,7 +122,7 @@ async fn every_batch(w: &mut Mesh) {
 #[then(
     regex = r#"^within (\d+) seconds the object store's packs hold no chunk of stream "([\w/-]+)"(, and a mark of its delete)?$"#
 )]
-async fn rid_of(w: &mut Mesh, secs: u64, stream: String, mark: String) {
+pub async fn rid_of(w: &mut Mesh, secs: u64, stream: String, mark: String) {
     let began = Instant::now();
     loop {
         let all: Vec<(LogId, Entry)> = indexes(w).into_iter().flat_map(|i| i.1).collect();
@@ -147,7 +147,7 @@ async fn rid_of(w: &mut Mesh, secs: u64, stream: String, mark: String) {
 #[then(
     regex = r#"^within (\d+) seconds the object store's packs hold a mark of where stream "([\w/-]+)" begins, and no chunk below it$"#
 )]
-async fn floored(w: &mut Mesh, secs: u64, stream: String) {
+pub async fn floored(w: &mut Mesh, secs: u64, stream: String) {
     let began = Instant::now();
     loop {
         let all: Vec<(LogId, Entry)> = indexes(w).into_iter().flat_map(|i| i.1).collect();
@@ -174,14 +174,14 @@ async fn floored(w: &mut Mesh, secs: u64, stream: String) {
 }
 
 #[then(regex = r#"^the operator backing up node (\d+) to "([\w.-]+)" is told "([^"]+)"$"#)]
-async fn backup_told(w: &mut Mesh, i: usize, file: String, msg: String) {
+pub async fn backup_told(w: &mut Mesh, i: usize, file: String, msg: String) {
     let to = w.root().join(file);
     let (ok, said) = community_op(w, i, &["backup", "--to", to.to_str().unwrap()]);
     assert!(ok && said.contains(&msg), "{said}");
 }
 
 /// Node `i`'s config as the operator edits it, the node stopped meanwhile.
-fn edit_config(w: &Mesh, i: usize, f: impl FnOnce(&mut serde_json::Value)) {
+pub fn edit_config(w: &Mesh, i: usize, f: impl FnOnce(&mut serde_json::Value)) {
     w.kill(i);
     let p = w.root().join(format!("node-{i}.json"));
     let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
@@ -193,7 +193,7 @@ fn edit_config(w: &Mesh, i: usize, f: impl FnOnce(&mut serde_json::Value)) {
     regex = r#"^node (\d+) keeps (stream|sessions under) "([\w/*-]+)" (\d+) seconds( and tiers (?:it|them))?(?:, the store keeping it (\d+) seconds)?$"#
 )]
 #[allow(clippy::too_many_arguments)]
-async fn tiers(
+pub async fn tiers(
     w: &mut Mesh,
     i: usize,
     what: String,
@@ -209,7 +209,7 @@ async fn tiers(
         if !tier.is_empty() {
             v["streams"][&stream]["tier"] = true.into();
         }
-        let _ = &what;
+        w.class_hook(&stream, &what, &mut v["streams"][&stream]);
         if let Ok(r) = remote.parse::<u64>() {
             v["streams"][&stream]["remote_retention_ms"] = (r * 1000).into();
         }
@@ -221,7 +221,7 @@ async fn tiers(
 #[when(
     regex = r#"^node (\d+)'s config (names the packs store of a release before, in place of its object store|names the archive of a release before, (in place of|beside) its object store|tiers stream "([\w/-]+)" with no object store)$"#
 )]
-async fn bad_config(w: &mut Mesh, i: usize, _what: String, archive: String, stream: String) {
+pub async fn bad_config(w: &mut Mesh, i: usize, _what: String, archive: String, stream: String) {
     // as a config written for the PCPK packs store was (`packs`, and a class that says `pack`),
     // or for the archive the release before had, merged into object_store (U5): the same store,
     // as it was written then (no compact_grace_ms, and the `pack` it took)
@@ -256,7 +256,7 @@ async fn bad_config(w: &mut Mesh, i: usize, _what: String, archive: String, stre
 #[when(
     regex = r#"^node (\d+)'s config keeps stream "([\w/-]+)" in the object store for a time, and does not tier it$"#
 )]
-async fn kept_untiered(w: &mut Mesh, i: usize, stream: String) {
+pub async fn kept_untiered(w: &mut Mesh, i: usize, stream: String) {
     edit_config(w, i, |v| {
         v["streams"][&stream] =
             serde_json::json!({ "retention_ms": 2000, "remote_retention_ms": 6000 });
@@ -264,12 +264,12 @@ async fn kept_untiered(w: &mut Mesh, i: usize, stream: String) {
 }
 
 /// Where the store's directory is while it is unreachable.
-fn away(w: &Mesh) -> PathBuf {
+pub fn away(w: &Mesh) -> PathBuf {
     w.root().join("object-store.away")
 }
 
 #[when(regex = r"^the object store is unreachable$")]
-async fn store_away(w: &mut Mesh) {
+pub async fn store_away(w: &mut Mesh) {
     // a file where the store's directory was (every call fails, as root too); what it holds
     // kept aside for when it is back
     std::fs::rename(store(w), away(w)).unwrap();
@@ -277,14 +277,14 @@ async fn store_away(w: &mut Mesh) {
 }
 
 #[when(regex = r"^the object store is back$")]
-async fn store_back(w: &mut Mesh) {
+pub async fn store_back(w: &mut Mesh) {
     std::fs::remove_file(store(w)).unwrap();
     std::fs::rename(away(w), store(w)).unwrap();
 }
 
 /// How many of the first `n` batches of `stream` node `i` holds on its disk, by identity (as a
 /// repairing peer asks for them).
-async fn on_disk(w: &Mesh, i: usize, stream: &str, n: u64) -> usize {
+pub async fn on_disk(w: &Mesh, i: usize, stream: &str, n: u64) -> usize {
     let ws = w.writers.iter().find(|x| x.stream == stream).unwrap();
     w.fetch(i, ws, &(0..n).collect::<Vec<_>>()).await.len()
 }
@@ -292,7 +292,7 @@ async fn on_disk(w: &Mesh, i: usize, stream: &str, n: u64) -> usize {
 #[then(
     regex = r#"^within (\d+) seconds node (\d+) holds none of the first (\d+) batches of stream "([\w/-]+)" on its disk$"#
 )]
-async fn trimmed(w: &mut Mesh, secs: u64, i: usize, n: u64, stream: String) {
+pub async fn trimmed(w: &mut Mesh, secs: u64, i: usize, n: u64, stream: String) {
     let began = Instant::now();
     loop {
         let held = on_disk(w, i, &stream, n).await;
@@ -310,19 +310,19 @@ async fn trimmed(w: &mut Mesh, secs: u64, i: usize, n: u64, stream: String) {
 #[then(
     regex = r#"^node (\d+) still holds the first (\d+) batches of stream "([\w/-]+)" on its disk$"#
 )]
-async fn still_held(w: &mut Mesh, i: usize, n: u64, stream: String) {
+pub async fn still_held(w: &mut Mesh, i: usize, n: u64, stream: String) {
     assert_eq!(on_disk(w, i, &stream, n).await, n as usize);
 }
 
 #[then(
     regex = r#"^within (\d+) seconds a cursor from the start reads stream "([\w/-]+)" from node (\d+) beginning past its first batch, every batch from there on$"#
 )]
-async fn begins_later(w: &mut Mesh, secs: u64, stream: String, i: usize) {
+pub async fn begins_later(w: &mut Mesh, secs: u64, stream: String, i: usize) {
     let acked = w.writers.iter().find(|x| x.stream == stream).unwrap().acked;
     let began = Instant::now();
     loop {
         // (each checked byte for byte, in order: `cursor_seqs`)
-        let seqs = crate::cursor_seqs(w, i, &stream).await;
+        let seqs = super::cursor_seqs(w, i, &stream).await;
         let first = seqs.first().copied().unwrap_or(0);
         if first > 0 {
             assert_eq!(seqs, (first..acked).collect::<Vec<_>>(), "node {i}");
@@ -337,7 +337,7 @@ async fn begins_later(w: &mut Mesh, secs: u64, stream: String, i: usize) {
 }
 
 #[when(regex = r"^the S3 stand-in (tears|loses the answer to) the next PUT of a pack$")]
-async fn s3_fault(w: &mut Mesh, how: String) {
+pub async fn s3_fault(w: &mut Mesh, how: String) {
     // (the stand-in's knob, taken by the next PUT of a pack: `s3-server/src/main.rs`)
     let knob = match &*how {
         "tears" => "tear-next-pack-put",
@@ -356,7 +356,7 @@ async fn s3_fault(w: &mut Mesh, how: String) {
 }
 
 #[given(regex = r"^node (\d+) puts a stream with (\d+) KiB in a pass's pack in a pack of its own$")]
-async fn splits(w: &mut Mesh, i: usize, kib: u64) {
+pub async fn splits(w: &mut Mesh, i: usize, kib: u64) {
     edit_config(w, i, |v| {
         v["object_store"]["split_stream_bytes"] = (kib << 10).into()
     });
@@ -365,7 +365,7 @@ async fn splits(w: &mut Mesh, i: usize, kib: u64) {
 }
 
 #[given(regex = r"^node (\d+)'s uploads keep to (\d+) KiB a second$")]
-async fn upload_limit(w: &mut Mesh, i: usize, kib: u64) {
+pub async fn upload_limit(w: &mut Mesh, i: usize, kib: u64) {
     edit_config(w, i, |v| {
         v["object_store"]["upload_bytes_per_sec"] = (kib << 10).into();
         v["object_store"]["upload_burst_bytes"] = (kib << 10).into();
@@ -377,7 +377,7 @@ async fn upload_limit(w: &mut Mesh, i: usize, kib: u64) {
 #[then(
     regex = r#"^the object store holds stream "([\w/-]+)" in packs of its own, and the other streams' in packs they share$"#
 )]
-async fn split_packs(w: &mut Mesh, stream: String) {
+pub async fn split_packs(w: &mut Mesh, stream: String) {
     let (mut own, mut shared) = (0, vec![]);
     for (path, index) in indexes(w) {
         let split = leader0_node::archive::pack_split(&std::fs::read(&path).unwrap());
@@ -410,14 +410,14 @@ async fn split_packs(w: &mut Mesh, stream: String) {
 }
 
 #[then(regex = r"^the packs the other streams share are as they were$")]
-async fn shared_kept(w: &mut Mesh) {
+pub async fn shared_kept(w: &mut Mesh) {
     for p in &w.packs_seen {
         assert!(p.exists(), "{p:?} was put again or removed");
     }
 }
 
 #[then(regex = r"^node (\d+)'s metrics say its uploads waited for their rate$")]
-async fn uploads_waited(w: &mut Mesh, i: usize) {
-    let waited = crate::archive::gauge(w, i, "leader0_upload_waited_seconds_total").await;
+pub async fn uploads_waited(w: &mut Mesh, i: usize) {
+    let waited = super::archive::gauge(w, i, "leader0_upload_waited_seconds_total").await;
     assert!(waited > 0.0, "{waited} s");
 }

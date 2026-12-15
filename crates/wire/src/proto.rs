@@ -1560,6 +1560,14 @@ pub enum Control {
     Latest {
         stream: String,
     },
+    /// One event of a stream of a flagged class, as a reader of it reads it: the event whose
+    /// first stored event has sequence `seq` in `log`. Answered as `Kind::Batches` holding the
+    /// event's bytes and nothing else, or as `ControlResp::Event`. Served by a node's addon
+    /// (`leader0_node::addon`), and refused by one without.
+    ReadEvent {
+        log: LogId,
+        seq: u64,
+    },
     /// Deletes the stream: every writer log of it there is, on every node, for good
     /// (`Node::delete_stream`). Answered with the epoch it is deleted below: a writer of a new
     /// stream of that name needs an epoch at or above it.
@@ -1805,7 +1813,7 @@ pub enum OwnerReq {
         told: bool,
     },
     /// Fork owned stream `from` at `at` to `to` (the design notes, F2-0;
-    /// crates/models/src/fork.rs), taking `to` over at `epoch` if it copies:
+    /// crates/models-private/src/fork.rs), taking `to` over at `epoch` if it copies:
     /// `OwnerResp::Forked`.
     Fork {
         from: String,
@@ -1852,7 +1860,8 @@ pub enum OwnerResp {
     Stored {
         seq: u64,
     },
-    /// The events read, after the head as `Kind::Batches` holds them (`u32 len | batch` each).
+    /// The events read, after the head as one raw batch of the owner's log (`Batch::encode`, no
+    /// length before it), empty if none.
     Events,
     /// The latest checkpoint (its number and state) and the last event if a handoff (its
     /// number, from, to, note).
@@ -2063,6 +2072,11 @@ pub enum ControlResp {
     },
     Lacks {
         seqs: Vec<u64>,
+    },
+    /// No event for a `ReadEvent`. `gone`: retention took it for good; else this node does
+    /// not hold all of it (another may).
+    Event {
+        gone: bool,
     },
     /// A node's copy of an owned stream (`Control::Promise`, `Own`, `Owned`): its fence, its
     /// log's runs, and how far it holds the log without a gap. `refused`: why it refused the
@@ -3081,8 +3095,10 @@ mod props {
             let back = serde_json::to_string(&c);
             assert_eq!(back.unwrap(), json);
         }
-        let other = r#"{"op":"read_event","log":{"stream":"s","writer":"w","epoch":1},"seq":2}"#;
-        serde_json::from_str::<Control>(other).unwrap_err();
+        // (decoded by every build, which keeps its bytes: a node without the addon refuses it)
+        let event = r#"{"op":"read_event","log":{"stream":"s","writer":"w","epoch":1},"seq":2}"#;
+        let c = serde_json::from_str::<Control>(event).unwrap();
+        assert_eq!(serde_json::to_string(&c).unwrap(), event);
     }
 
     fn ack() -> impl Strategy<Value = Ack> {

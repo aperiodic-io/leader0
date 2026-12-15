@@ -21,7 +21,6 @@ tokio = { version = "1", features = ["net", "io-util", "time", "rt", "sync", "ma
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [features]
-default = []
 # A Leader0 cluster in Docker for tests (`testkit`): the published node image, nodes stopped and
 # started at will.
 testkit = []

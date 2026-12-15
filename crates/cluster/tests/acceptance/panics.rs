@@ -7,7 +7,7 @@ use super::*;
 #[when(
     regex = r#"^node (\d+) is restarted to panic (?:on its WAL thread at its next write|in a read of stream "([\w/-]+)")$"#
 )]
-async fn restarted_to_panic(w: &mut Mesh, i: usize, stream: String) {
+pub async fn restarted_to_panic(w: &mut Mesh, i: usize, stream: String) {
     let at = match stream.as_str() {
         "" => "wal".to_string(),
         s => format!("read {s}"),
@@ -19,7 +19,7 @@ async fn restarted_to_panic(w: &mut Mesh, i: usize, stream: String) {
 }
 
 #[then(regex = r"^node (\d+) aborts within (\d+) seconds$")]
-async fn aborts(w: &mut Mesh, i: usize, secs: u64) {
+pub async fn aborts(w: &mut Mesh, i: usize, secs: u64) {
     use std::os::unix::process::ExitStatusExt;
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
@@ -46,7 +46,7 @@ async fn aborts(w: &mut Mesh, i: usize, secs: u64) {
 }
 
 #[then(regex = r#"^a read of stream "([\w/-]+)" from node (\d+) fails, and node \d+ still runs$"#)]
-async fn read_fails_alone(w: &mut Mesh, stream: String, i: usize) {
+pub async fn read_fails_alone(w: &mut Mesh, stream: String, i: usize) {
     let read = Control::Read {
         stream: stream.clone(),
         from_time_us: 0,

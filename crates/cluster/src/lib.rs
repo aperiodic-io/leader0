@@ -2,6 +2,13 @@
 //!
 //! See `docs/ARCHITECTURE.md` at the repository root.
 
+// (the acceptance suite's steps name this crate as their dependents do)
+#[cfg(feature = "acceptance")]
+extern crate self as leader0_cluster;
+
+#[cfg(feature = "acceptance")]
+#[path = "../tests/acceptance/lib.rs"]
+pub mod acceptance;
 pub mod archive;
 /// The `leader0-node` binary's commands, for each edition's binary.
 #[doc(hidden)]

@@ -15,12 +15,12 @@ use leader0_cluster::rpc::RpcClient;
 
 /// A memory cgroup of one node.
 pub struct Cgroup {
-    dir: PathBuf,
-    v2: bool,
+    pub dir: PathBuf,
+    pub v2: bool,
 }
 
 impl Cgroup {
-    fn new(name: &str, limit: u64) -> std::io::Result<Cgroup> {
+    pub fn new(name: &str, limit: u64) -> std::io::Result<Cgroup> {
         let v2 = Path::new("/sys/fs/cgroup/cgroup.controllers").exists();
         let root = match v2 {
             true => "/sys/fs/cgroup",
@@ -46,7 +46,7 @@ impl Cgroup {
     }
 
     /// Processes the kernel killed in it for memory.
-    fn oom_kills(&self) -> u64 {
+    pub fn oom_kills(&self) -> u64 {
         let f = match self.v2 {
             true => "memory.events",
             false => "memory.oom_control",
@@ -74,17 +74,17 @@ impl Drop for Cgroup {
 #[derive(Default)]
 pub struct Limits {
     /// Each node's limit in bytes, if the cluster has one.
-    limit: Option<u64>,
-    cgroups: Vec<Option<Cgroup>>,
+    pub limit: Option<u64>,
+    pub cgroups: Vec<Option<Cgroup>>,
     /// The highest resident memory of each node's earlier processes (a restart starts a new one).
-    peaks: Mutex<Vec<u64>>,
+    pub peaks: Mutex<Vec<u64>>,
     /// Streams the scenario wrote, for the steps that read them back: (prefix, count, bytes).
-    wrote: Option<(String, usize, usize)>,
+    pub wrote: Option<(String, usize, usize)>,
     /// Requests a hostile step sent, and how many the node refused (answered with an error).
-    refused: (usize, usize),
+    pub refused: (usize, usize),
     /// Connections a step holds open (stalled readers).
-    held: Vec<(Arc<RpcClient>, Vec<tokio::sync::mpsc::Receiver<Frame>>)>,
-    raw: Vec<tokio::net::TcpStream>,
+    pub held: Vec<(Arc<RpcClient>, Vec<tokio::sync::mpsc::Receiver<Frame>>)>,
+    pub raw: Vec<tokio::net::TcpStream>,
 }
 
 impl Limits {
@@ -107,7 +107,7 @@ pub fn command(w: &Mesh, i: usize) -> Command {
     c
 }
 
-fn vm_hwm(pid: u32) -> u64 {
+pub fn vm_hwm(pid: u32) -> u64 {
     let s = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
     s.lines()
         .find_map(|l| {
@@ -132,7 +132,7 @@ pub fn note_peak(w: &Mesh, i: usize) {
 #[given(
     regex = r"^a (\d+)-node cluster of nodes limited to (\d+) MiB of memory each, with (\d+) MiB segments(?: and (\d+) MiB retention)? and:$"
 )]
-async fn limited_cluster(
+pub async fn limited_cluster(
     w: &mut Mesh,
     step: &Step,
     n: usize,
@@ -211,7 +211,7 @@ async fn limited_cluster(
 /// node's allocator touched with a whole page: its resident memory rises by what it never
 /// used (CI's peaks 30-40 MiB over a host on `madvise`). The node opts out, as Redis does.
 #[then(regex = r"^node (\d+) takes no transparent huge pages, whatever the host's setting$")]
-async fn no_huge_pages(w: &mut Mesh, i: usize) {
+pub async fn no_huge_pages(w: &mut Mesh, i: usize) {
     let pid = w.procs.lock().unwrap()[i].as_ref().map(|c| c.id()).unwrap();
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
     let thp = status.lines().find(|l| l.starts_with("THP_enabled:"));
@@ -226,7 +226,7 @@ async fn no_huge_pages(w: &mut Mesh, i: usize) {
 #[then(
     regex = r"^no node was killed or exited, every node answers, and no node's memory passed (\d+) MiB$"
 )]
-async fn verdict(w: &mut Mesh, bound_mb: u64) {
+pub async fn verdict(w: &mut Mesh, bound_mb: u64) {
     let mut bad = vec![];
     for i in 0..w.n {
         if let Some(died) = died(w, i) {
@@ -252,7 +252,7 @@ async fn verdict(w: &mut Mesh, bound_mb: u64) {
 }
 
 /// How node `i` died, if it exited or the kernel killed a process of it for memory.
-fn died(w: &Mesh, i: usize) -> Option<String> {
+pub fn died(w: &Mesh, i: usize) -> Option<String> {
     let exited = (w.procs.lock().unwrap()[i].as_mut()).and_then(|c| c.try_wait().ok().flatten());
     let kills = w.mem.cgroups[i].as_ref().map_or(0, |c| c.oom_kills());
     (exited.is_some() || kills > 0).then(|| {
@@ -287,12 +287,12 @@ pub async fn answers(w: &Mesh, i: usize) -> bool {
     ask.await.is_ok()
 }
 
-fn tail(log: &str) -> String {
+pub fn tail(log: &str) -> String {
     log.lines().rev().take(5).collect::<Vec<_>>().join(" | ")
 }
 
 /// A connection to node `i` of its own, past the hello.
-async fn conn(w: &Mesh, i: usize) -> Arc<RpcClient> {
+pub async fn conn(w: &Mesh, i: usize) -> Arc<RpcClient> {
     let t = Duration::from_secs(30);
     let c = leader0_cluster::transport::connect(&w.addrs[i], t)
         .await
@@ -309,7 +309,7 @@ async fn conn(w: &Mesh, i: usize) -> Arc<RpcClient> {
     Arc::new(c)
 }
 
-fn log_of(stream: &str, writer: &str) -> LogId {
+pub fn log_of(stream: &str, writer: &str) -> LogId {
     LogId {
         stream: stream.into(),
         writer: writer.into(),
@@ -319,7 +319,7 @@ fn log_of(stream: &str, writer: &str) -> LogId {
 
 /// Sends `n` appends over `c`, `window` in flight, and returns how each was answered:
 /// (stored, refused or unknown).
-async fn pipeline(
+pub async fn pipeline(
     c: &RpcClient,
     n: usize,
     window: usize,
@@ -353,7 +353,7 @@ async fn pipeline(
 }
 
 /// A step's pseudo-random order over `0..n`: every index once.
-fn shuffled(n: usize) -> impl Iterator<Item = usize> {
+pub fn shuffled(n: usize) -> impl Iterator<Item = usize> {
     // (a multiplier coprime to n visits every residue)
     let a = (1..)
         .map(|k| 2_654_435_761usize + k)
@@ -362,14 +362,21 @@ fn shuffled(n: usize) -> impl Iterator<Item = usize> {
     (0..n).map(move |i| (i.wrapping_mul(a) + 12_345) % n)
 }
 
-fn gcd(a: usize, b: usize) -> usize {
+pub fn gcd(a: usize, b: usize) -> usize {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
 #[when(
     regex = r#"^(\d+) streams named "([\w/-]+)" each get a batch of (\d+) bytes with (\d+) cop(?:y|ies), (\d+) in flight$"#
 )]
-async fn streams(w: &mut Mesh, n: usize, prefix: String, size: usize, copies: u8, window: usize) {
+pub async fn streams(
+    w: &mut Mesh,
+    n: usize,
+    prefix: String,
+    size: usize,
+    copies: u8,
+    window: usize,
+) {
     let c = conn(w, 0).await;
     let p = &prefix;
     let (ok, _) = pipeline(&c, n, window, copies, |j| {
@@ -382,7 +389,7 @@ async fn streams(w: &mut Mesh, n: usize, prefix: String, size: usize, copies: u8
 }
 
 /// Reads a stream from its start through node `i`: its batches.
-async fn read_all(c: &RpcClient, stream: &str) -> Vec<Batch> {
+pub async fn read_all(c: &RpcClient, stream: &str) -> Vec<Batch> {
     let (mut out, mut cursor) = (vec![], WireCursor::new());
     loop {
         let req = Control::ReadCursor {
@@ -416,7 +423,7 @@ async fn read_all(c: &RpcClient, stream: &str) -> Vec<Batch> {
 #[then(
     regex = r"^(\d+) of those streams, read in random order from node (\d+), each hold their batch$"
 )]
-async fn read_random(w: &mut Mesh, k: usize, i: usize) {
+pub async fn read_random(w: &mut Mesh, k: usize, i: usize) {
     let (prefix, n, size) = w.mem.wrote.clone().expect("streams written");
     let c = conn(w, i).await;
     let (c, prefix) = (&c, &prefix);
@@ -440,7 +447,7 @@ async fn read_random(w: &mut Mesh, k: usize, i: usize) {
 #[when(
     regex = r#"^(\d+) connections? each append (\d+) (lz4 blocks of zeros|batches) of (\d+) KiB to stream "([\w/-]+)", (\d+) in flight$"#
 )]
-async fn big_batches(
+pub async fn big_batches(
     w: &mut Mesh,
     conns: usize,
     n: usize,
@@ -483,7 +490,7 @@ async fn big_batches(
 }
 
 /// A control request to node `i` on a connection of its own: its answer, or the error.
-async fn ask(w: &Mesh, i: usize, c: &Control) -> anyhow::Result<Frame> {
+pub async fn ask(w: &Mesh, i: usize, c: &Control) -> anyhow::Result<Frame> {
     let body = Bytes::from(serde_json::to_vec(c).unwrap());
     conn(w, i)
         .await
@@ -494,7 +501,7 @@ async fn ask(w: &Mesh, i: usize, c: &Control) -> anyhow::Result<Frame> {
 #[then(
     regex = r#"^an event-time read of stream "([\w/-]+)" for (\d+) events? is answered with at most that many, or refused$"#
 )]
-async fn event_time_read(w: &mut Mesh, stream: String, limit: u32) {
+pub async fn event_time_read(w: &mut Mesh, stream: String, limit: u32) {
     let r = ask(
         w,
         0,
@@ -516,7 +523,7 @@ async fn event_time_read(w: &mut Mesh, stream: String, limit: u32) {
 #[when(
     regex = r#"^(\d+) connections? each open (\d+) live feeds of stream "([\w/-]+)" from (the start|now)( through a node that does not store it)? and stop reading$"#
 )]
-async fn stalled_feeds(
+pub async fn stalled_feeds(
     w: &mut Mesh,
     conns: usize,
     feeds: usize,
@@ -553,14 +560,14 @@ async fn stalled_feeds(
 }
 
 #[when(regex = r"^(\d+) seconds pass$")]
-async fn seconds_pass(_: &mut Mesh, s: u64) {
+pub async fn seconds_pass(_: &mut Mesh, s: u64) {
     tokio::time::sleep(Duration::from_secs(s)).await;
 }
 
 #[when(
     regex = r#"^stream "([\w/-]+)" gets a batch of (\d+) bytes from each of (\d+) writers, (\d+) in flight$"#
 )]
-async fn many_writers(w: &mut Mesh, stream: String, size: usize, n: usize, window: usize) {
+pub async fn many_writers(w: &mut Mesh, stream: String, size: usize, n: usize, window: usize) {
     let c = conn(w, 0).await;
     let p = payload("w", 0, size);
     let (ok, _) = pipeline(&c, n, window, 1, |j| {
@@ -578,7 +585,7 @@ async fn many_writers(w: &mut Mesh, stream: String, size: usize, n: usize, windo
 #[when(
     regex = r#"^(\d+) writers each append (\d+) batches of (\d+) bytes to stream "([\w/-]+)", the last sequence first$"#
 )]
-async fn out_of_order(w: &mut Mesh, writers: usize, n: usize, size: usize, stream: String) {
+pub async fn out_of_order(w: &mut Mesh, writers: usize, n: usize, size: usize, stream: String) {
     let mut tasks = vec![];
     for k in 0..writers {
         let (c, stream) = (conn(w, 0).await, stream.clone());
@@ -601,7 +608,7 @@ async fn out_of_order(w: &mut Mesh, writers: usize, n: usize, size: usize, strea
 #[when(
     regex = r#"^(\d+) streams named "([\w/-]+)" each get (\d+) events with dedup ids of their own, (\d+) in flight$"#
 )]
-async fn dedup_ids(w: &mut Mesh, n: usize, prefix: String, events: usize, window: usize) {
+pub async fn dedup_ids(w: &mut Mesh, n: usize, prefix: String, events: usize, window: usize) {
     let c = conn(w, 0).await;
     let (ok, _) = pipeline(&c, n, window, 1, |j| {
         let keys: Vec<[u8; 16]> = (0..events)
@@ -624,7 +631,7 @@ async fn dedup_ids(w: &mut Mesh, n: usize, prefix: String, events: usize, window
 }
 
 #[then(regex = r"^node (\d+)'s metrics count at most (\d+) dedup ids$")]
-async fn dedup_ids_at_most(w: &mut Mesh, i: usize, most: u64) {
+pub async fn dedup_ids_at_most(w: &mut Mesh, i: usize, most: u64) {
     let indexed = super::metric(w, i, "leader0_dedup_entries{state=\"indexed\"}").await;
     let pending = super::metric(w, i, "leader0_dedup_entries{state=\"pending\"}").await;
     assert!(
@@ -636,7 +643,7 @@ async fn dedup_ids_at_most(w: &mut Mesh, i: usize, most: u64) {
 #[then(
     regex = r"^node (\d+)'s metrics say the cap dropped dedup ids of (the current second|a stream's window)$"
 )]
-async fn dedup_capped(w: &mut Mesh, i: usize, of: String) {
+pub async fn dedup_capped(w: &mut Mesh, i: usize, of: String) {
     let label = match of.as_str() {
         "the current second" => "second",
         _ => "window",
@@ -649,7 +656,7 @@ async fn dedup_capped(w: &mut Mesh, i: usize, of: String) {
 #[when(
     regex = r#"^stream "([\w/-]+)" gets (\d+) batches of (\d+) events with dedup ids of their own, a second apart$"#
 )]
-async fn dedup_burst(w: &mut Mesh, stream: String, batches: u64, events: u64) {
+pub async fn dedup_burst(w: &mut Mesh, stream: String, batches: u64, events: u64) {
     let c = conn(w, 0).await;
     for j in 0..batches {
         let keys: Vec<[u8; 16]> = (0..events)
@@ -664,7 +671,7 @@ async fn dedup_burst(w: &mut Mesh, stream: String, batches: u64, events: u64) {
 }
 
 #[when(regex = r#"^stream "([\w/-]+)" gets (\d+) keys with values of (\d+) bytes$"#)]
-async fn many_keys(w: &mut Mesh, stream: String, keys: usize, size: usize) {
+pub async fn many_keys(w: &mut Mesh, stream: String, keys: usize, size: usize) {
     let c = conn(w, 0).await;
     let per = 500;
     let v = vec![7u8; size];
@@ -680,7 +687,7 @@ async fn many_keys(w: &mut Mesh, stream: String, keys: usize, size: usize) {
 }
 
 #[when(regex = r#"^(\d+) reader groups each commit a position on stream "([\w/-]+)"$"#)]
-async fn many_groups(w: &mut Mesh, n: usize, stream: String) {
+pub async fn many_groups(w: &mut Mesh, n: usize, stream: String) {
     let c = &conn(w, 0).await;
     let stream = &stream;
     let failed = futures::stream::iter(0..n)
@@ -707,7 +714,7 @@ async fn many_groups(w: &mut Mesh, n: usize, stream: String) {
 #[when(
     regex = r"^(\d+) connections each claim a frame of (\d+) MiB, send (\d+) KiB of it and stay open$"
 )]
-async fn claimed_frames(w: &mut Mesh, conns: usize, claim_mb: u64, sent_kib: usize) {
+pub async fn claimed_frames(w: &mut Mesh, conns: usize, claim_mb: u64, sent_kib: usize) {
     use tokio::io::AsyncWriteExt;
     let junk = vec![b'x'; sent_kib << 10];
     for _ in 0..conns {
@@ -725,7 +732,12 @@ async fn claimed_frames(w: &mut Mesh, conns: usize, claim_mb: u64, sent_kib: usi
 #[when(
     regex = r"^(\d+) connections that said hello each claim a frame of (\d+) MiB, send (\d+) KiB of it and stay open$"
 )]
-async fn claimed_frames_after_hello(w: &mut Mesh, conns: usize, claim_mb: u64, sent_kib: usize) {
+pub async fn claimed_frames_after_hello(
+    w: &mut Mesh,
+    conns: usize,
+    claim_mb: u64,
+    sent_kib: usize,
+) {
     use tokio::io::AsyncWriteExt;
     let junk = vec![b'x'; sent_kib << 10];
     let hello = serde_json::json!({ "token": w.token }).to_string();
@@ -751,7 +763,7 @@ async fn claimed_frames_after_hello(w: &mut Mesh, conns: usize, claim_mb: u64, s
 }
 
 /// Counts a hostile request and whether the node refused it; an answer must fit a frame.
-fn judge(w: &mut Mesh, r: anyhow::Result<Frame>) {
+pub fn judge(w: &mut Mesh, r: anyhow::Result<Frame>) {
     w.mem.refused.0 += 1;
     match r {
         Ok(f) => assert!(
@@ -764,7 +776,7 @@ fn judge(w: &mut Mesh, r: anyhow::Result<Frame>) {
 }
 
 #[when(regex = r#"^a client asks for all of stream "([\w/-]+)" in one read$"#)]
-async fn huge_read(w: &mut Mesh, stream: String) {
+pub async fn huge_read(w: &mut Mesh, stream: String) {
     let r = ask(
         w,
         0,
@@ -780,7 +792,7 @@ async fn huge_read(w: &mut Mesh, stream: String) {
 }
 
 #[when(regex = r#"^a client reads stream "([\w/-]+)" from a cursor of (\d+) writers$"#)]
-async fn huge_cursor(w: &mut Mesh, stream: String, n: usize) {
+pub async fn huge_cursor(w: &mut Mesh, stream: String, n: usize) {
     let cursor = (0..n).map(|j| (format!("nobody-{j}"), 1, 1)).collect();
     let r = ask(
         w,
@@ -797,7 +809,7 @@ async fn huge_cursor(w: &mut Mesh, stream: String, n: usize) {
 }
 
 #[when(regex = r#"^a client commits a position of (\d+) writers on stream "([\w/-]+)"$"#)]
-async fn huge_commit(w: &mut Mesh, n: usize, stream: String) {
+pub async fn huge_commit(w: &mut Mesh, n: usize, stream: String) {
     let cursor = (0..n).map(|j| (format!("nobody-{j}"), 1, 1)).collect();
     let r = ask(
         w,
@@ -814,7 +826,7 @@ async fn huge_commit(w: &mut Mesh, n: usize, stream: String) {
 }
 
 #[when(regex = r#"^a client fetches (\d+) batches of stream "([\w/-]+)" by id in one request$"#)]
-async fn huge_fetch(w: &mut Mesh, n: usize, stream: String) {
+pub async fn huge_fetch(w: &mut Mesh, n: usize, stream: String) {
     let log = log_of(&stream, "w0");
     let ids = (0..n)
         .map(|j| BatchId {
@@ -827,24 +839,24 @@ async fn huge_fetch(w: &mut Mesh, n: usize, stream: String) {
 }
 
 #[when(regex = r"^a client asks node (\d+) for its status$")]
-async fn status_asked(w: &mut Mesh, i: usize) {
+pub async fn status_asked(w: &mut Mesh, i: usize) {
     let r = ask(w, i, &Control::Status).await;
     judge(w, r);
 }
 
 #[when(regex = r#"^a client asks for the newest value of every key of stream "([\w/-]+)"$"#)]
-async fn latest_asked(w: &mut Mesh, stream: String) {
+pub async fn latest_asked(w: &mut Mesh, stream: String) {
     let r = ask(w, 0, &Control::Latest { stream }).await;
     judge(w, r);
 }
 
 #[then(regex = r"^the node refused (\d+) of those requests$")]
-async fn refused(w: &mut Mesh, n: usize) {
+pub async fn refused(w: &mut Mesh, n: usize) {
     assert_eq!(w.mem.refused.1, n, "of {} requests", w.mem.refused.0);
 }
 
 #[when(regex = r"^repair on node (\d+) has nothing left to pull$")]
-async fn caught_up(w: &mut Mesh, i: usize) {
+pub async fn caught_up(w: &mut Mesh, i: usize) {
     // (not a count of batches: each node's retention drops its own segments)
     let deadline = Instant::now() + Duration::from_secs(900);
     loop {
@@ -873,7 +885,7 @@ async fn caught_up(w: &mut Mesh, i: usize) {
 #[then(
     regex = r#"^the first batch of writer (\d+)'s first start to stream "([\w/-]+)" of (\d+) bytes, sent again, is refused$"#
 )]
-async fn first_batch_refused(w: &mut Mesh, j: usize, stream: String, bytes: usize) {
+pub async fn first_batch_refused(w: &mut Mesh, j: usize, stream: String, bytes: usize) {
     let c = conn(w, 0).await;
     let b = Batch::encode(
         &log_of(&stream, &format!("w{j:04}")),
@@ -891,7 +903,7 @@ async fn first_batch_refused(w: &mut Mesh, j: usize, stream: String, bytes: usiz
     regex = r#"^(\d+) writers that start (\d+) times each append, at every start, (\d+) batches of (\d+) KiB to stream "([\w/-]+)" and (\d+) batches of (\d+) bytes to stream "([\w/-]+)"$"#
 )]
 #[allow(clippy::too_many_arguments)]
-async fn restarting_writers(
+pub async fn restarting_writers(
     w: &mut Mesh,
     writers: usize,
     starts: u64,
@@ -925,7 +937,7 @@ async fn restarting_writers(
 #[then(
     regex = r"^node (\d+)'s metrics count at most (\d+) writer logs and at most (\d+) index entries for the segments it keeps$"
 )]
-async fn index_is_flat(w: &mut Mesh, node: usize, logs: u64, most: u64) {
+pub async fn index_is_flat(w: &mut Mesh, node: usize, logs: u64, most: u64) {
     // (once retention has caught up with the last appends: a sample taken as they end
     // counts the segments the next pass drops, and the logs its checkpoint retires; entries
     // that leaked would never go)
@@ -947,7 +959,7 @@ async fn index_is_flat(w: &mut Mesh, node: usize, logs: u64, most: u64) {
 
 /// The cleaner did copy forward (since the node started): the log turned over many times.
 #[then(regex = r"^node (\d+)'s cleaner copied batches forward$")]
-async fn copied_forward(w: &mut Mesh, node: usize) {
+pub async fn copied_forward(w: &mut Mesh, node: usize) {
     let copied = metric(w, node, "leader0_retention_copied_batches_total").await;
     // (with what the node's metrics say of its retention: what was cut, what it holds)
     if copied == 0 {

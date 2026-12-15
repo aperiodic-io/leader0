@@ -17,7 +17,7 @@ added lines but for whitespace and the trailing comma of a list laid out vertica
 reflow) is no change either.
 A changed file with lines to gate and no record in the lcov fails the gate (no coverage data, or
 paths that do not match, would otherwise pass every line), unless it holds only declarations
-(DECLARATIONS), or the lcov is of a build `--without` a feature the file is gated on whole
+(DECLARATIONS, or any file whose changed code is `mod` and `use` items only), or the lcov is of a build `--without` a feature the file is gated on whole
 (`#![cfg(feature = "...")]`: Leader0's build, the design notes §6.2).
 Lines llvm-cov does not instrument (declarations, comments, generic code never instantiated),
 and lines of closing brackets only (llvm counts an untaken `else` there), are not gated either.
@@ -30,15 +30,18 @@ import tempfile
 
 RENAME = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rename-precog.sh")
 # Every crate's src/ in crates/ and clients/ (whatever an export holds of them), but the protocol
-# models' (their tests are the formal checks), the benches' and the harness's
+# models' (crates/models, crates/models-private: their tests are the formal checks), the benches'
+# and the harness's
 GATED = ("crates/*/src/", "clients/*/src/")
-NOT_GATED = (":(exclude)crates/models/", ":(exclude)crates/bench/", ":(exclude)crates/harness/")
-# Process setup, transport setup, and test-only sources are outside the gate.
+NOT_GATED = (":(exclude)crates/models/", ":(exclude)crates/models-private/", ":(exclude)crates/bench/", ":(exclude)crates/harness/")
+# Process setup, transport setup, and test-only sources are outside the gate, and so is every
+# crate's binaries' `src/bin/` (a main: argument parsing and process setup).
 EXEMPT = {
     "crates/cluster/src/bin/": "the leader0-node binary: its main",
     "crates/cluster/src/cli.rs": "the leader0-node CLI: argument parsing and process setup",
     "crates/tenancy/src/bin/": "the Enterprise leader0-node CLI: the tenants' commands' argument parsing",
     "crates/node/src/bin/": "the leader0-node-community CLI: argument parsing and process setup",
+    "crates/node/src/community.rs": "the leader0-node-community CLI's body, which a build with an addon's binary runs too",
     "crates/node/src/sigterm.rs": "process setup: SIGTERM's thread (the drain it starts is gated)",
     "crates/node/src/panics.rs": "process setup: the panic hook, which aborts (an abort writes no coverage; its rule and its abort are tested, spec/README.md)",
     "crates/wire/src/transport.rs": "TCP dialing and DNS resolution",
@@ -176,7 +179,7 @@ def main():
     cov = hits(lcov)
     missed, unrecorded, gated = [], [], 0
     for path, lines in sorted(added(base).items()):
-        if any(path.startswith(e) for e in EXEMPT) or (without and not path.startswith(WITHOUT)) or test_module(path):
+        if (any(path.startswith(e) for e in EXEMPT) or "/src/bin/" in path) or (without and not path.startswith(WITHOUT)) or test_module(path):
             continue
         da = next((v for k, v in cov.items() if k.endswith("/" + path) or k == path), None)
         tests = test_lines(path)
@@ -184,7 +187,9 @@ def main():
         code = [n for n in lines if n not in tests and not re.fullmatch(r"[\s})\];,]*|\s*//.*", src[n - 1])]
         if da is None:
             left_out = without and f'#![cfg(feature = "{without}")]' in src
-            if code and path not in DECLARATIONS and not left_out:
+            # (a file of declarations only, any crate's: modules, uses and their attributes)
+            decl = all(re.fullmatch(r"\s*(#!?\[.*\]|(pub(\([a-z]+\))? )?(mod|use) .*;)\s*", src[n - 1]) for n in code)
+            if code and path not in DECLARATIONS and not decl and not left_out:
                 unrecorded.append(path)
             continue
         for n in code:
@@ -222,9 +227,13 @@ def test():
         ("a documentation change", {"the design notes": "words\n"}, "", True),
         # (the crates gated are every crate's src/, so one an export does not hold is not named here)
         ("a protocol model's source, not gated", {"crates/models/src/x.rs": code}, "", True),
+        ("a private protocol model's source, not gated", {"crates/models-private/src/x.rs": code}, "", True),
         ("a crate no list names, gated", {"crates/newcrate/src/x.rs": code}, "", False),
+        ("a binary's main, of any crate, exempt", {"crates/newcrate/src/bin/x.rs": code}, "", True),
         ("a change to tests only, of a file with no record", {"crates/cluster/src/c.rs": tests}, "", True),
         ("a declarations-only file, exempt", {"crates/cluster/src/lib.rs": "pub mod a;\npub mod b;\n"}, "", True),
+        ("any crate's file of declarations only (modules, uses, docs), exempt",
+         {"crates/newcrate/src/lib.rs": "//! x\n\n#[cfg(test)]\nmod t;\npub mod a;\npub use a::B;\n"}, "", True),
         ("every changed line run", {"crates/cluster/src/a.rs": code}, lcov_a.replace("{n}", "1"), True),
         ("a changed line not run", {"crates/cluster/src/a.rs": code}, lcov_a.replace("{n}", "0"), False),
         # a test-only item above the code: the code after it is still gated (it was not, and

@@ -5,8 +5,10 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("the leader0 node runs on Linux only (README.md); the client SDKs build anywhere");
 
+pub mod addon;
 pub mod archive;
 pub mod backup;
+pub mod community;
 pub use leader0_storage::clock;
 pub use leader0_wire::chunks;
 pub use leader0_wire::client;

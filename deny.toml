@@ -16,6 +16,13 @@ allow = [
 ]
 # the unpublished crates (`publish = false`)
 private = { ignore = true }
+# cucumber's macros (BlueOak-1.0.0, a permissive licence): the acceptance suite's step library,
+# leader0-cluster's `acceptance` feature, which only its tests and a build's own suite turn on
+exceptions = [
+  { allow = ["BlueOak-1.0.0"], crate = "synthez" },
+  { allow = ["BlueOak-1.0.0"], crate = "synthez-codegen" },
+  { allow = ["BlueOak-1.0.0"], crate = "synthez-core" },
+]
 
 # `cargo deny check advisories bans sources` (ci.yml, publication): no RustSec advisory, every
 # crate from crates.io. An ignore names its advisory and why it stays.

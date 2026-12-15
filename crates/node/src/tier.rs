@@ -29,6 +29,7 @@
 //! Every call to the store has a deadline (`ObjectStoreConfig::timeout_ms`), and none is made
 //! on the append path: an append notes its log (`Dirty::note`), and a pass of its own puts it.
 
+use crate::addon::Addon;
 use crate::archive::{
     Chunk, Entry, Held, Item, Name, PACK_HEAD, Stored, decode_chunk, encode_chunk, encode_pack,
     pack_index, pack_index_len, pack_split, rewrite_items, scope,
@@ -864,8 +865,8 @@ pub type Run = (u64, u64, Vec<(Batch, Option<u64>)>);
 /// about `CHUNK_BYTES`: a chunk's (`Uploader::upload_log`, leader0-cluster's
 /// `Dest::archive_log`). Each batch with when the node took it (ms, if known). None:
 /// nothing past `at`.
-pub fn next_run(
-    node: &LocalNode,
+pub fn next_run<A: Addon>(
+    node: &LocalNode<A>,
     log: &LogId,
     (at, local, contiguous): (u64, u64, u64),
     synced: leader0_storage::Lsn,
@@ -918,7 +919,7 @@ impl Uploader {
 
     /// The upload limit lifted while the node's disk write gate is closed (`obj::Uploads`): a
     /// pass's, for the pass.
-    pub fn lift(&self, node: &LocalNode) {
+    pub fn lift<A: Addon>(&self, node: &LocalNode<A>) {
         if let Some(u) = &self.packer.uploads {
             u.lifted.store(node.gate.closed().is_some(), Relaxed);
         }
@@ -941,7 +942,7 @@ impl Uploader {
     /// logs compacted. At its first pass, after a PUT not known put (`look_after_fail`), and an
     /// hour apart, it looks at all the store holds first (`adopt`), and at every log `REMOTE`
     /// names.
-    pub async fn pass(&self, node: &LocalNode, now: u64) -> Result<()> {
+    pub async fn pass<A: Addon>(&self, node: &LocalNode<A>, now: u64) -> Result<()> {
         let passed = self.pass_inner(node, now).await;
         if passed.is_err() {
             self.packer.stats.failures.fetch_add(1, Relaxed);
@@ -949,7 +950,7 @@ impl Uploader {
         passed
     }
 
-    async fn pass_inner(&self, node: &LocalNode, now: u64) -> Result<()> {
+    async fn pass_inner<A: Addon>(&self, node: &LocalNode<A>, now: u64) -> Result<()> {
         let mut p = self.pass.lock().await;
         self.lift(node);
         // (what waits before the sync: a batch noted once it returned is past it, and waits on;
@@ -1005,10 +1006,10 @@ impl Uploader {
     /// with its name, the rows its marks make dead dropped (counted in `pruned`; the packs
     /// holding them, and the mark's, marked for compaction in `work`), and the rows
     /// `work.dropped` holds of its logs, in one transaction.
-    pub async fn record(
+    pub async fn record<A: Addon>(
         &self,
         packer: &Packer,
-        node: &LocalNode,
+        node: &LocalNode<A>,
         items: &[(LogId, Item)],
         path: &Path,
         pack: &Bytes,
@@ -1148,10 +1149,10 @@ impl Uploader {
     /// Compaction of `packer`'s packs that hold the logs a pass marked (`marked`), by what
     /// those packs say (marks kept: the view is not the whole store), of those `compacts`
     /// says are this node's (`me`) to compact, its calls within `until` (a look's deadline).
-    pub async fn compact_marked(
+    pub async fn compact_marked<A: Addon>(
         &self,
         packer: &Packer,
-        node: &LocalNode,
+        node: &LocalNode<A>,
         (me, until): (u32, Option<Instant>),
         marked: &BTreeSet<u32>,
         compacts: impl Fn(&Pack) -> bool,
@@ -1237,10 +1238,10 @@ impl Uploader {
     /// chunk `REMOTE` does not reach yet, once it decodes. A row that names a pack the look
     /// did not find (another copy's compaction removed it under a cold read) is pointed at the
     /// copy of its chunk found. What the node alone's look and the archive's take.
-    pub async fn take(
+    pub async fn take<A: Addon>(
         &self,
         packer: &Packer,
-        node: &LocalNode,
+        node: &LocalNode<A>,
         packs: &Packs,
         keep: impl Fn(&LogId) -> bool,
     ) -> Result<()> {
@@ -1297,10 +1298,10 @@ impl Uploader {
     /// does not read names nothing, and the rows `REMOTE` has of it go, so what it held is put
     /// again from what the node holds (a cold read of it, or a delete's look, would fail on
     /// it). What the node alone's look (`adopt`) and a destination's (`Dest::sweep`) take.
-    pub async fn view(
+    pub async fn view<A: Addon>(
         &self,
         packer: &Packer,
-        node: &LocalNode,
+        node: &LocalNode<A>,
         listed: Vec<(Path, u64)>,
     ) -> Result<Packs> {
         let (mut packs, mut unread) = (Packs::default(), BTreeSet::new());
@@ -1341,9 +1342,9 @@ impl Uploader {
     /// delete's). `pass`: the look is a pass's, whose compaction failing fails it; any other
     /// look (a read's or a delete's, of a scope or of everything at a first cold read) has
     /// what it came for once the packs are taken.
-    pub async fn adopt(
+    pub async fn adopt<A: Addon>(
         &self,
-        node: &LocalNode,
+        node: &LocalNode<A>,
         doomed: &mut Vec<(Instant, Path)>,
         within: &Path,
         pass: bool,
@@ -1401,7 +1402,7 @@ impl Uploader {
     /// (`Db::adopted`: since it opened, or before a restart, whose `REMOTE` keeps what it
     /// found): what a cold read takes first (the Tiered model: a node reads only once it
     /// adopted). A node restarted with the store away reads what it holds.
-    pub async fn adopted(&self, node: &LocalNode) -> Result<()> {
+    pub async fn adopted<A: Addon>(&self, node: &LocalNode<A>) -> Result<()> {
         if !self.adopted.load(Relaxed) && node.store.db().adopted().map_err(anyhow::Error::msg)? {
             self.adopted.store(true, Relaxed);
         }
@@ -1426,9 +1427,9 @@ impl Uploader {
     /// did not answer, or no pack holds the chunk. (After `adopted`, as `REMOTE` is then whole.)
     /// Its GETs are in `lane`'s room (`obj::FOREGROUND`: a cursor's; `obj::BACKGROUND`: the
     /// export's).
-    pub async fn read_cold(
+    pub async fn read_cold<A: Addon>(
         &self,
-        node: &LocalNode,
+        node: &LocalNode<A>,
         log: &LogId,
         seq: u64,
         lane: &'static tokio::sync::Semaphore,
@@ -1533,7 +1534,7 @@ impl Uploader {
     /// alone, `get_cold`, which a node replaced empty has not looked at). An error: a store
     /// did not answer, and a floor picked without them could leave a log of the store's at or
     /// above it, to be read again.
-    pub async fn epochs(&self, node: &LocalNode, stream: &str) -> Result<Vec<u64>> {
+    pub async fn epochs<A: Addon>(&self, node: &LocalNode<A>, stream: &str) -> Result<Vec<u64>> {
         let within = self.packer.prefix.clone().join(scope(stream));
         self.adopt(node, &mut self.pass.lock().await.doomed, &within, false)
             .await?;
@@ -1620,7 +1621,7 @@ pub fn live_permille(me: u32, packs: &Packs) -> u64 {
 /// Where a log begins in the chunks a pass puts of it (each one's `begin`, the floor mark): the
 /// node's own floor, but for a tier log the store's, its remote floor (`remote_floor`; a log the
 /// node does not hold, `held` false, is all off its disk).
-pub fn floor_of(node: &LocalNode, log: &LogId, held: bool, now: u64) -> Result<u64> {
+pub fn floor_of<A: Addon>(node: &LocalNode<A>, log: &LogId, held: bool, now: u64) -> Result<u64> {
     let local = node.store.begins(log).0;
     match node.class(&log.stream).filter(|c| c.1.tier) {
         Some((_, c)) => {
@@ -1733,7 +1734,11 @@ pub trait Owner {
         true
     }
     /// Where `REMOTE`'s chunks of `log` in this destination end, the first and the last.
-    async fn ends(&mut self, node: &LocalNode, log: &LogId) -> Result<Option<(u64, u64)>> {
+    async fn ends<A: Addon>(
+        &mut self,
+        node: &LocalNode<A>,
+        log: &LogId,
+    ) -> Result<Option<(u64, u64)>> {
         node.store.db().remote_ends(log).map_err(anyhow::Error::msg)
     }
     /// The lowest sequence of `log` replaced by other bytes since its chunks were put, as the
@@ -1745,7 +1750,7 @@ pub trait Owner {
     /// counts from), and whether that is known (`first_seen`).
     fn since(&mut self) -> &mut BTreeMap<LogId, (u64, bool)>;
     /// Before `log`'s batches are read: what `bytes` needs of the store (the dedup ids).
-    async fn prepare(&mut self, _node: &LocalNode, _log: &LogId) -> Result<()> {
+    async fn prepare<A: Addon>(&mut self, _node: &LocalNode<A>, _log: &LogId) -> Result<()> {
         Ok(())
     }
     /// The bytes a chunk holds of batch `b` of `log`, taken by the node at `came` (ms).
@@ -1805,8 +1810,8 @@ pub struct Ran {
 ///   moved_first      `compact`: `REMOTE` moved (`Uploader::moved`) before `reap` removes
 ///   deadline         `Packer::put_pack`: the look asked once the upload limit gives the turn
 ///   look_first, deadline, handover: the owner's (`Uploader::pass`'s `adopt`, `Dest::pass`)
-pub struct Sync<'a> {
-    node: &'a LocalNode,
+pub struct Sync<'a, A: Addon> {
+    node: &'a LocalNode<A>,
     up: &'a Uploader,
     synced: leader0_storage::Lsn,
     /// Remote retention's clock (ms).
@@ -1815,9 +1820,9 @@ pub struct Sync<'a> {
     work: Work,
 }
 
-impl<'a> Sync<'a> {
+impl<'a, A: Addon> Sync<'a, A> {
     pub fn new(
-        node: &'a LocalNode,
+        node: &'a LocalNode<A>,
         up: &'a Uploader,
         synced: leader0_storage::Lsn,
         now: u64,

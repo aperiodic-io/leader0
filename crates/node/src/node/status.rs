@@ -1,8 +1,9 @@
 //! `LocalNode::status` and `counters`.
 
 use super::*;
+use crate::addon::Addon;
 
-impl LocalNode {
+impl<A: Addon> LocalNode<A> {
     /// The node's status, with the first `STATUS_LOGS` logs' frontiers (a read of every
     /// dormant stream's summary) and how many logs there are.
     pub fn status(&self) -> Status {

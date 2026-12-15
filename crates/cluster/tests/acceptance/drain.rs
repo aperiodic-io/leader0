@@ -7,25 +7,25 @@ use super::*;
 #[derive(Default)]
 pub struct Drain {
     /// The writer of the appends (`WriterState::acked` unused), and the sequences acknowledged.
-    writer: Option<WriterState>,
-    acked: Vec<u64>,
-    sent: u64,
+    pub writer: Option<WriterState>,
+    pub acked: Vec<u64>,
+    pub sent: u64,
     /// Answers that were not an acknowledgement, and how the connection ended.
-    other: Vec<String>,
-    ended: String,
+    pub other: Vec<String>,
+    pub ended: String,
     /// The node that led the control plane when a step looked.
-    leader: Option<usize>,
+    pub leader: Option<usize>,
 }
 
 /// Node `i`'s address and token, from its config.
-pub(crate) fn addr_of(w: &Mesh, i: usize) -> (String, String) {
+pub fn addr_of(w: &Mesh, i: usize) -> (String, String) {
     let v = node_config(w, i).1;
     let at = v["listen_tcp"].as_str().expect("listen_tcp").to_string();
     (at, v["token"].as_str().expect("token").to_string())
 }
 
 /// A connection to node `i` past its hello: its halves, and what was read of it.
-pub(crate) async fn hello(
+pub async fn hello(
     w: &Mesh,
     i: usize,
 ) -> (
@@ -59,7 +59,7 @@ pub(crate) async fn hello(
     (r, wr, buf)
 }
 
-async fn send(wr: &mut tokio::net::tcp::OwnedWriteHalf, f: Frame) -> std::io::Result<()> {
+pub async fn send(wr: &mut tokio::net::tcp::OwnedWriteHalf, f: Frame) -> std::io::Result<()> {
     let mut out = bytes::BytesMut::new();
     f.encode_into(&mut out);
     tokio::io::AsyncWriteExt::write_all(wr, &out).await
@@ -68,7 +68,7 @@ async fn send(wr: &mut tokio::net::tcp::OwnedWriteHalf, f: Frame) -> std::io::Re
 #[when(
     regex = r"^a client sends node (\d+) (\d+) appends of (\d+) bytes with (\d+) copies back to back, and node \d+ is sent SIGTERM once (\d+) are acknowledged$"
 )]
-async fn appends_through_sigterm(
+pub async fn appends_through_sigterm(
     w: &mut Mesh,
     i: usize,
     n: u64,
@@ -157,14 +157,14 @@ async fn appends_through_sigterm(
 #[then(
     regex = r"^every answer the client read was an acknowledgement, and the node closed the connection after its last answer$"
 )]
-async fn answered_then_closed(w: &mut Mesh) {
+pub async fn answered_then_closed(w: &mut Mesh) {
     let d = &w.drain;
     assert!(d.other.is_empty(), "{:?}", d.other);
     assert_eq!(d.ended, "closed at the end of a frame");
 }
 
 #[then(regex = r"^nodes (\d+) and (\d+) together hold exactly the appends node \d+ acknowledged$")]
-async fn held_exactly(w: &mut Mesh, a: usize, b: usize) {
+pub async fn held_exactly(w: &mut Mesh, a: usize, b: usize) {
     let d = &w.drain;
     let ws = d.writer.as_ref().expect("the client's appends");
     // (every sequence the client may have sent: those past the last acknowledged too)
@@ -186,7 +186,7 @@ async fn held_exactly(w: &mut Mesh, a: usize, b: usize) {
 #[when(
     regex = r#"^a client asks (?:node (\d+)|the node that leads the control plane) for stream "([\w/-]+)" (\d+) times, and reads none of the answers$"#
 )]
-async fn stalled_reader(w: &mut Mesh, i: String, stream: String, n: u64) {
+pub async fn stalled_reader(w: &mut Mesh, i: String, stream: String, n: u64) {
     let i = match i.parse() {
         Ok(i) => i,
         Err(_) => leader(w).await,
@@ -236,7 +236,7 @@ async fn stalled_reader(w: &mut Mesh, i: String, stream: String, n: u64) {
 /// (a retention pass writes the store's checkpoint, which syncs the log first: one between a
 /// scenario's last write and its fault syncs what the fault was for, drain.feature)
 #[given(regex = r"^node (\d+)'s config runs retention every (\d+) ms$")]
-async fn retention_every(w: &mut Mesh, i: usize, ms: u64) {
+pub async fn retention_every(w: &mut Mesh, i: usize, ms: u64) {
     w.kill(i);
     let (p, mut v) = node_config(w, i);
     v["retention_interval_ms"] = ms.into();
@@ -246,7 +246,7 @@ async fn retention_every(w: &mut Mesh, i: usize, ms: u64) {
 }
 
 #[given(regex = r"^node (\d+)'s config gives a drain at most (\d+) ms$")]
-async fn drain_timeout(w: &mut Mesh, i: usize, ms: u64) {
+pub async fn drain_timeout(w: &mut Mesh, i: usize, ms: u64) {
     w.kill(i);
     let (p, mut v) = node_config(w, i);
     v["drain_timeout_ms"] = ms.into();
@@ -258,7 +258,7 @@ async fn drain_timeout(w: &mut Mesh, i: usize, ms: u64) {
 #[given(
     regex = r"^the nodes take an archiving node for gone (\d+) seconds after its last heartbeat$"
 )]
-async fn takeover_bound(w: &mut Mesh, secs: u64) {
+pub async fn takeover_bound(w: &mut Mesh, secs: u64) {
     archive::reconfigure(w, |v| {
         v["object_store"]["takeover_ms"] = (secs * 1000).into()
     })
@@ -269,7 +269,7 @@ async fn takeover_bound(w: &mut Mesh, secs: u64) {
 #[then(
     regex = r"^node (\d+) sent SIGTERM exits with status 0 no sooner than (\d+) seconds and within (\d+) seconds$"
 )]
-async fn exits_at_deadline(w: &mut Mesh, i: usize, after: u64, within: u64) {
+pub async fn exits_at_deadline(w: &mut Mesh, i: usize, after: u64, within: u64) {
     let child = w.procs.lock().unwrap()[i].take().expect("it is running");
     let began = Instant::now();
     let status = terminate(child, within);
@@ -280,7 +280,7 @@ async fn exits_at_deadline(w: &mut Mesh, i: usize, after: u64, within: u64) {
 }
 
 #[then(regex = r"^node (\d+) sent SIGTERM still runs (\d+) seconds later$")]
-async fn still_draining(w: &mut Mesh, i: usize, secs: u64) {
+pub async fn still_draining(w: &mut Mesh, i: usize, secs: u64) {
     signal(w, i, "TERM");
     tokio::time::sleep(Duration::from_secs(secs)).await;
     let st = w.procs.lock().unwrap()[i]
@@ -292,7 +292,7 @@ async fn still_draining(w: &mut Mesh, i: usize, secs: u64) {
 }
 
 #[then(regex = r"^node (\d+) sent SIGTERM again exits with status 0 within (\d+) seconds?$")]
-async fn second_sigterm(w: &mut Mesh, i: usize, secs: u64) {
+pub async fn second_sigterm(w: &mut Mesh, i: usize, secs: u64) {
     let child = w.procs.lock().unwrap()[i].take().expect("it is running");
     let status = terminate(child, secs);
     assert_eq!(status.code(), Some(0), "{status:?}: {}", w.node_log(i));
@@ -301,7 +301,7 @@ async fn second_sigterm(w: &mut Mesh, i: usize, secs: u64) {
 #[when(
     regex = r"^the node that archives the writer's stream is sent SIGTERM, and exits with status 0 within (\d+) seconds$"
 )]
-async fn drain_archiver(w: &mut Mesh, secs: u64) {
+pub async fn drain_archiver(w: &mut Mesh, secs: u64) {
     let mut put = vec![];
     for i in 0..w.n {
         put.push(archive::gauge(w, i, "leader0_archive_chunks_total").await);
@@ -317,7 +317,7 @@ async fn drain_archiver(w: &mut Mesh, secs: u64) {
 }
 
 /// The node that leads the control plane now, noted (`Drain::leader`).
-async fn leader(w: &mut Mesh) -> usize {
+pub async fn leader(w: &mut Mesh) -> usize {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         for i in 0..w.n {
@@ -332,7 +332,7 @@ async fn leader(w: &mut Mesh) -> usize {
 }
 
 #[given(regex = r"^every node's config gives a drain at most (\d+) ms$")]
-async fn every_drain_timeout(w: &mut Mesh, ms: u64) {
+pub async fn every_drain_timeout(w: &mut Mesh, ms: u64) {
     archive::reconfigure(w, |v| v["drain_timeout_ms"] = ms.into()).await;
     archive::start_all(w).await;
 }
@@ -340,7 +340,7 @@ async fn every_drain_timeout(w: &mut Mesh, ms: u64) {
 #[then(
     regex = r"^the node that leads the control plane sent SIGTERM still runs (\d+) seconds later$"
 )]
-async fn leader_still_draining(w: &mut Mesh, secs: u64) {
+pub async fn leader_still_draining(w: &mut Mesh, secs: u64) {
     let i = w.drain.leader.expect("the leader, noted");
     still_draining(w, i, secs).await;
 }
@@ -348,7 +348,7 @@ async fn leader_still_draining(w: &mut Mesh, secs: u64) {
 #[then(
     regex = r#"^key "(\w+)" appends a batch to stream "([\w/-]+)" through each other node, and reads it there$"#
 )]
-async fn key_through_others(w: &mut Mesh, key: String, stream: String) {
+pub async fn key_through_others(w: &mut Mesh, key: String, stream: String) {
     let leader = w.drain.leader.expect("the leader, noted");
     let mc = key_client(w, &key);
     for (seq, node) in (0..w.n).filter(|&i| i != leader).enumerate() {
@@ -362,6 +362,6 @@ async fn key_through_others(w: &mut Mesh, key: String, stream: String) {
 }
 
 #[when(regex = r"^node (\d+) is sent SIGTERM$")]
-async fn send_sigterm(w: &mut Mesh, i: usize) {
+pub async fn send_sigterm(w: &mut Mesh, i: usize) {
     signal(w, i, "TERM");
 }

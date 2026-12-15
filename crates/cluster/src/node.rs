@@ -16,6 +16,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
+use leader0_node::addon::Addon;
 pub use leader0_node::node::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -365,7 +366,7 @@ fn placed_by(stream: &str, nodes: &[Member], rules: &Rules) -> Vec<u32> {
 /// and its peers), whether it has handed off every stream the list took from it, and the lists
 /// since it last settled. A placement.json is refused (`no_placement_file`: `leader0-node
 /// backup` opens the local node alone, past `Node::open`'s check).
-fn members_of(local: &LocalNode) -> Result<(Members, bool, Vec<Listed>)> {
+fn members_of<A: Addon>(local: &LocalNode<A>) -> Result<(Members, bool, Vec<Listed>)> {
     let cfg = &local.cfg;
     no_placement_file(cfg)?;
     if let Some(b) = local.store.db().placement()? {
@@ -386,7 +387,7 @@ fn members_of(local: &LocalNode) -> Result<(Members, bool, Vec<Listed>)> {
 /// would hold less than the cluster: a list that does not give it every stream (`all_hold`),
 /// or a log with a gap repair has not filled. None: it holds every stream whole
 /// (`props_export`, features/import.feature).
-pub fn short_export(local: &LocalNode) -> Result<Option<String>> {
+pub fn short_export<A: Addon>(local: &LocalNode<A>) -> Result<Option<String>> {
     if !members_of(local)?.0.all_hold {
         return Ok(Some(
             "the list of nodes does not give this node every stream: give the nodes one with as \
@@ -521,7 +522,7 @@ impl Acked {
 type Unconfirmed = BTreeMap<u64, (u64, u64, u32, bool, bool)>;
 
 /// The ids of the nodes that may count the rate `key` names, in the order they are tried
-/// (crates/models/src/rate.rs, `shared_order`): the list's, sorted and turned by the key, the
+/// (crates/models-private/src/rate.rs, `shared_order`): the list's, sorted and turned by the key, the
 /// same at every node that goes by the list.
 fn rate_order(nodes: &[Member], key: &str) -> Vec<u32> {
     let mut ids: Vec<u32> = nodes.iter().map(|n| n.id).collect();
@@ -540,7 +541,7 @@ pub type Node = NodeOf<crate::control::Edition>;
 /// (its tenants, or none: `control::Tenancy`). No `Deref` to it: each call down names `local`
 /// (§6.3).
 pub struct NodeOf<T: Tenancy> {
-    pub local: Arc<LocalNode>,
+    pub local: Arc<LocalNode<T::Addon>>,
     /// What the node keeps of its edition: the entitlement its file allows
     /// (`NodeConfig::entitlement`).
     pub tenancy: T::Local,
@@ -768,7 +769,7 @@ impl<T: Tenancy> NodeOf<T> {
             anyhow::ensure!(p.id != cfg.id, "bad peer id {}", p.id);
         }
         no_placement_file(&cfg)?;
-        let local = LocalNode::open_with(cfg, rec, enterprise).await?;
+        let local = LocalNode::<T::Addon>::open_with_as(cfg, rec, enterprise).await?;
         if let Some(a) = archive.as_mut() {
             a.share(
                 local
@@ -1886,7 +1887,7 @@ impl<T: Tenancy> NodeOf<T> {
     }
 
     /// Admits `bytes` of the rate `key` names at `rate`: how long the append waits, None if
-    /// longer than it may (crates/models/src/rate.rs). Counted by the first node of
+    /// longer than it may (crates/models-private/src/rate.rs). Counted by the first node of
     /// `rate_order` that answers (`forward`), this one if it comes first or none before it
     /// answers; `local`: a node asked this one, which counts it (a request is passed on once).
     /// So the cluster has one counter for a key while its nodes go by one list and answer;
@@ -1965,7 +1966,7 @@ impl<T: Tenancy> NodeOf<T> {
             return Ok(false);
         }
         anyhow::ensure!(!nodes.is_empty(), "a list of no nodes");
-        // (a list of nodes asks nothing of the entitlement: crates/models/src/entitlement.rs,
+        // (a list of nodes asks nothing of the entitlement: crates/models-private/src/entitlement.rs,
         // NodesNeverRefused)
         // (two nodes at one address would be one node vouching twice for a stream)
         let twice = |n: &Member| nodes.iter().filter(|m| m.addr == n.addr).count() > 1;
@@ -2912,6 +2913,9 @@ impl<T: Tenancy> NodeOf<T> {
                     body = &body[4 + n..];
                     end = end.max(b.end_seq());
                     // (HoldArena: not one whose arena's start this node has trimmed)
+                    if self.local.orphan(&b) {
+                        continue;
+                    }
                     page.push(b);
                 }
                 // (the write gate's floor, crates/models/src/gate.rs `repair_floor`: the page,

@@ -42,6 +42,14 @@ impl<T: Tenancy> NodeOf<T> {
             self.leaving.lock().insert(batch.id.log.stream.to_string());
         }
         ack.crc = ack_crc(batch.ident()); // the origin compares identities, not the rewritten bytes' CRC
+        if self.local.orphan(&batch) {
+            tracing::debug!(
+                "replica of {:?}: its arena's start is trimmed here",
+                batch.id
+            );
+            ack.status = AckStatus::Conflict;
+            return ack;
+        }
         // the write gate (crates/models/src/gate.rs): a fresh replicate is a new write here
         // (`gate_fresh`), refused as a client's append, unless it is one this node holds (a
         // duplicate writes nothing: the model's `Written`); a hand-off's copy is taken as

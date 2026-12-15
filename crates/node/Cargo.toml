@@ -10,7 +10,6 @@ version.workspace = true
 # `test-util`: the test hooks of the WAL, the store and the uploader, and `test_util`'s helpers, for
 # the tests of the crates built on this one (their dev-dependency turns it on).
 [features]
-default = []
 test-util = []
 # The derived Parquet + Delta Log export (`export`): the `parquet` crate's writer, off by
 # default (its build time and size); leader0-cluster's `export` turns it on for the binary.
@@ -65,3 +64,8 @@ shuttle = "0.9.10"
 
 [lints]
 workspace = true
+
+# (a node's requests through `LocalNode::handle`, a test hook)
+[[test]]
+name = "addon"
+required-features = ["test-util"]

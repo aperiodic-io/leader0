@@ -10,6 +10,9 @@
 //! - Events larger than a batch: a producer and a consumer that are both `set_chunked` carry an
 //!   event of any size up to [`MAX_EVENT_BYTES`] as several events of the stream, each with a
 //!   one-byte tag; the broker stores them as any others.
+//! - Hooks for a crate built on this one: a producer's [`Transform`] stores each event in
+//!   another form, which a consumer's [`Rebuild`] reads back; a plain one's ([`Plain`])
+//!   compiles away.
 //! - Owned streams ([`owned`], Enterprise; `Client::own`): one owner numbers a stream's events
 //!   densely, and an owner that takes over stops the one it supersedes at its next batch.
 #![forbid(unsafe_code)]
@@ -110,6 +113,14 @@ impl Error {
     pub fn reclaim(&self) -> bool {
         let code = self.downcast_ref::<owned::OwnerAnswer>().map(|a| a.0);
         code == Some(proto::OwnerCode::Reclaim) || self.downcast_ref::<mesh::NotSent>().is_some()
+    }
+}
+
+/// (a crate built on this one's hooks: its errors as the SDK's)
+#[doc(hidden)]
+impl From<anyhow::Error> for Error {
+    fn from(e: anyhow::Error) -> Error {
+        Error(e)
     }
 }
 
@@ -415,7 +426,8 @@ impl Client {
     }
 
     /// The node a stream's clients try first.
-    fn preferred(&self, stream: &str) -> usize {
+    #[doc(hidden)]
+    pub fn preferred(&self, stream: &str) -> usize {
         (xxhash_rust::xxh3::xxh3_64(stream.as_bytes()) % self.mc.node_count() as u64) as usize
     }
 
@@ -479,6 +491,7 @@ impl Client {
             dedups: false,
             compress: Some(BatchCodec::Zstd),
             chunked: false,
+            hook: Plain,
             refused: None,
             failed: None,
             open: false,
@@ -512,6 +525,7 @@ impl Client {
             nodes: None,
             chunked: None,
             deltas: false,
+            hook: Plain,
             refused: None,
             seen: None,
             rebuilt: false,
@@ -1027,7 +1041,7 @@ impl Client {
 }
 
 #[cfg(test)]
-impl Producer {
+impl<T: Transform> Producer<T> {
     /// A batch in flight of this epoch whose append is `task`.
     fn fly(
         &mut self,
@@ -1163,12 +1177,93 @@ impl Drop for Flight {
     }
 }
 
+/// A producer's hook (`Producer::with_hook`): what it stores of each event, which it then cuts
+/// into chunks. A consumer reads the events back with the matching `Rebuild`. Static: a plain
+/// producer's (`Plain`) compiles away.
+pub trait Transform: Send + Sync + 'static {
+    /// Whether it transforms events. On, its events may name bytes of those before them, so
+    /// the producer takes no dedup id, no `put` and no appendable message (the next `flush`
+    /// reports each), never sends a batch again, and after an append failed (`flush` or `sync`
+    /// returned its error) sends nothing more: what it encoded since names bytes the stream may
+    /// not hold. Events sent since the last `sync` that returned `Ok` are unknown; a new
+    /// producer (a new writer log) sends them again.
+    fn on(&self) -> bool;
+    /// What is stored of `payload`, the event whose first chunk the writer log takes at `seq`.
+    /// An error refuses the event: it is not sent, and the next `flush` says why.
+    fn encode(&mut self, seq: u64, payload: &[u8]) -> anyhow::Result<Vec<u8>>;
+}
+
+/// A consumer's hook (`Consumer::with_hook`): the events it yields of each batch read, past
+/// the consumer's cursor, and where it reads a writer log again from. An owner's log is read
+/// raw, never through it. Static: a plain consumer's (`Plain`) compiles away.
+pub trait Rebuild: Send + Sync + 'static {
+    /// Whether it reads the batches (else the consumer reads them as it would without it).
+    fn on(&self) -> bool;
+    /// About the most bytes of events one read yields (and one event whatever its size).
+    fn room(&self) -> usize;
+    /// One batch's `events` of `log`: the events they complete go to `out`, and their bytes
+    /// come off `room`. `Some(seq)`: the consumer reads `log` again from `seq`, and the rest of
+    /// the read is not looked at: it goes back for what an event needs, or `room` is used up
+    /// (0) and `seq` is the event after the last it yielded.
+    fn batch(
+        &mut self,
+        log: &LogId,
+        events: impl Iterator<Item = Event>,
+        out: &mut Vec<Event>,
+        room: &mut usize,
+    ) -> Option<u64>;
+    /// Where a consumer that stops now resumes reading `log`, if it read some of it.
+    fn resume(&self, log: &LogId) -> Option<u64>;
+    /// An event it could not read, said by the consumer's next `poll`.
+    fn take_error(&mut self) -> Option<anyhow::Error>;
+}
+
+/// The hook of a plain producer and consumer: off.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Plain;
+
+impl Transform for Plain {
+    #[inline]
+    fn on(&self) -> bool {
+        false
+    }
+    fn encode(&mut self, _: u64, payload: &[u8]) -> anyhow::Result<Vec<u8>> {
+        Ok(payload.to_vec())
+    }
+}
+
+impl Rebuild for Plain {
+    #[inline]
+    fn on(&self) -> bool {
+        false
+    }
+    fn room(&self) -> usize {
+        0
+    }
+    fn batch(
+        &mut self,
+        _: &LogId,
+        events: impl Iterator<Item = Event>,
+        out: &mut Vec<Event>,
+        _: &mut usize,
+    ) -> Option<u64> {
+        out.extend(events);
+        None
+    }
+    fn resume(&self, _: &LogId) -> Option<u64> {
+        None
+    }
+    fn take_error(&mut self) -> Option<anyhow::Error> {
+        None
+    }
+}
+
 /// Events of one writer log, appended in batches. A writer log is dense from sequence 0 within
 /// an epoch: a cursor reads it only as far as it goes on without a gap, and stops at a gap until
 /// it fills. A producer never leaves one behind an ack: a batch whose outcome is unknown
 /// is sent again as it was, in its place, and after one refused the producer goes on in a new
 /// epoch of its writer from 0, telling the younger batches of the old one refused.
-pub struct Producer {
+pub struct Producer<T: Transform = Plain> {
     client: Client,
     log: LogId,
     next_seq: u64,
@@ -1192,18 +1287,21 @@ pub struct Producer {
     dedups: bool,
     compress: Option<BatchCodec>,
     chunked: bool,
+    /// Its hook (`with_hook`), an event it refused (reported by the next `flush`), and the
+    /// append that failed (a producer whose hook is on sends nothing after it).
+    hook: T,
     refused: Option<anyhow::Error>,
     failed: Option<String>,
-    /// An appendable message is open (`begin`).
+    /// A tagged run of parts is open (`set_open`): nothing else is sent while it is.
     open: bool,
     gate: Arc<std::sync::Mutex<Gate>>,
     /// The riders in flight, which `MAX_IN_FLIGHT` does not count: the batches do (`hold`).
     riders: usize,
 }
 
-impl Producer {
+impl<T: Transform> Producer<T> {
     /// The producer's writer log, and the sequence its next event's first stored event
-    /// takes: what names an event to `Client::event`.
+    /// takes.
     pub fn position(&self) -> (&LogId, u64) {
         (&self.log, self.next_seq + self.events.len() as u64)
     }
@@ -1233,10 +1331,60 @@ impl Producer {
         self.chunked = on;
     }
 
-    /// A producer that encodes its events before it sends them: never in a build without
-    /// that encoding.
-    fn encodes(&self) -> bool {
-        false
+    /// Stores each event as `hook` transforms it (`Transform`), then chunked if it is on (it
+    /// includes `set_chunked`). Every producer and consumer of the stream must agree; set it
+    /// before the first `send`.
+    pub fn with_hook<U: Transform>(self, hook: U) -> Producer<U> {
+        assert!(
+            self.events.is_empty() && self.in_flight.is_empty(),
+            "a hook before the first send"
+        );
+        Producer {
+            client: self.client.clone(),
+            log: self.log.clone(),
+            next_seq: self.next_seq,
+            events: vec![],
+            bytes: 0,
+            copies: self.copies,
+            home: None,
+            tries: Arc::new([]),
+            moved: Default::default(),
+            in_flight: Default::default(),
+            flying_bytes: 0,
+            unsure: false,
+            flying: Default::default(),
+            dedups: false,
+            compress: self.compress,
+            chunked: self.chunked || hook.on(),
+            hook,
+            refused: None,
+            failed: None,
+            open: false,
+            gate: Default::default(),
+            riders: 0,
+        }
+    }
+
+    /// `with_hook`, of a producer that has its hook's type already.
+    pub fn set_hook(&mut self, hook: T) {
+        self.chunked |= hook.on();
+        self.hook = hook;
+    }
+
+    /// The producer's hook (`with_hook`).
+    pub fn hook(&self) -> &T {
+        &self.hook
+    }
+
+    /// `hook`, to change (what it holds: never whether it is on, once the producer sent).
+    pub fn hook_mut(&mut self) -> &mut T {
+        &mut self.hook
+    }
+
+    /// The events buffered and not yet sent, as (time, dedup key, payload): a test's.
+    #[doc(hidden)]
+    pub fn buffered(&self) -> &[(u64, Vec<u8>, Vec<u8>)] {
+        &self.events
     }
 
     /// An event this producer cannot send in its mode: the next `flush` says so.
@@ -1254,10 +1402,27 @@ impl Producer {
     /// deduplicated), sent as `dedup_key` says. `flush` sends it; flush when `is_full`.
     pub fn send(&mut self, time_us: u64, dedup_id: &[u8], payload: &[u8]) {
         if self.open {
-            return self.refuse("a message is open: commit or abort it first");
+            return self.refuse("a run of parts is open: end it first");
         }
         let key = dedup_key(dedup_id);
         self.dedups |= !key.is_empty();
+        if self.hook.on() {
+            if self.failed.is_some() {
+                return; // the next `flush` says so
+            }
+            if !key.is_empty() {
+                return self.refuse("an encoded stream takes no dedup ids");
+            }
+            // (the event's first chunk gets the next sequence number)
+            let seq = self.next_seq + self.events.len() as u64;
+            match self.hook.encode(seq, payload) {
+                Ok(stored) => {
+                    (chunks(&stored, CHUNK_BYTES)).for_each(|c| self.push(time_us, &[], c))
+                }
+                Err(e) => self.refuse(&e.to_string()),
+            }
+            return;
+        }
         if !self.chunked {
             return self.push(time_us, &key, payload.to_vec());
         }
@@ -1272,12 +1437,52 @@ impl Producer {
     /// Buffers an event of a compacted stream: `key` is its compaction key, kept as is.
     pub fn put(&mut self, time_us: u64, key: &[u8], payload: &[u8]) {
         if self.open {
-            return self.refuse("a message is open: commit or abort it first");
+            return self.refuse("a run of parts is open: end it first");
+        }
+        if self.hook.on() {
+            return self.refuse("an encoded stream is not compacted");
         }
         match self.chunked {
             true => self.push(time_us, key, [&[WHOLE][..], payload].concat()),
             false => self.push(time_us, key, payload.to_vec()),
         }
+    }
+
+    /// Whether this producer cuts its events into tagged chunks (`set_chunked`).
+    pub fn is_chunked(&self) -> bool {
+        self.chunked
+    }
+
+    /// Buffers `payload` as it is, already tagged (`chunks::tagged`), with no dedup id: a
+    /// build's own run of parts (`set_open`). Not sent twice: `flush` sends it.
+    #[doc(hidden)]
+    pub fn push_tagged(&mut self, time_us: u64, payload: Vec<u8>) {
+        self.push(time_us, &[], payload)
+    }
+
+    /// Whether a run of parts is open (`set_open`).
+    #[doc(hidden)]
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Opens or closes a run of parts: while it is open, `send` and `put` are refused (an
+    /// event between its parts would end it for every reader).
+    #[doc(hidden)]
+    pub fn set_open(&mut self, open: bool) {
+        self.open = open;
+    }
+
+    /// Refuses an event: the next `flush` says why.
+    #[doc(hidden)]
+    pub fn refuse_event(&mut self, why: &str) {
+        self.refuse(why)
+    }
+
+    /// What it refused that the next `flush` will say, if anything.
+    #[doc(hidden)]
+    pub fn refused(&self) -> Option<&anyhow::Error> {
+        self.refused.as_ref()
     }
 
     fn push(&mut self, time_us: u64, key: &[u8], payload: Vec<u8>) {
@@ -1310,7 +1515,7 @@ impl Producer {
     }
 
     /// Waits for the oldest batch's outcome. Its dedup ids are in flight no longer, whatever
-    /// became of it. An encoding producer whose append failed sends nothing more. Another's
+    /// became of it. A producer whose hook is on sends nothing more once an append failed. Another's
     /// batch whose outcome is unknown at its deadline is sent again in its place, the oldest
     /// still (`StillInFlight`): no ack after it is told before it settles. A refused one leaves
     /// its log a gap no batch fills: the producer goes on in a new epoch of its writer
@@ -1320,7 +1525,7 @@ impl Producer {
     /// Pipeline model in crates/models/src/client.rs, `oldest_first`, `fails_younger`,
     /// `unsure`).
     async fn take_oldest(&mut self) -> anyhow::Result<()> {
-        let encodes = self.encodes();
+        let encoded = self.hook.on();
         let f = self.in_flight.front_mut().expect("a batch in flight");
         let r = match &mut f.task {
             None => Ok(()), // (a rider: past its batch's first, refused or not by its epoch)
@@ -1344,7 +1549,7 @@ impl Producer {
         if let Err(e) = &r
             && !settles(e)
             && !dead
-            && !encodes
+            && !encoded
         {
             // (in its place first an append that says it is to be sent again: a wait dropped
             // while the next is spawned takes this one again, never the finished one)
@@ -1376,14 +1581,14 @@ impl Producer {
             });
         }
         let Err(e) = r else { return Ok(()) };
-        if encodes {
+        if encoded {
             self.failed = Some(format!("{e:#}"));
             self.events.clear();
             self.bytes = 0;
         }
         // (nothing of it stored, unless an attempt before was of an outcome unknown; a panicked
-        // task's may be: its outcome unknown for good, and past it the epoch may hold a gap. An
-        // encoding producer's new epoch is never used: it sends nothing more)
+        // task's may be: its outcome unknown for good, and past it the epoch may hold a gap. The
+        // new epoch of a producer whose hook is on is never used: it sends nothing more)
         self.unsure = !nothing(&e) || f.retried;
         self.log.epoch = crate::clock::epoch_nanos().max(self.log.epoch + 1);
         self.next_seq = 0;
@@ -1792,7 +1997,7 @@ fn forget(cursor: &mut Cursor, rounds: &[Vec<Ends>]) {
 
 /// A reader of one stream. Where its nodes keep a dedup window, it delivers a dedup id once
 /// within it, by when each batch was accepted.
-pub struct Consumer {
+pub struct Consumer<R: Rebuild = Plain> {
     client: Client,
     stream: String,
     group: Option<String>,
@@ -1807,8 +2012,10 @@ pub struct Consumer {
     /// resume from (no later than the start of an event not yet yielded), and an error to
     /// report at the next poll.
     chunked: Option<std::collections::HashMap<LogId, Assembly>>,
-    /// A chunked consumer that yields appendable messages' parts (`set_deltas`).
+    /// A chunked consumer that yields its runs' tagged parts (`set_parts`).
     deltas: bool,
+    /// Its hook (`with_hook`).
+    hook: R,
     resume: Cursor,
     refused: Option<anyhow::Error>,
     /// The ids it delivered within the stream's dedup window, once a node said the window
@@ -1938,7 +2145,7 @@ impl Seen {
     }
 }
 
-impl Consumer {
+impl<R: Rebuild> Consumer<R> {
     /// The copies of an id already delivered that this consumer skipped.
     pub fn duplicates_skipped(&self) -> u64 {
         self.seen.as_ref().map_or(0, |s| s.skipped)
@@ -2136,6 +2343,55 @@ impl Consumer {
         self.resume = self.cursor.clone();
     }
 
+    /// A chunked consumer's events as their tagged parts arrive (`chunks::Assembly::deltas`), each
+    /// still tagged, with the sequence of its run's first part, rather than put back together:
+    /// a build's own reader of runs of parts (`Producer::set_open`). With `set_chunked`.
+    #[doc(hidden)]
+    pub fn set_parts(&mut self, on: bool) {
+        self.deltas = on;
+    }
+
+    /// What it refused (an event it cannot read in its mode), if anything.
+    #[doc(hidden)]
+    pub fn refused(&self) -> Option<&anyhow::Error> {
+        self.refused.as_ref()
+    }
+
+    /// Reads the events of a producer with a hook (`Producer::with_hook`) through `hook`
+    /// (`Rebuild`), when it is on: set it before the first `poll`. `cursor` and `commit` then
+    /// give the position it says (`Rebuild::resume`).
+    pub fn with_hook<U: Rebuild>(self, hook: U) -> Consumer<U> {
+        Consumer {
+            client: self.client,
+            stream: self.stream,
+            group: self.group,
+            resume: self.cursor.clone(),
+            cursor: self.cursor,
+            fold_at: self.fold_at,
+            fold_after: self.fold_after,
+            node: self.node,
+            nodes: self.nodes,
+            chunked: self.chunked,
+            deltas: self.deltas,
+            hook,
+            refused: self.refused,
+            seen: self.seen,
+            rebuilt: self.rebuilt,
+            dedup_cap: self.dedup_cap,
+        }
+    }
+
+    /// `with_hook`, of a consumer that has its hook's type already.
+    pub fn set_hook(&mut self, hook: R) {
+        self.hook = hook;
+        self.resume = self.cursor.clone();
+    }
+
+    /// The consumer's hook (`with_hook`).
+    pub fn hook(&self) -> &R {
+        &self.hook
+    }
+
     /// The next events (about `max_bytes` of batches), per writer in sequence order; empty when
     /// caught up. Fails over to the next node on an error. A consumer with a dedup window that
     /// starts past events (a committed or kept cursor) first reads back its window from a node
@@ -2293,7 +2549,8 @@ impl Consumer {
     }
 
     /// The events of a read's batches; `times`: when the node took each (`TimedBatches`).
-    fn take(
+    #[doc(hidden)] // (a build's tests: a node's answer read without a node)
+    pub fn take(
         &mut self,
         mut body: Bytes,
         times: Option<&[u64]>,
@@ -2302,20 +2559,46 @@ impl Consumer {
             return Ok(None);
         }
         let mut out = vec![];
-        // writer logs a reader that rebuilds events goes back in: the rest of this read is not theirs
+        // writer logs its hook goes back in: the rest of this read is not theirs
+        let mut rewound = std::collections::HashSet::new();
+        let mut room = self.hook.room();
         let mut nth = 0..;
         while body.remaining() >= 4 {
             let len = body.get_u32_le() as usize;
             anyhow::ensure!(body.remaining() >= len, "truncated batches");
             let b = Batch::parse(body.split_to(len))?;
             let nth = nth.next().unwrap_or(0);
+            if rewound.contains(&b.id.log) {
+                continue;
+            }
             let from = self.cursor.get(&b.id.log).copied().unwrap_or(0);
             let events = b.try_events()?.into_iter().filter(|e| e.seq >= from);
             self.cursor.insert(b.id.log.clone(), b.end_seq());
-            // (an owner's log holds its events raw, whoever wrote it: never a log of encoded events)
+            // (an owner's log holds its events raw, whoever wrote it: never its hook's)
             let owned = b.id.log.writer == crate::proto::OWNER;
+            if self.hook.on() && !owned {
+                let back = self.hook.batch(&b.id.log, events, &mut out, &mut room);
+                if let Some(to) = back {
+                    self.cursor.insert(b.id.log.clone(), to);
+                    rewound.insert(b.id.log.clone());
+                }
+                // (a reader that goes back for an arena resumes where it did before)
+                if back.is_none() || room == 0 {
+                    let at = self.hook.resume(&b.id.log).unwrap_or(b.end_seq());
+                    // (a consumer that starts past a batch's last event reads none of it)
+                    let resume = self.resume.entry(b.id.log.clone()).or_insert(0);
+                    *resume = at.max(*resume);
+                }
+                self.refused = self.refused.take().or(self.hook.take_error());
+                if room == 0 {
+                    // rebuilt enough: the batches after this one were not looked at, and the
+                    // next poll reads them
+                    break;
+                }
+                continue;
+            }
             let Some(logs) = self.chunked.as_mut().filter(|_| !owned) else {
-                // (a rebuilding reader's position is `resume`)
+                // (a hook's position is `resume`)
                 self.resume.insert(b.id.log.clone(), b.end_seq());
                 match self.seen.as_mut() {
                     // (each event's key is the batch's at its place)
@@ -2351,8 +2634,7 @@ impl Consumer {
 
     /// Where the consumer is: a position valid on every node.
     pub fn cursor(&self) -> &Cursor {
-        let rebuilds = false;
-        match self.chunked.is_some() || rebuilds {
+        match self.chunked.is_some() || self.hook.on() {
             true => &self.resume,
             false => &self.cursor,
         }
@@ -2436,6 +2718,9 @@ mod props {
                 .downcast::<Refused>()
                 .is_err()
         );
+        // (a crate built on the hooks returns its errors as the SDK's)
+        let hooked: Error = anyhow::Error::new(Refused::Fenced(2)).into();
+        assert_eq!(hooked.refused(), Some(&Refused::Fenced(2)));
     }
 
     /// Why: a refused append stored none of its batch, and the producer goes on in a new
@@ -2831,7 +3116,7 @@ mod props {
     /// whose outcome is unknown is sent again as it was, in its place (it may be stored: the
     /// same bytes are a duplicate, never a second copy); one refused is stored nowhere, and the
     /// producer goes on in a new epoch of its writer from sequence 0, so no batch it sends after
-    /// lies past a gap. An encoding producer still stops at a failure.
+    /// lies past a gap. A producer whose hook is on still stops at a failure.
     #[tokio::test]
     async fn a_failed_batch_is_sent_again_or_its_log_left_for_a_new_epoch() {
         let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
@@ -2876,6 +3161,17 @@ mod props {
         );
         assert!(p.take_oldest().await.is_err());
         assert_eq!(p.log.epoch, u64::MAX / 2 + 1);
+        let mut x = client.producer("s", "x").with_hook(Tagged(true));
+        x.fly_as(vec![], b"x", false, Err(anyhow::anyhow!("down")));
+        assert!(x.take_oldest().await.is_err());
+        assert!(
+            x.failed.is_some() && x.in_flight() == 0,
+            "a producer whose hook is on stops"
+        );
+        x.send(0, &[], b"after");
+        assert!(x.buffered().is_empty(), "nothing more is buffered");
+        let e = x.flush().await.unwrap_err().to_string();
+        assert!(e.contains("sends nothing more"), "{e}");
     }
 
     /// Why: a producer whose nodes do not say where its stream is (here, none answers)
@@ -3133,6 +3429,200 @@ mod props {
         );
     }
 
+    /// A test's `Transform`: each event stored behind a `T`, and an event "bad" refused.
+    struct Tagged(bool);
+
+    impl Transform for Tagged {
+        fn on(&self) -> bool {
+            self.0
+        }
+        fn encode(&mut self, _: u64, payload: &[u8]) -> anyhow::Result<Vec<u8>> {
+            anyhow::ensure!(payload != b"bad", "a bad event");
+            Ok([b"T", payload].concat())
+        }
+    }
+
+    /// A test's `Rebuild`: it yields events as they are, passing over "bad" (said once), goes
+    /// back to its log's start at the first "back", and stops once `room` is used up.
+    #[derive(Default)]
+    struct Back {
+        back: bool,
+        at: std::collections::HashMap<LogId, u64>,
+        bad: Option<anyhow::Error>,
+    }
+
+    impl Rebuild for Back {
+        fn on(&self) -> bool {
+            true
+        }
+        fn room(&self) -> usize {
+            3
+        }
+        fn batch(
+            &mut self,
+            log: &LogId,
+            events: impl Iterator<Item = Event>,
+            out: &mut Vec<Event>,
+            room: &mut usize,
+        ) -> Option<u64> {
+            for e in events {
+                if &e.payload[..] == b"back" && !self.back {
+                    self.back = true;
+                    return Some(0);
+                }
+                self.at.insert(log.clone(), e.seq + 1);
+                if &e.payload[..] == b"bad" {
+                    self.bad = Some(anyhow::anyhow!("a bad event at {}", e.seq));
+                    continue;
+                }
+                *room = room.saturating_sub(e.payload.len());
+                let next = e.seq + 1;
+                out.push(e);
+                if *room == 0 {
+                    return Some(next);
+                }
+            }
+            None
+        }
+        fn resume(&self, log: &LogId) -> Option<u64> {
+            self.at.get(log).copied()
+        }
+        fn take_error(&mut self) -> Option<anyhow::Error> {
+            self.bad.take()
+        }
+    }
+
+    /// Why: a build's run of tagged parts (`set_open`, `push_tagged`: a message written as it
+    /// grows) is sent as pushed, and while it is open nothing else is (an event between its
+    /// parts would end it for every reader); a consumer of parts (`set_parts`) gets each part
+    /// tagged with its run's first sequence, one put back together gets the run whole.
+    #[tokio::test]
+    async fn a_run_of_parts_goes_as_pushed_and_nothing_else_while_it_is_open() {
+        let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+        let mut p = client.producer("s", "w");
+        p.set_chunked(true);
+        assert!(p.is_chunked() && !p.is_open() && p.refused().is_none());
+        p.set_open(true);
+        p.push_tagged(1, [&[chunks::FIRST][..], b"he"].concat());
+        p.send(2, &[], b"x");
+        p.put(2, b"k", b"x");
+        assert_eq!(p.buffered().len(), 1, "nothing else while it is open");
+        assert!(p.refused().is_some_and(|e| e.to_string().contains("open")));
+        p.push_tagged(3, [&[chunks::LAST][..], b"llo"].concat());
+        p.set_open(false);
+        p.refuse_event("a build's own refusal");
+        let e = p.flush().await.expect_err("refused").to_string();
+        assert!(e.contains("open") && e.contains("was not sent"), "{e}");
+        let evs: Vec<(u64, &[u8], &[u8])> = (p.buffered().iter())
+            .map(|(t, k, v)| (*t, &k[..], &v[..]))
+            .collect();
+        let b = Batch::encode_keyed(&p.log, p.next_seq, &evs).unwrap();
+        let mut body = (b.len() as u32).to_le_bytes().to_vec();
+        body.extend_from_slice(&b);
+        let read = |parts: bool| {
+            let mut c = client.consumer_at("s", Default::default());
+            c.set_chunked(true);
+            c.set_parts(parts);
+            let got = c.take(body.clone().into(), None).unwrap().unwrap();
+            assert!(c.refused().is_none());
+            got.iter()
+                .map(|e| (e.seq, e.payload.to_vec()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(read(false), [(0, b"hello".to_vec())]);
+        let (first, last) = (
+            [&[chunks::FIRST][..], b"he"].concat(),
+            [&[chunks::LAST][..], b"llo"].concat(),
+        );
+        assert_eq!(read(true), [(0, first), (0, last)]);
+    }
+
+    /// Why: a producer's hook (`Transform`) is what is stored of each event, chunked; while
+    /// it is on, what would be dropped or cut under the events after it (a dedup id, a `put`,
+    /// an appendable message) and what it refuses are never sent, and the next `flush` says
+    /// each. A plain producer's hook changes nothing.
+    #[tokio::test]
+    async fn a_producer_s_hook_stores_what_it_encodes_and_refuses_what_it_cannot_keep() {
+        let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+        let mut p = client.producer("s", "w").with_hook(Tagged(false));
+        assert!(!p.chunked && !p.hook().on());
+        p.hook_mut().0 = true;
+        p.set_hook(Tagged(true));
+        assert!(p.chunked, "a hook on chunks");
+        p.send(1, b"", b"x");
+        assert_eq!(p.buffered(), [(1, vec![], [&[WHOLE], &b"Tx"[..]].concat())]);
+        type Misuse = (&'static str, fn(&mut Producer<Tagged>));
+        let refused: [Misuse; 3] = [
+            ("no dedup ids", |p| p.send(0, b"id", b"y")),
+            ("a bad event", |p| p.send(0, b"", b"bad")),
+            ("not compacted", |p| p.put(0, b"k", b"y")),
+        ];
+        for (why, misuse) in refused {
+            misuse(&mut p);
+            assert_eq!(p.buffered().len(), 1, "{why}: nothing buffered");
+            let e = p.refused.take().expect(why).to_string();
+            assert!(e.contains(why) && e.contains("was not sent"), "{e}");
+        }
+        // a plain hook's calls, which a plain producer and consumer never make
+        assert_eq!(Plain.encode(0, b"z").unwrap(), b"z");
+        let (mut out, log) = (vec![], p.log.clone());
+        let e = Event {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+            seq: 0,
+            event_time_us: 0,
+            payload: Bytes::from_static(b"e"),
+        };
+        assert_eq!(
+            Rebuild::batch(&mut Plain, &log, [e].into_iter(), &mut out, &mut 0),
+            None
+        );
+        assert_eq!(out.len(), 1);
+        assert!(Plain.resume(&log).is_none() && Rebuild::take_error(&mut Plain).is_none());
+        assert!(!Rebuild::on(&Plain) && Plain.room() == 0);
+    }
+
+    /// Why: a consumer's hook (`Rebuild`) reads the batches its way: what it yields is the
+    /// poll's, an event it cannot read is said once by `take_refused`, a log it goes back in
+    /// is read again from there (the rest of the read of that log is not looked at), and once
+    /// its room is used up the read stops, the consumer's position where the hook says.
+    #[test]
+    fn a_consumer_s_hook_yields_goes_back_and_stops_at_its_room() {
+        let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+        let (a, b) = (log(1, 1), log(2, 1));
+        let mut body = vec![];
+        for (l, first, evs) in [
+            (&a, 0, &[&b"a"[..], b"back"][..]),
+            (&a, 2, &[&b"never"[..]][..]),
+            (&b, 0, &[&b"bad"[..], b"bcd", b"left"][..]),
+            (&b, 3, &[&b"unread"[..]][..]),
+        ] {
+            let evs: Vec<(u64, &[u8])> = evs.iter().map(|e| (1, *e)).collect();
+            let batch = Batch::encode(l, first, &evs).unwrap();
+            body.extend_from_slice(&(batch.len() as u32).to_le_bytes());
+            body.extend_from_slice(&batch);
+        }
+        let mut c = client.consumer_at("s", Default::default()).with_hook(Plain);
+        c.set_hook(Plain);
+        let mut c = c.with_hook(Back::default());
+        assert!(c.hook().on());
+        let got = c.take(body.into(), None).unwrap().unwrap();
+        let got: Vec<_> = got.iter().map(|e| (e.writer.clone(), e.seq)).collect();
+        assert_eq!(got, [("w1".into(), 0), ("w2".into(), 1)]);
+        assert_eq!(
+            c.read_position().get(&a),
+            Some(&0),
+            "read again from its start"
+        );
+        assert_eq!(c.read_position().get(&b), Some(&2), "past what it yielded");
+        assert_eq!(c.cursor().get(&b), Some(&2));
+        let e = c.take_refused().expect("said").to_string();
+        assert!(e.contains("a bad event at 0"), "{e}");
+        assert!(c.take_refused().is_none(), "once");
+    }
+
+    /// What a consumer in `mode` yields of what `p` buffered, read as one batch of its log.
     /// Why: an event a chunked reader cannot read (one without its chunk tag) is said, never
     /// passed over: `take_refused` hands it, once, to a reader that passes events on with its
     /// position (the HTTP door), which must say it rather than a position past it.
@@ -3157,7 +3647,7 @@ mod props {
 
     /// Why: an owned stream holds its events raw, whoever wrote it (the SDK's `Owner`, the
     /// HTTP door's), so a consumer reads an owner's log raw whatever it reads other logs as:
-    /// a rebuilding reader (the HTTP door's) or a chunked one would refuse every owner event,
+    /// a reader through its hook (the HTTP door's) or a chunked one would refuse every owner event,
     /// or hand back its bytes cut. Its position goes past what it read.
     #[test]
     fn a_consumer_reads_an_owner_s_log_raw_whatever_it_reads_other_logs_as() {
@@ -3170,17 +3660,21 @@ mod props {
         let b = Batch::encode(&log, 3, &[(1, b"raw"), (2, b"\x01also raw")]).unwrap();
         let mut body = (b.len() as u32).to_le_bytes().to_vec();
         body.extend_from_slice(&b);
-        let mut modes: Vec<fn(&mut Consumer)> = vec![];
-        modes.push(|c| c.set_chunked(true));
-        for mode in modes {
-            let mut c = client.consumer_at("s", Default::default());
-            mode(&mut c);
-            let got = c.take(body.clone().into(), None).unwrap().unwrap();
-            assert!(c.refused.is_none(), "{:?}", c.refused);
-            let got: Vec<_> = got.iter().map(|e| (e.seq, &e.payload[..])).collect();
-            assert_eq!(got, [(3, &b"raw"[..]), (4, b"\x01also raw")]);
-            assert_eq!(c.cursor().get(&log), Some(&5));
-        }
+        let mut c = client.consumer_at("s", Default::default());
+        c.set_chunked(true);
+        let got = c.take(body.clone().into(), None).unwrap().unwrap();
+        assert!(c.refused.is_none(), "{:?}", c.refused);
+        let got: Vec<_> = got.iter().map(|e| (e.seq, &e.payload[..])).collect();
+        assert_eq!(got, [(3, &b"raw"[..]), (4, b"\x01also raw")]);
+        assert_eq!(c.cursor().get(&log), Some(&5));
+        // and through a hook that is on: never given an owner's log
+        let mut c = client
+            .consumer_at("s", Default::default())
+            .with_hook(Back::default());
+        let got = c.take(body.into(), None).unwrap().unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(c.cursor().get(&log), Some(&5));
+        assert!(c.hook().at.is_empty(), "never through the hook");
     }
 
     fn log(w: u8, epoch: u64) -> LogId {

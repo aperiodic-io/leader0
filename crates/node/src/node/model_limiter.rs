@@ -112,7 +112,7 @@ fn an_idle_upload_limit_saves_up_its_burst_and_no_more() {
 
 /// Why: two gateways may ask with different rates (configs that differ, a class just
 /// changed), and a counter started again at each change grants a fresh burst each time,
-/// which is no rate (crates/models/src/rate.rs, `keep_on_rate`). What was counted stays
+/// which is no rate (crates/models-private/src/rate.rs, `keep_on_rate`). What was counted stays
 /// counted, at the new rate from then.
 #[test]
 fn a_rate_changed_keeps_what_was_counted() {

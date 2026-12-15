@@ -4,7 +4,7 @@
 use super::*;
 
 /// `leader0 export <args>` as `tenant`: whether it succeeded, what it printed and what it said.
-fn export(w: &Mesh, tenant: &str, args: &[&str]) -> (bool, String, String) {
+pub fn export(w: &Mesh, tenant: &str, args: &[&str]) -> (bool, String, String) {
     let out = Command::new(gateway_bin().with_file_name("leader0"))
         .env(
             "LEADER0_URL",
@@ -19,7 +19,7 @@ fn export(w: &Mesh, tenant: &str, args: &[&str]) -> (bool, String, String) {
     (out.status.success(), text(&out.stdout), text(&out.stderr))
 }
 
-fn rows(out: &str) -> Vec<serde_json::Value> {
+pub fn rows(out: &str) -> Vec<serde_json::Value> {
     out.lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect()
@@ -28,7 +28,7 @@ fn rows(out: &str) -> Vec<serde_json::Value> {
 #[when(
     regex = r#"^tenant "(\w+)" exports stream "([\w/-]+)" with the CLI while a writer appends (\d+) more requests to it$"#
 )]
-async fn exports_while_appending(w: &mut Mesh, tenant: String, stream: String, more: usize) {
+pub async fn exports_while_appending(w: &mut Mesh, tenant: String, stream: String, more: usize) {
     let had = w.session.len();
     w.session = text_session(had + more);
     let (port, bodies) = (w.http_port.unwrap(), w.session[had..].to_vec());
@@ -58,7 +58,7 @@ async fn exports_while_appending(w: &mut Mesh, tenant: String, stream: String, m
 #[then(
     regex = r"^the export holds the session's first (\d+) requests in order, each once, and after them only the requests appended next$"
 )]
-async fn export_holds(w: &mut Mesh, first: usize) {
+pub async fn export_holds(w: &mut Mesh, first: usize) {
     let (had, out) = &w.session_export;
     assert_eq!(*had, first);
     let got = rows(out);

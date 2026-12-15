@@ -19,7 +19,7 @@ impl Drop for S3 {
 
 /// The S3 stand-in (tests/acceptance/s3-server), built once: its own workspace and lockfile,
 /// built into the workspace's target directory.
-fn s3_server() -> PathBuf {
+pub fn s3_server() -> PathBuf {
     // (built beside the suite's other binaries, as CI's acceptance-build does:
     // scripts/acceptance-bins.sh)
     let built = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/packs-s3-server");
@@ -58,11 +58,7 @@ fn s3_server() -> PathBuf {
 
 /// Starts the S3 stand-in on `dir` (its bucket `bucket` under it) and gives the `object_store`
 /// config that names it, as an operator writes it: `extra`'s fields beside the url and options.
-pub(crate) async fn s3_store(
-    w: &mut Mesh,
-    dir: &Path,
-    mut extra: serde_json::Value,
-) -> serde_json::Value {
+pub async fn s3_store(w: &mut Mesh, dir: &Path, mut extra: serde_json::Value) -> serde_json::Value {
     std::fs::create_dir_all(dir.join("bucket")).unwrap();
     let port = NEXT_PORT.fetch_add(10, Ordering::Relaxed);
     let s3 = Command::new(s3_server())
@@ -95,7 +91,7 @@ pub(crate) async fn s3_store(
 
 /// A session's writer state, as the SDK's producer wrote it: its log's epoch as a
 /// reader sees it, every request of it acknowledged.
-async fn session(w: &Mesh, stream: &str) -> WriterState {
+pub async fn session(w: &Mesh, stream: &str) -> WriterState {
     WriterState {
         stream: stream.into(),
         name: "session".into(),
@@ -110,7 +106,7 @@ async fn session(w: &Mesh, stream: &str) -> WriterState {
 #[then(
     regex = r#"^within (\d+) seconds no node that is up holds stream "([\w/-]+)"'s session on its disk$"#
 )]
-async fn session_off_disk(w: &mut Mesh, secs: u64, stream: String) {
+pub async fn session_off_disk(w: &mut Mesh, secs: u64, stream: String) {
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
         let ws = session(w, &stream).await;
@@ -134,14 +130,14 @@ async fn session_off_disk(w: &mut Mesh, secs: u64, stream: String) {
 }
 
 /// The epoch of the session's writer log, as a reader sees it on its first event.
-pub(crate) async fn session_epoch(w: &Mesh, stream: &str) -> u64 {
+pub async fn session_epoch(w: &Mesh, stream: &str) -> u64 {
     let mut c = sdk(w).consumer_at(stream, Default::default());
     let evs = c.poll(1).await.unwrap();
     evs[0].epoch
 }
 
 /// The stream's batches as node `i` serves them to a cursor, in order.
-async fn served(w: &Mesh, i: usize, stream: &str) -> anyhow::Result<Vec<Bytes>> {
+pub async fn served(w: &Mesh, i: usize, stream: &str) -> anyhow::Result<Vec<Bytes>> {
     let (mut cursor, mut out): (WireCursor, Vec<Bytes>) = (vec![], vec![]);
     loop {
         let req = Control::ReadCursor {
@@ -170,7 +166,7 @@ async fn served(w: &Mesh, i: usize, stream: &str) -> anyhow::Result<Vec<Bytes>> 
 #[then(
     regex = r#"^a delete of stream "([\w/-]+)" through node (\d+) is refused, to be tried again$"#
 )]
-async fn delete_refused(w: &mut Mesh, stream: String, node: usize) {
+pub async fn delete_refused(w: &mut Mesh, stream: String, node: usize) {
     let c = Control::Delete { stream };
     let e = w.client().control(node, &c).await.map(|r| r.deleted());
     let e = e.expect_err("a delete that could not ask the store for the stream's writers");
@@ -178,7 +174,7 @@ async fn delete_refused(w: &mut Mesh, stream: String, node: usize) {
 }
 
 #[then(regex = r#"^node (\d+) serves nothing of stream "([\w/-]+)" once it has the delete$"#)]
-async fn serves_nothing_after(w: &mut Mesh, node: usize, stream: String) {
+pub async fn serves_nothing_after(w: &mut Mesh, node: usize, stream: String) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         // (before repair brings it the delete, its read of the store may fail)
@@ -198,14 +194,14 @@ async fn serves_nothing_after(w: &mut Mesh, node: usize, stream: String) {
 #[then(
     regex = r#"^within (\d+) seconds a cursor reads every batch of stream "([\w/-]+)" from every node$"#
 )]
-async fn cursor_reads_all_within(w: &mut Mesh, secs: u64, stream: String) {
+pub async fn cursor_reads_all_within(w: &mut Mesh, secs: u64, stream: String) {
     // (a node that holds less of a tier log than the store learns what the store holds at its
     // archive's next pass, `refresh_tier`)
     let deadline = Instant::now() + Duration::from_secs(secs);
     let acked = w.writers.iter().find(|x| x.stream == stream).unwrap().acked;
     for i in (0..w.n).filter(|&i| w.is_up(i)) {
         loop {
-            let seqs = crate::cursor_seqs(w, i, &stream).await;
+            let seqs = super::cursor_seqs(w, i, &stream).await;
             if seqs == (0..acked).collect::<Vec<_>>() {
                 break;
             }

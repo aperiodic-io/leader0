@@ -59,6 +59,7 @@ use crate::obj::{self, Bucket};
 use crate::proto::{Batch, LogId};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
+use leader0_node::addon::Addon;
 use leader0_node::node::LocalNode;
 use leader0_node::tier::{
     Owner, Sync, Uploader, first_seen, live_permille, of_stream, owner_of, pack_of, reap_doomed,
@@ -1335,7 +1336,11 @@ impl<T: Tenancy> Owner for Own<'_, T> {
     fn compacts(&self, pack: &Pack) -> bool {
         Dest::compacts(self.node.local.cfg.id, self.p, pack.owner)
     }
-    async fn ends(&mut self, _: &LocalNode, log: &LogId) -> Result<Option<(u64, u64)>> {
+    async fn ends<A: Addon>(
+        &mut self,
+        _: &LocalNode<A>,
+        log: &LogId,
+    ) -> Result<Option<(u64, u64)>> {
         self.d.ends(self.node, log).await
     }
     fn again(&mut self, log: &LogId) -> Option<u64> {
@@ -1352,7 +1357,7 @@ impl<T: Tenancy> Owner for Own<'_, T> {
     // (rule `index`: a stream with a dedup window has its ids indexed, `from_archive` at the
     // first look at it of this archive epoch; a tier stream's chunks are as the node holds
     // them, its cold reads' bytes, O4)
-    async fn prepare(&mut self, _: &LocalNode, log: &LogId) -> Result<()> {
+    async fn prepare<A: Addon>(&mut self, _: &LocalNode<A>, log: &LogId) -> Result<()> {
         let local = &self.node.local;
         let tier = local.tier_class(&log.stream);
         self.dedup = (local.cfg.dedup_window_ms)

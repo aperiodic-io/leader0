@@ -6,13 +6,13 @@
 use super::*;
 use leader0_node::export::{Row, escape, scan};
 
-fn table(w: &Mesh) -> PathBuf {
+pub fn table(w: &Mesh) -> PathBuf {
     w.root().join("table")
 }
 
 /// The table of `stream`: a node alone's at the directory, a cluster's under it by the
 /// stream's tenant (`_`: none).
-fn table_of(w: &Mesh, stream: &str) -> PathBuf {
+pub fn table_of(w: &Mesh, stream: &str) -> PathBuf {
     match table(w).join("_delta_log").exists() {
         true => table(w),
         false => table(w).join(leader0_node::archive::scope(stream)),
@@ -20,7 +20,7 @@ fn table_of(w: &Mesh, stream: &str) -> PathBuf {
 }
 
 /// The rows of `stream` the table holds now (none while it has no log yet).
-async fn rows(w: &Mesh, stream: &str) -> Vec<Row> {
+pub async fn rows(w: &Mesh, stream: &str) -> Vec<Row> {
     let url = format!("file://{}", table_of(w, stream).display());
     let all = scan(&url).await.unwrap_or_default();
     let mut got: Vec<Row> = (all.into_iter())
@@ -32,7 +32,7 @@ async fn rows(w: &Mesh, stream: &str) -> Vec<Row> {
 }
 
 /// Waits up to `secs` for `ok` of the rows of `stream`, and says what it last saw.
-async fn within(w: &Mesh, secs: u64, stream: &str, ok: impl Fn(&[Row]) -> bool) -> Vec<Row> {
+pub async fn within(w: &Mesh, secs: u64, stream: &str, ok: impl Fn(&[Row]) -> bool) -> Vec<Row> {
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
         let got = rows(w, stream).await;
@@ -56,7 +56,7 @@ async fn within(w: &Mesh, secs: u64, stream: &str, ok: impl Fn(&[Row]) -> bool) 
     regex = r#"^the operator exports class "([\w./*-]+)" of node (\d+) to a directory every (\d+) ms(?:, partitioned by the JSON field "([^"]+)" as "(\w+)" with at most (\d+) partitions a commit, with the double "(\w+)" from "([^"]+)")?(?:, merging a partition's files once it holds (\d+))?(, with a checkpoint every commit)?$"#
 )]
 #[allow(clippy::too_many_arguments)]
-async fn exports(
+pub async fn exports(
     w: &mut Mesh,
     class: String,
     i: usize,
@@ -90,6 +90,7 @@ async fn exports(
             serde_json::json!([{ "name": col, "from": { "json": col_from }, "type": "double" }]);
     }
     v["streams"][&class] = serde_json::json!({ "export": true });
+    w.class_hook(&class, "stream", &mut v["streams"][&class]);
     std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
     w.kill(i);
     w.start(i);
@@ -99,7 +100,7 @@ async fn exports(
 #[then(
     regex = r#"^within (\d+) seconds DuckDB's delta_scan of the export table reads stream "([\w./-]+)"'s (\d+) events once each, under topic "([\w./-]+)" and day "([\d-]+)", the one with no event time under the day it was accepted$"#
 )]
-async fn duckdb_reads(
+pub async fn duckdb_reads(
     w: &mut Mesh,
     secs: u64,
     stream: String,
@@ -161,7 +162,7 @@ async fn duckdb_reads(
 #[when(
     regex = r#"^node (\d+) is killed (\d+) times at a moment of its passes as it compacts the export table, the writer appending (\d+) batches a pass apart before each, and started again$"#
 )]
-async fn killed_compacting(w: &mut Mesh, i: usize, times: usize, batches: u64) {
+pub async fn killed_compacting(w: &mut Mesh, i: usize, times: usize, batches: u64) {
     use rand::Rng;
     let writer = w.writers.len() - 1;
     for _ in 0..times {
@@ -182,7 +183,7 @@ async fn killed_compacting(w: &mut Mesh, i: usize, times: usize, batches: u64) {
 #[then(
     regex = r#"^within (\d+) seconds each of the export table's partitions of stream "([\w./-]+)" is one file$"#
 )]
-async fn one_file(w: &mut Mesh, secs: u64, stream: String) {
+pub async fn one_file(w: &mut Mesh, secs: u64, stream: String) {
     let url = format!("file://{}", table(w).display());
     let dir = format!("topic={}/", escape(&stream));
     let deadline = Instant::now() + Duration::from_secs(secs);
@@ -202,7 +203,7 @@ async fn one_file(w: &mut Mesh, secs: u64, stream: String) {
 #[when(
     regex = r#"^within (\d+) seconds the export table's Delta log holds a checkpoint, and its commits up to it are deleted as Delta's log cleanup does$"#
 )]
-async fn log_cleaned(w: &mut Mesh, secs: u64) {
+pub async fn log_cleaned(w: &mut Mesh, secs: u64) {
     let log = table(w).join("_delta_log");
     let deadline = Instant::now() + Duration::from_secs(secs);
     let last = loop {
@@ -233,7 +234,7 @@ async fn log_cleaned(w: &mut Mesh, secs: u64) {
 #[then(
     regex = r#"^within (\d+) seconds DuckDB's delta_scan of the export table reads stream "([\w./-]+)"'s (\d+) events once each$"#
 )]
-async fn duckdb_reads_once(w: &mut Mesh, secs: u64, stream: String, n: u64) {
+pub async fn duckdb_reads_once(w: &mut Mesh, secs: u64, stream: String, n: u64) {
     let sql = format!(
         "SELECT seq FROM delta_scan('{}') WHERE topic = '{stream}' ORDER BY seq",
         table(w).display()
@@ -255,7 +256,7 @@ async fn duckdb_reads_once(w: &mut Mesh, secs: u64, stream: String, n: u64) {
 #[when(
     regex = r#"^node (\d+) is killed once the export table holds a file of stream "([\w./-]+)"$"#
 )]
-async fn killed_mid_export(w: &mut Mesh, i: usize, stream: String) {
+pub async fn killed_mid_export(w: &mut Mesh, i: usize, stream: String) {
     within(w, 30, &stream, |r| !r.is_empty()).await;
     w.kill(i);
 }
@@ -263,7 +264,7 @@ async fn killed_mid_export(w: &mut Mesh, i: usize, stream: String) {
 #[then(
     regex = r#"^within (\d+) seconds the export table holds the writer's (\d+) events of stream "([\w./-]+)", each once$"#
 )]
-async fn holds_the_writers(w: &mut Mesh, secs: u64, n: usize, stream: String) {
+pub async fn holds_the_writers(w: &mut Mesh, secs: u64, n: usize, stream: String) {
     let ws = w.writers.iter().rev().find(|x| x.stream == stream).unwrap();
     let (name, epoch, size) = (ws.name.clone(), ws.epoch, ws.size);
     let got = within(w, secs, &stream, |r| r.len() >= n).await;
@@ -277,7 +278,7 @@ async fn holds_the_writers(w: &mut Mesh, secs: u64, n: usize, stream: String) {
     assert_eq!(got, want);
 }
 
-async fn holds(w: &Mesh, secs: u64, n: usize, stream: &str, key: &str) {
+pub async fn holds(w: &Mesh, secs: u64, n: usize, stream: &str, key: &str) {
     let got = within(w, secs, stream, |r| r.len() == n).await;
     if !key.is_empty() {
         assert!(got.iter().all(|r| r.key == key.as_bytes()), "{got:?}");
@@ -290,26 +291,26 @@ async fn holds(w: &Mesh, secs: u64, n: usize, stream: &str, key: &str) {
 #[when(
     regex = r#"^within (\d+) seconds the export table holds (\d+) events? of stream "([\w./-]+)"$"#
 )]
-async fn holds_when(w: &mut Mesh, secs: u64, n: usize, stream: String) {
+pub async fn holds_when(w: &mut Mesh, secs: u64, n: usize, stream: String) {
     holds(w, secs, n, &stream, "").await;
 }
 
 #[then(
     regex = r#"^within (\d+) seconds the export table holds (\d+) events? of stream "([\w./-]+)", with dedup key "(\w+)"$"#
 )]
-async fn holds_keyed(w: &mut Mesh, secs: u64, n: usize, stream: String, key: String) {
+pub async fn holds_keyed(w: &mut Mesh, secs: u64, n: usize, stream: String, key: String) {
     holds(w, secs, n, &stream, &key).await;
 }
 
 #[then(
     regex = r#"^within (\d+) seconds the export table holds no event of stream "([\w./-]+)" and (\d+) of stream "([\w./-]+)"$"#
 )]
-async fn holds_none_of(w: &mut Mesh, secs: u64, gone: String, n: usize, other: String) {
+pub async fn holds_none_of(w: &mut Mesh, secs: u64, gone: String, n: usize, other: String) {
     within(w, secs, &gone, |r| r.is_empty()).await;
     assert_eq!(rows(w, &other).await.len(), n);
 }
 
-fn files(dir: &Path) -> Vec<PathBuf> {
+pub fn files(dir: &Path) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return vec![];
     };
@@ -326,7 +327,7 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 #[then(
     regex = r#"^within (\d+) seconds no Parquet file of stream "([\w./-]+)" is left in the export directory$"#
 )]
-async fn no_file_left(w: &mut Mesh, secs: u64, stream: String) {
+pub async fn no_file_left(w: &mut Mesh, secs: u64, stream: String) {
     let dir = format!("topic={}", escape(&stream));
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
@@ -346,7 +347,7 @@ async fn no_file_left(w: &mut Mesh, secs: u64, stream: String) {
 #[then(
     regex = r#"^within (\d+) seconds the export table holds stream "([\w./-]+)"'s session, its requests byte for byte, each once$"#
 )]
-async fn holds_session(w: &mut Mesh, secs: u64, stream: String) {
+pub async fn holds_session(w: &mut Mesh, secs: u64, stream: String) {
     let n = w.session.len();
     let got = within(w, secs, &stream, |r| r.len() >= n).await;
     let payloads: Vec<Vec<u8>> = got.into_iter().map(|r| r.payload).collect();
@@ -357,7 +358,7 @@ async fn holds_session(w: &mut Mesh, secs: u64, stream: String) {
 #[when(
     regex = r#"^a writer appends (\d+) batches of (\d+) JSON events, each of another symbol, to stream "([\w./-]+)"$"#
 )]
-async fn symbols(w: &mut Mesh, batches: u64, each: u64, stream: String) {
+pub async fn symbols(w: &mut Mesh, batches: u64, each: u64, stream: String) {
     let mut writer = Writer::new(w.client(), &stream, "bomb", 1, 0, 1);
     for b in 0..batches {
         let events: Vec<(u64, Vec<u8>)> = (0..each)
@@ -373,7 +374,7 @@ async fn symbols(w: &mut Mesh, batches: u64, each: u64, stream: String) {
 }
 
 /// A metric's value in node `i`'s `/metrics`.
-async fn metric(w: &Mesh, i: usize, name: &str) -> f64 {
+pub async fn metric(w: &Mesh, i: usize, name: &str) -> f64 {
     let body = scrape(w, i).await;
     let line = body.lines().find(|l| l.starts_with(&format!("{name} ")));
     line.and_then(|l| l.split(' ').nth(1)?.parse().ok())
@@ -383,7 +384,14 @@ async fn metric(w: &Mesh, i: usize, name: &str) -> f64 {
 #[then(
     regex = r#"^within (\d+) seconds the export table holds stream "([\w./-]+)"'s (\d+) events, each with its price, in at most (\d+) "(\w+)" partitions a commit and the rest under "_other"$"#
 )]
-async fn bomb_held(w: &mut Mesh, secs: u64, stream: String, n: usize, most: usize, name: String) {
+pub async fn bomb_held(
+    w: &mut Mesh,
+    secs: u64,
+    stream: String,
+    n: usize,
+    most: usize,
+    name: String,
+) {
     let url = format!("file://{}", table(w).display());
     within(w, secs, &stream, |r| r.len() >= n).await;
     let all = scan(&url).await.unwrap();
@@ -437,7 +445,7 @@ async fn bomb_held(w: &mut Mesh, secs: u64, stream: String, n: usize, most: usiz
 #[then(
     regex = r"^node (\d+)'s metrics count (\d+) rows exported, in at most (\d+) files a commit$"
 )]
-async fn puts_bounded(w: &mut Mesh, i: usize, rows: u64, most: u64) {
+pub async fn puts_bounded(w: &mut Mesh, i: usize, rows: u64, most: u64) {
     assert_eq!(metric(w, i, "leader0_export_rows_total").await as u64, rows);
     let files = metric(w, i, "leader0_export_files_total").await as u64;
     let commits = metric(w, i, "leader0_export_commits_total").await as u64;
@@ -453,9 +461,9 @@ async fn puts_bounded(w: &mut Mesh, i: usize, rows: u64, most: u64) {
 #[given(
     regex = r#"^every node exports (the gateway's spans as otel_traces, )?class "([\w./*-]+)" to the export table every (\d+) ms$"#
 )]
-async fn every_node_exports(w: &mut Mesh, spans: String, class: String, ms: u64) {
+pub async fn every_node_exports(w: &mut Mesh, spans: String, class: String, ms: u64) {
     let url = format!("file://{}", table(w).display());
-    crate::archive::reconfigure(w, |v| {
+    super::archive::reconfigure(w, |v| {
         v["export"] = serde_json::json!({
             "url": url, "interval_ms": ms, "max_delay_ms": 0, "compact_grace_ms": 0,
         });
@@ -463,15 +471,16 @@ async fn every_node_exports(w: &mut Mesh, spans: String, class: String, ms: u64)
         if !spans.is_empty() {
             // (the gateway stores the spans encoded, as every event it writes)
             v["export"]["kind"] = "otel_traces".into();
+            w.class_hook(&class, "spans", &mut v["streams"][&class]);
         }
     })
     .await;
-    crate::archive::start_all(w).await;
+    super::archive::start_all(w).await;
 }
 
 /// The rows a node's `/metrics` says it exported.
-async fn exported_rows(w: &Mesh, i: usize) -> u64 {
-    let m = crate::scrape(w, i).await;
+pub async fn exported_rows(w: &Mesh, i: usize) -> u64 {
+    let m = super::scrape(w, i).await;
     (m.lines())
         .find_map(|l| l.strip_prefix("leader0_export_rows_total "))
         .map_or(0, |n| n.trim().parse().unwrap())
@@ -480,7 +489,7 @@ async fn exported_rows(w: &Mesh, i: usize) -> u64 {
 #[when(
     regex = r#"^the node that exports stream "([\w./-]+)" is killed once the export table holds a file of it$"#
 )]
-async fn exporter_killed(w: &mut Mesh, stream: String) {
+pub async fn exporter_killed(w: &mut Mesh, stream: String) {
     within(w, 60, &stream, |r| !r.is_empty()).await;
     let mut exporters = vec![];
     for i in 0..w.n {
@@ -494,7 +503,7 @@ async fn exporter_killed(w: &mut Mesh, stream: String) {
 }
 
 /// DuckDB's answer to `sql`, as JSON rows (none while the table has no log yet).
-fn duckdb(sql: &str) -> Vec<serde_json::Value> {
+pub fn duckdb(sql: &str) -> Vec<serde_json::Value> {
     let out = Command::new("duckdb")
         .args(["-json", "-c", &format!("INSTALL delta; LOAD delta; {sql}")])
         .output()

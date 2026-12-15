@@ -1,8 +1,9 @@
 //! Owned streams' control requests (claims, checkpoints, handoffs).
 
 use super::*;
+use crate::addon::Addon;
 
-impl LocalNode {
+impl<A: Addon> LocalNode<A> {
     /// An owner's requests (`Control::Promise`, `Own`, `Owned`), on this node's copy of the
     /// stream alone: an owner asks each of the stream's nodes itself (a cluster's node checks
     /// it is one of them first: `Node::owned_control`).
@@ -196,7 +197,7 @@ impl LocalNode {
     /// read takes all it reads of the stream by one mark, never two (a takeover or a mark
     /// moved between two looks skipped or doubled events: an earlier change's review, finding 4).
     /// A log's contested batches are read by no one, nor what follows them (`contest`).
-    pub fn owner_ends(&self, stream: &str) -> impl Fn(&LogId) -> u64 + use<> {
+    pub fn owner_ends(&self, stream: &str) -> impl Fn(&LogId) -> u64 + use<A> {
         let (log, acked) = self.mark_of(stream).unwrap_or_default();
         let copy = crate::owned::Copy {
             log,

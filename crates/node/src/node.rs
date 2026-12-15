@@ -26,6 +26,7 @@ mod retention;
 mod rpc;
 mod status;
 
+use crate::addon::{Addon, NoAddon};
 use crate::keys::Presented;
 use leader0_wire::control::Scope;
 
@@ -175,7 +176,9 @@ pub fn control_edition(c: &Control) -> Edition {
         | Control::ScopeOf { .. }
         | Control::Nodes { .. }
         // (a node alone finds what does not read; it has no peer to restore from, and says so)
-        | Control::Scrub => Edition::Community,
+        | Control::Scrub
+        // (served by the build's addon, refused without one: `addon::Addon::read_event`)
+        | Control::ReadEvent { .. } => Edition::Community,
     }
 }
 
@@ -457,7 +460,7 @@ impl Limiter {
 
     /// `admit` at `rate` from now on: what was counted stays counted, so a rate that changes
     /// (a class changed, two gateways' configs that differ) grants no fresh burst
-    /// (crates/models/src/rate.rs, `keep_on_rate`). What is owed, or saved up, is bytes: at
+    /// (crates/models-private/src/rate.rs, `keep_on_rate`). What is owed, or saved up, is bytes: at
     /// another rate it is owed for as long as those bytes take at it, so a rate raised is
     /// not held back by a debt run up at the old one.
     pub fn admit_at(&self, bytes: u64, now_ns: u64, rate: u64) -> Option<u64> {
@@ -492,7 +495,9 @@ pub fn rate_key(token: &str) -> String {
 /// The local node: its log, its streams, their retention, its feeds and its answers, as one
 /// node serves them. A cluster (`Node`, `ext`) adds placement, replication, the control
 /// plane, tenants and the archive.
-pub struct LocalNode {
+pub struct LocalNode<A: Addon = NoAddon> {
+    /// The build's addon (`addon::Addon`): a type, no value.
+    addon: std::marker::PhantomData<fn() -> A>,
     pub cfg: NodeConfig,
     /// (shared with the blocking thread a checkpoint commits on)
     pub store: Arc<Store>,
@@ -500,7 +505,7 @@ pub struct LocalNode {
     pub uploader: Option<crate::tier::Uploader>,
     /// The export of a node alone (`NodeConfig::export`).
     #[cfg(feature = "export")]
-    pub exporter: Option<crate::export::Exporter>,
+    pub exporter: Option<crate::export::Exporter<A::Export>>,
     /// Per client token: the unscoped one, then the scoped ones as the config lists them.
     pub traffic: Vec<Traffic>,
     /// Batches a stream's own retention forgot, by its config key (its name, or its class).
@@ -627,10 +632,10 @@ pub struct LocalNode {
     /// state, lets a read skip the lock (`hidden_end`, `owner_ends`).
     hidden: AtomicUsize,
     /// The owners of owned streams this node runs for clients (`Kind::Owner`, `owner`).
-    pub owners: crate::owner::Owners,
+    pub owners: crate::owner::Owners<A>,
 }
 
-impl LocalNode {
+impl<A: Addon> LocalNode<A> {
     /// The cluster this node is part of, if any.
     fn ext(&self) -> Option<Arc<dyn ext::Ext>> {
         self.ext.get().and_then(std::sync::Weak::upgrade)
@@ -671,6 +676,11 @@ impl LocalNode {
             leader0_wire::client::NotSent(anyhow::anyhow!("this node has no peers"))
         })?;
         x.peer_owner(id, c).await
+    }
+
+    /// What a reader of this node reads (`c`, a read: a fork's, `addon::Addon::fork`).
+    pub async fn owner_read(self: &Arc<Self>, c: Control) -> Result<Frame> {
+        self.serve_control(c, 0, Ident::Client).await
     }
 }
 
@@ -824,13 +834,44 @@ pub fn answer_bound(c: &Control) -> usize {
 }
 
 /// Applies a stream's own retention now: how many batches it forgot.
-fn trim(store: &Store, stream: &str, c: &StreamConfig, now: u64) -> usize {
+#[doc(hidden)] // (an addon's tests)
+pub fn trim<A: Addon>(store: &Store, stream: &str, c: &StreamConfig, now: u64) -> usize {
     match (c.extents, c.retention_ms) {
         // (only what the store holds: the Tiered model's `tier_gate`)
         (_, Some(age)) if c.tier => crate::tier::trim_tiered(store, stream, age, now),
         (false, _) => store.trim_stream(stream, c.retention_bytes, c.retention_ms, now),
-        // (none in a build without it: `open_with` refuses the class)
+        (true, Some(age)) if A::ON => A::trim(store, stream, age, now),
+        // (none without an addon: `open_with` refuses the class)
         (true, _) => 0,
+    }
+}
+
+impl<A: Addon> LocalNode<A> {
+    /// `class` without its key: what every append reads (`class_refuses`, `orphan`), so no
+    /// key is copied or formatted for it.
+    pub fn config_of(&self, stream: &str) -> Option<StreamConfig> {
+        self.classed(stream).map(|(_, c)| c)
+    }
+
+    /// Why a batch is not taken into a stream of a flagged class (`StreamConfig::extents`),
+    /// if it is not: the addon's say (`addon::Addon::refuses`), or none without one (`open`
+    /// refuses the class). A plain class's batch reads its stream's name and class alone.
+    pub(super) fn class_refuses(&self, batch: &Bytes, now: u64) -> Option<&'static str> {
+        if !A::ON {
+            return None;
+        }
+        let stream = std::str::from_utf8(Batch::stream_of(batch)?).ok()?;
+        if !self.config_of(stream)?.extents {
+            return None;
+        }
+        A::refuses(self, batch, now)
+    }
+
+    /// Whether `b` is of a flagged class and this node can never serve it
+    /// (`addon::Addon::orphan`): it takes no copy of it, from a client, a peer
+    /// (`replicate`) or repair.
+    pub fn orphan(&self, b: &Batch) -> bool {
+        A::ON && (self.config_of(&b.id.log.stream)).is_some_and(|c| c.extents) && A::orphan(self, b)
     }
 }
 
@@ -899,7 +940,8 @@ fn copy_limit_for(cfg: &NodeConfig) -> u64 {
 /// What copying `cost` bytes of records in groups of at most `limit` adds to the log at most: a
 /// new segment's header for each group (`groups`: any two groups in a row hold more than
 /// `limit`).
-fn copy_bytes(cost: u64, limit: u64) -> u64 {
+#[doc(hidden)] // (an addon's tests)
+pub fn copy_bytes(cost: u64, limit: u64) -> u64 {
     if cost == 0 {
         return 0;
     }
@@ -913,7 +955,8 @@ fn copy_credit_most(cfg: &NodeConfig) -> f64 {
 }
 
 /// Whether copying `cost` bytes in groups of at most `limit` fits in `room` bytes.
-fn fits(cost: u64, limit: u64, room: u64) -> bool {
+#[doc(hidden)] // (the addon's cut, `addon::Addon::cut`)
+pub fn fits(cost: u64, limit: u64, room: u64) -> bool {
     copy_bytes(cost, limit) <= room
 }
 
@@ -1460,6 +1503,7 @@ pub fn need(c: &Control) -> Need<'_> {
         // (an owner log by its sequence is an owner's read, and a peer's: past what readers read)
         Control::FetchLog { log, .. } if log.writer == OWNER => Need::Write(&log.stream),
         Control::FetchLog { log, .. } => Need::Read(&log.stream),
+        Control::ReadEvent { log, .. } => Need::Read(&log.stream),
         Control::Delete { stream }
         | Control::DeleteOwned { stream, .. }
         | Control::Promise { stream, .. }
@@ -1497,6 +1541,7 @@ fn on_its_nodes(c: &Control) -> Option<&str> {
         | Control::DeleteOwned { stream, .. }
         | Control::Floor { stream } => Some(stream),
         Control::FetchLog { log, .. } => Some(&log.stream),
+        Control::ReadEvent { log, .. } => Some(&log.stream),
         // (what this node holds and fences, whatever its list says: the CursorBound model, Ask)
         Control::Ends { .. }
         | Control::Commit { .. }
@@ -1761,6 +1806,9 @@ pub(crate) mod fake_ext;
 #[cfg(test)]
 mod props_cluster_hooks;
 
+/// A tier class's sessions on a node alone with an object store (`tier`, the Tiered model in
+/// crates/models/src/tiered.rs, with extents: the design notes, 8), and where a
+/// restore says a log begins.
 #[cfg(test)]
 mod props_inflight;
 

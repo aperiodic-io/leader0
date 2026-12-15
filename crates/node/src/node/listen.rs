@@ -1,8 +1,9 @@
 //! The listeners, their connections, shutdown and drain.
 
 use super::*;
+use crate::addon::Addon;
 
-impl LocalNode {
+impl<A: Addon> LocalNode<A> {
     /// What `ControlResp::Nodes` says of the node's dedup window: its length and its cap.
     pub fn dedup_window(&self) -> Option<(u64, u64)> {
         (self.cfg.dedup_window_ms).map(|w| (w, self.cfg.dedup_max_entries as u64))

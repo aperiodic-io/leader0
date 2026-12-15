@@ -708,7 +708,7 @@ file edited and no node restarted.
   a lease while there is nothing to push, and ends the feed with the refusal
   (`Node::feed_goes_on`; what it had read before may still arrive). A node takes keys only while it has
   confirmed its copy with the leader within the lease (`LEASE_MS`, 10 s; it asks every quarter
-  of it), counted from when it asked (`KeyLease` (`private:crates/models/src/control_tenants.rs`)): no node takes a key a
+  of it), counted from when it asked (`KeyLease` (`private:crates/models-private/src/control_tenants.rs`)): no node takes a key a
   lease after its revocation was committed, and a node cut off from the others takes none
   after a lease. Tokens of the config file are untouched by any of this: they are compared
   first, so one shaped like a key (`pk_prod_ingest_8f3a`) is the token it was, and a node
@@ -837,7 +837,7 @@ as it was sent (a key's digest left out) and `at_ms`, the time the node that too
 
     {"op":"revoke_key","tenant":"acme","key":"k1","at_ms":1764150000000}
 
-How (Audit (private:crates/models/src/control_tenants.rs), every rule switched off once by a config that must fail):
+How (Audit (private:crates/models-private/src/control_tenants.rs), every rule switched off once by a config that must fail):
 
 - **Outbox.** The node sends the command as `Logged { at_ms, command }`. Applying it applies
   the command and, if it applied, adds a record to the replicated state (`State::pending`), so
@@ -965,7 +965,7 @@ bounded by half a second of its rate.
 
 Limits.
 - **One counter for the cluster** (`Node::admit_rate`, modelled in
-  `private:crates/models/src/rate.rs`). A rate's counter is one node's: the first that answers of the
+  `private:crates/models-private/src/rate.rs`). A rate's counter is one node's: the first that answers of the
   cluster's list, sorted by id and turned by a digest of the token (a key's tenant: its
   prefix). The node an append reaches asks that one (`Control::Admit`, the cluster's and the
   peers' tokens only), which counts it and asks no other; so do the gateways, for their
@@ -1958,7 +1958,7 @@ one tenant's prefix:
   key a tenant holds opens its streams; a revoked key's id is issued and revoked, and a
   deleted tenant created and deleted, so neither id is given out again. One tenant alone
   comes back with its own part. `restore-tenants` returns once every node lists them.
-- **Each part comes back whole** (`State::restore_commands`, RestoreTenants (private:crates/models/src/archive_tenants.rs)):
+- **Each part comes back whole** (`State::restore_commands`, RestoreTenants (private:crates/models-private/src/archive_tenants.rs)):
   a tenant's commands, and the deleted ids', are committed as one `Command::Restore`, all or
   none. The new cluster archives its state again from its first pass, and a pass between
   two commands put a part without the tenant's keys (one naming no destination yet, so in

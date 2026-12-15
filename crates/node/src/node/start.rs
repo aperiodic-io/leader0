@@ -1,6 +1,7 @@
 //! Starting a node: recovery (`Recovering`, the metrics port meanwhile) and `LocalNode::start`/`open`.
 
 use super::*;
+use crate::addon::Addon;
 
 /// The metrics port while the node recovers (`Node::start`): a thread of its own, as the
 /// recovery keeps the node's.
@@ -69,13 +70,41 @@ impl Recovering {
     }
 }
 
+/// Core's node (`LocalNode<NoAddon>`): its constructors, each the `*_as` of a build with an
+/// addon (`addon::Addon`), named alike for `LocalNode::open(..)` to infer it.
 impl LocalNode {
+    /// `start_as`: one node on its own and its listeners.
+    pub async fn start(cfg: NodeConfig) -> Result<Arc<LocalNode>> {
+        Self::start_as(cfg).await
+    }
+
+    /// `open_as`: one node on its own, of this build's edition.
+    pub async fn open(cfg: NodeConfig) -> Result<Arc<LocalNode>> {
+        Self::open_as(cfg).await
+    }
+
+    /// `open_with_as`.
+    pub async fn open_with(
+        cfg: NodeConfig,
+        rec: Arc<Recovery>,
+        cluster: bool,
+    ) -> Result<Arc<LocalNode>> {
+        Self::open_with_as(cfg, rec, cluster).await
+    }
+
+    /// `open_restoring_as`.
+    pub async fn open_restoring(cfg: NodeConfig) -> Result<Arc<LocalNode>> {
+        Self::open_restoring_as(cfg).await
+    }
+}
+
+impl<A: Addon> LocalNode<A> {
     /// One node on its own (the Community binary) and its listeners: the metrics port
     /// answers from before the recovery, as `leader0-cluster`'s `Node::start` (docs/ARCHITECTURE.md,
     /// "Recovery"). It takes the Community edition's config whatever this build's features: a
     /// workspace build unifies leader0-cluster's `enterprise` into this crate, and a node with
     /// no cluster must still refuse what only a cluster keeps (`edition`).
-    pub async fn start(cfg: NodeConfig) -> Result<Arc<LocalNode>> {
+    pub async fn start_as(cfg: NodeConfig) -> Result<Arc<LocalNode<A>>> {
         edition(&cfg, false)?;
         let rec = Arc::<Recovery>::default();
         let early = match cfg.listen_metrics {
@@ -83,7 +112,7 @@ impl LocalNode {
             None => None,
         };
         // (and serves as Community: the binary picks the edition, not the build's features)
-        let opened = Self::open_with(cfg, rec, false).await;
+        let opened = Self::open_with_as(cfg, rec, false).await;
         let metrics = early.map(Recovering::stop);
         let node = opened?;
         node.listen(metrics).await?;
@@ -117,20 +146,20 @@ impl LocalNode {
     }
 
     /// One node on its own, of this build's edition.
-    pub async fn open(cfg: NodeConfig) -> Result<Arc<LocalNode>> {
+    pub async fn open_as(cfg: NodeConfig) -> Result<Arc<LocalNode<A>>> {
         let cluster = cfg!(feature = "enterprise");
-        Self::open_with(cfg, Arc::default(), cluster).await
+        Self::open_with_as(cfg, Arc::default(), cluster).await
     }
 
     /// The local node of `Node::open_with`: `cluster`, whether this binary takes a cluster's
     /// config (`edition`).
     /// A directory a restore did not finish is refused, by either edition's node: it holds
     /// part of a backup (leader0-models `restore`, rules `refuse`, `refuse_enterprise`).
-    pub async fn open_with(
+    pub async fn open_with_as(
         cfg: NodeConfig,
         rec: Arc<Recovery>,
         cluster: bool,
-    ) -> Result<Arc<LocalNode>> {
+    ) -> Result<Arc<LocalNode<A>>> {
         edition(&cfg, cluster)?;
         crate::backup::unfinished(&cfg.data_dir)?;
         Self::open_any(cfg, rec, cluster).await
@@ -138,7 +167,7 @@ impl LocalNode {
 
     /// A Community node of a directory a restore may have marked, for the restore alone
     /// (`backup::restore`: it goes on with what a killed one took).
-    pub async fn open_restoring(cfg: NodeConfig) -> Result<Arc<LocalNode>> {
+    pub async fn open_restoring_as(cfg: NodeConfig) -> Result<Arc<LocalNode<A>>> {
         edition(&cfg, false)?;
         Self::open_any(cfg, Arc::default(), false).await
     }
@@ -147,7 +176,7 @@ impl LocalNode {
         cfg: NodeConfig,
         rec: Arc<Recovery>,
         cluster: bool,
-    ) -> Result<Arc<LocalNode>> {
+    ) -> Result<Arc<LocalNode<A>>> {
         anyhow::ensure!(cfg.id < 32, "node id must be < 32");
         anyhow::ensure!(cfg.peers.len() <= 31, "too many peers");
         anyhow::ensure!(
@@ -173,9 +202,18 @@ impl LocalNode {
         if let Some((k, _)) = (cfg.streams.iter()).find(|(k, c)| k.ends_with('*') && c.compacted) {
             bail!("stream class {k:?} cannot be compacted: name each compacted stream");
         }
-        // (a build without the setting: the design notes §4.3)
-        if let Some((k, _)) = cfg.streams.iter().find(|(_, c)| c.extents) {
-            bail!("stream class {k:?}: extents is not in this build");
+        // (a flagged class is the addon's, and a node without one refuses it by name:
+        // the design notes §4.3)
+        match A::ON {
+            true => A::check(&cfg)?,
+            false => {
+                if let Some((k, _)) = cfg.streams.iter().find(|(_, c)| c.extents) {
+                    bail!(
+                        "stream class {k:?}: extents is {}",
+                        crate::addon::NOT_IN_BUILD
+                    );
+                }
+            }
         }
         // (a byte cap or compaction would drop what the store does not hold yet)
         let store = cfg.object_store.is_some();
@@ -222,7 +260,9 @@ impl LocalNode {
         let uploader = cfg.object_store.as_ref().map(crate::tier::Uploader::open);
         let uploader = uploader.transpose()?;
         #[cfg(feature = "export")]
-        let mut exporter = (cfg.export.as_ref().map(crate::export::Exporter::open)).transpose()?;
+        let open = crate::export::Exporter::<A::Export>::open_as;
+        #[cfg(feature = "export")]
+        let mut exporter = (cfg.export.as_ref().map(open)).transpose()?;
         // (its PUTs wait for the uploads' limit too: one for all the node's background PUTs)
         #[cfg(feature = "export")]
         if let Some(x) = exporter.as_mut() {
@@ -237,8 +277,6 @@ impl LocalNode {
         {
             bail!("stream {k:?} export: that takes the node's export");
         }
-        // (the gateway stores the spans encoded, as every event it writes: a class read as
-        // stored would export their bytes, every column null)
         if let Some(w) = cfg.retained_share_warning() {
             tracing::warn!("{w}");
         }
@@ -461,7 +499,7 @@ impl LocalNode {
             let now = crate::store::now_ms();
             for name in store.streams_in_ram() {
                 if let Some((_, s)) = cfg.stream(&name) {
-                    trim(&store, &name, s, now);
+                    trim::<A>(&store, &name, s, now);
                 }
             }
         }
@@ -506,6 +544,7 @@ impl LocalNode {
             .map(|(s, c)| (s, (c.log, c.acked)))
             .collect();
         let node = Arc::new(LocalNode {
+            addon: std::marker::PhantomData,
             uploader,
             #[cfg(feature = "export")]
             exporter,

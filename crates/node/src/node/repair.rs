@@ -1,8 +1,9 @@
 //! Repair: replacing and restoring batches, and the scrub.
 
 use super::*;
+use crate::addon::Addon;
 
-impl LocalNode {
+impl<A: Addon> LocalNode<A> {
     /// Logs `theirs` in place of the batch this node holds under its identity (other bytes over
     /// the same range). A restore does so too, for the bytes an archived log held last
     /// (`Archive::settle`).
@@ -71,7 +72,7 @@ impl LocalNode {
     }
 }
 
-impl LocalNode {
+impl<A: Addon> LocalNode<A> {
     /// Logs a peer's copy (`theirs`) in place of the batch's copy here (at `lsn`), which does
     /// not read, if they are the bytes this node acknowledged (the Scrub model, Restore:
     /// `same_ident`); false if they are not.

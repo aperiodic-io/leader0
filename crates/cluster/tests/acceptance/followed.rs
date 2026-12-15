@@ -8,10 +8,10 @@ use super::*;
 #[given(
     regex = r#"^a 3-node cluster with 1 MiB segments, where tenant sessions under "([\w/*-]+)" keep (\d+) seconds and are tiered in the object store it is archived to every second, that follows deletes within (\d+) seconds$"#
 )]
-async fn followed_cluster(w: &mut Mesh, class: String, secs: u64, within: u64) {
+pub async fn followed_cluster(w: &mut Mesh, class: String, secs: u64, within: u64) {
     let none = String::new;
     let s = secs.to_string();
-    crate::cluster(
+    super::cluster(
         w,
         3,
         1,
@@ -29,7 +29,7 @@ async fn followed_cluster(w: &mut Mesh, class: String, secs: u64, within: u64) {
         none(),
     )
     .await;
-    let store = crate::archive::store(w);
+    let store = super::archive::store(w);
     std::fs::create_dir_all(&store).unwrap();
     // as an operator writes it: one store, the archive of every stream and the cold tier of
     // the sessions' class
@@ -37,21 +37,22 @@ async fn followed_cluster(w: &mut Mesh, class: String, secs: u64, within: u64) {
         "url": format!("file://{}", store.display()),
         "interval_ms": 1000, "timeout_ms": 2000, "takeover_ms": 6000, "compact_grace_ms": 1000,
     });
-    crate::archive::reconfigure(w, |v| {
+    super::archive::reconfigure(w, |v| {
         v["object_store"] = object_store.clone();
         v["streams"][&class]["tier"] = true.into();
+        w.class_hook(&class, "sessions under", &mut v["streams"][&class]);
         v["delete_within_ms"] = (within * 1000).into();
     })
     .await;
-    crate::archive::start_all(w).await;
+    super::archive::start_all(w).await;
 }
 
 /// The live chunks the object store holds of `stream`'s logs, by log.
-fn stored(
+pub fn stored(
     w: &Mesh,
     stream: &str,
-) -> std::collections::BTreeMap<LogId, Vec<crate::archive::Packed>> {
-    let mut all = crate::archive::chunks_in(&crate::archive::store(w));
+) -> std::collections::BTreeMap<LogId, Vec<super::archive::Packed>> {
+    let mut all = super::archive::chunks_in(&super::archive::store(w));
     all.retain(|log, _| log.stream == stream);
     all
 }
@@ -59,9 +60,9 @@ fn stored(
 #[then(
     regex = r#"^within (\d+) seconds the object store holds stream "([\w/-]+)"'s session and no node serves it from disk$"#
 )]
-async fn session_tiered(w: &mut Mesh, secs: u64, stream: String) {
+pub async fn session_tiered(w: &mut Mesh, secs: u64, stream: String) {
     let began = Instant::now();
-    let epoch = crate::tiered::session_epoch(w, &stream).await;
+    let epoch = super::tiered::session_epoch(w, &stream).await;
     let n = w.session.len() as u64;
     let ws = WriterState {
         stream: stream.clone(),
@@ -105,7 +106,7 @@ async fn session_tiered(w: &mut Mesh, secs: u64, stream: String) {
 }
 
 #[then(regex = r#"^within (\d+) seconds the object store holds nothing of stream "([\w/-]+)"$"#)]
-async fn session_gone(w: &mut Mesh, secs: u64, stream: String) {
+pub async fn session_gone(w: &mut Mesh, secs: u64, stream: String) {
     let began = Instant::now();
     while !stored(w, &stream).is_empty() {
         assert!(
@@ -119,7 +120,7 @@ async fn session_gone(w: &mut Mesh, secs: u64, stream: String) {
 
 /// The first bytes of each batch the writers of `stream` appended (its header: the stream,
 /// the writer, its epoch, the batch's first sequence), as the batch is stored wherever it is.
-fn markers(w: &Mesh, stream: &str) -> Vec<Vec<u8>> {
+pub fn markers(w: &Mesh, stream: &str) -> Vec<Vec<u8>> {
     let mut out = vec![];
     for ws in w.writers.iter().filter(|ws| ws.stream == stream) {
         let log = LogId {
@@ -138,7 +139,7 @@ fn markers(w: &Mesh, stream: &str) -> Vec<Vec<u8>> {
 }
 
 /// How many of `markers` some file under `dir` holds.
-fn held(dir: &Path, markers: &[Vec<u8>]) -> usize {
+pub fn held(dir: &Path, markers: &[Vec<u8>]) -> usize {
     let mut found = vec![false; markers.len()];
     let mut dirs = vec![dir.to_path_buf()];
     while let Some(d) = dirs.pop() {
@@ -165,7 +166,7 @@ fn held(dir: &Path, markers: &[Vec<u8>]) -> usize {
 
 /// An archive's pack as its batches, decoded (its chunks are put compressed); any other file
 /// as it is.
-fn unpacked(path: &Path, b: Vec<u8>) -> Vec<u8> {
+pub fn unpacked(path: &Path, b: Vec<u8>) -> Vec<u8> {
     use leader0_cluster::archive::{Entry, decode_chunk, pack_index};
     if !path.components().any(|c| c.as_os_str() == "pack") {
         return b;
@@ -191,10 +192,10 @@ fn unpacked(path: &Path, b: Vec<u8>) -> Vec<u8> {
 }
 
 /// The directories a step names: each node's that is up, one node's, or the archive's.
-fn dirs(w: &Mesh, of: &str) -> Vec<(String, PathBuf)> {
+pub fn dirs(w: &Mesh, of: &str) -> Vec<(String, PathBuf)> {
     match of {
-        "the archive" => vec![(of.into(), crate::archive::store(w))],
-        _ => (crate::archive::up(w).into_iter())
+        "the archive" => vec![(of.into(), super::archive::store(w))],
+        _ => (super::archive::up(w).into_iter())
             .map(|i| (format!("node {i}"), w.root().join(format!("n{i}"))))
             .collect(),
     }
@@ -203,7 +204,7 @@ fn dirs(w: &Mesh, of: &str) -> Vec<(String, PathBuf)> {
 #[then(
     regex = r#"^the files of (every node that is up|the archive) hold the batches of stream "([\w/-]+)"$"#
 )]
-async fn files_hold(w: &mut Mesh, of: String, stream: String) {
+pub async fn files_hold(w: &mut Mesh, of: String, stream: String) {
     let m = markers(w, &stream);
     for (name, dir) in dirs(w, &of) {
         assert_eq!(
@@ -217,7 +218,7 @@ async fn files_hold(w: &mut Mesh, of: String, stream: String) {
 #[then(
     regex = r#"^within (\d+) seconds the files of (every node that is up|the archive) hold no batch of stream "([\w/-]+)"(, and their metrics say no delete is left to follow)?$"#
 )]
-async fn files_hold_none(w: &mut Mesh, secs: u64, of: String, stream: String, gauges: String) {
+pub async fn files_hold_none(w: &mut Mesh, secs: u64, of: String, stream: String, gauges: String) {
     let m = markers(w, &stream);
     let began = Instant::now();
     loop {
@@ -228,11 +229,11 @@ async fn files_hold_none(w: &mut Mesh, secs: u64, of: String, stream: String, ga
                 n => left.push(format!("{name}: {n} batches")),
             }
         }
-        for i in crate::archive::up(w)
+        for i in super::archive::up(w)
             .into_iter()
             .filter(|_| !gauges.is_empty())
         {
-            let late = crate::archive::series(w, i, "leader0_deleted_oldest_seconds").await;
+            let late = super::archive::series(w, i, "leader0_deleted_oldest_seconds").await;
             if late.values().any(|v| *v > 0.0) {
                 left.push(format!("node {i}'s metrics: {late:?}"));
             }

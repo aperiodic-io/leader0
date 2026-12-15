@@ -10,15 +10,15 @@ use std::collections::{BTreeMap, HashMap};
 /// at their sequence numbers.
 #[derive(Default)]
 pub struct Owned {
-    owners: HashMap<String, Owner>,
-    acked: HashMap<String, BTreeMap<u64, Vec<u8>>>,
-    sent: u64,
+    pub owners: HashMap<String, Owner>,
+    pub acked: HashMap<String, BTreeMap<u64, Vec<u8>>>,
+    pub sent: u64,
     /// Each stream's latest checkpoint acknowledged: its sequence number and state (F1-4).
-    ckpts: HashMap<String, (u64, serde_json::Value)>,
+    pub ckpts: HashMap<String, (u64, serde_json::Value)>,
     /// The one node of its stream a list kept, the others moved, and the two it moved it to
     ///.
-    kept: Option<usize>,
-    moved_to: Vec<usize>,
+    pub kept: Option<usize>,
+    pub moved_to: Vec<usize>,
 }
 
 impl std::fmt::Debug for Owned {
@@ -28,7 +28,7 @@ impl std::fmt::Debug for Owned {
 }
 
 #[when(regex = r#"^owner "(\w+)" takes stream "([\w/-]+)" over$"#)]
-async fn takes_over(w: &mut Mesh, owner: String, stream: String) {
+pub async fn takes_over(w: &mut Mesh, owner: String, stream: String) {
     let o = sdk(w).own(&stream).await;
     let o = o.unwrap_or_else(|e| panic!("{owner} taking {stream} over: {e:#}"));
     w.owned.owners.insert(owner, o);
@@ -37,7 +37,7 @@ async fn takes_over(w: &mut Mesh, owner: String, stream: String) {
 /// `op` on owner's owner of `stream`; once more after it claims the stream again if the node
 /// that ran its owner restarted or is down (`Error::reclaim`: nothing was stored), as an owner
 /// does.
-async fn reclaiming<T>(
+pub async fn reclaiming<T>(
     w: &mut Mesh,
     owner: &str,
     stream: &str,
@@ -60,7 +60,7 @@ async fn reclaiming<T>(
 }
 
 #[when(regex = r#"^owner "(\w+)" appends (\d+) events to stream "([\w/-]+)"$"#)]
-async fn appends(w: &mut Mesh, owner: String, n: u64, stream: String) {
+pub async fn appends(w: &mut Mesh, owner: String, n: u64, stream: String) {
     for _ in 0..n {
         w.owned.sent += 1;
         let p = format!("{owner}-{}", w.owned.sent).into_bytes();
@@ -80,7 +80,7 @@ async fn appends(w: &mut Mesh, owner: String, n: u64, stream: String) {
 }
 
 #[when(regex = r#"^owner "(\w+)" writes a checkpoint to stream "([\w/-]+)"$"#)]
-async fn writes_checkpoint(w: &mut Mesh, owner: String, stream: String) {
+pub async fn writes_checkpoint(w: &mut Mesh, owner: String, stream: String) {
     w.owned.sent += 1;
     let state = serde_json::json!({ "owner": owner, "step": w.owned.sent });
     let ckpt = async |o: &mut Owner| o.checkpoint(clock(), state.clone()).await;
@@ -96,7 +96,7 @@ async fn writes_checkpoint(w: &mut Mesh, owner: String, stream: String) {
 }
 
 #[when(regex = r#"^owner "(\w+)" hands stream "([\w/-]+)" off to "([\w-]+)", noting "([^"]*)"$"#)]
-async fn hands_off(w: &mut Mesh, owner: String, stream: String, to: String, note: String) {
+pub async fn hands_off(w: &mut Mesh, owner: String, stream: String, to: String, note: String) {
     let handoff = async |o: &mut Owner| o.handoff(clock(), &to, &note).await;
     let seq = reclaiming(w, &owner, &stream, handoff).await;
     let seq = seq.unwrap_or_else(|e| panic!("{owner}'s handoff of {stream}: {e:#}"));
@@ -113,7 +113,7 @@ async fn hands_off(w: &mut Mesh, owner: String, stream: String, to: String, note
 #[then(
     regex = r#"^owner "(\w+)" is handed stream "([\w/-]+)"'s checkpoint, and reads every acknowledged event from it on$"#
 )]
-async fn handed_checkpoint(w: &mut Mesh, owner: String, stream: String) {
+pub async fn handed_checkpoint(w: &mut Mesh, owner: String, stream: String) {
     let (k, state) = w.owned.ckpts[&stream].clone();
     let got = reclaiming(w, &owner, &stream, async |o| o.read_checkpoint().await).await;
     let o = &w.owned.owners[&owner];
@@ -131,7 +131,7 @@ async fn handed_checkpoint(w: &mut Mesh, owner: String, stream: String) {
 #[then(
     regex = r#"^after (\d+) more seconds every node up still holds stream "([\w/-]+)" from its checkpoint on$"#
 )]
-async fn kept_from_checkpoint(w: &mut Mesh, secs: u64, stream: String) {
+pub async fn kept_from_checkpoint(w: &mut Mesh, secs: u64, stream: String) {
     tokio::time::sleep(Duration::from_secs(secs)).await;
     let k = w.owned.ckpts[&stream].0;
     let running: Vec<bool> = (w.procs.lock().unwrap().iter())
@@ -157,7 +157,7 @@ async fn kept_from_checkpoint(w: &mut Mesh, secs: u64, stream: String) {
 #[then(
     regex = r#"^owner "(\w+)" is told stream "([\w/-]+)"'s last word is owner "(\w+)"'s handoff to "([\w-]+)", noting "([^"]*)"$"#
 )]
-async fn told_handoff(
+pub async fn told_handoff(
     w: &mut Mesh,
     owner: String,
     stream: String,
@@ -179,7 +179,13 @@ async fn told_handoff(
 #[then(
     regex = r#"^within (\d+) seconds a reader of every node reads owner "(\w+)"'s handoff to "([\w-]+)" as stream "([\w/-]+)"'s last event, typed as a handoff$"#
 )]
-async fn reader_reads_handoff(w: &mut Mesh, secs: u64, from: String, to: String, stream: String) {
+pub async fn reader_reads_handoff(
+    w: &mut Mesh,
+    secs: u64,
+    from: String,
+    to: String,
+    stream: String,
+) {
     let epoch = w.owned.owners[&from].epoch();
     let deadline = Instant::now() + Duration::from_secs(secs);
     for i in 0..w.n {
@@ -202,7 +208,7 @@ async fn reader_reads_handoff(w: &mut Mesh, secs: u64, from: String, to: String,
 }
 
 #[when(regex = r#"^owner "(\w+)" appends (\d+) events of (\d+) KiB to stream "([\w/-]+)"$"#)]
-async fn appends_sized(w: &mut Mesh, owner: String, n: u64, kib: usize, stream: String) {
+pub async fn appends_sized(w: &mut Mesh, owner: String, n: u64, kib: usize, stream: String) {
     // (16 an append: one batch of them)
     let mut left = n;
     while left > 0 {
@@ -234,7 +240,7 @@ async fn appends_sized(w: &mut Mesh, owner: String, n: u64, kib: usize, stream: 
 #[then(
     regex = r#"^owner "(\w+)"'s next append to stream "([\w/-]+)" is refused, as (another owner took over|the stream is deleted)$"#
 )]
-async fn refused(w: &mut Mesh, owner: String, stream: String, why: String) {
+pub async fn refused(w: &mut Mesh, owner: String, stream: String, why: String) {
     let o = w.owned.owners.get_mut(&owner).expect("an owner");
     let e = o.append(&[(clock(), b"late")]).await.unwrap_err();
     let r = e.downcast_ref::<Refused>().copied();
@@ -250,7 +256,7 @@ async fn refused(w: &mut Mesh, owner: String, stream: String, why: String) {
 #[then(
     regex = r#"^owner "(\w+)" reads every acknowledged event of stream "([\w/-]+)" at its number, (\d+) of them$"#
 )]
-async fn reads(w: &mut Mesh, owner: String, stream: String, n: u64) {
+pub async fn reads(w: &mut Mesh, owner: String, stream: String, n: u64) {
     let read = reclaiming(w, &owner, &stream, async |o| o.read(0, u32::MAX).await).await;
     let o = &w.owned.owners[&owner];
     let got: BTreeMap<u64, Vec<u8>> = (read.unwrap().into_iter())
@@ -265,7 +271,7 @@ async fn reads(w: &mut Mesh, owner: String, stream: String, n: u64) {
 #[then(
     regex = r#"^within (\d+) seconds retention has taken the first (\d+) events of stream "([\w/-]+)" from every node( up)?$"#
 )]
-async fn retention_took(w: &mut Mesh, secs: u64, n: u64, stream: String, up: String) {
+pub async fn retention_took(w: &mut Mesh, secs: u64, n: u64, stream: String, up: String) {
     let deadline = Instant::now() + Duration::from_secs(secs);
     let running: Vec<bool> = w
         .procs
@@ -298,7 +304,7 @@ async fn retention_took(w: &mut Mesh, secs: u64, n: u64, stream: String, up: Str
 }
 
 /// The tenant's SDK, which knows the gateway and nothing else.
-fn tenant_sdk(w: &Mesh, tenant: &str) -> leader0_client::Client {
+pub fn tenant_sdk(w: &Mesh, tenant: &str) -> leader0_client::Client {
     let frames = format!("tcp://127.0.0.1:{}", w.gateway_port);
     leader0_client::Client::connect(&[frames], &format!("tok-{tenant}")).unwrap()
 }
@@ -306,7 +312,7 @@ fn tenant_sdk(w: &Mesh, tenant: &str) -> leader0_client::Client {
 #[then(
     regex = r#"^the tenant "(\w+)" taking stream "([\w/-]+)" over is refused, as the gateway serves no owned stream, and no node took a promise$"#
 )]
-async fn tenant_refused_own(w: &mut Mesh, tenant: String, stream: String) {
+pub async fn tenant_refused_own(w: &mut Mesh, tenant: String, stream: String) {
     let e = tenant_sdk(w, &tenant).own(&stream).await.err();
     let e = format!("{:#}", e.expect("refused"));
     assert!(e.contains("forbidden") && e.contains("owned"), "{e}");
@@ -319,7 +325,7 @@ async fn tenant_refused_own(w: &mut Mesh, tenant: String, stream: String) {
 #[then(
     regex = r#"^owner "(\w+)" taking stream "([\w/-]+)" over is refused, as its class's retention cuts it another way$"#
 )]
-async fn refused_own_class(w: &mut Mesh, owner: String, stream: String) {
+pub async fn refused_own_class(w: &mut Mesh, owner: String, stream: String) {
     let e = sdk(w).own(&stream).await.err();
     let e = format!(
         "{:#}",
@@ -329,7 +335,7 @@ async fn refused_own_class(w: &mut Mesh, owner: String, stream: String) {
 }
 
 /// `leader0-node owner <stream> --json` against the cluster, and what it printed in words.
-fn owner_command(w: &Mesh, stream: &str) -> (serde_json::Value, String) {
+pub fn owner_command(w: &Mesh, stream: &str) -> (serde_json::Value, String) {
     let run = |json: bool| {
         let mut c = Command::new(node_bin());
         c.args(["owner", stream, "--cluster"])
@@ -351,7 +357,7 @@ fn owner_command(w: &Mesh, stream: &str) -> (serde_json::Value, String) {
     regex = r#"^the operator's owner command shows every node of stream "([\w/-]+)" fenced at owner "(\w+)", holding (\d+) events in runs of owner "(\w+)" from (\d+) and owner "(\w+)" from (\d+)$"#
 )]
 #[allow(clippy::too_many_arguments)]
-async fn owner_shows(
+pub async fn owner_shows(
     w: &mut Mesh,
     stream: String,
     holder: String,
@@ -391,7 +397,7 @@ async fn owner_shows(
 #[then(
     regex = r#"^the operator's owner command shows every node of stream "([\w/-]+)" fenced at owner "(\w+)", holding nothing$"#
 )]
-async fn owner_fenced(w: &mut Mesh, stream: String, holder: String) {
+pub async fn owner_fenced(w: &mut Mesh, stream: String, holder: String) {
     let epoch = w.owned.owners[&holder].epoch();
     let (report, _) = owner_command(w, &stream);
     let nodes = report["nodes"].as_array().expect("a node a copy");
@@ -404,7 +410,7 @@ async fn owner_fenced(w: &mut Mesh, stream: String, holder: String) {
 #[then(
     regex = r#"^the operator's owner command shows stream "([\w/-]+)" deleted on nodes (\d+) and (\d+), and that node (\d+) did not answer$"#
 )]
-async fn owner_shows_deleted(w: &mut Mesh, stream: String, a: usize, b: usize, down: usize) {
+pub async fn owner_shows_deleted(w: &mut Mesh, stream: String, a: usize, b: usize, down: usize) {
     let (report, words) = owner_command(w, &stream);
     let nodes = report["nodes"].as_array().expect("a node a copy");
     for i in [a, b] {
@@ -425,7 +431,7 @@ async fn owner_shows_deleted(w: &mut Mesh, stream: String, a: usize, b: usize, d
 
 /// What a reader with its own cursor reads of the stream from node `i`: each event by its
 /// sequence number (an owner log's batch is numbered as the stream is), and none twice.
-async fn read_node(w: &Mesh, i: usize, stream: &str) -> BTreeMap<u64, Vec<u8>> {
+pub async fn read_node(w: &Mesh, i: usize, stream: &str) -> BTreeMap<u64, Vec<u8>> {
     let (mut cursor, mut got) = (BTreeMap::<(String, u64), u64>::new(), BTreeMap::new());
     loop {
         let req = Control::ReadCursor {
@@ -467,7 +473,7 @@ async fn read_node(w: &Mesh, i: usize, stream: &str) -> BTreeMap<u64, Vec<u8>> {
 #[then(
     regex = r#"^within (\d+) seconds a reader of every node reads exactly the acknowledged events of stream "([\w/-]+)", (\d+) of them$"#
 )]
-async fn every_node_reads(w: &mut Mesh, secs: u64, stream: String, n: usize) {
+pub async fn every_node_reads(w: &mut Mesh, secs: u64, stream: String, n: usize) {
     let want = w.owned.acked.get(&stream).cloned().unwrap_or_default();
     assert_eq!(want.len(), n, "acknowledged");
     let deadline = Instant::now() + Duration::from_secs(secs);
@@ -499,7 +505,7 @@ async fn every_node_reads(w: &mut Mesh, secs: u64, stream: String, n: usize) {
 #[when(
     regex = r#"^the operator gives every node a list that leaves out two of stream "([\w/-]+)"'s nodes$"#
 )]
-async fn place_without_two_of(w: &mut Mesh, stream: String) {
+pub async fn place_without_two_of(w: &mut Mesh, stream: String) {
     // the stream's nodes as a client asks for them, the first of them kept
     let ask = Control::Nodes {
         stream: stream.clone(),
@@ -527,7 +533,7 @@ async fn place_without_two_of(w: &mut Mesh, stream: String) {
 }
 
 #[when(regex = r"^the one node of the stream that the list kept is (stopped|started)$")]
-async fn kept_is(w: &mut Mesh, how: String) {
+pub async fn kept_is(w: &mut Mesh, how: String) {
     let i = w
         .owned
         .kept
@@ -544,7 +550,7 @@ async fn kept_is(w: &mut Mesh, how: String) {
 #[then(
     regex = r#"^owner "(\w+)" taking stream "([\w/-]+)" over is refused, as its new nodes have not settled$"#
 )]
-async fn takeover_unsettled(w: &mut Mesh, owner: String, stream: String) {
+pub async fn takeover_unsettled(w: &mut Mesh, owner: String, stream: String) {
     let o = sdk(w).own(&stream).await;
     assert!(
         o.is_err(),
@@ -554,7 +560,7 @@ async fn takeover_unsettled(w: &mut Mesh, owner: String, stream: String) {
 }
 
 #[when(regex = r#"^the two nodes the list moved stream "([\w/-]+)" to settle under it$"#)]
-async fn moved_to_settle(w: &mut Mesh, stream: String) {
+pub async fn moved_to_settle(w: &mut Mesh, stream: String) {
     // (a repair pass each, as the operator's `leader0-node repair` runs it, till every peer is
     // followed: the nodes the list left out still hold the stream, and hand nothing off)
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -570,7 +576,7 @@ async fn moved_to_settle(w: &mut Mesh, stream: String) {
 }
 
 #[when(regex = r#"^owner "(\w+)" is done with stream "([\w/-]+)"$"#)]
-async fn done_with(w: &mut Mesh, owner: String, stream: String) {
+pub async fn done_with(w: &mut Mesh, owner: String, stream: String) {
     // (its tells finished, as an owner's last append's; then nothing of it writes again)
     let o = w
         .owned
@@ -582,7 +588,7 @@ async fn done_with(w: &mut Mesh, owner: String, stream: String) {
 }
 
 #[when(regex = r#"^owner "(\w+)" takes stream "([\w/-]+)" over through node (\d+)$"#)]
-async fn takes_over_on(w: &mut Mesh, owner: String, stream: String, node: usize) {
+pub async fn takes_over_on(w: &mut Mesh, owner: String, stream: String, node: usize) {
     let (mc, epoch) = (sdk(w).mesh().clone(), leader0_client::epoch_nanos());
     let o = Owner::takeover_on(mc, node, &stream, epoch).await;
     let o = o.unwrap_or_else(|e| panic!("{owner} taking {stream} over: {e:#}"));
@@ -590,7 +596,7 @@ async fn takes_over_on(w: &mut Mesh, owner: String, stream: String, node: usize)
 }
 
 /// A few milliseconds, then node `node` killed: while what runs beside it is mid-flight.
-async fn kill_soon(w: &Mesh, node: usize, ms: u64) {
+pub async fn kill_soon(w: &Mesh, node: usize, ms: u64) {
     tokio::time::sleep(Duration::from_millis(ms)).await;
     w.kill(node);
 }
@@ -598,7 +604,7 @@ async fn kill_soon(w: &Mesh, node: usize, ms: u64) {
 #[when(
     regex = r#"^node (\d+) is killed while owner "(\w+)" appends (\d+) events to stream "([\w/-]+)", and owner "(\w+)" claims it again and sends on$"#
 )]
-async fn killed_mid_append(w: &mut Mesh, node: usize, owner: String, n: u64, stream: String) {
+pub async fn killed_mid_append(w: &mut Mesh, node: usize, owner: String, n: u64, stream: String) {
     let mut o = w.owned.owners.remove(&owner).expect("an owner");
     let mut acked = w.owned.acked.remove(&stream).unwrap_or_default();
     let (mut killed, mut claims) = (false, 0);
@@ -652,7 +658,7 @@ async fn killed_mid_append(w: &mut Mesh, node: usize, owner: String, n: u64, str
 #[when(
     regex = r#"^node (\d+) is killed while owner "(\w+)" takes stream "([\w/-]+)" over through it$"#
 )]
-async fn killed_mid_takeover(w: &mut Mesh, node: usize, owner: String, stream: String) {
+pub async fn killed_mid_takeover(w: &mut Mesh, node: usize, owner: String, stream: String) {
     let (mc, epoch) = (sdk(w).mesh().clone(), leader0_client::epoch_nanos());
     let claim = Owner::takeover_on(mc, node, &stream, epoch);
     // (whatever it came to: the next claim holds every acknowledged event)

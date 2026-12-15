@@ -224,7 +224,7 @@ proptest::proptest! {
                 proptest::prop_assert_eq!(node.hidden.load(Ordering::Relaxed), hidden);
                 for w in 0..2 {
                     let log = LogId { writer: format!("w{w}"), ..log.clone() };
-                    let first = set.get(&log).and_then(LocalNode::first_hidden).unwrap_or(u64::MAX);
+                    let first = set.get(&log).and_then(LocalNode::<NoAddon>::first_hidden).unwrap_or(u64::MAX);
                     proptest::prop_assert_eq!(node.hidden_end(&log), first);
                     proptest::prop_assert_eq!(node.owner_end(&log), first);
                     proptest::prop_assert_eq!(node.owner_ends("s")(&log), first);

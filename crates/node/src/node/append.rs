@@ -1,8 +1,9 @@
 //! The local write path: a client batch's dedup and queueing, and `append`.
 
 use super::*;
+use crate::addon::Addon;
 
-impl LocalNode {
+impl<A: Addon> LocalNode<A> {
     /// A client batch: if it is new, drops its duplicate events and queues it to the log, both
     /// under the dedup lock (ids are claimed in log order). Returns the batch to store and
     /// replicate, and its queued write; `None` leaves it to `store_local` (a retry, a conflict).
@@ -206,7 +207,7 @@ impl LocalNode {
     }
 }
 
-impl LocalNode {
+impl<A: Addon> LocalNode<A> {
     /// Accepts a batch, acknowledged at `copies` (`leader0_append_seconds` times it): the
     /// cluster's append, else this node's copy, which is all there is (`copies` 1).
     pub async fn append(self: &Arc<Self>, copies: u8, bytes: Bytes) -> Ack {

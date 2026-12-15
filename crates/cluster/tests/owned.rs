@@ -1415,7 +1415,7 @@ mod model_owner_read {
 }
 
 /// A delete fenced at an owner's epoch (`Control::DeleteOwned`) on three nodes, as the Durable
-/// Streams door sends it (crates/models/src/durable.rs, rule `fenced_delete`).
+/// Streams door sends it (crates/models-private/src/durable.rs, rule `fenced_delete`).
 mod model_fenced_delete {
     use super::*;
 

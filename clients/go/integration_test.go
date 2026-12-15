@@ -527,7 +527,7 @@ func TestAnEmptyPageFromANodeThatIsBehindIsNotTheEnd(t *testing.T) {
 // asked and no answer from the other two took the one empty answer for the end, as Client.end
 // would not (it needs any n - copies + 1 nodes, EndCoversAcked): an acked event read by no
 // reader, and a fork's look at a stream it would take over, with a writer's events on it, saw
-// nothing there and took it over (owned_test's ForkExists, CI on an earlier change). It is not caught up:
+// nothing there and took it over (a fork refused as existing, CI on an earlier change). It is not caught up:
 // the poll says too few of the stream's nodes answered.
 func TestAPollIsCaughtUpOnlyWhenEnoughOfTheStreamsNodesAnswered(t *testing.T) {
 	c := startCluster(t, 1, 2)

@@ -33,6 +33,7 @@
 //!   cap, overflow `Exporter::hold`: `max_open_partitions` a commit, the rest to `_other`
 //!   reserve       `key_value`: a value that starts with `_` gets one more, so none is `_other`
 
+use crate::addon::Addon;
 use crate::node::LocalNode;
 use crate::obj::Bucket;
 use crate::proto::{Batch, LogId};
@@ -91,8 +92,8 @@ pub struct ExportConfig {
     /// too); an event whose value would open another goes to its topic's and day's `_other`.
     #[serde(default = "max_open_partitions")]
     pub max_open_partitions: usize,
-    /// What the table holds: each event as it is (the envelope), or the spans the gateway
-    /// stored (`otel_traces`), whose partitions and columns are then fixed (`preset`).
+    /// What the table holds: each event as it is (the envelope), or a kind a build adds
+    /// (`Ext`), whose partitions and columns are then fixed (`preset`).
     #[serde(default)]
     pub kind: ExportKind,
     /// A partition's files under `target_file_bytes` are merged into one (up to
@@ -106,11 +107,139 @@ pub struct ExportConfig {
 }
 
 /// What an export's table holds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportKind {
     #[default]
     Envelope,
+    /// A kind a build adds (`Ext`), by its name; a node without it refuses it by name.
+    #[serde(untagged)]
+    Named(String),
+}
+
+/// What a build adds to the export, the type an `Exporter` is of (Core's: `NoExt`): a kind of
+/// table (`ExportKind::Named`), which may keep tables of its own beside the export's (its
+/// `Scope`, a scope's `State::side`), its sources (`Source::Named`) and list columns
+/// (`Kind::List`), and the events it stores encoded, read back as they were sent (`decode`).
+/// Associated functions, no `dyn`: a build's are called as Core's own. Each is called only
+/// where its kind, source or column is configured, but `decode` (a batch) and `resume` (a read
+/// of a log), of any export.
+pub trait Ext: Default + Send + Sync + 'static {
+    /// A scope's state of the build's.
+    type Scope: Default + Send + Sync;
+    /// Fixes `cfg`, of kind `kind`, to the table it makes (its partitions and columns), or
+    /// refuses it.
+    fn preset(cfg: &mut ExportConfig, kind: &str) -> Result<()>;
+    /// Refuses a table of the kind an older build made, by what it is (before `fits`).
+    fn fits(cfg: &ExportConfig, table: &Table) -> Result<()>;
+    /// `Source::Named`'s value in a payload read as JSON.
+    fn take(name: &str, doc: &serde_json::Value) -> Option<serde_json::Value>;
+    /// `Kind::List`'s elements of a value.
+    fn list(v: &serde_json::Value) -> Vec<String>;
+    /// A row of the kind, its columns taken, before its partition: what else it holds.
+    fn split(cfg: &ExportConfig, r: &mut Row, doc: Option<&serde_json::Value>);
+    /// A file's rows of the kind, in the order it writes them.
+    fn sort(cfg: &ExportConfig, rows: &mut [Row]);
+    /// A scope's export table under `base` (a named kind's).
+    fn table(cfg: &ExportConfig, base: Path) -> Path;
+    /// Batch `b`'s events at or past `at`, decoded, where they are stored encoded (as they
+    /// say, or its stream's `class` does); None: they are not. `Err(seq)`: the log is read
+    /// again from `seq`.
+    fn decode(
+        side: &mut Self::Scope,
+        b: &Batch,
+        at: u64,
+        class: &crate::node::StreamConfig,
+    ) -> Option<Result<Vec<crate::proto::Event>, u64>>;
+    /// Where a log read decoded commits: never inside an event.
+    fn resume(side: &Self::Scope, log: &LogId) -> Option<u64>;
+    /// The kind's step before a scope's table is read (a pass's first, or after a failed one).
+    fn open(x: &Exporter<Self>, st: &mut State<Self>) -> impl Future<Output = Result<()>> + Send;
+    /// The kind's step before the files of `parts` are put, the export's removes `removes`.
+    fn commit<A: Addon>(
+        x: &Exporter<Self>,
+        node: &LocalNode<A>,
+        st: &mut State<Self>,
+        parts: &[(Part, Vec<Row>)],
+        removes: &[String],
+        now: u64,
+    ) -> impl Future<Output = Result<()>> + Send;
+    /// The kind's step once those files are put, before their commit.
+    fn put(x: &Exporter<Self>, st: &mut State<Self>) -> impl Future<Output = Result<()>> + Send;
+    /// Whether the kind's own tables have files to remove: a commit then is due.
+    fn due<A: Addon>(x: &Exporter<Self>, node: &LocalNode<A>, st: &State<Self>, now: u64) -> bool;
+    /// The kind's step at a pass's end (its own tables compacted and purged).
+    fn tidy<A: Addon>(
+        x: &Exporter<Self>,
+        node: &LocalNode<A>,
+        st: &mut State<Self>,
+        now: u64,
+    ) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// Core's export: no kind but the envelope (a named one is refused by name), nothing decoded.
+#[derive(Default)]
+pub struct NoExt;
+
+impl Ext for NoExt {
+    type Scope = ();
+    fn preset(_: &mut ExportConfig, kind: &str) -> Result<()> {
+        bail!("export.kind {kind:?} is {}", crate::addon::NOT_IN_BUILD)
+    }
+    fn fits(_: &ExportConfig, _: &Table) -> Result<()> {
+        Ok(())
+    }
+    fn take(_: &str, _: &serde_json::Value) -> Option<serde_json::Value> {
+        None
+    }
+    fn list(_: &serde_json::Value) -> Vec<String> {
+        vec![]
+    }
+    fn split(_: &ExportConfig, _: &mut Row, _: Option<&serde_json::Value>) {}
+    fn sort(_: &ExportConfig, _: &mut [Row]) {}
+    fn table(_: &ExportConfig, base: Path) -> Path {
+        base
+    }
+    #[inline]
+    fn decode(
+        _: &mut (),
+        _: &Batch,
+        _: u64,
+        _: &crate::node::StreamConfig,
+    ) -> Option<Result<Vec<crate::proto::Event>, u64>> {
+        None
+    }
+    #[inline]
+    fn resume(_: &(), _: &LogId) -> Option<u64> {
+        None
+    }
+    async fn open(_: &Exporter<Self>, _: &mut State<Self>) -> Result<()> {
+        Ok(())
+    }
+    async fn commit<A: Addon>(
+        _: &Exporter<Self>,
+        _: &LocalNode<A>,
+        _: &mut State<Self>,
+        _: &[(Part, Vec<Row>)],
+        _: &[String],
+        _: u64,
+    ) -> Result<()> {
+        Ok(())
+    }
+    async fn put(_: &Exporter<Self>, _: &mut State<Self>) -> Result<()> {
+        Ok(())
+    }
+    fn due<A: Addon>(_: &Exporter<Self>, _: &LocalNode<A>, _: &State<Self>, _: u64) -> bool {
+        false
+    }
+    async fn tidy<A: Addon>(
+        _: &Exporter<Self>,
+        _: &LocalNode<A>,
+        _: &mut State<Self>,
+        _: u64,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Where a value comes from in an event.
@@ -121,6 +250,9 @@ pub enum Source {
     DedupKey,
     /// A JSON pointer (RFC 6901, `/a/b`) into its payload, a JSON document.
     Json(String),
+    /// A value a build's kind takes (`Ext::take`), by its name: none without it.
+    #[serde(skip)]
+    Named(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +286,9 @@ pub enum Kind {
     /// A JSON object's members, each value as text (a string as it is, any other as its JSON,
     /// null as null): Parquet's `MAP<string, string>`.
     Map,
+    /// A build's kind's list of strings (`Ext::list`): Parquet's `LIST<string>`.
+    #[serde(skip)]
+    List,
 }
 
 /// A promoted column's value.
@@ -172,7 +307,7 @@ impl Val {
         let Val::Str(s) = self else { return None };
         Some(s.into_bytes().into())
     }
-    fn long(self) -> Option<i64> {
+    pub fn long(self) -> Option<i64> {
         let Val::Long(l) = self else { return None };
         Some(l)
     }
@@ -189,6 +324,7 @@ impl Source {
             Source::DedupKey if key.is_empty() => return None,
             Source::DedupKey => String::from_utf8_lossy(key).into_owned().into(),
             Source::Json(p) => doc?.pointer(p)?.clone(),
+            Source::Named(_) => return None,
         };
         (!v.is_null()).then_some(v)
     }
@@ -217,6 +353,7 @@ impl Kind {
                     .map(|(k, v)| (k.clone(), (!v.is_null()).then(|| text(v))))
                     .collect(),
             )),
+            Kind::List => None,
         }
     }
 
@@ -228,6 +365,9 @@ impl Kind {
             Kind::Double => "double".into(),
             Kind::Map => serde_json::json!({
                 "type": "map", "keyType": "string", "valueType": "string", "valueContainsNull": true,
+            }),
+            Kind::List => serde_json::json!({
+                "type": "array", "elementType": "string", "containsNull": false,
             }),
         }
     }
@@ -287,16 +427,19 @@ const NAMES: [&str; 11] = [
 
 impl ExportConfig {
     /// The table this config makes: its partitions and its schema.
-    fn layout(&self) -> Layout {
+    pub fn layout(&self) -> Layout {
         Layout {
             key: self.key.as_ref().map(|k| k.name.clone()),
             hour: self.hour,
         }
     }
 
-    /// The table a kind fixes: `otel_traces`' partitions and columns (none may be set), the
-    /// fields of a span the gateway stored (its `span_json`).
-    pub fn preset(&mut self) -> Result<()> {
+    /// The table a kind fixes (`Ext::preset`): a named kind's partitions and columns, or its
+    /// refusal by name where this build has none.
+    pub fn preset<X: Ext>(&mut self) -> Result<()> {
+        if let ExportKind::Named(k) = &self.kind {
+            X::preset(self, &k.clone())?;
+        }
         Ok(())
     }
 
@@ -320,8 +463,6 @@ impl ExportConfig {
             self.key.as_ref().is_none_or(|k| k.hash != Some(0)),
             "export.key.hash: at least 1 bucket"
         );
-        // (a list of messages as hashes names rows of a messages table: otel_traces' alone,
-        // review of an earlier change)
         let from = (self.key.iter().map(|k| &k.from)).chain(self.columns.iter().map(|c| &c.from));
         for f in from {
             if let Source::Json(p) = f {
@@ -693,9 +834,7 @@ impl ExportConfig {
     /// The table's schema, as Delta says it: the envelope, the promoted columns, then the
     /// partitions (strings).
     /// Refuses a table partitioned or typed otherwise than this export's: they are fixed.
-    fn fits(&self, table: &Table) -> Result<()> {
-        // (an `otel_traces` table of E3's, its attributes strings: by name, with what to do;
-        // review of an earlier change)
+    pub fn fits(&self, table: &Table) -> Result<()> {
         ensure!(
             table.layout == Some(self.layout())
                 && table.schema.as_deref() == Some(&self.schema_string()),
@@ -706,7 +845,7 @@ impl ExportConfig {
         Ok(())
     }
 
-    fn schema_string(&self) -> String {
+    pub fn schema_string(&self) -> String {
         let field = |name: &str, t: serde_json::Value| serde_json::json!({"name": name, "type": t, "nullable": true, "metadata": {}});
         let mut fields: Vec<serde_json::Value> = ENVELOPE
             .iter()
@@ -1043,7 +1182,7 @@ impl Table {
 }
 
 /// The name of commit `v` under the table.
-fn commit_path(prefix: &Path, v: u64) -> Path {
+pub fn commit_path(prefix: &Path, v: u64) -> Path {
     prefix
         .clone()
         .join("_delta_log")
@@ -1051,7 +1190,7 @@ fn commit_path(prefix: &Path, v: u64) -> Path {
 }
 
 /// The version a name in `_delta_log/` is the commit of (None: not a commit's).
-fn version_of(name: &str) -> Option<u64> {
+pub fn version_of(name: &str) -> Option<u64> {
     let v = name.strip_suffix(".json")?;
     (v.len() == 20 && v.bytes().all(|c| c.is_ascii_digit())).then(|| v.parse().ok())?
 }
@@ -1068,8 +1207,8 @@ pub struct Row {
     pub key: Vec<u8>,
     pub payload: Vec<u8>,
     pub cols: Vec<Option<Val>>,
-    /// The messages its `Kind::Hashes` columns name (a span's, E5): written to the messages
-    /// table, not to its own.
+    /// The messages a build's kind takes out of it (`Ext::split`), for a table of its own:
+    /// what waits counts them.
     pub messages: Vec<Message>,
 }
 
@@ -1151,10 +1290,10 @@ pub struct Faults {
 
 /// What is read and not yet committed, and where each log stands.
 #[derive(Default)]
-struct State {
+pub struct State<X: Ext = NoExt> {
     /// The table's root (`Exporter::prefix_of` its scope).
-    prefix: Path,
-    table: Option<Table>,
+    pub prefix: Path,
+    pub table: Option<Table>,
     seen: Seen,
     rows: BTreeMap<Part, Vec<Row>>,
     bytes: u64,
@@ -1164,13 +1303,15 @@ struct State {
     open: usize,
     /// Where each log read reads next, and its watermark once what is read commits.
     read: HashMap<LogId, (u64, u64)>,
+    /// What the build keeps of the scope (`Ext::Scope`).
+    pub side: X::Scope,
 }
 
 /// A cluster's answer of where a stream goes from this node (`Exporter::route`): its table's
 /// scope, and whether its tenant is deleted (the table then emptied: `Exporter::floor`).
 pub type Route = Box<dyn Fn(&str) -> Option<(String, bool)> + Send + Sync>;
 
-pub struct Exporter {
+pub struct Exporter<X: Ext = NoExt> {
     store: Arc<dyn ObjectStore>,
     prefix: Path,
     cfg: ExportConfig,
@@ -1178,7 +1319,7 @@ pub struct Exporter {
     pub interval: Duration,
     /// Each table's: a scope's (a tenant's, under `<url>/<tenant>`; the others', `_`, at
     /// `<url>` itself).
-    state: tokio::sync::Mutex<BTreeMap<String, State>>,
+    pub state: tokio::sync::Mutex<BTreeMap<String, State<X>>>,
     /// The node's upload limit (`obj::Uploads`, the object store's), which its PUTs wait for.
     pub uploads: Option<Arc<crate::obj::Uploads>>,
     /// The table a stream goes to from this node now, by scope (`_`: the root's), or None: a
@@ -1192,7 +1333,7 @@ pub struct Exporter {
     pub faults: parking_lot::Mutex<Faults>,
 }
 
-impl Bucket for Exporter {
+impl<X: Ext> Bucket for Exporter<X> {
     fn store(&self) -> &Arc<dyn ObjectStore> {
         &self.store
     }
@@ -1214,9 +1355,17 @@ impl Bucket for Exporter {
 const READ_BYTES: usize = 8 << 20;
 
 impl Exporter {
+    /// Core's exporter (`NoExt`).
     pub fn open(cfg: &ExportConfig) -> Result<Exporter> {
+        Self::open_as(cfg)
+    }
+}
+
+impl<X: Ext> Exporter<X> {
+    /// An exporter of build `X`'s.
+    pub fn open_as(cfg: &ExportConfig) -> Result<Exporter<X>> {
         let mut cfg = cfg.clone();
-        cfg.preset()?;
+        cfg.preset::<X>()?;
         cfg.check()?;
         let (store, prefix) = crate::obj::open_store(&cfg.url, &cfg.options)?;
         Ok(Exporter {
@@ -1239,7 +1388,7 @@ impl Exporter {
     /// and, once enough waits or a file is to be removed, a commit (`commit`). `now`: ms.
     /// A pass that fails forgets what it read (the model's Crash, of the exporter alone): the
     /// next reads the table and the logs again from its watermarks. It is counted.
-    pub async fn pass(&self, node: &LocalNode, now: u64) -> Result<()> {
+    pub async fn pass<A: Addon>(&self, node: &LocalNode<A>, now: u64) -> Result<()> {
         let r = self.pass_all(node, now).await;
         if r.is_err() {
             self.stats.failures.fetch_add(1, Relaxed);
@@ -1247,7 +1396,17 @@ impl Exporter {
         r
     }
 
-    async fn pass_all(&self, node: &LocalNode, now: u64) -> Result<()> {
+    /// Its config, as `preset` fixed it.
+    pub fn cfg(&self) -> &ExportConfig {
+        &self.cfg
+    }
+
+    /// The table's root (`url`'s path).
+    pub fn prefix(&self) -> &Path {
+        &self.prefix
+    }
+
+    async fn pass_all<A: Addon>(&self, node: &LocalNode<A>, now: u64) -> Result<()> {
         let mut states = self.state.lock().await;
         // (a table not loaded (the node's start, a failed pass): every export log the node
         // holds is noted, so what was read and lost, and the tail of a stream it takes over
@@ -1298,7 +1457,7 @@ impl Exporter {
     }
 
     /// The table this node reads `log` for now: an export class's, of a stream it exports.
-    fn scope(&self, node: &LocalNode, log: &LogId) -> Option<String> {
+    fn scope<A: Addon>(&self, node: &LocalNode<A>, log: &LogId) -> Option<String> {
         node.class(&log.stream).filter(|c| c.1.export)?;
         match self.route.get() {
             Some(route) => route(&log.stream).map(|r| r.0),
@@ -1309,7 +1468,7 @@ impl Exporter {
     /// The epoch `stream` is deleted below: the node's delete floor, or every epoch where its
     /// tenant is deleted (`Route`'s answer), so its table is emptied and nothing more of it is
     /// written (the model's `deletes`: a tenant delete is its every stream's floor).
-    fn floor(&self, node: &LocalNode, stream: &str) -> u64 {
+    pub fn floor<A: Addon>(&self, node: &LocalNode<A>, stream: &str) -> u64 {
         let gone = (self.route.get()).is_some_and(|r| r(stream).is_some_and(|r| r.1));
         if gone {
             u64::MAX
@@ -1327,33 +1486,39 @@ impl Exporter {
         }
     }
 
-    /// Whether a scope is two tables (E5): `<scope>/spans`, and `<scope>/messages` holding
-    /// each message its spans name once a topic and day.
-    fn two(&self) -> bool {
-        false
+    /// Whether the table is of a build's kind (`Ext`), which its hooks then take part in.
+    fn named(&self) -> bool {
+        matches!(self.cfg.kind, ExportKind::Named(_))
     }
 
     /// A scope's state before its tables are read: where they are.
-    fn state_of(&self, scope: &str) -> State {
+    fn state_of(&self, scope: &str) -> State<X> {
         let base = self.prefix_of(scope);
         State {
-            prefix: base,
+            prefix: match self.named() {
+                true => X::table(&self.cfg, base),
+                false => base,
+            },
             ..Default::default()
         }
     }
 
-    async fn pass_inner(
+    async fn pass_inner<A: Addon>(
         &self,
-        node: &LocalNode,
+        node: &LocalNode<A>,
         now: u64,
-        st: &mut State,
+        st: &mut State<X>,
         logs: &mut std::collections::BTreeSet<LogId>,
         synced: leader0_storage::Lsn,
     ) -> Result<()> {
-        // (an E4 table where E5's two go, `<scope>/_delta_log`: refused, as its VACUUM would
-        // delete them; review of an earlier change)
         if st.table.is_none() {
-            let table = self.replay(&st.prefix, false).await?;
+            if self.named() {
+                X::open(self, st).await?;
+            }
+            let (schema, layout) = (self.cfg.schema_string(), self.cfg.layout());
+            let table = self.replay(&st.prefix, schema, layout).await?;
+            X::fits(&self.cfg, &table)?;
+            self.cfg.fits(&table)?;
             self.rebuild(node, &table, st).await?;
             st.table = Some(table);
         }
@@ -1371,9 +1536,8 @@ impl Exporter {
         }
         let table = st.table.as_ref().context("no table")?;
         let removes = self.follow(node, table, now);
-        // (the messages table's own removes commit too, though no span came: an idle scope's
-        // messages go once expired; review of an earlier change)
-        let mremoves = false;
+        // (a build's own tables' removes commit too, though no row came)
+        let mremoves = self.named() && X::due(self, node, st, now);
         // (rows wait: a watermark past skipped or copied sequences alone waits for the next file)
         let due = st.since.is_some_and(|t| {
             st.bytes >= self.cfg.target_file_bytes || now.saturating_sub(t) >= self.cfg.max_delay_ms
@@ -1381,16 +1545,17 @@ impl Exporter {
         if !removes.is_empty() || mremoves || due {
             self.commit(node, st, removes, now).await?;
         }
-        self.compact(node, st, false, now).await?;
+        self.compact(node, st, now).await?;
         self.purge(&st.prefix, st.table.as_mut(), now).await?;
+        if self.named() {
+            X::tidy(self, node, st, now).await?;
+        }
         Ok(())
     }
 
-    /// The table as its log says (`Table::apply`, every commit in order); one with none is made
-    /// (protocol and metaData, `PutMode::Create`): the export's, or (`messages`) the messages
-    /// table beside it.
-    async fn replay(&self, prefix: &Path, messages: bool) -> Result<Table> {
-        let (schema, layout) = self.shape(messages);
+    /// The table at `prefix` as its log says (`Table::apply`, every commit in order); one with
+    /// none is made (protocol and metaData, `PutMode::Create`) of `schema` and `layout`.
+    pub async fn replay(&self, prefix: &Path, schema: String, layout: Layout) -> Result<Table> {
         let mut table = self.read_log_table(prefix).await?;
         if table.next == 0 {
             let first = [
@@ -1408,7 +1573,7 @@ impl Exporter {
                             provider: "parquet".into(),
                             options: BTreeMap::new(),
                         },
-                        schema_string: schema.clone(),
+                        schema_string: schema,
                         partition_columns: layout.columns(),
                         configuration: BTreeMap::new(),
                         created_time: Some(crate::store::now_ms()),
@@ -1425,7 +1590,6 @@ impl Exporter {
             .await?;
             table.apply(&bytes)?;
         }
-        self.cfg.fits(&table)?;
         Ok(table)
     }
 
@@ -1434,18 +1598,23 @@ impl Exporter {
     /// Limitation: a file store (`file://`) takes an escape in a name as the byte it stands for,
     /// so a stream named with `/` or another escaped byte nests its directory there; an object
     /// store names it as it is
-    fn at(prefix: &Path, rel: &str) -> Result<Path> {
+    pub fn at(prefix: &Path, rel: &str) -> Result<Path> {
         Ok(Path::parse(format!("{prefix}/{rel}"))?)
     }
 
-    fn window(&self, node: &LocalNode) -> Option<u64> {
+    fn window<A: Addon>(&self, node: &LocalNode<A>) -> Option<u64> {
         self.cfg.dedup_window_ms.or(node.cfg.dedup_window_ms)
     }
 
     /// The model's `rebuild`: the ids of the files in the window (by their newest accept time,
     /// within the window of the table's newest), from their `stream`, `epoch`, `key` and
     /// `accept_ms` columns, held before anything is read.
-    async fn rebuild(&self, node: &LocalNode, table: &Table, st: &mut State) -> Result<()> {
+    async fn rebuild<A: Addon>(
+        &self,
+        node: &LocalNode<A>,
+        table: &Table,
+        st: &mut State<X>,
+    ) -> Result<()> {
         let Some(w) = self.window(node) else {
             return Ok(());
         };
@@ -1471,7 +1640,7 @@ impl Exporter {
     }
 
     /// The rows of the file an `add` names (its path, a URI).
-    async fn read_file(&self, prefix: &Path, path: &str, size: u64) -> Result<Vec<Row>> {
+    pub async fn read_file(&self, prefix: &Path, path: &str, size: u64) -> Result<Vec<Row>> {
         let at = Self::at(prefix, &un_uri(path).map_err(anyhow::Error::msg)?)?;
         let (_, bytes) = (self.get_object(&at, size).await?)
             .with_context(|| format!("{path}: a file of the table not in the store"))?;
@@ -1482,13 +1651,13 @@ impl Exporter {
     /// the node's disk, from `PCAP` where a tier class's left it, or (`tier: false`) counted as
     /// skipped. Each event of a log not deleted, and not a copy within the window, is a row.
     /// False: it stopped once what waits reached `target_file_bytes`, its end not read.
-    async fn read_log(
+    async fn read_log<A: Addon>(
         &self,
-        node: &LocalNode,
+        node: &LocalNode<A>,
         log: &LogId,
         synced: leader0_storage::Lsn,
         now: u64,
-        st: &mut State,
+        st: &mut State<X>,
     ) -> Result<bool> {
         let wm = || {
             let t = st.table.as_ref().and_then(|t| t.txns.get(&app_id(log)));
@@ -1549,6 +1718,9 @@ impl Exporter {
             }
             mark = at;
             // (a log read decoded commits where its reader resumes: never inside an event)
+            if let Some(r) = X::resume(&st.side, log) {
+                mark = r.min(at);
+            }
         }
         st.read.insert(log.clone(), (at, mark));
         Ok(!full)
@@ -1556,7 +1728,7 @@ impl Exporter {
 
     /// The root table's state (scope `_`), as a test reads it after a pass.
     #[cfg(test)]
-    async fn root(&self) -> tokio::sync::MappedMutexGuard<'_, State> {
+    async fn root(&self) -> tokio::sync::MappedMutexGuard<'_, State<X>> {
         tokio::sync::MutexGuard::map(self.state.lock().await, |m| {
             m.entry("_".into()).or_default()
         })
@@ -1577,22 +1749,33 @@ impl Exporter {
     /// Batch `b`'s events at or past `at` as rows of what waits. `Some(seq)`: the log is read
     /// again from `seq`, and the rest of the batch is not read.
     #[allow(clippy::too_many_arguments)]
-    fn rows_of(
+    fn rows_of<A: Addon>(
         &self,
-        node: &LocalNode,
+        node: &LocalNode<A>,
         b: &Batch,
         at: u64,
         accept: u64,
         floor: u64,
         now: u64,
-        st: &mut State,
+        st: &mut State<X>,
     ) -> Result<Option<u64>> {
         let log = &b.id.log;
         let mut rows: Vec<Row> = vec![];
-        // (a trace-codec log's events decoded: its reader goes back to its chain's root for
-        // one it starts inside, and resumes there, `Readers::resume`. A log is one when its
-        // class says so, or its events do: the gateway stores every event it writes encoded,
-        // whatever the class says)
+        // (a log of events the build stores encoded, decoded: its reader may go back to read
+        // one it starts inside (`Err`), and resumes there, `Ext::resume`)
+        let class = node.class(&log.stream).map(|c| c.1).unwrap_or_default();
+        match X::decode(&mut st.side, b, at, &class) {
+            Some(Err(back)) => return Ok(Some(back)),
+            Some(Ok(events)) => {
+                for e in events {
+                    let (t, p) = (e.event_time_us, e.payload.to_vec());
+                    rows.push(row(log, e.seq, t, accept, vec![], p));
+                }
+                self.hold(rows, now, st);
+                return Ok(None);
+            }
+            None => {}
+        }
         let w = self.window(node);
         // (a batch that starts before `at`: its events from `at` on)
         for (seq, t, key, payload) in b.keyed()?.into_iter().filter(|e| e.0 >= at) {
@@ -1612,7 +1795,7 @@ impl Exporter {
     /// key's value, its event time's day and hour (its accept time where it has none); the
     /// model's `cap` and `overflow`: one that would open a partition past `max_open_partitions`
     /// this commit goes to `_other` (keyed) of the day and hour it was accepted.
-    fn hold(&self, rows: Vec<Row>, now: u64, st: &mut State) {
+    fn hold(&self, rows: Vec<Row>, now: u64, st: &mut State<X>) {
         // (every source but the dedup key reads the payload as JSON)
         let json = |s: &Source| !matches!(s, Source::DedupKey);
         let parse = self.cfg.columns.iter().any(|c| json(&c.from))
@@ -1622,8 +1805,20 @@ impl Exporter {
                 .then(|| serde_json::from_slice(&r.payload).ok())
                 .flatten();
             r.cols = (self.cfg.columns.iter())
-                .map(|c| c.kind.of(&c.from.take(&r.key, doc.as_ref())?))
+                .map(|c| {
+                    let v = match &c.from {
+                        Source::Named(n) => X::take(n, doc.as_ref()?).filter(|v| !v.is_null()),
+                        from => from.take(&r.key, doc.as_ref()),
+                    }?;
+                    match c.kind {
+                        Kind::List => Some(Val::List(X::list(&v))),
+                        k => k.of(&v),
+                    }
+                })
                 .collect();
+            if self.named() {
+                X::split(&self.cfg, &mut r, doc.as_ref());
+            }
             let us = if r.event_time_us > 0 {
                 r.event_time_us
             } else {
@@ -1661,7 +1856,7 @@ impl Exporter {
     /// The model's `deletes`, `expire` and `file_level`: the live files whose rows are all of
     /// logs their stream is deleted below, or whose newest row is past its class's
     /// `remote_retention_ms`.
-    fn follow(&self, node: &LocalNode, table: &Table, now: u64) -> Vec<String> {
+    pub fn follow<A: Addon>(&self, node: &LocalNode<A>, table: &Table, now: u64) -> Vec<String> {
         let mut out = vec![];
         for (path, f) in &table.files {
             let deleted = self.floor(node, &f.topic) > f.max_epoch;
@@ -1679,10 +1874,10 @@ impl Exporter {
     /// writer took the version, and this one reads the versions it missed and commits at the
     /// next (`catch_up`, the ExportShared model's `rebase`). Rows of a log deleted since they
     /// were read, or past retention, are not written (`drop_deleted`, `expire`).
-    async fn commit(
+    async fn commit<A: Addon>(
         &self,
-        node: &LocalNode,
-        st: &mut State,
+        node: &LocalNode<A>,
+        st: &mut State<X>,
         removes: Vec<String>,
         now: u64,
     ) -> Result<()> {
@@ -1699,8 +1894,11 @@ impl Exporter {
                 .collect();
             parts.push((part, rows));
         }
-        // (the messages a span names are committed before it: the ExportCompact model's
-        // `msg_first`)
+        // (what a build's tables take of these rows is committed before them: the
+        // ExportCompact model's `msg_first`)
+        if self.named() {
+            X::commit(self, node, st, &parts, &removes, now).await?;
+        }
         let mut adds = vec![];
         for (n, (part, rows)) in parts.into_iter().enumerate() {
             let (Some(min), Some(max)) = (
@@ -1709,7 +1907,11 @@ impl Exporter {
             ) else {
                 continue;
             };
-            let bytes = write_rows(&rows, &self.cfg.columns, if self.two() { 9 } else { 1 })?;
+            let mut rows = rows;
+            if self.named() {
+                X::sort(&self.cfg, &mut rows);
+            }
+            let bytes = write_rows(&rows, &self.cfg.columns, self.level())?;
             // (the model's `unique_names`: a name of its own, so a commit of an earlier attempt
             // at this version that lands late names the file it put, not this one)
             let r = rand::random::<u64>();
@@ -1750,8 +1952,11 @@ impl Exporter {
             });
         }
         (st.bytes, st.since, st.open) = (0, None, 0);
-        // (the messages these spans name were chosen against the messages table: none another
-        // writer removed since, the ExportCompact model's `recheck`; review of an earlier change)
+        // (what a build's tables took was chosen against them: none another writer removed
+        // since, the ExportCompact model's `recheck`; review of an earlier change)
+        if self.named() && !adds.is_empty() {
+            X::put(self, st).await?;
+        }
         let (bytes, removed) = loop {
             let table = st.table.as_ref().context("no table")?;
             let mut actions = adds.clone();
@@ -1813,7 +2018,7 @@ impl Exporter {
     /// (`txn_check`: another node exported it meanwhile, a takeover): what was read goes
     /// (`pass`), and the table is read again with the logs from their watermarks there.
     /// `need`: a version was refused, so at least one is there to read.
-    async fn catch_up(&self, st: &mut State, need: bool) -> Result<()> {
+    pub async fn catch_up(&self, st: &mut State<X>, need: bool) -> Result<()> {
         let table = st.table.as_mut().context("no table")?;
         let before = table.txns.clone();
         self.missed(&st.prefix, table, need).await?;
@@ -1829,7 +2034,7 @@ impl Exporter {
     }
 
     /// The versions other writers committed past `table`, applied; `need`: one is there.
-    async fn missed(&self, prefix: &Path, table: &mut Table, need: bool) -> Result<()> {
+    pub async fn missed(&self, prefix: &Path, table: &mut Table, need: bool) -> Result<()> {
         let was = table.next;
         while let Some((_, bytes)) =
             (self.get_object(&commit_path(prefix, table.next), 1 << 30)).await?
@@ -1843,31 +2048,37 @@ impl Exporter {
         Ok(())
     }
 
-    /// Compaction (E5, the ExportCompact model): each partition of the table (or `messages`
-    /// table) holding `compact_files` files under `target_file_bytes` has them merged into one,
-    /// the smallest first up to `target_file_bytes`, and committed as one version that removes
-    /// them and adds it, `PutMode::Create` (`create`). The merged file holds their rows less
-    /// those of a log deleted below or past retention (a messages file's whole), and is dropped
-    /// if a delete came while it was written (`drop_deleted`); refused, it commits on the
-    /// versions missed only while every file it merges is live in them (`live_check`).
+    /// Compaction (E5, the ExportCompact model): each partition of the table holding
+    /// `compact_files` files under `target_file_bytes` has them merged into one (`picks`), and
+    /// committed as one version that removes them and adds it, `PutMode::Create` (`create`).
+    /// The merged file holds their rows less those of a log deleted below or past retention,
+    /// and is dropped if a delete came while it was written (`drop_deleted`); refused, it
+    /// commits on the versions missed only while every file it merges is live in them
+    /// (`live_check`).
+    pub async fn compact<A: Addon>(
+        &self,
+        node: &LocalNode<A>,
+        st: &mut State<X>,
+        now: u64,
+    ) -> Result<()> {
+        let table = st.table.as_ref().context("no table")?;
+        for (dir, picked) in self.picks(table) {
+            self.merge(node, st, &dir, picked, now).await?;
+        }
+        Ok(())
+    }
+
+    /// What compaction merges of `table` (a build's own tables' too): each partition's files
+    /// under `target_file_bytes` where it holds `compact_files` of them, the smallest first up
+    /// to `target_file_bytes`, two at least.
     /// Limitation: a merged file under `target_file_bytes` is merged again with the next ones, a
     /// row rewritten about every `compact_files` commits of its partition; size tiers if that
     /// rewriting costs
-    async fn compact(
-        &self,
-        node: &LocalNode,
-        st: &mut State,
-        messages: bool,
-        now: u64,
-    ) -> Result<()> {
+    pub fn picks(&self, table: &Table) -> Vec<(String, Vec<(String, File)>)> {
         if self.cfg.compact_files < 2 {
-            return Ok(());
+            return vec![];
         }
-        let table = Self::table_of(st, messages).1.context("no table")?;
         let mut by: BTreeMap<String, Vec<(String, File)>> = BTreeMap::new();
-        // (a messages file of deleted or expired spans alone is the removing commit's, which
-        // writes again what surviving spans name: `merge` drops a merge that holds one, the
-        // ExportCompact model's `carry`; the pass's commit removes it first, its removes due)
         for (path, f) in table
             .files
             .iter()
@@ -1878,6 +2089,7 @@ impl Exporter {
                 .or_default()
                 .push((path.clone(), f.clone()));
         }
+        let mut out = vec![];
         for (dir, mut files) in by
             .into_iter()
             .filter(|(_, f)| f.len() >= self.cfg.compact_files)
@@ -1891,29 +2103,35 @@ impl Exporter {
                 })
                 .collect();
             if picked.len() >= 2 {
-                self.merge(node, st, messages, &dir, picked, now).await?;
+                out.push((dir, picked));
             }
         }
-        Ok(())
+        out
     }
 
-    /// The root and table of the export (or, `_messages`, of the messages table beside it,
-    /// where a build has one).
-    fn table_of(st: &mut State, _messages: bool) -> (&Path, Option<&mut Table>) {
-        (&st.prefix, st.table.as_mut())
+    /// The zstd level of the table's files: a build's kind's, read far more than written, 9.
+    fn level(&self) -> i32 {
+        if self.named() { 9 } else { 1 }
     }
 
-    /// The schema and partitions of the export's table (or, `_messages`, the messages table's).
-    fn shape(&self, _messages: bool) -> (String, Layout) {
-        (self.cfg.schema_string(), self.cfg.layout())
+    /// Whether the next compaction is to be dropped as a delete overtook it (a test's fault,
+    /// `Faults::overtaken`), and whether the one now is to fail (`Faults::fail_compact`).
+    pub fn overtaken(&self) -> Result<bool> {
+        ensure!(
+            !std::mem::take(&mut self.faults.lock().fail_compact),
+            "a test's fault: no compaction"
+        );
+        let mut f = self.faults.lock();
+        let o = f.overtaken > 0;
+        f.overtaken = f.overtaken.saturating_sub(1);
+        Ok(o)
     }
 
     /// One compaction of `compact`: `picked`, files of the partition at `dir`, merged.
-    async fn merge(
+    pub async fn merge<A: Addon>(
         &self,
-        node: &LocalNode,
-        st: &mut State,
-        messages: bool,
+        node: &LocalNode<A>,
+        st: &mut State<X>,
         dir: &str,
         picked: Vec<(String, File)>,
         now: u64,
@@ -1922,12 +2140,9 @@ impl Exporter {
         let floor = self.floor(node, &topic);
         let keep = node.class(&topic).and_then(|c| c.1.remote_retention_ms);
         let live = |accept: u64| keep.is_none_or(|k| accept.saturating_add(k) >= now);
-        let prefix = Self::table_of(st, messages).0.clone();
+        let prefix = st.prefix.clone();
         let (mut accept, mut epoch, mut rows, mut dropped) = (0, 0, vec![], false);
         for (path, f) in &picked {
-            // (a messages file of deleted or expired spans is not merged: the commit that
-            // removes it writes again what surviving spans name, the ExportCompact model's
-            // `carry`; one a delete made so since `compact` picked it drops the merge)
             for r in self.read_file(&prefix, path, f.size).await? {
                 match r.epoch >= floor && live(r.accept_ms) {
                     true => {
@@ -1938,18 +2153,16 @@ impl Exporter {
                 }
             }
         }
-        let v = Self::table_of(st, messages).1.context("no table")?.next;
+        let v = st.table.as_ref().context("no table")?.next;
         let r = rand::random::<u64>();
-        let times = |t: Vec<u64>| (t.iter().min().copied(), t.iter().max().copied());
-        // (one arm in a build that cuts the other, which clippy reads as a match to drop)
-        #[allow(clippy::match_single_binding)]
-        let (bytes, (min, max)) = match messages {
-            _ => {
-                let t = rows.iter().map(|r| r.event_time_us).collect();
-                let level = if self.two() { 9 } else { 1 };
-                (write_rows(&rows, &self.cfg.columns, level)?, times(t))
-            }
-        };
+        if self.named() {
+            X::sort(&self.cfg, &mut rows);
+        }
+        let (min, max) = (
+            rows.iter().map(|r| r.event_time_us).min(),
+            rows.iter().map(|r| r.event_time_us).max(),
+        );
+        let bytes = write_rows(&rows, &self.cfg.columns, self.level())?;
         let mut actions: Vec<Action> = (picked.iter())
             .map(|(path, _)| Action {
                 remove: Some(Remove {
@@ -1968,7 +2181,7 @@ impl Exporter {
             let size = bytes.len() as u64;
             self.put_object(&Self::at(&prefix, &name)?, bytes.into(), PutMode::Create)
                 .await?;
-            let layout = self.shape(messages).1;
+            let layout = self.cfg.layout();
             let part = Part::of_path(&uri(&name), &layout).map_err(anyhow::Error::msg)?;
             actions.push(Action {
                 add: Some(Add {
@@ -1985,36 +2198,25 @@ impl Exporter {
                 ..Default::default()
             });
         }
-        ensure!(
-            !std::mem::take(&mut self.faults.lock().fail_compact),
-            "a test's fault: no compaction"
-        );
         // (a delete since the files were read: the merged file may hold its rows; dropped)
-        let overtaken = {
-            let mut f = self.faults.lock();
-            let o = f.overtaken > 0;
-            f.overtaken = f.overtaken.saturating_sub(1);
-            o
-        };
-        if self.floor(node, &topic) != floor || overtaken {
+        if self.overtaken()? || self.floor(node, &topic) != floor {
             return Ok(());
         }
         let bytes = encode(&actions);
         loop {
-            let (prefix, table) = Self::table_of(st, messages);
-            let table = table.context("no table")?;
+            let table = st.table.as_mut().context("no table")?;
             if picked.iter().any(|(p, _)| !table.files.contains_key(p)) {
                 return Ok(());
             }
-            let at = commit_path(prefix, table.next);
+            let at = commit_path(&prefix, table.next);
             let put = (self.put_object(&at, bytes.clone().into(), PutMode::Create)).await;
             if !matches!(put, Err(object_store::Error::AlreadyExists { .. })) {
                 put?;
                 table.apply(&bytes)?;
                 self.stats.compactions.fetch_add(1, Relaxed);
-                return self.checkpointed(prefix, Some(table), now).await;
+                return self.checkpointed(&prefix, Some(table), now).await;
             }
-            // (refused: the versions missed read; the spans' watermarks checked as a commit's)
+            // (refused: the versions missed read; the watermarks checked as a commit's)
             self.catch_up(st, true).await?;
         }
     }
@@ -2024,7 +2226,7 @@ impl Exporter {
     /// checkpoint not named reads the newest one there instead; one named is whole). Its
     /// tombstones are those within `compact_grace_ms` (Delta lets a checkpoint leave out
     /// expired ones; review of an earlier change).
-    async fn checkpointed(&self, prefix: &Path, table: Option<&Table>, now: u64) -> Result<()> {
+    pub async fn checkpointed(&self, prefix: &Path, table: Option<&Table>, now: u64) -> Result<()> {
         let (n, t) = (self.cfg.checkpoint_interval, table.context("no table")?);
         let v = t.next - 1;
         if n == 0 || v == 0 || v % n != 0 {
@@ -2052,7 +2254,7 @@ impl Exporter {
     /// (review of an earlier change: they grew without bound, and every checkpoint wrote them all).
     /// Limitation: a tombstone of a commit after the newest checkpoint is read again at a start
     /// and its file deleted again (a 404, taken); a lifecycle rule on the bucket covers orphans
-    async fn purge(&self, prefix: &Path, table: Option<&mut Table>, now: u64) -> Result<()> {
+    pub async fn purge(&self, prefix: &Path, table: Option<&mut Table>, now: u64) -> Result<()> {
         let table = table.context("no table")?;
         let due: Vec<String> = (table.removed.iter())
             .filter(|(_, t)| t.saturating_add(self.cfg.compact_grace_ms) <= now)
@@ -2143,6 +2345,14 @@ fn schema(cols: &[Column]) -> String {
                 ));
                 continue;
             }
+            Kind::List => {
+                s.push_str(&format!(
+                    "    OPTIONAL group {} (LIST) {{\n      REPEATED group list {{\n        \
+                     REQUIRED BYTE_ARRAY element (UTF8);\n      }}\n    }}\n",
+                    c.name
+                ));
+                continue;
+            }
         };
         let utf8 = if c.kind == Kind::String {
             " (UTF8)"
@@ -2162,7 +2372,7 @@ const BLOOMS: [&str; 3] = ["trace_id", "conversation_id", "hash"];
 /// A file's writer properties: zstd at `level`, a Bloom filter on each of `BLOOMS` the file
 /// has, sized to its `rows` (the default, a million values, is most of a megabyte a filter), no
 /// dictionary for the columns of a value a row (`unique`: a dictionary of them only costs).
-fn props(
+pub fn props(
     names: &[&str],
     rows: usize,
     level: i32,
@@ -2244,6 +2454,7 @@ pub fn write_rows(rows: &[Row], cols: &[Column], level: i32) -> Result<Vec<u8>> 
                         c.typed::<DoubleType>().write_batch(&v, d, None)?;
                     }
                     Kind::Map => map_leaf(c, vals, values)?,
+                    Kind::List => list_leaf(c, vals)?,
                 }
             }
         };
@@ -2290,6 +2501,38 @@ fn map_leaf(
     Ok(())
 }
 
+/// A list column's leaf: a row's elements repeat (level 1 after its first), defined to 0 for
+/// a null list, 1 an empty one, 2 an element.
+fn list_leaf(
+    c: &mut parquet::file::writer::SerializedColumnWriter<'_>,
+    vals: impl Iterator<Item = Option<Val>>,
+) -> Result<()> {
+    use parquet::data_type::{ByteArray, ByteArrayType};
+    let (mut out, mut defs, mut reps) = (Vec::<ByteArray>::new(), vec![], vec![]);
+    for v in vals {
+        let l = match v {
+            Some(Val::List(l)) => Some(l),
+            _ => None,
+        };
+        match l.as_deref() {
+            None | Some([]) => {
+                defs.push(i16::from(l.is_some()));
+                reps.push(0);
+            }
+            Some(l) => {
+                for (j, e) in l.iter().enumerate() {
+                    out.push(e.as_bytes().into());
+                    defs.push(2);
+                    reps.push(i16::from(j > 0));
+                }
+            }
+        }
+    }
+    c.typed::<ByteArrayType>()
+        .write_batch(&out, Some(&defs), Some(&reps))?;
+    Ok(())
+}
+
 /// The rows of a Parquet file this module wrote (`write_rows`), or why it is none.
 pub fn rows_of(bytes: Bytes) -> Result<Vec<Row>> {
     use parquet::file::reader::{FileReader, SerializedFileReader};
@@ -2315,6 +2558,11 @@ pub fn rows_of(bytes: Bytes) -> Result<Vec<Row>> {
                     Field::Str(s) => Some(Val::Str(s.clone())),
                     Field::Long(l) => Some(Val::Long(*l)),
                     Field::Double(d) => Some(Val::Double(*d)),
+                    Field::ListInternal(l) => Some(Val::List(
+                        (l.elements().iter())
+                            .filter_map(|e| e.to_json_value().as_str().map(str::to_string))
+                            .collect(),
+                    )),
                     Field::MapInternal(m) => Some(Val::Map(
                         (m.entries().iter())
                             .map(|(k, v)| {
@@ -2361,12 +2609,12 @@ pub async fn live_files(url: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-impl Exporter {
+impl<X: Ext> Exporter<X> {
     /// The table as its log says: from the newest checkpoint in `_delta_log/` (if any), then
     /// each commit after it in order (`Table::apply`). `_last_checkpoint`, for other readers,
     /// is not read: a writer of an older version may have put it last, or its checkpoint may be
     /// gone (review of an earlier change).
-    async fn read_log_table(&self, prefix: &Path) -> Result<Table> {
+    pub async fn read_log_table(&self, prefix: &Path) -> Result<Table> {
         let dir = prefix.clone().join("_delta_log");
         let listed = self.list_objects(&dir).await?;
         let mut versions: Vec<(u64, Path)> = (listed.iter())
@@ -3407,7 +3655,7 @@ mod model_export {
                 .map(|(p, f)| (p.clone(), f.clone()))
                 .collect();
             let dir = picked[0].0.rsplit_once('/').unwrap().0.to_string();
-            x.merge(&node, st, false, &dir, picked, crate::store::now_ms())
+            x.merge(&node, st, &dir, picked, crate::store::now_ms())
                 .await
                 .unwrap();
         }
@@ -4686,11 +4934,9 @@ mod model_export {
         // (first overtaken by a delete: dropped before its commit, the table as it was)
         x.faults.lock().overtaken = 1;
         let now = crate::store::now_ms();
-        x.merge(&na, st, false, &dir, picked.clone(), now)
-            .await
-            .unwrap();
+        x.merge(&na, st, &dir, picked.clone(), now).await.unwrap();
         assert_eq!(st.table.as_ref().unwrap().files.len(), 2, "no commit");
-        x.merge(&na, st, false, &dir, picked, crate::store::now_ms())
+        x.merge(&na, st, &dir, picked, crate::store::now_ms())
             .await
             .unwrap();
         drop(states);
@@ -4747,6 +4993,270 @@ mod model_export {
         fn the_export_takes_the_reference_s_steps(steps in prop::collection::vec(step(), 1..14)) {
             tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(run(steps));
         }
+    }
+}
+
+/// A build's kind (`Ext`) as the exporter calls it: a test's kind `fake` (a named source and
+/// a list column, its rows split, sorted, its events decoded where they say so, and each of
+/// its steps counted), against what Core alone does (`NoExt`).
+#[cfg(test)]
+mod props_ext {
+    use super::*;
+    use crate::node::{NodeConfig, StreamConfig};
+
+    #[derive(Default)]
+    struct Fake;
+
+    /// The steps the exporter took of the kind, by name.
+    #[derive(Default)]
+    struct Steps(BTreeMap<&'static str, usize>);
+
+    impl Steps {
+        fn add(&mut self, s: &'static str) {
+            *self.0.entry(s).or_default() += 1;
+        }
+    }
+
+    impl Ext for Fake {
+        type Scope = Steps;
+        fn preset(cfg: &mut ExportConfig, kind: &str) -> Result<()> {
+            ensure!(kind == "fake", "no {kind}");
+            cfg.columns = vec![
+                Column {
+                    name: "n".into(),
+                    from: Source::Named("n".into()),
+                    kind: Kind::Long,
+                },
+                Column {
+                    name: "l".into(),
+                    from: Source::Named("l".into()),
+                    kind: Kind::List,
+                },
+            ];
+            Ok(())
+        }
+        fn fits(_: &ExportConfig, table: &Table) -> Result<()> {
+            ensure!(table.schema.as_deref().is_some_and(|s| s.contains("array")));
+            Ok(())
+        }
+        fn take(name: &str, doc: &serde_json::Value) -> Option<serde_json::Value> {
+            doc.get(name).cloned()
+        }
+        fn list(v: &serde_json::Value) -> Vec<String> {
+            (v.as_array().into_iter().flatten()).map(text).collect()
+        }
+        fn split(_: &ExportConfig, r: &mut Row, _: Option<&serde_json::Value>) {
+            r.payload = b"split".to_vec();
+        }
+        fn sort(_: &ExportConfig, rows: &mut [Row]) {
+            rows.sort_by_key(|r| std::cmp::Reverse(r.seq));
+        }
+        fn table(_: &ExportConfig, base: Path) -> Path {
+            base.join("t")
+        }
+        fn decode(
+            side: &mut Steps,
+            b: &Batch,
+            at: u64,
+            _: &StreamConfig,
+        ) -> Option<Result<Vec<crate::proto::Event>, u64>> {
+            let mut events: Vec<_> = b.events().filter(|e| e.seq >= at).collect();
+            // (a reader that starts inside a run goes back to its start, two before)
+            if events.iter().any(|e| e.payload.starts_with(b"back:")) {
+                return Some(Err(at.saturating_sub(2)));
+            }
+            if !events.iter().any(|e| e.payload.starts_with(b"enc:")) {
+                return None;
+            }
+            side.add("decode");
+            for e in &mut events {
+                e.payload = e.payload.slice(4..);
+            }
+            Some(Ok(events))
+        }
+        fn resume(_: &Steps, _: &LogId) -> Option<u64> {
+            None
+        }
+        async fn open(_: &Exporter<Self>, st: &mut State<Self>) -> Result<()> {
+            st.side.add("open");
+            Ok(())
+        }
+        async fn commit<A: crate::addon::Addon>(
+            _: &Exporter<Self>,
+            _: &LocalNode<A>,
+            st: &mut State<Self>,
+            parts: &[(Part, Vec<Row>)],
+            _: &[String],
+            _: u64,
+        ) -> Result<()> {
+            st.side.add("commit");
+            ensure!(!parts.is_empty());
+            Ok(())
+        }
+        async fn put(_: &Exporter<Self>, st: &mut State<Self>) -> Result<()> {
+            st.side.add("put");
+            Ok(())
+        }
+        fn due<A: crate::addon::Addon>(
+            _: &Exporter<Self>,
+            _: &LocalNode<A>,
+            _: &State<Self>,
+            _: u64,
+        ) -> bool {
+            false
+        }
+        async fn tidy<A: crate::addon::Addon>(
+            _: &Exporter<Self>,
+            _: &LocalNode<A>,
+            st: &mut State<Self>,
+            _: u64,
+        ) -> Result<()> {
+            st.side.add("tidy");
+            Ok(())
+        }
+    }
+
+    fn url(d: &std::path::Path) -> String {
+        format!("file://{}", d.display())
+    }
+
+    /// Why: a kind is a build's, by its name: Core refuses one by name ("not in this build"),
+    /// as it refuses a class a build adds, and decodes none of its sources or columns from a
+    /// config; what it does alone of a build's hooks is nothing.
+    #[tokio::test]
+    async fn a_named_kind_is_refused_by_core_and_its_hooks_are_nothing() {
+        let x = serde_json::json!({ "url": "memory:///", "kind": "fake" });
+        let cfg: ExportConfig = serde_json::from_value(x).unwrap();
+        assert_eq!(cfg.kind, ExportKind::Named("fake".into()));
+        let e = Exporter::open(&cfg).err().unwrap().to_string();
+        assert!(
+            e.contains("\"fake\"") && e.contains(crate::addon::NOT_IN_BUILD),
+            "{e}"
+        );
+        let env: ExportConfig =
+            serde_json::from_value(serde_json::json!({ "url": "memory:///" })).unwrap();
+        assert_eq!(env.kind, ExportKind::Envelope);
+        let doc = serde_json::json!({ "a": [1] });
+        assert_eq!(Source::Named("a".into()).take(b"", Some(&doc)), None);
+        assert_eq!(Kind::List.of(&doc["a"]), None);
+        assert!(NoExt::fits(&env, &Table::default()).is_ok());
+        assert_eq!((NoExt::take("a", &doc), NoExt::list(&doc)), (None, vec![]));
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let mut r = row(&log, 0, 0, 0, vec![], b"p".to_vec());
+        NoExt::split(&env, &mut r, Some(&doc));
+        NoExt::sort(&env, std::slice::from_mut(&mut r));
+        assert_eq!(r.payload, b"p");
+        assert_eq!(NoExt::table(&env, Path::from("b")), Path::from("b"));
+        let d = tempfile::tempdir().unwrap();
+        let mut c = NodeConfig::single(0, "a", d.path().into(), "tok".into());
+        c.export = Some(env.clone());
+        let node = LocalNode::open(c).await.unwrap();
+        let x = Exporter::open(&env).unwrap();
+        let mut st = State::default();
+        NoExt::open(&x, &mut st).await.unwrap();
+        NoExt::commit(&x, &node, &mut st, &[], &[], 0)
+            .await
+            .unwrap();
+        NoExt::put(&x, &mut st).await.unwrap();
+        assert!(!NoExt::due(&x, &node, &st, 0));
+        NoExt::tidy(&x, &node, &mut st, 0).await.unwrap();
+        assert_eq!(x.cfg(), &env);
+        assert_eq!(x.prefix(), &Path::from(""));
+    }
+
+    /// Why: a build's decoder that starts inside what it encoded sends the reader back to
+    /// where it can start (`Ext::decode`'s `Err`), holding nothing of the batch; and an event
+    /// with none of a column's fields holds that column null, not a row short of it.
+    #[tokio::test]
+    async fn a_kind_s_decoder_sends_its_reader_back_and_a_missing_field_is_null() {
+        let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let c = NodeConfig::single(0, "a", data.path().into(), "tok".into());
+        let node = LocalNode::open(c).await.unwrap();
+        let x = serde_json::json!({ "url": url(table.path()), "kind": "fake" });
+        let x = Exporter::<Fake>::open_as(&serde_json::from_value(x).unwrap()).unwrap();
+        let mut st = State::default();
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let b = |p: &[u8]| Batch::parse(Batch::encode(&log, 4, &[(1, p)]).unwrap()).unwrap();
+        let back = x.rows_of(&node, &b(b"back:"), 4, 0, 0, 0, &mut st);
+        assert_eq!(back.unwrap(), Some(2));
+        assert!(st.rows.is_empty());
+        let none = x.rows_of(&node, &b(b"enc:{}"), 4, 0, 0, 0, &mut st);
+        assert_eq!(none.unwrap(), None);
+        let rows: Vec<_> = st.rows.values().flatten().collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cols, [None, None]);
+    }
+
+    /// Why: a build's kind takes part in each step of a pass where its hooks say (its table
+    /// where it puts it, its sources and list columns, its rows split and sorted, its steps
+    /// before the table is read, around a commit and at the end), and its encoded events are
+    /// decoded on any export: the table holds what it says, in Core's format.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_build_s_kind_takes_part_in_each_step_of_a_pass() {
+        let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut c = NodeConfig::single(0, "a", data.path().into(), "tok".into());
+        let core = serde_json::json!({ "url": url(&data.path().join("core")) });
+        c.export = Some(serde_json::from_value(core).unwrap());
+        let class = StreamConfig {
+            export: true,
+            ..Default::default()
+        };
+        c.streams.insert("s".into(), class);
+        let node = LocalNode::open(c).await.unwrap();
+        let x = serde_json::json!({ "url": url(table.path()), "kind": "fake", "max_delay_ms": 0, "compact_files": 2, "compact_grace_ms": 0 });
+        let x = Exporter::<Fake>::open_as(&serde_json::from_value(x).unwrap()).unwrap();
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        for seq in 0..2u64 {
+            let p = format!("enc:{{\"n\":{seq},\"l\":[\"a\",{seq}]}}");
+            let b = Batch::encode(&log, seq, &[(1_796_428_800_000_000, p.as_bytes())]).unwrap();
+            assert!(node.append(1, b).await.is_success());
+            x.dirty.note(&log);
+            x.pass(&node, crate::store::now_ms()).await.unwrap();
+        }
+        let steps = x.state.lock().await["_"].side.0.clone();
+        let want = [
+            ("commit", 2),
+            ("decode", 2),
+            ("open", 1),
+            ("put", 2),
+            ("tidy", 2),
+        ];
+        assert_eq!(steps, BTreeMap::from(want));
+        // (a pass with no rows and none of the kind's removes due commits nothing)
+        let commits = x.stats.commits.load(Relaxed);
+        x.pass(&node, crate::store::now_ms()).await.unwrap();
+        assert_eq!(x.stats.commits.load(Relaxed), commits);
+        // (merged into one file at the second pass, its rows sorted by the kind's order)
+        let got = scan(&url(&table.path().join("t"))).await.unwrap();
+        let rows: Vec<_> = got.into_iter().map(|r| r.1).collect();
+        assert_eq!(rows.iter().map(|r| r.seq).collect::<Vec<_>>(), [1, 0]);
+        assert_eq!(rows[1].payload, b"split");
+        let l = |seq: &str| Some(Val::List(vec!["a".into(), seq.into()]));
+        assert_eq!(rows[1].cols, [Some(Val::Long(0)), l("0")]);
+        assert_eq!(rows[0].cols, [Some(Val::Long(1)), l("1")]);
+        // (a table the kind did not make, refused by it before Core's own check)
+        let other = serde_json::json!({ "url": url(&data.path().join("core")) });
+        let o: ExportConfig = serde_json::from_value(other).unwrap();
+        let t = Exporter::open(&o).unwrap();
+        let made = t
+            .replay(t.prefix(), o.schema_string(), o.layout())
+            .await
+            .unwrap();
+        assert!(Fake::fits(x.cfg(), &made).is_err());
+        // (a kind's table is read far more than written: its files at zstd's 9, Core's at 1)
+        assert_eq!((x.level(), t.level()), (9, 1));
     }
 }
 

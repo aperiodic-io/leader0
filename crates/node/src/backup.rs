@@ -12,6 +12,7 @@
 //! file, and a restore of another is refused) and `digest` (the name is the whole file's
 //! digest, `Verified::digest`: two files of one length are two names).
 
+use crate::addon::Addon;
 use crate::archive::{
     Entry, MAX_CHUNK, PACK_HEAD, decode_chunk, encode_chunk, pack_head, pack_index,
 };
@@ -77,7 +78,7 @@ pub fn note(cfg: &crate::node::NodeConfig) -> Option<&'static str> {
 
 /// The node's every writer log, but a deleted one, to the file `to`, made durably: written
 /// beside it, fsynced, renamed, then the directory fsynced.
-pub async fn backup(node: &LocalNode, to: &Path) -> Result<Done> {
+pub async fn backup<A: Addon>(node: &LocalNode<A>, to: &Path) -> Result<Done> {
     let streams = node.store.frontiers(None);
     ensure!(
         streams.into_iter().any(|f| !f.log.stream.starts_with('_')),
@@ -96,7 +97,12 @@ pub async fn backup(node: &LocalNode, to: &Path) -> Result<Done> {
 }
 
 /// `backup`'s work: the chunks to `body_path`, then its head and they to `part`, renamed `to`.
-async fn write(node: &LocalNode, to: &Path, body_path: &Path, part: &Path) -> Result<Done> {
+async fn write<A: Addon>(
+    node: &LocalNode<A>,
+    to: &Path,
+    body_path: &Path,
+    part: &Path,
+) -> Result<Done> {
     let mut body = std::io::BufWriter::new(File::create(body_path)?);
     let (mut index, mut done) = (vec![], Done::default());
     let mut put = |log: &LogId, from, to, begin, run: &[(bytes::Bytes, u64)]| -> Result<()> {
@@ -255,8 +261,8 @@ fn read_chunk(f: &mut File, log: &LogId, e: &Entry) -> Result<Vec<Batch>> {
 /// The node is opened by `LocalNode::open_restoring`. `said` hears of each chunk taken (its
 /// number from 1, and of how many); an error from it stops the restore there, as the process
 /// killed (the tests').
-pub async fn restore(
-    node: &LocalNode,
+pub async fn restore<A: Addon>(
+    node: &LocalNode<A>,
     from: Verified,
     mut said: impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<Done> {

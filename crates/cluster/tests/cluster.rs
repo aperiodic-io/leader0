@@ -3593,6 +3593,54 @@ mod props_placement {
         assert_eq!(nodes[its[1]].as_ref().unwrap().local.store.floor(stream), 2);
     }
 
+    /// Why: a delete whose answer was lost is of unknown outcome (above), and a caller must be
+    /// able to tell whether it took effect: the stream's floor, as its nodes have it. The
+    /// SDK asks it of another node when its delete's node does not answer, and a floor risen
+    /// since before the delete was sent is the delete's answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_sdk_tells_a_delete_whose_answer_was_lost_took_effect_by_the_stream_s_floor() {
+        // (the node the SDK asks first: `Client::preferred`)
+        let preferred = |s: &str| (xxhash_rust::xxh3::xxh3_64(s.as_bytes()) % 5) as usize;
+        let c = cluster(5, &DOMAINS);
+        let stream = "session-0";
+        let mut nodes = vec![];
+        for i in 0..5 {
+            nodes.push(start(&c, i).await);
+        }
+        let mc = client(&c).await;
+        let mut w = Writer::new(mc.clone(), stream, "w", 1, 0, 3);
+        w.append(&[(0, b"x")]).await.unwrap();
+        let first = preferred(stream);
+        let (addr, deaf, _) = proxy(c.cfgs[first].listen_tcp.unwrap(), true).await;
+        let mut addrs: Vec<String> = c.addrs.iter().map(|a| a.to_string()).collect();
+        addrs[first] = addr;
+        let sdk = leader0_client::Client::connect_with_timeout(
+            &addrs,
+            "secret-token",
+            Duration::from_millis(1500),
+        )
+        .unwrap();
+        assert_eq!(sdk.deleted_below(stream).await.unwrap(), 0, "never deleted");
+        deaf.store(true, Ordering::Relaxed);
+        // the node takes the delete and its answer is lost: the floor says it took effect
+        assert_eq!(sdk.delete(stream).await.unwrap(), 2);
+        assert_eq!(nodes[first].local.store.floor(stream), 2);
+        // a stream it does not reach: the outcome stays unknown, and says what to ask
+        deaf.store(false, Ordering::Relaxed);
+        let other = (0..)
+            .map(|i| format!("other-{i}"))
+            .find(|s| preferred(s) == first)
+            .unwrap();
+        sdk.deleted_below(&other).await.unwrap(); // (its connection, through the proxy)
+        deaf.store(true, Ordering::Relaxed);
+        let e = sdk.delete(&other).await.unwrap_err();
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("outcome unknown") && e.contains("deleted_below"),
+            "{e}"
+        );
+    }
+
     /// Why: a client that asks a stream's nodes itself pays no hop, and can tell two nodes'
     /// answers from one node's passed on twice. It can only if every node names the same
     /// nodes, in the order requests try them, each with an address to reach it at; a tenant's

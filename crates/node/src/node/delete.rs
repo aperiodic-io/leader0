@@ -1,8 +1,9 @@
 //! Deleting streams, and the deletes a node follows.
 
 use super::*;
+use crate::addon::Addon;
 
-impl LocalNode {
+impl<A: Addon> LocalNode<A> {
     /// Deletes the stream: every writer log of it with an epoch below the one returned, on
     /// every node, for good (the Delete model in crates/models/src/mesh_a.rs). The delete is a record of the floors'
     /// stream, durable on a majority, and on every node this one reaches, before this returns;

@@ -1,8 +1,9 @@
 //! Live feeds (`push_loop`).
 
 use super::*;
+use crate::addon::Addon;
 
-impl LocalNode {
+impl<A: Addon> LocalNode<A> {
     /// Whether a live feed goes on (the KeyLease model in crates/models/src/control.rs, Push): a feed opened with a
     /// tenant's key is a request for as long as its connection lives, so the key is asked for
     /// again before the feed reads what it will push, and a key that is refused (revoked,
@@ -28,7 +29,7 @@ impl LocalNode {
     }
 }
 
-impl LocalNode {
+impl<A: Addon> LocalNode<A> {
     /// A live feed of one stream from a reader's position (`Kind::Subscribe`): carried for a
     /// stream another node holds (`Ext::relay_feed`), else `cursor_feed`. A request without a
     /// stream and a cursor is refused (`Subscribe::decode`): there is no feed of the node's log.

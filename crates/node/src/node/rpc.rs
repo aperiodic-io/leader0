@@ -1,8 +1,9 @@
 //! Requests: authentication, the access rules, and serving a frame (writes and control requests).
 
 use super::*;
+use crate::addon::Addon;
 
-impl LocalNode {
+impl<A: Addon> LocalNode<A> {
     /// A live feed's batches in log order: `b` if it is due, and the batches it releases, by id
     /// (held ones, and ones durable before the feed began that follow it); nothing while its
     /// predecessor is missing. A batch below where the feed joined its log was never due.
@@ -120,14 +121,14 @@ impl LocalNode {
     }
 }
 
-impl LocalNode {
+impl<A: Addon> LocalNode<A> {
     /// What this node's peers present, and it to them.
     pub fn peer_token(&self) -> &str {
         self.cfg.peer_token.as_deref().unwrap_or(&self.cfg.token)
     }
 }
 
-impl LocalNode {
+impl<A: Addon> LocalNode<A> {
     /// Whether the connection may do what the request needs. The unscoped token and peers may
     /// do anything a client can ask (replication has its own check); a scoped token only reads
     /// or writes, as it is allowed, streams under its prefixes that are not the node's own.
@@ -365,6 +366,10 @@ impl LocalNode {
                     return reject(crc);
                 }
                 // (after the token's check: it looks at the stream, which loads an idle one)
+                if let Some(why) = self.class_refuses(&batch, crate::store::now_ms()) {
+                    tracing::debug!("append refused: {why}");
+                    return reject(batch_ident(&batch));
+                }
                 let len = batch.len() as u64;
                 // the token's rate: the append waits its turn, or is refused before any side
                 // effect with the answer a client retries (`Unknown`, no copy)
@@ -639,6 +644,19 @@ impl LocalNode {
             }
             return Ok(Frame::new(Kind::Batches, id, out.freeze()));
         }
+        if let Control::ReadEvent { log, seq } = &c {
+            anyhow::ensure!(
+                *seq < self.owner_end(log),
+                "{log:?} seq {seq} is not read here yet: its owner has not said it is acknowledged"
+            );
+            return Ok(match A::read_event(self, log, *seq).await? {
+                Ok(event) => Frame::new(Kind::Batches, id, event.into()),
+                Err(gone) => {
+                    let none = serde_json::to_vec(&ControlResp::Event { gone })?;
+                    Frame::new(Kind::ControlResp, id, none.into())
+                }
+            });
+        }
         if let Control::ReadCursor {
             stream,
             cursor,
@@ -826,6 +844,7 @@ impl LocalNode {
             Control::Fetch { .. } | Control::ReadCursor { .. } | Control::FetchLog { .. } => {
                 unreachable!()
             }
+            Control::ReadEvent { .. } => unreachable!(),
             Control::Ends { stream } => {
                 let (ends, newest) = self.store.ends(&stream)?;
                 ControlResp::Ends {

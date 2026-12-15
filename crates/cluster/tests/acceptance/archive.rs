@@ -5,12 +5,12 @@
 use super::*;
 use std::collections::BTreeMap;
 
-pub(crate) fn store(w: &Mesh) -> PathBuf {
+pub fn store(w: &Mesh) -> PathBuf {
     w.root().join("archive")
 }
 
 /// Every node's config, edited as an operator would and the nodes restarted on it.
-pub(crate) async fn reconfigure(w: &Mesh, edit: impl Fn(&mut serde_json::Value)) {
+pub async fn reconfigure(w: &Mesh, edit: impl Fn(&mut serde_json::Value)) {
     for i in 0..w.n {
         w.kill(i);
         let p = w.root().join(format!("node-{i}.json"));
@@ -20,7 +20,7 @@ pub(crate) async fn reconfigure(w: &Mesh, edit: impl Fn(&mut serde_json::Value))
     }
 }
 
-pub(crate) async fn start_all(w: &Mesh) {
+pub async fn start_all(w: &Mesh) {
     for i in 0..w.n {
         w.start(i);
     }
@@ -33,7 +33,7 @@ pub(crate) async fn start_all(w: &Mesh) {
     regex = r#"^a (\d+)-node cluster with (\d+) MiB segments(?: and (\d+) MiB retention)?(, where the nodes keep the control plane)?, archived every second to (a directory|the S3 stand-in)(?: and to the destinations "(\w+)" and "(\w+)")?$"#
 )]
 #[allow(clippy::too_many_arguments)]
-async fn archived_cluster(
+pub async fn archived_cluster(
     w: &mut Mesh,
     n: usize,
     seg_mb: u64,
@@ -44,7 +44,7 @@ async fn archived_cluster(
     two: String,
 ) {
     let none = String::new;
-    crate::cluster(
+    super::cluster(
         w,
         n,
         seg_mb,
@@ -71,7 +71,7 @@ async fn archived_cluster(
         "compact_grace_ms": 1000,
     });
     if to == "the S3 stand-in" {
-        archive = crate::tiered::s3_store(w, &store(w), archive).await;
+        archive = super::tiered::s3_store(w, &store(w), archive).await;
     }
     for name in [one, two].iter().filter(|n| !n.is_empty()) {
         std::fs::create_dir_all(dest(w, name)).unwrap();
@@ -83,7 +83,7 @@ async fn archived_cluster(
 
 /// The archive's objects of a writer log's own (an archive before packs wrote them), and its
 /// packs, by a walk of its directory.
-fn objects(w: &Mesh) -> (usize, usize) {
+pub fn objects(w: &Mesh) -> (usize, usize) {
     fn walk(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             match e.path().is_dir() {
@@ -104,7 +104,7 @@ fn objects(w: &Mesh) -> (usize, usize) {
 #[then(
     regex = r"^the archive holds the writers' chunks in packs, fewer than the writers, and no object of a writer log's own$"
 )]
-async fn all_packed(w: &mut Mesh) {
+pub async fn all_packed(w: &mut Mesh) {
     let (own, packs) = objects(w);
     assert_eq!(own, 0, "objects of a writer log's own");
     assert!(
@@ -117,7 +117,7 @@ async fn all_packed(w: &mut Mesh) {
 #[then(
     regex = r"^within (\d+) seconds every node's metrics say no delete is left to follow in the archive$"
 )]
-async fn deletes_followed(w: &mut Mesh, secs: u64) {
+pub async fn deletes_followed(w: &mut Mesh, secs: u64) {
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
         let mut left = vec![];
@@ -136,7 +136,7 @@ async fn deletes_followed(w: &mut Mesh, secs: u64) {
 }
 
 /// A named destination's directory.
-fn dest(w: &Mesh, name: &str) -> PathBuf {
+pub fn dest(w: &Mesh, name: &str) -> PathBuf {
     match name {
         "default" => store(w),
         name => w.root().join(format!("archive-{name}")),
@@ -144,7 +144,7 @@ fn dest(w: &Mesh, name: &str) -> PathBuf {
 }
 
 #[when(regex = r#"^(?:the archive's store|destination "(\w+)") is unreachable$"#)]
-async fn store_away(w: &mut Mesh, name: String) {
+pub async fn store_away(w: &mut Mesh, name: String) {
     // a file where the store's directory was: every call fails (as root too)
     let dir = dest(w, if name.is_empty() { "default" } else { &name });
     std::fs::rename(&dir, dir.with_extension("away")).unwrap();
@@ -152,14 +152,14 @@ async fn store_away(w: &mut Mesh, name: String) {
 }
 
 #[when(regex = r#"^(?:the archive's store|destination "(\w+)") is back$"#)]
-async fn store_back(w: &mut Mesh, name: String) {
+pub async fn store_back(w: &mut Mesh, name: String) {
     let dir = dest(w, if name.is_empty() { "default" } else { &name });
     std::fs::remove_file(&dir).unwrap();
     std::fs::rename(dir.with_extension("away"), &dir).unwrap();
 }
 
 /// A series of node `i`, by destination: `name{destination="..."} value`.
-pub(crate) async fn series(w: &Mesh, i: usize, name: &str) -> BTreeMap<String, f64> {
+pub async fn series(w: &Mesh, i: usize, name: &str) -> BTreeMap<String, f64> {
     let m = scrape(w, i).await;
     let of = |l: &&str| l.split(['{', ' ']).next() == Some(name);
     let sample = |l: &str| {
@@ -172,12 +172,12 @@ pub(crate) async fn series(w: &Mesh, i: usize, name: &str) -> BTreeMap<String, f
 }
 
 /// The largest of a series of node `i` over its destinations.
-pub(crate) async fn gauge(w: &Mesh, i: usize, name: &str) -> f64 {
+pub async fn gauge(w: &Mesh, i: usize, name: &str) -> f64 {
     series(w, i, name).await.into_values().fold(0.0, f64::max)
 }
 
 /// The nodes that are up.
-pub(crate) fn up(w: &Mesh) -> Vec<usize> {
+pub fn up(w: &Mesh) -> Vec<usize> {
     let procs = w.procs.lock().unwrap();
     (0..w.n).filter(|i| procs[*i].is_some()).collect()
 }
@@ -185,7 +185,7 @@ pub(crate) fn up(w: &Mesh) -> Vec<usize> {
 #[then(
     regex = r#"^within (\d+) seconds every node's metrics say (?:the archive|destination "(\w+)") holds all it is to archive$"#
 )]
-async fn caught_up(w: &mut Mesh, secs: u64, name: String) {
+pub async fn caught_up(w: &mut Mesh, secs: u64, name: String) {
     // (a node archives the streams it is the first of the list for: none is behind with
     // its own, and between them they have put chunks. A batch acknowledged on the others
     // and not yet on the stream's archiver is in no node's lag: it is in the others'
@@ -242,7 +242,7 @@ async fn caught_up(w: &mut Mesh, secs: u64, name: String) {
 #[then(
     regex = r#"^within (\d+) seconds every node's metrics count failed passes of (?:the archive|destination "(\w+)"), and how far it is behind$"#
 )]
-async fn behind(w: &mut Mesh, secs: u64, name: String) {
+pub async fn behind(w: &mut Mesh, secs: u64, name: String) {
     let name = if name.is_empty() {
         "default".to_string()
     } else {
@@ -266,7 +266,7 @@ async fn behind(w: &mut Mesh, secs: u64, name: String) {
 }
 
 #[then(regex = r"^the nodes' metrics count sequences the archive never held$")]
-async fn skipped(w: &mut Mesh) {
+pub async fn skipped(w: &mut Mesh) {
     let mut all = 0.0;
     for i in up(w) {
         all += gauge(w, i, "leader0_archive_skipped_total").await;
@@ -275,17 +275,17 @@ async fn skipped(w: &mut Mesh) {
 }
 
 /// A live chunk in the archive: its pack, and its range and place in it.
-pub(crate) struct Packed {
-    pub(crate) pack: PathBuf,
-    pub(crate) from: u64,
-    pub(crate) to: u64,
-    pub(crate) off: u64,
-    pub(crate) len: u64,
+pub struct Packed {
+    pub pack: PathBuf,
+    pub from: u64,
+    pub to: u64,
+    pub off: u64,
+    pub len: u64,
 }
 
 /// The live chunks of each writer log under a destination's directory (or a scope of it), in
 /// order, by the packs' indexes and marks as a restore judges them (`Stored::dead`).
-pub(crate) fn chunks_in(dir: &Path) -> BTreeMap<LogId, Vec<Packed>> {
+pub fn chunks_in(dir: &Path) -> BTreeMap<LogId, Vec<Packed>> {
     use leader0_cluster::archive::{Entry, Held, Stored, pack_index};
     let (mut packs, mut dirs) = (vec![], vec![dir.to_path_buf()]);
     while let Some(d) = dirs.pop() {
@@ -356,7 +356,7 @@ pub(crate) fn chunks_in(dir: &Path) -> BTreeMap<LogId, Vec<Packed>> {
 #[then(
     regex = r"^the archive holds every acknowledged batch once: its bytes are the batches', not one copy a node$"
 )]
-async fn once(w: &mut Mesh) {
+pub async fn once(w: &mut Mesh) {
     let ws = w.writers.last().unwrap();
     // (from a node that runs: one may have been killed)
     let batches = w
@@ -381,7 +381,7 @@ async fn once(w: &mut Mesh) {
 }
 
 /// The one node that put the archive's chunks so far, by the nodes' metrics.
-async fn archiver(w: &Mesh) -> usize {
+pub async fn archiver(w: &Mesh) -> usize {
     let mut put = vec![];
     for i in 0..w.n {
         put.push(gauge(w, i, "leader0_archive_chunks_total").await);
@@ -392,7 +392,7 @@ async fn archiver(w: &Mesh) -> usize {
 }
 
 #[when(regex = r"^the node that archives the writer's stream is killed$")]
-async fn kill_archiver(w: &mut Mesh) {
+pub async fn kill_archiver(w: &mut Mesh) {
     let archiver = archiver(w).await;
     w.kill(archiver);
     println!("      (node {archiver})");
@@ -406,7 +406,7 @@ async fn kill_archiver(w: &mut Mesh) {
 #[when(
     regex = r"^the writer appends (\d+) more batches, and the node that archives its stream is killed as it archives them$"
 )]
-async fn kill_archiver_mid_pass(w: &mut Mesh, n: u64) {
+pub async fn kill_archiver_mid_pass(w: &mut Mesh, n: u64) {
     let archiver = archiver(w).await;
     let (procs, dir, mine) = (w.procs.clone(), store(w), format!("-{archiver}-"));
     let packs = move |d: &Path| {
@@ -450,7 +450,7 @@ async fn kill_archiver_mid_pass(w: &mut Mesh, n: u64) {
 #[then(
     regex = r"^within (\d+) seconds another node has taken over, and the archive holds every acknowledged batch$"
 )]
-async fn taken_over(w: &mut Mesh, secs: u64) {
+pub async fn taken_over(w: &mut Mesh, secs: u64) {
     let (acked, began) = (w.writers.last().unwrap().acked, Instant::now());
     let top = |w: &Mesh| (chunks_in(&store(w)).values().flatten().map(|c| c.to)).max();
     while top(w).unwrap_or(0) < acked {
@@ -480,15 +480,15 @@ async fn taken_over(w: &mut Mesh, secs: u64) {
 }
 
 #[when(regex = r#"^the operator archives tenant "(\w+)" to destination "(\w+)"$"#)]
-async fn archive_to(w: &mut Mesh, tenant: String, name: String) {
-    let (ok, said) = crate::operator(w, &["tenant", "--id", &tenant, "--archive", &name]).await;
+pub async fn archive_to(w: &mut Mesh, tenant: String, name: String) {
+    let (ok, said) = super::operator(w, &["tenant", "--id", &tenant, "--archive", &name]).await;
     assert!(ok, "{said}");
 }
 
 #[then(
     regex = r#"^the operator is refused when it archives tenant "(\w+)" to destination "(\w+)", which no node's config names$"#
 )]
-async fn archive_refused(w: &mut Mesh, tenant: String, name: String) {
+pub async fn archive_refused(w: &mut Mesh, tenant: String, name: String) {
     let out = Command::new(node_bin())
         .args(["tenant", "--id", &tenant, "--archive", &name, "--cluster"])
         .arg(w.root().join("cluster.json"))
@@ -504,7 +504,7 @@ async fn archive_refused(w: &mut Mesh, tenant: String, name: String) {
 #[then(
     regex = r#"^destination "(\w+)" holds the batches of tenant "(\w+)" and of no other, once$"#
 )]
-async fn holds_only(w: &mut Mesh, name: String, tenant: String) {
+pub async fn holds_only(w: &mut Mesh, name: String, tenant: String) {
     let dir = dest(w, &name);
     let by_log = chunks_in(&dir);
     assert!(!by_log.is_empty());
@@ -522,7 +522,7 @@ async fn holds_only(w: &mut Mesh, name: String, tenant: String) {
     let files: Vec<&Packed> = by_log.values().flatten().collect();
     let stored: u64 = files.iter().map(|c| c.len).sum();
     let named: u64 = files.iter().map(|c| c.to - c.from).sum();
-    let one = crate::tenant_batch(&format!("{tenant}/session-1"), 0, 500).len() as u64;
+    let one = super::tenant_batch(&format!("{tenant}/session-1"), 0, 500).len() as u64;
     println!(
         "      ({named} batches of {} bytes; {} chunks of {stored} bytes, {:.3} of one copy)",
         named * one,
@@ -540,7 +540,7 @@ async fn holds_only(w: &mut Mesh, name: String, tenant: String) {
 }
 
 /// The operator's `restore` of the node of `config` from the archive its config names.
-fn restore(config: &Path, more: &[&str]) -> Command {
+pub fn restore(config: &Path, more: &[&str]) -> Command {
     let mut cmd = Command::new(node_bin());
     cmd.arg("restore").arg("--config").arg(config).args(more);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -548,7 +548,7 @@ fn restore(config: &Path, more: &[&str]) -> Command {
 }
 
 /// The config of an empty node of its own, by node 0's (its archive too).
-fn empty_node(w: &Mesh) -> PathBuf {
+pub fn empty_node(w: &Mesh) -> PathBuf {
     let p = w.root().join("node-0.json");
     let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
     let dir = w.root().join("empty");
@@ -561,7 +561,7 @@ fn empty_node(w: &Mesh) -> PathBuf {
 
 /// Every node killed, its disk lost, and restored from the archive (every node at once, as on
 /// machines of their own), then started.
-async fn restore_nodes(w: &mut Mesh, more: &[&str]) {
+pub async fn restore_nodes(w: &mut Mesh, more: &[&str]) {
     for i in 0..w.n {
         w.kill(i);
         let _ = std::fs::remove_dir_all(w.root().join(format!("n{i}")));
@@ -587,12 +587,12 @@ async fn restore_nodes(w: &mut Mesh, more: &[&str]) {
 #[when(
     regex = r"^the cluster is lost, and its streams are restored into an empty one from the archive$"
 )]
-async fn restore_streams(w: &mut Mesh) {
+pub async fn restore_streams(w: &mut Mesh) {
     restore_nodes(w, &[]).await;
 }
 
 #[then(regex = r"^the nodes' metrics count (\d+) cop(?:y|ies) of a dedup id the archive skipped$")]
-async fn archive_skipped(w: &mut Mesh, n: u64) {
+pub async fn archive_skipped(w: &mut Mesh, n: u64) {
     let mut skipped = 0.0;
     for i in up(w) {
         let s = series(w, i, "leader0_archive_late_copies_total").await;
@@ -603,7 +603,7 @@ async fn archive_skipped(w: &mut Mesh, n: u64) {
 
 /// Every node's disk is empty and no node runs; then the operator's restore on each, at
 /// once, the nodes started, and the tenants given back.
-async fn restore_cluster(
+pub async fn restore_cluster(
     w: &mut Mesh,
     tenant: Option<&str>,
     early: bool,
@@ -614,14 +614,14 @@ async fn restore_cluster(
     restore_nodes(w, &more).await;
     if early {
         // (the operator has given the new cluster a tenant of its own meanwhile)
-        let (ok, said) = crate::operator(w, &["tenant", "--id", "early"]).await;
+        let (ok, said) = super::operator(w, &["tenant", "--id", "early"]).await;
         assert!(ok, "{said}");
     }
     let config = w.root().join("node-0.json");
     let mut args = vec!["restore-tenants", "--config", config.to_str().unwrap()];
     args.extend(more);
     args.extend(from.iter().flat_map(|f| ["--from", *f]));
-    let (ok, said) = crate::operator(w, &args).await;
+    let (ok, said) = super::operator(w, &args).await;
     // A run whose answer was lost after its commit is sent again (by `operator`, or by the
     // command itself to the next node), and the second time is refused what the first did:
     // the tenant exists, or was deleted. That is a restore done, which is what the nodes
@@ -642,12 +642,12 @@ async fn restore_cluster(
 
 /// The tenants as node `i` lists them (asked again while the call times out: that says
 /// nothing of them).
-async fn tenants_of(w: &Mesh, i: usize) -> Vec<(String, usize)> {
+pub async fn tenants_of(w: &Mesh, i: usize) -> Vec<(String, usize)> {
     let q = leader0_cluster::proto::Control::Tenants;
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         match w.client().control(i, &q).await {
-            Err(e) if crate::timed_out(&e) && Instant::now() < deadline => {}
+            Err(e) if super::timed_out(&e) && Instant::now() < deadline => {}
             Ok(leader0_cluster::proto::ControlResp::Tenants { tenants }) => return tenants,
             other => panic!("node {i}: {other:?}"),
         }
@@ -655,7 +655,7 @@ async fn tenants_of(w: &Mesh, i: usize) -> Vec<(String, usize)> {
 }
 
 /// How many batches node `i` holds, asked again while it does not answer.
-async fn batches_of(w: &Mesh, i: usize) -> u64 {
+pub async fn batches_of(w: &Mesh, i: usize) -> u64 {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(s) = w.status(i).await {
@@ -668,7 +668,7 @@ async fn batches_of(w: &Mesh, i: usize) -> u64 {
 
 /// A client's append of `bytes` through node `i`, sent again while its outcome is not
 /// known (a timeout, or `Unknown`: a loaded runner), until a node says what it did.
-async fn append_known(
+pub async fn append_known(
     w: &Mesh,
     i: usize,
     bytes: &Bytes,
@@ -678,7 +678,7 @@ async fn append_known(
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         match w.client().append(i, bytes, copies).await {
-            Err(e) if crate::timed_out(&e) && Instant::now() < deadline => {}
+            Err(e) if super::timed_out(&e) && Instant::now() < deadline => {}
             Ok(r) if r.ack.status == AckStatus::Unknown && Instant::now() < deadline => {}
             r => return r,
         }
@@ -688,7 +688,7 @@ async fn append_known(
 #[when(
     regex = r"^the cluster is lost, and an empty one of the same nodes is restored from the archive$"
 )]
-async fn lose_and_restore(w: &mut Mesh) {
+pub async fn lose_and_restore(w: &mut Mesh) {
     let said = restore_cluster(w, None, true, None).await;
     // "restored" is every node's: each has the tenants in its own copy when the command
     // returns, and no client is told to ask again (asked once, at once)
@@ -702,7 +702,7 @@ async fn lose_and_restore(w: &mut Mesh) {
 #[when(
     regex = r#"^the cluster is lost(?: again)?, and (?:tenant "(\w+)" alone|all of it) is restored into an empty one(, its tenants from the copy)?(?:, where the nodes list (no tenant|tenant "(\w+)" alone))?$"#
 )]
-async fn restore_some(w: &mut Mesh, tenant: String, copy: String, list: String, alone: String) {
+pub async fn restore_some(w: &mut Mesh, tenant: String, copy: String, list: String, alone: String) {
     // (all of it: every destination the config names, and what a restore of one tenant
     // left of the others' is still there)
     let tenant = Some(tenant).filter(|t| !t.is_empty());
@@ -721,7 +721,7 @@ async fn restore_some(w: &mut Mesh, tenant: String, copy: String, list: String, 
 
 /// Waits for node `i` to list `want` (each tenant as `of` gives it) as its tenants: a node
 /// lists them once its own copy has them.
-async fn lists<T: PartialEq + std::fmt::Debug>(
+pub async fn lists<T: PartialEq + std::fmt::Debug>(
     w: &Mesh,
     i: usize,
     want: &[T],
@@ -741,14 +741,14 @@ async fn lists<T: PartialEq + std::fmt::Debug>(
 
 /// A part of the control plane's state in the archive (leader0-tenancy's `decode_control`): a
 /// sealed object (`PCAC`, version 2) of the state's snapshot, its format's byte then its JSON.
-fn control_part(b: &[u8]) -> Option<(u8, serde_json::Value)> {
+pub fn control_part(b: &[u8]) -> Option<(u8, serde_json::Value)> {
     let snapshot = leader0_node::obj::unseal(b"PCAC", 2, b).ok()?;
     let (&format, json) = snapshot.split_first()?;
     Some((format, serde_json::from_slice(json).ok()?))
 }
 
 #[then(regex = r#"^within (\d+) seconds the archive holds that tenant "(\w+)" is deleted$"#)]
-async fn archived_deleted(w: &mut Mesh, secs: u64, tenant: String) {
+pub async fn archived_deleted(w: &mut Mesh, secs: u64, tenant: String) {
     let deadline = Instant::now() + Duration::from_secs(secs);
     let path = store(w).join("_").join("control");
     loop {
@@ -770,7 +770,7 @@ async fn archived_deleted(w: &mut Mesh, secs: u64, tenant: String) {
 #[when(
     regex = r"^every node's disk is lost, and the nodes are started again on their old config for (\d+) seconds$"
 )]
-async fn started_again_empty(w: &mut Mesh, secs: u64) {
+pub async fn started_again_empty(w: &mut Mesh, secs: u64) {
     // what a supervisor does when every volume is gone: the same config, an empty disk
     for i in 0..w.n {
         w.kill(i);
@@ -786,14 +786,14 @@ async fn started_again_empty(w: &mut Mesh, secs: u64) {
 }
 
 #[then(regex = r"^the restore took less than (\d+) seconds$")]
-async fn restore_took(w: &mut Mesh, secs: u64) {
+pub async fn restore_took(w: &mut Mesh, secs: u64) {
     assert!(w.took < Duration::from_secs(secs), "{:?}", w.took);
 }
 
 #[then(
     regex = r"^a producer's retry of a batch it was acknowledged before the loss stores nothing, and other bytes under its identity are refused$"
 )]
-async fn retry_is_a_duplicate(w: &mut Mesh) {
+pub async fn retry_is_a_duplicate(w: &mut Mesh) {
     use leader0_cluster::proto::AckStatus;
     let ws = w.writers.last().unwrap();
     let held = w.fetch(0, ws, &[0, ws.acked - 1]).await;
@@ -814,7 +814,7 @@ async fn retry_is_a_duplicate(w: &mut Mesh) {
         // (refused: a node's word, not a call that went unanswered)
         let refused = match &r {
             Ok(r) => !r.ack.is_success() && r.ack.status != AckStatus::Unknown,
-            Err(e) => !crate::timed_out(e),
+            Err(e) => !super::timed_out(e),
         };
         assert!(refused, "other bytes as {:?}: {r:?}", b.id);
     }
@@ -824,13 +824,13 @@ async fn retry_is_a_duplicate(w: &mut Mesh) {
 }
 
 #[then(regex = r#"^key "(\w+)" reads (\d+) batches of stream "([\w/-]+)" from every node$"#)]
-async fn key_reads(w: &mut Mesh, key: String, n: usize, stream: String) {
+pub async fn key_reads(w: &mut Mesh, key: String, n: usize, stream: String) {
     // (a node takes a key once it has confirmed its copy of the control plane: seconds)
     let deadline = Instant::now() + Duration::from_secs(20);
-    let mc = crate::key_client(w, &key);
+    let mc = super::key_client(w, &key);
     for node in 0..w.n {
         loop {
-            let got = crate::tenant_read(&mc, node, &stream).await;
+            let got = super::tenant_read(&mc, node, &stream).await;
             if got.as_ref().is_ok_and(|g| g.len() == n) {
                 break;
             }
@@ -847,7 +847,7 @@ async fn key_reads(w: &mut Mesh, key: String, n: usize, stream: String) {
 }
 
 #[when(regex = r"^the operator keeps a copy of the archive$")]
-async fn copy_archive(w: &mut Mesh) {
+pub async fn copy_archive(w: &mut Mesh) {
     // (once it holds every tenant's part: a pass puts them a second apart)
     let parts = |dir: &Path| {
         let tenants = std::fs::read_dir(dir).into_iter().flatten().flatten();
@@ -868,7 +868,7 @@ async fn copy_archive(w: &mut Mesh) {
 /// takes them: whole objects, not one being written (`object_store`'s local store stages it at
 /// `<name>#<n>` and renames it into place) nor one removed after it was listed. `cp -r` failed
 /// on a staged object renamed before it was copied (an earlier change's CI: `cannot stat .../nodes/1#1`).
-fn copy_objects(from: &Path, to: &Path) {
+pub fn copy_objects(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap().flatten() {
         let (path, name) = (e.path(), e.file_name());
@@ -890,7 +890,7 @@ fn copy_objects(from: &Path, to: &Path) {
 #[when(
     regex = r#"^the part of tenant "(\w+)" in the archive is replaced by one that also holds tenant "(\w+)" with a key$"#
 )]
-async fn forge_part(w: &mut Mesh, tenant: String, other: String) {
+pub async fn forge_part(w: &mut Mesh, tenant: String, other: String) {
     let path = store(w).join(&tenant).join("tenant");
     let deadline = Instant::now() + Duration::from_secs(20);
     while !path.exists() {
@@ -914,7 +914,7 @@ async fn forge_part(w: &mut Mesh, tenant: String, other: String) {
 }
 
 #[then(regex = r#"^a restore of the tenants is refused, naming the part of tenant "(\w+)"$"#)]
-async fn restore_tenants_refused(w: &mut Mesh, tenant: String) {
+pub async fn restore_tenants_refused(w: &mut Mesh, tenant: String) {
     let config = w.root().join("node-0.json");
     let out = Command::new(node_bin())
         .args(["restore-tenants", "--config", config.to_str().unwrap()])
@@ -928,7 +928,7 @@ async fn restore_tenants_refused(w: &mut Mesh, tenant: String) {
 }
 
 #[when(regex = r"^a chunk in the archive is (damaged|missing)$")]
-async fn damage(w: &mut Mesh, how: String) {
+pub async fn damage(w: &mut Mesh, how: String) {
     // (the nodes stopped: none puts it again)
     for i in 0..w.n {
         w.kill(i);
@@ -957,7 +957,7 @@ async fn damage(w: &mut Mesh, how: String) {
 #[then(
     regex = r"^a restore of an empty node fails and names the sequences it cannot read, and restores the rest only when told to go on$"
 )]
-async fn restore_refuses(w: &mut Mesh) {
+pub async fn restore_refuses(w: &mut Mesh) {
     let config = empty_node(w);
     let out = restore(&config, &[]).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
@@ -979,12 +979,12 @@ async fn restore_refuses(w: &mut Mesh) {
 #[given(
     regex = r#"^the nodes keep (stream|sessions under) "([\w/*-]+)" (\d+) seconds and tier (?:it|them)$"#
 )]
-async fn nodes_tier(w: &mut Mesh, what: String, stream: String, secs: u64) {
+pub async fn nodes_tier(w: &mut Mesh, what: String, stream: String, secs: u64) {
     // as an operator writes it (and retention every second, not ten)
     reconfigure(w, |v| {
         v["retention_interval_ms"] = 1000.into();
         v["streams"][&stream] = serde_json::json!({ "retention_ms": secs * 1000, "tier": true });
-        let _ = &what;
+        w.class_hook(&stream, &what, &mut v["streams"][&stream]);
     })
     .await;
     start_all(w).await;
@@ -993,7 +993,7 @@ async fn nodes_tier(w: &mut Mesh, what: String, stream: String, secs: u64) {
 #[then(
     regex = r#"^within (\d+) seconds no node that is up holds any of the first (\d+) batches of stream "([\w/-]+)" on its disk$"#
 )]
-async fn none_on_disk(w: &mut Mesh, secs: u64, n: u64, stream: String) {
+pub async fn none_on_disk(w: &mut Mesh, secs: u64, n: u64, stream: String) {
     let w: &Mesh = w;
     let ws = w.writers.iter().find(|x| x.stream == stream).unwrap();
     let seqs: Vec<u64> = (0..n).collect();
@@ -1019,7 +1019,7 @@ async fn none_on_disk(w: &mut Mesh, secs: u64, n: u64, stream: String) {
 }
 
 #[then(regex = r"^within (\d+) seconds the archive holds every acknowledged batch$")]
-async fn archive_holds_all(w: &mut Mesh, secs: u64) {
+pub async fn archive_holds_all(w: &mut Mesh, secs: u64) {
     let began = Instant::now();
     loop {
         let live = chunks_in(&store(w));
@@ -1049,7 +1049,7 @@ async fn archive_holds_all(w: &mut Mesh, secs: u64) {
 
 /// The store's packs, by their paths, and the node each name says put it
 /// (`<ms>-<node>-<n>.<bytes>`).
-fn pack_owners(w: &Mesh) -> Vec<(PathBuf, u32)> {
+pub fn pack_owners(w: &Mesh) -> Vec<(PathBuf, u32)> {
     let (mut packs, mut dirs) = (vec![], vec![store(w)]);
     while let Some(d) = dirs.pop() {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
@@ -1078,7 +1078,7 @@ fn pack_owners(w: &Mesh) -> Vec<(PathBuf, u32)> {
 #[then(
     regex = r"^within (\d+) seconds node (\d+) has looked at what the archive holds and archives its streams, having put no pack$"
 )]
-async fn behind_puts_none(w: &mut Mesh, secs: u64, i: usize) {
+pub async fn behind_puts_none(w: &mut Mesh, secs: u64, i: usize) {
     let before = pack_owners(w);
     let began = Instant::now();
     // (it looks at everything once the others' heartbeats lapse, and archives from there)
@@ -1107,7 +1107,7 @@ async fn behind_puts_none(w: &mut Mesh, secs: u64, i: usize) {
 }
 
 #[when(regex = r"^the node that archives the writer's stream is frozen$")]
-async fn freeze_archiver(w: &mut Mesh) {
+pub async fn freeze_archiver(w: &mut Mesh) {
     let mut put = vec![];
     for i in 0..w.n {
         put.push(gauge(w, i, "leader0_archive_chunks_total").await);

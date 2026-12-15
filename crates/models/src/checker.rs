@@ -353,9 +353,10 @@ fn locked_packages(lock: &str, root: &str) -> Option<String> {
 }
 
 /// Compute a content-addressed cache key for `case` from `checker.rs`, the model's source file,
-/// the modules it uses, `crates/models/Cargo.toml`, the locked packages this crate builds with
-/// (`Cargo.lock`'s entries for its dependencies and theirs: a bump of another crate's keeps
-/// every pass), and `rust-toolchain.toml`.
+/// the modules it uses, its crate's `Cargo.toml` (leader0-models' or leader0-models-private's,
+/// the crate `source_file` is in), the locked packages that crate builds with (`Cargo.lock`'s
+/// entries for its dependencies and theirs: a bump of another crate's keeps every pass), and
+/// `rust-toolchain.toml`.
 pub fn cache_key(repo_root: &Path, case: &Case) -> Option<String> {
     let mut hasher = Sha256::new();
     hasher.update(b"leader0-models-v3\n");
@@ -374,14 +375,14 @@ pub fn cache_key(repo_root: &Path, case: &Case) -> Option<String> {
     // its model uses (`crate::<module>`, `super::<module>`, every name in a group
     // `crate::{a, b::X}`), and theirs; not the runner's registry (`main.rs`), which every new
     // case edits. A name that only looks like a module widens the key, never narrows it.
-    let mut files: Vec<String> = [
-        "crates/models/Cargo.toml",
-        "rust-toolchain.toml",
-        "crates/models/src/checker.rs",
-        case.source_file,
-    ]
-    .map(String::from)
-    .to_vec();
+    let krate = case.source_file.split("/src/").next().unwrap_or_default();
+    let manifest = format!("{krate}/Cargo.toml");
+    let mut files: Vec<String> = vec![
+        manifest.clone(),
+        "rust-toolchain.toml".into(),
+        "crates/models/src/checker.rs".into(),
+        case.source_file.into(),
+    ];
     let mut scan = files.len() - 1;
     while scan < files.len() {
         let text = fs::read_to_string(repo_root.join(&files[scan])).ok()?;
@@ -399,7 +400,7 @@ pub fn cache_key(repo_root: &Path, case: &Case) -> Option<String> {
                 None => after.split(not_name).next().unwrap_or_default(),
             };
             for name in names.split(not_name) {
-                let rel = format!("crates/models/src/{name}.rs");
+                let rel = format!("{krate}/src/{name}.rs");
                 if !name.is_empty() && repo_root.join(&rel).is_file() && !files.contains(&rel) {
                     files.push(rel);
                 }
@@ -416,8 +417,14 @@ pub fn cache_key(repo_root: &Path, case: &Case) -> Option<String> {
     }
     // (a lock that names no such package: the whole file, wider and never narrower)
     let lock = fs::read_to_string(repo_root.join("Cargo.lock")).ok()?;
+    let package = fs::read_to_string(repo_root.join(&manifest)).ok()?;
+    let package = package
+        .lines()
+        .find_map(|l| l.strip_prefix("name = \""))
+        .map(|n| n.trim_end_matches('"'));
     hasher.update(
-        locked_packages(&lock, "leader0-models")
+        package
+            .and_then(|p| locked_packages(&lock, p))
             .unwrap_or(lock)
             .as_bytes(),
     );
@@ -583,6 +590,40 @@ mod tests {
             assert_eq!(key() == was, kept, "{rel}.rs changed");
             was = key();
         }
+        // a model of another crate on this checker (crates/models-private): the modules it uses
+        // are its own crate's, and so is the manifest
+        fs::create_dir_all(root.join("crates/models-private/src")).unwrap();
+        put("crates/models-private/Cargo.toml", "x");
+        put(
+            "crates/models-private/src/p.rs",
+            "use crate::checker::Case; use crate::q;",
+        );
+        put("crates/models-private/src/q.rs", "q");
+        put("crates/models/src/q.rs", "q");
+        let private = Case {
+            name: "p/MC",
+            spec: "P",
+            source_file: "crates/models-private/src/p.rs",
+            expect: None,
+            nightly: false,
+            run: || CheckResult {
+                distinct: 1,
+                violated: None,
+            },
+        };
+        let key = || cache_key(&root, &private).unwrap();
+        let mut was = key();
+        for (rel, kept) in [
+            ("crates/models/src/q.rs", true),
+            ("crates/models/Cargo.toml", true),
+            ("crates/models-private/src/q.rs", false),
+            ("crates/models-private/Cargo.toml", false),
+            ("crates/models/src/checker.rs", false),
+        ] {
+            put(rel, "changed again");
+            assert_eq!(key() == was, kept, "{rel} changed");
+            was = key();
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -595,9 +636,11 @@ mod tests {
         let root = std::env::temp_dir().join(format!("models-lock-{}", std::process::id()));
         fs::create_dir_all(root.join("crates/models/src")).unwrap();
         let put = |rel: &str, text: &str| fs::write(root.join(rel), text).unwrap();
-        for rel in ["crates/models/Cargo.toml", "rust-toolchain.toml"] {
-            put(rel, "x");
-        }
+        put(
+            "crates/models/Cargo.toml",
+            "[package]\nname = \"leader0-models\"\n",
+        );
+        put("rust-toolchain.toml", "x");
         put("crates/models/src/checker.rs", "c");
         put("crates/models/src/a.rs", "a");
         let lock = |models: &str, dep: &str, leaf: &str, old: &str, new: &str, other: &str| {

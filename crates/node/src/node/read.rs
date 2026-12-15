@@ -1,8 +1,9 @@
 //! Cold reads (the tier's packs), what a durable batch updates, and the retention pass.
 
 use super::*;
+use crate::addon::Addon;
 
-impl LocalNode {
+impl<A: Addon> LocalNode<A> {
     /// A restore says `log` begins at `seq` (`Store::start_at`).
     pub async fn begin_at(&self, log: &LogId, seq: u64) -> Result<bool> {
         if seq == 0 {
@@ -297,7 +298,7 @@ impl LocalNode {
         self.expire_positions(now);
         self.write_snapshots().await?;
         for (name, s) in &self.cfg.streams {
-            trim(&self.store, name, s, now);
+            trim::<A>(&self.store, name, s, now);
         }
         // a class's streams: those in RAM (a stream grows only by appends, which put it there);
         // an idle one is trimmed when a read loads it (`expire`) and when the cleaner meets it.
@@ -392,7 +393,7 @@ impl LocalNode {
     /// its age limit may be served.
     pub fn expire(&self, stream: &str, now: u64) {
         if let Some((key, c)) = self.class(stream) {
-            let n = trim(&self.store, stream, &c, now);
+            let n = trim::<A>(&self.store, stream, &c, now);
             if n > 0 {
                 *self.trimmed.lock().entry(key).or_default() += n as u64;
             }

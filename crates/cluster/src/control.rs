@@ -80,6 +80,8 @@ pub trait Tenancy:
     + Sync
     + 'static
 {
+    /// The node's addon in this edition's build (`leader0_node::addon`): Core's is `NoAddon`.
+    type Addon: leader0_node::addon::Addon;
     /// Whether this edition applies `c`, a command not the cluster's own. A node's plane stops
     /// at a committed one it does not (`consensus::Machine::apply`; Editions, `halt`).
     fn serves(c: &Command) -> bool;
@@ -154,15 +156,19 @@ pub trait Tenancy:
 /// Enterprise state of no tenant. Read, it notes anything else it finds (a tenant, a deleted
 /// tenant's id, an audit record, a field it does not know), which it cannot serve: a node
 /// refuses such a snapshot, and stops its plane at one a leader sends (Editions, `refuse`).
+/// `X`: the node's addon in this build (`leader0_node::addon`): Core's none, a build's own in
+/// it (an edition and a build's addon pair freely).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct NoTenants {
+pub struct NoTenants<X = leader0_node::addon::NoAddon> {
     /// The first field read that holds what this edition cannot serve.
     held: Option<String>,
+    addon: std::marker::PhantomData<fn() -> X>,
 }
 
 pub const NEEDS_ENTERPRISE: &str = "a tenant's command needs the Enterprise edition";
 
-impl Tenancy for NoTenants {
+impl<X: leader0_node::addon::Addon> Tenancy for NoTenants<X> {
+    type Addon = X;
     fn serves(_: &Command) -> bool {
         false
     }
@@ -256,7 +262,7 @@ impl Tenancy for NoTenants {
     }
 }
 
-impl Serialize for NoTenants {
+impl<X> Serialize for NoTenants<X> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut st = s.serialize_struct("NoTenants", 2)?;
         st.serialize_field("tenants", &BTreeMap::<String, ()>::new())?;
@@ -265,15 +271,15 @@ impl Serialize for NoTenants {
     }
 }
 
-impl<'de> Deserialize<'de> for NoTenants {
+impl<'de, X> Deserialize<'de> for NoTenants<X> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = NoTenants;
+        struct Visitor<X>(std::marker::PhantomData<fn() -> X>);
+        impl<'de, X> serde::de::Visitor<'de> for Visitor<X> {
+            type Value = NoTenants<X>;
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
                 f.write_str("a state")
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<NoTenants, A::Error> {
+            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<NoTenants<X>, A::Error> {
                 let mut held = None;
                 while let Some(k) = m.next_key::<String>()? {
                     let empty = match k.as_str() {
@@ -285,10 +291,11 @@ impl<'de> Deserialize<'de> for NoTenants {
                         held = Some(k);
                     }
                 }
-                Ok(NoTenants { held })
+                let addon = std::marker::PhantomData;
+                Ok(NoTenants { held, addon })
             }
         }
-        d.deserialize_map(Visitor)
+        d.deserialize_map(Visitor(std::marker::PhantomData))
     }
 }
 
@@ -562,7 +569,7 @@ impl<T: Tenancy> PlaneOf<T> {
 
     /// The plane that stopped at what it cannot serve (`consensus::Machine::apply`): its copy
     /// is no state, confirmed by nothing, as a node's that has started and asked none
-    /// (crates/models/src/brands.rs, `forget`; crates/models/src/editions.rs, `fence`).
+    /// (crates/models-private/src/brands.rs, `forget`; crates/models/src/editions.rs, `fence`).
     pub fn stop(&self) {
         *self.copy.write() = Default::default();
         // and fences the node's storage as a fatal error does: it takes no write or replicate
@@ -639,6 +646,7 @@ pub(crate) mod test_edition {
     }
 
     impl Tenancy for Tenanted {
+        type Addon = leader0_node::addon::NoAddon;
         fn serves(_: &Command) -> bool {
             true
         }
@@ -823,7 +831,7 @@ mod props_core {
             );
         }
         let mut out = String::new();
-        NoTenants::metrics(&node.tenancy, &mut out);
+        <NoTenants>::metrics(&node.tenancy, &mut out);
         assert_eq!(out, "");
         let state = node.plane.state();
         assert!(state.pending().is_empty() && state.tenants().is_empty());
@@ -859,7 +867,7 @@ mod props_core {
         // (the cluster's own command is the state's, never an edition's to apply)
         let replace = replace(0, 1);
         assert_eq!(
-            NoTenants::default().apply(&replace, 0),
+            <NoTenants>::default().apply(&replace, 0),
             Err(NEEDS_ENTERPRISE)
         );
     }

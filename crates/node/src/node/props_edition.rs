@@ -293,7 +293,6 @@ async fn an_owner_is_refused_a_stream_whose_class_retention_cuts_another_way() {
         f(&mut s);
         s
     };
-    // (arenas only in a build that has them)
     c.streams.insert(
         "kv".into(),
         StreamConfig {
@@ -303,10 +302,7 @@ async fn an_owner_is_refused_a_stream_whose_class_retention_cuts_another_way() {
     );
     c.streams.insert("plain/*".into(), class(|_| {}));
     let node = LocalNode::start(c).await.unwrap();
-    // (a statement, not `cfg!`: the Leader0 export strips gated items, never a macro's body)
-    #[allow(unused_mut)]
-    let mut refused = vec!["kv"];
-    for s in refused {
+    for s in ["kv"] {
         let promise = Control::Promise {
             stream: s.into(),
             epoch: 1,
@@ -1132,6 +1128,17 @@ async fn readers_read_an_owned_stream_only_as_far_as_its_owner_said() {
         ids: vec![loser.clone()],
     };
     assert!(ask(&node, fetch).await.body.is_empty(), "owner 1's seq 2");
+    {
+        let event = Control::ReadEvent {
+            log: owner(1),
+            seq: 2,
+        };
+        let body = Bytes::from(serde_json::to_vec(&event).unwrap());
+        let f = node
+            .handle(Frame::new(Kind::Control, 1, body), Ident::Client)
+            .await;
+        assert!(f.is_err(), "owner 1's seq 2");
+    }
     // a restart keeps what the owner last told (a tell's mark is on disk)
     drop(feeds);
     node.shutdown().await;
@@ -1837,10 +1844,6 @@ fn every_control_command_and_frame_kind_names_the_edition_it_needs() {
     ];
     for (j, want) in table {
         let Ok(c) = serde_json::from_str::<Control>(&j) else {
-            // (in a build without it such a request is an unknown one)
-            if j.contains("read_event") {
-                continue;
-            }
             panic!("{j}");
         };
         assert_eq!(control_edition(&c), want, "{c:?}");
