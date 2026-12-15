@@ -204,7 +204,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         b.nbytes(Some(format!("\0user\0{token}").as_bytes()));
         b.tags();
         let a = self.call(SASL_AUTHENTICATE, v, &b).await;
-        Rd::new(&a, b.flex).i16().unwrap()
+        let mut r = Rd::new(&a, b.flex);
+        let code = r.i16().unwrap();
+        // a message on a refusal alone, no auth bytes, and from v1 no session lifetime
+        assert_eq!(r.nstring().unwrap().is_some(), code != 0);
+        assert_eq!(r.nbytes().unwrap(), Some(&[][..]));
+        if v >= 1 {
+            assert_eq!(r.i64().unwrap(), 0);
+        }
+        r.tags().unwrap();
+        assert!(r.buf.is_empty(), "v{v}: the whole answer read");
+        code
     }
 }
 
@@ -247,7 +257,7 @@ fn create(
     b
 }
 
-/// CreateTopics' one topic's code.
+/// CreateTopics' one topic's code (the rest of the answer checked against it).
 async fn create_code<S: AsyncRead + AsyncWrite + Unpin>(c: &mut Conn<S>, v: i16, b: &Wr) -> i16 {
     let a = c.call(CREATE_TOPICS, v, b).await;
     let mut r = Rd::new(&a, b.flex);
@@ -256,7 +266,21 @@ async fn create_code<S: AsyncRead + AsyncWrite + Unpin>(c: &mut Conn<S>, v: i16,
     }
     assert_eq!(r.array(1).unwrap(), 1);
     r.string().unwrap();
-    r.i16().unwrap()
+    let code = r.i16().unwrap();
+    if v >= 1 {
+        assert_eq!(r.nstring().unwrap().is_some(), code != 0, "a message");
+    }
+    if v >= 5 {
+        let (parts, replicas, configs) = (r.i32().unwrap(), r.i16().unwrap(), r.narray(0));
+        match code {
+            0 => assert!(parts >= 1 && replicas == 1 && configs.unwrap() == Some(0)),
+            _ => assert!(parts == -1 && replicas == -1 && configs.unwrap().is_none()),
+        }
+    }
+    r.tags().unwrap();
+    r.tags().unwrap();
+    assert!(r.buf.is_empty(), "v{v}: the whole answer read");
+    code
 }
 
 fn records(n: usize, from: i64) -> Vec<KafkaRecord> {
@@ -321,9 +345,9 @@ async fn produce<S: AsyncRead + AsyncWrite + Unpin>(
         r.i32().unwrap();
         let code = r.i16().unwrap();
         let base = r.i64().unwrap();
-        r.i64().unwrap();
+        assert_eq!(r.i64().unwrap(), -1, "log append time: CreateTime");
         if v >= 5 {
-            r.i64().unwrap();
+            assert_eq!(r.i64().unwrap(), 0, "log start offset");
         }
         if v >= 8 {
             r.array(0).unwrap();
@@ -332,6 +356,12 @@ async fn produce<S: AsyncRead + AsyncWrite + Unpin>(
         r.tags().unwrap();
         out.push((code, base));
     }
+    r.tags().unwrap();
+    if v >= 1 {
+        r.i32().unwrap();
+    }
+    r.tags().unwrap();
+    assert!(r.buf.is_empty(), "v{v}: the whole answer read");
     out
 }
 
@@ -421,7 +451,7 @@ async fn fetch<S: AsyncRead + AsyncWrite + Unpin>(
             assert_eq!(r.narray(1).unwrap(), Some(0));
         }
         if v >= 11 {
-            r.i32().unwrap();
+            assert_eq!(r.i32().unwrap(), -1, "no preferred read replica");
         }
         let recs = r.nbytes().unwrap().unwrap();
         r.tags().unwrap();
@@ -431,6 +461,9 @@ async fn fetch<S: AsyncRead + AsyncWrite + Unpin>(
         };
         out.push((code, hwm, recs));
     }
+    r.tags().unwrap();
+    r.tags().unwrap();
+    assert!(r.buf.is_empty(), "v{v}: the whole answer read");
     out
 }
 
@@ -472,7 +505,15 @@ async fn list<S: AsyncRead + AsyncWrite + Unpin>(
     r.string().unwrap();
     assert_eq!(r.array(1).unwrap(), 1);
     assert_eq!(r.i32().unwrap(), p);
-    (r.i16().unwrap(), r.i64().unwrap(), r.i64().unwrap())
+    let got = (r.i16().unwrap(), r.i64().unwrap(), r.i64().unwrap());
+    if v >= 4 {
+        assert_eq!(r.i32().unwrap(), 0, "leader epoch");
+    }
+    r.tags().unwrap();
+    r.tags().unwrap();
+    r.tags().unwrap();
+    assert!(r.buf.is_empty(), "v{v}: the whole answer read");
+    got
 }
 
 fn commit_body(
@@ -577,7 +618,10 @@ async fn init_pid<S: AsyncRead + AsyncWrite + Unpin>(
     let a = c.call(INIT_PRODUCER_ID, v, &b).await;
     let mut r = Rd::new(&a, b.flex);
     r.i32().unwrap();
-    (r.i16().unwrap(), r.i64().unwrap(), r.i16().unwrap())
+    let got = (r.i16().unwrap(), r.i64().unwrap(), r.i16().unwrap());
+    r.tags().unwrap();
+    assert!(r.buf.is_empty(), "v{v}: the whole answer read");
+    got
 }
 
 // ---------------------------------------------------------------------------
@@ -602,6 +646,16 @@ async fn sign_in_and_what_closes_a_connection() {
             if v == 9 { UNSUPPORTED_VERSION } else { 0 }
         );
         assert_eq!(r.array(4).unwrap(), APIS.len());
+        for _ in 0..APIS.len() {
+            let _ = (r.i16().unwrap(), r.i16().unwrap(), r.i16().unwrap());
+            r.tags().unwrap();
+        }
+        // (a version past what is known is answered at v0: no throttle time)
+        if (1..9).contains(&v) {
+            assert_eq!(r.i32().unwrap(), 0, "throttle time");
+        }
+        r.tags().unwrap();
+        assert!(r.buf.is_empty(), "v{v}: the whole answer read");
     }
     // anything else before signing in
     let mut c = Plain::connect(at_k).await;
@@ -626,10 +680,25 @@ async fn sign_in_and_what_closes_a_connection() {
     let a = c.call(SASL_AUTHENTICATE, 1, &b).await;
     assert_eq!(Rd::new(&a, false).i16().unwrap(), ILLEGAL_SASL_STATE);
     assert!(c.closed().await);
-    // a wrong token (v2: flexible)
+    // a wrong token (v2: flexible), answered after the failure's delay; a right one at once
     let mut c = Plain::connect(at_k).await;
+    let start = crate::clock::now();
     assert_eq!(c.sign_in("wrong", 2).await, SASL_AUTHENTICATION_FAILED);
+    assert!(
+        (crate::clock::now() - start) >= AUTH_FAILURE_DELAY,
+        "{:?}",
+        (crate::clock::now() - start)
+    );
     assert!(c.closed().await);
+    let mut c = Plain::connect(at_k).await;
+    let start = crate::clock::now();
+    assert_eq!(c.sign_in("tenant", 1).await, 0);
+    assert!(
+        (crate::clock::now() - start) < AUTH_FAILURE_DELAY,
+        "{:?}",
+        (crate::clock::now() - start)
+    );
+    drop(c);
     // signed in: a second handshake is out of order
     let mut c = Plain::signed_in(at_k, "tenant").await;
     let mut b = body(SASL_HANDSHAKE, 1);
@@ -691,6 +760,10 @@ async fn sign_in_and_what_closes_a_connection() {
     ] {
         assert!(text.contains(want), "{want} in\n{text}");
     }
+    assert!(
+        !text.contains("kind=\"delete_topics\""),
+        "a kind never asked is not listed: {text}"
+    );
     let mut m = TcpStream::connect(at.metrics.unwrap()).await.unwrap();
     m.write_all(b"GET /metrics HTTP/1.0\r\n\r\n").await.unwrap();
     let mut got = String::new();
@@ -705,6 +778,20 @@ async fn sign_in_and_what_closes_a_connection() {
 async fn a_request_with_no_room_in_the_budget_is_closed() {
     let n = node().await;
     let (d, at, _) = door(n.at, |c| (c.inflight_bytes, c.body_timeout_ms) = (64, 300)).await;
+    // a request of exactly the budget is served, and its bytes (and its length's) counted
+    let mut x = Plain::connect(at.kafka).await;
+    x.corr = 1;
+    let mut h = Wr::new(false);
+    h.i16(API_VERSIONS);
+    h.i16(0);
+    h.i32(1);
+    h.string(&"x".repeat(64 - 10));
+    assert_eq!(h.b.len(), 64);
+    x.s.write_i32(64).await.unwrap();
+    x.s.write_all(&h.b).await.unwrap();
+    assert_eq!(Rd::new(&x.answer(false).await, false).i16().unwrap(), 0);
+    assert_eq!(d.counts.received.load(Ordering::Relaxed), 4 + 64);
+    drop(x);
     let mut a = Plain::signed_in(at.kafka, "tenant").await;
     let mut b = Plain::signed_in(at.kafka, "tenant").await;
     let create = create(0, "t", 1, 1, false, false, false);
@@ -788,6 +875,12 @@ async fn topics_are_made_as_asked_or_refused_and_never_deleted() {
         assert_eq!(r.array(1).unwrap(), 1);
         assert_eq!(r.string().unwrap(), "t");
         assert_eq!(r.i16().unwrap(), want);
+        if v >= 5 {
+            assert_eq!(r.nstring().unwrap(), None, "no message");
+        }
+        r.tags().unwrap();
+        r.tags().unwrap();
+        assert!(r.buf.is_empty(), "v{v}: the whole answer read");
     }
     // Metadata at each version's encoding: every topic, the topics named, an unknown one
     for v in [0, 1, 4, 7, 8, 9, 10, 12] {
@@ -869,6 +962,11 @@ async fn topics_are_made_as_asked_or_refused_and_never_deleted() {
                 r.tags().unwrap();
                 seen.push((name, code, parts));
             }
+            if (8..=10).contains(&v) {
+                r.i32().unwrap();
+            }
+            r.tags().unwrap();
+            assert!(r.buf.is_empty(), "v{v}: the whole answer read");
             let want = match asked {
                 None => vec![("one".into(), 0, 1), ("t".into(), 0, 2)],
                 Some(_) => vec![
@@ -891,6 +989,15 @@ async fn topics_are_made_as_asked_or_refused_and_never_deleted() {
     let a = c.call(METADATA, 12, &b).await;
     let tail = &a[a.len() - 40..];
     assert!(tail.windows(2).any(|w| w == UNKNOWN_TOPIC_ID.to_be_bytes()));
+    // (its answer: the code, a null name, the id, not internal, no partitions, no
+    // operations, no tags)
+    let mut want = UNKNOWN_TOPIC_ID.to_be_bytes().to_vec();
+    want.push(0);
+    want.extend([0; 16]);
+    want.extend([0, 1]);
+    want.extend(i32::MIN.to_be_bytes());
+    want.extend([0, 0]);
+    assert!(a.ends_with(&want), "{a:?}");
     // another tenant's prefix holds none of it
     let mut o = Plain::signed_in(at.kafka, "other").await;
     let b = create(0, "t", 1, 1, false, false, false);
@@ -1021,8 +1128,14 @@ async fn records_come_back_at_their_offsets_and_bad_ones_store_nothing() {
         assert_eq!(got[0], (0, want.len() as i64, want.clone()), "v{v}");
         assert_eq!(got[1], (0, 0, vec![]), "partition 1 holds nothing: v{v}");
     }
-    let b = fetch_body(4, 0, 1, 1 << 20, "t", &[(0, 7)]);
+    // records there to read are answered at once, whatever the wait
+    let start = crate::clock::now();
+    let b = fetch_body(4, 5000, 1, 1 << 20, "t", &[(0, 7)]);
     assert_eq!(fetch(&mut c, 4, &b).await[0].2, want[7..].to_vec());
+    assert!(
+        (crate::clock::now() - start) < Duration::from_secs(2),
+        "not waited for"
+    );
     // a partition asked for less than its next record still gets that record (KIP-74)
     let mut b = fetch_body(4, 0, 1, 1 << 20, "t", &[(0, 7)]);
     let end = b.b.len() - 4;
@@ -1047,11 +1160,23 @@ async fn records_come_back_at_their_offsets_and_bad_ones_store_nothing() {
         let b = fetch_body(4, 0, 1, 1 << 20, "t", &[(0, offset)]);
         assert_eq!(fetch(&mut c, 4, &b).await[0].0, code);
     }
-    let b = fetch_body(4, 0, 1, 1 << 20, "t", &[(5, 0)]);
-    assert_eq!(fetch(&mut c, 4, &b).await[0].0, UNKNOWN_TOPIC_OR_PARTITION);
+    // a refused partition is answered at once, whatever the wait, with no high watermark
+    let start = crate::clock::now();
+    let b = fetch_body(4, 5000, 1, 1 << 20, "t", &[(5, 0)]);
+    assert_eq!(
+        fetch(&mut c, 4, &b).await[0],
+        (UNKNOWN_TOPIC_OR_PARTITION, -1, vec![])
+    );
+    assert!(
+        (crate::clock::now() - start) < Duration::from_secs(2),
+        "not waited for"
+    );
     let mut w = Plain::signed_in(at.kafka, "writer").await;
     let b = fetch_body(4, 0, 1, 1 << 20, "t", &[(0, 0)]);
-    assert_eq!(fetch(&mut w, 4, &b).await[0].0, TOPIC_AUTHORIZATION_FAILED);
+    assert_eq!(
+        fetch(&mut w, 4, &b).await[0],
+        (TOPIC_AUTHORIZATION_FAILED, -1, vec![])
+    );
     let b = fetch_body(4, 5000, 1, 1 << 20, "t", &[]);
     assert!(
         fetch(&mut c, 4, &b).await.is_empty(),
@@ -1084,14 +1209,17 @@ async fn records_come_back_at_their_offsets_and_bad_ones_store_nothing() {
         let at3 = want[3].timestamp_ms;
         assert_eq!(list(&mut c, v, "t", 0, at3).await, (0, at3, 3));
         assert_eq!(list(&mut c, v, "t", 0, i64::MAX).await, (0, -1, -1));
-        assert_eq!(list(&mut c, v, "t", 0, -3).await.0, UNSUPPORTED_VERSION);
         assert_eq!(
-            list(&mut c, v, "t", 7, -1).await.0,
-            UNKNOWN_TOPIC_OR_PARTITION
+            list(&mut c, v, "t", 0, -3).await,
+            (UNSUPPORTED_VERSION, -1, -1)
         );
         assert_eq!(
-            list(&mut w, v, "t", 0, -1).await.0,
-            TOPIC_AUTHORIZATION_FAILED
+            list(&mut c, v, "t", 7, -1).await,
+            (UNKNOWN_TOPIC_OR_PARTITION, -1, -1)
+        );
+        assert_eq!(
+            list(&mut w, v, "t", 0, -1).await,
+            (TOPIC_AUTHORIZATION_FAILED, -1, -1)
         );
     }
     assert!(
@@ -1113,7 +1241,7 @@ async fn records_come_back_at_their_offsets_and_bad_ones_store_nothing() {
 #[tokio::test]
 async fn an_idempotent_producer_retries_without_duplicates_across_a_restart() {
     let n = node().await;
-    let (_d, at, admit) = door(n.at, |_| {}).await;
+    let (d, at, admit) = door(n.at, |_| {}).await;
     let mut c = Plain::signed_in(at.kafka, "tenant").await;
     let b = create(0, "t", 1, 1, false, false, false);
     assert_eq!(create_code(&mut c, 0, &b).await, 0);
@@ -1123,17 +1251,21 @@ async fn an_idempotent_producer_retries_without_duplicates_across_a_restart() {
     );
     let (code, pid, epoch) = init_pid(&mut c, 2, None).await;
     assert_eq!((code, epoch), (0, 0));
+    // (the ids are the sequence numbers of the prefix's producer-id stream)
+    let st = d.tenant("acme/").await.unwrap();
+    let ids = read_all(&st, "acme/kafka/__producer_ids").await;
+    assert_eq!(ids.last().map(|(at, _)| *at as i64), Some(pid));
     let mut r = Plain::signed_in(at.kafka, "reader").await;
     assert_eq!(
-        init_pid(&mut r, 0, None).await.0,
-        TOPIC_AUTHORIZATION_FAILED
+        init_pid(&mut r, 0, None).await,
+        (TOPIC_AUTHORIZATION_FAILED, -1, -1)
     );
     for (refuse, code) in [
         (Refused::Quota("q".into()), POLICY_VIOLATION),
         (Refused::Rate, REQUEST_TIMED_OUT),
     ] {
         *admit.refuse.lock() = Some(refuse);
-        assert_eq!(init_pid(&mut c, 1, None).await.0, code);
+        assert_eq!(init_pid(&mut c, 1, None).await, (code, -1, -1));
     }
     *admit.refuse.lock() = None;
     let one = records(2, 0);
@@ -1205,10 +1337,19 @@ async fn groups_fence_stale_members_and_positions_survive_a_restart() {
         }
         assert_eq!(r.i16().unwrap(), want);
         if v >= 1 {
-            r.nstring().unwrap();
+            assert_eq!(r.nstring().unwrap().is_some(), want != 0, "a message");
         }
         let node_id = r.i32().unwrap();
         assert_eq!(node_id, if want == 0 { 0 } else { -1 });
+        let (host, port) = (r.string().unwrap(), r.i32().unwrap());
+        match want {
+            0 => assert_eq!(
+                (host, port),
+                (at.kafka.ip().to_string(), at.kafka.port() as i32)
+            ),
+            _ => assert_eq!((host.as_str(), port), ("", -1)),
+        }
+        assert!(r.buf.is_empty(), "v{v}: the whole answer read");
     }
     // JoinGroup at each version, one member: a round of its own
     let join = |v: i16, id: &str, session: i32, kind: &str| {
@@ -1239,10 +1380,23 @@ async fn groups_fence_stale_members_and_positions_survive_a_restart() {
         (code, generation, protocol, leader, id, members)
     };
     let a = c.call(JOIN_GROUP, 0, &join(0, "", 10, "consumer")).await;
-    assert_eq!(joined(0, a).0, INVALID_SESSION_TIMEOUT);
+    assert_eq!(
+        {
+            let j = joined(0, a);
+            (j.0, j.1)
+        },
+        (INVALID_SESSION_TIMEOUT, -1),
+        "no generation"
+    );
     let mut ro = Plain::signed_in(at.kafka, "writer").await;
     let a = ro.call(JOIN_GROUP, 1, &join(1, "", 1000, "consumer")).await;
-    assert_eq!(joined(1, a).0, GROUP_AUTHORIZATION_FAILED);
+    assert_eq!(
+        {
+            let j = joined(1, a);
+            (j.0, j.1)
+        },
+        (GROUP_AUTHORIZATION_FAILED, -1)
+    );
     let mut id = String::new();
     let mut generation = 0;
     for v in [0, 1, 2, 3] {
@@ -1364,6 +1518,13 @@ async fn groups_fence_stale_members_and_positions_survive_a_restart() {
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let a = c.call(HEARTBEAT, 0, &heartbeat(0, g2, &id2)).await;
     assert_eq!(code(0, a), UNKNOWN_MEMBER_ID);
+    // positions are kept in the prefix's offsets stream
+    let st = _d.tenant("acme/").await.unwrap();
+    assert!(
+        !read_all(&st, "acme/kafka/__consumer_offsets")
+            .await
+            .is_empty()
+    );
     // positions read back, before and after a new listener reads them from their stream
     let (_d2, at2, _) = door(n.at, |_| {}).await;
     for at in [at.kafka, at2.kafka] {
@@ -1379,6 +1540,12 @@ async fn groups_fence_stale_members_and_positions_survive_a_restart() {
         assert_eq!(got, vec![("t".into(), 0, 12, 4, Some("meta".into()), 0)]);
         let (got, _) = offsets(&mut c, 3, "none", Some(("t", 0))).await;
         assert_eq!(got, vec![("t".into(), 0, -1, -1, None, 0)]);
+        // every partition of a group that committed none: none (not another group's)
+        assert_eq!(offsets(&mut c, 5, "none", None).await, (vec![], 0));
+        // a token that reads (or writes) alone reads the group's positions
+        let mut ro = Plain::signed_in(at, "reader").await;
+        let (got, top) = offsets(&mut ro, 5, "g", None).await;
+        assert_eq!((got.len(), top), (1, 0));
         let mut n = Plain::signed_in(at, "neither").await;
         let (got, top) = offsets(&mut n, 5, "g", None).await;
         assert_eq!((got, top), (vec![], GROUP_AUTHORIZATION_FAILED));
@@ -1495,6 +1662,18 @@ async fn claims_are_bounded_fenced_and_claimed_again() {
         assert_eq!(st.append(&stream, &[(1, b"first")]).await.unwrap(), 0);
         assert!(st.owners.lock().await.map.len() <= 2);
     }
+    // past the limit the owner used longest ago goes, not one used since
+    for round in 0..8 {
+        let s = |p: i32| st.part_stream(&format!("lru{round}"), p);
+        for p in [0, 1, 0, 2] {
+            drop(st.owner_for(&s(p)).await.unwrap());
+        }
+        let map = &st.owners.lock().await.map;
+        assert!(
+            map.contains_key(&s(0)) && !map.contains_key(&s(1)),
+            "{round}"
+        );
+    }
     let stream = st.part_stream("orders", 0);
     assert_eq!(st.append(&stream, &[(2, b"next")]).await.unwrap(), 1);
     // owners a request holds stay past the limit
@@ -1503,11 +1682,27 @@ async fn claims_are_bounded_fenced_and_claimed_again() {
     drop(held);
     // groups: idle, empty ones go past MAX_GROUPS; one held stays
     let g = st.group("held").await.unwrap();
-    for n in 0..2 * group::MAX_GROUPS {
+    {
+        let mut live = st.group("live").await.unwrap();
+        let p = vec![("range".to_string(), Bytes::from_static(b"s"))];
+        live.join("", p, Duration::from_secs(60), crate::clock::now());
+    }
+    for n in 0..group::MAX_GROUPS - 2 {
         drop(st.group(&format!("idle{n}")).await.unwrap());
+    }
+    // at the bound: one asked again is kept with every other
+    assert_eq!(st.groups.lock().len(), group::MAX_GROUPS);
+    drop(st.group("idle0").await.unwrap());
+    assert_eq!(st.groups.lock().len(), group::MAX_GROUPS);
+    for n in 0..2 * group::MAX_GROUPS {
+        drop(st.group(&format!("more{n}")).await.unwrap());
         assert!(st.groups.lock().len() <= group::MAX_GROUPS);
     }
     assert!(st.groups.lock().contains_key("held"));
+    assert!(
+        !st.group("live").await.unwrap().is_empty(),
+        "one with a member stays"
+    );
     drop(g);
     assert!(st.group("").await.is_err());
     // another owner, far above the listener's epochs, of a stream the listener holds
@@ -1532,6 +1727,8 @@ async fn claims_are_bounded_fenced_and_claimed_again() {
         0,
         "a first claim fenced"
     );
+    // (the next claim is above the one that fenced it, and above the one taken after it)
+    assert!(st.epochs.load(Ordering::Relaxed) >= high * 2 + 2);
     // the catalog's owner fenced under a CreateTopics
     assert_eq!(st.set_topic("a", 1).await.unwrap(), 0);
     let meta = st.meta_stream();
@@ -1686,15 +1883,23 @@ async fn with_the_node_gone_requests_are_refused_not_acknowledged() {
         produce_one(&mut c, "t", 2, &raw).await.0,
         KAFKA_STORAGE_ERROR
     );
-    for p in [2, 3] {
+    // (no claim: no high watermark; a claim held: its own)
+    for (p, hwm) in [(2, -1), (3, 1)] {
         let b = fetch_body(4, 0, 1, 1 << 20, "t", &[(p, 0)]);
-        assert_eq!(fetch(&mut c, 4, &b).await[0].0, KAFKA_STORAGE_ERROR, "{p}");
+        let got = fetch(&mut c, 4, &b).await.remove(0);
+        assert_eq!((got.0, got.1), (KAFKA_STORAGE_ERROR, hwm), "{p}");
     }
-    assert_eq!(list(&mut c, 1, "t", 2, -1).await.0, KAFKA_STORAGE_ERROR);
+    assert_eq!(
+        list(&mut c, 1, "t", 2, -1).await,
+        (KAFKA_STORAGE_ERROR, -1, -1)
+    );
     assert_eq!(list(&mut c, 1, "t", 2, 5).await.0, KAFKA_STORAGE_ERROR);
     let b = commit_body(2, "g", -1, "", "t", 0, 2);
     assert_eq!(commit(&mut c, 2, &b).await, REQUEST_TIMED_OUT);
-    assert_eq!(init_pid(&mut c, 1, None).await.0, KAFKA_STORAGE_ERROR);
+    assert_eq!(
+        init_pid(&mut c, 1, None).await,
+        (KAFKA_STORAGE_ERROR, -1, -1)
+    );
     let b = create(0, "u", 1, 1, false, false, false);
     assert_eq!(create_code(&mut c, 0, &b).await, KAFKA_STORAGE_ERROR);
 }
@@ -1769,6 +1974,16 @@ async fn with_tls_the_listener_speaks_tls_alone() {
 fn a_config_that_would_not_confine_its_clients_is_refused() {
     let at: SocketAddr = "127.0.0.1:1".parse().unwrap();
     config(at).check().unwrap();
+    // what an operator gets for each field left out (docs/KAFKA-COMPATIBILITY.md)
+    let c = config(at);
+    assert_eq!(
+        (c.inflight_bytes, c.rpc_timeout_ms, c.max_conns),
+        (256 << 20, 1500, 1024)
+    );
+    assert_eq!(
+        (c.body_timeout_ms, c.write_timeout_ms, c.open_streams),
+        (30_000, 30_000, 10_000)
+    );
     let bad: [fn(&mut Config); 4] = [
         |c| c.nodes.clear(),
         |c| c.token.clear(),

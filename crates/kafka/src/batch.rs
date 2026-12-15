@@ -900,6 +900,153 @@ mod props {
         corrupt(&with(|b| b[69] = 2), "after a record's headers");
     }
 
+    /// Why: each bound and each check refuses what it is for, by its own reason, at its edge
+    /// (a looser bound would refuse the same bytes later, for another reason, or not at all).
+    #[test]
+    fn each_check_refuses_at_its_own_edge() {
+        use BatchDecodeError::*;
+        let corrupt = |b: &[u8], why: &str| match decode_record_batches(b) {
+            Err(Corrupt(e)) => assert!(e.contains(why), "{e}: {why}"),
+            other => panic!("{other:?}: {why}"),
+        };
+        // a length below the header's, though a header's fields would still read
+        let mut b = encode_record_batch(0, &one()).unwrap().to_vec();
+        b[8..12].copy_from_slice(&40i32.to_be_bytes());
+        corrupt(&b, "below its header");
+        // an identity's fields, each wrong alone (7: a producer id; one record, delta 0)
+        let idem = |epoch: i16, seq: i32, n: i32, delta: i32| {
+            with(|b| {
+                b[23..27].copy_from_slice(&delta.to_be_bytes());
+                b[43..51].copy_from_slice(&7i64.to_be_bytes());
+                b[51..53].copy_from_slice(&epoch.to_be_bytes());
+                b[53..57].copy_from_slice(&seq.to_be_bytes());
+                b[57..61].copy_from_slice(&n.to_be_bytes());
+            })
+        };
+        assert!(decode_record_batches(&idem(0, 0, 1, 0)).is_ok());
+        for (epoch, seq, n, delta) in [(-1, 0, 1, 0), (0, -1, 1, 0), (0, 0, 0, -1), (0, 0, 1, 1)] {
+            corrupt(&idem(epoch, seq, n, delta), "invalid producer fields");
+        }
+        // more records than their bytes carry (7 a record at least)
+        corrupt(
+            &with(|b| b[57..61].copy_from_slice(&5i32.to_be_bytes())),
+            "more records than",
+        );
+        // more headers than their bytes carry (2 a header at least: `one()` has 6 bytes)
+        corrupt(&with(|b| b[69] = 10), "more headers than");
+        // a batch of exactly as many records as an append takes
+        let ok = encode_record_batch(0, &one()).unwrap();
+        assert_eq!(decode_one(&ok, MAX_RECORDS_BYTES, 1).unwrap().0, one());
+        assert_eq!(decode_one(&ok, MAX_RECORDS_BYTES, 0), Err(TooLarge));
+        // the last offset delta is the records' offsets from the batch's base
+        let at = |o| KafkaRecord {
+            offset: o,
+            ..one()[0].clone()
+        };
+        let b = encode_record_batch(100, &[at(100), at(101), at(102)]).unwrap();
+        assert_eq!(b[23..27], 2i32.to_be_bytes());
+    }
+
+    #[test]
+    fn records_are_counted_across_a_sets_batches() {
+        let empty = |n: usize| -> Vec<KafkaRecord> {
+            (0..n)
+                .map(|i| KafkaRecord {
+                    offset: i as i64,
+                    timestamp_ms: 0,
+                    key: None,
+                    value: None,
+                    headers: vec![],
+                })
+                .collect()
+        };
+        let set = |a: usize, b: usize| {
+            let mut s = encode_record_batch(0, &empty(a)).unwrap().to_vec();
+            s.extend_from_slice(&encode_record_batch(0, &empty(b)).unwrap());
+            s
+        };
+        let max = leader0_wire::proto::MAX_EVENTS_PER_BATCH as usize;
+        assert_eq!(decode_record_batches(&set(2, max - 2)).unwrap().len(), max);
+        assert_eq!(
+            decode_record_batches(&set(max / 2, max / 2 + 1)),
+            Err(BatchDecodeError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn a_record_set_of_exactly_the_bound_reads() {
+        let rec = |n: usize| KafkaRecord {
+            offset: 0,
+            timestamp_ms: 0,
+            key: None,
+            value: Some(Bytes::from(vec![0u8; n])),
+            headers: vec![],
+        };
+        let first = encode_record_batch(0, &[rec(MAX_RECORDS_BYTES - 200)]).unwrap();
+        let n = MAX_RECORDS_BYTES - 200 + (MAX_RECORDS_BYTES - first.len());
+        let b = encode_record_batch(0, &[rec(n)]).unwrap();
+        assert_eq!(b.len(), MAX_RECORDS_BYTES);
+        assert_eq!(decode_record_batches(&b).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn decompression_takes_exactly_its_limit() {
+        let raw = b"exactly fifty bytes of payload, give or take: 0123".to_vec();
+        assert_eq!(raw.len(), 50);
+        let snappy = snap::raw::Encoder::new().compress_vec(&raw).unwrap();
+        assert_eq!(decompress(2, &snappy, 50).unwrap(), raw);
+        assert_eq!(decompress(2, &snappy, 49), Err(BatchDecodeError::TooLarge));
+        let gzip = compress(Compression::Gzip, &raw).unwrap();
+        assert_eq!(decompress(1, &gzip, 50).unwrap(), raw);
+        assert_eq!(decompress(1, &gzip, 49), Err(BatchDecodeError::TooLarge));
+        // xerial blocks: each under the limit, together over it
+        let mut framed = XERIAL.to_vec();
+        framed.extend_from_slice(&1i32.to_be_bytes());
+        framed.extend_from_slice(&1i32.to_be_bytes());
+        for _ in 0..2 {
+            framed.extend_from_slice(&(snappy.len() as i32).to_be_bytes());
+            framed.extend_from_slice(&snappy);
+        }
+        assert_eq!(decompress(2, &framed, 100).unwrap().len(), 100);
+        assert_eq!(decompress(2, &framed, 60), Err(BatchDecodeError::TooLarge));
+    }
+
+    #[test]
+    fn an_identity_is_refused_by_each_of_its_fields() {
+        let data = encode_envelope(&one()[0]);
+        let id = |id, epoch, seq, count| Identity {
+            id,
+            epoch,
+            seq,
+            count,
+            digest: [0; 32],
+        };
+        let max = leader0_wire::proto::MAX_EVENTS_PER_BATCH as i32;
+        for good in [id(0, 0, 0, 1), id(7, 0, 9, max)] {
+            assert!(identity(&mark(&data, good)).unwrap().0.is_some());
+        }
+        for bad in [
+            id(-1, 0, 0, 1),
+            id(0, 1, 0, 1),
+            id(0, 0, -1, 1),
+            id(0, 0, 0, 0),
+            id(0, 0, 0, max + 1),
+        ] {
+            let e = identity(&mark(&data, bad)).unwrap_err();
+            assert_eq!(e.0, "invalid producer identity");
+        }
+        // an envelope's header count past its bytes (8 a header at least)
+        let mut b = BytesMut::new();
+        b.put_u8(1);
+        b.put_i64(0);
+        b.put_u32(NONE_LEN);
+        b.put_u32(NONE_LEN);
+        b.put_u32(3);
+        b.put_slice(&[0; 16]);
+        let e = decode_envelope(&b).unwrap_err();
+        assert_eq!(e.0, "more headers than their bytes carry");
+    }
+
     #[test]
     fn a_record_set_past_the_bound_is_too_large() {
         use BatchDecodeError::TooLarge;

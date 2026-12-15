@@ -644,10 +644,23 @@ mod model_group {
             g.join_code("", 1000, "consumer", &p("")),
             INCONSISTENT_GROUP_PROTOCOL
         );
-        let big = vec![("range".to_string(), Bytes::from(vec![0; MAX_GROUP_BYTES]))];
-        assert_eq!(g.join_code("", 1000, "consumer", &big), POLICY_VIOLATION);
+        // a member's protocols take their names' and data's bytes, up to MAX_GROUP_BYTES
+        let sized = |n: usize| vec![("r".to_string(), Bytes::from(vec![0; n]))];
+        assert_eq!(
+            g.join_code("", 1000, "consumer", &sized(MAX_GROUP_BYTES)),
+            POLICY_VIOLATION
+        );
+        assert_eq!(
+            g.join_code("", 1000, "consumer", &sized(MAX_GROUP_BYTES - 1)),
+            0
+        );
         let a = g.join("", p("range"), SESSION, now);
         assert_eq!(g.joined(&a, now), Step::Done(1));
+        // a member joining again: its own old protocols are not counted against it
+        assert_eq!(
+            g.join_code(&a, 1000, "consumer", &sized(MAX_GROUP_BYTES - 1)),
+            0
+        );
         assert_eq!(
             g.join_code("", 1000, "consumer", &p("rr")),
             INCONSISTENT_GROUP_PROTOCOL
@@ -666,6 +679,16 @@ mod model_group {
         assert_eq!((generation, protocol, l), (2, "range", leader.as_str()));
         assert_eq!(subs.len(), 2);
         assert!(g.round(other).unwrap().3.is_empty());
+        // assignments from a member other than the leader are refused
+        let mut all: BTreeMap<String, Bytes> = [
+            (a.clone(), Bytes::from_static(b"x")),
+            (b.clone(), Bytes::from_static(b"y")),
+        ]
+        .into();
+        assert_eq!(
+            g.sync(other, generation, &mut all, now),
+            Step::Refused(INVALID_REQUEST)
+        );
         for _ in g.members.len()..MAX_MEMBERS {
             g.join("", p("range"), SESSION, now);
         }

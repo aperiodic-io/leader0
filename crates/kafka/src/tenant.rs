@@ -95,7 +95,7 @@ impl Owners {
 pub struct Tenant {
     mc: Arc<MeshClient>,
     pub(crate) prefix: String,
-    epochs: Arc<AtomicU64>,
+    pub(crate) epochs: Arc<AtomicU64>,
     pub(crate) groups: parking_lot::Mutex<HashMap<String, Arc<Mutex<Group>>>>,
     pub(crate) producers: parking_lot::Mutex<HashMap<String, Arc<Mutex<ProducerIndex>>>>,
     pub(crate) owners: Mutex<Owners>,

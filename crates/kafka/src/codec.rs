@@ -690,7 +690,9 @@ mod props {
         // a string that is not UTF-8, and a tagged field longer than what is left
         assert!(Rd::new(&[2, 0xff], true).string().is_err());
         assert!(Rd::new(&[1, 0, 5, 1], true).tags().is_err());
-        assert!(Rd::new(&[3, 0, 0, 0, 0], true).tags().is_err());
+        let e = Rd::new(&[3, 0, 0, 0, 0], true).tags().unwrap_err();
+        assert_eq!(e, Malformed("more tagged fields than their bytes carry"));
+        assert_eq!(e.to_string(), "more tagged fields than their bytes carry");
         assert!(Rd::new(&[2, 0, 0, 0, 0], true).tags().is_ok());
         // classic: no tagged fields at all
         let mut r = Rd::new(&[7], false);

@@ -71,7 +71,9 @@ impl Model for Producer {
                     if *old != value && !self.compare {
                         next.wrong_reply = true;
                     }
-                } else if seq as usize == seen.len() || !self.contiguous {
+                } else if (seq as usize == seen.len() || !self.contiguous) && s.log.len() < 4 {
+                    // (four entries at most: with a rule off, a log that forgets its cache
+                    // grows without end, and a search must end with or without a violation)
                     next.log.push((seq, value));
                     seen.push((seq, value));
                 }
@@ -262,5 +264,49 @@ mod tests {
             assert_eq!(r.violated, c.expect, "{}", c.name);
             assert!(r.distinct > 1, "{}", c.name);
         }
+    }
+
+    /// Why: a rule turned off fails by what it lets through, never by a step that is right
+    /// with every rule: a retry of the stored bytes, the leader's retry of the installed
+    /// assignment, a heartbeat with no assignment installed (nothing to fence yet).
+    #[test]
+    fn a_right_step_is_never_a_violation() {
+        let stored = State {
+            log: vec![(0, 0)],
+            cache: Some(vec![(0, 0)]),
+            wrong_reply: false,
+        };
+        let mut out = vec![];
+        let no_compare = Producer {
+            compare: false,
+            ..PRODUCER
+        };
+        no_compare.next(&stored, &mut out);
+        assert!(out.contains(&stored), "the same bytes again");
+        assert!(out.iter().any(|n| n.wrong_reply), "other bytes");
+        let installed = Members {
+            members: 1,
+            generation: 2,
+            assignment: 1,
+            violation: None,
+        };
+        let mut out = vec![];
+        let loose = Coordinator {
+            immutable: false,
+            fence: false,
+            ..GROUP
+        };
+        loose.next(&installed, &mut out);
+        let again = |n: &&Members| n.assignment == 1 && n.violation == Some("StableAssignment");
+        assert!(!out.iter().any(|n| again(&n)), "the installed one again");
+        assert!(out.iter().any(|n| n.violation == Some("StableAssignment")));
+        assert!(out.iter().any(|n| n.violation == Some("CurrentGeneration")));
+        let none = Members {
+            assignment: 0,
+            ..installed
+        };
+        let mut out = vec![];
+        loose.next(&none, &mut out);
+        assert!(!out.contains(&none), "no heartbeat before an assignment");
     }
 }
