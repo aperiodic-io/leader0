@@ -114,8 +114,41 @@ impl Store {
         self.count_known()
     }
 
+    /// `begin_checkpoint`, for a caller that may be cancelled before it ends it (an async one:
+    /// `LocalNode::checkpoint`). The Dormant model's `abandon_restores`.
+    pub fn begin(self: &Arc<Self>) -> Begun {
+        Begun(self.clone(), Some(self.begin_checkpoint()))
+    }
+
     /// `begin_checkpoint` and `end_checkpoint` at once, for a log that syncs every write.
     pub fn checkpoint(&self) -> anyhow::Result<()> {
         self.end_checkpoint(self.begin_checkpoint(), Ok(()))
+    }
+}
+
+/// A checkpoint begun (`Store::begin`). Dropped unwritten (its caller cancelled between the
+/// begin and the write: a task aborted mid-pass), its streams count as changed again, as on a
+/// failed write: else they counted as written, the next checkpoint covered their batches
+/// without their summaries, and a crash after it lost them.
+pub struct Begun(Arc<Store>, Option<Pending>);
+
+impl Begun {
+    /// `Store::unchanged`.
+    pub fn unchanged(&self) -> bool {
+        self.1.as_ref().is_some_and(|p| self.0.unchanged(p))
+    }
+
+    /// `Store::end_checkpoint`.
+    pub fn end(mut self, synced: anyhow::Result<()>) -> anyhow::Result<()> {
+        let p = self.1.take().expect("ended once");
+        self.0.end_checkpoint(p, synced)
+    }
+}
+
+impl Drop for Begun {
+    fn drop(&mut self) {
+        if let Some(p) = self.1.take() {
+            let _ = (self.0).end_checkpoint(p, Err(anyhow::anyhow!("checkpoint cancelled")));
+        }
     }
 }

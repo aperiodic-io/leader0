@@ -265,12 +265,12 @@ pub fn run(cases: Vec<Case>) -> ExitCode {
     }
 }
 
-/// A crate's case table checked: no name twice, each case's `source_file` there, and each
-/// module's cases as `pinned` says, `(module, got, want)`, a line each: a case dropped fails here,
-/// and two pull requests that add cases to different modules merge without a total between them
-/// (one number for all failed every PR that met another's new case at merge).
-pub fn assert_cases(cases: &[Case], pinned: &[(&str, usize, usize)]) {
-    let root = repo_root();
+/// A crate's case table checked: no name twice, each case's `source_file` there under `root`
+/// (its repository's: `repo_root()` for this crate's, another's for a crate that depends on it),
+/// and each module's cases as `pinned` says, `(module, got, want)`, a line each: a case dropped
+/// fails here, and two pull requests that add cases to different modules merge without a total
+/// between them (one number for all failed every PR that met another's new case at merge).
+pub fn assert_cases(root: &Path, cases: &[Case], pinned: &[(&str, usize, usize)]) {
     let mut names = std::collections::BTreeSet::new();
     for c in cases {
         assert!(names.insert(c.name), "duplicate case: {}", c.name);
@@ -295,6 +295,33 @@ pub fn assert_cases(cases: &[Case], pinned: &[(&str, usize, usize)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Why: a repository that depends on this crate checks its own models' table, whose
+    /// `source_file`s are its files: they are read from the root it names, not this crate's.
+    #[test]
+    fn a_case_table_is_checked_from_the_root_it_is_given() {
+        let root = env::temp_dir().join(format!("leader0-models-root-{}", std::process::id()));
+        fs::create_dir_all(root.join("crates/other/src")).unwrap();
+        fs::write(root.join("crates/other/src/m.rs"), "").unwrap();
+        let case = || Case {
+            name: "other/m",
+            spec: "Other",
+            source_file: "crates/other/src/m.rs",
+            expect: None,
+            nightly: false,
+            run: || CheckResult {
+                distinct: 1,
+                violated: None,
+            },
+        };
+        assert_cases(&root, &[case()], &[("other", 1, 1)]);
+        let missing = std::panic::catch_unwind(|| assert_cases(&repo_root(), &[case()], &[]));
+        assert!(
+            missing.is_err(),
+            "this crate's root holds no crates/other/src/m.rs"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     /// Why: the cases checked at once hold their states at once; a CI runner's 7 GiB held two
     /// of the biggest, not one per CPU. No more at once than the memory available holds, at

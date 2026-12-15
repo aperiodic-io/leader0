@@ -75,7 +75,8 @@ let trades = archiver.poll(1 << 20).await?; // trade-1002, once
 archiver.commit().await?; // resume here next time, on any node
 ```
 
-Go works the same way: `go get github.com/aperiodic-io/leader0/clients/go` (Go 1.25+). See the
+Go works the same way: `go get github.com/aperiodic-io/leader0/clients/go` (Go 1.25+), and so does
+TypeScript ([`clients/typescript-native`](clients/typescript-native/README.md), Node.js or Bun). See the
 [Rust](https://leader0.com/docs/guides/rust) and [Go](https://leader0.com/docs/guides/go) guides.
 
 ## How it compares
@@ -106,7 +107,7 @@ exact), the Kafka protocol, or cross-stream transactions. See
 | `crates/node` | Streams, dedup and retention, and the single-node build `leader0-node-community` |
 | `crates/storage` | The segment log: group commit, indexes, recovery |
 | `crates/wire` | The wire protocol, framing and transport |
-| `clients/` | The [Rust](clients/rust/README.md), [Go](clients/go/README.md), [C](clients/c/README.md), [C++](clients/cpp/README.md) and [Python](clients/python-native/README.md) SDKs |
+| `clients/` | The [Rust](clients/rust/README.md), [Go](clients/go/README.md), [C](clients/c/README.md), [C++](clients/cpp/README.md), [TypeScript](clients/typescript-native/README.md) and [Python](clients/python-native/README.md) SDKs |
 | `fuzz/` | Fuzz targets for the decoders |
 
 Deep dives: [architecture and guarantees](docs/ARCHITECTURE.md), [memory](docs/MEMORY.md), and

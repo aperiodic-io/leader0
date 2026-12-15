@@ -553,7 +553,7 @@ func TestAPollIsCaughtUpOnlyWhenEnoughOfTheStreamsNodesAnswered(t *testing.T) {
 
 // Why: a writer that starts again begins a log of a new epoch, and a reader's cursor names
 // every log it read: past a node's cap of them (MAX_CURSOR_LOGS) every read was refused
-//. A reader folds the epochs every node fences, as the Rust reader does: the
+// . A reader folds the epochs every node fences, as the Rust reader does: the
 // cursor keeps a mark and the logs not read to their end, and reads on from it.
 func TestAReaderFoldsTheEpochsOfAWriterThatStartedAgain(t *testing.T) {
 	c := startCluster(t, 0, 1, 2)

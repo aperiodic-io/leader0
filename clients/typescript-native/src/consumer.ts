@@ -1,0 +1,157 @@
+// A reader of one stream (Go's Consumer, the C client's l0_consumer): from a cursor valid on every
+// node, from the stream's nodes, the one read last first; an empty poll is the end only when
+// enough of them say so (EndCoversAcked).
+
+import type { Client, Readers } from "./client.ts";
+import { needOf } from "./client.ts";
+import { Cursor } from "./cursor.ts";
+import { ClosedError, InvalidArgumentError, Leader0Error, ProtocolError, TransportError } from "./errors.ts";
+import { asU64 } from "./json.ts";
+import { type Event, K, MAX_CURSOR_LOGS, MAX_NAME, ctlCursorAt, ctlReadCursor, cursorFromJson, takeBatches } from "./wire.ts";
+
+/** Where a new consumer starts. */
+export type Start =
+  | { kind: "beginning" }
+  | { kind: "end" }
+  | { kind: "time"; timeMs: bigint }
+  | { kind: "committed"; or: Start };
+
+export const Start = {
+  beginning: (): Start => ({ kind: "beginning" }),
+  end: (): Start => ({ kind: "end" }),
+  /** The first batch logged at or after timeMs (ms since the epoch). */
+  atTime: (timeMs: bigint | number): Start => ({ kind: "time", timeMs: BigInt(timeMs) }),
+  /** The group's committed position, or `or` if it has none. */
+  committed: (or: Start): Start => ({ kind: "committed", or }),
+};
+
+/** How long a consumer reads from the stream's nodes it was told of. */
+const NODES_AGE_MS = 10_000;
+const END = 0xffffffffffffffffn;
+
+export class Consumer {
+  readonly stream: string;
+  readonly group: string | null;
+  readonly #c: Client;
+  #cursor: Cursor;
+  #node: number;
+  #gen: bigint | undefined;
+  #nodes: Readers | undefined;
+  #nodesUntil = 0;
+
+  /** @internal use Client.consumer or Client.consumerAt */
+  constructor(c: Client, stream: string, group: string | null, cursor: Cursor, generation?: bigint) {
+    const n = new TextEncoder().encode(stream).length;
+    if (n === 0 || n > MAX_NAME) throw new InvalidArgumentError(`leader0: a stream name must be 1..255 bytes`);
+    this.#c = c;
+    this.stream = stream;
+    this.group = group;
+    this.#cursor = cursor.clone();
+    this.#node = c.preferred(stream);
+    this.#gen = generation;
+  }
+
+  /** @internal */
+  static async open(c: Client, stream: string, group: string | null, start: Start): Promise<Consumer> {
+    let s = start;
+    let gen: bigint | undefined;
+    let cursor: Cursor | null = null;
+    if (s.kind === "committed") {
+      if (group === null) throw new InvalidArgumentError("leader0: a committed start needs a group");
+      const p = await c.positionOf(stream, group);
+      gen = p.generation;
+      cursor = p.cursor;
+      s = s.or;
+    }
+    if (!cursor) {
+      if (s.kind === "end" || s.kind === "time") cursor = await cursorAt(c, stream, s.kind === "end" ? END : s.timeMs);
+      else if (s.kind === "beginning") cursor = new Cursor();
+      else throw new InvalidArgumentError("leader0: a committed start's fallback must not be committed");
+    }
+    return new Consumer(c, stream, group, cursor, gen);
+  }
+
+  /** The position past every event polled: per writer log, the next sequence. */
+  get cursor(): Cursor {
+    return this.#cursor.clone();
+  }
+
+  /**
+   * The events past the cursor, at most about maxBytes of batches, and the cursor moved past
+   * them. None: caught up, as enough of the stream's nodes say (one holds every acknowledged
+   * batch).
+   */
+  async poll(maxBytes = 1 << 20): Promise<Event[]> {
+    // a batch can hold no event for this reader (the cursor is past them): read on, so an empty
+    // poll still means caught up
+    for (;;) {
+      const { events, batches } = await this.#pollOnce(maxBytes);
+      if (events.length > 0 || batches === 0) return events;
+    }
+  }
+
+  async #pollOnce(maxBytes: number): Promise<{ events: Event[]; batches: number }> {
+    const c = this.#c;
+    if (this.#cursor.size > MAX_CURSOR_LOGS) {
+      throw new InvalidArgumentError(`leader0: a cursor of ${this.#cursor.size} writer logs: more than a node reads from`);
+    }
+    if (!this.#nodes || Date.now() >= this.#nodesUntil) {
+      this.#nodes = await c.readers(this.stream, this.#node);
+      this.#nodesUntil = Date.now() + NODES_AGE_MS;
+    }
+    const nodes = this.#nodes.its;
+    const req = ctlReadCursor(this.stream, this.#cursor, maxBytes, false);
+    const need = needOf(nodes.length);
+    let answered = 0;
+    let last: unknown;
+    for (const i of nodes) {
+      let f;
+      try {
+        f = await c.call(i, K.Control, req);
+      } catch (e) {
+        if (e instanceof ClosedError) throw e;
+        last = e;
+        continue;
+      }
+      if (f.kind !== K.Batches && f.kind !== K.TimedBatches) {
+        last = new ProtocolError(`leader0: unexpected frame kind ${f.kind} to a read`);
+        continue;
+      }
+      answered++;
+      let got;
+      try {
+        got = takeBatches(f.body, f.kind === K.TimedBatches, this.#cursor);
+      } catch (e) {
+        this.#node = i;
+        throw new ProtocolError(`leader0: a read's answer from ${c.addr(i)} does not read: ${(e as Error).message}`);
+      }
+      if (got.batches > 0) {
+        this.#node = i;
+        this.#cursor = got.cursor;
+        return got;
+      }
+    }
+    this.#nodes = undefined; // (a node that did not answer may be one the stream has left: asked for again)
+    if (answered >= need) return { events: [], batches: 0 };
+    const why = `leader0: a read of ${this.stream} needs ${need} nodes, ${answered} answered: ${(last as Error)?.message}`;
+    if (last instanceof Leader0Error) {
+      last.message = why;
+      throw last;
+    }
+    throw new TransportError(why, { cause: last });
+  }
+
+  /** Stores the cursor as the group's position (after what was read is made durable). */
+  async commit(): Promise<void> {
+    if (this.group === null) throw new InvalidArgumentError("leader0: a consumer at a cursor has no group to commit to");
+    if (this.#gen === undefined) this.#gen = (await this.#c.positionOf(this.stream, this.group)).generation;
+    await this.#c.commitAt(this.#node, this.stream, this.group, this.#cursor, this.#gen);
+  }
+}
+
+/** The cursor at a time (`resolve`): the first batch logged at or after timeMs (2^64-1: the end). */
+async function cursorAt(c: Client, stream: string, timeMs: bigint): Promise<Cursor> {
+  const { doc } = await c.control(c.preferred(stream), ctlCursorAt(stream, asU64(timeMs) ?? END));
+  if (doc.op !== "cursor") throw new ProtocolError("leader0: unexpected answer to cursor_at");
+  return cursorFromJson(doc.cursor);
+}

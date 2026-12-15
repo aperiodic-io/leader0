@@ -105,6 +105,7 @@ mod tests {
     #[test]
     fn cases_are_unique_and_valid() {
         leader0_models::assert_cases(
+            &leader0_models::repo_root(),
             &all_cases(),
             &[
                 ("append_many", append_many::cases().len(), 7),
@@ -145,7 +146,7 @@ mod tests {
                 ("scrub", scrub::cases().len(), 9),
                 ("seed", seed::cases().len(), 4),
                 ("storage", storage::cases().len(), 18),
-                ("store", store::cases().len(), 37),
+                ("store", store::cases().len(), 38),
                 ("sync", sync::cases().len(), 12),
                 ("tiered", tiered::cases().len(), 11),
                 ("wal", wal::cases().len(), 9),

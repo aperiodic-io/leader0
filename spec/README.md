@@ -231,6 +231,37 @@ keep the suites from shrinking). The Go and Rust SDKs' reader dedup window, curs
 producer's coalescing of flushes are not ported (`clients/c/README.md`); the window is not
 modelled for C (the Pipeline model in `crates/models/src/client.rs` is the Rust SDK's).
 
+### The TypeScript client (`clients/typescript-native`)
+
+The TypeScript client implements the wire again, natively (Node's `net`, `tls` and `zlib`, no
+addon), a port of the C client's rules, held to the layers, error classes and rules every client
+shares (`clients/ARCHITECTURE.md`) and to the conformance suite (`clients/conformance`). Its tests
+run under Node and again under Bun (`clients/typescript-native/ci.sh`, CI's `ts-native-client`);
+`formal-gate.py` and cargo-mutants read Rust alone, and StrykerJS stands in for cargo-mutants.
+
+| What | Tool | Checks |
+|---|---|---|
+| Every batch format, frame, control request and answer, xxh3 and dedup key | golden corpus (`clients/fixtures`) | `fixtures.test.ts`: `batch.json` entry by entry, PCB3 written byte for byte; `wire.json`'s frames, AppendMany frame and acks, control requests byte for byte, answers (a u64 read exact), timed batches cut anywhere refused, every bit of a batch flipped refused, the six odd zstd blocks refused; `go_zstd.json` read; today's zstd and LZ4 batches read |
+| Batches, a read's batches against a cursor, JSON, LZ4 and zstd blocks, frames, cursors | property tests (fast-check, `FC_SEED`) | `props.test.ts`: round trips of every codec, any flipped bit, cut or added byte refused; a read's events against a reference of what the cursor takes and where it moves it, the cursor given not moved; JSON of any shape with exact u64s; LZ4 and zstd round trips, a zstd block only as one frame of its length |
+| The newest values merged; an append's attempts settled | model tests against references | `props.test.ts`: random answers of 1 to 3 nodes with floors and ties; `model.test.ts`: any sequence of attempt answers settles as the Pipeline model's `unsure` says (a refusal after an attempt that may have stored the batch is unknown) |
+| The mesh's retry and failover, the producer's window, the reader's cursor | state machines (`fc.commands`) against references, real sockets to fake nodes | `model.test.ts`: after every step the client's outcome is the reference's: appends over 1 to 3 nodes each acking, refusing, silent, closing or down (R1-R5: the very bytes on every attempt, nothing sent to a node not dialled); flushes each meeting a fate, syncs, a stall leaving the oldest in flight with none sent ahead of it (R9); polls with the node read first behind and nodes silent or answering garbage, never an event twice, never empty before a quorum is caught up, a damaged answer moving nothing (R11, R12). Each catches a bug put in on purpose (a refusal after an unknown attempt said refused; the one behind sent ahead; caught up on one answer); the mesh's first found a race of its own reference (a request written on a connection its node had just closed is sent), its reference now waiting for the close |
+| Damage every client refuses | `clients/conformance/damaged.json` (92 entries, a checksum written again over damage it alone would catch) | `fixtures.test.ts`: each refused with a `ProtocolError` (the C client's decoders refuse each too) |
+| xxh3-64 and -128 | the C client's port of the reference | `props.test.ts`: a length of each branch (0 to 3000 bytes), both widths (`tests/xxh3_vectors.json`, written by `clients/c/src/xxh3.c`) |
+| Every decoder of bytes from a node | a seeded mutation fuzzer | `fuzz.test.ts`: batches, Batches and TimedBatches bodies, frame headers, acks, owners' answers, JSON answers and the newest values' merge, over mutations of the corpus (`FUZZ_ITERS`, 200,000 in CI): each reads or is refused with a `ProtocolError`, nothing else |
+| Retries, refusals, quorum reads, the producer's window, tails, follows, deletes, owners | fake nodes in the process | `client.test.ts`: every ack status, an error frame, silence, a closed connection, an old protocol, a refused token (not sent); a retry the same bytes on the next node; the window of 128 through 300 flushes; one unanswered at its deadline kept and sent again the same bytes; a delete to the first node that takes the dial, unknown unanswered unless the floor rose; an owner's append taken and not answered unknown, and none after it |
+| What an application sees | real nodes (`acceptance.test.ts`, each scenario of `clients/conformance/scenarios.json` by id, and a test that none is missing) | append and read back, a group resumed through another client, large events, a token refused, replicas' duplicates and a retry deduplicated, an owned stream's takeover fencing its owner, a node killed mid-append, the window across its node's kill, outcome unknown at a stalled (SIGSTOP) node for a producer's batch, a delete and an owner's append, a delete whose node is down, a tail and a follow across a node's kill, TLS |
+
+The floors in `ci.sh` (Node's coverage over every suite): 90% of the lines and functions and
+85% of the branches of `clients/typescript-native/src`. Mutation testing (StrykerJS,
+`stryker.config.json`, run by the author on the diff): the tally and each survivor's triage are in
+the pull request.
+
+Not verified, and why: the protocol models (`crates/models`) model the Rust SDK's code; the
+TypeScript client's retry, window and cursor rules are checked by its own state machines against
+references, not by those models; Kani (the fuzz test and property tests take its place); the
+owner's rules by fake-node tests and acceptance scenarios only, no state machine. What the C client does not port, it does not either
+(`clients/typescript-native/README.md`).
+
 ### The native Python SDK (`clients/python-native`)
 
 The Python client also implements the wire again, natively in pure Python, so it is held to the
@@ -254,9 +285,11 @@ Not verified, and why: Kani (Python, not Rust: the fuzz and property tests take 
 protocol models (`crates/models`) model the Rust SDK's code. The Python client's retry, quorum
 and window rules are checked by the model tests above against references written from the C
 and Go SDKs' rules, not against `crates/models` itself; the owner's rules by the fake-node
-tests and the acceptance scenarios alone. Mutation testing is not run:
-cargo-mutants reads only Rust, and the coverage floor in `clients/python-native/ci.sh` (90% of
-the lines of `src/`, and 90% of lines and branches together) keeps the suites from shrinking.
+tests and the acceptance scenarios alone. Mutation testing: cargo-mutants reads only Rust, so
+mutmut stands in for it (run by the author over `src/`; the tally and each survivor's triage
+are in the pull request; it found an encoder that let a batch end at 2^64, and the tests of
+`test_boundaries.py`). The floors in `clients/python-native/ci.sh` (90% of the lines of `src/`,
+85% of its branches) keep the suites from shrinking.
 The Go SDK's reader dedup window, cursor fold, producer coalescing and per-node AppendMany
 window are not ported (`clients/python-native/README.md`).
 
@@ -615,7 +648,8 @@ back to the other slot (`manifest_decode_never_panics`; test
 **Models.** A stream leaving RAM and coming back from its summary (`Inner::evict`,
 `Inner::wake`); a checkpoint collected under the store's lock (`Store::begin_checkpoint`:
 the changed streams' summaries, `cold_end`, `contiguous`, the LSNs in RAM, the forgotten ones)
-and written later without it (`end_checkpoint`), or failing; records appended and marked
+and written later without it (`end_checkpoint`), or failing, or dropped unwritten (`Abandon`:
+its caller cancelled between the two, `checkpoint::Begun`); records appended and marked
 durable in any order, forgotten by a stream's own retention (one record, or its oldest up to a
 floor the stream keeps, `Trim`), absorbed in LSN order and served from the index from then on
 (nothing below the floor, `Inner::kept`); a power
@@ -647,6 +681,7 @@ forgot after the last checkpoint is back after a crash; the next pass forgets it
 | `MC_dormant_clear_at_commit` (expect) | 2 | 3 | 0 | a stream clean once written, not once collected: `Exact` fails |
 | `MC_dormant_replay_forgotten` (expect) | 1 | 3 | 1 | the restart replays a record forgotten past `contiguous`: `Exact` fails |
 | `MC_dormant_mark_below_floor` (expect) | 1 | 2 | 0 | a record marked durable below its stream's floor is served until absorbed: `Exact` fails |
+| `MC_dormant_abandon_unrestored` (expect) | 1 | 2 | 1 | a checkpoint dropped unwritten leaves its streams counted as written: `Exact` fails |
 
 **Found.** An eviction between a checkpoint's collection and its write: the stream counts as
 clean, leaves RAM, and wakes from its older summary (`MC_dormant_evict_in_flight`). Fixed: no
@@ -660,6 +695,16 @@ was absorbed or the node restarted, still counted in the stream's bytes
 (`MC_dormant_mark_below_floor`: Write, Write, Mark 2, Trim 2, Mark 1, Absorb). Fixed: a batch
 that becomes durable below its stream's floor is forgotten then (`Inner::settle`), as one of a
 deleted log is.
+
+**Found** (CI's `restart_memory`, then modelled: `Abandon`, the switch `abandon_restores`):
+a checkpoint whose caller was cancelled after `begin_checkpoint` (a test's aborted task: no task
+of the shipped node is cancelled mid-checkpoint) dropped what it collected, its streams counted
+as written, the next checkpoint covered their records without their summaries, and a crash lost
+an acknowledged batch (`MC_dormant_abandon_unrestored`: Write, Mark, Absorb, Collect, Abandon,
+Collect, Commit, Crash). Fixed: `LocalNode::checkpoint` holds its collection in a `Begun`, whose
+drop unwritten marks its streams changed again, as a failed write does. Test:
+`node::props_restart::a_checkpoint_cancelled_after_it_began_loses_no_acknowledged_batch`
+(failed first).
 
 ## Retired writer logs: `Retire` (`crates/models/src/store.rs`)
 

@@ -1,0 +1,41 @@
+{
+  "$schema": "./node_modules/@stryker-mutator/core/schema/stryker-schema.json",
+  "mutate": [
+    "src/**/*.ts",
+    "!src/index.ts"
+  ],
+  "testRunner": "tap",
+  "tap": {
+    "testFiles": [
+      "tests/fixtures.test.ts",
+      "tests/props.test.ts",
+      "tests/props_edges.test.ts",
+      "tests/model.test.ts",
+      "tests/fuzz.test.ts",
+      "tests/client.test.ts"
+    ],
+    "nodeArgs": [
+      "--test-reporter=tap",
+      "--max-old-space-size=1536"
+    ]
+  },
+  "coverageAnalysis": "perTest",
+  "concurrency": 3,
+  "timeoutMS": 20000,
+  "timeoutFactor": 2,
+  "reporters": [
+    "clear-text",
+    "progress-append-only",
+    "json"
+  ],
+  "jsonReporter": {
+    "fileName": "reports/mutation/mutation.json"
+  },
+  "thresholds": {
+    "high": 90,
+    "low": 75,
+    "break": null
+  },
+  "tempDirName": ".stryker-tmp",
+  "cleanTempDir": "always"
+}

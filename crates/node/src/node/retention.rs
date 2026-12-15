@@ -111,16 +111,17 @@ impl<A: Addon> LocalNode<A> {
         self.checkpoints.fetch_add(1, Ordering::Relaxed);
         // (its summaries are taken under the store's lock: on a blocking thread too, so the
         // runtime goes on while it holds it, `a_checkpoint_waiting_for_the_store_s_lock_holds_no_worker`)
+        // (cancel-safe: one dropped before its end counts its streams as changed again)
         let store = self.store.clone();
-        let p = blocking(move || store.begin_checkpoint()).await?;
-        let synced = match self.store.unchanged(&p) {
+        let p = blocking(move || store.begin()).await?;
+        let synced = match p.unchanged() {
             true => Ok(()),
             false => self.wal.sync().await.map(|_| ()),
         };
-        let (store, hold) = (self.store.clone(), self.cfg.hold_checkpoint.clone());
+        let hold = self.cfg.hold_checkpoint.clone();
         blocking(move || {
             let _held = hold.as_ref().map(|h| h.lock());
-            store.end_checkpoint(p, synced)
+            p.end(synced)
         })
         .await?
     }

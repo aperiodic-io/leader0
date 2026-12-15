@@ -627,6 +627,95 @@ fn a_checkpoint_waiting_for_the_store_s_lock_holds_no_worker() {
     });
 }
 
+/// Why: a checkpoint takes the changed streams' summaries and counts them as written
+/// (`begin_checkpoint`), then writes them once the log synced (`end_checkpoint`). A caller
+/// cancelled between the two (a task aborted mid-pass) dropped what it took: those streams
+/// counted as written, the next checkpoint covered their batches without them, and a crash
+/// after it lost an acknowledged batch (a restart read nothing of the last stream
+/// written). A checkpoint dropped unwritten counts its streams as changed again, as a failed
+/// write does (the Dormant model, `MC_dormant_abandon_unrestored`). (The cancel: while its
+/// begin waits for the store's lock, which runs to its end on a blocking thread all the same.)
+#[test]
+fn a_checkpoint_cancelled_after_it_began_loses_no_acknowledged_batch() {
+    let d = tempfile::tempdir().unwrap();
+    let log = LogId {
+        stream: "s".into(),
+        writer: "w".into(),
+        epoch: 1,
+    };
+    rt().block_on(async {
+        let node = Node::open(config(d.path())).await.unwrap();
+        let b = Batch::encode(&log, 0, &[(1, b"e")]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        // (in a sealed, absorbed segment: a checkpoint covers it, a restart replays none of it)
+        node.wal.seal().await.unwrap();
+        node.absorb().await.unwrap();
+        let (held, holding) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let store = node.store.clone();
+        let lock = std::thread::spawn(move || {
+            store.locked(|| {
+                held.send(()).unwrap();
+                let _ = wait.recv();
+            })
+        });
+        holding.recv().unwrap();
+        let n = node.clone();
+        let cancelled = tokio::spawn(async move { n.checkpoint().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancelled.abort();
+        assert!(cancelled.await.unwrap_err().is_cancelled());
+        go.send(()).unwrap();
+        lock.join().unwrap();
+        // (its begin ran, on its blocking thread)
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        node.checkpoint().await.unwrap();
+        drop(node); // killed
+        let node = Node::open(config(d.path())).await.unwrap();
+        let c = node.store.cursor_at("s", 0);
+        let read = node.store.read_cursor("s", &c, 1 << 20).unwrap().0;
+        assert_eq!(
+            read.len(),
+            1,
+            "the acknowledged batch reads after the restart"
+        );
+    });
+}
+
+/// Why: under write caching a checkpoint's summaries count batches the log may not have
+/// synced yet, so the log syncs before the checkpoint is written (a power loss would leave
+/// summaries counting batches it lost); a checkpoint with nothing changed writes nothing and
+/// syncs nothing (`Begun::unchanged`).
+#[test]
+fn a_checkpoint_syncs_the_log_first_only_when_it_writes() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = config(d.path());
+    c.flush_delay_ms = 60_000;
+    c.flush_bytes = 1 << 30;
+    let log = LogId {
+        stream: "s".into(),
+        writer: "w".into(),
+        epoch: 1,
+    };
+    rt().block_on(async {
+        // (a cluster's node: write caching rests on its replicas)
+        let node = Node::open_with(c, Arc::default(), true).await.unwrap();
+        let syncs = || node.wal.stats.syncs.load(Ordering::Relaxed);
+        let b = Batch::encode(&log, 0, &[(1, b"e")]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        let before = syncs();
+        node.checkpoint().await.unwrap();
+        assert!(
+            syncs() > before,
+            "a checkpoint of a changed stream syncs the log first"
+        );
+        node.checkpoint().await.unwrap();
+        let before = syncs();
+        node.checkpoint().await.unwrap();
+        assert_eq!(syncs(), before, "nothing changed: no sync");
+    });
+}
+
 /// Why: before the cap drops segments it vacates them (`Store::vacate`: the index runs of
 /// the logs there that need it, and the segments' index for streams out of RAM: 0.3 to
 /// 0.9 s a pass at 50,000 streams), and after the drop it trims the store (`Store::trim`,
