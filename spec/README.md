@@ -586,7 +586,8 @@ back to the other slot (`manifest_decode_never_panics`; test
 **Models.** A stream leaving RAM and coming back from its summary (`Inner::evict`,
 `Inner::wake`); a checkpoint collected under the store's lock (`Store::begin_checkpoint`:
 the changed streams' summaries, `cold_end`, `contiguous`, the LSNs in RAM, the forgotten ones)
-and written later without it (`end_checkpoint`), or failing; records appended and marked
+and written later without it (`end_checkpoint`), or failing, or dropped unwritten (`Abandon`:
+its caller cancelled between the two, `checkpoint::Begun`); records appended and marked
 durable in any order, forgotten by a stream's own retention (one record, or its oldest up to a
 floor the stream keeps, `Trim`), absorbed in LSN order and served from the index from then on
 (nothing below the floor, `Inner::kept`); a power
@@ -618,6 +619,7 @@ forgot after the last checkpoint is back after a crash; the next pass forgets it
 | `MC_dormant_clear_at_commit` (expect) | 2 | 3 | 0 | a stream clean once written, not once collected: `Exact` fails |
 | `MC_dormant_replay_forgotten` (expect) | 1 | 3 | 1 | the restart replays a record forgotten past `contiguous`: `Exact` fails |
 | `MC_dormant_mark_below_floor` (expect) | 1 | 2 | 0 | a record marked durable below its stream's floor is served until absorbed: `Exact` fails |
+| `MC_dormant_abandon_unrestored` (expect) | 1 | 2 | 1 | a checkpoint dropped unwritten leaves its streams counted as written: `Exact` fails |
 
 **Found.** An eviction between a checkpoint's collection and its write: the stream counts as
 clean, leaves RAM, and wakes from its older summary (`MC_dormant_evict_in_flight`). Fixed: no
@@ -631,6 +633,16 @@ was absorbed or the node restarted, still counted in the stream's bytes
 (`MC_dormant_mark_below_floor`: Write, Write, Mark 2, Trim 2, Mark 1, Absorb). Fixed: a batch
 that becomes durable below its stream's floor is forgotten then (`Inner::settle`), as one of a
 deleted log is.
+
+**Found** (CI's `restart_memory`, then modelled: `Abandon`, the switch `abandon_restores`):
+a checkpoint whose caller was cancelled after `begin_checkpoint` (a test's aborted task: no task
+of the shipped node is cancelled mid-checkpoint) dropped what it collected, its streams counted
+as written, the next checkpoint covered their records without their summaries, and a crash lost
+an acknowledged batch (`MC_dormant_abandon_unrestored`: Write, Mark, Absorb, Collect, Abandon,
+Collect, Commit, Crash). Fixed: `LocalNode::checkpoint` holds its collection in a `Begun`, whose
+drop unwritten marks its streams changed again, as a failed write does. Test:
+`node::props_restart::a_checkpoint_cancelled_after_it_began_loses_no_acknowledged_batch`
+(failed first).
 
 ## Retired writer logs: `Retire` (`crates/models/src/store.rs`)
 

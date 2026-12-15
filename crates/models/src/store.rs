@@ -807,6 +807,11 @@ mod dormant {
         pub(super) skip_forgotten: bool,
         pub(super) evict_in_flight_guard: bool,
         pub(super) forget_below_floor: bool,
+        /// A checkpoint dropped unwritten (`Abandon`: its caller cancelled between
+        /// `begin_checkpoint` and `end_checkpoint`, a task aborted mid-pass) counts its streams
+        /// as changed again, as a failed write does (`checkpoint::Begun`'s drop). Off: they
+        /// stay counted as written, and the next checkpoint covers their records without them.
+        pub(super) abandon_restores: bool,
     }
 
     impl Model for Dormant {
@@ -982,6 +987,13 @@ mod dormant {
                 {
                     let mut ns = *s;
                     ns.dirty |= s.pend.streams;
+                    ns.pend = Pend::NONE;
+                    out.push(ns);
+                }
+                // Abandon: dropped unwritten (`checkpoint::Begun`'s drop; restoring, it is
+                // CommitFails's step)
+                if !self.abandon_restores {
+                    let mut ns = *s;
                     ns.pend = Pend::NONE;
                     out.push(ns);
                 }
@@ -1679,7 +1691,7 @@ mod retire {
 }
 
 // ============================================================================
-// Case registration (all 25 configs)
+// Case registration
 // ============================================================================
 
 const MIX_012: &[u8] = &[0, 1, 2];
@@ -1694,6 +1706,34 @@ fn run_dormant(
     evict_in_flight_guard: bool,
     forget_below_floor: bool,
 ) -> CheckResult {
+    run_dormant_with(
+        num_streams,
+        max_len,
+        max_crashes,
+        [
+            clear_at_collect,
+            skip_forgotten,
+            evict_in_flight_guard,
+            forget_below_floor,
+            true,
+        ],
+    )
+}
+
+/// `run_dormant`'s rules, `abandon_restores` last.
+fn run_dormant_with(
+    num_streams: usize,
+    max_len: u8,
+    max_crashes: u8,
+    rules: [bool; 5],
+) -> CheckResult {
+    let [
+        clear_at_collect,
+        skip_forgotten,
+        evict_in_flight_guard,
+        forget_below_floor,
+        abandon_restores,
+    ] = rules;
     check_safety(&dormant::Dormant {
         num_streams,
         max_len,
@@ -1702,6 +1742,7 @@ fn run_dormant(
         skip_forgotten,
         evict_in_flight_guard,
         forget_below_floor,
+        abandon_restores,
     })
 }
 
@@ -2162,6 +2203,16 @@ pub fn cases() -> Vec<Case> {
             expect: Some("Exact"),
             nightly: false,
             run: || run_dormant(1, 2, 0, true, true, true, false),
+        },
+        // a checkpoint cancelled between its begin and its write, then another, then a
+        // crash: the first's streams counted as written, and the record is lost
+        Case {
+            name: "store/MC_dormant_abandon_unrestored",
+            spec: "Dormant",
+            source_file: file!(),
+            expect: Some("Exact"),
+            nightly: false,
+            run: || run_dormant_with(1, 2, 1, [true, true, true, true, false]),
         },
         Case {
             name: "store/MC_dormant_replay_forgotten",
