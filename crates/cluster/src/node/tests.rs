@@ -6003,6 +6003,78 @@ mod model_acked {
         assert_eq!(node.local.store.peer(1), None);
     }
 
+    /// Why: a peer answers by the lists the asker names, each looked up as itself in its own
+    /// history. A key it skipped looking up turns the filter off; one it matched to another of
+    /// its lists answers by that list's placement (mutants of `resolve` in the inventory arm).
+    /// v0 placed "s" on both nodes, v1 and v2 on node 0 alone.
+    #[tokio::test]
+    async fn inventory_resolves_each_key_to_its_own_list() {
+        let d = tempfile::tempdir().unwrap();
+        let nodes = linked_pair(d.path()).await;
+        let node = &nodes[0];
+        let v0 = node.members();
+        let alone: Vec<_> = v0.nodes.iter().filter(|n| n.id == 0).cloned().collect();
+        assert!(
+            node.adopt_list(1, alone.clone(), v0.rules.clone())
+                .await
+                .unwrap()
+        );
+        let v1 = node.members();
+        let mut moved = alone;
+        moved[0].domain = "c".into();
+        assert!(node.adopt_list(2, moved, v0.rules.clone()).await.unwrap());
+        let v2 = node.members();
+        assert_ne!(v1.key, v2.key);
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
+        assert_eq!(node.append(1, b).await.status, AckStatus::Ok);
+        let page = async |lists: Vec<(u64, u64)>| {
+            let req = serde_json::json!({"op":"inventory","from":0,"max":8,"incarnation":0,
+                "format":1,"placement":{"format":1,"lists":lists}});
+            let ask = serde_json::from_value(req).unwrap();
+            let ControlResp::Inventory(inv) = node.control(ask, Ident::Peer(1, 0)).await.unwrap()
+            else {
+                panic!()
+            };
+            inv.logs.len()
+        };
+        assert_eq!(page(vec![v2.key, v1.key]).await, 0);
+        assert_eq!(page(vec![v1.key]).await, 0, "a list of the history alone");
+        assert_eq!(
+            page(vec![v2.key, v1.key, v0.key]).await,
+            1,
+            "a former holder"
+        );
+    }
+
+    /// Why: a pass follows a peer's log to its end a page at a time, saving the cursor after
+    /// each (`repair_peer`). A pass that ended at its first saved page left the rest of a peer
+    /// with more logs than a page names to later passes. Past `INVENTORY_FEW` streams a page
+    /// names `INVENTORY_PAGE` logs.
+    #[tokio::test]
+    async fn a_pass_follows_a_peer_over_several_pages_to_its_end() {
+        let d = tempfile::tempdir().unwrap();
+        let nodes = linked_pair(d.path()).await;
+        let n = INVENTORY_FEW + INVENTORY_PAGE / 2;
+        for i in 0..n {
+            let log = LogId {
+                stream: format!("s{i}"),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
+            let (ack, _) = nodes[0].append_timed(1, b, vec![]).await;
+            assert_eq!(ack.status, AckStatus::Ok);
+        }
+        let (fetched, errors) = nodes[1].repair_pass().await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(fetched, n as u64);
+    }
+
     /// Why: a page's work is a frontier per log it names, looked up before any filter after it
     /// could drop the log. The page judges a log by its own records (RepairSkip's
     /// `skip_by_page`): one whose records here the asker acknowledged is left out though its
