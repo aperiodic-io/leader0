@@ -79,6 +79,8 @@ struct Scoped {
     seeked: AtomicU64,
     /// Holds each `admit` until a permit is given, if set: an admission that waits its turn.
     gate: parking_lot::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// Each `admit` asked: its stream and bytes.
+    asked: parking_lot::Mutex<Vec<(String, u64)>>,
 }
 
 impl Admission for Arc<Scoped> {
@@ -106,7 +108,8 @@ impl Admission for Arc<Scoped> {
         self.sign_in(token).await
     }
 
-    async fn admit(&self, _: &(), _: &str, _: u64) -> Result<(), Refused> {
+    async fn admit(&self, _: &(), stream: &str, bytes: u64) -> Result<(), Refused> {
+        self.asked.lock().push((stream.to_string(), bytes));
         let gate = self.gate.lock().clone();
         if let Some(g) = gate {
             g.acquire().await.unwrap().forget();
@@ -1316,6 +1319,45 @@ async fn catalog_offsets_and_timestamp_scans_are_held_to_the_tenancy() {
         before + 1,
         "the end is no scan"
     );
+}
+
+/// Why: an admission is charged what the write stores: the catalog's record, and the commit's
+/// entries, each the bytes that land in its stream. A commit that stores nothing (a grant that
+/// does not write, or no partition named) is not admitted at all.
+#[tokio::test]
+async fn an_admission_is_charged_what_the_write_stores() {
+    let n = node().await;
+    let (d, at, admit) = door(n.at, |_| {}).await;
+    let mut c = Plain::signed_in(at.kafka, "tenant").await;
+    let made = create_code(&mut c, 0, &create(0, "a-topic", 3, 1, false, false, false)).await;
+    assert_eq!(made, 0);
+    assert_eq!(
+        commit(&mut c, 2, &commit_body(2, "g", -1, "", "a-topic", 1, 7)).await,
+        0
+    );
+    let st = d.tenant("acme/").await.unwrap();
+    let (meta, offsets) = ("acme/kafka/__metadata", "acme/kafka/__consumer_offsets");
+    let meta_bytes = read_all(&st, meta).await.last().unwrap().1.len() as u64;
+    let offsets_bytes = read_all(&st, offsets).await.last().unwrap().1.len() as u64;
+    let asked = admit.asked.lock().clone();
+    let want = vec![
+        (meta.to_string(), meta_bytes),
+        (offsets.to_string(), offsets_bytes),
+    ];
+    assert_eq!(asked, want);
+    // a reader's commit, and one that names no partition: nothing to admit
+    let mut r = Plain::signed_in(at.kafka, "reader").await;
+    let code = commit(&mut r, 2, &commit_body(2, "g", -1, "", "a-topic", 1, 8)).await;
+    assert_eq!(code, GROUP_AUTHORIZATION_FAILED);
+    let mut none = body(OFFSET_COMMIT, 2);
+    none.string("g");
+    none.i32(-1);
+    none.string("");
+    none.i64(-1);
+    none.array(0);
+    let a = c.call(OFFSET_COMMIT, 2, &none).await;
+    assert_eq!(Rd::new(&a, false).i32().unwrap(), 0, "throttle");
+    assert_eq!(admit.asked.lock().len(), 2, "neither was admitted");
 }
 
 /// Why: an admission may wait its turn (a tenant's rate). A commit waiting there must not hold

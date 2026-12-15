@@ -830,6 +830,15 @@ pub(crate) fn refused_code(r: &Refused) -> i16 {
     }
 }
 
+/// The bytes of a topic's catalog record (`Tenant::set_topic`'s).
+fn topic_record_len(topic: &str, partitions: i32) -> u64 {
+    let entry = tenant::TopicMetaEntry {
+        topic: topic.to_string(),
+        partitions,
+    };
+    serde_json::to_vec(&entry).map_or(0, |b| b.len() as u64)
+}
+
 async fn create_topics<A: Admission>(
     v: i16,
     r: &mut Rd<'_>,
@@ -900,7 +909,11 @@ async fn create_topics<A: Admission>(
             (TOPIC_ALREADY_EXISTS, "the topic exists")
         } else if let Err(r) = admit
             // (the catalog's record, an append to the prefix's catalog stream)
-            .admit(&grant.tenant, &state.meta_stream(), name.len() as u64 + 32)
+            .admit(
+                &grant.tenant,
+                &state.meta_stream(),
+                topic_record_len(&name, parts),
+            )
             .await
         {
             (refused_code(&r), "refused by the tenant's quota or rate")
