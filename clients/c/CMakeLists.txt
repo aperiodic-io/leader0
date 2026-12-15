@@ -1,12 +1,17 @@
 cmake_minimum_required(VERSION 3.16)
-project(leader0 VERSION 0.1.0 LANGUAGES C)
+project(leader0 VERSION 0.9.0 LANGUAGES C)
 
 # libleader0: Leader0's native protocol in C11, on libc and POSIX sockets. TLS (OpenSSL) and
 # zstd batches (libzstd) are optional: AUTO takes each if it is found, ON requires it, OFF
 # leaves it out (a tls:// node, or a zstd batch, is then L0_UNSUPPORTED).
 set(LEADER0_TLS AUTO CACHE STRING "TLS by OpenSSL: AUTO, ON or OFF")
 set(LEADER0_ZSTD AUTO CACHE STRING "zstd batches by libzstd: AUTO, ON or OFF")
-option(LEADER0_TESTS "build the tests" ON)
+# (on where the tests are: a release tarball, docs/RELEASING.md, has none)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  option(LEADER0_TESTS "build the tests" ON)
+else()
+  option(LEADER0_TESTS "build the tests" OFF)
+endif()
 option(LEADER0_SANITIZE "build with ASan and UBSan" OFF)
 option(LEADER0_COVERAGE "build with coverage (gcov)" OFF)
 option(LEADER0_FUZZ "build the libFuzzer targets (clang)" OFF)

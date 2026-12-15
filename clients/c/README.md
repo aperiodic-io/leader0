@@ -9,6 +9,10 @@ cmake -S clients/c -B build && cmake --build build && cmake --install build
 cc app.c $(pkg-config --cflags --libs leader0)
 ```
 
+A release's sources are `leader0-c-<version>.tar.gz` on its
+[GitHub release](https://github.com/aperiodic-io/leader0/releases), checked by its `SHA256SUMS`:
+the same build from the tarball's directory (`cmake -S leader0-c-<version> -B build`).
+
 | CMake option | Default | |
 |---|---|---|
 | `LEADER0_TLS` | `AUTO` | `tls://` nodes, by OpenSSL. `ON` requires it, `OFF` leaves it out (a `tls://` node is `L0_UNSUPPORTED`) |

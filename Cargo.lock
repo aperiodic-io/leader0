@@ -1481,7 +1481,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "leader0-client"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1498,7 +1498,7 @@ dependencies = [
 
 [[package]]
 name = "leader0-cluster"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1542,7 +1542,7 @@ dependencies = [
 
 [[package]]
 name = "leader0-models"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "leader0-storage",
  "rustc-hash",
@@ -1551,7 +1551,7 @@ dependencies = [
 
 [[package]]
 name = "leader0-node"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1584,7 +1584,7 @@ dependencies = [
 
 [[package]]
 name = "leader0-storage"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "bytes",
  "crc32c",
@@ -1602,7 +1602,7 @@ dependencies = [
 
 [[package]]
 name = "leader0-wire"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "bytes",

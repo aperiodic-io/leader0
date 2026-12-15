@@ -1,0 +1,35 @@
+# Changelog
+
+Every release of Leader0: the node (Core and Community), its images and binaries, and the SDKs,
+all at one version. A release's full notes are [docs/releases/](docs/releases/), and its GitHub
+release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
+
+## [0.9.0] - 2026-12-15
+
+The first public release ([notes](docs/releases/0.9.0.md)).
+
+### Published
+
+- Node images `ghcr.io/aperiodic-io/leader0` (Core) and `ghcr.io/aperiodic-io/leader0-community`
+  (Community), linux/amd64 and linux/arm64, tagged `0.9.0`, `0.9` and `latest`.
+- `leader0-node` and `leader0-node-community` for Linux x86_64 and aarch64, as tarballs on the
+  GitHub release with `SHA256SUMS`.
+- SDKs: `leader0-client` and `leader0-wire` (crates.io), `github.com/aperiodic-io/leader0/clients/go`
+  (`clients/go/v0.9.0`), `@aperiodic-io/leader0-native` (npm), `leader0-native` (PyPI), and the C
+  and C++ clients as source tarballs on the GitHub release.
+
+### Added
+
+- `leader0-node --version` and `leader0-node-community --version` print the binary's name and its
+  release.
+- The release workflow (`.github/workflows/release.yml`): every artifact above built and checked
+  on every pull request (dry run), and published from a `v*` tag.
+- The C and C++ builds leave their tests off when the tests are not there (a release tarball).
+
+### Changed
+
+- The Rust SDK's `testkit::IMAGE` is the release's Core image (`ghcr.io/aperiodic-io/leader0:0.9.0`),
+  not a commit of a private build.
+- Every crate, SDK and version macro is at 0.9.0 (was 0.1.0, unreleased).
+
+[0.9.0]: https://github.com/aperiodic-io/leader0/releases/tag/v0.9.0

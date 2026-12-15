@@ -33,7 +33,7 @@ from .owner import Handoff, OwnedEvent, Owner
 from .producer import Producer
 from .reader import Changed, Consumer, Follow, Start, Tail
 
-__version__ = "0.1.0"
+__version__ = "0.9.0"
 
 __all__ = [
     "Batch",

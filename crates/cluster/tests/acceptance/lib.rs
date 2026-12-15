@@ -9197,3 +9197,20 @@ pub async fn logs_say(w: &mut Mesh, what: String, secs: u64) {
         }
     }
 }
+
+#[then(
+    regex = r"^the node's binary run with --version prints its name and the release's version, and exits 0$"
+)]
+pub fn node_version(_w: &mut Mesh) {
+    let bin = node_bin();
+    let out = Command::new(bin).arg("--version").output().unwrap();
+    let name = bin.file_name().unwrap().to_string_lossy();
+    // (the workspace's version: every crate of it, this suite's too, has the same)
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(said, format!("{name} {}\n", env!("CARGO_PKG_VERSION")));
+}
