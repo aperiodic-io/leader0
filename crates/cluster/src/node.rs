@@ -1759,26 +1759,11 @@ impl<T: Tenancy> NodeOf<T> {
             "this node is new to {stream:?} and has not settled under the list"
         );
         let lists = self.owner_lists(stream);
-        Ok(match self.local.owned_control(c).await? {
-            ControlResp::Copy {
-                fence,
-                log,
-                held,
-                refused,
-                ckpt,
-                acked,
-                ..
-            } => ControlResp::Copy {
-                fence,
-                log,
-                held,
-                refused,
-                ckpt,
-                acked,
-                lists,
-            },
-            r => r,
-        })
+        let mut answer = self.local.owned_control(c).await?;
+        if let ControlResp::Copy { lists: l, .. } = &mut answer {
+            *l = lists;
+        }
+        Ok(answer)
     }
 
     /// The stream's nodes by the list this node goes by, then by each list it went by since it

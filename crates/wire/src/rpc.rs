@@ -1620,6 +1620,27 @@ mod props {
         }
     }
 
+    /// Why: a request that times out before the connection's way out takes its frame was sent
+    /// nothing (`client::NotSent`, which an owner counts as a node not reached); one that timed
+    /// out waiting for its answer was sent, and its outcome is not known.
+    #[tokio::test(start_paused = true)]
+    async fn a_raw_request_that_times_out_before_it_is_queued_was_not_sent() {
+        let (ours, _theirs) = tokio::io::duplex(1); // (never read)
+        let (r, w) = tokio::io::split(ours);
+        let c = RpcClient::start(Box::new(r), Box::new(w));
+        let (mut unsent, mut sent) = (0, 0);
+        for _ in 0..5000 {
+            let t = Duration::from_millis(1);
+            let e = (c.raw(Kind::Control, bytes::Bytes::new(), t).await)
+                .expect_err("no answer ever comes");
+            match e.downcast_ref::<crate::client::NotSent>() {
+                Some(_) => unsent += 1,
+                None => sent += 1,
+            }
+        }
+        assert!(unsent > 0 && sent > 0, "unsent {unsent}, sent {sent}");
+    }
+
     /// Why: a request whose caller gave up while its frame waited for room on the connection's
     /// way out (`enqueue`'s send, on a peer that reads nothing) was left registered for ever:
     /// the timeout dropped the future after the insert, and nothing took the entry out. A busy

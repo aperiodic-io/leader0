@@ -328,8 +328,7 @@ impl<A: Addon> Owner<A> {
             let (mut synced, mut deleted) = (vec![], floor);
             for i in 0..o.held.len() {
                 match o.sync(i, b.node).await {
-                    Ok(h) if h >= o.len => synced.push(i),
-                    Ok(_) => {}
+                    Ok(h) => synced.extend((h >= o.len).then_some(i)),
                     Err(e) => {
                         if let Some(Refused::Deleted(f)) = e.downcast_ref::<Refused>() {
                             deleted = deleted.max(*f);
@@ -340,6 +339,7 @@ impl<A: Addon> Owner<A> {
             // (a majority of each list the syncs' answers named too: one the copies changed to
             // since the promises names nodes that promised nothing, and an older owner that
             // never heard of it may take them, OwnedCopies `MC_owned_copies` before the rule)
+            let took = synced.len();
             if o.enough(&synced) && o.enough(&promised) {
                 o.acked = o.len;
                 o.tell();
@@ -347,8 +347,7 @@ impl<A: Addon> Owner<A> {
             }
             anyhow::ensure!(
                 deleted > floor,
-                "{} of the {need} nodes needed took the log, or the stream's nodes changed under the takeover",
-                synced.len()
+                "{took} of the {need} nodes needed took the log, or the stream's nodes changed under the takeover"
             );
             floor = deleted;
         }

@@ -1054,6 +1054,31 @@ mod props {
     use proptest::prelude::*;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+    /// Why: a frame of appends that times out before the connection's way out takes it was
+    /// sent nothing (`NotSent`): its appends are a definite failure, retried as such, not an
+    /// outcome unknown. One that timed out waiting for its answer was sent, and is not one.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_that_times_out_before_it_is_queued_was_not_sent() {
+        let (ours, _theirs) = tokio::io::duplex(1); // (never read)
+        let (r, w) = tokio::io::split(ours);
+        let c = Arc::new(RpcClient::start(Box::new(r), Box::new(w)));
+        let link = Link::new("tcp://127.0.0.1:1".parse().unwrap());
+        let (mut unsent, mut sent) = (0, 0);
+        for _ in 0..5000 {
+            let order = link.sending.lock().await;
+            let t = Duration::from_millis(1);
+            let e = (link
+                .timed_in_order(&c, Kind::Append, Bytes::new(), t, order)
+                .await)
+                .expect_err("no answer ever comes");
+            match e.downcast_ref::<NotSent>() {
+                Some(_) => unsent += 1,
+                None => sent += 1,
+            }
+        }
+        assert!(unsent > 0 && sent > 0, "unsent {unsent}, sent {sent}");
+    }
+
     /// A batch of writer `w`'s log, of the sequences `first..first + n`.
     fn batch(w: u8, first: u64, n: u64) -> Batch {
         let log = LogId {
