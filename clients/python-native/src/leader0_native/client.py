@@ -1015,7 +1015,7 @@ class Producer:
         if f.fut is not None:
             try:
                 kind, ack = await asyncio.wait_for(f.fut, c.rpc_timeout)
-            except (asyncio.TimeoutError, Leader0Error, asyncio.CancelledError):
+            except (asyncio.TimeoutError, Leader0Error):
                 f.tries.last = Timeout(f"leader0: {c._addrs[self._home].text}: no ack in time")
                 self._lost()
             else:
