@@ -2355,7 +2355,7 @@ pub fn cases() -> Vec<Case> {
         },
         // Retention at different moments: node 0's batch reaches node 1 by repair before the
         // fan-out, and the retention of nodes 1 and 2 takes it before the fan-out reaches them.
-        // Answered as a conflict (`expired_unknown` off, as built), node 0 hides its own copy
+        // Answered as a conflict (`expired_unknown` off, as built before), node 0 hides its own copy
         // and its yield finds no majority (the expired nodes hold nothing): hidden for good, with
         // no other bytes anywhere...
         Case {

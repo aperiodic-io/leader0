@@ -4461,8 +4461,10 @@ no committed tenant was lost, on 1,000 seeds with crashes.
   reads, tokio's under `sim`; the WAL thread has no runtime, so it reads the machine's: a
   simulation of write caching would first give that thread the host's time, an earlier change P0-4.)
 - **The wall clock**: `SystemTime` (`clock::system_now`, `since_epoch`) is the machine's: a
-  record's append time (retention, dedup windows, `max_age_ms`), writer logs' epochs. The sim's
-  nodes keep clear of what reads it (no retention bound, a dedup window longer than a run).
+  record's append time (retention, `max_age_ms`), writer logs' epochs, and the start of the
+  write path's dedup window (`node::dedup_now_s`: the wall clock read once, then the log's
+  clock's seconds, tokio's under `sim`). The sim's nodes keep clear of what reads it (no
+  retention bound, a dedup window longer than a run).
 - **openraft's randomness**: each node's election timeout is a range of one millisecond in the
   sim's config (`control_election_ms`), so the library's unseeded draw has one value; leader elections
   with equal timeouts are not run.

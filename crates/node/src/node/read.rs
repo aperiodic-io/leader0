@@ -279,7 +279,9 @@ impl<A: Addon> LocalNode<A> {
     }
 
     /// `apply_retention` as of `now_ms`: a retention pass at a time of the caller's choosing
-    /// (a test that must not wait for an age limit to pass).
+    /// (a test that must not wait for an age limit to pass). The write path's dedup window is
+    /// swept by its own clock (`node::dedup_now_s`, which a wall clock set back or forward does
+    /// not move), not by `now_ms`.
     pub async fn apply_retention_at(&self, now_ms: u64) -> Result<()> {
         let t = crate::clock::now();
         let r = self.retention_pass(now_ms).await;

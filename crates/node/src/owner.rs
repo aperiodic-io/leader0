@@ -282,7 +282,7 @@ impl<A: Addon> Owner<A> {
         }
         let promised: Vec<usize> = copies.iter().map(|c| c.node).collect();
         if !enough(&mc.ids, &promised, need, &heard) {
-            return Err(refused(why, copies.len(), need));
+            return Err(not_promised(why, &mc.ids, &heard, promised.len(), need));
         }
         let (mc_nodes, live) = (mc.node_count(), mc.live());
         let mut o = Owner {
@@ -501,13 +501,9 @@ impl<A: Addon> Owner<A> {
         // the others took (the outcome not known, as any refusal beside a node that took it)
         let fenced = why.iter().any(|r| matches!(r, Refused::Fenced(_)));
         if fenced || !self.enough(&got) {
-            return Err(not_taken(
-                why,
-                unsent,
-                self.held.len(),
-                got.len(),
-                self.need,
-            ));
+            let e = not_taken(why, unsent, self.held.len(), got.len(), self.need);
+            let heard = self.heard.lock().expect("unpoisoned").clone();
+            return Err(with_unknown(e, &self.mc.ids, &heard));
         }
         (self.len, self.poisoned) = (end, false);
         self.acked = end;
@@ -809,6 +805,42 @@ fn enough(ids: &[u32], took: &[usize], need: usize, lists: &[u32]) -> bool {
         .fold(0u32, |m, &id| m | 1u32.checked_shl(id).unwrap_or(0));
     took.len() >= need
         && (lists.iter()).all(|&l| l == 0 || (mask & l).count_ones() * 2 > l.count_ones())
+}
+
+/// A takeover `promised` nodes promised, not what it needs (`enough`): refused as `refused`
+/// says when fewer than `need` promised. Enough of them but not a majority of each list their
+/// nodes named is no refusal (a minority's fence was the takeover's to outbid): the stream's
+/// nodes changed under it, and a claim again reads them afresh.
+fn not_promised(
+    why: Vec<Refused>,
+    ids: &[u32],
+    lists: &[u32],
+    promised: usize,
+    need: usize,
+) -> anyhow::Error {
+    if promised < need {
+        return refused(why, promised, need);
+    }
+    let e = anyhow::anyhow!(
+        "{promised} of the stream's nodes promised, not a majority of each list its nodes name: \
+         its nodes changed under the takeover"
+    );
+    with_unknown(e, ids, lists)
+}
+
+/// `e`, told to take over again if a list of `lists` names a node not among `ids` (the
+/// cluster's nodes as the owner's mesh knew them at its takeover, `Mesh::of`): a node added
+/// since, which this owner never asks, so no request of it is ever taken.
+fn with_unknown(e: anyhow::Error, ids: &[u32], lists: &[u32]) -> anyhow::Error {
+    let known = ids
+        .iter()
+        .fold(0u32, |m, &id| m | 1u32.checked_shl(id).unwrap_or(0));
+    match lists.iter().any(|&l| l & !known != 0) {
+        true => {
+            e.context("a list of the stream names a node added since the takeover: take over again")
+        }
+        false => e,
+    }
 }
 
 /// The stream's nodes the client reaches, each asked `c` at once: how many nodes the stream
@@ -1166,6 +1198,39 @@ async fn serve_<A: Addon>(
             let handoff = o.last_handoff().await?;
             Ok((OwnerResp::Control { ckpt, handoff }, Bytes::new()))
         }
+    }
+}
+
+#[cfg(test)]
+mod props_need {
+    use super::*;
+
+    /// Why (review of the lists' majority): a takeover a majority of the count promised but not
+    /// a majority of each list its nodes named is no refusal, whatever a node of the minority
+    /// answered (a fence it holds was the takeover's to outbid): it is refused only when too
+    /// few promised. Its error says what happened, not "3 of the 2 nodes needed answered".
+    #[test]
+    fn a_takeover_short_of_a_list_s_majority_is_not_refused_by_a_minority_s_fence() {
+        let ids = [0, 1, 2, 3, 4];
+        let (three, five) = (0b00111, 0b11111);
+        let e = not_promised(vec![Refused::Fenced(9)], &ids, &[three, five], 2, 2);
+        assert!(e.downcast_ref::<Refused>().is_none(), "{e:#}");
+        assert!(format!("{e:#}").contains("each list"), "{e:#}");
+        // (too few promised: refused as before, by the worst refusal)
+        let e = not_promised(vec![Refused::Fenced(9)], &ids, &[three, five], 1, 2);
+        assert_eq!(e.downcast_ref::<Refused>(), Some(&Refused::Fenced(9)));
+    }
+
+    /// Why (review): the owner knows the cluster's nodes as they were at its takeover
+    /// (`Mesh::of`); a list that names a node added since needs one it never asks, and every
+    /// request fails until a new takeover. The error says so: take over again.
+    #[test]
+    fn a_list_naming_a_node_the_owner_does_not_know_says_take_over_again() {
+        let ids = [0, 1, 2];
+        let e = not_promised(vec![], &ids, &[0b11001], 3, 2);
+        assert!(format!("{e:#}").contains("take over again"), "{e:#}");
+        let e = not_promised(vec![], &ids, &[0b00111], 3, 2);
+        assert!(!format!("{e:#}").contains("take over again"), "{e:#}");
     }
 }
 
