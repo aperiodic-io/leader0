@@ -28,9 +28,9 @@ publishes the node and every SDK at one version:
 | Both binaries, Linux x86_64 and aarch64 | `leader0-0.9.0-<arch>-unknown-linux-gnu.tar.gz` on the GitHub release, with `SHA256SUMS` |
 | Rust | `cargo add leader0-client` |
 | Go | `go get github.com/aperiodic-io/leader0/clients/go@v0.9.0` |
-| TypeScript (Node.js, Bun) | `npm install @aperiodic-io/leader0-native` |
-| Python | `pip install leader0-native` |
-| C, C++ | `leader0-c-0.9.0.tar.gz`, `leader0-cpp-0.9.0.tar.gz` on the GitHub release (CMake, pkg-config) |
+| TypeScript (Node.js, Bun) | `npm install @aperiodic-io/leader0-client` |
+| Python | `pip install leader0-client` |
+| C, C++ | `leader0-client-c-0.9.0.tar.gz`, `leader0-client-cpp-0.9.0.tar.gz` on the GitHub release (CMake; pkg-config `leader0-client`, `leader0-client++`) |
 
 ## Try it (about ten minutes)
 
@@ -92,7 +92,7 @@ archiver.commit().await?; // resume here next time, on any node
 ```
 
 Go works the same way: `go get github.com/aperiodic-io/leader0/clients/go` (Go 1.25+), and so does
-TypeScript ([`clients/typescript-native`](clients/typescript-native/README.md), Node.js or Bun). See the
+TypeScript ([`clients/typescript`](clients/typescript/README.md), Node.js or Bun). See the
 [Rust](https://leader0.com/docs/guides/rust) and [Go](https://leader0.com/docs/guides/go) guides.
 
 ## How it compares
@@ -123,7 +123,7 @@ exact), the Kafka protocol, or cross-stream transactions. See
 | `crates/node` | Streams, dedup and retention, and the single-node build `leader0-node-community` |
 | `crates/storage` | The segment log: group commit, indexes, recovery |
 | `crates/wire` | The wire protocol, framing and transport |
-| `clients/` | The [Rust](clients/rust/README.md), [Go](clients/go/README.md), [C](clients/c/README.md), [C++](clients/cpp/README.md), [TypeScript](clients/typescript-native/README.md) and [Python](clients/python-native/README.md) SDKs |
+| `clients/` | The [Rust](clients/rust/README.md), [Go](clients/go/README.md), [C](clients/c/README.md), [C++](clients/cpp/README.md), [TypeScript](clients/typescript/README.md) and [Python](clients/python/README.md) SDKs |
 | `fuzz/` | Fuzz targets for the decoders |
 
 Deep dives: [architecture and guarantees](docs/ARCHITECTURE.md), [memory](docs/MEMORY.md), and

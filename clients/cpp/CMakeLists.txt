@@ -1,9 +1,9 @@
 cmake_minimum_required(VERSION 3.16)
 project(leader0pp VERSION 0.9.0 LANGUAGES C CXX)
 
-# libleader0++: RAII types over libleader0 (clients/c), built with it from source here, or found
-# installed (pkg-config leader0) with LEADER0_SYSTEM_C=ON.
-option(LEADER0_SYSTEM_C "use an installed libleader0" OFF)
+# libleader0-client++: RAII types over libleader0-client (clients/c), built with it from source
+# here, or found installed (pkg-config leader0-client) with LEADER0_SYSTEM_C=ON.
+option(LEADER0_SYSTEM_C "use an installed libleader0-client" OFF)
 # (on where the tests are: a release tarball, docs/RELEASING.md, has none)
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   option(LEADER0PP_TESTS "build the tests" ON)
@@ -31,7 +31,7 @@ endif()
 
 if(LEADER0_SYSTEM_C)
   find_package(PkgConfig REQUIRED)
-  pkg_check_modules(LEADER0 REQUIRED IMPORTED_TARGET leader0)
+  pkg_check_modules(LEADER0 REQUIRED IMPORTED_TARGET leader0-client)
   set(LEADER0_C PkgConfig::LEADER0)
 else()
   set(LEADER0_TESTS OFF CACHE BOOL "" FORCE)
@@ -40,16 +40,16 @@ else()
 endif()
 
 add_library(leader0pp src/leader0.cpp)
-set_target_properties(leader0pp PROPERTIES OUTPUT_NAME leader0++ VERSION ${PROJECT_VERSION} SOVERSION 0)
+set_target_properties(leader0pp PROPERTIES OUTPUT_NAME leader0-client++ VERSION ${PROJECT_VERSION} SOVERSION 0)
 target_include_directories(leader0pp PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
                                             $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_link_libraries(leader0pp PUBLIC ${LEADER0_C})
 target_compile_options(leader0pp PRIVATE -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion)
 
-configure_file(leader0++.pc.in leader0++.pc @ONLY)
+configure_file(leader0-client++.pc.in leader0-client++.pc @ONLY)
 install(TARGETS leader0pp)
 install(FILES include/leader0.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/leader0++.pc DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/leader0-client++.pc DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
 
 add_executable(tail_example examples/tail.cpp)
 target_link_libraries(tail_example leader0pp)

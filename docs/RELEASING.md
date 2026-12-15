@@ -12,13 +12,13 @@ checked before anything is published.
 | Core node image | ghcr.io | `ghcr.io/aperiodic-io/leader0:<version>`, `:<major.minor>`, `:latest` (linux/amd64, linux/arm64) |
 | Community node image | ghcr.io | `ghcr.io/aperiodic-io/leader0-community:<version>`, `:<major.minor>`, `:latest` |
 | Binaries (`leader0-node`, `leader0-node-community`) | GitHub release | `leader0-<version>-{x86_64,aarch64}-unknown-linux-gnu.tar.gz` |
-| C client | GitHub release | `leader0-c-<version>.tar.gz` (headers, sources, CMake, pkg-config template, examples) |
-| C++ client | GitHub release | `leader0-cpp-<version>.tar.gz` (`cpp/` and the C client it builds, `c/`) |
+| C client | GitHub release | `leader0-client-c-<version>.tar.gz` (headers, sources, CMake, pkg-config template, examples; library and pkg-config `leader0-client`) |
+| C++ client | GitHub release | `leader0-client-cpp-<version>.tar.gz` (`cpp/` and the C client it builds, `c/`; library and pkg-config `leader0-client++`) |
 | Checksums | GitHub release | `SHA256SUMS` of every tarball |
 | Rust SDK | crates.io | `leader0-client`, and `leader0-wire` (its dependency) |
 | Go SDK | Go module proxy | `github.com/aperiodic-io/leader0/clients/go`, tag `clients/go/v<version>` |
-| TypeScript SDK | npm | `@aperiodic-io/leader0-native` (with provenance) |
-| Python SDK | PyPI | `leader0-native` (trusted publishing) |
+| TypeScript SDK | npm | `@aperiodic-io/leader0-client` (with provenance) |
+| Python SDK | PyPI | `leader0-client` (trusted publishing) |
 
 The crates `leader0-storage`, `leader0-node`, `leader0-cluster` and `leader0-models` are not
 published; the node ships as binaries and images.
@@ -56,8 +56,8 @@ Never re-run the whole workflow: crates.io and PyPI refuse a version they alread
 | What | Where | For |
 |---|---|---|
 | `CRATES_IO_TOKEN` | repository secret | crates.io API token with `publish-new` and `publish-update` for `leader0-wire` and `leader0-client` |
-| `NPM_TOKEN` | repository secret | npm automation (or granular) token that can publish `@aperiodic-io/leader0-native`. The npm organisation `aperiodic-io` must exist. |
-| PyPI trusted publisher | pypi.org | `leader0-native`: owner `aperiodic-io`, repository `leader0`, workflow `release.yml`, environment `release` (a pending publisher before the first upload) |
+| `NPM_TOKEN` | repository secret | npm automation (or granular) token that can publish `@aperiodic-io/leader0-client`. The npm organisation `aperiodic-io` must exist. |
+| PyPI trusted publisher | pypi.org | `leader0-client`: owner `aperiodic-io`, repository `leader0`, workflow `release.yml`, environment `release` (a pending publisher before the first upload) |
 | `GITHUB_TOKEN` | built in | `packages: write` for ghcr.io, `contents: write` for the release. A package that already exists must give this repository write access (package settings, *Manage Actions access*). |
 
 ## Cutting a release
@@ -65,8 +65,8 @@ Never re-run the whole workflow: crates.io and PyPI refuse a version they alread
 1. A pull request (`build(release): cut vX.Y.Z`) sets the version everywhere:
    - the workspace's `Cargo.toml`, plus `clients/rust/Cargo.toml` and its `leader0-wire` dependency;
    - the lockfiles (`cargo update --workspace`, in `fuzz/` and `jepsen/sidecar/` too);
-   - `clients/typescript-native/package.json` and `package-lock.json` (`npm version X.Y.Z --no-git-tag-version`);
-   - `clients/python-native/pyproject.toml` and `leader0_native.__version__`;
+   - `clients/typescript/package.json` and `package-lock.json` (`npm version X.Y.Z --no-git-tag-version`);
+   - `clients/python/pyproject.toml` and `leader0_client.__version__`;
    - the C and C++ `CMakeLists.txt` `project(... VERSION ...)` and `LEADER0_VERSION` in `leader0.h`;
    - `testkit::IMAGE`, the Go README's `go get ...@vX.Y.Z`, and the top-level README's install table.
 
@@ -81,7 +81,7 @@ Never re-run the whole workflow: crates.io and PyPI refuse a version they alread
    ```
 4. Watch the workflow. Then check that each artifact installs from its registry:
    - `cargo add leader0-client@X.Y.Z`, `go get github.com/aperiodic-io/leader0/clients/go@vX.Y.Z`,
-     `npm install @aperiodic-io/leader0-native@X.Y.Z` and `pip install leader0-native==X.Y.Z`;
+     `npm install @aperiodic-io/leader0-client@X.Y.Z` and `pip install leader0-client==X.Y.Z`;
    - `docker run --rm ghcr.io/aperiodic-io/leader0:X.Y.Z --version` and the same for the Community image;
    - the tarballs: `sha256sum -c SHA256SUMS`.
 

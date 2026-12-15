@@ -15,8 +15,9 @@ The first public release ([notes](docs/releases/0.9.0.md)).
 - `leader0-node` and `leader0-node-community` for Linux x86_64 and aarch64, as tarballs on the
   GitHub release with `SHA256SUMS`.
 - SDKs: `leader0-client` and `leader0-wire` (crates.io), `github.com/aperiodic-io/leader0/clients/go`
-  (`clients/go/v0.9.0`), `@aperiodic-io/leader0-native` (npm), `leader0-native` (PyPI), and the C
-  and C++ clients as source tarballs on the GitHub release.
+  (`clients/go/v0.9.0`), `@aperiodic-io/leader0-client` (npm), `leader0-client` (PyPI), and the C
+  and C++ clients as source tarballs on the GitHub release (`leader0-client-c-0.9.0.tar.gz`,
+  `leader0-client-cpp-0.9.0.tar.gz`). Every SDK is named `leader0-client`.
 
 ### Added
 
@@ -28,6 +29,11 @@ The first public release ([notes](docs/releases/0.9.0.md)).
 
 ### Changed
 
+- Every SDK is named `leader0-client`: the Python package `leader0-client` (import
+  `leader0_client`, in `clients/python`), the npm package `@aperiodic-io/leader0-client` (in
+  `clients/typescript`), and the C and C++ libraries and pkg-config modules `leader0-client` and
+  `leader0-client++` (headers `leader0.h`, `leader0.hpp` unchanged). None was released under its
+  earlier name (`leader0-native`, `libleader0`).
 - The Rust SDK's `testkit::IMAGE` is the release's Core image (`ghcr.io/aperiodic-io/leader0:0.9.0`),
   not a commit of a private build.
 - Every crate, SDK and version macro is at 0.9.0 (was 0.1.0, unreleased).

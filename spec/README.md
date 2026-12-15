@@ -238,12 +238,12 @@ keep the suites from shrinking). The Go and Rust SDKs' reader dedup window, curs
 producer's coalescing of flushes are not ported (`clients/c/README.md`); the window is not
 modelled for C (the Pipeline model in `crates/models/src/client.rs` is the Rust SDK's).
 
-### The TypeScript client (`clients/typescript-native`)
+### The TypeScript client (`clients/typescript`)
 
 The TypeScript client implements the wire again, natively (Node's `net`, `tls` and `zlib`, no
 addon), a port of the C client's rules, held to the layers, error classes and rules every client
 shares (`clients/ARCHITECTURE.md`) and to the conformance suite (`clients/conformance`). Its tests
-run under Node and again under Bun (`clients/typescript-native/ci.sh`, CI's `ts-native-client`);
+run under Node and again under Bun (`clients/typescript/ci.sh`, CI's `ts-native-client`);
 `formal-gate.py` and cargo-mutants read Rust alone, and StrykerJS stands in for cargo-mutants.
 
 | What | Tool | Checks |
@@ -259,7 +259,7 @@ run under Node and again under Bun (`clients/typescript-native/ci.sh`, CI's `ts-
 | What an application sees | real nodes (`acceptance.test.ts`, each scenario of `clients/conformance/scenarios.json` by id, and a test that none is missing) | append and read back, a group resumed through another client, large events, a token refused, replicas' duplicates and a retry deduplicated, an owned stream's takeover fencing its owner, a node killed mid-append, the window across its node's kill, outcome unknown at a stalled (SIGSTOP) node for a producer's batch, a delete and an owner's append, a delete whose node is down, a tail and a follow across a node's kill, TLS |
 
 The floors in `ci.sh` (Node's coverage over every suite): 90% of the lines and functions and
-85% of the branches of `clients/typescript-native/src`. Mutation testing (StrykerJS,
+85% of the branches of `clients/typescript/src`. Mutation testing (StrykerJS,
 `stryker.config.json`, run by the author on the diff): the tally and each survivor's triage are in
 the pull request.
 
@@ -267,13 +267,13 @@ Not verified, and why: the protocol models (`crates/models`) model the Rust SDK'
 TypeScript client's retry, window and cursor rules are checked by its own state machines against
 references, not by those models; Kani (the fuzz test and property tests take its place); the
 owner's rules by fake-node tests and acceptance scenarios only, no state machine. What the C client does not port, it does not either
-(`clients/typescript-native/README.md`).
+(`clients/typescript/README.md`).
 
-### The native Python SDK (`clients/python-native`)
+### The Python SDK (`clients/python`)
 
 The Python client also implements the wire again, natively in pure Python, so it is held to the
 same corpus and rules as the C, Rust and Go SDKs. `formal-gate.py` and cargo-mutants read only
-Rust, so these checks stand in for them (`clients/python-native/ci.sh`, CI's `python-client`,
+Rust, so these checks stand in for them (`clients/python/ci.sh`, CI's `python-client`,
 on Python 3.10 and 3.14). Its layers, errors and rules (R1 to R17) are `clients/ARCHITECTURE.md`'s.
 
 | What | Tool | Checks |
@@ -295,10 +295,10 @@ and Go SDKs' rules, not against `crates/models` itself; the owner's rules by the
 tests and the acceptance scenarios alone. Mutation testing: cargo-mutants reads only Rust, so
 mutmut stands in for it (run by the author over `src/`; the tally and each survivor's triage
 are in the pull request; it found an encoder that let a batch end at 2^64, and the tests of
-`test_boundaries.py`). The floors in `clients/python-native/ci.sh` (90% of the lines of `src/`,
+`test_boundaries.py`). The floors in `clients/python/ci.sh` (90% of the lines of `src/`,
 85% of its branches) keep the suites from shrinking.
 The Go SDK's reader dedup window, cursor fold, producer coalescing and per-node AppendMany
-window are not ported (`clients/python-native/README.md`).
+window are not ported (`clients/python/README.md`).
 
 ### Core's mutants, caught by Core's tests
 

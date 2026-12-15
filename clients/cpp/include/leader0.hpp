@@ -1,6 +1,6 @@
-// leader0.hpp: a C++17 client for Leader0's native protocol (libleader0++).
+// leader0.hpp: a C++17 client for Leader0's native protocol (libleader0-client++).
 //
-// RAII types over libleader0, the C client (clients/c): one implementation of the wire protocol,
+// RAII types over libleader0-client, the C client (clients/c): one implementation of the wire protocol,
 // with its conformance tests and fuzz targets, under both. Each type owns its C handle and frees
 // it; Client, Producer, Consumer and Tail move and do not copy, a Cursor copies. Every failure
 // throws leader0::Error, whose code() is the C status: Status::Refused is the Go SDK's

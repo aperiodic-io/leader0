@@ -1,0 +1,10 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: leader0-client++
+Description: C++ client for Leader0's native protocol
+Version: @PROJECT_VERSION@
+Requires: leader0-client
+Libs: -L${libdir} -lleader0-client++
+Cflags: -I${includedir}

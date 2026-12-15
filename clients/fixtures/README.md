@@ -5,7 +5,7 @@ of each decoder read it, so a format change has to update these files on purpose
 
 | File | Format | Pinned by | Also read by |
 |---|---|---|---|
-| `batch.json` | batches: PCB1, PCB2, PCB3, PCZ2 to PCZ5 | `crates/wire/tests/fixtures.rs` | Go (`TestBatchCorpusReads`), C (`clients/c/tests/test_wire.c`), TypeScript (`clients/typescript-native/tests/fixtures.test.ts`), Python (`clients/python-native/tests/test_wire.py`) |
+| `batch.json` | batches: PCB1, PCB2, PCB3, PCZ2 to PCZ5 | `crates/wire/tests/fixtures.rs` | Go (`TestBatchCorpusReads`), C (`clients/c/tests/test_wire.c`), TypeScript (`clients/typescript/tests/fixtures.test.ts`), Python (`clients/python/tests/test_wire.py`) |
 | `record.json` | storage records: PCR1 to PCR3 | `crates/storage/src/record.rs` (`props_fixtures`) | |
 | `archive.json` | the archive's chunk (`PCAR`) and pack (`PCAP`), and other versions refused | `crates/node/tests/fixtures.rs` | |
 | `wire.json` | frames, control JSON, xxh3, batches as the Go SDK writes them | `crates/cluster/tests/go_fixtures.rs` | Go, C, TypeScript, Python |

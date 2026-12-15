@@ -1,21 +1,21 @@
-# libleader0++: the C++ client
+# leader0-client for C++ (libleader0-client++)
 
-C++17 types over [libleader0](../c/README.md), the C client: RAII handles, `std::string` and
+C++17 types over [libleader0-client](../c/README.md), the C client: RAII handles, `std::string` and
 `std::vector`, and errors as exceptions. It wraps the C client rather than implementing the
 protocol again, so the wire has one implementation in C and C++, with one set of conformance
 tests, property tests and fuzz targets under both; what C++ adds is ownership and types.
 
 ```sh
-cmake -S clients/cpp -B build && cmake --build build && cmake --install build   # builds libleader0 with it
-c++ -std=c++17 app.cpp $(pkg-config --cflags --libs leader0++)
+cmake -S clients/cpp -B build && cmake --build build && cmake --install build   # builds libleader0-client with it
+c++ -std=c++17 app.cpp $(pkg-config --cflags --libs leader0-client++)   # #include <leader0.hpp>
 ```
 
-With libleader0 installed already: `-DLEADER0_SYSTEM_C=ON`.
+With libleader0-client installed already: `-DLEADER0_SYSTEM_C=ON`.
 
-A release's sources are `leader0-cpp-<version>.tar.gz` on its
+A release's sources are `leader0-client-cpp-<version>.tar.gz` on its
 [GitHub release](https://github.com/aperiodic-io/leader0/releases), checked by its `SHA256SUMS`: it
 holds this directory (`cpp/`) and the C client beside it (`c/`), built with
-`cmake -S leader0-cpp-<version>/cpp -B build`.
+`cmake -S leader0-client-cpp-<version>/cpp -B build`.
 
 ```cpp
 #include <leader0.hpp>

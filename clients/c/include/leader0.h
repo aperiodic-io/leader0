@@ -1,4 +1,4 @@
-/* leader0.h: a C11 client for Leader0's native protocol (libleader0).
+/* leader0.h: a C11 client for Leader0's native protocol (libleader0-client).
  *
  * A native implementation of the wire protocol the Rust and Go SDKs speak (leader0's
  * crates/wire/src/proto.rs): libc and POSIX sockets, nothing else. TLS (OpenSSL) and zstd

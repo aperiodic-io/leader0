@@ -11,7 +11,7 @@
 #      draft: re-run that job only, never the others (crates.io and PyPI refuse a version twice).
 #
 # Secrets: CRATES_IO_TOKEN (crates.io, publish-new and publish-update of leader0-wire and
-# leader0-client), NPM_TOKEN (npm, publish of @aperiodic-io/leader0-native; provenance by the
+# leader0-client), NPM_TOKEN (npm, publish of @aperiodic-io/leader0-client; provenance by the
 # job's OIDC token). PyPI takes no secret: trusted publishing (a publisher on pypi.org for this
 # repository, workflow `release.yml`, environment `release`). The images push with GITHUB_TOKEN.
 name: release
@@ -53,7 +53,7 @@ jobs:
             version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
             publish=false
           fi
-          python=false; [ -f clients/python-native/pyproject.toml ] && python=true
+          python=false; [ -f clients/python/pyproject.toml ] && python=true
           { echo "version=$version"; echo "minor=${version%.*}"; echo "publish=$publish"; echo "python=$python"; } | tee -a "$GITHUB_OUTPUT"
       - run: scripts/release.sh versions "${{ steps.v.outputs.version }}"
       - if: steps.v.outputs.publish == 'true'
@@ -65,7 +65,7 @@ jobs:
           refs=$(git ls-remote --tags origin "clients/go/v$V")
           go=$(grep -F '^{}' <<< "$refs" | cut -f1); [ -n "$go" ] || go=$(cut -f1 <<< "$refs")
           [ "$go" = "$GITHUB_SHA" ] || { echo "::error::no tag clients/go/v$V at $GITHUB_SHA (the Go module's release: push both tags)"; exit 1; }
-          [ "${{ steps.v.outputs.python }}" = true ] || { echo "::error::no clients/python-native: the release publishes leader0-native"; exit 1; }
+          [ "${{ steps.v.outputs.python }}" = true ] || { echo "::error::no clients/python: the release publishes leader0-client"; exit 1; }
       # (whether each secret is set, never its value; a dry run reports, a tag requires them)
       - env:
           HAS_CRATES_IO_TOKEN: ${{ secrets.CRATES_IO_TOKEN != '' }}
@@ -160,11 +160,11 @@ jobs:
     needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    defaults: { run: { working-directory: clients/typescript-native } }
+    defaults: { run: { working-directory: clients/typescript } }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        with: { node-version: "22", cache: npm, cache-dependency-path: clients/typescript-native/package-lock.json }
+        with: { node-version: "22", cache: npm, cache-dependency-path: clients/typescript/package-lock.json }
       - run: npm ci
       - run: npm publish --dry-run --access public
 
@@ -179,12 +179,12 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/venv" && . "$RUNNER_TEMP/venv/bin/activate"
           pip install -q build twine
-          python -m build --outdir dist clients/python-native
+          python -m build --outdir dist clients/python
           twine check --strict dist/*
           ls dist/
-          test -f "dist/leader0_native-$V-py3-none-any.whl" && test -f "dist/leader0_native-$V.tar.gz"
+          test -f "dist/leader0_client-$V-py3-none-any.whl" && test -f "dist/leader0_client-$V.tar.gz"
       - if: needs.check.outputs.python != 'true'
-        run: 'echo "::notice::no clients/python-native on this commit, nothing to check"'
+        run: 'echo "::notice::no clients/python on this commit, nothing to check"'
 
   go:
     needs: check
@@ -252,7 +252,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions: { contents: read, id-token: write }
-    defaults: { run: { working-directory: clients/typescript-native } }
+    defaults: { run: { working-directory: clients/typescript } }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
@@ -268,14 +268,14 @@ jobs:
     if: needs.check.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    environment: { name: release, url: "https://pypi.org/project/leader0-native/" }
+    environment: { name: release, url: "https://pypi.org/project/leader0-client/" }
     permissions: { contents: read, id-token: write }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - run: |
           python3 -m venv "$RUNNER_TEMP/venv" && . "$RUNNER_TEMP/venv/bin/activate"
           pip install -q build twine
-          python -m build --outdir dist clients/python-native
+          python -m build --outdir dist clients/python
           twine check --strict dist/*
           audience=$(curl -fsS https://pypi.org/_/oidc/audience | jq -r .audience)
           oidc=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$audience" | jq -r .value)
