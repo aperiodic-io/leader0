@@ -1,4 +1,4 @@
-# libleader0: the C client
+# leader0-client for C (libleader0-client)
 
 A C11 client for Leader0's native protocol: the same wire, batches and retry rules as the Rust
 and Go SDKs, written natively (no FFI, no Rust toolchain). It needs libc and POSIX sockets;
@@ -6,12 +6,15 @@ TLS (OpenSSL) and zstd batches (libzstd) are optional, taken when the build find
 
 ```sh
 cmake -S clients/c -B build && cmake --build build && cmake --install build
-cc app.c $(pkg-config --cflags --libs leader0)
+cc app.c $(pkg-config --cflags --libs leader0-client)   # #include <leader0.h>, -lleader0-client
 ```
 
-A release's sources are `leader0-c-<version>.tar.gz` on its
+The library, its pkg-config module and its CMake package (`find_package(leader0-client)`, target
+`leader0::leader0`) are `leader0-client`, every SDK's name; the header is `leader0.h`.
+
+A release's sources are `leader0-client-c-<version>.tar.gz` on its
 [GitHub release](https://github.com/aperiodic-io/leader0/releases), checked by its `SHA256SUMS`:
-the same build from the tarball's directory (`cmake -S leader0-c-<version> -B build`).
+the same build from the tarball's directory (`cmake -S leader0-client-c-<version> -B build`).
 
 | CMake option | Default | |
 |---|---|---|

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 project(leader0 VERSION 0.9.0 LANGUAGES C)
 
-# libleader0: Leader0's native protocol in C11, on libc and POSIX sockets. TLS (OpenSSL) and
+# libleader0-client: Leader0's native protocol in C11, on libc and POSIX sockets. TLS (OpenSSL) and
 # zstd batches (libzstd) are optional: AUTO takes each if it is found, ON requires it, OFF
 # leaves it out (a tls:// node, or a zstd batch, is then L0_UNSUPPORTED).
 set(LEADER0_TLS AUTO CACHE STRING "TLS by OpenSSL: AUTO, ON or OFF")
@@ -44,7 +44,10 @@ target_include_directories(leader0 PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOUR
                                           $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_compile_definitions(leader0 PRIVATE _POSIX_C_SOURCE=200809L)
 target_compile_options(leader0 PRIVATE -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion)
-set_target_properties(leader0 PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION 0 C_VISIBILITY_PRESET default)
+# (the library, its pkg-config module and its CMake package are leader0-client, every SDK's name;
+# the target, its namespace and the header stay leader0)
+set_target_properties(leader0 PROPERTIES OUTPUT_NAME leader0-client VERSION ${PROJECT_VERSION} SOVERSION 0
+                      C_VISIBILITY_PRESET default)
 set(PC_REQUIRES "")
 
 if(NOT LEADER0_TLS STREQUAL "OFF")
@@ -68,14 +71,15 @@ elseif(LEADER0_ZSTD STREQUAL "ON")
   message(FATAL_ERROR "LEADER0_ZSTD=ON and no libzstd")
 endif()
 
-configure_file(leader0.pc.in leader0.pc @ONLY)
+configure_file(leader0-client.pc.in leader0-client.pc @ONLY)
 install(TARGETS leader0 EXPORT leader0Targets)
 install(FILES include/leader0.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/leader0.pc DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
-install(EXPORT leader0Targets NAMESPACE leader0:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/leader0)
-file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/leader0Config.cmake
-     "include(CMakeFindDependencyMacro)\ninclude(\${CMAKE_CURRENT_LIST_DIR}/leader0Targets.cmake)\n")
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/leader0Config.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/leader0)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/leader0-client.pc DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
+install(EXPORT leader0Targets FILE leader0-clientTargets.cmake NAMESPACE leader0::
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/leader0-client)
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/leader0-clientConfig.cmake
+     "include(CMakeFindDependencyMacro)\ninclude(\${CMAKE_CURRENT_LIST_DIR}/leader0-clientTargets.cmake)\n")
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/leader0-clientConfig.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/leader0-client)
 
 foreach(ex produce consume)
   add_executable(${ex} examples/${ex}.c)
