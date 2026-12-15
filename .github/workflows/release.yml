@@ -183,13 +183,17 @@ jobs:
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           if gh release view "v$V" > /dev/null 2>&1; then
-            # (a run again: the draft keeps the assets it has, the ones the images were built
-            # from and SHA256SUMS names; only a missing one is added)
+            # (a run again: a draft with every asset is kept as it is, the tarballs its
+            # SHA256SUMS names and the images were built from; one missing any gets this run's
+            # whole set, SHA256SUMS included, never a new tarball beside old sums)
             have=$(gh release view "v$V" --json assets --jq '.assets[].name')
-            for f in dist/*; do
-              n=$(basename "$f")
-              if grep -qxF "$n" <<< "$have"; then echo "the draft has $n already: kept"; else gh release upload "v$V" "$f"; fi
-            done
+            missing=0
+            for f in dist/*; do grep -qxF "$(basename "$f")" <<< "$have" || missing=1; done
+            if [ $missing = 0 ]; then
+              echo "the draft has every asset already: kept"
+            else
+              gh release upload "v$V" dist/* --clobber
+            fi
           else
             gh release create "v$V" --draft --verify-tag --title "Leader0 $V" --notes-file notes.md dist/*
           fi
@@ -282,9 +286,15 @@ jobs:
           for target in core community; do
             image=$CORE_IMAGE bin=leader0-node
             [ $target = community ] && image=$COMMUNITY_IMAGE bin=leader0-node-community
-            # (a run again: an image already pushed at the version is kept, not replaced by a rebuild)
-            if docker buildx imagetools inspect "$image:$V" > /dev/null 2>&1; then
+            # (a run again: an image already pushed at the version is kept, not replaced by a
+            # rebuild, and its minor and latest tags pointed at it; only a definite "not found"
+            # builds, any other error stops, so an outage never replaces a published digest)
+            if out=$(docker buildx imagetools inspect "$image:$V" 2>&1); then
               echo "$image:$V is published already: kept"
+              docker buildx imagetools create -t "$image:$MINOR" -t "$image:latest" "$image:$V"
+            elif ! grep -qiE 'not found|manifest unknown' <<< "$out"; then
+              echo "::error::cannot tell whether $image:$V is published: $out"
+              exit 1
             else
               docker buildx build --platform linux/amd64,linux/arm64 --target "$target" --push \
                 --label "org.opencontainers.image.version=$V" --label "org.opencontainers.image.revision=${{ needs.check.outputs.sha }}" \
@@ -327,8 +337,14 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with: { node-version: "22", registry-url: "https://registry.npmjs.org" }
       - run: npm ci
-      - env: { NODE_AUTH_TOKEN: "${{ secrets.NPM_TOKEN }}" }
-        run: npm publish --provenance --access public
+      - env: { NODE_AUTH_TOKEN: "${{ secrets.NPM_TOKEN }}", V: "${{ needs.check.outputs.version }}" }
+        run: |
+          name=$(node -p 'require("./package.json").name')
+          if [ "$(npm view "$name@$V" version 2> /dev/null)" = "$V" ]; then
+            echo "npm has $name $V already: not published again"
+          else
+            npm publish --provenance --access public
+          fi
 
   # PyPI's trusted publishing, by hand (PyPI's documented exchange): the job's OIDC token for
   # PyPI's audience, traded for a token of this upload alone.
@@ -360,7 +376,8 @@ jobs:
             exit 1
           fi
           echo "::add-mask::$token"
-          TWINE_USERNAME=__token__ TWINE_PASSWORD=$token twine upload --non-interactive dist/*
+          # (--skip-existing: a release run again after PyPI took these files goes on)
+          TWINE_USERNAME=__token__ TWINE_PASSWORD=$token twine upload --non-interactive --skip-existing dist/*
 
   # The draft made the latest release, once everything is published
   # (npm-publish skipped, with NPM_PUBLISH off, is no failure; any other job not green keeps the draft)

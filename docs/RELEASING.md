@@ -50,11 +50,16 @@ skipped otherwise, which keeps the release green) and `pypi-publish`. Last, `rel
 makes the draft the latest release.
 
 If a publishing job fails, the release stays a draft. Find out why and re-run only that job.
-A whole run again (or `release` by hand with the tag, below) is safe as well: `crates-publish`
-publishes only the crates crates.io has not got at the version, an image already pushed at the
-version and the draft's existing assets are kept (a rebuild never replaces what was published),
-and PyPI is asked only by `pypi-publish`, which a version already there fails (re-run then only
-what failed).
+A whole run again (or `release` by hand with the tag, below) is safe as well, and finishes a
+release that stopped part way:
+
+- `crates-publish` publishes only the crates crates.io has not got at the version, `npm-publish`
+  skips a version npm has, and `pypi-publish` skips files PyPI has (`--skip-existing`).
+- An image already pushed at the version is kept (a rebuild never replaces a published digest),
+  and its `X.Y` and `latest` tags are pointed at it. Only a definite "not found" builds one; any
+  other registry error stops the job.
+- A draft with every asset is kept as it is; a draft missing any gets the run's whole set, its
+  `SHA256SUMS` included, so the sums always match the tarballs.
 
 If the run stops before anything publishes (its `check`, or a job of the dry-run phase), the
 tags stay. Fix the cause on `main`, then run **release** by hand (Actions, release, *Run
