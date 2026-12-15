@@ -139,9 +139,7 @@ cargo test --workspace
 
 This repository is Apache-2.0. You can run a replicated production cluster with it: replication,
 repair, adding and replacing nodes, write caching, tiered streams and the off-site archive are all
-here. The [Enterprise edition](https://leader0.com/docs/editions) adds multi-tenancy: tenants and
-their keys, quotas, cluster-wide rates, usage metering, an audit stream, and an archive and restore
-per tenant.
+here.
 
 ## Contributing
 
