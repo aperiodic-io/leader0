@@ -1,0 +1,113 @@
+# Cuts a release from main, by hand (Actions, cut-release, Run workflow; docs/RELEASING.md):
+#   1. refuses any ref but main, and a main whose head has no green `ci` run;
+#   2. bumps the version (`bump`: patch, minor or major; `version`: an exact X.Y.Z instead; `none`:
+#      the version main is at), with scripts/release.sh set-version, and commits
+#      `build(release): cut vX.Y.Z` to main. Where main refuses GITHUB_TOKEN's push (branch
+#      protection), it opens a pull request with the bump instead and stops: merge it, then run
+#      this again with bump `none`;
+#   3. tags that commit vX.Y.Z and clients/go/vX.Y.Z (the Go module's), in one atomic push;
+#   4. calls release.yml with the tag: a tag GITHUB_TOKEN pushes starts no workflow by itself.
+#      release.yml's gates hold as on a pushed tag: its dry run before anything publishes, the
+#      `release` environment for PyPI, npm only with the repository variable NPM_PUBLISH.
+# Every job on GitHub's hosted `ubuntu-latest`.
+name: cut-release
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "patch, minor or major: bump main's version, then release it; none: release the version main is at"
+        type: choice
+        options: [none, patch, minor, major]
+        default: none
+      version:
+        description: "optional: release exactly this version (X.Y.Z), instead of the bump"
+        type: string
+        required: false
+permissions: { contents: read }
+# one release at a time, never cancelled half way
+concurrency: { group: cut-release, cancel-in-progress: false }
+jobs:
+  cut:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # (contents: the bump's commit and the tags; pull-requests: the bump's pull request where
+    # main refuses the push; actions: main's ci runs)
+    permissions: { contents: write, pull-requests: write, actions: read }
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - if: github.ref != 'refs/heads/main'
+        env: { REF: "${{ github.ref }}" }
+        run: |
+          echo "::error::cut-release runs from main only, not $REF"
+          exit 1
+      # (main as it was when the run was dispatched)
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { fetch-depth: 0 }
+      - env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          green=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=1" --jq .total_count)
+          [ "$green" -gt 0 ] || { echo "::error::main's head $GITHUB_SHA has no green ci run: wait for it, or fix main"; exit 1; }
+          echo "main's head $GITHUB_SHA has a green ci run"
+      - id: v
+        env: { BUMP: "${{ inputs.bump }}", VERSION: "${{ inputs.version }}" }
+        run: |
+          current=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          if [ -n "$VERSION" ]; then
+            [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a version: $VERSION"; exit 1; }
+            target=$VERSION
+          else
+            target=$(scripts/release.sh next "$current" "$BUMP")
+          fi
+          if [ -n "$(git ls-remote --tags origin "v$target" "clients/go/v$target")" ]; then
+            echo "::error::v$target is tagged already: a version is released once"
+            exit 1
+          fi
+          echo "main is at $current; releasing $target"
+          { echo "current=$current"; echo "target=$target"; } >> "$GITHUB_OUTPUT"
+      - run: scripts/release.sh test
+      - id: bump
+        if: steps.v.outputs.target != steps.v.outputs.current
+        env: { V: "${{ steps.v.outputs.target }}", GH_TOKEN: "${{ github.token }}" }
+        run: |
+          scripts/release.sh set-version "$V"
+          scripts/release.sh versions "$V"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git commit -q -s -m "build(release): cut v$V"
+          if git push origin "HEAD:refs/heads/main"; then
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # main refuses GITHUB_TOKEN's push: the bump goes as a pull request, and the release
+          # waits for it (merge it, then run cut-release again with bump `none`)
+          branch="release/v$V"
+          git push -f origin "HEAD:refs/heads/$branch"
+          url=$(gh api "repos/$GITHUB_REPOSITORY/pulls" -f title="build(release): cut v$V" -f head="$branch" -f base=main \
+            -f body="The version set to $V by cut-release (scripts/release.sh set-version). Merge it, then run cut-release with bump \`none\` to release v$V." \
+            --jq .html_url)
+          echo "::notice::main refused the bump's push: merge $url, then run cut-release again with bump none"
+          echo "pushed=false" >> "$GITHUB_OUTPUT"
+      - id: tag
+        if: steps.v.outputs.target == steps.v.outputs.current || steps.bump.outputs.pushed == 'true'
+        env: { V: "${{ steps.v.outputs.target }}" }
+        run: |
+          scripts/release.sh versions "$V"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git tag -a "v$V" -m "Leader0 $V" HEAD
+          git tag -a "clients/go/v$V" -m "Leader0 Go client (leader0-client) $V" HEAD
+          git push --atomic origin "v$V" "clients/go/v$V"
+          echo "tagged v$V and clients/go/v$V at $(git rev-parse HEAD)"
+          echo "tag=v$V" >> "$GITHUB_OUTPUT"
+
+  # release.yml with the tag: its dry run, then the publishing jobs (each job's own permissions
+  # within these)
+  release:
+    needs: cut
+    if: needs.cut.outputs.tag != ''
+    permissions: { contents: write, packages: write, id-token: write }
+    uses: ./.github/workflows/release.yml
+    with: { tag: "${{ needs.cut.outputs.tag }}" }
+    secrets: inherit

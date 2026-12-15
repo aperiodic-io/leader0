@@ -6,23 +6,6 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
-### Added
-
-- Repair metrics: `leader0_repair_pass_seconds`, `leader0_peer_requests_total{kind}`,
-  `leader0_inventory_frontiers_total` and `leader0_inventory_frontiers_dropped_total`.
-
-### Changed
-
-- Repair's inventory request carries the asking node's current and unsettled placement lists
-  (an optional `placement` field, its own format 1; the PCI1 answer is unchanged). A peer that
-  resolves every list leaves out the logs of streams none of them places on the asker; reader
-  positions and deletes still reach every node. Older peers ignore the field.
-
-### Fixed
-
-- A repair page answered under a placement list replaced meanwhile at the same version no longer
-  saves its cursor past a batch the new list gives the node.
-
 ## [0.9.0] - 2026-12-15
 
 The first public release ([notes](docs/releases/0.9.0.md)).
@@ -47,6 +30,11 @@ The first public release ([notes](docs/releases/0.9.0.md)).
 - The release workflow (`.github/workflows/release.yml`): every artifact above built and checked
   on every pull request (dry run), and published from a `v*` tag.
 - The C and C++ builds leave their tests off when the tests are not there (a release tarball).
+- `cut-release.yml`: a release dispatched from main (Actions, Run workflow): the version bumped
+  (patch, minor, major, or none for the one on main), the tags created and the release published,
+  with no tag pushed by hand.
+- Repair metrics: `leader0_repair_pass_seconds`, `leader0_peer_requests_total{kind}`,
+  `leader0_inventory_frontiers_total` and `leader0_inventory_frontiers_dropped_total`.
 
 ### Changed
 
@@ -58,5 +46,14 @@ The first public release ([notes](docs/releases/0.9.0.md)).
 - The Rust SDK's `testkit::IMAGE` is the release's Core image (`ghcr.io/aperiodic-io/leader0:0.9.0`),
   not a commit of a private build.
 - Every crate, SDK and version macro is at 0.9.0 (was 0.1.0, unreleased).
+- Repair's inventory request carries the asking node's current and unsettled placement lists
+  (an optional `placement` field, its own format 1; the PCI1 answer is unchanged). A peer that
+  resolves every list leaves out the logs of streams none of them places on the asker; reader
+  positions and deletes still reach every node. Older peers ignore the field.
+
+### Fixed
+
+- A repair page answered under a placement list replaced meanwhile at the same version no longer
+  saves its cursor past a batch the new list gives the node.
 
 [0.9.0]: https://github.com/aperiodic-io/leader0/releases/tag/v0.9.0

@@ -2,7 +2,9 @@
 # Every job runs on GitHub's hosted `ubuntu-latest`, as ci.yml's do.
 #
 # On a pull request (and by hand) it is a dry run: every artifact is built and checked, nothing is
-# published. On a tag `vX.Y.Z` (pushed with `clients/go/vX.Y.Z`, the Go module's) it publishes,
+# published. On a tag `vX.Y.Z` (pushed with `clients/go/vX.Y.Z`, the Go module's), or called by
+# cut-release.yml with that tag (`workflow_call`, input `tag`: a tag GITHUB_TOKEN pushed starts no
+# workflow, so cut-release calls this one), it publishes that tag's commit,
 # in two phases, so a failure before anything irreversible publishes nothing:
 #   1. check, build, crates, npm, python, go: the dry run, and the GitHub release as a draft with
 #      the binaries' and the C/C++ clients' tarballs and SHA256SUMS;
@@ -22,8 +24,14 @@ on:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      tag:
+        description: the release's tag, vX.Y.Z, with clients/go/vX.Y.Z on the same commit
+        type: string
+        required: true
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions: { contents: read }
 env:
@@ -33,6 +41,8 @@ env:
   CARGO_PROFILE_RELEASE_STRIP: debuginfo
   CORE_IMAGE: ghcr.io/aperiodic-io/leader0
   COMMUNITY_IMAGE: ghcr.io/aperiodic-io/leader0-community
+  # what every job checks out: the tag cut-release.yml passed, else the event's own ref
+  RELEASE_REF: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
 jobs:
   # The version (the tag's, or the workspace's on a dry run), every manifest at it, and on a tag:
   # the tag on main, the Go module's tag beside it, the Python client there, the secrets set.
@@ -44,13 +54,17 @@ jobs:
       publish: ${{ steps.v.outputs.publish }}
       python: ${{ steps.v.outputs.python }}
       npm: ${{ steps.v.outputs.npm }}
+      sha: ${{ steps.v.outputs.sha }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with: { fetch-depth: 0 }
+        with: { fetch-depth: 0, ref: "${{ env.RELEASE_REF }}" }
       - id: v
-        env: { EVENT: "${{ github.event_name }}", REF_TYPE: "${{ github.ref_type }}", REF_NAME: "${{ github.ref_name }}", NPM_PUBLISH: "${{ vars.NPM_PUBLISH }}" }
+        env: { EVENT: "${{ github.event_name }}", REF_TYPE: "${{ github.ref_type }}", REF_NAME: "${{ github.ref_name }}", NPM_PUBLISH: "${{ vars.NPM_PUBLISH }}", TAG: "${{ inputs.tag }}" }
         run: |
-          if [ "$EVENT" = push ] && [ "$REF_TYPE" = tag ]; then
+          if [ -n "$TAG" ]; then
+            [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a release tag: $TAG"; exit 1; }
+            version=${TAG#v} publish=true
+          elif [ "$EVENT" = push ] && [ "$REF_TYPE" = tag ]; then
             version=${REF_NAME#v} publish=true
           else
             version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
@@ -59,17 +73,28 @@ jobs:
           python=false; [ -f clients/python/pyproject.toml ] && python=true
           # (npm is published only when the repository asks for it: vars.NPM_PUBLISH = true)
           npm=false; [ "$NPM_PUBLISH" = true ] && npm=true
-          { echo "version=$version"; echo "minor=${version%.*}"; echo "publish=$publish"; echo "python=$python"; echo "npm=$npm"; } | tee -a "$GITHUB_OUTPUT"
+          # (the commit released: the tag's, which a called run's GITHUB_SHA is not)
+          sha=$(git rev-parse HEAD)
+          { echo "version=$version"; echo "minor=${version%.*}"; echo "publish=$publish"; echo "python=$python"; echo "npm=$npm"; echo "sha=$sha"; } | tee -a "$GITHUB_OUTPUT"
       - run: scripts/release.sh versions "${{ steps.v.outputs.version }}"
+      # the release machinery itself: release.sh's own check (the bump cut-release.yml makes, on a
+      # copy), and actionlint over the release workflows
+      - run: scripts/release.sh test
+      # (actionlint from PyPI, pinned: the pinned install-action has none; shellcheck is the runner's)
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/lint" && "$RUNNER_TEMP/lint/bin/pip" install -q actionlint-py==1.7.12.25
+          "$RUNNER_TEMP/lint/bin/actionlint" .github/workflows/release.yml .github/workflows/cut-release.yml
       - if: steps.v.outputs.publish == 'true'
-        env: { V: "${{ steps.v.outputs.version }}" }
+        env: { V: "${{ steps.v.outputs.version }}", SHA: "${{ steps.v.outputs.sha }}" }
         run: |
           git fetch -q origin main
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::v$V is not a commit of main"; exit 1; }
+          [ "$(git rev-parse "refs/tags/v$V^{commit}" 2> /dev/null || git ls-remote origin "refs/tags/v$V^{}" | cut -f1)" = "$SHA" ] \
+            || { echo "::error::the checkout is not tag v$V's commit"; exit 1; }
+          git merge-base --is-ancestor "$SHA" origin/main || { echo "::error::v$V is not a commit of main"; exit 1; }
           # (an annotated tag's commit is its peeled line, `^{}`; a lightweight tag's, its own)
           refs=$(git ls-remote --tags origin "clients/go/v$V")
           go=$(grep -F '^{}' <<< "$refs" | cut -f1); [ -n "$go" ] || go=$(cut -f1 <<< "$refs")
-          [ "$go" = "$GITHUB_SHA" ] || { echo "::error::no tag clients/go/v$V at $GITHUB_SHA (the Go module's release: push both tags)"; exit 1; }
+          [ "$go" = "$SHA" ] || { echo "::error::no tag clients/go/v$V at $SHA (the Go module's release: push both tags)"; exit 1; }
           [ "${{ steps.v.outputs.python }}" = true ] || { echo "::error::no clients/python: the release publishes leader0-client"; exit 1; }
       # (whether each secret is set, never its value; a dry run reports, a tag requires them)
       - env:
@@ -103,6 +128,7 @@ jobs:
     env: { V: "${{ needs.check.outputs.version }}" }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { ref: "${{ env.RELEASE_REF }}" }
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: release }
       - run: |
@@ -159,6 +185,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { ref: "${{ env.RELEASE_REF }}" }
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: crates }
       # (both at once: cargo builds leader0-client against the leader0-wire it packages)
@@ -173,6 +200,7 @@ jobs:
     defaults: { run: { working-directory: clients/typescript } }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { ref: "${{ env.RELEASE_REF }}" }
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with: { node-version: "22", cache: npm, cache-dependency-path: clients/typescript/package-lock.json }
       - run: npm ci
@@ -184,6 +212,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { ref: "${{ env.RELEASE_REF }}" }
       - if: needs.check.outputs.python == 'true'
         env: { V: "${{ needs.check.outputs.version }}" }
         run: |
@@ -203,6 +232,7 @@ jobs:
     defaults: { run: { working-directory: clients/go } }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { ref: "${{ env.RELEASE_REF }}" }
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with: { go-version-file: clients/go/go.mod, cache-dependency-path: clients/go/go.sum }
       - run: |
@@ -219,6 +249,7 @@ jobs:
     env: { V: "${{ needs.check.outputs.version }}", MINOR: "${{ needs.check.outputs.minor }}" }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { ref: "${{ env.RELEASE_REF }}" }
       # the draft's binaries, the ones its tarballs hold
       - env: { GH_TOKEN: "${{ github.token }}" }
         run: |
@@ -237,7 +268,7 @@ jobs:
             image=$CORE_IMAGE bin=leader0-node
             [ $target = community ] && image=$COMMUNITY_IMAGE bin=leader0-node-community
             docker buildx build --platform linux/amd64,linux/arm64 --target "$target" --push \
-              --label "org.opencontainers.image.version=$V" --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --label "org.opencontainers.image.version=$V" --label "org.opencontainers.image.revision=${{ needs.check.outputs.sha }}" \
               -t "$image:$V" -t "$image:$MINOR" -t "$image:latest" image
             for arch in amd64 arm64; do
               said=$(docker run --rm --pull always --platform "linux/$arch" "$image:$V" --version)
@@ -253,6 +284,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { ref: "${{ env.RELEASE_REF }}" }
       - env: { CARGO_REGISTRY_TOKEN: "${{ secrets.CRATES_IO_TOKEN }}" }
         run: cargo publish --locked -p leader0-wire -p leader0-client
 
@@ -266,6 +298,7 @@ jobs:
     defaults: { run: { working-directory: clients/typescript } }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { ref: "${{ env.RELEASE_REF }}" }
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with: { node-version: "22", registry-url: "https://registry.npmjs.org" }
       - run: npm ci
@@ -283,6 +316,7 @@ jobs:
     permissions: { contents: read, id-token: write }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { ref: "${{ env.RELEASE_REF }}" }
       - run: |
           python3 -m venv "$RUNNER_TEMP/venv" && . "$RUNNER_TEMP/venv/bin/activate"
           pip install -q build twine

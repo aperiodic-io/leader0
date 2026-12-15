@@ -9,6 +9,10 @@
 #                                                  alone, and an example built against the install
 #   scripts/release.sh notes <version>             the release's notes: docs/releases/<version>.md
 #   scripts/release.sh sums <dir>                  SHA256SUMS of the tarballs in <dir>
+#   scripts/release.sh next <version> <patch|minor|major|none>   the version after <version>
+#   scripts/release.sh set-version <version> [date]  every version source, the CHANGELOG and the
+#                                                  install lines set to <version> (cut-release.yml)
+#   scripts/release.sh test                        its own check
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 die() { echo "release.sh: $*" >&2; exit 1; }
@@ -149,6 +153,143 @@ notes() {
 
 sums() { (cd "$1" && sha256sum -- *.tar.gz > SHA256SUMS && cat SHA256SUMS); }
 
+
+# The version after <version>: patch, minor or major as semver counts, or none (itself).
+next() {
+  local v=$1 bump=$2
+  [[ $v =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || die "not a version: $v"
+  local x=${BASH_REMATCH[1]} y=${BASH_REMATCH[2]} z=${BASH_REMATCH[3]}
+  case $bump in
+    none) echo "$x.$y.$z" ;;
+    patch) echo "$x.$y.$((z + 1))" ;;
+    minor) echo "$x.$((y + 1)).0" ;;
+    major) echo "$((x + 1)).0.0" ;;
+    *) die "not a bump (patch, minor, major or none): $bump" ;;
+  esac
+}
+
+# Every version source (`manifests`), the lockfiles' workspace crates, the CHANGELOG (its
+# Unreleased section becomes <version>'s, under a new empty Unreleased) and the README's and Go
+# README's install lines, from the workspace's version to <version>; the release's notes,
+# docs/releases/<version>.md, begun where there are none. Text edits only: no cargo, no npm.
+set_version() {
+  local new=$1 date=${2:-$(date -u +%F)}
+  [[ $new =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "not a version: $new"
+  python3 - "$root" "$new" "$date" <<'EOF'
+import json, pathlib, re, sys, tomllib
+root, new, date = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+old = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+if new == old:
+    sys.exit(f"release.sh: the workspace is at {new} already")
+def edit(path, fn):
+    f = root / path
+    if not f.exists():
+        return
+    a = f.read_text()
+    b = fn(a)
+    if b == a:
+        sys.exit(f"release.sh: {path}: nothing at {old} to set to {new}")
+    f.write_text(b)
+def once(pattern, repl, flags=0):
+    def fn(t):
+        out, n = re.subn(pattern, repl, t, count=1, flags=flags)
+        return out if n else t
+    return fn
+q = re.escape(old)
+# the workspace's version, in its [workspace.package]
+edit("Cargo.toml", once(r'(\[workspace\.package\][^\[]*?\nversion = ")' + q + '"', r'\g<1>' + new + '"'))
+edit("clients/rust/Cargo.toml", lambda t: once(r'(leader0-wire = \{[^}]*version = ")' + q + '"', r'\g<1>' + new + '"')(
+    once(r'^version = "' + q + '"', 'version = "' + new + '"', re.M)(t)))
+# a lockfile's workspace crates: [[package]] leader0-* with no source
+def lock(t):
+    blocks = t.split("\n[[package]]\n")
+    for i, b in enumerate(blocks):
+        if re.search(r'^name = "leader0-[\w-]+"$', b, re.M) and not re.search(r'^source = ', b, re.M):
+            blocks[i] = re.sub(r'^version = "' + q + '"$', 'version = "' + new + '"', b, count=1, flags=re.M)
+    return "\n[[package]]\n".join(blocks)
+for l in ("Cargo.lock", "fuzz/Cargo.lock", "jepsen/sidecar/Cargo.lock"):
+    edit(l, lock)
+edit("clients/typescript/package.json", once(r'"version": "' + q + '"', '"version": "' + new + '"'))
+# (the lockfile's own version and its root package's: its first two)
+edit("clients/typescript/package-lock.json", lambda t: re.sub(r'"version": "' + q + '"', '"version": "' + new + '"', t, count=2))
+edit("clients/python/pyproject.toml", once(r'^version = "' + q + '"', 'version = "' + new + '"', re.M))
+edit("clients/python/src/leader0_client/__init__.py", once(r'^__version__ = "' + q + '"', '__version__ = "' + new + '"', re.M))
+for c in ("clients/c/CMakeLists.txt", "clients/cpp/CMakeLists.txt"):
+    edit(c, once(r'(project\(\S+ VERSION )' + q, r'\g<1>' + new))
+edit("clients/c/include/leader0.h", once(r'#define LEADER0_VERSION "' + q + '"', '#define LEADER0_VERSION "' + new + '"'))
+edit("clients/rust/src/testkit.rs", once(r'(ghcr\.io/aperiodic-io/leader0:)' + q + '"', r'\g<1>' + new + '"'))
+edit("clients/go/README.md", lambda t: t.replace("clients/go@v" + old, "clients/go@v" + new))
+# the README's install section only
+def readme(t):
+    m = re.search(r'^## Install\n.*?(?=^## )', t, re.M | re.S)
+    if not m:
+        return t
+    return t[:m.start()] + m.group(0).replace(old, new) + t[m.end():]
+edit("README.md", readme)
+def changelog(t):
+    heading = f"## [{new}] - {date}"
+    if re.search(r'^## \[Unreleased\]$', t, re.M):
+        t = re.sub(r'^## \[Unreleased\]$', "## [Unreleased]\n\n" + heading, t, count=1, flags=re.M)
+    else:
+        t = re.sub(r'^(## \[)', heading + "\n\n- Version " + new + ".\n\n" + r'\1', t, count=1, flags=re.M)
+    link = f"[{new}]: https://github.com/aperiodic-io/leader0/releases/tag/v{new}"
+    m = re.search(r'^\[\d+\.\d+\.\d+\]: ', t, re.M)
+    return t[:m.start()] + link + "\n" + t[m.start():] if m else t.rstrip("\n") + "\n\n" + link + "\n"
+edit("CHANGELOG.md", changelog)
+notes = root / "docs/releases" / f"{new}.md"
+if not notes.exists():
+    notes.parent.mkdir(parents=True, exist_ok=True)
+    notes.write_text(
+        f"Leader0 {new}: the node's images and binaries, and every SDK, at {new}.\n\n"
+        f"What changed: [CHANGELOG.md](https://github.com/aperiodic-io/leader0/blob/v{new}/CHANGELOG.md).\n"
+        f"How to install: [README.md](https://github.com/aperiodic-io/leader0/blob/v{new}/README.md#install).\n")
+print(f"{old} -> {new}")
+EOF
+}
+
+# The files a version lives in (`manifests`, `set_version`), as a scratch copy holds them.
+VERSIONED="Cargo.toml Cargo.lock fuzz/Cargo.lock jepsen/sidecar/Cargo.lock clients/rust/Cargo.toml
+  clients/rust/src/testkit.rs clients/typescript/package.json clients/typescript/package-lock.json
+  clients/python/pyproject.toml clients/python/src/leader0_client/__init__.py clients/c/CMakeLists.txt
+  clients/c/include/leader0.h clients/cpp/CMakeLists.txt CHANGELOG.md README.md clients/go/README.md"
+
+# Its own check (CI's release dry run runs it): `next` counts as semver does, and `set-version`
+# on a copy of this tree moves every version source, and only those, so that `versions` then
+# passes for the new version and fails for the old.
+self_test() {
+  local t; t=$(mktemp -d)
+  trap 'rm -rf "$t"' RETURN
+  expect() { [ "$2" = "$3" ] || die "self-test: $1: got '$2', want '$3'"; }
+  expect "next 0.9.0 patch" "$(next 0.9.0 patch)" 0.9.1
+  expect "next 0.9.3 minor" "$(next 0.9.3 minor)" 0.10.0
+  expect "next 0.9.3 major" "$(next 0.9.3 major)" 1.0.0
+  expect "next 1.2.3 none" "$(next 1.2.3 none)" 1.2.3
+  ! (next 1.2 patch) 2> /dev/null || die "self-test: next took a version that is not X.Y.Z"
+  ! (next 1.2.3 huge) 2> /dev/null || die "self-test: next took a bump that is not patch, minor, major or none"
+  local old; old=$(python3 -c 'import tomllib,sys; print(tomllib.load(open(sys.argv[1],"rb"))["workspace"]["package"]["version"])' "$root/Cargo.toml")
+  local new; new=$(next "$old" patch)
+  mkdir -p "$t/scripts" "$t/docs/releases"
+  cp "$root/scripts/release.sh" "$t/scripts/"
+  cp "$root/docs/releases/$old.md" "$t/docs/releases/"
+  for f in $VERSIONED; do mkdir -p "$t/$(dirname "$f")"; cp "$root/$f" "$t/$f"; done
+  "$t/scripts/release.sh" versions "$old" > /dev/null || die "self-test: the copy is not at $old"
+  "$t/scripts/release.sh" set-version "$new" 2026-01-02 > /dev/null
+  "$t/scripts/release.sh" versions "$new" > /dev/null || die "self-test: after set-version, a source is not at $new"
+  ! "$t/scripts/release.sh" versions "$old" > /dev/null 2>&1 || die "self-test: after set-version, versions still passes for $old"
+  grep -q "^## \[$new\] - 2026-01-02$" "$t/CHANGELOG.md" || die "self-test: no CHANGELOG heading for $new"
+  grep -q "^## \[Unreleased\]$" "$t/CHANGELOG.md" || die "self-test: no new Unreleased section"
+  grep -q "^\[$new\]: https://github.com/aperiodic-io/leader0/releases/tag/v$new$" "$t/CHANGELOG.md" || die "self-test: no link for $new"
+  [ -f "$t/docs/releases/$new.md" ] || die "self-test: no docs/releases/$new.md"
+  grep -q "clients/go@v$new" "$t/clients/go/README.md" || die "self-test: the Go README still installs another version"
+  ! grep -q "$old" "$t/README.md" || die "self-test: README.md still names $old"
+  for l in fuzz/Cargo.lock jepsen/sidecar/Cargo.lock; do
+    ! grep -A1 -E '^name = "leader0-(client|wire|node|storage)"$' "$t/$l" | grep -q "^version = \"$old\"" \
+      || die "self-test: $l still has a workspace crate at $old"
+  done
+  ! ("$t/scripts/release.sh" set-version "$new" > /dev/null 2>&1) || die "self-test: set-version to the version it is at went on"
+  echo "release.sh: self-test passed ($old -> $new)"
+}
+
 cmd=${1:-}; shift || true
 case $cmd in
   versions) versions "$@" ;;
@@ -157,5 +298,8 @@ case $cmd in
   c-check) c_check "$@" ;;
   notes) notes "$@" ;;
   sums) sums "$@" ;;
-  *) sed -n '2,13p' "$0" >&2; exit 64 ;;
+  next) next "$@" ;;
+  set-version) set_version "$@" ;;
+  test) self_test ;;
+  *) sed -n '2,17p' "$0" >&2; exit 64 ;;
 esac
