@@ -328,7 +328,7 @@ impl<A: Addon> LocalNode<A> {
         };
         self.store.evict(d, now);
         if let Some(d) = self.dedup.lock().as_mut() {
-            d.sweep(now / 1000);
+            d.sweep(crate::node::dedup_now_s());
         }
         Ok(())
     }

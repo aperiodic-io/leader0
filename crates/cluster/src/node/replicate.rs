@@ -91,7 +91,7 @@ impl<T: Tenancy> NodeOf<T> {
             // as the origin released the ids its writer's older epochs left past their gaps
             self.local.release_stranded(d, &batch.id.log.stream, gaps);
             let ds: Vec<u64> = digests(&batch).into_iter().map(|(_, h)| h).collect();
-            d.record(&batch.id.log.stream, &ds, now_s());
+            d.record(&batch.id.log.stream, &ds, dedup_now_s());
         }
         match stored {
             Ok(Local::Stored) => {

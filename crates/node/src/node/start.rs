@@ -477,7 +477,7 @@ impl<A: Addon> LocalNode<A> {
                         if b.id.log.epoch < floor || store.stranded(&b.id) {
                             continue;
                         }
-                        d.record(&b.id.log.stream, &ds, now_s());
+                        d.record(&b.id.log.stream, &ds, dedup_now_s());
                     }
                 }
             }

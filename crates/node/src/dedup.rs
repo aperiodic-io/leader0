@@ -8,7 +8,8 @@
 //! three generations of sets, cost 22% and 11% of a node's CPU). A node that only replicates a
 //! stream appends the origin's kept ids and indexes them at the stream's next check. At
 //! `max_entries` the oldest quarter goes: the window shortens instead of memory growing
-//! (`effective_window_s` reports it).
+//! (`effective_window_s` reports it). Seconds are `Clock`'s, which a wall clock set back or
+//! forward does not move, and an index never lets its second run back.
 //!
 //! An id is its 64-bit digest and nothing else: two ids whose digests are equal within the
 //! window are one (a new id collides with probability about n / 2^64 against n kept). The seed
@@ -78,6 +79,8 @@ pub struct Streams {
     warned_s: Option<u64>,
     /// When a stream's own cap last warned that it shortened the stream's window.
     warned_window_s: Option<u64>,
+    /// the newest second any call named (`now`)
+    high_s: u64,
 }
 
 impl Streams {
@@ -93,6 +96,7 @@ impl Streams {
             capped: (0, 0),
             warned_s: None,
             warned_window_s: None,
+            high_s: 0,
         }
     }
 
@@ -100,6 +104,14 @@ impl Streams {
     pub fn capped(mut self, max_total: usize) -> Streams {
         self.max_total = max_total;
         self
+    }
+
+    /// The second to work at: never before one already seen, whatever clock the caller read (the
+    /// node passes `Clock`'s, which cannot step; an index handed a stepped one holds its window
+    /// at the newest second it saw rather than store ids under seconds the window has passed).
+    fn now(&mut self, now_s: u64) -> u64 {
+        self.high_s = self.high_s.max(now_s);
+        self.high_s
     }
 
     fn of(&mut self, stream: &str) -> &mut Dedup {
@@ -113,10 +125,12 @@ impl Streams {
     }
 
     pub fn check(&mut self, stream: &str, digests: &[u64], now_s: u64, dup: &mut Vec<bool>) {
+        let now_s = self.now(now_s);
         self.counted(stream, now_s, |d| d.check(digests, now_s, dup))
     }
 
     pub fn record(&mut self, stream: &str, digests: &[u64], now_s: u64) {
+        let now_s = self.now(now_s);
         self.counted(stream, now_s, |d| d.record(digests, now_s))
     }
 
@@ -239,6 +253,7 @@ impl Streams {
     /// Drops the index of every stream that saw no id within the window: none of its ids can
     /// be a duplicate any more, so an idle (dormant) stream holds no RAM for them.
     pub fn sweep(&mut self, now_s: u64) {
+        let now_s = self.now(now_s);
         let w = self.window_s;
         self.by_stream.retain(|_, d| d.last_s + w >= now_s);
         self.by_stream.shrink_to_fit(); // the map keeps its capacity otherwise
@@ -374,6 +389,7 @@ impl Dedup {
     /// For each digest in order: was it seen within the window (a duplicate)? New ones are
     /// recorded, so a batch's later events see its earlier ones.
     pub fn check(&mut self, digests: &[u64], now_s: u64, dup: &mut Vec<bool>) {
+        let now_s = now_s.max(self.last_s); // (a clock stepped back: time does not run back)
         self.started_s.get_or_insert(now_s);
         self.last_s = self.last_s.max(now_s);
         for (h, t) in self.pending.drain(..) {
@@ -397,6 +413,7 @@ impl Dedup {
     /// Records digests without asking (replicated copies, a restart's rebuild): appended, and
     /// indexed by the next `check` (a node that only replicates the stream never pays for it).
     pub fn record(&mut self, digests: &[u64], now_s: u64) {
+        let now_s = now_s.max(self.last_s);
         self.started_s.get_or_insert(now_s);
         self.last_s = self.last_s.max(now_s);
         // a node that only replicates the stream never checks it: what the window no longer
@@ -1204,5 +1221,142 @@ mod props_seed {
         assert_eq!(secret() == 7, fixed);
         assert!(!fix_secret(8));
         assert_ne!(secret(), 8);
+    }
+}
+
+/// The window runs on a clock that cannot step: the wall clock read once at the start, then
+/// seconds advanced by a monotonic clock. A wall clock set back left every id stored at a second
+/// the window had passed (never a duplicate until it caught up) and one set forward past a
+/// window dropped every kept id.
+pub struct Clock {
+    start_s: u64,
+    base: std::time::Instant,
+}
+
+impl Clock {
+    pub fn new(start_s: u64, base: std::time::Instant) -> Clock {
+        Clock { start_s, base }
+    }
+
+    /// The second of `at`: the start's, and the whole seconds `at` is past `base`.
+    pub fn at(&self, at: std::time::Instant) -> u64 {
+        self.start_s + at.saturating_duration_since(self.base).as_secs()
+    }
+
+    /// The second now.
+    pub fn now_s(&self) -> u64 {
+        self.at(crate::clock::now())
+    }
+}
+
+#[cfg(test)]
+mod props_clock {
+    use super::*;
+    use proptest::prelude::*;
+    use std::time::Duration;
+
+    #[derive(Clone, Debug)]
+    enum Step {
+        /// Time passes (ms of the monotonic clock). The wall clock has no step: `Clock` reads none
+        /// after its start, so whatever it does changes nothing here.
+        Pass(u64),
+        Check(u64),
+    }
+
+    fn steps() -> impl Strategy<Value = Vec<Step>> {
+        prop::collection::vec(
+            prop_oneof![
+                3 => (0u64..40_000).prop_map(Step::Pass),
+                5 => (0u64..6).prop_map(Step::Check),
+            ],
+            1..80,
+        )
+    }
+
+    /// Repro: a 60 s window, ids checked at 1000..1100 s, the wall clock set back to 900 s,
+    /// a resend at 901 s and again at 1000 s. Both came back new, as the window's floor stayed at
+    /// the second before the step.
+    #[test]
+    fn a_wall_clock_set_back_does_not_hide_a_resend() {
+        let mut d = Dedup::new(60, 3, 1 << 20);
+        let mut dup = vec![];
+        for t in 1000..=1100 {
+            d.check(&[t], t, &mut dup);
+        }
+        d.check(&[7_000], 900, &mut dup);
+        assert_eq!(dup, [false]);
+        d.check(&[7_000], 901, &mut dup);
+        assert_eq!(dup, [true], "a resend a second later, the clock set back");
+        d.check(&[7_000], 1000, &mut dup);
+        assert_eq!(dup, [true], "and when the clock came back to where it was");
+    }
+
+    #[test]
+    fn the_clock_counts_seconds_from_its_start_whatever_the_wall_clock_does() {
+        // a wall clock set forward past a window dropped every id kept: the clock has no wall
+        // input after its start
+        let base = crate::clock::now();
+        let c = Clock::new(1_000, base);
+        assert_eq!(c.at(base), 1_000);
+        assert_eq!(c.at(base + Duration::from_millis(61_999)), 1_061);
+    }
+
+    proptest! {
+        /// Why: the window counted wall seconds. Fed through the clock (start plus monotonic
+        /// seconds), an id kept at some second is a duplicate for as long as the window of that
+        /// second lasts, whatever the wall clock did meanwhile.
+        #[test]
+        fn a_resend_within_the_window_is_a_duplicate_whatever_the_wall_clock_does(
+            steps in steps(),
+            start in 0u64..1_000_000,
+        ) {
+            let base = crate::clock::now();
+            let c = Clock::new(start, base);
+            let mut d = Dedup::new(60, 3, 1 << 20);
+            let (mut elapsed, mut dup) = (0u64, vec![]);
+            let mut kept: HashMap<u64, u64> = HashMap::new();
+            for s in steps {
+                match s {
+                    Step::Pass(ms) => elapsed += ms,
+                    Step::Check(id) => {
+                        let at = base + Duration::from_millis(elapsed);
+                        let now = c.at(at);
+                        prop_assert_eq!(now, start + elapsed / 1000);
+                        d.check(&[id], now, &mut dup);
+                        if let Some(&t) = kept.get(&id)
+                            && now <= t + 60
+                        {
+                            prop_assert!(dup[0], "id {} kept at {}, resent at {}", id, t, now);
+                        }
+                        if !dup[0] {
+                            kept.insert(id, now);
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Why: whatever second an index is handed (a clock stepped back), it never lets time
+        /// run back: a resend within a window of the newest second it saw is a duplicate.
+        #[test]
+        fn an_index_handed_a_clock_that_steps_back_keeps_its_window(
+            nows in prop::collection::vec(0u64..400, 2..60),
+            id in 0u64..4,
+        ) {
+            let mut d = Dedup::new(60, 3, 1 << 20);
+            let (mut dup, mut high, mut kept) = (vec![], 0u64, None::<u64>);
+            for now in nows {
+                d.check(&[id], now, &mut dup);
+                high = high.max(now);
+                if let Some(t) = kept
+                    && high <= t + 60
+                {
+                    prop_assert!(dup[0], "kept at {}, resent at {} (newest seen {})", t, now, high);
+                }
+                if !dup[0] {
+                    kept = Some(high);
+                }
+            }
+        }
     }
 }
