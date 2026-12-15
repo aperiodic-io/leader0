@@ -947,11 +947,11 @@ pub async fn many_streams(w: &mut Mesh, k: usize, size: usize, copies: u8) {
             tasks.push(tokio::spawn(async move {
                 let mut writer = Writer::new(c, &stream, &name, epoch, preferred, copies);
                 let p = payload(&name, 0, size);
-                writer.append(&[(0, &p[..])]).await.unwrap();
+                writer.append(&[(0, &p[..])]).await.unwrap().ack.nodes
             }));
         }
         for (t, &i) in tasks.into_iter().zip(chunk) {
-            t.await.unwrap();
+            w.writers[i].held = vec![t.await.unwrap()];
             w.writers[i].acked = 1;
         }
     }

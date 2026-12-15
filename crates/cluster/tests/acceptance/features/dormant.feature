@@ -11,7 +11,9 @@ Feature: Streams nobody uses leave RAM and come back from disk unchanged
     And a writer appends 1000 batches of 1000 bytes with 2 copies
     Then node 0 holds at least 1500 streams only on disk
     When node 1 is killed and restarted
-    Then every acknowledged batch is readable from node 1
+    # (at once, node 1 owes what it confirmed durable: a copy past `copies` still on its way when
+    # it died comes by repair, and every batch is held by all 3 nodes below)
+    Then node 1 serves every acknowledged batch it confirmed durable
     And node 1 holds at least 1500 streams only on disk
     When node 2 is replaced by an empty one
     And repair has run on every node
