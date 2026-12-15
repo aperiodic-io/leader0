@@ -28,6 +28,7 @@ pub mod conns;
 pub mod drain;
 pub mod export;
 pub mod followed;
+pub mod kafka;
 pub mod lostwrites;
 pub mod memory;
 pub mod object_store;
