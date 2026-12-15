@@ -1,0 +1,106 @@
+"""A fake node in the test's event loop (as clients/c/tests/test_client.c has them): it says hello
+with a peer protocol, and answers each frame as its handler says: frames to write back with the
+request's id, HANG (no answer) or CLOSE (the connection closed)."""
+
+from __future__ import annotations
+
+import asyncio
+import struct
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from leader0_native import wire
+from leader0_native.errors import ProtocolError
+
+HANG = "hang"
+CLOSE = "close"
+Reply = list[tuple[int, bytes]] | str
+Handler = Callable[["FakeNode", int, bytes], Reply | Awaitable[Reply]]
+
+
+def ack(status: int = 0, copies: int = 2) -> tuple[int, bytes]:
+    return wire.K_ACK, bytes([status, copies, 3]) + bytes(7)
+
+
+def ctl(v: Any) -> tuple[int, bytes]:
+    return wire.K_CONTROL_RESP, wire.dumps(v)
+
+
+def owner(head: Any, tail: bytes = b"") -> tuple[int, bytes]:
+    h = wire.dumps(head)
+    return wire.K_OWNER, struct.pack("<I", len(h)) + h + tail
+
+
+def acks_ok(node: FakeNode, kind: int, body: bytes) -> Reply:
+    if kind == wire.K_CONTROL:
+        return [ctl({"op": "nodes", "nodes": []})]
+    if kind == wire.K_APPEND_MANY:
+        n, at = 0, 0
+        while at + 4 <= len(body):
+            at += 4 + int.from_bytes(body[at : at + 4], "little")
+            n += 1
+        return [(wire.K_ACK, b"".join(ack()[1] for _ in range(n)))]
+    return [ack()]
+
+
+class FakeNode:
+    def __init__(self, handler: Handler = acks_ok, proto: int = wire.PEER_PROTOCOL) -> None:
+        self.handler = handler
+        self.proto = proto  # (0: the hello closes the connection; -1: an error frame)
+        self.frames: list[tuple[int, bytes]] = []
+        self.state: Any = None
+        self.server: asyncio.base_events.Server | None = None
+        self.addr = ""
+        self.conns: list[asyncio.StreamWriter] = []
+
+    async def start(self) -> FakeNode:
+        self.server = await asyncio.start_server(self._serve, "127.0.0.1", 0)
+        port = self.server.sockets[0].getsockname()[1]
+        self.addr = f"tcp://127.0.0.1:{port}"
+        return self
+
+    async def stop(self) -> None:
+        for w in self.conns:
+            w.close()
+        if self.server:
+            self.server.close()
+        await asyncio.sleep(0.05)  # (the client's readers see the connections end)
+
+    def of(self, kind: int) -> list[bytes]:
+        return [b for k, b in self.frames if k == kind]
+
+    async def _serve(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        self.conns.append(w)
+        try:
+            while True:
+                kind, rid, n = wire.frame_header(await r.readexactly(13))
+                body = await r.readexactly(n)
+                if kind == wire.K_HELLO:
+                    if self.proto == 0:
+                        break
+                    if self.proto < 0:
+                        w.write(wire.encode_frame(wire.K_ERROR, rid, b"bad token"))
+                        continue
+                    w.write(wire.encode_frame(wire.K_ACK, rid, struct.pack("<I", self.proto)))
+                    continue
+                self.frames.append((kind, body))
+                res = self.handler(self, kind, body)
+                out: Reply = res if isinstance(res, (list, str)) else await res
+                if isinstance(out, str):
+                    if out == CLOSE:
+                        break
+                    continue  # (HANG)
+                for k, b in out:
+                    if k == -1:  # (a frame for another request first)
+                        w.write(wire.encode_frame(wire.K_ACK, rid + 1000, b))
+                        continue
+                    w.write(wire.encode_frame(k, rid, b))
+                await w.drain()
+        except (asyncio.IncompleteReadError, ConnectionError, ProtocolError):
+            pass
+        finally:
+            w.close()
+
+
+async def nodes(n: int, handler: Handler = acks_ok) -> list[FakeNode]:
+    return [await FakeNode(handler).start() for _ in range(n)]
