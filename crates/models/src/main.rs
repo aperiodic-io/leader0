@@ -105,6 +105,7 @@ mod tests {
     #[test]
     fn cases_are_unique_and_valid() {
         leader0_models::assert_cases(
+            &leader0_models::repo_root(),
             &all_cases(),
             &[
                 ("append_many", append_many::cases().len(), 7),
