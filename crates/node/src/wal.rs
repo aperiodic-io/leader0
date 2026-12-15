@@ -711,8 +711,9 @@ fn publish(
 
 /// Counts what the open cut from the end of the log, and says so in the node's log: a torn
 /// final write, or with write caching a lost unsynced tail (none of it acknowledged on this
-/// node's fsync; under write caching, what was acknowledged is on the replicas).
-fn say_truncated(s: &leader0_storage::Stats, stats: &WalStats) {
+/// node's fsync; under write caching, what was acknowledged is on the replicas). Whether it
+/// warned.
+fn say_truncated(s: &leader0_storage::Stats, stats: &WalStats) -> bool {
     let (records, bytes) = (s.recovery_truncated_records, s.recovery_truncated_bytes);
     stats
         .recovery_truncated_records
@@ -720,7 +721,8 @@ fn say_truncated(s: &leader0_storage::Stats, stats: &WalStats) {
     stats
         .recovery_truncated_bytes
         .store(bytes, Ordering::Relaxed);
-    if bytes > 0 {
+    let cut = bytes > 0;
+    if cut {
         tracing::warn!(
             records,
             bytes,
@@ -728,6 +730,7 @@ fn say_truncated(s: &leader0_storage::Stats, stats: &WalStats) {
              or with write caching a lost unsynced tail (acknowledged on its copies' nodes)"
         );
     }
+    cut
 }
 
 /// Says, in the log only, that a drop left files it did not remove (`Stats::removes_failed`
@@ -2699,5 +2702,31 @@ mod model_shuttle {
     #[test]
     fn through_the_wal_thread_appenders_and_retention_keep_the_group_commit_s_invariants() {
         check(false);
+    }
+}
+
+#[cfg(test)]
+mod props_truncated {
+    use super::*;
+
+    /// Why: an operator reads in the node's log that a start cut the end of its log, and only
+    /// then: a start that cut a byte warns, one that cut nothing does not, and the metrics say
+    /// what it cut either way.
+    #[test]
+    fn a_start_warns_of_a_truncation_and_only_of_one() {
+        for (records, bytes) in [(0, 0), (0, 1), (3, 200)] {
+            let s = leader0_storage::Stats {
+                recovery_truncated_records: records,
+                recovery_truncated_bytes: bytes,
+                ..Default::default()
+            };
+            let stats = WalStats::default();
+            assert_eq!(say_truncated(&s, &stats), bytes > 0, "{bytes} bytes");
+            let got = (
+                stats.recovery_truncated_records.load(Ordering::Relaxed),
+                stats.recovery_truncated_bytes.load(Ordering::Relaxed),
+            );
+            assert_eq!(got, (records, bytes));
+        }
     }
 }

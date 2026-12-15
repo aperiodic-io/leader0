@@ -4285,6 +4285,28 @@ mod props_caching_mode {
         assert_eq!((version(0), version(64 << 10)), (2, 2));
     }
 
+    /// Why: each run with caching says so in the manifest from where it began, a reopened
+    /// segment's too: a lost tail of the second run of one segment is that run's, dropped.
+    #[test]
+    fn a_lost_tail_of_a_second_run_with_caching_on_one_segment_is_dropped() {
+        let d = tempfile::tempdir().unwrap();
+        let c = || deferred(d.path(), 1 << 20, 1 << 20);
+        drop(Log::open(cfg(d.path(), 1 << 20)).unwrap());
+        {
+            let mut log = Log::open(c()).unwrap();
+            fill(&mut log, 0, 2, 2, 300);
+            log.flush().unwrap();
+        }
+        let lost;
+        {
+            let mut log = Log::open(c()).unwrap();
+            lost = unsynced_groups(&mut log, 4, 3, 2, 300);
+        }
+        let active = segment_files(d.path()).pop().unwrap();
+        patch(&active, lost, &[0u8; 64]);
+        assert_eq!(Log::open(c()).unwrap().next_lsn(), 4);
+    }
+
     /// Why: with caching on in both runs, what the first run wrote was synced by the second's
     /// open: damage there, followed by the second run's writes within the unsynced bound, is
     /// damage, not the second run's lost tail.

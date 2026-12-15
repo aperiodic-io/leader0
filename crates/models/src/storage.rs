@@ -193,7 +193,6 @@ impl Model for SegmentLog {
                             };
                             ns.hist[i as usize] = id;
                             ns.dirty |= 1u8 << i;
-                            ns.stale &= !(1u8 << i);
                             group_mask |= 1u32 << id;
                         }
                         ns.last = group_mask;
@@ -429,13 +428,10 @@ impl Model for SegmentLog {
                         ns.dirty = 0;
                     }
                     ns.mem = view;
+                    // (dropped; or, without the rule, kept in the cache and counted as
+                    // synced, which `SyncedOnDisk` finds in this very state: no later step
+                    // need track them)
                     ns.stale = 0;
-                    for i in 0..self.n {
-                        let bit = 1u8 << i;
-                        if (ns.dirty & bit) == 0 && ns.disk[i as usize] != ns.mem[i as usize] {
-                            ns.stale |= bit;
-                        }
-                    }
                     ns.end = new_end;
                     ns.synced = new_end;
                     ns.cached_from = if self.persist_mode && wc {
