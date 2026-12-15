@@ -4202,3 +4202,95 @@ mod props_page_cache {
         assert_eq!(log.next_lsn(), 1);
     }
 }
+
+/// Recovery decides a lost tail by how the active segment was written, as the manifest keeps it
+/// (SegmentLog's `persist_mode`: `MC_modechange`), not by the config it starts with.
+mod props_caching_mode {
+    use super::*;
+
+    /// Why: a log that fsynced and acknowledged every group, damaged, then started with write
+    /// caching on (the operator turned it on) took the damage for a lost unsynced tail and
+    /// dropped every group after it: 50 acknowledged, fsynced records gone with no error
+    /// (`MC_modechange_tocaching`: `FailClosed`).
+    #[test]
+    fn damage_in_a_log_fsynced_group_by_group_fails_closed_though_caching_is_turned_on() {
+        let d = tempfile::tempdir().unwrap();
+        let at;
+        {
+            let mut log = Log::open(cfg(d.path(), 1 << 20)).unwrap();
+            fill(&mut log, 0, 100, 1, 300);
+            at = log.reader().entries(50, 1).unwrap()[0].offset;
+        }
+        let active = segment_files(d.path()).pop().unwrap();
+        patch(&active, at + record::HEADER as u64 + 3, &[0x5A; 4]);
+        match Log::open(deferred(d.path(), 1 << 20, 1 << 20)) {
+            Err(Error::Corrupt(msg)) => assert!(msg.contains("later"), "{msg}"),
+            Err(e) => panic!("wrong error: {e}"),
+            Ok(log) => panic!("opened at lsn {}, its damage dropped", log.next_lsn()),
+        }
+        // and the same without caching, as before
+        assert!(matches!(
+            Log::open(cfg(d.path(), 1 << 20)),
+            Err(Error::Corrupt(_))
+        ));
+    }
+
+    /// Why: the other way round, a power loss under write caching that kept a later unsynced
+    /// group and lost an earlier one, and a start with caching off (the operator turned it off),
+    /// refused to start: a false alarm (`MC_modechange_tofsync`: `NoFalseAlarm`).
+    #[test]
+    fn a_lost_tail_of_a_run_with_caching_is_dropped_though_caching_is_turned_off() {
+        let d = tempfile::tempdir().unwrap();
+        let lost;
+        {
+            let mut log = Log::open(deferred(d.path(), 1 << 20, 1 << 20)).unwrap();
+            fill(&mut log, 0, 4, 2, 300);
+            log.flush().unwrap();
+            lost = unsynced_groups(&mut log, 8, 3, 2, 300);
+        }
+        let active = segment_files(d.path()).pop().unwrap();
+        patch(&active, lost, &[0u8; 64]);
+        let mut log = Log::open(cfg(d.path(), 1 << 20)).unwrap();
+        assert_eq!(
+            log.next_lsn(),
+            8,
+            "the synced prefix, nothing after the hole"
+        );
+        check_all(&log, 0, 8, 300);
+        // from here every group is fsynced: damage before a later group is damage
+        fill(&mut log, 8, 3, 2, 300);
+        let at = log.reader().entries(9, 1).unwrap()[0].offset;
+        drop(log);
+        patch(&active, at + record::HEADER as u64 + 3, &[0x5A; 4]);
+        assert!(matches!(
+            Log::open(deferred(d.path(), 1 << 20, 1 << 20)),
+            Err(Error::Corrupt(_))
+        ));
+    }
+
+    /// Why: with caching on in both runs, what the first run wrote was synced by the second's
+    /// open: damage there, followed by the second run's writes within the unsynced bound, is
+    /// damage, not the second run's lost tail.
+    #[test]
+    fn damage_before_where_this_run_s_caching_began_fails_closed() {
+        let d = tempfile::tempdir().unwrap();
+        let c = || deferred(d.path(), 1 << 20, 1 << 20);
+        let at;
+        {
+            let mut log = Log::open(c()).unwrap();
+            fill(&mut log, 0, 4, 2, 300);
+            at = log.reader().entries(2, 1).unwrap()[0].offset;
+        }
+        {
+            let mut log = Log::open(c()).unwrap();
+            fill(&mut log, 8, 2, 2, 300);
+        }
+        let active = segment_files(d.path()).pop().unwrap();
+        patch(&active, at + record::HEADER as u64 + 3, &[0x5A; 4]);
+        match Log::open(c()) {
+            Err(Error::Corrupt(msg)) => assert!(msg.contains("later"), "{msg}"),
+            Err(e) => panic!("wrong error: {e}"),
+            Ok(log) => panic!("opened at lsn {}, its damage dropped", log.next_lsn()),
+        }
+    }
+}

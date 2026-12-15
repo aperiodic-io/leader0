@@ -281,6 +281,18 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
     And an early record of node 0's active segment is damaged
     Then node 0 refuses to start, saying "corrupt"
 
+  # (the log was written with an fsync per group: the open decides a lost tail by how it was
+  # written, as its manifest says, not by the config it starts with. Write caching with one
+  # copy makes it an Enterprise scenario)
+  @enterprise
+  Scenario: Damage followed by later data stops the node, though its operator has turned write caching on
+    Given a 1-node cluster with 4 MiB segments
+    When a writer appends 200 batches of 2000 bytes with 1 copy
+    And node 0 is stopped
+    And an early record of node 0's active segment is damaged
+    And the operator sets "flush_delay_ms" to 5 in node 0's config
+    Then node 0 refuses to start, saying "corrupt"
+
   @stress @nightly @community
   Scenario: Acknowledged appends survive SIGKILL under sustained load
     Given a 1-node cluster with 8 MiB segments
