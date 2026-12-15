@@ -1,0 +1,39 @@
+{
+  "name": "@aperiodic-io/leader0-native",
+  "version": "0.1.0",
+  "description": "A TypeScript client for Leader0's native binary protocol over TCP (and TLS): no HTTP door, no native addons",
+  "license": "Apache-2.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aperiodic-io/leader0.git",
+    "directory": "clients/typescript-native"
+  },
+  "homepage": "https://github.com/aperiodic-io/leader0/tree/main/clients/typescript-native#readme",
+  "keywords": ["leader0", "streaming", "event-log", "client"],
+  "engines": { "node": ">=22.18" },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": ["dist", "src", "README.md", "LICENSE", "NOTICE"],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test --test-reporter=spec 'tests/*.test.ts'",
+    "test:unit": "node --test --test-reporter=spec tests/fixtures.test.ts tests/props.test.ts tests/fuzz.test.ts tests/client.test.ts",
+    "test:acceptance": "node --test --test-reporter=spec --test-concurrency=1 tests/acceptance.test.ts",
+    "coverage": "node --test --experimental-test-coverage --test-coverage-include='src/**' --test-coverage-lines=90 --test-coverage-functions=90 --test-coverage-branches=80 --test-reporter=spec 'tests/*.test.ts'",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "fast-check": "4.11.0",
+    "typescript": "5.9.3"
+  }
+}
