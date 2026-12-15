@@ -42,7 +42,7 @@ above and publishes nothing:
 - `python`: the sdist and wheel built, and `twine check --strict` run on them.
 - `go`: the module builds and vets at its path.
 
-On a tag `vX.Y.Z`, the same jobs run first. `check` also requires the tag on `main`, the tag
+On a tag `vX.Y.Z`, pushed or passed by cut-release (`workflow_call`, below), the same jobs run first. `check` also requires the tag on `main`, the tag
 `clients/go/vX.Y.Z` on the same commit, the Python client in the tree and the secrets set. `build`
 creates the GitHub release as a draft with every tarball. Only when all of them are green do the
 publishing jobs run: `images`, `crates-publish`, `npm-publish` (only with `NPM_PUBLISH` = `true`;
@@ -59,33 +59,50 @@ Never re-run the whole workflow: crates.io and PyPI refuse a version they alread
 | `CRATES_IO_TOKEN` | repository secret | crates.io API token with `publish-new` and `publish-update` for `leader0-wire` and `leader0-client` |
 | `NPM_PUBLISH` | repository variable | `true` to publish to npm (and then `NPM_TOKEN` is required); unset, npm is not published |
 | `NPM_TOKEN` | repository secret | only with `NPM_PUBLISH`: an npm automation (or granular) token that can publish `@aperiodic-io/leader0-client`. The npm organisation `aperiodic-io` must exist. |
-| PyPI trusted publisher | pypi.org | `leader0-client`: owner `aperiodic-io`, repository `leader0`, workflow `release.yml`, environment `release` (a pending publisher before the first upload) |
+| PyPI trusted publishers | pypi.org | `leader0-client`: owner `aperiodic-io`, repository `leader0`, environment `release`, one publisher with workflow `release.yml` (a pushed tag) and one with workflow `cut-release.yml` (a dispatched release: PyPI may match the calling workflow, so both are listed) |
+| `release` environment | repository settings | gates `pypi-publish`. A deployment rule that limits it to tags refuses a dispatched release, which runs on `main`: allow `main` too, or no rule |
 | `GITHUB_TOKEN` | built in | `packages: write` for ghcr.io, `contents: write` for the release. A package that already exists must give this repository write access (package settings, *Manage Actions access*). |
 
 ## Cutting a release
 
-1. A pull request (`build(release): cut vX.Y.Z`) sets the version everywhere:
-   - the workspace's `Cargo.toml`, plus `clients/rust/Cargo.toml` and its `leader0-wire` dependency;
-   - the lockfiles (`cargo update --workspace`, in `fuzz/` and `jepsen/sidecar/` too);
-   - `clients/typescript/package.json` and `package-lock.json` (`npm version X.Y.Z --no-git-tag-version`);
-   - `clients/python/pyproject.toml` and `leader0_client.__version__`;
-   - the C and C++ `CMakeLists.txt` `project(... VERSION ...)` and `LEADER0_VERSION` in `leader0.h`;
-   - `testkit::IMAGE`, the Go README's `go get ...@vX.Y.Z`, and the top-level README's install table.
+From the Actions tab: **cut-release**, *Run workflow*, on `main` (`.github/workflows/cut-release.yml`):
 
-   It also adds the `CHANGELOG.md` section and the notes, `docs/releases/X.Y.Z.md`. The release's
-   own dry run checks every one of them (`scripts/release.sh versions X.Y.Z`).
-2. Merge it once CI is green, the release workflow's dry run included.
-3. Tag the merge commit on `main` and push both tags at once:
+| Input | What |
+|---|---|
+| `bump` | `none` releases the version `main` is at; `patch`, `minor` or `major` bumps it first |
+| `version` | optional: an exact `X.Y.Z` instead of the bump |
 
-   ```sh
-   git tag -a vX.Y.Z -m "Leader0 X.Y.Z" && git tag -a clients/go/vX.Y.Z -m "Leader0 Go client X.Y.Z"
-   git push --atomic origin vX.Y.Z clients/go/vX.Y.Z
-   ```
-4. Watch the workflow. Then check that each artifact installs from its registry:
-   - `cargo add leader0-client@X.Y.Z`, `go get github.com/aperiodic-io/leader0/clients/go@vX.Y.Z`,
-     `npm install @aperiodic-io/leader0-client@X.Y.Z` (with `NPM_PUBLISH`) and `pip install leader0-client==X.Y.Z`;
-   - `docker run --rm ghcr.io/aperiodic-io/leader0:X.Y.Z --version` and the same for the Community image;
-   - the tarballs: `sha256sum -c SHA256SUMS`.
+Or from a shell: `gh workflow run cut-release.yml --ref main -f bump=patch`.
+
+It refuses any ref but `main`, a `main` whose head has no green `ci` run, and a version that is
+tagged already. A bump runs `scripts/release.sh set-version`, which sets every version source
+(`scripts/release.sh versions` lists them), the lockfiles' workspace crates, the README's and the
+Go README's install lines and the `CHANGELOG.md` heading (its `Unreleased` section becomes the
+release's), and begins `docs/releases/X.Y.Z.md` if there are no notes. It commits
+`build(release): cut vX.Y.Z` to `main`. Write the notes and the changelog's `Unreleased` section
+before you run it. If `main` refuses the push of `GITHUB_TOKEN` (branch protection), it opens that
+commit as a pull request instead and stops: merge it once its checks are green, then run
+cut-release again with `bump` `none`. A bump pushed to `main` by `GITHUB_TOKEN` starts no `ci` run
+of its own; the gate is on the commit before it, and the bump changes versions only.
+
+It then tags that commit `vX.Y.Z` and `clients/go/vX.Y.Z` in one atomic push, and calls
+`release.yml` with the tag (a tag `GITHUB_TOKEN` pushes starts no workflow by itself). From there
+the release runs as on a pushed tag (*The workflow*, above).
+
+By hand instead, on a commit of `main` that is at the version already:
+
+```sh
+git tag -a vX.Y.Z -m "Leader0 X.Y.Z" && git tag -a clients/go/vX.Y.Z -m "Leader0 Go client X.Y.Z"
+git push --atomic origin vX.Y.Z clients/go/vX.Y.Z
+```
+
+Then check that each artifact installs from its registry:
+
+- `cargo add leader0-client@X.Y.Z`, `go get github.com/aperiodic-io/leader0/clients/go@vX.Y.Z`,
+  `npm install @aperiodic-io/leader0-client@X.Y.Z` (with `NPM_PUBLISH`) and `pip install leader0-client==X.Y.Z`;
+- `docker run --rm ghcr.io/aperiodic-io/leader0:X.Y.Z --version` and the same for the Community image;
+- the tarballs: `sha256sum -c SHA256SUMS`.
 
 Every step is in `scripts/release.sh` and can be run by hand, without publishing: `versions`,
-`binaries`, `c-tarballs`, `c-check`, `notes` and `sums`.
+`next`, `set-version`, `binaries`, `c-tarballs`, `c-check`, `notes` and `sums`; `test` is its own
+check, which the release's dry run runs with actionlint over both release workflows.

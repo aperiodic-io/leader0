@@ -136,12 +136,17 @@ the clients, the Kani proofs in `crates/storage`, `crates/wire` and `crates/node
 | The cluster as clients see it, under faults: no acknowledged event lost, nothing refused read, no event stored or delivered twice, writer logs dense and in order, owned streams fenced and acknowledged once per position, committed positions never skipping, in both durability modes | Jepsen 0.3.16 and Elle (list-append at serializable), the suite's own checkers | Real node processes (5 or more, the Leader0 and the full build) under partitions, SIGKILL with un-fsynced writes lost (LazyFS), pauses, clock skew and jumps, a full disk, membership changes and whole-cluster restarts; what a model or a test in one process cannot reach: the real network, filesystem and clocks together. Bounded by run time (the standard suite: 300 s a test), not exhaustive | `jepsen/README.md`, `jepsen/src/jepsen/leader0/workloads.clj`; "Jepsen" below |
 | A release's identity: each binary's `--version` is its name and the workspace's version; the Rust SDK's `testkit::IMAGE` is the release's Core image | unit (in `props` modules), acceptance | A fixed string, so one case decides it; the scenario runs the real binaries | `cli::props::the_binary_says_its_release`, `community::props_version`, `testkit::props::the_default_image_is_this_release` (feature `testkit`: release.yml's `crates` job), `features/version.feature` |
 
-Not verified: the release machinery (`.github/workflows/release.yml`, `scripts/release.sh`,
-`Dockerfile`, docs/RELEASING.md). It is CI configuration and shell, with no code in a crate's `src/`.
+Not verified: the release machinery (`.github/workflows/release.yml`, `.github/workflows/cut-release.yml`,
+`scripts/release.sh`, `Dockerfile`, docs/RELEASING.md). It is CI configuration and shell, with no
+code in a crate's `src/`. `scripts/release.sh test` checks its version arithmetic and the bump on a
+copy of the tree (every source moved, `versions` passing for the new version and failing for the
+old), and actionlint checks both workflows; cut-release's push, tags and call run only when it is
+dispatched.
 Its dry run on every pull request is its check: every manifest at one version, both binaries
 built for x86_64 and aarch64, both images run for both platforms (`--version`), the C and C++
 tarballs built and installed alone, `cargo publish --dry-run`, `npm publish --dry-run`, and the
-Python package built and checked by `twine check`. Publishing itself runs only from a tag.
+Python package built and checked by `twine check`. Publishing itself runs only from a tag, pushed
+or cut-release's.
 
 Not verified: a Community build refuses a cluster's data directory only by its `control/`,
 `placement.json`, or the placement in `streams.redb` (11 on). A static-peers node that never ran `place` holds neither, so with its `peers`
