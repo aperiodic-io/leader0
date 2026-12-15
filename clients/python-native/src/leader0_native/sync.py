@@ -11,7 +11,7 @@ from typing import Any, TypeVar
 
 from . import client as _a
 from .client import BatchIn, Changed, Handoff, OwnedEvent, Start
-from .errors import Leader0Error
+from .errors import Closed, Leader0Error
 from .wire import Codec, Cursor, Event, EventIn
 
 T = TypeVar("T")
@@ -36,7 +36,24 @@ class _Loop:
         self.loop = asyncio.new_event_loop()
 
     def run(self, c: Coroutine[Any, Any, T]) -> T:
+        if self.loop.is_closed():
+            c.close()
+            raise Closed("leader0: client closed")
         return self.loop.run_until_complete(c)
+
+    def close(self) -> None:
+        """Ends what still runs on the loop (producers', tails' and feeds' readers), as
+        asyncio.run does, and closes it."""
+
+        async def end() -> None:
+            tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        self.loop.run_until_complete(end())
+        self.loop.run_until_complete(self.loop.shutdown_asyncgens())
+        self.loop.close()
 
 
 class Client:
@@ -53,8 +70,9 @@ class Client:
         self.close()
 
     def close(self) -> None:
-        self._l.run(self._c.close())
-        self._l.loop.close()
+        if not self._l.loop.is_closed():
+            self._l.run(self._c.close())
+            self._l.close()
 
     def preferred(self, stream: str) -> int:
         return self._c.preferred(stream)

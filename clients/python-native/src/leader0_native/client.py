@@ -104,8 +104,11 @@ class _Link:
                 f = self.pending.pop(rid, None)  # (an answer to a request given up on: skipped)
                 if f is not None and not f.done():
                     f.set_result((kind, body))
-        except (asyncio.IncompleteReadError, OSError, ProtocolError, asyncio.CancelledError):
+        except (asyncio.IncompleteReadError, OSError, ProtocolError):
             self.fail(TransportError(f"leader0: {self.name}: connection closed"))
+        except asyncio.CancelledError:
+            self.fail(TransportError(f"leader0: {self.name}: connection closed"))
+            raise
 
     def fail(self, e: Leader0Error) -> None:
         if self.dead is None:
@@ -241,10 +244,13 @@ class Client:
         """Closes every connection of the client's: a request after it is :class:`Closed`. A
         producer's, a tail's and a feed's own connections are closed by their own ``close``."""
         self._closed = True
+        tasks = []
         for i, link in enumerate(self._links):
             if link is not None:
                 link.close()
+                tasks.append(link.task)
                 self._links[i] = None
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     def preferred(self, stream: str) -> int:
         """The node a stream's requests try first: xxh3(stream) % nodes, as every SDK picks it."""
@@ -256,6 +262,9 @@ class Client:
         if self._ssl is None:
             ctx = ssl.create_default_context(cafile=self._ca_file)
             ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            # (as the C and Go SDKs check a node's chain: Python 3.13's strict X.509 checks also
+            # refuse a CA without a key usage extension, which they take)
+            ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
             self._ssl = ctx
         return self._ssl
 
