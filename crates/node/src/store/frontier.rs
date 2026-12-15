@@ -151,6 +151,26 @@ impl Store {
         max_bytes: usize,
         below: Lsn,
     ) -> Result<Vec<(bytes::Bytes, Lsn)>, String> {
+        // (as a cursor's read: its first batch moved under it, again: `Store::read_logs_at`)
+        for _ in 0..super::read::MOVED_TRIES {
+            if let Some(got) = self.log_batches_once(log, from, max_bytes, below)? {
+                return Ok(got);
+            }
+        }
+        Err(format!(
+            "{log:?}: its next batch moved under {} reads",
+            super::read::MOVED_TRIES
+        ))
+    }
+
+    /// `log_batches_below` once. None: its first batch no longer reads where the walk found it.
+    fn log_batches_once(
+        &self,
+        log: &LogId,
+        from: u64,
+        max_bytes: usize,
+        below: Lsn,
+    ) -> Result<Option<Vec<(bytes::Bytes, Lsn)>>, String> {
         let lsns: Vec<Lsn> = {
             let mut g = self.inner.lock();
             // (a dormant stream's from its summary: a peer's repair fetches every log)
@@ -160,7 +180,7 @@ impl Store {
             }
             let g = v.as_ref().unwrap_or(&g);
             let Some((ix, _)) = g.log(log) else {
-                return Ok(vec![]);
+                return Ok(Some(vec![]));
             };
             let mut size = 0usize;
             let mut out = vec![];
@@ -179,16 +199,22 @@ impl Store {
             }
             out
         };
+        #[cfg(test)]
+        if let Some(f) = super::read::BEFORE_READ.with(|h| h.borrow_mut().take()) {
+            f()
+        }
         // up to a batch that does not read: what follows it is not the log's next
         let mut out = vec![];
         for (res, &lsn) in self.read_raw_many(&lsns).into_iter().zip(&lsns) {
             match res {
-                Ok(b) => out.extend(b.map(|b| (b, lsn))),
+                Ok(Some(b)) => out.push((b, lsn)),
+                // (moved since the walk: never stepped over, it lives on at its new place)
+                Ok(None) if out.is_empty() => return Ok(None),
                 Err(e) if out.is_empty() => return Err(e),
-                Err(_) => break,
+                Ok(None) | Err(_) => break,
             }
         }
-        Ok(out)
+        Ok(Some(out))
     }
 
     /// The frontiers of the stream's logs, or of every log (`None`: dormant streams' from their

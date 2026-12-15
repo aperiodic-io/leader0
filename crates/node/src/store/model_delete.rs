@@ -433,6 +433,165 @@ fn repair_reads_a_dormant_stream_s_copied_batch_once() {
     assert!(!s.in_ram("s"), "read out of RAM");
 }
 
+type Shared = (
+    std::rc::Rc<std::cell::RefCell<leader0_storage::Log>>,
+    std::rc::Rc<Store>,
+);
+
+/// `times` reads from now, each between its walk and its reads: a cleaner pass copies forward
+/// every batch of s/w up to the end of the segment that holds `seq`, and drops the log up to
+/// there (the cap's drop at the old end).
+fn move_on_read((log, s): &Shared, seq: u64, times: usize) {
+    if times == 0 {
+        return;
+    }
+    let (log, s) = (log.clone(), s.clone());
+    super::read::BEFORE_READ.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            {
+                let mut log = log.borrow_mut();
+                let at = (s.lsns("s").into_iter())
+                    .find(|&l| {
+                        let r = log.reader().read(l).unwrap().unwrap();
+                        Batch::parse(r.payload).unwrap().id.first_seq == seq
+                    })
+                    .unwrap();
+                let sealed = log.reader().sealed();
+                let &(_, end) = sealed.iter().find(|x| (x.0..x.1).contains(&at)).unwrap();
+                let bases: Vec<u64> = (sealed.iter().filter(|x| x.1 <= end))
+                    .map(|x| x.0)
+                    .collect();
+                for old in s.lsns("s").into_iter().filter(|&l| l < end) {
+                    let r = log.reader().read(old).unwrap().unwrap();
+                    let lsn = log.append(&[(r.meta.clone(), &r.payload[..])]).unwrap();
+                    s.moved([(old, lsn, &r.meta, r.payload.len() as u32)]);
+                }
+                log.seal_active().unwrap();
+                s.absorb();
+                s.vacate(&bases).unwrap();
+                s.trim(log.drop_until(end).unwrap());
+            }
+            move_on_read(&(log, s), seq, times - 1);
+        }))
+    });
+}
+
+/// A store of 12 batches of s/w (`dormant`) its tests can move batches of under a read.
+fn shared(dir: &tempfile::TempDir) -> Shared {
+    let (log, s) = dormant(dir, 12);
+    (
+        std::rc::Rc::new(std::cell::RefCell::new(log)),
+        std::rc::Rc::new(s),
+    )
+}
+
+/// The sequences a cursor reads of s from `c` to its end.
+fn cursor_seqs(s: &Store, mut c: Cursor) -> Result<Vec<u64>, String> {
+    let mut seqs = vec![];
+    loop {
+        let (bytes, next) = s.read_cursor("s", &c, 1 << 20)?;
+        if bytes.is_empty() {
+            return Ok(seqs);
+        }
+        seqs.extend(
+            bytes
+                .into_iter()
+                .map(|b| Batch::parse(b).unwrap().id.first_seq),
+        );
+        c = next;
+    }
+}
+
+/// The sequences a read of s/w by sequence reads from `from` to its end.
+fn log_seqs(s: &Store, from: u64) -> Result<Vec<u64>, String> {
+    let id = batch("s", 1, 0).id.log;
+    let mut seqs: Vec<u64> = vec![];
+    loop {
+        let at = seqs.last().map_or(from, |q| q + 1);
+        let got = s.log_batches(&id, at, 1 << 20)?;
+        if got.is_empty() {
+            return Ok(seqs);
+        }
+        seqs.extend(
+            got.into_iter()
+                .map(|b| Batch::parse(b).unwrap().id.first_seq),
+        );
+    }
+}
+
+#[test]
+fn a_cursor_read_across_a_batch_s_move_reads_it_at_its_new_place() {
+    // Why: a cursor read walks the index, then reads the batches. A cleaner pass between may
+    // copy one forward and drop its old segment (the cap's emptiest drop, from the middle of
+    // the log): its old LSN then reads as nothing. The cursor must not step past the batch,
+    // which lives on at its new place (the acceptance scenario's gap at an acked batch).
+    // Moved past the read's first batch, and as its first (read again).
+    for (seq, from) in [(4, 0), (4, 4)] {
+        let dir = tempfile::tempdir().unwrap();
+        let sh = shared(&dir);
+        let c = Cursor::from([(batch("s", 1, 0).id.log, from)]);
+        move_on_read(&sh, seq, 1);
+        assert_eq!(cursor_seqs(&sh.1, c), Ok((from..12).collect()), "{from}");
+    }
+}
+
+#[test]
+fn a_log_s_read_across_a_batch_s_move_reads_it_at_its_new_place() {
+    // Why: as a cursor's, a read of a writer log by sequence (a feed's, repair's, a
+    // backup's: `Store::log_batches`) goes on from the last batch it returned. One moved
+    // between its walk and its read is not stepped over.
+    for from in [0, 4] {
+        let dir = tempfile::tempdir().unwrap();
+        let sh = shared(&dir);
+        move_on_read(&sh, 4, 1);
+        assert_eq!(log_seqs(&sh.1, from), Ok((from..12).collect()), "{from}");
+    }
+}
+
+#[test]
+fn a_read_whose_next_batch_moves_under_every_try_is_refused() {
+    // Why: the retry is bounded: a read never loops for good, nor steps over the batch.
+    let dir = tempfile::tempdir().unwrap();
+    let sh = shared(&dir);
+    move_on_read(&sh, 4, super::read::MOVED_TRIES);
+    assert!(log_seqs(&sh.1, 4).unwrap_err().contains("moved under"));
+    let dir = tempfile::tempdir().unwrap();
+    let sh = shared(&dir);
+    move_on_read(&sh, 4, super::read::MOVED_TRIES);
+    let c = Cursor::from([(batch("s", 1, 0).id.log, 4)]);
+    assert!(cursor_seqs(&sh.1, c).unwrap_err().contains("moved under"));
+}
+
+#[test]
+fn a_read_whose_moved_batch_follows_batches_it_read_returns_those_first() {
+    // Why: a stream's first batches may have been copied forward already (their LSNs past the
+    // rest), so a batch the read meets later can be the one the cap moves. The read returns
+    // what it read before it and goes on from there: retried whole, a read that the cleaner
+    // keeps moving batches under would be refused (`MOVED_TRIES`) for a batch it already had.
+    // (A cursor's walk stops at the copied run, [0, 4) here, so its read never meets the moved
+    // batch after others; it is checked all the same.)
+    for cursor in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let sh = shared(&dir);
+        {
+            let mut log = sh.0.borrow_mut();
+            for old in sh.1.lsns("s").into_iter().take(4) {
+                let r = log.reader().read(old).unwrap().unwrap();
+                let lsn = log.append(&[(r.meta.clone(), &r.payload[..])]).unwrap();
+                sh.1.moved([(old, lsn, &r.meta, r.payload.len() as u32)]);
+            }
+            log.seal_active().unwrap();
+            sh.1.absorb();
+        }
+        move_on_read(&sh, 4, super::read::MOVED_TRIES);
+        let got = match cursor {
+            true => cursor_seqs(&sh.1, Cursor::from([(batch("s", 1, 0).id.log, 0)])),
+            false => log_seqs(&sh.1, 0),
+        };
+        assert_eq!(got, Ok((0..12).collect()), "cursor {cursor}");
+    }
+}
+
 #[test]
 fn a_delete_across_the_cleaners_copy_leaves_the_copy_dead() {
     // Why: the cleaner checks a record is retained, awaits its copy's write, then tells

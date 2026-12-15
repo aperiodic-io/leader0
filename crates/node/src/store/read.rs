@@ -496,7 +496,28 @@ impl Store {
         max_bytes: usize,
         only: Option<&[LogId]>,
         cap: &dyn Fn(&LogId) -> u64,
-    ) -> Result<(Vec<(bytes::Bytes, Lsn)>, Moved), String> {
+    ) -> Result<LogsRead, String> {
+        // (a read whose first batch moved between its walk and its read: again, which finds
+        // it at its new place; each try needs a pass to move another under it)
+        for _ in 0..MOVED_TRIES {
+            if let Some(read) = self.read_logs_once(stream, cursor, max_bytes, only, cap)? {
+                return Ok(read);
+            }
+        }
+        Err(format!(
+            "stream {stream}: its next batch moved under {MOVED_TRIES} reads"
+        ))
+    }
+
+    /// `read_logs_at` once. None: its first batch no longer reads where the walk found it.
+    fn read_logs_once(
+        &self,
+        stream: &str,
+        cursor: &Cursor,
+        max_bytes: usize,
+        only: Option<&[LogId]>,
+        cap: &dyn Fn(&LogId) -> u64,
+    ) -> Result<Option<LogsRead>, String> {
         let r = &self.reader;
         // the cursor's entries it moved (`next`: the cursor with them)
         let mut moved: HashMap<LogId, u64> = HashMap::new();
@@ -592,23 +613,30 @@ impl Store {
         if let Err(e) = read {
             tracing::error!("reading the index of stream {stream}: {e}");
         }
+        #[cfg(test)]
+        if let Some(f) = BEFORE_READ.with(|h| h.borrow_mut().take()) {
+            f()
+        }
         // each batch read, with its log's place past it; a batch that does not read ends them
         let lsns: Vec<Lsn> = out.iter().map(|x| x.0).collect();
         let mut bytes = vec![];
         let mut past = vec![];
         for ((lsn, id, end), res) in out.into_iter().zip(self.read_raw_many(&lsns)) {
             match res {
-                Ok(b) => {
-                    bytes.extend(b.map(|b| (b, lsn)));
+                Ok(Some(b)) => {
+                    bytes.push((b, lsn));
                     past.push((id, end));
                 }
+                // moved since the walk: copied forward and its old segment dropped (the cap's
+                // pass). Never stepped over: the batch lives on at its new place
+                Ok(None) if past.is_empty() => return Ok(None),
                 Err(e) if past.is_empty() => return Err(e),
                 // the cursor past what was read, and at the batch that does not (a log's
                 // batches are read in sequence: its last is its furthest)
-                Err(_) => return Ok((bytes, past)),
+                Ok(None) | Err(_) => return Ok(Some((bytes, past))),
             }
         }
-        Ok((bytes, moved.into_iter().collect()))
+        Ok(Some((bytes, moved.into_iter().collect())))
     }
 
     /// A cursor at the first batch this node logged at or after `time_ms`; `u64::MAX`: the end.
@@ -812,4 +840,18 @@ impl Store {
         let out = first.into_events();
         Ok((out, cov))
     }
+}
+
+/// The batches a read of logs took, each with its LSN, and where it moved the cursor.
+type LogsRead = (Vec<(bytes::Bytes, Lsn)>, Moved);
+
+/// Reads of a stream a cursor read tries while its next batch moves under each.
+pub(super) const MOVED_TRIES: usize = 8;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once between a cursor read's walk of the index and its reads of the batches: a
+    /// test's cleaner pass that moves one meanwhile.
+    pub(super) static BEFORE_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
