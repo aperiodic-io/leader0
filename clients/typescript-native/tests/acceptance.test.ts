@@ -1,12 +1,13 @@
-// The TypeScript client end to end against real leader0-node processes on loopback, in the same
-// behaviours the C and Go clients' scenarios cover: what an application sees across a node killed
-// or stalled mid-append, a tail's node restarted, a token refused, replicas' duplicates, large
-// events, an owned stream taken over, and a cluster over TLS. Over TCP, the native protocol: no
-// HTTP door.
+// The TypeScript client end to end against real leader0-node processes on loopback: every
+// scenario of clients/conformance/scenarios.json, each a test whose title starts with its id (the
+// last test checks none is missing). What an application sees across a node killed or stalled
+// mid-request, a tail's node restarted, a token refused, replicas' duplicates, large events, an
+// owned stream taken over, and a cluster over TLS. Over TCP, the native protocol: no HTTP door.
 //
 // Needs leader0-node (tests/cluster.ts says where it looks); without one the scenarios are
 // skipped, saying so. On the Community node, which runs alone, those of several nodes are skipped.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
 
 import {
@@ -15,7 +16,7 @@ import {
   InvalidArgumentError,
   NotSentError,
   OutcomeUnknownError,
-  OwnerAnswerError,
+  ReclaimError,
   type Producer,
   RefusedError,
   Start,
@@ -25,6 +26,25 @@ import {
 import { Cluster, nodeBin } from "./cluster.ts";
 
 const bin = nodeBin();
+
+/** clients/conformance/scenarios.json: the acceptance behaviours every client enumerates. */
+const scenarios = new Map(
+  (
+    JSON.parse(readFileSync(new URL("../../conformance/scenarios.json", import.meta.url), "utf8")) as {
+      scenarios: { id: string; title: string }[];
+    }
+  ).scenarios.map((x) => [x.id, x.title]),
+);
+const enumerated = new Set<string>();
+
+/** A test of scenario `id`, its title the scenario's. */
+type Fn = (t: any) => void | Promise<void>;
+function scenario(id: string, opts: { skip?: boolean | string }, fn: Fn): void {
+  const title = scenarios.get(id);
+  if (!title) throw new Error(`no scenario ${id} in clients/conformance/scenarios.json`);
+  enumerated.add(id);
+  test(`${id}: ${title}`, opts, fn);
+}
 const dec = new TextDecoder();
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
@@ -82,7 +102,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     await c?.destroy();
   });
 
-  test("append and read back: in order, a group resumed through another client, the end, latest, streams and a delete", async () => {
+  scenario("C01", {}, async () => {
     const cl = client();
     const p = cl.producer("ts.trades", "feed-a");
     sendNumbered(p, 0, 50);
@@ -91,8 +111,10 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     await flushSync(p);
     assert.equal(p.nextSeq, 100n);
     assert.deepEqual(await drain(cl, "ts.trades"), numbered(0, 100));
+  });
 
-    // a group reads some, commits, and resumes there through a client of its own
+  scenario("C02", {}, async () => {
+    const cl = client();
     let r = await cl.consumer("ts.trades", "g", Start.committed(Start.beginning()));
     let read = 0;
     while (read < 30) {
@@ -108,11 +130,15 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     for (let ev = await r.poll(); ev.length; ev = await r.poll()) rest += ev.length;
     assert.equal(read + rest, 100);
     assert.equal((await other.position("ts.trades", "g"))?.size, 1);
-    // the end: nothing of what is there
-    r = await other.consumer("ts.trades", "h", Start.end());
-    assert.deepEqual(await r.poll(), []);
+  });
 
-    // a compacted stream's newest value of each key
+  scenario("C03", {}, async () => {
+    const r = await client().consumer("ts.trades", "h", Start.end());
+    assert.deepEqual(await r.poll(), []);
+  });
+
+  scenario("C04", {}, async () => {
+    const cl = client();
     const s = cl.producer("state", "w");
     s.put(1n, "k1", "old");
     s.put(2n, "k2", "v2");
@@ -126,8 +152,10 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
         ["k2", "v2"],
       ],
     );
+  });
 
-    // streams listed, one deleted: gone from a read, and its floor the delete's
+  scenario("C05", {}, async () => {
+    const cl = client();
     assert.deepEqual(await cl.streams("ts.t"), ["ts.trades"]);
     const below = await cl.delete("ts.trades");
     assert.ok(below > 0n);
@@ -135,7 +163,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     assert.deepEqual(await drain(cl, "ts.trades"), []);
   });
 
-  test("large events: one of 900 KiB, and a batch of a thousand, read back byte for byte; past 8 MiB refused before it is sent", async () => {
+  scenario("C06", {}, async () => {
     const cl = client();
     const big = new Uint8Array(900 << 10).map((_, i) => (i * 7 + Math.floor(i / 251)) & 0xff);
     await cl.append("ts.big", "w", 1n, 0n, [{ timeUs: 1n, payload: big }]);
@@ -144,7 +172,10 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     assert.equal(got.length, 1);
     assert.deepEqual(got[0].payload, big);
     await assert.rejects(cl.append("ts.big", "w", 1n, 1n, [{ timeUs: 1n, payload: new Uint8Array(9 << 20) }]), InvalidArgumentError);
-    // zstd and lz4 batches, and none, all read back
+  });
+
+  scenario("C07", {}, async () => {
+    const cl = client();
     for (const [i, codec] of [Codec.Zstd, Codec.Lz4, Codec.None].entries()) {
       const p = cl.producer(`ts.many.${i}`, "w", { codec });
       sendNumbered(p, 0, 1000);
@@ -153,7 +184,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     }
   });
 
-  test("a refused token: not sent, saying why; nothing stored", async () => {
+  scenario("C08", {}, async () => {
     const cl = client({ rpcTimeoutMs: 500, appendDeadlineMs: 1500 }, "not-the-token");
     const e = await cl.append("ts.auth", "w", 1n, 0n, [{ timeUs: 1n, payload: "x" }]).catch((x: unknown) => x);
     assert.ok(e instanceof NotSentError, String(e));
@@ -161,7 +192,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     assert.deepEqual(await drain(client(), "ts.auth"), []);
   });
 
-  test("dedup on retry: replicas' copies of an event read once; a byte-identical retry is a duplicate; another batch of one identity refused", async () => {
+  scenario("C09", {}, async () => {
     const cl = client();
     const a = cl.producer("ts.dedup", "replica-a");
     const b = cl.producer("ts.dedup", "replica-b");
@@ -179,7 +210,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     assert.equal(got.length, 21);
   });
 
-  test("an owned stream: dense numbers; a takeover fences the old owner, which stores nothing; the new one is handed the checkpoint and the handoff", async () => {
+  scenario("C10", {}, async () => {
     const cl = client();
     const a = await cl.own("ts.owned");
     assert.equal(a.len, 0n);
@@ -197,7 +228,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     assert.equal(ck?.seq, 3n);
     assert.match(ck!.state, /"pos":3/);
     assert.deepEqual(await b.lastHandoff(), { seq: 4n, from: a.epoch, to: "owner-b", note: "rolling" });
-    await assert.rejects(a.append([ev("late", 6n)]), (e: unknown) => e instanceof RefusedError && e.refusal?.kind === "fenced" && e.refusal.epoch === b.epoch);
+    await assert.rejects(a.append([ev("late", 6n)]), (e: unknown) => e instanceof RefusedError && e.reason === "fenced" && e.epoch === b.epoch);
     assert.equal(await b.append([ev("b0", 6n)]), 5n);
     const read = await b.read(0n, 1 << 20);
     assert.deepEqual(read.slice(0, 3).map((e) => [e.seq, dec.decode(e.payload)]), [
@@ -207,7 +238,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     ]);
   });
 
-  test("the stream's preferred node killed between appends: the next acked by the others, every event read once", { skip: !three }, async () => {
+  scenario("C11", { skip: !three }, async () => {
     const cl = client();
     const p = cl.producer("ts.kill", "w");
     sendNumbered(p, 0, 10);
@@ -221,7 +252,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     assert.deepEqual(await drain(cl, "ts.kill"), numbered(0, 20));
   });
 
-  test("a producer's window across its home node's kill: 200 batches out, each settled on the nodes left, read once in order", { skip: !three }, async () => {
+  scenario("C12", { skip: !three }, async () => {
     const cl = client();
     const p = cl.producer("ts.window", "w", { codec: Codec.None });
     const pref = cl.preferred("ts.window");
@@ -236,7 +267,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     await c.start(pref);
   });
 
-  test("outcome unknown on a stalled node: the producer's batch still in flight, kept, sent again and read once", { skip: !three }, async () => {
+  scenario("C13", { skip: !three }, async () => {
     const pref = client().preferred("ts.stall");
     // (a client of that node alone: no other to fail over to)
     const cl = client({ rpcTimeoutMs: 300, appendDeadlineMs: 1200 }, c.token, [c.dialAddrs[pref]]);
@@ -258,7 +289,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     assert.deepEqual(await drain(client(), "ts.stall"), numbered(0, 10));
   });
 
-  test("outcome unknown on a stalled node: a delete sent and not answered; deletedBelow tells once it took effect", { skip: !three }, async () => {
+  scenario("C14", { skip: !three }, async () => {
     const all = client();
     await all.append("ts.del", "w", 1n, 0n, [{ timeUs: 1n, payload: "x" }]);
     const pref = all.preferred("ts.del");
@@ -280,7 +311,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     assert.ok(below > 0n, "the delete the stalled node took applied once it ran again");
   });
 
-  test("a delete whose node cannot be dialled goes to the next node, and takes effect", { skip: !three }, async () => {
+  scenario("C15", { skip: !three }, async () => {
     const cl = client();
     await cl.append("ts.del2", "w", 1n, 0n, [{ timeUs: 1n, payload: "x" }]);
     const pref = cl.preferred("ts.del2");
@@ -294,7 +325,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     }
   });
 
-  test("outcome unknown on a stalled node: an owner's append its node took and did not answer, and none after it", { skip: !three }, async () => {
+  scenario("C16", { skip: !three }, async () => {
     const all = client();
     const pref = all.preferred("ts.own.stall");
     const cl = client({ rpcTimeoutMs: 500 }, c.token, [c.dialAddrs[pref]]);
@@ -314,14 +345,14 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     assert.deepEqual(read.map((e) => dec.decode(e.payload)), n.len === 2n ? ["a", "b"] : ["a"]);
   });
 
-  test("an owner whose node was killed: the next node holds no owner of the claim (reclaim), nothing stored; owned again", { skip: !three }, async () => {
+  scenario("C17", { skip: !three }, async () => {
     const cl = client();
     const o = await cl.own("ts.own.kill");
     await o.append([{ timeUs: 1n, payload: "a" }]);
     const pref = cl.preferred("ts.own.kill");
     await c.kill(pref);
     try {
-      await assert.rejects(o.append([{ timeUs: 2n, payload: "b" }]), (e: unknown) => e instanceof OwnerAnswerError || e instanceof RefusedError);
+      await assert.rejects(o.append([{ timeUs: 2n, payload: "b" }]), (e: unknown) => e instanceof ReclaimError || (e instanceof RefusedError && e.reason === "fenced"));
       const again = await cl.own("ts.own.kill");
       assert.equal(again.len, 1n);
       assert.equal(await again.append([{ timeUs: 3n, payload: "c" }]), 1n);
@@ -330,7 +361,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     }
   });
 
-  test("follow: a tail gets each event as appended; its node killed it ends, and one opened from its cursor goes on with no loss or repeat", { skip: !three }, async () => {
+  scenario("C18", { skip: !three }, async () => {
     const cl = client();
     const pc = client();
     const p = pc.producer("ts.tail", "w");
@@ -369,7 +400,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     t.close();
   });
 
-  test("follow a set: each stream's events as appended; a part's node killed ends the feed, and one opened from its members goes on", { skip: !three }, async () => {
+  scenario("C19", { skip: !three }, async () => {
     const cl = client();
     const pc = client();
     let a = "";
@@ -424,7 +455,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
 });
 
 describe("acceptance over TLS", { skip: bin ? false : "no leader0-node" }, () => {
-  test("a cluster whose nodes serve TLS, written and read at tls:// addresses; a client without its CA refused, saying TLS", async (t) => {
+  scenario("C20", {}, async (t: { skip: (why: string) => void }) => {
     const c = (await Cluster.init(bin!, 3)) ?? (await Cluster.init(bin!, 1))!;
     try {
       if (!c.makeCerts()) {
@@ -448,4 +479,8 @@ describe("acceptance over TLS", { skip: bin ? false : "no leader0-node" }, () =>
       await c.destroy();
     }
   });
+});
+
+test("every scenario of clients/conformance/scenarios.json is enumerated", () => {
+  assert.deepEqual([...scenarios.keys()].filter((id) => !enumerated.has(id)), []);
 });

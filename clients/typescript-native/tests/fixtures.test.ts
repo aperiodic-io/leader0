@@ -16,15 +16,16 @@ import {
   ctlReadCursor,
   ctlStream,
   cursorFromJson,
+  decodeOwner,
   encodeFrame,
   frameHeader,
   jsonBytes,
   splitAcks,
   takeBatches,
 } from "../src/wire.ts";
-import { fromHex, toHex } from "./helpers.ts";
+import { clientsDir, fromHex, toHex } from "./helpers.ts";
 
-const fixtures = new URL("../../fixtures/", import.meta.url);
+const fixtures = new URL("fixtures/", clientsDir);
 const fixture = (name: string): JsonObject => parseJson(readFileSync(new URL(name, fixtures), "utf8")) as JsonObject;
 const enc = new TextEncoder();
 
@@ -199,5 +200,25 @@ test("today's zstd and lz4 encoders write batches every reader takes", () => {
       got.events.map((e) => [e.seq, e.timeUs, toHex(e.key), toHex(e.payload)]),
       small.map((e, i) => [42n + BigInt(i), e.timeUs, toHex(e.key ?? new Uint8Array()), toHex(e.payload)]),
     );
+  }
+});
+
+test("conformance/damaged.json: every damaged batch, frame and answer is refused with a ProtocolError", () => {
+  const d = JSON.parse(readFileSync(new URL("conformance/damaged.json", clientsDir), "utf8")) as {
+    entries: { name: string; kind: string; n?: number; hex: string }[];
+  };
+  assert.ok(d.entries.length > 50);
+  for (const e of d.entries) {
+    const b = fromHex(e.hex);
+    const decode: Record<string, () => unknown> = {
+      batch: () => decodeBatch(b),
+      batches: () => takeBatches(b, false, new Cursor()),
+      timed_batches: () => takeBatches(b, true, new Cursor()),
+      frame_header: () => frameHeader(b),
+      acks: () => splitAcks(b, e.n!),
+      owner: () => decodeOwner(b),
+    };
+    assert.ok(decode[e.kind], `a kind no test reads: ${e.kind}`);
+    assert.throws(decode[e.kind], ProtocolError, e.name);
   }
 });

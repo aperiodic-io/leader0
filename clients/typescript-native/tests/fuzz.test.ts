@@ -12,7 +12,7 @@ import { Cursor } from "../src/cursor.ts";
 import { ProtocolError } from "../src/errors.ts";
 import { type JsonObject, parseJson } from "../src/json.ts";
 import { decodeBatch, decodeOwner, frameHeader, mergeLatest, splitAcks, takeBatches, cursorFromJson, jsonBytes } from "../src/wire.ts";
-import { fromHex } from "./helpers.ts";
+import { clientsDir, fromHex } from "./helpers.ts";
 
 const iters = Number(process.env.FUZZ_ITERS ?? 20000);
 let seed = Number(process.env.FUZZ_SEED ?? Date.now() % 0x7fffffff) >>> 0 || 1;
@@ -27,7 +27,7 @@ function rand(n: number): number {
   return seed % n;
 }
 
-const fixtures = new URL("../../fixtures/", import.meta.url);
+const fixtures = new URL("fixtures/", clientsDir);
 const corpusOf = (name: string): JsonObject => parseJson(readFileSync(new URL(name, fixtures), "utf8")) as JsonObject;
 
 function seeds(): Uint8Array[] {
