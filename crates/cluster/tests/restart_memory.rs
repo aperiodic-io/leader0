@@ -102,19 +102,21 @@ async fn a_restart_peaks_near_what_the_writes_did() {
     let node = Node::open(cfg.clone()).await.unwrap();
     peak_since(&mut base);
     // the node's timer between passes (`LocalNode::listen`), which a node without listeners
-    // does not start
+    // does not start. Stopped between reliefs, not aborted: an abort leaves the relief's
+    // blocking step running on the old node beside the new one
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let timer = tokio::spawn({
-        let node = node.clone();
+        let (node, done) = (node.clone(), done.clone());
         async move {
-            loop {
+            while !done.load(Relaxed) {
                 node.local.relieve().await.unwrap();
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         }
     });
     write(&node, n).await;
-    timer.abort();
-    let _ = timer.await;
+    done.store(true, Relaxed);
+    timer.await.unwrap();
     node.local.relieve().await.unwrap();
     let writes = peak_since(&mut base);
     drop(node); // killed: no pass, no checkpoint of its own
