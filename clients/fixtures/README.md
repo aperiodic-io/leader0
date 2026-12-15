@@ -24,3 +24,7 @@ archive version bump the last version's entries may read as refused, naming thei
 (`retired` in `crates/node/tests/fixtures.rs`), unchanged; no other file allows that.
 `wire.json` is regenerated whole, as its header says.
 
+
+The optional `placement` field on a peer's inventory request is internal to repair.
+SDKs need no change. The wire crate checks the legacy request bytes in
+`a_legacy_inventory_request_round_trips_without_the_placement_extension`.

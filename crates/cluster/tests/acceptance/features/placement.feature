@@ -71,3 +71,14 @@ Feature: A stream is stored on its own few nodes of a larger cluster, and every 
     Given a 5-node cluster with 1 MiB segments
     When a writer appends 10 batches of 1000 bytes to stream "session-1" with 3 copies
     Then a feed of stream "session-1" opened on a node that does not store it carries every batch, and the next one appended
+
+  # Rendezvous on __positions would leave node 3 out. A position must reach it anyway.
+  @mesh-cost
+  Scenario: Repair carries a reader position to every node even when the stream has three copies
+    Given a 5-node cluster with 1 MiB segments, where only a scenario's repair runs
+    When a writer appends 3 batches of 1000 bytes to stream "session-1" with 3 copies
+    And node 3 is killed
+    And reader group "g" commits a position in the writer's stream at batch 2 through node 0
+    And the killed node is started
+    And repair has run on every node
+    Then reader group "g"'s position in the writer's stream on node 3 is at batch 2
