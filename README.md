@@ -128,6 +128,6 @@ per tenant.
 
 ## Contributing
 
-This repository is exported from Leader0's main repository, so it can't merge pull requests.
-Please [open an issue](https://github.com/aperiodic-io/leader0/issues) for bugs, questions and
-ideas. We read all of them.
+Leader0 is developed here, in the open: pull requests are welcome, signed off under the DCO
+([CONTRIBUTING.md](CONTRIBUTING.md)). Please [open an issue](https://github.com/aperiodic-io/leader0/issues)
+for bugs, questions and ideas first if a change is large. We read all of them.

@@ -22,12 +22,12 @@ impl Drop for S3 {
 pub fn s3_server() -> PathBuf {
     // (built beside the suite's other binaries, as CI's acceptance-build does:
     // scripts/acceptance-bins.sh)
-    let built = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/packs-s3-server");
+    let built = repo().join("target/debug/packs-s3-server");
     if built.exists() {
         return built;
     }
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/acceptance/s3-server");
-    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/s3-server");
+    let target = repo().join("target/s3-server");
     // (the cargo that built this binary, with its own rustc: a toolchain's cargo runs the
     // `rustc` on PATH, rustup's, which picks no toolchain for a build script outside the
     // repository on a machine with no default. Built elsewhere and restored from a cache, as

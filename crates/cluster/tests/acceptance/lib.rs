@@ -56,6 +56,16 @@ pub fn suite() -> &'static Suite {
     SUITE.get().expect("acceptance::run")
 }
 
+/// The repository whose scripts, deploy files and target directory the steps use (the previous
+/// release's build, the prober, the S3 stand-in's binary): `LEADER0_ACCEPTANCE_REPO`, as a
+/// repository that runs this suite from a dependency on this crate sets it, else this crate's.
+pub fn repo() -> PathBuf {
+    std::env::var_os("LEADER0_ACCEPTANCE_REPO").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+        PathBuf::from,
+    )
+}
+
 /// Runs the feature files under `features` (relative to the working directory) with every step
 /// linked into the binary, one scenario at a time.
 pub async fn run(suite: Suite, features: &str) {
@@ -6609,19 +6619,16 @@ pub async fn service_tells_both_doors(w: &mut Mesh, tenant: String) {
 pub fn prober(w: &Mesh, tenant: &str) -> (bool, String, String) {
     let (key, textfile) = (w.root().join("prober.key"), w.root().join("probe.prom"));
     std::fs::write(&key, format!("tok-{tenant}")).unwrap();
-    let out = Command::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../deploy/prober/probe.sh"
-    ))
-    .env(
-        "PROBE_URL",
-        format!("http://127.0.0.1:{}", w.http_port.unwrap()),
-    )
-    .env("PROBE_KEY_FILE", key)
-    .env("PROBE_PREFIX", format!("{tenant}/"))
-    .env("PROBE_TEXTFILE", &textfile)
-    .output()
-    .expect("the prober");
+    let out = Command::new(repo().join("deploy/prober/probe.sh"))
+        .env(
+            "PROBE_URL",
+            format!("http://127.0.0.1:{}", w.http_port.unwrap()),
+        )
+        .env("PROBE_KEY_FILE", key)
+        .env("PROBE_PREFIX", format!("{tenant}/"))
+        .env("PROBE_TEXTFILE", &textfile)
+        .output()
+        .expect("the prober");
     let said = String::from_utf8_lossy(&out.stderr).to_string();
     (
         out.status.success(),
@@ -7815,12 +7822,9 @@ pub async fn stored_a_tenth(w: &mut Mesh, stream: String) {
 #[given(regex = r"^nodes of the previous release$")]
 pub async fn previous_release(w: &mut Mesh) {
     // (CI builds it in a step of its own and caches it; the script is a `test -x` then)
-    let out = Command::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../scripts/previous-node.sh"
-    ))
-    .output()
-    .unwrap();
+    let out = Command::new(repo().join("scripts/previous-node.sh"))
+        .output()
+        .unwrap();
     assert!(
         out.status.success(),
         "{}",
@@ -7838,7 +7842,7 @@ pub async fn base_release(w: &mut Mesh) {
     let git = |args: &[&str]| {
         let out = Command::new("git")
             .args(args)
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .current_dir(repo())
             .output()
             .unwrap();
         assert!(out.status.success(), "git {args:?}");
@@ -7849,13 +7853,10 @@ pub async fn base_release(w: &mut Mesh) {
         b if b == head => git(&["rev-parse", "HEAD^"]),
         b => b,
     };
-    let out = Command::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../scripts/previous-node.sh"
-    ))
-    .arg(&base)
-    .output()
-    .unwrap();
+    let out = Command::new(repo().join("scripts/previous-node.sh"))
+        .arg(&base)
+        .output()
+        .unwrap();
     assert!(
         out.status.success(),
         "{}",
