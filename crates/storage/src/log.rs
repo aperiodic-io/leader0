@@ -1996,7 +1996,9 @@ impl Log {
     /// when opening an empty directory.
     fn open_manifest(dir: &Path) -> Result<Manifest> {
         let mf_path = dir.join("MANIFEST");
-        if fs::metadata(&mf_path).is_ok() {
+        // (an empty one is a creation a crash cut short, by a release that wrote it in place:
+        // a log never made, unless segments say otherwise)
+        if fs::metadata(&mf_path).is_ok_and(|m| m.len() > 0) {
             let b = fs::read(&mf_path)?;
             // (either slot, under a checksum that holds: the other may be of this format, and
             // older than the newer one; one whose checksum does not hold is damage)
@@ -2036,7 +2038,7 @@ impl Log {
                 .any(|e| e.file_name().to_string_lossy().starts_with("seg-"));
             if has_segments {
                 return Err(Error::Corrupt(
-                    "segments exist but MANIFEST is missing".into(),
+                    "segments exist but MANIFEST is missing or empty".into(),
                 ));
             }
             let m = Manifest {
@@ -2047,11 +2049,14 @@ impl Log {
                 segs: vec![],
                 caching: None,
             };
+            // (under a temporary name, synced, then renamed into place and the directory synced:
+            // a crash leaves no MANIFEST or a whole one, never an empty one no open reads)
+            let tmp = dir.join("MANIFEST.tmp");
             let mut f = OpenOptions::new()
                 .create(true)
                 .truncate(true)
                 .write(true)
-                .open(&mf_path)?;
+                .open(&tmp)?;
             let mut m1 = m.clone();
             m1.seq = 1;
             f.write_all(&m1.encode()?)?;
@@ -2059,6 +2064,8 @@ impl Log {
             m2.seq = 2;
             f.write_all(&m2.encode()?)?;
             f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, &mf_path)?;
             sync_dir(dir)?;
             Ok(m2)
         }

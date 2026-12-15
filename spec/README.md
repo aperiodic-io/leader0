@@ -592,6 +592,18 @@ it zeroes), and the node exports them (`leader0_recovery_truncated_records`,
 `features/storage.feature`, "A torn final write is truncated and the node carries on" (the
 metrics and the warning). No protocol model: a count of what the scan already decided.
 
+**Found (a new log's MANIFEST).** A log's first open created its MANIFEST in place (create,
+truncate, write, fsync): a crash before the bytes were durable left an empty MANIFEST, and every
+later open refused it ("both manifest slots are invalid"), for good. Fixed: it is written under
+`MANIFEST.tmp`, synced, renamed into place and the directory synced, so a crash leaves no
+MANIFEST or a whole one; an empty one beside no segment (what that crash left with a release
+before this one) opens as a new log, and beside segments it is refused. Tests
+(`crates/storage/tests/log.rs`, `props_manifest_create`):
+`a_log_whose_creation_a_crash_cut_short_opens_as_a_new_log` (failed first: "both manifest slots
+are invalid") and `an_empty_manifest_beside_segments_is_refused`. Not modelled (`SegmentRoll`
+starts from a log that exists), and no acceptance scenario: the crash falls within a node's first
+start, before it answers anything a scenario could time a kill by.
+
 **Found (fsyncgate).** On ext4 and XFS a page whose writeback failed stays in the page cache
 with its new bytes, marked clean, and the error is reported once (Rebello et al., "Can
 Applications Recover from fsync Failures?", ATC'20, §4; btrfs reverts the page; PostgreSQL's

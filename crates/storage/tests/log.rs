@@ -4339,3 +4339,49 @@ mod props_truncation {
         );
     }
 }
+
+mod props_manifest_create {
+    use super::*;
+
+    /// Why: a new log's MANIFEST was created and truncated in place, then written: a crash
+    /// before its bytes were durable left an empty MANIFEST, and every later open refused it
+    /// ("both manifest slots are invalid"), for good. The log is now created under a temporary
+    /// name and renamed into place once synced; an empty MANIFEST beside no segment (all a
+    /// crash in that creation left, with a release before this one) is a log that was never
+    /// made, and opens as a new one.
+    #[test]
+    fn a_log_whose_creation_a_crash_cut_short_opens_as_a_new_log() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("MANIFEST"), b"").unwrap();
+        let mut log = Log::open(cfg(d.path(), 1 << 20)).unwrap();
+        assert_eq!(fill(&mut log, 0, 2, 1, 100), 2);
+        drop(log);
+        let log = Log::open(cfg(d.path(), 1 << 20)).unwrap();
+        check_all(&log, 0, 2, 100);
+        // (the new way's leftover: a temporary file, and no MANIFEST)
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("MANIFEST.tmp"), [7u8; 100]).unwrap();
+        let mut log = Log::open(cfg(d.path(), 1 << 20)).unwrap();
+        assert_eq!(fill(&mut log, 0, 1, 1, 100), 1);
+        drop(log);
+        assert_eq!(Log::open(cfg(d.path(), 1 << 20)).unwrap().next_lsn(), 1);
+    }
+
+    /// Why: an empty MANIFEST beside segments is a log that lost its manifest, not one never
+    /// made: refused, its segments kept.
+    #[test]
+    fn an_empty_manifest_beside_segments_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        {
+            let mut log = Log::open(cfg(d.path(), 1 << 20)).unwrap();
+            fill(&mut log, 0, 2, 1, 100);
+        }
+        std::fs::write(d.path().join("MANIFEST"), b"").unwrap();
+        let before = segment_files(d.path());
+        assert!(matches!(
+            Log::open(cfg(d.path(), 1 << 20)),
+            Err(Error::Corrupt(_))
+        ));
+        assert_eq!(segment_files(d.path()), before);
+    }
+}
