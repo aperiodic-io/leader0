@@ -26,10 +26,10 @@ from typing import Any, TypeVar
 
 from hypothesis import HealthCheck, settings
 from hypothesis import strategies as st
-from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, precondition, rule
+from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, rule
 
-from leader0_native import Client, errors, wire
-from leader0_native.wire import Cursor, EventIn
+from leader0_native import Client, codec, errors
+from leader0_native.codec import Cursor, EventIn
 
 from .fakenode import FakeNode, Reply, ack, ctl
 
@@ -46,7 +46,7 @@ Ident = tuple[str, str, int, int]
 
 
 def ident_of(batch: bytes) -> Ident:
-    b = wire.decode_batch(batch)
+    b = codec.decode_batch(batch)
     return (b.stream, b.writer, b.epoch, b.first_seq)
 
 
@@ -113,7 +113,7 @@ class ModelMesh(RuleBasedStateMachine):
     def _handler(self, i: int) -> Any:
         def on(n: FakeNode, k: int, body: bytes) -> Reply:
             m = self.modes[i]
-            if k != wire.K_APPEND or m == "down":
+            if k != codec.K_APPEND or m == "down":
                 return "close"
             batch = body[1:]
             ident = ident_of(batch)
@@ -140,15 +140,15 @@ class ModelMesh(RuleBasedStateMachine):
     def fault(self, i: int, mode: str) -> None:
         self.modes[i] = mode
         n = self.nodes[i]
-        n.proto = 0 if mode == "down" else wire.PEER_PROTOCOL
+        n.proto = 0 if mode == "down" else codec.PEER_PROTOCOL
         if mode == "down":  # (its connections end, as a node's that dies)
             self.lp.run(n.drop_conns())
 
     def _append(self, stream: str, epoch: int, first: int, events: list[EventIn]) -> None:
-        batch = wire.encode_batch(stream, "w", epoch, first, events)
+        batch = codec.encode_batch(stream, "w", epoch, first, events)
         ident = ident_of(batch)
         want, after = reference_append(self.modes, self.stores, self.client.preferred(stream), ident, batch)
-        before = [len(n.of(wire.K_APPEND)) for n in self.nodes]
+        before = [len(n.of(codec.K_APPEND)) for n in self.nodes]
         try:
             self.lp.run(self.client.append(stream, "w", epoch, first, events))
             got = "ok"
@@ -156,7 +156,7 @@ class ModelMesh(RuleBasedStateMachine):
             got = type(e).__name__
         assert got == want, (got, want, self.modes)
         self.stores = after
-        frames = [b for i, n in enumerate(self.nodes) for b in n.of(wire.K_APPEND)[before[i] :]]
+        frames = [b for i, n in enumerate(self.nodes) for b in n.of(codec.K_APPEND)[before[i] :]]
         assert all(f[1:] == batch for f in frames), "a retry carries the batch's very bytes"
         if got == "NotSent":
             assert not frames, "a NotSent append reached a node"
@@ -211,7 +211,7 @@ class ModelProducer(RuleBasedStateMachine):
     def _handler(self, i: int) -> Any:
         def on(n: FakeNode, k: int, body: bytes) -> Reply:
             m = self.modes[i]
-            if k == wire.K_CONTROL:
+            if k == codec.K_CONTROL:
                 return [ctl({"op": "nodes", "nodes": []})]
             if m == "down":
                 return "close"
@@ -238,7 +238,7 @@ class ModelProducer(RuleBasedStateMachine):
     @rule(i=st.integers(0, N - 1), mode=st.sampled_from(["ok", "down", "down", "hang", "conflict"]))
     def fault(self, i: int, mode: str) -> None:
         self.modes[i] = mode
-        self.nodes[i].proto = 0 if mode == "down" else wire.PEER_PROTOCOL
+        self.nodes[i].proto = 0 if mode == "down" else codec.PEER_PROTOCOL
         if mode != "ok":
             self.faulted = True
             self.conflicted |= mode == "conflict"
@@ -296,7 +296,7 @@ class ModelProducer(RuleBasedStateMachine):
         deadline passed being sent again), and every batch flushed is stored."""
         for i in range(N):
             self.modes[i] = "ok"
-            self.nodes[i].proto = wire.PEER_PROTOCOL
+            self.nodes[i].proto = codec.PEER_PROTOCOL
         for attempt in range(3):
             try:
                 self.lp.run(self.p.sync())
@@ -321,7 +321,7 @@ class ModelProducer(RuleBasedStateMachine):
         if not self.refused:
             assert self.p.next_seq == self.events
             assert [f for f, _ in self.flushed] == sorted(f for f, _ in self.flushed)
-            assert all(a + n == b for (a, n), (b, _) in zip(self.flushed, self.flushed[1:]))
+            assert all(a + n == b for (a, n), (b, _) in zip(self.flushed, self.flushed[1:], strict=False))
 
     @invariant()
     def settled_means_stored(self) -> None:
@@ -373,17 +373,18 @@ class ModelReader(RuleBasedStateMachine):
             if m == "down":
                 return "close"
             if m == "damaged":
-                return [(wire.K_BATCHES, (40).to_bytes(4, "little") + b"PCB3" + bytes(36))]
+                return [(codec.K_BATCHES, (40).to_bytes(4, "little") + b"PCB3" + bytes(36))]
             cur = Cursor.from_json(req["cursor"])
-            out, size = [], 0
+            out: list[bytes] = []
+            size = 0
             for b in self.log[: self.held[i]]:
-                d = wire.decode_batch(b)
+                d = codec.decode_batch(b)
                 if d.first_seq + d.count > cur.get(d.writer, d.epoch):
                     if out and size + len(b) > req["max_bytes"]:
                         break
                     out.append(b)
                     size += len(b)
-            return [(wire.K_BATCHES, b"".join(len(b).to_bytes(4, "little") + b for b in out))]
+            return [(codec.K_BATCHES, b"".join(len(b).to_bytes(4, "little") + b for b in out))]
 
         return on
 
@@ -396,7 +397,7 @@ class ModelReader(RuleBasedStateMachine):
     @rule(i=st.integers(0, N - 1), mode=st.sampled_from(["ok", "down", "down", "lag", "damaged"]))
     def fault(self, i: int, mode: str) -> None:
         self.modes[i] = mode
-        self.nodes[i].proto = 0 if mode == "down" else wire.PEER_PROTOCOL
+        self.nodes[i].proto = 0 if mode == "down" else codec.PEER_PROTOCOL
         if mode == "down":
             self.lp.run(self.nodes[i].drop_conns())
         if mode != "lag":
@@ -407,7 +408,7 @@ class ModelReader(RuleBasedStateMachine):
         end = self.ends.get((writer, epoch), 0)
         first = max(0, end - back)  # (a retry's overlap, never a gap: a log is dense)
         evs = [EventIn(first + i, b"", f"{writer}{epoch}.{first + i}".encode()) for i in range(n)]
-        self.log.append(wire.encode_batch("s", writer, epoch, first, evs))
+        self.log.append(codec.encode_batch("s", writer, epoch, first, evs))
         self.ends[(writer, epoch)] = max(end, first + n)
         for i in range(N):
             if self.modes[i] != "lag":
@@ -418,7 +419,7 @@ class ModelReader(RuleBasedStateMachine):
         out: set[Ev] = set()
         for k, b in enumerate(self.log):
             if sum(h > k for h in self.held) >= 2:
-                out |= {(e.writer, e.epoch, e.seq) for e in wire.decode_batch(b).events}
+                out |= {(e.writer, e.epoch, e.seq) for e in codec.decode_batch(b).events}
         return out
 
     @rule(max_bytes=st.sampled_from([1, 200, 1 << 20]))

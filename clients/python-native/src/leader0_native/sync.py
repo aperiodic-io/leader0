@@ -10,9 +10,14 @@ from types import TracebackType
 from typing import Any, TypeVar
 
 from . import client as _a
-from .client import BatchIn, Changed, Handoff, OwnedEvent, Start
+from . import owner as _o
+from . import producer as _p
+from . import reader as _r
+from .client import BatchIn
+from .codec import Codec, Cursor, Event, EventIn
 from .errors import Closed, Leader0Error
-from .wire import Codec, Cursor, Event, EventIn
+from .owner import Handoff, OwnedEvent
+from .reader import Changed, Start
 
 T = TypeVar("T")
 
@@ -139,7 +144,7 @@ class Client:
 class Producer:
     """:class:`leader0_native.Producer`, blocking."""
 
-    def __init__(self, loop: _Loop, p: _a.Producer) -> None:
+    def __init__(self, loop: _Loop, p: _p.Producer) -> None:
         self._l, self._p = loop, p
 
     epoch = property(lambda self: self._p.epoch)
@@ -174,7 +179,7 @@ class Producer:
 class Consumer:
     """:class:`leader0_native.Consumer`, blocking."""
 
-    def __init__(self, loop: _Loop, r: _a.Consumer) -> None:
+    def __init__(self, loop: _Loop, r: _r.Consumer) -> None:
         self._l, self._r = loop, r
 
     @property
@@ -191,7 +196,7 @@ class Consumer:
 class Tail:
     """:class:`leader0_native.Tail`, blocking."""
 
-    def __init__(self, loop: _Loop, t: _a.Tail) -> None:
+    def __init__(self, loop: _Loop, t: _r.Tail) -> None:
         self._l, self._t = loop, t
 
     @property
@@ -214,7 +219,7 @@ class Tail:
 class Follow:
     """:class:`leader0_native.Follow`, blocking."""
 
-    def __init__(self, loop: _Loop, f: _a.Follow) -> None:
+    def __init__(self, loop: _Loop, f: _r.Follow) -> None:
         self._l, self._f = loop, f
 
     @property
@@ -240,7 +245,7 @@ class Follow:
 class Owner:
     """:class:`leader0_native.Owner`, blocking."""
 
-    def __init__(self, loop: _Loop, o: _a.Owner) -> None:
+    def __init__(self, loop: _Loop, o: _o.Owner) -> None:
         self._l, self._o = loop, o
 
     epoch = property(lambda self: self._o.epoch)

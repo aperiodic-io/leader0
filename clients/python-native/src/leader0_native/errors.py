@@ -5,6 +5,7 @@ Python                      Go                          C                       
 ==========================  ==========================  ======================  ========================
 :class:`Refused`            ``ErrRefused``              ``L0_REFUSED``          ``append_refused()``
 :class:`OwnerRefused`       ``*Refused``                ``L0_REFUSED`` + code   ``refused()``
+:class:`Reclaim`            ``*OwnerAnswer`` reclaim    ``L0_REMOTE`` + code    ``reclaim()``
 :class:`OutcomeUnknown`     ``ErrOutcomeUnknown``       ``L0_OUTCOME_UNKNOWN``  ``outcome_unknown()``
 :class:`StillInFlight`      ``ErrStillInFlight``        ``L0_OUTCOME_UNKNOWN``  (the batch kept)
 :class:`NotSent`            ``notSent``                 ``L0_IO``, not sent     ``NotSent``
@@ -12,7 +13,8 @@ Python                      Go                          C                       
 :class:`Closed`             ``ErrClosed``               ``L0_CLOSED``
 ==========================  ==========================  ======================  ========================
 
-The difference that matters most is between :class:`NotSent` and :class:`OutcomeUnknown`: a
+The classes, their names and what a caller does next are clients/ARCHITECTURE.md's, the same
+in every client. The difference that matters most is between :class:`NotSent` and :class:`OutcomeUnknown`: a
 request that never reached a node (it could not be dialled) did nothing, and may be sent to
 another; one that was sent and not answered may have been applied.
 """
@@ -54,13 +56,18 @@ class RemoteError(Leader0Error):
 
 
 class OwnerAnswer(RemoteError):
-    """An owner's answer that is neither a refusal at a majority nor stored: ``code`` "reclaim"
-    (the node holds no owner of the claim: take over again) or "seq_mismatch" (the owner's next
-    sequence number is ``at``)."""
+    """An owner's answer that is neither a refusal at a majority nor stored: ``code``
+    "seq_mismatch" (the owner's next sequence number is ``at``), or another a node adds; nothing
+    is stored. "reclaim" is :class:`Reclaim`."""
 
     def __init__(self, code: str, at: int, why: str) -> None:
         super().__init__(f"leader0: {code}: {why}")
         self.code, self.at, self.why = code, at, why
+
+
+class Reclaim(OwnerAnswer):
+    """The node that ran an owner's claim holds it no more (it restarted, or another node was
+    asked): nothing is stored; claim the stream again (``own``)."""
 
 
 class OldProtocol(Leader0Error):
@@ -68,17 +75,27 @@ class OldProtocol(Leader0Error):
 
 
 class Refused(Leader0Error):
-    """An append refused (a conflict of its identity, or rejected): none of it is stored. A batch
-    sent after a refused one in its epoch is told refused too: it lies past the gap."""
+    """None of it is stored. ``reason``: "conflict" (another batch holds its identity, ack 2),
+    "rejected" (ack 4), or an owner's "fenced", "deleted" (with the ``epoch``) or "malformed"
+    (:class:`OwnerRefused`). A batch sent after a refused one in its epoch is told refused too:
+    it lies past the gap."""
+
+    def __init__(self, msg: str, reason: str = "rejected", epoch: int = 0) -> None:
+        super().__init__(msg)
+        self.reason, self.epoch = reason, epoch
 
 
 class OwnerRefused(Refused):
-    """The nodes' refusal of an owner at a majority: ``kind`` "fenced" (an owner of ``epoch`` took
-    over), "deleted" (the stream is deleted below ``epoch``) or "malformed"."""
+    """The nodes' refusal of an owner at a majority: ``reason`` "fenced" (an owner of ``epoch``
+    took over), "deleted" (the stream is deleted below ``epoch``) or "malformed"."""
 
-    def __init__(self, kind: str, epoch: int, why: str = "") -> None:
-        super().__init__(f"leader0: {kind}: {why}" if why else f"leader0: {kind}")
-        self.kind, self.epoch = kind, epoch
+    def __init__(self, reason: str, epoch: int, why: str = "") -> None:
+        super().__init__(f"leader0: {reason}: {why}" if why else f"leader0: {reason}", reason, epoch)
+
+    @property
+    def kind(self) -> str:
+        """``reason``, by the Go SDK's name (``Refused.Kind``)."""
+        return self.reason
 
 
 class OutcomeUnknown(Leader0Error):

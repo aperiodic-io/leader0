@@ -9,8 +9,8 @@ from typing import Any
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from leader0_native import errors, wire
-from leader0_native.wire import Cursor, EventIn
+from leader0_native import codec, errors
+from leader0_native.codec import Cursor, EventIn
 
 from .conftest import fixture
 
@@ -44,9 +44,9 @@ ops = st.lists(st.tuples(st.integers(0, 3), st.integers(0, 1 << 20), st.integers
 def test_batch_decoder_never_crashes(seed: bytes, o: list[tuple[int, int, int]], fix_crc: bool) -> None:
     b = mutate(seed, o)
     if fix_crc and len(b) >= 4:  # (past the checksum: the decoder's own bounds)
-        b = b[:-4] + wire.crc32c(b[:-4]).to_bytes(4, "little")
+        b = b[:-4] + codec.crc32c(b[:-4]).to_bytes(4, "little")
     try:
-        got = wire.decode_batch(b)
+        got = codec.decode_batch(b)
     except errors.Leader0Error:
         return
     assert got.count >= len(got.events)
@@ -58,7 +58,7 @@ def test_batch_decoder_never_crashes(seed: bytes, o: list[tuple[int, int, int]],
 @given(st.binary(max_size=200), st.booleans())
 def test_read_answers_never_crash(b: bytes, timed: bool) -> None:
     try:
-        wire.take_batches(b, timed, Cursor())
+        codec.take_batches(b, timed, Cursor())
     except errors.Leader0Error:
         pass
 
@@ -70,7 +70,7 @@ def test_read_answers_of_damaged_batches_never_crash(seed: bytes, o: list[tuple[
     if timed:
         body = (1).to_bytes(4, "little") + bytes(8) + body
     try:
-        wire.take_batches(mutate(body, o), timed, Cursor())
+        codec.take_batches(mutate(body, o), timed, Cursor())
     except errors.Leader0Error:
         pass
 
@@ -78,8 +78,8 @@ def test_read_answers_of_damaged_batches_never_crash(seed: bytes, o: list[tuple[
 @given(st.binary(min_size=13, max_size=13))
 def test_frame_headers_never_crash(h: bytes) -> None:
     try:
-        kind, _, n = wire.frame_header(h)
-        assert 0 <= n <= wire.MAX_FRAME_BYTES - 9 and 0 <= kind < 256
+        kind, _, n = codec.frame_header(h)
+        assert 0 <= n <= codec.MAX_FRAME_BYTES - 9 and 0 <= kind < 256
     except errors.ProtocolError:
         pass
 
@@ -97,7 +97,7 @@ json_values: Any = st.recursive(
 )
 def test_latest_answers_never_crash(docs: list[dict[str, Any]]) -> None:
     try:
-        wire.merge_latest(docs)
+        codec.merge_latest(docs)
     except errors.ProtocolError:
         pass
 
@@ -105,26 +105,26 @@ def test_latest_answers_never_crash(docs: list[dict[str, Any]]) -> None:
 @settings(max_examples=500)
 @given(st.binary(max_size=64), json_values)
 def test_owner_answers_and_cursors_never_crash(b: bytes, v: Any) -> None:
-    for body in [b, len(b).to_bytes(4, "little") + b, (len(wire.dumps(v))).to_bytes(4, "little") + wire.dumps(v) + b]:
+    for body in [b, len(b).to_bytes(4, "little") + b, (len(codec.dumps(v))).to_bytes(4, "little") + codec.dumps(v) + b]:
         try:
-            wire.owner_answer(body)
+            codec.owner_answer(body)
         except errors.ProtocolError:
             pass
     try:
         Cursor.from_json(v)
     except errors.ProtocolError:
         pass
-    wire.parse_control_event(wire.dumps(v))
-    wire.parse_control_event(b)
+    codec.parse_control_event(codec.dumps(v))
+    codec.parse_control_event(b)
 
 
 def test_corpus_seeds_read() -> None:
     # (the seeds are batches that read, where this install has their codec)
     for b in CORPUS:
         try:
-            wire.decode_batch(b)
+            codec.decode_batch(b)
         except errors.Unsupported:
-            assert not wire.HAS_ZSTD
+            assert not codec.HAS_ZSTD
 
 
 def test_encoder_refuses_what_no_node_takes() -> None:
@@ -134,13 +134,13 @@ def test_encoder_refuses_what_no_node_takes() -> None:
         ("", "w", 1, 0, [EventIn(1)]),
         ("s", "w" * 256, 1, 0, [EventIn(1)]),
         ("s", "w", 1, 0, []),
-        ("s", "w", 1, wire.U64, [EventIn(1), EventIn(2)]),
+        ("s", "w", 1, codec.U64, [EventIn(1), EventIn(2)]),
         ("s", "w", -1, 0, [EventIn(1)]),
         ("s", "w", 1, 0, [EventIn(1, bytes(1025))]),
         ("s", "w", 1, 0, [EventIn(1, b"", bytes(9 << 20))]),
     ]
     for args in bad:
         with pytest.raises(errors.InvalidArgument):
-            wire.encode_batch(*args)
+            codec.encode_batch(*args)
     with pytest.raises(errors.InvalidArgument):
-        wire.encode_batch("s", "w", 1, 0, [EventIn(1)], 7)  # type: ignore[arg-type]
+        codec.encode_batch("s", "w", 1, 0, [EventIn(1)], 7)  # type: ignore[arg-type]

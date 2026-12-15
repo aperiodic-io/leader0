@@ -8,8 +8,9 @@ TCP or TLS), asyncio first. :mod:`leader0_native.sync` is the same client, block
         await p.sync()
 """
 
-from . import errors, wire
-from .client import BatchIn, Changed, Client, Consumer, Follow, Handoff, OwnedEvent, Owner, Producer, Start, Tail
+from . import codec, errors
+from .client import BatchIn, Client
+from .codec import Batch, Codec, ControlEvent, Cursor, Event, EventIn, dedup_key
 from .errors import (
     Closed,
     InvalidArgument,
@@ -20,6 +21,7 @@ from .errors import (
     OwnerAnswer,
     OwnerRefused,
     ProtocolError,
+    Reclaim,
     Refused,
     RemoteError,
     StillInFlight,
@@ -27,7 +29,9 @@ from .errors import (
     TransportError,
     Unsupported,
 )
-from .wire import Batch, Codec, ControlEvent, Cursor, Event, EventIn, dedup_key
+from .owner import Handoff, OwnedEvent, Owner
+from .producer import Producer
+from .reader import Changed, Consumer, Follow, Start, Tail
 
 __version__ = "0.1.0"
 
@@ -56,6 +60,7 @@ __all__ = [
     "OwnerRefused",
     "Producer",
     "ProtocolError",
+    "Reclaim",
     "Refused",
     "RemoteError",
     "Start",
@@ -64,7 +69,7 @@ __all__ = [
     "Timeout",
     "TransportError",
     "Unsupported",
+    "codec",
     "dedup_key",
     "errors",
-    "wire",
 ]
