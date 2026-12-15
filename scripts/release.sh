@@ -12,6 +12,7 @@
 #   scripts/release.sh next <version> <patch|minor|major|none>   the version after <version>
 #   scripts/release.sh set-version <version> [date]  every version source, the CHANGELOG and the
 #                                                  install lines set to <version> (cut-release.yml)
+#   scripts/release.sh crates-to-publish <version> <crate>...   those crates.io has no <version> of
 #   scripts/release.sh test                        its own check
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -247,6 +248,22 @@ print(f"{old} -> {new}")
 EOF
 }
 
+# Of the crates named, those crates.io has no <version> of (a release re-run after its crates
+# published publishes none again: crates.io refuses a version twice).
+crates_to_publish() {
+  local v=$1; shift
+  local c code
+  for c in "$@"; do
+    code=$(curl -sS -o /dev/null -w '%{http_code}' -A "leader0-release (github.com/aperiodic-io/leader0)" \
+      "https://crates.io/api/v1/crates/$c/$v")
+    case $code in
+      200) echo "crates.io has $c $v already: not published again" >&2 ;;
+      404) echo "$c" ;;
+      *) die "crates.io answered $code for $c $v" ;;
+    esac
+  done
+}
+
 # The files a version lives in (`manifests`, `set_version`), as a scratch copy holds them.
 VERSIONED="Cargo.toml Cargo.lock fuzz/Cargo.lock jepsen/sidecar/Cargo.lock clients/rust/Cargo.toml
   clients/rust/src/testkit.rs clients/typescript/package.json clients/typescript/package-lock.json
@@ -299,7 +316,8 @@ case $cmd in
   notes) notes "$@" ;;
   sums) sums "$@" ;;
   next) next "$@" ;;
+  crates-to-publish) crates_to_publish "$@" ;;
   set-version) set_version "$@" ;;
   test) self_test ;;
-  *) sed -n '2,17p' "$0" >&2; exit 64 ;;
+  *) sed -n '2,18p' "$0" >&2; exit 64 ;;
 esac

@@ -183,7 +183,17 @@ jobs:
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           if gh release view "v$V" > /dev/null 2>&1; then
-            gh release upload "v$V" dist/* --clobber
+            # (a run again: a draft with every asset is kept as it is, the tarballs its
+            # SHA256SUMS names and the images were built from; one missing any gets this run's
+            # whole set, SHA256SUMS included, never a new tarball beside old sums)
+            have=$(gh release view "v$V" --json assets --jq '.assets[].name')
+            missing=0
+            for f in dist/*; do grep -qxF "$(basename "$f")" <<< "$have" || missing=1; done
+            if [ $missing = 0 ]; then
+              echo "the draft has every asset already: kept"
+            else
+              gh release upload "v$V" dist/* --clobber
+            fi
           else
             gh release create "v$V" --draft --verify-tag --title "Leader0 $V" --notes-file notes.md dist/*
           fi
@@ -276,9 +286,20 @@ jobs:
           for target in core community; do
             image=$CORE_IMAGE bin=leader0-node
             [ $target = community ] && image=$COMMUNITY_IMAGE bin=leader0-node-community
-            docker buildx build --platform linux/amd64,linux/arm64 --target "$target" --push \
-              --label "org.opencontainers.image.version=$V" --label "org.opencontainers.image.revision=${{ needs.check.outputs.sha }}" \
-              -t "$image:$V" -t "$image:$MINOR" -t "$image:latest" image
+            # (a run again: an image already pushed at the version is kept, not replaced by a
+            # rebuild, and its minor and latest tags pointed at it; only a definite "not found"
+            # builds, any other error stops, so an outage never replaces a published digest)
+            if out=$(docker buildx imagetools inspect "$image:$V" 2>&1); then
+              echo "$image:$V is published already: kept"
+              docker buildx imagetools create -t "$image:$MINOR" -t "$image:latest" "$image:$V"
+            elif ! grep -qiE 'not found|manifest unknown' <<< "$out"; then
+              echo "::error::cannot tell whether $image:$V is published: $out"
+              exit 1
+            else
+              docker buildx build --platform linux/amd64,linux/arm64 --target "$target" --push \
+                --label "org.opencontainers.image.version=$V" --label "org.opencontainers.image.revision=${{ needs.check.outputs.sha }}" \
+                -t "$image:$V" -t "$image:$MINOR" -t "$image:latest" image
+            fi
             for arch in amd64 arm64; do
               said=$(docker run --rm --pull always --platform "linux/$arch" "$image:$V" --version)
               [ "$said" = "$bin $V" ] || { echo "::error::$image:$V ($arch) said '$said'"; exit 1; }
@@ -294,8 +315,13 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with: { ref: "${{ env.RELEASE_REF }}" }
-      - env: { CARGO_REGISTRY_TOKEN: "${{ secrets.CRATES_IO_TOKEN }}" }
-        run: cargo publish --locked -p leader0-wire -p leader0-client
+      # (only what crates.io has not got: a re-run of a release whose crates published goes on)
+      - env: { CARGO_REGISTRY_TOKEN: "${{ secrets.CRATES_IO_TOKEN }}", V: "${{ needs.check.outputs.version }}" }
+        run: |
+          crates=$(scripts/release.sh crates-to-publish "$V" leader0-wire leader0-client)
+          if [ -z "$crates" ]; then echo "crates.io has every crate at $V"; exit 0; fi
+          args=(); while read -r c; do args+=(-p "$c"); done <<< "$crates"
+          cargo publish --locked "${args[@]}"
 
   # Off unless the repository variable NPM_PUBLISH is `true` (v0.9.0 does not publish to npm)
   npm-publish:
@@ -311,8 +337,14 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with: { node-version: "22", registry-url: "https://registry.npmjs.org" }
       - run: npm ci
-      - env: { NODE_AUTH_TOKEN: "${{ secrets.NPM_TOKEN }}" }
-        run: npm publish --provenance --access public
+      - env: { NODE_AUTH_TOKEN: "${{ secrets.NPM_TOKEN }}", V: "${{ needs.check.outputs.version }}" }
+        run: |
+          name=$(node -p 'require("./package.json").name')
+          if [ "$(npm view "$name@$V" version 2> /dev/null)" = "$V" ]; then
+            echo "npm has $name $V already: not published again"
+          else
+            npm publish --provenance --access public
+          fi
 
   # PyPI's trusted publishing, by hand (PyPI's documented exchange): the job's OIDC token for
   # PyPI's audience, traded for a token of this upload alone.
@@ -334,10 +366,18 @@ jobs:
           audience=$(curl -fsS https://pypi.org/_/oidc/audience | jq -r .audience)
           oidc=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$audience" | jq -r .value)
           echo "::add-mask::$oidc"
-          token=$(jq -n --arg t "$oidc" '{token: $t}' | curl -fsS -X POST https://pypi.org/_/oidc/mint-token -d @- | jq -r .token)
-          [ -n "$token" ] && [ "$token" != null ] || { echo "::error::PyPI minted no token: is the trusted publisher configured?"; exit 1; }
+          # (no -f: on a refusal PyPI's body says why, e.g. invalid-publisher, the claim no
+          # publisher matched; it holds no token)
+          resp=$(jq -n --arg t "$oidc" '{token: $t}' | curl -sS -w '\n%{http_code}' -X POST https://pypi.org/_/oidc/mint-token -d @-)
+          code=${resp##*$'\n'} body=${resp%$'\n'*}
+          token=$(jq -r '.token // empty' <<< "$body" 2> /dev/null || true)
+          if [ "$code" != 200 ] || [ -z "$token" ]; then
+            echo "::error::PyPI minted no token (HTTP $code): $(jq -c '.errors // .' <<< "$body" 2> /dev/null || echo "$body")"
+            exit 1
+          fi
           echo "::add-mask::$token"
-          TWINE_USERNAME=__token__ TWINE_PASSWORD=$token twine upload --non-interactive dist/*
+          # (--skip-existing: a release run again after PyPI took these files goes on)
+          TWINE_USERNAME=__token__ TWINE_PASSWORD=$token twine upload --non-interactive --skip-existing dist/*
 
   # The draft made the latest release, once everything is published
   # (npm-publish skipped, with NPM_PUBLISH off, is no failure; any other job not green keeps the draft)
