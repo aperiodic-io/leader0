@@ -4,8 +4,6 @@
 [Leader0](https://github.com/aperiodic-io/leader0), a leaderless event broker. Send events, read
 them back from any node, and pick up where you left off after a crash.
 
-> This repository is mirrored from Leader0's `clients/` folder. Please open issues here.
-
 ## Why use it
 
 - **No duplicates.** Every event has a dedup id. A retry of the same batch is stored once. If two
@@ -199,9 +197,8 @@ requests an older node rejects. **Upgrade your nodes before you upgrade your rea
 ## Contributing
 
 These clients are developed with the node, in the same change as any protocol change they follow,
-and tested against a node built from the same commit. This repository is a copy of their
-`clients/` folder (plus the crates it uses, such as `crates/wire` as `wire/`), synced by hand, so it
-takes no pull requests: open an issue, and the change is made upstream and synced here.
+and tested against a node built from the same commit, in this repository: issues and pull
+requests are welcome here ([CONTRIBUTING.md](https://github.com/aperiodic-io/leader0/blob/main/CONTRIBUTING.md)).
 
 Running the tests here:
 
