@@ -43,9 +43,10 @@ edition with tenants gives the listener its own: a token to a tenant's prefix an
 write admitted or refused by the tenant's quota and rate (a Produce's records, a topic's catalog
 record, a group's committed offsets and a producer id, each an append to its stream; refused, a
 quota is `POLICY_VIOLATION` and the rate `REQUEST_TIMED_OUT`; a topic that exists is answered so
-and charged nothing), a `ListOffsets` by timestamp charged against the rate once before its scan
-(`Admission::seek`, the cost the edition's), each admission waited for before the partition or
-the group is taken, and every signed-in connection's
+and charged nothing), a `ListOffsets` by timestamp held to the rate by what its scan reads
+(`Admission::seek`: before the scan the tenant's debt is waited for, after it the bytes read are
+charged, so a scan of a large partition makes the tenant's next requests wait), each admission
+waited for before the partition or the group is taken, and every signed-in connection's
 token checked again before each of its requests, so that a revoked key's connection is closed
 at its next request.
 

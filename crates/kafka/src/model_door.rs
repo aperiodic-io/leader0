@@ -75,8 +75,9 @@ struct Scoped {
     refuse: parking_lot::Mutex<Option<Refused>>,
     revoked: AtomicBool,
     used: AtomicU64,
-    /// The timestamp lookups charged (`Admission::seek`).
-    seeked: AtomicU64,
+    /// What each `Admission::seek` charged: 0 before a timestamp lookup's scan, what it read
+    /// after.
+    seeks: parking_lot::Mutex<Vec<u64>>,
     /// Holds each `admit` until a permit is given, if set: an admission that waits its turn.
     gate: parking_lot::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// Each `admit` asked: its stream and bytes.
@@ -121,8 +122,8 @@ impl Admission for Arc<Scoped> {
         self.used.fetch_add(n, Ordering::Relaxed);
     }
 
-    async fn seek(&self, _: &()) -> Result<(), Refused> {
-        self.seeked.fetch_add(1, Ordering::Relaxed);
+    async fn seek(&self, _: &(), bytes: u64) -> Result<(), Refused> {
+        self.seeks.lock().push(bytes);
         self.refuse.lock().clone().map_or(Ok(()), Err)
     }
 }
@@ -1265,7 +1266,7 @@ async fn records_come_back_at_their_offsets_and_bad_ones_store_nothing() {
 #[tokio::test]
 async fn catalog_offsets_and_timestamp_scans_are_held_to_the_tenancy() {
     let n = node().await;
-    let (_d, at, admit) = door(n.at, |_| {}).await;
+    let (d, at, admit) = door(n.at, |_| {}).await;
     let mut c = Plain::signed_in(at.kafka, "tenant").await;
     assert_eq!(
         create_code(&mut c, 0, &create(0, "t", 1, 1, false, false, false)).await,
@@ -1306,19 +1307,21 @@ async fn catalog_offsets_and_timestamp_scans_are_held_to_the_tenancy() {
         commit(&mut c, 2, &commit_body(2, "g", -1, "", "t", 0, 2)).await,
         0
     );
-    let before = admit.seeked.load(Ordering::Relaxed);
+    // (before the scan, what the tenant owes is waited for; after it, the scan is charged what
+    // it read, the partition's bytes up to the record found: here its one 1 MiB read, all 3)
+    admit.seeks.lock().clear();
     assert_eq!(list(&mut c, 1, "t", 0, at1).await, (0, at1, 1));
+    let st = d.tenant("acme/").await.unwrap();
+    let read: u64 = (read_all(&st, "acme/kafka/t/0").await.iter())
+        .map(|(_, b)| b.len() as u64)
+        .sum();
     assert_eq!(
-        admit.seeked.load(Ordering::Relaxed),
-        before + 1,
-        "the scan, charged once"
+        *admit.seeks.lock(),
+        vec![0, read],
+        "waited for, then charged what it read"
     );
     assert_eq!(list(&mut c, 1, "t", 0, -1).await, (0, -1, 3));
-    assert_eq!(
-        admit.seeked.load(Ordering::Relaxed),
-        before + 1,
-        "the end is no scan"
-    );
+    assert_eq!(admit.seeks.lock().len(), 2, "the end is no scan");
 }
 
 /// Why: an admission is charged what the write stores: the catalog's record, and the commit's

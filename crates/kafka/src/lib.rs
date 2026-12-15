@@ -1346,13 +1346,17 @@ async fn list_offsets<A: Admission>(
                     },
                     // (-3, the largest timestamp, is v7's: not served)
                     ..-2 => Err(UNSUPPORTED_VERSION),
-                    // (a scan from the start: charged against the rate once, before it takes
-                    // the partition, so a wait for the rate holds up no write to it)
-                    ts => match admit.seek(&grant.tenant).await {
+                    // (a scan from the start, asked of the tenancy holding nothing: before it, what
+                    // the tenant owes is waited for; after it, what it read is charged)
+                    ts => match admit.seek(&grant.tenant, 0).await {
                         Err(r) => Err(refused_code(&r)),
                         Ok(()) => match state.offset_for_timestamp(&stream, ts).await {
-                            Ok(Some((off, at))) => Ok((at, off)),
-                            Ok(None) => Ok((-1, -1)),
+                            Ok((found, read)) => {
+                                // (the scan is done: its answer is the client's, whatever
+                                // the tenancy makes of the charge)
+                                let _ = admit.seek(&grant.tenant, read).await;
+                                Ok(found.map_or((-1, -1), |(off, at)| (at, off)))
+                            }
                             Err(_) => Err(KAFKA_STORAGE_ERROR),
                         },
                     },

@@ -64,9 +64,15 @@ pub trait Admission: Send + Sync + 'static {
     fn used(&self, _tenant: &Self::Tenant, _what: Use, _n: u64) {}
 
     /// Charges a lookup that reads without sending what it reads (a ListOffsets by timestamp
-    /// scans its partition from the start) against the tenant's rate alone, once, before it
-    /// begins: what it costs is the edition's. It waits its turn first. None by default.
-    fn seek(&self, _tenant: &Self::Tenant) -> impl Future<Output = Result<(), Refused>> + Send {
+    /// scans its partition from the start) against the tenant's rate alone. It is asked twice,
+    /// holding nothing: before the scan with 0 bytes (it waits for what the tenant owes; refused,
+    /// nothing is scanned), and after it with the bytes the scan read (charged, so that the
+    /// tenant's next request waits for them). None by default.
+    fn seek(
+        &self,
+        _tenant: &Self::Tenant,
+        _bytes: u64,
+    ) -> impl Future<Output = Result<(), Refused>> + Send {
         async { Ok(()) }
     }
 }

@@ -369,27 +369,29 @@ impl Tenant {
         Ok(())
     }
 
-    /// The first record of `stream` at or after `target_ms`: its offset and timestamp. A scan
-    /// from offset 0 under the partition's lock (docs/KAFKA-COMPATIBILITY.md).
+    /// The first record of `stream` at or after `target_ms`: its offset and timestamp, and the
+    /// bytes the scan read. A scan from offset 0 under the partition's lock
+    /// (docs/KAFKA-COMPATIBILITY.md).
     pub(crate) async fn offset_for_timestamp(
         &self,
         stream: &str,
         target_ms: i64,
-    ) -> Result<Option<(i64, i64)>> {
+    ) -> Result<(Option<(i64, i64)>, u64)> {
         let o = self.owner_for(stream).await?;
         let mut o = o.lock().await;
-        let (mut seq, end) = (0u64, o.len());
+        let (mut seq, end, mut read) = (0u64, o.len(), 0u64);
         while seq < end {
             let rows = self.read(stream, &mut o, seq, 1 << 20).await?;
             ensure!(!rows.is_empty(), "{stream} ended at {seq} of {end}");
+            read += rows.iter().map(|(_, p)| p.len() as u64).sum::<u64>();
             for (s, payload) in &rows {
                 let r = decode_envelope(payload)?;
                 if r.timestamp_ms >= target_ms {
-                    return Ok(Some((*s as i64, r.timestamp_ms)));
+                    return Ok((Some((*s as i64, r.timestamp_ms)), read));
                 }
             }
             seq = rows.last().map_or(end, |r| r.0 + 1);
         }
-        Ok(None)
+        Ok((None, read))
     }
 }
