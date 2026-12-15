@@ -3,7 +3,7 @@
 # $LEADER0_NODE the leader0-node the acceptance scenarios run.
 #   clients/typescript-native/ci.sh
 # Steps:
-#   types   tsc --noEmit over src and tests (strict, erasable syntax only)
+#   types   tsc --noEmit over src and tests (strict, no unused symbols, erasable syntax only)
 #   build   dist/: ESM and .d.ts, as a publish would ship it
 #   cov     every suite under Node (the corpus, props and models, the fuzz test, the client against
 #           fake nodes, the acceptance scenarios against real nodes), with the coverage floors
@@ -29,7 +29,8 @@ rm -rf dist && npm run --silent build
 done_
 
 step cov
-# (the floors: lines and functions 90%, branches 80% of src/, over every suite)
+# (the floors: lines and functions 90%, branches 85% of src/, over every suite; the conformance
+# suite, clients/conformance, is in fixtures.test.ts and acceptance.test.ts)
 npm run --silent coverage > coverage.txt 2>&1 || { cat coverage.txt; exit 1; }
 sed -n '/start of coverage report/,/end of coverage report/p' coverage.txt
 done_

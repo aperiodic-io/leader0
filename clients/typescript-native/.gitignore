@@ -4,3 +4,5 @@ coverage/
 coverage.txt
 pack.txt
 *.tgz
+reports/
+.stryker-tmp/
