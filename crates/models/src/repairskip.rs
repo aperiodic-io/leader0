@@ -607,6 +607,76 @@ impl Model for Filter {
     }
 }
 
+// The first inventory page of Node::repair_peer. A reply is a snapshot, even
+// if either node moves before it arrives. Two ranks share one version.
+// PCI1 has no key. A failed full ask gives no evidence of agreement.
+#[derive(Clone, Copy)]
+enum Probe {
+    Exact,
+    VersionOnly,
+    TrustLegacy,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Exchange {
+    Start,
+    Reply { asked: u8, said: u8, legacy: bool },
+    Matched { asked: u8, said: u8 },
+    NeedList,
+}
+
+impl Model for Probe {
+    type State = Exchange;
+    fn init(&self) -> Vec<Exchange> {
+        vec![Exchange::Start]
+    }
+    fn next(&self, s: &Exchange, out: &mut Vec<Exchange>) {
+        use Exchange::*;
+        match *s {
+            Start => {
+                for asked in 0..3 {
+                    for said in 0..3 {
+                        for legacy in [true, false] {
+                            out.push(Reply {
+                                asked,
+                                said,
+                                legacy,
+                            });
+                        }
+                    }
+                }
+            }
+            Reply {
+                asked,
+                said,
+                legacy,
+            } => {
+                let matches = if legacy {
+                    matches!(self, Self::TrustLegacy)
+                } else if matches!(self, Self::VersionOnly) {
+                    asked / 2 == said / 2
+                } else {
+                    asked == said
+                };
+                out.push(if matches {
+                    Matched { asked, said }
+                } else {
+                    NeedList
+                });
+            }
+            NeedList | Matched { .. } => out.push(Start),
+        }
+    }
+    fn check_inv(&self, s: &Exchange, _: bool) -> Result<(), &'static str> {
+        if let Exchange::Matched { asked, said } = s
+            && asked != said
+        {
+            return Err("FalseAgreement");
+        }
+        Ok(())
+    }
+}
+
 pub fn cases() -> Vec<Case> {
     let case = |name, expect, nightly, run: fn() -> CheckResult| Case {
         name,
@@ -617,6 +687,21 @@ pub fn cases() -> Vec<Case> {
         run,
     };
     vec![
+        case("repairskip/MC_probe_exact", None, false, || {
+            check_safety(&Probe::Exact)
+        }),
+        case(
+            "repairskip/MC_probe_version",
+            Some("FalseAgreement"),
+            false,
+            || check_safety(&Probe::VersionOnly),
+        ),
+        case(
+            "repairskip/MC_probe_legacy",
+            Some("FalseAgreement"),
+            false,
+            || check_safety(&Probe::TrustLegacy),
+        ),
         case("repairskip/MC_c1_safe", None, false, || {
             check_safety(&Filter::Safe)
         }),

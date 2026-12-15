@@ -5944,6 +5944,30 @@ mod model_acked {
     use std::collections::BTreeSet;
 
     #[tokio::test]
+    async fn an_address_only_change_requires_one_full_list_then_the_key_suffices() {
+        let d = tempfile::tempdir().unwrap();
+        let nodes = linked_pair(d.path()).await;
+        let node = &nodes[0];
+        let m = node.members();
+        let mut lists = [m.nodes.clone(), m.nodes.clone()];
+        for (i, list) in lists.iter_mut().enumerate() {
+            list.iter_mut().find(|n| n.id == 0).unwrap().addr =
+                format!("tcp://127.0.0.1:{}", i + 1);
+        }
+        lists.sort_by_key(|ns| rank(1, ns, &m.rules));
+        for (n, list) in nodes.iter().zip(lists) {
+            assert!(n.adopt_list(1, list, m.rules.clone()).await.unwrap());
+        }
+        assert_eq!(node.members().key, nodes[1].members().key);
+        let peer = &m.peers[0];
+        node.repair_peer(peer).await.unwrap();
+        assert_eq!(node.members().nodes, nodes[1].members().nodes);
+        assert_eq!(node.inventory_requests.load(Ordering::Relaxed), 2);
+        node.repair_peer(peer).await.unwrap();
+        assert_eq!(node.placement_requests.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
     async fn inventory_requires_the_whole_history_and_keeps_a_former_holder() {
         let d = tempfile::tempdir().unwrap();
         let nodes = linked_pair(d.path()).await;
@@ -5972,11 +5996,21 @@ mod model_acked {
         let m = node.members();
         let current = list_key(m.version, &m.nodes, &m.rules);
         let prior = list_key(old.version, &old.nodes, &old.rules);
-        assert_eq!(page(1, vec![current]).await, 0);
-        assert_eq!(page(1, vec![current, prior]).await, 1);
-        assert_eq!(page(1, vec![current, (current.0, current.1 ^ 1)]).await, 1);
-        assert_eq!(page(1, vec![]).await, 1);
-        assert_eq!(page(2, vec![current]).await, 1);
+        assert_eq!(page(INVENTORY_PLACEMENT_FORMAT, vec![current]).await, 0);
+        assert_eq!(
+            page(INVENTORY_PLACEMENT_FORMAT, vec![current, prior]).await,
+            1
+        );
+        assert_eq!(
+            page(
+                INVENTORY_PLACEMENT_FORMAT,
+                vec![current, (current.0, current.1 ^ 1)]
+            )
+            .await,
+            1
+        );
+        assert_eq!(page(INVENTORY_PLACEMENT_FORMAT, vec![]).await, 1);
+        assert_eq!(page(99, vec![current]).await, 1);
     }
 
     #[tokio::test]
@@ -6424,7 +6458,7 @@ mod model_acked {
         let m = nodes[1].local.metrics();
         for line in [
             "leader0_repair_pass_seconds_count 3",
-            "leader0_peer_requests_total{kind=\"Placement\"} 3",
+            "leader0_peer_requests_total{kind=\"Placement\"} 0",
             "leader0_peer_requests_total{kind=\"Inventory\"} 3",
             "leader0_peer_requests_total{kind=\"FetchLog\"} 3",
             "leader0_inventory_frontiers_total 3",

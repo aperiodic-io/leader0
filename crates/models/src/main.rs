@@ -140,7 +140,7 @@ mod tests {
                 ("owned", owned::cases().len(), 61),
                 ("owner_rpc", owner_rpc::cases().len(), 8),
                 ("peer_link", peer_link::cases().len(), 5),
-                ("repairskip", repairskip::cases().len(), 36),
+                ("repairskip", repairskip::cases().len(), 39),
                 ("replicate_many", replicate_many::cases().len(), 9),
                 ("restore", restore::cases().len(), 9),
                 ("scrub", scrub::cases().len(), 9),

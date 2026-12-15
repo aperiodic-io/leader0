@@ -35,6 +35,8 @@ use peer::Peer;
 /// config (version 0), or the newest it adopted (`Node::adopt`), kept in streams.redb
 /// (`Db::placement`).
 struct Members {
+    /// Config addresses differ by observer. Adopted lists must compare addresses too.
+    probe_key: (u64, u64),
     key: (u64, u64),
     version: u64,
     /// How the list places streams: its own word, or the config's for the config's list.
@@ -445,8 +447,14 @@ impl Members {
         anyhow::ensure!(!none, "a stream on no node: 0 copies");
         let me = nodes.iter().find(|n| n.id == cfg.id);
         let all_hold = all_hold(me.is_some(), &nodes, &rules);
+        let key = list_key(version, &nodes, &rules);
         Ok(Members {
-            key: list_key(version, &nodes, &rules),
+            probe_key: if version == 0 {
+                key
+            } else {
+                rank(version, &nodes, &rules)
+            },
+            key,
             version,
             rules,
             domain: me.map_or(&cfg.domain, |n| &n.domain).clone(),
@@ -1652,9 +1660,10 @@ impl<T: Tenancy> NodeOf<T> {
                 // RepairSkip MC_c1: an unknown list disables only the placement filter.
                 // Keep the common, settled path free of history copies and digest work.
                 let current = self.members();
+                let placement = placement.filter(|v| v.format == INVENTORY_PLACEMENT_FORMAT);
+                let key = placement.as_ref().map(|_| current.probe_key);
                 let history;
                 let lists = if let Some(view) = placement
-                    && view.format == INVENTORY_PLACEMENT_FORMAT
                     && !view.lists.is_empty()
                     && !(current.all_hold
                         && view.lists.contains(&current.key)
@@ -1699,6 +1708,7 @@ impl<T: Tenancy> NodeOf<T> {
                     .inventory(from, max, page, skip)
                     .map_err(anyhow::Error::msg)?;
                 ControlResp::Inventory(Inventory {
+                    placement: key,
                     incarnation: self.local.incarnation,
                     next,
                     end,
@@ -2157,6 +2167,21 @@ impl<T: Tenancy> NodeOf<T> {
         agrees
     }
 
+    async fn peer_placement(&self, p: &Peer) -> Option<(u64, Vec<Member>, Rules)> {
+        let f = self.peer_control(p, &Control::Placement).await.ok();
+        let r = f.and_then(|f| serde_json::from_slice::<ControlResp>(&f.body).ok());
+        // (one statement: an answer that is not a list is none, as a peer that did not answer)
+        #[rustfmt::skip]
+            let Some(ControlResp::Placement { version, nodes, rules, .. }) = r else {
+                self.peer_lists.lock().remove(&p.cfg.id);
+                return None;
+            };
+        self.peer_lists
+            .lock()
+            .insert(p.cfg.id, list_key(version, &nodes, &rules));
+        Some((version, nodes, rules))
+    }
+
     /// Asks the peers' lists once the node started, and goes by the newest (`repair_peer`'s
     /// adopt): till a peer answered it answers no read with nothing more and
     /// acknowledges nothing (Placement rule `restart_looks`, `MC_move_end_no_look`: a node
@@ -2197,18 +2222,7 @@ impl<T: Tenancy> NodeOf<T> {
             if was {
                 *p.down_until.lock() = None;
             }
-            let f = self.peer_control(p, &Control::Placement).await.ok();
-            let r = f.and_then(|f| serde_json::from_slice::<ControlResp>(&f.body).ok());
-            // (one statement: an answer that is not a list is none, as a peer that did not answer)
-            #[rustfmt::skip]
-            let Some(ControlResp::Placement { version, nodes, rules, .. }) = r else {
-                self.peer_lists.lock().remove(&p.cfg.id);
-                return None;
-            };
-            self.peer_lists
-                .lock()
-                .insert(p.cfg.id, list_key(version, &nodes, &rules));
-            Some((version, nodes, rules))
+            self.peer_placement(p).await
         });
         // (a read's re-ask ends once the list agrees: a peer that hangs holds up no read whose
         // list a majority already goes by)
@@ -2884,34 +2898,8 @@ impl<T: Tenancy> NodeOf<T> {
     /// answers from where its log ended when it opened (`rejoin`). This node's position in each
     /// peer's log is in its checkpoint: a new data directory follows every peer from its start.
     async fn repair_peer(&self, p: &Peer) -> Result<u64> {
-        // the peer's list of nodes, if it is newer (a node the operator's `place` did not
-        // reach learns of the list here; a peer of a version without lists answers an error)
-        // (and which list it goes by, `config_agrees`: one that did not answer, none)
-        let said = self.peer_control(p, &Control::Placement).await;
-        let said = said.ok().and_then(|f| serde_json::from_slice(&f.body).ok());
-        let key = match &said {
-            Some(ControlResp::Placement {
-                version,
-                nodes,
-                rules,
-                ..
-            }) => Some(list_key(*version, nodes, rules)),
-            _ => None,
-        };
-        match key {
-            Some(k) => self.peer_lists.lock().insert(p.cfg.id, k),
-            None => self.peer_lists.lock().remove(&p.cfg.id),
-        };
-        if let Some(ControlResp::Placement {
-            version,
-            nodes,
-            rules,
-            ..
-        }) = said
-        {
-            let _ = self.adopt_list(version, nodes, rules).await; // (one it cannot go by: logged there)
-        }
         let id = p.cfg.id;
+        let mut first = true;
         let mut fetched = 0;
         loop {
             // Adoption can rewind every peer. Read the cursor and list as one snapshot,
@@ -2940,8 +2928,30 @@ impl<T: Tenancy> NodeOf<T> {
                     lists,
                 }),
             };
-            let f = self.peer_control(p, &req).await?;
-            let inv = Inventory::decode(&f.body)?;
+            let inv = self
+                .peer_control(p, &req)
+                .await
+                .and_then(|f| Inventory::decode(&f.body));
+            if first {
+                // RepairSkip MC_probe: only an exact match is evidence. A legacy
+                // answer or failed page still gets the original full-list ask.
+                first = false;
+                if inv
+                    .as_ref()
+                    .is_ok_and(|page| page.placement == Some(snapshot.probe_key))
+                {
+                    self.peer_lists.lock().insert(id, snapshot.key);
+                } else if let Some((version, nodes, rules)) = self.peer_placement(p).await
+                    && self
+                        .adopt_list(version, nodes, rules)
+                        .await
+                        .unwrap_or(false)
+                {
+                    // The newly learned placement may have rewound the cursor.
+                    continue;
+                }
+            }
+            let inv = inv?;
             self.inventory_frontiers
                 .fetch_add(inv.logs.len() as u64, Ordering::Relaxed);
             self.confirm(id, &inv.logs);

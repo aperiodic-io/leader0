@@ -1216,6 +1216,7 @@ mod props {
     fn a_control_answer_reads_back_in_binary_or_json() {
         use tokio::io::AsyncWriteExt;
         let inv = Inventory {
+            placement: None,
             incarnation: 7,
             next: 9,
             end: 11,
