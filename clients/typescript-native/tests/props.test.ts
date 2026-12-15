@@ -1,0 +1,351 @@
+// Property and model tests (fast-check; FC_SEED replays a run, FC_RUNS sets how many): batches
+// round-trip and refuse any flipped bit or cut; a read's batches against a reference of what a
+// cursor takes; JSON with exact u64s; LZ4 and zstd blocks; the merge of nodes' newest values
+// against a reference; xxh3 at a length of each of its branches.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+
+import fc from "fast-check";
+
+import { crc32c } from "../src/crc32c.ts";
+import { Cursor } from "../src/cursor.ts";
+import {
+  ProtocolError,
+  dedupKey,
+  xxh3_128,
+  xxh3_64,
+} from "../src/index.ts";
+import { type JsonValue, parseJson, stringify } from "../src/json.ts";
+import { lz4Decode, lz4Encode } from "../src/lz4.ts";
+import {
+  Codec,
+  type EventIn,
+  decodeBatch,
+  decodeOwner,
+  encodeBatch,
+  encodeFrame,
+  frameHeader,
+  mergeLatest,
+  ownerRequest,
+  splitAcks,
+  takeBatches,
+} from "../src/wire.ts";
+import { oneZstdFrame, zstdDecode, zstdEncode } from "../src/zstd.ts";
+
+const runs = Number(process.env.FC_RUNS ?? 200);
+const params = { numRuns: runs, seed: process.env.FC_SEED ? Number(process.env.FC_SEED) : undefined };
+
+const u64 = fc.bigInt({ min: 0n, max: 0xffffffffffffffffn });
+const name = fc
+  .string({ unit: "grapheme", minLength: 1, maxLength: 40 })
+  .filter((s) => {
+    const n = new TextEncoder().encode(s).length;
+    return n >= 1 && n <= 255;
+  });
+const bytes = (max: number) => fc.uint8Array({ maxLength: max });
+const event = fc.record({ timeUs: u64, key: bytes(64), payload: fc.oneof(bytes(300), fc.constantFrom(new Uint8Array(200).fill(97))) });
+const codec = fc.constantFrom(Codec.None, Codec.Lz4, Codec.Zstd);
+
+test("props: a batch of any identity, events and codec reads back as written", () => {
+  fc.assert(
+    fc.property(name, name, u64, fc.bigInt({ min: 0n, max: 1n << 62n }), fc.array(event, { minLength: 1, maxLength: 20 }), codec, (s, w, epoch, first, evs, cd) => {
+      const b = decodeBatch(encodeBatch(s, w, epoch, first, evs, cd));
+      assert.equal(b.stream, s);
+      assert.equal(b.writer, w);
+      assert.equal(b.epoch, epoch);
+      assert.equal(b.firstSeq, first);
+      assert.equal(b.count, evs.length);
+      assert.deepEqual(
+        b.events.map((e) => [e.seq, e.timeUs, [...e.key], [...e.payload]]),
+        evs.map((e, i) => [first + BigInt(i), e.timeUs, [...e.key], [...e.payload]]),
+      );
+    }),
+    params,
+  );
+});
+
+test("props: any flipped bit, any cut and any byte added refuse a batch", () => {
+  fc.assert(
+    fc.property(fc.array(event, { minLength: 1, maxLength: 5 }), codec, fc.nat(), fc.nat(7), (evs, cd, at, bit) => {
+      const b = encodeBatch("s", "w", 1n, 0n, evs, cd);
+      const v = b.slice();
+      v[at % b.length] ^= 1 << bit;
+      assert.throws(() => decodeBatch(v), ProtocolError);
+      assert.throws(() => decodeBatch(b.subarray(0, at % b.length)), ProtocolError);
+      const longer = new Uint8Array(b.length + 1);
+      longer.set(b);
+      assert.throws(() => decodeBatch(longer), ProtocolError);
+    }),
+    params,
+  );
+});
+
+test("model: a read's batches take what a reference cursor says, and move it past each batch", () => {
+  // logs (writer, epoch), each batch of one: seq ranges; a cursor's start per log
+  const batch = fc.record({ w: fc.constantFrom("a", "b"), e: fc.constantFrom(1n, 2n), first: fc.bigInt({ min: 0n, max: 20n }), n: fc.integer({ min: 1, max: 4 }) });
+  const start = fc.array(fc.record({ w: fc.constantFrom("a", "b"), e: fc.constantFrom(1n, 2n), seq: fc.bigInt({ min: 0n, max: 25n }) }), { maxLength: 4 });
+  fc.assert(
+    fc.property(fc.array(batch, { maxLength: 6 }), start, fc.boolean(), (bs, st, timed) => {
+      const cur = new Cursor();
+      for (const x of st) cur.set(x.w, x.e, x.seq);
+      const encoded = bs.map((b) =>
+        encodeBatch("s", b.w, b.e, b.first, Array.from({ length: b.n }, (_, i) => ({ timeUs: BigInt(i), payload: `${b.w}${b.e}:${b.first + BigInt(i)}` }))),
+      );
+      const parts: number[] = [];
+      if (timed) {
+        const head = new Uint8Array(4 + 8 * bs.length);
+        new DataView(head.buffer).setUint32(0, bs.length, true);
+        parts.push(...head);
+      }
+      for (const e of encoded) {
+        const l = new Uint8Array(4);
+        new DataView(l.buffer).setUint32(0, e.length, true);
+        parts.push(...l, ...e);
+      }
+      const got = takeBatches(Uint8Array.from(parts), timed, cur);
+      // the reference: a map of positions, moved batch by batch
+      const pos = new Map<string, bigint>(st.map((x) => [`${x.w}/${x.e}`, x.seq]));
+      for (const x of st) pos.set(`${x.w}/${x.e}`, x.seq);
+      const want: string[] = [];
+      for (const b of bs) {
+        const k = `${b.w}/${b.e}`;
+        const from = pos.get(k) ?? 0n;
+        for (let i = 0n; i < BigInt(b.n); i++) if (b.first + i >= from) want.push(`${b.w}${b.e}:${b.first + i}`);
+        const end = b.first + BigInt(b.n);
+        if (!pos.has(k) || end > pos.get(k)!) pos.set(k, end);
+      }
+      assert.deepEqual(got.events.map((e) => new TextDecoder().decode(e.payload)), want);
+      assert.equal(got.batches, bs.length);
+      for (const [k, v] of pos) {
+        const [w, e] = k.split("/");
+        assert.equal(got.cursor.get(w, BigInt(e)), v);
+      }
+      // the cursor given is not moved: a damaged answer moves nothing
+      assert.equal(cur.size, new Set(st.map((x) => `${x.w}/${x.e}`)).size);
+    }),
+    params,
+  );
+});
+
+test("props: JSON of any shape reads back, whole numbers exact as u64", () => {
+  const value: fc.Arbitrary<JsonValue> = fc.letrec<{ v: JsonValue }>((tie) => ({
+    v: fc.oneof(
+      { depthSize: "small" },
+      fc.constant(null),
+      fc.boolean(),
+      u64,
+      fc.string(),
+      fc.double({ noNaN: true, noDefaultInfinity: true }).filter((d) => !Number.isInteger(d)),
+      fc.array(tie("v"), { maxLength: 4 }),
+      fc.dictionary(fc.string(), tie("v"), { maxKeys: 4 }),
+    ),
+  })).v;
+  fc.assert(
+    fc.property(value, (v) => {
+      const text = stringify(v);
+      assert.deepEqual(parseJson(text), parseJson(stringify(parseJson(text))));
+      assert.equal(stringify(parseJson(text)), text);
+    }),
+    params,
+  );
+  fc.assert(
+    fc.property(fc.jsonValue(), (v) => {
+      parseJson(JSON.stringify(v) ?? "null");
+    }),
+    params,
+  );
+  fc.assert(
+    fc.property(fc.string(), (s) => {
+      assert.equal(parseJson(JSON.stringify(s)), s);
+    }),
+    params,
+  );
+  for (const bad of ["", "{", "[1,]", '{"a"}', "01", '"\\x"', '"\\u12"', "nul", "1 2", '"a\nb"', "[".repeat(80) + "]".repeat(80), '{"a":1,}']) {
+    assert.throws(() => parseJson(bad), ProtocolError, bad);
+  }
+  assert.throws(() => parseJson(Uint8Array.of(0xff)), ProtocolError);
+});
+
+test("props: an LZ4 block of any bytes reads back, and any bytes read as one or are refused", () => {
+  const data = fc.oneof(bytes(2000), fc.array(fc.constantFrom(0, 1, 2, 97), { maxLength: 3000 }).map((a) => Uint8Array.from(a)));
+  fc.assert(
+    fc.property(data, (d) => {
+      assert.deepEqual(lz4Decode(lz4Encode(d), d.length), d);
+      if (d.length) assert.equal(lz4Decode(lz4Encode(d), d.length - 1), null);
+    }),
+    params,
+  );
+  fc.assert(
+    fc.property(bytes(64), fc.nat(200), (d, n) => {
+      const out = lz4Decode(d, n);
+      assert.ok(out === null || out.length === n);
+    }),
+    params,
+  );
+  // runs longer than 15 and 270: the length bytes that follow a token
+  const long = new Uint8Array(5000).fill(7);
+  long.set(new Uint8Array(300).map((_, i) => i), 0);
+  assert.deepEqual(lz4Decode(lz4Encode(long), long.length), long);
+});
+
+test("props: a zstd block reads back, and only as one frame of its length", () => {
+  fc.assert(
+    fc.property(bytes(2000), (d) => {
+      const z = zstdEncode(d);
+      assert.ok(oneZstdFrame(z, d.length));
+      assert.deepEqual(zstdDecode(z, d.length), d);
+      assert.equal(zstdDecode(z, d.length + 1), null);
+      const two = new Uint8Array(2 * z.length);
+      two.set(z);
+      two.set(z, z.length);
+      assert.equal(zstdDecode(two, d.length), null);
+    }),
+    params,
+  );
+});
+
+test("model: nodes' newest values merged as a reference merges them", () => {
+  const key = fc.constantFrom("k1", "k2", "k3");
+  const entry = fc.record({ k: key, v: bytes(3), time: fc.bigInt({ min: 0n, max: 3n }), w: fc.constantFrom("a", "b"), epoch: fc.bigInt({ min: 0n, max: 4n }), seq: fc.bigInt({ min: 0n, max: 3n }) });
+  const answer = fc.record({ es: fc.array(entry, { maxLength: 4 }), floor: fc.bigInt({ min: 0n, max: 3n }) });
+  fc.assert(
+    fc.property(fc.array(answer, { minLength: 1, maxLength: 3 }), (as) => {
+      const docs = as.map((a) =>
+        parseJson(
+          stringify({
+            op: "latest",
+            entries: a.es.map((e) => [[...new TextEncoder().encode(e.k)].map(BigInt), [...e.v].map(BigInt)]),
+            order: a.es.map((e) => [e.time, e.w, e.epoch, e.seq]),
+            floor: a.floor,
+          }),
+        ),
+      );
+      const floor = as.reduce((m, a) => (a.floor > m ? a.floor : m), 0n);
+      const best = new Map<string, (typeof as)[0]["es"][0]>();
+      const ord = (e: (typeof as)[0]["es"][0]) => [e.time, e.w, e.epoch, e.seq] as const;
+      const cmp = (x: readonly unknown[], y: readonly unknown[]): number => {
+        for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return (x[i] as never) < (y[i] as never) ? -1 : 1;
+        return 0;
+      };
+      const lex = (x: Uint8Array, y: Uint8Array) => cmp([...x, -1], [...y, -1]);
+      for (const a of as) {
+        for (const e of a.es) {
+          if (e.epoch < floor) continue;
+          const h = best.get(e.k);
+          const c = h ? cmp(ord(h), ord(e)) : -1;
+          if (!h || c < 0 || (c === 0 && lex(e.v, h.v) < 0)) best.set(e.k, e);
+        }
+      }
+      const want = [...best.entries()].sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, e]) => [k, [...e.v]]);
+      assert.deepEqual(
+        mergeLatest(docs).map((e) => [new TextDecoder().decode(e.key), [...e.value]]),
+        want,
+      );
+    }),
+    params,
+  );
+  // an answer without its order (a node before it) is taken alone
+  const old = parseJson('{"op":"latest","entries":[[[107],[1]]]}');
+  const now = parseJson('{"op":"latest","entries":[[[107],[2]],[[108],[3]]],"order":[[1,"w",1,1],[1,"w",1,2]],"floor":0}');
+  assert.deepEqual(mergeLatest([old, now]).map((e) => [...e.value]), [[1]]);
+});
+
+test("props: frames round-trip their header; acks split one of 10 bytes an append", () => {
+  fc.assert(
+    fc.property(fc.integer({ min: 0, max: 255 }), fc.integer({ min: 0, max: Number.MAX_SAFE_INTEGER }), bytes(100), (kind, id, body) => {
+      const f = encodeFrame(kind, id, body);
+      assert.deepEqual(frameHeader(f), { kind, id, bodyLen: body.length });
+    }),
+    params,
+  );
+  fc.assert(
+    fc.property(fc.nat(20), fc.nat(250), (n, len) => {
+      if (len === 10 * n) assert.equal(splitAcks(new Uint8Array(len), n).length, n);
+      else assert.throws(() => splitAcks(new Uint8Array(len), n), ProtocolError);
+    }),
+    params,
+  );
+  fc.assert(
+    fc.property(fc.string(), bytes(50), (head, tail) => {
+      const d = decodeOwner(ownerRequest(head, tail));
+      assert.equal(new TextDecoder().decode(d.head), head);
+      assert.deepEqual(d.tail, tail);
+    }),
+    params,
+  );
+});
+
+test("model: a cursor keeps one entry a log, its latest sequence, in the order set", () => {
+  const op = fc.record({ w: fc.constantFrom("a", "b", "c"), e: fc.bigInt({ min: 0n, max: 2n }), s: u64 });
+  fc.assert(
+    fc.property(fc.array(op, { maxLength: 20 }), (ops) => {
+      const c = new Cursor();
+      const m = new Map<string, bigint>();
+      for (const o of ops) {
+        c.set(o.w, o.e, o.s);
+        m.set(`${o.e}\u0000${o.w}`, o.s);
+      }
+      assert.equal(c.size, m.size);
+      for (const [k, s] of m) {
+        const [e, w] = k.split("\u0000");
+        assert.equal(c.get(w, BigInt(e)), s);
+      }
+      assert.deepEqual(
+        c.entries().map((e) => `${e.epoch}\u0000${e.writer}`),
+        [...m.keys()],
+      );
+      assert.deepEqual(new Cursor(c).entries(), c.clone().entries());
+      assert.deepEqual([...c].length, m.size);
+    }),
+    params,
+  );
+  assert.throws(() => new Cursor().set("w", -1, 0), RangeError);
+  assert.throws(() => new Cursor().set("w", 1.5, 0), RangeError);
+  assert.deepEqual(new Cursor().set("w", 1, 2).toJSON(), [["w", "1", "2"]]);
+});
+
+test("props: a dedup id travels as itself up to 1024 bytes, a longer one as its xxh3-128", () => {
+  fc.assert(
+    fc.property(bytes(3000), (id) => {
+      const k = dedupKey(id);
+      if (id.length <= 1024) assert.deepEqual(k, id);
+      else {
+        const { lo, hi } = xxh3_128(id);
+        const v = new DataView(k.buffer);
+        assert.deepEqual([k.length, v.getBigUint64(0, true), v.getBigUint64(8, true)], [16, lo, hi]);
+      }
+    }),
+    params,
+  );
+});
+
+test("xxh3-64 and -128 at a length of each of their branches, as the C client's port of the reference", () => {
+  const vs = JSON.parse(readFileSync(new URL("./xxh3_vectors.json", import.meta.url), "utf8")) as { len: number; h64: string; lo: string; hi: string }[];
+  const buf = new Uint8Array(3000).map((_, i) => (i * 31 + Math.floor(i / 7)) & 0xff);
+  for (const v of vs) {
+    const b = buf.subarray(0, v.len);
+    assert.equal(xxh3_64(b), BigInt(v.h64), `64 of ${v.len}`);
+    assert.deepEqual(xxh3_128(b), { lo: BigInt(v.lo), hi: BigInt(v.hi) }, `128 of ${v.len}`);
+  }
+});
+
+test("crc32c: the standard check value, and slicing agrees with bytewise", () => {
+  assert.equal(crc32c(new TextEncoder().encode("123456789")), 0xe3069283);
+  fc.assert(
+    fc.property(bytes(100), fc.nat(100), (b, cut) => {
+      const at = Math.min(cut, b.length);
+      // (a crc of a range is the crc of those bytes alone)
+      assert.equal(crc32c(b, at), crc32c(b.slice(at)));
+    }),
+    params,
+  );
+});
+
+test("props: an event that cannot be encoded is refused before anything is sent", () => {
+  const ok: EventIn = { timeUs: 1n, payload: "x" };
+  assert.throws(() => encodeBatch("s", "w", 1n, 0n, [ok], 9 as Codec), /codec/);
+  assert.throws(() => encodeBatch("s", "w", 1n, 0n, Array(65537).fill(ok)), /65537 events/);
+  assert.throws(() => encodeBatch("s", "w", -1n, 0n, [ok]), RangeError);
+  assert.throws(() => encodeBatch("s", "w", 1n, 0n, [{ timeUs: 1n, payload: new Uint8Array(33 << 20) }], Codec.Zstd), /too large/);
+});
