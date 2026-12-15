@@ -50,6 +50,7 @@ EXEMPT = {
     "crates/gateway-community/src/serve.rs": "the gateways' CLI: argument parsing and process setup",
     "crates/tenancy/src/main.rs": "the leader0-gateway binary: its tenancy, and the gateway's serve.rs",
     "crates/cli/src/main.rs": "the leader0 CLI's main: the environment and the exit status",
+    "crates/kafka/src/main.rs": "the leader0-kafka binary: its config file and process setup",
     "crates/node/src/test_util.rs": "test code: the log capture the node's dependents' tests share (`test-util`)",
 }
 # Files of declarations only (`mod`, `pub use`): llvm-cov gives them no record at all.

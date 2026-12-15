@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c669e59cac6136861204961684a4580b4a34cada1413bf74d90750866f66e316 # shrinks to recs = [KafkaRecord { offset: 0, timestamp_ms: 0, key: None, value: None, headers: [] }], codec = None, at = Index(0), flip = 1, cut = Index(0)
+cc 83829b9d35cbfc543ce0a11a7a185882ea2a089168633e23c22e9b3fd07aab84 # shrinks to recs = [KafkaRecord { offset: 0, timestamp_ms: 0, key: None, value: None, headers: [] }], codec = Lz4, cut = 1

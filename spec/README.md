@@ -151,11 +151,11 @@ A marker the Enterprise build writes when it opens with peers would close it.
 Run them:
 
 ```sh
-cargo run --release --locked -p leader0-models -- pr       # all 690 PR model configs
+cargo run --release --locked -p leader0-models -- pr       # all 598 PR model configs
 cargo run --release --locked -p leader0-models -- nightly  # also the 43 nightly configs
 cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup
 env -u RUSTFLAGS cargo kani -p leader0-storage -Z stubbing
-# also: -p leader0-codec, leader0-wire, "leader0-cluster --lib", "leader0-tenancy --lib",
+# also: -p leader0-codec, leader0-wire, "leader0-kafka -Z stubbing", "leader0-cluster --lib", "leader0-tenancy --lib",
 # "leader0-node --lib --features export", and the products' (ci.yml's `kani` matrix)
 ```
 
@@ -4616,8 +4616,83 @@ Codec verification (`crates/node/src/manifest.rs`):
 Not verified by this model: cryptographic collision resistance of SHA-256 / Ed25519 / RFC 3161
 (assumed); S3 Object Lock and lifecycle expiry (checked operationally, `private:results/archive-integrity.md`).
 
+## The Kafka listener (experimental): `KafkaProducer`, `KafkaGroup` (`crates/models/src/kafka.rs`), leader0-kafka's props and model tests
+
+From darkfiber#954 (almostintuitive); what the listener is and is not: docs/KAFKA-COMPATIBILITY.md.
+
+**Protocol models.** `KafkaProducer`: one nontransactional producer id on one partition, two
+sequence numbers and two payloads, any retries, the listener's cache forgotten at any step (a
+crash, an eviction, a takeover); each append under the partition's lock is one owned append or
+none (`OwnerRpc` checks that protocol, its fencing included). Rules `replay`, `contiguous`,
+`compare`; invariants `OnceInOrder`, `SameBytes`. `KafkaGroup`: classic dynamic membership of
+two members over three generations; a join, an expiry or a restart starts a generation with no
+assignment, a sync installs one, a heartbeat or commit names a member and a generation, a stale
+one delayed. Rules `fence`, `expire`, `immutable`; invariants `CurrentGeneration`,
+`LiveMember`, `StableAssignment`. Eight PR configs: each model with every rule on, and one
+config per rule turned off that must fail on the invariant it keeps
+(`kafka/MC_producer_no_replay`, `_gap`, `_no_compare`; `kafka/MC_group_no_fence`,
+`_no_expire`, `_mutable`).
+
+**The code against the models.** `producer::model_producer` drives `ProducerIndex` with any
+sequence of sends (retries, conflicts, gaps, the next) and forgets (the index rebuilt from the
+log by `scan`), against the model's reference with every rule on, and checks both invariants
+after each step, the five-batch window included. `group::model_group` drives `Group` with any
+joins, syncs (the leader's one of two assignments), heartbeats, commits (current or stale
+generation), leaves and time passing past sessions, against a reference of what the model holds
+(the live members, the generation, the installed assignment), and checks the three invariants
+after each step. `model_door` runs the listener against a node in the test's process, over TCP
+at every version served: the records produced read back at their offsets for every codec, the
+refusals of the table above, an idempotent retry across a new listener, a group fencing a stale
+and an expired member, positions read back by a new listener, claims bounded, fenced and
+claimed again across a node's restart, a damaged catalog refused, every request with the node
+gone refused and never acknowledged, TLS alone with TLS set; its admission is a test's, so that
+an edition's refusals (read-only, write-only, a quota, a rate, a revoked token) are reached.
+
+**Codecs.** `codec::props` (primitives round-trip in both encodings, unknown tagged fields
+skipped, headers round-trip, arbitrary bytes never panic) and `batch::props` (records
+round-trip through every codec, consecutive batches, any byte changed from the magic on and any
+cut refused, a compressed payload cut under a good CRC refused, the 4 MiB bound decompressed,
+envelopes round-trip and refuse damage). Kani (`#[cfg(kani)] mod proofs`, `cargo kani -p
+leader0-kafka -Z stubbing`, nine harnesses, about 11 minutes on one core): the unsigned varint
+(any 6 bytes), a request's header (13: a null client id), a compact string and its tagged
+fields (6), an array's count against the bytes left (6), SASL/PLAIN (7), a batch's header (61:
+no record), a batch's record (7: its fields and a 1-byte header), a stored envelope (22) and
+its producer identity (54) never panic, and each accepts only what it should (a header's
+fields are its first bytes, a count fits the bytes left, a batch is taken whole and of magic 2,
+a record at its own offset delta in an idempotent batch, a password is never empty, an
+identity is of epoch 0). What their code calls out of Kani's reach, or past what it finishes
+in memory, is stubbed with functions that may answer anything, so the proofs hold whatever
+those answer: the CRC, the SHA-256 and the decompressors (C and assembly), UTF-8 validation
+and the copy into `Bytes` (the library's, word at a time and pointer-tagged: with them the
+record's and the envelope's proofs ran out of 14 GB), and, in the batch header's, the record
+(its own proof). The bounds are small: a record set of several batches, records of several
+headers and longer strings are the props' and the fuzz target's. The fuzz target `kafka` reads any
+bytes as all of these, and checks that a record set or an envelope that reads encodes again to
+the same records.
+
+**Real processes.** `features/kafka.feature` (`@kafka @core`): 20 scenarios against
+`leader0-node` and `leader0-kafka`, with rskafka and raw frames: records byte for byte across the
+listener's restart and a node down, each codec and a damaged batch of each, committed offsets
+across a node's stop and the listener's restart, sign-in refusals, two listeners' prefixes
+apart, the request limit and the budget, transactions and unknown producer ids refused, the
+listener's `/metrics`, topic settings and deletion refused, a reader across its partition's
+coordinator restart, a truncated multi-partition produce storing nothing, an idempotent retry
+across the listener's restart, a group's expired member fenced, and a standalone consumer's
+metadata and leader epoch across a restart.
+
+**Not verified.** Several listeners on one prefix (each fences the other's owners at every
+append, but their catalogs and groups are not shared: modelled as excluded, one externally
+fenced listener); retention under the listener (assumed none: offsets start at 0); producer
+epoch rollover, transactions and compaction (refused); liveness of a rebalance under churn;
+the time a cold claim's replay takes on a large log; a SHA-256 collision between two batches of
+one producer and sequence (assumed impossible); compatibility with clients other than rskafka
+and librdkafka (`bench/kafka`).
+
 ## Not verified, and why
 
+- **The experimental Kafka listener's limits**: several listeners on one prefix, retention
+  under it, epoch rollover, transactions, compaction, a rebalance's liveness and a cold replay's
+  time ("The Kafka listener", above).
 - **A dedup id stored twice** (two producers' copies after a failover retry, a node
   restarted in the window). Write-path dedup stays per node and best effort, and
   no decider fenced by the control plane will be built: the log may hold an id twice, by

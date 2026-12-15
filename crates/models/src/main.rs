@@ -22,6 +22,7 @@ mod emptiest;
 mod export;
 mod gate;
 mod identity;
+mod kafka;
 mod latest;
 mod livefeed;
 mod manifest_chain;
@@ -56,6 +57,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(dedup_gap::cases());
     out.extend(dedup_read::cases());
     out.extend(identity::cases());
+    out.extend(kafka::cases());
     out.extend(seed::cases());
     out.extend(client::cases());
     out.extend(consumers::cases());
@@ -128,6 +130,7 @@ mod tests {
                 ("export compact", export::compact_cases().len(), 11),
                 ("gate", gate::cases().len(), 9),
                 ("identity", identity::cases().len(), 5),
+                ("kafka", kafka::cases().len(), 8),
                 ("livefeed", livefeed::cases().len(), 15),
                 ("livefeed news", livefeed::news_cases().len(), 3),
                 ("livefeed push", livefeed::push_cases().len(), 9),

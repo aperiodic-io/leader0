@@ -50,3 +50,6 @@ if [ -f clients/codec/Cargo.toml ]; then gate 'clients/codec/src/' leader0-codec
 # the Rust SDK (clients/rust): its lib, property and model tests reached 85.5% when the gate was
 # set (its testkit suites, against nodes in containers, add to it where they run)
 gate 'clients/rust/src/' leader0-client 85 "$@"
+# the experimental Kafka listener (crates/kafka): its props and model tests, against a node in
+# their own process, reached 99.2% when the gate was set (its main, the binary's, is the rest)
+gate 'crates/kafka/src/' leader0-kafka 97 "$@"

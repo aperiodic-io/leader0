@@ -41,6 +41,8 @@ acceptance = [
   "dep:crc32c",
   "dep:zstd",
   "dep:tokio-rustls",
+  "dep:leader0-kafka",
+  "dep:rskafka",
 ]
 # The test hooks the Enterprise edition's tests (leader0-tenancy's) use on a node: a plane's copy
 # forgotten or renewed, the archive's refresh aged. Never in a build that ships.
@@ -86,6 +88,10 @@ rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"]
 crc32c = { version = "0.6", optional = true }
 zstd = { version = "0.14.4", default-features = false, optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+# (the `acceptance` feature's: the Kafka listener's scenarios, features/kafka.feature: its
+# encoder for the raw batches they send, and a Kafka client library)
+leader0-kafka = { path = "../kafka", optional = true }
+rskafka = { version = "0.6", optional = true }
 
 [dev-dependencies]
 # (this crate with its history checker, for its own integration tests: tests/acceptance, tests/sim;
