@@ -103,19 +103,19 @@ As AGENTS.md's formal verification asks of the crates, adapted:
 Where a client differs from this file today. Each has an issue; none is changed by the pull
 request that wrote this file.
 
-| | Client | Gap |
-|---|---|---|
-| G1 | Go | `notSent` is unexported: a caller cannot tell `NotSent` from a request sent and unanswered (R5) |
-| G2 | C | no `NotSent` status: a dial failure is `L0_IO`, as a sent request whose connection failed (R5) |
-| G3 | Rust, Go, C | `Refused` says no `reason`: a conflict (ack 2) and a rejection (ack 4) read alike |
-| G4 | C | `StillInFlight` and `OutcomeUnknown` share `L0_OUTCOME_UNKNOWN` |
-| G5 | C | no `Reclaim` status: `L0_REMOTE` with the code in `l0_owner_refusal` |
-| G6 | Rust | `Error::reclaim()` is true for `NotSent` as well, so the two classes overlap |
-| G7 | Go | an append's attempt whose node could not be dialled counts as maybe stored (`tries.settle` marks any error unknown), so a refusal after it is `ErrOutcomeUnknown`, and an append no node could be dialled for ends "outcome unknown", not `NotSent` (R5); no test holds R5 |
-| G8 | Rust | no test that a tail reopened from its cursor on another node loses and repeats nothing (R13) |
-| G9 | Rust, Go, C | no model test (a state machine against a reference under injected faults) of the producer's window, the mesh's retry and failover, or the reader's cursor (Go: no test of R12 at all) |
-| G10 | C, TypeScript, Python | a group's position merges by the higher generation, then the furthest per log, not as Go's `newestPosition` does; the root cause is the missing cursor fold (`normalPosition`, its marks), which only Go and Rust have |
-| G12 | Go | an owner's append no node could be dialled for is `ErrOutcomeUnknown`, and stops the owner (R8: it was sent nothing) |
-| G13 | C | an owner's append no node could be dialled for is `L0_IO`, and stops the owner (R8) |
-| G14 | C, Python | no LZ4 writer (PCZ4 is read): conformance scenario C07 runs the codecs the client writes and names `lz4` skipped |
-| G11 | Rust, Go, C | no acceptance suite enumerating `conformance/scenarios.json` |
+| | Client | Gap | Issue |
+|---|---|---|---|
+| G1 | Go | `notSent` is unexported: a caller cannot tell `NotSent` from a request sent and unanswered (R5) | #8 |
+| G2 | C | no `NotSent` status: a dial failure is `L0_IO`, as a sent request whose connection failed (R5) | #9 |
+| G3 | Rust, Go, C | `Refused` says no `reason`: a conflict (ack 2) and a rejection (ack 4) read alike | #10 |
+| G4 | C | `StillInFlight` and `OutcomeUnknown` share `L0_OUTCOME_UNKNOWN` | #11 |
+| G5 | C | no `Reclaim` status: `L0_REMOTE` with the code in `l0_owner_refusal` | #12 |
+| G6 | Rust | `Error::reclaim()` is true for `NotSent` as well, so the two classes overlap | #13 |
+| G7 | Go | an append's attempt whose node could not be dialled counts as maybe stored (`tries.settle` marks any error unknown), so a refusal after it is `ErrOutcomeUnknown`, and an append no node could be dialled for ends "outcome unknown", not `NotSent` (R5); no test holds R5 | #14 |
+| G8 | Rust | no test that a tail reopened from its cursor on another node loses and repeats nothing (R13) | #15 |
+| G9 | Rust, Go, C | no model test (a state machine against a reference under injected faults) of the producer's window, the mesh's retry and failover, or the reader's cursor (Go: no test of R12 at all) | #16 |
+| G10 | C, TypeScript, Python | a group's position merges by the higher generation, then the furthest per log, not as Go's `newestPosition` does; the root cause is the missing cursor fold (`normalPosition`, its marks), which only Go and Rust have | #17 |
+| G12 | Go | an owner's append no node could be dialled for is `ErrOutcomeUnknown`, and stops the owner (R8: it was sent nothing) | #19 |
+| G13 | C | an owner's append no node could be dialled for is `L0_IO`, and stops the owner (R8) | #20 |
+| G14 | C, Python | no LZ4 writer (PCZ4 is read): conformance scenario C07 runs the codecs the client writes and names `lz4` skipped | #21 |
+| G11 | Rust, Go, C | no acceptance suite enumerating `conformance/scenarios.json` | #18 |
