@@ -9197,3 +9197,33 @@ pub async fn logs_say(w: &mut Mesh, what: String, secs: u64) {
         }
     }
 }
+
+#[then("the repair metrics show peer requests and no discarded frontiers")]
+async fn repair_metrics(w: &mut Mesh) {
+    let mut dropped = 0.0;
+    for i in 0..5 {
+        for name in [
+            "leader0_repair_pass_seconds_count",
+            "leader0_peer_requests_total{kind=\"Inventory\"}",
+        ] {
+            assert!(gauge(w, i, name).await > 0.0, "{name}");
+        }
+        let skipped = gauge(w, i, "leader0_inventory_frontiers_dropped_total").await;
+        assert!(skipped <= gauge(w, i, "leader0_inventory_frontiers_total").await);
+        dropped += skipped;
+    }
+    assert_eq!(dropped, 0.0);
+}
+
+#[then("the next repair asks each peer for inventory without asking for placement")]
+async fn matching_lists(w: &mut Mesh) {
+    let list = r#"leader0_peer_requests_total{kind="Placement"}"#;
+    let page = r#"leader0_peer_requests_total{kind="Inventory"}"#;
+    for i in 0..w.n {
+        let before = (gauge(w, i, list).await, gauge(w, i, page).await);
+        let reply = w.client().control(i, &Control::Repair).await.unwrap();
+        assert!(matches!(reply, ControlResp::Repair { errors, .. } if errors.is_empty()));
+        assert_eq!(gauge(w, i, list).await, before.0);
+        assert_eq!(gauge(w, i, page).await, before.1 + (w.n - 1) as f64);
+    }
+}

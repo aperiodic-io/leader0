@@ -1682,6 +1682,9 @@ pub enum Control {
         /// recorded.
         #[serde(default)]
         asker: u64,
+        /// Optional request extension. Older peers ignore it and return ordinary PCI1 pages.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placement: Option<InventoryPlacement>,
     },
     /// An owner of the stream taking over at `epoch` asks this node for its copy
     /// (`owned::Copy::promise`): answered as `ControlResp::Copy`, the node fenced at the epoch.
@@ -2162,6 +2165,17 @@ impl ControlResp {
 /// epoch it fences below.
 pub type EndsAnswer = (Vec<(String, u64, u64, u64)>, Vec<(String, u64)>);
 
+/// An optional placement extension offering to read a keyed PCI2 answer.
+/// Keep the outer request at PCI1 so older servers can ignore the offer.
+pub const INVENTORY_PLACEMENT_FORMAT: u8 = 2;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InventoryPlacement {
+    pub format: u8,
+    /// Current list and every list since settlement, each (version, placement digest).
+    pub lists: Vec<(u64, u64)>,
+}
+
 /// The binary format of an answer to `Control::Inventory` (`Inventory::encode`), which a peer
 /// asks for by the request's `format`. An ask for another (a node before it asked for JSON)
 /// is refused, and so is an answer in JSON (`Inventory::decode`).
@@ -2171,6 +2185,9 @@ const INVENTORY_MAGIC: &[u8; 3] = b"PCI";
 /// An answer to `Control::Inventory`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Inventory {
+    /// Config list key at version zero, otherwise the full adoption rank.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<(u64, u64)>,
     /// This boot of the node.
     pub incarnation: u64,
     /// The next LSN to ask for, and the end of what is durable now.
@@ -2201,14 +2218,30 @@ impl ControlResp {
     }
 }
 
+fn inventory_key(c: &mut &[u8]) -> Option<(u64, u64)> {
+    let (key, rest) = c.split_at_checked(16)?;
+    *c = rest;
+    Some((
+        u64::from_le_bytes(key[..8].try_into().ok()?),
+        u64::from_le_bytes(key[8..].try_into().ok()?),
+    ))
+}
+
 impl Inventory {
     /// `"PCI" | u8 INVENTORY_FORMAT | u64 incarnation | u64 next | u64 end | u32 n |
     /// n × (log key | u64 contiguous | u64 high)`, little-endian, the log key
-    /// `encode_log_key`'s.
+    /// `encode_log_key`'s. PCI2 adds two little-endian u64 words after the
+    /// format byte, the placement version and digest.
     pub fn encode(&self) -> Vec<u8> {
         let mut v = Vec::with_capacity(32 + 64 * self.logs.len());
         v.extend_from_slice(INVENTORY_MAGIC);
-        v.push(INVENTORY_FORMAT);
+        if let Some((version, digest)) = self.placement {
+            v.push(INVENTORY_PLACEMENT_FORMAT);
+            v.extend_from_slice(&version.to_le_bytes());
+            v.extend_from_slice(&digest.to_le_bytes());
+        } else {
+            v.push(INVENTORY_FORMAT);
+        }
         for x in [self.incarnation, self.next, self.end] {
             v.extend_from_slice(&x.to_le_bytes());
         }
@@ -2221,20 +2254,27 @@ impl Inventory {
         v
     }
 
-    /// An answer in binary of `INVENTORY_FORMAT`; another version, or one in JSON, is refused.
+    /// Read PCI1 or PCI2. Reject any other version and JSON.
     pub fn decode(b: &[u8]) -> Result<Inventory> {
         let Some(mut c) = b.strip_prefix(INVENTORY_MAGIC) else {
             bail!(
                 "an inventory in JSON or of no format: this node reads format {INVENTORY_FORMAT}"
             );
         };
-        let v = c.first().copied();
-        ensure!(
-            v == Some(INVENTORY_FORMAT),
-            "an inventory of format {v:?}: this node reads {INVENTORY_FORMAT}"
-        );
-        ensure!(c.len() >= 29, "truncated inventory");
-        c.advance(1);
+        let placement = match c.first().copied() {
+            Some(INVENTORY_FORMAT) => {
+                c.advance(1);
+                None
+            }
+            Some(INVENTORY_PLACEMENT_FORMAT) => {
+                c.advance(1);
+                Some(inventory_key(&mut c).context("truncated inventory key")?)
+            }
+            v => bail!(
+                "an inventory of format {v:?}: this node reads {INVENTORY_FORMAT} and {INVENTORY_PLACEMENT_FORMAT}"
+            ),
+        };
+        ensure!(c.len() >= 28, "truncated inventory");
         let (incarnation, next, end) = (c.get_u64_le(), c.get_u64_le(), c.get_u64_le());
         let n = c.get_u32_le() as usize;
         // (a frontier is 30 bytes at the least: a claimed count allocates no more than that)
@@ -2256,6 +2296,7 @@ impl Inventory {
         }
         ensure!(c.is_empty(), "bytes after an inventory");
         Ok(Inventory {
+            placement,
             incarnation,
             next,
             end,
@@ -3408,14 +3449,20 @@ mod props {
                 high,
             });
         let logs = prop::collection::vec(frontier, 0..6);
-        (any::<u64>(), any::<u64>(), any::<u64>(), logs).prop_map(
-            |(incarnation, next, end, logs)| Inventory {
+        (
+            any::<Option<(u64, u64)>>(),
+            any::<u64>(),
+            any::<u64>(),
+            any::<u64>(),
+            logs,
+        )
+            .prop_map(|(placement, incarnation, next, end, logs)| Inventory {
+                placement,
                 incarnation,
                 next,
                 end,
                 logs,
-            },
-        )
+            })
     }
 
     proptest! {
@@ -3448,7 +3495,7 @@ mod props {
             prop_assert!(Inventory::decode(&b[..cut.index(b.len())]).is_err());
             prop_assert!(Inventory::decode(&[&b[..], &[0]].concat()).is_err());
             let mut v = b.clone();
-            v[3] = INVENTORY_FORMAT + 1;
+            v[3] = INVENTORY_PLACEMENT_FORMAT + 1;
             let e = Inventory::decode(&v).unwrap_err().to_string();
             prop_assert!(e.contains("format"), "{}", e);
             let mut d = b.clone();
@@ -3494,10 +3541,38 @@ mod props {
     }
 
     #[test]
+    fn keyed_inventory_has_an_exact_header_and_refuses_every_shorter_prefix() {
+        let mut page = b"PCI\x02".to_vec();
+        for word in [7u64, 13, 1, 2, 3] {
+            page.extend_from_slice(&word.to_le_bytes());
+        }
+        page.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(Inventory::decode(&page).unwrap().encode(), page);
+        for n in 0..page.len() {
+            assert!(Inventory::decode(&page[..n]).is_err());
+        }
+    }
+
+    #[test]
+    fn a_legacy_inventory_request_round_trips_without_the_placement_extension() {
+        let legacy = r#"{"op":"inventory","from":0,"max":8,"incarnation":0,"format":1,"asker":7}"#;
+        let req: Control = serde_json::from_str(legacy).unwrap();
+        assert!(matches!(
+            req,
+            Control::Inventory {
+                placement: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_string(&req).unwrap(), legacy);
+    }
+
+    #[test]
     fn an_inventory_is_answered_in_binary_and_any_other_answer_in_json() {
         // Why: the JSON costs more than all other control traffic at 50k streams, so an
         // inventory goes in binary; an answer of another kind stays JSON.
         let inv = Inventory {
+            placement: None,
             incarnation: 1,
             next: 2,
             end: 3,
@@ -4035,6 +4110,22 @@ mod props_owner {
 #[cfg(kani)]
 mod proofs {
     use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn inventory_key_consumes_exactly_two_words() {
+        let bytes: [u8; 17] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= bytes.len());
+        let mut c = &bytes[..n];
+        match inventory_key(&mut c) {
+            Some((v, d)) => {
+                assert!(n >= 16 && c == &bytes[16..n]);
+                assert!(v.to_le_bytes() == bytes[..8] && d.to_le_bytes() == bytes[8..16]);
+            }
+            None => assert!(n < 16 && c.len() == n),
+        }
+    }
 
     /// `decode_owner`'s split of a node's or a client's bytes never panics, and takes only a
     /// head inside the frame, after its length.

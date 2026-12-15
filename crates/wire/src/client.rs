@@ -1216,6 +1216,7 @@ mod props {
     fn a_control_answer_reads_back_in_binary_or_json() {
         use tokio::io::AsyncWriteExt;
         let inv = Inventory {
+            placement: None,
             incarnation: 7,
             next: 9,
             end: 11,
@@ -1254,6 +1255,7 @@ mod props {
                 incarnation: 0,
                 format: INVENTORY_FORMAT,
                 asker: 0,
+                placement: None,
             };
             let ControlResp::Inventory(got) = client.control(0, &ask).await.unwrap() else {
                 panic!("not an inventory")

@@ -27,6 +27,16 @@ fn a_page_asks_skip_with_each_record_s_end_and_names_a_log_one_record_of_it_lack
         ("b".to_string(), 1),
     ];
     assert_eq!(asked.into_inner().unwrap(), want);
+    // Placement depends on the log, unlike an acknowledgement up to a sequence.
+    let mut placed = vec![];
+    let place = |log: &LogId| {
+        placed.push(log.stream.clone());
+        log.stream != "a"
+    };
+    let (next, _, kept) = s.inventory_for(0, 16, 16, |_, _| false, place).unwrap();
+    assert_eq!(next, 3);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(placed, ["a", "b"]);
     let (_, _, named) = s.inventory(0, 16, 16, |_, end| end <= 1).unwrap();
     let named: Vec<&str> = named.iter().map(|f| f.log.stream.as_str()).collect();
     assert_eq!(named, ["a"], "a's second record lacks");

@@ -458,6 +458,225 @@ impl Model for RepairSkip {
     }
 }
 
+// Filtered inventory. Project RepairSkip onto one durable page at A,
+// missing at B after a lost replicate. No acknowledgement can suppress it.
+// Bits are distinct list_key identities in adoption rank order. The first
+// two share a version. Only the middle list assigns the stream to B.
+const HOLDER: u8 = 2;
+
+fn current(lists: u8) -> u8 {
+    1 << lists.ilog2()
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Page {
+    Idle,
+    Asked(u8),
+    Answered(u8, bool),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct Move {
+    server: u8,
+    asker: u8,
+    page: Page,
+    passed: bool,
+    has: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Filter {
+    Safe,
+    ServerOnly,
+    CurrentOnly,
+    VersionOnly,
+    NoRewind,
+}
+
+impl Filter {
+    // Control::Inventory at A. Unknown list keys force the unfiltered answer.
+    fn names(self, server: u8, asked: u8) -> bool {
+        let needed = match self {
+            Self::ServerOnly => current(server),
+            Self::CurrentOnly => current(asked),
+            _ => asked,
+        };
+        needed & !server != 0 || needed & HOLDER != 0
+    }
+
+    fn accepts(self, asked: u8, now: u8) -> bool {
+        // Node::save_cursor must reject a replacement at the same version.
+        if self == Self::VersionOnly {
+            (current(asked) == 4) == (current(now) == 4)
+        } else {
+            current(asked) == current(now)
+        }
+    }
+}
+
+impl Model for Filter {
+    type State = Move;
+
+    fn init(&self) -> Vec<Move> {
+        vec![Move {
+            server: 1,
+            asker: 1,
+            page: Page::Idle,
+            passed: false,
+            has: false,
+        }]
+    }
+
+    fn next(&self, s: &Move, out: &mut Vec<Move>) {
+        // Node::adopt_list on either side, including skipping a list. A gain
+        // rewinds B's cursor. A delayed request or response survives the move.
+        for key in [HOLDER, 4] {
+            if key > current(s.server) {
+                out.push(Move {
+                    server: s.server | key,
+                    ..*s
+                });
+            }
+            if key > current(s.asker) {
+                out.push(Move {
+                    asker: s.asker | key,
+                    passed: s.passed && (key != HOLDER || *self == Self::NoRewind),
+                    ..*s
+                });
+            }
+        }
+        // Hand-off completes (record_handed_off). Forget previous lists.
+        if current(s.server) != s.server {
+            out.push(Move {
+                server: current(s.server),
+                ..*s
+            });
+        }
+        if current(s.asker) != s.asker && s.passed {
+            out.push(Move {
+                asker: current(s.asker),
+                ..*s
+            });
+        }
+        if s.page != Page::Idle {
+            // Lost request, reply or failed fetch. Retry from the same cursor.
+            out.push(Move {
+                page: Page::Idle,
+                ..*s
+            });
+        }
+        match s.page {
+            Page::Idle if !s.passed => out.push(Move {
+                page: Page::Asked(s.asker),
+                ..*s
+            }),
+            Page::Asked(keys) => out.push(Move {
+                page: Page::Answered(keys, self.names(s.server, keys)),
+                ..*s
+            }),
+            Page::Answered(keys, named) if self.accepts(keys, s.asker) => {
+                // Node::fetch_missing fetches for current holders only.
+                out.push(Move {
+                    page: Page::Idle,
+                    passed: true,
+                    has: s.has || (named && current(s.asker) == HOLDER),
+                    ..*s
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn check_step(&self, _: &Move, s: &Move) -> Result<(), &'static str> {
+        if s.passed && current(s.asker) == HOLDER && !s.has {
+            return Err("Hidden");
+        }
+        Ok(())
+    }
+
+    fn check_inv(&self, s: &Move, _: bool) -> Result<(), &'static str> {
+        // Conservative C1 contract (Node::takes). Stronger than fetch_missing:
+        // omission for a former holder alone does not demonstrate data loss.
+        if let Page::Answered(keys, false) = s.page
+            && current(keys) != HOLDER
+            && keys & HOLDER != 0
+        {
+            return Err("OmittedDuringMove");
+        }
+        Ok(())
+    }
+}
+
+// The first inventory page of Node::repair_peer. A reply is a snapshot, even
+// if either node moves before it arrives. Two ranks share one version.
+// PCI1 has no key. A failed full ask gives no evidence of agreement.
+#[derive(Clone, Copy)]
+enum Probe {
+    Exact,
+    VersionOnly,
+    TrustLegacy,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Exchange {
+    Start,
+    Reply { asked: u8, said: u8, legacy: bool },
+    Matched { asked: u8, said: u8 },
+    NeedList,
+}
+
+impl Model for Probe {
+    type State = Exchange;
+    fn init(&self) -> Vec<Exchange> {
+        vec![Exchange::Start]
+    }
+    fn next(&self, s: &Exchange, out: &mut Vec<Exchange>) {
+        use Exchange::*;
+        match *s {
+            Start => {
+                for asked in 0..3 {
+                    for said in 0..3 {
+                        for legacy in [true, false] {
+                            out.push(Reply {
+                                asked,
+                                said,
+                                legacy,
+                            });
+                        }
+                    }
+                }
+            }
+            Reply {
+                asked,
+                said,
+                legacy,
+            } => {
+                let matches = if legacy {
+                    matches!(self, Self::TrustLegacy)
+                } else if matches!(self, Self::VersionOnly) {
+                    asked / 2 == said / 2
+                } else {
+                    asked == said
+                };
+                out.push(if matches {
+                    Matched { asked, said }
+                } else {
+                    NeedList
+                });
+            }
+            NeedList | Matched { .. } => out.push(Start),
+        }
+    }
+    fn check_inv(&self, s: &Exchange, _: bool) -> Result<(), &'static str> {
+        if let Exchange::Matched { asked, said } = s
+            && asked != said
+        {
+            return Err("FalseAgreement");
+        }
+        Ok(())
+    }
+}
+
 pub fn cases() -> Vec<Case> {
     let case = |name, expect, nightly, run: fn() -> CheckResult| Case {
         name,
@@ -468,6 +687,45 @@ pub fn cases() -> Vec<Case> {
         run,
     };
     vec![
+        case("repairskip/MC_probe_exact", None, false, || {
+            check_safety(&Probe::Exact)
+        }),
+        case(
+            "repairskip/MC_probe_version",
+            Some("FalseAgreement"),
+            false,
+            || check_safety(&Probe::VersionOnly),
+        ),
+        case(
+            "repairskip/MC_probe_legacy",
+            Some("FalseAgreement"),
+            false,
+            || check_safety(&Probe::TrustLegacy),
+        ),
+        case("repairskip/MC_c1_safe", None, false, || {
+            check_safety(&Filter::Safe)
+        }),
+        case(
+            "repairskip/MC_c1_server_only",
+            Some("Hidden"),
+            false,
+            || check_safety(&Filter::ServerOnly),
+        ),
+        case(
+            "repairskip/MC_c1_current_only",
+            Some("OmittedDuringMove"),
+            false,
+            || check_safety(&Filter::CurrentOnly),
+        ),
+        case(
+            "repairskip/MC_c1_version_only",
+            Some("Hidden"),
+            false,
+            || check_safety(&Filter::VersionOnly),
+        ),
+        case("repairskip/MC_c1_no_rewind", Some("Hidden"), false, || {
+            check_safety(&Filter::NoRewind)
+        }),
         case("repairskip/MC_repairskip", None, false, || {
             check_safety(&RepairSkip::base())
         }),
@@ -808,6 +1066,37 @@ pub fn cases() -> Vec<Case> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn c1_losing_either_message_retries_without_advancing() {
+        // A retry returns to a state already seen. Counting states cannot tell
+        // whether the edge back to it is present.
+        let start = Filter::Safe.init()[0];
+        for page in [Page::Asked(1), Page::Answered(1, false)] {
+            let mut next = Vec::new();
+            Filter::Safe.next(&Move { page, ..start }, &mut next);
+            assert!(next.contains(&start), "{page:?}");
+        }
+    }
+
+    #[test]
+    fn c1_cannot_skip_a_missing_copy_or_publish_a_stale_page() {
+        let filter = Filter::Safe;
+        assert!(!filter.names(1, 1)); // agreed non-holder
+        assert!(filter.names(1, 4)); // unknown current, even for a non-holder
+        assert!(filter.names(4, 1 | 4)); // unknown history
+        assert!(filter.names(2 | 4, 2 | 4)); // former holder
+        assert!(!filter.accepts(1, 1 | 2)); // same version, gained the stream
+        assert!(filter.accepts(1 | 2, 2)); // settlement alone is harmless
+        assert!(!filter.accepts(2, 2 | 4));
+        assert!(filter.names(1 | 2, 2));
+        let result = check_safety(&filter);
+        assert_eq!(result.violated, None);
+        assert_eq!(
+            result.distinct, 218,
+            "keep all move and retry interleavings"
+        );
+    }
 
     #[test]
     fn the_design_holds_and_each_rule_is_needed() {

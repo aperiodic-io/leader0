@@ -35,6 +35,9 @@ use peer::Peer;
 /// config (version 0), or the newest it adopted (`Node::adopt`), kept in streams.redb
 /// (`Db::placement`).
 struct Members {
+    /// Config addresses differ by observer. Adopted lists must compare addresses too.
+    probe_key: (u64, u64),
+    key: (u64, u64),
     version: u64,
     /// How the list places streams: its own word, or the config's for the config's list.
     rules: Rules,
@@ -444,7 +447,14 @@ impl Members {
         anyhow::ensure!(!none, "a stream on no node: 0 copies");
         let me = nodes.iter().find(|n| n.id == cfg.id);
         let all_hold = all_hold(me.is_some(), &nodes, &rules);
+        let key = list_key(version, &nodes, &rules);
         Ok(Members {
+            probe_key: if version == 0 {
+                key
+            } else {
+                rank(version, &nodes, &rules)
+            },
+            key,
             version,
             rules,
             domain: me.map_or(&cfg.domain, |n| &n.domain).clone(),
@@ -611,6 +621,12 @@ pub struct NodeOf<T: Tenancy> {
     heard: parking_lot::Mutex<HashMap<u32, Heard>>,
     /// Nodes this node, as the control plane's leader, replaced.
     replaced: AtomicU64,
+    repair_pass_time: Histogram,
+    placement_requests: AtomicU64,
+    inventory_requests: AtomicU64,
+    fetch_requests: AtomicU64,
+    inventory_frontiers: AtomicU64,
+    dropped_frontiers: AtomicU64,
     repair_lock: tokio::sync::Mutex<()>,
     /// Batches this node accepted that a peer it sent them to has not confirmed, by log and
     /// first sequence: (end sequence, checksum, the peers' bits). A peer confirms by repair's
@@ -821,6 +837,12 @@ impl<T: Tenancy> NodeOf<T> {
             released: AtomicU64::new(0),
             heard: Default::default(),
             replaced: AtomicU64::new(0),
+            repair_pass_time: Histogram::new(SECONDS),
+            placement_requests: Default::default(),
+            inventory_requests: Default::default(),
+            fetch_requests: Default::default(),
+            inventory_frontiers: Default::default(),
+            dropped_frontiers: Default::default(),
             repair_lock: Default::default(),
             under: Default::default(),
             tail: Arc::new(tokio::sync::Semaphore::new(
@@ -1619,6 +1641,7 @@ impl<T: Tenancy> NodeOf<T> {
                 max,
                 incarnation,
                 asker,
+                placement,
                 ..
             } => {
                 let from = self.local.store.rejoin(from, incarnation);
@@ -1634,14 +1657,57 @@ impl<T: Tenancy> NodeOf<T> {
                 if let Some(p) = peer {
                     self.askers.lock().insert(p, asker);
                 }
+                // RepairSkip MC_c1: an unknown list disables only the placement filter.
+                // Keep the common, settled path free of history copies and digest work.
+                let current = self.members();
+                let placement = placement.filter(|v| v.format == INVENTORY_PLACEMENT_FORMAT);
+                let key = placement.as_ref().map(|_| current.probe_key);
+                let history;
+                let lists = if let Some(view) = placement
+                    && !view.lists.is_empty()
+                    && !(current.all_hold
+                        && view.lists.contains(&current.key)
+                        && peer.is_some_and(|p| current.nodes.iter().any(|n| n.id == p)))
+                {
+                    history = if view.lists.as_slice() == [current.key] {
+                        Vec::new()
+                    } else {
+                        self.since.lock().clone()
+                    };
+                    let resolve = |key| {
+                        if key == current.key {
+                            return Some((&current.nodes, &current.rules));
+                        }
+                        history
+                            .iter()
+                            .find(|l| list_key(l.version, &l.nodes, &l.rules) == key)
+                            .map(|l| (&l.nodes, &l.rules))
+                    };
+                    view.lists
+                        .into_iter()
+                        .map(resolve)
+                        .collect::<Option<Vec<_>>>()
+                } else {
+                    None
+                };
                 let skip =
                     |log: &LogId, end| peer.is_some_and(|p| self.acked_whole(p, asker, log, end));
+                let keep = |log: &LogId| {
+                    // Reader positions and deletes go to every node (nodes_of).
+                    log.stream.starts_with("__")
+                        || peer.zip(lists.as_ref()).is_none_or(|(p, lists)| {
+                            lists.iter().any(|(nodes, rules)| {
+                                placed_by(&log.stream, nodes, rules).contains(&p)
+                            })
+                        })
+                };
                 let (next, end, logs) = self
                     .local
                     .store
-                    .inventory(from, max, page, skip)
+                    .inventory_for(from, max, page, skip, keep)
                     .map_err(anyhow::Error::msg)?;
                 ControlResp::Inventory(Inventory {
+                    placement: key,
                     incarnation: self.local.incarnation,
                     next,
                     end,
@@ -2086,7 +2152,7 @@ impl<T: Tenancy> NodeOf<T> {
         if m.version != 0 || self.agreed.load(Ordering::Acquire) {
             return true;
         }
-        let mine = list_key(0, &m.nodes, &m.rules);
+        let mine = m.key;
         let lists = self.peer_lists.lock();
         let heard: Vec<(u64, u64)> = m
             .peers
@@ -2098,6 +2164,21 @@ impl<T: Tenancy> NodeOf<T> {
             self.agreed.store(true, Ordering::Release);
         }
         agrees
+    }
+
+    async fn peer_placement(&self, p: &Peer) -> Option<(u64, Vec<Member>, Rules)> {
+        let f = self.peer_control(p, &Control::Placement).await.ok();
+        let r = f.and_then(|f| serde_json::from_slice::<ControlResp>(&f.body).ok());
+        // (one statement: an answer that is not a list is none, as a peer that did not answer)
+        #[rustfmt::skip]
+            let Some(ControlResp::Placement { version, nodes, rules, .. }) = r else {
+                self.peer_lists.lock().remove(&p.cfg.id);
+                return None;
+            };
+        self.peer_lists
+            .lock()
+            .insert(p.cfg.id, list_key(version, &nodes, &rules));
+        Some((version, nodes, rules))
     }
 
     /// Asks the peers' lists once the node started, and goes by the newest (`repair_peer`'s
@@ -2140,18 +2221,7 @@ impl<T: Tenancy> NodeOf<T> {
             if was {
                 *p.down_until.lock() = None;
             }
-            let f = self.peer_control(p, &Control::Placement).await.ok();
-            let r = f.and_then(|f| serde_json::from_slice::<ControlResp>(&f.body).ok());
-            // (one statement: an answer that is not a list is none, as a peer that did not answer)
-            #[rustfmt::skip]
-            let Some(ControlResp::Placement { version, nodes, rules, .. }) = r else {
-                self.peer_lists.lock().remove(&p.cfg.id);
-                return None;
-            };
-            self.peer_lists
-                .lock()
-                .insert(p.cfg.id, list_key(version, &nodes, &rules));
-            Some((version, nodes, rules))
+            self.peer_placement(p).await
         });
         // (a read's re-ask ends once the list agrees: a peer that hangs holds up no read whose
         // list a majority already goes by)
@@ -2757,6 +2827,7 @@ impl<T: Tenancy> NodeOf<T> {
     /// restart (cursor 0) this is a full scan, otherwise an incremental tail.
     pub async fn repair_pass(&self) -> (u64, Vec<String>) {
         let _g = self.repair_lock.lock().await;
+        let started = crate::clock::now();
         self.prune_acked();
         self.look(false).await;
         let mut fetched = 0;
@@ -2804,7 +2875,18 @@ impl<T: Tenancy> NodeOf<T> {
             }
         }
         self.repair_waits.store(waits, Ordering::Release);
+        self.repair_pass_time.observe_since(started);
         (fetched, errors)
+    }
+
+    async fn save_cursor(&self, snapshot: &Arc<Members>, id: u32, boot: u64, next: u64) -> bool {
+        let _g = self.adopting.lock().await;
+        // RepairSkip MC_c1: a higher rank can win at the same version.
+        if !Arc::ptr_eq(&self.members(), snapshot) {
+            return false;
+        }
+        self.local.store.set_peer(id, boot, next);
+        true
     }
 
     /// Follows the peer's log from where the last pass stopped (`Control::Inventory`): compares
@@ -2815,59 +2897,69 @@ impl<T: Tenancy> NodeOf<T> {
     /// answers from where its log ended when it opened (`rejoin`). This node's position in each
     /// peer's log is in its checkpoint: a new data directory follows every peer from its start.
     async fn repair_peer(&self, p: &Peer) -> Result<u64> {
-        // the peer's list of nodes, if it is newer (a node the operator's `place` did not
-        // reach learns of the list here; a peer of a version without lists answers an error)
-        // (and which list it goes by, `config_agrees`: one that did not answer, none)
-        let said = self.peer_control(p, &Control::Placement).await;
-        let said = said.ok().and_then(|f| serde_json::from_slice(&f.body).ok());
-        let key = match &said {
-            Some(ControlResp::Placement {
-                version,
-                nodes,
-                rules,
-                ..
-            }) => Some(list_key(*version, nodes, rules)),
-            _ => None,
-        };
-        match key {
-            Some(k) => self.peer_lists.lock().insert(p.cfg.id, k),
-            None => self.peer_lists.lock().remove(&p.cfg.id),
-        };
-        if let Some(ControlResp::Placement {
-            version,
-            nodes,
-            rules,
-            ..
-        }) = said
-        {
-            let _ = self.adopt_list(version, nodes, rules).await; // (one it cannot go by: logged there)
-        }
         let id = p.cfg.id;
-        let version = self.members().version;
-        let (mut incarnation, mut from) = self.local.store.peer(id).unwrap_or((0, 0));
+        let mut first = true;
         let mut fetched = 0;
         loop {
+            // Adoption can rewind every peer. Read the cursor and list as one snapshot,
+            // then release the lock before any network or fetch work.
+            let (snapshot, incarnation, from, lists) = {
+                let _g = self.adopting.lock().await;
+                let (boot, from) = self.local.store.peer(id).unwrap_or((0, 0));
+                let m = self.members();
+                let mut lists = vec![m.key];
+                lists.extend(
+                    self.since
+                        .lock()
+                        .iter()
+                        .map(|l| list_key(l.version, &l.nodes, &l.rules)),
+                );
+                (m, boot, from, lists)
+            };
             let req = Control::Inventory {
                 from,
                 max: INVENTORY_RECORDS,
                 incarnation,
                 format: INVENTORY_FORMAT,
                 asker: self.asker(),
+                placement: Some(InventoryPlacement {
+                    format: INVENTORY_PLACEMENT_FORMAT,
+                    lists,
+                }),
             };
-            let f = self.peer_control(p, &req).await?;
-            let inv = Inventory::decode(&f.body)?;
-            self.confirm(id, &inv.logs);
-            fetched += self.fetch_missing(p, inv.logs).await?;
-            (incarnation, from) = (inv.incarnation, inv.next);
-            {
-                // (a list adopted meanwhile put the node back at the start of its peers'
-                // logs: that is not overwritten with where this pass got to)
-                let _g = self.adopting.lock().await;
-                if self.members().version == version {
-                    self.local.store.set_peer(id, incarnation, from);
+            let inv = self
+                .peer_control(p, &req)
+                .await
+                .and_then(|f| Inventory::decode(&f.body));
+            if first {
+                // RepairSkip MC_probe: only an exact match is evidence. A legacy
+                // answer or failed page still gets the original full-list ask.
+                first = false;
+                if inv
+                    .as_ref()
+                    .is_ok_and(|page| page.placement == Some(snapshot.probe_key))
+                {
+                    self.peer_lists.lock().insert(id, snapshot.key);
+                } else if let Some((version, nodes, rules)) = self.peer_placement(p).await
+                    && self
+                        .adopt_list(version, nodes, rules)
+                        .await
+                        .unwrap_or(false)
+                {
+                    // The newly learned placement may have rewound the cursor.
+                    continue;
                 }
             }
-            if from >= inv.end {
+            let inv = inv?;
+            self.inventory_frontiers
+                .fetch_add(inv.logs.len() as u64, Ordering::Relaxed);
+            self.confirm(id, &inv.logs);
+            fetched += self.fetch_missing(p, inv.logs).await?;
+            if self
+                .save_cursor(&snapshot, id, inv.incarnation, inv.next)
+                .await
+                && inv.next >= inv.end
+            {
                 return Ok(fetched);
             }
         }
@@ -2880,6 +2972,7 @@ impl<T: Tenancy> NodeOf<T> {
         for t in theirs {
             // (the Placement model in crates/models/src/mesh_b.rs, Confine: a peer's log holds streams this node does not)
             if !self.holds(&t.log.stream) {
+                self.dropped_frontiers.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             // from the first sequence we lack up to the peer's high (nothing, if we lack none)
@@ -3337,6 +3430,37 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
             let peer = format!("peer=\"{}\"", p.cfg.id);
             p.replicate
                 .render(out, "leader0_replicate_seconds", &peer, 1e9);
+        }
+        out.push_str("# TYPE leader0_repair_pass_seconds histogram\n");
+        self.repair_pass_time
+            .render(out, "leader0_repair_pass_seconds", "", 1e9);
+        out.push_str("# TYPE leader0_peer_requests_total counter\n");
+        for (kind, count) in [
+            ("Placement", &self.placement_requests),
+            ("Inventory", &self.inventory_requests),
+            ("FetchLog", &self.fetch_requests),
+        ] {
+            let _ = writeln!(
+                out,
+                r#"leader0_peer_requests_total{{kind="{kind}"}} {}"#,
+                count.load(Ordering::Relaxed)
+            );
+        }
+        for (name, count) in [
+            (
+                "leader0_inventory_frontiers_total",
+                &self.inventory_frontiers,
+            ),
+            (
+                "leader0_inventory_frontiers_dropped_total",
+                &self.dropped_frontiers,
+            ),
+        ] {
+            let _ = writeln!(
+                out,
+                "# TYPE {name} counter\n{name} {}",
+                count.load(Ordering::Relaxed)
+            );
         }
         // (a batch whose replicates are in flight is not below target yet)
         let under: usize = (self.under.lock().values())
