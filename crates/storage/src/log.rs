@@ -1996,9 +1996,10 @@ impl Log {
     /// when opening an empty directory.
     fn open_manifest(dir: &Path) -> Result<Manifest> {
         let mf_path = dir.join("MANIFEST");
-        // (an empty one is a creation a crash cut short, by a release that wrote it in place:
-        // a log never made, unless segments say otherwise)
-        if fs::metadata(&mf_path).is_ok_and(|m| m.len() > 0) {
+        // (an empty file is a creation a crash cut short, by a release that wrote it in place:
+        // a log never made, unless segments say otherwise; anything else at the name is read)
+        let empty = fs::metadata(&mf_path).is_ok_and(|m| m.is_file() && m.len() == 0);
+        if fs::metadata(&mf_path).is_ok() && !empty {
             let b = fs::read(&mf_path)?;
             // (either slot, under a checksum that holds: the other may be of this format, and
             // older than the newer one; one whose checksum does not hold is damage)

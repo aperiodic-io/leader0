@@ -4367,6 +4367,35 @@ mod props_manifest_create {
         assert_eq!(Log::open(cfg(d.path(), 1 << 20)).unwrap().next_lsn(), 1);
     }
 
+    /// Why: only an empty regular file is a creation cut short. Anything else at the name is
+    /// read as the manifest (a pipe an operator, or a test holding the open, put there: the
+    /// acceptance suite's SIGTERM during recovery), never taken for a log never made.
+    #[test]
+    fn a_manifest_that_is_not_a_regular_file_is_read_not_taken_for_an_empty_one() {
+        let d = tempfile::tempdir().unwrap();
+        {
+            let mut log = Log::open(cfg(d.path(), 1 << 20)).unwrap();
+            fill(&mut log, 0, 2, 1, 100);
+        }
+        let mf = d.path().join("MANIFEST");
+        let bytes = std::fs::read(&mf).unwrap();
+        std::fs::remove_file(&mf).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&mf)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let writer = {
+            let mf = mf.clone();
+            std::thread::spawn(move || std::fs::write(&mf, bytes).unwrap())
+        };
+        let log = Log::open(cfg(d.path(), 1 << 20)).unwrap();
+        writer.join().unwrap();
+        check_all(&log, 0, 2, 100);
+    }
+
     /// Why: an empty MANIFEST beside segments is a log that lost its manifest, not one never
     /// made: refused, its segments kept.
     #[test]
