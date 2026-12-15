@@ -123,6 +123,8 @@ mod props_admit {
             prop_assert_eq!(rt.block_on(op.sign_in(&token)), Some(want.clone()));
             prop_assert_eq!(rt.block_on(op.recheck(&token)), Some(want));
             prop_assert_eq!(rt.block_on(op.admit(&(), "acme/kafka/t/0", 1 << 20)), Ok(()));
+            // (and no seek is charged: the operator's token is held to no rate)
+            prop_assert_eq!(rt.block_on(op.seek(&(), 1 << 30)), Ok(()));
             op.used(&(), Use::Requests, 1);
             if other != token {
                 prop_assert_eq!(rt.block_on(op.sign_in(&other)), None);
