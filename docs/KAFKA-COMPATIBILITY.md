@@ -39,8 +39,11 @@ Use TLS anywhere but loopback: the password crosses the network as it is.
 
 Who may sign in is the edition's (`leader0_kafka::admit::Admission`). Core's (`Operator`) is the
 config's one token for its one prefix, reading and writing, with no quota, rate or ledger. An
-edition with tenants gives the listener its own: a token to a tenant's prefix and grant, an
-append admitted or refused by the tenant's quota and rate, and every signed-in connection's
+edition with tenants gives the listener its own: a token to a tenant's prefix and grant, every
+write admitted or refused by the tenant's quota and rate (a Produce's records, a topic's catalog
+record, a group's committed offsets and a producer id, each an append to its stream; refused, a
+quota is `POLICY_VIOLATION` and the rate `REQUEST_TIMED_OUT`), what a `ListOffsets` by timestamp
+reads charged against the rate (`Admission::seek`), and every signed-in connection's
 token checked again before each of its requests, so that a revoked key's connection is closed
 at its next request.
 
@@ -104,7 +107,8 @@ Every refusal is explicit: a setting a client relies on is never silently ignore
   streams, the catalog, the committed offsets and the producer ids must not be trimmed.
 - **Cold replay costs.** The catalog and the committed offsets are read back whole by a
   prefix's first request after a start, a partition's producer history by its first idempotent
-  write after a claim, and a timestamp seek scans the partition from 0 under its lock.
+  write after a claim, and a timestamp seek scans the partition from 0 under its lock (each
+  read charged against the tenant's rate, so a seek over the rate waits its turn holding it).
   Measured on small logs only (results/kafka.md).
 - **Multi-node load and fault validation.** The measurements are of one node on loopback; the
   fault scenarios (a node down, a coordinator restarted, the listener killed) run on three

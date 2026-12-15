@@ -75,6 +75,8 @@ struct Scoped {
     refuse: parking_lot::Mutex<Option<Refused>>,
     revoked: AtomicBool,
     used: AtomicU64,
+    /// The bytes timestamp lookups charged (`Admission::seek`).
+    seeked: AtomicU64,
 }
 
 impl Admission for Arc<Scoped> {
@@ -108,6 +110,11 @@ impl Admission for Arc<Scoped> {
 
     fn used(&self, _: &(), _: Use, n: u64) {
         self.used.fetch_add(n, Ordering::Relaxed);
+    }
+
+    async fn seek(&self, _: &(), bytes: u64) -> Result<(), Refused> {
+        self.seeked.fetch_add(bytes, Ordering::Relaxed);
+        self.refuse.lock().clone().map_or(Ok(()), Err)
     }
 }
 
@@ -1238,6 +1245,62 @@ async fn records_come_back_at_their_offsets_and_bad_ones_store_nothing() {
 /// listener's restart, and must get the offset it was stored at, never a second copy; a
 /// conflict or a gap is refused (OUT_OF_ORDER_SEQUENCE_NUMBER), as are an id this prefix never
 /// gave, an epoch other than 0, and transactions.
+/// Why: what a client writes or scans is held to its tenancy, not a Produce alone. A topic's
+/// catalog record and a group's committed offsets (whose metadata the client sizes) are
+/// admitted as appends to their streams, and a ListOffsets by timestamp, which reads the
+/// partition from its start, is charged against the rate (`Admission::seek`). Refused, each
+/// stores nothing and is answered as a Produce is: a quota `POLICY_VIOLATION`, the rate
+/// `REQUEST_TIMED_OUT`.
+#[tokio::test]
+async fn catalog_offsets_and_timestamp_scans_are_held_to_the_tenancy() {
+    let n = node().await;
+    let (_d, at, admit) = door(n.at, |_| {}).await;
+    let mut c = Plain::signed_in(at.kafka, "tenant").await;
+    assert_eq!(
+        create_code(&mut c, 0, &create(0, "t", 1, 1, false, false, false)).await,
+        0
+    );
+    let raw = encode_record_batch(0, &records(3, 0)).unwrap();
+    assert_eq!(produce_one(&mut c, "t", 0, &raw).await, (0, 0));
+    let at1 = records(3, 0)[1].timestamp_ms;
+    for (refuse, code) in [
+        (Refused::Quota("bytes".into()), POLICY_VIOLATION),
+        (Refused::Rate, REQUEST_TIMED_OUT),
+    ] {
+        *admit.refuse.lock() = Some(refuse);
+        let made = create_code(&mut c, 0, &create(0, "u", 1, 1, false, false, false)).await;
+        assert_eq!(made, code, "CreateTopics");
+        assert_eq!(
+            commit(&mut c, 2, &commit_body(2, "g", -1, "", "t", 0, 2)).await,
+            code
+        );
+        assert_eq!(
+            list(&mut c, 1, "t", 0, at1).await,
+            (code, -1, -1),
+            "ListOffsets"
+        );
+    }
+    *admit.refuse.lock() = None;
+    // nothing of them was stored: the topic is made now, and the group holds no offset
+    assert_eq!(
+        create_code(&mut c, 0, &create(0, "u", 1, 1, false, false, false)).await,
+        0
+    );
+    let (got, _) = offsets(&mut c, 1, "g", Some(("t", 0))).await;
+    assert_eq!(got[0].2, -1, "no offset committed");
+    // and admitted, each goes ahead; the scan charged what it read
+    assert_eq!(
+        commit(&mut c, 2, &commit_body(2, "g", -1, "", "t", 0, 2)).await,
+        0
+    );
+    let before = admit.seeked.load(Ordering::Relaxed);
+    assert_eq!(list(&mut c, 1, "t", 0, at1).await, (0, at1, 1));
+    assert!(
+        admit.seeked.load(Ordering::Relaxed) > before,
+        "the scan was charged"
+    );
+}
+
 #[tokio::test]
 async fn an_idempotent_producer_retries_without_duplicates_across_a_restart() {
     let n = node().await;
@@ -1835,7 +1898,11 @@ async fn a_damaged_catalog_or_offset_log_is_refused_loudly() {
     let grant = admit.sign_in("tenant").await.unwrap();
     let got = fetch_partition(&st, &admit, &grant, "t", &f, 1 << 20).await;
     assert_eq!((got.code, got.hwm), (CORRUPT_MESSAGE, 1));
-    assert!(st.offset_for_timestamp(&part, 0).await.is_err());
+    assert!(
+        st.offset_for_timestamp(&part, 0, &admit, &grant)
+            .await
+            .is_err()
+    );
 }
 
 /// Why: with its node gone the listener answers each request that needs the node with a

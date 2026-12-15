@@ -4651,7 +4651,9 @@ refusals of the table above, an idempotent retry across a new listener, a group 
 and an expired member, positions read back by a new listener, claims bounded, fenced and
 claimed again across a node's restart, a damaged catalog refused, every request with the node
 gone refused and never acknowledged, TLS alone with TLS set; its admission is a test's, so that
-an edition's refusals (read-only, write-only, a quota, a rate, a revoked token) are reached.
+an edition's refusals (read-only, write-only, a quota, a rate, a revoked token) are reached, on
+every write (a Produce, a topic made, offsets committed, a producer id) and on a timestamp
+seek's reads (`catalog_offsets_and_timestamp_scans_are_held_to_the_tenancy`).
 
 **Codecs.** `codec::props` (primitives round-trip in both encodings, unknown tagged fields
 skipped, headers round-trip, arbitrary bytes never panic) and `batch::props` (records

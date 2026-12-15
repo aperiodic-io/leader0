@@ -371,25 +371,32 @@ impl Tenant {
 
     /// The first record of `stream` at or after `target_ms`: its offset and timestamp. A scan
     /// from offset 0 under the partition's lock (docs/KAFKA-COMPATIBILITY.md).
-    pub(crate) async fn offset_for_timestamp(
+    /// Each read is charged against the tenant's rate (`Admission::seek`): Ok(Err) if refused.
+    pub(crate) async fn offset_for_timestamp<A: crate::admit::Admission>(
         &self,
         stream: &str,
         target_ms: i64,
-    ) -> Result<Option<(i64, i64)>> {
+        admit: &A,
+        grant: &crate::admit::Grant<A::Tenant>,
+    ) -> Result<Result<Option<(i64, i64)>, crate::admit::Refused>> {
         let o = self.owner_for(stream).await?;
         let mut o = o.lock().await;
         let (mut seq, end) = (0u64, o.len());
         while seq < end {
             let rows = self.read(stream, &mut o, seq, 1 << 20).await?;
             ensure!(!rows.is_empty(), "{stream} ended at {seq} of {end}");
+            let read = rows.iter().map(|(_, p)| p.len() as u64).sum();
+            if let Err(r) = admit.seek(&grant.tenant, read).await {
+                return Ok(Err(r));
+            }
             for (s, payload) in &rows {
                 let r = decode_envelope(payload)?;
                 if r.timestamp_ms >= target_ms {
-                    return Ok(Some((*s as i64, r.timestamp_ms)));
+                    return Ok(Ok(Some((*s as i64, r.timestamp_ms))));
                 }
             }
             seq = rows.last().map_or(end, |r| r.0 + 1);
         }
-        Ok(None)
+        Ok(Ok(None))
     }
 }
