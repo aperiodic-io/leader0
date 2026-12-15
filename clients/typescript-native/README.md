@@ -71,8 +71,8 @@ const client = Client.connect(["tls://10.0.0.1:7000"], token, { ca: readFileSync
   flight on it, each to its `rpcTimeoutMs` (1.5 s); any failure drops it, and the next request
   dials again. A tail and a follow have connections of their own: close each. A connection holds
   the process open only while something waits on it.
-- **Errors.** Every error is a `Leader0Error`, its `code` the C client's status. They name what
-  the other clients' errors name:
+- **Errors.** Every error is a `Leader0Error`, its `code` the C client's status, its class one of
+  the taxonomy every client shares ([`clients/ARCHITECTURE.md`](../ARCHITECTURE.md)):
 
   | TypeScript | Go | Rust | C |
   |---|---|---|---|
@@ -82,9 +82,10 @@ const client = Client.connect(["tls://10.0.0.1:7000"], token, { ca: readFileSync
   | `NotSentError` (no node could be dialled: nothing was sent) | `notSent` | `NotSent` | `L0_IO` |
   | `OldProtocolError` | `ErrOldProtocol` | the hello's protocol error | `L0_OLD_PROTOCOL` |
   | `ClosedError` | `ErrClosed` | | `L0_CLOSED` |
-  | `RefusedError` with `refusal` `{kind: "fenced" \| "deleted", epoch}` | `*Refused` | `Error::refused()` | `L0_REFUSED` + `l0_owner_refusal` |
-  | `OwnerAnswerError` (`reclaim`, `seq_mismatch`) | `*OwnerAnswer` | | `L0_REMOTE` + `l0_owner_refusal` |
-  | `TimeoutError`, `ConnectionError`, `ProtocolError`, `RemoteError`, `InvalidArgumentError`, `UnsupportedError` | | | `L0_TIMEOUT`, `L0_IO`, `L0_PROTOCOL`, `L0_REMOTE`, `L0_INVALID`, `L0_UNSUPPORTED` |
+  | `RefusedError.reason`: `conflict`, `rejected` (an append's ack), `fenced`, `deleted` (an owner, with `epoch`), `malformed` | `*Refused` for an owner's | `Error::refused()` for an owner's | `L0_REFUSED` + `l0_owner_refusal` |
+  | `ReclaimError` (the owner's node holds its claim no more: claim again) | `*OwnerAnswer{reclaim}` | `Error::reclaim()` | `L0_REMOTE` + `"reclaim"` |
+  | `OwnerAnswerError` (`seq_mismatch`, with `at`) | `*OwnerAnswer` | `OwnerAnswer` | `L0_REMOTE` + `l0_owner_refusal` |
+  | `TimeoutError`, `TransportError`, `ProtocolError`, `RemoteError`, `InvalidArgumentError`, `UnsupportedError` | | | `L0_TIMEOUT`, `L0_IO`, `L0_PROTOCOL`, `L0_REMOTE`, `L0_INVALID`, `L0_UNSUPPORTED` |
 
   A refusal after an attempt whose outcome was unknown is `OutcomeUnknownError`: that attempt
   may have stored the batch. A refused batch refuses every batch after it in its producer's
@@ -112,23 +113,33 @@ npm ci
 npm test                                   # every suite (the acceptance ones skip without a node)
 LEADER0_NODE=../../target/release/leader0-node npm run coverage   # with the coverage floors
 ./ci.sh                                    # what CI runs: types, build, coverage, fuzz, Bun, the package
+LEADER0_CLIENTS=$PWD/.. FC_RUNS=30 npx stryker run   # mutation testing of src (reports/mutation)
 ```
 
-- `fixtures.test.ts`: the shared golden corpus (`clients/fixtures`): every batch format reads as
-  its entry says, today's encoder writes Rust's, Go's and C's bytes, frames and control requests
+The floors (`npm run coverage`, over every suite): 90% of the lines and functions and 85% of the
+branches of `src/`.
+
+- `fixtures.test.ts`: the shared golden corpus (`clients/fixtures`) and `clients/conformance/damaged.json`
+  (every entry refused): every batch format reads as its entry says, today's encoder writes Rust's, Go's and C's bytes, frames and control requests
   byte for byte, answers, timed batches cut anywhere refused, every bit of a batch flipped
   refused, the six odd zstd blocks refused, xxh3 and dedup keys.
 - `props.test.ts` (fast-check; `FC_SEED` replays, `FC_RUNS` sets the runs): batches of every codec
   round-trip and refuse any flipped bit, cut or added byte; a read's batches against a reference
   of what a cursor takes; JSON with exact u64s; LZ4 and zstd blocks; the merge of nodes' newest
-  values and an append's settling (the Pipeline model's `unsure`) against references; cursors;
-  xxh3 at a length of each of its branches.
+  values against a reference; cursors; xxh3 at a length of each of its branches.
+- `model.test.ts`: an append's settling against the Pipeline model's `unsure`, and three state
+  machines (`fc.commands`), each checked against a reference after every step, over fake nodes
+  with injected faults: the mesh's retry and failover (nodes acking, refusing, silent, closing,
+  down), the producer's window (each batch a fate; a stall leaving one in flight, none sent
+  ahead of it), and the reader's cursor (the node read first behind, nodes silent or answering
+  garbage). Each was checked to catch a bug put in on purpose.
 - `fuzz.test.ts`: every decoder of a node's bytes over mutations of the corpus (`FUZZ_ITERS`,
   `FUZZ_SEED`): it reads, or refuses with a `ProtocolError`, never anything else.
 - `client.test.ts`: the client against fake nodes in the process: every ack status, an error
   frame, silence, a closed connection, an old protocol, a refused token; AppendMany's acks; the
   producer's window; quorum reads; tails and follows; deletes; owners.
-- `acceptance.test.ts`: real `leader0-node` processes (`$LEADER0_NODE`): append and read back
+- `acceptance.test.ts`: real `leader0-node` processes (`$LEADER0_NODE`), a test of each scenario of
+  `clients/conformance/scenarios.json` and one that none is missing: append and read back
   with a group's position resumed through another client, large events, a token refused,
   replicas' duplicates dropped and a retry deduplicated, an owned stream taken over and the old
   owner fenced, a node killed mid-append, a producer's window across its node's kill, outcome
