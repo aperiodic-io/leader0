@@ -1,7 +1,8 @@
 // The client's errors. Each has a `code` naming the C client's status for it (L0_REFUSED, ...),
-// and its class names what the Go and Rust SDKs' errors name:
+// and its class is the taxonomy's (clients/ARCHITECTURE.md), named as the other clients name it:
 //
-//   RefusedError         Go ErrRefused, Rust Error::append_refused(), C L0_REFUSED
+//   RefusedError         Go ErrRefused and *Refused, Rust Error::append_refused() and refused(), C L0_REFUSED
+//   ReclaimError         Go *OwnerAnswer{reclaim}, Rust Error::reclaim()
 //   OutcomeUnknownError  Go ErrOutcomeUnknown, Rust Error::outcome_unknown(), C L0_OUTCOME_UNKNOWN
 //   StillInFlightError   Go ErrStillInFlight (a producer's oldest batch, kept and sent again)
 //   NotSentError         Rust leader0_wire NotSent, Go's notSent: the request reached no node
@@ -38,10 +39,14 @@ export class InvalidArgumentError extends Leader0Error {
   }
 }
 
-/** A connection failed or closed before its answer: the request may have reached the node. */
-export class ConnectionError extends Leader0Error {
-  constructor(message: string, options?: { cause?: unknown }) {
-    super("L0_IO", message, options);
+/**
+ * Transport: the request's connection failed or closed before its answer, or its answer did not
+ * come in time (Timeout); it may have reached the node, and been applied. NotSent, a kind of it,
+ * reached no node.
+ */
+export class TransportError extends Leader0Error {
+  constructor(message: string, options?: { cause?: unknown }, code: Code = "L0_IO") {
+    super(code, message, options);
   }
 }
 
@@ -50,12 +55,12 @@ export class ConnectionError extends Leader0Error {
  * not answered or refused). Nothing was sent, so nothing was applied: a request that must go to
  * one node only (a delete, an owner's request) goes to the next.
  */
-export class NotSentError extends ConnectionError {}
+export class NotSentError extends TransportError {}
 
-/** No answer in time (`rpcTimeoutMs`): the request may have been applied. */
-export class TimeoutError extends Leader0Error {
+/** No answer in time (`rpcTimeoutMs`): the request may have been applied. A kind of Transport. */
+export class TimeoutError extends TransportError {
   constructor(message: string) {
-    super("L0_TIMEOUT", message);
+    super(message, undefined, "L0_TIMEOUT");
   }
 }
 
@@ -88,6 +93,12 @@ export class OwnerAnswerError extends RemoteError {
   }
 }
 
+/**
+ * Reclaim: the node that ran an owner's claim holds it no more (it restarted). Nothing is
+ * stored: claim again (Client.own), which fences the old claim.
+ */
+export class ReclaimError extends OwnerAnswerError {}
+
 /** A node of a peer protocol older than this client takes: a deployment to fix. */
 export class OldProtocolError extends Leader0Error {
   constructor(message: string) {
@@ -95,21 +106,21 @@ export class OldProtocolError extends Leader0Error {
   }
 }
 
-/** The nodes' refusal of an owner (Go's Refused): an owner of `epoch` took over, or a delete. */
-export interface Refusal {
-  kind: "fenced" | "deleted" | "malformed";
-  epoch: bigint;
-}
-
 /**
- * An append refused (a conflict of its identity, or rejected): none of it is stored. For an
- * owner, `refusal` says why: fenced by a newer owner, or the stream deleted.
+ * Why something was refused (clients/ARCHITECTURE.md, Refused): an append's ack `conflict`
+ * (another batch holds its identity) or `rejected`; an owner `fenced` by a newer one or the stream
+ * `deleted` below `epoch`; `malformed`, not a log of the owner's.
  */
+export type RefusedReason = "conflict" | "rejected" | "fenced" | "deleted" | "malformed";
+
+/** Refused: none of it is stored. `reason` says why; `epoch` names the owner or the delete that fenced it. */
 export class RefusedError extends Leader0Error {
-  readonly refusal: Refusal | undefined;
-  constructor(message: string, refusal?: Refusal) {
+  readonly reason: RefusedReason;
+  readonly epoch: bigint | undefined;
+  constructor(message: string, reason: RefusedReason, epoch?: bigint) {
     super("L0_REFUSED", message);
-    this.refusal = refusal;
+    this.reason = reason;
+    this.epoch = epoch;
   }
 }
 

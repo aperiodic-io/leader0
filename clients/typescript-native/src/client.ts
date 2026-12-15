@@ -7,7 +7,7 @@ import { Conn, parseAddr, type Addr, type DialOptions, type Frame } from "./conn
 import { Cursor } from "./cursor.ts";
 import {
   ClosedError,
-  ConnectionError,
+  TransportError,
   InvalidArgumentError,
   type Leader0Error,
   NotSentError,
@@ -16,7 +16,6 @@ import {
   ProtocolError,
   RefusedError,
   RemoteError,
-  TimeoutError,
   notSent,
 } from "./errors.ts";
 import { Follow, Tail } from "./feeds.ts";
@@ -112,7 +111,7 @@ export function settle(t: Tries, f: Frame | undefined, err: unknown): Settled {
     // Conflict, Rejected: none of it stored, unless an attempt before may have stored it
     return t.unknown
       ? new OutcomeUnknownError(`leader0: append outcome unknown after ${t.attempt} attempts: ${t.last?.message}, then refused (status ${st})`)
-      : new RefusedError(`leader0: append refused (status ${st})`);
+      : new RefusedError(`leader0: append refused (status ${st})`, st === 2 ? "conflict" : "rejected");
   }
   // Unknown: fewer copies than asked; retry
   t.unknown = true;
@@ -283,7 +282,7 @@ export class Client {
   /** A control request to the first node that answers, from `start` round-robin (`Client.control`). */
   async control(start: number, body: Uint8Array): Promise<{ node: number; doc: JsonObject }> {
     const n = this.#addrs.length;
-    let last: unknown = new ConnectionError("leader0: no node answered");
+    let last: unknown = new TransportError("leader0: no node answered");
     for (let k = 0; k < n; k++) {
       const i = (start + k) % n;
       try {
@@ -520,7 +519,7 @@ export class Client {
       }
     }
     if (answered === 0) {
-      throw new ConnectionError(`leader0: no node answered for the position of ${group} on ${stream}: ${(last as Error)?.message}`, { cause: last });
+      throw new TransportError(`leader0: no node answered for the position of ${group} on ${stream}: ${(last as Error)?.message}`, { cause: last });
     }
     return { cursor: found ? best : null, generation: gen };
   }
@@ -587,7 +586,7 @@ export class Client {
       }
     }
     if (answers.length < need) {
-      throw new ConnectionError(`leader0: ${answers.length} of the ${need} nodes needed answered for latest of ${stream}: ${(last as Error)?.message}`, { cause: last });
+      throw new TransportError(`leader0: ${answers.length} of the ${need} nodes needed answered for latest of ${stream}: ${(last as Error)?.message}`, { cause: last });
     }
     return mergeLatest(answers);
   }
@@ -676,7 +675,7 @@ export class Client {
         return await Owner.takeover(this, stream, epochNow());
       } catch (e) {
         last = e;
-        if (!(e instanceof ConnectionError || e instanceof TimeoutError)) break;
+        if (!(e instanceof TransportError)) break; // (NotSent and Timeout too: claimed again, newer)
       }
     }
     throw last;

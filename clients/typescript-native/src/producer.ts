@@ -8,7 +8,7 @@ import type { Client, Settled, Tries } from "./client.ts";
 import { appendBody, newTries, settle } from "./client.ts";
 import { epochNow } from "./clock.ts";
 import type { Frame } from "./conn.ts";
-import { InvalidArgumentError, type Leader0Error, RefusedError, StillInFlightError } from "./errors.ts";
+import { InvalidArgumentError, type Leader0Error, RefusedError, type RefusedReason, StillInFlightError } from "./errors.ts";
 import { Codec, type EventIn, K, MAX_EVENTS, encodeBatch } from "./wire.ts";
 import { hasZstd } from "./zstd.ts";
 import { MAX_KEY, dedupKey, xxh3_64 } from "./xxh3.ts";
@@ -53,7 +53,8 @@ export class Producer {
   #bytes = 0;
   readonly #fl: Flight[] = [];
   #flBytes = 0;
-  #refused = false;
+  /** the reason a batch of this epoch was refused, once one was */
+  #refused: RefusedReason | undefined;
   #asked = false;
   #home = 0;
   #copies = 0;
@@ -123,7 +124,7 @@ export class Producer {
    */
   sync(): Promise<void> {
     return this.#serial(async () => {
-      if (this.#refused && this.#fl.length === 0) throw new RefusedError(REFUSED);
+      if (this.#refused && this.#fl.length === 0) throw new RefusedError(REFUSED, this.#refused);
       while (this.#fl.length) await this.#settleOldest();
     });
   }
@@ -135,7 +136,7 @@ export class Producer {
   }
 
   async #flush(): Promise<void> {
-    if (this.#refused) throw new RefusedError(REFUSED);
+    if (this.#refused) throw new RefusedError(REFUSED, this.#refused);
     if (this.#events.length === 0) return;
     const b = encodeBatch(this.stream, this.writer, this.epoch, this.#next, this.#events as EventIn[], this.codec);
     await this.#homeOf();
@@ -218,7 +219,7 @@ export class Producer {
     // not, none is read (Go's gate)
     this.#fl.length = 0;
     this.#flBytes = 0;
-    this.#refused = true;
+    this.#refused = out instanceof RefusedError ? out.reason : "rejected";
     throw out as Leader0Error;
   }
 }

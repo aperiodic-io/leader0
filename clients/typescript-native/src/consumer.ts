@@ -5,7 +5,7 @@
 import type { Client, Readers } from "./client.ts";
 import { needOf } from "./client.ts";
 import { Cursor } from "./cursor.ts";
-import { ClosedError, ConnectionError, InvalidArgumentError, ProtocolError } from "./errors.ts";
+import { ClosedError, InvalidArgumentError, Leader0Error, ProtocolError, TransportError } from "./errors.ts";
 import { asU64 } from "./json.ts";
 import { type Event, K, MAX_CURSOR_LOGS, MAX_NAME, ctlCursorAt, ctlReadCursor, cursorFromJson, takeBatches } from "./wire.ts";
 
@@ -134,11 +134,11 @@ export class Consumer {
     this.#nodes = undefined; // (a node that did not answer may be one the stream has left: asked for again)
     if (answered >= need) return { events: [], batches: 0 };
     const why = `leader0: a read of ${this.stream} needs ${need} nodes, ${answered} answered: ${(last as Error)?.message}`;
-    if (last instanceof Error && !(last instanceof ConnectionError)) {
-      (last as Error).message = why;
+    if (last instanceof Leader0Error) {
+      last.message = why;
       throw last;
     }
-    throw new ConnectionError(why, { cause: last });
+    throw new TransportError(why, { cause: last });
   }
 
   /** Stores the cursor as the group's position (after what was read is made durable). */

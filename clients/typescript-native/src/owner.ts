@@ -10,6 +10,7 @@ import {
   InvalidArgumentError,
   OutcomeUnknownError,
   OwnerAnswerError,
+  ReclaimError,
   ProtocolError,
   RefusedError,
   notSent,
@@ -54,9 +55,10 @@ async function ownerCall(c: Client, node: number, head: string, tail?: Uint8Arra
       const code = typeof d.code === "string" ? d.code : "";
       const at = asU64(d.at) ?? 0n;
       const why = `leader0: ${code}: ${typeof d.why === "string" ? d.why : ""}`;
-      if (code === "fenced" || code === "deleted" || code === "malformed") throw new RefusedError(why, { kind: code, epoch: at });
+      if (code === "fenced" || code === "deleted" || code === "malformed") throw new RefusedError(why, code, code === "malformed" ? undefined : at);
       if (code === "unknown") throw new OutcomeUnknownError(why);
-      throw new OwnerAnswerError(code, at, typeof d.why === "string" ? d.why : "");
+      const text = typeof d.why === "string" ? d.why : "";
+      throw code === "reclaim" ? new ReclaimError(code, at, text) : new OwnerAnswerError(code, at, text);
     }
     return { node: i, head: d, tail: t };
   }

@@ -6,7 +6,7 @@ import * as net from "node:net";
 import * as tls from "node:tls";
 
 import { concat } from "./bytes.ts";
-import { ConnectionError, InvalidArgumentError, OldProtocolError, RemoteError, TimeoutError } from "./errors.ts";
+import { TransportError, InvalidArgumentError, OldProtocolError, RemoteError, TimeoutError } from "./errors.ts";
 import { K, OLDEST_PEER_PROTOCOL, PEER_PROTOCOL, ctlHello, frameHeader } from "./wire.ts";
 
 export interface Frame {
@@ -75,7 +75,7 @@ function openSocket(addr: Addr, o: DialOptions): Promise<net.Socket> {
         sock = net.connect({ host: addr.host, port: addr.port });
       }
     } catch (e) {
-      reject(new ConnectionError(`leader0: ${what}: ${(e as Error).message}`, { cause: e }));
+      reject(new TransportError(`leader0: ${what}: ${(e as Error).message}`, { cause: e }));
       return;
     }
     const timer = setTimeout(() => {
@@ -85,7 +85,7 @@ function openSocket(addr: Addr, o: DialOptions): Promise<net.Socket> {
     const fail = (e: Error): void => {
       clearTimeout(timer);
       sock.destroy();
-      reject(new ConnectionError(`leader0: ${what}: ${e.message}`, { cause: e }));
+      reject(new TransportError(`leader0: ${what}: ${e.message}`, { cause: e }));
     };
     sock.once("error", fail);
     sock.once(addr.tls ? "secureConnect" : "connect", () => {
@@ -130,7 +130,7 @@ export class Conn {
     } catch (e) {
       c.close(e as Error);
       if (e instanceof TimeoutError) throw new TimeoutError(`leader0: hello to ${addr.text}: no answer in time`);
-      throw new ConnectionError(
+      throw new TransportError(
         `leader0: hello to ${addr.text}: connection closed (a token the node does not take closes the connection)`,
         { cause: e },
       );
@@ -210,8 +210,8 @@ export class Conn {
     for (const f of feeds) f.end(e);
   }
 
-  #closedError(): ConnectionError {
-    return new ConnectionError(`leader0: ${this.addr}: connection closed: ${this.#err?.message}`, { cause: this.#err });
+  #closedError(): TransportError {
+    return new TransportError(`leader0: ${this.addr}: connection closed: ${this.#err?.message}`, { cause: this.#err });
   }
 
   #ref(): void {

@@ -14,6 +14,7 @@ import {
   OutcomeUnknownError,
   OwnerAnswerError,
   ProtocolError,
+  ReclaimError,
   RefusedError,
   RemoteError,
   Start,
@@ -148,7 +149,7 @@ describe("append", () => {
 
   test("a conflict is refused, and not sent again", async () => {
     const ns = await cluster(2, () => ({ kind: K.Ack, body: ack(2) }));
-    await assert.rejects(client(ns).append("s", "w", 1n, 0n, [ev("x")]), RefusedError);
+    await assert.rejects(client(ns).append("s", "w", 1n, 0n, [ev("x")]), (e: unknown) => e instanceof RefusedError && e.reason === "conflict" && e.code === "L0_REFUSED");
     assert.equal(ns[0].of(K.Append).length + ns[1].of(K.Append).length, 1);
   });
 
@@ -247,7 +248,7 @@ describe("appendMany", () => {
         const r = res[streams.indexOf(s)];
         if (ss.length === 1 || k === 0 || k > 2) assert.equal(r, null, `${s}`);
         else if (k === 1) assert.equal(r, null, `${s}: retried and acked`);
-        else assert.ok(r instanceof RefusedError, `${s}: ${String(r)}`);
+        else assert.ok(r instanceof RefusedError && r.reason === "conflict", `${s}: ${String(r)}`);
       });
       if (ss.length > 1) assert.equal(ns[node].of(K.AppendMany).length, 1);
     }
@@ -358,11 +359,11 @@ describe("producer", () => {
       p.send(1n, "", `e${i}`);
       await p.flush();
     }
-    await assert.rejects(p.sync(), RefusedError);
+    await assert.rejects(p.sync(), (e: unknown) => e instanceof RefusedError && e.reason === "conflict");
     assert.equal(p.inFlight, 0);
     p.send(1n, "", "more");
-    await assert.rejects(p.flush(), RefusedError);
-    await assert.rejects(p.sync(), RefusedError);
+    await assert.rejects(p.flush(), (e: unknown) => e instanceof RefusedError && e.reason === "conflict");
+    await assert.rejects(p.sync(), (e: unknown) => e instanceof RefusedError && e.reason === "conflict");
   });
 
   test("the oldest unsettled at its deadline: still in flight, kept, and sent again by the next sync", async () => {
@@ -597,7 +598,7 @@ describe("tail and follow", () => {
   });
 
   test("a tail refused by every node fails, saying so; one ended by an error frame says why", async () => {
-    const ns = await cluster(1, (r) => ({ kind: K.Error, body: "not here" }));
+    const ns = await cluster(1, () => ({ kind: K.Error, body: "not here" }));
     await assert.rejects(client(ns).tail("s"), /not here/);
     const [m] = await cluster(1, (r) => {
       reply(r.sock, K.Push, r.id, new Uint8Array());
@@ -726,8 +727,8 @@ describe("owner", () => {
     });
     const o = await client(ns).takeover("s", 7n);
     assert.deepEqual([o.epoch, o.len, o.checkpointSeq], [7n, 5n, 2n]);
-    await assert.rejects(o.append([ev("x")]), (e: unknown) => e instanceof RefusedError && e.refusal?.kind === "fenced" && e.refusal.epoch === 99n);
-    await assert.rejects(o.read(0n, 1), (e: unknown) => e instanceof OwnerAnswerError && e.answer === "reclaim");
+    await assert.rejects(o.append([ev("x")]), (e: unknown) => e instanceof RefusedError && e.reason === "fenced" && e.epoch === 99n);
+    await assert.rejects(o.read(0n, 1), (e: unknown) => e instanceof ReclaimError && e instanceof OwnerAnswerError && e.answer === "reclaim");
     await assert.rejects(o.append([ev("x")]), RefusedError); // (refused: not poisoned)
   });
 
@@ -761,5 +762,18 @@ describe("owner", () => {
     await assert.rejects(client([n]).takeover("s", 1n), ProtocolError);
     const [m] = await cluster(1, () => owner({ is: "stored", seq: 1 }));
     await assert.rejects(client([m]).takeover("s", 1n), ProtocolError);
+  });
+});
+
+describe("the error taxonomy (clients/ARCHITECTURE.md)", () => {
+  test("NotSent and Timeout are kinds of Transport; Reclaim of OwnerAnswer; each with its C code", async () => {
+    const { TransportError, NotSentError: NS, TimeoutError: TO, ReclaimError: RC, OwnerAnswerError: OA, RefusedError: RF, Leader0Error } = await import("../src/index.ts");
+    const ns = new NS("x");
+    const to = new TO("x");
+    assert.ok(ns instanceof TransportError && to instanceof TransportError && ns instanceof Leader0Error);
+    assert.deepEqual([ns.code, to.code, new TransportError("x").code], ["L0_IO", "L0_TIMEOUT", "L0_IO"]);
+    assert.ok(new RC("reclaim", 0n, "") instanceof OA);
+    assert.deepEqual([new RF("x", "conflict").reason, new RF("x", "fenced", 3n).epoch], ["conflict", 3n]);
+    assert.equal(ns.name, "NotSentError");
   });
 });
