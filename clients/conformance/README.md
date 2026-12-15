@@ -17,7 +17,7 @@ reused: one changed in substance takes a new id.
 | Client | Corpus | `damaged.json` | `scenarios.json` |
 |---|---|---|---|
 | TypeScript | `tests/fixtures.test.ts` | `tests/fixtures.test.ts` | `tests/acceptance.test.ts` (each id, and a test that none is missing) |
-| Python | | | |
+| Python | `tests/test_wire.py` | `tests/test_conformance.py` | `tests/test_acceptance.py` (each id, and a test that none is missing) |
 | C | `tests/test_wire.c` | not yet (G11) | not yet (G11) |
 | Go | `wire_test.go` | not yet (G11) | not yet (G11) |
 | Rust | `crates/wire/tests/fixtures.rs` | not yet (G11) | not yet (G11) |
