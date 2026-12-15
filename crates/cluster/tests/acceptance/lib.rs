@@ -2154,6 +2154,9 @@ fn missing(ws: &WriterState, got: &[Batch], seqs: &[u64]) -> String {
 /// copy completes in the background); repair brings that one.
 #[then(regex = r"^node (\d+) serves every acknowledged batch it confirmed durable$")]
 pub async fn confirmed_readable(w: &mut Mesh, i: usize) {
+    // (a writer of one batch may have been acknowledged without node i: the check is that node
+    // i confirmed some batch at all, so it is not empty)
+    let mut confirmed = 0;
     for ws in &w.writers {
         assert_eq!(
             ws.held.len() as u64,
@@ -2164,11 +2167,10 @@ pub async fn confirmed_readable(w: &mut Mesh, i: usize) {
         let seqs: Vec<u64> = (0..ws.acked)
             .filter(|&s| ws.held[s as usize] & (1 << i) != 0)
             .collect();
-        assert!(
-            !seqs.is_empty() || ws.acked == 0,
-            "node {i} confirmed none of {}",
-            ws.name
-        );
+        confirmed += seqs.len();
+        if seqs.is_empty() {
+            continue;
+        }
         let got = w.fetch(i, ws, &seqs).await;
         assert_eq!(
             got.len(),
@@ -2186,6 +2188,7 @@ pub async fn confirmed_readable(w: &mut Mesh, i: usize) {
             );
         }
     }
+    assert!(confirmed > 0, "node {i} confirmed no acknowledged batch");
 }
 
 #[then(regex = r"^every acknowledged batch is held by (?:at least (\d+)|all (\d+)) nodes$")]
