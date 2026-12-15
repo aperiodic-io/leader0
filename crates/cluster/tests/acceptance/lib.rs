@@ -1421,6 +1421,21 @@ pub async fn torn_write(w: &mut Mesh, i: usize) {
     patch(&seg, end, &buf[..buf.len() / 2]);
 }
 
+#[then(
+    regex = r"^node (\d+)'s metrics count the bytes its recovery cut from the end of its log, and no record that still read$"
+)]
+pub async fn truncation_counted(w: &mut Mesh, i: usize) {
+    assert!(
+        metric(w, i, "leader0_recovery_truncated_bytes").await > 0,
+        "node {i}"
+    );
+    assert_eq!(
+        metric(w, i, "leader0_recovery_truncated_records").await,
+        0,
+        "node {i}"
+    );
+}
+
 #[when(regex = r"^an early record of node (\d+)'s active segment is damaged$")]
 pub async fn damage(w: &mut Mesh, i: usize) {
     let seg = w.active_segment(i);
@@ -8669,6 +8684,12 @@ pub async fn all_lose_power(w: &mut Mesh) {
     for i in 0..w.n {
         w.wait_ready(i).await;
     }
+}
+
+#[when(regex = r"^node (\d+) loses power$")]
+pub async fn loses_power(w: &mut Mesh, i: usize) {
+    w.kill(i);
+    w.cut(i);
 }
 
 #[then(regex = r"^unsynced writes were lost$")]

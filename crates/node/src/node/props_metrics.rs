@@ -611,3 +611,65 @@ async fn a_subscription_is_counted_by_how_it_went() {
     c.abort();
     d2.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_that_truncates_its_log_counts_what_it_cut() {
+    // Why: recovery cuts a torn final write (or, with write caching, a lost unsynced tail)
+    // from the end of the log, and said nothing of it: an operator could not tell a start
+    // that dropped records from one that dropped none. The metrics count what it cut.
+    use leader0_storage::record;
+    use std::os::unix::fs::FileExt;
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    write(&node, "s/1", 3).await;
+    let m = node.metrics();
+    assert_eq!(
+        value(&m, "leader0_recovery_truncated_bytes"),
+        Some(0.0),
+        "{m}"
+    );
+    drop(node);
+    tokio::time::sleep(Duration::from_millis(300)).await; // the WAL thread releases its lock
+    // a group that was being written when the node died: a header and part of its body
+    let mut segs: Vec<_> = std::fs::read_dir(d.path().join("log"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            let n = p.file_name().unwrap().to_string_lossy().to_string();
+            n.starts_with("seg-") && n.ends_with(".log")
+        })
+        .collect();
+    segs.sort_by_key(|p| {
+        let n = p.file_name().unwrap().to_string_lossy().to_string();
+        n[4..n.len() - 4].parse::<u64>().unwrap()
+    });
+    let seg = segs.pop().unwrap();
+    let data = std::fs::read(&seg).unwrap();
+    let generation = u64::from_le_bytes(data[16..24].try_into().unwrap());
+    let mut end = 4096;
+    while let record::Decoded::Record { next, .. } = record::decode(&data, end, generation) {
+        end = next;
+    }
+    let mut torn = vec![];
+    let meta = record::Meta::default();
+    record::encode(
+        &mut torn,
+        generation,
+        end as u64,
+        u64::MAX / 2,
+        &meta,
+        &[7u8; 3000],
+    );
+    let f = std::fs::OpenOptions::new().write(true).open(&seg).unwrap();
+    f.write_all_at(&torn[..torn.len() / 2], end as u64).unwrap();
+    f.sync_all().unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    let m = node.metrics();
+    assert_eq!(
+        value(&m, "leader0_recovery_truncated_records"),
+        Some(0.0),
+        "{m}"
+    );
+    let cut = value(&m, "leader0_recovery_truncated_bytes").unwrap();
+    assert!(cut >= record::HEADER as f64, "{m}");
+}

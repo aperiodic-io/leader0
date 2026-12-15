@@ -51,10 +51,14 @@ pub const SEG_HEADER: u64 = 4096;
 const SEG_MAGIC: u32 = u32::from_le_bytes(*b"PCSG");
 const IDX_MAGIC: u32 = u32::from_le_bytes(*b"PCIX");
 const MF_MAGIC: u32 = u32::from_le_bytes(*b"PCMF");
-/// The manifest's version: 2 lists segments with gaps between them, where a segment was
-/// dropped from the middle of the log (an earlier change). 1, every release's before it, is read; a
-/// release that reads only 1 refuses 2 as a newer format.
-const MF_VERSION: u32 = 2;
+/// The manifest's version: 3 says the active segment is written with write caching
+/// (`Manifest::caching`), which recovery decides a lost tail by, and is written only then: a log
+/// written with an fsync per group writes 2, byte for byte the release before's, so it rolls
+/// back. 2 lists segments with gaps between them, where a segment was dropped from the middle of
+/// the log (an earlier change). 1 and 2 are read as a log written without caching (the
+/// fail-closed reading: damage before a later group is refused, never dropped as a lost tail);
+/// a release that reads only 1 or 2 refuses 3 as a newer format.
+const MF_VERSION: u32 = 3;
 /// The oldest manifest format this build reads.
 const OLDEST_MF_VERSION: u32 = 1;
 /// A segment's format, the format of the records it holds (`record::FORMAT`): 3 holds records
@@ -179,6 +183,13 @@ pub struct Stats {
     pub index_rebuilds: u64,
     pub bytes: u64,
     pub recovery_scanned_bytes: u64,
+    /// What the open cut from the end of the log: a torn final write, or with write caching a
+    /// lost unsynced tail. The records that still read and were dropped with it (none of them
+    /// acknowledged on this node's fsync), and the bytes it zeroed past the new end (through
+    /// the header of the last record written there: a torn record's body past it is not
+    /// counted, and reads as nothing once its header is gone).
+    pub recovery_truncated_records: u64,
+    pub recovery_truncated_bytes: u64,
     pub spare_hits: u64,
     pub roll_stalls: u64,
     pub recycled: u64,
@@ -1121,6 +1132,21 @@ struct Manifest {
     next_segment_id: u64,
     first_lsn: Lsn,
     segs: Vec<MfSeg>,
+    /// How the active segment is written (version 3): with write caching, or (`None`) an fsync
+    /// per group. Written durably before the first append of a run (`Log::open`, `Log::roll`).
+    caching: Option<Caching>,
+}
+
+/// Segment `segment` is written with write caching from offset `from` on: what is before it was
+/// synced (by the open that began the run, or it is the segment's header), and at most `bound`
+/// bytes (`Log::unsynced_bound` of the run's config) can be unsynced at a crash. Recovery takes
+/// damage followed only by records within the bound for a lost tail only past `from`, whatever
+/// the config it starts with (SegmentLog's `persist_mode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Caching {
+    segment: u64,
+    from: u64,
+    bound: u64,
 }
 
 impl Manifest {
@@ -1170,6 +1196,11 @@ impl Manifest {
                 body.extend_from_slice(&v.to_le_bytes());
             }
         }
+        if let Some(c) = self.caching {
+            for v in [c.segment, c.from, c.bound] {
+                body.extend_from_slice(&v.to_le_bytes());
+            }
+        }
         if body.len() + 24 > MF_SLOT {
             return Err(Error::Invalid(format!(
                 "manifest exceeds {MF_SLOT} bytes ({} segments)",
@@ -1178,7 +1209,12 @@ impl Manifest {
         }
         let mut out = Vec::with_capacity(MF_SLOT);
         out.extend_from_slice(&MF_MAGIC.to_le_bytes());
-        out.extend_from_slice(&MF_VERSION.to_le_bytes());
+        let version = if self.caching.is_some() {
+            MF_VERSION
+        } else {
+            2
+        };
+        out.extend_from_slice(&version.to_le_bytes());
         out.extend_from_slice(&self.seq.to_le_bytes());
         out.extend_from_slice(&(body.len() as u32).to_le_bytes());
         let mut h = crc32c::crc32c(&out[..20]);
@@ -1205,6 +1241,7 @@ impl Manifest {
             next_segment_id: u64_at(body, 8),
             first_lsn: u64_at(body, 16),
             segs: vec![],
+            caching: None,
         };
         let n = u32_at(body, 24) as usize;
         let mut o = 28;
@@ -1223,6 +1260,15 @@ impl Manifest {
             });
             o += 49;
         }
+        // (before 3: written without caching, as far as recovery assumes)
+        if u32_at(h, 4) >= 3 {
+            let c = body.get(o..o + 24)?;
+            m.caching = Some(Caching {
+                segment: u64_at(c, 0),
+                from: u64_at(c, 8),
+                bound: u64_at(c, 16),
+            });
+        }
         Some(m)
     }
 }
@@ -1237,6 +1283,31 @@ fn u64_at(b: &[u8], o: usize) -> u64 {
 /// Whether two segments the manifest lists have a gap between them.
 fn has_holes(m: &Manifest) -> bool {
     m.segs.windows(2).any(|w| w[0].end_lsn < w[1].base_lsn)
+}
+
+/// Makes what the page cache holds of `file` durable, then drops the file's clean pages, so
+/// what is read of it next is what is on disk (fsyncgate). A failed fsync is fatal and the
+/// process exits, but on ext4 and XFS the pages it did not write stay in the cache with their
+/// new bytes, marked clean (Rebello et al., ATC'20, §4): the next process, in the same boot,
+/// would read them as if on disk, and its own fsync writes nothing of them and succeeds.
+/// `POSIX_FADV_DONTNEED` drops clean pages only, which the sync made of every dirty one. It is
+/// advice: a page another process maps or locks stays (nothing maps these files).
+/// (SegmentLog's `drop_cache_on_open`.)
+fn read_from_disk(file: &File) -> std::io::Result<()> {
+    file.sync_data()?;
+    // (the simulated disk has no page cache)
+    #[cfg(not(feature = "sim"))]
+    rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed)?;
+    Ok(())
+}
+
+/// `read_from_disk` of the file at `path`, before another opens it (the node's
+/// `streams.redb`, whose fsyncs a failure fences the node on as its log's).
+pub fn drop_cached(path: &Path) -> std::io::Result<()> {
+    let file = std::fs::File::open(path)?;
+    file.sync_data()?;
+    rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed)?;
+    Ok(())
 }
 
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
@@ -1890,6 +1961,9 @@ struct Scan {
     /// Bytes past `end` that may hold stale same-generation data (zero them before reuse).
     dirty_end: u64,
     scanned: u64,
+    /// Records of this generation in `[end, dirty_end)` that still read: dropped with the
+    /// truncation (`Stats::recovery_truncated_records`).
+    truncated: u64,
 }
 
 /// The name of the file a log locks in its directory: one log a directory, in one process or
@@ -1924,8 +1998,19 @@ impl Log {
     /// when opening an empty directory.
     fn open_manifest(dir: &Path) -> Result<Manifest> {
         let mf_path = dir.join("MANIFEST");
-        if fs::metadata(&mf_path).is_ok() {
-            let b = fs::read(&mf_path)?;
+        // (read from disk, not from a page a failed fsync of it left: `read_from_disk`)
+        let meta = fs::metadata(&mf_path);
+        let file = meta.as_ref().is_ok_and(|m| m.is_file());
+        if file {
+            read_from_disk(&File::open(&mf_path)?)?;
+        }
+        let b = if file { fs::read(&mf_path)? } else { vec![] };
+        // (an empty file, or one of zeros, is a creation a crash cut short, by a release that
+        // wrote it in place: a log never made, unless segments say otherwise; anything else at
+        // the name is read)
+        let never_made = file && b.iter().all(|&x| x == 0);
+        if meta.is_ok() && !never_made {
+            let b = if file { b } else { fs::read(&mf_path)? };
             // (either slot, under a checksum that holds: the other may be of this format, and
             // older than the newer one; one whose checksum does not hold is damage)
             let slots = [b.get(..MF_SLOT), b.get(MF_SLOT..2 * MF_SLOT)];
@@ -1964,7 +2049,7 @@ impl Log {
                 .any(|e| e.file_name().to_string_lossy().starts_with("seg-"));
             if has_segments {
                 return Err(Error::Corrupt(
-                    "segments exist but MANIFEST is missing".into(),
+                    "segments exist but MANIFEST is missing or holds nothing".into(),
                 ));
             }
             let m = Manifest {
@@ -1973,12 +2058,16 @@ impl Log {
                 next_segment_id: 1,
                 first_lsn: 0,
                 segs: vec![],
+                caching: None,
             };
+            // (under a temporary name, synced, then renamed into place and the directory synced:
+            // a crash leaves no MANIFEST or a whole one, never an empty one no open reads)
+            let tmp = dir.join("MANIFEST.tmp");
             let mut f = OpenOptions::new()
                 .create(true)
                 .truncate(true)
                 .write(true)
-                .open(&mf_path)?;
+                .open(&tmp)?;
             let mut m1 = m.clone();
             m1.seq = 1;
             f.write_all(&m1.encode()?)?;
@@ -1986,6 +2075,8 @@ impl Log {
             m2.seq = 2;
             f.write_all(&m2.encode()?)?;
             f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, &mf_path)?;
             sync_dir(dir)?;
             Ok(m2)
         }
@@ -2154,7 +2245,15 @@ impl Log {
             sealer: None,
         };
 
-        let unsynced = (log.cfg.flush_delay_ms > 0).then(|| Log::unsynced_bound(&log.cfg));
+        // (by how the active segment was written, not by this config: SegmentLog's
+        // `persist_mode`; a successor the manifest missed was rolled to in the same run)
+        let caching = manifest.caching;
+        let unsynced_of = |id: u64| {
+            caching
+                .filter(|c| c.segment == id)
+                .map(|c| (c.from, c.bound))
+        };
+        let successor_unsynced = caching.map(|c| (SEG_HEADER, c.bound));
         // Sealed segments: load their indexes (or rebuild them).
         let mut segs: Vec<Arc<Seg>> = vec![];
         let first_lsn = manifest.first_lsn;
@@ -2179,6 +2278,10 @@ impl Log {
                     )));
                 }
             };
+            // (the active segment, its header too, from disk: `read_from_disk`)
+            if !m.sealed {
+                read_from_disk(&file)?;
+            }
             let format = match read_seg_header(&file) {
                 Some((id, g, b, f)) if id == m.id && g == m.generation && b == m.base_lsn => f,
                 _ => {
@@ -2275,7 +2378,7 @@ impl Log {
                 (seg.generation, seg.format),
                 seg.base_lsn,
                 None,
-                unsynced,
+                unsynced_of(seg.id),
             )?;
             log.stats.recovery_scanned_bytes += s.scanned;
             next_lsn = seg.base_lsn + s.entries.len() as u64;
@@ -2288,13 +2391,15 @@ impl Log {
                 break;
             }
             let file = OpenOptions::new().read(true).write(true).open(&path)?;
+            // (its header too: a roll's header whose sync failed is in the cache alone)
+            read_from_disk(&file)?;
             match read_seg_header(&file) {
                 Some((hid, g, b, format))
                     if hid == id
                         && b == next_lsn
                         && g >= manifest.next_generation.saturating_sub(1) =>
                 {
-                    let s = scan(&file, (g, format), b, None, unsynced)?;
+                    let s = scan(&file, (g, format), b, None, successor_unsynced)?;
                     log.stats.recovery_scanned_bytes += s.scanned;
                     if let Some((prev, ps)) = active.take() {
                         // Lost records would make the successor's base LSN mismatch (refused
@@ -2344,11 +2449,24 @@ impl Log {
             if !zeros.is_empty() {
                 seg.file.write_all_at(&zeros, s.end)?;
             }
-            // and what the scan kept made durable before anything counts on it: a killed
-            // process's unsynced tail is still in the page cache, read as if on disk, and a
-            // node's checkpoint covers it from its start (SegmentLog's `sync_on_open`,
-            // `SyncedOnDisk`; the Jepsen run of 2026-12-11)
+            log.stats.recovery_truncated_records += s.truncated;
+            log.stats.recovery_truncated_bytes += zeros.len() as u64;
+            // and the zeros made durable before anything counts on what the scan kept (a
+            // killed process's unsynced tail, still in the page cache, was synced before the
+            // scan read it, `read_from_disk`: SegmentLog's `sync_on_open`, `SyncedOnDisk`; the
+            // Jepsen run of 2026-12-11)
             seg.file.sync_data()?;
+            // and how this run writes it, durable before its first append: with caching, from
+            // here on (all before is synced now)
+            let run = (log.cfg.flush_delay_ms > 0).then(|| Caching {
+                segment: seg.id,
+                from: s.end,
+                bound: Log::unsynced_bound(&log.cfg),
+            });
+            if manifest.caching != run {
+                manifest.caching = run;
+                log.write_manifest(&mut manifest)?;
+            }
             *seg.entries.write().unwrap() = s.entries;
             let file = seg.file.try_clone()?;
             let capacity = file.metadata()?.len();
@@ -2753,10 +2871,19 @@ impl Log {
         m.seq += 1;
         let bytes = m.encode()?;
         let f = OpenOptions::new()
+            .read(true)
             .write(true)
             .open(self.cfg.dir.join("MANIFEST"))?;
         f.write_all_at(&bytes, (m.seq % 2) * MF_SLOT as u64)?;
         f.sync_data()?;
+        // (without caching, the other slot too while it is of format 3: a release before this
+        // one refuses a MANIFEST either slot of which is newer than it reads, and a node is
+        // rolled back to one by a start with caching off)
+        let mut h = [0u8; 8];
+        let other = ((m.seq + 1) % 2) * MF_SLOT as u64;
+        if m.caching.is_none() && f.read_exact_at(&mut h, other).is_ok() && u32_at(&h, 4) > 2 {
+            return self.write_manifest(m);
+        }
         Ok(())
     }
 
@@ -2903,6 +3030,11 @@ impl Log {
             });
             m.next_segment_id = id + 1;
             m.next_generation = generation + 1;
+            m.caching = (self.cfg.flush_delay_ms > 0).then(|| Caching {
+                segment: id,
+                from: SEG_HEADER,
+                bound: Log::unsynced_bound(&self.cfg),
+            });
             self.write_manifest(&mut m)?;
             self.manifest = m;
             self.failpoint("roll:after_manifest", sealing)?;
@@ -3210,16 +3342,17 @@ impl Drop for Log {
 /// record before it is damage. For the active segment the scan stops at the first invalid
 /// record and decides between a torn tail (truncate) and interior damage (error).
 ///
-/// `unsynced`: with write caching, at most this many bytes at the end can have been unsynced at
-/// a crash (`Log::unsynced_bound`), and the kernel writes them back in any order. Damage
-/// followed only by records within that bound is that tail, partly lost: it is dropped as a
-/// whole (none of it was acknowledged on this node's fsync). Found by crates/models/src/storage.rs.
+/// `unsynced`: the segment was written with write caching from offset `.0` on (`Caching`), and
+/// at most `.1` bytes at the end can have been unsynced at a crash (`Log::unsynced_bound`),
+/// which the kernel writes back in any order. Damage past `.0` followed only by records within
+/// that bound is that tail, partly lost: it is dropped as a whole (none of it was acknowledged
+/// on this node's fsync). Found by crates/models/src/storage.rs.
 fn scan(
     file: &File,
     (generation, format): (u64, u8),
     base_lsn: Lsn,
     end: Option<u64>,
-    unsynced: Option<u64>,
+    unsynced: Option<(u64, u64)>,
 ) -> Result<Scan> {
     let len = file.metadata()?.len();
     let limit = end.unwrap_or(len).min(len);
@@ -3230,6 +3363,7 @@ fn scan(
         damaged: false,
         dirty_end: 0,
         scanned: 0,
+        truncated: 0,
     };
     let mut w = Window {
         file,
@@ -3284,6 +3418,8 @@ fn scan(
     // the window a torn group can span: one of a later group means interior damage; ones of the
     // torn group itself mean the group reached disk in part.
     let x = s.end;
+    // (damage before where the caching began is in what an fsync covered: never a lost tail)
+    let unsynced = unsynced.and_then(|(from, bound)| (x >= from).then_some(bound));
     // (with write caching, past the unsynced bound too, and a record: whatever is written past
     // it decides between a lost tail and damage, and the bound can pass the window)
     let reach = unsynced.map_or(SEARCH_WINDOW, |u| {
@@ -3346,8 +3482,31 @@ fn scan(
     if s.damaged {
         // zero at least one record header past the end, so a torn group's remains are gone
         s.dirty_end = dirty.max(x + record::HEADER as u64).min(len);
+        s.truncated = records_in(&mut w, s.end, s.dirty_end, (generation, format))?;
+        s.scanned = w.scanned;
     }
     Ok(s)
+}
+
+/// The records of this generation that read, starting in `[pos, end)`: what a truncation there
+/// drops.
+fn records_in(
+    w: &mut Window<'_>,
+    mut pos: u64,
+    end: u64,
+    (generation, format): (u64, u8),
+) -> Result<u64> {
+    let mut n = 0;
+    while pos < end {
+        let rel = w.cover_ahead(pos, w.len)?;
+        if let Decoded::Record { next, .. } = decode_in(&w.buf, rel, generation, format) {
+            n += 1;
+            pos += (next - rel) as u64;
+            continue;
+        }
+        pos += 8;
+    }
+    Ok(n)
 }
 
 /// The end of the header of the last record of this generation written in `[pos, end)`
@@ -3483,6 +3642,7 @@ mod tests {
                     max_time: i,
                 })
                 .collect(),
+            caching: None,
         }
     }
 
@@ -3493,6 +3653,7 @@ mod tests {
         assert_eq!(b.len(), MF_SLOT);
         assert_eq!(Manifest::decode(&b).unwrap(), m);
         // the slot's capacity: the largest manifest that fits encodes, one more segment does not
+        // (24 bytes of header, 28 of the log's fields, 49 a segment; 24 more with `caching`)
         let fits = (MF_SLOT - 24 - 28) / 49;
         assert!(mf(fits).encode().is_ok());
         assert!(matches!(mf(fits + 1).encode(), Err(Error::Invalid(_))));
@@ -3746,13 +3907,15 @@ mod proofs {
     #[kani::stub(crc32c::crc32c_append, crc_append)]
     #[kani::unwind(3)]
     fn manifest_decode_never_panics() {
-        let b: [u8; 24 + 28 + 49] = kani::any();
+        let b: [u8; 24 + 28 + 49 + 24] = kani::any();
         let n: usize = kani::any();
         kani::assume(n <= b.len());
-        // (an accepted one is of a format this build reads, 1 or 2, under its magic)
-        if Manifest::decode(&b[..n]).is_some() {
+        // (an accepted one is of a format this build reads, 1 to 3, under its magic, and says
+        // write caching only in 3)
+        if let Some(m) = Manifest::decode(&b[..n]) {
             assert!(u32_at(&b, 0) == MF_MAGIC);
             assert!((OLDEST_MF_VERSION..=MF_VERSION).contains(&u32_at(&b, 4)));
+            assert!(m.caching.is_none() || u32_at(&b, 4) == 3);
         }
     }
 
@@ -4385,8 +4548,8 @@ mod props_holes {
             .into_iter()
             .max_by_key(|s| u64_at(s, 8))
             .unwrap();
-        assert_eq!(u32_at(newest, 4), MF_VERSION);
-        assert_eq!(MF_VERSION, 2);
+        // (without write caching: with it, 3, `Manifest::caching`)
+        assert_eq!(u32_at(newest, 4), 2);
         drop(log);
         let log = Log::open(cfg).unwrap();
         assert_eq!(reads(&log).1.len(), before.1.len() - 3);
@@ -5152,6 +5315,100 @@ mod props_manifest {
         assert!(m.whole().is_err());
     }
 
+    /// `m` as version 2 wrote it (a release before this one): no `caching`, which a manifest
+    /// without it still is.
+    fn as_v2(m: &Manifest) -> Vec<u8> {
+        let b = Manifest {
+            caching: None,
+            ..m.clone()
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(u32_at(&b, 4), 2);
+        b
+    }
+
+    fn caching() -> impl Strategy<Value = Option<Caching>> {
+        proptest::option::of((any::<u64>(), any::<u64>(), any::<u64>())).prop_map(|c| {
+            c.map(|(segment, from, bound)| Caching {
+                segment,
+                from,
+                bound,
+            })
+        })
+    }
+
+    proptest! {
+        // (each case makes a log of four segments)
+        #![proptest_config(ProptestConfig::with_cases(32))]
+        /// Why: recovery decides a lost tail by how the active segment was written
+        /// (`Manifest::caching`, version 3), so it must read back what was written, and a
+        /// manifest cut short, or of version 2 (no `caching`), must not be read as caching:
+        /// version 2 reads as written without it, the fail-closed reading.
+        #[test]
+        fn a_manifest_says_how_its_active_segment_is_written_and_version_2_says_without_caching(
+            c in caching(),
+            cut in 0usize..24,
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let (_log, mut m) = damaged(dir.path(), 7);
+            m.caching = c;
+            let b = m.encode().unwrap();
+            prop_assert_eq!(Manifest::decode(&b), Some(m.clone()));
+            // version 3 with caching alone: without it, the release before's bytes
+            prop_assert_eq!(u32_at(&b, 4), if c.is_some() { 3 } else { 2 });
+            // version 3 cut short: the caching block is missing, or its checksum no longer holds
+            let mut short = Manifest { caching: Some(Caching { segment: 1, from: 2, bound: 3 }), ..m.clone() }.encode().unwrap();
+            let len = u32_at(&short, 16) as usize;
+            short[16..20].copy_from_slice(&((len - 24 + cut) as u32).to_le_bytes());
+            prop_assert_eq!(Manifest::decode(&short), None);
+            let h = crc32c::crc32c_append(crc32c::crc32c(&short[..20]), &short[24..24 + len - 24 + cut]);
+            short[20..24].copy_from_slice(&h.to_le_bytes());
+            prop_assert_eq!(Manifest::decode(&short), None);
+            let old = Manifest::decode(&as_v2(&m)).unwrap();
+            prop_assert_eq!(old, Manifest { caching: None, ..m });
+        }
+    }
+
+    /// Why: a log a release before this one wrote with write caching, its tail lost in a power
+    /// loss, has no word of how it was written: it is read as written without caching, and its
+    /// open refuses the hole followed by later records loudly rather than guess.
+    #[test]
+    fn a_lost_tail_under_a_manifest_of_version_2_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(dir.path());
+        (cfg.segment_size, cfg.spares) = (1 << 20, 0);
+        (cfg.flush_delay_ms, cfg.flush_bytes) = (100, 1 << 20);
+        let mut log = Log::open(cfg.clone()).unwrap();
+        for _ in 0..8 {
+            log.append(&[(Meta::default(), &[7u8; 300][..])]).unwrap();
+        }
+        let lost = log.reader().entries(4, 1).unwrap()[0].offset;
+        let mut m = log.manifest.clone();
+        assert!(m.caching.is_some());
+        let seg = seg_path(dir.path(), m.segs.last().unwrap().id);
+        drop(log);
+        m.seq += 1;
+        let f = OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("MANIFEST"))
+            .unwrap();
+        f.write_all_at(&as_v2(&m), (m.seq % 2) * MF_SLOT as u64)
+            .unwrap();
+        let f = OpenOptions::new().write(true).open(&seg).unwrap();
+        f.write_all_at(&[0u8; 64], lost).unwrap();
+        assert!(matches!(Log::open(cfg.clone()), Err(Error::Corrupt(_))));
+        // with version 3, the same is the run's lost tail
+        m.seq += 1;
+        let f = OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("MANIFEST"))
+            .unwrap();
+        f.write_all_at(&m.encode().unwrap(), (m.seq % 2) * MF_SLOT as u64)
+            .unwrap();
+        assert_eq!(Log::open(cfg).unwrap().next_lsn(), 4);
+    }
+
     /// Why: what the log writes it made itself: a manifest that is not whole is a bug of
     /// this code, and the log stops at it rather than make it durable.
     #[test]
@@ -5282,6 +5539,8 @@ mod props_newer_format {
                 _ => say(&path, &slots, manifest, version),
             }
             let reads = if manifest { MF_VERSION } else { SEG_VERSION };
+            // (what the log wrote: a manifest without write caching is of version 2)
+            let wrote = if manifest { 2 } else { SEG_VERSION };
             let before = files(dir.path());
             if case == 6 {
                 let log = Log::open(cfg).unwrap();
@@ -5302,7 +5561,7 @@ mod props_newer_format {
                 4 => flip(&path, 8, 1),
                 7 => both(&path),
                 8 => both_bodies(&path),
-                _ => say(&path, &slots, manifest, reads),
+                _ => say(&path, &slots, manifest, wrote),
             }
             let log = Log::open(cfg).unwrap();
             prop_assert_eq!(log.next_lsn(), next);

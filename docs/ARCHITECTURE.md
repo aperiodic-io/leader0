@@ -260,6 +260,20 @@ redb transaction): the next start begins where this one began, with the same che
 whichever build wrote it (a checkpoint and summaries of an older format version are read, and
 stay until the new ones are committed). The work of the start that was killed is not kept.
 
+The scan of the active segment keeps every record up to the first that does not read, drops a
+torn final group (never acknowledged), and refuses to start on damage followed by a later group.
+With write caching it drops a lost unsynced tail too: damage followed only by records within
+`Log::unsynced_bound` of the end, past where the run's caching began. How the segment was
+written is the manifest's to say (format 3, `Manifest::caching`, written before the first
+append of a run), not the config the node starts with: a log written with an fsync per group
+and damaged refuses to start though the operator has turned caching on, and a power loss under
+caching is a lost tail though caching was turned off since.
+What a start cut from the end of the log is counted (`leader0_recovery_truncated_records`, the
+records that still read and were dropped with it, none acknowledged on the node's fsync, and
+`leader0_recovery_truncated_bytes`, the bytes it zeroed past the new end, through the header of
+the last record written there) and said in the node's log ("recovery truncated the end of
+the log"): a start that cut nothing counts 0.
+
 **What it costs** (measured 2026-11-23 on this repository's build machine: 4 shared cores of a
 2.1 GHz Xeon, release build, page cache warm; a 2.0 GiB log of 600,000 batches of 3.4 KB, the
 batch size of the staging log of an earlier change, 2,000 streams, 256 MiB segments). CPU time, not
@@ -1587,6 +1601,11 @@ The release rule:
    index or manifest format cannot be rolled back this way: such a change ships in one release
    that reads it before the release that writes it, so that the release before can still be
    returned to.
+   Manifest format 3 (how a write-caching log's active segment is written) is written only by a
+   node with write caching on; one without writes format 2 as the release before did. To roll
+   a write-caching node back, set `flush_delay_ms` to 0 and start it once on this release (its
+   manifest is written as format 2), then roll back; the release before refuses format 3 by
+   name.
    **The exception, segment format 2: this release cannot be rolled back.** It read
    segments of format 1 and writes format 2 (each record with its batch's accept time) from its
    first start, so once it has started on a node, the release before cannot read that node's

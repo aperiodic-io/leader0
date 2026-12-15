@@ -37,7 +37,20 @@ struct LogState {
     flush_to: i8,
     fatal: bool,
     sync_fails: u8,
+    /// Slots whose writeback failed and whose page the kernel kept, its new bytes marked clean
+    /// (ext4 and XFS): in the page cache, not on disk, and no later fsync writes them.
+    stale: u8,
+    /// This run writes with write caching (`flush_delay_ms > 0`): the config it started with.
+    wc: bool,
+    /// Where this run's caching began, as the manifest keeps it (`Caching::from`): every slot
+    /// before it was synced at the open. `NONE`: this run fsyncs every group.
+    cached_from: u8,
+    /// The groups acknowledged on an fsync (without write caching): `FailClosed` owes these.
+    fsynced: u32,
 }
+
+/// No caching in the run (`cached_from`).
+const NONE: u8 = u8::MAX;
 
 struct SegmentLog {
     n: u8,
@@ -60,6 +73,27 @@ struct SegmentLog {
     /// the log counts it as synced. Off, it syncs only when it zeroes a torn tail (the code
     /// before the Jepsen run of 2026-12-11), and `SyncedOnDisk` fails.
     sync_on_open: bool,
+    /// A failed fsync leaves the pages it did not write in the page cache with their new bytes,
+    /// marked clean, as ext4 and XFS do (Rebello et al., ATC'20, §4; PostgreSQL's fsyncgate):
+    /// a process killed after it (`Error::Fatal`, exit 70) and restarted reads them, and its
+    /// fsync writes nothing of them. Off: the cache is lost with the failure (btrfs reverts
+    /// them), the model before this switch.
+    stale_on_fail: bool,
+    /// Rule: Recover (`Log::open`, `drop_cached`) fsyncs the active segment and then drops its
+    /// clean pages from the page cache (`POSIX_FADV_DONTNEED`) before it reads it, so it reads
+    /// what is on disk, never a page a failed fsync left behind. Off: it reads the cache, and
+    /// with `stale_on_fail` `SyncedOnDisk` fails.
+    drop_cache_on_open: bool,
+    /// A restart may turn write caching on or off (the operator edits `flush_delay_ms`):
+    /// `write_caching` is then only the first run's.
+    mode_change: bool,
+    /// Rule: Recover decides a lost tail by how the segment was written, as the manifest keeps
+    /// it (`Manifest::caching`: caching from an offset on, with its bound), not by the config
+    /// it starts with. Off: by the new run's config (the code before it), and a run that fsynced
+    /// every group, damaged and restarted with caching, loses acknowledged groups silently
+    /// (`FailClosed`); a power loss under caching restarted without it refuses to start
+    /// (`NoFalseAlarm`).
+    persist_mode: bool,
 }
 
 impl SegmentLog {
@@ -80,6 +114,10 @@ impl SegmentLog {
         check_fail_closed: true,
         kills: true,
         sync_on_open: true,
+        stale_on_fail: false,
+        drop_cache_on_open: true,
+        mode_change: false,
+        persist_mode: true,
     };
 
     fn written_at(c: Slot) -> bool {
@@ -119,6 +157,14 @@ impl Model for SegmentLog {
                 flush_to: -1,
                 fatal: false,
                 sync_fails: 0,
+                stale: 0,
+                wc: self.write_caching,
+                cached_from: if self.persist_mode && self.write_caching {
+                    0
+                } else {
+                    NONE
+                },
+                fsynced: 0,
             });
         }
         out
@@ -127,7 +173,7 @@ impl Model for SegmentLog {
     fn next(&self, s: &LogState, out: &mut Vec<LogState>) {
         // Write(n) for n in 1..=MaxGroup
         if s.up && !s.fatal {
-            let can_write = if self.write_caching {
+            let can_write = if s.wc {
                 s.end - s.synced < 2 * self.flush_slots
             } else {
                 s.synced == s.end
@@ -150,7 +196,7 @@ impl Model for SegmentLog {
                             group_mask |= 1u32 << id;
                         }
                         ns.last = group_mask;
-                        if self.write_caching {
+                        if s.wc {
                             ns.acked |= group_mask;
                             ns.newest = group_mask;
                         }
@@ -172,15 +218,16 @@ impl Model for SegmentLog {
             }
             ns.dirty = 0;
             ns.synced = s.end;
-            if !self.write_caching {
+            if !s.wc {
                 ns.acked |= s.last;
+                ns.fsynced |= s.last;
                 ns.newest = s.last;
             }
             out.push(ns);
         }
 
         // BeginFlush
-        if s.up && !s.fatal && self.write_caching && s.flush_to == -1 && s.synced < s.end {
+        if s.up && !s.fatal && s.wc && s.flush_to == -1 && s.synced < s.end {
             let mut ns = *s;
             ns.flush_to = s.end as i8;
             out.push(ns);
@@ -219,6 +266,8 @@ impl Model for SegmentLog {
                 for (j, &slot) in dirty_slots.iter().enumerate().take(k) {
                     if (mask & (1 << j)) != 0 {
                         ns.disk[slot as usize] = s.mem[slot as usize];
+                    } else if self.stale_on_fail {
+                        ns.stale |= 1u8 << slot;
                     }
                 }
                 ns.dirty = 0;
@@ -242,6 +291,7 @@ impl Model for SegmentLog {
                 && !s.damaged
                 && matches!(s.disk[i as usize], Slot::Rec { .. })
                 && (s.dirty & bit) == 0
+                && (s.stale & bit) == 0
             {
                 let mut ns = *s;
                 ns.disk[i as usize] = Slot::Torn;
@@ -273,6 +323,7 @@ impl Model for SegmentLog {
                     code /= 3;
                 }
                 ns.dirty = 0;
+                ns.stale = 0;
                 ns.up = false;
                 ns.crashes = s.crashes + 1;
                 ns.flush_to = -1;
@@ -290,11 +341,12 @@ impl Model for SegmentLog {
         }
 
         // Recover (`Log::open`): it reads the page cache, the dirty slots' bytes where a kill
-        // left them
+        // left them, and the stale ones' unless it dropped them first
         if !s.up && !s.failed {
+            let stale = if self.drop_cache_on_open { 0 } else { s.stale };
             let mut view = s.disk;
             for i in 0..self.n {
-                if (s.dirty & (1u8 << i)) != 0 {
+                if ((s.dirty | stale) & (1u8 << i)) != 0 {
                     view[i as usize] = s.mem[i as usize];
                 }
             }
@@ -331,32 +383,68 @@ impl Model for SegmentLog {
                 }
             }
 
-            let in_bound = self.fixed && self.write_caching && (furthest < x + self.bound);
-            let mut ns = *s;
-            if has_later && !in_bound {
-                ns.failed = true;
-            } else {
-                let new_end = min_torn_own.unwrap_or(x);
-                let mut zeroed = false;
-                for i in new_end..self.n {
-                    if Self::written_at(view[i as usize]) {
-                        view[i as usize] = Slot::Zero;
-                        zeroed = true;
+            // the next run's mode: the one before, or either if the operator may change it
+            let modes: &[bool] = match (self.mode_change, s.wc) {
+                (true, _) => &[false, true],
+                (false, wc) => {
+                    if wc {
+                        &[true]
+                    } else {
+                        &[false]
                     }
                 }
-                // (the zeros' `sync_data` syncs the whole file, the kept tail too)
-                if self.sync_on_open || zeroed {
-                    ns.disk = view;
-                    ns.dirty = 0;
+            };
+            for &wc in modes {
+                let mut view = view;
+                // a lost tail is the unsynced writes of a run with caching: by the manifest, those
+                // past where the caching began; by the config, whatever the new run's is
+                let cached = if self.persist_mode {
+                    s.cached_from != NONE && x >= s.cached_from
+                } else {
+                    wc
+                };
+                let in_bound = self.fixed && cached && (furthest < x + self.bound);
+                let mut ns = *s;
+                ns.wc = wc;
+                if has_later && !in_bound {
+                    ns.failed = true;
+                } else {
+                    let new_end = min_torn_own.unwrap_or(x);
+                    let mut zeroed = 0u8;
+                    for i in new_end..self.n {
+                        if Self::written_at(view[i as usize]) {
+                            view[i as usize] = Slot::Zero;
+                            zeroed |= 1u8 << i;
+                        }
+                    }
+                    // (the zeros' `sync_data` syncs the whole file, the kept tail too: every page
+                    // but a stale one, which is clean)
+                    if self.sync_on_open || zeroed != 0 {
+                        for i in 0..self.n {
+                            if (stale & !zeroed & (1u8 << i)) == 0 {
+                                ns.disk[i as usize] = view[i as usize];
+                            }
+                        }
+                        ns.dirty = 0;
+                    }
+                    ns.mem = view;
+                    // (dropped; or, without the rule, kept in the cache and counted as
+                    // synced, which `SyncedOnDisk` finds in this very state: no later step
+                    // need track them)
+                    ns.stale = 0;
+                    ns.end = new_end;
+                    ns.synced = new_end;
+                    ns.cached_from = if self.persist_mode && wc {
+                        new_end
+                    } else {
+                        NONE
+                    };
+                    ns.up = true;
+                    ns.forgiven = s.forgiven | s.newest;
                 }
-                ns.mem = view;
-                ns.end = new_end;
-                ns.synced = new_end;
-                ns.up = true;
-                ns.forgiven = s.forgiven | s.newest;
+                ns.fatal = false;
+                out.push(ns);
             }
-            ns.fatal = false;
-            out.push(ns);
         }
     }
 
@@ -408,14 +496,16 @@ impl Model for SegmentLog {
         }
 
         // FailClosed
-        if self.check_fail_closed && s.up && !self.write_caching {
+        if self.check_fail_closed && s.up {
             let mut kept = 0u32;
             for i in 0..s.end {
                 if matches!(s.mem[i as usize], Slot::Rec { .. } | Slot::Torn) {
                     kept |= 1u32 << s.hist[i as usize];
                 }
             }
-            let required = s.acked & !(s.newest | s.forgiven);
+            // (a group acknowledged under write caching rests on the replicas until its fsync:
+            // a lost tail may take it)
+            let required = s.fsynced & !(s.newest | s.forgiven);
             if (required & !kept) != 0 {
                 return Err("FailClosed");
             }
@@ -818,6 +908,10 @@ pub fn cases() -> Vec<Case> {
                     check_fail_closed: false,
                     kills: false,
                     sync_on_open: true,
+                    stale_on_fail: false,
+                    drop_cache_on_open: true,
+                    mode_change: false,
+                    persist_mode: true,
                 })
             },
         },
@@ -844,6 +938,10 @@ pub fn cases() -> Vec<Case> {
                     check_fail_closed: false,
                     kills: false,
                     sync_on_open: true,
+                    stale_on_fail: false,
+                    drop_cache_on_open: true,
+                    mode_change: false,
+                    persist_mode: true,
                 })
             },
         },
@@ -870,6 +968,10 @@ pub fn cases() -> Vec<Case> {
                     check_fail_closed: false,
                     kills: false,
                     sync_on_open: true,
+                    stale_on_fail: false,
+                    drop_cache_on_open: true,
+                    mode_change: false,
+                    persist_mode: true,
                 })
             },
         },
@@ -995,6 +1097,10 @@ pub fn cases() -> Vec<Case> {
                     check_fail_closed: true,
                     kills: false,
                     sync_on_open: true,
+                    stale_on_fail: false,
+                    drop_cache_on_open: true,
+                    mode_change: false,
+                    persist_mode: true,
                 })
             },
         },
@@ -1021,6 +1127,10 @@ pub fn cases() -> Vec<Case> {
                     check_fail_closed: true,
                     kills: false,
                     sync_on_open: true,
+                    stale_on_fail: false,
+                    drop_cache_on_open: true,
+                    mode_change: false,
+                    persist_mode: true,
                 })
             },
         },
@@ -1064,6 +1174,131 @@ pub fn cases() -> Vec<Case> {
                 })
             },
         },
+        // a failed fsync, then the process killed (`Error::Fatal`, exit 70) and restarted on
+        // the same boot: ext4 and XFS keep the pages the fsync did not write, clean, with their
+        // new bytes (fsyncgate). The open drops them before it reads.
+        Case {
+            name: "storage/MC_kill_syncfail",
+            spec: "SegmentLog",
+            source_file: file!(),
+            expect: None,
+            nightly: false,
+            run: || {
+                check_safety(&SegmentLog {
+                    sync_faults: true,
+                    stale_on_fail: true,
+                    ..SegmentLog::KILL
+                })
+            },
+        },
+        Case {
+            name: "storage/MC_kill_syncfail_trustcache",
+            spec: "SegmentLog",
+            source_file: file!(),
+            expect: Some("SyncedOnDisk"),
+            nightly: false,
+            run: || {
+                check_safety(&SegmentLog {
+                    sync_faults: true,
+                    stale_on_fail: true,
+                    drop_cache_on_open: false,
+                    ..SegmentLog::KILL
+                })
+            },
+        },
+        // the operator turns write caching on or off across a restart: the open decides a
+        // lost tail by how the segment was written (the manifest's `caching`), not by the new
+        // config
+        Case {
+            name: "storage/MC_modechange",
+            spec: "SegmentLog",
+            source_file: file!(),
+            expect: None,
+            nightly: false,
+            run: || {
+                check_safety(&SegmentLog {
+                    n: 5,
+                    max_group: 2,
+                    write_caching: false,
+                    flush_slots: 1,
+                    bound: 4,
+                    fixed: true,
+                    media_faults: true,
+                    max_crashes: 2,
+                    sync_faults: false,
+                    fsync_fatal: true,
+                    check_acked_survive: false,
+                    check_no_false_alarm: true,
+                    check_fail_closed: true,
+                    kills: false,
+                    sync_on_open: true,
+                    stale_on_fail: false,
+                    drop_cache_on_open: true,
+                    mode_change: true,
+                    persist_mode: true,
+                })
+            },
+        },
+        Case {
+            name: "storage/MC_modechange_tocaching",
+            spec: "SegmentLog",
+            source_file: file!(),
+            expect: Some("FailClosed"),
+            nightly: false,
+            run: || {
+                check_safety(&SegmentLog {
+                    n: 5,
+                    max_group: 2,
+                    write_caching: false,
+                    flush_slots: 1,
+                    bound: 4,
+                    fixed: true,
+                    media_faults: true,
+                    max_crashes: 2,
+                    sync_faults: false,
+                    fsync_fatal: true,
+                    check_acked_survive: false,
+                    check_no_false_alarm: false,
+                    check_fail_closed: true,
+                    kills: false,
+                    sync_on_open: true,
+                    stale_on_fail: false,
+                    drop_cache_on_open: true,
+                    mode_change: true,
+                    persist_mode: false,
+                })
+            },
+        },
+        Case {
+            name: "storage/MC_modechange_tofsync",
+            spec: "SegmentLog",
+            source_file: file!(),
+            expect: Some("NoFalseAlarm"),
+            nightly: false,
+            run: || {
+                check_safety(&SegmentLog {
+                    n: 5,
+                    max_group: 2,
+                    write_caching: true,
+                    flush_slots: 1,
+                    bound: 4,
+                    fixed: true,
+                    media_faults: false,
+                    max_crashes: 2,
+                    sync_faults: false,
+                    fsync_fatal: true,
+                    check_acked_survive: false,
+                    check_no_false_alarm: true,
+                    check_fail_closed: false,
+                    kills: false,
+                    sync_on_open: true,
+                    stale_on_fail: false,
+                    drop_cache_on_open: true,
+                    mode_change: true,
+                    persist_mode: false,
+                })
+            },
+        },
         Case {
             name: "storage/Nightly_caching",
             spec: "SegmentLog",
@@ -1084,9 +1319,13 @@ pub fn cases() -> Vec<Case> {
                     fsync_fatal: true,
                     check_acked_survive: false,
                     check_no_false_alarm: false,
-                    check_fail_closed: false,
+                    check_fail_closed: true,
                     kills: false,
                     sync_on_open: true,
+                    stale_on_fail: false,
+                    drop_cache_on_open: true,
+                    mode_change: true,
+                    persist_mode: true,
                 })
             },
         },
@@ -1113,6 +1352,10 @@ pub fn cases() -> Vec<Case> {
                     check_fail_closed: true,
                     kills: false,
                     sync_on_open: true,
+                    stale_on_fail: false,
+                    drop_cache_on_open: true,
+                    mode_change: false,
+                    persist_mode: true,
                 })
             },
         },
@@ -1127,7 +1370,7 @@ mod tests {
     /// without the CLI: each case keeps its verdict and its state count.
     #[test]
     fn the_design_holds_and_each_rule_is_needed() {
-        const DISTINCT: [(&str, usize); 16] = [
+        const DISTINCT: [(&str, usize); 21] = [
             ("storage/MC_caching", 1199742),
             ("storage/MC_caching_onebound", 35612),
             ("storage/MC_caching_unfixed", 19835),
@@ -1144,6 +1387,11 @@ mod tests {
             ("storage/MC_kill", 8683),
             ("storage/MC_kill_caching", 288240),
             ("storage/MC_kill_noopensync", 458),
+            ("storage/MC_kill_syncfail", 21306),
+            ("storage/MC_kill_syncfail_trustcache", 1273),
+            ("storage/MC_modechange", 1827924),
+            ("storage/MC_modechange_tocaching", 48792),
+            ("storage/MC_modechange_tofsync", 4050),
         ];
         let cases: Vec<Case> = cases().into_iter().filter(|c| !c.nightly).collect();
         assert_eq!(cases.len(), DISTINCT.len());

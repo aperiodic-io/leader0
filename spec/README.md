@@ -346,6 +346,7 @@ it). Older versions are refused, naming the format found and the ones read:
 | Owned stream's copy record (`owned::Copy`) | 3 (no gone point), 4 | 1 (no mark) and 2 (no checkpoint) by name; another version, damaged, a checkpoint at or past its mark | `owned::props_owned::a_record_of_version_1_or_2_is_refused_naming_its_version`, `a_version_3_record_reads_with_no_gone_point`, `owned::proofs` |
 | Community backup file and the archive's packs and chunks (the design notes, U1) | pack `PCAP` 3 (a flags byte, `SPLIT`) and 2, chunks `PCAR` 3 (each batch with its `accept_ms`; its batches raw, or one zstd frame from 4 KiB) | `PCAP` 1 and `PCAR` 2 (neither released: no archive or backup of them is read), another version, an encoding this node does not know, batches said to decode past `MAX_CHUNK` or to another length than they do, damaged, cut short; the control plane's `PCAC` keeps its own version, 2 | `backup::props::a_backup_with_any_byte_changed_or_cut_short_is_refused`, `archive::props::a_chunk_round_trips_and_nothing_else_is_one`, `archive::props::a_chunk_s_encoding_and_length_are_checked`, `archive::props::a_pack_s_index_round_trips_and_nothing_else_is_one`, Kani `archive::proofs::any_chunk_head_is_refused_or_holds` (`leader0-node`) |
 | A Community restore's `restoring` marker | 2 (`leader0-restore 2 blake3 <hex>`: the backup file's whole digest) | 1 (its size and its index's CRC-32C, which cannot tell two files of one length apart) and any other: refused, saying to empty the directory and restore again | `backup::props::a_restore_into_a_node_marked_by_the_older_marker_is_refused_saying_what_to_do` |
+| Storage manifest (`MANIFEST`) | 3 (how a write-caching log's active segment is written, `Manifest::caching`; written only with write caching), 2 (segments with gaps between them) and 1, both read as a log written without caching | a newer one, by name ("MANIFEST is format N: this node reads format 3"), writing nothing | `log::props_manifest::a_manifest_says_how_its_active_segment_is_written_and_version_2_says_without_caching`, `log::props_manifest::a_lost_tail_under_a_manifest_of_version_2_is_refused`, `log::props_holes::a_manifest_of_version_1_opens_and_the_next_write_is_version_2`, `log::props_newer_format` |
 | Storage segment (its records) and its index | segment 3 (`PCR3`, its tag, the batch's identity, 64 bits, and its checksum over its magic too) and 2 (`PCR2`, each record with its batch's accept time, an earlier change: the format before, N-1); index 4 (format 3's) and 3 (format 2's, so a release of format 2 reads it as it wrote it). A record of format 2 reads with its 32-bit tag as it was. A log opened on an active segment of format 2 rolls before it appends (an empty one takes this format in place) | a newer segment or manifest, by name, writing nothing (`features/formats.feature`, `features/upgrade.feature`'s rollbacks); a segment of format 1 (`PCR1`, before an earlier change), listed or a roll's successor, by name ("segment N is format 1: this node reads formats 2 to 3 ...: upgrade through a release that reads both"), writing nothing; an index of version 2 is rebuilt from its segment, which is refused first | `log::props_older_format::a_log_of_a_format_before_the_last_two_is_refused_by_name_and_left_as_it_was`, `log::model_format::a_log_of_format_2_still_reads_its_32_bit_tags_and_appends_in_format_3`, `log::model_format::an_empty_segment_of_format_2_is_of_this_format_in_place`, `log::model_format::an_index_whose_version_is_not_its_segment_s_is_rebuilt`, `record::tests::a_record_carries_its_accept_time_and_one_of_format_1_is_none`, `record::tests::a_record_carries_a_64_bit_tag_and_one_of_format_2_still_reads`, Kani `record::proofs::padded_record_of_format_2_roundtrips`, `log::props_newer_format` |
 | Batch (`proto::BATCH_MAGIC`) | `PCB3`, `PCZ4`, `PCZ5` (format 3: a 64-bit identity in the header, a batch's own `xxh3_64` of its body), and `PCB1`, `PCB2`, `PCZ2`, `PCZ3` (formats 1 and 2, each named by its CRC or its header's 32-bit identity, as before). A dedup rewrite keeps the batch's format and identity (`proto::props::a_rewrite_keeps_the_batch_s_format_and_identity`), so a node of the release before reads a rewrite of a batch of format 2 in a rollout | `PCB4` and any other magic, as a bad batch (`features/formats.feature`) | `proto::props::two_batches_of_one_crc_are_two_identities`, `proto::props::a_batch_s_own_identity_is_read_from_any_bytes_and_shorter_bytes_give_0`, the Go SDK's `TestABatchOfFormat2StillReads` |
 
@@ -464,9 +465,10 @@ the ack, one group at a time; with write caching an ack once written, the deferr
 the log's lock while appends go on (`Log::begin_flush`, `Flush::sync`, `Log::end_flush`), and an
 inline sync once unsynced plus in-flight bytes reach twice `flush_bytes`), the kernel writing dirty pages back in any order, a
 power loss that keeps each unsynced record whole, torn or not at all, media damage to a
-persisted record, an fsync that fails (Linux may drop the pages it could not write and mark
-them clean, so a later fsync succeeds without them; the log then refuses everything until a
-restart, `Error::Fatal`), and the recovery scan of `scan()` step for step: the forward scan with its LSN
+persisted record, an fsync that fails (the pages it could not write are marked clean, so a
+later fsync succeeds without them; the log then refuses everything until a restart,
+`Error::Fatal`; with `stale_on_fail`, as on ext4 and XFS, the pages keep their new bytes in the
+page cache, where the next process of the same boot would read them), and the recovery scan of `scan()` step for step: the forward scan with its LSN
 and group checks, the search past the stop for a later group (fail closed) or the torn group's
 own records (truncate), and the zeroing of every leftover record before the log goes on. A
 recycled file starts with records of an older generation in any slot. A kill of the process
@@ -494,9 +496,10 @@ or damaged record; the Kani proofs cover the decoder itself), and other segments
 - `SyncedOnDisk`: what the log counts as synced (a node's checkpoint, a replica's ack rest on
   it) is on disk, not only in the page cache. Checked in the `kills` configs.
 - `NoFalseAlarm`: recovery refuses to open only after real media damage.
-- `FailClosed`: media damage is refused, or costs at most the newest acknowledged group (damage
-  there followed only by writes the power loss discarded is indistinguishable from a torn tail;
-  the replicas and repair restore it).
+- `FailClosed`: media damage is refused, or costs at most the newest group acknowledged on an
+  fsync (damage there followed only by writes the power loss discarded is indistinguishable from
+  a torn tail; the replicas and repair restore it). A group acknowledged under write caching
+  rests on the replicas until its fsync, and a lost tail may take it.
 
 **Bounds.**
 
@@ -505,12 +508,17 @@ or damaged record; the Kani proofs cover the decoder itself), and other segments
 | `MC_sync` | 5 records | ≤ 2 | 2 | media faults, 1 failed fsync | 425,867 |
 | `MC_caching` | 6 | ≤ 2 | 1 | flush at 2, bound 6 (`2 × flush + group`), 1 failed fsync | 1,199,742 |
 | `Nightly_sync` | 6 | ≤ 3 | 2 | media faults, 1 failed fsync | 3,959,473 |
-| `Nightly_caching` | 6 | ≤ 2 | 2 | flush at 2, bound 6, media faults (`Prefix`) | 33,850,249 |
+| `Nightly_caching` | 6 | ≤ 2 | 2 | flush at 2, bound 6, media faults, caching turned on or off at each restart (`Prefix`, `FailClosed`) | 50,494,976 |
 | `MC_caching_onebound` (expect) | 6 | ≤ 2 | 1 | bound 4 (`flush + group`, before an earlier change): `NoFalseAlarm` fails | |
 | `MC_sync_retry` (expect) | 4 | ≤ 2 | 1 | a failed fsync retried instead of fatal: `AckedSurvive` fails | |
 | `MC_kill` | 4 | ≤ 2 | 2 | kills and power losses | 8,683 |
 | `MC_kill_caching` | 4 | ≤ 2 | 2 | kills and power losses, flush at 2, bound 4 | 288,240 |
 | `MC_kill_noopensync` (expect) | 4 | ≤ 2 | 2 | kills, the open syncing only a torn tail's zeros: `SyncedOnDisk` fails | |
+| `MC_kill_syncfail` | 4 | ≤ 2 | 2 | kills and power losses, 1 failed fsync whose pages stay cached (`stale_on_fail`) | 21,306 |
+| `MC_kill_syncfail_trustcache` (expect) | 4 | ≤ 2 | 2 | the same, the open reading the page cache (`drop_cache_on_open` off): `SyncedOnDisk` fails | |
+| `MC_modechange` | 5 | ≤ 2 | 2 | media faults, write caching turned on or off at each restart (`mode_change`), flush at 1, bound 4 | 1,827,924 |
+| `MC_modechange_tocaching` (expect) | 5 | ≤ 2 | 2 | the same, a lost tail decided by the new config (`persist_mode` off), damage: `FailClosed` fails | |
+| `MC_modechange_tofsync` (expect) | 5 | ≤ 2 | 2 | the same, starting with caching, no media faults: `NoFalseAlarm` fails | |
 
 `MC_sync_retry` is the rule never to retry an fsync and then ack, as a model: the
 retry succeeds without the pages the failure dropped and acknowledges them.
@@ -547,6 +555,94 @@ dropped left the log one record short of the checkpoint, and the node refused to
 loss only. Fixed: `Log::open` fsyncs the active segment (`sync_on_open`; off, `MC_kill_noopensync`).
 Test: `sim_disk`'s `model_crash`, now with kills and starts that append nothing (failed first:
 "acknowledged 320 records, the open has 317", seed 8).
+
+**Found (write caching turned on or off).** The scan took the caching mode from the config it
+started with (`flush_delay_ms > 0`), not from how the segment was written. A log that fsynced
+and acknowledged every group, damaged in a record, then started with caching on, took the
+damage for a lost unsynced tail and dropped every group after it within the bound (48 MiB by
+default): 100 records each fsynced, 4 bytes of record 50 damaged, and a start with
+`flush_delay_ms = 5` opened at LSN 50, 50 acknowledged records gone with no error. The other
+way round, a power loss under caching and a start without it refused to start. The model had
+one mode for every run (`mode_change`; `MC_modechange_tocaching`: `FailClosed`;
+`MC_modechange_tofsync`: `NoFalseAlarm`). Fixed: the manifest says how the active segment is
+written (format 3, `Manifest::caching`: the segment, the offset the run's caching began at,
+everything before it synced by the open, and the run's bound), written before the first append
+of a run (`Log::open`, `Log::roll`); the scan drops a lost tail only past that offset, within
+that bound (`persist_mode`). A manifest of format 1 or 2 reads as written without caching (a
+lost tail of a release before this one is refused, loudly), and a log without caching still
+writes format 2. Tests (`crates/storage/tests/log.rs`, `props_caching_mode`, each failed first):
+`damage_in_a_log_fsynced_group_by_group_fails_closed_though_caching_is_turned_on` (opened at
+lsn 50), `a_lost_tail_of_a_run_with_caching_is_dropped_though_caching_is_turned_off` (refused),
+`damage_before_where_this_run_s_caching_began_fails_closed` (opened at lsn 2: within one mode
+too, a later run's open had synced what the run before wrote); the format:
+`props_manifest::a_manifest_says_how_its_active_segment_is_written_and_version_2_says_without_caching`,
+`a_lost_tail_under_a_manifest_of_version_2_is_refused`, Kani `manifest_decode_never_panics`;
+`features/storage.feature`, "Damage followed by later data stops the node, though its operator
+has turned write caching on".
+
+**Found (a silent truncation).** What recovery cut from the end of the log (a torn final
+write, or a lost unsynced tail) was in no metric and no log line, so a wrongly decided lost tail
+(above) was silent too. The open now counts the records it dropped that still read and the bytes
+it cut (`Stats::recovery_truncated_records`, `recovery_truncated_bytes`: `records_in` over what
+it zeroes), and the node exports them (`leader0_recovery_truncated_records`,
+`leader0_recovery_truncated_bytes`) and warns. Tests (each failed first):
+`props_truncation::the_open_counts_the_records_and_bytes_it_truncates`
+(`crates/storage/tests/log.rs`: 0 counted for 5 records cut),
+`node::props_metrics::a_start_that_truncates_its_log_counts_what_it_cut` (no such metric);
+`features/storage.feature`, "A torn final write is truncated and the node carries on" (the
+metrics and the warning). No protocol model: a count of what the scan already decided.
+
+**Found (a new log's MANIFEST).** A log's first open created its MANIFEST in place (create,
+truncate, write, fsync): a crash before the bytes were durable left an empty MANIFEST, and every
+later open refused it ("both manifest slots are invalid"), for good. Fixed: it is written under
+`MANIFEST.tmp`, synced, renamed into place and the directory synced, so a crash leaves no
+MANIFEST or a whole one; an empty one beside no segment (what that crash left with a release
+before this one) opens as a new log, and beside segments it is refused. Tests
+(`crates/storage/tests/log.rs`, `props_manifest_create`):
+`a_log_whose_creation_a_crash_cut_short_opens_as_a_new_log` (failed first: "both manifest slots
+are invalid") and `an_empty_manifest_beside_segments_is_refused`. Not modelled (`SegmentRoll`
+starts from a log that exists), and no acceptance scenario: the crash falls within a node's first
+start, before it answers anything a scenario could time a kill by.
+
+**Found (review of the fixes above).** Four gaps in them, each fixed: (1) the open read the
+active segment's header, and a roll's successor's, before it dropped the cached pages, so a
+header whose sync failed, cached alone, was adopted and appended to, and refused at the next
+start ("header does not match MANIFEST"): `read_from_disk` now runs before the header is read
+(no test fails first: the order within one open, which `SegmentLog`'s Recover takes as one step);
+(2) a start with caching off wrote one manifest slot as format 2 and left the other of format 3,
+which the release before refuses, so the rollback in docs/ARCHITECTURE.md did not work:
+`write_manifest` without caching writes the other slot too while it is of format 3
+(`props_caching_mode::a_start_without_caching_leaves_no_slot_of_format_3`, failed first: slots
+2 and 3); (3) the MANIFEST itself was read through the page cache: it is read from disk too;
+(4) a MANIFEST of zeros (an in-place creation's length before its bytes) beside no segment opens
+as a new log (`a_manifest_of_zeros_beside_no_segment_opens_as_a_new_log`, failed first: "both
+manifest slots are invalid"). `features/lostwrites.feature`: a node that lost power under
+caching, part of its unsynced writes kept, starts with caching turned off (whether the power cut
+leaves a hole before a kept group is the shim's draw, so it is a guard, not a reproducer).
+Not changed: a group synced by a deferred flush and later damaged within the unsynced bound is
+dropped with the lost tail; `FailClosed` owes only what an fsync acknowledged, the trade write
+caching makes. A write-caching manifest's 24 bytes take one segment of the slot's room at most
+(1,336 to 1,335 at 64 KiB).
+
+**Found (fsyncgate).** On ext4 and XFS a page whose writeback failed stays in the page cache
+with its new bytes, marked clean, and the error is reported once (Rebello et al., "Can
+Applications Recover from fsync Failures?", ATC'20, §4; btrfs reverts the page; PostgreSQL's
+fsyncgate, 2018). The log's fsync error is fatal and the node exits, but its restart in the same
+boot read the active segment through the cache: the group the failed fsync never wrote, then an
+fsync that wrote nothing and succeeded, and the node's checkpoint and replicas counted the group
+as durable. A power loss then took it, and the node refused to start for good (its checkpoint
+past its log) or found damage followed by a later group. `sync_on_open` reasoned about a killed
+process's *dirty* pages only, and the model dropped what a failed fsync had not written
+(`MC_kill_syncfail_trustcache`: `SyncedOnDisk`). Fixed: `Log::open` fsyncs the active segment
+and drops its clean pages (`POSIX_FADV_DONTNEED`, `read_from_disk`) before it scans it, and the
+node does the same to `streams.redb` before redb opens it (`drop_cached`). Tests:
+`props_page_cache::the_open_reads_the_active_segment_from_disk_not_from_the_page_cache`
+(`crates/storage/tests/log.rs`) and
+`summary::props::the_open_reads_the_database_from_disk_not_from_the_page_cache` (both failed
+first: the page was still cached after the open). Not verified: that the kernel drops the pages
+(`POSIX_FADV_DONTNEED` is advice; a page another process maps or locks stays, and nothing maps
+these files), and no acceptance scenario: the `lostwrites.c` shim fails an fsync without the
+kernel's page cache behaviour, which no process outside the kernel can show the node.
 
 ### `SegmentRoll`: a segment roll and the restart after it
 
@@ -645,7 +741,7 @@ what the test reads).
 |---|---|---|
 | `record::proofs::decode_is_total_and_bounded` | `decode` never panics; an accepted record is of format 2 or 3, lies inside the buffer, its header (72 or 76 bytes), key and payload exactly fill its length, a format 2 record's tag is 32 bits, its generation is the one asked for, `next` is 8-aligned | 84-byte buffers, every offset 0..=9, any bytes and checksum |
 | `record::proofs::padded_record_roundtrips`, `padded_record_of_format_2_roundtrips` | `decode(encode(x)) = x` field for field (the accept time too), `Invalid` under any other generation, in format 3 and 2 | 2-byte key, 3-byte payload, any field values |
-| `log::proofs::manifest_decode_never_panics` | a manifest slot of any bytes decodes or is refused | 0..=101 bytes |
+| `log::proofs::manifest_decode_never_panics` | a manifest slot of any bytes decodes or is refused, and says write caching only in format 3 | 0..=125 bytes |
 | `log::proofs::newer_never_panics` | `newer` and `slot_sums` of any bytes never panic; a format is said newer only under its magic and past `SEG_VERSION`; a slot sums only with its body inside it | 0..=29 bytes, any checksum |
 | `log::proofs::index_decode_two_keys`, `index_decode_covers_records` (`index_decode_never_panics` before) | an index file of any bytes decodes or is refused; an accepted one declares what it holds, and its key runs cover its by-key section | 0..=68 bytes: no record, two keys of up to 2 bytes; 0..=162 bytes: one record in each section, one key of up to 4 bytes |
 

@@ -704,6 +704,11 @@ impl Db {
     /// the database a node still closing holds (its last tasks keep it), as its segment log does.
     pub fn open(path: &std::path::Path, cache: usize) -> Result<Db> {
         let create = || -> Result<Shared> {
+            // (read from disk, not from pages a failed fsync left in the cache: fsyncgate, as
+            // the log's active segment, `leader0_storage::log::drop_cached`)
+            if path.exists() {
+                leader0_storage::log::drop_cached(path).map_err(err)?;
+            }
             let mut b = redb::Database::builder();
             let s = Db::shared(b.set_cache_size(cache).create(path).map_err(err)?)?;
             // (the file's directory entry, durable before a checkpoint is: Directory entries are
@@ -1314,6 +1319,53 @@ mod props {
             closing.join().unwrap();
             again.unwrap();
         }
+    }
+
+    /// How many pages of the file at `path` the page cache holds, of how many (`mincore` over
+    /// a mapping of it).
+    #[allow(unsafe_code)]
+    fn cached_pages(path: &std::path::Path) -> (usize, usize) {
+        use std::os::fd::AsRawFd;
+        let f = std::fs::File::open(path).unwrap();
+        let len = f.metadata().unwrap().len() as usize;
+        // SAFETY: a read-only shared mapping of a file this test owns, unmapped before return,
+        // and one byte per page of it for `mincore` to fill
+        unsafe {
+            let p = libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                f.as_raw_fd(),
+                0,
+            );
+            assert_ne!(p, libc::MAP_FAILED, "mmap");
+            let mut v = vec![0u8; len.div_ceil(4096)];
+            assert_eq!(libc::mincore(p, len, v.as_mut_ptr()), 0, "mincore");
+            libc::munmap(p, len);
+            (v.iter().filter(|b| **b & 1 == 1).count(), v.len())
+        }
+    }
+
+    /// Why: fsyncgate, as for the log's active segment (`leader0_storage::log::drop_cached`).
+    /// A failed fsync of the streams database fences the node, which exits; on ext4 and XFS the
+    /// pages it did not write stay in the page cache, clean, with their new bytes, and the next
+    /// start would read a checkpoint that is not on disk. The open drops the file's clean pages
+    /// before redb reads it: of a file the cache held whole, it holds only what redb read again.
+    #[test]
+    fn the_open_reads_the_database_from_disk_not_from_the_page_cache() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("streams.redb");
+        drop(Db::open(&p, 1 << 20).unwrap());
+        std::fs::read(&p).unwrap();
+        let (cached, pages) = cached_pages(&p);
+        assert_eq!(cached, pages, "the file is cached whole");
+        let _db = Db::open(&p, 1 << 20).unwrap();
+        let (cached, pages) = cached_pages(&p);
+        assert!(
+            cached < pages,
+            "the open read the database through the page cache: {cached} of {pages} pages cached"
+        );
     }
 
     fn age() -> impl Strategy<Value = Age> {

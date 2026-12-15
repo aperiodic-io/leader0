@@ -4118,3 +4118,350 @@ mod model_drop_files {
         assert_eq!(segs_on_disk(), before[1..], "not swept: {before:?}");
     }
 }
+
+mod props_page_cache {
+    use super::*;
+    use std::os::unix::fs::FileExt;
+
+    /// How many of the pages of `path` in `[at, at + len)` the page cache holds (`mincore`
+    /// over a mapping of them).
+    #[allow(unsafe_code)]
+    fn cached_pages(path: &Path, at: u64, len: usize) -> usize {
+        use std::os::fd::AsRawFd;
+        let f = std::fs::File::open(path).unwrap();
+        // SAFETY: a read-only shared mapping of a file this test owns, unmapped before return,
+        // and one byte per page of it for `mincore` to fill
+        unsafe {
+            let p = libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                f.as_raw_fd(),
+                at as libc::off_t,
+            );
+            assert_ne!(p, libc::MAP_FAILED, "mmap");
+            let mut v = vec![0u8; len.div_ceil(4096)];
+            assert_eq!(libc::mincore(p, len, v.as_mut_ptr()), 0, "mincore");
+            libc::munmap(p, len);
+            v.iter().filter(|b| **b & 1 == 1).count()
+        }
+    }
+
+    /// The newest segment file of the log in `dir`.
+    fn newest_segment(dir: &Path) -> PathBuf {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                let n = p.file_name().unwrap().to_string_lossy().to_string();
+                n.starts_with("seg-") && n.ends_with(".log")
+            })
+            .collect();
+        v.sort_by_key(|p| {
+            let n = p.file_name().unwrap().to_string_lossy().to_string();
+            n["seg-".len()..n.len() - ".log".len()]
+                .parse::<u64>()
+                .unwrap()
+        });
+        v.pop().unwrap()
+    }
+
+    /// Why: fsyncgate. On ext4 and XFS a page whose writeback failed stays in the page cache
+    /// with its new bytes, marked clean (Rebello et al., ATC'20, §4), and no later fsync writes
+    /// it: the error went once, to the process the failure killed (`Error::Fatal`). A restart
+    /// in the same boot that reads the active segment through the cache reads a group that is
+    /// not on disk, its fsync writes nothing and succeeds, and the node counts the group as
+    /// durable (SegmentLog's `drop_cache_on_open`, `SyncedOnDisk`). The open drops the
+    /// segment's clean pages before it reads it. A clean page the scan does not reach stands
+    /// for such a page here: once the log is open, the cache no longer holds it.
+    #[test]
+    fn the_open_reads_the_active_segment_from_disk_not_from_the_page_cache() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = || {
+            let mut c = cfg(d.path(), 128 << 20);
+            (c.spares, c.fallocate_spares) = (0, true);
+            c
+        };
+        let mut log = Log::open(cfg()).unwrap();
+        log.append(&[(meta(0), &b"x"[..])]).unwrap();
+        drop(log);
+        let seg = newest_segment(d.path());
+        let at = std::fs::metadata(&seg).unwrap().len() - 4096;
+        let f = std::fs::OpenOptions::new().write(true).open(&seg).unwrap();
+        f.write_all_at(&[0u8; 4096], at).unwrap();
+        f.sync_data().unwrap();
+        drop(f);
+        assert_eq!(cached_pages(&seg, at, 4096), 1, "the page is cached");
+        let log = Log::open(cfg()).unwrap();
+        assert_eq!(
+            cached_pages(&seg, at, 4096),
+            0,
+            "the open read the active segment through the page cache"
+        );
+        assert_eq!(log.next_lsn(), 1);
+    }
+}
+
+/// Recovery decides a lost tail by how the active segment was written, as the manifest keeps it
+/// (SegmentLog's `persist_mode`: `MC_modechange`), not by the config it starts with.
+mod props_caching_mode {
+    use super::*;
+
+    /// Why: a log that fsynced and acknowledged every group, damaged, then started with write
+    /// caching on (the operator turned it on) took the damage for a lost unsynced tail and
+    /// dropped every group after it: 50 acknowledged, fsynced records gone with no error
+    /// (`MC_modechange_tocaching`: `FailClosed`).
+    #[test]
+    fn damage_in_a_log_fsynced_group_by_group_fails_closed_though_caching_is_turned_on() {
+        let d = tempfile::tempdir().unwrap();
+        let at;
+        {
+            let mut log = Log::open(cfg(d.path(), 1 << 20)).unwrap();
+            fill(&mut log, 0, 100, 1, 300);
+            at = log.reader().entries(50, 1).unwrap()[0].offset;
+        }
+        let active = segment_files(d.path()).pop().unwrap();
+        patch(&active, at + record::HEADER as u64 + 3, &[0x5A; 4]);
+        match Log::open(deferred(d.path(), 1 << 20, 1 << 20)) {
+            Err(Error::Corrupt(msg)) => assert!(msg.contains("later"), "{msg}"),
+            Err(e) => panic!("wrong error: {e}"),
+            Ok(log) => panic!("opened at lsn {}, its damage dropped", log.next_lsn()),
+        }
+        // and the same without caching, as before
+        assert!(matches!(
+            Log::open(cfg(d.path(), 1 << 20)),
+            Err(Error::Corrupt(_))
+        ));
+    }
+
+    /// Why: the other way round, a power loss under write caching that kept a later unsynced
+    /// group and lost an earlier one, and a start with caching off (the operator turned it off),
+    /// refused to start: a false alarm (`MC_modechange_tofsync`: `NoFalseAlarm`).
+    #[test]
+    fn a_lost_tail_of_a_run_with_caching_is_dropped_though_caching_is_turned_off() {
+        let d = tempfile::tempdir().unwrap();
+        let lost;
+        {
+            let mut log = Log::open(deferred(d.path(), 1 << 20, 1 << 20)).unwrap();
+            fill(&mut log, 0, 4, 2, 300);
+            log.flush().unwrap();
+            lost = unsynced_groups(&mut log, 8, 3, 2, 300);
+        }
+        let active = segment_files(d.path()).pop().unwrap();
+        patch(&active, lost, &[0u8; 64]);
+        let mut log = Log::open(cfg(d.path(), 1 << 20)).unwrap();
+        assert_eq!(
+            log.next_lsn(),
+            8,
+            "the synced prefix, nothing after the hole"
+        );
+        check_all(&log, 0, 8, 300);
+        // from here every group is fsynced: damage before a later group is damage
+        fill(&mut log, 8, 3, 2, 300);
+        let at = log.reader().entries(9, 1).unwrap()[0].offset;
+        drop(log);
+        patch(&active, at + record::HEADER as u64 + 3, &[0x5A; 4]);
+        assert!(matches!(
+            Log::open(deferred(d.path(), 1 << 20, 1 << 20)),
+            Err(Error::Corrupt(_))
+        ));
+    }
+
+    /// Why: a write-caching node is rolled back by starting it once with caching off, which
+    /// writes its manifest as format 2: both slots must be, for a release before this one
+    /// refuses a MANIFEST either slot of which is of a newer format.
+    #[test]
+    fn a_start_without_caching_leaves_no_slot_of_format_3() {
+        let d = tempfile::tempdir().unwrap();
+        {
+            let mut log = Log::open(deferred(d.path(), 1 << 20, 1 << 20)).unwrap();
+            fill(&mut log, 0, 2, 1, 100);
+            log.flush().unwrap();
+        }
+        drop(Log::open(cfg(d.path(), 1 << 20)).unwrap());
+        let mf = std::fs::read(d.path().join("MANIFEST")).unwrap();
+        let version = |o: usize| u32::from_le_bytes(mf[o + 4..o + 8].try_into().unwrap());
+        assert_eq!((version(0), version(64 << 10)), (2, 2));
+    }
+
+    /// Why: each run with caching says so in the manifest from where it began, a reopened
+    /// segment's too: a lost tail of the second run of one segment is that run's, dropped.
+    #[test]
+    fn a_lost_tail_of_a_second_run_with_caching_on_one_segment_is_dropped() {
+        let d = tempfile::tempdir().unwrap();
+        let c = || deferred(d.path(), 1 << 20, 1 << 20);
+        drop(Log::open(cfg(d.path(), 1 << 20)).unwrap());
+        {
+            let mut log = Log::open(c()).unwrap();
+            fill(&mut log, 0, 2, 2, 300);
+            log.flush().unwrap();
+        }
+        let lost;
+        {
+            let mut log = Log::open(c()).unwrap();
+            lost = unsynced_groups(&mut log, 4, 3, 2, 300);
+        }
+        let active = segment_files(d.path()).pop().unwrap();
+        patch(&active, lost, &[0u8; 64]);
+        assert_eq!(Log::open(c()).unwrap().next_lsn(), 4);
+    }
+
+    /// Why: with caching on in both runs, what the first run wrote was synced by the second's
+    /// open: damage there, followed by the second run's writes within the unsynced bound, is
+    /// damage, not the second run's lost tail.
+    #[test]
+    fn damage_before_where_this_run_s_caching_began_fails_closed() {
+        let d = tempfile::tempdir().unwrap();
+        let c = || deferred(d.path(), 1 << 20, 1 << 20);
+        let at;
+        {
+            let mut log = Log::open(c()).unwrap();
+            fill(&mut log, 0, 4, 2, 300);
+            at = log.reader().entries(2, 1).unwrap()[0].offset;
+        }
+        {
+            let mut log = Log::open(c()).unwrap();
+            fill(&mut log, 8, 2, 2, 300);
+        }
+        let active = segment_files(d.path()).pop().unwrap();
+        patch(&active, at + record::HEADER as u64 + 3, &[0x5A; 4]);
+        match Log::open(c()) {
+            Err(Error::Corrupt(msg)) => assert!(msg.contains("later"), "{msg}"),
+            Err(e) => panic!("wrong error: {e}"),
+            Ok(log) => panic!("opened at lsn {}, its damage dropped", log.next_lsn()),
+        }
+    }
+}
+
+mod props_truncation {
+    use super::*;
+
+    /// Why: recovery truncates what follows the first record that does not read at the end of
+    /// the active segment (a torn final write, or with write caching a lost unsynced tail),
+    /// and said nothing of it: an operator could not tell a start that dropped records from
+    /// one that dropped none, nor a wrongly decided lost tail (as the caching mode read from
+    /// the config, an earlier fix) from a clean start. The open counts the records it dropped
+    /// that still read and the bytes it cut, and a clean start counts none.
+    #[test]
+    fn the_open_counts_the_records_and_bytes_it_truncates() {
+        let d = tempfile::tempdir().unwrap();
+        let c = || deferred(d.path(), 1 << 20, 1 << 20);
+        let (lost, end);
+        {
+            let mut log = Log::open(c()).unwrap();
+            fill(&mut log, 0, 4, 2, 300);
+            log.flush().unwrap();
+            lost = unsynced_groups(&mut log, 8, 3, 2, 300);
+            let last = log.reader().entries(13, 1).unwrap()[0].clone();
+            end = last.offset + record::HEADER as u64;
+        }
+        // the first unsynced group's first record never reached disk; the five after it did
+        let active = segment_files(d.path()).pop().unwrap();
+        patch(&active, lost, &[0u8; 64]);
+        let log = Log::open(c()).unwrap();
+        assert_eq!(log.next_lsn(), 8);
+        let s = log.stats();
+        assert_eq!(s.recovery_truncated_records, 5, "{s:?}");
+        assert!(
+            s.recovery_truncated_bytes >= end - lost - 64
+                && s.recovery_truncated_bytes <= end - lost,
+            "{s:?}: {} bytes past the end",
+            end - lost
+        );
+        drop(log);
+        let s = Log::open(c()).unwrap().stats();
+        assert_eq!(
+            (s.recovery_truncated_records, s.recovery_truncated_bytes),
+            (0, 0),
+            "a clean start truncates nothing"
+        );
+    }
+}
+
+mod props_manifest_create {
+    use super::*;
+
+    /// Why: a new log's MANIFEST was created and truncated in place, then written: a crash
+    /// before its bytes were durable left an empty MANIFEST, and every later open refused it
+    /// ("both manifest slots are invalid"), for good. The log is now created under a temporary
+    /// name and renamed into place once synced; an empty MANIFEST beside no segment (all a
+    /// crash in that creation left, with a release before this one) is a log that was never
+    /// made, and opens as a new one.
+    #[test]
+    fn a_log_whose_creation_a_crash_cut_short_opens_as_a_new_log() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("MANIFEST"), b"").unwrap();
+        let mut log = Log::open(cfg(d.path(), 1 << 20)).unwrap();
+        assert_eq!(fill(&mut log, 0, 2, 1, 100), 2);
+        drop(log);
+        let log = Log::open(cfg(d.path(), 1 << 20)).unwrap();
+        check_all(&log, 0, 2, 100);
+        // (the new way's leftover: a temporary file, and no MANIFEST)
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("MANIFEST.tmp"), [7u8; 100]).unwrap();
+        let mut log = Log::open(cfg(d.path(), 1 << 20)).unwrap();
+        assert_eq!(fill(&mut log, 0, 1, 1, 100), 1);
+        drop(log);
+        assert_eq!(Log::open(cfg(d.path(), 1 << 20)).unwrap().next_lsn(), 1);
+    }
+
+    /// Why: only an empty regular file is a creation cut short. Anything else at the name is
+    /// read as the manifest (a pipe an operator, or a test holding the open, put there: the
+    /// acceptance suite's SIGTERM during recovery), never taken for a log never made.
+    #[test]
+    fn a_manifest_that_is_not_a_regular_file_is_read_not_taken_for_an_empty_one() {
+        let d = tempfile::tempdir().unwrap();
+        {
+            let mut log = Log::open(cfg(d.path(), 1 << 20)).unwrap();
+            fill(&mut log, 0, 2, 1, 100);
+        }
+        let mf = d.path().join("MANIFEST");
+        let bytes = std::fs::read(&mf).unwrap();
+        std::fs::remove_file(&mf).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&mf)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let writer = {
+            let mf = mf.clone();
+            std::thread::spawn(move || std::fs::write(&mf, bytes).unwrap())
+        };
+        let log = Log::open(cfg(d.path(), 1 << 20)).unwrap();
+        writer.join().unwrap();
+        check_all(&log, 0, 2, 100);
+    }
+
+    /// Why: the in-place creation of a release before this one wrote the file's length before
+    /// its bytes: a crash could leave it of zeros, as empty a log as one of no bytes.
+    #[test]
+    fn a_manifest_of_zeros_beside_no_segment_opens_as_a_new_log() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("MANIFEST"), vec![0u8; 128 << 10]).unwrap();
+        let mut log = Log::open(cfg(d.path(), 1 << 20)).unwrap();
+        assert_eq!(fill(&mut log, 0, 1, 1, 100), 1);
+        drop(log);
+        assert_eq!(Log::open(cfg(d.path(), 1 << 20)).unwrap().next_lsn(), 1);
+    }
+
+    /// Why: an empty MANIFEST beside segments is a log that lost its manifest, not one never
+    /// made: refused, its segments kept.
+    #[test]
+    fn an_empty_manifest_beside_segments_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        {
+            let mut log = Log::open(cfg(d.path(), 1 << 20)).unwrap();
+            fill(&mut log, 0, 2, 1, 100);
+        }
+        std::fs::write(d.path().join("MANIFEST"), b"").unwrap();
+        let before = segment_files(d.path());
+        assert!(matches!(
+            Log::open(cfg(d.path(), 1 << 20)),
+            Err(Error::Corrupt(_))
+        ));
+        assert_eq!(segment_files(d.path()), before);
+    }
+}
