@@ -615,7 +615,19 @@ mod model_owner {
             match st {
                 Step::Takeover => {
                     epoch += 1;
-                    let o = Owner::takeover(c.mc.clone(), &stream, epoch).await;
+                    let mut o = Owner::takeover(c.mc.clone(), &stream, epoch).await;
+                    // (a claim its node took and did not answer, killed just before: claimed
+                    // again, newer, as `Client::own` does; it fences the lost one)
+                    for _ in 0..3 {
+                        if !o
+                            .as_ref()
+                            .is_err_and(|e| e.to_string().contains("did not answer"))
+                        {
+                            break;
+                        }
+                        epoch += 1;
+                        o = Owner::takeover(c.mc.clone(), &stream, epoch).await;
+                    }
                     let o =
                         o.map_err(|e| TestCaseError::fail(format!("{st:?} at {epoch}: {e:#}")))?;
                     // NoLostAck: it holds every event acknowledged before it, at its number
@@ -708,11 +720,7 @@ mod model_owner {
                         Err(e) => {
                             // (or its node down or restarted since: it claims again)
                             let lost = e.reclaim();
-                            prop_assert!(
-                                superseded || lost || e.to_string().contains("unknown"),
-                                "{:#}",
-                                e
-                            )
+                            prop_assert!(superseded || lost || e.outcome_unknown(), "{:#}", e)
                         }
                     }
                 }

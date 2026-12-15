@@ -387,3 +387,32 @@ func TestAClaimNoNodeAnsweredIsClaimedAgainNewer(t *testing.T) {
 		t.Fatalf("a refusal is not claimed past: %v, %d claims", err, claims.Load())
 	}
 }
+
+// Why: an append the owner's node took and did not answer (killed, or frozen past the
+// deadline) may be stored: the caller is told ErrOutcomeUnknown, and so is the next append it
+// tries (Rust's owned::props::an_append_its_node_closed_on_unanswered_is_an_outcome_unknown).
+func TestAnAppendItsNodeDidNotAnswerIsAnOutcomeUnknown(t *testing.T) {
+	addr, _ := frameServer(t, func(_ byte, body []byte) (byte, []byte, bool) {
+		n := binary.LittleEndian.Uint32(body)
+		var req map[string]any
+		json.Unmarshal(body[4:4+n], &req)
+		if req["op"] == "claim" {
+			return kindOwner, encodeOwner(map[string]any{"is": "claimed", "epoch": req["epoch"], "len": 0}, nil), true
+		}
+		return 0, nil, false // the append: taken, and never answered
+	})
+	cl, err := Connect([]string{addr}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	o, err := cl.Takeover(ctx, "s", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"x", "y"} {
+		if _, err := o.Append(ctx, []OwnedEvent{{0, []byte(p)}}); !errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatalf("append %s: %v", p, err)
+		}
+	}
+}

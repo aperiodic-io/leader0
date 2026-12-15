@@ -91,7 +91,9 @@ impl Error {
     /// such a batch in its epoch. Its events may be read once already, or never: sent again
     /// they may be stored twice, and under their old dedup ids a node may drop them for a copy
     /// no reader reads. A delete whose node took it and did not answer, its floor not risen
-    /// since (`Client::delete`), is one too: `deleted_below` tells later.
+    /// since (`Client::delete`), is one too: `deleted_below` tells later; and an owner's
+    /// append its node took and did not answer, or answered unknown, and every append of that
+    /// owner after it (`owned::Owner::append`): its caller takes over again and reads.
     pub fn outcome_unknown(&self) -> bool {
         self.downcast_ref::<OutcomeUnknown>().is_some()
     }

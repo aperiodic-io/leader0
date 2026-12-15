@@ -856,6 +856,8 @@ var ErrRefused = errors.New("leader0: append refused")
 // after an attempt whose outcome was unknown (that attempt may be stored), or sent after such a
 // batch in its epoch. Its events may be read once already, or never: sending them again may store
 // them twice, and under their old dedup ids a node may drop them for a copy no reader reads.
+// An owner's append its node took and did not answer, or answered unknown, is one too, as every
+// append of that owner after it (Owner.Append).
 var ErrOutcomeUnknown = errors.New("leader0: append outcome unknown, not sent again")
 
 // ErrStillInFlight is the oldest batch's outcome unknown at its append deadline: it is sent

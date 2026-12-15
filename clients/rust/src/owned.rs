@@ -193,8 +193,9 @@ impl Owner {
     /// Appends `events` (time in µs, payload) at the next sequence numbers: the first of them
     /// once a majority of the stream's nodes hold the log through it. A refused append
     /// (`Refused`: a newer owner, a delete) stores nothing a reader will read. Any other
-    /// failure (the node lost, an outcome it does not know) is an outcome not known: the owner
-    /// takes no other append and its caller takes over again (a new `Owner`), and reads.
+    /// failure (the node lost, an outcome it does not know) is an outcome not known
+    /// (`Error::outcome_unknown`): the owner takes no other append and its caller takes over
+    /// again (a new `Owner`), and reads.
     pub async fn append(&mut self, events: &[(u64, &[u8])]) -> crate::Result<u64> {
         self.append_as(events, false, false).await.map_err(Error)
     }
@@ -230,10 +231,10 @@ impl Owner {
     }
 
     async fn append_as(&mut self, events: &[(u64, &[u8])], ckpt: bool, told: bool) -> Result<u64> {
-        anyhow::ensure!(
-            !self.poisoned,
-            "an earlier append's outcome is unknown: take over again"
-        );
+        if self.poisoned {
+            let why = "an earlier append's outcome is unknown: take over again";
+            return Err(crate::OutcomeUnknown::append(why).into());
+        }
         let log = LogId {
             stream: self.stream.clone(),
             writer: OWNER.into(),
@@ -259,7 +260,11 @@ impl Owner {
                 let code = e.downcast_ref::<OwnerAnswer>().map(|a| a.0);
                 let unknown = code.is_none_or(|c| c == OwnerCode::Unknown);
                 self.poisoned = unknown && e.downcast_ref::<Refused>().is_none();
-                return Err(e);
+                // (sent and not answered, or answered unknown: `Error::outcome_unknown`)
+                return Err(match self.poisoned {
+                    true => crate::OutcomeUnknown::append(format!("{e:#}")).into(),
+                    false => e,
+                });
             }
         };
         (self.len, self.poisoned) = (seq + events.len() as u64, false);
@@ -511,5 +516,72 @@ mod props {
         assert_eq!(o.append(&[(0, b"x")]).await.unwrap(), 0);
         assert!(o.append(&[(0, b"y")]).await.is_err());
         assert!(Owner::takeover_(mc.clone(), 0, "s", 2).await.is_err());
+    }
+
+    /// Why: an append sent to the owner's node, whose connection then closed unanswered (the
+    /// node killed), may be stored: the caller is told `outcome_unknown`, as `append`'s doc
+    /// says, and so is the next append it tries; neither is a bare "connection closed"
+    /// (an earlier change's walk).
+    #[tokio::test]
+    async fn an_append_its_node_closed_on_unanswered_is_an_outcome_unknown() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("tcp://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                        let out = match f.kind {
+                            Kind::Hello => Frame::new(
+                                Kind::Ack,
+                                f.req_id,
+                                crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
+                            ),
+                            _ => match decode_owner(&f.body).unwrap().0 {
+                                OwnerReq::Claim { epoch, .. } => {
+                                    let h = OwnerResp::Claimed {
+                                        epoch,
+                                        len: 0,
+                                        ckpt: None,
+                                    };
+                                    Frame::new(Kind::Owner, f.req_id, encode_owner(&h, &[]))
+                                }
+                                // (stream "r": the node holds no owner of the claim)
+                                OwnerReq::Append { stream, .. } if stream == "r" => {
+                                    let h = OwnerResp::Refused {
+                                        code: OwnerCode::Reclaim,
+                                        at: 0,
+                                        why: "restarted".into(),
+                                    };
+                                    Frame::new(Kind::Owner, f.req_id, encode_owner(&h, &[]))
+                                }
+                                // the append: taken, and the node goes away unanswering
+                                _ => return,
+                            },
+                        };
+                        let mut b = bytes::BytesMut::new();
+                        out.encode_into(&mut b);
+                        if c.write_all(&b).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let mc = MeshClient::new(vec![addr.parse().unwrap()], "t".into()).unwrap();
+        // (a reclaim is an answer: nothing stored, the owner not poisoned)
+        let mut r = Owner::takeover_(mc.clone(), 0, "r", 1).await.unwrap();
+        let e = r.append(&[(0, b"x")]).await.unwrap_err();
+        assert!(
+            e.reclaim() && !e.outcome_unknown() && !r.is_poisoned(),
+            "{e:#}"
+        );
+        let mut o = Owner::takeover_(mc, 0, "s", 1).await.unwrap();
+        let e = o.append(&[(0, b"x")]).await.unwrap_err();
+        assert!(e.outcome_unknown() && !e.reclaim(), "{e:#}");
+        assert!(o.is_poisoned());
+        let e = o.append(&[(0, b"y")]).await.unwrap_err();
+        assert!(e.outcome_unknown(), "{e:#}");
     }
 }
