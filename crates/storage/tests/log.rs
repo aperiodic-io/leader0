@@ -4294,3 +4294,48 @@ mod props_caching_mode {
         }
     }
 }
+
+mod props_truncation {
+    use super::*;
+
+    /// Why: recovery truncates what follows the first record that does not read at the end of
+    /// the active segment (a torn final write, or with write caching a lost unsynced tail),
+    /// and said nothing of it: an operator could not tell a start that dropped records from
+    /// one that dropped none, nor a wrongly decided lost tail (as the caching mode read from
+    /// the config, an earlier fix) from a clean start. The open counts the records it dropped
+    /// that still read and the bytes it cut, and a clean start counts none.
+    #[test]
+    fn the_open_counts_the_records_and_bytes_it_truncates() {
+        let d = tempfile::tempdir().unwrap();
+        let c = || deferred(d.path(), 1 << 20, 1 << 20);
+        let (lost, end);
+        {
+            let mut log = Log::open(c()).unwrap();
+            fill(&mut log, 0, 4, 2, 300);
+            log.flush().unwrap();
+            lost = unsynced_groups(&mut log, 8, 3, 2, 300);
+            let last = log.reader().entries(13, 1).unwrap()[0].clone();
+            end = last.offset + record::HEADER as u64;
+        }
+        // the first unsynced group's first record never reached disk; the five after it did
+        let active = segment_files(d.path()).pop().unwrap();
+        patch(&active, lost, &[0u8; 64]);
+        let log = Log::open(c()).unwrap();
+        assert_eq!(log.next_lsn(), 8);
+        let s = log.stats();
+        assert_eq!(s.recovery_truncated_records, 5, "{s:?}");
+        assert!(
+            s.recovery_truncated_bytes >= end - lost - 64
+                && s.recovery_truncated_bytes <= end - lost,
+            "{s:?}: {} bytes past the end",
+            end - lost
+        );
+        drop(log);
+        let s = Log::open(c()).unwrap().stats();
+        assert_eq!(
+            (s.recovery_truncated_records, s.recovery_truncated_bytes),
+            (0, 0),
+            "a clean start truncates nothing"
+        );
+    }
+}

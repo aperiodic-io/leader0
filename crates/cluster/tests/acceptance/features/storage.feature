@@ -270,6 +270,8 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
     And a torn, unacknowledged write is left after the last record of node 0's active segment
     And node 0 is started
     Then node 0 holds exactly the writer's 200 batches
+    And node 0's metrics count the bytes its recovery cut from the end of its log, and no record that still read
+    And node 0's log says "recovery truncated the end of the log"
     When the writer appends 50 more batches
     Then every acknowledged batch is readable from node 0
 

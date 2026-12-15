@@ -580,6 +580,18 @@ too, a later run's open had synced what the run before wrote); the format:
 `features/storage.feature`, "Damage followed by later data stops the node, though its operator
 has turned write caching on".
 
+**Found (a silent truncation).** What recovery cut from the end of the log (a torn final
+write, or a lost unsynced tail) was in no metric and no log line, so a wrongly decided lost tail
+(above) was silent too. The open now counts the records it dropped that still read and the bytes
+it cut (`Stats::recovery_truncated_records`, `recovery_truncated_bytes`: `records_in` over what
+it zeroes), and the node exports them (`leader0_recovery_truncated_records`,
+`leader0_recovery_truncated_bytes`) and warns. Tests (each failed first):
+`props_truncation::the_open_counts_the_records_and_bytes_it_truncates`
+(`crates/storage/tests/log.rs`: 0 counted for 5 records cut),
+`node::props_metrics::a_start_that_truncates_its_log_counts_what_it_cut` (no such metric);
+`features/storage.feature`, "A torn final write is truncated and the node carries on" (the
+metrics and the warning). No protocol model: a count of what the scan already decided.
+
 **Found (fsyncgate).** On ext4 and XFS a page whose writeback failed stays in the page cache
 with its new bytes, marked clean, and the error is reported once (Rebello et al., "Can
 Applications Recover from fsync Failures?", ATC'20, §4; btrfs reverts the page; PostgreSQL's

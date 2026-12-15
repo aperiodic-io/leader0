@@ -268,6 +268,10 @@ written is the manifest's to say (format 3, `Manifest::caching`, written before 
 append of a run), not the config the node starts with: a log written with an fsync per group
 and damaged refuses to start though the operator has turned caching on, and a power loss under
 caching is a lost tail though caching was turned off since.
+What a start cut from the end of the log is counted (`leader0_recovery_truncated_records`, the
+records that still read and were dropped with it, none acknowledged on the node's fsync, and
+`leader0_recovery_truncated_bytes`) and said in the node's log ("recovery truncated the end of
+the log"): a start that cut nothing counts 0.
 
 **What it costs** (measured 2026-11-23 on this repository's build machine: 4 shared cores of a
 2.1 GHz Xeon, release build, page cache warm; a 2.0 GiB log of 600,000 batches of 3.4 KB, the

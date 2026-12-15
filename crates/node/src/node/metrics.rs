@@ -9,7 +9,7 @@ impl<A: Addon> LocalNode<A> {
         let s = self.counters();
         let w = &self.wal.stats;
         let h = self.store.hot_stats();
-        let rows: [(&str, &str, u64); 20] = [
+        let rows: [(&str, &str, u64); 22] = [
             ("leader0_batches", "gauge", s.batches),
             ("leader0_events", "gauge", s.events),
             ("leader0_bytes", "gauge", s.bytes),
@@ -25,6 +25,17 @@ impl<A: Addon> LocalNode<A> {
                 "leader0_recovery_scanned_bytes",
                 "gauge",
                 s.recovery_scanned_bytes,
+            ),
+            // what this start's recovery cut from the end of the log (the node's log says so)
+            (
+                "leader0_recovery_truncated_records",
+                "gauge",
+                w.recovery_truncated_records.load(Ordering::Relaxed),
+            ),
+            (
+                "leader0_recovery_truncated_bytes",
+                "gauge",
+                w.recovery_truncated_bytes.load(Ordering::Relaxed),
             ),
             ("leader0_dedup_window_seconds", "gauge", s.dedup_window_s),
             (

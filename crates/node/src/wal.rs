@@ -145,6 +145,10 @@ pub struct WalStats {
     /// (`leader0_spares_zeroed_total`).
     pub spares_zeroed: AtomicU64,
     pub recovery_scanned_bytes: AtomicU64,
+    /// What this start's recovery cut from the end of the log: the records that still read
+    /// and the bytes (`leader0_recovery_truncated_records`, `leader0_recovery_truncated_bytes`).
+    pub recovery_truncated_records: AtomicU64,
+    pub recovery_truncated_bytes: AtomicU64,
     /// Bytes of records in the log now (what the node cap bounds).
     pub log_bytes: AtomicU64,
     /// The newest append time given (ms): no record is stamped before it.
@@ -289,6 +293,7 @@ impl Wal {
         stats
             .recovery_scanned_bytes
             .store(s.recovery_scanned_bytes, Ordering::Relaxed);
+        say_truncated(&s, &stats);
         let fatal = Arc::new(AtomicBool::new(false));
         let log = Arc::new(Mutex::new(log));
         let gate = Arc::new(Mutex::new(false));
@@ -702,6 +707,27 @@ fn publish(
     stats
         .spares_zeroed
         .store(s.spares_zeroed, Ordering::Relaxed);
+}
+
+/// Counts what the open cut from the end of the log, and says so in the node's log: a torn
+/// final write, or with write caching a lost unsynced tail (none of it acknowledged on this
+/// node's fsync; under write caching, what was acknowledged is on the replicas).
+fn say_truncated(s: &leader0_storage::Stats, stats: &WalStats) {
+    let (records, bytes) = (s.recovery_truncated_records, s.recovery_truncated_bytes);
+    stats
+        .recovery_truncated_records
+        .store(records, Ordering::Relaxed);
+    stats
+        .recovery_truncated_bytes
+        .store(bytes, Ordering::Relaxed);
+    if bytes > 0 {
+        tracing::warn!(
+            records,
+            bytes,
+            "recovery truncated the end of the log: a torn final write, or with write caching \
+             a lost unsynced tail (repair brings back what the replicas hold)"
+        );
+    }
 }
 
 /// Says, in the log only, that a drop left files it did not remove (`Stats::removes_failed`

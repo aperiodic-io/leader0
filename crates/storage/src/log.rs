@@ -183,6 +183,11 @@ pub struct Stats {
     pub index_rebuilds: u64,
     pub bytes: u64,
     pub recovery_scanned_bytes: u64,
+    /// What the open cut from the end of the log: a torn final write, or with write caching a
+    /// lost unsynced tail. The records that still read and were dropped with it (none of them
+    /// acknowledged on this node's fsync), and the bytes cut (zeroed).
+    pub recovery_truncated_records: u64,
+    pub recovery_truncated_bytes: u64,
     pub spare_hits: u64,
     pub roll_stalls: u64,
     pub recycled: u64,
@@ -1954,6 +1959,9 @@ struct Scan {
     /// Bytes past `end` that may hold stale same-generation data (zero them before reuse).
     dirty_end: u64,
     scanned: u64,
+    /// Records of this generation in `[end, dirty_end)` that still read: dropped with the
+    /// truncation (`Stats::recovery_truncated_records`).
+    truncated: u64,
 }
 
 /// The name of the file a log locks in its directory: one log a directory, in one process or
@@ -2419,6 +2427,8 @@ impl Log {
             if !zeros.is_empty() {
                 seg.file.write_all_at(&zeros, s.end)?;
             }
+            log.stats.recovery_truncated_records += s.truncated;
+            log.stats.recovery_truncated_bytes += zeros.len() as u64;
             // and the zeros made durable before anything counts on what the scan kept (a
             // killed process's unsynced tail, still in the page cache, was synced before the
             // scan read it, `read_from_disk`: SegmentLog's `sync_on_open`, `SyncedOnDisk`; the
@@ -3322,6 +3332,7 @@ fn scan(
         damaged: false,
         dirty_end: 0,
         scanned: 0,
+        truncated: 0,
     };
     let mut w = Window {
         file,
@@ -3440,8 +3451,31 @@ fn scan(
     if s.damaged {
         // zero at least one record header past the end, so a torn group's remains are gone
         s.dirty_end = dirty.max(x + record::HEADER as u64).min(len);
+        s.truncated = records_in(&mut w, s.end, s.dirty_end, (generation, format))?;
+        s.scanned = w.scanned;
     }
     Ok(s)
+}
+
+/// The records of this generation that read, starting in `[pos, end)`: what a truncation there
+/// drops.
+fn records_in(
+    w: &mut Window<'_>,
+    mut pos: u64,
+    end: u64,
+    (generation, format): (u64, u8),
+) -> Result<u64> {
+    let mut n = 0;
+    while pos < end {
+        let rel = w.cover_ahead(pos, w.len)?;
+        if let Decoded::Record { next, .. } = decode_in(&w.buf, rel, generation, format) {
+            n += 1;
+            pos += (next - rel) as u64;
+            continue;
+        }
+        pos += 8;
+    }
+    Ok(n)
 }
 
 /// The end of the header of the last record of this generation written in `[pos, end)`
