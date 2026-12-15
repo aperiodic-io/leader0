@@ -5,7 +5,7 @@ protocol, to every node of one cluster. It is developed in that repository's `cl
 issues and pull requests there.
 
 ```sh
-go get github.com/aperiodic-io/leader0/clients/go
+go get github.com/aperiodic-io/leader0/clients/go@v0.9.0
 ```
 
 (Go 1.25 or later: the module's `go.mod` says so.)

@@ -24,7 +24,7 @@
 extern "C" {
 #endif
 
-#define LEADER0_VERSION "0.1.0"
+#define LEADER0_VERSION "0.9.0"
 
 typedef enum l0_status {
     L0_OK = 0,

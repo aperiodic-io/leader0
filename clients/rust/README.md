@@ -39,7 +39,7 @@ Add the crate (pin a commit of this repository):
 
 ```toml
 [dependencies]
-leader0-client = { git = "https://github.com/aperiodic-io/leader0", rev = "<commit>" }
+leader0-client = "0.9"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -135,7 +135,7 @@ Turn on the `testkit` feature to start a real Leader0 cluster in Docker from you
 
 ```toml
 [dev-dependencies]
-leader0-client = { git = "https://github.com/aperiodic-io/leader0", rev = "<commit>", features = ["testkit"] }
+leader0-client = { version = "0.9", features = ["testkit"] }
 ```
 
 ```rust
@@ -190,8 +190,8 @@ Compacted streams work the same way: `p.Put(timeUs, key, value)` to write and
 
 ## Compatibility: upgrade nodes first
 
-Each version of these clients is tested against one Leader0 build: the commit named in
-`testkit::IMAGE`, published as `ghcr.io/aperiodic-io/leader0:sha-<commit>`. A newer client may send
+Each version of these clients is tested against one Leader0 build: the release's node image,
+`testkit::IMAGE` (`ghcr.io/aperiodic-io/leader0:<version>`). A newer client may send
 requests an older node rejects. **Upgrade your nodes before you upgrade your readers.**
 
 ## Contributing
