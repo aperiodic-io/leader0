@@ -4653,7 +4653,9 @@ claimed again across a node's restart, a damaged catalog refused, every request 
 gone refused and never acknowledged, TLS alone with TLS set; its admission is a test's, so that
 an edition's refusals (read-only, write-only, a quota, a rate, a revoked token) are reached, on
 every write (a Produce, a topic made, offsets committed, a producer id) and on a timestamp
-seek's reads (`catalog_offsets_and_timestamp_scans_are_held_to_the_tenancy`).
+seek (`catalog_offsets_and_timestamp_scans_are_held_to_the_tenancy`), and a commit that waits for
+its admission holds up none of its group's members
+(`a_commit_waiting_for_its_admission_holds_up_no_member_of_its_group`).
 
 **Codecs.** `codec::props` (primitives round-trip in both encodings, unknown tagged fields
 skipped, headers round-trip, arbitrary bytes never panic) and `batch::props` (records

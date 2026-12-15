@@ -42,8 +42,10 @@ config's one token for its one prefix, reading and writing, with no quota, rate 
 edition with tenants gives the listener its own: a token to a tenant's prefix and grant, every
 write admitted or refused by the tenant's quota and rate (a Produce's records, a topic's catalog
 record, a group's committed offsets and a producer id, each an append to its stream; refused, a
-quota is `POLICY_VIOLATION` and the rate `REQUEST_TIMED_OUT`), what a `ListOffsets` by timestamp
-reads charged against the rate (`Admission::seek`), and every signed-in connection's
+quota is `POLICY_VIOLATION` and the rate `REQUEST_TIMED_OUT`; a topic that exists is answered so
+and charged nothing), a `ListOffsets` by timestamp charged against the rate once before its scan
+(`Admission::seek`, the cost the edition's), each admission waited for before the partition or
+the group is taken, and every signed-in connection's
 token checked again before each of its requests, so that a revoked key's connection is closed
 at its next request.
 
@@ -107,8 +109,7 @@ Every refusal is explicit: a setting a client relies on is never silently ignore
   streams, the catalog, the committed offsets and the producer ids must not be trimmed.
 - **Cold replay costs.** The catalog and the committed offsets are read back whole by a
   prefix's first request after a start, a partition's producer history by its first idempotent
-  write after a claim, and a timestamp seek scans the partition from 0 under its lock (each
-  read charged against the tenant's rate, so a seek over the rate waits its turn holding it).
+  write after a claim, and a timestamp seek scans the partition from 0 under its lock.
   Measured on small logs only (results/kafka.md).
 - **Multi-node load and fault validation.** The measurements are of one node on loopback; the
   fault scenarios (a node down, a coordinator restarted, the listener killed) run on three

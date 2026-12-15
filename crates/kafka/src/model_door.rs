@@ -75,8 +75,10 @@ struct Scoped {
     refuse: parking_lot::Mutex<Option<Refused>>,
     revoked: AtomicBool,
     used: AtomicU64,
-    /// The bytes timestamp lookups charged (`Admission::seek`).
+    /// The timestamp lookups charged (`Admission::seek`).
     seeked: AtomicU64,
+    /// Holds each `admit` until a permit is given, if set: an admission that waits its turn.
+    gate: parking_lot::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
 impl Admission for Arc<Scoped> {
@@ -105,6 +107,10 @@ impl Admission for Arc<Scoped> {
     }
 
     async fn admit(&self, _: &(), _: &str, _: u64) -> Result<(), Refused> {
+        let gate = self.gate.lock().clone();
+        if let Some(g) = gate {
+            g.acquire().await.unwrap().forget();
+        }
         self.refuse.lock().clone().map_or(Ok(()), Err)
     }
 
@@ -112,8 +118,8 @@ impl Admission for Arc<Scoped> {
         self.used.fetch_add(n, Ordering::Relaxed);
     }
 
-    async fn seek(&self, _: &(), bytes: u64) -> Result<(), Refused> {
-        self.seeked.fetch_add(bytes, Ordering::Relaxed);
+    async fn seek(&self, _: &()) -> Result<(), Refused> {
+        self.seeked.fetch_add(1, Ordering::Relaxed);
         self.refuse.lock().clone().map_or(Ok(()), Err)
     }
 }
@@ -1248,9 +1254,11 @@ async fn records_come_back_at_their_offsets_and_bad_ones_store_nothing() {
 /// Why: what a client writes or scans is held to its tenancy, not a Produce alone. A topic's
 /// catalog record and a group's committed offsets (whose metadata the client sizes) are
 /// admitted as appends to their streams, and a ListOffsets by timestamp, which reads the
-/// partition from its start, is charged against the rate (`Admission::seek`). Refused, each
-/// stores nothing and is answered as a Produce is: a quota `POLICY_VIOLATION`, the rate
-/// `REQUEST_TIMED_OUT`.
+/// partition from its start, is charged against the rate (`Admission::seek`, once, before the
+/// scan takes the partition). Refused, each stores nothing and is answered as a Produce is: a
+/// quota `POLICY_VIOLATION`, the rate `REQUEST_TIMED_OUT`. A topic that exists writes nothing,
+/// so it is answered that it exists, at a quota too (tools that make their topics at start
+/// take that as done).
 #[tokio::test]
 async fn catalog_offsets_and_timestamp_scans_are_held_to_the_tenancy() {
     let n = node().await;
@@ -1270,6 +1278,8 @@ async fn catalog_offsets_and_timestamp_scans_are_held_to_the_tenancy() {
         *admit.refuse.lock() = Some(refuse);
         let made = create_code(&mut c, 0, &create(0, "u", 1, 1, false, false, false)).await;
         assert_eq!(made, code, "CreateTopics");
+        let again = create_code(&mut c, 0, &create(0, "t", 1, 1, false, false, false)).await;
+        assert_eq!(again, TOPIC_ALREADY_EXISTS, "a topic that exists");
         assert_eq!(
             commit(&mut c, 2, &commit_body(2, "g", -1, "", "t", 0, 2)).await,
             code
@@ -1295,10 +1305,58 @@ async fn catalog_offsets_and_timestamp_scans_are_held_to_the_tenancy() {
     );
     let before = admit.seeked.load(Ordering::Relaxed);
     assert_eq!(list(&mut c, 1, "t", 0, at1).await, (0, at1, 1));
-    assert!(
-        admit.seeked.load(Ordering::Relaxed) > before,
-        "the scan was charged"
+    assert_eq!(
+        admit.seeked.load(Ordering::Relaxed),
+        before + 1,
+        "the scan, charged once"
     );
+    assert_eq!(list(&mut c, 1, "t", 0, -1).await, (0, -1, 3));
+    assert_eq!(
+        admit.seeked.load(Ordering::Relaxed),
+        before + 1,
+        "the end is no scan"
+    );
+}
+
+/// Why: an admission may wait its turn (a tenant's rate). A commit waiting there must not hold
+/// its group: the group's other members join and heartbeat meanwhile, or a commit near the rate
+/// would make them miss their sessions and rebalance the group again and again.
+#[tokio::test]
+async fn a_commit_waiting_for_its_admission_holds_up_no_member_of_its_group() {
+    let n = node().await;
+    let (_d, at, admit) = door(n.at, |_| {}).await;
+    let mut c = Plain::signed_in(at.kafka, "tenant").await;
+    assert_eq!(
+        create_code(&mut c, 0, &create(0, "t", 1, 1, false, false, false)).await,
+        0
+    );
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *admit.gate.lock() = Some(gate.clone());
+    let committing =
+        tokio::spawn(
+            async move { commit(&mut c, 2, &commit_body(2, "g", -1, "", "t", 0, 2)).await },
+        );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !committing.is_finished(),
+        "the commit waits for its admission"
+    );
+    let mut m = Plain::signed_in(at.kafka, "tenant").await;
+    let mut b = body(JOIN_GROUP, 0);
+    b.string("g");
+    b.i32(1000);
+    b.string("");
+    b.string("consumer");
+    b.array(1);
+    b.string("range");
+    b.nbytes(Some(b"sub"));
+    let joined = tokio::time::timeout(Duration::from_secs(5), m.call(JOIN_GROUP, 0, &b)).await;
+    let a = joined.expect("a member joins while the commit waits");
+    assert_eq!(Rd::new(&a, false).i16().unwrap(), 0);
+    gate.add_permits(1);
+    // (admitted, it is checked against the group as it is now: a member joined, so a
+    // standalone commit is a stale one)
+    assert_eq!(committing.await.unwrap(), ILLEGAL_GENERATION);
 }
 
 #[tokio::test]
@@ -1898,11 +1956,7 @@ async fn a_damaged_catalog_or_offset_log_is_refused_loudly() {
     let grant = admit.sign_in("tenant").await.unwrap();
     let got = fetch_partition(&st, &admit, &grant, "t", &f, 1 << 20).await;
     assert_eq!((got.code, got.hwm), (CORRUPT_MESSAGE, 1));
-    assert!(
-        st.offset_for_timestamp(&part, 0, &admit, &grant)
-            .await
-            .is_err()
-    );
+    assert!(st.offset_for_timestamp(&part, 0).await.is_err());
 }
 
 /// Why: with its node gone the listener answers each request that needs the node with a

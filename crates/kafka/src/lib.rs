@@ -894,6 +894,10 @@ async fn create_topics<A: Admission>(
                 true => (TOPIC_ALREADY_EXISTS, "the topic exists"),
                 false => (0, ""),
             }
+        } else if state.topics.read().contains_key(&name) {
+            // (nothing to write, so nothing to admit: a tool that makes its topics at start
+            // takes this as done, at a quota too)
+            (TOPIC_ALREADY_EXISTS, "the topic exists")
         } else if let Err(r) = admit
             // (the catalog's record, an append to the prefix's catalog stream)
             .admit(&grant.tenant, &state.meta_stream(), name.len() as u64 + 32)
@@ -1329,12 +1333,15 @@ async fn list_offsets<A: Admission>(
                     },
                     // (-3, the largest timestamp, is v7's: not served)
                     ..-2 => Err(UNSUPPORTED_VERSION),
-                    // (a scan from the start, each read charged against the rate: `seek`)
-                    ts => match state.offset_for_timestamp(&stream, ts, admit, grant).await {
-                        Ok(Ok(Some((off, at)))) => Ok((at, off)),
-                        Ok(Ok(None)) => Ok((-1, -1)),
-                        Ok(Err(r)) => Err(refused_code(&r)),
-                        Err(_) => Err(KAFKA_STORAGE_ERROR),
+                    // (a scan from the start: charged against the rate once, before it takes
+                    // the partition, so a wait for the rate holds up no write to it)
+                    ts => match admit.seek(&grant.tenant).await {
+                        Err(r) => Err(refused_code(&r)),
+                        Ok(()) => match state.offset_for_timestamp(&stream, ts).await {
+                            Ok(Some((off, at))) => Ok((at, off)),
+                            Ok(None) => Ok((-1, -1)),
+                            Err(_) => Err(KAFKA_STORAGE_ERROR),
+                        },
                     },
                 }
             };
@@ -1389,14 +1396,7 @@ async fn offset_commit<A: Admission>(
     if (2..=4).contains(&v) {
         let _retention_time_ms = r.i64()?;
     }
-    // (the group is held across the commit's append: no new generation overtakes the check)
-    let mut membership = state.group(&group).await?;
-    let refused = match grant.write {
-        true => membership.commit_code(&member, generation, crate::clock::now()),
-        false => GROUP_AUTHORIZATION_FAILED,
-    };
-    let mut topics = Vec::new();
-    let mut entries = Vec::new();
+    let mut asked = Vec::new();
     for _ in 0..r.array(3)? {
         let topic = r.string()?;
         let mut parts = Vec::new();
@@ -1405,50 +1405,69 @@ async fn offset_commit<A: Admission>(
             let offset = r.i64()?;
             let leader_epoch = if v >= 6 { Some(r.i32()?) } else { None };
             let metadata = r.nstring()?;
+            let position = Position {
+                offset,
+                leader_epoch,
+                metadata,
+                version: Some(2),
+            };
+            parts.push(OffsetCommitEntry {
+                group: group.clone(),
+                topic: topic.clone(),
+                partition: p,
+                position,
+            });
+        }
+        asked.push((topic, parts));
+    }
+    ensure!(r.buf.is_empty(), "trailing OffsetCommit bytes");
+    // (the entries are appends to the prefix's offsets stream, their metadata the client's to
+    // size: admitted as any append is, before the group is taken, so that a wait for the
+    // tenant's rate holds up none of its members)
+    let bytes = (asked.iter().flat_map(|a| &a.1))
+        .map(|e| serde_json::to_vec(e).map_or(0, |b| b.len() as u64))
+        .sum();
+    let admitted = match grant.write && asked.iter().any(|a| !a.1.is_empty()) {
+        true => (admit
+            .admit(&grant.tenant, &state.offsets_stream(), bytes)
+            .await)
+            .map_err(|r| refused_code(&r)),
+        false => Ok(()),
+    };
+    // (the group is held across the commit's append: no new generation overtakes the check)
+    let mut membership = state.group(&group).await?;
+    let refused = match grant.write {
+        true => membership.commit_code(&member, generation, crate::clock::now()),
+        false => GROUP_AUTHORIZATION_FAILED,
+    };
+    let mut topics = Vec::new();
+    let mut entries = Vec::new();
+    for (topic, parts) in asked {
+        let mut codes = Vec::new();
+        for e in parts {
+            let p = e.partition;
             let code = match refused {
                 0 if !state.partition_exists(&topic, p) => UNKNOWN_TOPIC_OR_PARTITION,
                 0 => {
-                    let position = Position {
-                        offset,
-                        leader_epoch,
-                        metadata,
-                        version: Some(2),
-                    };
-                    entries.push(OffsetCommitEntry {
-                        group: group.clone(),
-                        topic: topic.clone(),
-                        partition: p,
-                        position,
-                    });
+                    entries.push(e);
                     0
                 }
                 c => c,
             };
-            parts.push((p, code));
+            codes.push((p, code));
         }
-        topics.push((topic, parts));
+        topics.push((topic, codes));
     }
-    ensure!(r.buf.is_empty(), "trailing OffsetCommit bytes");
-    // (the entries are appends to the prefix's offsets stream, their metadata the client's to
-    // size: admitted as any append is)
-    let bytes = (entries.iter())
-        .map(|e| serde_json::to_vec(e).map_or(0, |b| b.len() as u64))
-        .sum();
-    let stored = match entries.is_empty() {
-        true => 0,
-        false => match admit
-            .admit(&grant.tenant, &state.offsets_stream(), bytes)
-            .await
-        {
-            Err(r) => refused_code(&r),
-            Ok(()) => match state.commit(&entries).await {
-                Ok(()) => 0,
-                Err(e) => {
-                    let prefix = &state.prefix;
-                    tracing::warn!("kafka: {prefix}: group {group}'s offsets not committed: {e:#}");
-                    REQUEST_TIMED_OUT
-                }
-            },
+    let stored = match (entries.is_empty(), admitted) {
+        (true, _) => 0,
+        (false, Err(code)) => code,
+        (false, Ok(())) => match state.commit(&entries).await {
+            Ok(()) => 0,
+            Err(e) => {
+                let prefix = &state.prefix;
+                tracing::warn!("kafka: {prefix}: group {group}'s offsets not committed: {e:#}");
+                REQUEST_TIMED_OUT
+            }
         },
     };
     drop(membership);

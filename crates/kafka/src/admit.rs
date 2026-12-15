@@ -63,14 +63,10 @@ pub trait Admission: Send + Sync + 'static {
     /// Adds `n` to what the tenant used. None kept by default.
     fn used(&self, _tenant: &Self::Tenant, _what: Use, _n: u64) {}
 
-    /// Charges `bytes` a lookup read without sending them (a ListOffsets by timestamp scans its
-    /// partition from the start) against the tenant's rate alone: it waits its turn first.
-    /// None charged by default.
-    fn seek(
-        &self,
-        _tenant: &Self::Tenant,
-        _bytes: u64,
-    ) -> impl Future<Output = Result<(), Refused>> + Send {
+    /// Charges a lookup that reads without sending what it reads (a ListOffsets by timestamp
+    /// scans its partition from the start) against the tenant's rate alone, once, before it
+    /// begins: what it costs is the edition's. It waits its turn first. None by default.
+    fn seek(&self, _tenant: &Self::Tenant) -> impl Future<Output = Result<(), Refused>> + Send {
         async { Ok(()) }
     }
 }
