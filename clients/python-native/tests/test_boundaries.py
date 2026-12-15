@@ -623,14 +623,14 @@ def test_the_blocking_client_passes_every_argument() -> None:
         with sync.Client([n.addr], "t", rpc_timeout=0.5) as c:
             c.append("s", "w", 1, 0, EV, codec.Codec.NONE, 3)
             assert [b for k, b in reqs if k == codec.K_APPEND][-1][0] == 3
-            c.append_many([BatchIn("s", "w", 2, 0, EV)], codec.Codec.NONE, 3)
+            assert c.append_many([BatchIn("s", "w", 2, 0, EV)], codec.Codec.NONE, 3) == [None]
             assert [b for k, b in reqs if k == codec.K_APPEND][-1][0] == 3
             p = c.producer("s", "w", epoch=5, next_seq=7)
             assert (p.epoch, p.next_seq) == (5, 7)
             c.consumer("s", None, Start.TIME, time_ms=42)
             assert heads(codec.K_CONTROL)[-1] == {"op": "cursor_at", "stream": "s", "time_ms": 42}
             c.rewind("s", "g", Cursor([("w", 1, 3)]))
-            assert heads(codec.K_CONTROL)[-1]["cursor"] == [["w", 1, 3]]
+            assert heads(codec.K_CONTROL)[-1]["cursor"] == [["w", 1, 3]] and heads(codec.K_CONTROL)[-1]["group"] == "g"
             assert c.streams("pre") == [] and heads(codec.K_CONTROL)[-1]["prefix"] == "pre"
             with c.tail("s", Cursor([("w", 1, 2)])) as t:
                 assert heads(codec.K_SUBSCRIBE)[-1]["cursor"] == [["w", 1, 2]]
@@ -645,8 +645,17 @@ def test_the_blocking_client_passes_every_argument() -> None:
             assert heads(codec.K_OWNER)[-1]["epoch"] == 77
             o.read(3, 99)
             assert {k: heads(codec.K_OWNER)[-1][k] for k in ("from", "max_bytes")} == {"from": 3, "max_bytes": 99}
+            o.read()
+            assert heads(codec.K_OWNER)[-1]["from"] == 0
             o.handoff(1, "to-x", "note-y")
             o.checkpoint(2, {"z": 1})
+            tails = [b[4 + int.from_bytes(b[:4], "little") :] for k, b in reqs if k == codec.K_OWNER][-2:]
+            payloads = [codec.decode_batch(t).events[0].payload for t in tails]
+            assert (
+                b'"note":"note-y"' in payloads[0]
+                and b'"to":"to-x"' in payloads[0]
+                and b'"state":{"z":1}' in payloads[1]
+            )
     finally:
 
         async def down() -> None:
@@ -658,3 +667,179 @@ def test_the_blocking_client_passes_every_argument() -> None:
         loop.close()
     sub = [json.loads(b) for k, b in reqs if k == codec.K_SUBSCRIBE_MANY]
     assert sub[-1] == {"add": ["x"], "remove": ["y"]}
+
+
+# ---- the second mutation run's survivors ----
+
+
+def test_a_groups_position_is_the_join_of_enough_nodes() -> None:
+    async def go() -> None:
+        ns = await nodes(3)
+        async with client(ns) as c:
+            s = stream_on(c, 0)
+            ans = [
+                {"op": "cursor", "cursor": [["a", 1, 3], ["b", 1, 1]], "generation": 2},
+                {"op": "cursor", "cursor": [["a", 1, 2], ["b", 1, 4], ["c", 1, 1]], "generation": 2},
+                {"op": "cursor", "cursor": [["a", 1, 99]], "generation": 9},
+            ]
+            for i in range(3):
+                ns[i].handler = lambda n, k, b, i=i: [ctl(ans[i])]  # type: ignore[misc]
+            # two of three needed: the first two, one generation, joined per log; the third unasked
+            assert await c.position(s, "g") == Cursor([("a", 1, 3), ("b", 1, 4), ("c", 1, 1)])
+            assert ns[2].frames == []
+            # a higher generation's whole, whatever its logs; a node answering none counts
+            ans[1] = {"op": "cursor", "cursor": [["z", 1, 1]], "generation": 3}
+            assert await c.position(s, "g") == Cursor([("z", 1, 1)])
+            ans[0] = {"op": "cursor", "cursor": None}
+            ans[1] = {"op": "other"}
+            assert await c.position(s, "g") == Cursor([("a", 1, 99)])
+
+    run(go)
+
+
+def test_a_hello_is_an_ack_of_a_protocol_the_client_takes() -> None:
+    async def go() -> None:
+        [n] = await nodes(1)
+        async with client([n]) as c:
+            n.proto = codec.OLDEST_PEER_PROTOCOL
+            await c.append("s", "w", 1, 0, EV)  # (the oldest it takes)
+        orig = n._serve
+
+        async def not_an_ack(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            _, rid, ln = codec.frame_header(await r.readexactly(13))
+            await r.readexactly(ln)
+            w.write(codec.encode_frame(codec.K_CONTROL_RESP, rid, (11).to_bytes(4, "little")))
+            await w.drain()
+            await orig(r, w)
+
+        n._serve = not_an_ack  # type: ignore[method-assign]
+        assert n.server is not None
+        n.server.close()
+        n.server = await asyncio.start_server(n._serve, "127.0.0.1", int(n.addr.rsplit(":", 1)[1]))
+        async with client([n]) as c:
+            with pytest.raises(errors.OldProtocol, match="protocol 0"):
+                await c.deleted_below("s")
+
+    run(go)
+
+
+def test_a_cursor_of_4096_logs_is_read_one_more_refused() -> None:
+    async def go() -> None:
+        ns = await nodes(
+            1, lambda n, k, b: [(codec.K_BATCHES, b"")] if b"read_cursor" in b else [ctl({"op": "nodes", "nodes": []})]
+        )
+        async with client(ns) as c:
+            at = Cursor([(f"w{i}", 1, 0) for i in range(codec.MAX_CURSOR_LOGS)])
+            assert await c.consumer_at("s", at).poll() == []
+
+    run(go)
+
+
+def test_a_consumer_reads_timed_batches() -> None:
+    b = codec.encode_batch("s", "w", 1, 0, [EventIn(5, b"", b"t")])
+
+    async def go() -> None:
+        def on(n: FakeNode, k: int, body: bytes) -> Reply:
+            if b"read_cursor" not in body:
+                return [ctl({"op": "nodes", "nodes": []})]
+            if Cursor.from_json(json.loads(body)["cursor"]).get("w", 1) >= 1:
+                return [(codec.K_TIMED_BATCHES, bytes(4))]
+            return [(codec.K_TIMED_BATCHES, (1).to_bytes(4, "little") + bytes(8) + len(b).to_bytes(4, "little") + b)]
+
+        ns = await nodes(1, on)
+        async with client(ns) as c:
+            r = c.consumer_at("s", None)
+            assert [e.payload for e in await r.poll()] == [b"t"] and await r.poll() == []
+
+    run(go)
+
+
+def test_addresses_hosts_and_ports_at_their_bounds() -> None:
+    c = Client(["tcp://[::1]:1", "tls://h:65535", "tcp://[fe80::1]:7000"], "t")
+    assert [(a.host, a.port, a.tls) for a in c._addrs] == [
+        ("::1", 1, False),
+        ("h", 65535, True),
+        ("fe80::1", 7000, False),
+    ]
+    for bad in ["tcp://h:0", "tcp://h:65536", "tcp://[]:1"]:
+        with pytest.raises(errors.InvalidArgument):
+            Client([bad], "t")
+
+
+def test_requests_are_serde_json_non_ascii_raw() -> None:
+    assert codec.ctl_stream("latest", "é ") == '{"op":"latest","stream":"é "}'.encode()
+    assert codec.encode_control_event(codec.ControlEvent("handoff", from_epoch=1, to="ü", note="")) == (
+        '{"from":1,"note":"","to":"ü","type":"handoff"}'.encode()
+    )
+    assert (
+        codec.encode_control_event(codec.ControlEvent("checkpoint", state="ü"))
+        == '{"state":"ü","type":"checkpoint"}'.encode()
+    )
+
+
+def test_requests_name_their_stream_and_group() -> None:
+    async def go() -> None:
+        seen: list[Any] = []
+
+        def on(n: FakeNode, k: int, b: bytes) -> Reply:
+            r = json.loads(b)
+            seen.append(r)
+            op = r["op"]
+            if op == "floor":
+                return [ctl({"op": "deleted", "epoch": 1})]
+            if op == "delete":
+                return HANG
+            if op == "position":
+                return [ctl({"op": "cursor", "cursor": None})]
+            if op == "commit":
+                return [ctl({"op": "committed"})]
+            if op == "streams":
+                return [ctl({"op": "streams", "names": ["a", "b", "c"] if r["after"] == "" else [], "more": True})]
+            return [ctl({"op": "nodes", "nodes": []})]
+
+        ns = await nodes(3, on)
+        async with client(ns) as c:
+            with pytest.raises(errors.OutcomeUnknown):
+                await c.delete("str-x")
+            assert {r["stream"] for r in seen} == {"str-x"}
+            seen.clear()
+            await c.rewind("str-y", "grp", None)
+            assert all(r["stream"] == "str-y" and r["group"] == "grp" for r in seen)
+            seen.clear()
+            assert await c.streams() == ["a", "b", "c"]
+            assert [r["after"] for r in seen] == ["", "c"]
+
+    run(go)
+
+
+def test_a_follows_parts_each_hold_their_nodes_streams() -> None:
+    async def go() -> None:
+        ns = await nodes(3, lambda n, k, b: [ctl({"added": json.loads(b).get("add", [])})])
+        async with client(ns) as c:
+            streams = [f"f{i}" for i in range(12)]
+            f = await c.follow(streams)
+            added: list[str] = []
+            while len(added) < len(streams):  # (each part's answer: its frame read)
+                x = await f.next(2)
+                assert isinstance(x, Changed)
+                added += x.added
+            for i, n in enumerate(ns):
+                adds = [json.loads(b).get("add", []) for b in n.of(codec.K_SUBSCRIBE_MANY)]
+                assert adds == [[s for s in streams if c.preferred(s) == i]], i
+            await f.close()
+
+    run(go)
+
+
+def test_appends_default_to_two_copies_and_take_their_codec() -> None:
+    async def go() -> None:
+        ns = await nodes(3)
+        async with client(ns) as c:
+            s = stream_on(c, 0)
+            await c.append(s, "w", 1, 0, EV)
+            assert ns[0].of(codec.K_APPEND)[-1][0] == 2
+            if codec.HAS_ZSTD:
+                await c.append(s, "w", 1, 1, EV, codec.Codec.ZSTD)
+                assert ns[0].of(codec.K_APPEND)[-1][1:5] == b"PCZ5"
+
+    run(go)
