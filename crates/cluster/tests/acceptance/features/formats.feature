@@ -18,11 +18,12 @@ Feature: A node refuses data of a newer format than it reads, before it writes a
 
     # (a segment is of format 2 from an earlier change, each record with its batch's accept time, and of 3 from
     # an earlier change, each record with its batch's 64-bit identity; a MANIFEST of format 2 from an earlier change lists
-    # segments with holes between them, and one of format 1 still opens)
+    # segments with holes between them, and one of format 1 still opens; one of format 3 says a
+    # write-caching log's active segment is written so, and a log without caching writes 2)
     Examples:
       | file          | newer | reads | said                                            |
-      | MANIFEST      | 3     | 2     | MANIFEST is format 3: this node reads format 2  |
-      | MANIFEST      | 3     | 1     | MANIFEST is format 3: this node reads format 2  |
+      | MANIFEST      | 4     | 2     | MANIFEST is format 4: this node reads format 3  |
+      | MANIFEST      | 4     | 1     | MANIFEST is format 4: this node reads format 3  |
       | first segment | 4     | 3     | segment 1 is format 4: this node reads format 3 |
 
   Scenario: A node refuses a batch of a newer format and stores nothing of it
