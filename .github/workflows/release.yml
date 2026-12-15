@@ -80,9 +80,10 @@ jobs:
       # the release machinery itself: release.sh's own check (the bump cut-release.yml makes, on a
       # copy), and actionlint over the release workflows
       - run: scripts/release.sh test
-      - uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
-        with: { tool: actionlint }
-      - run: actionlint .github/workflows/release.yml .github/workflows/cut-release.yml
+      # (actionlint from PyPI, pinned: the pinned install-action has none; shellcheck is the runner's)
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/lint" && "$RUNNER_TEMP/lint/bin/pip" install -q actionlint-py==1.7.12.25
+          "$RUNNER_TEMP/lint/bin/actionlint" .github/workflows/release.yml .github/workflows/cut-release.yml
       - if: steps.v.outputs.publish == 'true'
         env: { V: "${{ steps.v.outputs.version }}", SHA: "${{ steps.v.outputs.sha }}" }
         run: |
