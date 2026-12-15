@@ -9215,7 +9215,7 @@ pub fn node_version(_w: &mut Mesh) {
     assert_eq!(said, format!("{name} {}\n", env!("CARGO_PKG_VERSION")));
 }
 
-#[then("the repair metrics show peer requests and frontiers discarded outside placement")]
+#[then("the repair metrics show peer requests and no discarded frontiers")]
 async fn repair_metrics(w: &mut Mesh) {
     let mut dropped = 0.0;
     for i in 0..5 {
@@ -9230,5 +9230,5 @@ async fn repair_metrics(w: &mut Mesh) {
         assert!(skipped <= gauge(w, i, "leader0_inventory_frontiers_total").await);
         dropped += skipped;
     }
-    assert!(dropped > 0.0);
+    assert_eq!(dropped, 0.0);
 }

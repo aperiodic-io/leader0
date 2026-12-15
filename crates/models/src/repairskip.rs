@@ -505,7 +505,8 @@ impl Filter {
     }
 
     fn accepts(self, asked: u8, now: u8) -> bool {
-        // Node::repair_peer currently compares only the version at set_peer.
+        // Node::repair_peer before C1 compared only the version at set_peer;
+        // NodeOf::save_cursor now compares the placement snapshot itself.
         if self == Self::VersionOnly {
             (current(asked) == 4) == (current(now) == 4)
         } else {

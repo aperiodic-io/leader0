@@ -7046,9 +7046,9 @@ mod model_metrics {
         .unwrap()
     }
 
-    /// One frontier per holder reaches the fourth node. None is a reason to fetch.
+    /// None of the holders should send a frontier to the fourth node.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn repair_counts_all_three_copies_discarded_outside_placement() {
+    async fn repair_omits_all_three_copies_outside_placement() {
         let mut c = cluster(4, &["a", "b", "c", "d"]);
         let mut nodes = vec![];
         for i in 0..4 {
@@ -7067,10 +7067,10 @@ mod model_metrics {
         let node = &nodes[other as usize];
         assert_eq!(node.repair_pass().await, (0, vec![]));
         let m = node.local.metrics();
-        assert_eq!(one(&m, "leader0_inventory_frontiers_total", ""), 3.0);
+        assert_eq!(one(&m, "leader0_inventory_frontiers_total", ""), 0.0);
         assert_eq!(
             one(&m, "leader0_inventory_frontiers_dropped_total", ""),
-            3.0
+            0.0
         );
         assert_eq!(
             one(&m, "leader0_peer_requests_total", r#"kind="FetchLog""#),

@@ -1682,6 +1682,9 @@ pub enum Control {
         /// recorded.
         #[serde(default)]
         asker: u64,
+        /// Optional request extension. Older peers ignore it and return ordinary PCI1 pages.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placement: Option<InventoryPlacement>,
     },
     /// An owner of the stream taking over at `epoch` asks this node for its copy
     /// (`owned::Copy::promise`): answered as `ControlResp::Copy`, the node fenced at the epoch.
@@ -2161,6 +2164,16 @@ impl ControlResp {
 /// `ControlResp::Ends`'s fields: per writer log (writer, epoch, trimmed, end); per writer the
 /// epoch it fences below.
 pub type EndsAnswer = (Vec<(String, u64, u64, u64)>, Vec<(String, u64)>);
+
+/// Version of the optional inventory request extension, independent of the PCI1 answer.
+pub const INVENTORY_PLACEMENT_FORMAT: u8 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InventoryPlacement {
+    pub format: u8,
+    /// Current list and every list since settlement, each (version, placement digest).
+    pub lists: Vec<(u64, u64)>,
+}
 
 /// The binary format of an answer to `Control::Inventory` (`Inventory::encode`), which a peer
 /// asks for by the request's `format`. An ask for another (a node before it asked for JSON)
@@ -3491,6 +3504,20 @@ mod props {
                 out.capacity()
             );
         }
+    }
+
+    #[test]
+    fn a_legacy_inventory_request_round_trips_without_the_placement_extension() {
+        let legacy = r#"{"op":"inventory","from":0,"max":8,"incarnation":0,"format":1,"asker":7}"#;
+        let req: Control = serde_json::from_str(legacy).unwrap();
+        assert!(matches!(
+            req,
+            Control::Inventory {
+                placement: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_string(&req).unwrap(), legacy);
     }
 
     #[test]
