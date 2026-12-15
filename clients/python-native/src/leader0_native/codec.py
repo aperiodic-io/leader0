@@ -192,8 +192,8 @@ def encode_batch(
     (stream, writer, epoch, first_seq); a retry sends these very bytes."""
     s, w = _name(stream, "stream"), _name(writer, "writer")
     n = len(events)
-    if not 0 < n <= MAX_EVENTS or not 0 <= epoch <= U64 or not 0 <= first_seq or first_seq + n > U64 + 1:
-        raise InvalidArgument("leader0: a batch of 1..65536 events, its numbers within u64")
+    if not 0 < n <= MAX_EVENTS or not 0 <= epoch <= U64 or not 0 <= first_seq or first_seq + n > U64:
+        raise InvalidArgument("leader0: a batch of 1..65536 events, its end (first_seq + count) at most 2^64 - 1")
     if codec not in (Codec.NONE, Codec.ZSTD):
         raise InvalidArgument(f"leader0: codec {codec!r}")
     z = codec == Codec.ZSTD
