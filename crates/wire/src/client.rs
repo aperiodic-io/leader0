@@ -1254,6 +1254,7 @@ mod props {
                 incarnation: 0,
                 format: INVENTORY_FORMAT,
                 asker: 0,
+                placement: None,
             };
             let ControlResp::Inventory(got) = client.control(0, &ask).await.unwrap() else {
                 panic!("not an inventory")

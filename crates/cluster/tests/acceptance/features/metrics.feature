@@ -46,3 +46,10 @@ Feature: A node's metrics and its readers' positions do not grow with the number
     the node for good, and as many as it opened.
     Given a 1-node cluster with 1 MiB segments
     Then 50 clients that connect to node 0's metrics port and send nothing are let go within 10 seconds, and a scrape is answered meanwhile
+
+  @mesh-cost
+  Scenario: Peers omit frontiers outside the asking node’s placement
+    Given a 5-node cluster with 1 MiB segments, where only a scenario's repair runs
+    When a writer appends 3 batches of 1000 bytes to stream "session-1" with 3 copies
+    And repair has run on every node
+    Then the repair metrics show peer requests and no discarded frontiers

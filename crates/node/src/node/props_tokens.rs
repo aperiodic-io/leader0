@@ -174,6 +174,7 @@ fn every_request_about_one_stream_needs_that_stream_and_the_others_everything() 
                 incarnation: 0,
                 format: 0,
                 asker: 0,
+                placement: None,
             },
             Need::All,
         ),

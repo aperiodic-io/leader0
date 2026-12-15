@@ -9197,3 +9197,21 @@ pub async fn logs_say(w: &mut Mesh, what: String, secs: u64) {
         }
     }
 }
+
+#[then("the repair metrics show peer requests and no discarded frontiers")]
+async fn repair_metrics(w: &mut Mesh) {
+    let mut dropped = 0.0;
+    for i in 0..5 {
+        for name in [
+            "leader0_repair_pass_seconds_count",
+            "leader0_peer_requests_total{kind=\"Placement\"}",
+            "leader0_peer_requests_total{kind=\"Inventory\"}",
+        ] {
+            assert!(gauge(w, i, name).await > 0.0, "{name}");
+        }
+        let skipped = gauge(w, i, "leader0_inventory_frontiers_dropped_total").await;
+        assert!(skipped <= gauge(w, i, "leader0_inventory_frontiers_total").await);
+        dropped += skipped;
+    }
+    assert_eq!(dropped, 0.0);
+}

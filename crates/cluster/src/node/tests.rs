@@ -480,7 +480,7 @@ mod props_tokens {
                 Control::FetchLog { log: log(stream), from_seq: 0, max_bytes: 1 << 10, times: false, end: None },
                 Control::Fetch { ids: vec![BatchId { log: log(stream), first_seq: 0 }] },
                 Control::Status,
-                Control::Inventory { from: 0, max: 1, incarnation: 0, format: INVENTORY_FORMAT, asker: 0 },
+                Control::Inventory { from: 0, max: 1, incarnation: 0, format: INVENTORY_FORMAT, asker: 0, placement: None, },
                 Control::Repair,
             ];
             // what the rule says, spelled out here and not through `need`
@@ -1496,6 +1496,7 @@ mod props {
                 incarnation,
                 format: 0,
                 asker: 0,
+                placement: None,
             };
             let ControlResp::Inventory(inv) = node.control(ask, Ident::Client).await.unwrap()
             else {
@@ -1549,6 +1550,7 @@ mod props {
                 incarnation,
                 format: 0,
                 asker: 0,
+                placement: None,
             };
             let ControlResp::Inventory(inv) = node.control(ask, Ident::Client).await.unwrap()
             else {
@@ -1592,6 +1594,7 @@ mod props {
                 incarnation: 0,
                 format,
                 asker: 0,
+                placement: None,
             };
             let body = Bytes::from(serde_json::to_vec(&c).unwrap());
             let f = Frame::new(Kind::Control, 1, body);
@@ -5940,6 +5943,66 @@ mod model_acked {
     use proptest::prelude::*;
     use std::collections::BTreeSet;
 
+    #[tokio::test]
+    async fn inventory_requires_the_whole_history_and_keeps_a_former_holder() {
+        let d = tempfile::tempdir().unwrap();
+        let nodes = linked_pair(d.path()).await;
+        let node = &nodes[0];
+        let old = node.members();
+        let now = old.nodes.iter().filter(|n| n.id == 0).cloned().collect();
+        node.adopt_list(1, now, old.rules.clone()).await.unwrap();
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
+        assert_eq!(node.append(1, b).await.status, AckStatus::Ok);
+        let page = async |format: u8, lists: Vec<(u64, u64)>| {
+            let req = serde_json::json!({"op":"inventory","from":0,"max":8,"incarnation":0,
+                "format":1,"placement":{"format":format,"lists":lists}});
+            let ask = serde_json::from_value(req).unwrap();
+            let ControlResp::Inventory(inv) = node.control(ask, Ident::Peer(1, 0)).await.unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(inv.next, 1);
+            inv.logs.len()
+        };
+        let m = node.members();
+        let current = list_key(m.version, &m.nodes, &m.rules);
+        let prior = list_key(old.version, &old.nodes, &old.rules);
+        assert_eq!(page(1, vec![current]).await, 0);
+        assert_eq!(page(1, vec![current, prior]).await, 1);
+        assert_eq!(page(1, vec![current, (current.0, current.1 ^ 1)]).await, 1);
+        assert_eq!(page(1, vec![]).await, 1);
+        assert_eq!(page(2, vec![current]).await, 1);
+    }
+
+    #[tokio::test]
+    async fn same_version_adoption_rejects_an_in_flight_cursor() {
+        let d = tempfile::tempdir().unwrap();
+        let c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
+        let node = Node::open(c).await.unwrap();
+        let m = node.members();
+        let mut lists = [m.nodes.clone(), m.nodes.clone()];
+        lists[1][0].domain = "b".into();
+        lists.sort_by_key(|ns| rank(1, ns, &m.rules));
+        assert!(
+            node.adopt_list(1, lists[0].clone(), m.rules.clone())
+                .await
+                .unwrap()
+        );
+        let snapshot = node.members();
+        assert!(
+            node.adopt_list(1, lists[1].clone(), m.rules.clone())
+                .await
+                .unwrap()
+        );
+        assert!(!node.save_cursor(&snapshot, 1, 7, 42).await);
+        assert_eq!(node.local.store.peer(1), None);
+    }
+
     /// Why: a page's work is a frontier per log it names, looked up before any filter after it
     /// could drop the log. The page judges a log by its own records (RepairSkip's
     /// `skip_by_page`): one whose records here the asker acknowledged is left out though its
@@ -5976,6 +6039,7 @@ mod model_acked {
                 incarnation: boot,
                 format: 0,
                 asker: 7,
+                placement: None,
             };
             let node = node.clone();
             async move {
@@ -6041,6 +6105,7 @@ mod model_acked {
                 incarnation: 0,
                 format: 0,
                 asker,
+                placement: None,
             };
             let node = node.clone();
             async move {
@@ -6107,6 +6172,7 @@ mod model_acked {
                 incarnation: 0,
                 format: 0,
                 asker,
+                placement: None,
             };
             let node = node.clone();
             async move {
@@ -6355,6 +6421,17 @@ mod model_acked {
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(fetched, 2);
         assert!(held(1));
+        let m = nodes[1].local.metrics();
+        for line in [
+            "leader0_repair_pass_seconds_count 3",
+            "leader0_peer_requests_total{kind=\"Placement\"} 3",
+            "leader0_peer_requests_total{kind=\"Inventory\"} 3",
+            "leader0_peer_requests_total{kind=\"FetchLog\"} 3",
+            "leader0_inventory_frontiers_total 3",
+            "leader0_inventory_frontiers_dropped_total 0",
+        ] {
+            assert!(m.lines().any(|l| l == line), "missing {line}");
+        }
         // over the reserve: a fresh replicate is taken
         nodes[1].local.free_seen.store(reserve, Ordering::Relaxed);
         nodes[1].local.look(None);
@@ -6376,6 +6453,7 @@ mod model_acked {
             incarnation: 0,
             format: 0,
             asker,
+            placement: None,
         };
         let who = Ident::Peer(1 - at as u32, asker);
         let ControlResp::Inventory(inv) = node.control(ask, who).await.unwrap() else {
