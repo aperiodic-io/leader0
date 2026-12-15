@@ -255,7 +255,9 @@ impl Link {
         let queued = tokio::time::timeout(t, c.enqueue(kind, body)).await;
         drop(order);
         let r = async {
-            let (id, rx) = queued.map_err(|_| anyhow::anyhow!("rpc timeout after {t:?}"))??;
+            let (id, rx) = queued.map_err(|_| {
+                anyhow::Error::new(NotSent(anyhow::anyhow!("rpc timeout after {t:?}")))
+            })??;
             let left = t.saturating_sub(crate::clock::now() - sent);
             c.wait(id, rx, left, t).await
         };
