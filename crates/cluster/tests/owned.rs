@@ -1241,6 +1241,40 @@ mod model_owner {
         });
     }
 
+    /// Why: the walk's case on main: a node down across a delete comes back holding
+    /// the pre-delete log's checkpoint, and the takeover after the next kill needs it.
+    #[test]
+    fn a_takeover_after_a_delete_and_two_kills_reads_its_checkpoint() {
+        use self::Step::*;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut c = cluster().await;
+            let steps = vec![
+                Takeover,
+                Checkpoint(0),
+                Checkpoint(1),
+                Takeover,
+                Takeover,
+                Kill(2),
+                Takeover,
+                Delete,
+                Takeover,
+                Append(0),
+                Kill(0),
+                Takeover,
+            ];
+            let r = walk(&mut c, steps).await;
+            for n in &c.nodes {
+                n.shutdown().await;
+            }
+            r.unwrap();
+        });
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig { cases: 64, failure_persistence: None, ..ProptestConfig::default() })]
         /// Why: what an owned stream promises: no sequence number acknowledged is lost or given

@@ -138,6 +138,21 @@ fn best(copies: &[Copy]) -> Option<&Copy> {
     copies.iter().max_by_key(|c| (rank(c), c.held))
 }
 
+/// The copy whose checkpoint a takeover of `live` hands its owner, whose log is `log` to
+/// `len`: the latest below `len` whose copy's log agrees with `log` there, the run that holds
+/// it of the same owner (model rule `ckpt_on_log`). A node that missed a delete hands over the
+/// deleted log's checkpoint, at a number the stream created again gave another event.
+fn handed(live: &[Copy], log: &[(u64, u64)], len: u64) -> Option<Copy> {
+    let writer = |log: &[(u64, u64)], k| log.iter().rev().find(|r| r.1 <= k).map(|r| r.0);
+    (live.iter())
+        .filter(|c| {
+            c.ckpt
+                .is_some_and(|k| k < len && writer(&c.log, k) == writer(log, k))
+        })
+        .max_by_key(|c| c.ckpt)
+        .cloned()
+}
+
 /// The node a tell's round `round` catches nodes up from (`Owner::tell`): the next, round by
 /// round, of those `held` says hold the log through `len` (one that held it may have gone);
 /// None if none does: a node never catches up from itself.
@@ -286,10 +301,8 @@ impl Owner {
             (o.log, o.len) = (runs(&b, epoch), b.held);
             // the latest checkpoint a copy handed over, and its node (the model's `Promise`:
             // a node's is acknowledged, so the owner's log holds it)
-            let c = (live.iter())
-                .filter(|c| c.ckpt.is_some_and(|k| k < o.len))
-                .max_by_key(|c| c.ckpt);
-            (o.ckpt, o.ckpt_node) = (c.and_then(|c| c.ckpt), c.map(|c| c.node));
+            let c = handed(&live, &o.log, o.len);
+            (o.ckpt, o.ckpt_node) = (c.as_ref().and_then(|c| c.ckpt), c.map(|c| c.node));
             let (mut synced, mut deleted) = (0, floor);
             for i in 0..o.held.len() {
                 match o.sync(i, b.node).await {
@@ -1070,6 +1083,30 @@ mod props {
         assert_eq!(best(&[short.clone(), older.clone()]).unwrap().node, 1);
         let filled = copy(2, &[(1, 0), (2, 2)], 2);
         assert_eq!(best(&[short, older, filled]).unwrap().node, 2);
+    }
+
+    /// Why (the model's `MC_owned_checkpoint_deleted_handed`): a node that missed a delete
+    /// hands over the deleted log's checkpoint at 0, where the stream created again holds
+    /// another owner's event; the claim takes it, and reads no checkpoint there, or the
+    /// deleted stream's. A checkpoint counts only where its copy's log is the owner's.
+    #[test]
+    fn a_takeover_takes_no_checkpoint_off_its_log() {
+        let ck = |mut c: Copy, k| {
+            c.ckpt = Some(k);
+            c
+        };
+        let missed = ck(copy(2, &[(1, 0), (4, 1)], 1), 0);
+        let new = copy(1, &[(5, 0)], 1);
+        let log = runs(&new, 7);
+        assert!(handed(&[new.clone(), missed.clone()], &log, 1).is_none());
+        // (one on the log, the latest of those below its length)
+        let on = ck(copy(0, &[(5, 0)], 2), 1);
+        let log = runs(&on, 7);
+        let got = handed(&[missed, ck(new, 0), on.clone()], &log, 2).unwrap();
+        assert_eq!((got.node, got.ckpt), (0, Some(1)));
+        // (none at the log's length: past what the owner knows acknowledged)
+        let past = ck(copy(1, &[(5, 0), (7, 2)], 3), 2);
+        assert_eq!(handed(&[on, past], &log, 2).unwrap().node, 0);
     }
 
     /// Why: what the owner fetches of its log, to read it or to catch a node up, ends where

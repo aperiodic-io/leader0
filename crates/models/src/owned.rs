@@ -134,6 +134,17 @@
 //!   acknowledged (off: a node that stores a checkpoint takes it, and a minority's checkpoint,
 //!   which a later owner supersedes, is the stream's).
 //! - `keep_checkpoint`: a node's retention stops at its checkpoint (off: it takes it).
+//! - `ckpt_on_log`: a takeover takes a copy's checkpoint only where that copy's log agrees with
+//!   the one it takes over at the checkpoint's number (`Owner::takeover`, `on_log`; off, the
+//!   takeover as it was: the latest checkpoint any copy hands over, `MC_owned_checkpoint_deleted_handed`).
+//!
+//! The stream created again after a delete (`recreate`): owners above the delete's floor
+//! (`Control::Delete`'s `Deleted { epoch }`) claim it once the delete is acknowledged, a deleted
+//! node empty and promising them (`Copy::promise` refuses only owners at or below the floor),
+//! and a node that missed the delete still hands over the deleted log, its checkpoint
+//! included. Their acknowledgements are the new stream's (`NoLostAck`, `CheckpointOnLog` of
+//! it). A takeover whose best copy is a deleted log is refused by a deleted node and takes over
+//! from the others (`Owner::takeover`'s `floor` loop): `Own` then starts from none.
 //! - `ckpt_held`: a node takes a checkpoint, and keeps one, only while its retention left it
 //!   (off, the design as first written: the owner tells the checkpoint once it knows it
 //!   acknowledged, a request after the one that stored it, and a node's retention may take it
@@ -226,9 +237,11 @@ struct State {
     copies: [Replica; NODES],
     owners: [Owner; OWNERS],
     /// The entry acknowledged at each sequence number (its epoch; 0: none), and the epoch of
-    /// the owner that acknowledged it first.
+    /// the owner that acknowledged it first; with `recreate`, `acked2` the stream's after it.
     acked: [u8; LEN],
     acked_by: [u8; LEN],
+    acked2: [u8; LEN],
+    acked2_by: [u8; LEN],
     reused: bool,
     /// An entry given out after the delete was acknowledged was acknowledged.
     undeleted: bool,
@@ -279,6 +292,9 @@ struct Owned {
     ckpt_acked: bool,
     keep_checkpoint: bool,
     ckpt_held: bool,
+    ckpt_on_log: bool,
+    /// The delete's floor: owners above it claim the stream again once it is acknowledged.
+    recreate: Option<u8>,
     /// Owners write handoffs, to a successor that never comes (F1-4): `Claimable`.
     handoffs: bool,
     handoff_advisory: bool,
@@ -410,9 +426,13 @@ impl Owned {
             }
             ns.undeleted |= ow.late & (1 << k) != 0;
             ns.fenced_acked |= ow.stale & (1 << k) != 0;
-            if ns.acked[k] == 0 {
-                (ns.acked[k], ns.acked_by[k]) = (ow.log[k], e);
-            } else if ns.acked[k] != ow.log[k] {
+            let (acked, by) = match self.after(e) {
+                true => (&mut ns.acked2, &mut ns.acked2_by),
+                false => (&mut ns.acked, &mut ns.acked_by),
+            };
+            if acked[k] == 0 {
+                (acked[k], by[k]) = (ow.log[k], e);
+            } else if acked[k] != ow.log[k] {
                 ns.reused = true;
             }
         }
@@ -435,8 +455,23 @@ impl Owned {
             .filter(|&o| s.owners[o].phase == 2)
     }
 
-    fn refuses(&self, c: &Replica) -> bool {
-        c.deleted && self.delete_refuses
+    /// Whether a node's deleted copy refuses owner epoch `e` (with `recreate`, one at or below
+    /// the floor).
+    fn refuses(&self, c: &Replica, e: u8) -> bool {
+        c.deleted && self.delete_refuses && !self.after(e)
+    }
+
+    /// With `recreate`: whether epoch `e` is of the stream created again after the delete.
+    fn after(&self, e: u8) -> bool {
+        self.recreate.is_some_and(|f| e > f)
+    }
+
+    /// What was acknowledged of the stream owner epoch `e` writes: (entries, by whom).
+    fn acked_of<'a>(&self, s: &'a State, e: u8) -> (&'a [u8; LEN], &'a [u8; LEN]) {
+        match self.after(e) {
+            true => (&s.acked2, &s.acked2_by),
+            false => (&s.acked, &s.acked_by),
+        }
     }
 
     /// Without `handoff_advisory`, a node holding a handoff promises only its successor,
@@ -466,12 +501,16 @@ impl Model for Owned {
             if s.quiet && Some(o) != newest {
                 continue;
             }
+            // (the stream's owners after a delete claim it once the delete is acknowledged)
+            if self.after(e) && !s.delete_acked {
+                continue;
+            }
             // Promise(o, n), or the resumer's Read(o, n)
             if ow.phase <= 1 && !s.quiet {
                 for n in 0..NODES {
                     let c = s.copies[n];
                     if ow.promised & (1 << n) != 0
-                        || self.refuses(&c)
+                        || self.refuses(&c, e)
                         || self.handed(&c)
                         || (!resumer && self.fence && c.fence >= e)
                     {
@@ -485,10 +524,22 @@ impl Model for Owned {
                     w.phase = 1;
                     w.promised |= 1 << n;
                     let r = self.rank(&c);
+                    let was = w.log;
                     if (r, c.len) > (w.rank, w.len) {
                         (w.log, w.len, w.rank) = (c.log, c.len, r);
                     }
-                    w.ckpt = w.ckpt.max(c.ckpt);
+                    if self.ckpt_on_log {
+                        // (a checkpoint, the one kept or the copy's, where its log agrees with
+                        // the best's at its number)
+                        let (best, len) = (w.log, w.len);
+                        let on = |log: &[u8; LEN], k: u8| {
+                            k != 0 && k <= len && log[k as usize - 1] == best[k as usize - 1]
+                        };
+                        let kept = if on(&was, w.ckpt) { w.ckpt } else { 0 };
+                        w.ckpt = kept.max(if on(&c.log, c.ckpt) { c.ckpt } else { 0 });
+                    } else {
+                        w.ckpt = w.ckpt.max(c.ckpt);
+                    }
                     out.push(ns);
                 }
             }
@@ -496,7 +547,18 @@ impl Model for Owned {
             let need = if self.majority_tail { MAJORITY } else { 1 };
             if ow.phase == 1 && ow.promised.count_ones() >= need {
                 let mut ns = *s;
-                ns.owners[o].phase = 2;
+                let w = &mut ns.owners[o];
+                w.phase = 2;
+                // (with `recreate`: a deleted log as the best is refused by a deleted node, and
+                // every copy left is empty)
+                if self.after(e) && w.len > 0 && !self.after(w.rank) {
+                    (w.log, w.len, w.rank, w.ckpt) = ([0; LEN], 0, 0, 0);
+                }
+                // (the takeover as it was keeps a checkpoint below the log's length: exact at
+                // one sequence number, where the latest is the only one)
+                if w.ckpt > w.len {
+                    w.ckpt = 0;
+                }
                 out.push(ns);
             }
             if ow.phase != 2 {
@@ -524,7 +586,7 @@ impl Model for Owned {
                     let mut ns = *s;
                     let w = &mut ns.owners[o];
                     w.log[w.len as usize] = id | kind;
-                    if s.delete_acked {
+                    if s.delete_acked && !self.after(e) {
                         w.late |= 1 << w.len;
                     }
                     if superseded {
@@ -550,7 +612,7 @@ impl Model for Owned {
                     false => 0,
                 };
                 let told = (!self.reads || c.commit >= known) && (!self.ckpts || c.ckpt >= ckpt);
-                if self.refuses(&c)
+                if self.refuses(&c, e)
                     || c.fence > e
                     || ow.adopted[n] == ow.len && holds && told
                     || self.identity_conflict && conflict
@@ -650,7 +712,7 @@ impl Model for Owned {
             if self.told && ow.len > 0 && Self::known(&ow) < ow.len {
                 let k = ow.len as usize - 1;
                 let entry = ow.log[k];
-                let refusing = |c: &Replica| self.refuses(c) || c.fence > e;
+                let refusing = |c: &Replica| self.refuses(c, e) || c.fence > e;
                 let holds = |c: &Replica| c.len as usize > k && c.log[k] == entry;
                 let refused = match self.refuse_unheld {
                     true => s.copies.iter().any(refusing) && !s.copies.iter().any(holds),
@@ -670,7 +732,7 @@ impl Model for Owned {
                 for n in 0..NODES {
                     let c = s.copies[n];
                     let k = c.len as usize;
-                    if self.refuses(&c)
+                    if self.refuses(&c, e)
                         || c.fence > e
                         || c.log_epoch != e
                         || c.len >= ow.len
@@ -767,6 +829,15 @@ impl Model for Owned {
             for n in 0..NODES {
                 if s.deleted & (1 << n) == 0 {
                     let mut ns = *s;
+                    if self.recreate.is_some() && !self.after(s.copies[n].log_epoch) {
+                        // (the node drops the deleted log, holding none of the stream, and keeps
+                        // its fence; a log above the floor it keeps, `Store::set_floor`)
+                        let fence = s.copies[n].fence;
+                        ns.copies[n] = Replica {
+                            fence,
+                            ..Default::default()
+                        };
+                    }
                     ns.copies[n].deleted = true;
                     ns.deleted |= 1 << n;
                     ns.delete_acked = ns.deleted.count_ones() >= MAJORITY;
@@ -813,7 +884,8 @@ impl Model for Owned {
         // CheckpointOnLog, CheckpointKept: a node's checkpoint is one the stream acknowledged,
         // at its number, and retention never took it
         for c in s.copies.iter().filter(|_| self.ckpts) {
-            if c.ckpt != 0 && s.acked[c.ckpt as usize - 1] & CKPT == 0 {
+            let (acked, _) = self.acked_of(s, c.log_epoch);
+            if c.ckpt != 0 && acked[c.ckpt as usize - 1] & CKPT == 0 {
                 return Err("CheckpointOnLog");
             }
             if c.ckpt != 0 && c.trimmed >= c.ckpt {
@@ -830,7 +902,8 @@ impl Model for Owned {
             if ow.phase != 2 {
                 continue;
             }
-            if ow.ckpt != 0 && s.acked[ow.ckpt as usize - 1] & CKPT == 0 {
+            let (acked, acked_by) = self.acked_of(s, e);
+            if ow.ckpt != 0 && acked[ow.ckpt as usize - 1] & CKPT == 0 {
                 return Err("CheckpointOnLog");
             }
             // (while no node is deleted: a delete under way can leave an owner a log whose
@@ -844,9 +917,9 @@ impl Model for Owned {
                 return Err("CatchUp");
             }
             for k in 0..LEN {
-                if s.acked[k] != 0
-                    && s.acked_by[k] < e
-                    && (ow.len as usize <= k || ow.log[k] != s.acked[k])
+                if acked[k] != 0
+                    && acked_by[k] < e
+                    && (ow.len as usize <= k || ow.log[k] != acked[k])
                 {
                     return Err("NoLostAck");
                 }
@@ -872,6 +945,7 @@ struct Rules {
     ckpt_acked: bool,
     keep_checkpoint: bool,
     ckpt_held: bool,
+    ckpt_on_log: bool,
     handoff_advisory: bool,
     rank_held: bool,
     catch_up_idle: bool,
@@ -893,6 +967,7 @@ const ALL: Rules = Rules {
     ckpt_acked: true,
     keep_checkpoint: true,
     ckpt_held: true,
+    ckpt_on_log: true,
     handoff_advisory: true,
     rank_held: true,
     catch_up_idle: true,
@@ -1003,6 +1078,8 @@ fn owned(
         ckpt_acked: r.ckpt_acked,
         keep_checkpoint: r.keep_checkpoint,
         ckpt_held: r.ckpt_held,
+        ckpt_on_log: r.ckpt_on_log,
+        recreate: None,
         handoffs: false,
         handoff_advisory: r.handoff_advisory,
         split_adopt: false,
@@ -1025,6 +1102,15 @@ fn run_told(r: Rules, owners: usize, len: usize) -> CheckResult {
 fn run_ckpts(r: Rules, owners: usize, len: usize) -> CheckResult {
     let mut m = owned(r, false, owners, len, false, false, false);
     (m.retention, m.ckpts) = (true, true);
+    check_safety(&m)
+}
+
+/// `owners` take over in turn, giving out at most `len` sequence numbers, any of them a
+/// checkpoint; the stream is deleted, and the owners above the first (`recreate`'s floor)
+/// claim it again once the delete is acknowledged.
+fn run_ckpts_recreate(r: Rules, owners: usize, len: usize) -> CheckResult {
+    let mut m = owned(r, true, owners, len, false, false, false);
+    (m.ckpts, m.recreate) = (true, Some(1));
     check_safety(&m)
 }
 
@@ -1920,6 +2006,20 @@ pub fn cases() -> Vec<Case> {
             Some("CheckpointKept"),
             false,
             || run_ckpts(off(|r| r.ckpt_held = false), 1, 1),
+        ),
+        // an earlier change: the stream claimed again after a delete a node missed
+        case("owned/MC_owned_checkpoint_delete", None, false, || {
+            run_ckpts_recreate(ALL, 3, 1)
+        }),
+        // the takeover as it was (`model_owner`'s walk): owner 1's checkpoint at seq 0
+        // acknowledged at A and B, and told to A; B and C delete; owner 2 takes over from B and
+        // C and writes seq 0 at B; owner 3 takes over from A and B, B's log the best, and A's
+        // checkpoint, of the deleted log, the claim's
+        case(
+            "owned/MC_owned_checkpoint_deleted_handed",
+            Some("CheckpointOnLog"),
+            false,
+            || run_ckpts_recreate(off(|r| r.ckpt_on_log = false), 3, 1),
         ),
         // F1-4: a handoff is advisory
         case("owned/MC_owned_handoff", None, false, || {

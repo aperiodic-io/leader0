@@ -422,7 +422,7 @@ mod tests {
             ("multirelay", multirelay::cases().len(), 5),
             ("latest", latest::cases().len(), 4),
             ("manifest_chain", manifest_chain::cases().len(), 8),
-            ("owned", owned::cases().len(), 59),
+            ("owned", owned::cases().len(), 61),
             ("owner_rpc", owner_rpc::cases().len(), 8),
             ("peer_link", peer_link::cases().len(), 5),
             ("repairskip", repairskip::cases().len(), 31),
