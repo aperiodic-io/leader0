@@ -1761,6 +1761,8 @@ replicas sending the same key, one attempt per batch plus repair; `MC_one_copy`:
 | `MC_contested_replica_untold` (expect) | without `replica_learns`, 1 disk lost | `ReadsAckedSettled` fails | |
 | `MC_contested_stalls` (expect) | the rules built, no fault but lost messages | `Settles` fails: the cost of `hidden_unshared` | |
 | `MC_contested_shared_settles` | without `hidden_unshared`, 1 power loss, 1 disk lost | `Settles` | 1,739,012 |
+| `MC_contested_expired` | `Expire(n, i)`: a node's retention takes its batch at any moment (it answers a replicate or resend of it `Local::Expired`, refuses a client's, and repair brings it nothing); `expired_unknown` | `HiddenOnlyContested` (once nothing is left to do, a node hides its batch only if some node holds other bytes under its identity, or held them until its retention or a yield took them), `NoConflictingAcks`, `ReadsAckedKnown`, `AckedReadable`; not `AckedSurvive` or `ReadsAckedSettled`, which count no retention, nor `Settles` (a real conflict whose third copy expired has no majority until retention ages the rest) | 199,325 |
+| `MC_contested_expired_conflict` (expect) | as `MC_contested_expired`, `Expired` answered `Conflict` (the code before the rule) | `HiddenOnlyContested` fails: node 0's batch reaches node 1 by repair, the retention of nodes 1 and 2 takes it before the fan-out reaches them, and node 0 hides its own copy on their Conflict with no other bytes anywhere and no majority to yield to | |
 | `MC_contested_shown` (expect) | without `contested_hidden` | `ReadsAckedKnown` fails | |
 | `MC_contested_once` (expect) | without `contested_retry` | `ReadsAckedSettled` fails | |
 | `MC_contested_not_resent` | without `resend_learns` | holds: `replica_learns` tells the peer | 70,111 |
