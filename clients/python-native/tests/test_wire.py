@@ -183,8 +183,20 @@ def test_go_zstd_batches_read(name: str) -> None:
     assert b.stream == STREAM
 
 
-def test_fork_events_read(wire_json: Any) -> None:
-    for f in wire_json["fork_events"]:
-        ev = codec.parse_control_event(bytes.fromhex(f["event"]))
-        assert ev is not None and ev.type == "fork" and ev.from_ == f["from"] and ev.at == f["at"]
-        assert codec.encode_control_event(ev) == bytes.fromhex(f["event"])
+# fork events as serde writes them (the vectors wire.json held until main's #4 dropped the key,
+# no Core test reading it): keys sorted, U+2028 and non-ASCII raw, control characters escaped
+FORKS = [
+    ("acme/a", "7b226174223a332c2266726f6d223a2261636d652f61222c2274797065223a22666f726b227d"),
+    ("a\u2028b\u2029c", "7b226174223a332c2266726f6d223a2261e280a862e280a963222c2274797065223a22666f726b227d"),
+    (
+        'q"\\\b\f\n\r\t\u0001\u001f\u007f<>&\u00e9\U0001f30d',
+        "7b226174223a332c2266726f6d223a22715c225c5c5c625c665c6e5c725c745c75303030315c75303031667f3c3e26c3a9f09f8c8d222c2274797065223a22666f726b227d",
+    ),
+]
+
+
+@pytest.mark.parametrize(("frm", "event"), FORKS)
+def test_fork_events_read_and_write_as_serde(frm: str, event: str) -> None:
+    ev = codec.parse_control_event(bytes.fromhex(event))
+    assert ev is not None and ev.type == "fork" and ev.from_ == frm and ev.at == 3
+    assert codec.encode_control_event(ev) == bytes.fromhex(event)
