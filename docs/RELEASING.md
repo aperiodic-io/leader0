@@ -51,9 +51,10 @@ makes the draft the latest release.
 
 If a publishing job fails, the release stays a draft. Find out why and re-run only that job.
 A whole run again (or `release` by hand with the tag, below) is safe as well: `crates-publish`
-publishes only the crates crates.io has not got at the version, the images and the draft's
-assets are replaced with the same ones, and PyPI is asked only by `pypi-publish`, which a
-version already there fails (re-run then only what failed).
+publishes only the crates crates.io has not got at the version, an image already pushed at the
+version and the draft's existing assets are kept (a rebuild never replaces what was published),
+and PyPI is asked only by `pypi-publish`, which a version already there fails (re-run then only
+what failed).
 
 If the run stops before anything publishes (its `check`, or a job of the dry-run phase), the
 tags stay. Fix the cause on `main`, then run **release** by hand (Actions, release, *Run

@@ -183,7 +183,13 @@ jobs:
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           if gh release view "v$V" > /dev/null 2>&1; then
-            gh release upload "v$V" dist/* --clobber
+            # (a run again: the draft keeps the assets it has, the ones the images were built
+            # from and SHA256SUMS names; only a missing one is added)
+            have=$(gh release view "v$V" --json assets --jq '.assets[].name')
+            for f in dist/*; do
+              n=$(basename "$f")
+              if grep -qxF "$n" <<< "$have"; then echo "the draft has $n already: kept"; else gh release upload "v$V" "$f"; fi
+            done
           else
             gh release create "v$V" --draft --verify-tag --title "Leader0 $V" --notes-file notes.md dist/*
           fi
@@ -276,9 +282,14 @@ jobs:
           for target in core community; do
             image=$CORE_IMAGE bin=leader0-node
             [ $target = community ] && image=$COMMUNITY_IMAGE bin=leader0-node-community
-            docker buildx build --platform linux/amd64,linux/arm64 --target "$target" --push \
-              --label "org.opencontainers.image.version=$V" --label "org.opencontainers.image.revision=${{ needs.check.outputs.sha }}" \
-              -t "$image:$V" -t "$image:$MINOR" -t "$image:latest" image
+            # (a run again: an image already pushed at the version is kept, not replaced by a rebuild)
+            if docker buildx imagetools inspect "$image:$V" > /dev/null 2>&1; then
+              echo "$image:$V is published already: kept"
+            else
+              docker buildx build --platform linux/amd64,linux/arm64 --target "$target" --push \
+                --label "org.opencontainers.image.version=$V" --label "org.opencontainers.image.revision=${{ needs.check.outputs.sha }}" \
+                -t "$image:$V" -t "$image:$MINOR" -t "$image:latest" image
+            fi
             for arch in amd64 arm64; do
               said=$(docker run --rm --pull always --platform "linux/$arch" "$image:$V" --version)
               [ "$said" = "$bin $V" ] || { echo "::error::$image:$V ($arch) said '$said'"; exit 1; }
