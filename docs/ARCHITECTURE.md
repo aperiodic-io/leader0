@@ -270,7 +270,8 @@ and damaged refuses to start though the operator has turned caching on, and a po
 caching is a lost tail though caching was turned off since.
 What a start cut from the end of the log is counted (`leader0_recovery_truncated_records`, the
 records that still read and were dropped with it, none acknowledged on the node's fsync, and
-`leader0_recovery_truncated_bytes`) and said in the node's log ("recovery truncated the end of
+`leader0_recovery_truncated_bytes`, the bytes it zeroed past the new end, through the header of
+the last record written there) and said in the node's log ("recovery truncated the end of
 the log"): a start that cut nothing counts 0.
 
 **What it costs** (measured 2026-11-23 on this repository's build machine: 4 shared cores of a

@@ -185,7 +185,9 @@ pub struct Stats {
     pub recovery_scanned_bytes: u64,
     /// What the open cut from the end of the log: a torn final write, or with write caching a
     /// lost unsynced tail. The records that still read and were dropped with it (none of them
-    /// acknowledged on this node's fsync), and the bytes cut (zeroed).
+    /// acknowledged on this node's fsync), and the bytes it zeroed past the new end (through
+    /// the header of the last record written there: a torn record's body past it is not
+    /// counted, and reads as nothing once its header is gone).
     pub recovery_truncated_records: u64,
     pub recovery_truncated_bytes: u64,
     pub spare_hits: u64,
@@ -1996,11 +1998,19 @@ impl Log {
     /// when opening an empty directory.
     fn open_manifest(dir: &Path) -> Result<Manifest> {
         let mf_path = dir.join("MANIFEST");
-        // (an empty file is a creation a crash cut short, by a release that wrote it in place:
-        // a log never made, unless segments say otherwise; anything else at the name is read)
-        let empty = fs::metadata(&mf_path).is_ok_and(|m| m.is_file() && m.len() == 0);
-        if fs::metadata(&mf_path).is_ok() && !empty {
-            let b = fs::read(&mf_path)?;
+        // (read from disk, not from a page a failed fsync of it left: `read_from_disk`)
+        let meta = fs::metadata(&mf_path);
+        let file = meta.as_ref().is_ok_and(|m| m.is_file());
+        if file {
+            read_from_disk(&File::open(&mf_path)?)?;
+        }
+        let b = if file { fs::read(&mf_path)? } else { vec![] };
+        // (an empty file, or one of zeros, is a creation a crash cut short, by a release that
+        // wrote it in place: a log never made, unless segments say otherwise; anything else at
+        // the name is read)
+        let never_made = file && b.iter().all(|&x| x == 0);
+        if meta.is_ok() && !never_made {
+            let b = if file { b } else { fs::read(&mf_path)? };
             // (either slot, under a checksum that holds: the other may be of this format, and
             // older than the newer one; one whose checksum does not hold is damage)
             let slots = [b.get(..MF_SLOT), b.get(MF_SLOT..2 * MF_SLOT)];
@@ -2039,7 +2049,7 @@ impl Log {
                 .any(|e| e.file_name().to_string_lossy().starts_with("seg-"));
             if has_segments {
                 return Err(Error::Corrupt(
-                    "segments exist but MANIFEST is missing or empty".into(),
+                    "segments exist but MANIFEST is missing or holds nothing".into(),
                 ));
             }
             let m = Manifest {
@@ -2268,6 +2278,10 @@ impl Log {
                     )));
                 }
             };
+            // (the active segment, its header too, from disk: `read_from_disk`)
+            if !m.sealed {
+                read_from_disk(&file)?;
+            }
             let format = match read_seg_header(&file) {
                 Some((id, g, b, f)) if id == m.id && g == m.generation && b == m.base_lsn => f,
                 _ => {
@@ -2359,7 +2373,6 @@ impl Log {
             && !last.sealed
         {
             let seg = segs.pop().unwrap();
-            read_from_disk(&seg.file)?;
             let s = scan(
                 &seg.file,
                 (seg.generation, seg.format),
@@ -2378,13 +2391,14 @@ impl Log {
                 break;
             }
             let file = OpenOptions::new().read(true).write(true).open(&path)?;
+            // (its header too: a roll's header whose sync failed is in the cache alone)
+            read_from_disk(&file)?;
             match read_seg_header(&file) {
                 Some((hid, g, b, format))
                     if hid == id
                         && b == next_lsn
                         && g >= manifest.next_generation.saturating_sub(1) =>
                 {
-                    read_from_disk(&file)?;
                     let s = scan(&file, (g, format), b, None, successor_unsynced)?;
                     log.stats.recovery_scanned_bytes += s.scanned;
                     if let Some((prev, ps)) = active.take() {
@@ -2857,10 +2871,19 @@ impl Log {
         m.seq += 1;
         let bytes = m.encode()?;
         let f = OpenOptions::new()
+            .read(true)
             .write(true)
             .open(self.cfg.dir.join("MANIFEST"))?;
         f.write_all_at(&bytes, (m.seq % 2) * MF_SLOT as u64)?;
         f.sync_data()?;
+        // (without caching, the other slot too while it is of format 3: a release before this
+        // one refuses a MANIFEST either slot of which is newer than it reads, and a node is
+        // rolled back to one by a start with caching off)
+        let mut h = [0u8; 8];
+        let other = ((m.seq + 1) % 2) * MF_SLOT as u64;
+        if m.caching.is_none() && f.read_exact_at(&mut h, other).is_ok() && u32_at(&h, 4) > 2 {
+            return self.write_manifest(m);
+        }
         Ok(())
     }
 

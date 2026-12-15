@@ -8686,6 +8686,12 @@ pub async fn all_lose_power(w: &mut Mesh) {
     }
 }
 
+#[when(regex = r"^node (\d+) loses power$")]
+pub async fn loses_power(w: &mut Mesh, i: usize) {
+    w.kill(i);
+    w.cut(i);
+}
+
 #[then(regex = r"^unsynced writes were lost$")]
 pub async fn writes_lost(w: &mut Mesh) {
     assert!(w.lost.0 > 0, "no power cut took a write back: {:?}", w.lost);

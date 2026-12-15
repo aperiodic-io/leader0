@@ -724,8 +724,8 @@ fn say_truncated(s: &leader0_storage::Stats, stats: &WalStats) {
         tracing::warn!(
             records,
             bytes,
-            "recovery truncated the end of the log: a torn final write, or with write caching \
-             a lost unsynced tail (repair brings back what the replicas hold)"
+            "recovery truncated the end of the log: a torn final write (never acknowledged), \
+             or with write caching a lost unsynced tail (acknowledged on its copies' nodes)"
         );
     }
 }

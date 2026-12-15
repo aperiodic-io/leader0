@@ -604,6 +604,26 @@ are invalid") and `an_empty_manifest_beside_segments_is_refused`. Not modelled (
 starts from a log that exists), and no acceptance scenario: the crash falls within a node's first
 start, before it answers anything a scenario could time a kill by.
 
+**Found (review of the fixes above).** Four gaps in them, each fixed: (1) the open read the
+active segment's header, and a roll's successor's, before it dropped the cached pages, so a
+header whose sync failed, cached alone, was adopted and appended to, and refused at the next
+start ("header does not match MANIFEST"): `read_from_disk` now runs before the header is read
+(no test fails first: the order within one open, which `SegmentLog`'s Recover takes as one step);
+(2) a start with caching off wrote one manifest slot as format 2 and left the other of format 3,
+which the release before refuses, so the rollback in docs/ARCHITECTURE.md did not work:
+`write_manifest` without caching writes the other slot too while it is of format 3
+(`props_caching_mode::a_start_without_caching_leaves_no_slot_of_format_3`, failed first: slots
+2 and 3); (3) the MANIFEST itself was read through the page cache: it is read from disk too;
+(4) a MANIFEST of zeros (an in-place creation's length before its bytes) beside no segment opens
+as a new log (`a_manifest_of_zeros_beside_no_segment_opens_as_a_new_log`, failed first: "both
+manifest slots are invalid"). `features/lostwrites.feature`: a node that lost power under
+caching, part of its unsynced writes kept, starts with caching turned off (whether the power cut
+leaves a hole before a kept group is the shim's draw, so it is a guard, not a reproducer).
+Not changed: a group synced by a deferred flush and later damaged within the unsynced bound is
+dropped with the lost tail; `FailClosed` owes only what an fsync acknowledged, the trade write
+caching makes. A write-caching manifest's 24 bytes take one segment of the slot's room at most
+(1,336 to 1,335 at 64 KiB).
+
 **Found (fsyncgate).** On ext4 and XFS a page whose writeback failed stays in the page cache
 with its new bytes, marked clean, and the error is reported once (Rebello et al., "Can
 Applications Recover from fsync Failures?", ATC'20, §4; btrfs reverts the page; PostgreSQL's

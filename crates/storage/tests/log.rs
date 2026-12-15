@@ -4268,6 +4268,23 @@ mod props_caching_mode {
         ));
     }
 
+    /// Why: a write-caching node is rolled back by starting it once with caching off, which
+    /// writes its manifest as format 2: both slots must be, for a release before this one
+    /// refuses a MANIFEST either slot of which is of a newer format.
+    #[test]
+    fn a_start_without_caching_leaves_no_slot_of_format_3() {
+        let d = tempfile::tempdir().unwrap();
+        {
+            let mut log = Log::open(deferred(d.path(), 1 << 20, 1 << 20)).unwrap();
+            fill(&mut log, 0, 2, 1, 100);
+            log.flush().unwrap();
+        }
+        drop(Log::open(cfg(d.path(), 1 << 20)).unwrap());
+        let mf = std::fs::read(d.path().join("MANIFEST")).unwrap();
+        let version = |o: usize| u32::from_le_bytes(mf[o + 4..o + 8].try_into().unwrap());
+        assert_eq!((version(0), version(64 << 10)), (2, 2));
+    }
+
     /// Why: with caching on in both runs, what the first run wrote was synced by the second's
     /// open: damage there, followed by the second run's writes within the unsynced bound, is
     /// damage, not the second run's lost tail.
@@ -4394,6 +4411,18 @@ mod props_manifest_create {
         let log = Log::open(cfg(d.path(), 1 << 20)).unwrap();
         writer.join().unwrap();
         check_all(&log, 0, 2, 100);
+    }
+
+    /// Why: the in-place creation of a release before this one wrote the file's length before
+    /// its bytes: a crash could leave it of zeros, as empty a log as one of no bytes.
+    #[test]
+    fn a_manifest_of_zeros_beside_no_segment_opens_as_a_new_log() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("MANIFEST"), vec![0u8; 128 << 10]).unwrap();
+        let mut log = Log::open(cfg(d.path(), 1 << 20)).unwrap();
+        assert_eq!(fill(&mut log, 0, 1, 1, 100), 1);
+        drop(log);
+        assert_eq!(Log::open(cfg(d.path(), 1 << 20)).unwrap().next_lsn(), 1);
     }
 
     /// Why: an empty MANIFEST beside segments is a log that lost its manifest, not one never

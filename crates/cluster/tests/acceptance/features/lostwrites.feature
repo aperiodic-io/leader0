@@ -100,3 +100,17 @@ Feature: Nothing acknowledged is lost when machines lose power
     When a writer appends 200 batches of 4000 bytes with 1 copy
     And every node loses power and is started again
     Then node 0 no longer holds every acknowledged batch
+
+  # (the open decides a lost tail by how the log was written, as its manifest says, not by the
+  # config it starts with: a lost unsynced tail, part of it kept, is dropped though caching is
+  # off now, where it was refused as damage)
+  @enterprise
+  Scenario: A node that lost power under write caching starts though its operator has turned write caching off
+    Given a filesystem that loses unsynced writes, and keeps a part of them
+    And nodes that acknowledge a write up to 2000 ms before its fsync
+    And a 1-node cluster with 1 MiB segments
+    When a writer appends 200 batches of 4000 bytes with 1 copy
+    And node 0 loses power
+    And the operator sets "flush_delay_ms" to 0 in node 0's config
+    And node 0 is started
+    Then unsynced writes were lost
