@@ -13,7 +13,7 @@
 # Secrets: CRATES_IO_TOKEN (crates.io, publish-new and publish-update of leader0-wire and
 # leader0-client), NPM_TOKEN (npm, publish of @aperiodic-io/leader0-native; provenance by the
 # job's OIDC token). PyPI takes no secret: trusted publishing (a publisher on pypi.org for this
-# repository, workflow `release.yml`, environment `pypi`). The images push with GITHUB_TOKEN.
+# repository, workflow `release.yml`, environment `release`). The images push with GITHUB_TOKEN.
 name: release
 on:
   push:
@@ -77,7 +77,7 @@ jobs:
             has=HAS_$s
             if [ "${!has}" = true ]; then echo "secret $s: set"; else echo "secret $s: NOT SET"; missing=1; fi
           done
-          echo "PyPI: trusted publishing (environment pypi), configured on pypi.org"
+          echo "PyPI: trusted publishing (environment release), configured on pypi.org"
           echo "ghcr.io: GITHUB_TOKEN (packages: write)"
           if [ $missing = 1 ] && [ "$PUBLISH" = true ]; then echo "::error::a secret the release needs is not set"; exit 1; fi
           if [ $missing = 1 ]; then echo "::warning::a secret a release needs is not set (a pull request from a fork has none)"; fi
@@ -268,7 +268,7 @@ jobs:
     if: needs.check.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    environment: { name: pypi, url: "https://pypi.org/project/leader0-native/" }
+    environment: { name: release, url: "https://pypi.org/project/leader0-native/" }
     permissions: { contents: read, id-token: write }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0

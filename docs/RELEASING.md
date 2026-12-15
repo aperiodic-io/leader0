@@ -57,7 +57,7 @@ Never re-run the whole workflow: crates.io and PyPI refuse a version they alread
 |---|---|---|
 | `CRATES_IO_TOKEN` | repository secret | crates.io API token with `publish-new` and `publish-update` for `leader0-wire` and `leader0-client` |
 | `NPM_TOKEN` | repository secret | npm automation (or granular) token that can publish `@aperiodic-io/leader0-native`. The npm organisation `aperiodic-io` must exist. |
-| PyPI trusted publisher | pypi.org | `leader0-native`: owner `aperiodic-io`, repository `leader0`, workflow `release.yml`, environment `pypi` (a pending publisher before the first upload) |
+| PyPI trusted publisher | pypi.org | `leader0-native`: owner `aperiodic-io`, repository `leader0`, workflow `release.yml`, environment `release` (a pending publisher before the first upload) |
 | `GITHUB_TOKEN` | built in | `packages: write` for ghcr.io, `contents: write` for the release. A package that already exists must give this repository write access (package settings, *Manage Actions access*). |
 
 ## Cutting a release
