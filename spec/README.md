@@ -269,6 +269,37 @@ references, not by those models; Kani (the fuzz test and property tests take its
 owner's rules by fake-node tests and acceptance scenarios only, no state machine. What the C client does not port, it does not either
 (`clients/typescript-native/README.md`).
 
+### The native Python SDK (`clients/python-native`)
+
+The Python client also implements the wire again, natively in pure Python, so it is held to the
+same corpus and rules as the C, Rust and Go SDKs. `formal-gate.py` and cargo-mutants read only
+Rust, so these checks stand in for them (`clients/python-native/ci.sh`, CI's `python-client`,
+on Python 3.10 and 3.14). Its layers, errors and rules (R1 to R17) are `clients/ARCHITECTURE.md`'s.
+
+| What | Tool | Checks |
+|---|---|---|
+| Every batch format, frame, control request and answer, xxh3 and dedup key | golden corpus (`clients/fixtures`) | `test_wire.py`: `batch.json` read entry by entry, PCB3 written byte for byte; `wire.json`'s frames, AppendMany frame and acks, control requests byte for byte, answers, timed batches cut anywhere refused, every bit of a batch flipped refused, the six odd zstd blocks refused, fork events read and written; `go_zstd.json` read (failed first: the module did not exist) |
+| Batches, a read's batches against a cursor, LZ4 blocks, cursors, control events | property tests (hypothesis) | `test_props.py`: round trips of either codec, any flipped bit or cut refused; a read's events against a reference of what the cursor takes and where it moves it, the cursor given not moved; LZ4 blocks against a reference encoder, one byte more or less refused; zstd frames read alone, a byte after refused |
+| The newest values merged from nodes' answers | model test against a reference | `test_props.py` `test_r15_latest_merge_agrees_with_a_reference`: random answers of 1 to 3 nodes with floors and ties, in either order |
+| The mesh's retry and failover, the producer's window, the reader's cursor | model tests (hypothesis `RuleBasedStateMachine`, `test_model.py`) | Against fake nodes over real sockets whose faults change between steps, a reference checked after every step. `ModelMesh`: each append's outcome and every node's store the reference's (C's settle over the nodes in turn), NotSent reaching no node, every frame of an append its very bytes. `ModelProducer`: a dense log, at most 128 out, one byte string per batch identity, a settled batch stored, a sync settling once every node is well, a refusal sticky. `ModelReader`: no event twice, each log in order, caught up only on two answers and only with every event two nodes hold given, a failed read moving no cursor. Each failed first against a bug planted in the client: a refusal after an unknown attempt read as Refused, a NotSent attempt counted as sent, no failover, a batch let go before it settled, a lost batch not sent again, a cursor past what it gave, caught up on one answer |
+| Damage every client refuses, the scenarios every client runs | conformance (`clients/conformance`) | `test_conformance.py`: each of `damaged.json`'s 92 entries refused with `ProtocolError` and nothing else (R14); `test_acceptance.py` a test per scenario of `scenarios.json` (`test_c01_`..`test_c20_`), and a check that none is missing (failed first: no test was named by its id) |
+| xxh3-64 and -128 | the reference implementation (`xxhash`) | `test_props.py`, `test_units.py`: random inputs, and each length 0 to 259 and up to 5000 bytes, both widths |
+| Every decoder of bytes from a node | fuzz-style (hypothesis) | `test_fuzz.py`: random bytes and mutations of the corpus into the batch decoder (with and without its checksum made good again), read answers, frame headers, owner answers, latest answers, cursors and control events; nothing but the client's own errors, and what reads keeps its bounds |
+| Retries, refusals, quorum reads, tails, feeds, deletes, owners, the producer's window | fake nodes in the process | `test_client.py`: every ack status, an error frame, silence, a closed connection; a retry with the same bytes on the next node; a refusal after an attempt that may have stored it is unknown; a delete sent to the first node that takes the dial, unknown when unanswered unless the floor rose, `NotSent` when no node is dialled; an owner's append taken and not answered is unknown and poisons the owner, one that reached no node is `NotSent` and does not (darkfiber#965); the window lost, full, refused, still in flight and sent again with its very bytes (failed first: `Client` did not exist) |
+| What an application sees | real nodes (`test_acceptance.py`) | `scenarios.json`'s C01 to C20: round trips, groups, latest, streams and delete; large events; every codec it writes; a refused token (`NotSent`); dedup on retry and across writers (a conflict `Refused`, reason `conflict`); an owner's takeover fencing the old owner; a node killed between appends and under the producer's window; a node stalled (SIGSTOP) with a producer's batch (`StillInFlight`, then settled), a delete and an owner's append out (`OutcomeUnknown`, the owner then stopped); a delete and an owner whose node is down (the next node; `Reclaim`); a tail and a follow across a kill; TLS |
+
+Not verified, and why: Kani (Python, not Rust: the fuzz and property tests take its place). The
+protocol models (`crates/models`) model the Rust SDK's code. The Python client's retry, quorum
+and window rules are checked by the model tests above against references written from the C
+and Go SDKs' rules, not against `crates/models` itself; the owner's rules by the fake-node
+tests and the acceptance scenarios alone. Mutation testing: cargo-mutants reads only Rust, so
+mutmut stands in for it (run by the author over `src/`; the tally and each survivor's triage
+are in the pull request; it found an encoder that let a batch end at 2^64, and the tests of
+`test_boundaries.py`). The floors in `clients/python-native/ci.sh` (90% of the lines of `src/`,
+85% of its branches) keep the suites from shrinking.
+The Go SDK's reader dedup window, cursor fold, producer coalescing and per-node AppendMany
+window are not ported (`clients/python-native/README.md`).
+
 ### Core's mutants, caught by Core's tests
 
 The nightly mutation run tests `leader0-node`'s mutants against `leader0-node`'s tests alone
