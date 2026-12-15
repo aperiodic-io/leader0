@@ -156,6 +156,12 @@ pub struct WriterState {
     /// A producer of the release before batch format 3, begun beside its nodes: it writes
     /// format 2 for its life, and a retry of its batch is of format 2.
     pub format_2: bool,
+    /// Each acknowledged batch's ack `nodes` (by its first_seq, the batch of one event at its
+    /// index): the nodes that confirmed a durable copy when the client was answered. The
+    /// copies past `copies` complete in the background (docs/ARCHITECTURE.md), so a node
+    /// killed at once may lack a batch it never confirmed, until repair. Empty where a step
+    /// appended without keeping them.
+    pub held: Vec<u32>,
 }
 
 pub type SubLog = Arc<Mutex<Vec<(String, u64, u32)>>>;
@@ -503,10 +509,13 @@ impl Mesh {
             // which nodes of either release read; nodes are rolled before producers)
             let b = writer.encode(&[(seq, &p[..])]).unwrap();
             let b = if ws.format_2 { format_2(&b) } else { b };
-            writer
+            let r = writer
                 .append_encoded(&b, 1)
                 .await
                 .unwrap_or_else(|e| panic!("append {seq}: {e}"));
+            if ws.held.len() as u64 == seq {
+                ws.held.push(r.ack.nodes);
+            }
             ws.acked = writer.next_seq;
             let item = history::Item {
                 stream: ws.stream.clone(),
@@ -836,6 +845,7 @@ pub fn new_writer(w: &mut Mesh, size: usize, copies: u8) -> usize {
         size,
         copies,
         format_2: w.older,
+        held: vec![],
     });
     i
 }
@@ -937,11 +947,11 @@ pub async fn many_streams(w: &mut Mesh, k: usize, size: usize, copies: u8) {
             tasks.push(tokio::spawn(async move {
                 let mut writer = Writer::new(c, &stream, &name, epoch, preferred, copies);
                 let p = payload(&name, 0, size);
-                writer.append(&[(0, &p[..])]).await.unwrap();
+                writer.append(&[(0, &p[..])]).await.unwrap().ack.nodes
             }));
         }
         for (t, &i) in tasks.into_iter().zip(chunk) {
-            t.await.unwrap();
+            w.writers[i].held = vec![t.await.unwrap()];
             w.writers[i].acked = 1;
         }
     }
@@ -2107,9 +2117,10 @@ pub async fn all_readable(w: &mut Mesh, stream: String, i: usize) {
         assert_eq!(
             got.len() as u64,
             ws.acked,
-            "{} of {} acknowledged batches on node {i}",
+            "{} of {} acknowledged batches on node {i}; missing (first_seq: the ack's nodes) {}",
             got.len(),
-            ws.acked
+            ws.acked,
+            missing(ws, &got, &seqs)
         );
         for b in got {
             let e = b.events().next().unwrap();
@@ -2121,6 +2132,63 @@ pub async fn all_readable(w: &mut Mesh, stream: String, i: usize) {
             );
         }
     }
+}
+
+/// The batches of `seqs` not in `got`, each with the nodes its ack named (`WriterState::held`).
+fn missing(ws: &WriterState, got: &[Batch], seqs: &[u64]) -> String {
+    let have: std::collections::HashSet<u64> = got.iter().map(|b| b.id.first_seq).collect();
+    let held = |s: u64| {
+        ws.held
+            .get(s as usize)
+            .map_or("?".into(), |m| format!("{m:#b}"))
+    };
+    (seqs.iter().filter(|s| !have.contains(s)))
+        .map(|&s| format!("{s}: {}", held(s)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What a node promises across its own crash: every batch it confirmed durable before it was
+/// acknowledged (the ack's `nodes`), served by it once it is back, before any repair. A copy
+/// it never confirmed may still be on its way when it dies (docs/ARCHITECTURE.md, the third
+/// copy completes in the background); repair brings that one.
+#[then(regex = r"^node (\d+) serves every acknowledged batch it confirmed durable$")]
+pub async fn confirmed_readable(w: &mut Mesh, i: usize) {
+    // (a writer of one batch may have been acknowledged without node i: the check is that node
+    // i confirmed some batch at all, so it is not empty)
+    let mut confirmed = 0;
+    for ws in &w.writers {
+        assert_eq!(
+            ws.held.len() as u64,
+            ws.acked,
+            "the acks of {} were not kept",
+            ws.name
+        );
+        let seqs: Vec<u64> = (0..ws.acked)
+            .filter(|&s| ws.held[s as usize] & (1 << i) != 0)
+            .collect();
+        confirmed += seqs.len();
+        if seqs.is_empty() {
+            continue;
+        }
+        let got = w.fetch(i, ws, &seqs).await;
+        assert_eq!(
+            got.len(),
+            seqs.len(),
+            "node {i} serves {} of the {} batches it confirmed durable; missing (first_seq: the ack's nodes) {}",
+            got.len(),
+            seqs.len(),
+            missing(ws, &got, &seqs)
+        );
+        for b in got {
+            let e = b.events().next().unwrap();
+            assert_eq!(
+                &e.payload[..],
+                &payload(&ws.name, b.id.first_seq, ws.size)[..]
+            );
+        }
+    }
+    assert!(confirmed > 0, "node {i} confirmed no acknowledged batch");
 }
 
 #[then(regex = r"^every acknowledged batch is held by (?:at least (\d+)|all (\d+)) nodes$")]

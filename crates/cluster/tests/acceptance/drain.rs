@@ -85,6 +85,7 @@ pub async fn appends_through_sigterm(
         size,
         copies,
         format_2: false,
+        held: vec![],
     };
     let log = LogId {
         stream: ws.stream.clone(),

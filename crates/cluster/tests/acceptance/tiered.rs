@@ -100,6 +100,7 @@ pub async fn session(w: &Mesh, stream: &str) -> WriterState {
         size: 0,
         copies: 0,
         format_2: false,
+        held: vec![],
     }
 }
 

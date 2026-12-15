@@ -95,6 +95,19 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
     Then every acknowledged batch is held by all 3 nodes
     And the clients' history checks out against what every node serves
 
+  # A copy past `copies` completes in the background (docs/ARCHITECTURE.md): a node killed
+  # before it lands lacks that batch until repair, and owes only what it confirmed durable.
+  Scenario: A node killed before the copies past an ack reach it serves every batch it confirmed, and repair brings the rest
+    Given a 3-node cluster with 1 MiB segments
+    When a writer appends 50 batches of 1000 bytes with 2 copies
+    And node 1 is frozen
+    And the writer appends 50 more batches
+    And node 1 is killed and restarted
+    Then node 1 serves every acknowledged batch it confirmed durable
+    When repair has run on every node
+    Then every acknowledged batch is readable from node 1
+    And the clients' history checks out against what every node serves
+
   # Replicates waiting for a peer go to it in one frame, and its answer carries each batch's
   # ack (`ReplicateMany`): a node killed with a frame half stored, or its answer unsent, loses no
   # batch a writer was told is stored, and what it missed is repaired.
