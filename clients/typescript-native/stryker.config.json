@@ -15,11 +15,12 @@
       "tests/client.test.ts"
     ],
     "nodeArgs": [
-      "--test-reporter=tap"
+      "--test-reporter=tap",
+      "--max-old-space-size=1536"
     ]
   },
   "coverageAnalysis": "perTest",
-  "concurrency": 4,
+  "concurrency": 3,
   "timeoutMS": 20000,
   "timeoutFactor": 2,
   "reporters": [
