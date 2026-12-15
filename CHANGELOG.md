@@ -4,6 +4,25 @@ Every release of Leader0: the node (Core and Community), its images and binaries
 all at one version. A release's full notes are [docs/releases/](docs/releases/), and its GitHub
 release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
+## [Unreleased]
+
+### Added
+
+- Repair metrics: `leader0_repair_pass_seconds`, `leader0_peer_requests_total{kind}`,
+  `leader0_inventory_frontiers_total` and `leader0_inventory_frontiers_dropped_total`.
+
+### Changed
+
+- Repair's inventory request carries the asking node's current and unsettled placement lists
+  (an optional `placement` field, its own format 1; the PCI1 answer is unchanged). A peer that
+  resolves every list leaves out the logs of streams none of them places on the asker; reader
+  positions and deletes still reach every node. Older peers ignore the field.
+
+### Fixed
+
+- A repair page answered under a placement list replaced meanwhile at the same version no longer
+  saves its cursor past a batch the new list gives the node.
+
 ## [0.9.0] - 2026-12-15
 
 The first public release ([notes](docs/releases/0.9.0.md)).

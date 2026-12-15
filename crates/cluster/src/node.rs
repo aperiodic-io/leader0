@@ -35,6 +35,7 @@ use peer::Peer;
 /// config (version 0), or the newest it adopted (`Node::adopt`), kept in streams.redb
 /// (`Db::placement`).
 struct Members {
+    key: (u64, u64),
     version: u64,
     /// How the list places streams: its own word, or the config's for the config's list.
     rules: Rules,
@@ -445,6 +446,7 @@ impl Members {
         let me = nodes.iter().find(|n| n.id == cfg.id);
         let all_hold = all_hold(me.is_some(), &nodes, &rules);
         Ok(Members {
+            key: list_key(version, &nodes, &rules),
             version,
             rules,
             domain: me.map_or(&cfg.domain, |n| &n.domain).clone(),
@@ -611,6 +613,12 @@ pub struct NodeOf<T: Tenancy> {
     heard: parking_lot::Mutex<HashMap<u32, Heard>>,
     /// Nodes this node, as the control plane's leader, replaced.
     replaced: AtomicU64,
+    repair_pass_time: Histogram,
+    placement_requests: AtomicU64,
+    inventory_requests: AtomicU64,
+    fetch_requests: AtomicU64,
+    inventory_frontiers: AtomicU64,
+    dropped_frontiers: AtomicU64,
     repair_lock: tokio::sync::Mutex<()>,
     /// Batches this node accepted that a peer it sent them to has not confirmed, by log and
     /// first sequence: (end sequence, checksum, the peers' bits). A peer confirms by repair's
@@ -821,6 +829,12 @@ impl<T: Tenancy> NodeOf<T> {
             released: AtomicU64::new(0),
             heard: Default::default(),
             replaced: AtomicU64::new(0),
+            repair_pass_time: Histogram::new(SECONDS),
+            placement_requests: Default::default(),
+            inventory_requests: Default::default(),
+            fetch_requests: Default::default(),
+            inventory_frontiers: Default::default(),
+            dropped_frontiers: Default::default(),
             repair_lock: Default::default(),
             under: Default::default(),
             tail: Arc::new(tokio::sync::Semaphore::new(
@@ -1619,6 +1633,7 @@ impl<T: Tenancy> NodeOf<T> {
                 max,
                 incarnation,
                 asker,
+                placement,
                 ..
             } => {
                 let from = self.local.store.rejoin(from, incarnation);
@@ -1634,8 +1649,50 @@ impl<T: Tenancy> NodeOf<T> {
                 if let Some(p) = peer {
                     self.askers.lock().insert(p, asker);
                 }
-                let skip =
-                    |log: &LogId, end| peer.is_some_and(|p| self.acked_whole(p, asker, log, end));
+                // RepairSkip MC_c1: an unknown list disables only the placement filter.
+                // Keep the common, settled path free of history copies and digest work.
+                let current = self.members();
+                let history;
+                let lists = if let Some(view) = placement
+                    && view.format == INVENTORY_PLACEMENT_FORMAT
+                    && !view.lists.is_empty()
+                    && !(current.all_hold
+                        && view.lists.contains(&current.key)
+                        && peer.is_some_and(|p| current.nodes.iter().any(|n| n.id == p)))
+                {
+                    history = if view.lists.as_slice() == [current.key] {
+                        Vec::new()
+                    } else {
+                        self.since.lock().clone()
+                    };
+                    let resolve = |key| {
+                        if key == current.key {
+                            return Some((&current.nodes, &current.rules));
+                        }
+                        history
+                            .iter()
+                            .find(|l| list_key(l.version, &l.nodes, &l.rules) == key)
+                            .map(|l| (&l.nodes, &l.rules))
+                    };
+                    view.lists
+                        .into_iter()
+                        .map(resolve)
+                        .collect::<Option<Vec<_>>>()
+                } else {
+                    None
+                };
+                let skip = |log: &LogId, end| {
+                    peer.is_some_and(|p| {
+                        self.acked_whole(p, asker, log, end)
+                            || lists.as_ref().is_some_and(|lists| {
+                                // Reader positions and deletes go to every node (nodes_of).
+                                !log.stream.starts_with("__")
+                                    && !lists.iter().any(|(nodes, rules)| {
+                                        placed_by(&log.stream, nodes, rules).contains(&p)
+                                    })
+                            })
+                    })
+                };
                 let (next, end, logs) = self
                     .local
                     .store
@@ -2086,7 +2143,7 @@ impl<T: Tenancy> NodeOf<T> {
         if m.version != 0 || self.agreed.load(Ordering::Acquire) {
             return true;
         }
-        let mine = list_key(0, &m.nodes, &m.rules);
+        let mine = m.key;
         let lists = self.peer_lists.lock();
         let heard: Vec<(u64, u64)> = m
             .peers
@@ -2757,6 +2814,7 @@ impl<T: Tenancy> NodeOf<T> {
     /// restart (cursor 0) this is a full scan, otherwise an incremental tail.
     pub async fn repair_pass(&self) -> (u64, Vec<String>) {
         let _g = self.repair_lock.lock().await;
+        let started = crate::clock::now();
         self.prune_acked();
         self.look(false).await;
         let mut fetched = 0;
@@ -2804,7 +2862,18 @@ impl<T: Tenancy> NodeOf<T> {
             }
         }
         self.repair_waits.store(waits, Ordering::Release);
+        self.repair_pass_time.observe_since(started);
         (fetched, errors)
+    }
+
+    async fn save_cursor(&self, snapshot: &Arc<Members>, id: u32, boot: u64, next: u64) -> bool {
+        let _g = self.adopting.lock().await;
+        // RepairSkip MC_c1: a higher rank can win at the same version.
+        if !Arc::ptr_eq(&self.members(), snapshot) {
+            return false;
+        }
+        self.local.store.set_peer(id, boot, next);
+        true
     }
 
     /// Follows the peer's log from where the last pass stopped (`Control::Inventory`): compares
@@ -2843,31 +2912,45 @@ impl<T: Tenancy> NodeOf<T> {
             let _ = self.adopt_list(version, nodes, rules).await; // (one it cannot go by: logged there)
         }
         let id = p.cfg.id;
-        let version = self.members().version;
-        let (mut incarnation, mut from) = self.local.store.peer(id).unwrap_or((0, 0));
         let mut fetched = 0;
         loop {
+            // Adoption can rewind every peer. Read the cursor and list as one snapshot,
+            // then release the lock before any network or fetch work.
+            let (snapshot, incarnation, from, lists) = {
+                let _g = self.adopting.lock().await;
+                let (boot, from) = self.local.store.peer(id).unwrap_or((0, 0));
+                let m = self.members();
+                let mut lists = vec![m.key];
+                lists.extend(
+                    self.since
+                        .lock()
+                        .iter()
+                        .map(|l| list_key(l.version, &l.nodes, &l.rules)),
+                );
+                (m, boot, from, lists)
+            };
             let req = Control::Inventory {
                 from,
                 max: INVENTORY_RECORDS,
                 incarnation,
                 format: INVENTORY_FORMAT,
                 asker: self.asker(),
+                placement: Some(InventoryPlacement {
+                    format: INVENTORY_PLACEMENT_FORMAT,
+                    lists,
+                }),
             };
             let f = self.peer_control(p, &req).await?;
             let inv = Inventory::decode(&f.body)?;
+            self.inventory_frontiers
+                .fetch_add(inv.logs.len() as u64, Ordering::Relaxed);
             self.confirm(id, &inv.logs);
             fetched += self.fetch_missing(p, inv.logs).await?;
-            (incarnation, from) = (inv.incarnation, inv.next);
+            if self
+                .save_cursor(&snapshot, id, inv.incarnation, inv.next)
+                .await
+                && inv.next >= inv.end
             {
-                // (a list adopted meanwhile put the node back at the start of its peers'
-                // logs: that is not overwritten with where this pass got to)
-                let _g = self.adopting.lock().await;
-                if self.members().version == version {
-                    self.local.store.set_peer(id, incarnation, from);
-                }
-            }
-            if from >= inv.end {
                 return Ok(fetched);
             }
         }
@@ -2880,6 +2963,7 @@ impl<T: Tenancy> NodeOf<T> {
         for t in theirs {
             // (the Placement model in crates/models/src/mesh_b.rs, Confine: a peer's log holds streams this node does not)
             if !self.holds(&t.log.stream) {
+                self.dropped_frontiers.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             // from the first sequence we lack up to the peer's high (nothing, if we lack none)
@@ -3337,6 +3421,37 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
             let peer = format!("peer=\"{}\"", p.cfg.id);
             p.replicate
                 .render(out, "leader0_replicate_seconds", &peer, 1e9);
+        }
+        out.push_str("# TYPE leader0_repair_pass_seconds histogram\n");
+        self.repair_pass_time
+            .render(out, "leader0_repair_pass_seconds", "", 1e9);
+        out.push_str("# TYPE leader0_peer_requests_total counter\n");
+        for (kind, count) in [
+            ("Placement", &self.placement_requests),
+            ("Inventory", &self.inventory_requests),
+            ("FetchLog", &self.fetch_requests),
+        ] {
+            let _ = writeln!(
+                out,
+                r#"leader0_peer_requests_total{{kind="{kind}"}} {}"#,
+                count.load(Ordering::Relaxed)
+            );
+        }
+        for (name, count) in [
+            (
+                "leader0_inventory_frontiers_total",
+                &self.inventory_frontiers,
+            ),
+            (
+                "leader0_inventory_frontiers_dropped_total",
+                &self.dropped_frontiers,
+            ),
+        ] {
+            let _ = writeln!(
+                out,
+                "# TYPE {name} counter\n{name} {}",
+                count.load(Ordering::Relaxed)
+            );
         }
         // (a batch whose replicates are in flight is not below target yet)
         let under: usize = (self.under.lock().values())

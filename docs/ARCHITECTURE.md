@@ -197,13 +197,33 @@ before the streams database is refused (`PCF1` is no longer read).
 most `max` records), and the follower fetches where the peer holds sequences it lacks. The
 request's `format` asks for the answer in binary (`Inventory::encode`, PCI1): as JSON it cost a
 node more than all its other control traffic at 50k streams. An ask without it (a node before it,
-which read JSON) is refused, and so is an answer in JSON. A pass
+which read JSON) is refused, and so is an answer in JSON.
+
+The optional request field `placement` carries its own format (1) and the follower's current
+and unsettled list keys. Each key pairs the version with a digest of IDs, domains and rules.
+Reader positions and deletes (the internal `__` streams) still go to every node. For other
+streams a peer that resolves every key skips a log before frontier lookup if none of those lists
+places it on the authenticated follower. Missing, empty, unsupported or unresolved placement
+leaves ordinary RepairSkip in effect. Older peers ignore the field. The follower still checks
+local placement before fetching. It reads its cursor and placement under the adoption lock,
+releases it for I/O and retries from the stored cursor if the placement snapshot changed,
+even at the same version (`NodeOf::save_cursor`; RepairSkip `MC_c1_*` (`crates/models/src/repairskip.rs`)).
+
+A pass
 costs what the peer logged since the last one; a caught-up pass wakes nothing. The cursor is in
 the follower's checkpoint (a new data directory follows every peer from its start). A peer may
 lose an unsynced tail in a crash and log other records at those LSNs: it keeps its boots
 (incarnation, where its log ended at the open) and answers a follower of an older boot from the
 lowest open since (`Store::rejoin`, `Inventory` (`crates/models/src/mesh_a.rs`)). `Status` still lists every log
 (reading every summary): nodes no longer poll it.
+
+**What repair costs** (`NodeOf::repair_pass`, `peer_control`, `repair_peer`, `fetch_missing`):
+`leader0_repair_pass_seconds` (a histogram of completed passes, errors included, timed from
+taking the repair lock, the hand-off apart), `leader0_peer_requests_total{kind}` (outgoing
+`Placement`, `Inventory` (one per page) and `FetchLog` calls, failures included, from any caller),
+`leader0_inventory_frontiers_total` (frontiers decoded from peers' inventory pages, repeats
+included) and `leader0_inventory_frontiers_dropped_total` (of those, ones the fetch scan skipped
+because this node does not hold the stream; an interrupted scan leaves some unexamined).
 
 **Metrics**: `leader0_streams_hot`, `leader0_streams_dormant`, `leader0_stream_loads_total`,
 `leader0_stream_evictions_total`, `leader0_stream_load_microseconds_total` (its rate over the
@@ -1532,9 +1552,7 @@ Not built, in the order they are worth building:
    agree, `Control::Lacks` pages only on a mismatch.
 3. **A removal tells the nodes that gain a stream which streams to fetch**, so they need not
    follow every peer from its start.
-4. **Reader positions on the stream's nodes**, and an inventory filtered for the asker: today
-   every commit ends up on every node, and a node reads the inventory of streams it does not
-   hold.
+4. **Reader positions on the stream's nodes**. Today every commit ends up on every node.
 5. **Weights and per-prefix pins**: new placement schemes, which is what the list's scheme
    number is for.
 6. **More than 32 nodes** (the ack's node bitmask).
