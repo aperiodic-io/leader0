@@ -334,8 +334,15 @@ jobs:
           audience=$(curl -fsS https://pypi.org/_/oidc/audience | jq -r .audience)
           oidc=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$audience" | jq -r .value)
           echo "::add-mask::$oidc"
-          token=$(jq -n --arg t "$oidc" '{token: $t}' | curl -fsS -X POST https://pypi.org/_/oidc/mint-token -d @- | jq -r .token)
-          [ -n "$token" ] && [ "$token" != null ] || { echo "::error::PyPI minted no token: is the trusted publisher configured?"; exit 1; }
+          # (no -f: on a refusal PyPI's body says why, e.g. invalid-publisher, the claim no
+          # publisher matched; it holds no token)
+          resp=$(jq -n --arg t "$oidc" '{token: $t}' | curl -sS -w '\n%{http_code}' -X POST https://pypi.org/_/oidc/mint-token -d @-)
+          code=${resp##*$'\n'} body=${resp%$'\n'*}
+          token=$(jq -r '.token // empty' <<< "$body" 2> /dev/null || true)
+          if [ "$code" != 200 ] || [ -z "$token" ]; then
+            echo "::error::PyPI minted no token (HTTP $code): $(jq -c '.errors // .' <<< "$body" 2> /dev/null || echo "$body")"
+            exit 1
+          fi
           echo "::add-mask::$token"
           TWINE_USERNAME=__token__ TWINE_PASSWORD=$token twine upload --non-interactive dist/*
 
