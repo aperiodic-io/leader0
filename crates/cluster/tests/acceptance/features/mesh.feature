@@ -212,7 +212,9 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
     And node 1 is stopped
     And node 2 is started
     And other bytes under the batch's id are sent through node 2, which does not acknowledge them
-    Then a reader of node 2 reads nothing at the batch's id
+    # (node 0's Conflict says it acknowledged the batch: node 2 gives the other bytes up for it,
+    # or hides them till it has)
+    Then a reader of node 2 reads the batch or nothing at the batch's id
     And a reader of node 0 reads the batch at the batch's id
     # node 0 acknowledged the batch: its repair resends it to node 2, which answers Conflict,
     # and with node 1 down no majority is in reach; node 0 keeps serving what it acknowledged
@@ -222,6 +224,32 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
     When node 1 is started
     And repair has run on every node
     Then a reader of node 2 reads the batch at the batch's id
+
+  # A disk lost for good (crates/models/src/mesh_a.rs, mesh/MC_contested_lost_disk): a batch
+  # acknowledged on nodes 0 and 2, node 2's disk lost, and other bytes under its id through
+  # node 1, which lacks it. Node 2 comes back empty and takes no write till it caught up with
+  # its peers; node 0 told it the batch was acknowledged and shows it in its Conflict, so node
+  # 1 gives the other bytes up for it. Settled by head count, node 2's copy of the other bytes
+  # made a majority and node 0 gave the acknowledged batch up.
+  Scenario: A batch acknowledged on two nodes survives one of them losing its disk and other bytes under its id through the third
+    Given a 3-node cluster with 4 MiB segments
+    When node 1 is stopped
+    And a writer appends a batch to stream "s" through node 0 with 2 copies
+    And repair runs on node 0 with node 1 down
+    And repair runs on node 2 with node 1 down
+    And node 2 is stopped
+    And node 2's data directory is wiped
+    And node 2 is started
+    Then node 2's log says "this node's disk was lost" within 10 seconds
+    When node 1 is started
+    And other bytes under the batch's id are sent through node 1, which does not acknowledge them
+    And repair has run on every node
+    And repair has run on every node
+    Then a reader of node 0 reads the batch at the batch's id
+    And a reader of node 1 reads the batch at the batch's id
+    And a reader of node 2 reads the batch at the batch's id
+    And node 2's metric "leader0_regrown" is 0
+    And node 1's metric "leader0_contested_batches" is 0
 
   Scenario: Live subscribers receive every acknowledged batch in writer order
     Given a 3-node cluster with 4 MiB segments

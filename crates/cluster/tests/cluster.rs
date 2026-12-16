@@ -901,8 +901,10 @@ async fn a_node_that_missed_a_batch_gives_up_other_bytes_under_its_identity() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_conflict_without_a_majority_changes_nothing() {
-    // Why: one node against one is no majority; neither may give up its bytes for the other's
+async fn a_conflict_without_a_majority_keeps_the_bytes_shown_acknowledged() {
+    // Why: one node against one is no majority: neither may give up its bytes for a head
+    // count. Node 0 shows its bytes acknowledged (`ack_shown`): node 1 gives its own up for them,
+    // and node 0 keeps them.
     let c = cluster(2, &["a", "b"]);
     let _n0 = start(&c, 0).await;
     let mc = client(&c).await;
@@ -918,10 +920,9 @@ async fn a_conflict_without_a_majority_changes_nothing() {
     let y = Batch::encode(&log, 0, &[(1, b"second")]).unwrap();
     assert!(mc.append(1, &y, 2).await.is_err());
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(held(&mc, 0, &id).await, Some(x));
-    // (kept, and served to no reader: `contest`)
-    assert_eq!(n1.local.store.get(&id).map(|b| b.bytes), Some(y));
-    assert_eq!(held(&mc, 1, &id).await, None);
+    assert_eq!(held(&mc, 0, &id).await, Some(x.clone()));
+    let _ = y;
+    assert_eq!(n1.local.store.get(&id).map(|b| b.bytes), Some(x));
 }
 
 /// The cleaner copies what streams retain forward before the node cap drops old segments. A
@@ -1325,6 +1326,178 @@ mod props_majority {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_acknowledged_batch_outlives_its_peers_frontiers_and_a_retry_of_other_bytes() {
+        // Why (the model's mesh/MC_contested_ack_confirmed): X acknowledged at one copy on node
+        // 0 while nodes 1 and 2 are down, then Y under its identity through node 1, on nodes 1
+        // and 2. Every node's repair passes run: the peers' frontiers pass X's sequences, and
+        // the entry that said X was acknowledged went with the confirm (`under`), whatever bytes
+        // the peers held. A retry of Y (the same bytes) then fanned out to node 0, which answered
+        // Conflict, learned of the other bytes, no longer knew its own acknowledged and gave X
+        // up to Y's majority: the acknowledged batch was on no node.
+        let c = cluster(3, &["a", "b", "c"]);
+        let n0 = start(&c, 0).await;
+        let mc = client(&c).await;
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 7,
+        };
+        let x = Batch::encode(&log, 0, &[(1, b"x")]).unwrap();
+        assert!(mc.append(0, &x, 1).await.unwrap().ack.is_success());
+        let (n1, n2) = (start(&c, 1).await, start(&c, 2).await);
+        let y = Batch::encode(&log, 0, &[(1, b"y")]).unwrap();
+        let _ = mc.append(1, &y, 2).await; // (node 0 answers Conflict)
+        for _ in 0..10 {
+            for n in [&n0, &n1, &n2] {
+                let _ = pass(n).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _ = mc.append(1, &y, 2).await; // (the retry: the same bytes)
+        let _ = mc.append(2, &y, 2).await;
+        for _ in 0..3 {
+            for n in [&n0, &n1, &n2] {
+                let _ = pass(n).await;
+            }
+        }
+        let id = Batch::parse(x.clone()).unwrap().id;
+        assert_eq!(
+            n0.local.store.get(&id).map(|b| b.bytes),
+            Some(x.clone()),
+            "node 0"
+        );
+        assert_eq!(reads(&mc, 0, &log, 0).await.0, [x], "node 0's reader");
+    }
+
+    /// What node `n` holds under `x`'s identity: "X", "Y", "Z", other bytes or nothing.
+    fn holds(n: &Node, id: &BatchId, named: &[(&str, &Bytes)]) -> String {
+        match n.local.store.get(id).map(|b| b.bytes) {
+            Some(b) => {
+                (named.iter().find(|x| *x.1 == b)).map_or("other bytes".into(), |x| x.0.to_string())
+            }
+            None => "nothing".into(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_acknowledged_batch_survives_a_lost_disk_and_other_bytes_under_its_identity() {
+        // Why (the model's mesh/MC_contested_lost_disk; before, mesh/MC_contested_lost_disk_before):
+        // X acknowledged at two copies, on nodes 0 and 2, while node 1 is down. Node 2's disk
+        // is lost, and Y under X's identity comes through node 1, which lacks it. Settled by
+        // head count, the regrown node 2 repaired Y from node 1 and the majority of Y made
+        // node 0 give X up. Now node 2 takes no write till it caught up, node 0 shows X
+        // acknowledged, and node 1 yields to it: every node serves X.
+        let c = cluster(3, &["a", "b", "c"]);
+        let mc = client(&c).await;
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 8,
+        };
+        let (n0, n2) = (start(&c, 0).await, start(&c, 2).await);
+        let x = Batch::encode(&log, 0, &[(1, b"x")]).unwrap();
+        assert!(mc.append(0, &x, 2).await.unwrap().ack.is_success());
+        for _ in 0..2 {
+            for n in [&n0, &n2] {
+                let _ = pass(n).await;
+            }
+        }
+        // node 2's disk lost: it starts again empty
+        n2.shutdown().await;
+        drop(n2);
+        std::fs::remove_dir_all(&c.cfgs[2].data_dir).unwrap();
+        let n2 = start(&c, 2).await;
+        let n1 = start(&c, 1).await;
+        let y = Batch::encode(&log, 0, &[(1, b"y")]).unwrap();
+        let ack = mc.append(1, &y, 2).await;
+        assert!(
+            !ack.is_ok_and(|a| a.ack.is_success()),
+            "Y is not acknowledged"
+        );
+        for _ in 0..4 {
+            for n in [&n0, &n1, &n2] {
+                let _ = pass(n).await;
+            }
+        }
+        let id = Batch::parse(x.clone()).unwrap().id;
+        let named = [("X", &x), ("Y", &y)];
+        for (i, n) in [&n0, &n1, &n2].into_iter().enumerate() {
+            assert_eq!(holds(n, &id, &named), "X", "node {i}");
+            assert_eq!(
+                reads(&mc, i, &log, 0).await.0,
+                [x.clone()],
+                "node {i}'s reader"
+            );
+        }
+        let m = n2.local.metrics();
+        assert!(m.contains("\nleader0_regrown 0\n"), "node 2 caught up: {m}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn three_unacknowledged_contents_stay_contested_hidden_and_counted() {
+        // Why (the model's mesh/MC_contested_stalls, mesh/MC_contested_regrown_stalls): X, Y and
+        // Z under one identity, each through a node alone, none acknowledged. No content has a
+        // majority, none was shown acknowledged: nothing is replaced, and the batch stays
+        // contested where a node learned of the others, counted for an operator.
+        let c = cluster(3, &["a", "b", "c"]);
+        let mc = client(&c).await;
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 9,
+        };
+        let mut sent = vec![];
+        let mut last = None;
+        for (i, b) in [(0, b"x"), (1, b"y"), (2, b"z")] {
+            let n = start(&c, i).await;
+            let batch = Batch::encode(&log, 0, &[(1, b)]).unwrap();
+            let ack = mc.append(i, &batch, 2).await;
+            assert!(!ack.is_ok_and(|a| a.ack.is_success()), "node {i}'s alone");
+            sent.push(batch);
+            match i < 2 {
+                true => n.shutdown().await,
+                false => last = Some(n),
+            }
+        }
+        let (n0, n1) = (start(&c, 0).await, start(&c, 1).await);
+        let n2 = last.unwrap();
+        for _ in 0..3 {
+            for n in [&n0, &n1, &n2] {
+                let _ = pass(n).await;
+            }
+        }
+        let id = Batch::parse(sent[0].clone()).unwrap().id;
+        let named = [("X", &sent[0]), ("Y", &sent[1]), ("Z", &sent[2])];
+        for (i, n) in [&n0, &n1, &n2].into_iter().enumerate() {
+            assert_eq!(
+                holds(n, &id, &named),
+                ["X", "Y", "Z"][i],
+                "node {i} keeps its own"
+            );
+        }
+        let m = n2.local.metrics();
+        assert!(m.contains("\nleader0_contested_batches 1\n"), "{m}");
+        assert_eq!(
+            reads(&mc, 2, &log, 0).await.0,
+            Vec::<Bytes>::new(),
+            "hidden on node 2"
+        );
+        // a delete takes the contested batch with its stream: settled, nothing held back
+        let delete = Control::Delete { stream: "s".into() };
+        let mut deleted = false;
+        for _ in 0..50 {
+            if let Ok(ControlResp::Deleted { .. }) = mc.control(0, &delete).await {
+                deleted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(deleted);
+        let _ = pass(&n2).await;
+        assert_eq!(n2.local.contested(), vec![], "node 2 holds nothing back");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_batch_acknowledged_before_a_peer_s_conflict_stays_readable() {
         // Why (the model's `ack_settles`): two nodes, X on node 0 alone, then Y under its
         // identity acknowledged at its one copy on node 1 before node 0's Conflict comes back:
@@ -1354,13 +1527,14 @@ mod props_majority {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_node_of_two_serves_no_reader_bytes_its_peer_holds_others_under() {
+    async fn a_node_of_two_yields_to_the_bytes_its_peer_shows_acknowledged() {
         // Why: the same with one peer (a fan-out to other than two): X acknowledged on node 0
         // alone while node 1 is down, then Y under its identity through node 1, which lacks it,
-        // not acknowledged. Node 0 answers Conflict, and two nodes make no majority: node 1
-        // keeps Y and serves it to no reader. Node 0, which knows X acknowledged, keeps serving
-        // it, its own repair passes resending X to node 1 included (the review of an earlier change, M3:
-        // node 0 hid X for good on node 1's Conflict).
+        // not acknowledged. Two nodes make no majority, and node 1 kept Y, served to no reader,
+        // for good; node 0's Conflict says X was acknowledged now (`ack_shown`), and node 1
+        // yields to it. Node 0, which knows X acknowledged, keeps serving it, its own repair
+        // passes resending X to node 1 included (the review of an earlier change, M3: node 0
+        // hid X for good on node 1's Conflict).
         let c = cluster(2, &["a", "b"]);
         let n0 = start(&c, 0).await;
         let mc = client(&c).await;
@@ -1380,32 +1554,17 @@ mod props_majority {
                 let _ = pass(n).await;
             }
         }
-        assert_eq!(reads(&mc, 1, &log, 0).await, (vec![], vec![]), "node 1");
-        let id = Batch::parse(y.clone()).unwrap().id;
-        assert_eq!(n1.local.store.get(&id).map(|b| b.bytes), Some(y), "kept");
-        // (an operator sees it waiting)
-        let m = n1.local.metrics();
-        assert!(m.contains("\nleader0_contested_batches 1\n"), "{m}");
-        assert_eq!(reads(&mc, 0, &log, 0).await.0, [x], "node 0");
-        // a delete takes the contested batch with its stream: settled, nothing held back
-        let delete = Control::Delete { stream: "s".into() };
-        let mut deleted = false;
-        for _ in 0..50 {
-            if let Ok(ControlResp::Deleted { .. }) = mc.control(0, &delete).await {
-                deleted = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert!(deleted);
-        let _ = pass(&n1).await;
+        let _ = y;
+        assert_eq!(reads(&mc, 1, &log, 0).await.0, [x.clone()], "node 1");
         assert_eq!(n1.local.contested(), vec![], "node 1 holds nothing back");
+        assert_eq!(reads(&mc, 0, &log, 0).await.0, [x], "node 0");
         n0.shutdown().await;
         n1.shutdown().await;
     }
 
     /// Three nodes, X acknowledged on nodes 0 and 1 while node 2 is down, then node 1 cut off
-    /// and Y under X's identity sent through node 2 (which lacks it): node 2 holds Y, hidden.
+    /// and Y under X's identity sent through node 2 (which lacks it): node 2 serves no reader
+    /// Y (hidden, or given up for the X node 0 shows acknowledged).
     async fn y_hidden_on_node_2(
         c: &Cluster,
         mc: &MeshClient,
@@ -1420,10 +1579,9 @@ mod props_majority {
         let y = Batch::encode(log, 0, &[(1, b"y")]).unwrap();
         let _ = mc.append(2, &y, 2).await; // (an outcome unknown)
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(
-            reads(mc, 2, log, 0).await.0,
-            Vec::<Bytes>::new(),
-            "hidden on node 2"
+        assert!(
+            !reads(mc, 2, log, 0).await.0.contains(&y),
+            "Y served on node 2"
         );
         (x, y, [n0, n2])
     }
@@ -1798,7 +1956,7 @@ mod props_majority {
     }
 
     /// Why: a node that missed an acknowledged batch, then took other bytes under its identity,
-    /// gives them up for the majority's (`yield_to_majority`). Whatever the bytes and however
+    /// gives them up for the majority's (`settle_by_evidence`). Whatever the bytes and however
     /// the cleaner then moves the replacement (copied forward, its old segments dropped), the
     /// node keeps serving the majority's bytes and reopens on its log afterwards.
     fn run(x: Vec<u8>, y: Vec<u8>, clean: bool) -> Result<(), TestCaseError> {
@@ -1871,8 +2029,10 @@ mod props_majority {
         }
     }
 
+    /// Why (the model's `ack_shown`): no majority holds either, and node 0 shows its bytes
+    /// acknowledged: node 2 yields to them (it kept its own, contested, for good before).
     #[test]
-    fn unresolved_conflict_without_majority_keeps_local_bytes() {
+    fn a_conflict_without_majority_settles_on_the_bytes_shown_acknowledged() {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -1891,11 +2051,12 @@ mod props_majority {
             let y = Batch::encode(&log, 0, &[(1, b"from-2".as_slice())]).unwrap();
             let id = Batch::parse(y.clone()).unwrap().id;
             // Only n0 holds x (n1 and n2 are down), so no majority exists when n2 sees n0's conflict.
-            assert!(n0.append(1, x).await.is_success());
+            assert!(n0.append(1, x.clone()).await.is_success());
             let n2 = start(&c, 2).await;
             assert!(mc.append(2, &y, 2).await.is_err());
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            assert_eq!(n2.local.store.get(&id).map(|b| b.bytes), Some(y));
+            let _ = y;
+            let _ = pass(&n2).await;
+            assert_eq!(n2.local.store.get(&id).map(|b| b.bytes), Some(x));
             n0.shutdown().await;
             n2.shutdown().await;
         });
@@ -2103,8 +2264,13 @@ mod props_scrub {
             let x = Batch::encode(&log, 0, &[(0, &payload(0)[..])]).unwrap();
             let y = Batch::encode(&log, 0, &[(0, &b"other bytes"[..])]).unwrap();
             assert!(n0.append(1, x).await.is_success());
+            // (y through node 2 while node 0 is down: no Conflict tells node 2 of x, which node 0
+            // shows acknowledged and node 2 would give y up for; no repair pass runs here)
+            n0.shutdown().await;
+            drop(n0);
             let n2 = start(&c, 2).await;
-            assert!(mc.append(2, &y, 2).await.is_err(), "a conflict");
+            assert!(mc.append(2, &y, 2).await.is_err(), "not acknowledged");
+            let n0 = start(&c, 0).await;
             let n1 = start(&c, 1).await;
             // (node 0 marked both down when it sent x to them: it dials them again only once
             // that has lapsed, and then hears what each holds)

@@ -25,6 +25,8 @@ const RETIRED: TableDefinition<&[u8], &[u8]> = TableDefinition::new("retired");
 const CHECKPOINT: &str = "checkpoint";
 /// Present once a look at all the object store holds went through on this disk (`set_adopted`).
 const ADOPTED: &str = "adopted";
+/// Since when (ms) this disk's copies vote toward a majority (`Db::votes_since`; absent: 0).
+const VOTES_SINCE: &str = "votes_since";
 /// The list of nodes a cluster adopted (`Db::placement`; 11: was `placement.json`).
 const PLACEMENT: &str = "placement";
 /// The faults a test injects into a carry (`Db::carry`): a crash before its commit, after it,
@@ -68,7 +70,10 @@ const COMPACT: TableDefinition<&str, &[u8]> = TableDefinition::new("compact");
 /// `compact/<hex>.snap` files), each carried from its file once (`node::load_snapshots`). The
 /// checkpoint is written as 12: a release before it would find no file, start with the log's
 /// values alone, and must refuse the database instead. A summary of 12 is one of 9.
-pub const VERSION: u8 = 12;
+/// 13: a writer log has the runs of sequences the node knows were acknowledged
+/// (`LogSum::acked`, `store::marks`): a release before it would keep none, and give up a
+/// batch it marked to a peer's other bytes.
+pub const VERSION: u8 = 13;
 /// The format of a retired writer log's value; bumped on any change.
 /// 2: and the ranges it dropped below its floor (as a summary's at 7). Written as 1 where 1
 /// says it all (none), so the release before reads it.
@@ -157,6 +162,9 @@ pub struct LogSum {
     pub top: Lsn,
     /// At least the append time (ms) of each batch it holds (`store::Log::newest`).
     pub newest: u64,
+    /// The runs of sequences the node knows were acknowledged, ascending and apart
+    /// (`store::marks`; none before version 13).
+    pub acked: Vec<(u64, u64)>,
 }
 
 /// What a summary before version 9 says of a log's newest append time: the newest of the
@@ -405,6 +413,9 @@ fn encode_packed(s: &StreamSum, version: u8, packed: u64) -> Vec<u8> {
         if version >= 7 {
             w.ranges(&l.gone);
         }
+        if version >= 13 {
+            w.ranges(&l.acked);
+        }
     }
     w.done()
 }
@@ -454,6 +465,7 @@ fn decode_in(b: &[u8]) -> Option<(StreamSum, bool)> {
             newest: if version < 9 { 0 } else { r.u64()? },
             gone: vec![],
             cold: vec![],
+            acked: vec![],
         };
         for _ in 0..r.u64()? {
             l.cold.push(Cold {
@@ -464,6 +476,9 @@ fn decode_in(b: &[u8]) -> Option<(StreamSum, bool)> {
         }
         if version >= 7 {
             l.gone = r.ranges()?;
+        }
+        if version >= 13 {
+            l.acked = r.ranges()?;
         }
         s.logs.push(l);
     }
@@ -516,9 +531,10 @@ pub fn decode_retired(b: &[u8]) -> Option<(LogSum, Lsn)> {
         ooo: flag(&mut r)?,
         cold: vec![],
         top: 0,
-        // (it holds nothing)
+        // (it holds nothing, nor anything marked)
         newest: 0,
         gone: vec![],
+        acked: vec![],
     };
     let since = r.u64()?;
     if version >= 2 {
@@ -1258,6 +1274,35 @@ impl Db {
         self.durable(tx).map_err(err)
     }
 
+    /// Since when (ms) the copies on this disk vote toward a majority (leader0-cluster's
+    /// `Node::votes`, the Replication model's `firsthand_votes`): 0 for a disk that was never
+    /// lost, `u64::MAX` while a node whose disk was lost has not caught up with its peers, and
+    /// the time it did after. Absent (every database before it): 0.
+    pub fn votes_since(&self) -> Result<u64> {
+        let tx = self.s().db.begin_read().map_err(err)?;
+        let got = tx.open_table(META).map_err(err)?.get(VOTES_SINCE);
+        Ok(match got.map_err(err)? {
+            Some(v) => {
+                let b = v.value();
+                u64::from_le_bytes(
+                    b.try_into()
+                        .map_err(|_| "votes_since: 8 bytes".to_string())?,
+                )
+            }
+            None => 0,
+        })
+    }
+
+    /// Records `votes_since`, durable.
+    pub fn set_votes_since(&self, ms: u64) -> Result<()> {
+        let tx = self.write().map_err(err)?;
+        tx.open_table(META)
+            .map_err(err)?
+            .insert(VOTES_SINCE, &ms.to_le_bytes()[..])
+            .map_err(err)?;
+        self.durable(tx).map_err(err)
+    }
+
     /// A row's bytes and a pack name's as they are (a test's: of another format).
     #[cfg(test)]
     pub(crate) fn remote_put_raw(&self, log: &crate::proto::LogId, to: u64, b: &[u8]) {
@@ -1387,10 +1432,13 @@ mod props {
             },
         );
         // ascending and apart: every other bound starts a range
-        let gone = prop::collection::btree_set(any::<u64>(), 0..7).prop_map(|b| {
-            let b: Vec<u64> = b.into_iter().collect();
-            b.chunks_exact(2).map(|p| (p[0], p[1])).collect::<Vec<_>>()
-        });
+        let ranges = || {
+            prop::collection::btree_set(any::<u64>(), 0..7).prop_map(|b| {
+                let b: Vec<u64> = b.into_iter().collect();
+                b.chunks_exact(2).map(|p| (p[0], p[1])).collect::<Vec<_>>()
+            })
+        };
+        let gone = ranges();
         let log = (
             ".{0,12}",
             prop::array::uniform5(any::<u64>()),
@@ -1399,8 +1447,9 @@ mod props {
             gone,
             prop_oneof![Just(0u64), any::<u64>()],
             prop_oneof![Just(0u64), any::<u64>(), Just(u64::MAX)],
+            ranges(),
         )
-            .prop_map(|(writer, x, ooo, cold, gone, top, newest)| LogSum {
+            .prop_map(|(writer, x, ooo, cold, gone, top, newest, acked)| LogSum {
                 writer,
                 epoch: x[0],
                 trimmed: x[1],
@@ -1410,6 +1459,7 @@ mod props {
                 gone,
                 top,
                 newest,
+                acked,
                 cold: cold
                     .into_iter()
                     .map(|c| Cold {
@@ -1536,7 +1586,7 @@ mod props {
         }
 
         /// Why: until 1.0 a node reads the summaries of its release and the one before, and the
-        /// release before refuses this one's database already (its checkpoint, 12): a summary is
+        /// release before refuses this one's database already (its checkpoint, 13): a summary is
         /// written as this version whatever it holds, a log's newest time with it (no rebuild
         /// from its segments' at the next start), and one of 4, 6, 7 or 8 as the release before
         /// wrote it still reads (`summaries_of_version_4_still_read_and_older_or_another_is_refused`).
@@ -1559,15 +1609,17 @@ mod props {
         /// that is out of order, empty or touching the one before is damage, not a range: a
         /// summary holding one is refused.
         #[test]
-        fn a_summary_whose_ranges_are_not_ascending_and_apart_is_refused(s in stream(), i in 0usize..4, how in 0u8..3) {
+        fn a_summary_whose_ranges_are_not_ascending_and_apart_is_refused(s in stream(), i in 0usize..4, how in 0u8..3, marks: bool) {
             let mut s = s;
             prop_assume!(!s.logs.is_empty());
             let n = s.logs.len();
             let l = &mut s.logs[i % n];
+            // (the runs marked acknowledged, 13 on, alike)
+            let r = if marks { &mut l.acked } else { &mut l.gone };
             match how {
-                0 => l.gone.push((7, 7)),
-                1 => l.gone = vec![(1, 3), (3, 5)],
-                _ => l.gone = vec![(4, 6), (1, 2)],
+                0 => r.push((7, 7)),
+                1 => *r = vec![(1, 3), (3, 5)],
+                _ => *r = vec![(4, 6), (1, 2)],
             }
             prop_assert_eq!(decode_stream(&encode_stream(&s)), None);
         }
@@ -1584,7 +1636,7 @@ mod props {
             // as a stream whose logs dropped all below their floors; one of 5 with a log packed
             // to the packs store is refused (`PACKED`)
             let whole = s.clone();
-            s.logs.iter_mut().for_each(|l| (l.gone, l.top) = (vec![], 0));
+            s.logs.iter_mut().for_each(|l| (l.gone, l.top, l.acked) = (vec![], 0, vec![]));
             prop_assert_eq!(decode_stream(&encode_stream_as(&s, 5)), Some(s.clone()));
             let packed = decode_stream(&encode_packed(&s, 5, 1));
             prop_assert_eq!(packed, Some(s.clone()).filter(|s| s.logs.is_empty()));
@@ -1609,9 +1661,9 @@ mod props {
             prop_assert_eq!(body[at - 1], 0, "the floor");
             let old = [&body[..at - 1], &body[at..]].concat();
             prop_assert_eq!(decode_stream(&seal(2, &old)), None);
-            prop_assert_eq!(why(&seal(2, &old)), "format 2: this node reads 4 to 12");
+            prop_assert_eq!(why(&seal(2, &old)), "format 2: this node reads 4 to 13");
             prop_assert_eq!(decode_stream(&seal(3, body)), None);
-            prop_assert_eq!(why(&seal(3, body)), "format 3: this node reads 4 to 12");
+            prop_assert_eq!(why(&seal(3, body)), "format 3: this node reads 4 to 13");
             prop_assert_eq!(decode_stream(&encode_stream(&s)), Some(s));
             // the checkpoint did not change between them (written as 11: as 4 is, and what is
             // doomed, none, which 4 does not hold)
@@ -1620,7 +1672,7 @@ mod props {
             prop_assert_eq!(decode_checkpoint(&seal(4, c)), Some(Checkpoint::default()));
             prop_assert_eq!(decode_checkpoint(&seal(3, c)), None);
             if !(4..=VERSION).contains(&other) {
-                prop_assert_eq!(why(&seal(other, c)), format!("format {other}: this node reads 4 to 12"));
+                prop_assert_eq!(why(&seal(other, c)), format!("format {other}: this node reads 4 to 13"));
                 prop_assert_eq!(decode_stream(&seal(other, &old)), None);
                 prop_assert_eq!(decode_stream(&seal(other, body)), None);
                 prop_assert_eq!(decode_checkpoint(&seal(other, c)), None);
@@ -1776,7 +1828,7 @@ mod props {
             tx.commit().unwrap();
             *lock(&db.s().table) = None;
         };
-        let old = "format 2: this node reads 4 to 12";
+        let old = "format 2: this node reads 4 to 13";
         // one in the middle of the table hides none after it from a walk of every stream (a
         // node's inventory, retention's cut): those are visited, then it is refused, named
         let sum = |bytes| StreamSum {
@@ -1984,6 +2036,7 @@ mod props {
                 ooo: false,
                 top: 0,
                 newest: t,
+                acked: vec![],
                 gone: vec![],
             }],
         };

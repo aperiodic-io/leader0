@@ -1887,7 +1887,9 @@ pub async fn other_bytes_sent(w: &mut Mesh, i: usize) {
 }
 
 /// What a reader of the node reads at the batch's id: a cursor there, and a read by time.
-#[then(regex = r"^a reader of node (\d+) reads (the batch|nothing) at the batch's id$")]
+#[then(
+    regex = r"^a reader of node (\d+) reads (the batch|nothing|the batch or nothing) at the batch's id$"
+)]
 pub async fn reads_at_the_id(w: &mut Mesh, i: usize, what: String) {
     let b = Batch::parse(w.appended.clone().expect("a batch appended")).unwrap();
     let read = Control::ReadCursor {
@@ -1912,6 +1914,11 @@ pub async fn reads_at_the_id(w: &mut Mesh, i: usize, what: String) {
         .collect();
     match &what[..] {
         "the batch" => {
+            assert_eq!(f.body.slice(4..), b.bytes, "node {i}'s cursor: {events:?}");
+            assert_eq!(events, ["the batch's own bytes"], "node {i}");
+        }
+        // (never the other bytes: hidden, or given up for the batch shown acknowledged)
+        "the batch or nothing" if !f.body.is_empty() => {
             assert_eq!(f.body.slice(4..), b.bytes, "node {i}'s cursor: {events:?}");
             assert_eq!(events, ["the batch's own bytes"], "node {i}");
         }
@@ -3383,6 +3390,12 @@ pub async fn node_newest(w: &mut Mesh, i: usize, stream: String, want: String) {
         }
         r => panic!("node {i}: {r:?}"),
     }
+}
+
+/// A gauge or counter of node `i`'s metrics, as `metric` reads it.
+#[then(regex = r#"^node (\d+)'s metric "(leader0_[a-z_]+)" is (\d+)$"#)]
+pub async fn metric_is(w: &mut Mesh, i: usize, name: String, want: u64) {
+    assert_eq!(metric(w, i, &name).await, want, "node {i}'s {name}");
 }
 
 #[when(regex = r"^node (\d+)'s data directory is wiped$")]

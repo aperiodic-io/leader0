@@ -25,6 +25,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
+mod evidence;
 mod peer;
 
 mod replicate;
@@ -520,8 +521,13 @@ impl Acked {
 }
 
 /// A log's batches a peer has not confirmed: first sequence -> (end, identity, peers' bits,
-/// whether the append's attempts at them are over, whether it was acknowledged).
-type Unconfirmed = BTreeMap<u64, (u64, u64, u32, bool, bool)>;
+/// whether the append's attempts at them are over). Whether one was acknowledged is the
+/// store's to say (`Node::known_acked`).
+type Unconfirmed = BTreeMap<u64, (u64, u64, u32, bool)>;
+
+/// What a peer waits to be told was acknowledged (`Node::tell_acked`): per log, (first
+/// sequence, identity), and how many in all.
+type Tells = (BTreeMap<LogId, Vec<(u64, u64)>>, usize);
 
 /// The ids of the nodes that may count the rate `key` names, in the order they are tried
 /// (crates/models-private/src/rate.rs, `shared_order`): the list's, sorted and turned by the key, the
@@ -646,6 +652,17 @@ pub struct NodeOf<T: Tenancy> {
     contested_from: AtomicUsize,
     /// Each peer's `asker`, as its last inventory request said (`Node::asker_of`).
     askers: parking_lot::Mutex<HashMap<u32, u64>>,
+    /// What each peer waits to be told was acknowledged (`Node::tell_acked`): per log,
+    /// (first sequence, identity), and how many in all.
+    tell: parking_lot::Mutex<HashMap<u32, Tells>>,
+    /// Batches this node marks acknowledged whose identity a peer holds other bytes under,
+    /// shown acknowledged too: both kept (`leader0_contested_acked`).
+    acked_twice: parking_lot::Mutex<BTreeSet<BatchId>>,
+    /// Since when this disk's copies vote (`Db::votes_since`; `u64::MAX`: `Node::regrown`).
+    votes_since: AtomicU64,
+    /// The peers not yet asked whether this node's disk was lost (`Node::decide_regrown`):
+    /// every peer, for a node that opened an empty disk; else none.
+    undecided: parking_lot::Mutex<Vec<u32>>,
 }
 
 impl<T: Tenancy> NodeOf<T> {
@@ -793,6 +810,13 @@ impl<T: Tenancy> NodeOf<T> {
         let fresh =
             local.store.db().placement()?.is_none() && local.store.frontiers(None).is_empty();
         let (members, handed_off, since) = members_of(&local)?;
+        let votes_since = local.store.db().votes_since().map_err(anyhow::Error::msg)?;
+        // (an empty disk may be one that was lost: each peer is asked how far it followed
+        // this node's log, `decide_regrown`)
+        let undecided = match local.store.durable_len() == 0 && votes_since == 0 {
+            true => local.cfg.peers.iter().map(|p| p.id).collect(),
+            false => vec![],
+        };
         // the deletes the log still holds: their chunks in the archive, by the pass that looks
         // at everything first
         let deletes = match archive.is_some() {
@@ -846,6 +870,10 @@ impl<T: Tenancy> NodeOf<T> {
             resent: AtomicU64::new(0),
             contested_from: AtomicUsize::new(0),
             askers: Default::default(),
+            tell: Default::default(),
+            acked_twice: Default::default(),
+            votes_since: AtomicU64::new(votes_since),
+            undecided: parking_lot::Mutex::new(undecided),
             local,
         });
         let ext: std::sync::Weak<dyn ext::Ext> = Arc::downgrade(&node) as _;
@@ -1626,6 +1654,26 @@ impl<T: Tenancy> NodeOf<T> {
                 };
                 ControlResp::Lacks {
                     seqs: batches.iter().filter(|b| lacks(b)).map(|b| b.0).collect(),
+                }
+            }
+            Control::Acked { marks } => {
+                anyhow::ensure!(
+                    matches!(ident, Ident::Peer(..)),
+                    "what was acknowledged is a peer's to tell"
+                );
+                ControlResp::Marked {
+                    marked: self.on_acked(marks),
+                }
+            }
+            Control::Held { id } => ControlResp::Held {
+                held: self.held(&id),
+            },
+            Control::Followed => {
+                let Ident::Peer(p, _) = ident else {
+                    bail!("how far this node followed a peer is a peer's to ask");
+                };
+                ControlResp::Followed {
+                    next: self.local.store.peer(p).map_or(0, |x| x.1),
                 }
             }
             Control::Inventory {
@@ -2702,59 +2750,12 @@ impl<T: Tenancy> NodeOf<T> {
 }
 
 impl<T: Tenancy> NodeOf<T> {
-    /// A peer holds other bytes than `ours` under its identity (this node was down while they
-    /// were acknowledged, then a writer reused the identity here). Repair cannot
-    /// see this: the frontiers agree. If a strict majority of the stream's nodes hold one other batch
-    /// there, that batch is logged as a replacement and takes ours' place.
-    /// Limitation: a majority of nodes, so an ack at `copies` > n/2 always wins (2 of 3); a crash
-    /// before it settles leaves the conflict, which a per-log content digest in repair would find
-    /// (the Replication model's `repair_compares`, mesh/MC_contested_restart).
-    async fn yield_to_majority(&self, ours: &Batch) -> Result<()> {
-        let ask = Control::Fetch {
-            ids: vec![ours.id.clone()],
-        };
-        let peers = self.holders(&ours.id.log.stream);
-        // (a node off the stream's list, its batches not handed off yet, is none of its
-        // nodes: it counted itself, and two of three were no majority of four, the review of
-        // an earlier change, L3)
-        let mine = self.holds(&ours.id.log.stream);
-        let mut held: Vec<Batch> = vec![];
-        for p in &peers {
-            if let Ok(f) = self.peer_control(p, &ask).await
-                && f.kind == Kind::Batches
-                && !f.body.is_empty()
-            {
-                held.push(Batch::parse(f.body.slice(4..))?);
-            }
-        }
-        let n = peers.len() + usize::from(mine);
-        // its own copy counts: the majority's bytes may be this node's, which settles it
-        // (the Replication model's `own_majority`: `replace_with` refuses a node's own bytes)
-        if mine {
-            held.push(ours.clone());
-        }
-        let Some(theirs) = held
-            .iter()
-            .find(|b| 2 * held.iter().filter(|x| x.ident() == b.ident()).count() > n)
-        else {
-            bail!("no batch is held by a majority of {n} nodes");
-        };
-        if theirs.ident() == ours.ident() {
-            return Ok(());
-        }
-        self.local.replace_with(theirs).await?;
-        tracing::warn!(
-            "{:?}: replaced bytes a majority does not hold with theirs",
-            ours.id
-        );
-        Ok(())
-    }
-
-    /// A peer answered Conflict to `ours`: served to no reader until a majority settles it
-    /// (`LocalNode::contest`), tried now and again on each repair pass (`settle_contested`).
+    /// A peer answered Conflict to `ours`: served to no reader until evidence settles it
+    /// (`LocalNode::contest`, `settle_by_evidence`), tried now and again on each repair pass
+    /// (`settle_contested`).
     pub(super) async fn contested(&self, ours: &Batch) {
         self.local.contest(ours);
-        match self.yield_to_majority(ours).await {
+        match self.settle_by_evidence(ours).await {
             Ok(()) => self.local.settle(&ours.id),
             Err(e) => tracing::warn!("conflict at {:?} unresolved: {e}", ours.id),
         }
@@ -2783,7 +2784,7 @@ impl<T: Tenancy> NodeOf<T> {
             let ours = self.local.store.get(&id).filter(|b| b.ident() == ident);
             // (one it knows acknowledged is never in the set: `contest` and `settle_due` skip it)
             let settled = match ours {
-                Some(b) => self.yield_to_majority(&b).await,
+                Some(b) => self.settle_by_evidence(&b).await,
                 None => Ok(()),
             };
             match settled {
@@ -2843,15 +2844,23 @@ impl<T: Tenancy> NodeOf<T> {
         let mut errors = Vec::new();
         let m = self.members();
         let mut waits = 0u32;
+        let mut followed = 0;
         for p in &m.peers {
+            self.decide_regrown(p).await;
+            self.flush_tells(p).await;
             self.resend_unconfirmed(p).await;
             match self.repair_peer(p).await {
-                Ok(n) => fetched += n,
+                Ok(n) => (fetched, followed) = (fetched + n, followed + 1),
                 Err(e) => {
                     waits |= mask(&[p.cfg.id]);
                     errors.push(format!("peer {}: {e}", p.cfg.id));
                 }
             }
+        }
+        // (a majority of the nodes followed to their ends, itself counted: the model's
+        // `CaughtUp`, which asks for every up peer's)
+        if 2 * (followed + 1) > m.peers.len() + 1 {
+            self.caught_up();
         }
         self.settle_contested().await;
         // (what it heard of its config's list, recorded once it agrees: `agreed`)
@@ -3087,6 +3096,21 @@ impl<T: Tenancy> NodeOf<T> {
     /// Starts the control plane and the archive's passes, then the node's listeners
     /// (`LocalNode::listen`).
     pub async fn listen(self: &Arc<Self>, metrics: Option<std::net::TcpListener>) -> Result<()> {
+        // (an empty disk: each peer asked whether it was lost before this node takes anything,
+        // while no peer can have followed its new log yet; one that does not answer is asked
+        // at the next pass)
+        for p in self
+            .members()
+            .peers
+            .iter()
+            .filter(|p| self.undecided.lock().contains(&p.cfg.id))
+        {
+            self.decide_regrown(p).await;
+            // (and left as they were: unmarked, peers that start beside it are not down, and
+            // the probe's link closed, as no link was open before)
+            *p.down_until.lock() = None;
+            *p.link.lock() = None;
+        }
         if self.local.cfg.control {
             self.open_control().await?;
         }
@@ -3487,6 +3511,18 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
         let _ = writeln!(
             out,
             "# TYPE leader0_contested_batches gauge\nleader0_contested_batches {contested}"
+        );
+        // (two contents of one identity, each shown acknowledged: both kept)
+        let twice = self.acked_twice.lock().len();
+        let _ = writeln!(
+            out,
+            "# TYPE leader0_contested_acked gauge\nleader0_contested_acked {twice}"
+        );
+        // (a node whose disk was lost, not caught up: it takes no write)
+        let regrown = u8::from(self.regrown());
+        let _ = writeln!(
+            out,
+            "# TYPE leader0_regrown gauge\nleader0_regrown {regrown}"
         );
         let resent = self.resent.load(Ordering::Relaxed);
         let _ = writeln!(

@@ -146,9 +146,12 @@ pub fn control_edition(c: &Control) -> Edition {
         Control::Tenant { .. } | Control::Tenants => {
             Edition::Enterprise("the tenants' control plane")
         }
-        Control::Repair | Control::Inventory { .. } | Control::Lacks { .. } => {
-            Edition::Cluster("repair between nodes")
-        }
+        Control::Repair
+        | Control::Inventory { .. }
+        | Control::Lacks { .. }
+        | Control::Acked { .. }
+        | Control::Held { .. }
+        | Control::Followed => Edition::Cluster("repair between nodes"),
         Control::Placement | Control::Place { .. } => {
             Edition::Cluster("the cluster's placement")
         }
@@ -1533,7 +1536,10 @@ pub fn need(c: &Control) -> Need<'_> {
         | Control::Scope { .. }
         | Control::ScopeOf { .. }
         | Control::Admit { .. }
-        | Control::Lacks { .. } => Need::All,
+        | Control::Lacks { .. }
+        | Control::Acked { .. }
+        | Control::Held { .. }
+        | Control::Followed => Need::All,
     }
 }
 
@@ -1574,7 +1580,10 @@ fn on_its_nodes(c: &Control) -> Option<&str> {
         | Control::Inventory { .. }
         | Control::Placement
         | Control::Place { .. }
-        | Control::Lacks { .. } => None,
+        | Control::Lacks { .. }
+        | Control::Acked { .. }
+        | Control::Held { .. }
+        | Control::Followed => None,
     }
 }
 

@@ -2696,7 +2696,7 @@ mod model_archive {
         }
     }
     /// Why: a node that held bytes no majority held logs the majority's in their place
-    /// (`yield_to_majority`). If it had archived its own, the archive would give back
+    /// (`settle_by_evidence`). If it had archived its own, the archive would give back
     /// what the cluster had replaced: the log's chunks are put again.
     #[cfg(feature = "enterprise")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -296,6 +296,16 @@ impl<A: Addon> LocalNode<A> {
     }
 
     /// Serves `id` to readers again (settled), and wakes the feeds waiting at it.
+    /// `settle`, if `id` is in the contested set (a replica told the batch was acknowledged,
+    /// `Control::Acked`): one feed fired for it, none for a batch that was not.
+    pub fn settle_marked(&self, id: &BatchId) {
+        let held =
+            (self.contested.lock().get(&id.log)).is_some_and(|m| m.contains_key(&id.first_seq));
+        if held {
+            self.settle(id);
+        }
+    }
+
     pub fn settle(&self, id: &BatchId) {
         let mut g = self.contested.lock();
         if let Some(m) = g.get_mut(&id.log) {

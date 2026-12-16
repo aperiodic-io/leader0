@@ -35,6 +35,13 @@ impl<T: Tenancy> NodeOf<T> {
             ack.status = AckStatus::Unknown;
             return ack;
         }
+        // (a node whose disk was lost takes no replicate till it caught up: no ack is built of
+        // its copies, the model's `firsthand_votes`; a hand-off's copy is repair's, and votes
+        // as any)
+        if fenced && self.regrown() {
+            ack.status = AckStatus::Unknown;
+            return ack;
+        }
         // (one it takes by an earlier list alone is one it hands off again, though it handed the
         // stream off before: `hand_off` goes by `leaving`, and the model's Release by what the
         // node holds, whenever)
@@ -108,12 +115,15 @@ impl<T: Tenancy> NodeOf<T> {
                     tracing::warn!("replica refused ({:?}): {e}", ack.status);
                 }
                 // this node holds other bytes than a peer's: settled with its peers, not
-                // hidden (`replica_learns`), unless it knows its own acknowledged
+                // hidden (`replica_learns`), unless it knows its own acknowledged, which its
+                // answer says (`ack_shown`)
                 if ack.status == AckStatus::Conflict
                     && let Some(ours) = self.local.store.get(&batch.id)
-                    && !self.known_acked(&ours.id, ours.ident())
                 {
-                    self.local.settle_due(&ours);
+                    match self.known_acked(&ours.id, ours.ident()) {
+                        true => ack.copies |= CONFLICT_ACKED,
+                        false => self.local.settle_due(&ours),
+                    }
                 }
                 return ack;
             }
@@ -133,6 +143,11 @@ impl<T: Tenancy> NodeOf<T> {
         // Not a hand-off's copy: its sender gives the stream up after.
         // Limitation: an origin's write that fails without fencing its log (an `Invalid` it did
         // not check first) leaves this record; spec/README.md, Not verified
+        // (a copy that does not vote confirms nothing, `firsthand_votes`: stored, Unknown)
+        if fenced && !self.votes(&batch.id) {
+            ack.status = AckStatus::Unknown;
+            return ack;
+        }
         // (0: a peer before the hello said it, whose repair a record would not help)
         if fenced && from.1 != 0 {
             self.acked_by(from.0, from.1, &batch.id, batch.end_seq());
@@ -191,7 +206,8 @@ impl<T: Tenancy> NodeOf<T> {
         };
         // (a node that started acknowledges nothing till it looked: Placement rule
         // `restart_looks`; Unknown, which the client sends again)
-        if !self.look(false).await {
+        // (nor one whose disk was lost, till it caught up: `firsthand_votes`)
+        if !self.look(false).await || self.regrown() {
             let unknown = Ack {
                 status: AckStatus::Unknown,
                 ..reject
@@ -243,6 +259,14 @@ impl<T: Tenancy> NodeOf<T> {
                 };
                 return (conflict, false);
             }
+            // (a retry of a batch whose copy here does not vote: no ack is built of it)
+            Ok((b, _, Some(Local::Duplicate))) if !self.votes(&b.id) => {
+                let ack = Ack {
+                    status: AckStatus::Unknown,
+                    ..reject
+                };
+                return (ack, false);
+            }
             Ok(x) => x,
             Err(e) => {
                 tracing::warn!("local store failed: {e}");
@@ -264,6 +288,7 @@ impl<T: Tenancy> NodeOf<T> {
         // their copies count toward `joint`, not toward `copies` by its list (`Confine`): no
         // domain bit
         let also = self.fan_also(&batch.id.log.stream, &targets);
+        let told: Vec<u32> = targets.iter().chain(&also).map(|p| p.cfg.id).collect();
         let mut domains = vec![self.members().domain.clone()];
         domains.extend(targets.iter().map(|p| p.cfg.domain.clone()));
         let mut bits = domain_bits(&domains);
@@ -337,7 +362,11 @@ impl<T: Tenancy> NodeOf<T> {
         // `ack_settles`; the review of an earlier change, M3)
         let acked = out.0.is_success();
         if acked {
-            self.acked_here(&batch.id);
+            self.tell_acked(&batch.id, batch.ident(), &told);
+            // (a peer showed other bytes acknowledged: two contents kept, counted)
+            if fan.peer_acked {
+                self.acked_twice.lock().insert(batch.id.clone());
+            }
         }
         // (acknowledged after a peer's Conflict hid it: served again on the spot, `ack_settles`)
         if fan.peer_conflict && acked {
@@ -426,7 +455,7 @@ impl<T: Tenancy> NodeOf<T> {
     /// A new batch, sent to `peers` (their bits): below target until they confirm it.
     pub(super) fn track(&self, b: &Batch, peers: u32) {
         if peers != 0 {
-            let at = (b.end_seq(), b.ident(), peers, false, false);
+            let at = (b.end_seq(), b.ident(), peers, false);
             let mut g = self.under.lock();
             g.entry(b.id.log.clone())
                 .or_default()
@@ -440,7 +469,7 @@ impl<T: Tenancy> NodeOf<T> {
         let Some(m) = g.get_mut(&id.log) else {
             return;
         };
-        if let Some((_, _, missing, settled, _)) = m.get_mut(&id.first_seq) {
+        if let Some((_, _, missing, settled)) = m.get_mut(&id.first_seq) {
             *missing &= !peers;
             *settled |= peers == 0;
             if *missing == 0 {
@@ -452,21 +481,12 @@ impl<T: Tenancy> NodeOf<T> {
         }
     }
 
-    /// This node's append of `id` was acknowledged (at `copies`).
-    pub(super) fn acked_here(&self, id: &BatchId) {
-        if let Some(at) =
-            (self.under.lock().get_mut(&id.log)).and_then(|m| m.get_mut(&id.first_seq))
-        {
-            at.4 = true;
-        }
-    }
-
-    /// This node knows its batch `id` of identity `ident` acknowledged: its append was, and a
-    /// peer has yet to confirm it (the model's `ackd`; in RAM, and once every peer confirmed it
-    /// they hold it too).
+    /// This node knows its batch `id` of identity `ident` acknowledged (the model's `ackd`):
+    /// its append was, a peer told it, or it yielded to bytes shown so (`Store::mark_acked`).
+    /// Kept apart from `under`, whose entry a peer's frontier confirms whatever bytes the peer
+    /// holds (the model's `ack_forgot_on_confirm`, mesh/MC_contested_ack_confirmed).
     pub(super) fn known_acked(&self, id: &BatchId, ident: u64) -> bool {
-        let g = self.under.lock();
-        (g.get(&id.log).and_then(|m| m.get(&id.first_seq))).is_some_and(|at| at.4 && at.1 == ident)
+        self.local.store.marked_acked(id, ident)
     }
 
     /// The peer holds every sequence below each frontier's `contiguous`.
@@ -497,18 +517,18 @@ impl<T: Tenancy> NodeOf<T> {
     /// closed epoch): it would refuse the next alike, and repair waits for each.
     pub(super) async fn resend_unconfirmed(&self, p: &Peer) {
         let bit = 1u32 << p.cfg.id;
-        let lowest: Vec<(BatchId, u64, bool)> = (self.under.lock().iter())
+        let lowest: Vec<(BatchId, u64)> = (self.under.lock().iter())
             .filter_map(|(log, m)| {
-                let (&first_seq, &(_, crc, _, _, acked)) =
+                let (&first_seq, &(_, crc, _, _)) =
                     m.iter().find(|(_, at)| at.3 && at.2 & bit != 0)?;
                 let log = log.clone();
-                Some((BatchId { log, first_seq }, crc, acked))
+                Some((BatchId { log, first_seq }, crc))
             })
             .take(RESEND_BATCHES)
             .collect();
         // Limitation: a count, not bytes (each up to the frame cap): a byte bound if large batches
         // make a pass's re-sends slow
-        for (id, crc, acked) in lowest {
+        for (id, crc) in lowest {
             let Some(b) = self.local.store.get(&id).filter(|b| b.ident() == crc) else {
                 continue; // (`forget_gone`'s)
             };
@@ -522,7 +542,8 @@ impl<T: Tenancy> NodeOf<T> {
             if !ack.as_ref().is_ok_and(|a| a.confirms(crc, p.cfg.id)) {
                 // (the fan-out's request lost to a partition: the peer's Conflict to it, model
                 // rule `resend_learns`; the pass settles it after, `settle_contested`)
-                if ack.is_ok_and(|a| a.status == AckStatus::Conflict) && !acked {
+                if ack.is_ok_and(|a| a.status == AckStatus::Conflict) && !self.known_acked(&id, crc)
+                {
                     self.local.contest(&b);
                 }
                 return;
@@ -600,6 +621,8 @@ struct Fanout {
     mine: bool,
     held: bool,
     peer_conflict: bool,
+    /// A peer's Conflict said its other bytes were acknowledged (`Ack::shows_acked`).
+    peer_acked: bool,
 }
 
 impl Fanout {
@@ -614,6 +637,7 @@ impl Fanout {
             mine: false,
             held: false,
             peer_conflict: false,
+            peer_acked: false,
         }
     }
 
@@ -659,6 +683,7 @@ impl Fanout {
             }
             Ok(a) => {
                 self.peer_conflict |= a.status == AckStatus::Conflict;
+                self.peer_acked |= a.shows_acked();
                 tracing::debug!("peer {pid} did not confirm: {a:?}");
                 None
             }
@@ -1148,7 +1173,7 @@ mod props {
 
     /// Why: an append whose peer holds other bytes under the batch's identity (its ack a
     /// Conflict) is not acknowledged as durable, and this node asks the stream's nodes which
-    /// bytes a majority holds, to log theirs in place of its own (`yield_to_majority`). When
+    /// bytes a majority holds, to log theirs in place of its own (`settle_by_evidence`). When
     /// none does, the conflict stays, and the node says so. A body too short to carry a CRC
     /// is refused, its ack's crc 0.
     #[test]
@@ -1239,7 +1264,7 @@ mod props {
             assert!(unresolved(), "{}", buf.text());
             let asked = asked.lock().clone();
             assert!(
-                matches!(&asked[..], [Control::Fetch { ids }] if ids == &[id]),
+                matches!(&asked[..], [Control::Held { id: x }] if x == &id),
                 "{asked:?}"
             );
             let short = node

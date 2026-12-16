@@ -1298,7 +1298,17 @@ pub fn ack_crc(ident: u64) -> u32 {
     (ident ^ (ident >> 32)) as u32
 }
 
+/// The bit of a Conflict answer's `copies` that says the answering node knows its own bytes
+/// under the identity acknowledged (`Ack::shows_acked`; the Replication model's `ack_shown`). A
+/// node of a version before it answers a Conflict with 0 copies.
+pub const CONFLICT_ACKED: u8 = 0x80;
+
 impl Ack {
+    /// A Conflict whose answering node marks its own bytes there acknowledged.
+    pub fn shows_acked(&self) -> bool {
+        self.status == AckStatus::Conflict && self.copies & CONFLICT_ACKED != 0
+    }
+
     pub fn encode(&self) -> Bytes {
         let mut b = BytesMut::with_capacity(10);
         b.put_u8(self.status as u8);
@@ -1664,6 +1674,24 @@ pub enum Control {
         log: LogId,
         batches: Vec<(u64, u64)>,
     },
+    /// The origin of these batches tells this node they were acknowledged (`Node::tell_acked`;
+    /// the Replication model's `Tell`, rule `ack_shown`): per writer log, (first sequence,
+    /// identity) each. The node marks each it holds with that identity (`Store::mark_acked`)
+    /// and never gives it up to other bytes. Taken from a peer only; answered
+    /// `ControlResp::Marked`. A node of a version before it answers an error, and is told
+    /// nothing more.
+    Acked {
+        marks: Vec<(LogId, Vec<(u64, u64)>)>,
+    },
+    /// What this node holds under `id`, for a peer settling a conflict there
+    /// (`Node::settle_by_evidence`): answered as `ControlResp::Held`.
+    Held {
+        id: BatchId,
+    },
+    /// How far this node followed the asker's log (`Store::peer`): answered as
+    /// `ControlResp::Followed`. A node whose disk is new asks it of its peers to learn whether
+    /// it lost one (`Node::regrown`). Taken from a peer only.
+    Followed,
     /// Repair: the frontiers of the logs with a batch in this node's log from LSN `from`, at
     /// most `max` records of it (`Store::inventory`). `incarnation`: the boot of this node the
     /// asker last followed; after another, LSNs past where its log ended at that boot's open
@@ -2075,6 +2103,21 @@ pub enum ControlResp {
     },
     Lacks {
         seqs: Vec<u64>,
+    },
+    /// How many of `Control::Acked`'s batches the node holds and marked.
+    Marked {
+        marked: u64,
+    },
+    /// What a node holds under the identity `Control::Held` asked of, if anything: its
+    /// identity, whether it marks it acknowledged, and whether its copy votes toward a
+    /// majority (`Node::votes`: not one a node with a new disk took of a batch accepted before
+    /// it caught up).
+    Held {
+        held: Option<(u64, bool, bool)>,
+    },
+    /// The LSN of the asker's log this node followed it to (0: never).
+    Followed {
+        next: u64,
     },
     /// No event for a `ReadEvent`. `gone`: retention took it for good; else this node does
     /// not hold all of it (another may).
@@ -3832,8 +3875,33 @@ mod props {
             b.extend_from_slice(&crc.to_le_bytes());
             let a = Ack::decode(Bytes::from(b.clone())).unwrap();
             prop_assert_eq!(&a.encode()[..], &b[..]);
+            // (a Conflict's high bit of `copies` says the answering node marks its bytes
+            // acknowledged; no other answer says it, whatever its copies)
+            prop_assert_eq!(
+                a.shows_acked(),
+                status == AckStatus::Conflict as u8 && copies & CONFLICT_ACKED != 0
+            );
             if let Ok(a) = Ack::decode(Bytes::from(junk.clone())) {
                 prop_assert_eq!(&a.encode()[..], &junk[..]);
+            }
+        }
+
+        /// Why: the requests a contest is settled by (`Control::Acked`, `Held`, `Followed`) and
+        /// their answers are JSON between peers of one release: each reads back as it was sent.
+        #[test]
+        fn the_contest_s_requests_and_answers_round_trip(
+            log in log(), marks in prop::collection::vec((any::<u64>(), any::<u64>()), 0..4),
+            held in prop::option::of((any::<u64>(), any::<bool>(), any::<bool>())),
+            n: u64,
+        ) {
+            let id = BatchId { log: log.clone(), first_seq: n };
+            for c in [Control::Acked { marks: vec![(log, marks)] }, Control::Held { id }, Control::Followed] {
+                let back: Control = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
+                prop_assert_eq!(format!("{back:?}"), format!("{c:?}"));
+            }
+            for r in [ControlResp::Held { held }, ControlResp::Marked { marked: n }, ControlResp::Followed { next: n }] {
+                let back = ControlResp::decode(&r.encode().unwrap()).unwrap();
+                prop_assert_eq!(format!("{back:?}"), format!("{r:?}"));
             }
         }
 

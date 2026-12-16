@@ -808,6 +808,9 @@ impl<A: Addon> LocalNode<A> {
             | Control::Placement
             | Control::Place { .. }
             | Control::Lacks { .. }
+            | Control::Acked { .. }
+            | Control::Held { .. }
+            | Control::Followed
             | Control::Inventory { .. }) => {
                 let x = self
                     .ext()

@@ -60,6 +60,7 @@ impl Inner {
             top: 0,
             newest: 0,
             stamp: 0,
+            acked: vec![],
         });
         self.ix_insert(log.clone(), i);
         i
@@ -1224,6 +1225,7 @@ impl Inner {
                 batches: hot(l).into_iter().collect(),
                 cold: l.cold.clone(),
                 gone: l.gone.clone(),
+                acked: l.acked.clone(),
                 ..*l
             });
         }

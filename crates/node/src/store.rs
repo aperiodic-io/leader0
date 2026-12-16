@@ -49,6 +49,7 @@ use tokio::sync::watch;
 mod checkpoint;
 mod frontier;
 mod inner;
+mod marks;
 mod memory;
 mod read;
 mod replay;
@@ -136,6 +137,9 @@ struct Log {
     newest: u64,
     /// When it last had news (`Inner::stamp`; 0: none since it came to RAM).
     stamp: u64,
+    /// The runs of sequences this node knows were acknowledged (`marks`): in its stream's
+    /// summary (`LogSum::acked`, version 13).
+    acked: Vec<(u64, u64)>,
 }
 
 impl Log {
@@ -812,6 +816,7 @@ fn log_sum(l: &Log) -> LogSum {
         // (only out of order is it needed: else what the log holds says where it was)
         top: if l.ooo { l.top } else { 0 },
         newest: l.newest,
+        acked: l.acked.clone(),
     }
 }
 
@@ -855,6 +860,7 @@ fn log_of(stream: &str, l: LogSum) -> Log {
         top: l.top,
         newest: l.newest,
         stamp: 0,
+        acked: l.acked,
     }
 }
 
@@ -1558,6 +1564,9 @@ mod props_rejoin;
 
 #[cfg(test)]
 mod props_ooo;
+
+#[cfg(test)]
+mod props_marks;
 
 #[cfg(test)]
 mod model;
