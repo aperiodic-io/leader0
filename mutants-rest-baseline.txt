@@ -1,9 +1,0 @@
-   Compiling leader0-storage v0.9.0 (/tmp/leader0-mutants.TJ9kTP/tree/crates/storage)
-   Compiling leader0-wire v0.9.0 (/tmp/leader0-mutants.TJ9kTP/tree/crates/wire)
-   Compiling gungraun-macros v0.9.1
-   Compiling leader0-models v0.9.0 (/tmp/leader0-mutants.TJ9kTP/tree/crates/models)
-error: failed to write to `/root/.cache/leader0/mutants-target/debug/deps/rmetazhczOW/full.rmeta`: No space left on device (os error 28)
-
-error: could not compile `leader0-wire` (lib) due to 1 previous error
-warning: build failed, waiting for other jobs to finish...
-error: command `/root/.rustup/toolchains/1.97.0-x86_64-unknown-linux-gnu/bin/cargo '--color=auto' test --no-run '--message-format=json-render-diagnostics' '--package=leader0-cluster' '--package=leader0-models' '--package=leader0-wire' '--config=profile.dev.package."*".opt-level=2' '--config=profile.dev.package.leader0-models.opt-level=2' '--config=profile.dev.package.leader0-models-private.opt-level=2'` exited with code 101
