@@ -2,8 +2,9 @@
 
 Status — experiment under the existing `export` build feature. The configured node still
 runs Delta. No change to the default, network protocol or existing tables is proposed in
-this patch. The decision to make after the experiment is whether a raw archival product
-can give up a consistent table snapshot and export-time business deduplication.
+this patch. The file-count measurements rule out raw segments as the proposed default.
+The [shared Delta experiment](#shared-delta-experiment) below tests whether electing
+one writer per table simplifies the current shared commit path.
 
 ## Reproduce
 
@@ -264,3 +265,117 @@ time of five warm executions after one warm-up, including query planning.
 The query sums sequence and payload length, either across the dataset or for
 one writer. EXPLAIN includes glob expansion, planning and rendering. The direct
 path query narrows the glob to that writer's epochs before executing the aggregate.
+
+## Shared Delta experiment
+
+**Retain the existing shared writer.** One fenced writer took 59% longer to
+publish the steady three-million-row workload and 73% longer with epoch churn.
+The two existing writers can encode concurrently on this host. Neither layout
+had a consistent scan advantage. Both stored about 101 MB at three million
+rows. All transaction, sequence and content checks passed.
+
+Local release results in milliseconds. Each pair is **shared / fenced**.
+Takeover measures only the fenced successor after the lease becomes available.
+
+| Logs | Rows | Files | Publish | DuckDB aggregate | Writer filter | Takeover |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 3,000 | 1 / 1 | 12.80 / 19.59 | 2.34 / 2.50 | 1.92 / 2.20 | 8.20 |
+| 100 | 300,000 | 2 / 2 | 318.15 / 549.32 | 14.01 / 13.58 | 5.28 / 5.01 | 8.36 |
+| 1,000 | 3,000,000 | 6 / 7 | 3,045.12 / 4,830.14 | 53.07 / 59.58 | 6.82 / 6.91 | 16.21 |
+| 5,000 | 3,000,000 | 6 / 7 | 3,020.39 / 5,225.71 | 60.49 / 54.79 | 7.19 / 6.75 | 48.07 |
+
+In the separate one-event kill test the successor elected, replayed and
+published in 15.17 ms on local files and 33.23 ms on local S3-compatible
+Silo. These exclude failure detection, lease wait and node startup.
+
+**Code size relative to the segment draft at `b9c2431`.** Zero lines removed from
+`export.rs` or `ExportShared`. Fenced data creates bypass rebasing. Ordinary commits
+and compaction still call `catch_up`. The two function bodies including signatures
+for `catch_up` and `missed` occupy 27 lines together. The test experiment adds
+42 lines of hooks to `export.rs` and 353 lines in `export/fenced.rs`, of which
+131 cover the lease and commit helpers. The model adds 141 lines beside
+`ExportShared`. The other shared-table rules and tests still matter, particularly
+when a writer takes responsibility for logs it has never read. These numbers
+describe the prototype diff, not an estimate of a production rewrite.
+
+### What is fenced
+
+The POC is compiled only for node unit tests. A candidate explicitly calls
+`elect` for one table with its node ID, clock and fixed term. A node outside
+that call has no role in this experiment. There is no operator setting or
+mixed-writer migration. Never point this and an ordinary writer at the same table.
+Both nodes must hold all the source logs. Electing a node missing a log would
+strand that log. The current per-stream assignment does not require that.
+
+1. Acquire `_leader0/writer` containing generation, node and expiry with Create
+   or, after expiry, Update with the observed validator. The local object-store
+   backend refuses Update. For that backend only, hold an exclusive OS lock on
+   a separate inode across read and replacement. All local participants must
+   share the same lock semantics. Never delete or reset the lease object.
+2. Open the snapshot after election. Tag version zero or conditionally create
+   a transaction-only version with `appId=leader0:writer` and the new generation.
+   The marker and a delayed data commit compete for the **same** Delta version.
+   If the data wins before the marker, the new candidate must stop and a later
+   attempt must replay that data. After the marker, an older candidate cannot
+   install a lower generation or rebase a refused write. This makes the marker
+   the point where takeover completes. Expiry alone cannot cancel a sent PUT.
+3. Tag each data commit with the generation. The ordinary per-log transactions
+   still advance atomically with adds. On any failed create, read exactly that
+   version and adopt only byte-identical actions. Matching just the generation
+   could accept different watermarks. On mismatch or an unreadable outcome,
+   stop locally and leave the lease to expire. No conditional delete can
+   accidentally release another candidate's lease.
+4. The POC checks identity and time at pass start. Simulated expiry admits a new
+   candidate mid-pass. A stalled old pass can still win before the marker.
+   No automatic renewal, bounded takeover latency, retry scheduler, compaction,
+   checkpointing, tenant routing or derived tables are included. Source selection
+   is unchanged. The protocol cannot establish replica finality.
+
+See [ExportFenced](../spec/README.md#shared-delta-experiment--exportfenced)
+for the bounded model and the four failing variants. In particular, reusing an old
+watermark with a current version duplicates rows. An intact old snapshot alone
+loses its conditional create.
+
+### Measurement method
+
+The same Gate 5 payload generator feeds two local nodes with separate WALs.
+Each receives identical encoded batches using direct append. No network
+replication is timed. The writers alternate between two streams because the
+existing shared exporter routes whole streams. The one-log case has one active
+stream. Two Tokio tasks publish concurrently to the same initialized shared
+table, each responsible for one stream. The fenced timing includes election,
+a refused second candidate, table creation and publication from node zero.
+The shared timing excludes version-zero bootstrap. Shared runs first. Time
+successor election through an empty pass from node one after simulated expiry.
+Exclude waiting for expiry. Timings are single observations on a local disk.
+
+Check every transaction end against both the expected log length and the shared
+baseline. DuckDB checks counts, dense unique sequences per log and a content hash
+excluding replica-local acceptance time. The scan method and payload size match
+Gate 5. Only fresh tables without orphans or removes enter this scan.
+
+The kill test starts a separate process, waits for its Parquet upload and kills
+it before its Delta data create. A second node holding the event takes over.
+It checks generation two, watermark one and exactly one live file and row via
+the Delta snapshot. The orphan is deliberately left outside that snapshot.
+This exercises a process death at a deterministic boundary. A duplicate create
+test separately simulates losing the reply to a successful write.
+
+### Reproduce
+
+```sh
+cargo run --release --locked -p leader0-models -- pr export_fenced
+cargo test --locked -p leader0-node --features export --lib export::fenced -- --nocapture
+export FENCE_BENCH=$(mktemp -d)
+CARGO_PROFILE_RELEASE_DEBUG=0 cargo test --release --locked -p leader0-node \
+  --features export --lib export::fenced::compare_shared -- --ignored --nocapture
+python3 -m venv "$FENCE_BENCH/venv"
+"$FENCE_BENCH/venv/bin/pip" install duckdb==2.0.1
+"$FENCE_BENCH/venv/bin/python" bench/segments/query.py "$FENCE_BENCH" --fenced
+```
+
+For the additional kill test, use an isolated disposable S3-compatible bucket,
+set the store's AWS environment variables including endpoint and region, and set
+`FENCE_S3=s3://bucket/test-prefix` before the second command. Each run leaves
+a random child prefix for inspection. The local run used a single-drive Silo
+server in Docker. No public cloud behavior was tested.
