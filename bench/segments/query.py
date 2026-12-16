@@ -8,6 +8,8 @@ from pathlib import Path
 import duckdb
 
 root = Path(sys.argv[1])
+fenced = sys.argv[2:] == ["--fenced"]
+layouts = ("shared", "fenced") if fenced else ("delta", "segments", "repacked")
 db = duckdb.connect()
 db.execute("SET threads=4")
 print("DuckDB", duckdb.__version__)
@@ -22,7 +24,7 @@ def parquet(folder):
 for logs in (1, 100, 1000, 5000):
     expected = min(logs, 1000) * 3000
     reference = None
-    for layout in ("delta", "segments", "repacked"):
+    for layout in layouts:
         folder = root / str(logs) / layout
         if layout == "repacked":
             scratch = tempfile.TemporaryDirectory()
@@ -38,8 +40,18 @@ for logs in (1, 100, 1000, 5000):
             assert len(files) == logs
         source = parquet(folder)
         # No compaction, checkpoints or removes in this single-pass baseline.
+        # Two replicas can have different local acceptance times.
+        clock = "" if fenced else "accept_ms,"
+        if fenced:
+            end = 600 if logs == 5000 else 3000
+            assert db.execute(f"""
+                SELECT count(*) FROM (
+                  SELECT stream,writer,epoch FROM {source} GROUP BY ALL
+                  HAVING min(seq)=0 AND max(seq)={end-1}
+                     AND count(*)={end} AND count(distinct seq)={end}
+                )""").fetchone() == (logs,)
         check = db.execute(f"SELECT count(*), bit_xor(hash(stream,writer,epoch,seq,"
-                           f"event_time_us,accept_ms,key,payload)) FROM {source}").fetchone()
+                           f"event_time_us,{clock}key,payload)) FROM {source}").fetchone()
         assert check[0] == expected and reference in (None, check), check
         reference = check
 

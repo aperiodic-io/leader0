@@ -4,9 +4,11 @@
 use anyhow::Result;
 use leader0_node::export::{ExportConfig, Exporter};
 use leader0_node::node::{LocalNode, NodeConfig, StreamConfig};
-use leader0_node::proto::{Batch, LogId};
+use leader0_node::proto::LogId;
+#[path = "../../../bench/segments/workload.rs"]
+mod workload;
+use leader0_node::clock;
 use std::path::PathBuf;
-use std::time::Instant;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "writes several million events to SEGMENT_BENCH"]
@@ -45,37 +47,25 @@ async fn compare_layouts() -> Result<()> {
                 epoch: 1 + i / 1000,
             };
             for m in 0..minutes {
-                let mut payloads = [[b'x'; 200]; 600];
-                let events: Vec<_> = payloads
-                    .iter_mut()
-                    .enumerate()
-                    .map(|(j, p)| {
-                        let n = (id.epoch - 1 + m) * 600 + j as u64;
-                        p[..32].copy_from_slice(
-                            blake3::hash(&(n * 1000 + i % 1000).to_le_bytes()).as_bytes(),
-                        );
-                        (1_800_000_000_000_000 + n * 100_000, p.as_slice())
-                    })
-                    .collect();
-                let ack = node.append(1, Batch::encode(&id, m * 600, &events)?).await;
+                let ack = node.append(1, workload::minute(&id, i, m)?).await;
                 assert!(ack.is_success(), "{ack:?}");
             }
             ids.push(id);
         }
         for pass in ["publish", "reopen"] {
-            let start = Instant::now();
+            let start = clock::now();
             Exporter::open(&delta)?
                 .pass(&node, leader0_node::store::now_ms())
                 .await?;
-            let delta_ms = start.elapsed().as_secs_f64() * 1000.;
-            let start = Instant::now();
+            let delta_ms = clock::elapsed(start).as_secs_f64() * 1000.;
+            let start = clock::now();
             let x = Exporter::open(&segments)?;
             for id in &ids {
                 assert_eq!(x.export_segments(&node, id).await?, minutes * 600);
             }
             println!(
                 "{logs} {pass} delta_ms={delta_ms:.2} segments_ms={:.2}",
-                start.elapsed().as_secs_f64() * 1000.
+                clock::elapsed(start).as_secs_f64() * 1000.
             );
         }
     }

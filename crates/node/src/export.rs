@@ -33,6 +33,8 @@
 //!   cap, overflow `Exporter::hold`: `max_open_partitions` a commit, the rest to `_other`
 //!   reserve       `key_value`: a value that starts with `_` gets one more, so none is `_other`
 
+#[cfg(test)]
+mod fenced;
 mod segments;
 
 use crate::addon::Addon;
@@ -1333,6 +1335,12 @@ pub struct Exporter<X: Ext = NoExt> {
     pub dirty: crate::tier::Dirty,
     pub stats: Stats,
     pub faults: parking_lot::Mutex<Faults>,
+    #[cfg(test)]
+    fence: Option<fenced::Lease>,
+    #[cfg(test)]
+    stopped: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    before_create: Option<fn()>,
 }
 
 impl<X: Ext> Bucket for Exporter<X> {
@@ -1382,6 +1390,12 @@ impl<X: Ext> Exporter<X> {
             dirty: Default::default(),
             stats: Default::default(),
             faults: Default::default(),
+            #[cfg(test)]
+            fence: None,
+            #[cfg(test)]
+            stopped: Default::default(),
+            #[cfg(test)]
+            before_create: None,
         })
     }
 
@@ -1391,6 +1405,8 @@ impl<X: Ext> Exporter<X> {
     /// A pass that fails forgets what it read (the model's Crash, of the exporter alone): the
     /// next reads the table and the logs again from its watermarks. It is counted.
     pub async fn pass<A: Addon>(&self, node: &LocalNode<A>, now: u64) -> Result<()> {
+        #[cfg(test)]
+        ensure!(self.eligible(node.cfg.id, now), "writer ineligible");
         let r = self.pass_all(node, now).await;
         if r.is_err() {
             self.stats.failures.fetch_add(1, Relaxed);
@@ -1521,6 +1537,14 @@ impl<X: Ext> Exporter<X> {
             let table = self.replay(&st.prefix, schema, layout).await?;
             X::fits(&self.cfg, &table)?;
             self.cfg.fits(&table)?;
+            #[cfg(test)]
+            let table = if self.fence.is_some() {
+                let mut table = table;
+                self.barrier(&mut table).await?;
+                table
+            } else {
+                table
+            };
             self.rebuild(node, &table, st).await?;
             st.table = Some(table);
         }
@@ -1584,6 +1608,14 @@ impl<X: Ext> Exporter<X> {
                 },
             ];
             let bytes = encode(&first);
+            #[cfg(test)]
+            if self.fence.is_some() {
+                let mut bytes = bytes;
+                bytes.extend(encode(&[self.marker()]));
+                self.create_version(0, &bytes).await?;
+                table.apply(&bytes)?;
+                return Ok(table);
+            }
             self.put_object(
                 &commit_path(prefix, 0),
                 bytes.clone().into(),
@@ -2004,6 +2036,16 @@ impl<X: Ext> Exporter<X> {
             }
             if actions.is_empty() {
                 return Ok(());
+            }
+            #[cfg(test)]
+            if self.fence.is_some() {
+                actions.push(self.marker());
+                let bytes = encode(&actions);
+                if let Some(hook) = self.before_create {
+                    hook();
+                }
+                self.create_version(table.next, &bytes).await?;
+                break (bytes, removed);
             }
             let bytes = encode(&actions);
             ensure!(
