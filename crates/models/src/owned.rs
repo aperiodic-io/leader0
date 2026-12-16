@@ -2535,6 +2535,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn model_copies_a_send_reaches_only_the_stream_s_nodes_it_names_that_do_not_fence_it() {
+        let mut s = CState::default();
+        s.nodes[1].fence = 2;
+        let log = [1; C_LEN];
+        let (took, lists, fenced) = OwnedCopies::send(&mut s, 0, 0b11011, log, 1);
+        assert_eq!((took, lists, fenced), (0b00001, 0b01, true));
+        assert_eq!(
+            (s.nodes[0].log, s.nodes[0].len, s.nodes[0].fence),
+            (log, 1, 1)
+        );
+        for n in 1..C_NODES {
+            assert_eq!(s.nodes[n].len, 0, "node {n} took nothing");
+        }
+    }
+
+    #[test]
+    fn model_copies_states_alike_but_for_which_node_promised_are_one_state() {
+        let m = run_copies_model(true);
+        let promised_by = |n: usize| {
+            let mut s = CState::default();
+            s.owners[0].promised = 1 << n;
+            s
+        };
+        assert_eq!(
+            m.canonicalize(promised_by(1)),
+            m.canonicalize(promised_by(2))
+        );
+        assert_eq!(
+            m.canonicalize(promised_by(3)),
+            m.canonicalize(promised_by(4))
+        );
+        assert_ne!(
+            m.canonicalize(promised_by(2)),
+            m.canonicalize(promised_by(3))
+        );
+    }
+
+    #[test]
+    fn model_copies_a_later_owner_without_an_earlier_owner_s_ack_loses_it() {
+        let m = run_copies_model(true);
+        let mut s = CState {
+            acked: [1, 0],
+            acked_by: [1, 0],
+            ..Default::default()
+        };
+        s.owners[0].phase = 2; // its own ack: nothing earlier to keep
+        assert_eq!(m.check_inv(&s, false), Ok(()));
+        s.owners[1].phase = 2;
+        assert_eq!(
+            m.check_inv(&s, false),
+            Err("NoLostAck"),
+            "owner 2 holds none of it"
+        );
+        (s.owners[1].log, s.owners[1].len) = ([2, 0], 1);
+        assert_eq!(
+            m.check_inv(&s, false),
+            Err("NoLostAck"),
+            "owner 2 holds other bytes"
+        );
+        s.owners[1].log = [1, 0];
+        assert_eq!(m.check_inv(&s, false), Ok(()));
+    }
+
     fn run_copies_model(joint: bool) -> OwnedCopies {
         OwnedCopies {
             joint,
