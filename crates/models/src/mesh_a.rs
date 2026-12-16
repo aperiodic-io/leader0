@@ -1340,6 +1340,90 @@ mod replication {
             assert_eq!(ns.tracked, s.tracked & !(0xf << tbase(1, 0)));
         }
 
+        /// The steps that change only what a node tracks as unconfirmed, as `tracked` values.
+        fn untracked(m: &Replication, s: &State) -> Vec<u32> {
+            let only = |ns: &State| {
+                State {
+                    tracked: s.tracked,
+                    ..*ns
+                } == *s
+                    && ns != s
+            };
+            steps(m, s)
+                .iter()
+                .filter(|ns| only(ns))
+                .map(|ns| ns.tracked)
+                .collect()
+        }
+
+        #[test]
+        fn a_resend_to_a_peer_whose_retention_took_it_is_given_up_unlearned() {
+            let m = model();
+            let mut s = m.init()[0];
+            // node 1 holds the batch unconfirmed by node 2 (expired) and node 0 (holds none)
+            s.st[1][0] = encode_st(0, false, ST_SYNCED);
+            s.expired = nbit_i(2, 0);
+            let (to_2, to_0) = (1u32 << (tbase(1, 0) + 2), 1u32 << tbase(1, 0));
+            s.tracked = to_2 | to_0;
+            assert_eq!(untracked(&m, &s), vec![to_0], "given up, nothing learned");
+            assert!(
+                !steps(&m, &s).contains(&s),
+                "no resend of what nothing tracks"
+            );
+            for down in [0b011, 0b101] {
+                s.up = down; // the expired peer down, or the sender
+                assert_eq!(untracked(&m, &s), Vec::<u32>::new(), "up {down:#b}");
+            }
+        }
+
+        #[test]
+        fn a_resend_due_to_an_expired_peer_is_work_left_and_its_repair_is_not() {
+            let m = model();
+            let mut s = m.init()[0];
+            s.sends = [m.max_sends; 2];
+            s.st[0][0] = encode_st(0, false, ST_SYNCED);
+            s.st[1][0] = s.st[0][0];
+            assert!(!m.settled(&s), "node 2 is due a repair");
+            s.expired = nbit_i(2, 0);
+            assert!(
+                m.settled(&s),
+                "but its retention took it: it takes none again"
+            );
+            s.tracked = 1 << (tbase(1, 0) + 2);
+            assert!(!m.settled(&s), "node 1's resend to it is due");
+        }
+
+        #[test]
+        fn a_copy_hidden_with_no_other_bytes_anywhere_breaks_hidden_only_contested() {
+            let mut m = model();
+            m.invs = Invs {
+                hidden_only_contested: true,
+                ..Invs::NONE
+            };
+            for n in 0..m.nodes {
+                let mut s = m.init()[0];
+                s.sends = [m.max_sends; 2];
+                s.st[n as usize][0] = encode_st(0, false, ST_SYNCED);
+                // its peers' retention took theirs; it learned of other bytes, held nowhere
+                s.expired = (0..m.nodes)
+                    .filter(|&p| p != n)
+                    .fold(0, |e, p| e | nbit_i(p, 0));
+                s.knew = nbit_i(n, 0);
+                assert!(m.settled(&s), "node {n}");
+                assert_eq!(
+                    m.check_inv(&s, false),
+                    Err("HiddenOnlyContested"),
+                    "node {n}"
+                );
+                s.gone_v = 1 << m.pair_idx(0, 1);
+                assert_eq!(
+                    m.check_inv(&s, false),
+                    Ok(()),
+                    "node {n}: other bytes were held"
+                );
+            }
+        }
+
         #[test]
         fn a_lost_disk_forgets_its_own_floor_only() {
             let m = model();
