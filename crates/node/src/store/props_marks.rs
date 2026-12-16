@@ -181,6 +181,13 @@ fn a_mark_written_before_the_ack_outlives_a_crash_before_the_checkpoint() {
     }
     s.persist_marks(&b0.id.log).unwrap();
     s.persist_marks(&t0.id.log).unwrap();
+    // (again, nothing new: no write, which a disk that fails would refuse)
+    s.db.set_failpoint(Some("marks"));
+    assert!(
+        s.persist_marks(&t0.id.log).is_ok(),
+        "its row is as in RAM: nothing written"
+    );
+    s.db.set_failpoint(None);
     // (b1's mark after the write: in RAM only)
     let rows = |s: &Store| s.db.marks().unwrap().len();
     assert_eq!(rows(&s), 2);

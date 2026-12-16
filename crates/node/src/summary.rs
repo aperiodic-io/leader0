@@ -1344,9 +1344,8 @@ impl Db {
     pub fn marks(&self) -> Result<Vec<MarkRow>> {
         let tx = self.s().db.begin_read().map_err(err)?;
         let t = match tx.open_table(ACKED) {
-            Ok(t) => t,
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(vec![]),
-            Err(e) => return Err(err(e)),
+            t => t.map_err(err)?,
         };
         let mut out = vec![];
         for row in t.iter().map_err(err)? {
