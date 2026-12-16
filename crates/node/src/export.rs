@@ -36,6 +36,7 @@
 //!   cap, overflow `Exporter::hold`: `max_open_partitions` a commit, the rest to `_other`
 //!   reserve       `key_value`: a value that starts with `_` gets one more, so none is `_other`
 
+mod delta;
 #[cfg(test)]
 mod fenced;
 mod iceberg;
@@ -787,30 +788,26 @@ impl Part {
             false => None,
         };
         let name = parts.next().ok_or("a path without a file")?;
-        if parts.next().is_some() || !name.ends_with(".parquet") || name.contains('%') {
+        if parts.next().is_some() || !name.ends_with(".parquet") || !name.bytes().all(plain) {
             return Err("a path that names no file of a partition");
         }
         Ok(Part { topic, key, dt, hr })
     }
 }
 
-/// A path within the table as an `add` names it (a URI: the escapes' `%` is `%25`).
+/// A path within the table as an `add` names it: Hadoop URI path encoding (delta-kernel's
+/// `path_encoding`, RFC 2396 path characters; our Hive-escaped directories' `%` becomes `%25`).
 pub fn uri(path: &str) -> String {
-    path.replace('%', "%25")
+    delta::uri_encode_path(path).into_owned()
 }
 
 /// The path within the table an `add`'s URI names (`uri`'s), or why it names none.
 pub fn un_uri(uri: &str) -> Result<String, &'static str> {
-    let (mut out, mut rest) = (String::with_capacity(uri.len()), uri);
-    while let Some(i) = rest.find('%') {
-        out.push_str(&rest[..i]);
-        rest = rest[i..]
-            .strip_prefix("%25")
-            .ok_or("an escape no add writes")?;
-        out.push('%');
+    let path = delta::uri_decode_path(uri).ok_or("an escape no add writes")?;
+    if delta::uri_encode_path(&path) != uri {
+        return Err("an escape no add writes");
     }
-    out.push_str(rest);
-    Ok(out)
+    Ok(path.into_owned())
 }
 
 /// The `appId` of a writer log's watermark (its `txn`): the stream's length first, so a `:`
@@ -818,6 +815,265 @@ pub fn un_uri(uri: &str) -> Result<String, &'static str> {
 pub fn app_id(log: &LogId) -> String {
     let (s, w, e) = (&log.stream, &log.writer, log.epoch);
     format!("leader0:{}:{s}:{w}:{e}", s.len())
+}
+
+/// Whether a JSON value carries data (not null, nor an object/array of absent fields).
+fn json_present(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => false,
+        serde_json::Value::Array(a) => a.iter().any(json_present),
+        serde_json::Value::Object(o) => o.values().any(json_present),
+        _ => true,
+    }
+}
+
+fn json_object<'a>(
+    v: &'a serde_json::Value,
+    what: &str,
+) -> Result<&'a serde_json::Map<String, serde_json::Value>> {
+    v.as_object()
+        .with_context(|| format!("{what} is not a JSON object"))
+}
+
+fn reject_fields(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    what: &str,
+    unsupported: &[&str],
+) -> Result<()> {
+    for (k, v) in obj {
+        if json_present(v) && unsupported.contains(&k.as_str()) {
+            bail!(
+                "unsupported Delta {what} field {k:?}: this node writes and reads protocol (1, 2) tables"
+            )
+        }
+    }
+    Ok(())
+}
+
+fn validate_protocol(v: &serde_json::Value) -> Result<()> {
+    let obj = json_object(v, "protocol")?;
+    for k in obj.keys() {
+        ensure!(
+            matches!(
+                k.as_str(),
+                "minReaderVersion" | "minWriterVersion" | "readerFeatures" | "writerFeatures"
+            ),
+            "unsupported Delta protocol field {k:?}"
+        );
+    }
+    for k in ["minReaderVersion", "minWriterVersion"] {
+        ensure!(
+            obj.get(k).is_some_and(serde_json::Value::is_u64),
+            "a Delta protocol without numeric {k}"
+        );
+    }
+    for k in ["readerFeatures", "writerFeatures"] {
+        if let Some(v) = obj.get(k)
+            && !v.is_null()
+        {
+            let f = v
+                .as_array()
+                .with_context(|| format!("protocol.{k} is not a list"))?;
+            ensure!(
+                f.is_empty(),
+                "Delta protocol {k} are not supported by this node (protocol (1, 2) only)"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_metadata(v: &serde_json::Value) -> Result<()> {
+    let obj = json_object(v, "metaData")?;
+    for k in obj.keys() {
+        ensure!(
+            matches!(
+                k.as_str(),
+                "id" | "name"
+                    | "description"
+                    | "format"
+                    | "schemaString"
+                    | "partitionColumns"
+                    | "configuration"
+                    | "createdTime"
+            ),
+            "unsupported Delta metaData field {k:?}"
+        );
+    }
+    let fmt = json_object(
+        obj.get("format")
+            .context("a Delta metaData without format")?,
+        "metaData.format",
+    )?;
+    for k in fmt.keys() {
+        ensure!(
+            matches!(k.as_str(), "provider" | "options"),
+            "unsupported Delta metaData.format field {k:?}"
+        );
+    }
+    ensure!(
+        fmt.get("provider").and_then(serde_json::Value::as_str) == Some("parquet"),
+        "a Delta table whose format is not parquet"
+    );
+    if let Some(o) = fmt.get("options") {
+        ensure!(
+            !o.is_null(),
+            "Delta metaData.format.options is not an object"
+        );
+        ensure!(
+            json_object(o, "metaData.format.options")?.is_empty(),
+            "Delta metaData.format options are not supported by this node"
+        );
+    }
+    if let Some(c) = obj.get("configuration").filter(|v| !v.is_null()) {
+        let c = json_object(c, "metaData.configuration")?;
+        for (k, v) in c {
+            let enabled =
+                |x: Option<&str>| x.is_some_and(|s| s.eq_ignore_ascii_case("true") || s == "1");
+            let bad = match k.as_str() {
+                "delta.columnMapping.mode" => {
+                    v.as_str().is_none_or(|s| !s.eq_ignore_ascii_case("none"))
+                }
+                "delta.enableDeletionVectors" | "delta.enableRowTracking" => enabled(v.as_str()),
+                _ => k.starts_with("delta.feature."),
+            };
+            ensure!(
+                !bad,
+                "unsupported Delta table feature configuration {k}={v}: this node reads protocol (1, 2) tables without table features"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_add(v: &serde_json::Value) -> Result<()> {
+    let obj = json_object(v, "add")?;
+    const KNOWN: [&str; 13] = [
+        "path",
+        "partitionValues",
+        "size",
+        "modificationTime",
+        "dataChange",
+        "stats",
+        "tags",
+        "stats_parsed",
+        "partitionValues_parsed",
+        "deletionVector",
+        "baseRowId",
+        "defaultRowCommitVersion",
+        "clusteringProvider",
+    ];
+    for k in obj.keys() {
+        ensure!(
+            KNOWN.contains(&k.as_str()),
+            "unsupported Delta add field {k:?}: this node writes and reads protocol (1, 2) tables"
+        );
+    }
+    reject_fields(
+        obj,
+        "add",
+        &[
+            "deletionVector",
+            "baseRowId",
+            "defaultRowCommitVersion",
+            "clusteringProvider",
+        ],
+    )
+}
+
+fn validate_remove(v: &serde_json::Value) -> Result<()> {
+    let obj = json_object(v, "remove")?;
+    const KNOWN: [&str; 11] = [
+        "path",
+        "deletionTimestamp",
+        "dataChange",
+        "extendedFileMetadata",
+        "partitionValues",
+        "size",
+        "stats",
+        "tags",
+        "deletionVector",
+        "baseRowId",
+        "defaultRowCommitVersion",
+    ];
+    for k in obj.keys() {
+        ensure!(
+            KNOWN.contains(&k.as_str()),
+            "unsupported Delta remove field {k:?}: this node writes and reads protocol (1, 2) tables"
+        );
+    }
+    reject_fields(
+        obj,
+        "remove",
+        &["deletionVector", "baseRowId", "defaultRowCommitVersion"],
+    )
+}
+
+fn validate_txn(v: &serde_json::Value) -> Result<()> {
+    let obj = json_object(v, "txn")?;
+    for k in obj.keys() {
+        ensure!(
+            matches!(k.as_str(), "appId" | "version" | "lastUpdated"),
+            "unsupported Delta txn field {k:?}"
+        );
+    }
+    Ok(())
+}
+
+fn validate_action_body(kind: &str, body: &serde_json::Value) -> Result<()> {
+    ensure!(!body.is_null(), "an unsupported null Delta {kind} action");
+    match kind {
+        "protocol" => validate_protocol(body),
+        "metaData" => validate_metadata(body),
+        "add" => validate_add(body),
+        "remove" => validate_remove(body),
+        "txn" => validate_txn(body),
+        "commitInfo" => Ok(()),
+        other => bail!("an unsupported Delta action {other:?}"),
+    }
+}
+
+/// Validates one commit line before serde decodes it: exactly one supported action, or an ignored
+/// `commitInfo`; unsupported fields/features fail closed.
+fn validate_commit_line(v: &serde_json::Value) -> Result<()> {
+    let obj = json_object(v, "a commit's line")?;
+    ensure!(!obj.is_empty(), "an empty commit line");
+    for (k, body) in obj {
+        ensure!(
+            obj.len() == 1,
+            "a commit line with more than one Delta action"
+        );
+        validate_action_body(k, body)?;
+    }
+    Ok(())
+}
+
+/// Validates one checkpoint Parquet row (columns for other actions are null) and returns its
+/// action, or None for `commitInfo`.
+fn checkpoint_action(row: &serde_json::Value) -> Result<Option<Action>> {
+    let obj = json_object(row, "a checkpoint's row")?;
+    let mut present = 0;
+    let mut found = false;
+    for (k, body) in obj {
+        if !json_present(body) {
+            continue;
+        }
+        present += 1;
+        ensure!(
+            present == 1,
+            "a checkpoint row with more than one Delta action"
+        );
+        if k == "commitInfo" {
+            continue;
+        }
+        validate_action_body(k, body)?;
+        found = true;
+    }
+    if !found {
+        return Ok(None);
+    }
+    let a: Action = serde_json::from_value(row.clone()).context("a checkpoint's action")?;
+    Ok(Some(a))
 }
 
 /// One line of a Delta commit: one action (or, read, one this node does not write, ignored).
@@ -846,6 +1102,10 @@ pub struct Protocol {
 #[serde(rename_all = "camelCase")]
 pub struct Meta {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub format: Format,
     pub schema_string: String,
     pub partition_columns: Vec<String>,
@@ -979,11 +1239,19 @@ impl Table {
     /// its partition's.
     pub fn apply(&mut self, bytes: &[u8]) -> Result<()> {
         let text = std::str::from_utf8(bytes).context("a commit not UTF-8")?;
-        ensure!(text.ends_with('\n'), "a commit cut short");
+        let body = text.strip_suffix('\n').unwrap_or(text);
+        ensure!(!body.is_empty(), "a commit cut short");
         let mut next = self.clone();
         let mut protocol = self.next > 0;
-        for line in text.lines() {
-            let a: Action = serde_json::from_str(line).context("a commit's line")?;
+        for line in body.split('\n') {
+            ensure!(!line.is_empty(), "a commit cut short");
+            let raw: serde_json::Value = serde_json::from_str(line).context("a commit's line")?;
+            validate_commit_line(&raw)?;
+            let a: Action = serde_json::from_value(raw).context("a commit's line")?;
+            if a == Action::default() {
+                // (commitInfo and other metadata-only actions this reader does not use)
+                continue;
+            }
             if let Some(p) = a.protocol {
                 protocol = true;
                 next.protocol = Some(p.clone());
@@ -1055,7 +1323,7 @@ const CHECKPOINT: &str = "message spark_schema {
   OPTIONAL group txn { OPTIONAL BYTE_ARRAY appId (UTF8); OPTIONAL INT64 version; OPTIONAL INT64 lastUpdated; }
   OPTIONAL group add { OPTIONAL BYTE_ARRAY path (UTF8); OPTIONAL group partitionValues (MAP) { REPEATED group key_value { REQUIRED BYTE_ARRAY key (UTF8); OPTIONAL BYTE_ARRAY value (UTF8); } } OPTIONAL INT64 size; OPTIONAL INT64 modificationTime; OPTIONAL BOOLEAN dataChange; OPTIONAL group tags (MAP) { REPEATED group key_value { REQUIRED BYTE_ARRAY key (UTF8); OPTIONAL BYTE_ARRAY value (UTF8); } } }
   OPTIONAL group remove { OPTIONAL BYTE_ARRAY path (UTF8); OPTIONAL INT64 deletionTimestamp; OPTIONAL BOOLEAN dataChange; }
-  OPTIONAL group metaData { OPTIONAL BYTE_ARRAY id (UTF8); OPTIONAL group format { OPTIONAL BYTE_ARRAY provider (UTF8); OPTIONAL group options (MAP) { REPEATED group key_value { REQUIRED BYTE_ARRAY key (UTF8); OPTIONAL BYTE_ARRAY value (UTF8); } } } OPTIONAL BYTE_ARRAY schemaString (UTF8); OPTIONAL group partitionColumns (LIST) { REPEATED group list { OPTIONAL BYTE_ARRAY element (UTF8); } } OPTIONAL group configuration (MAP) { REPEATED group key_value { REQUIRED BYTE_ARRAY key (UTF8); OPTIONAL BYTE_ARRAY value (UTF8); } } OPTIONAL INT64 createdTime; }
+  OPTIONAL group metaData { OPTIONAL BYTE_ARRAY id (UTF8); OPTIONAL group format { OPTIONAL BYTE_ARRAY provider (UTF8); OPTIONAL group options (MAP) { REPEATED group key_value { REQUIRED BYTE_ARRAY key (UTF8); OPTIONAL BYTE_ARRAY value (UTF8); } } } OPTIONAL BYTE_ARRAY schemaString (UTF8); OPTIONAL group partitionColumns (LIST) { REPEATED group list { OPTIONAL BYTE_ARRAY element (UTF8); } } OPTIONAL group configuration (MAP) { REPEATED group key_value { REQUIRED BYTE_ARRAY key (UTF8); OPTIONAL BYTE_ARRAY value (UTF8); } } OPTIONAL INT64 createdTime; OPTIONAL BYTE_ARRAY name (UTF8); OPTIONAL BYTE_ARRAY description (UTF8); }
   OPTIONAL group protocol { OPTIONAL INT32 minReaderVersion; OPTIONAL INT32 minWriterVersion; }
 }";
 
@@ -1108,10 +1376,11 @@ impl Leaf {
 /// A table as a Delta checkpoint (a Parquet file, an action a row: its protocol, metaData,
 /// watermarks, live files and removed ones), each kind in its own order: one table, one file.
 pub fn checkpoint(t: &Table) -> Result<Vec<u8>> {
-    use parquet::data_type::{BoolType, ByteArray, ByteArrayType, Int32Type, Int64Type};
-    use parquet::file::properties::WriterProperties;
-    use parquet::file::writer::SerializedFileWriter;
-    let schema = Arc::new(parquet::schema::parser::parse_message_type(CHECKPOINT)?);
+    let actions = checkpoint_table_actions(t)?;
+    checkpoint_actions(&actions)
+}
+
+fn checkpoint_table_actions(t: &Table) -> Result<Vec<Action>> {
     let mut actions = vec![
         Action {
             protocol: Some(t.protocol.clone().context("a table of no protocol")?),
@@ -1158,7 +1427,15 @@ pub fn checkpoint(t: &Table) -> Result<Vec<u8>> {
         }),
         ..Default::default()
     }));
-    let mut leaf: Vec<Leaf> = (0..25).map(|_| Leaf::default()).collect();
+    Ok(actions)
+}
+
+fn checkpoint_actions(actions: &[Action]) -> Result<Vec<u8>> {
+    use parquet::data_type::{BoolType, ByteArray, ByteArrayType, Int32Type, Int64Type};
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    let schema = Arc::new(parquet::schema::parser::parse_message_type(CHECKPOINT)?);
+    let mut leaf: Vec<Leaf> = (0..27).map(|_| Leaf::default()).collect();
     let s = |v: &str| Some(Cell::Str(v.to_string()));
     let l = |v: u64| Some(Cell::Long(v as i64));
     let keys = |m: &BTreeMap<String, Option<String>>| m.keys().cloned().map(Some).collect();
@@ -1168,7 +1445,7 @@ pub fn checkpoint(t: &Table) -> Result<Vec<u8>> {
             .map(|(k, v)| (k.clone(), Some(v.clone())))
             .collect()
     };
-    for a in &actions {
+    for a in actions {
         let (tx, ad, r, m, p) = (&a.txn, &a.add, &a.remove, &a.meta, &a.protocol);
         let (t, ad_, r_, m_) = (tx.is_some(), ad.is_some(), r.is_some(), m.is_some());
         leaf[0].scalar(t, tx.as_ref().and_then(|x| s(&x.app_id)), 2);
@@ -1211,9 +1488,20 @@ pub fn checkpoint(t: &Table) -> Result<Vec<u8>> {
         leaf[20].items(m_, keys(&conf), 2, false);
         leaf[21].items(m_, vals(&conf), 2, true);
         leaf[22].scalar(m_, m.as_ref().and_then(|x| x.created_time.and_then(l)), 2);
+        leaf[23].scalar(
+            m_,
+            m.as_ref().and_then(|x| x.name.as_ref().and_then(|v| s(v))),
+            2,
+        );
+        leaf[24].scalar(
+            m_,
+            m.as_ref()
+                .and_then(|x| x.description.as_ref().and_then(|v| s(v))),
+            2,
+        );
         let pr = |f: fn(&Protocol) -> u32| p.as_ref().map(|x| Cell::Int(f(x) as i32));
-        leaf[23].scalar(p.is_some(), pr(|x| x.min_reader_version), 2);
-        leaf[24].scalar(p.is_some(), pr(|x| x.min_writer_version), 2);
+        leaf[25].scalar(p.is_some(), pr(|x| x.min_reader_version), 2);
+        leaf[26].scalar(p.is_some(), pr(|x| x.min_writer_version), 2);
     }
     let props = WriterProperties::builder().build();
     let mut w = SerializedFileWriter::new(vec![], schema, Arc::new(props))?;
@@ -1254,10 +1542,14 @@ impl Table {
         let r = SerializedFileReader::new(bytes)?;
         let mut actions = vec![];
         for row in r.get_row_iter(None)? {
-            let a: Action =
-                serde_json::from_value(row?.to_json_value()).context("a checkpoint's action")?;
-            actions.push(a);
+            if let Some(a) = checkpoint_action(&row?.to_json_value())? {
+                actions.push(a);
+            }
         }
+        // Checkpoints are snapshots: rows may put adds before metaData/protocol (Kernel/delta-rs
+        // write them that way). Put the table's layout and protocol first, preserving the data
+        // actions' relative order.
+        actions.sort_by_key(|a| u8::from(a.protocol.is_none() && a.meta.is_none()));
         let mut t = Table::default();
         t.apply(&encode(&actions))?;
         t.next = v + 1;
@@ -1275,8 +1567,10 @@ pub fn commit_path(prefix: &Path, v: u64) -> Path {
 
 /// The version a name in `_delta_log/` is the commit of (None: not a commit's).
 pub fn version_of(name: &str) -> Option<u64> {
-    let v = name.strip_suffix(".json")?;
-    (v.len() == 20 && v.bytes().all(|c| c.is_ascii_digit())).then(|| v.parse().ok())?
+    match delta::parse_log_path(name)? {
+        delta::LogFile::Commit(v) => Some(v),
+        _ => None,
+    }
 }
 
 /// One row: the envelope, then the promoted columns (`export.columns`, in order).
@@ -1708,6 +2002,8 @@ impl<X: Ext> Exporter<X> {
                 Action {
                     meta: Some(Meta {
                         id: format!("{:032x}", rand::random::<u128>()),
+                        name: None,
+                        description: None,
                         format: Format {
                             provider: "parquet".into(),
                             options: BTreeMap::new(),
@@ -2996,19 +3292,38 @@ impl<X: Ext> Exporter<X> {
     pub async fn read_log_table(&self, prefix: &Path) -> Result<Table> {
         let dir = prefix.clone().join("_delta_log");
         let listed = self.list_objects(&dir).await?;
-        let mut versions: Vec<(u64, Path)> = (listed.iter())
-            .filter_map(|m| Some((version_of(m.location.filename()?)?, m.location.clone())))
-            .collect();
+        let mut versions: Vec<(u64, Path)> = vec![];
+        let mut checkpoints: Vec<(u64, Path)> = vec![];
+        for m in &listed {
+            let Some(rel) = m.location.prefix_match(&dir) else {
+                continue;
+            };
+            let rel: String = rel
+                .map(|p| p.as_ref().to_string())
+                .collect::<Vec<_>>()
+                .join("/");
+            match delta::parse_log_path(&rel) {
+                Some(delta::LogFile::Commit(v)) => versions.push((v, m.location.clone())),
+                Some(delta::LogFile::ClassicCheckpoint(v)) => {
+                    checkpoints.push((v, m.location.clone()))
+                }
+                Some(delta::LogFile::UuidCheckpoint(v))
+                | Some(delta::LogFile::MultipartCheckpoint(v)) => bail!(
+                    "the Delta log at {prefix} has a UUID or multi-part checkpoint at version {v}: \
+                     this node reads classic single-file checkpoints"
+                ),
+                Some(
+                    delta::LogFile::Crc(_)
+                    | delta::LogFile::StagedCommit(_)
+                    | delta::LogFile::CompactedCommit(_, _),
+                )
+                | None => {}
+            }
+        }
         versions.sort();
-        let newest = (listed.iter())
-            .filter_map(|m| {
-                let v = m.location.filename()?.strip_suffix(".checkpoint.parquet")?;
-                (v.len() == 20).then(|| v.parse::<u64>().ok())?
-            })
-            .max();
+        checkpoints.sort();
         let mut table = Table::default();
-        if let Some(v) = newest {
-            let at = dir.clone().join(format!("{v:020}.checkpoint.parquet"));
+        if let Some((v, at)) = checkpoints.pop() {
             let (_, bytes) = (self.get_object(&at, 1 << 30).await?)
                 .with_context(|| format!("{at}: gone while read"))?;
             table = Table::of_checkpoint(bytes, v).with_context(|| format!("{at}"))?;
@@ -3173,6 +3488,8 @@ mod props {
             Action {
                 meta: Some(Meta {
                     id: "t".into(),
+                    name: None,
+                    description: None,
                     format: Format {
                         provider: "parquet".into(),
                         options: BTreeMap::new(),
@@ -3565,6 +3882,318 @@ mod props {
         ] {
             assert_eq!(version_of(bad), None);
         }
+    }
+
+    /// Why: Delta logs written by delta-rs omit the trailing newline, and checkpoint rows may
+    /// put adds before metaData (Kernel/delta-rs). Both are accepted; truncated or malformed
+    /// lines and protocol features this node cannot apply are refused whole.
+    #[test]
+    fn a_commit_without_a_final_newline_and_reordered_checkpoint_rows_read_back() {
+        let l = Layout {
+            key: None,
+            hour: false,
+        };
+        let p = Part {
+            topic: "s".into(),
+            key: None,
+            dt: "2026-12-06".into(),
+            hr: None,
+        };
+        let mut t = Table::default();
+        t.apply(&encode(&first(&l))).unwrap();
+        let add = add_of(&p, 0, 10, 20, 1);
+        let good = encode(std::slice::from_ref(&add));
+        assert_eq!(good.last(), Some(&b'\n'));
+        let mut no_nl = good.clone();
+        no_nl.pop();
+        let mut a = t.clone();
+        a.apply(&no_nl).unwrap();
+        let mut b = t.clone();
+        b.apply(&good).unwrap();
+        assert_eq!(a, b);
+        for i in 0..good.len() - 1 {
+            assert!(t.clone().apply(&good[..i]).is_err(), "cut at {i}");
+        }
+        // A commit with only commitInfo is a no-op version, not a parse error.
+        let mut c = a.clone();
+        c.apply(b"{\"commitInfo\":{\"timestamp\":1,\"operation\":\"WRITE\"}}\n")
+            .unwrap();
+        assert_eq!(c.next, a.next + 1);
+        assert_eq!(c.files, a.files);
+        // Checkpoint rows with adds/removes/txns before metaData and protocol.
+        let mut actions = checkpoint_table_actions(&a).unwrap();
+        let mut txn = Action {
+            txn: Some(Txn {
+                app_id: "app".into(),
+                version: 7,
+                last_updated: None,
+            }),
+            ..Default::default()
+        };
+        txn.txn.as_mut().unwrap().version = 7;
+        actions.push(txn.clone());
+        // Put protocol and metaData at the end (adds, txn, removes first).
+        actions.sort_by_key(|x| u8::from(x.protocol.is_some() || x.meta.is_some()));
+        let bytes = checkpoint_actions(&actions).unwrap();
+        let back = Table::of_checkpoint(Bytes::from(bytes), a.next - 1).unwrap();
+        assert_eq!(back.txns.get("app"), Some(&7));
+        assert_eq!(back.files, a.files);
+    }
+
+    /// Why: protocol features, deletion vectors and unknown actions/fields cannot be applied by
+    /// this reader; refusing them whole keeps a table from being read as if it lacked them.
+    #[test]
+    fn unsupported_delta_features_and_actions_are_refused() {
+        let l = Layout {
+            key: None,
+            hour: false,
+        };
+        let p = Part {
+            topic: "s".into(),
+            key: None,
+            dt: "2026-12-06".into(),
+            hr: None,
+        };
+        let mut t = Table::default();
+        t.apply(&encode(&first(&l))).unwrap();
+        let add = add_of(&p, 0, 10, 20, 1);
+        let line = |v: serde_json::Value| format!("{v}\n");
+        let add_json = |k: &str, v: serde_json::Value| {
+            let mut a = serde_json::to_value(&add).unwrap();
+            a["add"][k] = v;
+            line(a)
+        };
+        for bad in [
+            add_json(
+                "deletionVector",
+                serde_json::json!({"storageType":"u","pathOrInlineDv":"x","offset":1,"sizeInBytes":1}),
+            ),
+            add_json("baseRowId", serde_json::json!(1)),
+            add_json("defaultRowCommitVersion", serde_json::json!(1)),
+            add_json("clusteringProvider", serde_json::json!("liquid")),
+            add_json("unknownField", serde_json::json!(1)),
+            line(
+                serde_json::json!({"protocol":{"minReaderVersion":1,"minWriterVersion":2,"readerFeatures":["deletionVectors"]}}),
+            ),
+            line(
+                serde_json::json!({"protocol":{"minReaderVersion":1,"minWriterVersion":2,"writerFeatures":["rowTracking"]}}),
+            ),
+            line(
+                serde_json::json!({"protocol":{"minReaderVersion":1,"minWriterVersion":2,"bogus":1}}),
+            ),
+            line(serde_json::json!({"cdc":{}})),
+            line(serde_json::json!({"add":add.add,"remove":{}})),
+            line(serde_json::json!({})),
+            line(serde_json::json!({"txn":{"appId":"a","version":1,"bogus":2}})),
+            line(
+                serde_json::json!({"remove":{"path":"x","deletionTimestamp":1,"dataChange":true,"bogus":1}}),
+            ),
+        ] {
+            let e = t.clone().apply(bad.as_bytes()).unwrap_err();
+            assert!(!format!("{e:#}").is_empty(), "{bad}");
+        }
+        let e = t
+            .clone()
+            .apply(
+                add_json(
+                    "deletionVector",
+                    serde_json::json!({"storageType":"u","pathOrInlineDv":"x"}),
+                )
+                .as_bytes(),
+            )
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("deletionVector"), "{e:#}");
+        // Configurations that enable unsupported features on metaData are refused.
+        let mut m = first(&l);
+        {
+            let meta = m[1].meta.as_mut().unwrap();
+            meta.configuration
+                .insert("delta.columnMapping.mode".into(), "name".into());
+        }
+        assert!(Table::default().apply(&encode(&m)).is_err());
+        let mut m = first(&l);
+        m[1].meta
+            .as_mut()
+            .unwrap()
+            .configuration
+            .insert("delta.feature.rowTracking".into(), "supported".into());
+        assert!(Table::default().apply(&encode(&m)).is_err());
+        // Allowed optional fields (stats, tags, parsed stats) and our fields still apply.
+        for ok in [
+            add_json("stats", serde_json::json!("{\"numRecords\":1}")),
+            add_json("stats_parsed", serde_json::json!({"numRecords":1})),
+            add_json("partitionValues_parsed", serde_json::json!({"topic":"s"})),
+            add_json("deletionVector", serde_json::Value::Null),
+        ] {
+            t.clone().apply(ok.as_bytes()).unwrap();
+        }
+        // Malformed action bodies, non-action JSON, and unsupported metadata formats are refused.
+        let meta_line = |f: &dyn Fn(&mut serde_json::Value)| {
+            let mut m = first(&l);
+            let mut v = serde_json::to_value(&m[1]).unwrap();
+            f(&mut v);
+            m[1] = serde_json::from_value(v).unwrap();
+            line(serde_json::to_value(&m[1]).unwrap())
+        };
+        let meta_json = |f: &dyn Fn(&mut serde_json::Value)| {
+            let m = first(&l);
+            let mut v = serde_json::to_value(&m[1]).unwrap();
+            f(&mut v);
+            v
+        };
+        for bad in [
+            line(serde_json::json!({"add": null})),
+            line(serde_json::json!({"add": 3})),
+            line(serde_json::json!([])),
+            line(serde_json::json!({"protocol":{"minReaderVersion":"1","minWriterVersion":2}})),
+            line(
+                serde_json::json!({"protocol":{"minReaderVersion":1,"minWriterVersion":2,"readerFeatures":"x"}}),
+            ),
+            line(meta_json(&|m| {
+                m["metaData"]["unknown"] = serde_json::json!(1);
+            })),
+            line(meta_json(&|m| {
+                m["metaData"].as_object_mut().unwrap().remove("format");
+            })),
+            line(meta_json(&|m| {
+                m["metaData"]["format"]["provider"] = serde_json::json!("json");
+            })),
+            line(meta_json(&|m| {
+                m["metaData"]["format"]["unknown"] = serde_json::json!(1);
+            })),
+            line(meta_json(&|m| {
+                m["metaData"]["format"]["provider"] = serde_json::json!(1);
+            })),
+            line(meta_json(&|m| {
+                m["metaData"]["format"]["options"] = serde_json::json!({"a":"b"});
+            })),
+            line(meta_json(&|m| {
+                m["metaData"]["format"]["options"] = serde_json::json!(1);
+            })),
+            line(meta_json(&|m| {
+                m["metaData"]["format"]["options"] = serde_json::json!(null);
+            })),
+            line(meta_json(&|m| {
+                m["metaData"]["configuration"] = serde_json::json!(1);
+            })),
+            line(meta_json(&|m| {
+                m["metaData"]["configuration"] =
+                    serde_json::json!({"delta.enableDeletionVectors":"TRUE"});
+            })),
+            line(meta_json(&|m| {
+                m["metaData"]["configuration"] = serde_json::json!({"delta.enableRowTracking":"1"});
+            })),
+            line(
+                serde_json::json!({"remove":{"path":"x","deletionTimestamp":1,"dataChange":true,"deletionVector":{"storageType":"u"}}}),
+            ),
+            line(
+                serde_json::json!({"remove":{"path":"x","deletionTimestamp":1,"dataChange":true,"baseRowId":1}}),
+            ),
+        ] {
+            assert!(t.clone().apply(bad.as_bytes()).is_err(), "accepted {bad}");
+        }
+        // Standard metadata fields Kernel writes (name/description, null or set), empty feature
+        // lists, disabled feature flags, columnMapping none and attribute-only metadata apply.
+        for ok in [
+            meta_line(&|m| {
+                m["metaData"]["name"] = serde_json::json!(null);
+                m["metaData"]["description"] = serde_json::json!(null);
+            }),
+            meta_line(&|m| {
+                m["metaData"]["name"] = serde_json::json!("table");
+                m["metaData"]["description"] = serde_json::json!("desc");
+            }),
+            meta_line(&|m| {
+                m["metaData"]["configuration"] = serde_json::json!({"delta.columnMapping.mode":"none","delta.enableDeletionVectors":"false","custom.key":"x"});
+            }),
+            line(
+                serde_json::json!({"protocol":{"minReaderVersion":1,"minWriterVersion":2,"readerFeatures":[],"writerFeatures":[]}}),
+            ),
+        ] {
+            t.clone().apply(ok.as_bytes()).unwrap();
+        }
+        // Checkpoint action validation/refusal.
+        assert!(!json_present(&serde_json::json!(null)));
+        assert!(!json_present(&serde_json::json!([])));
+        assert!(json_present(&serde_json::json!([null, 1])));
+        assert!(!json_present(&serde_json::json!({"a":null})));
+        assert!(json_present(&serde_json::json!({"a":{"b":true}})));
+        assert!(json_present(&serde_json::json!(1)));
+        let row = serde_json::to_value(&add).unwrap();
+        assert!(checkpoint_action(&row).unwrap().is_some());
+        assert!(
+            checkpoint_action(&serde_json::json!({"commitInfo":{"timestamp":1}}))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            checkpoint_action(&serde_json::json!({"add":null,"remove":null}))
+                .unwrap()
+                .is_none()
+        );
+        assert!(checkpoint_action(&serde_json::json!(1)).is_err());
+        let mut bad = serde_json::to_value(&add).unwrap();
+        bad["add"]["deletionVector"] = serde_json::json!({"storageType":"u"});
+        assert!(checkpoint_action(&bad).is_err());
+        assert!(checkpoint_action(&serde_json::json!({"add":add.add,"cdc":{"path":"x"}})).is_err());
+        assert!(
+            checkpoint_action(&serde_json::json!({"add":add.add,"commitInfo":{"timestamp":1}}))
+                .is_err()
+        );
+        // Metadata name/description survive a checkpoint round trip.
+        let mut named = first(&l);
+        {
+            let m = named[1].meta.as_mut().unwrap();
+            m.name = Some("table".into());
+            m.description = Some("desc".into());
+        }
+        let mut nt = Table::default();
+        nt.apply(&encode(&named)).unwrap();
+        let bytes = checkpoint(&nt).unwrap();
+        let back = Table::of_checkpoint(Bytes::from(bytes), nt.next - 1).unwrap();
+        let m = back.meta.unwrap();
+        assert_eq!(m.name.as_deref(), Some("table"));
+        assert_eq!(m.description.as_deref(), Some("desc"));
+    }
+
+    #[tokio::test]
+    async fn uuid_and_multipart_checkpoints_are_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("_delta_log");
+        std::fs::create_dir_all(&log).unwrap();
+        let x = Exporter::open(
+            &serde_json::from_value(serde_json::json!({
+                "url": format!("file://{}", dir.path().display())
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let uuid = "3a0d65cd-4056-49b8-937b-95f9e3ee90e5";
+        for name in [
+            format!("00000000000000000001.checkpoint.{uuid}.parquet"),
+            format!("00000000000000000001.checkpoint.{uuid}.json"),
+            "00000000000000000001.checkpoint.0000000001.0000000002.parquet".into(),
+        ] {
+            std::fs::write(log.join(&name), b"x").unwrap();
+            let e = x.read_log_table(&x.prefix).await.unwrap_err();
+            assert!(
+                format!("{e:#}").contains("UUID or multi-part checkpoint"),
+                "{e:#}"
+            );
+            std::fs::remove_file(log.join(&name)).unwrap();
+        }
+        // Staged commits and nested non-log files are ignored, never read as a published commit.
+        let staged = log.join("_staged_commits");
+        let nested = log.join("nested");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(
+            staged.join(format!("00000000000000000001.{uuid}.json")),
+            b"not json",
+        )
+        .unwrap();
+        std::fs::write(nested.join("00000000000000000001.json"), b"not json").unwrap();
+        assert_eq!(x.read_log_table(&x.prefix).await.unwrap(), Table::default());
     }
 
     /// Why: the window skips a copy of an id within it, by accept time, whichever came first;

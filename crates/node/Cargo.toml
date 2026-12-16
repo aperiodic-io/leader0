@@ -13,7 +13,7 @@ version.workspace = true
 test-util = []
 # The derived Parquet + Delta Log export (`export`): the `parquet` crate's writer, off by
 # default (its build time and size); leader0-cluster's `export` turns it on for the binary.
-export = ["dep:parquet", "dep:apache-avro", "dep:serde_bytes"]
+export = ["dep:parquet", "dep:apache-avro", "dep:serde_bytes", "dep:percent-encoding"]
 # The Enterprise edition's defaults (three copies of a stream: `node::copies`); leader0-cluster's
 # `enterprise` turns it on.
 enterprise = []
@@ -53,6 +53,8 @@ parquet = { version = "60.2.0", default-features = false, features = ["zstd", "j
 # (Iceberg v2 manifests and manifest lists are Avro object container files)
 apache-avro = { version = "0.22.0", default-features = false, optional = true }
 serde_bytes = { version = "0.11", optional = true }
+# (Delta Hadoop URI path encoding adapted from delta-kernel-rs)
+percent-encoding = { version = "2", optional = true }
 # (an exported message's hash, BLAKE3-128 of its role and content)
 blake3 = { version = "1.8.7", default-features = false, features = ["std"] }
 
@@ -60,6 +62,7 @@ blake3 = { version = "1.8.7", default-features = false, features = ["std"] }
 proptest = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
+async-trait = "0.1"
 
 # The concurrency models' engine (`model_shuttle`), built only for them (`--cfg shuttle`)
 [target.'cfg(shuttle)'.dev-dependencies]

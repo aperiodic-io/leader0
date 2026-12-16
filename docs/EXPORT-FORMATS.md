@@ -6,6 +6,46 @@ node storage format changed. The Iceberg and immutable-Parquet paths are smaller
 path and listed with their limits below; the Delta path remains the default because it has the
 full lifecycle and the existing acceptance/model history.
 
+### Delta reader compatibility and Delta Kernel subset
+
+The Delta replay reader was hardened using `delta-kernel-rs` 0.31 as reference and, for two pure
+pieces, as adapted source (Apache-2.0; attribution in `NOTICE`):
+
+- **Adapted from `delta_kernel/src/path_encoding.rs`:** Hadoop/RFC 2396 URI path encoding and
+  decoding in `crates/node/src/export/delta.rs`. `uri`/`un_uri` use it and require the canonical
+  encoding. Leader0-escaped partition directories contain only unreserved bytes and `%XX`, so the
+  Hadoop encoding agrees with the previous `%`-only escaping on every path this node writes and
+  existing table paths stay byte-identical; non-canonical or raw escapes from elsewhere are
+  refused.
+- **Adapted from `delta-kernel`'s log-path grammar (`path.rs`/`log_path.rs`):** relative paths
+  under `_delta_log/` recognize commit, classic checkpoint, UUID checkpoint (`parquet` or `json`),
+  multi-part checkpoint, CRC, compacted commit and staged commit (`_staged_commits/<version>.<uuid>.json`)
+  names. Classic single-file checkpoints are read, CRC/staged/unknown files and nested non-log
+  paths are ignored, and UUID or multi-part checkpoints are refused by name instead of silently
+  skipped.
+- **Checkpoint action order and standard fields:** checkpoints are snapshots, not ordered logs.
+  `Table::of_checkpoint` validates every row and applies `protocol`/`metaData` first, preserving
+  data-action order, so Kernel/delta-rs checkpoints with adds before metadata read correctly.
+  Standard Kernel metadata fields (`name`, `description`, null feature lists) are accepted and
+  preserved when this node writes its checkpoint; non-parquet formats, non-empty format options,
+  unknown fields and non-empty feature lists are refused.
+- **Trailing newline and strict action validation:** `Table::apply` accepts a complete final JSON
+  action with no trailing newline (delta-rs writes one) while still refusing empty, blank,
+  duplicate-action or truncated commits. Line action/field validation fails closed for unsupported
+  table features (`readerFeatures`/`writerFeatures`, feature configuration keys), deletion vectors,
+  row tracking, clustering providers, metadata format changes and unknown actions/fields;
+  `commitInfo` lines are ignored as protocol metadata. Tests are in `export::delta::props` and
+  `export::props` (`a_commit_without_a_final_newline_and_reordered_checkpoint_rows_read_back`,
+  `unsupported_delta_features_and_actions_are_refused`,
+  `uuid_and_multipart_checkpoints_are_refused_by_name`).
+
+We did not link `delta_kernel` into the node: the benchmark in `bench/delta` showed comparable
+append commits but ~2x build/binary/RSS cost (32.2 MB vs 10.5 MB stripped, 57.9 MiB vs 21.3 MiB
+peak RSS) and an Engine/Arrow adapter would still need Leader0's custom tags, watermark checks,
+dedup, deletion policy and `Ext` hooks. Its partition serialization/Hive escaping and full
+action/schema modules were not copied because Leader0's partition columns are all strings and its
+existing path escaping is format-fixed.
+
 ## TL;DR recommendation
 
 - **Delta remains the default.** It has the mature delete, retention, compaction, checkpoint,

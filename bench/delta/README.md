@@ -89,16 +89,20 @@ throughput or steady-state memory under load were measured.
   broker-level retry and rebase. It does not establish safety for disjoint
   writers, compaction or lost responses.
 - After dropping version zero from each 5,000-log scratch table, both library
-  readers recovered all three implementations' checkpoints. Leader0 read
-  its own but rejected both library checkpoints. They put adds before metadata.
-  Leader0's Table::of_checkpoint feeds those rows to Table::apply in order,
-  which requires the layout before the first add.
-- **Rollback is unsafe today.** Leader0 could continue reading Kernel JSON.
-  It rejected delta-rs JSON even before checkpointing because the last line
-  lacked the trailing newline Table::apply expects. Verify complete actions
-  without weakening torn-write detection and address checkpoint ordering in
-  the old reader before allowing mixed writers. Test rollback on a copied
-  prefix. Never use these benchmark tools to publish to a live table.
+  readers recovered all three implementations' checkpoints. At the time of
+  this run Leader0 read its own but rejected both library checkpoints because
+  they put adds before metadata. The reader now validates checkpoint rows and
+  applies protocol/metaData first (`Table::of_checkpoint`), accepts a complete
+  final commit action without a trailing newline (delta-rs), refuses
+  UUID/multi-part checkpoints and unsupported protocol features/deletion
+  vectors by name, and uses the Hadoop URI encoding adapted from
+  `delta-kernel-rs`. See `docs/EXPORT-FORMATS.md` and the regression tests in
+  `export::delta::props` and `export::props`.
+- **Mixed-writer rollback still needs a copied-prefix check** before publishing
+  with these benchmark tools or two writers of different implementations:
+  unsupported features are now refused loudly, and the known ordering/newline
+  incompatibilities are fixed, but the benchmark harnesses are not migration
+  tools. Never use them to publish to a live table.
 
 ## What could go away
 

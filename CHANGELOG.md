@@ -20,8 +20,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 - Export format choice (`export.format`): `delta` remains the default; `iceberg` writes an
   Apache Iceberg v2 table (metadata JSON, Avro manifests, typed scalar columns, identity
   partitions, dedup, deletes, retention, compaction) and `parquet` writes immutable Parquet
-  segments keyed by writer start, holding a log until unresolved conflicts settle. See
-  `docs/EXPORT-FORMATS.md` and `bench/formats`.
+  segments keyed by writer start, holding a log until unresolved conflicts settle. The Delta
+  reader also accepts Delta Kernel/delta-rs checkpoint ordering and a complete final action
+  without a trailing newline, and refuses unsupported features, deletion vectors and unknown
+  actions/fields; see `docs/EXPORT-FORMATS.md` and `bench/formats`.
 
 ## [0.9.0] - 2026-12-15
 

@@ -355,6 +355,118 @@ pub async fn live_files_parquet(url: &str) -> Result<Vec<String>> {
 mod model_segments {
     use super::*;
     use crate::node::{NodeConfig, StreamConfig};
+    use async_trait::async_trait;
+    use futures::stream::BoxStream;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    };
+
+    type Hook = Arc<dyn Fn() + Send + Sync>;
+
+    #[derive(Clone)]
+    struct HookStore {
+        inner: object_store::memory::InMemory,
+        hook: Arc<parking_lot::Mutex<Option<Hook>>>,
+    }
+
+    impl std::fmt::Debug for HookStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "hook-store")
+        }
+    }
+
+    impl std::fmt::Display for HookStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "hook-store")
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for HookStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            if let Some(hook) = self.hook.lock().take() {
+                hook();
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &Path,
+            ranges: &[std::ops::Range<u64>],
+        ) -> object_store::Result<Vec<Bytes>> {
+            self.inner.get_ranges(location, ranges).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list_with_offset(prefix, offset)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: RenameOptions,
+        ) -> object_store::Result<()> {
+            self.inner.rename_opts(from, to, options).await
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stale_proposal_follows_winner_and_restarts() -> Result<()> {
@@ -517,6 +629,109 @@ mod model_segments {
             .await
             .unwrap_err();
         assert!(format!("{e:#}").contains("below published"), "{e:#}");
+        Ok(())
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_batch_spanning_the_resume_point_is_trimmed_and_a_mid_read_conflict_waits()
+    -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let base = tempfile::tempdir()?;
+        let config: ExportConfig = serde_json::from_value(serde_json::json!({
+            "url": format!("file://{}", base.path().display()),
+        }))?;
+        let mut cfg = NodeConfig::single(0, "a", data.path().into(), "tok".into());
+        cfg.export = Some(config.clone());
+        cfg.streams.insert(
+            "s".into(),
+            StreamConfig {
+                export: true,
+                ..Default::default()
+            },
+        );
+        let node = Arc::new(LocalNode::open(cfg).await?);
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let bytes = Batch::encode_keyed(
+            &log,
+            0,
+            &[(1, b"k", b"a"), (2, b"k", b"b"), (3, b"k", b"c")],
+        )?;
+        assert!(node.append(1, bytes).await.is_success());
+        let a = Exporter::open(&config)?;
+        // A resume point inside a batch skips the events before it.
+        let rows = a.segment_rows(&node, &log, 1, Some(2)).await?;
+        assert_eq!(rows.iter().map(|r| r.seq).collect::<Vec<_>>(), [1]);
+
+        // A conflict appearing while the source is read stops before publishing.
+        let race = tempfile::tempdir()?;
+        let mut race_cfg = config.clone();
+        race_cfg.url = format!("file://{}", race.path().display());
+        let mut ex = Exporter::open(&race_cfg)?;
+        let fake = Batch::encode_keyed(&log, 10, &[(1, b"k", b"x")])?;
+        let node2 = node.clone();
+        let hook: Hook = Arc::new(move || {
+            let b = Batch::parse(fake.clone()).unwrap();
+            node2.contest(&b);
+        });
+        ex.store = Arc::new(HookStore {
+            inner: object_store::memory::InMemory::new(),
+            hook: Arc::new(parking_lot::Mutex::new(Some(hook))),
+        });
+        let synced = node.wal.sync().await?;
+        let end = ex
+            .drain_segments(&node, &log, &ex.prefix, 0, synced)
+            .await?;
+        assert_eq!(end, None);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scan_parquet_skips_non_parquet_and_derives_day_from_accept_time() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let table = tempfile::tempdir()?;
+        let url = format!("file://{}", table.path().display());
+        let mut cfg = NodeConfig::single(0, "a", data.path().into(), "tok".into());
+        cfg.export = Some(serde_json::from_value(serde_json::json!({
+            "url": url,
+            "format": "parquet",
+        }))?);
+        cfg.streams.insert(
+            "s".into(),
+            StreamConfig {
+                export: true,
+                ..Default::default()
+            },
+        );
+        let node = LocalNode::open(cfg).await?;
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let bytes = Batch::encode(&log, 0, &[(0, b"zero")])?;
+        assert!(node.append(1, bytes).await.is_success());
+        node.export_pass_at(crate::store::now_ms()).await?;
+        let x = Exporter::open(&serde_json::from_value(serde_json::json!({
+            "url": url,
+            "format": "parquet",
+        }))?)?;
+        x.put_object(
+            &x.prefix.clone().join("segments-v1").join("note.txt"),
+            Bytes::from_static(b"ignored"),
+            PutMode::Create,
+        )
+        .await?;
+        let rows = scan_parquet(&url).await?;
+        assert_eq!(rows.len(), 1);
+        let (part, row) = &rows[0];
+        assert_eq!(row.event_time_us, 0);
+        let (dt, hr) = day_hour(row.accept_ms * 1000);
+        assert_eq!(part.topic, "s");
+        assert_eq!(part.dt, dt);
+        assert_eq!(part.hr, Some(hr));
         Ok(())
     }
 }

@@ -410,11 +410,12 @@ fn mark_logical_maps(schema: &mut AvroSchema) -> Result<()> {
                                 "logicalType".into(),
                                 serde_json::Value::String("map".into()),
                             );
-                            f.schema =
-                                AvroSchema::Union(apache_avro::schema::UnionSchema::new(vec![
-                                    AvroSchema::Null,
-                                    AvroSchema::Array(a),
-                                ])?);
+                            let union = apache_avro::schema::UnionSchema::new(vec![
+                                AvroSchema::Null,
+                                AvroSchema::Array(a),
+                            ])
+                            .expect("null and an array are distinct union variants");
+                            f.schema = AvroSchema::Union(union);
                         }
                     }
                 } else {
@@ -514,10 +515,8 @@ fn write_manifest_list_bytes(
     let schema = AvroSchema::parse_str(MANIFEST_LIST_SCHEMA)?;
     let mut w = AvroWriter::new(&schema, Vec::new())?;
     w.add_user_metadata("snapshot-id".into(), snapshot_id.to_string())?;
-    w.add_user_metadata(
-        "parent-snapshot-id".into(),
-        parent.map_or("null".into(), |p| p.to_string()),
-    )?;
+    let parent = parent.map_or_else(|| "null".into(), |p| p.to_string());
+    w.add_user_metadata("parent-snapshot-id".into(), parent)?;
     w.add_user_metadata("sequence-number".into(), seq.to_string())?;
     w.add_user_metadata("format-version".into(), "2")?;
     for m in manifests {
@@ -987,7 +986,8 @@ impl<X: Ext> Exporter<X> {
             self.level(),
             None,
             Some((part, &layout)),
-        )?;
+        );
+        let bytes = bytes?;
         let max_epoch = rows.iter().map(|r| r.epoch).max().unwrap_or(0);
         let max_accept_ms = rows.iter().map(|r| r.accept_ms).max().unwrap_or(0);
         let name = file_name(rand::random(), max_epoch, max_accept_ms, rows.len() as u64);
@@ -1307,12 +1307,13 @@ impl<X: Ext> Exporter<X> {
                     serde_json::to_string(&removed_next)?,
                 );
             }
-            let list_bytes = write_manifest_list_bytes(
+            let list = write_manifest_list_bytes(
                 snapshot_id,
                 table.metadata.current_snapshot_id,
                 new_seq,
                 &records,
-            )?;
+            );
+            let list_bytes = list?;
             let list_rel = format!(
                 "metadata/snap-{snapshot_id}-0-{:016x}.avro",
                 rand::random::<u64>()
@@ -1768,6 +1769,216 @@ pub async fn live_files_iceberg(url: &str) -> Result<Vec<String>> {
 mod model_iceberg {
     use super::*;
     use crate::node::{NodeConfig, StreamConfig};
+    use async_trait::async_trait;
+    use futures::stream::BoxStream;
+    use futures::{StreamExt, stream};
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    };
+
+    #[derive(Debug, Clone, Copy)]
+    enum Fault {
+        Precondition,
+        Fail,
+    }
+
+    impl Fault {
+        fn err(self, path: &str) -> object_store::Error {
+            match self {
+                Fault::Precondition => object_store::Error::Precondition {
+                    path: path.into(),
+                    source: std::io::Error::other("fault").into(),
+                },
+                Fault::Fail => object_store::Error::Generic {
+                    store: "script",
+                    source: std::io::Error::other("fault").into(),
+                },
+            }
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct Script {
+        empty_lists: usize,
+        no_validator_gets: usize,
+        put_faults: std::collections::VecDeque<(Option<String>, Fault)>,
+        always_put_fault: Option<Fault>,
+    }
+
+    /// An InMemory store with scripted list/get/put answers, to reach conflict and retry paths
+    /// deterministically.
+    #[derive(Debug, Clone)]
+    struct ScriptStore {
+        inner: object_store::memory::InMemory,
+        script: Arc<parking_lot::Mutex<Script>>,
+    }
+
+    impl ScriptStore {
+        fn new() -> Self {
+            Self {
+                inner: object_store::memory::InMemory::new(),
+                script: Arc::new(parking_lot::Mutex::new(Script::default())),
+            }
+        }
+
+        fn with_inner(inner: object_store::memory::InMemory) -> Self {
+            Self {
+                inner,
+                script: Arc::new(parking_lot::Mutex::new(Script::default())),
+            }
+        }
+
+        fn put_fault(&self, path: &str, fault: Fault) {
+            self.script
+                .lock()
+                .put_faults
+                .push_back((Some(path.into()), fault));
+        }
+    }
+
+    impl std::fmt::Display for ScriptStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "script-store")
+        }
+    }
+
+    #[async_trait]
+    impl object_store::ObjectStore for ScriptStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            let fault = {
+                let mut s = self.script.lock();
+                if let Some(f) = s.always_put_fault {
+                    Some(f)
+                } else if s.put_faults.front().is_some_and(|(sub, _)| {
+                    sub.as_ref()
+                        .is_none_or(|sub| location.as_ref().contains(sub))
+                }) {
+                    s.put_faults.pop_front().map(|(_, f)| f)
+                } else {
+                    None
+                }
+            };
+            if let Some(f) = fault {
+                return Err(f.err(location.as_ref()));
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            let strip = {
+                let mut s = self.script.lock();
+                if s.no_validator_gets > 0 {
+                    s.no_validator_gets -= 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            let mut got = self.inner.get_opts(location, options).await?;
+            if strip {
+                got.meta.e_tag = None;
+                got.meta.version = None;
+            }
+            Ok(got)
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &Path,
+            ranges: &[std::ops::Range<u64>],
+        ) -> object_store::Result<Vec<Bytes>> {
+            self.inner.get_ranges(location, ranges).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            let empty = {
+                let mut s = self.script.lock();
+                if s.empty_lists > 0 {
+                    s.empty_lists -= 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if empty {
+                stream::empty().boxed()
+            } else {
+                self.inner.list(prefix)
+            }
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list_with_offset(prefix, offset)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: RenameOptions,
+        ) -> object_store::Result<()> {
+            self.inner.rename_opts(from, to, options).await
+        }
+    }
+
+    fn script_exporter(
+        url: &str,
+        extra: serde_json::Value,
+    ) -> Result<(Exporter, ScriptStore, ExportConfig)> {
+        let cfg = config(url, extra);
+        let mut x = Exporter::open(&cfg)?;
+        let store = ScriptStore::new();
+        x.store = Arc::new(store.clone());
+        Ok((x, store, cfg))
+    }
 
     fn config(url: &str, extra: serde_json::Value) -> ExportConfig {
         let mut v = serde_json::json!({
@@ -2089,6 +2300,51 @@ mod model_iceberg {
         assert_eq!(raw[0].partition[1], None);
         assert_eq!(raw[0].rows, 3);
         assert!(read_manifest_entries(&bytes[..bytes.len() / 2], &parts).is_err());
+        // A valid hour partition value parses, and a manifest partition value of another type is refused.
+        let hourly = part_from_values(
+            &cfg,
+            &[
+                Some("t".into()),
+                Some("k".into()),
+                Some("2020-01-01".into()),
+                Some("07".into()),
+            ],
+        )?;
+        assert_eq!(hourly.hr, Some(7));
+        fn field_mut<'a>(v: &'a mut Avro, name: &str) -> Option<&'a mut Avro> {
+            match v {
+                Avro::Record(fields) => fields.iter_mut().find(|(k, _)| k == name).map(|(_, v)| v),
+                _ => None,
+            }
+        }
+        fn topic_int(schema: &mut AvroSchema) -> Result<(), apache_avro::Error> {
+            if let AvroSchema::Record(r) = schema {
+                for f in &mut r.fields {
+                    if let AvroSchema::Record(record) = &mut f.schema {
+                        for sub in &mut record.fields {
+                            if sub.name == "partition"
+                                && let AvroSchema::Record(p) = &mut sub.schema
+                            {
+                                for pf in &mut p.fields {
+                                    if pf.name == "topic" {
+                                        pf.schema = AvroSchema::parse_str(r#"["null","int"]"#)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok::<(), apache_avro::Error>(())
+        }
+        let mut bad_entry = entry_value(1, None, None, None, &file, &layout);
+        let df = field_mut(&mut bad_entry, "data_file").unwrap();
+        let p = field_mut(df, "partition").unwrap();
+        *field_mut(p, "topic").unwrap() = opt(Some(Avro::Int(7)));
+        let mut bad_schema = avro_schema.clone();
+        topic_int(&mut bad_schema).unwrap();
+        let bad_bytes = write_manifest_bytes(&bad_schema, &schema, &parts, &[bad_entry])?;
+        assert!(read_manifest_entries(&bad_bytes, &parts).is_err());
         let list = write_manifest_list_bytes(
             9,
             Some(8),
@@ -2450,6 +2706,312 @@ mod model_iceberg {
         node.export_pass_at(crate::store::now_ms()).await?;
         assert!(scan_iceberg(&url).await?.is_empty());
         assert!(live_files_iceberg(&url).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn version_hints_and_create_conflicts_retry_or_fail_closed() -> Result<()> {
+        let u = "memory:///table";
+        let (x, store, _) = script_exporter(u, serde_json::json!({}))?;
+        let hint = x.prefix.clone().join("metadata").join("version-hint.text");
+        assert!(x.get_object(&hint, 64).await?.is_none());
+        x.iceberg_version_hint(&x.prefix, 0).await?;
+        x.iceberg_version_hint(&x.prefix, 1).await?;
+        assert_eq!(x.get_object(&hint, 64).await?.unwrap().1.as_ref(), b"1");
+        // A store returning metadata without validators falls back to Overwrite.
+        store.script.lock().no_validator_gets = 1;
+        x.iceberg_version_hint(&x.prefix, 2).await?;
+        assert_eq!(x.get_object(&hint, 64).await?.unwrap().1.as_ref(), b"2");
+        // A stale conditional update retries and eventually fails closed; another error returns.
+        store.script.lock().always_put_fault = Some(Fault::Precondition);
+        let e = x.iceberg_version_hint(&x.prefix, 3).await.unwrap_err();
+        assert!(format!("{e:#}").contains("did not settle"), "{e:#}");
+        store.script.lock().always_put_fault = Some(Fault::Fail);
+        let e = x.iceberg_version_hint(&x.prefix, 3).await.unwrap_err();
+        assert!(format!("{e:#}").contains("fault"), "{e:#}");
+        store.script.lock().always_put_fault = None;
+
+        // The create branch retries create conflicts and returns other errors.
+        let (y, ystore, _) = script_exporter(u, serde_json::json!({}))?;
+        ystore.script.lock().always_put_fault = Some(Fault::Precondition);
+        let e = y.iceberg_version_hint(&y.prefix, 0).await.unwrap_err();
+        assert!(format!("{e:#}").contains("did not settle"), "{e:#}");
+        ystore.script.lock().always_put_fault = Some(Fault::Fail);
+        let e = y.iceberg_version_hint(&y.prefix, 0).await.unwrap_err();
+        assert!(format!("{e:#}").contains("fault"), "{e:#}");
+
+        // A table create that loses the race reloads the winner; another error is returned.
+        let (base, base_store, cfg) = script_exporter(u, serde_json::json!({}))?;
+        let t0 = base.iceberg_ensure_table(&base.prefix, u, 1).await?;
+        assert_eq!(t0.version, 0);
+        let shared = ScriptStore::with_inner(base_store.inner.clone());
+        let mut z = Exporter::open(&cfg)?;
+        z.store = Arc::new(shared.clone());
+        shared.script.lock().empty_lists = 1;
+        let t = z.iceberg_ensure_table(&z.prefix, u, 2).await?;
+        assert_eq!(t.version, 0);
+        let (w, wstore, _) = script_exporter(u, serde_json::json!({}))?;
+        wstore.script.lock().always_put_fault = Some(Fault::Fail);
+        let e = w.iceberg_ensure_table(&w.prefix, u, 1).await.unwrap_err();
+        assert!(format!("{e:#}").contains("fault"), "{e:#}");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deleted_manifest_entries_are_ignored_and_scan_skips_them() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let url = format!("file://{}", dir.path().display());
+        let cfg = config(&url, serde_json::json!({}));
+        let x = Exporter::open(&cfg)?;
+        let (schema, parts, _) = schema_json(&cfg)?;
+        let avro_schema = manifest_schema(&parts)?;
+        let layout = cfg.layout();
+        let part = Part {
+            topic: "s".into(),
+            key: None,
+            dt: "2020-01-01".into(),
+            hr: None,
+        };
+        let rel = "data/00000000000000000000000000000001-1-2-1.parquet";
+        let row = Row {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+            seq: 0,
+            event_time_us: 1,
+            accept_ms: 2,
+            key: vec![],
+            payload: vec![],
+            cols: vec![],
+            messages: vec![],
+        };
+        let data = write_rows(&[row], &cfg.columns, 1)?;
+        x.put_object(
+            &Exporter::<NoExt>::at(&x.prefix, rel)?,
+            data.clone().into(),
+            PutMode::Create,
+        )
+        .await?;
+        let file = IceFile {
+            rel: rel.into(),
+            uri: format!("{url}/{rel}"),
+            part: part.clone(),
+            size: data.len() as u64,
+            rows: 1,
+            max_accept_ms: 2,
+            max_epoch: 1,
+        };
+        let live = entry_value(1, Some(1), Some(1), Some(1), &file, &layout);
+        let dead = entry_value(2, Some(1), Some(1), Some(1), &file, &layout);
+        let mbytes = write_manifest_bytes(&avro_schema, &schema, &parts, &[live, dead])?;
+        let mrel = "metadata/manifest.avro";
+        x.put_object(
+            &Exporter::<NoExt>::at(&x.prefix, mrel)?,
+            Bytes::from(mbytes.clone()),
+            PutMode::Create,
+        )
+        .await?;
+        let record = ManifestFileAvro {
+            manifest_path: format!("{url}/{mrel}"),
+            manifest_length: mbytes.len() as i64,
+            partition_spec_id: 0,
+            content: 0,
+            sequence_number: 1,
+            min_sequence_number: 1,
+            added_snapshot_id: 1,
+            added_files_count: 1,
+            existing_files_count: 0,
+            deleted_files_count: 1,
+            added_rows_count: 1,
+            existing_rows_count: 0,
+            deleted_rows_count: 0,
+            partitions: Some(partition_summary(&[&file], &layout)),
+            key_metadata: None,
+        };
+        let list = write_manifest_list_bytes(1, None, 1, &[record])?;
+        let lrel = "metadata/list.avro";
+        x.put_object(
+            &Exporter::<NoExt>::at(&x.prefix, lrel)?,
+            Bytes::from(list),
+            PutMode::Create,
+        )
+        .await?;
+        let mut meta = new_metadata(&cfg, &url, 1)?;
+        meta.last_sequence_number = 1;
+        meta.current_snapshot_id = Some(1);
+        meta.snapshots.push(SnapshotJson {
+            snapshot_id: 1,
+            parent_snapshot_id: None,
+            sequence_number: 1,
+            timestamp_ms: 1,
+            manifest_list: format!("{url}/{lrel}"),
+            summary: SummaryJson {
+                operation: "append".into(),
+                extra: BTreeMap::new(),
+            },
+            schema_id: Some(0),
+        });
+        for (v, m) in [(0u64, new_metadata(&cfg, &url, 1)?), (1, meta)] {
+            let rel = format!("metadata/v{v}.metadata.json");
+            x.put_object(
+                &Exporter::<NoExt>::at(&x.prefix, &rel)?,
+                serde_json::to_vec(&m)?.into(),
+                PutMode::Create,
+            )
+            .await?;
+        }
+        let loaded = x
+            .iceberg_load(&x.prefix, &url, &cfg)
+            .await?
+            .expect("table loads");
+        assert_eq!(
+            loaded.files.keys().map(String::as_str).collect::<Vec<_>>(),
+            [rel]
+        );
+        let rows = scan_iceberg(&url).await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0.topic, "s");
+        assert_eq!(live_files_iceberg(&url).await?, [rel.to_string()]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn commit_merge_and_rebuild_cover_noop_faults_and_skips() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let url = "memory:///table";
+        let (ex, store, cfg) = script_exporter(
+            url,
+            serde_json::json!({"dedup_window_ms": 10, "compact_files": 2}),
+        )?;
+        let mut nc = NodeConfig::single(0, "a", data.path().into(), "tok".into());
+        nc.export = Some(cfg.clone());
+        nc.streams.insert(
+            "s".into(),
+            StreamConfig {
+                export: true,
+                ..Default::default()
+            },
+        );
+        let node = LocalNode::open(nc).await?;
+        let t0 = ex.iceberg_ensure_table(&ex.prefix, url, 1).await?;
+        let mut st = State::<NoExt> {
+            prefix: ex.prefix.clone(),
+            url: url.to_string(),
+            ice: Some(t0.clone()),
+            ..Default::default()
+        };
+        // A no-op commit returns false (no new metadata version).
+        assert!(
+            !ex.iceberg_commit_files(&mut st, vec![], vec![], &[], 1)
+                .await?
+        );
+        // Rows past remote retention are all dropped in commit, which then no-ops.
+        let part = Part {
+            topic: "s".into(),
+            key: None,
+            dt: "2020-01-01".into(),
+            hr: None,
+        };
+        let row = Row {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+            seq: 0,
+            event_time_us: 1,
+            accept_ms: 100,
+            key: vec![],
+            payload: vec![],
+            cols: vec![],
+            messages: vec![],
+        };
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        assert!(
+            node.append(1, Batch::encode(&log, 0, &[(1, b"e")])?)
+                .await
+                .is_success()
+        );
+        let floor = node.delete_stream("s").await?;
+        assert!(floor > 0);
+        let mut dead = row.clone();
+        dead.epoch = 0;
+        st.rows.insert(part.clone(), vec![dead]);
+        ex.commit_iceberg(&node, &mut st, vec![], 1000).await?;
+        // A picked file that is not in the table is skipped.
+        ex.merge_iceberg(&node, &mut st, vec!["data/gone.parquet".into()], 1000)
+            .await?;
+        // Build a real live data file in the scripted store.
+        let rel = "data/00000000000000000000000000000001-1-100-1.parquet";
+        let data = write_rows(&[row], &cfg.columns, 1)?;
+        ex.put_object(
+            &Exporter::<NoExt>::at(&ex.prefix, rel)?,
+            Bytes::from(data.clone()),
+            PutMode::Create,
+        )
+        .await?;
+        let file = IceFile {
+            rel: rel.into(),
+            uri: format!("{url}/{rel}"),
+            part: part.clone(),
+            size: data.len() as u64,
+            rows: 1,
+            max_accept_ms: 100,
+            max_epoch: 1,
+        };
+        let mut files = BTreeMap::new();
+        files.insert(rel.to_string(), file.clone());
+        let tbl = IceTable {
+            location: url.to_string(),
+            version: 1,
+            last_seq: 1,
+            metadata: new_metadata(&cfg, url, 1)?,
+            manifests: vec![],
+            files,
+            watermarks: BTreeMap::new(),
+            removed: BTreeMap::new(),
+        };
+        // An overtaken merge reads its rows and then drops the merge.
+        st.ice = Some(tbl.clone());
+        ex.faults.lock().overtaken = 1;
+        ex.merge_iceberg(&node, &mut st, vec![rel.to_string()], 50)
+            .await?;
+        // Rebuilding the dedup window skips an old file outside it.
+        let mut old_files = tbl.files.clone();
+        let mut old = file.clone();
+        old.rel = "data/a-old.parquet".into();
+        old.uri = format!("{url}/data/a-old.parquet");
+        old.max_accept_ms = 0;
+        old_files.insert(old.rel.clone(), old);
+        let oldest = IceTable {
+            files: old_files,
+            ..tbl.clone()
+        };
+        let wst = State::<NoExt> {
+            prefix: ex.prefix.clone(),
+            url: url.to_string(),
+            ..Default::default()
+        };
+        let mut wst = wst;
+        ex.rebuild_iceberg(&node, &oldest, &mut wst).await?;
+        // A purge with no loaded table returns at once.
+        let mut empty = State::<NoExt>::default();
+        ex.purge_iceberg(&mut empty, 0).await?;
+        // A metadata commit error other than a race is returned.
+        let mut cst = State::<NoExt> {
+            prefix: ex.prefix.clone(),
+            url: url.to_string(),
+            ice: Some(t0),
+            ..Default::default()
+        };
+        store.put_fault(".metadata.json", Fault::Fail);
+        let e = ex
+            .iceberg_commit_files(&mut cst, vec![file], vec![], &[], 200)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("fault"), "{e:#}");
         Ok(())
     }
 }
