@@ -124,6 +124,7 @@ exact), the Kafka protocol, or cross-stream transactions. See
 | `crates/storage` | The segment log: group commit, indexes, recovery |
 | `crates/wire` | The wire protocol, framing and transport |
 | `crates/kafka` | An experimental Kafka listener, `leader0-kafka`, off unless you run it ([what it serves and refuses](docs/KAFKA-COMPATIBILITY.md)) |
+| `crates/models` | The protocol models and their checker: every protocol is modelled here before it is built |
 | `clients/` | The [Rust](clients/rust/README.md), [Go](clients/go/README.md), [C](clients/c/README.md), [C++](clients/cpp/README.md), [TypeScript](clients/typescript/README.md) and [Python](clients/python/README.md) SDKs |
 | `fuzz/` | Fuzz targets for the decoders |
 
