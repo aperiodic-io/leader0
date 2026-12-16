@@ -10,8 +10,7 @@ checked before anything is published.
 | Artifact | Registry | Name |
 |---|---|---|
 | Core node image | ghcr.io | `ghcr.io/aperiodic-io/leader0:<version>`, `:<major.minor>`, `:latest` (linux/amd64, linux/arm64) |
-| Community node image | ghcr.io | `ghcr.io/aperiodic-io/leader0-community:<version>`, `:<major.minor>`, `:latest` |
-| Binaries (`leader0-node`, `leader0-node-community`) | GitHub release | `leader0-<version>-{x86_64,aarch64}-unknown-linux-gnu.tar.gz` |
+| Binaries (`leader0-node`, `leader0-node-single`) | GitHub release | `leader0-<version>-{x86_64,aarch64}-unknown-linux-gnu.tar.gz` |
 | C client | GitHub release | `leader0-client-c-<version>.tar.gz` (headers, sources, CMake, pkg-config template, examples; library and pkg-config `leader0-client`) |
 | C++ client | GitHub release | `leader0-client-cpp-<version>.tar.gz` (`cpp/` and the C client it builds, `c/`; library and pkg-config `leader0-client++`) |
 | Checksums | GitHub release | `SHA256SUMS` of every tarball |
@@ -118,7 +117,7 @@ Then check that each artifact installs from its registry:
 
 - `cargo add leader0-client@X.Y.Z`, `go get github.com/aperiodic-io/leader0/clients/go@vX.Y.Z`,
   `npm install @aperiodic-io/leader0-client@X.Y.Z` (with `NPM_PUBLISH`) and `pip install leader0-client==X.Y.Z`;
-- `docker run --rm ghcr.io/aperiodic-io/leader0:X.Y.Z --version` and the same for the Community image;
+- `docker run --rm ghcr.io/aperiodic-io/leader0:X.Y.Z --version`;
 - the tarballs: `sha256sum -c SHA256SUMS`.
 
 Every step is in `scripts/release.sh` and can be run by hand, without publishing: `versions`,

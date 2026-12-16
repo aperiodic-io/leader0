@@ -47,7 +47,6 @@ env:
   # (the profile's line tables are 85% of a binary: a release ships its symbols without them)
   CARGO_PROFILE_RELEASE_STRIP: debuginfo
   CORE_IMAGE: ghcr.io/aperiodic-io/leader0
-  COMMUNITY_IMAGE: ghcr.io/aperiodic-io/leader0-community
   # what every job checks out: the tag cut-release.yml passed, else the event's own ref
   RELEASE_REF: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
 jobs:
@@ -161,12 +160,12 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends \
             gcc-aarch64-linux-gnu g++-aarch64-linux-gnu cmake pkg-config libssl-dev libzstd-dev
           rustup target add aarch64-unknown-linux-gnu
-      - run: cargo build --release --locked --target x86_64-unknown-linux-gnu --bin leader0-node --bin leader0-node-community
+      - run: cargo build --release --locked --target x86_64-unknown-linux-gnu --bin leader0-node --bin leader0-node-single
       - env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
-        run: cargo build --release --locked --target aarch64-unknown-linux-gnu --bin leader0-node --bin leader0-node-community
+        run: cargo build --release --locked --target aarch64-unknown-linux-gnu --bin leader0-node --bin leader0-node-single
       - run: |
           for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do scripts/release.sh binaries "$V" "$t" dist; done
           scripts/release.sh c-tarballs "$V" dist
@@ -177,21 +176,16 @@ jobs:
       - run: |
           mkdir -p image/bin/amd64 image/bin/arm64
           cp Dockerfile LICENSE NOTICE image/
-          for b in leader0-node leader0-node-community; do
-            cp "target/x86_64-unknown-linux-gnu/release/$b" image/bin/amd64/
-            cp "target/aarch64-unknown-linux-gnu/release/$b" image/bin/arm64/
-          done
+          cp target/x86_64-unknown-linux-gnu/release/leader0-node image/bin/amd64/
+          cp target/aarch64-unknown-linux-gnu/release/leader0-node image/bin/arm64/
           docker run --privileged --rm tonistiigi/binfmt --install arm64
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - run: |
-          for target in core community; do
-            bin=leader0-node; [ $target = community ] && bin=leader0-node-community
-            for arch in amd64 arm64; do
-              docker buildx build -q --platform "linux/$arch" --target "$target" --load -t "check/$target:$arch" image
-              said=$(docker run --rm --platform "linux/$arch" "check/$target:$arch" --version)
-              [ "$said" = "$bin $V" ] || { echo "::error::$target ($arch) --version said '$said', not '$bin $V'"; exit 1; }
-              echo "image $target ($arch): $said"
-            done
+          for arch in amd64 arm64; do
+            docker buildx build -q --platform "linux/$arch" --target core --load -t "check/core:$arch" image
+            said=$(docker run --rm --platform "linux/$arch" "check/core:$arch" --version)
+            [ "$said" = "leader0-node $V" ] || { echo "::error::core ($arch) --version said '$said', not 'leader0-node $V'"; exit 1; }
+            echo "image core ($arch): $said"
           done
       - run: |
           { echo "## v$V: what the release holds"; echo '```'; cat dist/SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
@@ -297,35 +291,32 @@ jobs:
           (cd dist && sha256sum -c --ignore-missing SHA256SUMS)
           mkdir -p image/bin/amd64 image/bin/arm64
           cp Dockerfile LICENSE NOTICE image/
-          tar -xzf "dist/leader0-$V-x86_64-unknown-linux-gnu.tar.gz" -C image/bin/amd64 --strip-components=1 --wildcards '*/leader0-node*'
-          tar -xzf "dist/leader0-$V-aarch64-unknown-linux-gnu.tar.gz" -C image/bin/arm64 --strip-components=1 --wildcards '*/leader0-node*'
+          tar -xzf "dist/leader0-$V-x86_64-unknown-linux-gnu.tar.gz" -C image/bin/amd64 --strip-components=1 --wildcards '*/leader0-node'
+          tar -xzf "dist/leader0-$V-aarch64-unknown-linux-gnu.tar.gz" -C image/bin/arm64 --strip-components=1 --wildcards '*/leader0-node'
           docker run --privileged --rm tonistiigi/binfmt --install arm64
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
       - run: |
-          for target in core community; do
-            image=$CORE_IMAGE bin=leader0-node
-            [ $target = community ] && image=$COMMUNITY_IMAGE bin=leader0-node-community
-            # (a run again: an image already pushed at the version is kept, not replaced by a
-            # rebuild, and its minor and latest tags pointed at it; only a definite "not found"
-            # builds, any other error stops, so an outage never replaces a published digest)
-            if out=$(docker buildx imagetools inspect "$image:$V" 2>&1); then
-              echo "$image:$V is published already: kept"
-              docker buildx imagetools create -t "$image:$MINOR" -t "$image:latest" "$image:$V"
-            elif ! grep -qiE 'not found|manifest unknown' <<< "$out"; then
-              echo "::error::cannot tell whether $image:$V is published: $out"
-              exit 1
-            else
-              docker buildx build --platform linux/amd64,linux/arm64 --target "$target" --push \
-                --label "org.opencontainers.image.version=$V" --label "org.opencontainers.image.revision=${{ needs.check.outputs.sha }}" \
-                -t "$image:$V" -t "$image:$MINOR" -t "$image:latest" image
-            fi
-            for arch in amd64 arm64; do
-              said=$(docker run --rm --pull always --platform "linux/$arch" "$image:$V" --version)
-              [ "$said" = "$bin $V" ] || { echo "::error::$image:$V ($arch) said '$said'"; exit 1; }
-              echo "$image:$V ($arch): $said"
-            done
+          image=$CORE_IMAGE
+          # (a run again: an image already pushed at the version is kept, not replaced by a
+          # rebuild, and its minor and latest tags pointed at it; only a definite "not found"
+          # builds, any other error stops, so an outage never replaces a published digest)
+          if out=$(docker buildx imagetools inspect "$image:$V" 2>&1); then
+            echo "$image:$V is published already: kept"
+            docker buildx imagetools create -t "$image:$MINOR" -t "$image:latest" "$image:$V"
+          elif ! grep -qiE 'not found|manifest unknown' <<< "$out"; then
+            echo "::error::cannot tell whether $image:$V is published: $out"
+            exit 1
+          else
+            docker buildx build --platform linux/amd64,linux/arm64 --target core --push \
+              --label "org.opencontainers.image.version=$V" --label "org.opencontainers.image.revision=${{ needs.check.outputs.sha }}" \
+              -t "$image:$V" -t "$image:$MINOR" -t "$image:latest" image
+          fi
+          for arch in amd64 arm64; do
+            said=$(docker run --rm --pull always --platform "linux/$arch" "$image:$V" --version)
+            [ "$said" = "leader0-node $V" ] || { echo "::error::$image:$V ($arch) said '$said'"; exit 1; }
+            echo "$image:$V ($arch): $said"
           done
 
   crates-publish:

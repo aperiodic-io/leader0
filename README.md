@@ -210,7 +210,7 @@ one version. See [CHANGELOG.md](CHANGELOG.md) for release notes.
 | Component | Install or download |
 | --- | --- |
 | Clustered node (Core), Docker | `docker run ghcr.io/aperiodic-io/leader0:0.9.0 --help` |
-| Single node (Community), Docker | `docker run ghcr.io/aperiodic-io/leader0-community:0.9.0 --help` |
+| One node, Docker | The quickstart above with `init --nodes 1`, and only `leader0-node-0` started |
 | Linux binaries, x86_64 and aarch64 | `leader0-0.9.0-<arch>-unknown-linux-gnu.tar.gz` and `SHA256SUMS` on the GitHub release |
 | Rust | `cargo add leader0-client@0.9` |
 | Go 1.25+ | `go get github.com/aperiodic-io/leader0/clients/go@v0.9.0` |
@@ -218,7 +218,7 @@ one version. See [CHANGELOG.md](CHANGELOG.md) for release notes.
 | TypeScript, Node.js and Bun | Build from [`clients/typescript`](clients/typescript/README.md); npm publication is planned for a later release |
 | C and C++ | `leader0-client-c-0.9.0.tar.gz` and `leader0-client-cpp-0.9.0.tar.gz` on the GitHub release; CMake and pkg-config supported |
 
-Both container images support `linux/amd64` and `linux/arm64`. Upgrade nodes before clients:
+The container image supports `linux/amd64` and `linux/arm64`. Upgrade nodes before clients:
 a newer client may use requests an older node does not understand.
 
 ## How it works

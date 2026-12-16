@@ -7,7 +7,7 @@
 async fn main() {
     let suite = leader0_cluster::acceptance::Suite {
         core_node: env!("CARGO_BIN_EXE_leader0-node").into(),
-        community_node: "leader0-node-community",
+        community_node: "leader0-node-single",
         class: |_, _, _, _| {},
     };
     leader0_cluster::acceptance::run(suite, "tests/acceptance/features").await;
