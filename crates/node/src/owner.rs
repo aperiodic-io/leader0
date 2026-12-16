@@ -1719,6 +1719,19 @@ mod props_batches {
         assert_eq!(code(anyhow::anyhow!("lost")), (OwnerCode::Unknown, 0));
     }
 
+    /// Why: a claim a majority refused says its weightiest refusal: a delete, then a newer
+    /// owner (it is fenced whatever else is so), then a writer's stream, over a malformed copy
+    /// (a writer's stream is refused for good; a malformed answer says nothing of the stream).
+    #[test]
+    fn a_refused_claim_says_its_weightiest_refusal() {
+        let worst = |why: Vec<Refused>| *refused(why, 0, 2).downcast_ref::<Refused>().unwrap();
+        let (w, m) = (Refused::Written, Refused::Malformed);
+        assert_eq!(worst(vec![w, m]), w);
+        assert_eq!(worst(vec![m, w]), w);
+        assert_eq!(worst(vec![w, Refused::Fenced(3)]), Refused::Fenced(3));
+        assert_eq!(worst(vec![Refused::Deleted(2), w]), Refused::Deleted(2));
+    }
+
     /// Why: a coordinator's `Own` with its batch in binary is a node's request: from a client
     /// it is refused (it would write past the owner), and only a `Control::Own` is one.
     #[tokio::test]
