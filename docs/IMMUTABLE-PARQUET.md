@@ -3,6 +3,7 @@
 Status — experiment under the existing `export` build feature. The configured node still
 runs Delta. No change to the default, network protocol or existing tables is proposed in
 this patch. The file-count measurements rule out raw segments as the proposed default.
+For a direct comparison of the existing table code with Delta Kernel and delta-rs, see the [Delta library benchmark](../bench/delta/README.md).
 The [shared Delta experiment](#shared-delta-experiment) below tests whether electing
 one writer per table simplifies the current shared commit path.
 
