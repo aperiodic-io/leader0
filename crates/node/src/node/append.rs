@@ -74,10 +74,13 @@ impl<A: Addon> LocalNode<A> {
         }
     }
 
-    /// Waits for `begin_local`'s write, or stores the batch the ordinary way.
+    /// Waits for `begin_local`'s write, or stores the batch the ordinary way. The caller holds
+    /// the plain-write gate (`LocalNode::plain_write_gate`) through this await for a plain
+    /// writer's batch: `store_local_gated` here takes no second gate, so a promise cannot commit
+    /// between the two and a read guard is never taken twice under one task.
     pub async fn finish_local(&self, batch: &Batch, submitted: Option<Queued>) -> Result<Local> {
         let Some(Queued { rx, claimed }) = submitted else {
-            return self.store_local(batch, true).await;
+            return self.store_local_gated(batch, true).await;
         };
         match Wal::durable(rx).await {
             Ok(lsn) => {
@@ -151,6 +154,25 @@ impl<A: Addon> LocalNode<A> {
     /// `fenced`: a client's batch or a peer's replication of one, not repair's (`Store::
     /// reserve_fenced`).
     pub async fn store_local(&self, batch: &Batch, fenced: bool) -> Result<Local> {
+        let _gate = match batch.id.log.writer != OWNER {
+            true => match self.plain_write_gate(&batch.id.log.stream).await {
+                Some(g) => Some(g),
+                None => {
+                    return Ok(Local::Closed(format!(
+                        "stream {:?} has an owner's promise: a plain writer's batch is refused",
+                        batch.id.log.stream
+                    )));
+                }
+            },
+            false => None,
+        };
+        self.store_local_gated(batch, fenced).await
+    }
+
+    /// `store_local` for a caller that already holds the plain-write gate for a plain writer's
+    /// stream (the append paths, where admission and delivery must be one covered interval):
+    /// takes no gate of its own, so the same task never awaits a second read guard.
+    pub async fn store_local_gated(&self, batch: &Batch, fenced: bool) -> Result<Local> {
         let stored = self.store_unexpired(batch, fenced).await?;
         Ok(stored.unwrap_or_else(Local::Expired))
     }
@@ -254,6 +276,9 @@ impl<A: Addon> LocalNode<A> {
         };
         let _permit = self.inflight.acquire().await; // (never closed)
         let Ok(batch) = Batch::parse(bytes) else {
+            return (reject, false);
+        };
+        let Some(_gate) = self.plain_write_gate(&batch.id.log.stream).await else {
             return (reject, false);
         };
         if copies != 1

@@ -26,8 +26,17 @@ impl<A: Addon> LocalNode<A> {
         let floor = self.store.floor(&stream);
         let answer = match c {
             Control::Promise { epoch, .. } => {
+                // (serialize a promise against plain writer batches admitted before it on
+                // this stream: `plain_fence_gate`; an admitted write finishes before the
+                // promise commits, and a plain write after it sees this fence)
+                let gate = self.plain_fence_gate(&stream).await;
                 let (owned, s) = (self.owned.clone(), stream.clone());
-                blocking(move || owned.promise(&s, epoch, floor)).await??
+                let r = blocking(move || owned.promise(&s, epoch, floor)).await??;
+                if let Ok(copy) = &r {
+                    self.note_owned_fence(&stream, copy.fence);
+                }
+                drop(gate);
+                r
             }
             Control::Own {
                 epoch,
@@ -38,6 +47,9 @@ impl<A: Addon> LocalNode<A> {
                 ckpt,
                 ..
             } => {
+                // (only an `Own` that can raise the fence takes the write gate: once the
+                // stream has a live fence, plain writes are refused before the gate)
+                let gate = self.plain_fence_gate(&stream).await;
                 let write_mark = batch.is_none();
                 // (a gone point only with no batch: a catch-up's word, `Owner::sync`; taken
                 // with the log in one write, `Copy::go`, before anything says it)
@@ -70,6 +82,10 @@ impl<A: Addon> LocalNode<A> {
                     Some(r) => r,
                     None => blocking(move || accept(true)).await??.expect("waited"),
                 };
+                if let Ok(copy) = &accepted {
+                    self.note_owned_fence(&stream, copy.fence);
+                }
+                drop(gate);
                 let gone = told_gone;
                 match accepted {
                     Ok(copy) => {

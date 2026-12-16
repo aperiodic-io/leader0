@@ -1887,3 +1887,280 @@ fn every_control_command_and_frame_kind_names_the_edition_it_needs() {
     let said = edition_serves(Kind::Replicate, Some(&t), false).unwrap_err();
     assert!(said.to_string().starts_with("a peer's replicate"), "{said}");
 }
+
+#[tokio::test]
+async fn a_plain_write_is_refused_once_an_owner_has_promised_the_stream() {
+    // Why (OwnedWriter, rule `owner_refuses_write`): a node that has promised ownership
+    // refuses an incompatible plain writer's batch; before, a writer could still store one on
+    // an owned stream and a majority of such copies could acknowledge beside the owner.
+    let d = tempfile::tempdir().unwrap();
+    let node = LocalNode::start(community(d.path())).await.unwrap();
+    let plain = |stream: &str| {
+        let log = LogId {
+            stream: stream.into(),
+            writer: "w".into(),
+            epoch: 0,
+        };
+        Batch::encode(&log, 0, &[(0, &b"plain"[..])]).unwrap()
+    };
+    assert_eq!(
+        node.append(1, plain("plain")).await.status,
+        AckStatus::Ok,
+        "a plain stream takes a plain writer"
+    );
+    assert_eq!(node.owned_fence("owned").unwrap(), 0);
+    let promise = Control::Promise {
+        stream: "owned".into(),
+        epoch: 1,
+    };
+    assert_eq!(ask_copy(&node, promise).await.1, None);
+    assert_eq!(
+        node.append(1, plain("owned")).await.status,
+        AckStatus::Rejected,
+        "a promised owner's stream took the plain writer's batch"
+    );
+    assert!(
+        node.store
+            .ends("owned")
+            .unwrap()
+            .0
+            .keys()
+            .all(|l| l.writer == "w")
+            && node
+                .store
+                .ends("owned")
+                .unwrap()
+                .0
+                .values()
+                .all(|(_, end)| *end == 0),
+        "the refused plain batch was stored"
+    );
+    // (a peer's replication or repair of a plain batch is refused the same way)
+    let batch = Batch::parse(plain("owned")).unwrap();
+    assert!(matches!(
+        node.store_local(&batch, true).await.unwrap(),
+        Local::Closed(_)
+    ));
+    // (the ordinary append path's `finish_local` fallback stores a conflicting batch through
+    // `store_unexpired` too)
+    let conflict = Batch::encode(
+        &LogId {
+            stream: "plain".into(),
+            writer: "w".into(),
+            epoch: 0,
+        },
+        0,
+        &[(0, &b"other"[..])],
+    )
+    .unwrap();
+    assert_eq!(node.append(1, conflict).await.status, AckStatus::Conflict);
+}
+
+#[tokio::test]
+async fn a_promised_owner_refuses_a_plain_write_after_a_restart() {
+    // Why: the node's in-RAM owned fences (`Copies::fences`) are loaded at the open so a
+    // restarted node still refuses a plain writer's batch on a stream it promised an owner.
+    let d = tempfile::tempdir().unwrap();
+    let plain = |stream: &str| {
+        let log = LogId {
+            stream: stream.into(),
+            writer: "w".into(),
+            epoch: 0,
+        };
+        Batch::encode(&log, 0, &[(0, &b"plain"[..])]).unwrap()
+    };
+    let node = LocalNode::start(community(d.path())).await.unwrap();
+    let promise = Control::Promise {
+        stream: "owned".into(),
+        epoch: 1,
+    };
+    assert_eq!(ask_copy(&node, promise).await.1, None);
+    node.shutdown().await;
+    drop(node);
+    let node = LocalNode::start(community(d.path())).await.unwrap();
+    assert_eq!(
+        node.append(1, plain("owned")).await.status,
+        AckStatus::Rejected
+    );
+    assert_eq!(node.append(1, plain("plain")).await.status, AckStatus::Ok);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_admitted_before_a_promise_finishes_before_the_promise_commits() {
+    // Why (OwnedWriter, rule `commit_check`): a promise must not commit while a plain writer's
+    // batch admitted before it is still being delivered; otherwise the batch lands after the
+    // promise and owner and writer coexist in a generation. The write and promise serialize
+    // through their durable effects on the node.
+    let d = tempfile::tempdir().unwrap();
+    let hold = Arc::new(std::sync::Mutex::new(()));
+    let mut c = community(d.path());
+    c.storage_failpoints.hold_data_sync = Some(hold.clone());
+    let node = LocalNode::start(c).await.unwrap();
+    let log = LogId {
+        stream: "owned".into(),
+        writer: "w".into(),
+        epoch: 0,
+    };
+    let b = Batch::encode(&log, 0, &[(0, &b"plain"[..])]).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let held = {
+        let hold = hold.clone();
+        std::thread::spawn(move || {
+            let _g = hold.lock().unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(400));
+        })
+    };
+    rx.recv().unwrap();
+    let write = {
+        let node = node.clone();
+        tokio::spawn(async move { node.append(1, b).await })
+    };
+    // (the batch is admitted and waiting on the log's held sync)
+    let end = crate::clock::now() + Duration::from_secs(5);
+    while node
+        .store
+        .ends("owned")
+        .unwrap()
+        .0
+        .values()
+        .all(|(_, end)| *end == 0)
+    {
+        assert!(crate::clock::now() < end, "the batch was never admitted");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let promised = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let promise = {
+        let (node, promised) = (node.clone(), promised.clone());
+        tokio::spawn(async move {
+            let r = node
+                .owned_control(Control::Promise {
+                    stream: "owned".into(),
+                    epoch: 1,
+                })
+                .await;
+            promised.store(true, Ordering::Release);
+            r
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !promised.load(Ordering::Acquire),
+        "the promise committed while the admitted batch was still being delivered"
+    );
+    held.join().unwrap();
+    assert_eq!(write.await.unwrap().status, AckStatus::Ok);
+    promise.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_write_paths_take_the_gate_once_while_a_promise_waits() {
+    // Why (review of `plain_gate`): a task already holding a stream's plain-write read guard
+    // must not ask for the same read guard again while a promise is queued; tokio's fair
+    // RwLock would wait the promise for the held reader and the held task for the promise.
+    // `finish_local`'s fallback and `store_local_gated` take no second gate; `append_here` and
+    // `store_local` take it once.
+    let d = tempfile::tempdir().unwrap();
+    let node = LocalNode::start(community(d.path())).await.unwrap();
+    let plain = |stream: &str, seq: u64| {
+        let log = LogId {
+            stream: stream.into(),
+            writer: "w".into(),
+            epoch: 0,
+        };
+        Batch::encode(&log, seq, &[(seq, &b"plain"[..])]).unwrap()
+    };
+    let stream = "gated";
+    let gate = node.plain_write_gate(stream).await.unwrap();
+    let promise = {
+        let node = node.clone();
+        tokio::spawn(async move {
+            node.owned_control(Control::Promise {
+                stream: "gated".into(),
+                epoch: 1,
+            })
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    // The fallback runs under the guard this task already holds, with a promise queued.
+    let fallback = Batch::parse(plain(stream, 0)).unwrap();
+    let stored = tokio::time::timeout(Duration::from_secs(2), node.finish_local(&fallback, None))
+        .await
+        .expect("finish_local's fallback waited on its own read guard")
+        .unwrap();
+    assert!(matches!(stored, Local::Stored));
+    // The paths that take the gate wait behind the promise and then see its fence; neither
+    // deadlocks on a second read guard.
+    let appended = {
+        let (node, bytes) = (node.clone(), plain(stream, 1));
+        tokio::spawn(async move { node.append(1, bytes).await })
+    };
+    let replicated = {
+        let (node, bytes) = (node.clone(), Batch::parse(plain(stream, 2)).unwrap());
+        tokio::spawn(async move { node.store_local(&bytes, true).await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop(gate);
+    let promise = tokio::time::timeout(Duration::from_secs(2), promise)
+        .await
+        .expect("the queued promise did not finish")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(promise, ControlResp::Copy { .. }));
+    let ack = tokio::time::timeout(Duration::from_secs(2), appended)
+        .await
+        .expect("append_here did not finish")
+        .unwrap();
+    assert_eq!(ack.status, AckStatus::Rejected);
+    let stored = tokio::time::timeout(Duration::from_secs(2), replicated)
+        .await
+        .expect("store_local did not finish")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(stored, Local::Closed(_)));
+}
+
+#[tokio::test]
+async fn a_promise_on_one_stream_does_not_hold_plain_writes_on_another() {
+    // Why: the gate is per stream (striped), not one lock for the node: a promise queued on
+    // one stream must not hold a plain writer behind it on a stream of another stripe.
+    let d = tempfile::tempdir().unwrap();
+    let node = LocalNode::start(community(d.path())).await.unwrap();
+    let stream = "gated-a";
+    let stripe = |s: &str| xxhash_rust::xxh3::xxh3_64(s.as_bytes()) % 64;
+    let other = (0..)
+        .map(|i| format!("plain-{i}"))
+        .find(|s| stripe(s) != stripe(stream))
+        .unwrap();
+    let gate = node.plain_write_gate(stream).await.unwrap();
+    let promise = {
+        let node = node.clone();
+        let stream = stream.to_string();
+        tokio::spawn(async move {
+            node.owned_control(Control::Promise { stream, epoch: 1 })
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let b = Batch::encode(
+        &LogId {
+            stream: other.clone(),
+            writer: "w".into(),
+            epoch: 0,
+        },
+        0,
+        &[(0, &b"plain"[..])],
+    )
+    .unwrap();
+    let ack = tokio::time::timeout(Duration::from_secs(2), node.append(1, b))
+        .await
+        .expect("a plain write on another stream waited for the promise's stream");
+    assert_eq!(ack.status, AckStatus::Ok);
+    drop(gate);
+    tokio::time::timeout(Duration::from_secs(2), promise)
+        .await
+        .expect("the promise did not finish")
+        .unwrap()
+        .unwrap();
+}

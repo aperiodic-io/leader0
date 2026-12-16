@@ -1761,20 +1761,24 @@ impl<T: Tenancy> NodeOf<T> {
         else {
             unreachable!("an owner's request")
         };
+        let stream = stream.clone();
         let look = matches!((&c, ident), (Control::Owned { .. }, Ident::Peer(..)));
         anyhow::ensure!(
-            look || self.holds(stream),
+            look || self.holds(&stream),
             "this node is not one of {stream:?}'s"
         );
-        let new = matches!(c, Control::Promise { .. }) && self.gained(stream);
+        let new = matches!(c, Control::Promise { .. }) && self.gained(&stream);
         anyhow::ensure!(
             !new,
             "this node is new to {stream:?} and has not settled under the list"
         );
-        let lists = self.owner_lists(stream);
         let mut answer = self.local.owned_control(c).await?;
         if let ControlResp::Copy { lists: l, .. } = &mut answer {
-            *l = lists;
+            // (named after the durable step: if the node adopted a newer list while an old
+            // owner's request was being stored, the reply names it, so that owner's
+            // acknowledgement needs its majority too; if the reply still names the old list,
+            // the batch was durable before adoption and the next follow sees it)
+            *l = self.owner_lists(&stream);
         }
         Ok(answer)
     }
@@ -2353,9 +2357,6 @@ impl<T: Tenancy> NodeOf<T> {
         }
         self.hand_off_waits.store(waits, Ordering::Release);
         self.released.fetch_add(gave, Ordering::Relaxed);
-        for e in &errors {
-            tracing::warn!("{e}");
-        }
         // all handed off and every peer followed under this list: a restart need not look or
         // follow again. Written once, after a checkpoint: what the store gave up and where
         // it stands in its peers' logs is on disk before the file says so
@@ -2367,13 +2368,33 @@ impl<T: Tenancy> NodeOf<T> {
         // its list alone, and a reader going by a peer's older list must find what it
         // acknowledged, Placement rule `settle_waits`, MC_move_end_settle_early)
         if done && !self.handed_off.load(Ordering::Acquire) && self.peers_go_by(version).await {
-            let saved = async {
-                self.local.checkpoint().await?;
-                self.record_handed_off(version).await
-            };
-            if let Err(e) = saved.await {
-                errors.push(format!("the placement: {e:#}"));
+            // (follow every peer's log once more, now that every peer goes by this list or a
+            // newer one: a peer can have accepted a batch of an older list after the repair
+            // pass that set `followed` and before it adopted this list. `Node::owned_control`
+            // names the lists current after its durable step, so a batch stored across
+            // adoption replies with the new list (its owner needs the new majority too); one
+            // whose reply still names the old list was durable before adoption and this
+            // follow sees it. Clearing `since` on that stale follow would let an owner
+            // acknowledge a batch the new list's claim never sees:
+            // crates/models/src/owned_skew.rs `OwnedSkew`, `fresh_follow`.)
+            let m = self.members();
+            let (_, follow_errors, follow_waits) = self.follow_peers(&m).await;
+            let followed = follow_errors.is_empty();
+            if follow_waits != 0 {
+                let first = (0..32).find(|id| follow_waits & (1 << id) != 0);
+                *self.settle_waits.lock() = first;
             }
+            errors.extend(follow_errors);
+            if followed {
+                let saved = async {
+                    self.local.checkpoint().await?;
+                    self.record_handed_off(version).await
+                };
+                errors.extend(saved.await.err().map(|e| format!("the placement: {e:#}")));
+            }
+        }
+        for e in &errors {
+            tracing::warn!("{e}");
         }
         (gave, errors)
     }
@@ -2844,6 +2865,23 @@ impl<T: Tenancy> NodeOf<T> {
 }
 
 impl<T: Tenancy> NodeOf<T> {
+    /// Follows every peer's log to its end under the list `m` names: the peer loop of a repair
+    /// pass, also used by `hand_off` before it settles a list (`Node::record_handed_off`).
+    async fn follow_peers(&self, m: &Members) -> (u64, Vec<String>, u32) {
+        let (mut fetched, mut errors, mut waits) = (0, Vec::new(), 0u32);
+        for p in &m.peers {
+            self.resend_unconfirmed(p).await;
+            match self.repair_peer(p).await {
+                Ok(n) => fetched += n,
+                Err(e) => {
+                    waits |= mask(&[p.cfg.id]);
+                    errors.push(format!("peer {}: {e}", p.cfg.id));
+                }
+            }
+        }
+        (fetched, errors, waits)
+    }
+
     /// Anti-entropy: pull every batch a peer made durable since our cursor that
     /// we lack. Peers' inventories are their local WAL order, so after a
     /// restart (cursor 0) this is a full scan, otherwise an incremental tail.
@@ -2855,17 +2893,9 @@ impl<T: Tenancy> NodeOf<T> {
         let mut fetched = 0;
         let mut errors = Vec::new();
         let m = self.members();
-        let mut waits = 0u32;
-        for p in &m.peers {
-            self.resend_unconfirmed(p).await;
-            match self.repair_peer(p).await {
-                Ok(n) => fetched += n,
-                Err(e) => {
-                    waits |= mask(&[p.cfg.id]);
-                    errors.push(format!("peer {}: {e}", p.cfg.id));
-                }
-            }
-        }
+        let (more, follow_errors, mut waits) = self.follow_peers(&m).await;
+        fetched += more;
+        errors.extend(follow_errors);
         self.settle_contested().await;
         // (what it heard of its config's list, recorded once it agrees: `agreed`)
         self.config_agrees();

@@ -512,6 +512,11 @@ impl<A: Addon> LocalNode<A> {
         store.set_failpoint(cfg.storage_failpoints.fail_at); // tests: faults past the open
         let copy_credit = copy_credit_most(&cfg);
         let owned = Arc::new(crate::owned::Copies::open(store.db(), &cfg.data_dir)?);
+        let owned_fences: HashMap<u64, u64> = owned
+            .fences()?
+            .into_iter()
+            .map(|(s, fence)| (owned_fence_key(&s), fence))
+            .collect();
         // (every owned stream's mark as its record has it: a feed, of every stream too, knows
         // each from the start, whether its owner speaks again or not)
         let copies = owned.all()?;
@@ -621,6 +626,8 @@ impl<A: Addon> LocalNode<A> {
             contested: Default::default(),
             hidden: AtomicUsize::new(0),
             owners: Default::default(),
+            plain_gates: std::array::from_fn(|_| tokio::sync::RwLock::new(())),
+            owned_fences: parking_lot::RwLock::new(owned_fences),
         });
         for (s, c) in &gone {
             node.gone_below(s, c, c.gone);

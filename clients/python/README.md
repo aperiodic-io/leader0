@@ -132,7 +132,9 @@ module, and the rules (R1 to R17) and errors are named the same as in the other 
   stored nothing either (`NotSent`), and the owner can go on.
 - **Producers.** Up to 128 batches (8 MiB) are in flight, and their outcomes are told oldest
   first. When a batch is refused, every later batch in its epoch is refused with it (they lie
-  past its gap): open another producer.
+  past its gap): open another producer. A node that has promised the stream to an owner refuses
+  plain writers (a bare `rejected` ack, including after a claim that later failed) until the
+  stream is deleted.
 - **Threads.** A `Client` lives in one event loop. A `sync.Client` runs its own loop, so it
   belongs to one thread: give each thread its own client.
 - **TLS.** A `tls://host:port` node's certificate is checked against the system's CAs, or

@@ -7897,3 +7897,179 @@ mod props_reask {
         );
     }
 }
+
+#[cfg(test)]
+mod model_owned_gate {
+    use super::*;
+
+    /// Why (review of `plain_gate`): every cluster append path takes a stream's gate once and
+    /// stores under that guard (`store_local_gated`/`store_unexpired`); none asks for a second
+    /// read guard while a promise waits. A held plain append, a queued promise, and the
+    /// append, peer-replicate and repair paths all finish and see the fence.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plain_write_paths_take_the_gate_once_while_a_promise_waits() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = leader0_node::test_util::single(0, "a", d.path().join("n"), "tok".into());
+        c.segment_size = 1 << 20;
+        let node = Node::open(c).await.unwrap();
+        let bytes = |seq: u64| {
+            let log = LogId {
+                stream: "gated".into(),
+                writer: "w".into(),
+                epoch: 0,
+            };
+            Batch::encode(&log, seq, &[(seq, &b"plain"[..])]).unwrap()
+        };
+        let gate = node.local.plain_write_gate("gated").await.unwrap();
+        let promise = {
+            let node = node.clone();
+            tokio::spawn(async move {
+                node.local
+                    .owned_control(Control::Promise {
+                        stream: "gated".into(),
+                        epoch: 1,
+                    })
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let append = {
+            let (node, b) = (node.clone(), bytes(0));
+            tokio::spawn(async move { node.append(1, b).await })
+        };
+        let replicate = {
+            let (node, b) = (node.clone(), bytes(1));
+            tokio::spawn(async move { node.replicate(b, true, (0, 0), None).await })
+        };
+        let repair = {
+            let (node, b) = (node.clone(), Batch::parse(bytes(2)).unwrap());
+            tokio::spawn(async move { node.local.store_local(&b, false).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(gate);
+        let promise = tokio::time::timeout(Duration::from_secs(5), promise)
+            .await
+            .expect("the promise did not finish")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(promise, ControlResp::Copy { .. }));
+        let ack = tokio::time::timeout(Duration::from_secs(5), append)
+            .await
+            .expect("the append path did not finish")
+            .unwrap();
+        assert_eq!(ack.status, AckStatus::Rejected);
+        let ack = tokio::time::timeout(Duration::from_secs(5), replicate)
+            .await
+            .expect("the replicate path did not finish")
+            .unwrap();
+        assert_eq!(ack.status, AckStatus::Rejected);
+        let stored = tokio::time::timeout(Duration::from_secs(5), repair)
+            .await
+            .expect("the repair store path did not finish")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(stored, Local::Closed(_)));
+        node.local.shutdown().await;
+    }
+}
+
+/// A failed fresh follow before settlement (`Node::hand_off` after `peers_go_by`) is reported
+/// in the placement waits and the hand-off errors, not silently dropped.
+#[cfg(test)]
+mod model_settle_follow {
+    use super::*;
+    use crate::rpc::read_frame;
+    use bytes::BytesMut;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_fresh_follow_is_reported_and_waited_for() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let mut c = NodeConfig::single(0, "a", d.path().join("n0"), "tok".into());
+        c.peers = vec![PeerConfig {
+            id: 1,
+            domain: "b".into(),
+            addr: format!("tcp://{at}").parse().unwrap(),
+        }];
+        c.target_copies = 2;
+        let node = Node::open(c).await.unwrap();
+        let nodes = vec![
+            Member {
+                id: 0,
+                domain: "a".into(),
+                addr: "tcp://127.0.0.1:1".into(),
+            },
+            Member {
+                id: 1,
+                domain: "b".into(),
+                addr: format!("tcp://{at}"),
+            },
+        ];
+        let rules = Rules {
+            scheme: PLACEMENT_SCHEME,
+            target_copies: 2,
+            copies: Default::default(),
+        };
+        assert!(
+            node.adopt_list(1, nodes.clone(), rules.clone())
+                .await
+                .unwrap()
+        );
+        let said = ControlResp::Placement {
+            version: 1,
+            nodes,
+            rules,
+            settled: false,
+            waits: vec![],
+        };
+        let said = Bytes::from(serde_json::to_vec(&said).unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else {
+                    return;
+                };
+                let said = said.clone();
+                tokio::spawn(async move {
+                    let mut buf = BytesMut::new();
+                    while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
+                        let (kind, body) = match f.kind {
+                            Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec().into()),
+                            Kind::Control => {
+                                let control: Control = match serde_json::from_slice(&f.body) {
+                                    Ok(c) => c,
+                                    Err(_) => return,
+                                };
+                                match control {
+                                    Control::Placement => (Kind::ControlResp, said.clone()),
+                                    // the fresh follow's inventory fails: the peer goes away
+                                    _ => return,
+                                }
+                            }
+                            _ => (Kind::ControlResp, Bytes::new()),
+                        };
+                        let mut out = BytesMut::new();
+                        Frame::new(kind, f.req_id, body).encode_into(&mut out);
+                        if s.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        node.look.store(false, Ordering::Release);
+        node.followed.store(true, Ordering::Release);
+        let (gave, errors) = node.hand_off().await;
+        assert_eq!(gave, 0);
+        assert!(errors.iter().any(|e| e.contains("peer 1")), "{errors:?}");
+        assert_eq!(*node.settle_waits.lock(), Some(1));
+        assert_eq!(node.waits(), mask(&[1]));
+        let mut metrics = String::new();
+        <Node as crate::node::ext::Ext>::metrics(&node, &mut metrics);
+        assert!(
+            metrics.contains("leader0_settle_waits_for{node=\"1\"} 1"),
+            "{metrics}"
+        );
+    }
+}

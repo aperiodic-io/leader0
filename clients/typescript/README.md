@@ -89,7 +89,9 @@ const client = Client.connect(["tls://10.0.0.1:7000"], token, { ca: readFileSync
 
   A refusal after an attempt whose outcome was unknown is `OutcomeUnknownError`: that attempt
   may have stored the batch. A refused batch refuses every batch after it in its producer's
-  epoch (they lie past its gap, never read): open another producer.
+  epoch (they lie past its gap, never read): open another producer. A node that has promised the
+  stream to an owner refuses plain writers (a bare `rejected` ack, including after a claim that
+  later failed) until the stream is deleted.
 - **Deletes** go to one node at most, the first from the stream's that takes the dial (a delete
   applied again would delete a writer that started in between). Unanswered, the floor asked of
   another node says whether it took effect; else `OutcomeUnknownError`, and `deletedBelow`
