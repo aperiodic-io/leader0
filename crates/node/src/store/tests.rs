@@ -2899,12 +2899,15 @@ fn a_log_out_of_ram_begins_past_the_segments_the_log_dropped() {
     let floor = t.log.drop_until(sealed[sealed.len() / 2].1).unwrap();
     // (asked as the archive may ask: the log has dropped them, the store not trimmed yet)
     let early = t.s.begins(&id("s"));
+    // (repair compares a log's ranges above the same floor: `Store::digests`)
+    assert_eq!(t.s.digests(&id("s"), &[]).floor, early.0);
     t.s.trim(floor);
     let held = drain(&t.s, "s", Cursor::new(), 1 << 20).0;
     let begins = held.first().map_or(0, |b| b.first_seq);
     assert!(begins > 1 && begins < 40, "{held:?}");
     assert_eq!(early, (begins, 0), "before the trim");
     assert_eq!(t.s.begins(&id("s")), (begins, 0));
+    assert_eq!(t.s.digests(&id("s"), &[]).floor, begins);
 }
 
 #[test]

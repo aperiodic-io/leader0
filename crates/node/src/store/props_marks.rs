@@ -89,6 +89,21 @@ fn a_mark_is_of_the_bytes_held_and_kept_by_a_checkpoint() {
         !s.mark_acked(&past.id, past.ident()),
         "a sequence its log does not hold"
     );
+    // a batch of three events marks its three sequences, not the next batch's
+    let three = Batch::parse(
+        Batch::encode(&b0.id.log, 2, &[(2, &b"a"[..]), (3, b"b"), (4, b"c")]).unwrap(),
+    )
+    .unwrap();
+    let next = batch("s", 1, 5);
+    for b in [&three, &next] {
+        assert!(matches!(s.reserve(b), Reserve::New));
+        log_it(&mut log, &s, b);
+    }
+    assert!(s.mark_acked(&three.id, three.ident()));
+    assert!(
+        !s.marked_acked(&next.id, next.ident()),
+        "the next batch is not marked"
+    );
     assert!(!s.mark_acked(&b0.id, b0.ident() ^ 1), "other bytes");
     assert!(!s.marked_acked(&b0.id, b0.ident()));
     assert!(s.mark_acked(&b0.id, b0.ident()));

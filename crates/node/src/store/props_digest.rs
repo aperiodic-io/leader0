@@ -44,8 +44,11 @@ proptest! {
             prop_assert!(matches!(b.reserve(&x), Reserve::New));
             log_it(&mut lb, &b, &x);
         }
+        // (a batch reserved and not yet durable is no batch held: in no digest, no identities)
+        let pending = batch_of(3000, 1);
+        prop_assert!(matches!(a.reserve(&pending), Reserve::New));
         let log = batch_of(0, 1).id.log;
-        let ranges: Vec<u64> = (0..3000 / DIGEST_RANGE + 1).collect();
+        let ranges: Vec<u64> = (0..=3000 / DIGEST_RANGE).collect();
         let (ga, gb) = (a.digests(&log, &ranges), b.digests(&log, &ranges));
         prop_assert_eq!(ga.floor, 0);
         for (&(r, x), &(_, y)) in std::iter::zip(&ga.ranges, &gb.ranges) {
@@ -53,6 +56,8 @@ proptest! {
             let want = seqs.iter().filter(|&&q| q / DIGEST_RANGE == r)
                 .fold(0, |d, &q| d ^ digest_part(q, q + 1, batch_of(q, 1).ident()));
             prop_assert_eq!(x, want);
+            // (and asked alone: the batch before the range is none of it)
+            prop_assert_eq!(a.digests(&log, &[r]).ranges, vec![(r, want)]);
             let ids = a.idents(&log, r * DIGEST_RANGE, (r + 1) * DIGEST_RANGE).unwrap();
             let held: Vec<u64> = seqs.iter().copied().filter(|q| q / DIGEST_RANGE == r).collect();
             prop_assert_eq!(ids.iter().map(|x| x.0).collect::<Vec<_>>(), held);
