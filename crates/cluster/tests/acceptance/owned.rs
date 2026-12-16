@@ -3,7 +3,7 @@
 
 use super::*;
 use leader0_client::owned::Owner;
-use leader0_wire::proto::Refused;
+use leader0_wire::proto::{OwnerCode, Refused};
 use std::collections::{BTreeMap, HashMap};
 
 /// The owners a scenario holds, by name, and the events acknowledged of each stream
@@ -593,6 +593,21 @@ pub async fn takes_over_on(w: &mut Mesh, owner: String, stream: String, node: us
     let o = Owner::takeover_on(mc, node, &stream, epoch).await;
     let o = o.unwrap_or_else(|e| panic!("{owner} taking {stream} over: {e:#}"));
     w.owned.owners.insert(owner, o);
+}
+
+#[then(
+    regex = r#"^owner "(\w+)" taking stream "([\w/-]+)" over through node (\d+) is refused, as a writer wrote it$"#
+)]
+pub async fn refused_written(w: &mut Mesh, owner: String, stream: String, node: usize) {
+    let (mc, epoch) = (sdk(w).mesh().clone(), leader0_client::epoch_nanos());
+    let e = Owner::takeover_on(mc, node, &stream, epoch).await.err();
+    let e = e.unwrap_or_else(|| panic!("{owner} took the writer's {stream} over"));
+    let said = format!("{e:#}");
+    let code = e
+        .downcast_ref::<leader0_client::owned::OwnerAnswer>()
+        .map(|a| a.0);
+    assert_eq!(code, Some(OwnerCode::Exists), "{said}");
+    assert!(said.contains("a writer's stream"), "{said}");
 }
 
 /// A few milliseconds, then node `node` killed: while what runs beside it is mid-flight.

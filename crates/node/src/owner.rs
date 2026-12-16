@@ -218,6 +218,7 @@ fn refused(why: Vec<Refused>, got: usize, need: usize) -> anyhow::Error {
     let worst = why.iter().max_by_key(|r| match r {
         Refused::Deleted(e) => (2, *e),
         Refused::Fenced(e) => (1, *e),
+        Refused::Written => (0, 1),
         Refused::Malformed => (0, 0),
     });
     match worst {
@@ -1031,6 +1032,7 @@ fn answer_of<A: Addon>(e: &anyhow::Error) -> OwnerResp {
         Some(Refused::Fenced(f)) => refusal(OwnerCode::Fenced, *f, why),
         Some(Refused::Deleted(f)) => refusal(OwnerCode::Deleted, *f, why),
         Some(Refused::Malformed) => refusal(OwnerCode::Malformed, 0, why),
+        Some(Refused::Written) => refusal(OwnerCode::Exists, 0, why),
         None => refusal(OwnerCode::Unknown, 0, why),
     }
 }
@@ -1713,6 +1715,7 @@ mod props_batches {
         assert_eq!(code(Refused::Fenced(4).into()), (OwnerCode::Fenced, 4));
         assert_eq!(code(Refused::Deleted(5).into()), (OwnerCode::Deleted, 5));
         assert_eq!(code(Refused::Malformed.into()), (OwnerCode::Malformed, 0));
+        assert_eq!(code(Refused::Written.into()), (OwnerCode::Exists, 0));
         assert_eq!(code(anyhow::anyhow!("lost")), (OwnerCode::Unknown, 0));
     }
 

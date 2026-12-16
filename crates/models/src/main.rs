@@ -31,6 +31,7 @@ mod mesh_b;
 mod multifeed;
 mod multirelay;
 mod owned;
+mod owned_writer;
 mod owner_rpc;
 mod peer_link;
 mod repairskip;
@@ -81,6 +82,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(multirelay::cases());
     out.extend(manifest_chain::cases());
     out.extend(owned::cases());
+    out.extend(owned_writer::cases());
     out.extend(owner_rpc::cases());
     out.extend(peer_link::cases());
     out.extend(repairskip::cases());
@@ -141,6 +143,7 @@ mod tests {
                 ("latest", latest::cases().len(), 4),
                 ("manifest_chain", manifest_chain::cases().len(), 8),
                 ("owned", owned::cases().len(), 66),
+                ("owned_writer", owned_writer::cases().len(), 4),
                 ("owner_rpc", owner_rpc::cases().len(), 8),
                 ("peer_link", peer_link::cases().len(), 5),
                 ("repairskip", repairskip::cases().len(), 36),

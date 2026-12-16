@@ -1386,6 +1386,12 @@ the nodes the list adds, and off the nodes it leaves out.
   majority of the stream's nodes by each of those lists, the best as a hand-off's word
   (`Node::pull_copies`; a node the list leaves out answers a peer's look, `Control::Owned`).
   A majority of them unreachable for good keeps it refusing (runbooks/replace-a-node.md).
+- **A writer's stream is no owner's to claim**: a node that holds a writer's log of a stream
+  and no owner's log refuses a promise (`Refused::Written`, answered `OwnerCode::Exists`),
+  looking after it records the promise (`Node::owned_control`). A writer's batch acknowledged
+  is on a majority, and a claim needs one, so one of the claim's nodes holds it, whichever
+  node runs the owner (OwnedWriter in crates/models/src/owned_writer.rs). A writer whose
+  batch lands after a promise is not refused: the stream is the claim's, the batch in it.
 - **An owner's majority is of every list its nodes name**: each node's answer to an owner
   (`ControlResp::Copy`'s `lists`) names the stream's nodes by the list it goes by and by each
   list since it last settled (`Node::owner_lists`), and an owner's takeover (its promises and
