@@ -490,25 +490,35 @@ impl<T: Tenancy> NodeOf<T> {
 
     /// Sends `p` again what it has not confirmed of the appends whose attempts are over (a reply
     /// lost, a send that failed): the lowest such batch of each log, once a repair pass, at most
-    /// `RESEND_BATCHES` of them. Its ack (a duplicate's, if it holds it)
+    /// `RESEND_BATCHES` of them and about `RESEND_BYTES`. Its ack (a duplicate's, if it holds it)
     /// clears the count and records it (RepairSkip's `resend`: a peer that took and recorded a
     /// batch leaves its log out of its inventory for this node, so no frontier of its clears it).
-    /// Stops at the first send that fails or that the peer refuses (a conflict, a full disk, a
-    /// closed epoch): it would refuse the next alike, and repair waits for each.
+    /// A pass begins after the last log the pass before reached, round the logs (RepairSkip's
+    /// `resend` model, rule `rotate`), and a log the peer refuses is skipped (rule
+    /// `skip_refused`): one refused for good stood first in every pass, and every log after it
+    /// waited (MC_repairskip_resend_stops). A batch refused for good (a closed epoch) is counted
+    /// no more; only a send that fails ends the pass (the link is down).
     pub(super) async fn resend_unconfirmed(&self, p: &Peer) {
         let bit = 1u32 << p.cfg.id;
-        let lowest: Vec<(BatchId, u64, bool)> = (self.under.lock().iter())
+        let mut lowest: Vec<(BatchId, u64, bool)> = (self.under.lock().iter())
             .filter_map(|(log, m)| {
                 let (&first_seq, &(_, crc, _, _, acked)) =
                     m.iter().find(|(_, at)| at.3 && at.2 & bit != 0)?;
                 let log = log.clone();
                 Some((BatchId { log, first_seq }, crc, acked))
             })
-            .take(RESEND_BATCHES)
             .collect();
-        // Limitation: a count, not bytes (each up to the frame cap): a byte bound if large batches
-        // make a pass's re-sends slow
+        // (from the first log past the last the pass before reached: `under` is in log order)
+        if let Some(a) = self.resend_after.lock().get(&p.cfg.id) {
+            let at = lowest.partition_point(|(id, ..)| id.log <= *a);
+            lowest.rotate_left(at);
+        }
+        let (mut sent, mut bytes) = (0, 0);
         for (id, crc, acked) in lowest {
+            if sent >= RESEND_BATCHES || bytes >= RESEND_BYTES {
+                break;
+            }
+            self.resend_after.lock().insert(p.cfg.id, id.log.clone());
             let Some(b) = self.local.store.get(&id).filter(|b| b.ident() == crc) else {
                 continue; // (`forget_gone`'s)
             };
@@ -517,18 +527,26 @@ impl<T: Tenancy> NodeOf<T> {
             let Ok(f) = self.peer_raw(p, kind, body).await else {
                 return;
             };
+            (sent, bytes) = (sent + 1, bytes + b.bytes.len());
             self.resent.fetch_add(1, Ordering::Relaxed);
-            let ack = parse_frame_ack(&f);
-            if !ack.as_ref().is_ok_and(|a| a.confirms(crc, p.cfg.id)) {
+            match parse_frame_ack(&f) {
+                Ok(a) if a.confirms(crc, p.cfg.id) => {
+                    self.acked_by(p.cfg.id, inc, &id, b.end_seq());
+                    self.confirmed(&id, bit);
+                }
                 // (the fan-out's request lost to a partition: the peer's Conflict to it, model
                 // rule `resend_learns`; the pass settles it after, `settle_contested`)
-                if ack.is_ok_and(|a| a.status == AckStatus::Conflict) && !acked {
-                    self.local.contest(&b);
+                Ok(a) if a.status == AckStatus::Conflict => {
+                    if !acked {
+                        self.local.contest(&b);
+                    }
                 }
-                return;
+                // (refused for good: a closed epoch there, a batch it cannot take: no resend
+                // will be confirmed, and counting it under target for good says nothing)
+                Ok(a) if a.status == AckStatus::Rejected => self.confirmed(&id, bit),
+                // (a peer that cannot take it now: the next pass)
+                _ => {}
             }
-            self.acked_by(p.cfg.id, inc, &id, b.end_seq());
-            self.confirmed(&id, bit);
         }
     }
 

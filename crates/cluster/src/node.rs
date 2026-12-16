@@ -480,6 +480,10 @@ const ACKED_RUNS: usize = 16;
 /// wait for the next pass.
 const RESEND_BATCHES: usize = 256;
 
+/// The bytes a repair pass sends a peer again at most, about (`Node::resend_unconfirmed`: the
+/// batch that passes it is the last).
+const RESEND_BYTES: usize = 64 << 20;
+
 /// How often a repair pass drops the records of streams that left RAM at most
 /// (`Node::prune_acked`): a look clones the names of the streams in RAM under the store's lock,
 /// which at every pass cost 5% of appends at 50k streams all written; streams leave RAM after
@@ -644,6 +648,9 @@ pub struct NodeOf<T: Tenancy> {
     resent: AtomicU64,
     /// Where the next repair pass starts in the contested set (`settle_contested`).
     contested_from: AtomicUsize,
+    /// The last log each peer's resend reached (`Node::resend_unconfirmed`): the next begins
+    /// after it.
+    resend_after: parking_lot::Mutex<HashMap<u32, LogId>>,
     /// Each peer's `asker`, as its last inventory request said (`Node::asker_of`).
     askers: parking_lot::Mutex<HashMap<u32, u64>>,
 }
@@ -845,6 +852,7 @@ impl<T: Tenancy> NodeOf<T> {
             gave_up: AtomicU64::new(0),
             resent: AtomicU64::new(0),
             contested_from: AtomicUsize::new(0),
+            resend_after: Default::default(),
             askers: Default::default(),
             local,
         });
