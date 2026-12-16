@@ -29,11 +29,14 @@ in, and the images run as user 65532 in `/data`.
 
 ## The workflow
 
-On every pull request (and by hand) the workflow is a dry run. It builds and checks every artifact
-above and publishes nothing:
+On a pull request that changes code (and by hand), the workflow is a dry run. It builds and checks
+every artifact above and publishes nothing. A documentation-only pull request runs only `check`;
+the build, crate, npm, Python and Go jobs are skipped, while `ci.yml` similarly skips its heavy
+jobs. Markdown files, `docs/`, `LICENSE` and `NOTICE` count as documentation.
 
-- `check`: every manifest is at the workspace's version (`scripts/release.sh versions`). It
-  also reports which publish secrets are set (whether each is set, never its value).
+- `check`: every manifest is at the workspace's version (`scripts/release.sh versions`), runs
+  `scripts/release.sh test` (including the README version references) and actionlint, and reports
+  which publish secrets are set (whether each is set, never its value).
 - `build`: both binaries for both architectures and their tarballs, the C and C++ tarballs (each
   one configured, built and installed alone, and an example linked against it), `SHA256SUMS`,
   and both images for both platforms, each one run with `--version`.
@@ -91,9 +94,9 @@ Or from a shell: `gh workflow run cut-release.yml --ref main -f bump=patch`.
 
 It refuses any ref but `main`, a `main` whose head has no green `ci` run, and a version that is
 tagged already. A bump runs `scripts/release.sh set-version`, which sets every version source
-(`scripts/release.sh versions` lists them), the lockfiles' workspace crates, the README's and the
-Go README's install lines and the `CHANGELOG.md` heading (its `Unreleased` section becomes the
-release's), and begins `docs/releases/X.Y.Z.md` if there are no notes. It commits
+(`scripts/release.sh versions` lists them), the lockfiles' workspace crates, the README's version
+references, the Go README's install line and the `CHANGELOG.md` heading (its `Unreleased` section
+becomes the release's), and begins `docs/releases/X.Y.Z.md` if there are no notes. It commits
 `build(release): cut vX.Y.Z` to `main`. Write the notes and the changelog's `Unreleased` section
 before you run it. If `main` refuses the push of `GITHUB_TOKEN` (branch protection), it opens that
 commit as a pull request instead and stops: merge it once its checks are green, then run
