@@ -31,6 +31,9 @@ pub(crate) fn add_run(runs: &mut Vec<(u64, u64)>, lo: u64, hi: u64) {
 
 /// `lo..hi` taken out of `runs`.
 pub(crate) fn remove_run(runs: &mut Vec<(u64, u64)>, lo: u64, hi: u64) {
+    if runs.iter().all(|&(a, b)| b <= lo || a >= hi) {
+        return;
+    }
     let mut out = Vec::with_capacity(runs.len() + 1);
     for &(a, b) in runs.iter() {
         if b <= lo || a >= hi {
@@ -49,11 +52,20 @@ pub(crate) fn remove_run(runs: &mut Vec<(u64, u64)>, lo: u64, hi: u64) {
     cap(runs);
 }
 
-/// The lowest runs past `MARK_RUNS` gone.
+/// The lowest runs past `MARK_RUNS` gone, and no room kept for more: every log in RAM has its
+/// runs, most of them one (`tests/restart_memory.rs`).
 fn cap(runs: &mut Vec<(u64, u64)>) {
     if runs.len() > MARK_RUNS {
         runs.drain(..runs.len() - MARK_RUNS);
     }
+    runs.shrink_to_fit();
+}
+
+/// `f` done to a log's runs, kept as a boxed slice (`Log::acked`).
+pub(crate) fn edit(runs: &mut Box<[(u64, u64)]>, f: impl FnOnce(&mut Vec<(u64, u64)>)) {
+    let mut v = std::mem::take(runs).into_vec();
+    f(&mut v);
+    *runs = v.into_boxed_slice();
 }
 
 /// Whether `runs` hold every sequence of `lo..hi`.
@@ -76,9 +88,11 @@ impl Store {
             return true;
         }
         let floor = l.trimmed;
-        add_run(&mut l.acked, id.first_seq, end);
-        // (what retention took is no one's to keep)
-        remove_run(&mut l.acked, 0, floor.min(id.first_seq));
+        edit(&mut l.acked, |runs| {
+            add_run(runs, id.first_seq, end);
+            // (what retention took is no one's to keep)
+            remove_run(runs, 0, floor.min(id.first_seq));
+        });
         g.stream_mut(ix).dirty = true;
         true
     }

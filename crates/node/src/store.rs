@@ -117,8 +117,9 @@ struct Log {
     /// `0..trimmed`): what `reserve` refuses and a cursor passes over. A batch held or never
     /// held between them is not forgotten: one that landed late (a repair, a retry) is read,
     /// and one that never came is taken (the LogFloor model in crates/models/src/store.rs, NeverHeldNotGone). In its
-    /// stream's summary (version 6).
-    gone: Vec<(u64, u64)>,
+    /// stream's summary (version 6). A boxed slice, no room kept: every log in RAM has it
+    /// (`tests/restart_memory.rs`).
+    gone: Box<[(u64, u64)]>,
     /// Every sequence below this is durable here or gone (kept as batches arrive, so
     /// frontiers, and with them repair, cost O(logs) instead of O(batches)).
     contig: u64,
@@ -139,8 +140,9 @@ struct Log {
     /// When it last had news (`Inner::stamp`; 0: none since it came to RAM).
     stamp: u64,
     /// The runs of sequences this node knows were acknowledged (`marks`): in its stream's
-    /// summary (`LogSum::acked`, version 13).
-    acked: Vec<(u64, u64)>,
+    /// summary (`LogSum::acked`, version 13). A boxed slice, no room kept: every log in RAM
+    /// has it (`tests/restart_memory.rs`).
+    acked: Box<[(u64, u64)]>,
 }
 
 impl Log {
@@ -188,18 +190,19 @@ impl Log {
         if lo >= hi {
             return;
         }
-        if self.gone.is_empty() && self.trimmed > 0 {
-            self.gone.push((0, self.trimmed));
+        let mut gone = std::mem::take(&mut self.gone).into_vec();
+        if gone.is_empty() && self.trimmed > 0 {
+            gone.push((0, self.trimmed));
         }
         let (i, j) = (
-            self.gone.partition_point(|r| r.1 < lo),
-            self.gone.partition_point(|r| r.0 <= hi),
+            gone.partition_point(|r| r.1 < lo),
+            gone.partition_point(|r| r.0 <= hi),
         );
-        let joined = (self.gone[i..j].iter()).fold((lo, hi), |a, r| (a.0.min(r.0), a.1.max(r.1)));
-        self.gone.splice(i..j, [joined]);
+        let joined = (gone[i..j].iter()).fold((lo, hi), |a, r| (a.0.min(r.0), a.1.max(r.1)));
+        gone.splice(i..j, [joined]);
         self.trimmed = self.trimmed.max(joined.1);
-        if self.gone[0].0 == 0 && self.gone.len() == 1 {
-            self.gone = Vec::new();
+        if gone[0].0 != 0 || gone.len() > 1 {
+            self.gone = gone.into_boxed_slice();
         }
     }
 
@@ -813,7 +816,7 @@ fn log_sum(l: &Log) -> LogSum {
         contig: l.contig,
         high: l.high,
         ooo: l.ooo,
-        gone: l.gone.clone(),
+        gone: l.gone.to_vec(),
         // (only out of order is it needed: else what the log holds says where it was)
         top: if l.ooo { l.top } else { 0 },
         newest: l.newest,
@@ -854,7 +857,7 @@ fn log_of(stream: &str, l: LogSum) -> Log {
         batches: SmallMap::new(),
         cold: l.cold,
         trimmed: l.trimmed,
-        gone: l.gone,
+        gone: l.gone.into_boxed_slice(),
         contig: l.contig,
         high: l.high,
         ooo: l.ooo,

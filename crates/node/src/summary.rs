@@ -164,7 +164,7 @@ pub struct LogSum {
     pub newest: u64,
     /// The runs of sequences the node knows were acknowledged, ascending and apart
     /// (`store::marks`; none before version 13).
-    pub acked: Vec<(u64, u64)>,
+    pub acked: Box<[(u64, u64)]>,
 }
 
 /// What a summary before version 9 says of a log's newest append time: the newest of the
@@ -313,6 +313,8 @@ impl<'a> R<'a> {
             end = Some(hi);
             v.push((lo, hi));
         }
+        // (no room kept: a summary's runs are read for every dormant log woken)
+        v.shrink_to_fit();
         Some(v)
     }
 }
@@ -465,7 +467,7 @@ fn decode_in(b: &[u8]) -> Option<(StreamSum, bool)> {
             newest: if version < 9 { 0 } else { r.u64()? },
             gone: vec![],
             cold: vec![],
-            acked: vec![],
+            acked: Box::default(),
         };
         for _ in 0..r.u64()? {
             l.cold.push(Cold {
@@ -478,7 +480,7 @@ fn decode_in(b: &[u8]) -> Option<(StreamSum, bool)> {
             l.gone = r.ranges()?;
         }
         if version >= 13 {
-            l.acked = r.ranges()?;
+            l.acked = r.ranges()?.into_boxed_slice();
         }
         s.logs.push(l);
     }
@@ -534,7 +536,7 @@ pub fn decode_retired(b: &[u8]) -> Option<(LogSum, Lsn)> {
         // (it holds nothing, nor anything marked)
         newest: 0,
         gone: vec![],
-        acked: vec![],
+        acked: Box::default(),
     };
     let since = r.u64()?;
     if version >= 2 {
@@ -1453,7 +1455,7 @@ mod props {
                 gone,
                 top,
                 newest,
-                acked,
+                acked: acked.into(),
                 cold: cold
                     .into_iter()
                     .map(|c| Cold {
@@ -1564,7 +1566,12 @@ mod props {
         #[test]
         fn a_summary_round_trips_and_damage_is_refused(s in stream()) {
             let b = encode_stream(&s);
-            prop_assert_eq!(decode_stream(&b), Some(s));
+            let back = decode_stream(&b);
+            // (no room kept past its runs: a summary is read for every dormant log woken)
+            for l in back.iter().flat_map(|b| &b.logs) {
+                prop_assert_eq!(l.gone.capacity(), l.gone.len());
+            }
+            prop_assert_eq!(back, Some(s));
             for d in damaged(&b) {
                 prop_assert_eq!(decode_stream(&d), None);
             }
@@ -1624,11 +1631,15 @@ mod props {
             let n = s.logs.len();
             let l = &mut s.logs[i % n];
             // (the runs marked acknowledged, 13 on, alike)
-            let r = if marks { &mut l.acked } else { &mut l.gone };
+            let mut r = if marks { l.acked.to_vec() } else { l.gone.clone() };
             match how {
                 0 => r.push((7, 7)),
-                1 => *r = vec![(1, 3), (3, 5)],
-                _ => *r = vec![(4, 6), (1, 2)],
+                1 => r = vec![(1, 3), (3, 5)],
+                _ => r = vec![(4, 6), (1, 2)],
+            }
+            match marks {
+                true => l.acked = r.into(),
+                false => l.gone = r,
             }
             prop_assert_eq!(decode_stream(&encode_stream(&s)), None);
         }
@@ -1645,7 +1656,7 @@ mod props {
             // as a stream whose logs dropped all below their floors; one of 5 with a log packed
             // to the packs store is refused (`PACKED`)
             let whole = s.clone();
-            s.logs.iter_mut().for_each(|l| (l.gone, l.top, l.acked) = (vec![], 0, vec![]));
+            s.logs.iter_mut().for_each(|l| (l.gone, l.top, l.acked) = (vec![], 0, Box::default()));
             prop_assert_eq!(decode_stream(&encode_stream_as(&s, 5)), Some(s.clone()));
             let packed = decode_stream(&encode_packed(&s, 5, 1));
             prop_assert_eq!(packed, Some(s.clone()).filter(|s| s.logs.is_empty()));
@@ -2045,7 +2056,7 @@ mod props {
                 ooo: false,
                 top: 0,
                 newest: t,
-                acked: vec![],
+                acked: Box::default(),
                 gone: vec![],
             }],
         };

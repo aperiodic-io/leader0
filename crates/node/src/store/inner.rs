@@ -53,14 +53,14 @@ impl Inner {
             batches: SmallMap::new(),
             cold: vec![],
             trimmed: 0,
-            gone: vec![],
+            gone: Box::default(),
             contig: 0,
             high: 0,
             ooo: false,
             top: 0,
             newest: 0,
             stamp: 0,
-            acked: vec![],
+            acked: Box::default(),
         });
         self.ix_insert(log.clone(), i);
         i
@@ -1073,7 +1073,7 @@ impl Inner {
             self.forget_log(r, ix);
             let l = &mut self.logs[ix as usize];
             (l.trimmed, l.contig, l.high, l.ooo) = (0, 0, 0, false);
-            (l.cold, l.gone) = (Vec::new(), Vec::new());
+            (l.cold, l.gone) = (Vec::new(), Box::default());
         }
         let s = self.streams.get_mut(stream).unwrap();
         (s.since, s.dirty) = (at, true);

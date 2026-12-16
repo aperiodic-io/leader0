@@ -245,11 +245,9 @@ impl Store {
         // (other bytes: what was marked of the batch it replaces says nothing of them, its
         // caller marks them if it was shown they were acknowledged)
         if !same {
-            marks::remove_run(
-                &mut inner.logs[ix as usize].acked,
-                first,
-                first + b.count as u64,
-            );
+            marks::edit(&mut inner.logs[ix as usize].acked, |runs| {
+                marks::remove_run(runs, first, first + b.count as u64)
+            });
         }
         inner.join(ix);
         inner.index(&self.reader, lsn, ix, first, e, time);

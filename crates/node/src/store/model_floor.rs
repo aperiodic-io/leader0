@@ -379,7 +379,7 @@ fn the_batches_held_inside_what_went_are_those_of_each_range_from_the_cursor() {
     assert_eq!(held(&l, 8), [8]);
     assert_eq!(held(&l, 9), Vec::<u64>::new());
     // all from 0 went (no range kept): the floor's
-    l.gone = vec![];
+    l.gone = Box::default();
     assert_eq!(held(&l, 0), [2, 4, 5, 6, 7, 8]);
     assert_eq!(held(&l, 9), Vec::<u64>::new());
 }

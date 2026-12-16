@@ -41,6 +41,8 @@ proptest! {
                 }
             }
             prop_assert!(runs.len() <= MARK_RUNS);
+            // (no room kept past the runs: every log in RAM has them, tests/restart_memory.rs)
+            prop_assert_eq!(runs.capacity(), runs.len());
             // (never more than was marked: a node shows its marks to peers as evidence, and a
             // sequence marked that was not would make a peer give acknowledged bytes up)
             let held: BTreeSet<u64> = runs.iter().flat_map(|&(a, b)| a..b).collect();
