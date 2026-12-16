@@ -154,8 +154,9 @@ pub enum Cmd {
         cluster: PathBuf,
         #[arg(long, default_value_t = 10)]
         count: u64,
-        #[arg(long, default_value_t = 2)]
-        copies: u8,
+        /// Copies to wait for: by default the SDKs' producers', two, or fewer on a smaller cluster
+        #[arg(long)]
+        copies: Option<u8>,
         #[arg(long, default_value = "market")]
         stream: String,
         #[arg(long, default_value = "demo-writer")]
@@ -834,6 +835,7 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             node,
         } => {
             let c = client_from(&cluster)?;
+            let copies = copies.unwrap_or(c.node_count().min(2) as u8);
             let epoch = crate::clock::since_epoch().as_secs();
             let mut w = Writer::new(c, &stream, &writer, epoch, node, copies);
             for i in 0..count {

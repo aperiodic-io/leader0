@@ -1284,6 +1284,28 @@ pub async fn init_copies(w: &mut Mesh, nodes: u32, copies: u64) {
     }
 }
 
+/// `leader0-node demo` with no `--copies` asks for what the SDKs' producers do: two copies, or
+/// fewer on a cluster with fewer nodes, so one node on its own takes the demo.
+#[then(regex = r"^the operator's demo of (\d+) events is acknowledged at (\d+) cop(?:y|ies)$")]
+pub async fn demo_copies(w: &mut Mesh, count: u32, copies: u32) {
+    let out = Command::new(w.bin(0))
+        .args(["demo", "--count", &count.to_string(), "--cluster"])
+        .arg(w.root().join("cluster.json"))
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let acked = said
+        .lines()
+        .filter(|l| l.contains(&format!(" copies {copies} ")))
+        .count();
+    assert_eq!(acked, count as usize, "{said}");
+}
+
 #[then(regex = r"^the config init wrote for node (\d+) asks for (\d+) cop(?:y|ies)$")]
 pub async fn config_copies(w: &mut Mesh, i: usize, copies: u64) {
     assert_eq!(node_config(w, i).1["target_copies"], copies);
