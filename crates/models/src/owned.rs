@@ -2477,4 +2477,70 @@ mod tests {
             }
         }
     }
+
+    /// Why (the diff's mutants: `cargo test` runs no `OwnedCopies` config, whose checker runs
+    /// are the `models` gate's): what the copies model's helpers say, of each list.
+    #[test]
+    fn model_copies_helpers_read_the_lists_as_the_nodes_say_them() {
+        let mut s = CState::default();
+        let holds = |s: &CState| (0..C_NODES).filter(|&n| OwnedCopies::holds(s, n)).count();
+        assert_eq!(holds(&s), 3, "list 0: nodes 0, 1, 2");
+        s.cur = 1;
+        assert_eq!(holds(&s), 5, "list 1: all five");
+        assert!(!OwnedCopies::holds(&CState::default(), 3));
+
+        assert_eq!(OwnedCopies::said(&s, 0), 0b10, "its own list");
+        s.nodes[0].since = 0b10;
+        assert_eq!(OwnedCopies::said(&s, 0), 0b10, "said once");
+        s.nodes[0].since = 0b01;
+        assert_eq!(OwnedCopies::said(&s, 0), 0b11, "and those since it settled");
+
+        s.nodes[3].since = 0b01;
+        assert!(OwnedCopies::gained(&s, 3), "node 3 is new since list 0");
+        assert!(!OwnedCopies::gained(&s, 0), "node 0 was in list 0");
+        s.nodes[3].since = 0b10;
+        assert!(!OwnedCopies::gained(&s, 3), "list 1 names node 3");
+        s.nodes[3].since = 0;
+        assert!(!OwnedCopies::gained(&s, 3), "settled");
+        let mut before = s;
+        (before.cur, before.nodes[3].since) = (0, 0b01);
+        assert!(!OwnedCopies::gained(&before, 3), "not a node of the stream");
+    }
+
+    #[test]
+    fn model_copies_enough_is_need_and_a_majority_of_each_list() {
+        let joint = run_copies_model(true);
+        let fixed = run_copies_model(false);
+        // (took, need, lists): joint, fixed
+        for (took, need, lists, j, f) in [
+            (0b00011, 2, 0b11, false, true), // 2 of list 0, 2 of 5
+            (0b00111, 3, 0b11, true, true),
+            (0b11011, 3, 0b11, true, true),
+            (0b11001, 3, 0b01, false, true), // 1 of list 0
+            (0b11001, 3, 0b10, true, true),  // list 1 alone
+            (0b11001, 3, 0b00, true, true),
+            (0b11001, 4, 0b00, false, false),
+            (0b11000, 2, 0b10, false, true), // 2 of 5
+        ] {
+            assert_eq!(
+                joint.enough(took, need, lists),
+                j,
+                "{took:#b} {need} {lists:#b}"
+            );
+            assert_eq!(
+                fixed.enough(took, need, lists),
+                f,
+                "{took:#b} {need} {lists:#b}"
+            );
+        }
+    }
+
+    fn run_copies_model(joint: bool) -> OwnedCopies {
+        OwnedCopies {
+            joint,
+            promises_joint: joint,
+            step_down: true,
+            len: 1,
+        }
+    }
 }
