@@ -181,5 +181,86 @@ admitted event, so fixed time buckets cannot generally reproduce it.
    current during the rollback window. Revert the reader pointer on mismatch. Remove
    Delta-specific code only after the last dependent consumer and hook has moved.
 
-The POC adds a second path to allow comparison. It measures neither production line
-savings nor throughput. The decision to replace Delta requires results from these gates.
+## Gate 5 first pass — file count and cost
+
+**Keep the draft experimental.** At three million events with a new epoch each
+minute, raw segments took 7.1× as long to publish as Delta, used 33% more Parquet
+bytes and took 9.6× as long to scan. A single downstream rewrite brought the
+aggregate from 548 to 71 ms for a one-time cost of 2.05 s. On this workload about
+five broad scans recover that rewrite time. Keeping both copies adds about 101 MB
+and the rewrite does nothing for the original 5,000 creates or exporter recovery.
+
+First test a validated cursor against repeated passes as history grows. Reopening
+on just five minutes of steady data already spent 10.3 seconds validating history.
+A cursor must preserve the predecessor chain and allow audits to find divergence.
+For broad scans compare the separate compacted dataset with the existing table.
+For known-writer queries, narrowing the path helps substantially but still walks
+directories with this glob. A strict single-writer table would also need fencing
+and atomic input progress. This experiment measures a file rewrite alone.
+
+### Measurements
+
+Local filesystem on an AMD EPYC-Rome host. Elapsed milliseconds, rounded.
+Each pair is **Delta / segments**. Files and decimal MB count Parquet data only.
+
+| Writer logs | Rows | Files | MB | Publish ms | Reopen ms |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 3,000 | 1 / 1 | 0.125 / 0.126 | 18 / 10 | 0.63 / 11.84 |
+| 100 | 300,000 | 1 / 100 | 10.17 / 12.55 | 540 / 1,181 | 1.44 / 983 |
+| 1,000 | 3,000,000 | 6 / 1,000 | 101.57 / 125.52 | 6,202 / 12,032 | 9.12 / 10,328 |
+| 5,000 | 3,000,000 | 6 / 5,000 | 101.00 / 134.60 | 5,182 / 36,670 | 39.11 / 13,188 |
+
+DuckDB 2.0.1, milliseconds. The first three comparisons follow the same pair
+order. The last three columns use segments as input.
+
+| Logs | EXPLAIN | Aggregate | Writer filter | Writer path | Rewrite | Aggregate after rewrite |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2.8 / 1.7 | 3.2 / 2.9 | 2.0 / 3.4 | 1.6 | 9 | 2.1 |
+| 100 | 2.1 / 5.3 | 14.9 / 18.5 | 5.3 / 11.9 | 2.4 | 246 | 12.9 |
+| 1,000 | 1.3 / 39.9 | 54.7 / 153.4 | 7.1 / 96.2 | 6.4 | 1,434 | 59.7 |
+| 5,000 | 1.6 / 193.3 | 57.3 / 548.1 | 7.6 / 461.8 | 24.8 | 2,053 | 71.4 |
+
+All count and hash checks passed. These measurements include no cloud requests,
+live ingest contention, cold archive reads, long-running scheduling, multi-node
+failover or table snapshot loading by DuckDB. File count measures successful data
+creates only. Provider operations and costs, payload sensitivity, age triggers,
+ingest p99 and the rest of gate 5 remain open.
+
+### Reproduce the file-count experiment
+
+Run from the repository root with a fresh local directory and several GiB free.
+DuckDB is only used by the measurement script.
+
+```sh
+export SEGMENT_BENCH=$(mktemp -d)
+CARGO_PROFILE_RELEASE_DEBUG=0 cargo test --release --locked -p leader0-node \
+  --features export --test segments_bench -- --ignored --nocapture
+python3 -m venv "$SEGMENT_BENCH/venv"
+"$SEGMENT_BENCH/venv/bin/pip" install duckdb==2.0.1
+"$SEGMENT_BENCH/venv/bin/python" bench/segments/query.py "$SEGMENT_BENCH"
+```
+
+One local Core node appends a five-minute backlog at a simulated 10 events/s per
+writer. Each batch covers one minute. Payloads contain 32 pseudorandom bytes and
+168 repeated bytes. The two 3M-row cases use the same event times and payloads.
+The second changes epoch each minute, creating five times as many logs. This
+simulates log churn without restarting processes. No dedup keys or promoted columns.
+
+Time one release-mode export of that WAL with Delta first and segments second,
+then open fresh exporters and time a second pass without appends. Include exporter
+open and exclude ingestion. The node stays up. Both use the default 128 MiB
+target and flush the tail. Segment calls run serially per log. Disable Delta
+compaction and checkpoints to isolate the initial layout. Timing is one observation
+per case, sensitive to cache state and ordering. The fixture refuses existing
+case directories.
+
+DuckDB reads the resulting local Parquet layouts directly with four threads and
+Hive inference off. Only this fresh, successful Delta fixture with no removals,
+orphans or checkpoints permits that shortcut. Production Delta readers need
+the snapshot. Check row count and an order-independent XOR of hashes of all
+eight fields against Delta for each layout, including the separate DuckDB Zstd
+rewrite. This is a sanity check, not a proof of equality. Report median wall
+time of five warm executions after one warm-up, including query planning.
+The query sums sequence and payload length, either across the dataset or for
+one writer. EXPLAIN includes glob expansion, planning and rendering. The direct
+path query narrows the glob to that writer's epochs before executing the aggregate.
