@@ -36,30 +36,25 @@ live scaling, automatic peer repair, retention, compaction, TLS, Prometheus metr
 graceful drains. See the [guarantee documentation](https://leader0.com/docs/reference/guarantees)
 for the exact contract and its limits.
 
-## Quickstart: a three-node cluster in about ten minutes
+## Quickstart: a three-node Docker cluster
 
-You will start a real cluster, write and read events, kill a node, and watch the cluster repair
-itself.
+You will start a real cluster from the published container image, write and read events, kill a
+node, and watch the cluster repair itself.
 
-**Prerequisites:** Linux (x86_64 or arm64), `git`, [rustup](https://rustup.rs) and `jq`. The node
-runs on Linux; the SDKs also build on other platforms. On macOS or Windows, use a Linux VM or
-container.
+**Prerequisites:** a Linux host with Docker Engine and `jq`. The node runs on Linux; the SDKs also
+build on other platforms. On macOS or Windows, use a Linux VM. The commands below use Docker's
+host networking so the three local nodes can reach one another on ports 7000–7002.
 
-### 1. Build the node
-
-```sh
-git clone https://github.com/aperiodic-io/leader0
-cd leader0
-cargo build --release -p leader0-cluster --bin leader0-node
-```
-
-Rustup selects the repository's pinned toolchain automatically. The resulting
-`target/release/leader0-node` is both the server and the administration CLI.
-
-### 2. Configure three local nodes and enable deduplication
+### 1. Pull the node image and create the cluster configs
 
 ```sh
-./target/release/leader0-node init --nodes 3 --dir ./cluster --segment-mb 64
+docker pull ghcr.io/aperiodic-io/leader0:0.9.0
+mkdir -p cluster
+
+docker run --rm --user "$(id -u):$(id -g)" \
+  -v "$PWD/cluster:/data/cluster" \
+  ghcr.io/aperiodic-io/leader0:0.9.0 \
+  init --nodes 3 --dir /data/cluster --segment-mb 64
 
 # Event-ID deduplication is opt-in. This sets a five-minute window on every node.
 for i in 0 1 2; do
@@ -68,22 +63,34 @@ for i in 0 1 2; do
 done
 ```
 
-The nodes listen on ports 7000–7002. `cluster/cluster.json` contains their addresses and the
-client token. Writing through `cat`, rather than moving a replacement file, preserves the node
-config's owner-only permissions because that file also contains a token.
+`cluster/cluster.json` contains the node addresses and client token. Writing through `cat`, rather
+than moving a replacement file, preserves each node config's owner-only permissions because it
+also contains a token.
 
-### 3. Start the nodes, then write and read events
-
-Keep these processes running in the current terminal, or start each one in its own terminal
-without the trailing `&`.
+### 2. Start the three nodes
 
 ```sh
 for i in 0 1 2; do
-  ./target/release/leader0-node serve --config cluster/node-$i.json &
+  docker run -d --name leader0-node-$i --network host \
+    --user "$(id -u):$(id -g)" \
+    -v "$PWD/cluster:/data/cluster" \
+    ghcr.io/aperiodic-io/leader0:0.9.0 \
+    serve --config /data/cluster/node-$i.json
 done
+```
 
-./target/release/leader0-node demo --cluster cluster/cluster.json --count 5
-./target/release/leader0-node read --cluster cluster/cluster.json --limit 10
+### 3. Write and read events
+
+```sh
+docker run --rm --network host --user "$(id -u):$(id -g)" \
+  -v "$PWD/cluster:/data/cluster" \
+  ghcr.io/aperiodic-io/leader0:0.9.0 \
+  demo --cluster /data/cluster/cluster.json --count 5
+
+docker run --rm --network host --user "$(id -u):$(id -g)" \
+  -v "$PWD/cluster:/data/cluster" \
+  ghcr.io/aperiodic-io/leader0:0.9.0 \
+  read --cluster /data/cluster/cluster.json --limit 10
 ```
 
 A demo acknowledgement looks like this:
@@ -98,31 +105,49 @@ background.
 
 ### 4. Kill a node and keep writing
 
-If you started the nodes with the loop above, node 0 is the first background job:
+Stop node 0, then write through node 1:
 
 ```sh
-kill %1
-./target/release/leader0-node demo --cluster cluster/cluster.json --count 3 --node 1 \
+docker stop leader0-node-0
+
+docker run --rm --network host --user "$(id -u):$(id -g)" \
+  -v "$PWD/cluster:/data/cluster" \
+  ghcr.io/aperiodic-io/leader0:0.9.0 \
+  demo --cluster /data/cluster/cluster.json --count 3 --node 1 \
   --writer demo-writer-after-failover
 ```
 
-There is no election to wait for. Restart node 0 and it automatically pulls the batches it missed:
+There is no election to wait for. Restart node 0 and watch it repair automatically:
 
 ```sh
-./target/release/leader0-node serve --config cluster/node-0.json &
+docker start leader0-node-0
+docker logs -f leader0-node-0
 ```
 
-Its log includes `repair pulled missing batches`. To stop the nodes started by this shell, run
-`kill $(jobs -p)`.
+Its log includes `repair pulled missing batches`; press Ctrl-C to stop following the logs. Read
+from the repaired node to see all eight events:
+
+```sh
+docker run --rm --network host --user "$(id -u):$(id -g)" \
+  -v "$PWD/cluster:/data/cluster" \
+  ghcr.io/aperiodic-io/leader0:0.9.0 \
+  read --cluster /data/cluster/cluster.json --node 0 --limit 100
+```
+
+Stop and remove the three node containers when you are finished:
+
+```sh
+docker rm -f leader0-node-0 leader0-node-1 leader0-node-2
+```
 
 For a guided walkthrough with expected output, see the [full quickstart](https://leader0.com/docs/quickstart).
 
 ## Write your first application
 
-From the leader0 source tree, create a separate Rust application and add the client and Tokio:
+With the Docker cluster still running, create a separate Rust application and add the client and
+Tokio:
 
 ```sh
-cd ..
 cargo new leader0-example
 cd leader0-example
 cargo add leader0-client@0.9
@@ -130,7 +155,7 @@ cargo add tokio --features full
 ```
 
 Put the following in `src/main.rs`, replacing `YOUR-TOKEN` with the `token` from the quickstart's
-`leader0/cluster/cluster.json`. Two collectors publish an overlapping trade; the consumer sees
+`cluster/cluster.json`. Two collectors publish an overlapping trade; the consumer sees
 `trade-1002` once when deduplication is enabled.
 
 ```rust
