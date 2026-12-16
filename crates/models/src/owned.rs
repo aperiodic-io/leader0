@@ -2599,6 +2599,42 @@ mod tests {
         assert_eq!(m.check_inv(&s, false), Ok(()));
     }
 
+    /// What an append that a majority took records: the entry it acknowledged, by whom, and
+    /// whether it acknowledged other bytes than an earlier owner's at a number.
+    #[test]
+    fn model_copies_an_append_records_what_it_acknowledged() {
+        let m = OwnedCopies {
+            len: 2,
+            ..run_copies_model(true)
+        };
+        let appended = |s: &CState, o: usize| {
+            let mut out = Vec::new();
+            m.next(s, &mut out);
+            let len = s.owners[o].len + 1;
+            let to_all = |t: &&CState| t.owners[o].len == len && t.nodes[2].len == len;
+            *out.iter().find(to_all).expect("an append all three took")
+        };
+        let mut s = CState::default();
+        (s.owners[0].phase, s.owners[0].need) = (2, 2);
+        let t = appended(&s, 0);
+        assert_eq!((t.acked, t.acked_by, t.reused), ([1, 0], [1, 0], false));
+        let t = appended(&t, 0);
+        assert_eq!((t.acked, t.acked_by, t.reused), ([1, 1], [1, 1], false));
+
+        // owner 2 took over holding entry 1 as acknowledged: its append re-acknowledges it
+        let mut s = CState {
+            acked: [1, 0],
+            acked_by: [1, 0],
+            ..Default::default()
+        };
+        (s.owners[1].phase, s.owners[1].need) = (2, 2);
+        (s.owners[1].log, s.owners[1].len) = ([1, 0], 1);
+        let t = appended(&s, 1);
+        assert_eq!((t.acked, t.acked_by, t.reused), ([1, 2], [1, 2], false));
+        s.owners[1].log = [2, 0]; // other bytes at number 0
+        assert!(appended(&s, 1).reused);
+    }
+
     fn run_copies_model(joint: bool) -> OwnedCopies {
         OwnedCopies {
             joint,
