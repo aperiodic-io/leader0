@@ -1461,6 +1461,8 @@ mod props_majority {
         }
         let (n0, n1) = (start(&c, 0).await, start(&c, 1).await);
         let n2 = last.unwrap();
+        // (a peer node 2 dialled while down is left alone for 250 ms)
+        tokio::time::sleep(Duration::from_millis(300)).await;
         for _ in 0..3 {
             for n in [&n0, &n1, &n2] {
                 let _ = pass(n).await;
