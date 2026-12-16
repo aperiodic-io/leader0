@@ -1809,8 +1809,8 @@ Storing at a replica and replying are one step; a power loss between them is a l
   a power loss needs, since the contested set and the batches not yet confirmed are in RAM
   (`MC_contested_restart`, the rule off: node 0 restarted with the bytes the others did not
   acknowledge, and nothing tells it again); with it that holds
-  (`MC_contested_restart_compared`), but only with a full sweep (every `FULL_SWEEP_PASSES`
-  passes and the first after a start), as a digest in the incremental inventory alone is
+  (`MC_contested_restart_compared`), but only with a full sweep (at most every `FULL_SWEEP_MS`, 10 minutes,
+  and the first pass after a start), as a digest in the incremental inventory alone is
   compared once (`digest_incremental_only`, `MC_contested_restart_incremental`). The code:
   `props_majority::a_node_that_stored_bytes_a_majority_does_not_hold_serves_them_to_no_reader_and_gives_them_up`
   (`crates/cluster/tests/cluster.rs`, the Jepsen history on three in-process nodes; failed
@@ -1857,6 +1857,14 @@ Storing at a replica and replying are one step; a power loss between them is a l
   a majority settles it (keeping it); the newest values of a key whose newest put is contested
   read as none meanwhile (the put before it is not kept); the lost
   disk above before the origin told any replica (a stall, not a loss, at `copies` above half);
+  a regrown node counts as caught up once a pass followed a majority of the nodes, itself
+  included, where the model's `CaughtUp` asks for every up peer (at `copies` above half the
+  majority followed holds every acknowledged batch, so a regrown node repaired it first; below
+  half it is the limit above); `firsthand_votes` by clocks: a copy votes only if its batch's
+  origin accepted it `VOTE_SKEW_MS` (60 s) after this node caught up, by this node's clock, so
+  an origin's clock ahead by more lets a copy of a batch accepted before the catch-up vote;
+  marks a peer is told past `TELL_QUEUE` waiting are dropped, counted
+  (`leader0_acked_untold_total`);
   a node with a new disk whose peer's repair followed its new log before it asked
   (`Control::Followed` is asked before the node listens, and of a peer that did not answer
   then at its first pass); while two nodes' lists differ, a peer's `FetchLog` is told from a

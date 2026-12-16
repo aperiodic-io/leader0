@@ -493,10 +493,19 @@ const RESEND_BYTES: usize = 64 << 20;
 /// minutes idle.
 const PRUNE_EVERY_MS: u64 = 30_000;
 
-/// A repair pass follows each peer's log from its start every this many passes, the first
-/// after a start among them (`Node::repair_pass`): the contents of logs no one wrote since are
-/// compared again (the Replication model's `digest_incremental_only`, which must fail).
-const FULL_SWEEP_PASSES: u64 = 64;
+/// A repair pass follows each peer's log from its start at most this often, the first pass
+/// after a start included (`Node::repair_pass`): the contents of logs no one wrote since are
+/// compared again (the Replication model's `digest_incremental_only`, which must fail). A sweep
+/// reads the index of each peer's whole log.
+const FULL_SWEEP_MS: u64 = 600_000;
+
+/// The marks a peer is told in one `Control::Acked` at most (`Node::flush_tells`).
+const TELL_BATCHES: usize = 4096;
+
+/// The marks a peer waits to be told at most: past it a mark is not queued, and counted
+/// (`leader0_acked_untold_total`; the peer, down for long, settles its copies by a majority of
+/// copies that vote).
+const TELL_QUEUE: usize = 1 << 16;
 
 /// The contested batches a repair pass tries to settle at most (`Node::settle_contested`).
 const CONTESTED_PER_PASS: usize = 16;
@@ -661,8 +670,10 @@ pub struct NodeOf<T: Tenancy> {
     resent: AtomicU64,
     /// Where the next repair pass starts in the contested set (`settle_contested`).
     contested_from: AtomicUsize,
-    /// Repair passes since this start (`FULL_SWEEP_PASSES`).
-    passes: AtomicU64,
+    /// When the last full sweep began (ms; 0: none since this start, `FULL_SWEEP_MS`).
+    swept_ms: AtomicU64,
+    /// Marks not queued for a peer (`TELL_QUEUE`, `leader0_acked_untold_total`).
+    untold: AtomicU64,
     /// The last log each peer's resend reached (`Node::resend_unconfirmed`): the next begins
     /// after it.
     resend_after: parking_lot::Mutex<HashMap<u32, LogId>>,
@@ -885,7 +896,8 @@ impl<T: Tenancy> NodeOf<T> {
             gave_up: AtomicU64::new(0),
             resent: AtomicU64::new(0),
             contested_from: AtomicUsize::new(0),
-            passes: AtomicU64::new(0),
+            swept_ms: AtomicU64::new(0),
+            untold: AtomicU64::new(0),
             resend_after: Default::default(),
             askers: Default::default(),
             tell: Default::default(),
@@ -1781,8 +1793,17 @@ impl<T: Tenancy> NodeOf<T> {
                 let mut digests = vec![];
                 if format == INVENTORY_FORMAT {
                     for (f, ranges) in &logs {
-                        let d = self.local.store.digests(&f.log, ranges);
-                        digests.push(d.map_err(anyhow::Error::msg)?);
+                        // (a log whose index does not read: no range of it compared, the page
+                        // answered for the others)
+                        let d = self
+                            .local
+                            .store
+                            .digests(&f.log, ranges)
+                            .unwrap_or_else(|e| {
+                                tracing::warn!("the digests of {:?}: {e}", f.log);
+                                LogDigest::default()
+                            });
+                        digests.push(d);
                     }
                 }
                 ControlResp::Inventory(Inventory {
@@ -2886,10 +2907,18 @@ impl<T: Tenancy> NodeOf<T> {
         let m = self.members();
         let mut waits = 0u32;
         let mut followed = 0;
-        // (every `FULL_SWEEP_PASSES` passes, the first after a start included, each peer's log
-        // from its start: a quiet log's contents compared again, the model's
-        // `digest_incremental_only` off)
-        let sweep = (self.passes.fetch_add(1, Ordering::Relaxed)).is_multiple_of(FULL_SWEEP_PASSES);
+        // (at most every `FULL_SWEEP_MS`, the first pass after a start included, each peer's
+        // log from its start: a quiet log's contents compared again, the model's
+        // `digest_incremental_only` off; and a peer that refused format 2 asked for it again)
+        let now = crate::store::now_ms();
+        let last = self.swept_ms.load(Ordering::Relaxed);
+        let sweep = last == 0 || now.saturating_sub(last) >= FULL_SWEEP_MS;
+        if sweep {
+            self.swept_ms.store(now.max(1), Ordering::Relaxed);
+            m.peers
+                .iter()
+                .for_each(|p| p.frontiers_only.store(false, Ordering::Relaxed));
+        }
         for p in &m.peers {
             self.decide_regrown(p).await;
             self.flush_tells(p).await;
@@ -2954,8 +2983,10 @@ impl<T: Tenancy> NodeOf<T> {
 
     /// Follows the peer's log from where the last pass stopped (`Control::Inventory`): compares
     /// the frontiers of the logs it wrote since with ours and fetches only where it holds
-    /// sequences we lack. A pass costs O(what the peer logged since), not O(logs): a dormant
-    /// stream is not read unless the peer wrote to it. After a peer's restart its log may have
+    /// sequences we lack, and compares contents where it can (`compare_digests`). A pass costs
+    /// O(what the peer logged since), not O(logs), but for a sweep's (`FULL_SWEEP_MS`), which
+    /// reads every log's frontier: otherwise a dormant stream is not read unless the peer wrote
+    /// to it. After a peer's restart its log may have
     /// lost an unsynced tail (write caching) and logged other records at those LSNs: the peer
     /// answers from where its log ended when it opened (`rejoin`). This node's position in each
     /// peer's log is in its checkpoint: a new data directory follows every peer from its start.
@@ -3561,6 +3592,7 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
                 "leader0_inventory_frontiers_dropped_total",
                 &self.dropped_frontiers,
             ),
+            ("leader0_acked_untold_total", &self.untold),
         ] {
             let _ = writeln!(
                 out,

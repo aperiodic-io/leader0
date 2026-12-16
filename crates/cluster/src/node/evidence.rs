@@ -6,13 +6,26 @@
 
 use super::*;
 
-/// The marks a peer is told at most in one `Control::Acked` (`Node::flush_tells`): the rest
-/// wait for the next pass.
-const TELL_BATCHES: usize = 4096;
+/// How far apart two nodes' clocks may be for `firsthand_votes` to hold by them: a copy of a
+/// batch whose origin accepted it within this of when this node caught up does not vote
+/// (`votes_at`). A clock ahead by more lets a batch accepted before the catch-up vote.
+pub(super) const VOTE_SKEW_MS: u64 = 60_000;
 
-/// The marks a peer waits to be told at most: past it a mark is not queued (the peer, down
-/// for long, is told none of them; its copies settle by a majority of copies that vote).
-const TELL_QUEUE: usize = 1 << 16;
+/// Whether a disk is lost by what a peer says: it followed this node's log to `next`, past
+/// its `end` now, and the disk never caught up before (`votes_since` 0).
+pub(super) fn lost_disk(votes_since: u64, next: u64, end: u64) -> bool {
+    votes_since == 0 && next > end
+}
+
+/// Whether a copy of a batch accepted at `accept_ms` votes on a disk whose copies vote since
+/// `votes_since` (`Db::votes_since`).
+pub(super) fn votes_at(votes_since: u64, accept_ms: Option<u64>) -> bool {
+    match votes_since {
+        0 => true,
+        u64::MAX => false,
+        since => accept_ms.is_some_and(|t| t >= since.saturating_add(VOTE_SKEW_MS)),
+    }
+}
 
 impl<T: Tenancy> NodeOf<T> {
     /// This node's disk was lost and it has not caught up with its peers since (the model's
@@ -26,11 +39,7 @@ impl<T: Tenancy> NodeOf<T> {
     /// confirm a replicate (rule `firsthand_votes`): not one of a batch accepted before this
     /// node, its disk lost, caught up.
     pub(crate) fn votes_ms(&self, accept_ms: Option<u64>) -> bool {
-        match self.votes_since.load(Ordering::Acquire) {
-            0 => true,
-            u64::MAX => false,
-            since => accept_ms.unwrap_or(0) >= since,
-        }
+        votes_at(self.votes_since.load(Ordering::Acquire), accept_ms)
     }
 
     /// `votes_ms` of the batch `id` this node holds.
@@ -64,9 +73,9 @@ impl<T: Tenancy> NodeOf<T> {
         };
         // (answered: a peer of a release before it answers an error, and says nothing)
         self.undecided.lock().retain(|&x| x != p.cfg.id);
+        let since = self.votes_since.load(Ordering::Acquire);
         if let Ok(ControlResp::Followed { next }) = ControlResp::decode(&f.body)
-            && next > self.local.store.durable_len()
-            && !self.regrown()
+            && lost_disk(since, next, self.local.store.durable_len())
         {
             tracing::warn!(
                 "node {} followed this node's log to {next}, past its end: this node's disk was \
@@ -82,6 +91,8 @@ impl<T: Tenancy> NodeOf<T> {
     /// whose disk was lost has caught up (the model's `CaughtUp`). Its copies of batches
     /// accepted from now on vote.
     pub(super) fn caught_up(&self) {
+        // (a peer that answers late says nothing more: this disk caught up once)
+        self.undecided.lock().clear();
         if self.regrown() {
             tracing::warn!("this node caught up with its peers: it takes writes again");
             self.set_votes_since(crate::store::now_ms().max(1));
@@ -96,6 +107,7 @@ impl<T: Tenancy> NodeOf<T> {
         for &p in peers {
             let q = g.entry(p).or_default();
             if q.1 >= TELL_QUEUE {
+                self.untold.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             q.0.entry(id.log.clone())
@@ -105,14 +117,19 @@ impl<T: Tenancy> NodeOf<T> {
         }
     }
 
-    /// Tells `p` what it waits to be told was acknowledged (`Control::Acked`), at most
-    /// `TELL_BATCHES` of it. What a send that failed took is queued again; a peer that refuses
-    /// the request (a version before it) is told none of it.
+    /// Tells `p` all it waits to be told was acknowledged (`Control::Acked`), `TELL_BATCHES`
+    /// a frame. What a send that failed took is queued again, and the pass tells it no more; a
+    /// peer that refuses the request (a version before it) is told none of it.
     pub(super) async fn flush_tells(&self, p: &Peer) {
+        while self.flush_tells_once(p).await {}
+    }
+
+    /// One frame of `flush_tells`: whether it was told and more may wait.
+    async fn flush_tells_once(&self, p: &Peer) -> bool {
         let marks = {
             let mut g = self.tell.lock();
             let Some(q) = g.get_mut(&p.cfg.id) else {
-                return;
+                return false;
             };
             let mut out = vec![];
             let mut n = 0;
@@ -137,11 +154,11 @@ impl<T: Tenancy> NodeOf<T> {
             out
         };
         if marks.is_empty() {
-            return;
+            return false;
         }
         let ask = Control::Acked { marks };
         match self.peer_control(p, &ask).await {
-            Ok(_) => {}
+            Ok(_) => true,
             Err(e) => {
                 tracing::debug!("telling peer {} what was acknowledged: {e:#}", p.cfg.id);
                 let Control::Acked { marks } = ask else {
@@ -156,6 +173,7 @@ impl<T: Tenancy> NodeOf<T> {
                         self.tell_acked(&id, ident, &[p.cfg.id]);
                     }
                 }
+                false
             }
         }
     }
@@ -203,13 +221,28 @@ impl<T: Tenancy> NodeOf<T> {
         let mine = self.holds(&id.log.stream);
         let ask = Control::Held { id: id.clone() };
         let mut said: Vec<(&Arc<Peer>, u64, bool, bool)> = vec![];
+        let fetch = Control::Fetch {
+            ids: vec![id.clone()],
+        };
         for p in &peers {
-            if let Ok(f) = self.peer_control(p, &ask).await
-                && let Ok(ControlResp::Held {
-                    held: Some((i, acked, votes)),
-                }) = ControlResp::decode(&f.body)
-            {
-                said.push((p, i, acked, votes));
+            let Ok(f) = self.peer_control(p, &ask).await else {
+                continue;
+            };
+            match ControlResp::decode(&f.body) {
+                Ok(ControlResp::Held { held }) => {
+                    said.extend(held.map(|(i, acked, votes)| (p, i, acked, votes)));
+                }
+                // (a peer of a release before it: its bytes, counted as a copy that votes and
+                // that it does not show acknowledged, as the head count before took them)
+                _ => {
+                    if let Ok(f) = self.peer_control(p, &fetch).await
+                        && f.kind == Kind::Batches
+                        && f.body.len() > 4
+                        && let Ok(b) = Batch::parse(f.body.slice(4..))
+                    {
+                        said.push((p, b.ident(), false, true));
+                    }
+                }
             }
         }
         // (a peer that marks these bytes acknowledged says they were: this node keeps them)
@@ -252,9 +285,6 @@ impl<T: Tenancy> NodeOf<T> {
         if winner == ident {
             return Ok(());
         }
-        let fetch = Control::Fetch {
-            ids: vec![id.clone()],
-        };
         for (p, ..) in said.iter().filter(|x| x.1 == winner) {
             let Ok(f) = self.peer_control(p, &fetch).await else {
                 continue;
@@ -338,8 +368,14 @@ impl<T: Tenancy> NodeOf<T> {
             }
             let mine = self.local.store.frontier(&theirs.log);
             let ranges: Vec<u64> = d.ranges.iter().map(|x| x.0).collect();
-            let ours =
-                (self.local.store.digests(&theirs.log, &ranges)).map_err(anyhow::Error::msg)?;
+            // (a log whose index does not read here is not compared, the others are)
+            let ours = match self.local.store.digests(&theirs.log, &ranges) {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::warn!("comparing {:?} with peer {}: {e}", theirs.log, p.cfg.id);
+                    continue;
+                }
+            };
             let floors = (ours.floor, d.floor);
             for (&(r, x), &(_, y)) in std::iter::zip(&d.ranges, &ours.ranges) {
                 if x == y || !compared_range(r, floors, &mine, &theirs) {
@@ -353,7 +389,12 @@ impl<T: Tenancy> NodeOf<T> {
                 };
                 let f = self.peer_control(p, &ask).await?;
                 let Ok(ControlResp::Idents { batches }) = ControlResp::decode(&f.body) else {
-                    bail!("peer {} answered no identities", p.cfg.id);
+                    tracing::warn!(
+                        "peer {} answered no identities of {:?}",
+                        p.cfg.id,
+                        theirs.log
+                    );
+                    continue;
                 };
                 let log = &theirs.log;
                 for (first_seq, ident) in batches {
@@ -409,6 +450,36 @@ mod props_digest {
             let whole = frontier(ha, ha);
             prop_assert_eq!(compared_range(r, (fa, fb), &whole, &whole), lo >= fa.max(fb));
         }
+    }
+
+    /// Why (the review's finding): a node is regrown only by what a peer says of a disk that
+    /// never caught up before: once it has, a peer that answers late (down at the start) must
+    /// not make it regrown again, which voided the votes of the copies it took meanwhile.
+    #[test]
+    fn a_disk_is_taken_for_lost_only_before_it_ever_caught_up() {
+        assert!(
+            lost_disk(0, 10, 5),
+            "followed past the end of a disk never caught up"
+        );
+        assert!(!lost_disk(0, 5, 5));
+        assert!(!lost_disk(0, 0, 0), "never followed");
+        assert!(!lost_disk(u64::MAX, 10, 5), "regrown already");
+        assert!(!lost_disk(1_000, 10, 5), "caught up since");
+    }
+
+    /// Why (the review's finding): whether a copy votes goes by the origin's clock (its
+    /// accept time) against this node's (when it caught up). An origin's clock ahead made a
+    /// batch accepted before the catch-up look after it, and its copy voted. A batch accepted
+    /// within `VOTE_SKEW_MS` of it does not vote either: the log may stall there, never lose.
+    #[test]
+    fn a_copy_votes_only_past_the_skew_after_the_catch_up() {
+        let since = 1_000_000;
+        assert!(votes_at(0, Some(1)));
+        assert!(!votes_at(u64::MAX, Some(u64::MAX)));
+        assert!(!votes_at(since, Some(since)));
+        assert!(!votes_at(since, Some(since + VOTE_SKEW_MS - 1)));
+        assert!(votes_at(since, Some(since + VOTE_SKEW_MS)));
+        assert!(!votes_at(since, None));
     }
 
     /// Why: a node of the release before the digests refuses an inventory of format 2 with

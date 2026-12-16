@@ -6698,6 +6698,51 @@ mod model_acked {
         assert!(node.local.is_fatal());
     }
 
+    /// Why (the review's finding): a pass told a peer at most `TELL_BATCHES` marks, and past
+    /// `TELL_QUEUE` waiting a mark was dropped without a word: at a few thousand acknowledged
+    /// batches a second most replicas were never told. A pass tells all that wait, in frames of
+    /// `TELL_BATCHES`; a mark dropped is counted.
+    #[tokio::test]
+    async fn a_pass_tells_a_peer_every_mark_that_waits() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
+        c.segment_size = 1 << 20;
+        let (at, _) = answering_peer(1, AckStatus::Ok).await;
+        c.peers = vec![PeerConfig {
+            id: 1,
+            domain: "b".into(),
+            addr: format!("tcp://{at}").parse().unwrap(),
+        }];
+        let node = Node::open(c).await.unwrap();
+        let peer = node.members().peers[0].clone();
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        for seq in 0..(3 * TELL_BATCHES as u64) {
+            let id = BatchId {
+                log: log.clone(),
+                first_seq: seq,
+            };
+            node.tell_acked(&id, seq, &[1]);
+        }
+        node.flush_tells(&peer).await;
+        assert!(node.tell.lock().is_empty(), "all told in one pass");
+        for seq in 0..(TELL_QUEUE as u64 + 5) {
+            let id = BatchId {
+                log: log.clone(),
+                first_seq: seq,
+            };
+            node.tell_acked(&id, seq, &[1]);
+        }
+        assert!(
+            node.local
+                .metrics()
+                .contains("\nleader0_acked_untold_total 5\n")
+        );
+    }
+
     /// Why: a pass's re-sends are bounded in bytes as well as in count (each batch up to a frame):
     /// the pass that passes `RESEND_BYTES` ends with that batch, and the next goes on.
     #[tokio::test]
