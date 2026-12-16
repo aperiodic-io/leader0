@@ -113,6 +113,8 @@ impl<A: Addon> LocalNode<A> {
             log,
             refused: answer.err(),
             ckpt: copy.ckpt,
+            // (the cluster's node names its lists: `Node::owned_control`)
+            lists: vec![],
         })
     }
 

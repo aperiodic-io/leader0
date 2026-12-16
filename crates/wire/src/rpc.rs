@@ -610,7 +610,12 @@ impl RpcClient {
     pub async fn raw(&self, kind: Kind, body: bytes::Bytes, timeout: Duration) -> Result<Frame> {
         let start = crate::clock::now();
         let sent = tokio::time::timeout(timeout, self.enqueue(kind, body)).await;
-        let (id, rx) = sent.map_err(|_| anyhow!("rpc timeout after {timeout:?}"))??;
+        let (id, rx) = sent.map_err(|_| {
+            // (cancelled before its frame was taken: sent nothing)
+            anyhow::Error::new(crate::client::NotSent(anyhow!(
+                "rpc timeout after {timeout:?}"
+            )))
+        })??;
         self.wait(
             id,
             rx,
@@ -621,21 +626,36 @@ impl RpcClient {
     }
 
     /// `raw`'s request on the connection's way out: frames enqueued one after another leave in
-    /// that order. Its answer is `wait`'s.
+    /// that order. Its answer is `wait`'s. The request is registered until its frame is taken
+    /// by the connection's queue: a caller that gives up before (this future dropped while
+    /// the queue has no room) takes it back out, so a stalled peer does not fill `pending`.
+    /// An error from here sent nothing (`client::NotSent`).
     pub async fn enqueue(
         &self,
         kind: Kind,
         body: bytes::Bytes,
     ) -> Result<(u64, oneshot::Receiver<Frame>)> {
+        /// Takes the request back out of `pending` unless disarmed (its frame was taken).
+        struct Unregister<'a>(Option<(&'a Pending, u64)>);
+        impl Drop for Unregister<'_> {
+            fn drop(&mut self) {
+                if let Some((pending, id)) = self.0.take() {
+                    pending.lock().remove(&id);
+                }
+            }
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().insert(id, tx);
+        let mut guard = Unregister(Some((&self.pending, id)));
         // (registered, then checked: the reader marks the connection closed before it lets go
         // of those waiting, so one that ends after this check drops this one too)
         if self.is_closed() || self.tx.send(Frame::new(kind, id, body)).await.is_err() {
-            self.pending.lock().remove(&id);
-            bail!("connection closed");
+            return Err(anyhow::Error::new(crate::client::NotSent(anyhow!(
+                "connection closed"
+            ))));
         }
+        guard.0 = None;
         Ok((id, rx))
     }
 
@@ -1598,6 +1618,56 @@ mod props {
                 prop_assert!(vectored_calls > 0);
             }
         }
+    }
+
+    /// Why: a request that times out before the connection's way out takes its frame was sent
+    /// nothing (`client::NotSent`, which an owner counts as a node not reached); one that timed
+    /// out waiting for its answer was sent, and its outcome is not known.
+    #[tokio::test(start_paused = true)]
+    async fn a_raw_request_that_times_out_before_it_is_queued_was_not_sent() {
+        let (ours, _theirs) = tokio::io::duplex(1); // (never read)
+        let (r, w) = tokio::io::split(ours);
+        let c = RpcClient::start(Box::new(r), Box::new(w));
+        let (mut unsent, mut sent) = (0, 0);
+        for _ in 0..5000 {
+            let t = Duration::from_millis(1);
+            let e = (c.raw(Kind::Control, bytes::Bytes::new(), t).await)
+                .expect_err("no answer ever comes");
+            match e.downcast_ref::<crate::client::NotSent>() {
+                Some(_) => unsent += 1,
+                None => sent += 1,
+            }
+        }
+        assert!(unsent > 0 && sent > 0, "unsent {unsent}, sent {sent}");
+    }
+
+    /// Why: a request whose caller gave up while its frame waited for room on the connection's
+    /// way out (`enqueue`'s send, on a peer that reads nothing) was left registered for ever:
+    /// the timeout dropped the future after the insert, and nothing took the entry out. A busy
+    /// connection to a stalled peer grew `pending` by every request that timed out. What stays
+    /// registered is the requests whose frames were taken, which wait for an answer.
+    #[tokio::test(start_paused = true)]
+    async fn model_a_request_cancelled_before_its_frame_is_queued_is_not_left_registered() {
+        let (ours, _theirs) = tokio::io::duplex(1); // (never read)
+        let (r, w) = tokio::io::split(ours);
+        let c = RpcClient::start(Box::new(r), Box::new(w));
+        let mut taken = Vec::new();
+        for _ in 0..5000 {
+            let q = tokio::time::timeout(
+                Duration::from_millis(1),
+                c.enqueue(Kind::Control, bytes::Bytes::new()),
+            )
+            .await;
+            if let Ok(q) = q {
+                taken.push(q.unwrap());
+            }
+        }
+        assert!(taken.len() < 5000, "the channel never filled");
+        assert_eq!(
+            c.pending.lock().len(),
+            taken.len(),
+            "requests left registered after their caller gave up"
+        );
     }
 
     /// Why: a request or a feed begun as its connection's reader ends is told the connection

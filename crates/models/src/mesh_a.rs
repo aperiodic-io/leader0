@@ -167,6 +167,12 @@ mod replication {
         /// The same bits: node `n` knows its bytes at `i` acknowledged (its own append's ack at
         /// `copies`: `Ack`), in RAM.
         ackd: u8,
+        /// The same bits: node `n`'s retention took its batch at `i` (`Expire`): it holds
+        /// none, takes none again (below its floor) and answers a replicate of it `Expired`.
+        expired: u8,
+        /// The variants a node gave a copy of up, to its retention (`Expire`) or a yield, bits
+        /// as `acked`: other bytes held until then (`HiddenOnlyContested`).
+        gone_v: u8,
     }
 
     #[derive(Clone, Copy)]
@@ -195,6 +201,10 @@ mod replication {
         /// `Settles`: once nothing is left to do, no node hides its batch (a log stalled there
         /// for good, with no step left to settle it: an availability cost).
         pub settles: bool,
+        /// `HiddenOnlyContested`: once nothing is left to do, a node hides its batch only if
+        /// some node holds other bytes under its identity, or held them until its retention or
+        /// a yield took them (a conflict there was real).
+        pub hidden_only_contested: bool,
     }
 
     impl Invs {
@@ -212,6 +222,7 @@ mod replication {
             reads_acked_settled: false,
             acked_readable: false,
             settles: false,
+            hidden_only_contested: false,
         };
     }
 
@@ -269,6 +280,16 @@ mod replication {
         /// Rule `repair_compares` (not built: a per-log content digest in repair): a node learns
         /// of a peer's other bytes whether or not it tracks the batch (after a restart).
         pub repair_compares: bool,
+        /// A fault: `Expire(n, i)`, node `n`'s retention takes its batch at `i` (retention
+        /// cleaners run at different moments on different nodes): it answers a replicate or a
+        /// resend of it `Local::Expired`.
+        pub expires: bool,
+        /// Rule `expired_unknown` (`Node::replicate`'s answer to `Local::Expired`): a node whose
+        /// retention took the batch answers `Unknown` (no copy here), which neither it nor the
+        /// sender learns as a conflict. Off, as built before: answered `Conflict`, so the
+        /// sender hides its own copy and yields to a majority that the expired peers do not
+        /// make: hidden until another copy appears (`MC_contested_expired_conflict`, `Settles`).
+        pub expired_unknown: bool,
     }
 
     impl Contest {
@@ -286,6 +307,8 @@ mod replication {
             stop_on_conflict: false,
             serve_after_ack: false,
             repair_compares: false,
+            expires: false,
+            expired_unknown: false,
         };
         /// The rules built.
         pub const BUILT: Self = Self {
@@ -296,6 +319,7 @@ mod replication {
             own_majority: true,
             ack_settles: true,
             replica_learns: true,
+            expired_unknown: true,
             ..Self::OFF
         };
     }
@@ -426,7 +450,14 @@ mod replication {
                         let mut ns = *s;
                         ns.sends[pidx] = attempt + 1;
                         let cur = s.st[n as usize][i as usize];
-                        if cur == ST_NONE {
+                        if s.expired & nbit_i(n, i) != 0 {
+                            // below its retention's floor (`Local::Expired`): refused as a
+                            // conflict, sent to no peer
+                            if attempt == 0 {
+                                ns.refused |= 1u8 << pidx;
+                                ns.sends[pidx] = self.max_sends;
+                            }
+                        } else if cur == ST_NONE {
                             let kept = if self.dedup {
                                 self.has_key && (s.idx & nbit) == 0
                             } else {
@@ -554,6 +585,7 @@ mod replication {
                     ns.q[nu] = 0;
                     ns.idx &= !nbit;
                     self.forget(&mut ns, n);
+                    ns.expired &= !(((1u8 << MAX_IDS) - 1) << (n as usize * MAX_IDS));
                     for slot in 0..n_slots {
                         if op_present(ns.ops[slot]) && op_node(ns.ops[slot]) == n {
                             ns.ops[slot] = 0;
@@ -562,6 +594,23 @@ mod replication {
                             ns.msgs[slot] = msgs_remove(ns.msgs[slot], n);
                         }
                     }
+                    emit(ns, 0);
+                }
+            }
+
+            // Expire(n, i): node `n`'s retention takes its batch at `i` (`contest.expires`)
+            for n in (0..n_nodes).filter(|_| self.contest.expires) {
+                for i in 0..n_ids {
+                    let b = nbit_i(n, i);
+                    if (s.up >> n) & 1 == 0 || !st_durable(s.st[n as usize][i as usize]) {
+                        continue;
+                    }
+                    let mut ns = *s;
+                    ns.st[n as usize][i as usize] = ST_NONE;
+                    ns.expired |= b;
+                    ns.gone_v |= 1 << self.pair_idx(i, st_variant(s.st[n as usize][i as usize]));
+                    (ns.pend, ns.knew, ns.ackd) = (ns.pend & !b, ns.knew & !b, ns.ackd & !b);
+                    ns.tracked &= !(0xf << tbase(n, i));
                     emit(ns, 0);
                 }
             }
@@ -641,7 +690,15 @@ mod replication {
                             ns.idx |= tbit;
                         }
                         let cur = s.st[t as usize][mi as usize];
-                        if cur == ST_NONE {
+                        if s.expired & nbit_i(t, mi) != 0 {
+                            // below its retention's floor: `Local::Expired`, `Unknown` with
+                            // `expired_unknown`, else answered as a conflict
+                            if !self.contest.expired_unknown && op_present(ns.ops[slot]) {
+                                self.settle_due(&mut ns, t, mi);
+                                let origin = op_node(ns.ops[slot]);
+                                self.learn(&mut ns, origin, mi);
+                            }
+                        } else if cur == ST_NONE {
                             ns.st[t as usize][mi as usize] = encode_st(mv, m_kept, written_status);
                             if op_present(ns.ops[slot]) {
                                 ns.ops[slot] |= tbit;
@@ -695,6 +752,7 @@ mod replication {
                         let pcur = s.st[p as usize][i as usize];
                         if st_durable(pcur)
                             && s.st[n as usize][i as usize] == ST_NONE
+                            && s.expired & nbit_i(n, i) == 0
                             && !(self.contest.hidden_unshared && self.hides(s, p, i))
                         {
                             let mut ns = *s;
@@ -735,6 +793,20 @@ mod replication {
                                 emit(ns, 0);
                             }
                         }
+                        // the resend to a peer whose retention took it (`Local::Expired`): with
+                        // `expired_unknown` unconfirmed, and given up once the sender's own
+                        // retention takes it (abstracted: given up); else a conflict learned
+                        if s.tracked & (1u32 << (tbase(n, i) + p as usize)) != 0
+                            && s.expired & nbit_i(p, i) != 0
+                            && (s.up >> n) & (s.up >> p) & 1 != 0
+                        {
+                            let mut ns = *s;
+                            ns.tracked &= !(1u32 << (tbase(n, i) + p as usize));
+                            if !self.contest.expired_unknown && self.contest.resend_learns {
+                                self.learn(&mut ns, n, i);
+                            }
+                            emit(ns, 0);
+                        }
                         if self.compare_enabled(s, n, p, i) {
                             let mut ns = *s;
                             self.learn(&mut ns, n, i);
@@ -763,6 +835,7 @@ mod replication {
                         }
                         if w != st_variant(own) {
                             ns.ackd &= !b;
+                            ns.gone_v |= 1 << self.pair_idx(i, st_variant(own));
                         }
                         ns.st[n as usize][i as usize] = encode_st(w, st_kept(own), written_status);
                         (ns.pend, ns.knew) = (s.pend & !b, s.knew & !b);
@@ -898,9 +971,12 @@ mod replication {
                     && (!self.contest.contested_retry || self.settles(s, n, i));
                 due || nodes.clone().any(|p| {
                     self.pass_enabled(s, n, p, i)
+                        || (s.tracked & (1u32 << (tbase(n, i) + p as usize)) != 0
+                            && s.expired & nbit_i(p, i) != 0)
                         || self.compare_enabled(s, n, p, i)
                         || (p != n
                             && own == ST_NONE
+                            && s.expired & nbit_i(n, i) == 0
                             && st_durable(s.st[p as usize][i as usize])
                             && !(self.contest.hidden_unshared && self.hides(s, p, i)))
                 })
@@ -974,6 +1050,8 @@ mod replication {
                 pend: 0,
                 knew: 0,
                 ackd: 0,
+                expired: 0,
+                gone_v: 0,
             }]
         }
 
@@ -1050,6 +1128,21 @@ mod replication {
                     let held = st_durable(s.st[n as usize][i as usize]);
                     if (s.up >> n) & 1 != 0 && held && self.hides(s, n, i) {
                         return Err("Settles");
+                    }
+                }
+            }
+
+            if self.invs.hidden_only_contested && self.settled(s) {
+                for (n, i, _) in self.triples() {
+                    let own = s.st[n as usize][i as usize];
+                    let other = (0..self.nodes).any(|m| {
+                        let c = s.st[m as usize][i as usize];
+                        st_durable(c) && st_variant(c) != st_variant(own)
+                    }) || (0..self.num_variants).any(|v| {
+                        v != st_variant(own) && s.gone_v & (1 << self.pair_idx(i, v)) != 0
+                    });
+                    if (s.up >> n) & 1 != 0 && st_durable(own) && self.hides(s, n, i) && !other {
+                        return Err("HiddenOnlyContested");
                     }
                 }
             }
@@ -1174,6 +1267,174 @@ mod replication {
                 }
             }
             true
+        }
+    }
+
+    /// Why (the diff's mutants: the `Expire` fault's steps, which no config's checker run told
+    /// apart): what each retention step does to one state, checked directly. A client's send to
+    /// nodes whose retention took the batch is refused at once, the client told; `Expire` takes
+    /// only a durable copy on an up node and forgets what the node knew of it; a lost disk
+    /// forgets its own retention's floor and no other node's.
+    #[cfg(test)]
+    mod model_expired_steps {
+        use super::*;
+
+        fn model() -> Replication {
+            let c = Contest {
+                expires: true,
+                ..Contest::BUILT
+            };
+            contested_lost(c, 0, 1, 1)
+        }
+
+        fn steps(m: &Replication, s: &State) -> Vec<State> {
+            let mut out = Vec::new();
+            m.next(s, &mut out);
+            out
+        }
+
+        #[test]
+        fn a_send_to_an_expired_node_is_refused_and_stores_nothing() {
+            let m = model();
+            let mut s = m.init()[0];
+            s.expired = nbit_i(0, 0) | nbit_i(1, 0) | nbit_i(2, 0);
+            let next = steps(&m, &s);
+            for v in 0..m.num_variants {
+                let p = m.pair_idx(0, v);
+                let sent: Vec<&State> =
+                    next.iter().filter(|ns| ns.sends[p] != s.sends[p]).collect();
+                assert_eq!(sent.len(), 3, "variant {v}: one send per node");
+                for ns in sent {
+                    assert_eq!(
+                        ns.refused,
+                        1 << p,
+                        "variant {v}: the client is told refused"
+                    );
+                    assert_eq!(ns.sends[p], m.max_sends, "variant {v}: and sends no more");
+                    assert_eq!((ns.st, ns.q, ns.ops), (s.st, s.q, s.ops), "variant {v}");
+                }
+            }
+        }
+
+        #[test]
+        fn retention_takes_a_durable_copy_on_an_up_node_only() {
+            let m = model();
+            let mut s = m.init()[0];
+            let held = encode_st(1, false, ST_SYNCED);
+            s.up = 0b110; // node 0 down, with a copy
+            s.st[0][0] = held;
+            s.st[1][0] = held; // node 1 up, with a copy; node 2 up, with none
+            (s.pend, s.knew, s.ackd, s.tracked) = (0b111111, 0b111111, 0b111111, u32::MAX);
+            let b = nbit_i(1, 0);
+            let next = steps(&m, &s);
+            let expired: Vec<&State> = next.iter().filter(|ns| ns.expired != 0).collect();
+            assert_eq!(expired.len(), 1, "only node 1's copy expires");
+            let ns = expired[0];
+            assert_eq!(ns.expired, b);
+            assert_eq!(ns.st[1][0], ST_NONE);
+            assert_eq!(ns.gone_v, 1 << m.pair_idx(0, 1));
+            assert_eq!(
+                (ns.pend, ns.knew, ns.ackd),
+                (s.pend & !b, s.knew & !b, s.ackd & !b)
+            );
+            assert_eq!(ns.tracked, s.tracked & !(0xf << tbase(1, 0)));
+        }
+
+        /// The steps that change only what a node tracks as unconfirmed, as `tracked` values.
+        fn untracked(m: &Replication, s: &State) -> Vec<u32> {
+            let only = |ns: &State| {
+                State {
+                    tracked: s.tracked,
+                    ..*ns
+                } == *s
+                    && ns != s
+            };
+            steps(m, s)
+                .iter()
+                .filter(|ns| only(ns))
+                .map(|ns| ns.tracked)
+                .collect()
+        }
+
+        #[test]
+        fn a_resend_to_a_peer_whose_retention_took_it_is_given_up_unlearned() {
+            let m = model();
+            let mut s = m.init()[0];
+            // node 1 holds the batch unconfirmed by node 2 (expired) and node 0 (holds none)
+            s.st[1][0] = encode_st(0, false, ST_SYNCED);
+            s.expired = nbit_i(2, 0);
+            let (to_2, to_0) = (1u32 << (tbase(1, 0) + 2), 1u32 << tbase(1, 0));
+            s.tracked = to_2 | to_0;
+            assert_eq!(untracked(&m, &s), vec![to_0], "given up, nothing learned");
+            assert!(
+                !steps(&m, &s).contains(&s),
+                "no resend of what nothing tracks"
+            );
+            for down in [0b011, 0b101] {
+                s.up = down; // the expired peer down, or the sender
+                assert_eq!(untracked(&m, &s), Vec::<u32>::new(), "up {down:#b}");
+            }
+        }
+
+        #[test]
+        fn a_resend_due_to_an_expired_peer_is_work_left_and_its_repair_is_not() {
+            let m = model();
+            let mut s = m.init()[0];
+            s.sends = [m.max_sends; 2];
+            s.st[0][0] = encode_st(0, false, ST_SYNCED);
+            s.st[1][0] = s.st[0][0];
+            assert!(!m.settled(&s), "node 2 is due a repair");
+            s.expired = nbit_i(2, 0);
+            assert!(
+                m.settled(&s),
+                "but its retention took it: it takes none again"
+            );
+            s.tracked = 1 << (tbase(1, 0) + 2);
+            assert!(!m.settled(&s), "node 1's resend to it is due");
+        }
+
+        #[test]
+        fn a_copy_hidden_with_no_other_bytes_anywhere_breaks_hidden_only_contested() {
+            let mut m = model();
+            m.invs = Invs {
+                hidden_only_contested: true,
+                ..Invs::NONE
+            };
+            for n in 0..m.nodes {
+                let mut s = m.init()[0];
+                s.sends = [m.max_sends; 2];
+                s.st[n as usize][0] = encode_st(0, false, ST_SYNCED);
+                // its peers' retention took theirs; it learned of other bytes, held nowhere
+                s.expired = (0..m.nodes)
+                    .filter(|&p| p != n)
+                    .fold(0, |e, p| e | nbit_i(p, 0));
+                s.knew = nbit_i(n, 0);
+                assert!(m.settled(&s), "node {n}");
+                assert_eq!(
+                    m.check_inv(&s, false),
+                    Err("HiddenOnlyContested"),
+                    "node {n}"
+                );
+                s.gone_v = 1 << m.pair_idx(0, 1);
+                assert_eq!(
+                    m.check_inv(&s, false),
+                    Ok(()),
+                    "node {n}: other bytes were held"
+                );
+            }
+        }
+
+        #[test]
+        fn a_lost_disk_forgets_its_own_floor_only() {
+            let m = model();
+            let mut s = m.init()[0];
+            s.expired = 0b111111;
+            let lost: Vec<State> = steps(&m, &s)
+                .into_iter()
+                .filter(|ns| ns.lost == 0b010)
+                .collect();
+            assert_eq!(lost.len(), 1);
+            assert_eq!(lost[0].expired, 0b110011);
         }
     }
 }
@@ -2260,6 +2521,57 @@ pub fn cases() -> Vec<Case> {
                 check_safety(&contested_lost(c, 0, 1, 1))
             },
         },
+        // Retention at different moments: node 0's batch reaches node 1 by repair before the
+        // fan-out, and the retention of nodes 1 and 2 takes it before the fan-out reaches them.
+        // Answered as a conflict (`expired_unknown` off, as built before), node 0 hides its own copy
+        // and its yield finds no majority (the expired nodes hold nothing): hidden for good, with
+        // no other bytes anywhere...
+        Case {
+            name: "mesh/MC_contested_expired_conflict",
+            spec: "MCReplication",
+            source_file: file!(),
+            expect: Some("HiddenOnlyContested"),
+            nightly: false,
+            run: || {
+                let c = Contest {
+                    expires: true,
+                    expired_unknown: false,
+                    ..Contest::BUILT
+                };
+                let mut m = contested(c, 0, 1);
+                m.invs = replication::Invs {
+                    hidden_only_contested: true,
+                    ..replication::Invs::NONE
+                };
+                check_safety(&m)
+            },
+        },
+        // ...answered `Unknown`, it is no conflict: nothing is hidden for it. (Retention takes
+        // acknowledged batches too, so `AckedSurvive` and `ReadsAckedSettled`, which count no
+        // retention, are not checked here; nor `Settles`: a real conflict whose third node's
+        // retention took its copy has no majority to settle on until retention ages the rest.)
+        Case {
+            name: "mesh/MC_contested_expired",
+            spec: "MCReplication",
+            source_file: file!(),
+            expect: None,
+            nightly: false,
+            run: || {
+                let c = Contest {
+                    expires: true,
+                    ..Contest::BUILT
+                };
+                let mut m = contested(c, 0, 1);
+                m.invs = replication::Invs {
+                    hidden_only_contested: true,
+                    no_conflicting_acks: true,
+                    reads_acked_known: true,
+                    acked_readable: true,
+                    ..replication::Invs::NONE
+                };
+                check_safety(&m)
+            },
+        },
         // Why `hidden_unshared` (the review's M1) was dropped: with no fault but lost messages,
         // two contents neither acknowledged, hidden one on each of two nodes, the third holding
         // neither, which it can repair from neither: no majority, no ack, and the log stalls
@@ -3118,4 +3430,23 @@ pub fn cases() -> Vec<Case> {
             },
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Why (the diff's mutants: `expired_unknown` dropped from `Contest::BUILT`, the `Expire`
+    /// fault's refusal inverted, both caught by no test): the model's mutants are caught only
+    /// where its configs run (as `owned::tests`). The two expired configs, a fraction of a second
+    /// in release, hold and fail as each says.
+    #[test]
+    fn the_expired_configs_hold_and_fail_as_each_says() {
+        let expired = |c: &&Case| c.name.starts_with("mesh/MC_contested_expired");
+        let cases: Vec<Case> = cases().into_iter().filter(|c| expired(&c)).collect();
+        assert_eq!(cases.len(), 2);
+        for c in &cases {
+            assert_eq!((c.run)().violated, c.expect, "{}", c.name);
+        }
+    }
 }

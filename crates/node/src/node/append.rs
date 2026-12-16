@@ -25,7 +25,7 @@ impl<A: Addon> LocalNode<A> {
             if !ds.is_empty() {
                 let hs: Vec<u64> = ds.iter().map(|&(_, h)| h).collect();
                 let mut dup = vec![];
-                d.check(&batch.id.log.stream, &hs, now_s(), &mut dup);
+                d.check(&batch.id.log.stream, &hs, dedup_now_s(), &mut dup);
                 claimed = dup.contains(&false);
                 if dup.contains(&true) {
                     let n = dup.iter().filter(|&&x| x).count();

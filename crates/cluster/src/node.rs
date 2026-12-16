@@ -1758,7 +1758,29 @@ impl<T: Tenancy> NodeOf<T> {
             !new,
             "this node is new to {stream:?} and has not settled under the list"
         );
-        self.local.owned_control(c).await
+        let lists = self.owner_lists(stream);
+        let mut answer = self.local.owned_control(c).await?;
+        if let ControlResp::Copy { lists: l, .. } = &mut answer {
+            *l = lists;
+        }
+        Ok(answer)
+    }
+
+    /// The stream's nodes by the list this node goes by, then by each list it went by since it
+    /// last settled, each as a mask of node ids: what an owner's request needs a majority of
+    /// (`ControlResp::Copy`'s `lists`; crates/models/src/owned.rs, OwnedCopies rule `joint`: a
+    /// count read at the takeover, from one node's list, let the copies change under it, and two
+    /// owners each take a majority of a different number of nodes).
+    fn owner_lists(&self, stream: &str) -> Vec<u32> {
+        let mask = |on: &[u32]| on.iter().fold(0u32, |m, &id| m | 1 << id);
+        let since = self.since.lock();
+        std::iter::once(mask(&self.nodes_of(stream)))
+            .chain(
+                since
+                    .iter()
+                    .map(|l| mask(&placed_by(stream, &l.nodes, &l.rules))),
+            )
+            .collect()
     }
 
     /// The stream's nodes by each list since the node last settled, as a mask, and how many of
@@ -3036,7 +3058,7 @@ impl<T: Tenancy> NodeOf<T> {
                             if let Some(d) = self.local.dedup.lock().as_mut().filter(|_| !stranded)
                             {
                                 let ds: Vec<u64> = digests(b).into_iter().map(|(_, h)| h).collect();
-                                d.record(&b.id.log.stream, &ds, now_s());
+                                d.record(&b.id.log.stream, &ds, dedup_now_s());
                             }
                         }
                         // (what this node forgot is a peer's to keep, not missing here)

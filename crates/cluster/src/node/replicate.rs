@@ -91,7 +91,7 @@ impl<T: Tenancy> NodeOf<T> {
             // as the origin released the ids its writer's older epochs left past their gaps
             self.local.release_stranded(d, &batch.id.log.stream, gaps);
             let ds: Vec<u64> = digests(&batch).into_iter().map(|(_, h)| h).collect();
-            d.record(&batch.id.log.stream, &ds, now_s());
+            d.record(&batch.id.log.stream, &ds, dedup_now_s());
         }
         match stored {
             Ok(Local::Stored) => {
@@ -102,16 +102,19 @@ impl<T: Tenancy> NodeOf<T> {
                 ack.status = AckStatus::Ok
             }
             Ok(Local::Duplicate) => ack.status = AckStatus::Duplicate,
-            Ok(Local::Conflict(e) | Local::Expired(e)) => {
-                tracing::warn!("replica conflict: {e}");
+            Ok(l @ (Local::Conflict(_) | Local::Expired(_))) => {
+                ack.status = refused_status(&l);
+                if let Local::Conflict(e) | Local::Expired(e) = &l {
+                    tracing::warn!("replica refused ({:?}): {e}", ack.status);
+                }
                 // this node holds other bytes than a peer's: settled with its peers, not
                 // hidden (`replica_learns`), unless it knows its own acknowledged
-                if let Some(ours) = self.local.store.get(&batch.id)
+                if ack.status == AckStatus::Conflict
+                    && let Some(ours) = self.local.store.get(&batch.id)
                     && !self.known_acked(&ours.id, ours.ident())
                 {
                     self.local.settle_due(&ours);
                 }
-                ack.status = AckStatus::Conflict;
                 return ack;
             }
             // (refused, not a conflict: the origin has nothing to yield to a majority for)
@@ -699,6 +702,19 @@ impl Fanout {
     }
 }
 
+/// How a replica answers a replicate its store took nothing of (`replicate`): other bytes under
+/// the identity are a `Conflict`, which its sender and it settle with their peers; a batch below
+/// its retention's floor (`Local::Expired`) is no copy here and nothing it holds against the
+/// sender's: `Unknown`. Answered `Conflict`, the sender hid its own copy and yielded to a
+/// majority the expired peers do not make (crates/models/src/mesh_a.rs, rule
+/// `expired_unknown`, `MC_contested_expired_conflict`).
+fn refused_status(l: &Local) -> AckStatus {
+    match l {
+        Local::Expired(_) => AckStatus::Unknown,
+        _ => AckStatus::Conflict,
+    }
+}
+
 #[cfg(test)]
 mod model_fanout {
     use super::*;
@@ -712,7 +728,7 @@ mod model_fanout {
         LocalExpired,
         LocalClosed,
         LocalErr,
-        Peer(usize, u8), // (its index, 0=confirm, 1=conflict, 2=other_ack, 3=err, 4..=6=bad confirm)
+        Peer(usize, u8), // (its index, 0=confirm, 1=conflict, 2=other_ack, 3=err, 4..=6=bad confirm, 7=expired)
     }
 
     /// The local write's step and one per peer (`peers` of them), in an arrival order.
@@ -725,7 +741,7 @@ mod model_fanout {
             Just(Step::LocalClosed),
             Just(Step::LocalErr),
         ];
-        (local, prop::collection::vec(0u8..7, peers))
+        (local, prop::collection::vec(0u8..8, peers))
             .prop_map(|(l, ps)| {
                 let peers = ps.into_iter().enumerate().map(|(i, k)| Step::Peer(i, k));
                 std::iter::once(l).chain(peers).collect::<Vec<_>>()
@@ -852,7 +868,10 @@ mod model_fanout {
                             3 => Err(anyhow!("timeout")),
                             4 => ok(crc ^ 1, 1 << pid),                // another batch's crc
                             5 => ok(crc, 1 << other),                  // another node's confirm
-                            _ => ok(crc, (1 << pid) | (1 << other)),   // more than its own
+                            6 => ok(crc, (1 << pid) | (1 << other)),   // more than its own
+                            // its retention took the batch: it holds none, so no conflict
+                            // (mesh/MC_contested_expired, rule `expired_unknown`)
+                            _ => Ok(Ack { status: refused_status(&Local::Expired("e".into())), copies: 0, nodes: 0, crc }),
                         };
                         // (only its own confirm of these bytes counts; a conflict is flagged)
                         match kind {

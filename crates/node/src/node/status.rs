@@ -23,11 +23,12 @@ impl<A: Addon> LocalNode<A> {
 
     /// `status` without the frontiers.
     pub fn counters(&self) -> Status {
-        let (dedup_entries, dedup_window_s) = self
-            .dedup
-            .lock()
-            .as_ref()
-            .map_or((0, 0), |d| (d.len() as u64, d.effective_window_s(now_s())));
+        let (dedup_entries, dedup_window_s) = self.dedup.lock().as_ref().map_or((0, 0), |d| {
+            (
+                d.len() as u64,
+                d.effective_window_s(crate::node::dedup_now_s()),
+            )
+        });
         use std::sync::atomic::Ordering::Relaxed;
         let (batches, events, bytes) = self.store.totals();
         let w = &self.wal.stats;

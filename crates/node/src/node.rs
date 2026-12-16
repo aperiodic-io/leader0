@@ -1330,6 +1330,15 @@ pub fn now_s() -> u64 {
     crate::clock::since_epoch().as_secs()
 }
 
+/// The second the dedup window counts: the wall clock as the process started, then seconds of a
+/// monotonic clock (`dedup::Clock`). A wall clock set back or forward moves no window.
+pub fn dedup_now_s() -> u64 {
+    static CLOCK: std::sync::OnceLock<crate::dedup::Clock> = std::sync::OnceLock::new();
+    CLOCK
+        .get_or_init(|| crate::dedup::Clock::new(now_s(), crate::clock::now()))
+        .now_s()
+}
+
 /// A batch queued to the log by `begin_local`; `claimed`: it took dedup ids.
 pub struct Queued {
     rx: oneshot::Receiver<Result<u64, String>>,
