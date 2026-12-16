@@ -273,9 +273,20 @@ async fn a_copy_votes_by_when_its_batch_was_accepted() {
             "since {since}, accepted {accepted:?}"
         );
     }
-    // (a retry of it, its copy not voting: no ack is built of it)
+    // (a retry of it, its copy not voting: no ack is built of it; nor of a replicate of a
+    // batch accepted before the catch-up, stored all the same)
     let (ack, _) = node.append_timed(1, b.bytes.clone(), vec![]).await;
     assert_eq!(ack.status, AckStatus::Unknown);
+    let other = Batch::encode(&LogId { epoch: 2, ..log() }, 0, &[(0, &b"y"[..])]).unwrap();
+    let ack = node.replicate(other.clone(), true, (1, 7), Some(t)).await;
+    assert_eq!(ack.status, AckStatus::Unknown, "a replicate");
+    assert!(
+        node.local
+            .store
+            .get(&Batch::parse(other).unwrap().id)
+            .is_some(),
+        "stored"
+    );
     node.local.store.db().set_failpoint(Some("votes_since"));
     node.set_votes_since(0);
     assert_eq!(

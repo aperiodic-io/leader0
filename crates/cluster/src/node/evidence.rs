@@ -135,7 +135,7 @@ impl<T: Tenancy> NodeOf<T> {
     async fn flush_tells_once(&self, p: &Peer) -> bool {
         let marks = {
             let mut g = self.tell.lock();
-            let Some(q) = g.get_mut(&p.cfg.id) else {
+            let Some(q) = g.get_mut(&p.cfg.id).filter(|q| !q.0.is_empty()) else {
                 return false;
             };
             let mut out = vec![];
@@ -160,9 +160,6 @@ impl<T: Tenancy> NodeOf<T> {
             }
             out
         };
-        if marks.is_empty() {
-            return false;
-        }
         let ask = Control::Acked {
             marks: marks.clone(),
         };
@@ -309,13 +306,11 @@ impl<T: Tenancy> NodeOf<T> {
             if was_shown {
                 self.local.store.mark_acked(id, winner);
             }
-            tracing::warn!(
-                "{id:?}: replaced bytes not acknowledged with those {}",
-                match was_shown {
-                    true => "a peer shows acknowledged",
-                    false => "a majority holds",
-                }
-            );
+            let by = match was_shown {
+                true => "a peer shows acknowledged",
+                false => "a majority holds",
+            };
+            tracing::warn!("{id:?}: replaced bytes not acknowledged with those {by}");
             return Ok(());
         }
         bail!("no peer holding the bytes that win gave them")
