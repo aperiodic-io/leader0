@@ -1301,6 +1301,25 @@ mod props_clock {
         assert_eq!(c.at(base + Duration::from_millis(61_999)), 1_061);
     }
 
+    /// Why (a mutant of `now_s`, a constant, missed): the clock reads now, from its start: a
+    /// window counted at one second for good would keep every id for ever, or none.
+    #[test]
+    fn the_clock_reads_now_from_its_start() {
+        let c = Clock::new(1_000, crate::clock::now());
+        assert!((1_000..1_005).contains(&c.now_s()), "{}", c.now_s());
+    }
+
+    /// Why (a mutant of `node::dedup_now_s`, a constant, missed): the node's window counts from
+    /// the wall clock as it started, its seconds on from there.
+    #[test]
+    fn the_node_s_window_clock_starts_at_the_wall_clock() {
+        let (wall, at) = (crate::node::now_s(), crate::node::dedup_now_s());
+        assert!(
+            at + 5 >= wall && at <= wall + 5,
+            "wall {wall}, window clock {at}"
+        );
+    }
+
     proptest! {
         /// Why: the window counted wall seconds. Fed through the clock (start plus monotonic
         /// seconds), an id kept at some second is a duplicate for as long as the window of that
