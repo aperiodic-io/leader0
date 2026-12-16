@@ -1,0 +1,55 @@
+running 16 tests
+test a_three_node_cluster_elects_a_leader ... ok
+test a_proposal_is_replicated_to_every_node ... ok
+test a_restarted_node_recovers_its_decided_watermark ... ok
+test lagging_follower_catches_up_via_snapshot_after_purge_and_leader_change ... ok
+test only_a_set_satisfying_both_sides_is_a_joint_quorum ... ok
+test a_membership_change_survives_a_leader_restart ... ok
+test linearizable_read_works_on_the_leader ... ok
+test learner_never_campaigns_and_receives_decided_entries ... ok
+test sim_registers_every_id_as_a_voter ... ok
+test a_membership_change_keeps_the_cluster_deciding ... ok
+test the_majority_side_keeps_making_progress_during_a_partition ... ok
+test writes_from_a_follower_are_refused_locally ... ok
+test an_isolated_minority_cannot_decide_but_the_majority_keeps_going ... ok
+test unreliable_delivery_never_breaks_the_ordering_invariants ... ok
+test chaos_partitions_restarts_and_concurrent_writes_preserve_agreement ... ok
+10k seeds: 3.173410992s, elected in 9998, wrote 9998
+test ten_thousand_seeds_never_break_the_invariants ... ok
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.18s
+running 17 tests
+test a_joiner_in_a_cluster_that_never_changed_adds_nothing ... ok
+test a_change_takes_effect_and_the_cluster_goes_quiet_without_writes ... ok
+test a_leader_order_change_moves_the_leader_a_window_later ... ok
+test a_change_takes_effect_without_writes_while_the_leader_is_down ... ok
+test a_member_is_replaced_and_the_new_majority_commits_without_it ... ok
+test a_leader_order_must_name_exactly_the_members_in_force ... ok
+test a_restarted_single_member_goes_quiet ... ok
+test a_removed_replica_added_back_while_away_does_not_retire_on_a_stale_view ... ok
+test half_of_an_even_new_membership_is_not_a_majority ... ok
+test a_restarted_replica_counts_answers_against_the_membership_it_catches_up_into ... ok
+test a_restarted_replica_keeps_asking_until_a_majority_answers ... ok
+test membership_changes_are_validated ... ok
+test a_replica_removed_while_down_learns_it_when_restarted ... ok
+test a_replica_added_back_after_its_probes_were_answered_does_not_retire ... ok
+test removed_majority_retires_only_after_the_new_members_caught_up ... ok
+test a_joiner_removed_again_retires_after_its_epochs_were_pruned ... ok
+test a_joiner_learns_from_new_members_once_every_configured_one_left ... ok
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+running 15 tests
+test every_order_of_growing_from_one_acceptor ... ok
+test every_order_of_replacing_the_acceptor_with_commit_notices_and_a_rejoin ... ok
+test simulate_a_chain_of_acceptor_changes ... ok
+test simulate_changing_acceptors_while_others_propose ... ok
+test simulate_two_acceptor_changes_at_once ... ok
+test simulate_concurrent_changes_with_restarts ... ok
+test simulate_changing_acceptors_with_commit_notices_restarts_and_rejoins ... ok
+test every_order_of_replacing_the_acceptor ... ok
+test simulate_concurrent_changes ... ok
+test every_order_of_a_change_with_restarts ... ok
+test every_order_of_a_change_with_restarts_and_commit_notices ... ok
+test every_order_of_a_retried_change ... ok
+test every_order_of_a_change_and_a_read ... ok
+test every_order_of_two_changes ... ok
+test every_order_of_shrinking_from_three_acceptors ... ok
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 31.09s

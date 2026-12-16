@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-cargo build --release --locked
+cargo build --release --locked --bin owned-bench
 bin=target/release/owned-bench
 echo kind,count,rss_bytes,creation_ns
 for run in 1 2 3; do

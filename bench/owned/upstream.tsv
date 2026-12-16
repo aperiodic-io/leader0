@@ -1,0 +1,11 @@
+tikv/raft-rs	2017-12-19T07:56:10Z	2026-12-08T07:10:14Z	false	Apache-2.0
+databendlabs/openraft	2021-05-14T05:45:16Z	2026-12-16T09:20:22Z	false	Apache-2.0
+jlon/OpenPaxos	2026-12-14T08:04:45Z	2026-12-14T08:57:27Z	false	MIT
+jdpanderson/pnyx	2026-10-08T17:12:56Z	2026-12-03T16:05:17Z	false	Apache-2.0
+dyxushuai/quepaxa	2026-10-13T05:36:06Z	2026-12-16T10:10:00Z	false	Apache-2.0
+benschulz/paxakos	2020-06-01T16:05:09Z	2023-01-15T18:01:05Z	false	GPL-3.0
+PierreZ/paros	2026-06-15T07:47:32Z	2026-12-16T09:39:33Z	false	Apache-2.0
+etcd-io/raft	2022-11-27T22:39:54Z	2026-12-11T10:16:36Z	false	Apache-2.0
+lni/dragonboat	2018-12-23T07:02:04Z	2025-07-23T14:39:30Z	false	Apache-2.0
+Tencent/phxpaxos	2016-05-13T10:13:24Z	2023-12-04T07:53:14Z	false	NOASSERTION
+vitorenesduarte/fantoch	2019-08-07T12:38:51Z	2024-03-01T21:54:38Z	false	Apache-2.0

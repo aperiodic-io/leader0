@@ -1,0 +1,24 @@
+pnyx: intersecting writer/claim quorums both orders, 3-5-3, stale epoch refused
+que: 100 local fast writes, 203 leader records 16348 bytes
+que: 3-5-3, cut, leader crash, replay, 244 applied
+raft: two streams across a new leader, 10 committed commands, 5 admitted, bytes [7,9]
+raft: campaign 12 messages, first proposal 8, 3-5-3 old leader isolated, divergent tail replaced
+open: seed 1 3-5-3, cut and restart, ack indices 1..8
+open: seed 2 3-5-3, cut and restart, ack indices 1..8
+open: seed 3 3-5-3, cut and restart, ack indices 1..8
+pnyx: intersecting writer/claim quorums both orders, 3-5-3, stale epoch refused
+que: 100 local fast writes, 203 leader records 16348 bytes
+que: 3-5-3, cut, leader crash, replay, 244 applied
+raft: two streams across a new leader, 10 committed commands, 5 admitted, bytes [7,9]
+raft: campaign 12 messages, first proposal 8, 3-5-3 old leader isolated, divergent tail replaced
+open: seed 1 3-5-3, cut and restart, ack indices 1..8
+open: seed 2 3-5-3, cut and restart, ack indices 1..8
+open: seed 3 3-5-3, cut and restart, ack indices 1..8
+pnyx: intersecting writer/claim quorums both orders, 3-5-3, stale epoch refused
+que: 100 local fast writes, 203 leader records 16348 bytes
+que: 3-5-3, cut, leader crash, replay, 244 applied
+raft: two streams across a new leader, 10 committed commands, 5 admitted, bytes [7,9]
+raft: campaign 12 messages, first proposal 8, 3-5-3 old leader isolated, divergent tail replaced
+open: seed 1 3-5-3, cut and restart, ack indices 1..8
+open: seed 2 3-5-3, cut and restart, ack indices 1..8
+open: seed 3 3-5-3, cut and restart, ack indices 1..8

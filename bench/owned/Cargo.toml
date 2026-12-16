@@ -4,8 +4,21 @@ name = "owned-bench"
 version = "0.1.0"
 edition = "2024"
 publish = false
+default-run = "owned-bench"
 
 [dependencies]
 omnipaxos = "=0.2.4"
 omnipaxos_storage = "=0.2.4"
 leader0-node = { path = "../../crates/node", features = ["test-util"] }
+pnyx = { version = "=0.2.1", default-features = false }
+quepaxa = "=0.10.1"
+bytes = "1"
+raft = { version = "=0.7.0", default-features = false, features = ["protobuf-codec"] }
+slog = "2"
+openpaxos-testing = "=0.1.0"
+openpaxos-types = "=0.1.0"
+openpaxos-engine = "=0.1.0"
+protobuf = "2"
+openraft = { version = "=0.10.1", default-features = false, features = ["tokio-rt", "serde", "type-alias"] }
+openraft-memstore = "=0.10.1"
+tokio = { version = "1", features = ["full"] }
