@@ -1918,10 +1918,16 @@ pub async fn reads_at_the_id(w: &mut Mesh, i: usize, what: String) {
             assert_eq!(f.body.slice(4..), b.bytes, "node {i}'s cursor: {events:?}");
             assert_eq!(events, ["the batch's own bytes"], "node {i}");
         }
-        // (never the other bytes: hidden, or given up for the batch shown acknowledged)
-        "the batch or nothing" if !f.body.is_empty() => {
-            assert_eq!(f.body.slice(4..), b.bytes, "node {i}'s cursor: {events:?}");
-            assert_eq!(events, ["the batch's own bytes"], "node {i}");
+        // (never the other bytes: hidden, or given up for the batch shown acknowledged; each
+        // read alone, as the node may give them up between the two)
+        "the batch or nothing" => {
+            if !f.body.is_empty() {
+                assert_eq!(f.body.slice(4..), b.bytes, "node {i}'s cursor: {events:?}");
+            }
+            assert!(
+                events.is_empty() || events == ["the batch's own bytes"],
+                "node {i}: {events:?}"
+            );
         }
         _ => assert!(
             f.body.is_empty() && events.is_empty(),
