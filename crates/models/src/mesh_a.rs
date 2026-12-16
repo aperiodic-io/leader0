@@ -1269,6 +1269,90 @@ mod replication {
             true
         }
     }
+
+    /// Why (the diff's mutants: the `Expire` fault's steps, which no config's checker run told
+    /// apart): what each retention step does to one state, checked directly. A client's send to
+    /// nodes whose retention took the batch is refused at once, the client told; `Expire` takes
+    /// only a durable copy on an up node and forgets what the node knew of it; a lost disk
+    /// forgets its own retention's floor and no other node's.
+    #[cfg(test)]
+    mod model_expired_steps {
+        use super::*;
+
+        fn model() -> Replication {
+            let c = Contest {
+                expires: true,
+                ..Contest::BUILT
+            };
+            contested_lost(c, 0, 1, 1)
+        }
+
+        fn steps(m: &Replication, s: &State) -> Vec<State> {
+            let mut out = Vec::new();
+            m.next(s, &mut out);
+            out
+        }
+
+        #[test]
+        fn a_send_to_an_expired_node_is_refused_and_stores_nothing() {
+            let m = model();
+            let mut s = m.init()[0];
+            s.expired = nbit_i(0, 0) | nbit_i(1, 0) | nbit_i(2, 0);
+            let next = steps(&m, &s);
+            for v in 0..m.num_variants {
+                let p = m.pair_idx(0, v);
+                let sent: Vec<&State> =
+                    next.iter().filter(|ns| ns.sends[p] != s.sends[p]).collect();
+                assert_eq!(sent.len(), 3, "variant {v}: one send per node");
+                for ns in sent {
+                    assert_eq!(
+                        ns.refused,
+                        1 << p,
+                        "variant {v}: the client is told refused"
+                    );
+                    assert_eq!(ns.sends[p], m.max_sends, "variant {v}: and sends no more");
+                    assert_eq!((ns.st, ns.q, ns.ops), (s.st, s.q, s.ops), "variant {v}");
+                }
+            }
+        }
+
+        #[test]
+        fn retention_takes_a_durable_copy_on_an_up_node_only() {
+            let m = model();
+            let mut s = m.init()[0];
+            let held = encode_st(1, false, ST_SYNCED);
+            s.up = 0b110; // node 0 down, with a copy
+            s.st[0][0] = held;
+            s.st[1][0] = held; // node 1 up, with a copy; node 2 up, with none
+            (s.pend, s.knew, s.ackd, s.tracked) = (0b111111, 0b111111, 0b111111, u32::MAX);
+            let b = nbit_i(1, 0);
+            let next = steps(&m, &s);
+            let expired: Vec<&State> = next.iter().filter(|ns| ns.expired != 0).collect();
+            assert_eq!(expired.len(), 1, "only node 1's copy expires");
+            let ns = expired[0];
+            assert_eq!(ns.expired, b);
+            assert_eq!(ns.st[1][0], ST_NONE);
+            assert_eq!(ns.gone_v, 1 << m.pair_idx(0, 1));
+            assert_eq!(
+                (ns.pend, ns.knew, ns.ackd),
+                (s.pend & !b, s.knew & !b, s.ackd & !b)
+            );
+            assert_eq!(ns.tracked, s.tracked & !(0xf << tbase(1, 0)));
+        }
+
+        #[test]
+        fn a_lost_disk_forgets_its_own_floor_only() {
+            let m = model();
+            let mut s = m.init()[0];
+            s.expired = 0b111111;
+            let lost: Vec<State> = steps(&m, &s)
+                .into_iter()
+                .filter(|ns| ns.lost == 0b010)
+                .collect();
+            assert_eq!(lost.len(), 1);
+            assert_eq!(lost[0].expired, 0b110011);
+        }
+    }
 }
 
 // ============================================================================
