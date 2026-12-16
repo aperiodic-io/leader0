@@ -2889,7 +2889,7 @@ impl<T: Tenancy> NodeOf<T> {
         // (every `FULL_SWEEP_PASSES` passes, the first after a start included, each peer's log
         // from its start: a quiet log's contents compared again, the model's
         // `digest_incremental_only` off)
-        let sweep = self.passes.fetch_add(1, Ordering::Relaxed) % FULL_SWEEP_PASSES == 0;
+        let sweep = (self.passes.fetch_add(1, Ordering::Relaxed)).is_multiple_of(FULL_SWEEP_PASSES);
         for p in &m.peers {
             self.decide_regrown(p).await;
             self.flush_tells(p).await;

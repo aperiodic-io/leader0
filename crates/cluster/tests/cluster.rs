@@ -1425,7 +1425,7 @@ mod props_majority {
             assert_eq!(holds(n, &id, &named), "X", "node {i}");
             assert_eq!(
                 reads(&mc, i, &log, 0).await.0,
-                [x.clone()],
+                std::slice::from_ref(&x),
                 "node {i}'s reader"
             );
         }
@@ -1533,7 +1533,7 @@ mod props_majority {
             assert_eq!(holds(n, &id, &named), "X", "node {i}");
             assert_eq!(
                 reads(&mc, i, &log, 0).await.0,
-                [x.clone()],
+                std::slice::from_ref(&x),
                 "node {i}'s reader"
             );
         }
@@ -1587,7 +1587,7 @@ mod props_majority {
             assert_eq!(holds(n, &id, &named), "X", "node {i}");
             assert_eq!(
                 reads(&mc, i, &log, 0).await.0,
-                [x.clone()],
+                std::slice::from_ref(&x),
                 "node {i}'s reader"
             );
         }
@@ -1695,7 +1695,11 @@ mod props_majority {
             }
         }
         let _ = y;
-        assert_eq!(reads(&mc, 1, &log, 0).await.0, [x.clone()], "node 1");
+        assert_eq!(
+            reads(&mc, 1, &log, 0).await.0,
+            std::slice::from_ref(&x),
+            "node 1"
+        );
         assert_eq!(n1.local.contested(), vec![], "node 1 holds nothing back");
         assert_eq!(reads(&mc, 0, &log, 0).await.0, [x], "node 0");
         n0.shutdown().await;

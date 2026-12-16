@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// An inventory page whose logs come with the ranges its records start in
+/// (`Store::inventory_ranges`): the next LSN, the durable end, the logs.
+pub type RangedPage = (Lsn, Lsn, Vec<(Frontier, Vec<u64>)>);
+
 impl Store {
     /// The logs of every dormant stream (from their summaries): `stream` None. A stream whose
     /// summary predates segments retention dropped since is woken instead (`reconcile`): its
@@ -332,7 +336,7 @@ impl Store {
         max: usize,
         max_logs: usize,
         skip: impl Fn(&LogId, u64) -> bool,
-    ) -> Result<(Lsn, Lsn, Vec<(Frontier, Vec<u64>)>), String> {
+    ) -> Result<RangedPage, String> {
         let end = self.durable_len();
         let mut touched: HashMap<LogId, BTreeSet<u64>> = HashMap::new();
         let from = from.max(self.reader.first_lsn());
