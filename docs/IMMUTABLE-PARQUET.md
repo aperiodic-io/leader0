@@ -1,11 +1,15 @@
 # Immutable Parquet writer segments
 
-Status — experiment under the existing `export` build feature. The configured node still
-runs Delta. No change to the default, network protocol or existing tables is proposed in
-this patch. The file-count measurements rule out raw segments as the proposed default.
-For a direct comparison of the existing table code with Delta Kernel and delta-rs, see the [Delta library benchmark](../bench/delta/README.md).
-The [shared Delta experiment](#shared-delta-experiment) below tests whether electing
-one writer per table simplifies the current shared commit path.
+Status — integrated as the opt-in `export.format = "parquet"` choice, with `delta` still the
+default. The scheduled pass now drives the immutable segment protocol (`pass_inner_segments`),
+caches each log's validated end in memory, and refuses to export a log with an unresolved hidden
+conflict (`export/segments.rs::segment_conflict`); a conflict discovered below published data is
+an error rather than a rewrite. The file-count measurements rule out raw segments as the
+default. For the format comparison, Iceberg integration, cross-reader POCs and recommendation,
+see [docs/EXPORT-FORMATS.md](EXPORT-FORMATS.md). For a direct comparison of the existing table
+code with Delta Kernel and delta-rs, see the [Delta library benchmark](../bench/delta/README.md).
+The [shared Delta experiment](#shared-delta-experiment) below tests whether electing one writer
+per table simplifies the current shared commit path.
 
 ## Reproduce
 
@@ -22,14 +26,15 @@ shorter proposal wins. The second proposer must observe 1 even though it has row
 drops to see the raw rows. The payload's numeric field is promoted to a Parquet long.
 The repeated key is deliberate.
 
-For an embedded experiment, open a separate `Exporter::open(&config)` on a fresh URL,
-enable export on the source stream and call `exporter.export_segments(&node, &log).await?`.
-Use a Core node with no scheduled Delta exporter pointed at that URL. Each call drains
-one log, flushing a short tail immediately. Schedule calls externally. The target counts
-key and payload bytes plus 32 per event, checked after each row. This is a soft target,
-not a memory budget. The POC caps encoded objects at 256 MiB. It uses the normal store
-options, deadlines, upload admission when attached, Zstd writer and typed projections.
-It ignores table partition, checkpoint, delay, compaction and dedup settings. No new crate.
+For the integrated path, set `"format": "parquet"` in the node's `export` config. The node's
+scheduled pass drains each export class's logs into segments, skipping a log while it has a
+hidden conflict and keeping its cursor in memory. `exporter.export_segments(&node, &log)` remains
+available for the standalone single-log experiment on a fresh URL: each call drains one log,
+flushing a short tail immediately. The target counts key and payload bytes plus 32 per event,
+checked after each row. This is a soft target, not a memory budget; encoded objects are capped at
+256 MiB. It uses the normal store options, deadlines, upload admission when attached, Zstd writer
+and typed projections. It ignores table partition, checkpoint, delay, compaction and dedup
+settings (key/hour partitions are refused at config check). No new crate for this path.
 
 ## Contract and argument
 

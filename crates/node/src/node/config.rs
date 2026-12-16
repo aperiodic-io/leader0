@@ -263,9 +263,10 @@ pub struct NodeConfig {
     /// (`takeover_ms`); a cluster restored from one names another prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_store: Option<crate::tier::ObjectStoreConfig>,
-    /// The derived Parquet + Delta Log export of the export classes (`StreamConfig::export`;
-    /// `crate::export`): where its table is and how it writes it. A node alone's (Core); a
-    /// build without the `export` feature refuses it.
+    /// The derived Parquet export of the export classes (`StreamConfig::export`;
+    /// `crate::export`): where its table is, which format it writes (Delta log, Iceberg v2 or
+    /// immutable Parquet segments), and how it writes it. A node alone's (Core); a build without
+    /// the `export` feature refuses it.
     #[cfg(feature = "export")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub export: Option<crate::export::ExportConfig>,

@@ -607,6 +607,7 @@ mod tests {
             .chain(window_cases())
             .chain(takeover_cases())
             .chain(shared_cases())
+            .chain(segments_cases())
         {
             assert_eq!((c.run)().violated, c.expect, "{}", c.name);
         }
@@ -2330,6 +2331,134 @@ pub fn fenced_cases() -> Vec<Case> {
         ),
         case("export/MC_export_fenced_lease_only", Some("Fenced"), || {
             fenced(true, true, true, false)
+        }),
+    ]
+}
+
+// Immutable Parquet segments: one log, sequences 0 and 1, two exporters racing to create a
+// segment at a start sequence. `hidden` is an unresolved conflict at sequence 1. A segment
+// whose end is past 1 contains the contested sequence.
+//
+// Rules (`crates/node/src/export/segments.rs`):
+// - `conflict_gate`: a log with a hidden conflict is not exported until it settles
+//   (`Segments::segment_conflict`). Off: the contested event is published and cannot be
+//   retracted.
+// - `create`: publication is a conditional create (`publish_at`). Off: a later proposal
+//   overwrites the winner's object, and both intervals remain in the directory.
+// - `adopt`: a refused proposal validates and follows the winner's end (`winner_at`). Off:
+//   the stale exporter keeps its own shorter/crossing interval and publishes overlapping rows.
+#[derive(Clone, Copy, Default, Debug, Hash, Eq, PartialEq)]
+struct Segments {
+    hidden: bool,
+    contested: bool,
+    keys: [u8; 2],
+    counts: [u8; 2],
+    cursor: [u8; 2],
+}
+struct ExportSegments {
+    conflict_gate: bool,
+    create: bool,
+    adopt: bool,
+    goal: bool,
+}
+impl Model for ExportSegments {
+    type State = Segments;
+    fn init(&self) -> Vec<Segments> {
+        vec![Segments::default()]
+    }
+    fn next(&self, s: &Segments, out: &mut Vec<Segments>) {
+        if !s.contested && s.counts[0] == 0 {
+            let mut n = *s;
+            n.contested = true;
+            n.hidden = true;
+            out.push(n);
+        }
+        if s.hidden {
+            let mut n = *s;
+            n.hidden = false;
+            out.push(n);
+        }
+        for i in 0..2usize {
+            let start = usize::from(s.cursor[i]);
+            if start >= 2 {
+                continue;
+            }
+            for end in (start + 1)..=2usize {
+                if self.conflict_gate && s.hidden && end > 1 {
+                    continue;
+                }
+                let end = end as u8;
+                let mut n = *s;
+                if n.keys[start] == 0 || !self.create {
+                    n.keys[start] = end;
+                    for k in start..usize::from(end) {
+                        n.counts[k] += 1;
+                    }
+                    n.cursor[i] = end;
+                    out.push(n);
+                } else if self.adopt {
+                    let winner = n.keys[start];
+                    if winner > n.cursor[i] {
+                        n.cursor[i] = winner;
+                        out.push(n);
+                    }
+                } else {
+                    n.cursor[i] = end;
+                    out.push(n);
+                }
+            }
+        }
+    }
+    fn check_inv(&self, s: &Segments, _: bool) -> Result<(), &'static str> {
+        if s.counts.iter().any(|&n| n > 1) {
+            return Err("Once");
+        }
+        if s.hidden && s.counts[1] > 0 {
+            return Err("NoConflict");
+        }
+        if self.goal && s.counts == [1, 1] {
+            return Err("Reached");
+        }
+        Ok(())
+    }
+}
+
+pub fn segments_cases() -> Vec<Case> {
+    fn segments(conflict_gate: bool, create: bool, adopt: bool, goal: bool) -> CheckResult {
+        check_safety(&ExportSegments {
+            conflict_gate,
+            create,
+            adopt,
+            goal,
+        })
+    }
+    let case = |name, expect, run| Case {
+        name,
+        spec: "ExportSegments",
+        source_file: file!(),
+        expect,
+        nightly: false,
+        run,
+    };
+    vec![
+        case("export/MC_export_segments", None, || {
+            segments(true, true, true, false)
+        }),
+        case(
+            "export/MC_export_segments_reaches_the_end",
+            Some("Reached"),
+            || segments(true, true, true, true),
+        ),
+        case(
+            "export/MC_export_segments_no_conflict_gate",
+            Some("NoConflict"),
+            || segments(false, true, true, false),
+        ),
+        case("export/MC_export_segments_overwrite", Some("Once"), || {
+            segments(true, false, true, false)
+        }),
+        case("export/MC_export_segments_no_adopt", Some("Once"), || {
+            segments(true, true, false, false)
         }),
     ]
 }

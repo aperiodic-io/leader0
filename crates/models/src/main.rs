@@ -72,6 +72,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(export::shared_cases());
     out.extend(export::fenced_cases());
     out.extend(export::compact_cases());
+    out.extend(export::segments_cases());
     out.extend(gate::cases());
     out.extend(livefeed::cases());
     out.extend(livefeed::news_cases());
@@ -130,6 +131,7 @@ mod tests {
                 ("export shared", export::shared_cases().len(), 6),
                 ("export fenced", export::fenced_cases().len(), 5),
                 ("export compact", export::compact_cases().len(), 11),
+                ("export segments", export::segments_cases().len(), 5),
                 ("gate", gate::cases().len(), 9),
                 ("identity", identity::cases().len(), 5),
                 ("kafka", kafka::cases().len(), 8),

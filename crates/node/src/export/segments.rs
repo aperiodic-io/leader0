@@ -19,9 +19,15 @@ fn digest(rows: &[Row]) -> String {
     hash.finalize().to_hex().to_string()
 }
 
-impl Exporter {
-    fn segment_path(&self, log: &LogId, at: u64) -> Path {
-        self.prefix
+/// What a scope's immutable Parquet export has validated: each log's exclusive chain end.
+#[derive(Default)]
+pub(crate) struct SegState {
+    pub(crate) at: HashMap<LogId, u64>,
+}
+
+impl<X: Ext> Exporter<X> {
+    fn segment_path_at(&self, prefix: &Path, log: &LogId, at: u64) -> Path {
+        prefix
             .clone()
             .join("segments-v1")
             .join(format!("topic={}", escape(&log.stream)))
@@ -65,20 +71,53 @@ impl Exporter {
         ))
     }
 
-    // With an end, replay precisely the winner, independent of our target size.
-    async fn segment_rows(
+    /// Whether `log` has no hidden conflict at or below `at`: false when an unresolved conflict
+    /// waits at a later sequence (the log is not exported yet), an error when one appeared below
+    /// data already published (immutable segments cannot be retracted).
+    fn segment_conflict<A: Addon>(
         &self,
-        node: &LocalNode,
+        node: &LocalNode<A>,
+        log: &LogId,
+        at: u64,
+    ) -> Result<bool> {
+        let end = node.hidden_end(log);
+        if end == u64::MAX {
+            return Ok(true);
+        }
+        ensure!(
+            end >= at,
+            "export: conflict at sequence {end} below published end {at} of {log:?}; immutable \
+             Parquet segments cannot be rewritten"
+        );
+        Ok(false)
+    }
+
+    // With an end, replay precisely the winner, independent of our target size.
+    #[cfg(test)]
+    async fn segment_rows<A: Addon>(
+        &self,
+        node: &LocalNode<A>,
+        log: &LogId,
+        at: u64,
+        end: Option<u64>,
+    ) -> Result<Vec<Row>> {
+        let synced = node.wal.sync().await?;
+        self.segment_rows_at(node, log, at, end, synced).await
+    }
+
+    async fn segment_rows_at<A: Addon>(
+        &self,
+        node: &LocalNode<A>,
         log: &LogId,
         mut at: u64,
         end: Option<u64>,
+        synced: leader0_storage::Lsn,
     ) -> Result<Vec<Row>> {
         let class = node.class(&log.stream).context("unknown stream")?.1;
         ensure!(
             class.export && log.epoch >= self.floor(node, &log.stream),
             "log ineligible"
         );
-        let synced = node.wal.sync().await?;
         let mut rows = vec![];
         let mut size = 0u64;
         loop {
@@ -122,8 +161,14 @@ impl Exporter {
         }
     }
 
-    async fn winner(&self, node: &LocalNode, log: &LogId, at: u64) -> Result<Option<u64>> {
-        let path = self.segment_path(log, at);
+    async fn winner_at<A: Addon>(
+        &self,
+        node: &LocalNode<A>,
+        log: &LogId,
+        prefix: &Path,
+        at: u64,
+    ) -> Result<Option<u64>> {
+        let path = self.segment_path_at(prefix, log, at);
         let Some((_, bytes)) = self.get_object(&path, MAX_OBJECT).await? else {
             return Ok(None);
         };
@@ -135,7 +180,10 @@ impl Exporter {
             meta.num_rows() == rows.len() as i64 && meta.key_value_metadata() == Some(&expected),
             "invalid footer or schema at {path}"
         );
-        let source = self.segment_rows(node, log, at, Some(next)).await?;
+        let synced = node.wal.sync().await?;
+        let source = self
+            .segment_rows_at(node, log, at, Some(next), synced)
+            .await?;
         ensure!(source.len() == rows.len(), "source incomplete at {path}");
         ensure!(
             digest(&source) == digest(&rows),
@@ -144,36 +192,163 @@ impl Exporter {
         Ok(Some(next))
     }
 
-    async fn publish(&self, node: &LocalNode, log: &LogId, at: u64, rows: &[Row]) -> Result<u64> {
+    async fn publish_at<A: Addon>(
+        &self,
+        node: &LocalNode<A>,
+        log: &LogId,
+        prefix: &Path,
+        at: u64,
+        rows: &[Row],
+    ) -> Result<u64> {
         let (next, footer) = self.footer(log, at, rows)?;
         let bytes = write_with_metadata(rows, &self.cfg.columns, self.level(), Some(footer))?;
         ensure!(bytes.len() as u64 <= MAX_OBJECT, "segment too large");
-        let path = self.segment_path(log, at);
+        let path = self.segment_path_at(prefix, log, at);
+        let n = rows.len() as u64;
         match self.put_object(&path, bytes.into(), PutMode::Create).await {
-            Ok(()) => Ok(next),
+            Ok(()) => {
+                self.stats.rows.fetch_add(n, Relaxed);
+                self.stats.files.fetch_add(1, Relaxed);
+                self.stats.commits.fetch_add(1, Relaxed);
+                Ok(next)
+            }
             // Covers both a competing create and a lost acknowledgement.
-            Err(e) => self.winner(node, log, at).await?.ok_or_else(|| e.into()),
+            Err(e) => self
+                .winner_at(node, log, prefix, at)
+                .await?
+                .ok_or_else(|| e.into()),
         }
     }
 
-    /// Experimental. Use a standalone exporter with a fresh, permanent prefix,
-    /// one trusted scope and full source history from zero. No deletion or dedup.
-    /// Returns the exclusive end of the validated chain.
-    pub async fn export_segments(&self, node: &LocalNode, log: &LogId) -> Result<u64> {
-        ensure!(self.route.get().is_none(), "scoped routing unsupported");
-        let mut at = 0;
+    /// Drain `log` from `at` into immutable segments under `prefix`: `Some(end)` when the chain
+    /// is validated and no hidden conflict remains; `None` when an unresolved conflict waits at
+    /// or after `at` (nothing was published for it this pass).
+    async fn drain_segments<A: Addon>(
+        &self,
+        node: &LocalNode<A>,
+        log: &LogId,
+        prefix: &Path,
+        mut at: u64,
+        synced: leader0_storage::Lsn,
+    ) -> Result<Option<u64>> {
         loop {
-            if let Some(next) = self.winner(node, log, at).await? {
+            if !self.segment_conflict(node, log, at)? {
+                return Ok(None);
+            }
+            if let Some(next) = self.winner_at(node, log, prefix, at).await? {
                 at = next;
                 continue;
             }
-            let rows = self.segment_rows(node, log, at, None).await?;
+            let rows = self.segment_rows_at(node, log, at, None, synced).await?;
             if rows.is_empty() {
-                return Ok(at);
+                return Ok(Some(at));
             }
-            at = self.publish(node, log, at, &rows).await?;
+            // A conflict that arrived during the read waits for settlement before any PUT.
+            if !self.segment_conflict(node, log, at)? {
+                return Ok(None);
+            }
+            at = self.publish_at(node, log, prefix, at, &rows).await?;
         }
     }
+
+    pub(super) async fn pass_inner_segments<A: Addon>(
+        &self,
+        node: &LocalNode<A>,
+        _now: u64,
+        st: &mut State<X>,
+        logs: &mut std::collections::BTreeSet<LogId>,
+        synced: leader0_storage::Lsn,
+    ) -> Result<()> {
+        let mut blocked = vec![];
+        for log in logs.iter() {
+            tokio::task::yield_now().await;
+            let at = st.seg.at.get(log).copied().unwrap_or(0);
+            match self
+                .drain_segments(node, log, &st.prefix, at, synced)
+                .await?
+            {
+                Some(end) => {
+                    st.seg.at.insert(log.clone(), end);
+                }
+                None => blocked.push(log.clone()),
+            }
+        }
+        for log in blocked {
+            logs.remove(&log);
+        }
+        st.loaded = true;
+        Ok(())
+    }
+
+    /// Experimental standalone entry point (see docs/IMMUTABLE-PARQUET.md): one trusted scope,
+    /// a fresh permanent prefix and full source history from zero. No deletion or dedup.
+    /// Returns the exclusive end of the validated chain, or the current end while a hidden
+    /// conflict waits to settle.
+    pub async fn export_segments<A: Addon>(&self, node: &LocalNode<A>, log: &LogId) -> Result<u64> {
+        let synced = node.wal.sync().await?;
+        Ok(self
+            .drain_segments(node, log, &self.prefix, 0, synced)
+            .await?
+            .unwrap_or(0))
+    }
+}
+
+/// The rows immutable Parquet segments under `url` hold (tests and the acceptance suite's
+/// reader where they do not use DuckDB).
+pub async fn scan_parquet(url: &str) -> Result<Vec<(Part, Row)>> {
+    let x = Exporter::open(&serde_json::from_value(serde_json::json!({ "url": url }))?)?;
+    let dir = x.prefix.clone().join("segments-v1");
+    let mut out = vec![];
+    for meta in x.list_objects(&dir).await? {
+        if !meta
+            .location
+            .filename()
+            .is_some_and(|n| n.ends_with(".parquet"))
+        {
+            continue;
+        }
+        let (_, bytes) = (x.get_object(&meta.location, MAX_OBJECT).await?)
+            .with_context(|| format!("{}: gone while scan", meta.location))?;
+        for r in rows_of(bytes)? {
+            let us = if r.event_time_us > 0 {
+                r.event_time_us
+            } else {
+                r.accept_ms * 1000
+            };
+            let (dt, hr) = day_hour(us);
+            out.push((
+                Part {
+                    topic: r.stream.clone(),
+                    key: None,
+                    dt,
+                    hr: Some(hr),
+                },
+                r,
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// The data files of immutable Parquet segments under `url`, relative to its root.
+pub async fn live_files_parquet(url: &str) -> Result<Vec<String>> {
+    let x = Exporter::open(&serde_json::from_value(serde_json::json!({ "url": url }))?)?;
+    let dir = x.prefix.clone().join("segments-v1");
+    let root = x.prefix.clone();
+    Ok(x.list_objects(&dir)
+        .await?
+        .into_iter()
+        .filter(|m| {
+            m.location
+                .filename()
+                .is_some_and(|n| n.ends_with(".parquet"))
+        })
+        .filter_map(|m| {
+            let s = m.location.to_string();
+            let p = root.to_string();
+            Some(s.strip_prefix(&format!("{p}/"))?.to_string())
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -215,8 +390,11 @@ mod model_segments {
         }
         let rows = a.segment_rows(&node, &log, 0, None).await?;
         assert_eq!(rows.len(), 3);
-        assert_eq!(a.publish(&node, &log, 0, &rows[..1]).await?, 1);
-        assert_eq!(b.publish(&node, &log, 0, &rows).await?, 1);
+        assert_eq!(
+            a.publish_at(&node, &log, a.prefix(), 0, &rows[..1]).await?,
+            1
+        );
+        assert_eq!(b.publish_at(&node, &log, b.prefix(), 0, &rows).await?, 1);
         assert_eq!(b.export_segments(&node, &log).await?, 3);
         assert_eq!(
             Exporter::open(&config)?
@@ -226,7 +404,7 @@ mod model_segments {
         );
         assert_eq!(a.list_objects(a.prefix()).await?.len(), 2);
         let (_, bytes) = a
-            .get_object(&a.segment_path(&log, 1), 1 << 20)
+            .get_object(&a.segment_path_at(a.prefix(), &log, 1), 1 << 20)
             .await?
             .unwrap();
         let tail = rows_of(bytes)?;
@@ -263,6 +441,82 @@ mod model_segments {
         }
         seqs.sort();
         assert_eq!(seqs, [0, 1, 2]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_scheduled_parquet_format_waits_for_conflicts_and_resumes() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let table = tempfile::tempdir()?;
+        let url = format!("file://{}", table.path().display());
+        let mut cfg = NodeConfig::single(0, "a", data.path().into(), "tok".into());
+        cfg.export = Some(serde_json::from_value(serde_json::json!({
+            "url": url,
+            "format": "parquet",
+            "max_delay_ms": 0,
+            "columns": [{"name": "n", "from": {"json": "/n"}, "type": "long"}],
+        }))?);
+        cfg.streams.insert(
+            "s".into(),
+            StreamConfig {
+                export: true,
+                ..Default::default()
+            },
+        );
+        let node = LocalNode::open(cfg.clone()).await?;
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let mut batches = vec![];
+        for seq in 0..3u64 {
+            let bytes = Batch::encode_keyed(
+                &log,
+                seq,
+                &[(seq + 1, b"k", format!(r#"{{"n":{seq}}}"#).as_bytes())],
+            )?;
+            assert!(node.append(1, bytes.clone()).await.is_success());
+            batches.push(Batch::parse(bytes)?);
+        }
+        // An unresolved conflict over one batch holds the whole log: nothing immutable is published.
+        node.contest(&batches[1]);
+        node.export_pass_at(crate::store::now_ms()).await?;
+        assert!(scan_parquet(&url).await?.is_empty());
+        node.settle(&batches[1].id);
+        node.export_pass_at(crate::store::now_ms()).await?;
+        let mut seqs: Vec<u64> = (scan_parquet(&url).await?)
+            .into_iter()
+            .map(|(_, r)| r.seq)
+            .collect();
+        seqs.sort();
+        assert_eq!(seqs, [0, 1, 2]);
+        assert!(!live_files_parquet(&url).await?.is_empty());
+        // A restarted node resumes beyond the chain it published, without repeats.
+        node.shutdown().await;
+        let node = LocalNode::open(cfg.clone()).await?;
+        assert!(
+            node.append(
+                1,
+                Batch::encode_keyed(&log, 3, &[(4, b"k", br#"{"n":3}"#)])?
+            )
+            .await
+            .is_success()
+        );
+        node.export_pass_at(crate::store::now_ms()).await?;
+        let mut seqs: Vec<u64> = (scan_parquet(&url).await?)
+            .into_iter()
+            .map(|(_, r)| r.seq)
+            .collect();
+        seqs.sort();
+        assert_eq!(seqs, [0, 1, 2, 3]);
+        // A conflict discovered below published immutable data is an error, never a rewrite.
+        node.contest(&batches[0]);
+        let e = node
+            .export_pass_at(crate::store::now_ms())
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("below published"), "{e:#}");
         Ok(())
     }
 }

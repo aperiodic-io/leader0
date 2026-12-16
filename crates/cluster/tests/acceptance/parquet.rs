@@ -4,7 +4,9 @@
 //! from the directory alone.
 
 use super::*;
-use leader0_node::export::{Row, escape, scan};
+use leader0_node::export::{
+    Row, escape, live_files_iceberg, live_files_parquet, scan, scan_iceberg, scan_parquet,
+};
 
 pub fn table(w: &Mesh) -> PathBuf {
     w.root().join("table")
@@ -13,16 +15,38 @@ pub fn table(w: &Mesh) -> PathBuf {
 /// The table of `stream`: a node alone's at the directory, a cluster's under it by the
 /// stream's tenant (`_`: none).
 pub fn table_of(w: &Mesh, stream: &str) -> PathBuf {
-    match table(w).join("_delta_log").exists() {
-        true => table(w),
-        false => table(w).join(leader0_node::archive::scope(stream)),
+    let root = table(w);
+    match root.join("_delta_log").exists()
+        || root.join("metadata").exists()
+        || root.join("segments-v1").exists()
+    {
+        true => root,
+        false => root.join(leader0_node::archive::scope(stream)),
+    }
+}
+
+/// Which format the table at `dir` is: `delta`, `iceberg` or `parquet`.
+pub fn format_of(dir: &Path) -> &'static str {
+    if dir.join("_delta_log").exists() {
+        "delta"
+    } else if dir.join("metadata").exists() {
+        "iceberg"
+    } else if dir.join("segments-v1").exists() {
+        "parquet"
+    } else {
+        "delta"
     }
 }
 
 /// The rows of `stream` the table holds now (none while it has no log yet).
 pub async fn rows(w: &Mesh, stream: &str) -> Vec<Row> {
-    let url = format!("file://{}", table_of(w, stream).display());
-    let all = scan(&url).await.unwrap_or_default();
+    let dir = table_of(w, stream);
+    let url = format!("file://{}", dir.display());
+    let all = match format_of(&dir) {
+        "iceberg" => scan_iceberg(&url).await.unwrap_or_default(),
+        "parquet" => scan_parquet(&url).await.unwrap_or_default(),
+        _ => scan(&url).await.unwrap_or_default(),
+    };
     let mut got: Vec<Row> = (all.into_iter())
         .filter(|(p, r)| p.topic == stream && r.stream == stream)
         .map(|(_, r)| r)
@@ -53,7 +77,7 @@ pub async fn within(w: &Mesh, secs: u64, stream: &str, ok: impl Fn(&[Row]) -> bo
 }
 
 #[given(
-    regex = r#"^the operator exports class "([\w./*-]+)" of node (\d+) to a directory every (\d+) ms(?:, partitioned by the JSON field "([^"]+)" as "(\w+)" with at most (\d+) partitions a commit, with the double "(\w+)" from "([^"]+)")?(?:, merging a partition's files once it holds (\d+))?(, with a checkpoint every commit)?$"#
+    regex = r#"^the operator exports class "([\w./*-]+)" of node (\d+) to a directory every (\d+) ms(?:, partitioned by the JSON field "([^"]+)" as "(\w+)" with at most (\d+) partitions a commit, with the double "(\w+)" from "([^"]+)")?(?:, merging a partition's files once it holds (\d+))?(, with a checkpoint every commit)?(?: as "(delta|iceberg|parquet)")?$"#
 )]
 #[allow(clippy::too_many_arguments)]
 pub async fn exports(
@@ -68,6 +92,7 @@ pub async fn exports(
     col_from: String,
     merge: String,
     checkpoint: String,
+    format: String,
 ) {
     let (p, mut v) = node_config(w, i);
     v["export"] = serde_json::json!({
@@ -82,6 +107,9 @@ pub async fn exports(
     }
     if !checkpoint.is_empty() {
         v["export"]["checkpoint_interval"] = 1.into();
+    }
+    if !format.is_empty() {
+        v["export"]["format"] = format.into();
     }
     if !field.is_empty() {
         v["export"]["key"] = serde_json::json!({ "name": name, "from": { "json": field } });
@@ -188,7 +216,12 @@ pub async fn one_file(w: &mut Mesh, secs: u64, stream: String) {
     let dir = format!("topic={}/", escape(&stream));
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
-        let live = leader0_node::export::live_files(&url).await.unwrap();
+        let base = table(w);
+        let live = match format_of(&base) {
+            "iceberg" => live_files_iceberg(&url).await.unwrap(),
+            "parquet" => live_files_parquet(&url).await.unwrap(),
+            _ => leader0_node::export::live_files(&url).await.unwrap(),
+        };
         let of: Vec<&String> = live.iter().filter(|f| f.starts_with(&dir)).collect();
         let mut parts: Vec<&str> = of.iter().map(|f| f.rsplit_once('/').unwrap().0).collect();
         parts.dedup();
@@ -500,6 +533,91 @@ pub async fn exporter_killed(w: &mut Mesh, stream: String) {
     assert_eq!(exporters.len(), 1, "one node exports it: {exporters:?}");
     w.kill(exporters[0]);
     w.killed = Some(exporters[0]);
+}
+
+fn duckdb_ext(ext: &str, sql: &str) -> Vec<serde_json::Value> {
+    let out = Command::new("duckdb")
+        .args(["-json", "-c", &format!("INSTALL {ext}; LOAD {ext}; {sql}")])
+        .output()
+        .expect("the duckdb CLI on PATH (scripts/duckdb.sh)");
+    serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap_or_default()
+}
+
+#[then(
+    regex = r#"^within (\d+) seconds DuckDB's iceberg_scan of the export table reads stream "([\w./-]+)"'s (\d+) events once each, under topic "([\w./-]+)" and day "([\d-]+)", the one with no event time under the day it was accepted$"#
+)]
+pub async fn duckdb_reads_iceberg(
+    w: &mut Mesh,
+    secs: u64,
+    stream: String,
+    n: usize,
+    topic: String,
+    day: String,
+) {
+    let ws = w.writers.iter().rev().find(|x| x.stream == stream).unwrap();
+    let sql = format!(
+        "SELECT topic, dt, stream, writer, seq, octet_length(payload) AS len \
+         FROM iceberg_scan('{}') WHERE topic = '{stream}' ORDER BY seq",
+        table(w).display()
+    );
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let got = duckdb_ext("iceberg", &sql);
+        let want: Vec<u64> = (0..n as u64).collect();
+        let seqs: Vec<u64> = got.iter().map(|r| r["seq"].as_u64().unwrap()).collect();
+        if seqs == want {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_micros() as u64;
+            let accepted = [now, now - 120_000_000].map(|t| leader0_node::export::day_hour(t).0);
+            for r in &got {
+                let dt = r["dt"].as_str().unwrap();
+                match r["seq"].as_u64() {
+                    Some(0) => assert!(accepted.iter().any(|d| d == dt), "{dt}"),
+                    _ => assert_eq!(dt, day),
+                }
+                assert_eq!(
+                    (&r["topic"], &r["stream"]),
+                    (&topic.clone().into(), &stream.clone().into())
+                );
+                assert_eq!(
+                    (&r["writer"], &r["len"]),
+                    (&ws.name.clone().into(), &ws.size.into())
+                );
+            }
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "DuckDB Iceberg read {seqs:?} for {stream}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[then(
+    regex = r#"^within (\d+) seconds DuckDB's read_parquet of the immutable Parquet segments reads stream "([\w./-]+)"'s (\d+) events once each$"#
+)]
+pub async fn duckdb_reads_segments(w: &mut Mesh, secs: u64, stream: String, n: usize) {
+    let glob = format!("{}/segments-v1/**/*.parquet", table(w).display());
+    let sql = format!(
+        "SELECT seq, stream FROM read_parquet('{glob}', hive_partitioning=false) \
+         WHERE stream = '{stream}' ORDER BY seq"
+    );
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let got = duckdb_ext("delta", &sql);
+        let seqs: Vec<u64> = got.iter().map(|r| r["seq"].as_u64().unwrap()).collect();
+        if seqs == (0..n as u64).collect::<Vec<_>>() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "DuckDB Parquet read {seqs:?} for {stream}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 /// DuckDB's answer to `sql`, as JSON rows (none while the table has no log yet).

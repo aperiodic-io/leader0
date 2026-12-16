@@ -15,6 +15,14 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 - `leader0-node demo` waits for the copies the SDKs' producers do, two or fewer on a smaller cluster,
   unless `--copies` says otherwise: on one node it no longer has its appends refused.
 
+### Added
+
+- Export format choice (`export.format`): `delta` remains the default; `iceberg` writes an
+  Apache Iceberg v2 table (metadata JSON, Avro manifests, typed scalar columns, identity
+  partitions, dedup, deletes, retention, compaction) and `parquet` writes immutable Parquet
+  segments keyed by writer start, holding a log until unresolved conflicts settle. See
+  `docs/EXPORT-FORMATS.md` and `bench/formats`.
+
 ## [0.9.0] - 2026-12-15
 
 The first public release ([notes](docs/releases/0.9.0.md)).

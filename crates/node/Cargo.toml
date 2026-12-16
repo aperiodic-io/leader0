@@ -13,7 +13,7 @@ version.workspace = true
 test-util = []
 # The derived Parquet + Delta Log export (`export`): the `parquet` crate's writer, off by
 # default (its build time and size); leader0-cluster's `export` turns it on for the binary.
-export = ["dep:parquet"]
+export = ["dep:parquet", "dep:apache-avro", "dep:serde_bytes"]
 # The Enterprise edition's defaults (three copies of a stream: `node::copies`); leader0-cluster's
 # `enterprise` turns it on.
 enterprise = []
@@ -50,6 +50,9 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 # (the export's Parquet files, zstd as the node's own; no `arrow`: the file writer takes columns)
 # (`json`: a Delta checkpoint read back as its actions)
 parquet = { version = "60.2.0", default-features = false, features = ["zstd", "json"], optional = true }
+# (Iceberg v2 manifests and manifest lists are Avro object container files)
+apache-avro = { version = "0.22.0", default-features = false, optional = true }
+serde_bytes = { version = "0.11", optional = true }
 # (an exported message's hash, BLAKE3-128 of its role and content)
 blake3 = { version = "1.8.7", default-features = false, features = ["std"] }
 

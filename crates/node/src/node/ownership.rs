@@ -237,6 +237,11 @@ impl<A: Addon> LocalNode<A> {
         if !was.is_some_and(|x| x.1) {
             self.hidden.fetch_add(1, Ordering::Relaxed);
         }
+        // (an immutable export sees the conflict at its next pass and stops at it)
+        #[cfg(feature = "export")]
+        if let Some(x) = &self.exporter {
+            x.dirty.note(&b.id.log);
+        }
     }
 
     /// Whether any batch is hidden. Relaxed: a read that raced a `contest` and saw none

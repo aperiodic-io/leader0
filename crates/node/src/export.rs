@@ -1,10 +1,13 @@
-//! The derived Parquet + Delta Log export (E1; the Export model,
-//! crates/models/src/export.rs): a node alone writes the events of each export class
-//! (`StreamConfig::export`) to an object store as Parquet files, Hive-partitioned by topic and
-//! event time, and commits them in a Delta log of its own that DuckDB (`delta_scan`), DataFusion,
-//! Spark or Trino read with no Leader0 decoder. It reads the node's log behind what is durable,
-//! and `PCAP` (`Uploader::read_cold`) where a tier class's log left the disk first; it never
-//! gates local trim, never serves a cursor read, and changes nothing of `tier.rs`.
+//! The derived Parquet export (E1; the Export model, crates/models/src/export.rs): a node
+//! alone writes the events of each export class (`StreamConfig::export`) to an object store as
+//! Parquet files, Hive-partitioned by topic and event time, and commits them in a Delta log of
+//! its own (the default, `ExportFormat::Delta`) that DuckDB (`delta_scan`), DataFusion, Spark or
+//! Trino read with no Leader0 decoder. `ExportConfig::format` also chooses an Apache Iceberg v2
+//! table (`ExportFormat::Iceberg`, `export/iceberg.rs`) or immutable Parquet segments keyed by
+//! writer start (`ExportFormat::Parquet`, `export/segments.rs`; conflicts must settle first).
+//! It reads the node's log behind what is durable, and `PCAP` (`Uploader::read_cold`) where a
+//! tier class's log left the disk first; it never gates local trim, never serves a cursor read,
+//! and changes nothing of `tier.rs`.
 //!
 //! The table, at the store's `<prefix>`: `_delta_log/<version>.json` (protocol, metaData, add,
 //! remove, txn: nothing else is written) and the files
@@ -35,7 +38,10 @@
 
 #[cfg(test)]
 mod fenced;
+mod iceberg;
 mod segments;
+pub use iceberg::{live_files_iceberg, scan_iceberg};
+pub use segments::{live_files_parquet, scan_parquet};
 
 use crate::addon::Addon;
 use crate::node::LocalNode;
@@ -55,8 +61,13 @@ use std::time::Duration;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExportConfig {
-    /// `s3://bucket/prefix`, or `file:///dir`: the Delta table's root.
+    /// `s3://bucket/prefix`, or `file:///dir`: the table's root.
     pub url: String,
+    /// What kind of table the export writes: a Delta log (the default), an Apache Iceberg
+    /// table, or immutable Parquet segments. Fixed for a table: a node refuses a table of
+    /// another format or a format-specific setting it cannot honor.
+    #[serde(default)]
+    pub format: ExportFormat,
     /// The store's options by `object_store`'s names, over the `AWS_*` variables.
     #[serde(default)]
     pub options: BTreeMap<String, String>,
@@ -108,6 +119,34 @@ pub struct ExportConfig {
     /// naming it, so a reader's start reads one file and the commits since (0: none).
     #[serde(default = "checkpoint_interval")]
     pub checkpoint_interval: u64,
+}
+
+/// The table format an export writes (`ExportConfig::format`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormat {
+    /// Parquet files committed in a Delta log: snapshots, deletes, retention, compaction,
+    /// checkpoints and shared writers. The default, and the format existing tables use.
+    #[default]
+    Delta,
+    /// An Apache Iceberg v2 table: metadata JSON, Avro manifests and a manifest list, read by
+    /// DuckDB `iceberg_scan`, Spark, Trino and the Iceberg Rust reader.
+    Iceberg,
+    /// Immutable Parquet segments keyed by `(stream, writer, epoch, from_seq)`: each segment is
+    /// published by conditional create and never rewritten. Append-only; no table snapshots,
+    /// deletes, retention or compaction. A log with an unresolved conflict is not exported
+    /// until the conflict settles.
+    Parquet,
+}
+
+impl ExportFormat {
+    pub fn name(self) -> &'static str {
+        match self {
+            ExportFormat::Delta => "delta",
+            ExportFormat::Iceberg => "iceberg",
+            ExportFormat::Parquet => "parquet",
+        }
+    }
 }
 
 /// What an export's table holds.
@@ -476,6 +515,33 @@ impl ExportConfig {
                 );
             }
         }
+        match self.format {
+            ExportFormat::Delta => {}
+            ExportFormat::Iceberg => {
+                ensure!(
+                    !matches!(self.kind, ExportKind::Named(_)),
+                    "export.format iceberg does not take export.kind {:?}",
+                    self.kind
+                );
+                ensure!(
+                    self.columns
+                        .iter()
+                        .all(|c| !matches!(c.kind, Kind::Map | Kind::List)),
+                    "export.format iceberg: map and list columns are not supported"
+                );
+            }
+            ExportFormat::Parquet => {
+                ensure!(
+                    !matches!(self.kind, ExportKind::Named(_)),
+                    "export.format parquet does not take export.kind {:?}",
+                    self.kind
+                );
+                ensure!(
+                    self.key.is_none() && !self.hour,
+                    "export.format parquet: key and hour partitions take a table format (delta or iceberg)"
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -645,6 +711,20 @@ impl Part {
             d.push_str(&format!("/hr={h:02}"));
         }
         d
+    }
+
+    /// A partition column's value for this part, by its column name.
+    pub fn value(&self, name: &str) -> Option<String> {
+        match name {
+            "topic" => Some(self.topic.clone()),
+            "dt" => Some(self.dt.clone()),
+            "hr" => self.hr.map(|h| format!("{h:02}")),
+            other => self
+                .key
+                .as_ref()
+                .filter(|(n, _)| n == other)
+                .and_then(|(_, v)| v.clone()),
+        }
     }
 
     /// Its values, as a Delta `add` says them (null: Hive's null).
@@ -1297,7 +1377,15 @@ pub struct Faults {
 pub struct State<X: Ext = NoExt> {
     /// The table's root (`Exporter::prefix_of` its scope).
     pub prefix: Path,
+    /// The table's root as a URI (`ExportConfig::url` with the scope, for Iceberg).
+    pub(crate) url: String,
     pub table: Option<Table>,
+    /// The Iceberg table state (`ExportFormat::Iceberg`; None while not loaded).
+    pub(crate) ice: Option<iceberg::IceTable>,
+    /// The immutable Parquet segment state (`ExportFormat::Parquet`).
+    pub(crate) seg: segments::SegState,
+    /// Whether the format's table state has been loaded.
+    pub(crate) loaded: bool,
     seen: Seen,
     rows: BTreeMap<Part, Vec<Row>>,
     bytes: u64,
@@ -1429,7 +1517,7 @@ impl<X: Ext> Exporter<X> {
         // (a table not loaded (the node's start, a failed pass): every export log the node
         // holds is noted, so what was read and lost, and the tail of a stream it takes over
         // later, is read from the table's watermark: the ExportShared model's `note_held`)
-        if states.is_empty() || states.values().any(|s| s.table.is_none()) {
+        if states.is_empty() || states.values().any(|s| !s.loaded) {
             for f in node.store.frontiers(None) {
                 if node.class(&f.log.stream).is_some_and(|c| c.1.export) {
                     self.dirty.note(&f.log);
@@ -1509,6 +1597,14 @@ impl<X: Ext> Exporter<X> {
         matches!(self.cfg.kind, ExportKind::Named(_))
     }
 
+    fn url_of(&self, scope: &str) -> String {
+        let base = self.cfg.url.trim_end_matches('/');
+        match self.route.get() {
+            None => base.to_string(),
+            Some(_) => format!("{base}/{scope}"),
+        }
+    }
+
     /// A scope's state before its tables are read: where they are.
     fn state_of(&self, scope: &str) -> State<X> {
         let base = self.prefix_of(scope);
@@ -1517,11 +1613,27 @@ impl<X: Ext> Exporter<X> {
                 true => X::table(&self.cfg, base),
                 false => base,
             },
+            url: self.url_of(scope),
             ..Default::default()
         }
     }
 
     async fn pass_inner<A: Addon>(
+        &self,
+        node: &LocalNode<A>,
+        now: u64,
+        st: &mut State<X>,
+        logs: &mut std::collections::BTreeSet<LogId>,
+        synced: leader0_storage::Lsn,
+    ) -> Result<()> {
+        match self.cfg.format {
+            ExportFormat::Delta => self.pass_inner_delta(node, now, st, logs, synced).await,
+            ExportFormat::Iceberg => self.pass_inner_iceberg(node, now, st, logs, synced).await,
+            ExportFormat::Parquet => self.pass_inner_segments(node, now, st, logs, synced).await,
+        }
+    }
+
+    async fn pass_inner_delta<A: Addon>(
         &self,
         node: &LocalNode<A>,
         now: u64,
@@ -1547,6 +1659,7 @@ impl<X: Ext> Exporter<X> {
             };
             self.rebuild(node, &table, st).await?;
             st.table = Some(table);
+            st.loaded = true;
         }
         logs.extend(st.read.keys().cloned());
         for log in logs.iter() {
@@ -1725,11 +1838,22 @@ impl<X: Ext> Exporter<X> {
         now: u64,
         st: &mut State<X>,
     ) -> Result<bool> {
-        let wm = || {
-            let t = st.table.as_ref().and_then(|t| t.txns.get(&app_id(log)));
-            t.copied().unwrap_or(0)
+        let mark_at = match self.cfg.format {
+            ExportFormat::Delta => st
+                .table
+                .as_ref()
+                .and_then(|t| t.txns.get(&app_id(log)))
+                .copied()
+                .unwrap_or(0),
+            ExportFormat::Iceberg => st
+                .ice
+                .as_ref()
+                .and_then(|t| t.watermarks.get(&app_id(log)))
+                .copied()
+                .unwrap_or(0),
+            ExportFormat::Parquet => 0,
         };
-        let (mut at, mut mark) = st.read.get(log).copied().unwrap_or_else(|| (wm(), wm()));
+        let (mut at, mut mark) = st.read.get(log).copied().unwrap_or((mark_at, mark_at));
         let class = node.class(&log.stream).map(|c| c.1).unwrap_or_default();
         let mut full = false;
         while !full {
@@ -2467,9 +2591,22 @@ fn write_with_metadata(
     level: i32,
     metadata: Option<Vec<parquet::file::metadata::KeyValue>>,
 ) -> Result<Vec<u8>> {
+    write_parquet(rows, cols, level, metadata, None)
+}
+
+fn write_parquet(
+    rows: &[Row],
+    cols: &[Column],
+    level: i32,
+    metadata: Option<Vec<parquet::file::metadata::KeyValue>>,
+    iceberg: Option<(&Part, &Layout)>,
+) -> Result<Vec<u8>> {
     use parquet::data_type::{ByteArray, ByteArrayType, DoubleType, Int64Type};
     use parquet::file::writer::{SerializedColumnWriter, SerializedFileWriter};
-    let schema = Arc::new(parquet::schema::parser::parse_message_type(&schema(cols))?);
+    let schema = Arc::new(match iceberg {
+        Some((part, layout)) => iceberg_parquet_schema(cols, part, layout)?,
+        None => parquet::schema::parser::parse_message_type(&schema(cols))?,
+    });
     let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
     let props = props(&names, rows.len(), level, &["seq", "span_id"])?
         .set_key_value_metadata(metadata)
@@ -2510,7 +2647,7 @@ fn write_with_metadata(
             5 => long(c, longs(|r| r.accept_ms), None)?,
             6 => text(c, bytes(|r| &r.key), None)?,
             7 => text(c, bytes(|r| &r.payload), None)?,
-            leaf => {
+            leaf if leaf < 8 + leaves.len() => {
                 // (a promoted column: its values where a row has one, and each row's level)
                 let (i, values) = leaves[leaf - 8];
                 let vals = rows.iter().map(|r| r.cols.get(i).cloned().flatten());
@@ -2527,12 +2664,176 @@ fn write_with_metadata(
                     Kind::List => list_leaf(c, vals)?,
                 }
             }
+            leaf => {
+                // (an Iceberg file's partition column: constant for the file)
+                let (part, layout) = iceberg.expect("partition column in an iceberg file");
+                let cols = layout.columns();
+                let v = part.value(&cols[leaf - 8 - leaves.len()]);
+                let optional =
+                    layout.key.as_deref() == Some(cols[leaf - 8 - leaves.len()].as_str());
+                if v.is_some() {
+                    let bytes: Vec<ByteArray> = rows
+                        .iter()
+                        .map(|_| ByteArray::from(v.clone().unwrap_or_default().into_bytes()))
+                        .collect();
+                    if optional {
+                        let defs = vec![1i16; rows.len()];
+                        text(c, bytes, Some(&defs))?;
+                    } else {
+                        text(c, bytes, None)?;
+                    }
+                } else {
+                    let defs = vec![0i16; rows.len()];
+                    text(c, vec![], Some(&defs))?;
+                }
+            }
         };
         col.close()?;
         n += 1;
     }
+    ensure!(
+        iceberg.is_none() || n == 8 + leaves.len() + cols_count(iceberg),
+        "the Parquet file wrote {n} columns, not its schema's"
+    );
     g.close()?;
     Ok(w.into_inner()?)
+}
+
+fn cols_count(iceberg: Option<(&Part, &Layout)>) -> usize {
+    iceberg.map_or(0, |(_, l)| l.columns().len())
+}
+
+/// The Parquet schema of an Iceberg data file: the Iceberg field ids, the envelope required, the
+/// promoted columns optional, and each partition column (constant for the file).
+fn iceberg_parquet_schema(
+    cols: &[Column],
+    _part: &Part,
+    layout: &Layout,
+) -> Result<parquet::schema::types::Type> {
+    use parquet::basic::{ConvertedType, Repetition, Type as Physical};
+    use parquet::schema::types::{GroupTypeBuilder, Type};
+    let mut fields = vec![];
+    let add = |fields: &mut Vec<Arc<Type>>,
+               name: &str,
+               physical: Physical,
+               rep: Repetition,
+               converted: ConvertedType,
+               id: i32|
+     -> Result<()> {
+        let mut b = Type::primitive_type_builder(name, physical)
+            .with_repetition(rep)
+            .with_id(Some(id));
+        if converted != ConvertedType::NONE {
+            b = b
+                .with_converted_type(converted)
+                .with_logical_type(Some(parquet::basic::LogicalType::String));
+        }
+        fields.push(Arc::new(b.build()?));
+        Ok(())
+    };
+    add(
+        &mut fields,
+        "stream",
+        Physical::BYTE_ARRAY,
+        Repetition::REQUIRED,
+        ConvertedType::UTF8,
+        1,
+    )?;
+    add(
+        &mut fields,
+        "writer",
+        Physical::BYTE_ARRAY,
+        Repetition::REQUIRED,
+        ConvertedType::UTF8,
+        2,
+    )?;
+    add(
+        &mut fields,
+        "epoch",
+        Physical::INT64,
+        Repetition::REQUIRED,
+        ConvertedType::NONE,
+        3,
+    )?;
+    add(
+        &mut fields,
+        "seq",
+        Physical::INT64,
+        Repetition::REQUIRED,
+        ConvertedType::NONE,
+        4,
+    )?;
+    add(
+        &mut fields,
+        "event_time_us",
+        Physical::INT64,
+        Repetition::REQUIRED,
+        ConvertedType::NONE,
+        5,
+    )?;
+    add(
+        &mut fields,
+        "accept_ms",
+        Physical::INT64,
+        Repetition::REQUIRED,
+        ConvertedType::NONE,
+        6,
+    )?;
+    add(
+        &mut fields,
+        "key",
+        Physical::BYTE_ARRAY,
+        Repetition::REQUIRED,
+        ConvertedType::NONE,
+        7,
+    )?;
+    add(
+        &mut fields,
+        "payload",
+        Physical::BYTE_ARRAY,
+        Repetition::REQUIRED,
+        ConvertedType::NONE,
+        8,
+    )?;
+    let mut id = 9;
+    for c in cols {
+        let (physical, converted) = match c.kind {
+            Kind::String => (Physical::BYTE_ARRAY, ConvertedType::UTF8),
+            Kind::Long => (Physical::INT64, ConvertedType::NONE),
+            Kind::Double => (Physical::DOUBLE, ConvertedType::NONE),
+            Kind::Map | Kind::List => {
+                bail!("export.format iceberg: map and list columns are not supported")
+            }
+        };
+        add(
+            &mut fields,
+            &c.name,
+            physical,
+            Repetition::OPTIONAL,
+            converted,
+            id,
+        )?;
+        id += 1;
+    }
+    for name in layout.columns() {
+        let optional = layout.key.as_deref() == Some(name.as_str());
+        add(
+            &mut fields,
+            &name,
+            Physical::BYTE_ARRAY,
+            if optional {
+                Repetition::OPTIONAL
+            } else {
+                Repetition::REQUIRED
+            },
+            ConvertedType::UTF8,
+            id,
+        )?;
+        id += 1;
+    }
+    Ok(GroupTypeBuilder::new("leader0")
+        .with_fields(fields)
+        .build()?)
 }
 
 /// A map column's leaf, its keys' or its `values`': a row's members repeat (level 1 after its
@@ -2605,6 +2906,13 @@ fn list_leaf(
 
 /// The rows of a Parquet file this module wrote (`write_rows`), or why it is none.
 pub fn rows_of(bytes: Bytes) -> Result<Vec<Row>> {
+    rows_of_n(bytes, None)
+}
+
+/// The rows of a Parquet file, with at most `cols` promoted columns (Iceberg data files append
+/// partition columns after the promoted ones; a reader of the envelope keeps only the promoted
+/// columns).
+pub(crate) fn rows_of_n(bytes: Bytes, cols: Option<usize>) -> Result<Vec<Row>> {
     use parquet::file::reader::{FileReader, SerializedFileReader};
     use parquet::record::{Field, RowAccessor};
     let r = SerializedFileReader::new(bytes)?;
@@ -2624,6 +2932,7 @@ pub fn rows_of(bytes: Bytes) -> Result<Vec<Row>> {
             key: b(6)?,
             payload: b(7)?,
             cols: (row.get_column_iter().skip(8))
+                .take(cols.unwrap_or(usize::MAX))
                 .map(|(_, f)| match f {
                     Field::Str(s) => Some(Val::Str(s.clone())),
                     Field::Long(l) => Some(Val::Long(*l)),

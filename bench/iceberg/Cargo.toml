@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "compare-iceberg"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+arrow-array = "=58.4.0"
+arrow-schema = "=58.4.0"
+futures = "0.3"
+iceberg = "=0.10.1"
+parquet = { version = "=58.4.0", default-features = false, features = ["zstd"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+
+[profile.release]
+strip = true
