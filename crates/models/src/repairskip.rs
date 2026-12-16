@@ -78,7 +78,7 @@
 //! on the way, whose LSN B's position has passed, and that A's inventory would skip for B in
 //! every page of the rest of its log now.
 
-use crate::checker::{Case, CheckResult, Model, check_safety};
+use crate::checker::{Case, CheckResult, FairModel, Model, check_liveness, check_safety};
 
 const ACKS: usize = 3;
 const SEQS: usize = 5;
@@ -608,6 +608,208 @@ impl Model for Filter {
     }
 }
 
+/// The resend of what peers have not confirmed (`Node::resend_unconfirmed`), over several logs:
+/// log 0's batch the peer refuses for good (a closed epoch, other bytes it keeps), log 1 is
+/// busy (a batch unconfirmed again and again: the adversary's `Arrive`), log 2 is quiet with
+/// one unconfirmed batch. A pass sends at most `budget` batches (count and bytes alike here).
+/// Rules: `rotate` (each pass starts where the last stopped, as `settle_contested`), and
+/// `skip_refused` (a refusal skips its log; only a send that fails stops the pass, the link
+/// down). Today's code had neither: the pass started at the lowest log every time and stopped
+/// at the first refusal, and the quiet log behind the refused one waited for good.
+/// Property `ResendDrains`: under weak fairness of the pass, a log that takes no new batch
+/// is eventually confirmed.
+mod resend {
+    use super::*;
+
+    const LOGS: u8 = 3;
+    const REFUSED: u8 = 0;
+    const BUSY: u8 = 1;
+    const QUIET: u8 = 2;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub struct St {
+        /// Logs with an unconfirmed batch, bits.
+        under: u8,
+        /// Where the next pass starts.
+        start: u8,
+    }
+
+    pub struct Resend {
+        pub rotate: bool,
+        pub skip_refused: bool,
+        pub budget: u8,
+    }
+
+    impl Resend {
+        fn pass(&self, s: &St) -> St {
+            let mut ns = *s;
+            let mut sent = 0;
+            let from = if self.rotate { s.start } else { 0 };
+            for k in 0..LOGS {
+                let l = (from + k) % LOGS;
+                if s.under & (1 << l) == 0 {
+                    continue;
+                }
+                if sent == self.budget {
+                    break;
+                }
+                sent += 1;
+                if l == REFUSED {
+                    if !self.skip_refused {
+                        break;
+                    }
+                    continue;
+                }
+                ns.under &= !(1 << l);
+            }
+            if self.rotate {
+                ns.start = (s.start + 1) % LOGS;
+            }
+            ns
+        }
+    }
+
+    impl Model for Resend {
+        type State = St;
+        fn init(&self) -> Vec<St> {
+            vec![St {
+                under: 0b111,
+                start: 0,
+            }]
+        }
+        fn next(&self, s: &St, out: &mut Vec<St>) {
+            let mut v = vec![];
+            self.next_fair(s, &mut v);
+            out.extend(v.into_iter().map(|x| x.0));
+        }
+        fn check_inv(&self, _s: &St, _has_next: bool) -> Result<(), &'static str> {
+            Ok(())
+        }
+    }
+
+    impl FairModel for Resend {
+        fn property_name(&self) -> &'static str {
+            "ResendDrains"
+        }
+        fn num_fair_actions(&self) -> usize {
+            1
+        }
+        fn next_fair(&self, s: &St, out: &mut Vec<(St, u64)>) {
+            // Pass (fair)
+            out.push((self.pass(s), 1));
+            // Arrive: the busy log has a new unconfirmed batch (not fair: whenever)
+            if s.under & (1 << BUSY) == 0 {
+                out.push((
+                    St {
+                        under: s.under | 1 << BUSY,
+                        ..*s
+                    },
+                    0,
+                ));
+            }
+        }
+        fn goal(&self, s: &St) -> bool {
+            s.under & (1 << QUIET) == 0
+        }
+    }
+}
+
+/// The range digests repair compares (`Inventory` format 2, `Node::compare_digests`), between
+/// two honest nodes holding the same batches (sequences `0..SEQS`, one a batch), whose
+/// retention trims each at its own moment (`Trim`). A range is `RANGE` sequences; a digest is
+/// what a node holds of it. `Compare` flags a log whose digests differ in a range compared.
+/// Rule `above_floors` (`compared_range`): only ranges wholly above both nodes' floors (each
+/// sends its own) are compared. Invariant `Settles`: no honest pair is flagged (a flag would
+/// hide a batch for nothing, and stall the log). `Finds`: a node holding other bytes at a
+/// sequence in a range above both floors is flagged by a compare.
+mod digest {
+    use super::*;
+
+    const SEQS: u8 = 4;
+    const RANGE: u8 = 2;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub struct St {
+        floor: [u8; 2],
+        /// Node 1 holds other bytes at this sequence (a real conflict), if any.
+        other: Option<u8>,
+        flagged: bool,
+        compared: bool,
+    }
+
+    pub struct Digest {
+        pub above_floors: bool,
+        pub conflicts: bool,
+    }
+
+    impl Digest {
+        /// What node `n` holds of range `r`: (sequences, the conflicting one among them).
+        fn digest(&self, s: &St, n: usize, r: u8) -> (u8, bool) {
+            let mut held = 0u8;
+            for q in r * RANGE..(r + 1) * RANGE {
+                if q >= s.floor[n] {
+                    held |= 1 << q;
+                }
+            }
+            let odd = n == 1 && s.other.is_some_and(|o| held & (1 << o) != 0);
+            (held, odd)
+        }
+
+        fn compared(&self, s: &St, r: u8) -> bool {
+            !self.above_floors || r * RANGE >= s.floor[0].max(s.floor[1])
+        }
+    }
+
+    impl Model for Digest {
+        type State = St;
+        fn init(&self) -> Vec<St> {
+            let others: Vec<Option<u8>> = match self.conflicts {
+                true => std::iter::once(None).chain((0..SEQS).map(Some)).collect(),
+                false => vec![None],
+            };
+            others
+                .into_iter()
+                .map(|other| St {
+                    floor: [0, 0],
+                    other,
+                    flagged: false,
+                    compared: false,
+                })
+                .collect()
+        }
+        fn next(&self, s: &St, out: &mut Vec<St>) {
+            for n in 0..2 {
+                if s.floor[n] < SEQS {
+                    let mut ns = *s;
+                    ns.floor[n] += 1;
+                    out.push(ns);
+                }
+            }
+            if !s.compared {
+                let mut ns = *s;
+                ns.compared = true;
+                ns.flagged = (0..SEQS / RANGE)
+                    .filter(|&r| self.compared(s, r))
+                    .any(|r| self.digest(s, 0, r) != self.digest(s, 1, r));
+                out.push(ns);
+            }
+        }
+        fn check_inv(&self, s: &St, _has_next: bool) -> Result<(), &'static str> {
+            if s.flagged && s.other.is_none() {
+                return Err("Settles");
+            }
+            // (a conflict in a range wholly above both floors: one below goes with retention)
+            let due = s
+                .other
+                .is_some_and(|o| o / RANGE * RANGE >= s.floor[0].max(s.floor[1]));
+            if s.compared && due && !s.flagged {
+                return Err("Finds");
+            }
+            Ok(())
+        }
+    }
+}
+
 pub fn cases() -> Vec<Case> {
     let case = |name, expect, nightly, run: fn() -> CheckResult| Case {
         name,
@@ -618,6 +820,75 @@ pub fn cases() -> Vec<Case> {
         run,
     };
     vec![
+        // the resend rotating and skipping a refused log: the quiet log is confirmed
+        // (`ResendDrains`)...
+        case(
+            "repairskip/MC_repairskip_resend_drains",
+            None,
+            false,
+            || {
+                check_liveness(&resend::Resend {
+                    rotate: true,
+                    skip_refused: true,
+                    budget: 2,
+                })
+            },
+        ),
+        // ...not as the code was, from the lowest log each pass and stopping at the first
+        // refusal: the refused log first, the pass stops, every pass...
+        case(
+            "repairskip/MC_repairskip_resend_stops",
+            Some("ResendDrains"),
+            false,
+            || {
+                check_liveness(&resend::Resend {
+                    rotate: false,
+                    skip_refused: false,
+                    budget: 2,
+                })
+            },
+        ),
+        // ...nor skipping the refusal without rotating: the refused log and the busy one take
+        // the pass's budget each time (`rotate`; `skip_refused` is for the pass's throughput,
+        // and rotation alone drains here)
+        case(
+            "repairskip/MC_repairskip_resend_unrotated",
+            Some("ResendDrains"),
+            false,
+            || {
+                check_liveness(&resend::Resend {
+                    rotate: false,
+                    skip_refused: true,
+                    budget: 2,
+                })
+            },
+        ),
+        // range digests compared above both floors: no honest pair flagged, every conflict
+        // above them found...
+        case(
+            "repairskip/MC_repairskip_digest_floors",
+            None,
+            false,
+            || {
+                check_safety(&digest::Digest {
+                    above_floors: true,
+                    conflicts: true,
+                })
+            },
+        ),
+        // ...and compared below a floor, honest nodes whose retention trimmed at different
+        // moments are flagged (`Settles`)
+        case(
+            "repairskip/MC_repairskip_digest_below_floor",
+            Some("Settles"),
+            false,
+            || {
+                check_safety(&digest::Digest {
+                    above_floors: false,
+                    conflicts: false,
+                })
+            },
+        ),
         case("repairskip/MC_c1_safe", None, false, || {
             check_safety(&Filter::Safe)
         }),

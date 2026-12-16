@@ -89,6 +89,51 @@ pub fn check_safety<M: Model>(model: &M) -> CheckResult {
     }
 }
 
+/// `check_safety`, keeping each state's parent: the shortest path to the first violation,
+/// for reading a counterexample (a model's `trace_*` test). Holds every state whole: for
+/// small configs only.
+pub fn find_trace<M: Model>(model: &M) -> Option<(&'static str, Vec<M::State>)> {
+    let mut parent: FxHashMap<M::State, Option<M::State>> = FxHashMap::default();
+    let mut queue: VecDeque<M::State> = VecDeque::new();
+    let mut next_buf: Vec<M::State> = Vec::new();
+    for s in model.init() {
+        let cs = model.canonicalize(s);
+        if !parent.contains_key(&cs) {
+            parent.insert(cs.clone(), None);
+            queue.push_back(cs);
+        }
+    }
+    let path = |parent: &FxHashMap<M::State, Option<M::State>>, mut s: M::State| {
+        let mut out = vec![s.clone()];
+        while let Some(Some(p)) = parent.get(&s) {
+            out.push(p.clone());
+            s = p.clone();
+        }
+        out.reverse();
+        out
+    };
+    while let Some(state) = queue.pop_front() {
+        next_buf.clear();
+        model.next(&state, &mut next_buf);
+        if let Err(inv) = model.check_inv(&state, !next_buf.is_empty()) {
+            return Some((inv, path(&parent, state)));
+        }
+        for ns in next_buf.drain(..) {
+            let cns = model.canonicalize(ns);
+            if let Err(inv) = model.check_step(&state, &cns) {
+                let mut p = path(&parent, state.clone());
+                p.push(cns);
+                return Some((inv, p));
+            }
+            if !parent.contains_key(&cns) {
+                parent.insert(cns.clone(), Some(state.clone()));
+                queue.push_back(cns);
+            }
+        }
+    }
+    None
+}
+
 /// A state's fingerprint: 128 bits, a SipHash and an FxHash of it side by side (two unlike
 /// hashes, so their collisions are not the same states'), as TLC keeps 64 bits. Two states of
 /// one print would have the second taken as seen and its successors not explored: with n

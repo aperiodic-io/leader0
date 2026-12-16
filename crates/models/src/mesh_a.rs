@@ -39,6 +39,12 @@ mod replication {
         (x >> 2) & 0x1
     }
 
+    /// The attempt of the op whose batch the copy is (`firsthand_votes`, bits 4..6).
+    #[inline]
+    const fn st_attempt(x: u8) -> u8 {
+        (x >> 4) & 0x3
+    }
+
     #[inline]
     const fn st_kept(x: u8) -> bool {
         ((x >> 3) & 0x1) != 0
@@ -173,6 +179,16 @@ mod replication {
         /// The variants a node gave a copy of up, to its retention (`Expire`) or a yield, bits
         /// as `acked`: other bytes held until then (`HiddenOnlyContested`).
         gone_v: u8,
+        /// Bits `slot * MAX_NODES + n` (`firsthand_votes`): the op at `slot` was sent (its batch
+        /// accepted) before node `n`, its disk lost, caught up (`CaughtUp`). A copy at `n` of
+        /// such a batch (its op's attempt in `st`'s bits 4..6) does not vote.
+        pre_ops: u16,
+        /// Node bits (`firsthand_votes`): the node lost its disk and has not caught up since
+        /// (`CaughtUp`): none of its copies votes.
+        regrown: u8,
+        /// Bits as `tracked` (`digest_incremental_only`): node `n` has not yet read past peer
+        /// `p`'s write at `i` in `p`'s inventory (its cursor, kept on disk).
+        fresh: u32,
     }
 
     #[derive(Clone, Copy)]
@@ -257,8 +273,11 @@ mod replication {
         /// acknowledged yields to bytes a peer shows acknowledged, whatever the count. The
         /// majority settles only where no node shows an ack.
         pub ack_settles: bool,
-        /// Rule `ack_shown` (part of `ack_settles`, not built: a Conflict answer naming its bytes
-        /// acknowledged): a node yields to bytes a peer shows acknowledged, whatever the count.
+        /// Rule `ack_shown` (`Node::settle_by_evidence`, `Control::Acked`, `Control::Held`): a
+        /// node yields to bytes a peer shows acknowledged, whatever the count; the origin tells
+        /// the peers holding its bytes that they were acknowledged (`Tell`), each keeps the
+        /// mark with the batch (the log's summary: a crash before its checkpoint may lose it),
+        /// and a node that yields to bytes shown acknowledged marks its copy so.
         pub ack_shown: bool,
         /// Rule `hidden_unshared` (the review's M1, dropped: mesh/MC_contested_stalls): a hidden
         /// batch goes to no peer: not served to a peer's repair (`Control::FetchLog`), resent or
@@ -280,6 +299,23 @@ mod replication {
         /// Rule `repair_compares` (not built: a per-log content digest in repair): a node learns
         /// of a peer's other bytes whether or not it tracks the batch (after a restart).
         pub repair_compares: bool,
+        /// The code before the ack mark was kept apart from `under` (`Node::confirm`): a peer's
+        /// inventory confirms a batch by frontier whatever bytes the peer holds there, and the
+        /// entry that said it was acknowledged went with it. `Pass` clears `ackd`.
+        pub ack_forgot_on_confirm: bool,
+        /// Rule `firsthand_votes` (`Node::settle_by_evidence`): a copy taken by repair or a
+        /// yield does not count toward a majority: a disk lost and regrown from a peer holding
+        /// other bytes makes no majority for them.
+        pub firsthand_votes: bool,
+        /// With `repair_compares`: the digest rides only the incremental inventory (the
+        /// peer's log from the saved cursor), so a node compares a log only once after the
+        /// peer's write to it; off, a full sweep (`full_sweep_passes`, and the first pass
+        /// after a start) compares every log again.
+        pub digest_incremental_only: bool,
+        /// A bound on the `Lose` fault, not a rule: a disk is lost only once its node has
+        /// told every peer holding its bytes that they were acknowledged (`Tell`), to check
+        /// what the telling buys apart from the window before it.
+        pub lose_after_told: bool,
         /// A fault: `Expire(n, i)`, node `n`'s retention takes its batch at `i` (retention
         /// cleaners run at different moments on different nodes): it answers a replicate or a
         /// resend of it `Local::Expired`.
@@ -309,6 +345,10 @@ mod replication {
             repair_compares: false,
             expires: false,
             expired_unknown: false,
+            ack_forgot_on_confirm: false,
+            firsthand_votes: false,
+            digest_incremental_only: false,
+            lose_after_told: false,
         };
         /// The rules built.
         pub const BUILT: Self = Self {
@@ -318,9 +358,20 @@ mod replication {
             resend_learns: true,
             own_majority: true,
             ack_settles: true,
+            ack_shown: true,
             replica_learns: true,
+            repair_compares: true,
+            firsthand_votes: true,
             expired_unknown: true,
             ..Self::OFF
+        };
+        /// The rules the code had before the acknowledgement was told, shown and kept, and
+        /// before repair compared contents.
+        pub const BEFORE: Self = Self {
+            ack_shown: false,
+            repair_compares: false,
+            firsthand_votes: false,
+            ..Self::BUILT
         };
     }
 
@@ -444,7 +495,12 @@ mod replication {
                     let slot = self.op_slot(i, v, attempt);
                     for n in 0..n_nodes {
                         let nbit = 1u8 << n;
-                        if (self.entry_mask & nbit) == 0 || (s.up & nbit) == 0 {
+                        // (a regrown node takes no client append till it caught up: Unknown,
+                        // `Node::regrown`)
+                        if (self.entry_mask & nbit) == 0
+                            || (s.up & nbit) == 0
+                            || s.regrown & nbit != 0
+                        {
                             continue;
                         }
                         let mut ns = *s;
@@ -463,7 +519,8 @@ mod replication {
                             } else {
                                 self.has_key
                             };
-                            ns.st[n as usize][i as usize] = encode_st(v, kept, ST_QUEUED);
+                            ns.st[n as usize][i as usize] =
+                                encode_st(v, kept, ST_QUEUED) | self.attempt_bits(attempt);
                             ns.q[n as usize] = q_push(s.q[n as usize], i);
                             if self.dedup && self.has_key {
                                 ns.idx |= nbit;
@@ -475,8 +532,11 @@ mod replication {
                         } else if st_variant(cur) == v {
                             // (`stop_on_conflict`: a retry of a contested batch is sent on to
                             // no peer)
+                            // (nor one whose copy here does not vote: Unknown, the client
+                            // tries again elsewhere)
                             if !((self.contest.stop_on_conflict || self.contest.hidden_unshared)
                                 && self.hides(s, n, i))
+                                && self.votes(s, n, i)
                             {
                                 ns.ops[slot] = encode_op(n, st_kept(cur), 0);
                             }
@@ -509,7 +569,7 @@ mod replication {
                     let mut ns = *s;
                     let cur = s.st[nu][i as usize];
                     ns.st[nu][i as usize] =
-                        encode_st(st_variant(cur), st_kept(cur), written_status);
+                        encode_st(st_variant(cur), st_kept(cur), written_status) | (cur & 0x30);
                     ns.q[nu] = next_q;
                     emit(ns, self.fair_commit_bit(n));
                 }
@@ -520,7 +580,8 @@ mod replication {
                     for i in 0..n_ids as usize {
                         let cur = ns.st[nu][i];
                         if st_status(cur) == ST_WRITTEN {
-                            ns.st[nu][i] = encode_st(st_variant(cur), st_kept(cur), ST_SYNCED);
+                            ns.st[nu][i] =
+                                encode_st(st_variant(cur), st_kept(cur), ST_SYNCED) | (cur & 0x30);
                         }
                     }
                     emit(ns, self.fair_flush_bit(n));
@@ -543,6 +604,23 @@ mod replication {
                     for slot in 0..n_slots {
                         if op_present(ns.ops[slot]) && op_node(ns.ops[slot]) == n {
                             ns.ops[slot] = 0;
+                        }
+                    }
+                    // (`ack_shown`: the marks its summary's checkpoint kept, of the copies the
+                    // crash kept; or none, a crash before the checkpoint)
+                    if self.contest.ack_shown {
+                        let mut kept = ns;
+                        for i in 0..n_ids {
+                            if kept.st[nu][i as usize] != ST_NONE {
+                                kept.ackd |= s.ackd & nbit_i(n, i);
+                            }
+                        }
+                        if kept.ackd != ns.ackd {
+                            kept.crashes += 1;
+                            if self.write_caching {
+                                kept.faults += 1;
+                            }
+                            emit(kept, 0);
                         }
                     }
                     // Note: in the TLA+ Replication spec this ports, line 198,
@@ -575,6 +653,8 @@ mod replication {
                 if s.faults < self.max_faults
                     && (s.lost.count_ones() as u8) < self.max_losses
                     && (s.lost & nbit) == 0
+                    && !(self.contest.lose_after_told
+                        && (0..n_nodes).any(|p| (0..n_ids).any(|i| self.tell_enabled(s, n, p, i))))
                 {
                     let mut ns = *s;
                     ns.lost |= nbit;
@@ -586,12 +666,52 @@ mod replication {
                     ns.idx &= !nbit;
                     self.forget(&mut ns, n);
                     ns.expired &= !(((1u8 << MAX_IDS) - 1) << (n as usize * MAX_IDS));
+                    // (`firsthand_votes`: none of its copies votes till it caught up)
+                    if self.contest.firsthand_votes {
+                        ns.regrown |= nbit;
+                    }
+                    if self.contest.digest_incremental_only {
+                        for i in 0..n_ids {
+                            for p in (0..n_nodes).filter(|&p| p != n) {
+                                if st_durable(s.st[p as usize][i as usize]) {
+                                    ns.fresh |= 1u32 << (tbase(n, i) + p as usize);
+                                }
+                            }
+                        }
+                    }
                     for slot in 0..n_slots {
                         if op_present(ns.ops[slot]) && op_node(ns.ops[slot]) == n {
                             ns.ops[slot] = 0;
                         }
                         if ns.msgs[slot] != 0 {
                             ns.msgs[slot] = msgs_remove(ns.msgs[slot], n);
+                        }
+                    }
+                    emit(ns, 0);
+                }
+            }
+
+            // CaughtUp(n): a node whose disk was lost has followed every peer to its end
+            // (`Node::repair_pass`'s `followed`, `Store::set_votes_since`): its copies of
+            // batches accepted from now on vote; those accepted before never do
+            for n in (0..n_nodes).filter(|&n| s.regrown & (1 << n) != 0 && s.up & (1 << n) != 0) {
+                let behind = (0..n_ids).any(|i| {
+                    s.st[n as usize][i as usize] == ST_NONE
+                        && s.expired & nbit_i(n, i) == 0
+                        && (0..n_nodes).any(|p| {
+                            p != n
+                                && s.up & (1 << p) != 0
+                                && st_durable(s.st[p as usize][i as usize])
+                        })
+                });
+                if !behind {
+                    let mut ns = *s;
+                    ns.regrown &= !(1 << n);
+                    for slot in 0..n_slots {
+                        let (si, sv) = self.decode_slot(slot);
+                        let attempt = (slot % self.max_sends as usize) as u8;
+                        if attempt < s.sends[self.pair_idx(si, sv)] {
+                            ns.pre_ops |= 1u16 << (slot * MAX_NODES + n as usize);
                         }
                     }
                     emit(ns, 0);
@@ -678,7 +798,8 @@ mod replication {
                         emit(ns, 0);
                     }
 
-                    if (s.up & tbit) == 0 {
+                    // (a regrown node takes no replicate till it caught up: Unknown, as a drop)
+                    if (s.up & tbit) == 0 || s.regrown & tbit != 0 {
                         continue;
                     }
 
@@ -699,7 +820,9 @@ mod replication {
                                 self.learn(&mut ns, origin, mi);
                             }
                         } else if cur == ST_NONE {
-                            ns.st[t as usize][mi as usize] = encode_st(mv, m_kept, written_status);
+                            ns.st[t as usize][mi as usize] = encode_st(mv, m_kept, written_status)
+                                | self.attempt_bits(slot as u8 % self.max_sends);
+                            self.wrote(&mut ns, t, mi);
                             if op_present(ns.ops[slot]) {
                                 ns.ops[slot] |= tbit;
                             }
@@ -707,7 +830,11 @@ mod replication {
                             && st_durable(cur)
                             && op_present(ns.ops[slot])
                         {
-                            ns.ops[slot] |= tbit;
+                            // (`firsthand_votes`: a copy that does not vote confirms nothing,
+                            // Unknown: an ack is built of copies that vote)
+                            if self.votes(s, t, mi) {
+                                ns.ops[slot] |= tbit;
+                            }
                         } else if self.contest.yields && st_variant(cur) != mv {
                             // other bytes here: Conflict, which this node learns of too
                             // (`replica_learns`), and the origin (`Fanout`'s `peer_conflict`),
@@ -758,7 +885,8 @@ mod replication {
                             let mut ns = *s;
                             let kept = st_kept(pcur);
                             ns.st[n as usize][i as usize] =
-                                encode_st(st_variant(pcur), kept, written_status);
+                                encode_st(st_variant(pcur), kept, written_status) | (pcur & 0x30);
+                            self.wrote(&mut ns, n, i);
                             if self.dedup && self.repair_records && kept {
                                 ns.idx |= nbit;
                             }
@@ -779,6 +907,9 @@ mod replication {
                         if self.pass_enabled(s, n, p, i) {
                             let mut ns = *s;
                             ns.tracked &= !(1u32 << (tbase(n, i) + p as usize));
+                            if self.contest.ack_forgot_on_confirm {
+                                ns.ackd &= !nbit_i(n, i);
+                            }
                             if self.contest.replica_learns && self.differ(s, n, p, i) {
                                 self.settle_due(&mut ns, p, i);
                             }
@@ -809,7 +940,27 @@ mod replication {
                         }
                         if self.compare_enabled(s, n, p, i) {
                             let mut ns = *s;
+                            ns.fresh &= !(1u32 << (tbase(n, i) + p as usize));
                             self.learn(&mut ns, n, i);
+                            emit(ns, 0);
+                        }
+                        // n reads p's inventory past p's write at `i` with nothing to compare
+                        // yet (`digest_incremental_only`: its cursor moves on)
+                        let fbit = 1u32 << (tbase(n, i) + p as usize);
+                        if s.fresh & fbit != 0
+                            && (s.up >> n) & (s.up >> p) & 1 != 0
+                            && !self.differ(s, n, p, i)
+                        {
+                            let mut ns = *s;
+                            ns.fresh &= !fbit;
+                            emit(ns, 0);
+                        }
+                        // Tell(n, p, i): the origin tells a peer holding its bytes that they
+                        // were acknowledged (`Node::tell_acked`, `Control::Acked`)
+                        if self.tell_enabled(s, n, p, i) {
+                            let mut ns = *s;
+                            ns.ackd |= nbit_i(p, i);
+                            (ns.pend, ns.knew) = (ns.pend & !nbit_i(p, i), ns.knew & !nbit_i(p, i));
                             emit(ns, 0);
                         }
                     }
@@ -825,7 +976,7 @@ mod replication {
                     if (s.up & (1u8 << n)) == 0 || s.pend & b == 0 || !st_durable(own) {
                         continue;
                     }
-                    if let Some(w) = self.winner(s, n, i) {
+                    if let Some((w, shown)) = self.winner(s, n, i) {
                         let mut ns = *s;
                         if w == st_variant(own)
                             && !self.contest.own_majority
@@ -837,7 +988,18 @@ mod replication {
                             ns.ackd &= !b;
                             ns.gone_v |= 1 << self.pair_idx(i, st_variant(own));
                         }
-                        ns.st[n as usize][i as usize] = encode_st(w, st_kept(own), written_status);
+                        let from = (0..self.nodes)
+                            .map(|m| s.st[m as usize][i as usize])
+                            .find(|&c| st_durable(c) && st_variant(c) == w)
+                            .unwrap_or(own);
+                        ns.st[n as usize][i as usize] =
+                            encode_st(w, st_kept(own), written_status) | (from & 0x30);
+                        if w != st_variant(own) {
+                            self.wrote(&mut ns, n, i);
+                        }
+                        if shown {
+                            ns.ackd |= b;
+                        }
                         (ns.pend, ns.knew) = (s.pend & !b, s.knew & !b);
                         // (kept, it stays unconfirmed where it was: `settle` leaves `under`)
                         if w != st_variant(own) {
@@ -877,8 +1039,53 @@ mod replication {
                 && st_durable(s.st[p as usize][i as usize])
         }
 
+        /// `Tell(n, p, i)` is enabled: `n` knows its bytes at `i` acknowledged and `p`, up,
+        /// holds them unmarked.
+        fn tell_enabled(&self, s: &State, n: u8, p: u8, i: u8) -> bool {
+            self.contest.ack_shown
+                && n != p
+                && (s.up >> n) & (s.up >> p) & 1 != 0
+                && s.ackd & nbit_i(n, i) != 0
+                && s.ackd & nbit_i(p, i) == 0
+                && st_durable(s.st[n as usize][i as usize])
+                && st_durable(s.st[p as usize][i as usize])
+                && st_variant(s.st[p as usize][i as usize])
+                    == st_variant(s.st[n as usize][i as usize])
+        }
+
+        /// The bits a copy of an op's `attempt` carries (`firsthand_votes` only: else none,
+        /// and no more states).
+        fn attempt_bits(&self, attempt: u8) -> u8 {
+            if self.contest.firsthand_votes {
+                attempt << 4
+            } else {
+                0
+            }
+        }
+
+        /// Node `m`'s copy at `i` votes: not one of a batch accepted before `m` lost its disk
+        /// (`firsthand_votes`, `Node::votes`).
+        fn votes(&self, s: &State, m: u8, i: u8) -> bool {
+            let c = s.st[m as usize][i as usize];
+            let slot = self.op_slot(i, st_variant(c), st_attempt(c));
+            !self.contest.firsthand_votes
+                || (s.regrown & (1 << m) == 0
+                    && s.pre_ops & (1u16 << (slot * MAX_NODES + m as usize)) == 0)
+        }
+
+        /// Node `n` stored a copy at `i`: new to every peer's inventory of it.
+        fn wrote(&self, ns: &mut State, n: u8, i: u8) {
+            if self.contest.digest_incremental_only {
+                for p in (0..self.nodes).filter(|&p| p != n) {
+                    ns.fresh |= 1u32 << (tbase(p, i) + n as usize);
+                }
+            }
+        }
+
         fn compare_enabled(&self, s: &State, n: u8, p: u8, i: u8) -> bool {
             self.contest.repair_compares
+                && (!self.contest.digest_incremental_only
+                    || s.fresh & (1u32 << (tbase(n, i) + p as usize)) != 0)
                 && n != p
                 && s.pend & nbit_i(n, i) == 0
                 && self.differ(s, n, p, i)
@@ -889,6 +1096,9 @@ mod replication {
         fn majority(&self, s: &State, n: u8, i: u8) -> Option<u8> {
             (0..self.num_variants).find(|&v| {
                 let mut holders = self.holders(s, i, v) & s.up;
+                holders &= (0..self.nodes)
+                    .filter(|&m| self.votes(s, m, i))
+                    .fold(0u8, |a, m| a | 1 << m);
                 if !self.contest.own_majority {
                     holders &= !(1u8 << n);
                 }
@@ -901,7 +1111,7 @@ mod replication {
             let own = st_variant(s.st[n as usize][i as usize]);
             let mine = self.contest.ack_settles && s.ackd & nbit_i(n, i) != 0;
             self.winner(s, n, i)
-                .is_some_and(|w| w != own || self.contest.own_majority || mine)
+                .is_some_and(|(w, _)| w != own || self.contest.own_majority || mine)
         }
 
         /// Node `n` learns a peer holds other bytes at `i` (a Conflict answer): hidden and a
@@ -929,12 +1139,13 @@ mod replication {
         }
 
         /// The bytes node `n`'s yield settles on: its own if it knows them acknowledged, else
-        /// those an up peer shows acknowledged (`ack_settles`), else the majority's.
-        fn winner(&self, s: &State, n: u8, i: u8) -> Option<u8> {
+        /// those an up peer shows acknowledged (`ack_settles`), else the majority's; and
+        /// whether they were shown acknowledged.
+        fn winner(&self, s: &State, n: u8, i: u8) -> Option<(u8, bool)> {
             let own = st_variant(s.st[n as usize][i as usize]);
             if self.contest.ack_settles {
                 if s.ackd & nbit_i(n, i) != 0 {
-                    return Some(own);
+                    return Some((own, true));
                 }
                 let shown = (0..self.nodes)
                     .filter(|_| self.contest.ack_shown)
@@ -945,10 +1156,10 @@ mod replication {
                             && st_durable(s.st[m as usize][i as usize])
                     });
                 if let Some(m) = shown {
-                    return Some(st_variant(s.st[m as usize][i as usize]));
+                    return Some((st_variant(s.st[m as usize][i as usize]), true));
                 }
             }
-            self.majority(s, n, i)
+            self.majority(s, n, i).map(|v| (v, false))
         }
 
         /// Node `n` serves variant `v` at `i` to a reader.
@@ -974,6 +1185,7 @@ mod replication {
                         || (s.tracked & (1u32 << (tbase(n, i) + p as usize)) != 0
                             && s.expired & nbit_i(p, i) != 0)
                         || self.compare_enabled(s, n, p, i)
+                        || self.tell_enabled(s, n, p, i)
                         || (p != n
                             && own == ST_NONE
                             && s.expired & nbit_i(n, i) == 0
@@ -992,6 +1204,7 @@ mod replication {
                             && op_acks(op).count_ones() as u8 >= self.copies))
             };
             s.up == self.all_nodes_mask()
+                && s.regrown == 0
                 && !(0..self.num_slots()).any(op_due)
                 && s.msgs.iter().all(|&m| m == 0)
                 && s.q.iter().all(|&q| q_len(q) == 0)
@@ -1052,6 +1265,9 @@ mod replication {
                 ackd: 0,
                 expired: 0,
                 gone_v: 0,
+                pre_ops: 0,
+                regrown: 0,
+                fresh: 0,
             }]
         }
 
@@ -2265,6 +2481,20 @@ fn contested_lost(
     }
 }
 
+/// `contested` at `copies = 1`: one variant acknowledged at its origin alone, the other on
+/// the two other nodes (an ack below a majority: only the mark keeps it). Both may be
+/// acknowledged, so only what holds then is checked.
+fn contested_one(contest: Contest) -> replication::Replication {
+    let mut m = contested(contest, 0, 1);
+    m.copies = 1;
+    m.invs = replication::Invs {
+        acked_survive: true,
+        acked_readable: true,
+        ..replication::Invs::NONE
+    };
+    m
+}
+
 /// `contested` checking `ReadsAcked` alone (strict).
 fn contested_strict(contest: Contest) -> replication::Replication {
     let mut m = contested(contest, 0, 1);
@@ -2453,20 +2683,96 @@ pub fn cases() -> Vec<Case> {
                 check_safety(&m)
             },
         },
-        // A disk lost for good: the empty node repairs from its peers (the review's M1). Not
-        // closed by the rules here: the acknowledgement is known to the origin alone, in RAM,
-        // and goes with its disk. Variant 0 acknowledged on nodes 0 and 2, node 0's disk lost,
-        // node 0 repairs variant 1 from node 1 before node 1 learned of the conflict; node 2,
-        // its replica, told by node 1's resend, sees no ack shown and yields to the majority's
-        // variant 1: the acknowledged batch is on no node. Closing it needs the replicas to know
-        // (and keep) that a batch was acknowledged...
+        // A disk lost for good: the empty node repairs from its peers (the review's M1). Before
+        // the rules below (`Contest::BEFORE`) the acknowledgement was known to the origin alone,
+        // in RAM, and went with its disk: variant 0 acknowledged on nodes 0 and 2, node 0's disk
+        // lost, node 0 repairs variant 1 from node 1; node 2, told by node 1's resend, sees no
+        // ack shown and yields to the majority the regrown copy made: the acknowledged batch is
+        // on no node...
         Case {
-            name: "mesh/MC_contested_lost_disk",
+            name: "mesh/MC_contested_lost_disk_before",
             spec: "MCReplication",
             source_file: file!(),
             expect: Some("AckedSurvive"),
             nightly: false,
+            run: || check_safety(&contested_lost(Contest::BEFORE, 0, 1, 1)),
+        },
+        // ...which the rules built keep: the origin tells its replicas the ack (`ack_shown`),
+        // and a regrown node neither votes with, nor confirms by, a copy of a batch accepted
+        // before it caught up, nor takes a write till then (`firsthand_votes`)...
+        Case {
+            name: "mesh/MC_contested_lost_disk",
+            spec: "MCReplication",
+            source_file: file!(),
+            expect: None,
+            nightly: false,
+            run: || {
+                let mut m = contested_lost(Contest::BUILT, 0, 1, 1);
+                m.invs.reads_acked_settled = false;
+                check_safety(&m)
+            },
+        },
+        // ...though a disk lost after the ack and before the origin told any replica leaves
+        // no evidence: the acknowledged bytes on one node, unmarked, the other bytes on
+        // another, and no majority of copies that vote. The log stalls there, hidden and
+        // counted (`leader0_contested_batches`), as safety over availability chooses...
+        Case {
+            name: "mesh/MC_contested_lost_disk_untold",
+            spec: "MCReplication",
+            source_file: file!(),
+            expect: Some("ReadsAckedSettled"),
+            nightly: false,
             run: || check_safety(&contested_lost(Contest::BUILT, 0, 1, 1)),
+        },
+        // ...and a disk lost once the origin told its replicas settles: the node holding the
+        // other bytes yields to those a replica shows acknowledged...
+        Case {
+            name: "mesh/MC_contested_lost_told",
+            spec: "MCReplication",
+            source_file: file!(),
+            expect: None,
+            nightly: false,
+            run: || {
+                let c = Contest {
+                    lose_after_told: true,
+                    ..Contest::BUILT
+                };
+                check_safety(&contested_lost(c, 0, 1, 1))
+            },
+        },
+        // ...each of those rules off fails: the replicas never told, nor anything shown
+        // (`ack_shown`: the same stall as the untold window, for good)...
+        Case {
+            name: "mesh/MC_contested_unshown",
+            spec: "MCReplication",
+            source_file: file!(),
+            expect: Some("ReadsAckedSettled"),
+            nightly: false,
+            run: || {
+                let c = Contest {
+                    ack_shown: false,
+                    lose_after_told: true,
+                    ..Contest::BUILT
+                };
+                check_safety(&contested_lost(c, 0, 1, 1))
+            },
+        },
+        // ...a regrown node's copies voting (`firsthand_votes`)...
+        Case {
+            name: "mesh/MC_contested_secondhand_votes",
+            spec: "MCReplication",
+            source_file: file!(),
+            expect: Some("AckedSurvive"),
+            nightly: false,
+            run: || {
+                let c = Contest {
+                    firsthand_votes: false,
+                    ..Contest::BUILT
+                };
+                let mut m = contested_lost(c, 0, 1, 1);
+                m.invs.reads_acked_settled = false;
+                check_safety(&m)
+            },
         },
         // ...settled by head count (an earlier change as reviewed, `ack_settles` off), the same fault loses
         // it even while its origin knows: variant 0 acknowledged on nodes 0 and 2, node 2's
@@ -2595,13 +2901,32 @@ pub fn cases() -> Vec<Case> {
                 check_safety(&m)
             },
         },
-        // ...which with the rules built settles, a power loss and a lost disk included (the
-        // third node repairs one, which makes a majority).
+        // ...which with the rules built settles, a power loss included (the third node repairs
+        // one, which makes a majority)...
         Case {
             name: "mesh/MC_contested_shared_settles",
             spec: "MCReplication",
             source_file: file!(),
             expect: None,
+            nightly: false,
+            run: || {
+                let mut m = contested_lost(Contest::BUILT, 1, 1, 0);
+                m.invs = replication::Invs {
+                    settles: true,
+                    ..replication::Invs::NONE
+                };
+                check_safety(&m)
+            },
+        },
+        // ...but not a lost disk: the regrown node's copy does not vote (`firsthand_votes`),
+        // and two contents neither acknowledged, one on each other node, have no majority:
+        // the log stalls there, counted (the cost of `firsthand_votes`, as of
+        // `MC_contested_stalls`).
+        Case {
+            name: "mesh/MC_contested_regrown_stalls",
+            spec: "MCReplication",
+            source_file: file!(),
+            expect: Some("Settles"),
             nightly: false,
             run: || {
                 let mut m = contested_lost(Contest::BUILT, 1, 1, 1);
@@ -2638,7 +2963,7 @@ pub fn cases() -> Vec<Case> {
             run: || {
                 let c = Contest {
                     contested_retry: false,
-                    ..Contest::BUILT
+                    ..Contest::BEFORE
                 };
                 check_safety(&contested(c, 0, 1))
             },
@@ -2671,7 +2996,7 @@ pub fn cases() -> Vec<Case> {
             run: || {
                 let c = Contest {
                     own_majority: false,
-                    ..Contest::BUILT
+                    ..Contest::BEFORE
                 };
                 check_safety(&contested(c, 0, 1))
             },
@@ -2715,14 +3040,21 @@ pub fn cases() -> Vec<Case> {
             },
         },
         // A power loss forgets what the node learned and tracked (memory): node 2, restarted,
-        // serves variant 1 for good, the limit of the rules built...
+        // serves variant 1 for good, the limit of the rules before repair compared contents
+        // (`repair_compares` off)...
         Case {
             name: "mesh/MC_contested_restart",
             spec: "MCReplication",
             source_file: file!(),
             expect: Some("ReadsAckedSettled"),
             nightly: false,
-            run: || check_safety(&contested(Contest::BUILT, 1, 1)),
+            run: || {
+                let c = Contest {
+                    repair_compares: false,
+                    ..Contest::BUILT
+                };
+                check_safety(&contested(c, 1, 1))
+            },
         },
         // ...as is a peer's Conflict answer lost after it was sent, to the fan-out and then to
         // the resend before the peer's inventory confirms the batch by frontier...
@@ -2740,8 +3072,8 @@ pub fn cases() -> Vec<Case> {
                 check_safety(&contested(c, 0, 1))
             },
         },
-        // ...both of which repair comparing bytes (`repair_compares`, a per-log content
-        // digest: not built) closes.
+        // ...both of which repair comparing contents closes (`repair_compares`: a per-log range
+        // digest of identities in the inventory, `Control::Idents` on a mismatch)...
         Case {
             name: "mesh/MC_contested_restart_compared",
             spec: "MCReplication",
@@ -2750,11 +3082,55 @@ pub fn cases() -> Vec<Case> {
             nightly: false,
             run: || {
                 let c = Contest {
-                    repair_compares: true,
                     answers_lost: true,
                     ..Contest::BUILT
                 };
                 check_safety(&contested(c, 1, 1))
+            },
+        },
+        // ...but only with a full sweep: a digest in the incremental inventory alone is
+        // compared once, after the peer's write, and what the node learned then a power loss
+        // forgets (`digest_incremental_only`).
+        Case {
+            name: "mesh/MC_contested_restart_incremental",
+            spec: "MCReplication",
+            source_file: file!(),
+            expect: Some("ReadsAckedSettled"),
+            nightly: false,
+            run: || {
+                let c = Contest {
+                    answers_lost: true,
+                    digest_incremental_only: true,
+                    ..Contest::BUILT
+                };
+                check_safety(&contested(c, 1, 1))
+            },
+        },
+        // An ack at one copy (`copies = 1`), the other bytes on both other nodes: the origin's
+        // mark is all that keeps it, and it keeps it...
+        Case {
+            name: "mesh/MC_contested_one_copy",
+            spec: "MCReplication",
+            source_file: file!(),
+            expect: None,
+            nightly: false,
+            run: || check_safety(&contested_one(Contest::BUILT)),
+        },
+        // ...but not as the code kept it before: in `under`, whose entry a peer's frontier
+        // confirms whatever bytes the peer holds there (`ack_forgot_on_confirm`): the origin
+        // forgets its ack, learns of the other bytes by a resend, and yields to their majority.
+        Case {
+            name: "mesh/MC_contested_ack_confirmed",
+            spec: "MCReplication",
+            source_file: file!(),
+            expect: Some("AckedSurvive"),
+            nightly: false,
+            run: || {
+                let c = Contest {
+                    ack_forgot_on_confirm: true,
+                    ..Contest::BEFORE
+                };
+                check_safety(&contested_one(c))
             },
         },
         // The Community default (the design notes, step G): one node, one copy, no write
@@ -3448,5 +3824,37 @@ mod tests {
         for c in &cases {
             assert_eq!((c.run)().violated, c.expect, "{}", c.name);
         }
+    }
+}
+
+#[cfg(test)]
+mod trace {
+    use super::*;
+    use crate::checker::{Model, find_trace};
+
+    /// A trace `find_trace` gives starts at the initial state, takes one step of the model at
+    /// a time, and ends at the state the check fails at, for the reason it fails
+    /// (mesh/MC_contested_ack_confirmed: the code before the ack mark outlived `confirm`).
+    #[test]
+    fn a_trace_leads_step_by_step_to_the_violation() {
+        let m = contested_one(Contest {
+            ack_forgot_on_confirm: true,
+            ..Contest::BEFORE
+        });
+        let (inv, path) = find_trace(&m).expect("a violation");
+        assert_eq!(inv, "AckedSurvive");
+        assert_eq!(path.first(), m.init().first());
+        for w in path.windows(2) {
+            let mut next = vec![];
+            m.next(&w[0], &mut next);
+            assert!(next.contains(&w[1]), "a step the model does not take");
+        }
+        assert_eq!(m.check_inv(path.last().unwrap(), true), Err("AckedSurvive"));
+        assert!(
+            path[..path.len() - 1]
+                .iter()
+                .all(|s| m.check_inv(s, true).is_ok())
+        );
+        assert!(find_trace(&contested_one(Contest::BUILT)).is_none());
     }
 }
