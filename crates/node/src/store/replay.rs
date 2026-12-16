@@ -45,12 +45,19 @@ impl Store {
             known,
             unlocked_reads: Default::default(),
             viewed: Default::default(),
+            marks_due: Default::default(),
+            marks_gate: Default::default(),
         };
         {
             let r = &s.reader;
             let mut g = s.inner.lock();
             let inner = &mut *g;
             inner.now = now_ms();
+            // (before any log comes to RAM: each takes its row, `Inner::put`)
+            let rows = s.db.marks().map_err(anyhow::Error::msg)?;
+            inner.rows = (rows.into_iter())
+                .map(|(l, r)| (l, r.into_boxed_slice()))
+                .collect();
             let (first, end) = (r.first_lsn(), r.next_lsn());
             let cp = cp.unwrap_or_default();
             anyhow::ensure!(

@@ -293,6 +293,10 @@ impl std::hash::Hasher for IdHash {
 #[derive(Default)]
 struct Inner {
     logs: Logs,
+    /// The rows of the database's `acked` table, as on disk (`Store::persist_marks`): a log's
+    /// runs written before an ack below a majority, which a log coming to RAM takes too
+    /// (`Inner::put`), until a checkpoint writes its stream's summary holding them.
+    rows: HashMap<LogId, Box<[(u64, u64)]>>,
     /// Owned streams' checkpoints (F1-4, `owned::Copy::ckpt`; `Store::keep`, `Store::pin`):
     /// retention, its own (`trim_stream`) and the node's cut (`cut`), keeps each one's log from
     /// the batch that holds it (model rule `keep_checkpoint`). Under this lock, which those
@@ -1049,6 +1053,9 @@ pub struct Pending {
     retired: Vec<(Vec<u8>, Vec<u8>)>,
     out: Vec<(LogId, LogSum, Lsn)>,
     enc: Vec<u8>,
+    /// The logs whose rows of the `acked` table its summaries hold (`Db::drop_marks`), each with
+    /// the row as it was then.
+    unmark: Vec<marks::Row>,
 }
 
 /// A feed's registration for its stream's wake-up (`Store::watch`).
@@ -1169,6 +1176,11 @@ pub struct Store {
     unlocked_reads: std::sync::atomic::AtomicU64,
     /// The logs stream reads have looked at (`Inner::view`).
     viewed: std::sync::atomic::AtomicU64,
+    /// Writer logs whose marks wait to be written to the `acked` table (`persist_marks`).
+    marks_due: Mutex<BTreeSet<LogId>>,
+    /// One write of the `acked` table at a time, and whether one failed (the node is fenced:
+    /// no mark written since is on disk).
+    marks_gate: Mutex<bool>,
 }
 
 impl Store {

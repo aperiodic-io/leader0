@@ -66,8 +66,20 @@ impl Inner {
         i
     }
 
-    /// A free index for `l`.
-    fn put(&mut self, l: Log) -> u32 {
+    /// A free index for `l`, which takes what its row of the `acked` table marks (written after
+    /// its summary, or before its first batch came back in a replay): the Replication model's
+    /// `marks_durable`.
+    fn put(&mut self, mut l: Log) -> u32 {
+        if let Some(row) = self.rows.get(&l.id) {
+            let trimmed = l.trimmed;
+            marks::edit(&mut l.acked, |runs| {
+                for &(lo, hi) in row.iter() {
+                    marks::add_run(runs, lo, hi);
+                }
+                // (what retention took is no one's to keep)
+                marks::remove_run(runs, 0, trimmed);
+            });
+        }
         let i = self.free.pop().unwrap_or(self.next_ix);
         self.next_ix = self.next_ix.max(i + 1);
         self.logs.insert(i, l);

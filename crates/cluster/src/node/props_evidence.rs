@@ -365,3 +365,35 @@ async fn an_old_peer_is_asked_for_frontiers_and_a_range_it_does_not_name_is_pass
         .unwrap();
     assert_eq!(node.local.contested_count(), 0);
 }
+
+/// Why (`marks_durable`, `MC_contested_one_copy_crash_undurable`): an ack below a majority of
+/// its stream's nodes (one copy of three) is all that keeps its batch against bytes the other
+/// two may hold, so its mark is on disk before the client is answered; one the disk did not
+/// take is not answered acknowledged. An ack at a majority (one of one) writes none: its
+/// first-hand copies keep it.
+#[tokio::test]
+async fn an_ack_below_a_majority_is_answered_once_its_mark_is_on_disk() {
+    let d = tempfile::tempdir().unwrap();
+    let unknown = || script(|_| answer(ControlResp::Held { held: None }));
+    let node = node_with(d.path(), vec![unknown(), unknown()]).await;
+    let ours = batch(b"ours");
+    let ack = node.append(1, ours.bytes.clone()).await;
+    assert!(ack.is_success(), "{ack:?}");
+    let db = node.local.store.db();
+    assert_eq!(db.marks().unwrap(), vec![(log(), vec![(0, 1)])]);
+    // the disk refuses the next one: not answered acknowledged
+    db.set_failpoint(Some("marks"));
+    let next = Batch::parse(Batch::encode(&log(), 1, &[(1, &b"next"[..])]).unwrap()).unwrap();
+    let ack = node.append(1, next.bytes.clone()).await;
+    assert_eq!(ack.status, AckStatus::Unknown);
+    db.set_failpoint(None);
+
+    let d = tempfile::tempdir().unwrap();
+    let alone = node_with(d.path(), vec![]).await;
+    assert!(alone.append(1, ours.bytes.clone()).await.is_success());
+    assert_eq!(
+        alone.local.store.db().marks().unwrap(),
+        vec![],
+        "a majority's ack"
+    );
+}

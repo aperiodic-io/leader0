@@ -288,6 +288,8 @@ impl<T: Tenancy> NodeOf<T> {
         // their copies count toward `joint`, not toward `copies` by its list (`Confine`): no
         // domain bit
         let also = self.fan_also(&batch.id.log.stream, &targets);
+        // (the stream's nodes by its list: this one and its peers)
+        let nodes = targets.len() + 1;
         let told: Vec<u32> = targets.iter().chain(&also).map(|p| p.cfg.id).collect();
         let mut domains = vec![self.members().domain.clone()];
         domains.extend(targets.iter().map(|p| p.cfg.domain.clone()));
@@ -361,12 +363,20 @@ impl<T: Tenancy> NodeOf<T> {
                 }
             }
         }
-        let out = reply.unwrap_or_else(|| fan.finish_unknown());
+        let mut out = reply.unwrap_or_else(|| fan.finish_unknown());
         // (acknowledged: this node keeps and serves it whatever a peer holds, the model's
         // `ack_settles`; the review of an earlier change, M3)
         let acked = out.0.is_success();
         if acked {
             self.tell_acked(&batch.id, batch.ident(), &told);
+            // (an ack below a majority of the stream's nodes: its mark on disk before it is
+            // answered, the model's `marks_durable`. A majority's first-hand copies keep theirs)
+            if 2 * copies as usize <= nodes
+                && let Err(e) = self.local.persist_marks(&batch.id.log).await
+            {
+                tracing::error!("an ack's mark was not written: answered Unknown ({e:#})");
+                out.0.status = AckStatus::Unknown;
+            }
             // (a peer showed other bytes acknowledged: two contents kept, counted)
             if fan.peer_acked {
                 self.acked_twice.lock().insert(batch.id.clone());

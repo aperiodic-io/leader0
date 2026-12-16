@@ -154,3 +154,78 @@ fn a_mark_is_of_the_bytes_held_and_kept_by_a_checkpoint() {
         "a restore keeps the mark"
     );
 }
+
+/// Why (the Replication model's `marks_durable`, `MC_contested_one_copy_crash_undurable`): an
+/// ack below a majority of its stream's nodes is all that keeps its batch against other bytes
+/// the others hold, and a mark in RAM till the checkpoint goes with a crash before it. The
+/// mark written (`persist_marks`) is back after one, whether its log comes back from its
+/// summary or from the replay; one not written is not; the row goes once a checkpoint's summary
+/// holds it, but not one written again since that checkpoint took its summaries; and a write
+/// that failed fails every later one (the node is fenced).
+#[test]
+fn a_mark_written_before_the_ack_outlives_a_crash_before_the_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut log, s) = open(&dir, false);
+    let (b0, b1) = (batch("s", 1, 0), batch("s", 1, 1));
+    for b in [&b0, &b1] {
+        assert!(matches!(s.reserve(b), Reserve::New));
+        log_it(&mut log, &s, b);
+    }
+    s.checkpoint().unwrap(); // (its summary, without the marks)
+    // (a log the replay brings back: none of it in the checkpoint)
+    let t0 = batch("t", 1, 0);
+    assert!(matches!(s.reserve(&t0), Reserve::New));
+    log_it(&mut log, &s, &t0);
+    for b in [&b0, &b1, &t0] {
+        assert!(s.mark_acked(&b.id, b.ident()));
+    }
+    s.persist_marks(&b0.id.log).unwrap();
+    s.persist_marks(&t0.id.log).unwrap();
+    // (b1's mark after the write: in RAM only)
+    let rows = |s: &Store| s.db.marks().unwrap().len();
+    assert_eq!(rows(&s), 2);
+    drop(s); // a crash: no checkpoint
+    drop(log);
+    let (mut log, s) = open(&dir, false);
+    assert!(
+        s.marked_acked(&b0.id, b0.ident()),
+        "written: from its summary's log"
+    );
+    assert!(
+        s.marked_acked(&t0.id, t0.ident()),
+        "written: from the replay's log"
+    );
+    // (b1 was marked before the write of its log's row: in it)
+    assert!(s.marked_acked(&b1.id, b1.ident()));
+    let b2 = batch("s", 1, 2);
+    assert!(matches!(s.reserve(&b2), Reserve::New));
+    log_it(&mut log, &s, &b2);
+    assert!(s.mark_acked(&b2.id, b2.ident()));
+    drop(s); // a crash, b2's mark not written
+    drop(log);
+    let (log, s) = open(&dir, false);
+    assert!(
+        !s.marked_acked(&b2.id, b2.ident()),
+        "not written: gone with the crash"
+    );
+    // a checkpoint's summaries hold the rows: gone, the marks kept by the summaries
+    let p = s.begin_checkpoint();
+    // ...but not a row written again after it took them
+    assert!(s.mark_acked(&b2.id, b2.ident()));
+    s.persist_marks(&b2.id.log).unwrap();
+    s.end_checkpoint(p, Ok(())).unwrap();
+    assert_eq!(rows(&s), 1, "t's row gone, s's written again kept");
+    s.checkpoint().unwrap();
+    assert_eq!(rows(&s), 0);
+    drop(s);
+    drop(log);
+    let (_log, s) = open(&dir, false);
+    for b in [&b0, &b1, &b2, &t0] {
+        assert!(s.marked_acked(&b.id, b.ident()), "{:?}", b.id);
+    }
+    // a write that fails: this one and every one after it (no row on disk: all written)
+    s.db.set_failpoint(Some("marks"));
+    assert!(s.persist_marks(&b0.id.log).is_err());
+    s.db.set_failpoint(None);
+    assert!(s.persist_marks(&b0.id.log).is_err(), "fenced");
+}

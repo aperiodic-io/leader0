@@ -1875,11 +1875,12 @@ pub fn other_bytes(w: &Mesh) -> Bytes {
 }
 
 #[when(
-    regex = r"^other bytes under the batch's id are sent through node (\d+), which does not acknowledge them$"
+    regex = r"^other bytes under the batch's id are sent through node (\d+)(?: with (\d+) copies)?, which does not acknowledge them$"
 )]
-pub async fn other_bytes_sent(w: &mut Mesh, i: usize) {
+pub async fn other_bytes_sent(w: &mut Mesh, i: usize, copies: String) {
+    let copies = copies.parse().unwrap_or(2);
     let f = (one_node_client(w))
-        .call(i, Kind::Append, encode_append(2, &other_bytes(w)))
+        .call(i, Kind::Append, encode_append(copies, &other_bytes(w)))
         .await
         .unwrap();
     let ack = leader0_cluster::node::parse_frame_ack(&f).unwrap();

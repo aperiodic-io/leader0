@@ -44,6 +44,15 @@ const PACK_NAMES: TableDefinition<u32, &[u8]> = TableDefinition::new("pack_names
 /// The compacted streams' snapshots, by stream (`node::encode_snapshot`, PCS2: its own magic
 /// and CRC-32C), 12 on; before, `<data_dir>/compact/<hex>.snap` (`node::load_snapshots`).
 const COMPACT: TableDefinition<&str, &[u8]> = TableDefinition::new("compact");
+/// The runs of sequences a writer log marks acknowledged, by its key (`proto::encode_log_key`),
+/// written before an ack below a majority of its stream's nodes is answered (`Db::put_marks`,
+/// the Replication model's `marks_durable`), until a checkpoint writes the stream's summary
+/// holding them (`Db::drop_marks`). 13 on, as `LogSum::acked`.
+const ACKED: TableDefinition<&[u8], &[u8]> = TableDefinition::new("acked");
+/// A row of `ACKED` read: the writer log, its runs.
+pub type MarkRow = (crate::proto::LogId, Vec<(u64, u64)>);
+/// The format of a row of `ACKED` (`encode_marks`).
+const MARKS_VERSION: u8 = 1;
 
 /// The format of a stream's summary and of the checkpoint; bumped on any change.
 /// 3: a stream's summary has its epoch floor (`Store::set_floor`: a deleted stream).
@@ -71,8 +80,8 @@ const COMPACT: TableDefinition<&str, &[u8]> = TableDefinition::new("compact");
 /// checkpoint is written as 12: a release before it would find no file, start with the log's
 /// values alone, and must refuse the database instead. A summary of 12 is one of 9.
 /// 13: a writer log has the runs of sequences the node knows were acknowledged
-/// (`LogSum::acked`, `store::marks`): a release before it would keep none, and give up a
-/// batch it marked to a peer's other bytes.
+/// (`LogSum::acked`, `store::marks`), and the database the `acked` table (`Db::put_marks`):
+/// a release before it would keep none, and give up a batch it marked to a peer's other bytes.
 pub const VERSION: u8 = 13;
 /// The format of a retired writer log's value; bumped on any change.
 /// 2: and the ranges it dropped below its floor (as a summary's at 7). Written as 1 where 1
@@ -500,6 +509,21 @@ fn flag(r: &mut R<'_>) -> Option<bool> {
         1 => Some(true),
         _ => None,
     }
+}
+
+/// A writer log's runs marked acknowledged, as `ACKED` holds them: the version, the runs
+/// (as a summary's), a CRC-32C.
+pub fn encode_marks(runs: &[(u64, u64)]) -> Vec<u8> {
+    let mut w = W(vec![MARKS_VERSION]);
+    w.ranges(runs);
+    w.done()
+}
+
+/// `encode_marks`'s runs; None for damage or another version.
+pub fn decode_marks(b: &[u8]) -> Option<Vec<(u64, u64)>> {
+    let (_, mut r) = open_in(b, MARKS_VERSION..=MARKS_VERSION)?;
+    let runs = r.ranges()?;
+    r.0.is_empty().then_some(runs)
 }
 
 /// A retired writer log (`RETIRED`): its writer log's frontier, and the LSN its stream was given
@@ -1288,6 +1312,52 @@ impl Db {
         Ok(got.map_err(err)?.map_or(0, |v| read(v.value())))
     }
 
+    /// Writes the rows (a writer log's key, `encode_marks`) of `ACKED`, durably: an ack below a
+    /// majority is answered only after (`Store::persist_marks`).
+    pub fn put_marks(&self, rows: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
+        self.fault("marks")?;
+        let tx = self.write().map_err(err)?;
+        {
+            let mut t = tx.open_table(ACKED).map_err(err)?;
+            for (k, v) in rows {
+                t.insert(k.as_slice(), v.as_slice()).map_err(err)?;
+            }
+        }
+        self.durable(tx).map_err(err)
+    }
+
+    /// Removes the rows of `ACKED` of these writer logs' keys: their streams' summaries hold
+    /// their runs (`Store::end_checkpoint`).
+    pub fn drop_marks(&self, keys: &[Vec<u8>]) -> Result<()> {
+        let tx = self.write().map_err(err)?;
+        {
+            let mut t = tx.open_table(ACKED).map_err(err)?;
+            for k in keys {
+                t.remove(k.as_slice()).map_err(err)?;
+            }
+        }
+        self.durable(tx).map_err(err)
+    }
+
+    /// Every row of `ACKED`: (writer log, runs). A row that does not read is refused, loudly:
+    /// a mark lost would give an acknowledged batch up.
+    pub fn marks(&self) -> Result<Vec<MarkRow>> {
+        let tx = self.s().db.begin_read().map_err(err)?;
+        let t = match tx.open_table(ACKED) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(vec![]),
+            Err(e) => return Err(err(e)),
+        };
+        let mut out = vec![];
+        for row in t.iter().map_err(err)? {
+            let (k, v) = row.map_err(err)?;
+            let refused = || err("a writer log's marks of what was acknowledged do not read");
+            let log = crate::proto::decode_log_key(k.value()).map_err(|_| refused())?;
+            out.push((log, decode_marks(v.value()).ok_or_else(refused)?));
+        }
+        Ok(out)
+    }
+
     /// Records `votes_since`, durable.
     pub fn set_votes_since(&self, ms: u64) -> Result<()> {
         self.fault("votes_since")?;
@@ -1345,6 +1415,35 @@ impl Db {
 mod props {
     use super::*;
     use proptest::prelude::*;
+
+    /// Why (`marks_durable`): the rows of the `acked` table come back at an open, none from a
+    /// database before them, and one that does not read (its key or its runs) refuses the open
+    /// loudly: a mark lost would give an acknowledged batch up.
+    #[test]
+    fn the_rows_of_marks_read_back_and_a_damaged_one_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let db = Db::open(&d.path().join("streams.redb"), 1 << 20).unwrap();
+        assert_eq!(db.marks().unwrap(), vec![]);
+        let log = crate::proto::LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let key = crate::proto::encode_log_key(&log);
+        db.put_marks(&[(key.clone(), encode_marks(&[(0, 3), (5, 6)]))])
+            .unwrap();
+        assert_eq!(
+            db.marks().unwrap(),
+            vec![(log.clone(), vec![(0, 3), (5, 6)])]
+        );
+        db.drop_marks(std::slice::from_ref(&key)).unwrap();
+        assert_eq!(db.marks().unwrap(), vec![]);
+        db.put_marks(&[(key.clone(), b"junk".to_vec())]).unwrap();
+        assert!(db.marks().unwrap_err().contains("do not read"));
+        db.drop_marks(&[key]).unwrap();
+        db.put_marks(&[(b"x".to_vec(), encode_marks(&[]))]).unwrap();
+        assert!(db.marks().unwrap_err().contains("do not read"));
+    }
 
     /// Why: a store opened again in the process (a test's restart) opens the database while
     /// the last handle of the old one may be closing on another thread: the open must share
@@ -1642,6 +1741,20 @@ mod props {
                 false => l.gone = r,
             }
             prop_assert_eq!(decode_stream(&encode_stream(&s)), None);
+        }
+
+        /// Why (`marks_durable`): a row of the `acked` table is what keeps a batch acknowledged
+        /// below a majority through a crash: it reads back as written, and a damaged one (a bad
+        /// sector, another version) is refused rather than read as other runs.
+        #[test]
+        fn a_row_of_marks_round_trips_and_damage_is_refused(s in stream()) {
+            let runs: Vec<(u64, u64)> = s.logs.iter().flat_map(|l| l.gone.iter().copied()).collect();
+            let runs = if runs.windows(2).all(|w| w[0].1 < w[1].0) { runs } else { vec![] };
+            let b = encode_marks(&runs);
+            prop_assert_eq!(decode_marks(&b), Some(runs));
+            for d in damaged(&b) {
+                prop_assert_eq!(decode_marks(&d), None);
+            }
         }
 
         /// Why: a node upgraded in place opens the summaries its older version wrote, from

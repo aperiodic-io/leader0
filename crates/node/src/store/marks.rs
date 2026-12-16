@@ -2,8 +2,11 @@
 //! sequences of a writer log, marked once an append's ack, a peer's word (`Control::Acked`) or a
 //! yield to bytes shown acknowledged says so, and kept in the log's summary (format 13). A batch
 //! a node marks acknowledged it never gives up to other bytes (`Node::settle_by_evidence`).
-//! Limitation: marks made since the last checkpoint are lost by a crash; the model's `Crash`
-//! loses them too (mesh/MC_contested_one_copy), and its configs hold with it.
+//! A mark made since the last checkpoint is in RAM, and a crash takes it (the model's `Crash`),
+//! save one an ack below a majority of its stream's nodes made: that is on disk before the ack
+//! (`persist_marks`, the database's `acked` table; rule `marks_durable`,
+//! mesh/MC_contested_one_copy_crash), as it is all that keeps its batch. An ack at a majority
+//! needs none: its first-hand copies are a majority (mesh/MC_contested_mark_dropped).
 
 use super::*;
 
@@ -11,8 +14,13 @@ use super::*;
 /// the checkpoint loses marks (the model's `Crash`). Never more: a node shows its marks to its
 /// peers as evidence (`Control::Held`, a Conflict's `CONFLICT_ACKED`), and a sequence marked
 /// that was not acknowledged would make a peer give acknowledged bytes up for it. A log written
-/// in order has one run.
+/// in order has one run. Limitation: a run dropped of an ack below a majority gives its batch
+/// up to other bytes a majority holds (mesh/MC_contested_one_copy_mark_dropped): a log needs
+/// more than this many runs of acknowledged batches apart, within its retention, for that.
 pub(crate) const MARK_RUNS: usize = 64;
+
+/// A writer log's row of the database's `acked` table: its runs, as RAM holds them.
+pub(crate) type Row = (LogId, Box<[(u64, u64)]>);
 
 /// `lo..hi` added to `runs` (sorted, apart: neither overlapping nor touching).
 pub(crate) fn add_run(runs: &mut Vec<(u64, u64)>, lo: u64, hi: u64) {
@@ -75,6 +83,65 @@ pub(crate) fn covered(runs: &[(u64, u64)], lo: u64, hi: u64) -> bool {
 }
 
 impl Store {
+    /// Writes the runs `log` marks to the database's `acked` table, durably, with those of every
+    /// other log waiting: one write at a time, and a caller that waited while another wrote
+    /// finds its log written or writes it with the rest. An ack below a majority of its
+    /// stream's nodes is answered only after (`Node::append`; the Replication model's
+    /// `marks_durable`: a crash before the checkpoint takes a mark in RAM, and with it the one
+    /// thing that kept the batch). A log out of RAM has its marks in its summary already (a
+    /// mark changes its stream, which stays until a checkpoint writes it). Blocks: an async
+    /// caller runs it on a blocking thread.
+    pub fn persist_marks(&self, log: &LogId) -> anyhow::Result<()> {
+        self.marks_due.lock().insert(log.clone());
+        let mut failed = self.marks_gate.lock();
+        anyhow::ensure!(!*failed, "a write of the marks failed: the node is fenced");
+        let due = std::mem::take(&mut *self.marks_due.lock());
+        let rows: Vec<Row> = {
+            let g = self.inner.lock();
+            (due.into_iter())
+                .filter_map(|l| {
+                    let runs = g.log(&l)?.1.acked.clone();
+                    (g.rows.get(&l) != Some(&runs)).then_some((l, runs))
+                })
+                .collect()
+        };
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let enc: Vec<_> = (rows.iter())
+            .map(|(l, r)| (encode_log_key(l), crate::summary::encode_marks(r)))
+            .collect();
+        if let Err(e) = self.db.put_marks(&enc) {
+            *failed = true;
+            anyhow::bail!(e);
+        }
+        self.inner.lock().rows.extend(rows);
+        Ok(())
+    }
+
+    /// Removes the rows of the `acked` table a checkpoint's summaries hold (`unmark`), those
+    /// not written again since.
+    pub(super) fn unmark(&self, unmark: Vec<Row>) -> anyhow::Result<()> {
+        let failed = self.marks_gate.lock();
+        if unmark.is_empty() || *failed {
+            return Ok(());
+        }
+        let same =
+            |g: &Inner, l: &LogId, r: &[(u64, u64)]| g.rows.get(l).is_some_and(|x| **x == *r);
+        let gone: Vec<_> = {
+            let g = self.inner.lock();
+            unmark.into_iter().filter(|(l, r)| same(&g, l, r)).collect()
+        };
+        let keys: Vec<_> = gone.iter().map(|(l, _)| encode_log_key(l)).collect();
+        self.db.drop_marks(&keys).map_err(anyhow::Error::msg)?;
+        let mut g = self.inner.lock();
+        for (l, _) in gone {
+            g.rows.remove(&l);
+        }
+        drop(failed);
+        Ok(())
+    }
+
     /// Marks the batch `id` acknowledged, if this node holds it durably with identity
     /// `ident`: whether it does.
     pub fn mark_acked(&self, id: &BatchId, ident: u64) -> bool {

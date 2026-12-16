@@ -306,6 +306,13 @@ impl<A: Addon> LocalNode<A> {
         }
     }
 
+    /// The marks of `log` on disk (`Store::persist_marks`), on a blocking thread: an ack below
+    /// a majority of its stream's nodes is answered only after.
+    pub async fn persist_marks(&self, log: &crate::proto::LogId) -> anyhow::Result<()> {
+        let (store, log) = (self.store.clone(), log.clone());
+        blocking(move || store.persist_marks(&log)).await?
+    }
+
     pub fn settle(&self, id: &BatchId) {
         let mut g = self.contested.lock();
         if let Some(m) = g.get_mut(&id.log) {
