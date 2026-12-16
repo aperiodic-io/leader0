@@ -1350,6 +1350,20 @@ mod props {
 /// The owner's answers on one node (a Community node, a majority of one), request by request.
 #[cfg(test)]
 mod props_serve {
+    #[cfg(feature = "test-util")]
+    #[test]
+    fn idle_fixture_has_one_empty_run_and_three_holders() {
+        let make = super::idle_owners();
+        for i in [0, 999_999] {
+            let o = make(i);
+            assert_eq!(o.stream.len(), 16);
+            assert_eq!(o.log, [(o.epoch, 0)]);
+            assert_eq!(o.held, [(0, 0), (1, 0), (2, 0)]);
+            assert_eq!(o.need, o.mc.node_count() / 2 + 1);
+            assert_eq!(*o.heard.lock().unwrap(), [7; 3]);
+        }
+    }
+
     use super::*;
     use crate::node::{LocalNode, NodeConfig};
     use leader0_wire::proto::Frame;
@@ -1742,5 +1756,32 @@ mod props_batches {
         assert!(e.to_string().contains("non-peer"), "{e:#}");
         let e = n.handle(frame(Control::Status), peer).await.unwrap_err();
         assert!(e.to_string().contains("Control::Own"), "{e:#}");
+    }
+}
+
+/// Memory fixture for bench/owned. One shared mesh, three replies, no I/O.
+#[cfg(feature = "test-util")]
+pub fn idle_owners() -> impl Fn(usize) -> Owner {
+    let mc = Arc::new(Mesh {
+        node: Weak::new(),
+        ids: vec![1, 2, 3],
+    });
+    let live = mc.live();
+    move |i| Owner {
+        mc: mc.clone(),
+        stream: format!("{i:016x}"),
+        epoch: 1,
+        log: vec![(1, 0)],
+        len: 0,
+        held: (0..3).map(|n| (n, 0)).collect(),
+        need: 2,
+        heard: std::sync::Mutex::new(vec![7; 3]),
+        poisoned: false,
+        acked: 0,
+        ckpt: None,
+        ckpt_node: None,
+        tells: Default::default(),
+        live: live.clone(),
+        this: 0,
     }
 }

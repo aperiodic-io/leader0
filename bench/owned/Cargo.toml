@@ -1,0 +1,11 @@
+[workspace]
+[package]
+name = "owned-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+omnipaxos = "=0.2.4"
+omnipaxos_storage = "=0.2.4"
+leader0-node = { path = "../../crates/node", features = ["test-util"] }
