@@ -23,6 +23,9 @@ pub(super) struct Peer {
     /// The peer protocol its last hello answer said (`dial`; 0: none yet): from 11, an owner's
     /// `Control::Own` with its batch goes as `Kind::Owner` (`OWNER_PROTOCOL`).
     pub(super) speaks: std::sync::atomic::AtomicU32,
+    /// It refused an inventory of format 2 (a release before the digests): it is asked for
+    /// format 1, whose contents repair does not compare (`Node::repair_peer`).
+    pub(super) frontiers_only: std::sync::atomic::AtomicBool,
 }
 
 /// A replicate waiting for its frame: its batch, when it was accepted, and where its ack goes.

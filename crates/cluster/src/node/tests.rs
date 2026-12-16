@@ -1601,7 +1601,7 @@ mod props {
             node.handle(f, Ident::Peer(1, 0)).await.unwrap().body
         };
         let binary = ask(INVENTORY_FORMAT).await;
-        assert!(binary.starts_with(b"PCI\x01"), "{binary:?}");
+        assert!(binary.starts_with(b"PCI\x02"), "{binary:?}");
         let read = Inventory::decode(&binary).unwrap();
         assert_eq!(read.logs.iter().map(|f| &f.log).collect::<Vec<_>>(), [&log]);
         // (as a node before the binary format sends it, which no release kept since does: no

@@ -283,3 +283,140 @@ impl<T: Tenancy> NodeOf<T> {
         bail!("no peer holding the bytes that win gave them")
     }
 }
+
+/// Whether repair compares the digests of range `r` of a log (RepairSkip's `digest`, rule
+/// `above_floors`): wholly above both nodes' floors (retention takes a log at different
+/// moments on each node: below, honest copies differ), and held whole by both: below both
+/// contiguous ends, or the log held whole to the same end on both.
+pub(super) fn compared_range(
+    r: u64,
+    floors: (u64, u64),
+    mine: &Frontier,
+    theirs: &Frontier,
+) -> bool {
+    let (lo, hi) = (
+        r.saturating_mul(DIGEST_RANGE),
+        (r + 1).saturating_mul(DIGEST_RANGE),
+    );
+    let whole = |f: &Frontier| f.contiguous == f.high;
+    lo >= floors.0.max(floors.1)
+        && (hi <= mine.contiguous.min(theirs.contiguous)
+            || (whole(mine) && whole(theirs) && mine.high == theirs.high))
+}
+
+/// A peer's refusal of an inventory of format 2 (a release before the digests).
+pub(super) fn is_old_inventory(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains(&format!("answers in format {INVENTORY_FORMAT_FRONTIERS}"))
+}
+
+impl<T: Tenancy> NodeOf<T> {
+    /// A peer holds the batch `id` with identity `theirs` (a repair fetch's Conflict, a range's
+    /// identities): if this node holds other bytes there and does not know them acknowledged,
+    /// they are contested (hidden; `settle_contested` settles them by evidence), as a
+    /// fan-out's Conflict makes them (the model's `learn`).
+    pub(super) fn learn_other(&self, id: &BatchId, theirs: u64) {
+        if let Some(ours) = self.local.store.get(id)
+            && ours.ident() != theirs
+            && !self.known_acked(id, ours.ident())
+        {
+            self.local.contest(&ours);
+        }
+    }
+
+    /// Repair compares contents (the model's `repair_compares`): for each log of the peer's
+    /// inventory, each range whose digests it can compare (`compared_range`) and that differ
+    /// here, the peer is asked the range's identities (`Control::Idents`), and each batch held
+    /// here under another identity is learned (`learn_other`).
+    pub(super) async fn compare_digests(
+        &self,
+        p: &Peer,
+        digests: impl Iterator<Item = (Frontier, LogDigest)>,
+    ) -> Result<()> {
+        for (theirs, d) in digests {
+            if !self.holds(&theirs.log.stream) || d.ranges.is_empty() {
+                continue;
+            }
+            let mine = self.local.store.frontier(&theirs.log);
+            let ranges: Vec<u64> = d.ranges.iter().map(|x| x.0).collect();
+            let ours =
+                (self.local.store.digests(&theirs.log, &ranges)).map_err(anyhow::Error::msg)?;
+            let floors = (ours.floor, d.floor);
+            for (&(r, x), &(_, y)) in std::iter::zip(&d.ranges, &ours.ranges) {
+                if x == y || !compared_range(r, floors, &mine, &theirs) {
+                    continue;
+                }
+                let lo = r * DIGEST_RANGE;
+                let ask = Control::Idents {
+                    log: theirs.log.clone(),
+                    from: lo,
+                    to: lo + DIGEST_RANGE,
+                };
+                let f = self.peer_control(p, &ask).await?;
+                let Ok(ControlResp::Idents { batches }) = ControlResp::decode(&f.body) else {
+                    bail!("peer {} answered no identities", p.cfg.id);
+                };
+                let log = &theirs.log;
+                for (first_seq, ident) in batches {
+                    let id = BatchId {
+                        log: log.clone(),
+                        first_seq,
+                    };
+                    self.learn_other(&id, ident);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod props_digest {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn frontier(contiguous: u64, high: u64) -> Frontier {
+        Frontier {
+            log: LogId {
+                stream: "s".into(),
+                writer: "w".into(),
+                epoch: 1,
+            },
+            contiguous,
+            high: high.max(contiguous),
+        }
+    }
+
+    proptest! {
+        /// Why (RepairSkip's MC_repairskip_digest_below_floor): retention takes a log at
+        /// different moments on each node, so a range not wholly above both floors differs
+        /// between honest copies and is never compared; one both hold whole is.
+        #[test]
+        fn a_range_is_compared_only_above_both_floors_and_held_whole_by_both(
+            r in 0u64..8, fa in 0u64..9000, fb in 0u64..9000,
+            (ca, ha) in (0u64..9000, 0u64..9000), (cb, hb) in (0u64..9000, 0u64..9000),
+        ) {
+            let (a, b) = (frontier(ca, ha), frontier(cb, hb));
+            let lo = r * DIGEST_RANGE;
+            let hi = lo + DIGEST_RANGE;
+            let yes = compared_range(r, (fa, fb), &a, &b);
+            if yes {
+                prop_assert!(lo >= fa.max(fb), "below a floor");
+                prop_assert!(hi <= a.contiguous.min(b.contiguous) || a == b && a.contiguous == a.high);
+            }
+            if lo >= fa.max(fb) && hi <= ca.min(cb) {
+                prop_assert!(yes);
+            }
+            let whole = frontier(ha, ha);
+            prop_assert_eq!(compared_range(r, (fa, fb), &whole, &whole), lo >= fa.max(fb));
+        }
+    }
+
+    /// Why: a node of the release before the digests refuses an inventory of format 2 with
+    /// these words, and is then asked for format 1; any other error is the pass's.
+    #[test]
+    fn an_old_peer_s_refusal_of_format_2_is_told_from_other_errors() {
+        let old = anyhow!("an inventory asked for in format 2: this node answers in format 1");
+        assert!(is_old_inventory(&old.context("peer 1")));
+        assert!(!is_old_inventory(&anyhow!("peer 1 marked down")));
+    }
+}

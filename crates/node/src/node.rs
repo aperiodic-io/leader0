@@ -151,6 +151,7 @@ pub fn control_edition(c: &Control) -> Edition {
         | Control::Lacks { .. }
         | Control::Acked { .. }
         | Control::Held { .. }
+        | Control::Idents { .. }
         | Control::Followed => Edition::Cluster("repair between nodes"),
         Control::Placement | Control::Place { .. } => {
             Edition::Cluster("the cluster's placement")
@@ -1539,6 +1540,7 @@ pub fn need(c: &Control) -> Need<'_> {
         | Control::Lacks { .. }
         | Control::Acked { .. }
         | Control::Held { .. }
+        | Control::Idents { .. }
         | Control::Followed => Need::All,
     }
 }
@@ -1583,6 +1585,7 @@ fn on_its_nodes(c: &Control) -> Option<&str> {
         | Control::Lacks { .. }
         | Control::Acked { .. }
         | Control::Held { .. }
+        | Control::Idents { .. }
         | Control::Followed => None,
     }
 }

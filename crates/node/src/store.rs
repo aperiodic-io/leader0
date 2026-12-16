@@ -47,6 +47,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use tokio::sync::watch;
 
 mod checkpoint;
+mod digest;
 mod frontier;
 mod inner;
 mod marks;
@@ -1567,6 +1568,9 @@ mod props_ooo;
 
 #[cfg(test)]
 mod props_marks;
+
+#[cfg(test)]
+mod props_digest;
 
 #[cfg(test)]
 mod model;

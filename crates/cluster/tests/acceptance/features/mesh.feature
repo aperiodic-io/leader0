@@ -251,6 +251,29 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
     And node 2's metric "leader0_regrown" is 0
     And node 1's metric "leader0_contested_batches" is 0
 
+  # Repair compares contents, not only sequence coverage (crates/models/src/mesh_a.rs,
+  # mesh/MC_contested_restart_compared): a batch acknowledged on nodes 0 and 1 while node 2 was
+  # down, other bytes under its id through node 2 alone, then every node restarted. Nothing in
+  # RAM tracks either, and every node's frontier says it holds the sequence: repair that
+  # compared frontiers left node 2 serving the other bytes for good. Each range's digest of
+  # identities in the inventory differs, the identities say where, and node 2 gives its bytes
+  # up for the majority's.
+  Scenario: Other bytes under a batch's id that nothing tracks are found by repair after every node restarts
+    Given a 3-node cluster with 4 MiB segments
+    When node 2 is stopped
+    And a writer appends a batch to stream "s" through node 0 with 2 copies
+    And node 0 is stopped
+    And node 1 is stopped
+    And node 2 is started
+    And other bytes under the batch's id are sent through node 2, which does not acknowledge them
+    And node 2 is killed and restarted
+    And node 0 is started
+    And node 1 is started
+    And repair has run on every node
+    And repair has run on every node
+    Then a reader of node 2 reads the batch at the batch's id
+    And a reader of node 0 reads the batch at the batch's id
+
   Scenario: Live subscribers receive every acknowledged batch in writer order
     Given a 3-node cluster with 4 MiB segments
     And a subscriber on node 0

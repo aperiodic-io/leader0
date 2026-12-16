@@ -730,10 +730,11 @@ impl<A: Addon> LocalNode<A> {
         };
         if let Control::Inventory { format, .. } = c {
             // (0: a node before the binary format, which read JSON)
+            // (1: a node of a release before the digests, answered as it reads)
             ensure!(
-                format == INVENTORY_FORMAT,
+                format == INVENTORY_FORMAT || format == INVENTORY_FORMAT_FRONTIERS,
                 "an inventory asked for in format {format}: this node answers in format \
-                 {INVENTORY_FORMAT}"
+                 {INVENTORY_FORMAT_FRONTIERS} or {INVENTORY_FORMAT}"
             );
         }
         let resp = Bytes::from(self.control(c, ident).await?.encode()?);
@@ -810,6 +811,7 @@ impl<A: Addon> LocalNode<A> {
             | Control::Lacks { .. }
             | Control::Acked { .. }
             | Control::Held { .. }
+            | Control::Idents { .. }
             | Control::Followed
             | Control::Inventory { .. }) => {
                 let x = self

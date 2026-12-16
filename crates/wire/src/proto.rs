@@ -1688,6 +1688,14 @@ pub enum Control {
     Held {
         id: BatchId,
     },
+    /// The identities of the log's batches that start in `from..to` (`Node::compare_digests`,
+    /// on a range whose digest differs): answered as `ControlResp::Idents`, (first sequence,
+    /// identity) each, in order. Shaped as `Lacks`.
+    Idents {
+        log: LogId,
+        from: u64,
+        to: u64,
+    },
     /// How far this node followed the asker's log (`Store::peer`): answered as
     /// `ControlResp::Followed`. A node whose disk is new asks it of its peers to learn whether
     /// it lost one (`Node::regrown`). Taken from a peer only.
@@ -2119,6 +2127,10 @@ pub enum ControlResp {
     Followed {
         next: u64,
     },
+    /// The batches `Control::Idents` asked of: (first sequence, identity) each.
+    Idents {
+        batches: Vec<(u64, u64)>,
+    },
     /// No event for a `ReadEvent`. `gone`: retention took it for good; else this node does
     /// not hold all of it (another may).
     Event {
@@ -2227,8 +2239,38 @@ pub struct InventoryPlacement {
 
 /// The binary format of an answer to `Control::Inventory` (`Inventory::encode`), which a peer
 /// asks for by the request's `format`. An ask for another (a node before it asked for JSON)
-/// is refused, and so is an answer in JSON (`Inventory::decode`).
-pub const INVENTORY_FORMAT: u8 = 1;
+/// is refused, and so is an answer in JSON (`Inventory::decode`). 2: each log's frontier
+/// carries its floor and the digests of the ranges of it the page names (`LogDigest`), which
+/// repair compares contents by (the Replication model's `repair_compares`).
+pub const INVENTORY_FORMAT: u8 = 2;
+/// The format before the digests: still answered to a peer that asks for it (a node of a
+/// release before 2), and asked of a peer that refuses 2, whose contents repair then does not
+/// compare.
+pub const INVENTORY_FORMAT_FRONTIERS: u8 = 1;
+
+/// The sequences a range digest covers (`LogDigest`): a log's range `r` is `r * DIGEST_RANGE`
+/// up to the next.
+pub const DIGEST_RANGE: u64 = 1024;
+
+/// A batch's part of its range's digest (`LogDigest`): xxh3 of its first and end sequences and
+/// its identity. Of the identity, not the bytes: copies a dedup rewrite made differ in bytes,
+/// and are the same batch. The XOR of the parts is the same whatever order they came in.
+pub fn digest_part(first_seq: u64, end_seq: u64, ident: u64) -> u64 {
+    let mut b = [0u8; 24];
+    b[..8].copy_from_slice(&first_seq.to_le_bytes());
+    b[8..16].copy_from_slice(&end_seq.to_le_bytes());
+    b[16..].copy_from_slice(&ident.to_le_bytes());
+    xxhash_rust::xxh3::xxh3_64(&b)
+}
+
+/// What a log holds, by content, in an inventory of format 2: the end of what its retention
+/// took (`floor`), and for each range of it the page names, (range, XOR of its batches'
+/// `digest_part`s).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogDigest {
+    pub floor: u64,
+    pub ranges: Vec<(u64, u64)>,
+}
 const INVENTORY_MAGIC: &[u8; 3] = b"PCI";
 
 /// An answer to `Control::Inventory`.
@@ -2240,6 +2282,12 @@ pub struct Inventory {
     pub next: u64,
     pub end: u64,
     pub logs: Vec<Frontier>,
+    /// The format it is in: `INVENTORY_FORMAT` or `INVENTORY_FORMAT_FRONTIERS`.
+    #[serde(default)]
+    pub format: u8,
+    /// Format 2: each of `logs`' digest, in order (none in format 1).
+    #[serde(default)]
+    pub digests: Vec<LogDigest>,
 }
 
 impl ControlResp {
@@ -2265,26 +2313,42 @@ impl ControlResp {
 }
 
 impl Inventory {
-    /// `"PCI" | u8 INVENTORY_FORMAT | u64 incarnation | u64 next | u64 end | u32 n |
-    /// n × (log key | u64 contiguous | u64 high)`, little-endian, the log key
-    /// `encode_log_key`'s.
+    /// `"PCI" | u8 format | u64 incarnation | u64 next | u64 end | u32 n |
+    /// n × (log key | u64 contiguous | u64 high [| u64 floor | u32 m | m × (u64 range,
+    /// u64 digest)])`, little-endian, the log key `encode_log_key`'s, the bracket format 2's
+    /// (`digests`, each log's: none written, none). Any other format is written as 2.
     pub fn encode(&self) -> Vec<u8> {
+        let two = self.format != INVENTORY_FORMAT_FRONTIERS;
         let mut v = Vec::with_capacity(32 + 64 * self.logs.len());
         v.extend_from_slice(INVENTORY_MAGIC);
-        v.push(INVENTORY_FORMAT);
+        v.push(match two {
+            true => INVENTORY_FORMAT,
+            false => INVENTORY_FORMAT_FRONTIERS,
+        });
         for x in [self.incarnation, self.next, self.end] {
             v.extend_from_slice(&x.to_le_bytes());
         }
         v.extend_from_slice(&(self.logs.len() as u32).to_le_bytes());
-        for f in &self.logs {
+        let none = LogDigest::default();
+        for (i, f) in self.logs.iter().enumerate() {
             put_log_key(&mut v, &f.log);
             v.extend_from_slice(&f.contiguous.to_le_bytes());
             v.extend_from_slice(&f.high.to_le_bytes());
+            if two {
+                let d = self.digests.get(i).unwrap_or(&none);
+                v.extend_from_slice(&d.floor.to_le_bytes());
+                v.extend_from_slice(&(d.ranges.len() as u32).to_le_bytes());
+                for &(r, x) in &d.ranges {
+                    v.extend_from_slice(&r.to_le_bytes());
+                    v.extend_from_slice(&x.to_le_bytes());
+                }
+            }
         }
         v
     }
 
-    /// An answer in binary of `INVENTORY_FORMAT`; another version, or one in JSON, is refused.
+    /// An answer in binary of `INVENTORY_FORMAT` or `INVENTORY_FORMAT_FRONTIERS`; another
+    /// version, or one in JSON, is refused.
     pub fn decode(b: &[u8]) -> Result<Inventory> {
         let Some(mut c) = b.strip_prefix(INVENTORY_MAGIC) else {
             bail!(
@@ -2293,15 +2357,18 @@ impl Inventory {
         };
         let v = c.first().copied();
         ensure!(
-            v == Some(INVENTORY_FORMAT),
-            "an inventory of format {v:?}: this node reads {INVENTORY_FORMAT}"
+            v == Some(INVENTORY_FORMAT) || v == Some(INVENTORY_FORMAT_FRONTIERS),
+            "an inventory of format {v:?}: this node reads {INVENTORY_FORMAT_FRONTIERS} and \
+             {INVENTORY_FORMAT}"
         );
+        let two = v == Some(INVENTORY_FORMAT);
         ensure!(c.len() >= 29, "truncated inventory");
         c.advance(1);
         let (incarnation, next, end) = (c.get_u64_le(), c.get_u64_le(), c.get_u64_le());
         let n = c.get_u32_le() as usize;
         // (a frontier is 30 bytes at the least: a claimed count allocates no more than that)
         let mut logs = Vec::with_capacity(n.min(c.len() / 30));
+        let mut digests = Vec::with_capacity(if two { n.min(c.len() / 42) } else { 0 });
         for _ in 0..n {
             let (stream, writer) = (take_str(&mut c)?, take_str(&mut c)?);
             ensure!(c.len() >= 24, "truncated inventory");
@@ -2316,6 +2383,15 @@ impl Inventory {
                 contiguous,
                 high,
             });
+            if two {
+                ensure!(c.len() >= 12, "truncated inventory");
+                let floor = c.get_u64_le();
+                let m = c.get_u32_le() as usize;
+                // (a claimed count allocates no more than what follows holds)
+                ensure!(c.len() / 16 >= m, "truncated inventory");
+                let ranges = (0..m).map(|_| (c.get_u64_le(), c.get_u64_le())).collect();
+                digests.push(LogDigest { floor, ranges });
+            }
         }
         ensure!(c.is_empty(), "bytes after an inventory");
         Ok(Inventory {
@@ -2323,6 +2399,8 @@ impl Inventory {
             next,
             end,
             logs,
+            format: v.unwrap_or(0),
+            digests,
         })
     }
 }
@@ -3484,15 +3562,35 @@ mod props {
                 contiguous,
                 high,
             });
-        let logs = prop::collection::vec(frontier, 0..6);
-        (any::<u64>(), any::<u64>(), any::<u64>(), logs).prop_map(
-            |(incarnation, next, end, logs)| Inventory {
+        let digest = (
+            any::<u64>(),
+            prop::collection::vec((any::<u64>(), any::<u64>()), 0..4),
+        )
+            .prop_map(|(floor, ranges)| LogDigest { floor, ranges });
+        let logs = prop::collection::vec((frontier, digest), 0..6);
+        (
+            any::<u64>(),
+            any::<u64>(),
+            any::<u64>(),
+            logs,
+            any::<bool>(),
+        )
+            .prop_map(|(incarnation, next, end, logs, two)| Inventory {
                 incarnation,
                 next,
                 end,
-                logs,
-            },
-        )
+                logs: logs.iter().map(|x| x.0.clone()).collect(),
+                // (format 1 carries no digests; 2 one a log)
+                format: if two {
+                    INVENTORY_FORMAT
+                } else {
+                    INVENTORY_FORMAT_FRONTIERS
+                },
+                digests: match two {
+                    true => logs.into_iter().map(|x| x.1).collect(),
+                    false => vec![],
+                },
+            })
     }
 
     proptest! {
@@ -3520,7 +3618,7 @@ mod props {
             prop_assert_eq!(&read, &inv);
             let json = serde_json::to_vec(&ControlResp::Inventory(inv.clone())).unwrap();
             let e = Inventory::decode(&json).unwrap_err().to_string();
-            prop_assert!(e.contains("JSON") && e.contains("reads format 1"), "{}", e);
+            prop_assert!(e.contains("JSON") && e.contains("reads format 2"), "{}", e);
             prop_assert!(ControlResp::decode(&json).is_err(), "an inventory in JSON read");
             prop_assert!(Inventory::decode(&b[..cut.index(b.len())]).is_err());
             prop_assert!(Inventory::decode(&[&b[..], &[0]].concat()).is_err());
@@ -3593,9 +3691,11 @@ mod props {
             next: 2,
             end: 3,
             logs: vec![],
+            format: INVENTORY_FORMAT,
+            digests: vec![],
         };
         let body = ControlResp::Inventory(inv.clone()).encode().unwrap();
-        assert!(body.starts_with(b"PCI\x01"));
+        assert!(body.starts_with(b"PCI\x02"));
         assert_eq!(Inventory::decode(&body).unwrap(), inv);
         assert_eq!(
             ControlResp::Committed.encode().unwrap(),

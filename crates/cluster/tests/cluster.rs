@@ -1498,6 +1498,146 @@ mod props_majority {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn identical_frontiers_with_other_contents_converge_after_every_node_restarts() {
+        // Why (the model's mesh/MC_contested_restart, closed by `repair_compares`): X
+        // acknowledged on nodes 0 and 1 while node 2 is down, then Y under its identity through
+        // node 2 alone, and every node restarted: nothing in RAM tracks either batch, and the
+        // frontiers agree. Repair compared sequence coverage only, and node 2 served Y for good.
+        let c = cluster(3, &["a", "b", "c"]);
+        let mc = client(&c).await;
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 11,
+        };
+        let x = Batch::encode(&log, 0, &[(1, b"x")]).unwrap();
+        let y = Batch::encode(&log, 0, &[(1, b"y")]).unwrap();
+        let (n0, n1) = (start(&c, 0).await, start(&c, 1).await);
+        assert!(mc.append(0, &x, 2).await.unwrap().ack.is_success());
+        n0.shutdown().await;
+        n1.shutdown().await;
+        drop((n0, n1));
+        let n2 = start(&c, 2).await;
+        let _ = mc.append(2, &y, 2).await; // (node 2 alone: not acknowledged)
+        n2.shutdown().await;
+        drop(n2);
+        let nodes = [start(&c, 0).await, start(&c, 1).await, start(&c, 2).await];
+        for _ in 0..3 {
+            for n in &nodes {
+                let _ = pass(n).await;
+            }
+        }
+        let id = Batch::parse(x.clone()).unwrap().id;
+        let named = [("X", &x), ("Y", &y)];
+        for (i, n) in nodes.iter().enumerate() {
+            assert_eq!(holds(n, &id, &named), "X", "node {i}");
+            assert_eq!(
+                reads(&mc, i, &log, 0).await.0,
+                [x.clone()],
+                "node {i}'s reader"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn of_three_contents_the_one_shown_acknowledged_is_served_by_every_node() {
+        // Why (the model's `ack_shown` and `repair_compares`): X acknowledged at one copy on
+        // node 0, its mark in its summary, then Y and Z under its identity each through a node
+        // alone, and every node restarted (nothing in RAM tracks a batch). The frontiers agree;
+        // repair compares contents, each node learns of the others' bytes, asks node 0, which
+        // shows X acknowledged, and yields to it: every node serves X.
+        let c = cluster(3, &["a", "b", "c"]);
+        let mc = client(&c).await;
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 10,
+        };
+        let x = Batch::encode(&log, 0, &[(1, b"x")]).unwrap();
+        let n0 = start(&c, 0).await;
+        assert!(mc.append(0, &x, 1).await.unwrap().ack.is_success());
+        // (the mark in the summary, as the node's checkpoints keep it)
+        n0.local.checkpoint().await.unwrap();
+        n0.shutdown().await;
+        drop(n0);
+        let mut sent = vec![];
+        let mut last = None;
+        for (i, b) in [(1, b"y"), (2, b"z")] {
+            let n = start(&c, i).await;
+            let batch = Batch::encode(&log, 0, &[(1, b)]).unwrap();
+            let _ = mc.append(i, &batch, 2).await;
+            sent.push(batch);
+            match i == 1 {
+                true => n.shutdown().await,
+                false => last = Some(n),
+            }
+        }
+        let (n0, n1) = (start(&c, 0).await, start(&c, 1).await);
+        let n2 = last.unwrap();
+        // (a peer node 2 dialled while down is left alone for 250 ms)
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for _ in 0..3 {
+            for n in [&n0, &n1, &n2] {
+                let _ = pass(n).await;
+            }
+        }
+        let id = Batch::parse(x.clone()).unwrap().id;
+        let named = [("X", &x), ("Y", &sent[0]), ("Z", &sent[1])];
+        for (i, n) in [&n0, &n1, &n2].into_iter().enumerate() {
+            assert_eq!(holds(n, &id, &named), "X", "node {i}");
+            assert_eq!(
+                reads(&mc, i, &log, 0).await.0,
+                [x.clone()],
+                "node {i}'s reader"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_dedup_rewrites_of_one_batch_compare_equal_and_contest_nothing() {
+        // Why: a node's dedup drops the events it saw within its window and keeps the batch's
+        // identity, so two nodes that saw different events store different bytes of one batch
+        // (a hedged append to two origins). Repair compares identities, not bytes: the copies
+        // digest the same, and neither is contested.
+        let c = cluster(2, &["a", "b"]);
+        let mc = client(&c).await;
+        let log = |writer: &str| LogId {
+            stream: "s".into(),
+            writer: writer.into(),
+            epoch: 12,
+        };
+        let seen = Batch::encode_keyed(&log("p"), 0, &[(1, b"k", b"seen")]).unwrap();
+        let q = Batch::encode_keyed(&log("q"), 0, &[(1, b"k", b"a"), (1, b"j", b"b")]).unwrap();
+        let n0 = start(&c, 0).await;
+        assert!(mc.append(0, &seen, 1).await.unwrap().ack.is_success());
+        assert!(mc.append(0, &q, 1).await.unwrap().ack.is_success());
+        n0.shutdown().await;
+        drop(n0);
+        let n1 = start(&c, 1).await;
+        assert!(mc.append(1, &q, 1).await.unwrap().ack.is_success());
+        let n0 = start(&c, 0).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for _ in 0..2 {
+            for n in [&n0, &n1] {
+                let _ = pass(n).await;
+            }
+        }
+        let id = Batch::parse(q.clone()).unwrap().id;
+        let (a, b) = (
+            n0.local.store.get(&id).unwrap(),
+            n1.local.store.get(&id).unwrap(),
+        );
+        assert_eq!(a.ident(), b.ident());
+        assert_ne!(a.bytes, b.bytes, "node 0 dropped the event it saw");
+        let ranges = [0];
+        let digest = |n: &Node| n.local.store.digests(&id.log, &ranges).unwrap();
+        assert_eq!(digest(&n0), digest(&n1));
+        for (i, n) in [&n0, &n1].into_iter().enumerate() {
+            assert_eq!(n.local.contested(), vec![], "node {i}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_batch_acknowledged_before_a_peer_s_conflict_stays_readable() {
         // Why (the model's `ack_settles`): two nodes, X on node 0 alone, then Y under its
         // identity acknowledged at its one copy on node 1 before node 0's Conflict comes back:

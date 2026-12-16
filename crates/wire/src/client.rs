@@ -1247,6 +1247,8 @@ mod props {
             next: 9,
             end: 11,
             logs: vec![],
+            format: INVENTORY_FORMAT,
+            digests: vec![],
         };
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {

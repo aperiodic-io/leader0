@@ -320,7 +320,21 @@ impl Store {
         max_logs: usize,
         skip: impl Fn(&LogId, u64) -> bool,
     ) -> Result<(Lsn, Lsn, Vec<Frontier>), String> {
+        let (next, end, logs) = self.inventory_ranges(from, max, max_logs, skip)?;
+        Ok((next, end, logs.into_iter().map(|x| x.0).collect()))
+    }
+
+    /// `inventory`, each log with the ranges of it (`DIGEST_RANGE`) the page's records start
+    /// in: what an inventory of format 2 gives the digests of (`Store::digests`).
+    pub fn inventory_ranges(
+        &self,
+        from: Lsn,
+        max: usize,
+        max_logs: usize,
+        skip: impl Fn(&LogId, u64) -> bool,
+    ) -> Result<(Lsn, Lsn, Vec<(Frontier, Vec<u64>)>), String> {
         let end = self.durable_len();
+        let mut touched: HashMap<LogId, BTreeSet<u64>> = HashMap::new();
         let from = from.max(self.reader.first_lsn());
         let stop = end.min(from.saturating_add(max as u64));
         let (mut next, mut logs) = (from.max(end.min(from)), BTreeSet::new());
@@ -343,16 +357,20 @@ impl Store {
                 // page's own records, before its frontier is looked up, RepairSkip's
                 // `skip_by_page`; a later record of it that the asker lacks names it)
                 let end = e.meta.first_seq + e.meta.count as u64;
-                if let Ok((log, _)) = decode_record_key(&e.meta.key)
-                    && !logs.contains(&log)
-                    && !skip(&log, end)
-                {
-                    // (it ends before the record of a log one too many: at least one log a page)
-                    if logs.len() >= max_logs.max(1) {
-                        next = e.lsn;
-                        break 'page;
+                let range = e.meta.first_seq / crate::proto::DIGEST_RANGE;
+                if let Ok((log, _)) = decode_record_key(&e.meta.key) {
+                    if !logs.contains(&log) && !skip(&log, end) {
+                        // (it ends before the record of a log one too many: at least one log
+                        // a page)
+                        if logs.len() >= max_logs.max(1) {
+                            next = e.lsn;
+                            break 'page;
+                        }
+                        logs.insert(log.clone());
                     }
-                    logs.insert(log);
+                    if logs.contains(&log) {
+                        touched.entry(log).or_default().insert(range);
+                    }
                 }
                 next = e.lsn + 1;
             }
@@ -370,7 +388,11 @@ impl Store {
                 }
             };
             // (one of a stream given up holds nothing: as one never seen, as `frontiers` lists)
-            out.extend(f.filter(|f| f.high > 0));
+            let ranges = touched.remove(&log).unwrap_or_default();
+            out.extend(
+                f.filter(|f| f.high > 0)
+                    .map(|f| (f, ranges.into_iter().collect())),
+            );
         }
         Ok((next, end, out))
     }

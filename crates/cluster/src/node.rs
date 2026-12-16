@@ -30,6 +30,7 @@ mod peer;
 
 mod replicate;
 
+use evidence::is_old_inventory;
 use peer::Peer;
 
 /// The cluster's nodes as this node goes by them (the Placement model in crates/models/src/mesh_b.rs): the list of its
@@ -301,6 +302,7 @@ fn peers_of(cfg: &NodeConfig, nodes: &[Member], have: &[Arc<Peer>]) -> Result<Ve
                 connecting: Default::default(),
                 down_until: Default::default(),
                 speaks: Default::default(),
+                frontiers_only: Default::default(),
                 replicate: Histogram::new(SECONDS),
                 fetched_bytes: AtomicU64::new(0),
                 waiting: Default::default(),
@@ -487,6 +489,11 @@ const RESEND_BATCHES: usize = 256;
 /// minutes idle.
 const PRUNE_EVERY_MS: u64 = 30_000;
 
+/// A repair pass follows each peer's log from its start every this many passes, the first
+/// after a start among them (`Node::repair_pass`): the contents of logs no one wrote since are
+/// compared again (the Replication model's `digest_incremental_only`, which must fail).
+const FULL_SWEEP_PASSES: u64 = 64;
+
 /// The contested batches a repair pass tries to settle at most (`Node::settle_contested`).
 const CONTESTED_PER_PASS: usize = 16;
 
@@ -650,6 +657,8 @@ pub struct NodeOf<T: Tenancy> {
     resent: AtomicU64,
     /// Where the next repair pass starts in the contested set (`settle_contested`).
     contested_from: AtomicUsize,
+    /// Repair passes since this start (`FULL_SWEEP_PASSES`).
+    passes: AtomicU64,
     /// Each peer's `asker`, as its last inventory request said (`Node::asker_of`).
     askers: parking_lot::Mutex<HashMap<u32, u64>>,
     /// What each peer waits to be told was acknowledged (`Node::tell_acked`): per log,
@@ -869,6 +878,7 @@ impl<T: Tenancy> NodeOf<T> {
             gave_up: AtomicU64::new(0),
             resent: AtomicU64::new(0),
             contested_from: AtomicUsize::new(0),
+            passes: AtomicU64::new(0),
             askers: Default::default(),
             tell: Default::default(),
             acked_twice: Default::default(),
@@ -1676,13 +1686,20 @@ impl<T: Tenancy> NodeOf<T> {
                     next: self.local.store.peer(p).map_or(0, |x| x.1),
                 }
             }
+            Control::Idents { log, from, to } => ControlResp::Idents {
+                batches: (self
+                    .local
+                    .store
+                    .idents(&log, from, to.min(from + DIGEST_RANGE)))
+                .map_err(anyhow::Error::msg)?,
+            },
             Control::Inventory {
                 from,
                 max,
                 incarnation,
                 asker,
                 placement,
-                ..
+                format,
             } => {
                 let from = self.local.store.rejoin(from, incarnation);
                 let max = max.min(INVENTORY_RECORDS) as usize;
@@ -1744,13 +1761,24 @@ impl<T: Tenancy> NodeOf<T> {
                 let (next, end, logs) = self
                     .local
                     .store
-                    .inventory(from, max, page, skip)
+                    .inventory_ranges(from, max, page, skip)
                     .map_err(anyhow::Error::msg)?;
+                // (format 2: each log's floor and the digests of the ranges the page names,
+                // the model's `repair_compares`; 1 to a node of a release before it)
+                let mut digests = vec![];
+                if format == INVENTORY_FORMAT {
+                    for (f, ranges) in &logs {
+                        let d = self.local.store.digests(&f.log, ranges);
+                        digests.push(d.map_err(anyhow::Error::msg)?);
+                    }
+                }
                 ControlResp::Inventory(Inventory {
                     incarnation: self.local.incarnation,
                     next,
                     end,
-                    logs,
+                    logs: logs.into_iter().map(|x| x.0).collect(),
+                    format,
+                    digests,
                 })
             }
             c @ (Control::Delete { .. } | Control::DeleteOwned { .. }) => {
@@ -2845,11 +2873,15 @@ impl<T: Tenancy> NodeOf<T> {
         let m = self.members();
         let mut waits = 0u32;
         let mut followed = 0;
+        // (every `FULL_SWEEP_PASSES` passes, the first after a start included, each peer's log
+        // from its start: a quiet log's contents compared again, the model's
+        // `digest_incremental_only` off)
+        let sweep = self.passes.fetch_add(1, Ordering::Relaxed) % FULL_SWEEP_PASSES == 0;
         for p in &m.peers {
             self.decide_regrown(p).await;
             self.flush_tells(p).await;
             self.resend_unconfirmed(p).await;
-            match self.repair_peer(p).await {
+            match self.repair_peer(p, sweep).await {
                 Ok(n) => (fetched, followed) = (fetched + n, followed + 1),
                 Err(e) => {
                     waits |= mask(&[p.cfg.id]);
@@ -2914,7 +2946,7 @@ impl<T: Tenancy> NodeOf<T> {
     /// lost an unsynced tail (write caching) and logged other records at those LSNs: the peer
     /// answers from where its log ended when it opened (`rejoin`). This node's position in each
     /// peer's log is in its checkpoint: a new data directory follows every peer from its start.
-    async fn repair_peer(&self, p: &Peer) -> Result<u64> {
+    async fn repair_peer(&self, p: &Peer, sweep: bool) -> Result<u64> {
         // the peer's list of nodes, if it is newer (a node the operator's `place` did not
         // reach learns of the list here; a peer of a version without lists answers an error)
         // (and which list it goes by, `config_agrees`: one that did not answer, none)
@@ -2944,6 +2976,7 @@ impl<T: Tenancy> NodeOf<T> {
         }
         let id = p.cfg.id;
         let mut fetched = 0;
+        let mut sweep = sweep;
         loop {
             // Adoption can rewind every peer. Read the cursor and list as one snapshot,
             // then release the lock before any network or fetch work.
@@ -2960,23 +2993,40 @@ impl<T: Tenancy> NodeOf<T> {
                 );
                 (m, boot, from, lists)
             };
+            let from = if std::mem::take(&mut sweep) { 0 } else { from };
+            let format = match p.frontiers_only.load(Ordering::Relaxed) {
+                true => INVENTORY_FORMAT_FRONTIERS,
+                false => INVENTORY_FORMAT,
+            };
             let req = Control::Inventory {
                 from,
                 max: INVENTORY_RECORDS,
                 incarnation,
-                format: INVENTORY_FORMAT,
+                format,
                 asker: self.asker(),
                 placement: Some(InventoryPlacement {
                     format: INVENTORY_PLACEMENT_FORMAT,
                     lists,
                 }),
             };
-            let f = self.peer_control(p, &req).await?;
+            let f = match self.peer_control(p, &req).await {
+                // (a peer of a release before the digests: asked for frontiers alone)
+                Err(e) if format == INVENTORY_FORMAT && is_old_inventory(&e) => {
+                    tracing::info!(
+                        "peer {id} answers inventories of format 1: its contents are not compared"
+                    );
+                    p.frontiers_only.store(true, Ordering::Relaxed);
+                    continue;
+                }
+                r => r?,
+            };
             let inv = Inventory::decode(&f.body)?;
             self.inventory_frontiers
                 .fetch_add(inv.logs.len() as u64, Ordering::Relaxed);
             self.confirm(id, &inv.logs);
+            let digests = std::iter::zip(inv.logs.clone(), inv.digests.clone());
             fetched += self.fetch_missing(p, inv.logs).await?;
+            self.compare_digests(p, digests).await?;
             if self
                 .save_cursor(&snapshot, id, inv.incarnation, inv.next)
                 .await
@@ -3072,7 +3122,13 @@ impl<T: Tenancy> NodeOf<T> {
                         }
                         // (what this node forgot is a peer's to keep, not missing here)
                         Local::Duplicate | Local::Expired(_) => {}
-                        Local::Conflict(e) | Local::Closed(e) => {
+                        // (other bytes here than the peer's under the identity: contested, as a
+                        // fan-out's Conflict is, the model's `repair_compares`)
+                        Local::Conflict(e) => {
+                            tracing::warn!("repair conflict from peer {}: {e}", p.cfg.id);
+                            self.learn_other(&b.id, b.ident());
+                        }
+                        Local::Closed(e) => {
                             tracing::error!("repair conflict from peer {}: {e}", p.cfg.id)
                         }
                     }
