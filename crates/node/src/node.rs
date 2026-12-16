@@ -688,7 +688,7 @@ impl<A: Addon> LocalNode<A> {
 const RELIEF_MS: u64 = 100;
 
 /// `f` on a blocking thread (`spawn_blocking`): a slow disk holds that, not a worker that
-/// answers requests. In the simulation's build (`sim`, crates/cluster/tests/sim.rs) on the
+/// answers requests. In the simulation's build (`sim`, spec/README.md, "Deterministic simulation") on the
 /// calling thread, in no virtual time: else when its answer lands among the simulation's
 /// steps is the machine's timing, and a seed would not replay.
 pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {

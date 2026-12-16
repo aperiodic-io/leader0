@@ -776,7 +776,7 @@ fn round_over(failed: u32, end: u32, nodes: u32) -> Option<(u32, u32)> {
 /// The wait after `round` rounds of an append's attempts over every node, none settling it:
 /// 25 ms, doubled each round to 1 s, each drawn between half of it and all of it by `salt` (the
 /// batch's: the batches in flight of every producer do not come back together). Drawn from the
-/// batch, not the OS: the simulation (crates/cluster/tests/sim.rs) replays a seed only if every
+/// batch, not the OS: the simulation (spec/README.md, "Deterministic simulation") replays a seed only if every
 /// wait is the same each time.
 pub fn backoff(round: u32, salt: u64) -> Duration {
     let d = Duration::from_millis(25 << round.saturating_sub(1).min(6)).min(Duration::from_secs(1));

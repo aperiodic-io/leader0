@@ -17,7 +17,7 @@ export = ["dep:parquet"]
 # The Enterprise edition's defaults (three copies of a stream: `node::copies`); leader0-cluster's
 # `enterprise` turns it on.
 enterprise = []
-# Dev-only, for the deterministic simulation (crates/cluster/tests/sim.rs): turmoil's sockets
+# Dev-only, for the deterministic simulation (spec/README.md, "Deterministic simulation"): turmoil's sockets
 # (`transport`), a WAL answer waited for in no virtual time (`Wal::durable`), and the log on
 # the simulated host's disk (`leader0-storage`'s).
 sim = ["leader0-wire/sim", "leader0-storage/sim"]
