@@ -1281,20 +1281,14 @@ impl Db {
     pub fn votes_since(&self) -> Result<u64> {
         let tx = self.s().db.begin_read().map_err(err)?;
         let got = tx.open_table(META).map_err(err)?.get(VOTES_SINCE);
-        Ok(match got.map_err(err)? {
-            Some(v) => {
-                let b = v.value();
-                u64::from_le_bytes(
-                    b.try_into()
-                        .map_err(|_| "votes_since: 8 bytes".to_string())?,
-                )
-            }
-            None => 0,
-        })
+        // (8 bytes, as written: another length is read as not caught up, which votes nothing)
+        let read = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap_or([0xff; 8]));
+        Ok(got.map_err(err)?.map_or(0, |v| read(v.value())))
     }
 
     /// Records `votes_since`, durable.
     pub fn set_votes_since(&self, ms: u64) -> Result<()> {
+        self.fault("votes_since")?;
         let tx = self.write().map_err(err)?;
         tx.open_table(META)
             .map_err(err)?
@@ -1603,6 +1597,21 @@ mod props {
             prop_assert_eq!(decode_checkpoint(&encode_checkpoint(&c)), Some(c.clone()));
             let none = Checkpoint { doomed: vec![], residue: 0, ..c };
             prop_assert_eq!(decode_checkpoint(&encode_checkpoint(&none)), Some(none));
+        }
+
+        /// Why (leader0-cluster's `firsthand_votes`): since when a disk's copies vote is kept
+        /// across restarts, and a database that never recorded it (every one before it) reads 0:
+        /// a disk that was never lost.
+        #[test]
+        fn since_when_a_disk_s_copies_vote_reads_back(ms: u64) {
+            let d = tempfile::tempdir().unwrap();
+            let db = Db::open(&d.path().join("streams.redb"), 1 << 20).unwrap();
+            prop_assert_eq!(db.votes_since().unwrap(), 0);
+            db.set_votes_since(ms).unwrap();
+            prop_assert_eq!(db.votes_since().unwrap(), ms);
+            db.set_failpoint(Some("votes_since"));
+            prop_assert!(db.set_votes_since(ms ^ 1).is_err());
+            prop_assert_eq!(db.votes_since().unwrap(), ms);
         }
 
         /// Why: a range a log dropped is what `reserve` refuses and a cursor passes over. One

@@ -1407,6 +1407,11 @@ mod props_majority {
         drop(n2);
         std::fs::remove_dir_all(&c.cfgs[2].data_dir).unwrap();
         let n2 = start(&c, 2).await;
+        let m = n2.local.metrics();
+        assert!(
+            m.contains("\nleader0_regrown 1\n"),
+            "node 2 knows its disk lost: {m}"
+        );
         let n1 = start(&c, 1).await;
         let y = Batch::encode(&log, 0, &[(1, b"y")]).unwrap();
         let ack = mc.append(1, &y, 2).await;
@@ -1632,7 +1637,7 @@ mod props_majority {
         assert_eq!(a.ident(), b.ident());
         assert_ne!(a.bytes, b.bytes, "node 0 dropped the event it saw");
         let ranges = [0];
-        let digest = |n: &Node| n.local.store.digests(&id.log, &ranges).unwrap();
+        let digest = |n: &Node| n.local.store.digests(&id.log, &ranges);
         assert_eq!(digest(&n0), digest(&n1));
         for (i, n) in [&n0, &n1].into_iter().enumerate() {
             assert_eq!(n.local.contested(), vec![], "node {i}");

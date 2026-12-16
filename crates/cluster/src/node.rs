@@ -1793,17 +1793,9 @@ impl<T: Tenancy> NodeOf<T> {
                 let mut digests = vec![];
                 if format == INVENTORY_FORMAT {
                     for (f, ranges) in &logs {
-                        // (a log whose index does not read: no range of it compared, the page
-                        // answered for the others)
-                        let d = self
-                            .local
-                            .store
-                            .digests(&f.log, ranges)
-                            .unwrap_or_else(|e| {
-                                tracing::warn!("the digests of {:?}: {e}", f.log);
-                                LogDigest::default()
-                            });
-                        digests.push(d);
+                        // (a log whose index does not read has no ranges: none compared, the
+                        // page answered for the others)
+                        digests.push(self.local.store.digests(&f.log, ranges));
                     }
                 }
                 ControlResp::Inventory(Inventory {
@@ -3168,12 +3160,10 @@ impl<T: Tenancy> NodeOf<T> {
                         Local::Duplicate | Local::Expired(_) => {}
                         // (other bytes here than the peer's under the identity: contested, as a
                         // fan-out's Conflict is, the model's `repair_compares`)
-                        Local::Conflict(e) => {
-                            tracing::warn!("repair conflict from peer {}: {e}", p.cfg.id);
+                        // (a closed epoch holds none here: it learns nothing)
+                        Local::Conflict(e) | Local::Closed(e) => {
+                            tracing::error!("repair conflict from peer {}: {e}", p.cfg.id);
                             self.learn_other(&b.id, b.ident());
-                        }
-                        Local::Closed(e) => {
-                            tracing::error!("repair conflict from peer {}: {e}", p.cfg.id)
                         }
                     }
                 }
@@ -3669,6 +3659,9 @@ mod tests;
 /// `Node::run` against SIGTERM's rule (leader0-node's `sigterm`): once the node serves, `stop`
 /// drains it (`Node::drain`) and `run` says so, true, where a storage fault says false
 /// (`tests`, `a_node_run_returns_once_its_storage_faults`).
+#[cfg(test)]
+mod props_evidence;
+
 #[cfg(test)]
 mod model_drain {
     use super::*;

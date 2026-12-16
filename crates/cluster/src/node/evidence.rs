@@ -51,7 +51,14 @@ impl<T: Tenancy> NodeOf<T> {
         }
     }
 
-    fn set_votes_since(&self, ms: u64) {
+    /// A peer's answer to `c` as it sent it, a refusal (`Kind::Error`: a request a node of a
+    /// release before it does not know) included; an error: no answer.
+    async fn ask_raw(&self, p: &Peer, c: &Control) -> Result<Frame> {
+        self.peer_raw(p, Kind::Control, Bytes::from(serde_json::to_vec(c)?))
+            .await
+    }
+
+    pub(super) fn set_votes_since(&self, ms: u64) {
         match self.local.store.db().set_votes_since(ms) {
             Ok(()) => self.votes_since.store(ms, Ordering::Release),
             // (not recorded: as it was, which a later pass tries again)
@@ -68,10 +75,10 @@ impl<T: Tenancy> NodeOf<T> {
         if !self.undecided.lock().contains(&p.cfg.id) {
             return;
         }
-        let Ok(f) = self.peer_control(p, &Control::Followed).await else {
+        let Ok(f) = self.ask_raw(p, &Control::Followed).await else {
             return; // (asked again at the next pass)
         };
-        // (answered: a peer of a release before it answers an error, and says nothing)
+        // (answered: a peer of a release before it refuses the request, and says nothing)
         self.undecided.lock().retain(|&x| x != p.cfg.id);
         let since = self.votes_since.load(Ordering::Acquire);
         if let Ok(ControlResp::Followed { next }) = ControlResp::decode(&f.body)
@@ -156,14 +163,14 @@ impl<T: Tenancy> NodeOf<T> {
         if marks.is_empty() {
             return false;
         }
-        let ask = Control::Acked { marks };
-        match self.peer_control(p, &ask).await {
-            Ok(_) => true,
+        let ask = Control::Acked {
+            marks: marks.clone(),
+        };
+        match self.ask_raw(p, &ask).await {
+            // (told; or refused, a release before it: told none of them)
+            Ok(f) => f.kind != Kind::Error,
             Err(e) => {
                 tracing::debug!("telling peer {} what was acknowledged: {e:#}", p.cfg.id);
-                let Control::Acked { marks } = ask else {
-                    unreachable!()
-                };
                 for (log, batches) in marks {
                     for (first_seq, ident) in batches {
                         let id = BatchId {
@@ -197,6 +204,13 @@ impl<T: Tenancy> NodeOf<T> {
         marked
     }
 
+    /// The one batch `fetch` asks of `p` (`Control::Fetch`), if it gave one that parses.
+    async fn fetch_one(&self, p: &Peer, fetch: &Control) -> Option<Batch> {
+        let f = self.peer_control(p, fetch).await.ok()?;
+        let body = (f.kind == Kind::Batches && f.body.len() > 4).then(|| f.body.slice(4..))?;
+        Batch::parse(body).ok()
+    }
+
     /// What this node holds under `id`: its identity, whether it marks it acknowledged, and
     /// whether its copy votes (`Control::Held`).
     pub(super) fn held(&self, id: &BatchId) -> Option<(u64, bool, bool)> {
@@ -225,25 +239,22 @@ impl<T: Tenancy> NodeOf<T> {
             ids: vec![id.clone()],
         };
         for p in &peers {
-            let Ok(f) = self.peer_control(p, &ask).await else {
+            let Ok(f) = self.ask_raw(p, &ask).await else {
                 continue;
             };
-            match ControlResp::decode(&f.body) {
-                Ok(ControlResp::Held { held }) => {
-                    said.extend(held.map(|(i, acked, votes)| (p, i, acked, votes)));
-                }
-                // (a peer of a release before it: its bytes, counted as a copy that votes and
-                // that it does not show acknowledged, as the head count before took them)
-                _ => {
-                    if let Ok(f) = self.peer_control(p, &fetch).await
-                        && f.kind == Kind::Batches
-                        && f.body.len() > 4
-                        && let Ok(b) = Batch::parse(f.body.slice(4..))
-                    {
-                        said.push((p, b.ident(), false, true));
-                    }
-                }
-            }
+            // (a peer of a release before it refuses `Held`: its bytes, counted as a copy that
+            // votes and that it does not show acknowledged, as the head count before took them)
+            let held = match f.kind {
+                Kind::Error => self
+                    .fetch_one(p, &fetch)
+                    .await
+                    .map(|b| (b.ident(), false, true)),
+                _ => match ControlResp::decode(&f.body) {
+                    Ok(ControlResp::Held { held }) => held,
+                    _ => None,
+                },
+            };
+            said.extend(held.map(|(i, acked, votes)| (p, i, acked, votes)));
         }
         // (a peer that marks these bytes acknowledged says they were: this node keeps them)
         let mut marked = self.local.store.marked_acked(id, ident);
@@ -286,16 +297,13 @@ impl<T: Tenancy> NodeOf<T> {
             return Ok(());
         }
         for (p, ..) in said.iter().filter(|x| x.1 == winner) {
-            let Ok(f) = self.peer_control(p, &fetch).await else {
+            let Some(theirs) = self
+                .fetch_one(p, &fetch)
+                .await
+                .filter(|b| b.ident() == winner)
+            else {
                 continue;
             };
-            if f.kind != Kind::Batches || f.body.len() <= 4 {
-                continue;
-            }
-            let theirs = Batch::parse(f.body.slice(4..))?;
-            if theirs.ident() != winner {
-                continue;
-            }
             self.local.replace_with(&theirs).await?;
             // (bytes shown acknowledged: this node knows it now, `ack_shown`)
             if was_shown {
@@ -368,14 +376,8 @@ impl<T: Tenancy> NodeOf<T> {
             }
             let mine = self.local.store.frontier(&theirs.log);
             let ranges: Vec<u64> = d.ranges.iter().map(|x| x.0).collect();
-            // (a log whose index does not read here is not compared, the others are)
-            let ours = match self.local.store.digests(&theirs.log, &ranges) {
-                Ok(d) => d,
-                Err(e) => {
-                    tracing::warn!("comparing {:?} with peer {}: {e}", theirs.log, p.cfg.id);
-                    continue;
-                }
-            };
+            // (a log whose index does not read here has no ranges: none compared)
+            let ours = self.local.store.digests(&theirs.log, &ranges);
             let floors = (ours.floor, d.floor);
             for (&(r, x), &(_, y)) in std::iter::zip(&d.ranges, &ours.ranges) {
                 if x == y || !compared_range(r, floors, &mine, &theirs) {

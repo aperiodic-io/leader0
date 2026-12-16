@@ -84,6 +84,11 @@ fn a_mark_is_of_the_bytes_held_and_kept_by_a_checkpoint() {
     }
     let other = batch("t", 1, 0);
     assert!(!s.mark_acked(&other.id, other.ident()), "not held");
+    let past = batch("s", 1, 5);
+    assert!(
+        !s.mark_acked(&past.id, past.ident()),
+        "a sequence its log does not hold"
+    );
     assert!(!s.mark_acked(&b0.id, b0.ident() ^ 1), "other bytes");
     assert!(!s.marked_acked(&b0.id, b0.ident()));
     assert!(s.mark_acked(&b0.id, b0.ident()));

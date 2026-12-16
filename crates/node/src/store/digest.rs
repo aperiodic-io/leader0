@@ -22,8 +22,14 @@ impl Store {
     }
 
     /// The log's floor (below it retention took it: `begins`) and the digest of each of
-    /// `ranges`. An error: its index did not read.
-    pub fn digests(&self, log: &LogId, ranges: &[u64]) -> Result<LogDigest, String> {
+    /// `ranges`; none, if its index does not read (said in the node's log): no range of it is
+    /// compared then, and the logs beside it are.
+    pub fn digests(&self, log: &LogId, ranges: &[u64]) -> LogDigest {
+        let got = self.digests_of(log, ranges);
+        got.unwrap_or_else(|e| (tracing::warn!("{e}: not compared"), LogDigest::default()).1)
+    }
+
+    fn digests_of(&self, log: &LogId, ranges: &[u64]) -> Result<LogDigest, String> {
         let first = self.reader.first_lsn();
         let got = self.with_log(log, |g, ix| {
             let l = &g.logs[ix as usize];

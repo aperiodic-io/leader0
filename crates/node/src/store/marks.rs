@@ -16,9 +16,6 @@ pub(crate) const MARK_RUNS: usize = 64;
 
 /// `lo..hi` added to `runs` (sorted, apart: neither overlapping nor touching).
 pub(crate) fn add_run(runs: &mut Vec<(u64, u64)>, lo: u64, hi: u64) {
-    if lo >= hi {
-        return;
-    }
     let (mut lo, mut hi) = (lo, hi);
     runs.retain(|&(a, b)| {
         let apart = b < lo || a > hi;
@@ -71,16 +68,9 @@ impl Store {
     pub fn mark_acked(&self, id: &BatchId, ident: u64) -> bool {
         let mut g = self.inner.lock();
         self.wake_log(&mut g, &id.log, false);
-        let Some(e) = self.durable_at(&g, &id.log, id.first_seq) else {
+        let Some((ix, end)) = self.held_as(&g, id, ident) else {
             return false;
         };
-        if e.crc != ident {
-            return false;
-        }
-        let Some((ix, _)) = g.log(&id.log) else {
-            return false;
-        };
-        let end = id.first_seq + e.count as u64;
         let l = &mut g.logs[ix as usize];
         if covered(&l.acked, id.first_seq, end) {
             return true;
@@ -97,12 +87,14 @@ impl Store {
     pub fn marked_acked(&self, id: &BatchId, ident: u64) -> bool {
         let mut g = self.inner.lock();
         self.wake_log(&mut g, &id.log, false);
-        let Some(e) = self.durable_at(&g, &id.log, id.first_seq) else {
-            return false;
-        };
-        let end = id.first_seq + e.count as u64;
-        e.crc == ident
-            && g.log(&id.log)
-                .is_some_and(|(ix, _)| covered(&g.logs[ix as usize].acked, id.first_seq, end))
+        (self.held_as(&g, id, ident))
+            .is_some_and(|(ix, end)| covered(&g.logs[ix as usize].acked, id.first_seq, end))
+    }
+
+    /// The log's place in RAM and the batch's end, if this node holds `id` durably with
+    /// identity `ident`.
+    fn held_as(&self, g: &Inner, id: &BatchId, ident: u64) -> Option<(u32, u64)> {
+        let e = (self.durable_at(g, &id.log, id.first_seq)).filter(|e| e.crc == ident)?;
+        Some((g.ix_of(&id.log)?, id.first_seq + e.count as u64))
     }
 }

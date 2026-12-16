@@ -6608,10 +6608,12 @@ mod model_acked {
             "s0" => AckStatus::Conflict,
             _ => AckStatus::Ok,
         };
-        let cases: [(Answer, usize, usize, usize); 3] = [
+        let cases: [(Answer, usize, usize, usize); 4] = [
             (some, 3, 3, 1),
             (|_| AckStatus::Ok, RESEND_BATCHES + 10, RESEND_BATCHES, 10),
             (|_| AckStatus::Rejected, 3, 3, 0),
+            // (a peer that cannot take them now: each counted still, for the next pass)
+            (|_| AckStatus::Unknown, 3, 3, 3),
         ];
         for (answer, logs, sent, left) in cases {
             let d = tempfile::tempdir().unwrap();

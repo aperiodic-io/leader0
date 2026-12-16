@@ -46,7 +46,7 @@ proptest! {
         }
         let log = batch_of(0, 1).id.log;
         let ranges: Vec<u64> = (0..3000 / DIGEST_RANGE + 1).collect();
-        let (ga, gb) = (a.digests(&log, &ranges).unwrap(), b.digests(&log, &ranges).unwrap());
+        let (ga, gb) = (a.digests(&log, &ranges), b.digests(&log, &ranges));
         prop_assert_eq!(ga.floor, 0);
         for (&(r, x), &(_, y)) in std::iter::zip(&ga.ranges, &gb.ranges) {
             prop_assert_eq!(x == y, r != odd / DIGEST_RANGE, "range {}", r);
@@ -59,7 +59,7 @@ proptest! {
         }
         // a log never seen: nothing in any range
         let none = LogId { epoch: 9, ..log };
-        prop_assert!(a.digests(&none, &[0]).unwrap().ranges == [(0, 0)]);
+        prop_assert!(a.digests(&none, &[0]).ranges == [(0, 0)]);
         prop_assert!(a.idents(&none, 0, DIGEST_RANGE).unwrap().is_empty());
     }
 
@@ -85,4 +85,35 @@ proptest! {
         let (_, _, skipped) = s.inventory_ranges(0, 1000, 100, |_, _| true).unwrap();
         prop_assert!(skipped.is_empty());
     }
+}
+
+/// Why: a log whose index does not read has no digest to compare: it answers none (said in
+/// the node's log), so no range of it is compared, and the page answers for the logs beside
+/// it (an error failed the whole page, at the asker and the peer, and repair stalled there).
+#[test]
+fn a_log_whose_index_does_not_read_digests_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut l, s) = open(&d, true);
+    for q in 0..40 {
+        let x = batch_of(q, 1);
+        assert!(matches!(s.reserve(&x), Reserve::New));
+        log_it(&mut l, &s, &x);
+    }
+    l.wait_index().unwrap();
+    s.absorb();
+    let log = batch_of(0, 1).id.log;
+    assert_eq!(s.digests(&log, &[0]).ranges.len(), 1, "it reads");
+    for f in std::fs::read_dir(d.path().join("log")).unwrap() {
+        let p = f.unwrap().path();
+        if p.extension().is_some_and(|e| e == "idx") {
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_len(0)
+                .unwrap();
+        }
+    }
+    s.reader.clear_cache();
+    assert_eq!(s.digests(&log, &[0]).ranges, vec![], "it does not");
 }
