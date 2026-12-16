@@ -6,6 +6,9 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- The Community image `ghcr.io/aperiodic-io/leader0-community` is no longer published (the 0.9.0 tags stay).
+  Run one node from `ghcr.io/aperiodic-io/leader0` with a one-node config (`leader0-node init --nodes 1`).
+
 ## [0.9.0] - 2026-12-15
 
 The first public release ([notes](docs/releases/0.9.0.md)).
