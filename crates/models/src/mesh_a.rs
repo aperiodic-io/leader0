@@ -173,6 +173,9 @@ mod replication {
         /// The same bits: node `n` knows its bytes at `i` acknowledged (its own append's ack at
         /// `copies`: `Ack`), in RAM.
         ackd: u8,
+        /// The same bits (`marks_durable`): node `n`'s mark of its batch at `i` is on its disk
+        /// (a mark record, `LocalNode::persist_mark`): a crash keeps it.
+        durd: u8,
         /// The same bits: node `n`'s retention took its batch at `i` (`Expire`): it holds
         /// none, takes none again (below its floor) and answers a replicate of it `Expired`.
         expired: u8,
@@ -316,6 +319,17 @@ mod replication {
         /// told every peer holding its bytes that they were acknowledged (`Tell`), to check
         /// what the telling buys apart from the window before it.
         pub lose_after_told: bool,
+        /// A fault: `DropMark(n, i)`, node `n` forgets that its batch at `i` was acknowledged,
+        /// up or down, without a crash (`store::marks::MARK_RUNS`: past it a log's lowest run of
+        /// marks goes). Bounded by `max_crashes`, as a crash before the checkpoint loses marks.
+        pub marks_dropped: bool,
+        /// Rule `marks_durable` (`Node::append`, `LocalNode::persist_mark`): an ack below a
+        /// majority of the stream's nodes (`2 * copies <= nodes`) is answered only once the
+        /// origin's mark is on its disk, which a crash keeps. Off: the mark is in RAM until the
+        /// checkpoint, and a crash before it takes the one thing that kept the batch
+        /// (`MC_contested_one_copy_crash`, `AckedSurvive`). An ack at a majority needs none: its
+        /// first-hand copies are a majority.
+        pub marks_durable: bool,
         /// A fault: `Expire(n, i)`, node `n`'s retention takes its batch at `i` (retention
         /// cleaners run at different moments on different nodes): it answers a replicate or a
         /// resend of it `Local::Expired`.
@@ -349,6 +363,8 @@ mod replication {
             firsthand_votes: false,
             digest_incremental_only: false,
             lose_after_told: false,
+            marks_dropped: false,
+            marks_durable: false,
         };
         /// The rules built.
         pub const BUILT: Self = Self {
@@ -363,6 +379,7 @@ mod replication {
             repair_compares: true,
             firsthand_votes: true,
             expired_unknown: true,
+            marks_durable: true,
             ..Self::OFF
         };
         /// The rules the code had before the acknowledgement was told, shown and kept, and
@@ -371,6 +388,7 @@ mod replication {
             ack_shown: false,
             repair_compares: false,
             firsthand_votes: false,
+            marks_durable: false,
             ..Self::BUILT
         };
     }
@@ -601,6 +619,14 @@ mod replication {
                     }
                     ns.q[nu] = 0;
                     self.forget(&mut ns, n);
+                    // (`marks_durable`: its marks on disk, of the copies the crash kept; a mark
+                    // record follows its batch's sync)
+                    for i in 0..n_ids {
+                        let b = nbit_i(n, i);
+                        if s.durd & b != 0 && ns.st[nu][i as usize] != ST_NONE {
+                            (ns.ackd, ns.durd) = (ns.ackd | b, ns.durd | b);
+                        }
+                    }
                     for slot in 0..n_slots {
                         if op_present(ns.ops[slot]) && op_node(ns.ops[slot]) == n {
                             ns.ops[slot] = 0;
@@ -632,6 +658,21 @@ mod replication {
                         ns.faults += 1;
                     }
                     emit(ns, 0);
+                }
+
+                // DropMark(n, i)
+                if self.contest.marks_dropped && s.crashes < self.max_crashes {
+                    for i in 0..n_ids {
+                        if s.ackd & nbit_i(n, i) != 0 {
+                            let mut ns = *s;
+                            // (the summary's runs and the record's alike: past the cap the
+                            // run goes from RAM, and the next checkpoint writes it gone)
+                            ns.ackd &= !nbit_i(n, i);
+                            ns.durd &= !nbit_i(n, i);
+                            ns.crashes += 1;
+                            emit(ns, 0);
+                        }
+                    }
                 }
 
                 // Restart(n)
@@ -730,6 +771,7 @@ mod replication {
                     ns.expired |= b;
                     ns.gone_v |= 1 << self.pair_idx(i, st_variant(s.st[n as usize][i as usize]));
                     (ns.pend, ns.knew, ns.ackd) = (ns.pend & !b, ns.knew & !b, ns.ackd & !b);
+                    ns.durd &= !b;
                     ns.tracked &= !(0xf << tbase(n, i));
                     emit(ns, 0);
                 }
@@ -767,6 +809,9 @@ mod replication {
                     if self.contest.yields {
                         let b = nbit_i(on, oi);
                         ns.ackd |= b;
+                        if self.contest.marks_durable && 2 * self.copies <= self.nodes {
+                            ns.durd |= b;
+                        }
                         if self.contest.ack_settles {
                             (ns.pend, ns.knew) = (ns.pend & !b, ns.knew & !b);
                         }
@@ -909,6 +954,7 @@ mod replication {
                             ns.tracked &= !(1u32 << (tbase(n, i) + p as usize));
                             if self.contest.ack_forgot_on_confirm {
                                 ns.ackd &= !nbit_i(n, i);
+                                ns.durd &= !nbit_i(n, i);
                             }
                             if self.contest.replica_learns && self.differ(s, n, p, i) {
                                 self.settle_due(&mut ns, p, i);
@@ -986,6 +1032,7 @@ mod replication {
                         }
                         if w != st_variant(own) {
                             ns.ackd &= !b;
+                            ns.durd &= !b;
                             ns.gone_v |= 1 << self.pair_idx(i, st_variant(own));
                         }
                         let from = (0..self.nodes)
@@ -1020,6 +1067,7 @@ mod replication {
         fn forget(&self, ns: &mut State, n: u8) {
             let mine = !(((1u8 << MAX_IDS) - 1) << (n as usize * MAX_IDS));
             (ns.pend, ns.knew, ns.ackd) = (ns.pend & mine, ns.knew & mine, ns.ackd & mine);
+            ns.durd &= mine;
             ns.tracked &= !(0xffu32 << tbase(n, 0));
         }
 
@@ -1263,6 +1311,7 @@ mod replication {
                 pend: 0,
                 knew: 0,
                 ackd: 0,
+                durd: 0,
                 expired: 0,
                 gone_v: 0,
                 pre_ops: 0,
@@ -2495,6 +2544,13 @@ fn contested_one(contest: Contest) -> replication::Replication {
     m
 }
 
+/// `contested_one` with a crash.
+fn contested_one_crash(contest: Contest) -> replication::Replication {
+    let mut m = contested_one(contest);
+    m.max_crashes = 1;
+    m
+}
+
 /// `contested` checking `ReadsAcked` alone (strict).
 fn contested_strict(contest: Contest) -> replication::Replication {
     let mut m = contested(contest, 0, 1);
@@ -3115,6 +3171,81 @@ pub fn cases() -> Vec<Case> {
             expect: None,
             nightly: false,
             run: || check_safety(&contested_one(Contest::BUILT)),
+        },
+        // ...through a crash too: the mark of an ack below a majority is on the origin's disk
+        // before the ack (`marks_durable`)...
+        Case {
+            name: "mesh/MC_contested_one_copy_crash",
+            spec: "MCReplication",
+            source_file: file!(),
+            expect: None,
+            nightly: false,
+            run: || check_safety(&contested_one_crash(Contest::BUILT)),
+        },
+        // ...which a mark in RAM till the checkpoint is not: the crash takes the one thing that
+        // kept the batch, and the origin yields it to the other two nodes' bytes...
+        Case {
+            name: "mesh/MC_contested_one_copy_crash_undurable",
+            spec: "MCReplication",
+            source_file: file!(),
+            expect: Some("AckedSurvive"),
+            nightly: false,
+            run: || {
+                let c = Contest {
+                    marks_durable: false,
+                    ..Contest::BUILT
+                };
+                check_safety(&contested_one_crash(c))
+            },
+        },
+        // ...nor a mark dropped from RAM past `MARK_RUNS` (a log of more runs than it: the
+        // lowest goes, Known limit in spec/README.md)...
+        Case {
+            name: "mesh/MC_contested_one_copy_mark_dropped",
+            spec: "MCReplication",
+            source_file: file!(),
+            expect: Some("AckedSurvive"),
+            nightly: false,
+            run: || {
+                let c = Contest {
+                    marks_dropped: true,
+                    ..Contest::BUILT
+                };
+                check_safety(&contested_one_crash(c))
+            },
+        },
+        // ...which an ack at a majority does not need: its first-hand copies are a majority
+        // whatever the marks...
+        Case {
+            name: "mesh/MC_contested_mark_dropped",
+            spec: "MCReplication",
+            source_file: file!(),
+            expect: None,
+            nightly: false,
+            run: || {
+                let c = Contest {
+                    marks_dropped: true,
+                    ..Contest::BUILT
+                };
+                check_safety(&contested(c, 1, 1))
+            },
+        },
+        // ...unless a disk is lost too: a replica's told mark dropped (a crash before its
+        // checkpoint), and the origin's disk lost, two faults (Known limit in spec/README.md).
+        Case {
+            name: "mesh/MC_contested_mark_dropped_lost_told",
+            spec: "MCReplication",
+            source_file: file!(),
+            expect: Some("AckedSurvive"),
+            nightly: false,
+            run: || {
+                let c = Contest {
+                    marks_dropped: true,
+                    lose_after_told: true,
+                    ..Contest::BUILT
+                };
+                check_safety(&contested_lost(c, 1, 1, 1))
+            },
         },
         // ...but not as the code kept it before: in `under`, whose entry a peer's frontier
         // confirms whatever bytes the peer holds there (`ack_forgot_on_confirm`): the origin
