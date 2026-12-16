@@ -10,42 +10,51 @@ use std::collections::BTreeSet;
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
-    /// Why: a mark lost is a batch a node may give up to other bytes, though it was
-    /// acknowledged. The runs hold every sequence marked and not taken out since, sorted and
-    /// apart; past `MARK_RUNS` the closest merge (more marked, never less), and within it
-    /// they hold exactly what was marked.
+    /// Why: a mark is evidence a peer yields to (`Control::Held`, a Conflict's
+    /// `CONFLICT_ACKED`): a sequence marked that was not acknowledged would make a peer give
+    /// acknowledged bytes up for it. The runs hold no sequence that was not marked, sorted and
+    /// apart; past `MARK_RUNS` the lowest goes (the oldest marks, as a crash before the
+    /// checkpoint loses them), and within it they hold exactly what was marked and not taken
+    /// out since.
     #[test]
     fn the_runs_keep_every_mark_not_taken_out(
-        ops in prop::collection::vec((any::<bool>(), 0u64..200, 1u64..6), 1..120),
+        ops in prop::collection::vec((any::<bool>(), 0u64..2000, 1u64..6), 1..200),
     ) {
         let (mut runs, mut set) = (vec![], BTreeSet::new());
+        let mut marked: BTreeSet<u64> = BTreeSet::new();
         for (add, lo, len) in ops {
             let hi = lo + len;
             match add {
                 true => {
                     add_run(&mut runs, lo, hi);
                     set.extend(lo..hi);
+                    marked.extend(lo..hi);
                 }
                 false => {
                     remove_run(&mut runs, lo, hi);
-                    (lo..hi).for_each(|q| { set.remove(&q); });
+                    (lo..hi).for_each(|q| { set.remove(&q); marked.remove(&q); });
                     // (what is taken out is out, merged or not)
                     for q in lo..hi {
                         prop_assert!(!covered(&runs, q, q + 1), "{q} still marked");
                     }
-                    // (a merge marked more: from here the oracle is what the runs hold, which
-                    // the line below checks keeps every mark before)
-                    let held: BTreeSet<u64> = runs.iter().flat_map(|&(a, b)| a..b).collect();
-                    prop_assert!(set.is_subset(&held));
-                    set = held;
+
                 }
             }
             prop_assert!(runs.len() <= MARK_RUNS);
+            // (never more than was marked: a node shows its marks to peers as evidence, and a
+            // sequence marked that was not would make a peer give acknowledged bytes up)
+            let held: BTreeSet<u64> = runs.iter().flat_map(|&(a, b)| a..b).collect();
+            prop_assert!(held.is_subset(&marked), "marked what was not: {runs:?}");
             prop_assert!(runs.windows(2).all(|w| w[0].1 < w[1].0), "sorted, apart: {runs:?}");
             prop_assert!(runs.iter().all(|r| r.0 < r.1));
-            for &q in &set {
-                prop_assert!(covered(&runs, q, q + 1), "{q} marked and lost");
+            // (within the cap, every mark kept)
+            let runs_of_set = set.iter().zip(set.iter().skip(1)).filter(|(a, b)| **b != **a + 1).count() + 1;
+            if !set.is_empty() && runs_of_set <= MARK_RUNS {
+                for &q in &set {
+                    prop_assert!(covered(&runs, q, q + 1), "{q} marked and lost");
+                }
             }
+            set = held;
         }
     }
 
@@ -106,4 +115,20 @@ fn a_mark_is_of_the_bytes_held_and_kept_by_a_checkpoint() {
         "a replace takes the mark"
     );
     assert!(s.mark_acked(&b0.id, ours.ident()));
+    // the same bytes again in its place (a scrub's restore of a copy that does not read): the
+    // node acknowledged them, and keeps saying so
+    let m = Meta {
+        key: encode_replacing_key(&b0.id.log),
+        first_seq: 0,
+        count: ours.count,
+        tag: ours.ident(),
+        time_ms: 2,
+        accept_ms: 2,
+    };
+    let lsn = log.append(&[(m, &ours.bytes[..])]).unwrap();
+    s.replace(&ours, lsn);
+    assert!(
+        s.marked_acked(&b0.id, ours.ident()),
+        "a restore keeps the mark"
+    );
 }

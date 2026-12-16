@@ -7,9 +7,11 @@
 
 use super::*;
 
-/// The runs a log keeps at most: past it the two closest merge, which marks the sequences
-/// between them too. A mark too many only keeps bytes a node would otherwise give up (a stall,
-/// never a loss); a log written in order has one run.
+/// The runs a log keeps at most: past it the lowest goes, the oldest marks, as a crash before
+/// the checkpoint loses marks (the model's `Crash`). Never more: a node shows its marks to its
+/// peers as evidence (`Control::Held`, a Conflict's `CONFLICT_ACKED`), and a sequence marked
+/// that was not acknowledged would make a peer give acknowledged bytes up for it. A log written
+/// in order has one run.
 pub(crate) const MARK_RUNS: usize = 64;
 
 /// `lo..hi` added to `runs` (sorted, apart: neither overlapping nor touching).
@@ -27,14 +29,7 @@ pub(crate) fn add_run(runs: &mut Vec<(u64, u64)>, lo: u64, hi: u64) {
     });
     let at = runs.partition_point(|r| r.0 < lo);
     runs.insert(at, (lo, hi));
-    while runs.len() > MARK_RUNS {
-        // (the closest two: the fewest sequences marked that were not)
-        let i = (0..runs.len() - 1)
-            .min_by_key(|&i| runs[i + 1].0 - runs[i].1)
-            .expect("two runs at least");
-        runs[i].1 = runs[i + 1].1;
-        runs.remove(i + 1);
-    }
+    cap(runs);
 }
 
 /// `lo..hi` taken out of `runs`.
@@ -53,6 +48,15 @@ pub(crate) fn remove_run(runs: &mut Vec<(u64, u64)>, lo: u64, hi: u64) {
         }
     }
     *runs = out;
+    // (a run taken out of the middle of one splits it)
+    cap(runs);
+}
+
+/// The lowest runs past `MARK_RUNS` gone.
+fn cap(runs: &mut Vec<(u64, u64)>) {
+    if runs.len() > MARK_RUNS {
+        runs.drain(..runs.len() - MARK_RUNS);
+    }
 }
 
 /// Whether `runs` hold every sequence of `lo..hi`.

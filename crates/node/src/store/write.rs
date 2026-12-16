@@ -228,6 +228,10 @@ impl Store {
         self.wake_log(inner, &b.id.log, false);
         let ix = inner.intern(&b.id.log);
         let first = b.id.first_seq;
+        // (the same bytes, a scrub's restore: what the node acknowledged it still holds)
+        let same = self
+            .durable_at(inner, &b.id.log, first)
+            .is_some_and(|e| e.crc == b.ident());
         if let Err(e) = inner.unindex(&self.reader, ix, first) {
             tracing::error!("reading the index of {:?}: {e}", b.id.log);
         }
@@ -240,11 +244,13 @@ impl Store {
         inner.logs[ix as usize].batches.insert(first, e);
         // (other bytes: what was marked of the batch it replaces says nothing of them, its
         // caller marks them if it was shown they were acknowledged)
-        marks::remove_run(
-            &mut inner.logs[ix as usize].acked,
-            first,
-            first + b.count as u64,
-        );
+        if !same {
+            marks::remove_run(
+                &mut inner.logs[ix as usize].acked,
+                first,
+                first + b.count as u64,
+            );
+        }
         inner.join(ix);
         inner.index(&self.reader, lsn, ix, first, e, time);
         // as any batch that becomes durable: its log may have been deleted since `replaceable`
