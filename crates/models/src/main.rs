@@ -70,6 +70,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(export::window_cases());
     out.extend(export::takeover_cases());
     out.extend(export::shared_cases());
+    out.extend(export::fenced_cases());
     out.extend(export::compact_cases());
     out.extend(gate::cases());
     out.extend(livefeed::cases());
@@ -127,6 +128,7 @@ mod tests {
                 ("export window", export::window_cases().len(), 5),
                 ("export takeover", export::takeover_cases().len(), 6),
                 ("export shared", export::shared_cases().len(), 6),
+                ("export fenced", export::fenced_cases().len(), 5),
                 ("export compact", export::compact_cases().len(), 11),
                 ("gate", gate::cases().len(), 9),
                 ("identity", identity::cases().len(), 5),

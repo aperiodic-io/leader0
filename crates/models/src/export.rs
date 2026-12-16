@@ -2192,3 +2192,144 @@ pub fn compact_cases() -> Vec<Case> {
             false),
     ]
 }
+
+// ExportFenced: one shared log with two durable events, two writers, one expiry.
+// Lease CAS can pause before replay. Only a Delta marker fences an outstanding PUT.
+#[derive(Clone, Copy, Default, Debug, Hash, Eq, PartialEq)]
+struct Fence {
+    lease: u8,
+    generation: u8,
+    version: u8,
+    rows: [u8; 2],
+    mark: u8,
+    // Snapshot (next version, watermark), staged PUT, and lost response.
+    snapshot: [Option<(u8, u8)>; 2],
+    ready: [bool; 2],
+    lost: [bool; 2],
+    stopped: [bool; 2],
+}
+struct ExportFenced {
+    generation_check: bool,
+    stop: bool,
+    fresh: bool,
+    barrier: bool,
+}
+impl Model for ExportFenced {
+    type State = Fence;
+    fn init(&self) -> Vec<Fence> {
+        vec![Fence::default()]
+    }
+    fn next(&self, s: &Fence, out: &mut Vec<Fence>) {
+        if s.lease < 2 {
+            // The second CAS represents expiry even with a PUT in flight.
+            let mut n = *s;
+            n.lease += 1;
+            if !self.barrier {
+                n.generation = n.lease;
+            }
+            out.push(n);
+        }
+        for i in 0..usize::from(s.lease) {
+            if s.stopped[i] {
+                continue;
+            }
+            let g = i as u8 + 1;
+            let mut n = *s;
+            let Some((v, m)) = s.snapshot[i] else {
+                // replay after CAS. Broken variant reuses a pre-lease watermark
+                // with the current version instead of refreshing both.
+                if self.generation_check && s.generation > g {
+                    continue;
+                }
+                n.snapshot[i] = Some((s.version, if self.fresh { s.mark } else { 0 }));
+                out.push(n);
+                continue;
+            };
+            if s.lost[i] {
+                // Exact bytes at v: adopt only that version, never skip ahead.
+                n.lost[i] = false;
+                n.snapshot[i] = Some((v + 1, m + 1));
+            } else if v != s.version {
+                if self.stop {
+                    n.stopped[i] = true;
+                } else {
+                    n.snapshot[i] = Some((s.version, m));
+                }
+            } else if !s.ready[i] {
+                if self.barrier {
+                    n.generation = g;
+                    n.version += 1;
+                    n.snapshot[i] = Some((v + 1, m));
+                }
+                n.ready[i] = true;
+            } else if m < 2 {
+                n.version += 1;
+                n.rows[m as usize] += 1;
+                n.mark = m + 1;
+                n.generation = g;
+                n.lost[i] = true;
+                out.push(n);
+                n.lost[i] = false;
+                n.snapshot[i] = Some((v + 1, m + 1));
+            } else {
+                continue;
+            }
+            out.push(n);
+        }
+    }
+    fn check_inv(&self, s: &Fence, _: bool) -> Result<(), &'static str> {
+        for (i, &count) in s.rows.iter().enumerate() {
+            if count != u8::from(i < usize::from(s.mark)) {
+                return Err("Once");
+            }
+        }
+        Ok(())
+    }
+    fn check_step(&self, s: &Fence, n: &Fence) -> Result<(), &'static str> {
+        if n.generation < s.generation {
+            return Err("Fenced");
+        }
+        if n.mark < s.mark {
+            return Err("Monotone");
+        }
+        Ok(())
+    }
+}
+
+pub fn fenced_cases() -> Vec<Case> {
+    fn fenced(generation_check: bool, stop: bool, fresh: bool, barrier: bool) -> CheckResult {
+        check_safety(&ExportFenced {
+            generation_check,
+            stop,
+            fresh,
+            barrier,
+        })
+    }
+    let case = |name, expect, run| Case {
+        name,
+        spec: "ExportFenced",
+        source_file: file!(),
+        expect,
+        nightly: false,
+        run,
+    };
+    vec![
+        case("export/MC_export_fenced", None, || {
+            fenced(true, true, true, true)
+        }),
+        case("export/MC_export_fenced_generation", Some("Fenced"), || {
+            fenced(false, true, true, true)
+        }),
+        case("export/MC_export_fenced_rebase", Some("Fenced"), || {
+            fenced(true, false, true, true)
+        }),
+        case(
+            "export/MC_export_fenced_stale_snapshot",
+            Some("Once"),
+            || fenced(true, true, false, true),
+        ),
+        case("export/MC_export_fenced_lease_only", Some("Fenced"), || {
+            fenced(true, true, true, false)
+        }),
+    ]
+}
