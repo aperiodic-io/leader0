@@ -81,6 +81,12 @@ fn batch(payload: &[u8]) -> Batch {
 
 /// A node whose peers (ids 1, 2, ...) answer as `scripts` say, each of the stream's nodes.
 async fn node_with(dir: &std::path::Path, scripts: Vec<Script>) -> Arc<Node> {
+    let n = scripts.len() as u8 + 1;
+    node_copies(dir, scripts, n).await
+}
+
+/// `node_with`, its `target_copies` as given.
+async fn node_copies(dir: &std::path::Path, scripts: Vec<Script>, copies: u8) -> Arc<Node> {
     let mut c = leader0_node::test_util::single(0, "a", dir.into(), "tok".into());
     c.segment_size = 1 << 20;
     for (i, s) in scripts.into_iter().enumerate() {
@@ -91,7 +97,7 @@ async fn node_with(dir: &std::path::Path, scripts: Vec<Script>) -> Arc<Node> {
             addr: format!("tcp://{at}").parse().unwrap(),
         });
     }
-    c.target_copies = c.peers.len() as u8 + 1;
+    c.target_copies = copies;
     Node::open(c).await.unwrap()
 }
 
@@ -380,7 +386,7 @@ async fn an_ack_below_a_majority_is_answered_once_its_mark_is_on_disk() {
     let ack = node.append(1, ours.bytes.clone()).await;
     assert!(ack.is_success(), "{ack:?}");
     let db = node.local.store.db();
-    assert_eq!(db.marks().unwrap(), vec![(log(), vec![(0, 1)])]);
+    assert_eq!(db.marks().unwrap(), vec![(log(), 0, vec![(0, 1)])]);
     // the disk refuses the next one: not answered acknowledged
     db.set_failpoint(Some("marks"));
     let next = Batch::parse(Batch::encode(&log(), 1, &[(1, &b"next"[..])]).unwrap()).unwrap();
@@ -396,4 +402,24 @@ async fn an_ack_below_a_majority_is_answered_once_its_mark_is_on_disk() {
         vec![],
         "a majority's ack"
     );
+}
+
+/// Why (`marks_durable`): "below a majority" is of the stream's nodes, as the contest that
+/// settles it counts them (`settle_by_evidence`), not of the peers an append fans out to: a
+/// node's own stream (`__`) is on every node and fans out to `target_copies - 1` of them, so
+/// an ack at one copy of three with `target_copies` 1 went out to none, looked like a
+/// majority of one, and wrote no mark, which a crash then took.
+#[tokio::test]
+async fn an_ack_below_a_majority_of_its_stream_s_nodes_writes_its_mark_whatever_it_fans_out_to() {
+    let d = tempfile::tempdir().unwrap();
+    let unknown = || script(|_| answer(ControlResp::Held { held: None }));
+    let node = node_copies(d.path(), vec![unknown(), unknown()], 1).await;
+    let own = LogId {
+        stream: "__s".into(),
+        writer: "w".into(),
+        epoch: 1,
+    };
+    let b = Batch::encode(&own, 0, &[(0, &b"x"[..])]).unwrap();
+    assert!(node.append(1, b).await.is_success());
+    assert_eq!(node.local.store.db().marks().unwrap().len(), 1);
 }
