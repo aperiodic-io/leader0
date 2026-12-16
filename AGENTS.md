@@ -89,7 +89,7 @@ in the pull request.
 |---|---|
 | Format, lint | `cargo fmt --all` then `cargo clippy --workspace --all-targets -- -D warnings` |
 | Unit and integration tests | `cargo nextest run --workspace` (or `cargo test --workspace`) |
-| Acceptance scenarios | `cargo build && cargo test -p leader0-cluster --test acceptance` (filter: `-- --tags '@storage'`; `LEADER0_NODE_BIN` names another node binary, `leader0-node-community` for the `@community` ones) |
+| Acceptance scenarios | `cargo build && cargo test -p leader0-cluster --test acceptance` (filter: `-- --tags '@storage'`; `LEADER0_NODE_BIN` names another node binary, `leader0-node-single` for the `@community` ones) |
 | Protocol models (`crates/models`) | `cargo run --release --locked -p leader0-models -- pr` (`nightly` for the bigger bounds) |
 | The real threads under shuttle | `RUSTFLAGS='-D warnings --cfg shuttle' cargo test -p leader0-storage -p leader0-node --lib model_shuttle` |
 | Kani proofs | `env -u RUSTFLAGS cargo kani -p leader0-storage -Z stubbing` (also `-p leader0-wire`, `-p leader0-kafka -Z stubbing`, `-p leader0-cluster --lib`, `-p leader0-node --lib --features export`; kani-verifier 0.68.0) |
@@ -131,7 +131,7 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
 |---|---|
 | `crates/storage` | `leader0-storage`: segment log, group commit, index files, manifest, recovery, retention |
 | `crates/wire` | `leader0-wire`: the wire protocol, RPC framing, transport, the control plane's commands |
-| `crates/node` | `leader0-node`: the local node (WAL, stream store, summaries, tiering, dedup) and the one-node binary `leader0-node-community` |
+| `crates/node` | `leader0-node`: the local node (WAL, stream store, summaries, tiering, dedup) and the one-node binary `leader0-node-single` |
 | `crates/cluster` | `leader0-cluster`: replication, repair, placement, moves, the Raft control plane, the archive, the clustered `leader0-node`, and the acceptance suite |
 | `crates/kafka` | `leader0-kafka`: the experimental Kafka listener, a binary beside the nodes (docs/KAFKA-COMPATIBILITY.md) |
 | `crates/models` | `leader0-models`: the protocol models and their checker |

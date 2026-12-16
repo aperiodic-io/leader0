@@ -6,6 +6,9 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- The one-node binary `leader0-node-community` is now `leader0-node-single`: anything that builds or runs it by name
+  (`cargo build --bin`, the release tarballs, `LEADER0_NODE_BIN`) must switch.
+
 - The Community image `ghcr.io/aperiodic-io/leader0-community` is no longer published (the 0.9.0 tags stay).
   Run one node from `ghcr.io/aperiodic-io/leader0` with a one-node config (`leader0-node init --nodes 1`).
 

@@ -210,7 +210,7 @@ one version. See [CHANGELOG.md](CHANGELOG.md) for release notes.
 | Component | Install or download |
 | --- | --- |
 | Clustered node (Core), Docker | `docker run ghcr.io/aperiodic-io/leader0:0.9.0 --help` |
-| One node, Docker | The quickstart below with `init --nodes 1`, and only `leader0-node-0` started |
+| One node, Docker | The quickstart above with `init --nodes 1`, and only `leader0-node-0` started |
 | Linux binaries, x86_64 and aarch64 | `leader0-0.9.0-<arch>-unknown-linux-gnu.tar.gz` and `SHA256SUMS` on the GitHub release |
 | Rust | `cargo add leader0-client@0.9` |
 | Go 1.25+ | `go get github.com/aperiodic-io/leader0/clients/go@v0.9.0` |

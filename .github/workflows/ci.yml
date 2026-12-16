@@ -255,5 +255,5 @@ jobs:
         env: { SKIP: "not @nightly and not @stress and not @memory and not @lostwrites and not @disk and not @upgrade" }
         run: |
           suite=$(ls ../../target/debug/deps/acceptance-* | grep -v '\.d$' | head -1)
-          LEADER0_NODE_BIN=$PWD/../../target/debug/leader0-node-community "$suite" --tags "@community and $SKIP and not @community_build"
+          LEADER0_NODE_BIN=$PWD/../../target/debug/leader0-node-single "$suite" --tags "@community and $SKIP and not @community_build"
           LEADER0_NODE_BIN=$PWD/../../target/debug/leader0-node "$suite" --tags "(@core or @enterprise) and $SKIP"

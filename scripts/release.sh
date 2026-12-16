@@ -66,7 +66,7 @@ binaries() {
   local v=$1 target=$2 out=$3 name="leader0-$1-$2"
   local dir; dir=$(mktemp -d)
   mkdir -p "$dir/$name" "$out"
-  for b in leader0-node leader0-node-community; do
+  for b in leader0-node leader0-node-single; do
     install -m 755 "$root/target/$target/release/$b" "$dir/$name/$b"
   done
   cp "$root/LICENSE" "$root/NOTICE" "$dir/$name/"
@@ -74,7 +74,7 @@ binaries() {
 # Leader0 $v ($target)
 
 - \`leader0-node\`: Core, the clustered node and its admin CLI
-- \`leader0-node-community\`: Community, one node and its admin CLI
+- \`leader0-node-single\`: one node and its admin CLI
 
 Linux only, linked against glibc. Getting started: https://github.com/aperiodic-io/leader0#quickstart-a-three-node-docker-cluster
 EOF

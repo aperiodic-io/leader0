@@ -2,7 +2,7 @@
 # `@community_build` keeps them out of the shards, whose node is the Enterprise one.
 @community @community_build
 Feature: The Community edition is one node that keeps one copy
-  A Community node (`cargo build -p leader0-node --bin leader0-node-community`) runs alone: a
+  A Community node (`cargo build -p leader0-node --bin leader0-node-single`) runs alone: a
   config that asks for more copies, peers, the control plane, write caching or what an object
   store adds in a cluster (a tenant's own destination, the bound after which another node takes
   over its puts) is refused when the node starts, by the setting's name, saying that the cluster

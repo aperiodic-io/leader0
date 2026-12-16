@@ -3965,7 +3965,7 @@ two operators restoring at once; the chunks' restore is `Archive`'s.
 
 ## A Community node's backup and restore: `crates/models/src/restore.rs` (`Restore`), `backup::props`
 
-Modelled before it was built (the design notes, B2). `leader0-node-community backup`
+Modelled before it was built (the design notes, B2). `leader0-node-single backup`
 writes a stopped node's every writer log to one file, a pack of the archive's format (`PCAP`
 1 of chunks `PCAR` 2: no new format, and the decoders are the archive's, `walk_index` under
 Kani); `restore` puts it back into an empty node. The model: two backup files of other
@@ -4601,7 +4601,7 @@ no committed tenant was lost, on 1,000 seeds with crashes.
 
 ## The public SDKs against the Community node (OPEN-CORE-PLAN H2)
 
-The Go, Rust, TypeScript and Python SDKs run against `leader0-node-community` built from the
+The Go, Rust, TypeScript and Python SDKs run against `leader0-node-single` built from the
 a brand's public export (`brand-export.sh <brand> public`, run there), not
 only against the Enterprise node: CI's `sdk-community` (Go and Rust) and `sdk-clients`
 (TypeScript and Python, with the export's gateway). A test of what holds on any cluster runs on
