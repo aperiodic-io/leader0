@@ -10,7 +10,8 @@
     clock       each node's wall clock skewed and jumped (libfaketime), up to :clock-skew-s
     disk        the data volume filled to a few MiB free (the write gate) or to none
     membership  the list of nodes shrunk and grown (leader0-node place): streams move
-    restart     the whole cluster killed and restarted at once"
+    restart     the whole cluster killed and restarted at once
+    wipe        one node killed, its data directory emptied (a disk lost for good), restarted"
   (:require [cheshire.core :as json]
             [clojure.tools.logging :refer [info warn]]
             [jepsen [control :as c]
@@ -22,7 +23,7 @@
             [jepsen.leader0 [db :as ddb]
                               [client :as dc]]))
 
-(def all-faults #{:partition :kill :pause :clock :disk :membership :restart})
+(def all-faults #{:partition :kill :pause :clock :disk :membership :restart :wipe})
 
 ;; ---------------------------------------------------------------------------- partitions
 
@@ -113,6 +114,31 @@
    :final-generator nil
    :nemesis         (kill-nemesis (:db opts) #{:restart})
    :perf            #{{:name "restart" :fs #{:restart} :color "#C080E0"}}})
+
+(defn wipe-package
+  "One node at a time loses its disk for good and starts again empty: a batch acknowledged on
+  a majority survives it, and other bytes under its id (the `dedup` workload's conflicting
+  retries) do not take its place (crates/models/src/mesh_a.rs, mesh/MC_contested_lost_disk).
+  Every third interval, so the node catches up between wipes."
+  [opts]
+  {:generator       (->> (gen/repeat {:type :info :f :wipe})
+                         (gen/stagger (* 3 (:interval opts))))
+   :final-generator {:type :info :f :start-wiped}
+   :nemesis         (reify n/Reflection
+                      (fs [_] #{:wipe :start-wiped})
+                      n/Nemesis
+                      (setup! [this test] this)
+                      (invoke! [_ test op]
+                        (case (:f op)
+                          :wipe        (let [node (rand-nth (vec (:nodes test)))]
+                                         (assoc op :value
+                                                (c/on-nodes test [node]
+                                                            (fn [t n]
+                                                              [(ddb/wipe! t n) (ddb/start! t n)]))))
+                          :start-wiped (assoc op :value
+                                              (c/on-nodes test (fn [t n] (ddb/start! t n))))))
+                      (teardown! [_ test]))
+   :perf            #{{:name "wipe" :fs #{:wipe} :color "#A0C0E9"}}})
 
 (defn pause-package
   "SIGSTOP and SIGCONT (a nemesis of its own: jepsen.nemesis.combined's db nemesis takes :kill
@@ -286,6 +312,7 @@
                  (faults :partition)  (conj (partition-package opts))
                  (faults :kill)       (conj (kill-package opts))
                  (faults :restart)    (conj (restart-package opts))
+                 (faults :wipe)       (conj (wipe-package opts))
                  (faults :pause)      (conj (pause-package opts))
                  (faults :clock)      (conj (clock-package opts))
                  (faults :disk)       (conj (disk-package opts))

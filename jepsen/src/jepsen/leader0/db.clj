@@ -84,6 +84,17 @@
       (lazyfs/lose-unfsynced-writes! (lazyfs-map)))
     (if lose? :killed-lost-unfsynced :killed)))
 
+(defn wipe!
+  "SIGKILL, then the node's data directory emptied: its disk lost for good (it starts again
+  empty, asks its peers how far they followed its log, and takes no write till it caught up
+  with them: leader0-cluster's `Node::regrown`)."
+  [test node]
+  (c/su
+    (cu/grepkill! :kill proc)
+    (meh (c/exec :rm :-f pid-file))
+    (c/exec :find data-dir :-mindepth 1 :-delete)
+    :wiped))
+
 (defn set-clock!
   "The node's wall clock, as an offset from the host's (libfaketime re-reads the file within a
   second): a skew, or a jump when it changes."
