@@ -4800,6 +4800,32 @@ the time a cold claim's replay takes on a large log; a SHA-256 collision between
 one producer and sequence (assumed impossible); compatibility with clients other than rskafka
 and librdkafka (`bench/kafka`).
 
+## Shared Delta experiment — ExportFenced
+
+Run `cargo run --release --locked -p leader0-models -- pr export_fenced`.
+The explicit-state checker in `crates/models/src/export.rs` explores two candidates,
+one shared writer log of two durable events, one expiry at any step, a staged
+create, and lost data replies with exact retry. Each node gets one generation.
+The 81 reachable states with all rules enabled preserve a nondecreasing generation
+and watermark. Each sequence below the watermark appears once and later sequences
+appear zero times. The model starts with an empty initialized table.
+
+| Counterexample | Expected failure |
+|---|---|
+| `MC_export_fenced_generation` allows a delayed candidate to install an older term | Fenced |
+| `MC_export_fenced_rebase` retries a refused proposal at the latest version | Fenced |
+| `MC_export_fenced_stale_snapshot` pairs pre-election progress with the current version | Once |
+| `MC_export_fenced_lease_only` treats lease CAS as takeover without a Delta marker | Fenced |
+
+The last two distinguish *which* state is stale. An old version and its matching
+watermark together would lose the conditional create safely. Reusing the watermark
+against a fresh version can duplicate a row. A lease change cannot invalidate a
+request already in flight against a different key. The test-only experiment in
+`crates/node/src/export/fenced.rs` therefore installs a marker at the exact next
+Delta version. It exercises process death after upload and before commit. No
+liveness, clock, lease renewal, storage consistency, source finality, compaction,
+checkpoint, delete or mixed-version guarantees follow from this bounded model.
+
 ## Not verified, and why
 
 - **The experimental Kafka listener's limits**: several listeners on one prefix, retention
