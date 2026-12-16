@@ -1,0 +1,28 @@
+[workspace]
+
+[package]
+name = "compare-delta"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+native = ["dep:leader0-node","dep:object_store"]
+kernel = ["dep:delta_kernel","dep:delta_kernel_default_engine","dep:arrow"]
+rs = ["dep:deltalake-core","dep:buoyant_kernel"]
+
+[dependencies]
+anyhow="1"
+object_store={version="0.14",optional=true,default-features=false}
+serde_json="1"
+url="2"
+tokio={version="1",features=["full"]}
+leader0-node={path="../../crates/node",features=["export"],optional=true}
+delta_kernel={version="=0.31.0",optional=true}
+delta_kernel_default_engine={version="=0.31.0",optional=true}
+arrow={version="60",default-features=false,optional=true}
+deltalake-core={version="=1.1.5",optional=true}
+buoyant_kernel={version="=0.28.1",optional=true}
+
+[profile.release]
+strip=true
