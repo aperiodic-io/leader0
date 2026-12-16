@@ -164,7 +164,7 @@ mod replication {
         /// client and peer `p` has not confirmed (`Node::track`'s `under`, in memory).
         tracked: u32,
         /// Bits `n * MAX_IDS + i`: node `n` learned a peer holds other bytes under its batch at
-        /// `i` (a Conflict answer), and `yield_to_majority` is due.
+        /// `i` (a Conflict answer), and `settle_by_evidence` is due.
         pend: u8,
         /// The same bits: node `n` learned it and has not settled it since, whether or not a
         /// yield is due (a ghost: what the node knows; hidden from readers with
@@ -262,7 +262,7 @@ mod replication {
         /// pass's resend of a batch it did not confirm is learned as one to the fan-out is (the
         /// fan-out's request lost to the partition); off, only the fan-out's answer is.
         pub resend_learns: bool,
-        /// Rule `own_majority` (`yield_to_majority`): the node's own copy counts toward the
+        /// Rule `own_majority` (`settle_by_evidence`): the node's own copy counts toward the
         /// majority, and one that holds the majority's bytes settles by keeping them; off, as
         /// the code was, peers' copies alone count, and a node whose bytes are the majority's
         /// never settles (`Store::replaceable` refuses its own bytes): hidden for good.
@@ -692,7 +692,7 @@ mod replication {
             }
 
             // CaughtUp(n): a node whose disk was lost has followed every peer to its end
-            // (`Node::repair_pass`'s `followed`, `Store::set_votes_since`): its copies of
+            // (`Node::repair_pass`'s `followed`, `Db::set_votes_since`): its copies of
             // batches accepted from now on vote; those accepted before never do
             for n in (0..n_nodes).filter(|&n| s.regrown & (1 << n) != 0 && s.up & (1 << n) != 0) {
                 let behind = (0..n_ids).any(|i| {
@@ -967,7 +967,7 @@ mod replication {
                 }
             }
 
-            // Yield(n, i): `yield_to_majority`, which finds a majority or does not (a
+            // Yield(n, i): `settle_by_evidence`, which finds a majority or does not (a
             // partition, a peer down: the fetches fail)
             for n in 0..n_nodes {
                 for i in 0..n_ids {

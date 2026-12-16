@@ -3,7 +3,7 @@
 //!
 //! One batch identity on three nodes. Each node's copy is a pair: the bytes' identity its index
 //! names (what it acknowledged: `Entry::crc`), and whether the bytes on its disk still read.
-//! Copies under one identity can differ in bytes (a conflict resolved by `yield_to_majority`
+//! Copies under one identity can differ in bytes (a conflict resolved by `settle_by_evidence`
 //! is the one way here), so a peer's copy is not always the one this node acknowledged.
 //!
 //! Actions, and the code each one is:

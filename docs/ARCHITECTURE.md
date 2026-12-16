@@ -1912,7 +1912,7 @@ without `object_store`, and the node's own `retention_ms` beside a tier class. `
   trimmed is said dead by a floor in its next pack, the lowest first (Lowest: so that what a
   trim leaves is never taken for a missing object); a deleted stream's chunks by a tomb at
   the archiver's next pass (Gone), and compaction removes their bytes, which is how a delete
-  reaches the archive: nothing of it is left to restore. A batch a node replaced with the majority's bytes (`yield_to_majority`) has
+  reaches the archive: nothing of it is left to restore. A batch a node replaced with the majority's bytes (`settle_by_evidence`) has
   its log put again. Logs that nothing is appended to are looked at once an hour, and
   whenever the nodes that are fresh change.
 - **Nothing waits for the store.** A pass is a task of its own. An append is acknowledged
@@ -2202,12 +2202,22 @@ What the mesh provides:
   exactly-once storage.
 * A writer name is one producer at a time: a node takes no new batch of an epoch below the
   newest of its writer that it holds durable (a reader's cursor folds the older ones).
-* **Known limit: two contents under one batch identity can lose an acknowledged
-  batch.** A batch's identity is `(stream, writer, epoch, first_seq)`. Other bytes under it
-  are a conflict, and a node that finds itself in the minority gives its bytes up for the
-  majority's (`yield_to_majority`, by head count). When `copies` is not a majority of the
-  stream's nodes, or a disk was lost, the majority can hold the bytes that were never
-  acknowledged, so the acknowledged ones are given up. The SDKs' producers never send two
+* **Two contents under one batch identity are settled by evidence, never by head count
+  alone.** A batch's identity is `(stream, writer, epoch, first_seq)`. Other bytes under it
+  are a conflict (a fan-out's or a resend's Conflict, a repair fetch's, or repair's range
+  digests of identities, which differ though the frontiers agree). A node keeps bytes it
+  marks acknowledged: its own append's ack, kept in the log's summary, and told to the peers
+  it sent the batch to. It gives its bytes up for those a peer shows acknowledged, and
+  otherwise for a strict majority of the stream's nodes' copies that vote; a node whose disk
+  was lost takes no write till it caught up with its peers, and its copies of what was written
+  before never vote. With neither, the batch stays contested: served to no reader, counted
+  (`leader0_contested_batches`), tried again each pass. Two contents both shown acknowledged
+  are both kept and counted (`leader0_contested_acked`).
+  **Known limit:** an acknowledgement its origin did not tell any replica before its disk was
+  lost, or whose mark a crash took before the checkpoint kept it, is not shown. At `copies`
+  above half the stream's nodes the acknowledged bytes still hold a majority of copies that
+  vote; at fewer they are kept where they are, but the log can stall there, hidden and
+  counted, until an operator deletes the stream or a writer moves on. The SDKs' producers never send two
   contents under one identity: a retry is the same bytes, and after a refused batch or one
   whose outcome is unknown they go on in a new epoch. It takes a writer that breaks "one
   producer at a time": two producers given the same writer and epoch (`producer_at`,
