@@ -62,6 +62,19 @@ pub trait Admission: Send + Sync + 'static {
 
     /// Adds `n` to what the tenant used. None kept by default.
     fn used(&self, _tenant: &Self::Tenant, _what: Use, _n: u64) {}
+
+    /// Charges a lookup that reads without sending what it reads (a ListOffsets by timestamp
+    /// scans its partition from the start) against the tenant's rate alone. It is asked twice,
+    /// holding nothing: before the scan with 0 bytes (it waits for what the tenant owes; refused,
+    /// nothing is scanned), and after it with the bytes the scan read (charged, so that the
+    /// tenant's next request waits for them). None by default.
+    fn seek(
+        &self,
+        _tenant: &Self::Tenant,
+        _bytes: u64,
+    ) -> impl Future<Output = Result<(), Refused>> + Send {
+        async { Ok(()) }
+    }
 }
 
 /// Core's admission: the operator's one token, for one prefix, reading and writing, with no
@@ -110,6 +123,8 @@ mod props_admit {
             prop_assert_eq!(rt.block_on(op.sign_in(&token)), Some(want.clone()));
             prop_assert_eq!(rt.block_on(op.recheck(&token)), Some(want));
             prop_assert_eq!(rt.block_on(op.admit(&(), "acme/kafka/t/0", 1 << 20)), Ok(()));
+            // (and no seek is charged: the operator's token is held to no rate)
+            prop_assert_eq!(rt.block_on(op.seek(&(), 1 << 30)), Ok(()));
             op.used(&(), Use::Requests, 1);
             if other != token {
                 prop_assert_eq!(rt.block_on(op.sign_in(&other)), None);

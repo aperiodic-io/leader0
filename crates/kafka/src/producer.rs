@@ -8,7 +8,7 @@
 //! reads every identity its log holds before it decides), `contiguous` (a batch is stored only
 //! at the sequence number after the last one stored) and `compare` (a retry is the same batch
 //! byte for byte, or refused). `model_producer` checks this index against that reference.
-use crate::admit::{Admission, Refused};
+use crate::admit::Admission;
 use crate::batch;
 use crate::codec::*;
 use crate::tenant::Tenant;
@@ -137,8 +137,7 @@ impl Tenant {
         } else {
             let stream = self.producer_ids();
             match admit.admit(&grant.tenant, &stream, 3).await {
-                Err(Refused::Quota(_)) => (POLICY_VIOLATION, -1),
-                Err(Refused::Rate) => (REQUEST_TIMED_OUT, -1),
+                Err(r) => (crate::refused_code(&r), -1),
                 Ok(()) => match self.append(&stream, &[(now_us(), b"pid")]).await {
                     Ok(id) => (0, id as i64),
                     Err(_) => (KAFKA_STORAGE_ERROR, -1),

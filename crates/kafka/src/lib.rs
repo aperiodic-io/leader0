@@ -636,13 +636,13 @@ impl<A: Admission> Door<A> {
             }
             INIT_PRODUCER_ID => state.init_producer(r, w, a, grant).await?,
             METADATA => metadata(v, r, w, &state, adv)?,
-            CREATE_TOPICS => create_topics(v, r, w, &state, grant).await?,
+            CREATE_TOPICS => create_topics(v, r, w, &state, a, grant).await?,
             DELETE_TOPICS => delete_topics(v, r, w, grant)?,
             PRODUCE => return produce(v, r, w, &state, a, grant).await,
             FETCH => fetch(v, r, w, &state, a, grant).await?,
-            LIST_OFFSETS => list_offsets(v, r, w, &state, grant).await?,
+            LIST_OFFSETS => list_offsets(v, r, w, &state, a, grant).await?,
             FIND_COORDINATOR => find_coordinator(v, r, w, adv)?,
-            OFFSET_COMMIT => offset_commit(v, r, w, &state, grant).await?,
+            OFFSET_COMMIT => offset_commit(v, r, w, &state, a, grant).await?,
             // (OFFSET_FETCH: every other key served has its arm above, or is answered before
             // a sign-in: `codec::APIS`)
             _ => offset_fetch(v, r, w, &state, grant)?,
@@ -820,12 +820,32 @@ fn metadata(v: i16, r: &mut Rd<'_>, w: &mut Wr, state: &Tenant, adv: &Advertised
     Ok(())
 }
 
-async fn create_topics<T>(
+/// The code a request the tenancy refuses is answered: at a quota the tenant stores no more
+/// (`POLICY_VIOLATION`); over its rate past the longest wait it is told to try again
+/// (`REQUEST_TIMED_OUT`).
+pub(crate) fn refused_code(r: &Refused) -> i16 {
+    match r {
+        Refused::Quota(_) => POLICY_VIOLATION,
+        Refused::Rate => REQUEST_TIMED_OUT,
+    }
+}
+
+/// The bytes of a topic's catalog record (`Tenant::set_topic`'s).
+fn topic_record_len(topic: &str, partitions: i32) -> u64 {
+    let entry = tenant::TopicMetaEntry {
+        topic: topic.to_string(),
+        partitions,
+    };
+    serde_json::to_vec(&entry).map_or(0, |b| b.len() as u64)
+}
+
+async fn create_topics<A: Admission>(
     v: i16,
     r: &mut Rd<'_>,
     w: &mut Wr,
     state: &Tenant,
-    grant: &Grant<T>,
+    admit: &A,
+    grant: &Granted<A>,
 ) -> Result<()> {
     let n = r.array(9)?;
     let mut asked = Vec::with_capacity(n);
@@ -883,6 +903,20 @@ async fn create_topics<T>(
                 true => (TOPIC_ALREADY_EXISTS, "the topic exists"),
                 false => (0, ""),
             }
+        } else if state.topics.read().contains_key(&name) {
+            // (nothing to write, so nothing to admit: a tool that makes its topics at start
+            // takes this as done, at a quota too)
+            (TOPIC_ALREADY_EXISTS, "the topic exists")
+        } else if let Err(r) = admit
+            // (the catalog's record, an append to the prefix's catalog stream)
+            .admit(
+                &grant.tenant,
+                &state.meta_stream(),
+                topic_record_len(&name, parts),
+            )
+            .await
+        {
+            (refused_code(&r), "refused by the tenant's quota or rate")
         } else {
             match state.set_topic(&name, parts).await {
                 Ok(0) => (0, ""),
@@ -970,8 +1004,7 @@ async fn produce_partition<A: Admission>(
         Ok(()) => {}
         // (at a quota the tenant stores no more; over its rate past the longest wait the
         // client is told to try again)
-        Err(Refused::Quota(_)) => return Err(POLICY_VIOLATION),
-        Err(Refused::Rate) => return Err(REQUEST_TIMED_OUT),
+        Err(r) => return Err(refused_code(&r)),
     }
     let mut envelopes: Vec<(u64, Bytes)> = (recs.iter())
         .map(|r| (r.timestamp_ms.max(0) as u64).saturating_mul(1000))
@@ -1261,12 +1294,13 @@ async fn fetch<A: Admission>(
     Ok(())
 }
 
-async fn list_offsets<T>(
+async fn list_offsets<A: Admission>(
     v: i16,
     r: &mut Rd<'_>,
     w: &mut Wr,
     state: &Tenant,
-    grant: &Grant<T>,
+    admit: &A,
+    grant: &Granted<A>,
 ) -> Result<()> {
     let _replica_id = r.i32()?;
     if v >= 2 {
@@ -1312,10 +1346,19 @@ async fn list_offsets<T>(
                     },
                     // (-3, the largest timestamp, is v7's: not served)
                     ..-2 => Err(UNSUPPORTED_VERSION),
-                    ts => match state.offset_for_timestamp(&stream, ts).await {
-                        Ok(Some((off, at))) => Ok((at, off)),
-                        Ok(None) => Ok((-1, -1)),
-                        Err(_) => Err(KAFKA_STORAGE_ERROR),
+                    // (a scan from the start, asked of the tenancy holding nothing: before it, what
+                    // the tenant owes is waited for; after it, what it read is charged)
+                    ts => match admit.seek(&grant.tenant, 0).await {
+                        Err(r) => Err(refused_code(&r)),
+                        Ok(()) => match state.offset_for_timestamp(&stream, ts).await {
+                            Ok((found, read)) => {
+                                // (the scan is done: its answer is the client's, whatever
+                                // the tenancy makes of the charge)
+                                let _ = admit.seek(&grant.tenant, read).await;
+                                Ok(found.map_or((-1, -1), |(off, at)| (at, off)))
+                            }
+                            Err(_) => Err(KAFKA_STORAGE_ERROR),
+                        },
                     },
                 }
             };
@@ -1353,12 +1396,13 @@ fn find_coordinator(v: i16, r: &mut Rd<'_>, w: &mut Wr, adv: &Advertised) -> Res
     Ok(())
 }
 
-async fn offset_commit<T>(
+async fn offset_commit<A: Admission>(
     v: i16,
     r: &mut Rd<'_>,
     w: &mut Wr,
     state: &Tenant,
-    grant: &Grant<T>,
+    admit: &A,
+    grant: &Granted<A>,
 ) -> Result<()> {
     let group = r.string()?;
     let generation = r.i32()?;
@@ -1369,14 +1413,7 @@ async fn offset_commit<T>(
     if (2..=4).contains(&v) {
         let _retention_time_ms = r.i64()?;
     }
-    // (the group is held across the commit's append: no new generation overtakes the check)
-    let mut membership = state.group(&group).await?;
-    let refused = match grant.write {
-        true => membership.commit_code(&member, generation, crate::clock::now()),
-        false => GROUP_AUTHORIZATION_FAILED,
-    };
-    let mut topics = Vec::new();
-    let mut entries = Vec::new();
+    let mut asked = Vec::new();
     for _ in 0..r.array(3)? {
         let topic = r.string()?;
         let mut parts = Vec::new();
@@ -1385,33 +1422,63 @@ async fn offset_commit<T>(
             let offset = r.i64()?;
             let leader_epoch = if v >= 6 { Some(r.i32()?) } else { None };
             let metadata = r.nstring()?;
+            let position = Position {
+                offset,
+                leader_epoch,
+                metadata,
+                version: Some(2),
+            };
+            parts.push(OffsetCommitEntry {
+                group: group.clone(),
+                topic: topic.clone(),
+                partition: p,
+                position,
+            });
+        }
+        asked.push((topic, parts));
+    }
+    ensure!(r.buf.is_empty(), "trailing OffsetCommit bytes");
+    // (the entries are appends to the prefix's offsets stream, their metadata the client's to
+    // size: admitted as any append is, before the group is taken, so that a wait for the
+    // tenant's rate holds up none of its members)
+    let bytes = (asked.iter().flat_map(|a| &a.1))
+        .map(|e| serde_json::to_vec(e).map_or(0, |b| b.len() as u64))
+        .sum();
+    let admitted = match grant.write && asked.iter().any(|a| !a.1.is_empty()) {
+        true => (admit
+            .admit(&grant.tenant, &state.offsets_stream(), bytes)
+            .await)
+            .map_err(|r| refused_code(&r)),
+        false => Ok(()),
+    };
+    // (the group is held across the commit's append: no new generation overtakes the check)
+    let mut membership = state.group(&group).await?;
+    let refused = match grant.write {
+        true => membership.commit_code(&member, generation, crate::clock::now()),
+        false => GROUP_AUTHORIZATION_FAILED,
+    };
+    let mut topics = Vec::new();
+    let mut entries = Vec::new();
+    for (topic, parts) in asked {
+        let mut codes = Vec::new();
+        for e in parts {
+            let p = e.partition;
             let code = match refused {
                 0 if !state.partition_exists(&topic, p) => UNKNOWN_TOPIC_OR_PARTITION,
                 0 => {
-                    let position = Position {
-                        offset,
-                        leader_epoch,
-                        metadata,
-                        version: Some(2),
-                    };
-                    entries.push(OffsetCommitEntry {
-                        group: group.clone(),
-                        topic: topic.clone(),
-                        partition: p,
-                        position,
-                    });
+                    entries.push(e);
                     0
                 }
                 c => c,
             };
-            parts.push((p, code));
+            codes.push((p, code));
         }
-        topics.push((topic, parts));
+        topics.push((topic, codes));
     }
-    ensure!(r.buf.is_empty(), "trailing OffsetCommit bytes");
-    let stored = match entries.is_empty() {
-        true => 0,
-        false => match state.commit(&entries).await {
+    let stored = match (entries.is_empty(), admitted) {
+        (true, _) => 0,
+        (false, Err(code)) => code,
+        (false, Ok(())) => match state.commit(&entries).await {
             Ok(()) => 0,
             Err(e) => {
                 let prefix = &state.prefix;

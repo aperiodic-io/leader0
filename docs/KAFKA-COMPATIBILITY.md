@@ -39,8 +39,14 @@ Use TLS anywhere but loopback: the password crosses the network as it is.
 
 Who may sign in is the edition's (`leader0_kafka::admit::Admission`). Core's (`Operator`) is the
 config's one token for its one prefix, reading and writing, with no quota, rate or ledger. An
-edition with tenants gives the listener its own: a token to a tenant's prefix and grant, an
-append admitted or refused by the tenant's quota and rate, and every signed-in connection's
+edition with tenants gives the listener its own: a token to a tenant's prefix and grant, every
+write admitted or refused by the tenant's quota and rate (a Produce's records, a topic's catalog
+record, a group's committed offsets and a producer id, each an append to its stream; refused, a
+quota is `POLICY_VIOLATION` and the rate `REQUEST_TIMED_OUT`; a topic that exists is answered so
+and charged nothing), a `ListOffsets` by timestamp held to the rate by what its scan reads
+(`Admission::seek`: before the scan the tenant's debt is waited for, after it the bytes read are
+charged, so a scan of a large partition makes the tenant's next requests wait), each admission
+waited for before the partition or the group is taken, and every signed-in connection's
 token checked again before each of its requests, so that a revoked key's connection is closed
 at its next request.
 
