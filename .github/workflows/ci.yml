@@ -16,6 +16,30 @@ env:
   RUSTFLAGS: -D warnings
   FORMAL: "test(/(^|::)(props|model)(_[a-z_]+)?::/)"
 jobs:
+  # Documentation-only pull requests and pushes (README, Markdown, docs/, LICENSE or NOTICE)
+  # keep the DCO check and skip the test, model, proof, fuzz and client jobs.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.changed.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { fetch-depth: 0 }
+      - id: changed
+        env:
+          EVENT: "${{ github.event_name }}"
+          BASE: "${{ github.event.pull_request.base.sha || github.event.before }}"
+          HEAD: "${{ github.event.pull_request.head.sha || github.sha }}"
+        run: |
+          docs_only=false
+          if [ "$EVENT" = pull_request ] || [ "$EVENT" = push ]; then
+            if [ -n "$BASE" ] && [ "$BASE" != "0000000000000000000000000000000000000000" ] \
+              && scripts/docs-only.sh "$BASE" "$HEAD"; then
+              docs_only=true
+            fi
+          fi
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+
   # Every commit of a pull request carries a Developer Certificate of Origin sign-off
   # (CONTRIBUTING.md): `git commit -s`.
   dco:
@@ -34,6 +58,8 @@ jobs:
           exit $bad
 
   lint:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -43,6 +69,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   deny:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -54,6 +82,8 @@ jobs:
   # formal-coverage gate (scripts/formal-gate.py: every changed line a formal check runs), then
   # the rest over the same counts, for the line-coverage gate.
   test:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -78,6 +108,8 @@ jobs:
 
   # The protocol models (crates/models), their configs at the pull request's bounds
   models:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -91,6 +123,8 @@ jobs:
 
   # The WAL's and the segment log's real threads under shuttle's scheduler
   shuttle:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -101,6 +135,8 @@ jobs:
         run: cargo test --locked -p leader0-storage -p leader0-node --lib model_shuttle
 
   kani:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -117,6 +153,8 @@ jobs:
       - run: env -u RUSTFLAGS cargo kani -p ${{ matrix.crate }}
 
   fuzz:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env: { FUZZ_SECONDS: 20 }
@@ -138,6 +176,8 @@ jobs:
   # clients/c/ci.sh (ASan and UBSan, valgrind, the build on libc alone, the coverage floors, the
   # C++ types, an install read by pkg-config, the fuzz targets 30 s each).
   c-client:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -155,6 +195,8 @@ jobs:
   # on loopback: clients/typescript/ci.sh (types, the build, every suite with the coverage
   # floors, the fuzz test, every suite again under Bun, the package and its exports).
   ts-native-client:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -175,6 +217,8 @@ jobs:
   # 3.10 (the oldest it takes; zstd by zstandard) and 3.14 (the standard library's zstd), fetched
   # by uv.
   python-client:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -196,6 +240,8 @@ jobs:
   # a cgroup, root, a previous release's build or hours (`@memory`, `@lostwrites`, `@disk`,
   # `@upgrade`, `@nightly`, `@stress`): those are the dispatched `nightly` workflow's to add.
   acceptance:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env: { LEADER0_ACCEPTANCE_PORT_BASE: "16100" }

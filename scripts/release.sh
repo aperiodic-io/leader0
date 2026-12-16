@@ -11,7 +11,7 @@
 #   scripts/release.sh sums <dir>                  SHA256SUMS of the tarballs in <dir>
 #   scripts/release.sh next <version> <patch|minor|major|none>   the version after <version>
 #   scripts/release.sh set-version <version> [date]  every version source, the CHANGELOG and the
-#                                                  install lines set to <version> (cut-release.yml)
+#                                                  README version references set to <version> (cut-release.yml)
 #   scripts/release.sh crates-to-publish <version> <crate>...   those crates.io has no <version> of
 #   scripts/release.sh test                        its own check
 set -euo pipefail
@@ -76,7 +76,7 @@ binaries() {
 - \`leader0-node\`: Core, the clustered node and its admin CLI
 - \`leader0-node-community\`: Community, one node and its admin CLI
 
-Linux only, linked against glibc. Getting started: https://github.com/aperiodic-io/leader0#try-it-about-ten-minutes
+Linux only, linked against glibc. Getting started: https://github.com/aperiodic-io/leader0#quickstart-a-three-node-docker-cluster
 EOF
   tar -C "$dir" --owner=0 --group=0 --numeric-owner --sort=name -czf "$out/$name.tar.gz" "$name"
   rm -rf "$dir"
@@ -170,9 +170,10 @@ next() {
 }
 
 # Every version source (`manifests`), the lockfiles' workspace crates, the CHANGELOG (its
-# Unreleased section becomes <version>'s, under a new empty Unreleased) and the README's and Go
-# README's install lines, from the workspace's version to <version>; the release's notes,
-# docs/releases/<version>.md, begun where there are none. Text edits only: no cargo, no npm.
+# Unreleased section becomes <version>'s, under a new empty Unreleased), the README's version
+# references and the Go README's install line, from the workspace's version to <version>; the
+# release's notes, docs/releases/<version>.md, begun where there are none. Text edits only: no
+# cargo, no npm.
 set_version() {
   local new=$1 date=${2:-$(date -u +%F)}
   [[ $new =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "not a version: $new"
@@ -220,12 +221,9 @@ for c in ("clients/c/CMakeLists.txt", "clients/cpp/CMakeLists.txt"):
 edit("clients/c/include/leader0.h", once(r'#define LEADER0_VERSION "' + q + '"', '#define LEADER0_VERSION "' + new + '"'))
 edit("clients/rust/src/testkit.rs", once(r'(ghcr\.io/aperiodic-io/leader0:)' + q + '"', r'\g<1>' + new + '"'))
 edit("clients/go/README.md", lambda t: t.replace("clients/go@v" + old, "clients/go@v" + new))
-# the README's install section only
+# every version reference in the README: the install table and the quickstart's image tags
 def readme(t):
-    m = re.search(r'^## Install\n.*?(?=^## )', t, re.M | re.S)
-    if not m:
-        return t
-    return t[:m.start()] + m.group(0).replace(old, new) + t[m.end():]
+    return t.replace(old, new)
 edit("README.md", readme)
 def changelog(t):
     heading = f"## [{new}] - {date}"
@@ -299,6 +297,8 @@ self_test() {
   [ -f "$t/docs/releases/$new.md" ] || die "self-test: no docs/releases/$new.md"
   grep -q "clients/go@v$new" "$t/clients/go/README.md" || die "self-test: the Go README still installs another version"
   ! grep -q "$old" "$t/README.md" || die "self-test: README.md still names $old"
+  grep -q "ghcr.io/aperiodic-io/leader0:$new" "$t/README.md" \
+    || die "self-test: README.md does not use the node image at $new"
   for l in fuzz/Cargo.lock jepsen/sidecar/Cargo.lock; do
     ! grep -A1 -E '^name = "leader0-(client|wire|node|storage)"$' "$t/$l" | grep -q "^version = \"$old\"" \
       || die "self-test: $l still has a workspace crate at $old"
