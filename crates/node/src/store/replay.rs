@@ -56,7 +56,7 @@ impl Store {
             // (before any log comes to RAM: each takes its row, `Inner::put`)
             let rows = s.db.marks().map_err(anyhow::Error::msg)?;
             inner.rows = (rows.into_iter())
-                .map(|(l, r)| (l, r.into_boxed_slice()))
+                .map(|(l, since, r)| (l, (since, r.into_boxed_slice())))
                 .collect();
             let (first, end) = (r.first_lsn(), r.next_lsn());
             let cp = cp.unwrap_or_default();

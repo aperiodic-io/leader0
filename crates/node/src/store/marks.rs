@@ -20,7 +20,10 @@ use super::*;
 pub(crate) const MARK_RUNS: usize = 64;
 
 /// A writer log's row of the database's `acked` table: its runs, as RAM holds them.
-pub(crate) type Row = (LogId, Box<[(u64, u64)]>);
+pub(crate) type Row = (LogId, RowOf);
+
+/// A row's `since` (its stream's, when written) and runs.
+pub(crate) type RowOf = (Lsn, Box<[(u64, u64)]>);
 
 /// `lo..hi` added to `runs` (sorted, apart: neither overlapping nor touching).
 pub(crate) fn add_run(runs: &mut Vec<(u64, u64)>, lo: u64, hi: u64) {
@@ -101,7 +104,9 @@ impl Store {
             (due.into_iter())
                 .filter_map(|l| {
                     let runs = g.log(&l)?.1.acked.clone();
-                    (g.rows.get(&l) != Some(&runs)).then_some((l, runs))
+                    let since = g.streams.get(&l.stream).map_or(0, |s| s.since);
+                    let row = (since, runs);
+                    (g.rows.get(&l) != Some(&row)).then_some((l, row))
                 })
                 .collect()
         };
@@ -109,7 +114,7 @@ impl Store {
             return Ok(());
         }
         let enc: Vec<_> = (rows.iter())
-            .map(|(l, r)| (encode_log_key(l), crate::summary::encode_marks(r)))
+            .map(|(l, (at, r))| (encode_log_key(l), crate::summary::encode_marks(*at, r)))
             .collect();
         if let Err(e) = self.db.put_marks(&enc) {
             *failed = true;
@@ -126,8 +131,7 @@ impl Store {
         if unmark.is_empty() || *failed {
             return Ok(());
         }
-        let same =
-            |g: &Inner, l: &LogId, r: &[(u64, u64)]| g.rows.get(l).is_some_and(|x| **x == *r);
+        let same = |g: &Inner, l: &LogId, r: &RowOf| g.rows.get(l) == Some(r);
         let gone: Vec<_> = {
             let g = self.inner.lock();
             unmark.into_iter().filter(|(l, r)| same(&g, l, r)).collect()

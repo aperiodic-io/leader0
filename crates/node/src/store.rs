@@ -296,7 +296,8 @@ struct Inner {
     /// The rows of the database's `acked` table, as on disk (`Store::persist_marks`): a log's
     /// runs written before an ack below a majority, which a log coming to RAM takes too
     /// (`Inner::put`), until a checkpoint writes its stream's summary holding them.
-    rows: HashMap<LogId, Box<[(u64, u64)]>>,
+    /// Each with the `since` of its stream when written: a release after voids it.
+    rows: HashMap<LogId, marks::RowOf>,
     /// Owned streams' checkpoints (F1-4, `owned::Copy::ckpt`; `Store::keep`, `Store::pin`):
     /// retention, its own (`trim_stream`) and the node's cut (`cut`), keeps each one's log from
     /// the batch that holds it (model rule `keep_checkpoint`). Under this lock, which those

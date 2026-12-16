@@ -236,3 +236,33 @@ fn a_mark_written_before_the_ack_outlives_a_crash_before_the_checkpoint() {
     s.db.set_failpoint(None);
     assert!(s.persist_marks(&b0.id.log).is_err(), "fenced");
 }
+
+/// Why: a mark is of a sequence of the log as this node held it. A stream given up
+/// (`release`) forgets every batch of it, and one that comes back takes its batches again whole,
+/// other bytes maybe (a writer reused the identity meanwhile): a mark kept through the release,
+/// in RAM or in the `acked` table's row, would show those acknowledged, and a peer give its
+/// acknowledged bytes up for them. None is kept: in RAM, through a checkpoint, nor through a
+/// crash after the checkpoint (the row says the release it was written after: `since`).
+#[test]
+fn a_stream_given_up_keeps_no_mark_for_the_bytes_it_takes_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut log, s) = open(&dir, false);
+    let x = batch("s", 1, 0);
+    assert!(matches!(s.reserve(&x), Reserve::New));
+    log_it(&mut log, &s, &x);
+    assert!(s.mark_acked(&x.id, x.ident()));
+    s.persist_marks(&x.id.log).unwrap();
+    let held = s.held("s").unwrap();
+    assert!(s.release("s", held));
+    // other bytes under its identity, taken again
+    let y = Batch::parse(Batch::encode(&x.id.log, 0, &[(0, &b"other"[..])]).unwrap()).unwrap();
+    assert!(matches!(s.reserve(&y), Reserve::New));
+    log_it(&mut log, &s, &y);
+    assert!(!s.marked_acked(&y.id, y.ident()), "in RAM");
+    s.checkpoint().unwrap();
+    drop(s); // (a crash after the checkpoint)
+    drop(log);
+    let (_log, s) = open(&dir, false);
+    assert!(s.get(&y.id).is_some_and(|b| b.ident() == y.ident()));
+    assert!(!s.marked_acked(&y.id, y.ident()), "after a restart");
+}

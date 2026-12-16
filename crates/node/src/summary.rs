@@ -50,7 +50,7 @@ const COMPACT: TableDefinition<&str, &[u8]> = TableDefinition::new("compact");
 /// holding them (`Db::drop_marks`). 13 on, as `LogSum::acked`.
 const ACKED: TableDefinition<&[u8], &[u8]> = TableDefinition::new("acked");
 /// A row of `ACKED` read: the writer log, its runs.
-pub type MarkRow = (crate::proto::LogId, Vec<(u64, u64)>);
+pub type MarkRow = (crate::proto::LogId, Lsn, Vec<(u64, u64)>);
 /// The format of a row of `ACKED` (`encode_marks`).
 const MARKS_VERSION: u8 = 1;
 
@@ -511,19 +511,22 @@ fn flag(r: &mut R<'_>) -> Option<bool> {
     }
 }
 
-/// A writer log's runs marked acknowledged, as `ACKED` holds them: the version, the runs
-/// (as a summary's), a CRC-32C.
-pub fn encode_marks(runs: &[(u64, u64)]) -> Vec<u8> {
+/// A writer log's runs marked acknowledged, as `ACKED` holds them: the version, the LSN its
+/// stream was given up below when they were written (`StreamSum::since`: a later one voids
+/// them, as a retired log's record), the runs (as a summary's), a CRC-32C.
+pub fn encode_marks(since: Lsn, runs: &[(u64, u64)]) -> Vec<u8> {
     let mut w = W(vec![MARKS_VERSION]);
+    w.u64(since);
     w.ranges(runs);
     w.done()
 }
 
-/// `encode_marks`'s runs; None for damage or another version.
-pub fn decode_marks(b: &[u8]) -> Option<Vec<(u64, u64)>> {
+/// `encode_marks`'s `since` and runs; None for damage or another version.
+pub fn decode_marks(b: &[u8]) -> Option<(Lsn, Vec<(u64, u64)>)> {
     let (_, mut r) = open_in(b, MARKS_VERSION..=MARKS_VERSION)?;
+    let since = r.u64()?;
     let runs = r.ranges()?;
-    r.0.is_empty().then_some(runs)
+    r.0.is_empty().then_some((since, runs))
 }
 
 /// A retired writer log (`RETIRED`): its writer log's frontier, and the LSN its stream was given
@@ -1352,7 +1355,8 @@ impl Db {
             let (k, v) = row.map_err(err)?;
             let refused = || err("a writer log's marks of what was acknowledged do not read");
             let log = crate::proto::decode_log_key(k.value()).map_err(|_| refused())?;
-            out.push((log, decode_marks(v.value()).ok_or_else(refused)?));
+            let (since, runs) = decode_marks(v.value()).ok_or_else(refused)?;
+            out.push((log, since, runs));
         }
         Ok(out)
     }
@@ -1429,18 +1433,19 @@ mod props {
             epoch: 1,
         };
         let key = crate::proto::encode_log_key(&log);
-        db.put_marks(&[(key.clone(), encode_marks(&[(0, 3), (5, 6)]))])
+        db.put_marks(&[(key.clone(), encode_marks(9, &[(0, 3), (5, 6)]))])
             .unwrap();
         assert_eq!(
             db.marks().unwrap(),
-            vec![(log.clone(), vec![(0, 3), (5, 6)])]
+            vec![(log.clone(), 9, vec![(0, 3), (5, 6)])]
         );
         db.drop_marks(std::slice::from_ref(&key)).unwrap();
         assert_eq!(db.marks().unwrap(), vec![]);
         db.put_marks(&[(key.clone(), b"junk".to_vec())]).unwrap();
         assert!(db.marks().unwrap_err().contains("do not read"));
         db.drop_marks(&[key]).unwrap();
-        db.put_marks(&[(b"x".to_vec(), encode_marks(&[]))]).unwrap();
+        db.put_marks(&[(b"x".to_vec(), encode_marks(0, &[]))])
+            .unwrap();
         assert!(db.marks().unwrap_err().contains("do not read"));
     }
 
@@ -1746,11 +1751,11 @@ mod props {
         /// below a majority through a crash: it reads back as written, and a damaged one (a bad
         /// sector, another version) is refused rather than read as other runs.
         #[test]
-        fn a_row_of_marks_round_trips_and_damage_is_refused(s in stream()) {
+        fn a_row_of_marks_round_trips_and_damage_is_refused(s in stream(), since: u64) {
             let runs: Vec<(u64, u64)> = s.logs.iter().flat_map(|l| l.gone.iter().copied()).collect();
             let runs = if runs.windows(2).all(|w| w[0].1 < w[1].0) { runs } else { vec![] };
-            let b = encode_marks(&runs);
-            prop_assert_eq!(decode_marks(&b), Some(runs));
+            let b = encode_marks(since, &runs);
+            prop_assert_eq!(decode_marks(&b), Some((since, runs)));
             for d in damaged(&b) {
                 prop_assert_eq!(decode_marks(&d), None);
             }
