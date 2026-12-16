@@ -6640,6 +6640,64 @@ mod model_acked {
         }
     }
 
+    /// Why (spec/README.md, "Not verified": a peer records a replicate's sender as holding the
+    /// batch, RepairSkip's `from_b`): under write caching a node answers a hand-off's
+    /// `Control::Lacks` from what it wrote, and a power cut takes back what was not fsynced:
+    /// it vouched for a batch it then lacked, and the stream's last copy went with the
+    /// hand-off. It syncs first.
+    #[tokio::test]
+    async fn a_node_syncs_before_it_vouches_for_what_it_holds() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
+        c.segment_size = 1 << 20;
+        c.flush_delay_ms = 60_000;
+        let node = Node::open(c).await.unwrap();
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
+        assert!(node.append_timed(1, b.clone(), vec![]).await.0.is_success());
+        let syncs = node.local.counters().fsyncs;
+        let ask = Control::Lacks {
+            log,
+            batches: vec![(0, Batch::parse(b).unwrap().ident())],
+        };
+        let f = Frame::new(
+            Kind::Control,
+            1,
+            Bytes::from(serde_json::to_vec(&ask).unwrap()),
+        );
+        let f = node.handle(f, Ident::Peer(1, 0)).await.unwrap();
+        let ControlResp::Lacks { seqs } = ControlResp::decode(&f.body).unwrap() else {
+            panic!("not lacks");
+        };
+        assert_eq!(seqs, Vec::<u64>::new(), "it holds it");
+        assert!(node.local.counters().fsyncs > syncs, "it synced first");
+    }
+
+    /// Why (RepairSkip's `send_held`, spec/README.md "Not verified"): a peer records the
+    /// sender of a replicate as holding the batch (`acked_by`), and its inventory leaves the
+    /// log out for it. A write that fails after the fan-out started, without fencing the node,
+    /// left that record standing for a batch the sender does not hold: its repair never
+    /// fetched it. The node fences: it restarts in a new incarnation, which voids the records.
+    #[tokio::test]
+    async fn a_local_write_that_fails_after_the_fan_out_fences_the_node() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
+        c.segment_size = 1 << 20;
+        let node = Node::open(c).await.unwrap();
+        let e = anyhow!("storage: invalid");
+        node.local_failed(false, &e);
+        assert!(
+            !node.local.is_fatal(),
+            "sent to no peer: refused, nothing to void"
+        );
+        node.local_failed(true, &e);
+        assert!(node.local.is_fatal());
+    }
+
     /// Why: a pass's re-sends are bounded in bytes as well as in count (each batch up to a frame):
     /// the pass that passes `RESEND_BYTES` ends with that batch, and the next goes on.
     #[tokio::test]

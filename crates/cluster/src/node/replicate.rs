@@ -131,8 +131,8 @@ impl<T: Tenancy> NodeOf<T> {
         // the peer holds what it sent, in the incarnation its link's hello said (`Node::append`
         // writes before it fans out; RepairSkip's `from_b`): its repair need not be told of it.
         // Not a hand-off's copy: its sender gives the stream up after.
-        // Limitation: an origin's write that fails without fencing its log (an `Invalid` it did
-        // not check first) leaves this record; spec/README.md, Not verified
+        // An origin's write that fails after its fan-out fences it (`local_failed`): it
+        // restarts in another incarnation, which voids this record.
         // (0: a peer before the hello said it, whose repair a record would not help)
         if fenced && from.1 != 0 {
             self.acked_by(from.0, from.1, &batch.id, batch.end_seq());
@@ -290,6 +290,7 @@ impl<T: Tenancy> NodeOf<T> {
                 }) as BoxFuture<'static, _>
             })
             .collect();
+        let fanned_out = !peers.is_empty();
         let mut fan = Fanout::new(self.local.cfg.id, copies, crc);
         fan.joint = self.joint(&batch.id.log.stream, copies);
         let (mut reply, mut tail): (Option<(Ack, bool)>, _) = (None, None);
@@ -300,6 +301,9 @@ impl<T: Tenancy> NodeOf<T> {
                 let said = tokio::select! {
                     r = &mut local_fut, if !local_done => {
                         local_done = true;
+                        if let Err(e) = &r {
+                            self.local_failed(fanned_out, e);
+                        }
                         if matches!(r, Ok(Local::Stored)) {
                             self.local.count(&batch.id.log.stream, |c| {
                                 c.appended_events += batch.kept();
@@ -365,6 +369,21 @@ impl<T: Tenancy> NodeOf<T> {
             });
         }
         out
+    }
+
+    /// This node's write of a batch failed (`e`), `sent` to its peers already: each recorded
+    /// this node as holding it (`acked_by`, RepairSkip's `from_b`), and its inventory would
+    /// leave the log out of this node's repair. The node fences (RepairSkip's `send_held`):
+    /// it takes nothing more till it restarts, in a new incarnation, which voids the records
+    /// (`reset_on_restart`). An fsync's failure fenced it already.
+    pub(super) fn local_failed(&self, sent: bool, e: &anyhow::Error) {
+        if sent && !self.local.is_fatal() {
+            tracing::error!(
+                "a write failed after its batch went to peers, which take this node for one \
+                 holding it: fenced, the node must restart ({e:#})"
+            );
+            self.local.fence().store(true, Ordering::Release);
+        }
     }
 
     /// Room among the bytes of copies that go on after their ack (`tail`) for a batch of `len`.
