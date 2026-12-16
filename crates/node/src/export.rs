@@ -33,6 +33,8 @@
 //!   cap, overflow `Exporter::hold`: `max_open_partitions` a commit, the rest to `_other`
 //!   reserve       `key_value`: a value that starts with `_` gets one more, so none is `_other`
 
+mod segments;
+
 use crate::addon::Addon;
 use crate::node::LocalNode;
 use crate::obj::Bucket;
@@ -1647,6 +1649,38 @@ impl<X: Ext> Exporter<X> {
         rows_of(bytes)
     }
 
+    async fn source_batches<A: Addon>(
+        &self,
+        node: &LocalNode<A>,
+        log: &LogId,
+        at: u64,
+        synced: leader0_storage::Lsn,
+        local: u64,
+        tier: bool,
+    ) -> Result<Option<Vec<(u64, Batch)>>> {
+        let mut got: Vec<(u64, Batch)> = vec![];
+        // (behind local retention: a tier class's from `PCAP`, else skipped; a tier log
+        // that left the disk whole says so by `trimmed` alone, its start then unknown here)
+        if at < local || (tier && node.store.trimmed(log, at)) {
+            let cold = match (tier, node.uploader.as_ref()) {
+                (true, Some(u)) => u.read_cold(node, log, at, &crate::obj::BACKGROUND).await?,
+                _ => None,
+            };
+            let Some(chunk) = cold else { return Ok(None) };
+            for b in chunk.parsed()? {
+                got.push((self.accept_of(&b, None), b));
+            }
+        } else {
+            let read = node.log_batches_shared(log, at, READ_BYTES, synced);
+            for (bytes, lsn) in read.map_err(anyhow::Error::msg)? {
+                let b = Batch::parse(bytes)?;
+                got.push((self.accept_of(&b, node.store.time_at(lsn)), b));
+            }
+        }
+        got.retain(|(_, b)| b.end_seq() > at);
+        Ok(Some(got))
+    }
+
     /// The batches of `log` past where it stands, below `synced`, read into what waits: from
     /// the node's disk, from `PCAP` where a tier class's left it, or (`tier: false`) counted as
     /// skipped. Each event of a log not deleted, and not a copy within the window, is a row.
@@ -1669,38 +1703,17 @@ impl<X: Ext> Exporter<X> {
         while !full {
             let (local, floor) = node.store.begins(log);
             let floor = floor.max(self.floor(node, &log.stream));
-            let mut got: Vec<(u64, Batch)> = vec![];
-            // (behind local retention: a tier class's from `PCAP`, else skipped; a tier log
-            // that left the disk whole says so by `trimmed` alone, its start then unknown here)
-            if at < local || (class.tier && node.store.trimmed(log, at)) {
-                let cold = match (class.tier, node.uploader.as_ref()) {
-                    (true, Some(u)) => u.read_cold(node, log, at, &crate::obj::BACKGROUND).await?,
-                    _ => None,
-                };
-                match cold {
-                    Some(chunk) => {
-                        for b in chunk.parsed()? {
-                            got.push((self.accept_of(&b, None), b));
-                        }
-                    }
-                    // (behind where the log begins here, skipped and counted; at or past it,
-                    // nothing anywhere: none read, and the loop ends below)
-                    None => {
-                        if local > at {
-                            self.stats.skipped.fetch_add(local - at, Relaxed);
-                            (at, mark) = (local, local);
-                            continue;
-                        }
-                    }
+            let Some(got) = self
+                .source_batches(node, log, at, synced, local, class.tier)
+                .await?
+            else {
+                if local <= at {
+                    break;
                 }
-            } else {
-                let read = node.log_batches_shared(log, at, READ_BYTES, synced);
-                for (bytes, lsn) in read.map_err(anyhow::Error::msg)? {
-                    let b = Batch::parse(bytes)?;
-                    got.push((self.accept_of(&b, node.store.time_at(lsn)), b));
-                }
-            }
-            got.retain(|(_, b)| b.end_seq() > at);
+                self.stats.skipped.fetch_add(local - at, Relaxed);
+                (at, mark) = (local, local);
+                continue;
+            };
             if got.is_empty() {
                 break;
             }
@@ -1791,6 +1804,21 @@ impl<X: Ext> Exporter<X> {
         Ok(None)
     }
 
+    fn promote(&self, r: &mut Row, doc: Option<&serde_json::Value>) {
+        r.cols = (self.cfg.columns.iter())
+            .map(|c| {
+                let v = match &c.from {
+                    Source::Named(n) => X::take(n, doc?).filter(|v| !v.is_null()),
+                    from => from.take(&r.key, doc),
+                }?;
+                match c.kind {
+                    Kind::List => Some(Val::List(X::list(&v))),
+                    k => k.of(&v),
+                }
+            })
+            .collect();
+    }
+
     /// `rows` waiting for their files, each with its promoted columns, in its partition: its
     /// key's value, its event time's day and hour (its accept time where it has none); the
     /// model's `cap` and `overflow`: one that would open a partition past `max_open_partitions`
@@ -1804,18 +1832,7 @@ impl<X: Ext> Exporter<X> {
             let doc: Option<serde_json::Value> = parse
                 .then(|| serde_json::from_slice(&r.payload).ok())
                 .flatten();
-            r.cols = (self.cfg.columns.iter())
-                .map(|c| {
-                    let v = match &c.from {
-                        Source::Named(n) => X::take(n, doc.as_ref()?).filter(|v| !v.is_null()),
-                        from => from.take(&r.key, doc.as_ref()),
-                    }?;
-                    match c.kind {
-                        Kind::List => Some(Val::List(X::list(&v))),
-                        k => k.of(&v),
-                    }
-                })
-                .collect();
+            self.promote(&mut r, doc.as_ref());
             if self.named() {
                 X::split(&self.cfg, &mut r, doc.as_ref());
             }
@@ -2399,11 +2416,22 @@ pub fn props(
 /// `rows` as one Parquet file (one row group, zstd at `level`), their promoted columns
 /// `cols`' each.
 pub fn write_rows(rows: &[Row], cols: &[Column], level: i32) -> Result<Vec<u8>> {
+    write_with_metadata(rows, cols, level, None)
+}
+
+fn write_with_metadata(
+    rows: &[Row],
+    cols: &[Column],
+    level: i32,
+    metadata: Option<Vec<parquet::file::metadata::KeyValue>>,
+) -> Result<Vec<u8>> {
     use parquet::data_type::{ByteArray, ByteArrayType, DoubleType, Int64Type};
     use parquet::file::writer::{SerializedColumnWriter, SerializedFileWriter};
     let schema = Arc::new(parquet::schema::parser::parse_message_type(&schema(cols))?);
     let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
-    let props = props(&names, rows.len(), level, &["seq", "span_id"])?.build();
+    let props = props(&names, rows.len(), level, &["seq", "span_id"])?
+        .set_key_value_metadata(metadata)
+        .build();
     let mut w = SerializedFileWriter::new(vec![], schema, Arc::new(props))?;
     let mut g = w.next_row_group()?;
     let bytes = |f: fn(&Row) -> &[u8]| -> Vec<ByteArray> {
