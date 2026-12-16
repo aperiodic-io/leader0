@@ -10,7 +10,8 @@
 //!   writer's batch; it is acknowledged once a majority does.
 //! - `Record(c, n)` (`owned::Copy::promise`, in `Node::owned_control`): node `n` raises its
 //!   fence to claim `c`'s epoch, or refuses it as fenced.
-//! - `Look(c, n)` (`Node::owned_control`, after the promise): node `n` answers the claim. With
+//! - `Look(c, n)` (`Node::owned_control`, after the promise; what it holds now, and its copy
+//!   as the promise left it, which holds an owner's log no later than here): node `n` answers the claim. With
 //!   `refuse_written`, it refuses (`Refused::Written`) a claim while it holds a writer's batch
 //!   and no owner's log; its fence stays raised.
 //! - `Own(c)`: a majority promised; `Adopt(c, n)` (`Owner::append`): node `n` takes the
@@ -31,6 +32,8 @@
 //!   promise it refused raised its fence, and the next claim's promise is taken,
 //!   `MC_owned_writer_by_fence`).
 //!
+//! The writer's batch is acknowledged on a majority: a writer that asks fewer copies (a
+//! class of one) is acknowledged on fewer, which a claim's majority may miss: not kept.
 //! Not modelled: more than one batch or writer (any one acknowledged before the claim refuses
 //! it alike), retention and deletes (a node keeps a writer's log in its ends as retention
 //! takes its batches, `Store::ends`; a delete drops them, and the stream is new).

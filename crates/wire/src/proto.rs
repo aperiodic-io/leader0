@@ -1761,8 +1761,10 @@ pub enum Refused {
     Malformed,
     /// A claim (`Control::Promise`) of a stream the node holds a writer's log of and no
     /// owner's: a writer's stream, not an owner's to take (crates/models/src/owned_writer.rs).
-    /// A node of a release before it promises such a claim; a peer of one reads this answer
-    /// as none, so a claim it runs is refused, never taken unseen.
+    /// A writer's batch acknowledged on a majority is seen by every claim; one on fewer is
+    /// not. A node of a release before it promises such a claim, so while a cluster rolls a
+    /// claim is refused only by the upgraded nodes; a peer of a release before reads this
+    /// answer as none, and a claim it runs fails, its outcome not known.
     Written,
 }
 

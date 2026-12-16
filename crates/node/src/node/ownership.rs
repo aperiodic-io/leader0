@@ -31,7 +31,11 @@ impl<A: Addon> LocalNode<A> {
                 // a writer's stream is no owner's to claim: refused while this node holds a
                 // writer's log and no owner's, looked at after the promise is recorded, so a
                 // writer's batch acknowledged before it is seen (crates/models/src/
-                // owned_writer.rs, rules `refuse_written`, `look_after`, `by_log`)
+                // owned_writer.rs, rules `refuse_written`, `look_after`, `by_log`; a batch a
+                // writer had acknowledged on fewer than a majority is not seen by every claim)
+                // ponytail: by this node's copy alone: a node behind an owned stream that
+                // took a racing writer's batch refuses its claims until an owner brings it up;
+                // an `OWNER` log in its ends as owned too, if that ever holds a claim up
                 let written = || -> Result<bool> {
                     let (ends, _) = self.store.ends(&stream)?;
                     Ok(ends.keys().any(|l| l.writer != OWNER))
