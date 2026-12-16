@@ -3263,3 +3263,22 @@ pub fn cases() -> Vec<Case> {
         },
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Why (the diff's mutants: `expired_unknown` dropped from `Contest::BUILT`, the `Expire`
+    /// fault's refusal inverted, both caught by no test): the model's mutants are caught only
+    /// where its configs run (as `owned::tests`). The two expired configs, a fraction of a second
+    /// in release, hold and fail as each says.
+    #[test]
+    fn the_expired_configs_hold_and_fail_as_each_says() {
+        let expired = |c: &&Case| c.name.starts_with("mesh/MC_contested_expired");
+        let cases: Vec<Case> = cases().into_iter().filter(|c| expired(&c)).collect();
+        assert_eq!(cases.len(), 2);
+        for c in &cases {
+            assert_eq!((c.run)().violated, c.expect, "{}", c.name);
+        }
+    }
+}
