@@ -1300,10 +1300,9 @@ mod props {
             assert!(unresolved(), "{}", buf.text());
             let asked = asked.lock().clone();
             assert!(
-                // (a peer that does not answer `Held`, a release before it: asked for its
-                // bytes as before, and its copy counted, not shown acknowledged)
-                matches!(&asked[..], [Control::Held { id: x }, Control::Fetch { ids }]
-                    if x == &id && ids == std::slice::from_ref(&id)),
+                // (a peer that answers `Held` with nothing holds nothing here; one that refuses
+                // it is asked for its bytes: `props_evidence`)
+                matches!(&asked[..], [Control::Held { id: x }] if x == &id),
                 "{asked:?}"
             );
             let short = node
