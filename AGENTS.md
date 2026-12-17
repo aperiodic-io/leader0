@@ -96,6 +96,7 @@ in the pull request.
 | Fuzz targets (nightly toolchain, cargo-fuzz) | `cd fuzz && cargo +nightly fuzz run <target> -- -max_total_time=60` (`cargo fuzz list`) |
 | Formal-coverage gate | `cargo llvm-cov nextest --workspace --exclude leader0-models -E 'test(/(^\|::)(props\|model)(_[a-z_]+)?::/)' --lcov --output-path formal.lcov && scripts/formal-gate.py formal.lcov origin/main` |
 | Coverage gate | `cargo llvm-cov nextest --workspace --lcov --output-path lcov.info && scripts/coverage-gate.sh lcov.info` |
+| Wall-clock perf gate | `python3 bench/perf-gate/test_gate.py`, then `python3 bench/perf-gate/gate.py --base <dir> --head <dir>`: each dir holds `leader0-node`, `leader0-bench` (`cargo build --release -p leader0-cluster -p leader0-bench`), `throughput` (`cargo build --release -p leader0-storage --example throughput`) and `go-sdk.test` (`go test -c` in `clients/go`); CI's `perf-gate` job builds both sides (the merge base's kept per base) |
 | Mutants of a diff | `scripts/mutants.sh` (in a worktree of its own; result in `./mutants.out`; the tests' fsync is a no-op, `LEADER0_MUTANTS_SYNC=1` keeps it) |
 | Jepsen suite (Docker, privileged containers) | `jepsen/run.sh build && jepsen/run.sh up 5 && jepsen/run.sh test --workload append --nemesis partition,kill --time-limit 300` (`down` after; jepsen/README.md) |
 
@@ -134,6 +135,7 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
 | `crates/node` | `leader0-node`: the local node (WAL, stream store, summaries, tiering, dedup) and the one-node binary `leader0-node-single` |
 | `crates/cluster` | `leader0-cluster`: replication, repair, placement, moves, the Raft control plane, the archive, the clustered `leader0-node`, and the acceptance suite |
 | `crates/kafka` | `leader0-kafka`: the experimental Kafka listener, a binary beside the nodes (docs/KAFKA-COMPATIBILITY.md) |
+| `crates/bench`, `bench/perf-gate` | `leader0-bench`, the mesh driver of the wall-clock perf gate, and the gate that compares a pull request with its merge base |
 | `crates/models` | `leader0-models`: the protocol models and their checker |
 | `clients/` | the SDKs (Rust, Go) |
 | `fuzz/`, `jepsen/` | fuzz targets; the Jepsen suite |
@@ -147,5 +149,8 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
   `docs`, `build`, `ci`, `chore`; summary in the imperative, lower case, no final period.
 - **Docs follow the code in the same pull request**: a change that makes a doc's description of
   the code wrong fixes the description.
+- A deliberate performance regression needs a line in the pull request saying why, plus the
+  `perf-gate` job's numbers (it compares the pull request with its merge base on one runner, and
+  runs when `crates/`, `clients/go`, `clients/rust` or `Cargo.*` change).
 - Every CI job is green. The diff's mutants (`scripts/mutants.sh`) are run by the author and the
   result is in the pull request, each missed mutant given a test or a reason.

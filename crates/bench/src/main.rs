@@ -1,0 +1,458 @@
+//! The perf gate's mesh driver (`bench/perf-gate/gate.py`): P producers against a running
+//! cluster, closed loop, and optionally feeds of every stream and readers replaying a backlog.
+//! Prints one JSON line (`--json`, appended) with what the gate reads: the acked rate, each
+//! producer's longest wait for an ack, and the feeds' delivery rate and end-to-end p99.
+//!
+//!   leader0-bench mesh --cluster <dir>/cluster.json --copies 2 --producers 6 --duration 6
+//!
+//! A producer stamps the first 8 payload bytes with wall-clock microseconds, so each delivered
+//! event yields a produce-to-feed latency.
+#![forbid(unsafe_code)]
+
+use anyhow::{Context, Result, bail};
+use bytes::Bytes;
+use clap::{Parser, ValueEnum};
+use leader0_cluster::client::{Fed, Many, MeshClient, Writer};
+use leader0_cluster::clock;
+use leader0_cluster::transport::Addr;
+use serde::Serialize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Target {
+    Mesh,
+}
+
+#[derive(Parser, Debug, Clone)]
+struct Args {
+    #[arg(value_enum)]
+    target: Target,
+    #[arg(long, default_value = "run/mesh/cluster.json")]
+    cluster: std::path::PathBuf,
+    #[arg(long, default_value_t = 2)]
+    copies: u8,
+    #[arg(long, default_value_t = 8)]
+    producers: usize,
+    /// Events a batch (a flush, with `--pipelined`).
+    #[arg(long, default_value_t = 100)]
+    batch: usize,
+    #[arg(long, default_value_t = 256)]
+    size: usize,
+    #[arg(long, default_value_t = 15)]
+    duration: u64,
+    #[arg(long, default_value_t = 2)]
+    warmup: u64,
+    #[arg(long)]
+    json: Option<std::path::PathBuf>,
+    /// Batches a second a producer (0: as fast as acks allow).
+    #[arg(long, default_value_t = 0)]
+    rate: u64,
+    /// Producers are the SDK's (`leader0_client::Producer`), each keeping its window of batches
+    /// in flight, not one append at a time.
+    #[arg(long)]
+    pipelined: bool,
+    /// `--pipelined`: bursts of this many flushes (no linger), each burst then synced.
+    #[arg(long, default_value_t = 0)]
+    burst: usize,
+    /// Feeds of every stream (`Kind::SubscribeMany`, the SDKs' `Follow`), each counting what it
+    /// is delivered.
+    #[arg(long, default_value_t = 0)]
+    subscribers: usize,
+    /// Accepted for the gate's command line: every feed here is a `Follow`.
+    #[arg(long)]
+    follow: bool,
+    /// Producer p writes stream `bench{p % topics}` (`bench` when 1); a feed takes them all.
+    #[arg(long, default_value_t = 1)]
+    topics: usize,
+    /// Late readers (the SDK's `Consumer`), each polling every stream from its start once the
+    /// warmup is over: a backlog's replay beside the live feeds.
+    #[arg(long, default_value_t = 0)]
+    catchup: usize,
+    /// Feeds of every stream that take a batch every 20 ms: slow readers.
+    #[arg(long, default_value_t = 0)]
+    slow_subscribers: usize,
+}
+
+fn topic(args: &Args, p: usize) -> String {
+    match args.topics {
+        0 | 1 => "bench".into(),
+        n => format!("bench{}", p % n),
+    }
+}
+
+#[derive(Serialize)]
+struct Report {
+    msgs_per_sec: f64,
+    errors: u64,
+    /// Per producer: its longest wait for an ack in the measured window (ms).
+    producer_max_stall_ms: Vec<u64>,
+    /// Events a feed was delivered a second, in the window (the median feed).
+    sub_msgs_per_sec_each: f64,
+    e2e_us_p99: u64,
+}
+
+struct Shared {
+    measure_from: Instant,
+    measure_from_wall_us: u64,
+    stop: AtomicBool,
+    errors: AtomicU64,
+    delivered: AtomicU64,
+    /// Each feed's (events in the window, their latencies in microseconds).
+    feeds: std::sync::Mutex<Vec<(u64, Vec<u64>)>>,
+}
+
+fn wall_us() -> u64 {
+    clock::system_now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as u64
+}
+
+fn stamped(template: &Bytes, ts: u64) -> Bytes {
+    let mut b = bytes::BytesMut::from(&template[..]);
+    let n = b.len().min(8);
+    b[..n].copy_from_slice(&ts.to_le_bytes()[..n]);
+    b.freeze()
+}
+
+/// A producer's result: (batches, events) in the measured window, its longest ack wait (ms).
+type Done = (u64, u64, u64);
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+    let Target::Mesh = args.target;
+    let payloads: Arc<Vec<Bytes>> = Arc::new(
+        (0..1024)
+            .map(|_| {
+                Bytes::from(
+                    (0..args.size)
+                        .map(|_| rand::random::<u8>())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect(),
+    );
+    let start = clock::now();
+    let sh = Arc::new(Shared {
+        measure_from: start + Duration::from_secs(args.warmup),
+        measure_from_wall_us: wall_us() + args.warmup * 1_000_000,
+        stop: AtomicBool::new(false),
+        errors: AtomicU64::new(0),
+        delivered: AtomicU64::new(0),
+        feeds: Default::default(),
+    });
+    let cf: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&args.cluster).context("cluster file")?)?;
+    let token = cf["token"].as_str().context("token")?.to_owned();
+    let names: Vec<&str> = cf["nodes"]
+        .as_array()
+        .context("nodes")?
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let addrs: Vec<Addr> = names.iter().map(|v| v.parse()).collect::<Result<_>>()?;
+    let epoch = clock::system_now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_micros() as u64;
+    let feed_stop = Arc::new(AtomicBool::new(false));
+    let all: Vec<String> = (0..args.topics.max(1)).map(|p| topic(&args, p)).collect();
+    let (mut feeds, mut others, mut producers) = (vec![], vec![], vec![]);
+    for s in 0..args.subscribers {
+        let many = MeshClient::new(addrs.clone(), token.clone())?
+            .subscribe_many(s % addrs.len(), &all)
+            .await?;
+        feeds.push(tokio::spawn(feed(many, sh.clone(), feed_stop.clone())));
+    }
+    for s in 0..args.slow_subscribers {
+        let many = MeshClient::new(addrs.clone(), token.clone())?
+            .subscribe_many(s % addrs.len(), &all)
+            .await?;
+        others.push(tokio::spawn(slow_feed(many, feed_stop.clone())));
+    }
+    for _ in 0..args.catchup {
+        let client = leader0_client::Client::connect(&names, &token)?;
+        let (all, sh, stop) = (all.clone(), sh.clone(), feed_stop.clone());
+        let warmup = Duration::from_secs(args.warmup);
+        others.push(tokio::spawn(async move {
+            tokio::time::sleep(warmup).await;
+            catchup(client, all, sh, stop).await
+        }));
+    }
+    if args.subscribers > 0 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    for p in 0..args.producers {
+        let job = if args.pipelined {
+            let mut w = leader0_client::Client::connect(&names, &token)?
+                .producer(&topic(&args, p), &format!("p{p}"));
+            w.set_compression(false);
+            tokio::spawn(pipelined(w, args.clone(), payloads.clone(), sh.clone()))
+        } else {
+            // (a request that gets no answer fails over to another node after a second)
+            let mut mc = Arc::into_inner(MeshClient::new(addrs.clone(), token.clone())?).unwrap();
+            mc.rpc_timeout = Duration::from_secs(1);
+            let w = Writer::new(
+                Arc::new(mc),
+                &topic(&args, p),
+                &format!("p{p}"),
+                epoch,
+                p % addrs.len(),
+                args.copies,
+            );
+            tokio::spawn(closed(w, args.clone(), payloads.clone(), sh.clone()))
+        };
+        producers.push(job);
+    }
+    let total = Duration::from_secs(args.warmup + args.duration);
+    tokio::time::sleep(total.saturating_sub(clock::elapsed(start))).await;
+    sh.stop.store(true, Ordering::Release);
+    let mut done = vec![];
+    for h in producers {
+        done.push(h.await??);
+    }
+    // the feeds get up to 15 s to be delivered what was acked, then stop
+    let want = done.iter().map(|d| d.1).sum::<u64>() * feeds.len() as u64;
+    let deadline = clock::now() + Duration::from_secs(15);
+    while sh.delivered.load(Ordering::Relaxed) < want && clock::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    feed_stop.store(true, Ordering::Release);
+    for h in feeds.into_iter().chain(others) {
+        if let Err(e) = h.await? {
+            eprintln!("a reader ended: {e}");
+        }
+    }
+    let secs = args.duration as f64;
+    let mut each: Vec<u64> = sh.feeds.lock().unwrap().iter().map(|f| f.0).collect();
+    each.sort();
+    let mut lat: Vec<u64> = sh
+        .feeds
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|f| f.1.clone())
+        .collect();
+    lat.sort();
+    let r = Report {
+        msgs_per_sec: done.iter().map(|d| d.1).sum::<u64>() as f64 / secs,
+        errors: sh.errors.load(Ordering::Relaxed),
+        producer_max_stall_ms: done.iter().map(|d| d.2).collect(),
+        sub_msgs_per_sec_each: each.get(each.len() / 2).copied().unwrap_or(0) as f64 / secs,
+        e2e_us_p99: lat
+            .get(lat.len().saturating_sub(1) * 99 / 100)
+            .copied()
+            .unwrap_or(0),
+    };
+    let line = serde_json::to_string(&r)?;
+    println!("{line}");
+    if let Some(p) = &args.json {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)?;
+        writeln!(f, "{line}")?;
+    }
+    Ok(())
+}
+
+/// The longest wait between acks inside the measured window.
+struct Stall {
+    from: Instant,
+    last: Instant,
+    max: Duration,
+}
+
+impl Stall {
+    fn new(sh: &Shared) -> Stall {
+        Stall {
+            from: sh.measure_from,
+            last: sh.measure_from,
+            max: Duration::ZERO,
+        }
+    }
+    fn ack(&mut self, t: Instant) {
+        if t > self.from {
+            self.max = self.max.max(t - self.last.max(self.from));
+        }
+        self.last = t;
+    }
+    fn finish(mut self) -> u64 {
+        self.ack(clock::now());
+        self.max.as_millis() as u64
+    }
+}
+
+/// Open-loop pacing: batch n is due at start + n/rate.
+struct Pace {
+    every: Option<Duration>,
+    next: tokio::time::Instant,
+}
+
+impl Pace {
+    fn new(rate: u64) -> Pace {
+        Pace {
+            every: (rate > 0).then(|| Duration::from_secs_f64(1.0 / rate as f64)),
+            next: clock::tokio_now() + Duration::from_micros(rand::random::<u64>() % 10_000),
+        }
+    }
+    async fn wait(&mut self) {
+        if let Some(e) = self.every {
+            tokio::time::sleep_until(self.next).await;
+            self.next = (self.next + e).max(clock::tokio_now() - e);
+        }
+    }
+}
+
+fn error(sh: &Shared, what: &str, e: impl std::fmt::Display) {
+    if sh.errors.fetch_add(1, Ordering::Relaxed) < 5 {
+        eprintln!("{what}: {e}");
+    }
+}
+
+/// One append at a time per producer, each waiting for its ack.
+async fn closed(
+    mut w: Writer,
+    args: Args,
+    payloads: Arc<Vec<Bytes>>,
+    sh: Arc<Shared>,
+) -> Result<Done> {
+    let (mut batches, mut msgs, mut k) = (0, 0, w.preferred);
+    let mut stall = Stall::new(&sh);
+    let mut pace = Pace::new(args.rate);
+    while !sh.stop.load(Ordering::Acquire) {
+        pace.wait().await;
+        let now = wall_us();
+        let owned: Vec<Bytes> = (0..args.batch)
+            .map(|i| stamped(&payloads[(k + i) % payloads.len()], now))
+            .collect();
+        let evs: Vec<(u64, &[u8])> = owned.iter().map(|p| (now, &p[..])).collect();
+        k += args.batch;
+        let t0 = clock::now();
+        let bytes = w.encode(&evs)?;
+        match w.append_encoded(&bytes, evs.len()).await {
+            Ok(_) => {
+                let t1 = clock::now();
+                stall.ack(t1);
+                if t0 >= sh.measure_from {
+                    batches += 1;
+                    msgs += args.batch as u64;
+                }
+            }
+            Err(e) => error(&sh, "mesh append error", e),
+        }
+    }
+    Ok((batches, msgs, stall.finish()))
+}
+
+/// The SDK's producer: a flush per batch, each ack taken as it frees its place in the window.
+async fn pipelined(
+    mut w: leader0_client::Producer,
+    args: Args,
+    payloads: Arc<Vec<Bytes>>,
+    sh: Arc<Shared>,
+) -> Result<Done> {
+    let (mut batches, mut msgs, mut k, mut flushes) = (0, 0, 0, 0);
+    let mut stall = Stall::new(&sh);
+    let mut pace = Pace::new(args.rate);
+    let mut sent = std::collections::VecDeque::new();
+    while !sh.stop.load(Ordering::Acquire) {
+        pace.wait().await;
+        let now = wall_us();
+        for i in 0..args.batch {
+            w.send(now, b"", &stamped(&payloads[(k + i) % payloads.len()], now));
+        }
+        k += args.batch;
+        sent.push_back(clock::now());
+        let before = w.in_flight();
+        // (a flush that failed sent none of its events: they go with the next batch)
+        let went = match w.flush().await {
+            Ok(()) => 1,
+            Err(e) => {
+                error(&sh, "mesh append error", e);
+                sent.pop_back();
+                0
+            }
+        };
+        flushes += 1;
+        if args.burst > 0
+            && flushes % args.burst == 0
+            && let Err(e) = w.sync().await
+        {
+            error(&sh, "mesh sync error", e);
+        }
+        let t = clock::now();
+        for _ in w.in_flight()..before + went {
+            let Some(t0) = sent.pop_front() else { break };
+            stall.ack(t);
+            if t0 >= sh.measure_from {
+                batches += 1;
+                msgs += args.batch as u64;
+            }
+        }
+    }
+    let _ = w.sync().await;
+    Ok((batches, msgs, stall.finish()))
+}
+
+async fn feed(mut many: Many, sh: Arc<Shared>, stop: Arc<AtomicBool>) -> Result<()> {
+    let (mut window, mut lat) = (0u64, Vec::new());
+    while !stop.load(Ordering::Acquire) {
+        match tokio::time::timeout(Duration::from_millis(200), many.next()).await {
+            Ok(Some(Ok(Fed::Batch(b)))) => {
+                let now = wall_us();
+                for e in b.events() {
+                    let ts = e
+                        .payload
+                        .get(..8)
+                        .map(|t| u64::from_le_bytes(t.try_into().unwrap()));
+                    if let Some(ts) = ts.filter(|&t| t >= sh.measure_from_wall_us) {
+                        window += 1;
+                        lat.push(now.saturating_sub(ts).max(1));
+                    }
+                }
+                sh.delivered.fetch_add(b.count as u64, Ordering::Relaxed);
+            }
+            Ok(Some(Ok(Fed::Changed(_)))) | Err(_) => {}
+            Ok(Some(Err(e))) => bail!("follow: {e}"),
+            Ok(None) => bail!("follow closed"),
+        }
+    }
+    sh.feeds.lock().unwrap().push((window, lat));
+    Ok(())
+}
+
+async fn slow_feed(mut many: Many, stop: Arc<AtomicBool>) -> Result<()> {
+    while !stop.load(Ordering::Acquire) {
+        match tokio::time::timeout(Duration::from_millis(200), many.next()).await {
+            Ok(Some(Err(e))) => bail!("slow follow: {e}"),
+            Ok(None) => bail!("slow follow closed"),
+            _ => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+    Ok(())
+}
+
+/// Each stream read from its start, in turn, a poll of 1 MiB at a time, as fast as answers come.
+async fn catchup(
+    client: leader0_client::Client,
+    streams: Vec<String>,
+    _sh: Arc<Shared>,
+    stop: Arc<AtomicBool>,
+) -> Result<()> {
+    let mut readers: Vec<_> = streams
+        .iter()
+        .map(|s| client.consumer_at(s, Default::default()))
+        .collect();
+    while !stop.load(Ordering::Acquire) {
+        for r in &mut readers {
+            r.poll(1 << 20)
+                .await
+                .map_err(|e| anyhow::anyhow!("catch-up: {e}"))?;
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""The perf gate's verdict on recorded samples: noise passes, a real regression fails.
+
+  python3 bench/perf-gate/test_gate.py
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from gate import run, verdict  # noqa: E402
+import tempfile  # noqa: E402
+
+# A mesh row of identical code that once flaked a gate: head's code byte-identical to three heads that had passed.
+BASE = [596e3, 623e3, 331e3, 499e3, 413e3]
+HEAD = [498e3, 332e3, 411e3, 498e3, 410e3]
+
+assert verdict(BASE, HEAD, 0.15)[0], "identical code must pass"
+# 25% slower under the same noise, pair for pair
+assert not verdict(BASE, [0.75 * x for x in BASE], 0.15)[0], "25% slower, same noise, must fail"
+# 25% slower than that head, against the same base: the noise does not hide it
+assert not verdict(BASE, [0.75 * x for x in HEAD], 0.15)[0], "25% slower than that head must fail"
+# the storage row: stable, identical
+assert verdict([1000, 1001, 999, 1000, 1000], [1000, 999, 1001, 1000, 1000], 0.15)[0]
+print("perf-gate verdict: ok")
+
+# A bench that hangs (a runner whose disk stalls, the storage row) says what it got to: the
+# lines it printed before the timeout, and the files of its directory, not a bare TimeoutExpired.
+with tempfile.TemporaryDirectory() as d:
+    open(os.path.join(d, "seg-0"), "wb").write(b"x" * 1234)
+    hang = "import sys,time; print('wrote 3 groups', flush=True); print('fsync', file=sys.stderr, flush=True); time.sleep(30)"
+    try:
+        run([sys.executable, "-c", hang], 1, d)
+        raise AssertionError("a hang must fail")
+    except RuntimeError as e:
+        msg = str(e)
+        for want in ("timed out after 1 s", "wrote 3 groups", "fsync", "seg-0", "1234"):
+            assert want in msg, f"{want!r} not in: {msg}"
+print("perf-gate timeout report: ok")
+
+# A stall, where less is better (the write-caching mesh's worst ack wait, ms). A roll that
+# zero-filled its segment on the WAL thread, against one with it reserved (4 runs each):
+# it must fail; the same code's spread of stalls must pass at the row's threshold (0.5).
+ZEROED = [2069, 1937, 1400, 1663]
+RESERVED = [346, 559, 335, 751]
+assert not verdict(RESERVED, ZEROED, 0.5, lower=True)[0], "1.4-2.1 s stalls against 0.3-0.75 s must fail"
+assert verdict([1072, 243, 235, 331], [253, 248, 1551, 220], 0.5, lower=True)[0], "the release against itself must pass"
+assert verdict(ZEROED, RESERVED, 0.5, lower=True)[0], "fewer stalls pass"
+print("perf-gate stall verdict: ok")
+
+# The write-caching mesh's node CPU per message (us), where less is better, at its threshold
+# (0.08). An allocator that gave freed pages back at once (purge delay 0), against 250 ms,
+# 6 alternating runs each: the 0 is a regression and must fail; identical
+# builds (250 ms against itself) must pass.
+PURGE_0 = [2.177, 2.023, 2.101, 1.774, 2.010, 2.001]
+PURGE_250 = [1.981, 1.850, 1.668, 1.550, 1.801, 1.826]
+assert not verdict(PURGE_250, PURGE_0, 0.08, lower=True)[0], "page faults (+10% CPU/msg) must fail"
+assert verdict(PURGE_0, PURGE_250, 0.08, lower=True)[0], "less CPU per message passes"
+SAME_A = [1.664, 1.743, 1.845, 2.064, 1.940, 1.926]
+SAME_B = [1.966, 1.726, 1.914, 1.888, 1.799, 1.807]
+assert verdict(SAME_A, SAME_B, 0.08, lower=True)[0] and verdict(SAME_B, SAME_A, 0.08, lower=True)[0], "identical builds must pass"
+print("perf-gate CPU per message verdict: ok")
+
+# The Go SDK's CPU path (BenchmarkProducerAndSubscriberPath, MB/s): its output read, and a base
+# from before the benchmark (a test binary that runs none) is no sample.
+from gate import go_mb_per_s  # noqa: E402
+
+OUT = """goos: linux
+BenchmarkProducerAndSubscriberPath-4   	     498	   2525801 ns/op	 324.33 MB/s	 4810479 B/op	    4108 allocs/op
+BenchmarkProducerAndSubscriberPath-4   	     740	   1805563 ns/op	 453.71 MB/s	 4809970 B/op	    4108 allocs/op
+PASS
+"""
+assert go_mb_per_s(OUT) == 453.71, go_mb_per_s(OUT)
+assert go_mb_per_s("PASS\n") is None
+# slice growth by doubling (21% of a producer's CPU), against
+# the batch encoded at its size (5 runs each): must fail; the fix against itself passes
+GROWN = [81.65, 93.64, 92.12, 85.73, 93.72]
+SIZED = [324.33, 330.07, 452.66, 453.71, 317.04]
+assert not verdict(SIZED, GROWN, 0.15)[0], "the Go SDK's slice growth (3.5x slower) must fail"
+assert verdict(SIZED, list(reversed(SIZED)), 0.15)[0], "the same build's spread must pass"
+print("perf-gate Go SDK row: ok")

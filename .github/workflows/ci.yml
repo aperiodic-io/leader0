@@ -22,6 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       docs_only: ${{ steps.changed.outputs.docs_only }}
+      perf: ${{ steps.changed.outputs.perf }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with: { fetch-depth: 0 }
@@ -31,14 +32,20 @@ jobs:
           BASE: "${{ github.event.pull_request.base.sha || github.event.before }}"
           HEAD: "${{ github.event.pull_request.head.sha || github.sha }}"
         run: |
-          docs_only=false
+          docs_only=false perf=false
           if [ "$EVENT" = pull_request ] || [ "$EVENT" = push ]; then
             if [ -n "$BASE" ] && [ "$BASE" != "0000000000000000000000000000000000000000" ] \
               && scripts/docs-only.sh "$BASE" "$HEAD"; then
               docs_only=true
             fi
+            # the perf gate's inputs: the code it measures (the nodes, the SDKs, the bench) and the gate
+            if [ "$EVENT" = pull_request ] \
+              && git diff --name-only "$BASE...$HEAD" | grep -qE '^(crates/|clients/(go|rust)/|bench/perf-gate/|Cargo\.(toml|lock)$)'; then
+              perf=true
+            fi
           fi
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+          echo "perf=$perf" >> "$GITHUB_OUTPUT"
 
   # Every commit of a pull request carries a Developer Certificate of Origin sign-off
   # (CONTRIBUTING.md): `git commit -s`.
@@ -257,3 +264,54 @@ jobs:
           suite=$(ls ../../target/debug/deps/acceptance-* | grep -v '\.d$' | head -1)
           LEADER0_NODE_BIN=$PWD/../../target/debug/leader0-node-single "$suite" --tags "@community and $SKIP and not @community_build"
           LEADER0_NODE_BIN=$PWD/../../target/debug/leader0-node "$suite" --tags "(@core or @enterprise) and $SKIP"
+
+  # Wall-clock throughput, the pull request against its merge base on this one runner, runs
+  # alternating (bench/perf-gate/gate.py): storage group commit, a 3-node mesh durable and with
+  # write caching, one record a batch through the SDK's window from one producer and from 16,
+  # follows and a catch-up reader, and the Go SDK's batch path. Catches what instruction counts
+  # (crates/cluster/benches/gate.rs) cannot see: fsync, syscalls, threads, the network. The base's
+  # binaries are kept per merge base and workflow: the next push with the same base builds only the
+  # head's.
+  # ponytail: per PR (a PR's caches are its own); main saving each commit's would serve every PR
+  perf-gate:
+    needs: changes
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.perf == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { fetch-depth: 0 }
+      - run: python3 bench/perf-gate/test_gate.py
+      - id: base
+        run: |
+          base=$(git merge-base HEAD origin/"${{ github.base_ref }}")
+          { echo "sha=$base"; echo "key=perf-base-v1-$base-${{ hashFiles('.github/workflows/ci.yml') }}"; } >> "$GITHUB_OUTPUT"
+      - id: kept
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with: { path: "${{ runner.temp }}/base", key: "${{ steps.base.outputs.key }}" }
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with: { save-if: "false", shared-key: perf-gate }
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with: { go-version-file: clients/go/go.mod, cache: false }
+      - id: build
+        run: |
+          build() { # <dir>
+            mkdir -p "$1"
+            cargo build --release --locked -p leader0-cluster --bin leader0-node
+            cargo build --release --locked -p leader0-storage --example throughput
+            # (a merge base from before the bench has none: the gate runs it with the head's)
+            if [ -d crates/bench ]; then cargo build --release --locked -p leader0-bench; cp target/release/leader0-bench "$1"/; fi
+            cp target/release/leader0-node target/release/examples/throughput "$1"/
+            (cd clients/go && go test -c -o "$1/go-sdk.test" .)
+          }
+          if [ "${{ steps.kept.outputs.cache-hit }}" != true ]; then
+            git checkout -q ${{ steps.base.outputs.sha }}
+            build "$RUNNER_TEMP/base"
+            echo "built=true" >> "$GITHUB_OUTPUT"
+            git checkout -q ${{ github.sha }}
+          fi
+          build "$RUNNER_TEMP/head"
+      - if: steps.build.outputs.built == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with: { path: "${{ runner.temp }}/base", key: "${{ steps.base.outputs.key }}" }
+      - run: python3 bench/perf-gate/gate.py --base "$RUNNER_TEMP/base" --head "$RUNNER_TEMP/head"
