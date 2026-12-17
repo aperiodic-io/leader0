@@ -16,7 +16,10 @@
 #   ~/.cache/leader0/mutants-target), built as nightly.yml's mutants job builds (line tables only,
 #   dependencies at opt-level 2): dependencies are built once, and a run rebuilds what changed.
 #   Its incremental cache serves the run's mutants and is dropped after: a run's alone, it grew
-#   by gigabytes a run.
+#   by gigabytes a run. The coverage run and the mutants build with the same RUSTFLAGS (cargo
+#   keys a dependency by them: they differed, and every dependency was built twice).
+# - fsync and its kin are no-ops in the tests (`mutants-nosync.c`, LD_PRELOAD, when `cc` exists;
+#   LEADER0_MUTANTS_SYNC=1 keeps them): the node's suite waited on the disk, 265 s against 139 s.
 set -euo pipefail
 self=$(realpath "$0")
 
@@ -45,6 +48,9 @@ case "$*" in
   "nextest list"*) echo '{"rust-suites": {}}'; exit 0 ;;
   "nextest run"*)
     echo "cov ${RUSTC_WORKSPACE_WRAPPER:-} ${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER:-}" >> "$STUB_ARGS"
+    echo "flags cov ${RUSTFLAGS:-}" >> "$STUB_ARGS"
+    # (an fsync of a closed descriptor is refused by the kernel: the run's shim makes it succeed)
+    python3 -c 'import os; os.fsync(999)' 2> /dev/null && echo "nosync" >> "$STUB_ARGS"
     # (what cargo sets for rustc and the tests, `CARGO_BIN_EXE_<bin>` with a bin's `-`, through
     # the wrapper and the runner: an env! of it failed to build under the wrapper)
     for w in "$RUSTC_WORKSPACE_WRAPPER" "$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"; do
@@ -56,6 +62,8 @@ case "$*" in
     exit 0 ;;
 esac
 while [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done
+# (cargo-mutants adds `--cap-lints=warn` to the RUSTFLAGS it is given, as its `cap_lints` does)
+echo "flags mutants ${RUSTFLAGS:+$RUSTFLAGS }--cap-lints=warn" >> "$STUB_ARGS"
 touch "$TMPDIR/leaked"
 # (STUB_SWEEP: an earlier mutant's killed test left an hour-old directory, a running one a fresh
 # one; what is left of each once the sweep has run)
@@ -102,6 +110,13 @@ EOF
   # profiles apart, then cargo-mutants of each group with its own tests and timeout
   python3 "$(dirname "$self")/mutants-select.py" test > /dev/null || fail "mutants-select.py test"
   grep -qE '^cov \S+ \S+$' "$t/args" || fail "no coverage run with a wrapper and a runner"
+  # one set of flags: cargo keys a dependency's build by them, and a run whose coverage run and
+  # mutants differ builds every dependency twice (270 crates, 4 minutes, before its first mutant)
+  [ "$(grep '^flags cov ' "$t/args" | head -1 | cut -d' ' -f3-)" = \
+    "$(grep '^flags mutants ' "$t/args" | head -1 | cut -d' ' -f3-)" ] \
+    || fail "the coverage run's RUSTFLAGS and the mutants' differ: $(grep '^flags ' "$t/args" | head -2 | tr '\n' '|')"
+  # fsync is a no-op in the run's tests (they wait on the disk: leader0-node's suite, 265 s to 139 s)
+  ! command -v cc > /dev/null || grep -qx nosync "$t/args" || fail "the tests' fsync waits for the disk"
   # (three times the test's 100 s in the coverage run)
   grep -F -- '--in-place' "$t/args" | grep -F -- '--baseline=skip' | grep -qF -- '--timeout=300' \
     || fail "a group's run did not skip the baseline for its own timeout"
@@ -228,10 +243,24 @@ p = pathlib.Path(".cargo/mutants.toml")
 for a in tomllib.loads(p.read_text()).get("additional_cargo_test_args", []) if p.exists() else []:
     print(a)')
 select=${LEADER0_MUTANTS_SELECT:-$(dirname "$self")/mutants-select.py}
+# fsync and its kin do nothing in the tests (scripts/mutants-nosync.c), if there is a C compiler
+# (LEADER0_MUTANTS_SYNC=1: real ones)
+nosync=
+if [ -z "${LEADER0_MUTANTS_SYNC:-}" ] \
+   && cc -shared -fPIC -O2 -o "$run/nosync.so" "$(dirname "$self")/mutants-nosync.c" 2> /dev/null; then
+  nosync=$run/nosync.so
+fi
+# One set of RUSTFLAGS in every build: cargo builds a dependency once a set of them, and
+# cargo-mutants adds `--cap-lints=warn` to the ones it is given. The coverage run's are the same
+# (`caps`): with `--cap-lints=warn` here too the mutants' were `--cap-lints=warn
+# --cap-lints=warn`, and a run built every dependency twice (270 crates, 4 minutes, before its
+# first mutant).
+caps="${RUSTFLAGS:+$RUSTFLAGS }--cap-lints=warn"
 cargo_() {
-  (cd "$run/tree" && TMPDIR=$run/tmp CARGO_TARGET_DIR=$target CARGO_INCREMENTAL=1 \
-    CARGO_PROFILE_TEST_DEBUG=line-tables-only NEXTEST_PROFILE=mutants \
-    RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cap-lints=warn" "$@")
+  (cd "$run/tree"
+    [ -z "$nosync" ] || export LD_PRELOAD="$nosync${LD_PRELOAD:+ $LD_PRELOAD}"
+    TMPDIR=$run/tmp CARGO_TARGET_DIR=$target CARGO_INCREMENTAL=1 \
+      CARGO_PROFILE_TEST_DEBUG=line-tables-only NEXTEST_PROFILE=mutants "$@")
 }
 # One run, its result in $run/<name>: <name> <features> <cargo-mutants args>. Each mutant runs
 # against the tests of its package that ran a line of it (scripts/mutants-select.py), or every
@@ -291,7 +320,7 @@ for p in sorted({m["package"] for m in ms}): print("-p\n" + p)' \
     "$d/list.json")
   [ "${#pk[@]}" -gt 0 ] || return 0
   [ -z "$features" ] || pk+=(--features "$features")
-  if ! cargo_ env RUSTC_WORKSPACE_WRAPPER="$run/wrap" "$runner=$run/runner" LEADER0_COV="$d/cov" \
+  if ! cargo_ env RUSTFLAGS="$caps" RUSTC_WORKSPACE_WRAPPER="$run/wrap" "$runner=$run/runner" LEADER0_COV="$d/cov" \
       cargo nextest run --no-fail-fast "${pk[@]}" "${build[@]}" "${testargs[@]}" \
       --status-level pass --final-status-level none > "$d/tests.txt" 2>&1; then
     cp "$d/tests.txt" "$out/mutants-$name-baseline.txt"
@@ -299,7 +328,7 @@ for p in sorted({m["package"] for m in ms}): print("-p\n" + p)' \
     [ 4 -le "$c" ] || c=4
     return
   fi
-  { cargo_ env RUSTC_WORKSPACE_WRAPPER="$run/wrap" cargo nextest list "${pk[@]}" "${build[@]}" \
+  { cargo_ env RUSTFLAGS="$caps" RUSTC_WORKSPACE_WRAPPER="$run/wrap" cargo nextest list "${pk[@]}" "${build[@]}" \
       --message-format json | python3 -c 'import json, sys
 print("\n".join(s["binary-path"] for s in json.load(sys.stdin)["rust-suites"].values()))'
     # (the binaries its tests start, whose profiles they hold too)
