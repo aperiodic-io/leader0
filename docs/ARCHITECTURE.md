@@ -2213,16 +2213,11 @@ What the mesh provides:
   before never vote. With neither, the batch stays contested: served to no reader, counted
   (`leader0_contested_batches`), tried again each pass. Two contents both shown acknowledged
   are both kept and counted (`leader0_contested_acked`).
-  An ack at fewer copies than half the stream's nodes is answered only once its origin's mark
-  is on its disk (the database's `acked` table), as that mark is all that keeps it against
-  other bytes the other nodes hold; a crash keeps it.
   **Known limit:** an acknowledgement its origin did not tell any replica before its disk was
-  lost is not shown: at `copies` above half the stream's nodes the acknowledged bytes still
-  hold a majority of copies that vote, and the log can stall there, hidden and counted, until
-  an operator deletes the stream or a writer moves on. A log keeps 64 runs of marks at most:
-  past them the lowest goes, and an ack below half the nodes whose run went can be given up to
-  other bytes a majority holds; as can one at a majority, its replica's mark lost in a crash
-  before the checkpoint and its origin's disk lost too. The SDKs' producers never send two
+  lost, or whose mark a crash took before the checkpoint kept it, is not shown. At `copies`
+  above half the stream's nodes the acknowledged bytes still hold a majority of copies that
+  vote; at fewer they are kept where they are, but the log can stall there, hidden and
+  counted, until an operator deletes the stream or a writer moves on. The SDKs' producers never send two
   contents under one identity: a retry is the same bytes, and after a refused batch or one
   whose outcome is unknown they go on in a new epoch. It takes a writer that breaks "one
   producer at a time": two producers given the same writer and epoch (`producer_at`,

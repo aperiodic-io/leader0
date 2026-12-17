@@ -1326,51 +1326,6 @@ mod props_majority {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_acknowledged_batch_below_a_majority_survives_a_crash_and_other_bytes() {
-        // Why (the model's mesh/MC_contested_one_copy_crash; before, its `_undurable`): X
-        // acknowledged at one copy on node 0 while nodes 1 and 2 are down, and node 0 stops
-        // before any checkpoint (a crash). Its mark that X was acknowledged was in RAM alone and
-        // went with it; Y under X's identity then came through node 1, on nodes 1 and 2, and
-        // node 0, knowing nothing acknowledged, gave X up to Y's majority. Now the mark is on
-        // node 0's disk before the ack (`Store::persist_marks`), and node 0 keeps X.
-        let c = cluster(3, &["a", "b", "c"]);
-        let n0 = start(&c, 0).await;
-        let mc = client(&c).await;
-        let log = LogId {
-            stream: "s".into(),
-            writer: "w".into(),
-            epoch: 5,
-        };
-        let x = Batch::encode(&log, 0, &[(1, b"x")]).unwrap();
-        assert!(mc.append(0, &x, 1).await.unwrap().ack.is_success());
-        n0.shutdown().await; // (no checkpoint: a crash)
-        drop(n0);
-        let n0 = start(&c, 0).await;
-        let (n1, n2) = (start(&c, 1).await, start(&c, 2).await);
-        let y = Batch::encode(&log, 0, &[(1, b"y")]).unwrap();
-        let _ = mc.append(1, &y, 2).await; // (node 0 answers Conflict)
-        for _ in 0..10 {
-            for n in [&n0, &n1, &n2] {
-                let _ = pass(n).await;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        let _ = mc.append(1, &y, 2).await; // (a retry: the same bytes)
-        for _ in 0..3 {
-            for n in [&n0, &n1, &n2] {
-                let _ = pass(n).await;
-            }
-        }
-        let id = Batch::parse(x.clone()).unwrap().id;
-        assert_eq!(
-            n0.local.store.get(&id).map(|b| b.bytes),
-            Some(x.clone()),
-            "node 0"
-        );
-        assert_eq!(reads(&mc, 0, &log, 0).await.0, [x], "node 0's reader");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_acknowledged_batch_outlives_its_peers_frontiers_and_a_retry_of_other_bytes() {
         // Why (the model's mesh/MC_contested_ack_confirmed): X acknowledged at one copy on node
         // 0 while nodes 1 and 2 are down, then Y under its identity through node 1, on nodes 1

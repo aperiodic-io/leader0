@@ -694,11 +694,6 @@ async fn a_conflict_says_whether_the_replica_s_bytes_were_acknowledged() {
     let ack = node.append(2, ours.bytes.clone()).await;
     assert!(ack.is_success(), "{ack:?}");
     assert!(node.acked_twice.lock().contains(&ours.id));
-    assert_eq!(
-        node.local.store.db().marks().unwrap(),
-        vec![],
-        "a majority's"
-    );
 }
 
 /// Why (`resend_learns`): a peer's Conflict heard only on a resend (the fan-out's request lost)

@@ -1696,18 +1696,12 @@ Storing at a replica and replying are one step; a power loss between them is a l
   (`Node::settle_by_evidence`: the `Contest` configs below), but an ack already given stands.
   A node keeps bytes it marks acknowledged, yields to bytes a peer shows acknowledged, and
   otherwise to a majority of copies that vote; with no such majority the batch stays
-  contested. An ack below a majority of the stream's nodes is answered only once its mark is
-  on the origin's disk (`marks_durable`, the database's `acked` table): a crash before the
-  checkpoint keeps it (`MC_contested_one_copy_crash`; without the rule,
-  `MC_contested_one_copy_crash_undurable` fails `AckedSurvive`). Not verified, known limits:
-  an acknowledgement known only to a node whose disk is lost before it told a replica is not
-  shown (`MC_contested_lost_disk_untold`: at `copies` above half the acknowledged bytes keep a
-  majority of copies that vote, and the log may stall there, hidden, counted); a mark dropped
-  past `MARK_RUNS` runs of a log (the lowest goes) gives an ack below a majority up to other
-  bytes a majority holds (`MC_contested_one_copy_mark_dropped`, `AckedSurvive`), as does a
-  replica's told mark a crash takes before its checkpoint together with the origin's disk
-  lost (`MC_contested_mark_dropped_lost_told`: two faults). A mark dropped alone at a
-  majority's ack loses nothing (`MC_contested_mark_dropped`). No SDK producer
+  contested. Not verified, a known limit (`MC_contested_lost_disk_untold`,
+  `MC_contested_one_copy` with a crash before the checkpoint): an acknowledgement known only
+  to a node whose disk is lost before it told a replica, or whose mark a crash takes before
+  the checkpoint kept it, is not shown; at `copies` above half the stream's nodes the
+  acknowledged bytes still keep a majority of copies that vote, and below it they are kept on
+  the nodes that hold them but the log may stall there (hidden, counted). No SDK producer
   sends two contents under one identity (a retry is the same bytes; a refused or unknown
   batch moves it to a new epoch); it takes a writer that reuses a writer and epoch
   (`producer_at`, `writer(epoch=…)`, a reused `Idempotency-Key`) or resumes at a saved
@@ -1782,12 +1776,7 @@ Storing at a replica and replying are one step; a power loss between them is a l
   `copies = 1`, `AckedSurvive`; failed first in the code:
   `props_majority::an_acknowledged_batch_outlives_its_peers_frontiers_and_a_retry_of_other_bytes`,
   node 0 held Y). The rules built now: `ack_shown` (`store::marks`, kept in the log's summary,
-  format 13, a crash before its checkpoint may lose it, save an ack's below a majority of the
-  stream's nodes, which is on disk before the ack, `marks_durable`, `Store::persist_marks`;
-  failed first in the code:
-  `props_majority::an_acknowledged_batch_below_a_majority_survives_a_crash_and_other_bytes`
-  and the `mesh.feature` scenario of a batch acknowledged at one copy of three, node 0 serving
-  the other bytes; the origin tells the peers it sent the
+  format 13, a crash before its checkpoint may lose it; the origin tells the peers it sent the
   batch to, `Control::Acked`, the model's `Tell`; a Conflict answer says whether the answering
   node marks its bytes acknowledged, `CONFLICT_ACKED`; a node yields to bytes a peer shows
   acknowledged, `Control::Held`, and marks them; two contents shown acknowledged are both kept
@@ -1912,12 +1901,7 @@ replicas sending the same key, one attempt per batch plus repair; `MC_one_copy`:
 | `MC_contested_secondhand_votes` (expect) | without `firsthand_votes`, 1 disk lost | `AckedSurvive` fails: the regrown node's copy makes the majority | |
 | `MC_contested_regrown_stalls` (expect) | the rules built, 1 power loss, 1 disk lost | `Settles` fails: the cost of `firsthand_votes` | |
 | `MC_contested_head_count` (expect) | without `ack_settles`, 1 disk lost | `AckedSurvive` fails: a regrown copy's majority takes an acknowledged batch | |
-| `MC_contested_one_copy` | `copies = 1`: an ack at its origin alone, the other bytes on both other nodes | `AckedSurvive`, `AckedReadable` | 209,593 |
-| `MC_contested_one_copy_crash` | the same, 1 crash | `AckedSurvive`, `AckedReadable` | 795,229 |
-| `MC_contested_one_copy_crash_undurable` (expect) | the same, without `marks_durable` (the mark in RAM till the checkpoint) | `AckedSurvive` fails | |
-| `MC_contested_one_copy_mark_dropped` (expect) | the same, a mark dropped without a crash (`marks_dropped`: past `MARK_RUNS`) | `AckedSurvive` fails: a known limit | |
-| `MC_contested_mark_dropped` | `contested` (`copies = 2`), 1 mark dropped | as `MC_contested` | 464,111 |
-| `MC_contested_mark_dropped_lost_told` (expect) | the same, 1 disk lost once told | `AckedSurvive` fails: two faults, a known limit | |
+| `MC_contested_one_copy` | `copies = 1`: an ack at its origin alone, the other bytes on both other nodes | `AckedSurvive`, `AckedReadable` | 207,989 |
 | `MC_contested_ack_confirmed` (expect) | the same, `Contest::BEFORE` with `ack_forgot_on_confirm` (the code before) | `AckedSurvive` fails | |
 | `MC_contested_hides_acked` (expect) | without `ack_settles` | `AckedReadable` fails (M3) | |
 | `MC_contested_replica_untold` (expect) | without `replica_learns`, 1 disk lost | `ReadsAckedSettled` fails | |

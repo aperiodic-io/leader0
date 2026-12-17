@@ -48,45 +48,26 @@ impl Inner {
         if let Some(i) = self.ix_of(log) {
             return i;
         }
-        let since = self.streams.get(&log.stream).map_or(0, |s| s.since);
-        let i = self.put(
-            Log {
-                id: log.clone(),
-                batches: SmallMap::new(),
-                cold: vec![],
-                trimmed: 0,
-                gone: Box::default(),
-                contig: 0,
-                high: 0,
-                ooo: false,
-                top: 0,
-                newest: 0,
-                stamp: 0,
-                acked: Box::default(),
-            },
-            since,
-        );
+        let i = self.put(Log {
+            id: log.clone(),
+            batches: SmallMap::new(),
+            cold: vec![],
+            trimmed: 0,
+            gone: Box::default(),
+            contig: 0,
+            high: 0,
+            ooo: false,
+            top: 0,
+            newest: 0,
+            stamp: 0,
+            acked: Box::default(),
+        });
         self.ix_insert(log.clone(), i);
         i
     }
 
-    /// A free index for `l`, of a stream given up below `since`, which takes what its row of
-    /// the `acked` table marks (written after its summary, or before its first batch came back
-    /// in a replay): the Replication model's `marks_durable`. A row written before the stream
-    /// was last given up is void: what it marked went with the release.
-    fn put(&mut self, mut l: Log, since: Lsn) -> u32 {
-        if let Some((at, row)) = self.rows.get(&l.id)
-            && *at == since
-        {
-            let trimmed = l.trimmed;
-            marks::edit(&mut l.acked, |runs| {
-                for &(lo, hi) in row.iter() {
-                    marks::add_run(runs, lo, hi);
-                }
-                // (what retention took is no one's to keep)
-                marks::remove_run(runs, 0, trimmed);
-            });
-        }
+    /// A free index for `l`.
+    fn put(&mut self, l: Log) -> u32 {
         let i = self.free.pop().unwrap_or(self.next_ix);
         self.next_ix = self.next_ix.max(i + 1);
         self.logs.insert(i, l);
@@ -157,7 +138,7 @@ impl Inner {
         for l in sum.logs {
             let l = log_of(stream, l);
             let id = l.id.clone();
-            let ix = self.put(l, s.since);
+            let ix = self.put(l);
             self.ix_insert(id, ix);
             s.logs.insert(ix);
         }
@@ -198,7 +179,7 @@ impl Inner {
         };
         if at == since {
             // (not a change: what it is in RAM is what its record says)
-            let ix = self.put(log_of(&log.stream, l), since);
+            let ix = self.put(log_of(&log.stream, l));
             self.ix_insert(log.clone(), ix);
             self.streams
                 .get_mut(&log.stream)
@@ -1093,9 +1074,6 @@ impl Inner {
             let l = &mut self.logs[ix as usize];
             (l.trimmed, l.contig, l.high, l.ooo) = (0, 0, 0, false);
             (l.cold, l.gone) = (Vec::new(), Box::default());
-            // (a mark is of the bytes it held: none of what it takes again; its row is void
-            // once the release is, `put`)
-            l.acked = Box::default();
         }
         let s = self.streams.get_mut(stream).unwrap();
         (s.since, s.dirty) = (at, true);

@@ -13,7 +13,6 @@ impl Store {
         self.in_flight.fetch_add(1, Relaxed);
         let inner = &mut *g;
         let (mut streams, mut retired, mut out) = (vec![], vec![], vec![]);
-        let mut unmark = vec![];
         for (n, s) in inner.streams.iter_mut().filter(|(_, s)| s.dirty) {
             s.dirty = false;
             // its logs that hold nothing: each a record in the summary's transaction
@@ -23,15 +22,6 @@ impl Store {
             for &ix in &s.logs {
                 let l = &inner.logs[ix as usize];
                 let sum = log_sum(l);
-                // (its row of the `acked` table, once the summary holds it, it holds no
-                // batch to keep, or the stream was given up since the row was written)
-                if let Some(row) = inner.rows.get(&l.id)
-                    && (l.holds_nothing()
-                        || row.0 != s.since
-                        || row.1.iter().all(|&(a, b)| marks::covered(&l.acked, a, b)))
-                {
-                    unmark.push((l.id.clone(), row.clone()));
-                }
                 if !l.holds_nothing() {
                     kept.push(sum);
                     continue;
@@ -77,7 +67,6 @@ impl Store {
             retired,
             out,
             enc,
-            unmark,
         }
     }
 
@@ -122,7 +111,6 @@ impl Store {
         g.retire(&p.out);
         drop(g);
         *w = p.enc;
-        self.unmark(p.unmark)?;
         self.count_known()
     }
 

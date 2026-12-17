@@ -251,25 +251,6 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
     And node 2's metric "leader0_regrown" is 0
     And node 1's metric "leader0_contested_batches" is 0
 
-  # An ack below a majority (crates/models/src/mesh_a.rs, mesh/MC_contested_one_copy_crash;
-  # before, its `_undurable`): a batch acknowledged at one copy on node 0 while the others are
-  # down, node 0 killed before any checkpoint, then other bytes under its id through node 1,
-  # stored on nodes 1 and 2: a majority of them. Node 0's mark that it acknowledged the batch
-  # was in RAM and went with the kill, and node 0 gave the batch up for the majority's bytes.
-  # The mark is on node 0's disk before the ack is answered now, and node 0 keeps the batch.
-  Scenario: A batch acknowledged at one copy of three survives its node's crash and other bytes under its id on the other two
-    Given a 3-node cluster with 4 MiB segments
-    When node 1 is stopped
-    And node 2 is stopped
-    And a writer appends a batch to stream "s" through node 0 with 1 copies
-    And node 0 is killed and restarted
-    And node 1 is started
-    And node 2 is started
-    And other bytes under the batch's id are sent through node 1 with 3 copies, which does not acknowledge them
-    And repair has run on every node
-    And repair has run on every node
-    Then a reader of node 0 reads the batch at the batch's id
-
   # Repair compares contents, not only sequence coverage (crates/models/src/mesh_a.rs,
   # mesh/MC_contested_restart_compared): a batch acknowledged on nodes 0 and 1 while node 2 was
   # down, other bytes under its id through node 2 alone, then every node restarted. Nothing in
