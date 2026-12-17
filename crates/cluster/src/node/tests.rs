@@ -6588,8 +6588,9 @@ mod model_acked {
     /// first batch the peer did not confirm. A log whose batch the peer refuses for good (other
     /// bytes it keeps) stood first in every pass, and every log after it waited for good, its
     /// batches counted under-replicated. A refusal skips its log; a pass re-sends at most
-    /// `RESEND_BATCHES`, and a batch refused for good (a closed epoch) is counted no more; one a
-    /// peer cannot take now (Unknown) is counted still, and sent again the next pass.
+    /// `RESEND_BATCHES`, and a batch refused for good (a closed epoch) is counted no more. A peer
+    /// that cannot take a batch now (Unknown: a full disk, a regrown or gated peer) would take
+    /// none of the rest either: the pass to it ends there, every batch counted still.
     #[tokio::test]
     async fn a_pass_skips_a_refused_log_re_sends_the_rest_and_at_most_its_cap() {
         let count = |s: String| {
@@ -6613,7 +6614,7 @@ mod model_acked {
             (some, 3, 3, 1),
             (|_| AckStatus::Ok, RESEND_BATCHES + 10, RESEND_BATCHES, 10),
             (|_| AckStatus::Rejected, 3, 3, 0),
-            (|_| AckStatus::Unknown, 3, 3, 3),
+            (|_| AckStatus::Unknown, 3, 1, 3),
         ];
         for (answer, logs, sent, left) in cases {
             let d = tempfile::tempdir().unwrap();

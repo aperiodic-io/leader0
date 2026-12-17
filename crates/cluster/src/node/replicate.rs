@@ -516,7 +516,8 @@ impl<T: Tenancy> NodeOf<T> {
     /// `resend` model, rule `rotate`), and a log the peer refuses is skipped (rule
     /// `skip_refused`): one refused for good stood first in every pass, and every log after it
     /// waited (MC_repairskip_resend_stops). A batch refused for good (a closed epoch) is counted
-    /// no more; only a send that fails ends the pass (the link is down).
+    /// no more. A send that fails (the link is down) or that the peer cannot take now (Unknown)
+    /// ends the pass to it.
     pub(super) async fn resend_unconfirmed(&self, p: &Peer) {
         let bit = 1u32 << p.cfg.id;
         let mut lowest: Vec<(BatchId, u64, bool)> = (self.under.lock().iter())
@@ -563,8 +564,9 @@ impl<T: Tenancy> NodeOf<T> {
                 // (refused for good: a closed epoch there, a batch it cannot take: no resend
                 // will be confirmed, and counting it under target for good says nothing)
                 Ok(a) if a.status == AckStatus::Rejected => self.confirmed(&id, bit),
-                // (a peer that cannot take it now: the next pass)
-                _ => {}
+                // (a peer that cannot take it now, a full disk, a regrown or gated peer, takes
+                // none of the rest either: the next pass)
+                _ => return,
             }
         }
     }
