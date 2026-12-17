@@ -630,6 +630,9 @@ mod resend {
     pub struct St {
         /// Logs with an unconfirmed batch, bits.
         under: u8,
+        /// Logs a pass sent to and the peer confirmed, bits: the goal is the quiet log's, so a
+        /// pass that clears what it did not send counts nothing.
+        confirmed: u8,
         /// Where the next pass starts.
         start: u8,
     }
@@ -661,6 +664,7 @@ mod resend {
                     continue;
                 }
                 ns.under &= !(1 << l);
+                ns.confirmed |= 1 << l;
             }
             if self.rotate {
                 ns.start = (s.start + 1) % LOGS;
@@ -674,6 +678,7 @@ mod resend {
         fn init(&self) -> Vec<St> {
             vec![St {
                 under: 0b111,
+                confirmed: 0,
                 start: 0,
             }]
         }
@@ -709,7 +714,7 @@ mod resend {
             }
         }
         fn goal(&self, s: &St) -> bool {
-            s.under & (1 << QUIET) == 0
+            s.confirmed & (1 << QUIET) != 0
         }
     }
 }
