@@ -288,10 +288,8 @@ impl<T: Tenancy> NodeOf<T> {
         // their copies count toward `joint`, not toward `copies` by its list (`Confine`): no
         // domain bit
         let also = self.fan_also(&batch.id.log.stream, &targets);
-        // (the stream's nodes, as the contest that settles it counts them, `settle_by_evidence`:
-        // not the peers it fans out to, which for a node's own stream are fewer)
-        let stream = &batch.id.log.stream;
-        let nodes = self.holders(stream).len() + usize::from(self.holds(stream));
+        // (the stream's nodes by its list: this one and its peers)
+        let nodes = targets.len() + 1;
         let told: Vec<u32> = targets.iter().chain(&also).map(|p| p.cfg.id).collect();
         let mut domains = vec![self.members().domain.clone()];
         domains.extend(targets.iter().map(|p| p.cfg.domain.clone()));
