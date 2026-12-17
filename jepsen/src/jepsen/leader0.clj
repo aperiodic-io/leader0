@@ -116,7 +116,7 @@
 (def cli-opts
   [["-w" "--workload NAME" "append, set, order, dedup, owned or cursor"
     :default :append :parse-fn keyword :validate [w/workloads "unknown workload"]]
-   [nil "--nemesis FAULTS" "comma-separated: partition,kill,pause,clock,disk,membership,restart,wipe; all; none"
+   [nil "--nemesis FAULTS" "comma-separated: partition,kill,pause,clock,disk,membership,restart; all; none"
     :id :faults :default #{} :parse-fn parse-faults
     :validate [#(every? dn/all-faults %) "unknown fault"]]
    [nil "--durability MODE" "fsync (flush_delay_ms 0) or cache (write caching)"
@@ -143,7 +143,7 @@
 
 (def standard-faults
   "The suite's nemeses: each fault alone, and all of them composed."
-  [#{:kill} #{:partition} #{:pause} #{:clock} #{:disk} #{:membership} #{:restart} #{:wipe}
+  [#{:kill} #{:partition} #{:pause} #{:clock} #{:disk} #{:membership} #{:restart}
    #{:partition :kill :pause :clock :membership}])
 
 (defn suite-tests

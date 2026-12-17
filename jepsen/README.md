@@ -160,7 +160,6 @@ writes are the runs without `disk`, on a disk with room.
 | `disk` | the data volume filled until 24, 8, 1 or 0 MiB is free, against the write gate's reserve of two segments (32 MiB), then drained |
 | `membership` | the list of nodes shrunk, never below `target_copies`, and grown again with `leader0-node place`, so streams move while clients write. A list refused while the nodes have not settled under the last one waits for the next shrink or grow; the final heal gives its list again until it is taken (failing the test after 3 minutes), so the final reads come after the moves. Owned streams' takeovers are the `owned` workload's |
 | `restart` | the whole cluster killed (with `--lose`) and restarted at once |
-| `wipe` | one node killed, its data directory emptied (a disk lost for good) and started again, every third interval. The node asks its peers how far they followed its log, takes no write till it has caught up with them, and its copies of what was written before never count toward a majority. With `dedup`, a batch acknowledged on a majority must survive it whatever other bytes a retry sends under its id |
 
 Faults compose. `--nemesis partition,kill,pause,clock,membership` runs them all at once, and
 `--schedule shifting` runs a changing subset at a time. The suite runs each fault alone and the

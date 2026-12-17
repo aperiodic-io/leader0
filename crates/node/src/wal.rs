@@ -538,7 +538,7 @@ impl Wal {
     }
 
     async fn recv<T>(rx: oneshot::Receiver<Result<T, String>>) -> Result<T> {
-        // The simulation's build (`sim`, spec/README.md, "Deterministic simulation") gives the disk no
+        // The simulation's build (`sim`, crates/cluster/tests/sim.rs) gives the disk no
         // timing: the WAL thread's answer is waited for here, on the host's thread, in no
         // virtual time (a write and its sync land in one step). Else when it lands among the
         // simulation's steps is the machine's timing, and a seed would not replay

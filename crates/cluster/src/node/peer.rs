@@ -1,7 +1,7 @@
 //! The peer pool: each peer's link, dialled as this node and kept while it holds.
 
 use super::*;
-// (tokio's clock: a paused or simulated runtime's, the deterministic simulation, spec/README.md; the kernel's otherwise)
+// (tokio's clock: a paused or simulated runtime's, tests/sim.rs; the kernel's otherwise)
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context as Cx, Poll, ready};
@@ -260,7 +260,7 @@ impl<T: Tenancy> NodeOf<T> {
         let heard = c.heard();
         let r = c.raw(kind, body, t).await;
         // closed, or nothing came over it for the whole timeout: it has stalled (a black hole,
-        // a flow a middlebox lost: the deterministic simulation, spec/README.md), and the kernel would keep it for minutes;
+        // a flow a middlebox lost: tests/sim.rs), and the kernel would keep it for minutes;
         // only if it is still the link (leader0-models `peer_link`, rules `same`, `guard`)
         if r.is_err() && (c.is_closed() || c.heard() == heard) {
             let mut g = p.link.lock();
@@ -349,7 +349,7 @@ mod props {
     /// dialled again by the next request, which then succeeds; one a request only timed out
     /// on while other answers came over it stays for the next (a dial is a handshake); one
     /// that brought nothing for a whole timeout has stalled and is dialled again (else the
-    /// node is cut off from a peer it could reach: the deterministic simulation, spec/README.md); and a peer that does not
+    /// node is cut off from a peer it could reach: tests/sim.rs); and a peer that does not
     /// take the dial is left alone for a moment, each request told so at once instead of
     /// dialling again, and used again once it answers (a peer that answered nothing for
     /// minutes was dialled again at every pass after, and taken back at its first answer).
