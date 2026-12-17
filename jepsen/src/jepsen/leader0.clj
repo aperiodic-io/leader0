@@ -116,9 +116,10 @@
 (def cli-opts
   [["-w" "--workload NAME" "append, set, order, dedup, owned or cursor"
     :default :append :parse-fn keyword :validate [w/workloads "unknown workload"]]
-   [nil "--nemesis FAULTS" "comma-separated: partition,kill,pause,clock,disk,membership,restart; all; none"
+   [nil "--nemesis FAULTS" "comma-separated: partition,kill,pause,clock,disk,membership,restart,wipe; all (every one but wipe, which is asked for by name and never beside kill, restart, membership, disk, pause or partition); none"
     :id :faults :default #{} :parse-fn parse-faults
-    :validate [#(every? dn/all-faults %) "unknown fault"]]
+    :validate [#(every? dn/known-faults %) "unknown fault"
+               #(nil? (dn/fault-conflict %)) "wipe cannot run with kill, restart, membership, disk, pause or partition: together they can take a majority of a stream's copies"]]
    [nil "--durability MODE" "fsync (flush_delay_ms 0) or cache (write caching)"
     :default :fsync :parse-fn keyword :validate [#{:fsync :cache} "fsync or cache"]]
    [nil "--flush-delay-ms MS" "flush_delay_ms under --durability cache"
@@ -142,8 +143,8 @@
    [nil "--sidecar PATH" "the sidecar binary" :default "/jepsen/sidecar/target/release/leader0-jepsen-sidecar"]])
 
 (def standard-faults
-  "The suite's nemeses: each fault alone, and all of them composed."
-  [#{:kill} #{:partition} #{:pause} #{:clock} #{:disk} #{:membership} #{:restart}
+  "The suite's nemeses: each fault alone, and all of them composed (`wipe` only alone)."
+  [#{:kill} #{:partition} #{:pause} #{:clock} #{:disk} #{:membership} #{:restart} #{:wipe}
    #{:partition :kill :pause :clock :membership}])
 
 (defn suite-tests

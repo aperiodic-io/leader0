@@ -142,6 +142,9 @@ pub struct Failpoints {
     /// writeback error as Linux reports it (errseq), once per open file description, which
     /// the active segment's handles share (`try_clone`).
     pub data_sync_error_once: Option<Arc<AtomicBool>>,
+    /// While set, the next append is refused (`Error::Invalid`, nothing written, the log not
+    /// fenced) and clears it: a write that fails without an fsync's error, which fences.
+    pub append_error_once: Option<Arc<AtomicBool>>,
     /// Fail at a named step ("roll:after_spare_rename", "roll:after_header", "spare:fallocate",
     /// "spare:full",
     /// "roll:after_manifest", "roll:after_switch", "seal:before_index_sync",
@@ -2767,6 +2770,9 @@ impl Log {
         to_bytes: impl Fn(&P) -> bytes::Bytes,
     ) -> Result<Lsn> {
         self.refuse_if_failed()?;
+        if fail_once(&self.cfg.failpoints.append_error_once) {
+            return Err(Error::Invalid("failpoint: append".into()));
+        }
         if group.is_empty() {
             return Err(Error::Invalid("empty group".into()));
         }
@@ -4297,6 +4303,31 @@ mod props_fenced {
             prop_assert!(failed.is_some() && log.is_fenced());
             prop_assert_eq!(log.flush_due(), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod props_append_error {
+    use super::*;
+
+    /// Why: the failpoint a test fails a write with, past the fan-out, without an fsync's
+    /// error (which fences the log): it refuses one append, writes nothing, leaves the log
+    /// open, and the next append lands.
+    #[test]
+    fn an_append_error_once_refuses_one_append_and_fences_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(dir.path());
+        (cfg.segment_size, cfg.spares) = (1 << 20, 0);
+        let once = Arc::new(AtomicBool::new(true));
+        cfg.failpoints.append_error_once = Some(once.clone());
+        let mut log = Log::open(cfg).unwrap();
+        let r = log.append(&[(Meta::default(), &[1u8; 10][..])]);
+        assert!(matches!(r, Err(Error::Invalid(_))), "{r:?}");
+        assert!(!once.load(Ordering::Acquire), "cleared");
+        assert!(!log.is_fenced());
+        assert_eq!(log.next_lsn(), 0, "nothing written");
+        log.append(&[(Meta::default(), &[2u8; 10][..])]).unwrap();
+        assert_eq!(log.next_lsn(), 1);
     }
 }
 

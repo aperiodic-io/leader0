@@ -84,6 +84,22 @@
       (lazyfs/lose-unfsynced-writes! (lazyfs-map)))
     (if lose? :killed-lost-unfsynced :killed)))
 
+(defn wipe!
+  "SIGKILL, then the node's data directory emptied: its disk lost for good. It is not started
+  here: the nemesis starts it, and waits for it to catch up from its peers."
+  [test node]
+  (c/su
+    (cu/grepkill! :kill proc)
+    (meh (c/exec :rm :-f pid-file))
+    (c/exec :find data-dir :-mindepth 1 :-delete)
+    :wiped))
+
+(defn metrics!
+  "The node's /metrics, as text; nil when it does not answer."
+  [test node]
+  (try+ (c/exec :curl :-sf :--max-time 5 "http://127.0.0.1:9100/metrics")
+        (catch Object _ nil)))
+
 (defn set-clock!
   "The node's wall clock, as an offset from the host's (libfaketime re-reads the file within a
   second): a skew, or a jump when it changes."
