@@ -161,7 +161,11 @@ impl<A: Addon> LocalNode<A> {
     /// `Repaired`), so an acknowledged batch a fenced node missed still reaches it.
     pub async fn store_local(&self, batch: &Batch, fenced: bool) -> Result<Local> {
         let _gate = match fenced && batch.id.log.writer != OWNER {
-            true => match self.plain_write_gate(&batch.id.log.stream).await {
+            true => match (self.plain_write_gate(&batch.id.log.stream, || {
+                self.store.has(&batch.id, batch.ident())
+            }))
+            .await
+            {
                 Some(g) => Some(g),
                 None => {
                     return Ok(Local::Closed(format!(
@@ -284,7 +288,8 @@ impl<A: Addon> LocalNode<A> {
         let Ok(batch) = Batch::parse(bytes) else {
             return (reject, false);
         };
-        let Some(_gate) = self.plain_write_gate(&batch.id.log.stream).await else {
+        let held = || self.store.has(&batch.id, batch.ident());
+        let Some(_gate) = self.plain_write_gate(&batch.id.log.stream, held).await else {
             return (reject, false);
         };
         if copies != 1

@@ -2071,7 +2071,7 @@ async fn plain_write_paths_take_the_gate_once_while_a_promise_waits() {
         Batch::encode(&log, seq, &[(seq, &b"plain"[..])]).unwrap()
     };
     let stream = "gated";
-    let gate = node.plain_write_gate(stream).await.unwrap();
+    let gate = node.plain_write_gate(stream, || false).await.unwrap();
     let promise = {
         let node = node.clone();
         tokio::spawn(async move {
@@ -2133,7 +2133,7 @@ async fn a_promise_on_one_stream_does_not_hold_plain_writes_on_another() {
         .map(|i| format!("plain-{i}"))
         .find(|s| stripe(s) != stripe(stream))
         .unwrap();
-    let gate = node.plain_write_gate(stream).await.unwrap();
+    let gate = node.plain_write_gate(stream, || false).await.unwrap();
     let promise = {
         let node = node.clone();
         let stream = stream.to_string();
@@ -2163,4 +2163,85 @@ async fn a_promise_on_one_stream_does_not_hold_plain_writes_on_another() {
         .expect("the promise did not finish")
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn an_owner_promised_at_the_delete_floor_refuses_a_plain_write() {
+    // Why (review of #44): a delete's floor is above every epoch it saw, and a promise at the
+    // floor's own epoch is the new stream's owner (`Copy::promise` takes `epoch == floor`).
+    // A fence equal to the floor is live: a plain writer's batch beside it is refused, as
+    // on a stream never deleted (OwnedWriter, rule `owner_refuses_write`).
+    let d = tempfile::tempdir().unwrap();
+    let node = LocalNode::start(community(d.path())).await.unwrap();
+    let plain = |epoch: u64| {
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch,
+        };
+        Batch::encode(&log, 0, &[(0, &b"plain"[..])]).unwrap()
+    };
+    assert_eq!(node.append(1, plain(0)).await.status, AckStatus::Ok);
+    let c = Control::Delete { stream: "s".into() };
+    let f = Frame::new(
+        Kind::Control,
+        1,
+        Bytes::from(serde_json::to_vec(&c).unwrap()),
+    );
+    let f = node.handle(f, Ident::Client).await.unwrap();
+    let ControlResp::Deleted { epoch: floor } = serde_json::from_slice(&f.body).unwrap() else {
+        panic!("not deleted")
+    };
+    let promise = Control::Promise {
+        stream: "s".into(),
+        epoch: floor,
+    };
+    assert_eq!(ask_copy(&node, promise).await.1, None, "the floor's owner");
+    assert_eq!(
+        node.append(1, plain(floor)).await.status,
+        AckStatus::Rejected,
+        "a plain batch was taken beside the owner promised at the floor"
+    );
+}
+
+#[tokio::test]
+async fn a_retry_of_an_acknowledged_plain_batch_is_a_duplicate_after_a_promise() {
+    // Why (review of #44): a byte-identical retry is a duplicate (batch identity). A
+    // producer whose ack was lost retries; an owner's promise in between must not turn the
+    // retry into a refusal, which the producer reads as "nothing stored" and resends its
+    // events under new ids. Only a new batch is refused.
+    let d = tempfile::tempdir().unwrap();
+    let node = LocalNode::start(community(d.path())).await.unwrap();
+    let plain = |seq: u64| {
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 0,
+        };
+        Batch::encode(&log, seq, &[(seq, &b"plain"[..])]).unwrap()
+    };
+    assert_eq!(node.append(1, plain(0)).await.status, AckStatus::Ok);
+    let promise = Control::Promise {
+        stream: "s".into(),
+        epoch: 1,
+    };
+    assert_eq!(ask_copy(&node, promise).await.1, None);
+    // (`Duplicate` has the guarantees of `Ok`: either is the retry's success)
+    assert!(
+        node.append(1, plain(0)).await.is_success(),
+        "a retry of what the node holds was refused"
+    );
+    let b = Batch::parse(plain(0)).unwrap();
+    let got = match node.store_local(&b, true).await.unwrap() {
+        Local::Stored => "stored",
+        Local::Duplicate => "duplicate",
+        Local::Conflict(_) => "conflict",
+        Local::Expired(_) => "expired",
+        Local::Closed(_) => "closed",
+    };
+    assert_eq!(
+        got, "duplicate",
+        "a peer's replication of what the node holds"
+    );
+    assert_eq!(node.append(1, plain(1)).await.status, AckStatus::Rejected);
 }

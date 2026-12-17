@@ -222,7 +222,12 @@ impl<T: Tenancy> NodeOf<T> {
         // durable, and a plain write after the promise sees its fence: `plain_write_gate`.
         // The gate is taken once and held through `store_local_gated`, so this path cannot
         // wait on a second read guard while a promise is queued.)
-        let mut gate = match self.local.plain_write_gate(&batch.id.log.stream).await {
+        let held = || self.local.store.has(&batch.id, batch.ident());
+        let mut gate = match self
+            .local
+            .plain_write_gate(&batch.id.log.stream, held)
+            .await
+        {
             Some(g) => Some(g),
             None => return (reject, false),
         };

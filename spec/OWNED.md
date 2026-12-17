@@ -262,6 +262,18 @@ hold the two rules at the node, and `features/owned.feature` refuses a plain wri
 on a stream an owner took over; the mismatch is also a model rule switch
 (`owner_refuses_write`, `commit_check`).
 
+**Edges of the gate.** A fence equal to the delete floor is live: a promise at the floor's
+own epoch is the new stream's owner, and a delete's floor is above every fence it saw
+(`an_owner_promised_at_the_delete_floor_refuses_a_plain_write`, failed first). A
+byte-identical retry of a batch the node already holds passes the gate and answers as a
+duplicate, so a producer whose ack was lost is never told "nothing stored" for a stored
+batch (`a_retry_of_an_acknowledged_plain_batch_is_a_duplicate_after_a_promise`, failed
+first). The fence is raised in RAM before the promise's or `Own`'s durable step, under the
+write gate: a request dropped while its commit runs on the blocking pool cannot leave the
+durable fence above the in-RAM one (a refused promise leaves it where it was). Not tested
+by a failing case: the window is a task cancellation between the commit and the next
+statement, which no deterministic test reaches.
+
 **Partial promise versus established owner.** A stored `promised` bit is support, not an
 owner. `Own` requires a majority of granted promises; a refused promise leaves the fence
 raised but contributes no promise support. The model checks `owns` only after the promise

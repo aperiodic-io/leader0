@@ -7920,7 +7920,11 @@ mod model_owned_gate {
             };
             Batch::encode(&log, seq, &[(seq, &b"plain"[..])]).unwrap()
         };
-        let gate = node.local.plain_write_gate("gated").await.unwrap();
+        let gate = node
+            .local
+            .plain_write_gate("gated", || false)
+            .await
+            .unwrap();
         let promise = {
             let node = node.clone();
             tokio::spawn(async move {
