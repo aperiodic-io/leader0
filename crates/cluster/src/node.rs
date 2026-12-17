@@ -1625,11 +1625,6 @@ impl<T: Tenancy> NodeOf<T> {
                     log.stream,
                     self.members().version
                 );
-                // (under write caching, what it vouches for is on disk first: a power cut
-                // takes back what was not fsynced, and the hand-off gives its copy up)
-                if self.local.cfg.flush_delay_ms > 0 {
-                    self.local.wal.sync().await?;
-                }
                 let lacks = |&(first_seq, ident): &(u64, u64)| {
                     let id = BatchId {
                         log: log.clone(),
@@ -1637,9 +1632,14 @@ impl<T: Tenancy> NodeOf<T> {
                     };
                     !self.local.store.has(&id, ident)
                 };
-                ControlResp::Lacks {
-                    seqs: batches.iter().filter(|b| lacks(b)).map(|b| b.0).collect(),
+                let seqs = batches.iter().filter(|b| lacks(b)).map(|b| b.0).collect();
+                // (under write caching, what it vouches for is on disk before it answers: a
+                // power cut takes back what was not fsynced, and the hand-off gives its copy up.
+                // Synced after it looked, so a batch written between the two is synced too)
+                if self.local.cfg.flush_delay_ms > 0 {
+                    self.local.wal.sync().await?;
                 }
+                ControlResp::Lacks { seqs }
             }
             Control::Inventory {
                 from,
