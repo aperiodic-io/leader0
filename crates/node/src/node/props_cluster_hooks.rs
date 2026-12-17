@@ -362,3 +362,39 @@ async fn the_bytes_a_frame_on_its_way_holds_are_counted_by_whose_it_is() {
     }
     assert_eq!(node.admitted_bytes(), (1_004, 2_004));
 }
+
+/// Why: a request about one stream's data is answered from one of that stream's nodes, and the
+/// node asked passes it on when it is not one (`on_its_nodes`). What a peer asks about this
+/// node's own copies (the marks it is told, what it holds, a range's identities, how far it
+/// followed a log) is answered by the node asked, whatever stream it names: passed on, it
+/// would describe another node's disk.
+#[test]
+fn a_stream_s_request_goes_to_its_nodes_and_a_peer_s_question_to_the_node_asked() {
+    let log = LogId {
+        stream: "s".into(),
+        writer: "w".into(),
+        epoch: 1,
+    };
+    assert_eq!(
+        on_its_nodes(&Control::Latest { stream: "s".into() }),
+        Some("s")
+    );
+    let id = BatchId {
+        log: log.clone(),
+        first_seq: 0,
+    };
+    for c in [
+        Control::Acked {
+            marks: vec![(log.clone(), vec![(0, 1)])],
+        },
+        Control::Held { id },
+        Control::Idents {
+            log,
+            from: 0,
+            to: 1,
+        },
+        Control::Followed,
+    ] {
+        assert_eq!(on_its_nodes(&c), None, "{c:?}");
+    }
+}
