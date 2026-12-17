@@ -1522,6 +1522,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
+name = "leader0-bench"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "leader0-client",
+ "leader0-cluster",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "leader0-client"
 version = "0.9.0"
 dependencies = [
