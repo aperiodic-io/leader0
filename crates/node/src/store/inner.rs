@@ -1074,6 +1074,8 @@ impl Inner {
             let l = &mut self.logs[ix as usize];
             (l.trimmed, l.contig, l.high, l.ooo) = (0, 0, 0, false);
             (l.cold, l.gone) = (Vec::new(), Box::default());
+            // (a mark is of the bytes it held: none of what it takes again)
+            l.acked = Box::default();
         }
         let s = self.streams.get_mut(stream).unwrap();
         (s.since, s.dirty) = (at, true);
