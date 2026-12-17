@@ -42,7 +42,8 @@
 (deftest the-wipe-is-asked-for-by-name-and-never-beside-faults-that-take-copies
   (let [errors (fn [s] (:errors (clojure.tools.cli/parse-opts ["--nemesis" s] d/cli-opts)))]
     (is (empty? (errors "wipe")))
-    (is (empty? (errors "wipe,partition,pause,clock")))
+    (is (empty? (errors "wipe,clock")))
+    (is (re-find #"wipe cannot run" (str (first (errors "wipe,partition")))))
     (is (empty? (errors "all")))
     (is (not (contains? (d/parse-faults "all") :wipe)))
     (is (re-find #"wipe cannot run" (str (first (errors "wipe,kill")))))

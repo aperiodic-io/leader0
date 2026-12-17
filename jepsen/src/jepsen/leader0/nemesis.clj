@@ -35,9 +35,9 @@
 (def wipe-conflicts
   "The faults `wipe` is never composed with. A wipe takes one node's copies for good; kills
   (with lost tails), whole-cluster restarts and the moves of membership can take more copies
-  with it than a majority leaves, which loses data by construction, and a full disk stalls the
-  catch-up the next wipe waits for."
-  #{:kill :restart :membership :disk})
+  with it than a majority leaves, which loses data by construction; a full disk, a partition or
+  a frozen peer make a repair pass fetch nothing, which `caught-up?` reads as caught up."
+  #{:kill :restart :membership :disk :pause :partition})
 
 (defn fault-conflict
   "A message naming the faults of `faults` that must not run together, or nil."
@@ -143,12 +143,14 @@
   "How long the final heal waits between a wiped node's samples (the nodes repair every second)."
   2000)
 
-(def catch-up-tries
-  "How often the final heal samples the wiped node (2 minutes)."
-  60)
+(def catch-up-deadline-ms
+  "How long the final heal waits for the wiped node to catch up (2 minutes)."
+  120000)
+
+(defn now-ms [] (System/currentTimeMillis))
 
 (defn sample-of
-  "What a node's /metrics text says of its repair: whether it looked, the repair passes it ran,
+  "What a node's /metrics text says of its repair: the repair passes it ran,
   the bytes they fetched from every peer, and how many of its peers it holds a link to. nil for no text."
   [text]
   (when-not (str/blank? text)
@@ -157,21 +159,22 @@
                      :when k]
                  [k (parse-double v)])
           of   (fn [pfx] (for [[k v] vals :when (str/starts-with? k pfx)] v))]
-      {:looked   (long (or (first (of "leader0_looked")) 0))
-       :passes   (long (or (first (of "leader0_repair_pass_seconds_count")) 0))
+      {:passes   (long (or (first (of "leader0_repair_pass_seconds_count")) 0))
        :fetched  (long (reduce + 0 (of "leader0_repair_fetched_bytes_total")))
        :peers    (count (of "leader0_peer_up"))
        :peers-up (long (reduce + 0 (of "leader0_peer_up")))})))
 
 (defn caught-up?
   "Whether a node has caught up from its peers, by two of its samples, `prev` then `now`: it
-  has looked, holds a link to every one of its peers in both, and a repair
+  holds a link to every one of its peers in both, and a repair
   pass ran between the samples, not its first, which fetched nothing. A repair pass follows
-  every peer's log, so one that fetched nothing found nothing left to fetch."
+  every peer's log, so one that fetched nothing found nothing left to fetch. A limit: a link
+  that reads as up is local state, and a pass that could not reach a peer fetches nothing too,
+  which is why `wipe` is never composed with the faults that cut or freeze a peer
+  (`wipe-conflicts`)."
   [prev now]
   (boolean
     (and prev now
-         (= 1 (:looked prev) (:looked now))
          (pos? (:peers now))
          (= (:peers now) (:peers-up prev) (:peers-up now))
          (pos? (:passes prev))
@@ -184,14 +187,16 @@
   (sample-of (get (c/on-nodes test [node] (fn [t n] (ddb/metrics! t n))) node)))
 
 (defn await-caught-up!
-  "Samples `node` until it has caught up (`caught-up?`): true, or false after `catch-up-tries`."
+  "Samples `node` until it has caught up (`caught-up?`): true, or false once
+  `catch-up-deadline-ms` has passed."
   [test node]
-  (loop [prev (sample! test node), n 1]
-    (Thread/sleep (long catch-up-interval-ms))
-    (let [now (sample! test node)]
-      (cond (caught-up? prev now) true
-            (< n catch-up-tries)  (recur now (inc n))
-            :else                 false))))
+  (let [end (+ (now-ms) catch-up-deadline-ms)]
+    (loop [prev (sample! test node)]
+      (Thread/sleep (long catch-up-interval-ms))
+      (let [now (sample! test node)]
+        (cond (caught-up? prev now) true
+              (< (now-ms) end)      (recur now)
+              :else                 false)))))
 
 (defn wipe-package
   "One node at a time loses its disk for good and starts again empty, to catch up from its

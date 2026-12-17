@@ -35,7 +35,7 @@
 ;; node has caught up, never beside the faults that take copies, and the final reads only
 ;; after the catch-up.
 
-(def caught {:looked 1 :passes 5 :fetched 100 :peers 2 :peers-up 2})
+(def caught {:passes 5 :fetched 100 :peers 2 :peers-up 2})
 (def catching (assoc caught :fetched 40))
 
 (deftest a-node-has-caught-up-when-a-full-pass-fetched-nothing-with-every-peer-up
@@ -44,8 +44,6 @@
   (is (not (dn/caught-up? catching (assoc caught :passes 6))) "it still fetched")
   (is (not (dn/caught-up? (assoc caught :peers-up 1) (assoc caught :peers-up 1 :passes 6)))
       "a peer is down: a pass followed fewer than every peer")
-  (is (not (dn/caught-up? (assoc caught :looked 0) (assoc caught :looked 0 :passes 6)))
-      "the node has not looked yet")
   (is (not (dn/caught-up? nil caught)) "no earlier sample")
   (is (not (dn/caught-up? caught nil)) "the node does not answer")
   (is (not (dn/caught-up? (assoc caught :passes 0) (assoc caught :passes 1)))
@@ -57,7 +55,7 @@
                   "leader0_repair_fetched_bytes_total{peer=\"1\"} 10\n"
                   "leader0_repair_fetched_bytes_total{peer=\"2\"} 32\n"
                   "leader0_peer_up{peer=\"1\"} 1\nleader0_peer_up{peer=\"2\"} 1\n")]
-    (is (= {:looked 1 :passes 7 :fetched 42 :peers 2 :peers-up 2} (dn/sample-of text)))
+    (is (= {:passes 7 :fetched 42 :peers 2 :peers-up 2} (dn/sample-of text)))
     (is (= [3 2] ((juxt :peers :peers-up) (dn/sample-of (str text "leader0_peer_up{peer=\"3\"} 0\n")))))
     (is (nil? (dn/sample-of "")) "nothing of a node that said nothing")))
 
@@ -132,7 +130,7 @@
                 ddb/start! (fn [_ _] :started)
                 dn/sample! (fn [_ _] catching)
                 dn/catch-up-interval-ms 0
-                dn/catch-up-tries 3]
+                dn/catch-up-deadline-ms 0]
     (let [nem  (:nemesis (dn/wipe-package {:interval 1}))
           test {:nodes ["n1" "n2"]}]
       (n/invoke! nem test {:type :info :f :wipe})
@@ -142,7 +140,18 @@
 (deftest wipe-is-in-no-composition-that-can-take-a-majority-of-copies
   (is (not (contains? dn/all-faults :wipe)) "`all` leaves it out")
   (is (contains? dn/known-faults :wipe))
-  (doseq [other [:kill :restart :membership :disk]]
+  (doseq [other [:kill :restart :membership :disk :pause :partition]]
     (is (re-find #"wipe" (str (dn/fault-conflict #{:wipe other}))) (str "wipe with " other)))
-  (doseq [fs [#{:wipe} #{:wipe :partition} #{:wipe :pause :clock} #{:kill :partition}]]
+  (doseq [fs [#{:wipe} #{:wipe :clock} #{:kill :partition}]]
     (is (nil? (dn/fault-conflict fs)) (str fs))))
+
+;; The wait is bounded in time, not in samples: a node that answers slowly or not at all took
+;; seven minutes of a two-minute wait.
+(deftest the-wait-for-a-catch-up-ends-at-its-deadline
+  (let [t (atom 0)]
+    (with-redefs [dn/sample!               (fn [_ _] (swap! t + 50000) catching)
+                  dn/now-ms                (fn [] @t)
+                  dn/catch-up-interval-ms  0
+                  dn/catch-up-deadline-ms  120000]
+      (is (false? (dn/await-caught-up! {} "n1")))
+      (is (<= @t 200000) "a few samples, not sixty"))))
