@@ -539,9 +539,10 @@ impl<T: Tenancy> NodeOf<T> {
                 .take(RESEND_BATCHES)
                 .collect()
         };
-        let (mut sent, mut bytes) = (0, 0);
+        // (at most `RESEND_BATCHES` taken above, and about `RESEND_BYTES` sent)
+        let mut bytes = 0;
         for (id, crc, acked) in lowest {
-            if sent >= RESEND_BATCHES || bytes >= RESEND_BYTES {
+            if bytes >= RESEND_BYTES {
                 break;
             }
             self.resend_after.lock().insert(p.cfg.id, id.log.clone());
@@ -553,7 +554,7 @@ impl<T: Tenancy> NodeOf<T> {
             let Ok(f) = self.peer_raw(p, kind, body).await else {
                 return;
             };
-            (sent, bytes) = (sent + 1, bytes + b.bytes.len());
+            bytes += b.bytes.len();
             self.resent.fetch_add(1, Ordering::Relaxed);
             match parse_frame_ack(&f) {
                 Ok(a) if a.confirms(crc, p.cfg.id) => {
