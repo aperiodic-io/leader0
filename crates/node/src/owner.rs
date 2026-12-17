@@ -218,6 +218,7 @@ fn refused(why: Vec<Refused>, got: usize, need: usize) -> anyhow::Error {
     let worst = why.iter().max_by_key(|r| match r {
         Refused::Deleted(e) => (2, *e),
         Refused::Fenced(e) => (1, *e),
+        Refused::Written => (0, 1),
         Refused::Malformed => (0, 0),
     });
     match worst {
@@ -1031,6 +1032,7 @@ fn answer_of<A: Addon>(e: &anyhow::Error) -> OwnerResp {
         Some(Refused::Fenced(f)) => refusal(OwnerCode::Fenced, *f, why),
         Some(Refused::Deleted(f)) => refusal(OwnerCode::Deleted, *f, why),
         Some(Refused::Malformed) => refusal(OwnerCode::Malformed, 0, why),
+        Some(Refused::Written) => refusal(OwnerCode::Exists, 0, why),
         None => refusal(OwnerCode::Unknown, 0, why),
     }
 }
@@ -1713,7 +1715,21 @@ mod props_batches {
         assert_eq!(code(Refused::Fenced(4).into()), (OwnerCode::Fenced, 4));
         assert_eq!(code(Refused::Deleted(5).into()), (OwnerCode::Deleted, 5));
         assert_eq!(code(Refused::Malformed.into()), (OwnerCode::Malformed, 0));
+        assert_eq!(code(Refused::Written.into()), (OwnerCode::Exists, 0));
         assert_eq!(code(anyhow::anyhow!("lost")), (OwnerCode::Unknown, 0));
+    }
+
+    /// Why: a claim a majority refused says its weightiest refusal: a delete, then a newer
+    /// owner (it is fenced whatever else is so), then a writer's stream, over a malformed copy
+    /// (a writer's stream is refused for good; a malformed answer says nothing of the stream).
+    #[test]
+    fn a_refused_claim_says_its_weightiest_refusal() {
+        let worst = |why: Vec<Refused>| *refused(why, 0, 2).downcast_ref::<Refused>().unwrap();
+        let (w, m) = (Refused::Written, Refused::Malformed);
+        assert_eq!(worst(vec![w, m]), w);
+        assert_eq!(worst(vec![m, w]), w);
+        assert_eq!(worst(vec![w, Refused::Fenced(3)]), Refused::Fenced(3));
+        assert_eq!(worst(vec![Refused::Deleted(2), w]), Refused::Deleted(2));
     }
 
     /// Why: a coordinator's `Own` with its batch in binary is a node's request: from a client

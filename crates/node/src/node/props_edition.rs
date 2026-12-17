@@ -1887,3 +1887,46 @@ fn every_control_command_and_frame_kind_names_the_edition_it_needs() {
     let said = edition_serves(Kind::Replicate, Some(&t), false).unwrap_err();
     assert!(said.to_string().starts_with("a peer's replicate"), "{said}");
 }
+
+#[tokio::test]
+async fn a_claim_of_a_stream_a_writer_wrote_is_refused() {
+    // Why: a writer's acknowledged batch is on a majority of the stream's nodes, and a claim
+    // needs a majority's promises: if each node holding a writer's log and no owner's refuses
+    // to promise, no claim takes a writer's stream over (crates/models/src/owned_writer.rs,
+    // rules `refuse_written`, `by_log`). The refusal leaves the fence raised, and a node with
+    // an owner's log still promises a claim after a writer's batch reached it (the owner's
+    // stream, the writer's batch in it).
+    let d = tempfile::tempdir().unwrap();
+    let node = LocalNode::start(community(d.path())).await.unwrap();
+    let promise = |stream: &str, epoch| Control::Promise {
+        stream: stream.into(),
+        epoch,
+    };
+    let plain = |stream: &str| {
+        let log = LogId {
+            stream: stream.into(),
+            writer: "w".into(),
+            epoch: 0,
+        };
+        Batch::encode(&log, 0, &[(1, &b"plain"[..])]).unwrap()
+    };
+    assert_eq!(node.append(1, plain("p")).await.status, AckStatus::Ok);
+    assert_eq!(
+        ask_copy(&node, promise("p", 1)).await,
+        (0, Some(Refused::Written))
+    );
+    assert_eq!(
+        ask_copy(&node, promise("p", 2)).await,
+        (0, Some(Refused::Written)),
+        "a refused promise's raised fence let the next claim in (rule `by_log`)"
+    );
+    // an owner's stream a writer then wrote to: its claims go on
+    assert_eq!(ask_copy(&node, promise("session", 1)).await.1, None);
+    let b = obatch(1, 0, 1);
+    assert_eq!(
+        ask_copy(&node, own(1, &[(1, 0)], Some(&b), 0)).await,
+        (1, None)
+    );
+    assert_eq!(node.append(1, plain("session")).await.status, AckStatus::Ok);
+    assert_eq!(ask_copy(&node, promise("session", 2)).await.1, None);
+}

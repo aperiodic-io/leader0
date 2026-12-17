@@ -49,6 +49,16 @@ Feature: An owned stream has one owner, who numbers its events densely
     And node 1 is killed and restarted
     Then owner "third" reads every acknowledged event of stream "session-1" at its number, 3 of them
 
+  Scenario: A writer's stream is no owner's to take, asked of the node that missed its batch
+    A writer's batch is acknowledged on two of the three nodes; the third was down. A claim
+    run on the third, which holds nothing of the stream, is refused all the same: a claim needs
+    a majority, and a node of it holds the writer's batch.
+    Given a 3-node cluster with 1 MiB segments
+    When node 2 is stopped
+    And a writer of stream "plain-1" sends its batch 0 with 2 copies
+    And node 2 is started
+    Then owner "first" taking stream "plain-1" over through node 2 is refused, as a writer wrote it
+
   Scenario: A delete of a stream its owner has written nothing to yet deletes it for that owner
     Given a 3-node cluster with 1 MiB segments
     When owner "first" takes stream "session-2" over
