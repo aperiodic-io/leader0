@@ -1386,6 +1386,23 @@ the nodes the list adds, and off the nodes it leaves out.
   majority of the stream's nodes by each of those lists, the best as a hand-off's word
   (`Node::pull_copies`; a node the list leaves out answers a peer's look, `Control::Owned`).
   A majority of them unreachable for good keeps it refusing (runbooks/replace-a-node.md).
+- **A stream a node has promised to an owner takes no plain writer's batch**: a node whose
+  owned copy has a live fence above the stream's delete floor refuses a plain writer's local
+  admission and peer replication (`store_local` with `fenced`), and holds an admitted batch's local storage under a
+  per-stream striped gate (`LocalNode::plain_write_gate`, `owned_fences`; OwnedWriter rules
+  `owner_refuses_write`, `commit_check`). A `Promise` or an `Own` that raises a stream's fence
+  from not live holds that stream's write guard, so an operation admitted before the promise
+  becomes durable before the promise commits; an `Own` at an already live fence takes no gate
+  and waits on no plain write. Once a fence is live, plain batches on the stream are refused
+  before the gate. `owned_fences` holds `xxh3_64(stream)` and its fence (16 bytes a stream in
+  RAM; a collision can only refuse a plain write on another stream). A failed promise or a
+  claim that later fails still leaves the node's fence raised, so plain writers are refused on
+  that node for that stream until it is deleted and recreated above the floor; they see a bare
+  `Rejected` ack (the node logs the reason; no distinct wire reason). A stream deleted and
+  recreated above the floor takes writers again. Repair and a hand-off's copies are not
+  admission: they copy a batch a peer already holds, are never refused by a fence and never
+  count toward an acknowledgement, so a batch acknowledged before a promise still reaches a
+  fenced node that missed it (OwnedWriter `Repaired`).
 - **An owner's majority is of every list its nodes name**: each node's answer to an owner
   (`ControlResp::Copy`'s `lists`) names the stream's nodes by the list it goes by and by each
   list since it last settled (`Node::owner_lists`), and an owner's takeover (its promises and
@@ -1398,7 +1415,15 @@ the nodes the list adds, and off the nodes it leaves out.
   node has not settled under the one the cluster goes by, as the controller replaces a node
   only while every other has (`--force` gives it anyway, and says what it can lose). Lists
   given before the cluster settled would need a takeover to read a majority of every list not
-  yet retired (OwnedLists `MC_owned_lists_ungated`; spec/README.md, Not verified).
+  yet retired (OwnedLists `MC_owned_lists_ungated`; spec/README.md, Not verified). Before a
+  node records that it settled, it follows every peer's log once more after every peer goes by
+  the version (`Node::follow_peers` in `Node::hand_off`, OwnedSkew rule `fresh_follow`): a
+  peer can accept a batch of an older list after the repair pass that first followed it, and
+  settling on that stale follow would clear the old list's obligation before the batch was
+  seen. A peer's reply to an owner names the lists it goes by after its durable step
+  (`Node::owned_control`): a batch stored across adoption names the new list, so the old
+  owner's acknowledgement needs its majority too; one whose reply names the old list was
+  durable before adoption and the fresh follow sees it.
 - **A node that takes a stream** also follows its peers' logs again from their start, for
   the batches no leaving node had. A node the list can have given nothing keeps its place in
   them (`gains_none`): one the list leaves out, and one of a list that only gained nodes and
@@ -1436,7 +1461,10 @@ Limits.
 - **A hand-off sends one batch per request**, and asks about 4096 batches at a time. Moving a
   large stream takes as long as that takes. Limitation: batch the requests when it matters.
 - **Every stream is looked at once per change** (a read of every dormant stream's summary), on
-  every node; a node the list gave streams to follows its peers' logs again from their start.
+  every node; a node the list gave streams to follows its peers' logs again from their start,
+  and before settling follows every peer's log once more after every peer goes by the list
+  (`Node::follow_peers` in `Node::hand_off`, under `repair_lock`): another full follow pass per
+  list change, which adds to a move's time at a million streams.
 - **No copy is counted twice, and none is skipped, but the stream is not locked**: a delete or
   a retention pass during a hand-off makes the node hand the stream off again in its next pass.
   Two nodes of a list may not share an address (one node would vouch twice).

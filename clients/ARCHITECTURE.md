@@ -48,6 +48,10 @@ hierarchies makes `NotSent` and `Timeout` kinds of `Transport`, so a caller who 
 network fail" sees each, and one who asks "may it have been applied" asks for `NotSent`. A test
 or a scenario names the rule it holds by its id (`R6`, `C14`).
 
+A plain writer's append to a stream a node has promised to an owner is refused on that node,
+including after a claim that later failed, until the stream is deleted; the node's answer is a
+bare `Rejected` ack (`reason: rejected`), with no separate reason on the wire (the node logs why).
+
 ## Rules
 
 Each rule and the test in each client that holds it (`—`: none, a gap).

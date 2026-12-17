@@ -1670,9 +1670,12 @@ fn run_lists(
 //   acknowledged by the third and the two added owns without that entry
 //   (`MC_owned_copies_sync_alone`).
 //
-// Not here: the copies lowered. A node the list leaves out hands its copy and batches off
-// before it gives the stream up (OwnedLists' `Release`, `handoff_copy`), which this model does
-// not take; the code's rule is the same either way (spec/README.md).
+// Not here: the copies lowered, and lists that reach nodes at different times. A node the
+// list leaves out hands its copy and batches off before it gives the stream up (OwnedLists'
+// `Release`, `handoff_copy`), which this model does not take; the code's rule is the same
+// either way. `OwnedSkew` and `OwnedChain` (crates/models/src/owned_skew.rs, spec/OWNED.md)
+// model per-node list delivery, shrink, intermediate-list omission, handoff overlap and a
+// crash before settlement; this model remains the C1 raise case.
 
 const C_NODES: usize = 5;
 const C_LEN: usize = 2;

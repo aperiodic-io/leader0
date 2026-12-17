@@ -1,0 +1,465 @@
+# Owned streams: stage 0 transition system, host assumptions and counterexamples
+
+This is the stage-0 record for owned streams at reference revision
+`8eac680520b25d0fc5b28df75d503f4eb45ed940` (`crates/node/src/owner.rs`,
+`crates/node/src/owned.rs`, `crates/node/src/node/ownership.rs`,
+`crates/cluster/src/node.rs`, and the existing models in
+`crates/models/src/owned.rs` and `crates/models/src/owner_rpc.rs`). It states the
+transition system and its host assumptions, records reproducible counterexamples and
+new writer, shrink and skew cases, and lists the rules that are currently sufficient and
+those that require a protocol or policy change.
+
+The Rust models are the executable checks; this document is their shared specification.
+Production changes in this stage are limited to the confirmed settlement and plain-write
+races below, with models, tests and documentation in the same change.
+
+## 1. Transition system
+
+The system is two deterministic state machines for one stream generation, with the host
+routing events and serializing local transitions. A process may host a replica, a
+coordinator, or both.
+
+### 1.1 Recoverable replica state
+
+Logical facts per stream generation; a node reconstructs or persists them atomically
+before it serves again:
+
+| Fact | Meaning | Across a crash/restart |
+|---|---|---|
+| `generation` / delete floor | The current stream generation and the highest deleted epoch | Durable; an older generation's writes and promises at or below the floor are refused |
+| `fence` | Highest owner epoch promised or accepted at this node | Durable; a promise persists before its answer and a restart cannot lower it |
+| Accepted owner runs | Sparse `(epoch, start)` runs and their held prefix evidence | Durable; incomplete suffixes are not ranked as held |
+| Writer-log evidence | Whether the node holds an owner's log or a writer log (its `ends`, even after retention took batches) | Owner log and writer log presence survive retention; deletion removes them for the deleted generation |
+| Ledger marks | Acknowledged prefix mark, checkpoint mark, durable trim/gone boundary, held checkpoint pin | Durable or safely recomputable from the log; a missing range is not treated as authorized trimming without evidence |
+| Membership obligations | Current list and every list the node went by since settlement, plus carried intermediate list definitions | A list is durable before the node goes by it; settlement records durable evidence before retirement; a restart learns the same obligations |
+| Writer evidence | Whether a plain writer's batch is admitted, durable, replicated, repaired, retained or deleted | Admission and durable storage are distinct; a deletion resets evidence only for a new generation |
+| Ownership promise | Per-node granted promise epoch (not merely a raised fence after a refusal) | Durable with the fence; support for a partial promise is not ownership |
+
+A replica does not choose an epoch, a quorum or a winner. It compares epochs, refuses
+what its durable facts refuse, and reports the facts the coordinator asks for.
+
+### 1.2 Disposable coordinator state
+
+| Fact | Meaning |
+|---|---|
+| Epoch and candidate prefix | The claimant's epoch, plus the ranking of eligible returned copies |
+| Responding nodes and named lists | Distinct promises/sync acceptances and the list masks in their replies |
+| Adoption progress | Which nodes hold the candidate log and which promised; a partial promise is not a successful claim |
+| Outstanding operation | The operation identity, whether its outcome is known or uncertain, and whether the coordinator stepped down |
+| Per-peer held positions / ack watermark | What each peer is known to hold and the last acknowledged position |
+| Membership view | The stream's nodes and rules by the coordinator's current list, and every obligation discovered in replies |
+
+A coordinator may disappear at any time. A new coordinator must be built at a new epoch
+from durable replica evidence; the same epoch is never reconstructed after loss.
+
+### 1.3 Pending host work
+
+Pending actions carry correlation IDs and dependencies. A reply is released only for the
+matching completed persistence, and an uncertain write or cancellation invalidates the
+outstanding operation rather than converting uncertainty into refusal. The models
+represent admission (`pending`), durable delivery, replication/repair and crashes
+separately; the host performs the physical write and routes the event.
+
+### 1.4 Stream generation and exclusive mode
+
+Within one stream generation a node's observable mode is:
+
+- `Unclaimed`: no plain writer batch is acknowledged and no owner has a majority of
+  promises.
+- `Writer`: a plain writer batch is acknowledged and no owner has a majority of promises.
+- `Owned(epoch)`: a claim at `epoch` has a majority of promises (and, when established,
+  has an owner log adopted by a majority). A partial promise below the majority is not
+  `Owned`.
+- `mixed` is forbidden by the exclusive-mode invariant. The forbidden state is an
+  acknowledged plain writer batch together with a successful ownership claim.
+
+Evidence rules:
+
+- **Retention:** retention takes a node's writer batch, but the writer log remains in the
+  node's ends and still refuses an ownership promise until the stream generation is
+  deleted. (`Store::ends`; model rule `trim_keeps_end`.)
+- **Deletion:** a delete floor clears the stream's writer and owner evidence on a node and
+  fences older epochs; a majority delete closes the generation. A node that missed the
+  delete can retain old data until it learns the floor (a liveness delay, not authority
+  to resurrect the generation).
+- **Recreation:** a new generation starts unclaimed. The deleted generation's
+  acknowledgement facts do not carry into it (`new_generation`). A node that still holds
+  old writer evidence may refuse new claims until it applies the floor; that is liveness,
+  not permission to report the new generation owned.
+
+### 1.5 Transitions
+
+**Replica transitions (modelled in `OwnedWriter` and `OwnedSkew`):**
+
+- `Promise(epoch)` (`Copy::promise`, `Node::owned_control`): persist the raised fence
+  before replying; return the held copy and list obligations. A node refuses if its
+  delete floor or a newer fence refuses the epoch, if it is new to the stream and has not
+  settled, or when the writer/owner exclusion rule refuses.
+- `Look` after recording a promise (`Node::owned_control`): decide whether the node grants
+  the promise from what it holds *after* the durable promise is recorded. A refusal still
+  leaves the fence raised, but a raised fence is not a granted promise.
+- `Accept`/`Adopt(epoch, log, batch)` (`Copy::accept`, `Node::owned_control`): truncate a
+  losing suffix logically, preserve acknowledged prefixes, persist the new runs/mark/
+  checkpoint/gone point, answer only after persistence, and refuse older epochs/deleted
+  generations.
+- `AdmitLocal`, `AdmitPeer`, `AdmitRepair`, `Deliver` and `Repaired` (plain writer batch):
+  admission accepts a batch locally or for peer replication, repair copies a held one (never
+  refused by a promise, never an acknowledgement); delivery persists it and
+  may acknowledge it. A write already past admission is either serialized against the
+  promise's durable effects or revalidated atomically when committing.
+- `Trim`, `Delete`, `Recreate`: retention keeps writer-log end evidence; a majority delete
+  closes the generation; recreation clears old-generation acknowledgement evidence.
+- `AdoptList`, `Settle`, `Pull`, `HandOff`, `Release`: a node goes by a newer list at its
+  own time, settles by pulling copies from a majority of every applicable earlier list,
+  hands off entries before releasing a stream it leaves, and carries list obligations
+  forward until safe retirement. A crash after copying bytes but before settlement keeps
+  durable bytes and obligations and repeats settlement.
+
+**Coordinator transitions (modelled in `OwnedWriter`, `WriterCopies`, `OwnedSkew` and
+existing `OwnedStreams`/`OwnedCopies`):**
+
+- `Takeover`: gather distinct promises and copies, rank only prefixes actually held,
+  require a majority of each list named by replies (and of the count read), persist
+  adoption on a majority, and only then treat the claim as successful (`Own`). A partial
+  promise or failed adoption is not ownership.
+- `Append`/`OldAck(S)`: reserve the next position before dispatch; a node's acceptance
+  counts only if the node holds the stream by its list and does not fence the epoch.
+  Acknowledgement requires the writer count/old majority and a majority of every list in
+  the replies; a fenced answer stops the old owner, and ambiguity poisons the epoch.
+- `StepDown`/`Uncertain`: a fenced answer or an uncertain outcome prevents a new
+  acknowledgement; an old owner reaches only reachable nodes when no fenced answer
+  reaches it.
+- `HandOff`/`Release`: overlap with takeover is allowed; a leaving node transfers entries
+  to the new stream's nodes before release.
+
+## 2. Host assumptions and obligations
+
+These are assumptions of the abstract transition system and obligations to test at the
+adapter; the models check the logical order only where stated.
+
+1. **Persistence before reply.** A promise, adoption, checkpoint, mark, gone point or
+   writer batch is on stable storage before a reply that depends on it. A failed sync or
+   database write fences the node across streams before any dependent reply.
+2. **Serialization or atomic validation.** Admission of a plain writer batch and a promise
+   affecting the same stream must be serialized through their durable effects, or the
+   commit must validate the observed version atomically. A read followed by an unrelated
+   write leaves the race open. (Model checks both arms via `owner_refuses_write` and
+   `commit_check`.)
+3. **Authenticated, bound messages.** Peers are authenticated; responses bind to request,
+   generation and sender. Reordering, duplication, timeout and dropped futures preserve
+   uncertainty and cannot manufacture a successful decision or a definitive refusal.
+4. **Ack means durable.** Default durability requires stable storage before counting a
+   copy; deferred flush is a separate configuration with its own replica threshold and
+   fatal failure consequence. The host fences on any failed persistence.
+5. **One durable decision order.** Storage observations and conflicting local admissions
+   go through one transaction or one locked/validated path; cancellation and stale
+   completions release no dependent reply and cannot leave an old coordinator live at the
+   same epoch.
+6. **Evidence of physical storage.** A node can tell whether bytes are present, whether a
+   range was durably trimmed or deleted, and which checkpoint payload remains pinned.
+   Missing data is not evidence of authorization to trim or forget.
+7. **Membership list delivery and obligation carrying.** A list is persisted before it is
+   used. A node keeps every list it went by until retirement, and list adoption carries
+   all intermediate list definitions/obligations so a node that never saw an intermediate
+   list cannot omit them. Replies include every obligation needed for safety.
+8. **Retirement evidence.** Old list records may be forgotten only after durable evidence
+   shows every quorum of the old list can no longer make a conflicting new decision
+   (e.g. a majority of the old list is fenced/adopted under the new generation or its
+   evidence has been transferred to the new set). This is a proof obligation of the
+   protocol, not a local timeout.
+9. **Determinism boundary.** The engine reads no clock, creates no task, chooses no random
+   value and waits for no I/O. The host supplies the resulting actions.
+10. **Network delivery model.** A node may be unreachable asymmetrically; a coordinator's
+    request can reach only a subset of reachable nodes. The skew models use this to delay
+    list delivery and acknowledgement independently per node.
+
+## 3. Safety properties
+
+| Property | Observation |
+|---|---|
+| Agreement / prefix consistency / no lost ack | No different bytes are acknowledged at one position; a later successful owner preserves every acknowledged position still required by retention and deletion (`NoLostAck`). |
+| Durable promise / fencing | A restart cannot lower the effective fence; no older owner decides a conflicting suffix after a takeover (`fence`, `by_log`). |
+| Ack after persistence | Every success has the required distinct replicas and storage evidence under the selected durability policy (`admitted`/`Deliver`). |
+| Exclusive mode | An acknowledged plain writer and a successful ownership claim cannot coexist in a generation (`ExclusiveMode`; `WriterStreamUnclaimed`). |
+| Read committed / checkpoint safety | Reads stay within acknowledged prefixes; transferred checkpoints belong to that prefix and remain recoverable (`OwnedStreams` rows). |
+| Quorum intersection / safe retirement | A later takeover encounters the evidence needed to preserve every earlier decision even while configurations differ (`NoLostAck`, `AckKept`). |
+| Delete and retention safety | A deleted generation stays fenced; a missing range is not treated as authorized trimming without evidence. |
+| No false refusal | A definitively refused operation cannot later become acknowledged; a possibly chosen operation may return unknown (`OwnedStreams`, `OwnerRpc` rows). |
+
+Liveness is separate: eventual delivery, stable membership and storage progress, an
+available quorum for each outstanding obligation, an available prefix source and an
+eventually uncontested claimant. The models do not prove liveness; a permanent partition
+may require a new client request.
+
+## 4. Writer and owner exclusion (Q3)
+
+### 4.1 Fixed three-node list
+
+For three nodes, a successful claim needs two promises. A writer's batch acknowledged on
+two nodes therefore intersects every claim majority: with `refuse_written`, `look_after`
+and `by_log`, a node holding the writer log and no owner log refuses the claim promise
+after recording it. The original draft counterexamples remain:
+
+- `MC_owned_writer_claimed` (`refuse_written` off): two holders promise, claim owns
+  (`WriterStreamUnclaimed`).
+- `MC_owned_writer_look_first` (`look_after` off): a batch stored between the look and the
+  promise record is missed (`WriterStreamUnclaimed`).
+- `MC_owned_writer_by_fence` (`by_log` off): a refused promise's raised fence lets a later
+  claim in (`WriterStreamUnclaimed`).
+
+**Sub-majority writer acknowledgements break the intersection argument.** A legal
+producer/copies setting of one stores and acknowledges a writer batch on one node (A);
+a claim's majority {B,C} never touches A, promises on both, and owns. Local refusal at A
+does not help because A is outside the claim set. `MC_owned_writer_minority` keeps this
+counterexample (`writer_majority` off). Therefore **the local refusal rule alone cannot
+establish exclusion**. The required policy is: every permitted writer acknowledgement set
+must intersect every successful ownership claim set — for a fixed list, at least a
+majority of the stream's nodes. With that rule the models hold (`MC_owned_writer`,
+23,082 states). Alternatives beside a majority writer acknowledgement, each with a
+different availability or product cost:
+
+- a claim needs `n - w + 1` promises, where `w` is the writer's acknowledgement count;
+- claims are refused on streams whose writers may acknowledge below a majority;
+- a stream records its mode (plain or owned) when it is created.
+
+**Current code on main does not have the fixed-list refusal rules from the draft writer
+model** (`refuse_written`, `look_after`, `by_log`): a plainly written stream can be claimed
+even when the writer acknowledged on a majority. Those rules remain the draft fix;
+`OwnedWriter` models them as switches and keeps the counterexample with them off.
+
+### 4.2 Reverse rule: a promised owner refuses an incompatible plain write
+
+A node that has granted ownership must refuse an incompatible plain writer write: a
+client's batch or a peer's replication of one. Repair is not admission and is never refused
+by a promise: it copies a batch its source already holds (so the stream already has it) and
+no acknowledgement counts it (`AdmitRepair`/`Repaired` set `stored` but not `admitted`). A
+fenced node that refused repair would keep an acknowledged batch it missed one copy short
+for good (`model_owned_gate::a_fenced_node_repairs_a_plain_batch_but_refuses_a_new_one`,
+failed first). Without the rule a claim can own on {A,B} and a plain
+writer can still store/acknowledge on nodes that promised ownership:
+`MC_owned_writer_owner_write` (`owner_refuses_write` off) violates `ExclusiveMode`.
+
+**Operations already past admission.** Admission alone is insufficient. A write admitted
+at A and B before any promise can be delivered after a claim has recorded promises on both
+and owns; only commit-time revalidation (or durable serialization) drops it.
+`MC_owned_writer_admitted_before_promise` (`commit_check` off) violates `ExclusiveMode`.
+The host must serialize admission with promises or validate atomically at commit.
+At the code this is `LocalNode::plain_gates` (striped per stream, keyed by `xxh3_64(stream)`),
+`plain_write_gate` and `plain_fence_gate`, with `owned_fences` keyed by the same 64-bit hash
+(`crates/node/src/node.rs`, `append.rs`, `ownership.rs`). A plain writer batch holds its stream's
+read guard through local admission and durable storage (`store_local_gated`/`store_unexpired`);
+a `Promise` or an `Own` that raises a stream's fence from not live holds its write guard, while
+an `Own` at an existing live fence takes none and a plain batch on a live-fenced stream is
+refused before the gate. So an admitted write finishes before the promise commits and a later
+write sees the fence, without a node-wide lock or a second read guard on any path.
+`node::props_edition::a_plain_write_is_refused_once_an_owner_has_promised_the_stream`
+(failed first), `a_write_admitted_before_a_promise_finishes_before_the_promise_commits`
+(failed first), `a_promised_owner_refuses_a_plain_write_after_a_restart`,
+`plain_write_paths_take_the_gate_once_while_a_promise_waits`,
+`a_promise_on_one_stream_does_not_hold_plain_writes_on_another` and the cluster-path
+`owned::model_owner_copies::a_plain_write_is_refused_once_an_owner_has_promised_the_stream`
+hold the two rules at the node, and `features/owned.feature` refuses a plain writer's batch
+on a stream an owner took over; the mismatch is also a model rule switch
+(`owner_refuses_write`, `commit_check`).
+
+**Edges of the gate.** A fence equal to the delete floor is live: a promise at the floor's
+own epoch is the new stream's owner, and a delete's floor is above every fence it saw
+(`an_owner_promised_at_the_delete_floor_refuses_a_plain_write`, failed first). A
+byte-identical retry of a batch the node already holds passes the gate and answers as a
+duplicate, so a producer whose ack was lost is never told "nothing stored" for a stored
+batch (`a_retry_of_an_acknowledged_plain_batch_is_a_duplicate_after_a_promise`, failed
+first). The fence is raised in RAM before the promise's or `Own`'s durable step, under the
+write gate: a request dropped while its commit runs on the blocking pool cannot leave the
+durable fence above the in-RAM one (a refused promise leaves it where it was). Not tested
+by a failing case: the window is a task cancellation between the commit and the next
+statement, which no deterministic test reaches.
+
+**Partial promise versus established owner.** A stored `promised` bit is support, not an
+owner. `Own` requires a majority of granted promises; a refused promise leaves the fence
+raised but contributes no promise support. The model checks `owns` only after the promise
+majority, and `by_log` distinguishes no owner's log from a raised fence.
+
+### 4.3 Copy changes
+
+New nodes follow every peer's log before they settle (`Node::repair_pass`), so a writer
+batch already stored on A or B is learned by new nodes C, D and E during the follow; no new
+`settle_learns_writer` step is needed. The gaps on main are different:
+
+- The fixed-list refusal rules from the draft writer model are not on main. With them off,
+  a claim through C, D and E succeeds even when it has the writer-log evidence:
+  `MC_owned_writer_copies_main` (`refuse_written` off) violates `ExclusiveMode`.
+- A writer batch stored on A and B after C, D and E followed them is missed by the stale
+  `followed` flag: current `followed` stays true when a peer's log grows.
+  `MC_owned_writer_copies_stale_follow` (`fresh_follow` off) violates `ExclusiveMode`. A
+  fresh follow after every peer goes by the new list (`fresh_follow`, now done in
+  `Node::hand_off` after `peers_go_by`) sees it; `MC_owned_writer_copies` holds. Once every
+  peer is followed, even a one-copy writer acknowledgement is learned
+  (`MC_owned_writer_copies_minority` holds).
+
+Required policy/protocol changes for copy changes therefore remain: a safe writer
+acknowledgement policy (a majority, or one of the alternatives in §4.1), the draft
+fixed-list refusal rules, and fresh follow/evidence transfer before settlement. Local
+refusal alone still cannot establish exclusion for a sub-majority writer whose copies lie
+outside the claim majority (`MC_owned_writer_minority`).
+
+### 4.4 Retention, deletion and recreation
+
+- **Retention:** `Store::ends` keeps the writer log's presence after retention takes its
+  batches, so the node still refuses a claim (`MC_owned_writer_retention`, 894 states).
+  Forgetting the end with the batch lets a claim majority take the stream
+  (`MC_owned_writer_trim_no_end`, `trim_keeps_end` off; `WriterStreamUnclaimed`).
+- **Deletion / recreation:** a majority delete closes the generation and clears its
+  evidence; recreation starts a fresh generation (`MC_owned_writer_recreate`, 2,459
+  states). Carrying the deleted generation's acknowledgement flags into the new one makes
+  a valid new-generation owner conflict (`MC_owned_writer_recreate_carries_ack`,
+  `new_generation` off; `WriterStreamUnclaimed`).
+
+The immediate refusal fix for a fixed membership is independent of these broader policy
+and protocol changes, but the models show it must be paired with the writer quorum policy
+and cross-list evidence transfer before exclusion is claimed for all legal settings.
+
+## 5. Membership and retirement (Q2)
+
+### 5.1 Per-node list delay, raise and shrink
+
+Models `OwnedSkew` (five nodes) allow each node to adopt the new list at its own time,
+follow every peer's log under it (`Follow`), and settle only when its own `followed` is set,
+every peer and old-list node goes by the new list (`peers_go_by`, all adopted in this
+two-list model), and a new member has pulled copies from a majority of the old list
+(`Pull`, in every config). The old owner acknowledges on a reachable subset meeting its old
+majority and every list in the replies it hears; the new owner gathers promises and list
+obligations from the nodes it reaches.
+
+Current behavior still lets disjoint quorums survive even with those conditions, because a
+node that followed every peer before a peer's log grew keeps `followed` true:
+
+- **Raise (ABC -> ABCDE):** C, D and E follow every peer; the old owner acknowledges on A
+  and B under the old list; A and B adopt the new list; C, D and E settle on the stale
+  follow and clear `since`; a new claim on C, D and E owns without the old entry.
+  `MC_owned_skew_raise_no_lists` (`retain_lists` and `fresh_follow` off) violates
+  `NoLostAck`. This trace is confirmed as a real bug by the cluster test
+  `model_owner_copies::a_settle_after_a_peer_s_log_grew_keeps_the_old_owner_s_acknowledged_entry`
+  (failed first: `the new owner lost the acknowledged event (len 0)`).
+- **Shrink (ABCDE -> ABC or AB):** the same stale follow leaves a new claim's majority
+  without the old obligation; `MC_owned_skew_shrink_no_lists` violates `NoLostAck`, and
+  `MC_owned_skew_shrink_two` shows two surviving copies.
+
+Two independent rules close it:
+
+- `retain_lists` keeps naming the old list in replies after settlement until safe
+  retirement (`MC_owned_skew_raise_retained`, 70,649 states; the remaining configs also
+  carry the rule where stated).
+- `fresh_follow` invalidates a node's follow when a peer log grows and settles only after
+  a fresh follow (`MC_owned_skew_raise` 46,973 states, `MC_owned_skew_shrink` 77,591 states,
+  `MC_owned_skew_shrink_two` 1,771,420 states). `Node::hand_off` now runs that fresh follow
+  once every peer goes by the version, after `peers_go_by` and before
+  `record_handed_off` (`Node::follow_peers`), and pushes its follow errors to `errors` so a
+  failed follow says why the node has not settled instead of dropping them; the cluster test
+  above passes.
+- **Reply lists and in-flight writes:** `Node::owned_control` computes `owner_lists` after the
+  local durable step (`LocalNode::owned_control`), not before it. A batch the old owner sent
+  before a peer adopted the new list but which became durable after adoption therefore names
+  the new list in its reply; the old owner's `Owner::enough` then needs a majority of the new
+  list as well (and steps down if it does not have one), closing the window. If the reply
+  still names the old list, the batch was durable before adoption, and the fresh follow after
+  `peers_go_by` sees it. Thus the code needs no in-flight write step beyond replying with the
+  list current after persistence.
+
+**Retirement condition (proof obligation):** an old list record can be forgotten only
+once durable evidence shows every old quorum is fenced or covered by the new
+configuration and transferred evidence. The model keeps the obligations rather than
+proving an optimization for forgetting them; the transition system above records the
+required evidence. A majority of every list *mentioned in replies* is sufficient only
+under this obligation, because a reply path that omits a currently outstanding list makes
+the intersection claim false.
+
+### 5.2 A node that never saw an intermediate list
+
+`OwnedChain` uses L0 = ABC, L1 = ABCDE, L2 = ABC. The old owner acknowledged on C,D,E
+under L1. A and B go from L0 straight to L2, never seeing L1; the new owner on L2
+receives promises from A and B. Even with `retain_lists` on, A and B cannot name L1 if
+they never saw it: `MC_owned_chain_skips` (`carry_chain` off) violates `NoLostAck`.
+Adoption of L2 must carry the intermediate list definition/obligation (`carry_chain`), so
+A and B's replies include L1 and a claim needs a majority of L1 as well. `MC_owned_chain`
+(81,977 states) holds with the chain carried. The model fixes `retain_lists` on and omits
+`OwnedSkew`'s `fresh_follow`/settlement gating: if `fresh_follow` were modelled here, any
+old L1 majority of C,D,E contains a node of L2 (ABC), and A/B's follow of L2 peers after
+`peers_go_by` reads that node's log before they settle, so the code's fresh-follow rule
+closes this trace without `carry_chain`. `carry_chain` remains the rule for an
+implementation that retires or omits old-list obligations instead.
+
+### 5.3 Handoff overlap and crash before settlement
+
+- **Handoff overlap:** `HandOff` transfers a leaving node's entry to the new stream's
+  nodes, and `Release` may overlap a takeover. With `handoff_first`, release waits for the
+  hand-off (`MC_owned_skew_shrink_two` holds); without it, releasing all old holders loses
+  an acknowledged entry (`MC_owned_skew_release_early` violates `AckKept`).
+- **Crash before settlement:** `Pull` copies bytes durably before `Settle`; `Crash` after
+  copying loses only transient pull progress, keeps durable bytes and old obligations, and
+  settlement repeats. `MC_owned_skew_crash` (64,978 states) holds. A node that is new to
+  the stream promises only after it settles (`gained_refuses`), so a crash before
+  settlement cannot be turned into a successful claim.
+
+## 6. Executable checks and bounds
+
+All cases are in `crates/models` and run under `leader0-models pr` unless marked nightly.
+
+| Model | Cases and bounds |
+|---|---|
+| `OwnedWriter` (`owned_writer.rs`) | 3 nodes, one writer batch, up to 2 claims; `MC_owned_writer` 23,082 states; retention config 894 states; recreation config 2,459 states; each rule-off config above fails its named invariant. |
+| `WriterCopies` (`owned_writer.rs`) | 5 nodes, lists ABC → ABCDE, one claim, per-node adoption and follow; `MC_owned_writer_copies` and `MC_owned_writer_copies_minority` 6,627 states; `MC_owned_writer_copies_stale_follow` and `MC_owned_writer_copies_main` fail `ExclusiveMode`. |
+| `OwnedSkew` (`owned_skew.rs`) | 5 nodes, per-node list delivery, follow, pull, settlement conditions, handoff and crash; `MC_owned_skew_raise` 46,973 states; `MC_owned_skew_raise_retained` 70,649 states; `MC_owned_skew_shrink` 77,591 states; `MC_owned_skew_shrink_two` 1,771,420 states; `MC_owned_skew_crash` 64,978 states; stale-follow and release-early configs fail `NoLostAck`/`AckKept`. |
+| `OwnedChain` (`owned_skew.rs`) | 5 nodes, L0=L2=ABC and L1=ABCDE, 3 states per node for list progress; `MC_owned_chain` 81,977 states; `MC_owned_chain_skips` fails `NoLostAck`. |
+
+Preserved configs and existing tests:
+
+- `MC_owned_resume`, `MC_owned_split_unheld_rank`, `MC_owned_told_one_refusal`,
+  `MC_owned_copies_fixed_need`, `MC_owned_copies_sync_alone` and
+  `MC_owned_lists_ungated` remain present and unchanged in `crates/models/src/owned.rs`;
+  their existing `owned` count and tests are preserved.
+- The draft writer model's configs `MC_owned_writer`, `MC_owned_writer_claimed`,
+  `MC_owned_writer_look_first` and `MC_owned_writer_by_fence` are preserved with their
+  original counterexample invariants; the extended writer model absorbs the draft model,
+  so the draft code pull keeps only its code fix.
+
+## 7. Not verified and deliberate omissions
+
+- No unbounded proof, TLAPS proof or TLA+ specification is included in stage 0; the
+  models are bounded explicit-state checks. The TLA+ step remains optional/later as
+  stated in the staged plan.
+- The models abstract physical storage, wire framing and real scheduling. Host
+  obligations in §2 are assumptions to be tested at adapters; the existing owned model
+  tests (`owned::model_owned`, `owner_rpc`, acceptance tests) remain the connection to the
+  implementation for previously built behavior.
+- `OwnedWriter` models one batch, one writer, up to two claims and a simplified
+  generation reset; multiple writers/batches and full physical log/checkpoint payloads are
+  not modelled. `WriterCopies` models one claim, a single raise and its settlement pull;
+  other list sequences are covered by `OwnedSkew`/`OwnedChain`.
+- `OwnedSkew` abstracts the old owner's prior takeover obligations and treats the old
+  owner's acknowledgement as a reachable subset; it does not model full old-owner log
+  content or retention of entries. `OwnedChain` abstracts the old owner as already
+  acknowledged under L1 and does not model copying from L0; its purpose is the reply
+  omission obligation for an intermediate list.
+- Production changes in this stage are the confirmed settlement race (`follow_peers` in
+  `hand_off` before `record_handed_off`, with the cluster test above) and the reverse
+  plain-write refusal plus serialization gate (`plain_gates`, `owned_fences`,
+  `plain_write_gate`, `plain_fence_gate`; node and cluster tests above). The current code
+  still does not enforce a writer-majority policy for all producers or the draft fixed-list
+  refusal rules (`refuse_written`, `look_after`, `by_log`); those counterexamples are
+  follow-up protocol/policy work, kept independent of any later extraction. `retain_lists`
+  and `carry_chain` are not separate gaps in the code: `MC_owned_skew_raise` (and the shrink
+  configs) hold with `retain_lists` off once `fresh_follow` is on, and `OwnedChain` is a
+  model under `retain_lists` on with `fresh_follow` and settlement gating omitted; with the
+  code's fresh follow before `record_handed_off`, the old list's replies need not be kept
+  after settlement and no intermediate list definition needs to be carried in adoption.
+- The reverse plain-write gate uses the live owned fence and delete floor. A future
+  fixed-list refusal that leaves a fence raised on a writer-only stream must keep its
+  distinction from a granted owner promise when it lands; the model keeps `promised`
+  separate from the raised fence.
+- Readers of a stream read every writer log by cursor (`Store::read_logs_timed`,
+  `Store::read_kept`, with owner logs capped by `LocalNode::owner_ends` rather than other
+  logs filtered out), so a plain writer's batch stored after an owner promise would appear
+  in the owned stream's history. The reverse-rule refusal is therefore also a live read-path
+  fix, not only an exclusion invariant; the failed-first node and cluster tests cover it.
+- Liveness, availability through permanent partitions/retained old nodes and performance
+  are not established by these safety models.

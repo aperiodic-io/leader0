@@ -1722,6 +1722,188 @@ mod model_owner_copies {
         });
     }
 
+    /// Why (OwnedSkew `MC_owned_skew_raise_no_lists`): a settling node that followed every
+    /// peer's log before a peer accepted an old-list owner's batch must not forget its old
+    /// list and settle on the older follow. A peer's log can grow after the repair pass and
+    /// before every peer goes by the new list; `record_handed_off` must not clear `since` on
+    /// that stale follow.
+    #[test]
+    fn a_settle_after_a_peer_s_log_grew_keeps_the_old_owner_s_acknowledged_entry() {
+        runtime().block_on(async {
+            let c = cluster_of(5, 3).await;
+            let stream = "copies/settle-after-grow";
+            let on: Vec<usize> = (c.mc.nodes_of(stream, 0).await.unwrap().into_iter())
+                .map(|n| n.1 as usize)
+                .collect();
+            assert_eq!(on.len(), 3);
+            let added: Vec<usize> = (0..5).filter(|i| !on.contains(i)).collect();
+            let members: Vec<Member> = (0..5)
+                .map(|i| Member {
+                    id: i as u32,
+                    domain: c.cfgs[i].domain.clone(),
+                    addr: format!("tcp://{}", c.cfgs[i].listen_tcp.unwrap()),
+                })
+                .collect();
+            let five = Rules {
+                scheme: PLACEMENT_SCHEME,
+                target_copies: 5,
+                copies: Default::default(),
+            };
+            // old owner on the three-node list, no event yet
+            let old_owner = Owner::takeover_on(c.mc.clone(), on[0], stream, 1)
+                .await
+                .unwrap();
+            assert_eq!(old_owner.len(), 0);
+            // C, D and E go by the new list and follow every peer's log before A and B do
+            let followers = vec![on[2], added[0], added[1]];
+            for &i in &followers {
+                assert!(
+                    c.nodes[i]
+                        .adopt_list(2, members.clone(), five.clone())
+                        .await
+                        .unwrap()
+                );
+            }
+            for &i in &followers {
+                let (_, errors) = c.nodes[i].repair_pass().await;
+                assert!(errors.is_empty(), "node {i}: {errors:?}");
+            }
+            // the old owner's batch is acknowledged on A and B, after those follows
+            let log = LogId {
+                stream: stream.into(),
+                writer: OWNER.into(),
+                epoch: 1,
+            };
+            let batch = Batch::encode(&log, 0, &[(0, &b"old"[..])]).unwrap();
+            let own = Control::Own {
+                stream: stream.into(),
+                epoch: 1,
+                log: vec![(1, 0)],
+                batch: Some(batch.to_vec()),
+                gone: 0,
+                acked: 0,
+                ckpt: None,
+            };
+            for &i in &on[..2] {
+                let (_, _, held, refused) = ask(&c, i, own.clone()).await;
+                assert_eq!(refused, None, "node {i} refused the old owner's batch");
+                assert_eq!(held, 1, "node {i} did not hold the old owner's batch");
+            }
+            // A and B now go by the new list too; C, D and E settle
+            for &i in &on[..2] {
+                assert!(
+                    c.nodes[i]
+                        .adopt_list(2, members.clone(), five.clone())
+                        .await
+                        .unwrap()
+                );
+            }
+            for &i in &followers {
+                let (_, errors) = c.nodes[i].hand_off().await;
+                assert!(errors.is_empty(), "node {i}: {errors:?}");
+            }
+            // A and B are gone; a new owner claims through C, D and E
+            for &i in &on[..2] {
+                c.nodes[i].shutdown().await;
+            }
+            let new_owner = Owner::takeover_on(c.mc.clone(), followers[0], stream, 2)
+                .await
+                .unwrap();
+            assert!(
+                !new_owner.is_empty(),
+                "the new owner lost the acknowledged event (len {})",
+                new_owner.len()
+            );
+            for i in 0..5 {
+                c.nodes[i].shutdown().await;
+            }
+        });
+    }
+
+    /// Why (OwnedWriter, rules `owner_refuses_write`, `commit_check`): a cluster node refuses
+    /// a plain writer's batch once it has promised an owner, and still takes a plain stream and
+    /// a retry of a batch it holds. The explicit edge of the same gate on the cluster path.
+    #[test]
+    fn a_plain_write_is_refused_once_an_owner_has_promised_the_stream() {
+        runtime().block_on(async {
+            let c = cluster().await;
+            let plain = |stream: &str| {
+                let log = LogId {
+                    stream: stream.into(),
+                    writer: "w".into(),
+                    epoch: 0,
+                };
+                Batch::encode(&log, 0, &[(0, &b"plain"[..])]).unwrap()
+            };
+            assert_eq!(
+                c.nodes[0].append(1, plain("plain")).await.status,
+                AckStatus::Ok
+            );
+            assert!(c.nodes[0].append(1, plain("plain")).await.is_success());
+            let other = Batch::encode(
+                &LogId {
+                    stream: "plain".into(),
+                    writer: "w".into(),
+                    epoch: 0,
+                },
+                0,
+                &[(0, &b"other"[..])],
+            )
+            .unwrap();
+            assert_eq!(
+                c.nodes[0].append(1, other).await.status,
+                AckStatus::Conflict
+            );
+            assert_eq!(
+                ask(
+                    &c,
+                    0,
+                    Control::Promise {
+                        stream: "owned".into(),
+                        epoch: 1
+                    }
+                )
+                .await
+                .3,
+                None
+            );
+            assert_eq!(
+                c.nodes[0].append(1, plain("owned")).await.status,
+                AckStatus::Rejected
+            );
+            // (a repair with a peer down takes the error path of `follow_peers`, and an
+            // unsettled node says it waits for that peer)
+            let members: Vec<Member> = (0..3)
+                .map(|i| Member {
+                    id: i as u32,
+                    domain: c.cfgs[i].domain.clone(),
+                    addr: format!("tcp://{}", c.cfgs[i].listen_tcp.unwrap()),
+                })
+                .collect();
+            let rules = Rules {
+                scheme: PLACEMENT_SCHEME,
+                target_copies: 3,
+                copies: Default::default(),
+            };
+            assert!(c.nodes[0].adopt_list(1, members, rules).await.unwrap());
+            c.nodes[2].shutdown().await;
+            let (_, errors) = c.nodes[0].repair_pass().await;
+            assert!(!errors.is_empty(), "a down peer gave no repair error");
+            match c.mc.control(0, &Control::Placement).await.unwrap() {
+                ControlResp::Placement { waits, .. } => {
+                    assert!(
+                        waits.contains(&2),
+                        "node 0 did not wait for node 2: {waits:?}"
+                    )
+                }
+                r => panic!("{r:?}"),
+            }
+            for n in &c.nodes[..2] {
+                n.shutdown().await;
+            }
+        });
+    }
+
     /// Why (OwnedCopies `MC_owned_copies_fixed_need`): an owner kept the majority it read at its
     /// takeover. On three of five nodes it needs two; the copies raised to five, the two nodes
     /// the list adds took its next append with the first three down, and it was acknowledged

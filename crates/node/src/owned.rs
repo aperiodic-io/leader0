@@ -382,6 +382,24 @@ impl Copies {
         Ok(out)
     }
 
+    /// The fence of every stream whose record holds one (`Copy::fence` > 0), including a
+    /// promise that has not yet taken a log: the node's in-memory gate against plain writer
+    /// batches on a stream an owner has promised.
+    pub fn fences(&self) -> Result<Vec<(String, u64)>> {
+        let tx = self.db().begin_read()?;
+        let t = tx.open_table(TABLE)?;
+        let mut out = vec![];
+        for r in t.iter()? {
+            let (k, v) = r?;
+            if let Some(c) = Copy::decode(v.value())
+                && c.fence != 0
+            {
+                out.push((k.value().to_string(), c.fence));
+            }
+        }
+        Ok(out)
+    }
+
     /// The node's copy of the stream (an empty one if it has none). A record that does not
     /// decode is an error, never an empty copy: that would forget a fence.
     pub fn get(&self, stream: &str) -> Result<Copy> {

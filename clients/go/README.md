@@ -71,7 +71,9 @@ through `Flush`, `Sync`, `Reap` and `Reaped`. A batch's ack is told only once ev
 not holds the acks of those after it (head-of-line, as Kafka's acks are). A failed batch is one of
 three:
 
-- **Refused** (`ErrRefused`): nothing of it is stored, for example because its key was revoked. The
+- **Refused** (`ErrRefused`): nothing of it is stored, for example because its key was revoked, or
+  because the node has promised the stream to an owner (including after a claim that later failed, until the
+  stream is deleted; the ack is a bare `Rejected`). The
   producer goes on in a new epoch of its writer. The batches you sent after it in the old epoch
   are told refused too, even ones a node stored: they lie past its gap, and no reader reads them.
   Send their events again if you still may, under the same dedup ids or new ones: a copy stored

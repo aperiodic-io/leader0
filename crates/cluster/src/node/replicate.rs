@@ -218,11 +218,26 @@ impl<T: Tenancy> NodeOf<T> {
         {
             return (reject, false); // cannot possibly satisfy: no side effects yet
         }
+        // (a promise on this node waits for the plain write admitted before it to become
+        // durable, and a plain write after the promise sees its fence: `plain_write_gate`.
+        // The gate is taken once and held through `store_local_gated`, so this path cannot
+        // wait on a second read guard while a promise is queued.)
+        let held = || self.local.store.has(&batch.id, batch.ident());
+        let mut gate = match self
+            .local
+            .plain_write_gate(&batch.id.log.stream, held)
+            .await
+        {
+            Some(g) => Some(g),
+            None => return (reject, false),
+        };
         // a peer records a replicate as held here (RepairSkip's `send_held`): a batch whose
         // reserve was not new (a retry, a closed epoch, an index that did not read) is stored
         // here first, and one this node did not take is answered before any peer is sent it
         let begun = match self.local.begin_local(batch) {
-            Ok((b, None)) => (self.local.store_local(&b, true).await).map(|l| (b, None, Some(l))),
+            Ok((b, None)) => {
+                (self.local.store_local_gated(&b, true).await).map(|l| (b, None, Some(l)))
+            }
             r => r.map(|(b, s)| (b, s, None)),
         };
         let (batch, submitted, early) = match begun {
@@ -301,6 +316,7 @@ impl<T: Tenancy> NodeOf<T> {
                 let said = tokio::select! {
                     r = &mut local_fut, if !local_done => {
                         local_done = true;
+                        gate.take();
                         if let Err(e) = &r {
                             self.local_failed(fanned_out, e);
                         }

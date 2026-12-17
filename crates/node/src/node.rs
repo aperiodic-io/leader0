@@ -633,6 +633,93 @@ pub struct LocalNode<A: Addon = NoAddon> {
     hidden: AtomicUsize,
     /// The owners of owned streams this node runs for clients (`Kind::Owner`, `owner`).
     pub owners: crate::owner::Owners<A>,
+    /// Striped per-stream gates serializing a plain writer's admission and durable storage
+    /// against an owner's first promise or log taken on its stream (`owned_fences`;
+    /// OwnedWriter, rules `owner_refuses_write`, `commit_check`): plain writer batches hold a
+    /// read guard through their local store; a promise or `Own` that raises a stream's fence
+    /// from not live to live holds the write guard. Once the fence is live, plain batches are
+    /// refused before the gate. Fixed stripes keep a promise on one stream from waiting on
+    /// another's plain writes (a hash collision shares a stripe, never safety).
+    plain_gates: [tokio::sync::RwLock<()>; PLAIN_GATE_STRIPES],
+    /// The fence of each owned stream (`Copy::fence`), in RAM keyed by `owned_fence_key`:
+    /// loaded at the open and raised with each promise or log taken. A plain writer batch is
+    /// refused on a stream whose live fence is above its delete floor. A hash collision can
+    /// only refuse a plain write on another stream (safe, 2^-64), not admit one here.
+    owned_fences: parking_lot::RwLock<HashMap<u64, u64>>,
+}
+
+/// Stripes of `LocalNode::plain_gates`.
+const PLAIN_GATE_STRIPES: usize = 64;
+
+/// The key an owned stream's in-RAM fence is kept under: `xxh3_64` of its name. Not the name
+/// itself: a node built for millions of idle owned streams keeps only 8 bytes of key and 8 of
+/// fence per stream in RAM.
+fn owned_fence_key(stream: &str) -> u64 {
+    xxhash_rust::xxh3::xxh3_64(stream.as_bytes())
+}
+
+impl<A: Addon> LocalNode<A> {
+    /// The stripe of `plain_gates` a stream's plain writes and fence changes serialize on.
+    fn plain_gate_for(&self, stream: &str) -> &tokio::sync::RwLock<()> {
+        &self.plain_gates[(owned_fence_key(stream) as usize) % PLAIN_GATE_STRIPES]
+    }
+
+    /// Records a stream's owner fence in RAM (`owned_fences`) after its durable copy changed.
+    fn note_owned_fence(&self, stream: &str, fence: u64) {
+        let mut g = self.owned_fences.write();
+        let e = g.entry(owned_fence_key(stream)).or_default();
+        *e = (*e).max(fence);
+    }
+
+    /// Whether a plain writer batch of `stream` is refused here: the node has a live owner
+    /// fence for it above the stream's delete floor.
+    fn plain_write_refused(&self, stream: &str) -> bool {
+        let fence = self
+            .owned_fences
+            .read()
+            .get(&owned_fence_key(stream))
+            .copied()
+            .unwrap_or(0);
+        // (a promise at the floor's own epoch is the new stream's owner, `Copy::promise`; a
+        // delete's floor is above every fence it saw)
+        fence > 0 && fence >= self.store.floor(stream)
+    }
+
+    /// The gate a plain writer batch holds across its local admission and durable storage
+    /// (`LocalNode::append`, `Node::append_timed`, `store_local`): None when the stream has a
+    /// live owner promise (`owned_fences`). The returned guard keeps an owner's first promise
+    /// or `Own` waiting until the batch is durable, so no admitted batch lands after it.
+    /// `held`: the batch is one this node already holds, so a byte-identical retry of it is
+    /// still a duplicate after a promise, never a refusal (batch identity).
+    pub async fn plain_write_gate(
+        &self,
+        stream: &str,
+        held: impl Fn() -> bool,
+    ) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
+        // (refused at once: a live fence never goes down for a plain write, and a queued
+        // promise would otherwise hold a new plain batch behind the writer)
+        let refused = || self.plain_write_refused(stream) && !held();
+        if refused() {
+            return None;
+        }
+        let g = self.plain_gate_for(stream).read().await;
+        (!refused()).then_some(g)
+    }
+
+    /// The write gate for a promise or `Own` that may raise `stream`'s fence: None when a
+    /// live fence is already there (plain writes on the stream are already refused, so an
+    /// `Own` at the current fence on an owned append takes no gate and waits on no fsync).
+    async fn plain_fence_gate(
+        &self,
+        stream: &str,
+    ) -> Option<tokio::sync::RwLockWriteGuard<'_, ()>> {
+        if self.plain_write_refused(stream) {
+            return None;
+        }
+        // (held even if another promise made the fence live while this one waited: a write
+        // guard on a refused stream holds back no plain write)
+        Some(self.plain_gate_for(stream).write().await)
+    }
 }
 
 impl<A: Addon> LocalNode<A> {

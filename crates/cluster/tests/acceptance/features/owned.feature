@@ -212,6 +212,15 @@ Feature: An owned stream has one owner, who numbers its events densely
     Then owner "second" reads every acknowledged event of stream "session-11" at its number, 300 of them
     And owner "first"'s next append to stream "session-11" is refused, as another owner took over
 
+  Scenario: A plain writer's batch is refused on a stream an owner took over
+    A node that has promised ownership refuses an incompatible plain writer's batch, so a
+    writer cannot acknowledge copies beside the owner.
+    Given a 3-node cluster with 1 MiB segments
+    When owner "first" takes stream "session-1" over
+    And owner "first" appends 1 events to stream "session-1"
+    Then a new writer of stream "session-1" is refused by node 0
+    And owner "first" reads every acknowledged event of stream "session-1" at its number, 1 of them
+
   Scenario: An owner's event of 5 MiB, past what a batch in JSON held, is stored whole and read back
     Given a 3-node cluster with 8 MiB segments
     When owner "first" takes stream "session-12" over
