@@ -6701,6 +6701,46 @@ mod model_acked {
         assert!(node.local.is_fatal());
     }
 
+    /// Why (the same rule, end to end): the origin's own write fails after its batch went to a
+    /// peer that took it (not an fsync's error, which fences the log itself). The client is
+    /// told no success, though the peer holds the batch and records this node as holding it;
+    /// the node fences and takes no further write, so its restart in a new incarnation voids
+    /// that record.
+    #[tokio::test]
+    async fn an_origin_whose_write_fails_after_its_fan_out_refuses_every_later_write() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
+        c.segment_size = 1 << 20;
+        let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        c.storage_failpoints.append_error_once = Some(once.clone());
+        let (at, sent) = answering_peer(1, AckStatus::Ok).await;
+        c.peers = vec![PeerConfig {
+            id: 1,
+            domain: "b".into(),
+            addr: format!("tcp://{at}").parse().unwrap(),
+        }];
+        let node = Node::open(c).await.unwrap();
+        let peer = node.members().peers[0].clone();
+        let batch = |stream: &str| {
+            let log = LogId {
+                stream: stream.into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            Batch::encode(&log, 0, &[(0, b"x")]).unwrap()
+        };
+        once.store(true, Ordering::Release);
+        let (ack, _) = node.append_timed(2, batch("s0"), vec![peer.clone()]).await;
+        assert!(!ack.is_success(), "no success for a write that failed here");
+        assert_eq!(*sent.lock(), ["s0"], "the peer was sent it");
+        assert!(!once.load(Ordering::Acquire), "the fault fired");
+        assert!(node.local.is_fatal(), "the node is fenced");
+        let (ack, _) = node.append_timed(2, batch("s1"), vec![peer]).await;
+        assert!(!ack.is_success(), "it takes nothing more");
+        let (ack, _) = node.append_timed(1, batch("s2"), vec![]).await;
+        assert!(!ack.is_success(), "not even a write to itself alone");
+    }
+
     /// Why: a pass's re-sends are bounded in bytes as well as in count (each batch up to a frame):
     /// the pass that passes `RESEND_BYTES` ends with that batch, and the next goes on.
     #[tokio::test]
