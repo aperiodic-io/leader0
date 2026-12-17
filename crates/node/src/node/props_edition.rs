@@ -2244,4 +2244,15 @@ async fn a_retry_of_an_acknowledged_plain_batch_is_a_duplicate_after_a_promise()
         "a peer's replication of what the node holds"
     );
     assert_eq!(node.append(1, plain(1)).await.status, AckStatus::Rejected);
+    // repair of a batch a peer holds is not admission: stored after the promise (OwnedWriter
+    // `Repaired`), where a peer's fresh replication of it is refused
+    let new = Batch::parse(plain(2)).unwrap();
+    assert!(matches!(
+        node.store_local(&new, true).await.unwrap(),
+        Local::Closed(_)
+    ));
+    assert!(
+        matches!(node.store_local(&new, false).await.unwrap(), Local::Stored),
+        "repair was refused after a promise"
+    );
 }

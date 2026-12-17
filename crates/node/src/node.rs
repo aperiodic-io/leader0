@@ -716,8 +716,9 @@ impl<A: Addon> LocalNode<A> {
         if self.plain_write_refused(stream) {
             return None;
         }
-        let g = self.plain_gate_for(stream).write().await;
-        (!self.plain_write_refused(stream)).then_some(g)
+        // (held even if another promise made the fence live while this one waited: a write
+        // guard on a refused stream holds back no plain write)
+        Some(self.plain_gate_for(stream).write().await)
     }
 }
 
