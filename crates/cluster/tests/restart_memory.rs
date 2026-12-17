@@ -72,9 +72,12 @@ async fn write(node: &Arc<Node>, n: usize) {
 /// At 100,000 streams: the writes 22 MiB, the restart 139 MiB before an earlier change (every stream of the
 /// dedup window woken and kept, each with an index: ~1,430 B a stream), 14 MiB since. In CI
 /// (a coverage build beside other tests) the restart took 16 to 22 MiB and the writes 12 to 17,
-/// so the restart is held to a ceiling per stream, not to the writes' peak: `PER_STREAM`, ~2.8×
-/// CI's worst and ~2.2× under the bug's cost.
-const PER_STREAM: isize = 640;
+/// so the restart is held to a ceiling per stream, not to the writes' peak: `PER_STREAM`, ~2×
+/// under the bug's cost. Each log keeps the runs it marks acknowledged (`Log::acked`, the
+/// Replication model's `ack_shown`): ~44 B a stream more, a release build's restart 55 MiB
+/// (54.7 to 56.6) before them and 58 MiB (57.4 to 62.9) with them, where 640 B a stream
+/// (61 MiB) was crossed: 700 B a stream (67 MiB).
+const PER_STREAM: isize = 700;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_peaks_near_what_the_writes_did() {
