@@ -1700,8 +1700,13 @@ Storing at a replica and replying are one step; a power loss between them is a l
   `MC_contested_one_copy` with a crash before the checkpoint): an acknowledgement known only
   to a node whose disk is lost before it told a replica, or whose mark a crash takes before
   the checkpoint kept it, is not shown; at `copies` above half the stream's nodes the
-  acknowledged bytes still keep a majority of copies that vote, and below it they are kept on
-  the nodes that hold them but the log may stall there (hidden, counted). No SDK producer
+  acknowledged bytes still keep a majority of copies that vote, and below it the log may stall
+  there (hidden, counted), or, where the origin's crash took its mark and the other nodes hold
+  the other bytes, the origin gives the acknowledged bytes up (`MC_contested_one_copy_crash`
+  fails `AckedSurvive`). An ack below a majority is promised to survive its node's crash, not
+  a writer that reuses its identity meanwhile: the mark on disk before the ack that would keep
+  it (`marks_durable`, `MC_contested_one_copy_crash_durable`) costs an fsync more each such
+  ack (-43% saturated at one copy of three, measured), and is not built. No SDK producer
   sends two contents under one identity (a retry is the same bytes; a refused or unknown
   batch moves it to a new epoch); it takes a writer that reuses a writer and epoch
   (`producer_at`, `writer(epoch=…)`, a reused `Idempotency-Key`) or resumes at a saved
@@ -1902,6 +1907,8 @@ replicas sending the same key, one attempt per batch plus repair; `MC_one_copy`:
 | `MC_contested_regrown_stalls` (expect) | the rules built, 1 power loss, 1 disk lost | `Settles` fails: the cost of `firsthand_votes` | |
 | `MC_contested_head_count` (expect) | without `ack_settles`, 1 disk lost | `AckedSurvive` fails: a regrown copy's majority takes an acknowledged batch | |
 | `MC_contested_one_copy` | `copies = 1`: an ack at its origin alone, the other bytes on both other nodes | `AckedSurvive`, `AckedReadable` | 207,989 |
+| `MC_contested_one_copy_crash` (expect) | the same, the origin crashed before its checkpoint (its mark in RAM) | `AckedSurvive` fails: the known limit below a majority | |
+| `MC_contested_one_copy_crash_durable` | the same, with `marks_durable` (not built) | `AckedSurvive` | |
 | `MC_contested_ack_confirmed` (expect) | the same, `Contest::BEFORE` with `ack_forgot_on_confirm` (the code before) | `AckedSurvive` fails | |
 | `MC_contested_hides_acked` (expect) | without `ack_settles` | `AckedReadable` fails (M3) | |
 | `MC_contested_replica_untold` (expect) | without `replica_learns`, 1 disk lost | `ReadsAckedSettled` fails | |

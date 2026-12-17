@@ -323,9 +323,10 @@ mod replication {
         /// up or down, without a crash (`store::marks::MARK_RUNS`: past it a log's lowest run of
         /// marks goes). Bounded by `max_crashes`, as a crash before the checkpoint loses marks.
         pub marks_dropped: bool,
-        /// Rule `marks_durable` (`Node::append`, `LocalNode::persist_mark`): an ack below a
-        /// majority of the stream's nodes (`2 * copies <= nodes`) is answered only once the
-        /// origin's mark is on its disk, which a crash keeps. Off: the mark is in RAM until the
+        /// Rule `marks_durable` (not built: the cost is an fsync more each ack below a majority,
+        /// for a writer that reuses an identity, and such an ack is not promised that far): an
+        /// ack below a majority of the stream's nodes (`2 * copies <= nodes`) is answered only
+        /// once the origin's mark is on its disk, which a crash keeps. Off: the mark is in RAM until the
         /// checkpoint, and a crash before it takes the one thing that kept the batch
         /// (`MC_contested_one_copy_crash`, `AckedSurvive`). An ack at a majority needs none: its
         /// first-hand copies are a majority.
@@ -379,7 +380,6 @@ mod replication {
             repair_compares: true,
             firsthand_votes: true,
             expired_unknown: true,
-            marks_durable: true,
             ..Self::OFF
         };
         /// The rules the code had before the acknowledgement was told, shown and kept, and
@@ -388,7 +388,6 @@ mod replication {
             ack_shown: false,
             repair_compares: false,
             firsthand_votes: false,
-            marks_durable: false,
             ..Self::BUILT
         };
     }
@@ -3172,27 +3171,30 @@ pub fn cases() -> Vec<Case> {
             nightly: false,
             run: || check_safety(&contested_one(Contest::BUILT)),
         },
-        // ...through a crash too: the mark of an ack below a majority is on the origin's disk
-        // before the ack (`marks_durable`)...
+        // ...but not through a crash before the origin's checkpoint: its mark is in RAM till
+        // then, the crash takes the one thing that kept the batch, and the origin yields it to
+        // the other two nodes' bytes. Known limit, not promised (spec/README.md): an ack below a
+        // majority of the stream's nodes survives its node's crash, not a writer that reuses its
+        // identity with other bytes meanwhile...
         Case {
             name: "mesh/MC_contested_one_copy_crash",
             spec: "MCReplication",
             source_file: file!(),
-            expect: None,
+            expect: Some("AckedSurvive"),
             nightly: false,
             run: || check_safety(&contested_one_crash(Contest::BUILT)),
         },
-        // ...which a mark in RAM till the checkpoint is not: the crash takes the one thing that
-        // kept the batch, and the origin yields it to the other two nodes' bytes...
+        // ...which the mark on the origin's disk before the ack would keep (`marks_durable`,
+        // not built: an fsync more an ack below a majority, for a writer's bug)...
         Case {
-            name: "mesh/MC_contested_one_copy_crash_undurable",
+            name: "mesh/MC_contested_one_copy_crash_durable",
             spec: "MCReplication",
             source_file: file!(),
-            expect: Some("AckedSurvive"),
+            expect: None,
             nightly: false,
             run: || {
                 let c = Contest {
-                    marks_durable: false,
+                    marks_durable: true,
                     ..Contest::BUILT
                 };
                 check_safety(&contested_one_crash(c))

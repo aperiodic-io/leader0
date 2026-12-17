@@ -2216,8 +2216,11 @@ What the mesh provides:
   **Known limit:** an acknowledgement its origin did not tell any replica before its disk was
   lost, or whose mark a crash took before the checkpoint kept it, is not shown. At `copies`
   above half the stream's nodes the acknowledged bytes still hold a majority of copies that
-  vote; at fewer they are kept where they are, but the log can stall there, hidden and
-  counted, until an operator deletes the stream or a writer moves on. The SDKs' producers never send two
+  vote; at fewer the log can stall there, hidden and counted, until an operator deletes the
+  stream or a writer moves on, and an origin whose crash before its checkpoint took the mark
+  gives the acknowledged bytes up to the other nodes' (an ack below a majority survives its
+  node's crash, not a writer that reuses its identity meanwhile; keeping it would cost an
+  fsync more every such ack). The SDKs' producers never send two
   contents under one identity: a retry is the same bytes, and after a refused batch or one
   whose outcome is unknown they go on in a new epoch. It takes a writer that breaks "one
   producer at a time": two producers given the same writer and epoch (`producer_at`,
