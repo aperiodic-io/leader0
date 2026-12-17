@@ -102,8 +102,9 @@ Evidence rules:
   losing suffix logically, preserve acknowledged prefixes, persist the new runs/mark/
   checkpoint/gone point, answer only after persistence, and refuse older epochs/deleted
   generations.
-- `AdmitLocal`, `AdmitPeer`, `AdmitRepair` and `Deliver` (plain writer batch): admission
-  accepts a batch locally, for peer replication, or by repair; delivery persists it and
+- `AdmitLocal`, `AdmitPeer`, `AdmitRepair`, `Deliver` and `Repaired` (plain writer batch):
+  admission accepts a batch locally or for peer replication, repair copies a held one (never
+  refused by a promise, never an acknowledgement); delivery persists it and
   may acknowledge it. A write already past admission is either serialized against the
   promise's durable effects or revalidated atomically when committing.
 - `Trim`, `Delete`, `Recreate`: retention keeps writer-log end evidence; a majority delete
@@ -228,8 +229,13 @@ even when the writer acknowledged on a majority. Those rules remain the draft fi
 
 ### 4.2 Reverse rule: a promised owner refuses an incompatible plain write
 
-A node that has granted ownership must refuse an incompatible plain writer write,
-including replication and repair. Without that rule a claim can own on {A,B} and a plain
+A node that has granted ownership must refuse an incompatible plain writer write: a
+client's batch or a peer's replication of one. Repair is not admission and is never refused
+by a promise: it copies a batch its source already holds (so the stream already has it) and
+no acknowledgement counts it (`AdmitRepair`/`Repaired` set `stored` but not `admitted`). A
+fenced node that refused repair would keep an acknowledged batch it missed one copy short
+for good (`model_owned_gate::a_fenced_node_repairs_a_plain_batch_but_refuses_a_new_one`,
+failed first). Without the rule a claim can own on {A,B} and a plain
 writer can still store/acknowledge on nodes that promised ownership:
 `MC_owned_writer_owner_write` (`owner_refuses_write` off) violates `ExclusiveMode`.
 

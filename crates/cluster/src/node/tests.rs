@@ -7968,7 +7968,48 @@ mod model_owned_gate {
             .expect("the repair store path did not finish")
             .unwrap()
             .unwrap();
-        assert!(matches!(stored, Local::Closed(_)));
+        // (repair is not admission: it copies what a peer already holds, and is never refused
+        // by a fence, so an acknowledged batch a fenced node missed still reaches it)
+        assert!(matches!(stored, Local::Stored), "repair was refused");
+        node.local.shutdown().await;
+    }
+
+    /// Why (review of `9ad3e30`): a plain batch a majority acknowledged before an owner's
+    /// promise, missed by a node that then took the promise, must still reach that node by
+    /// repair. A fenced node that refused repair would keep the stream one copy short for good
+    /// (`OwnedWriter`, `AdmitRepair`: repair copies are never refused and never acknowledge).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fenced_node_repairs_a_plain_batch_but_refuses_a_new_one() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = leader0_node::test_util::single(0, "a", d.path().join("n"), "tok".into());
+        c.segment_size = 1 << 20;
+        let node = Node::open(c).await.unwrap();
+        let batch = |seq: u64| {
+            let log = LogId {
+                stream: "fenced".into(),
+                writer: "w".into(),
+                epoch: 0,
+            };
+            Batch::parse(Batch::encode(&log, seq, &[(seq, &b"plain"[..])]).unwrap()).unwrap()
+        };
+        let promise = node
+            .local
+            .owned_control(Control::Promise {
+                stream: "fenced".into(),
+                epoch: 1,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(promise, ControlResp::Copy { .. }));
+        // a client's batch or a peer's replication of one: refused after the promise
+        let fresh = node.local.store_local(&batch(1), true).await.unwrap();
+        assert!(
+            matches!(fresh, Local::Closed(_)),
+            "a new plain batch was not refused"
+        );
+        // repair of a batch a peer holds: stored
+        let repaired = node.local.store_local(&batch(0), false).await.unwrap();
+        assert!(matches!(repaired, Local::Stored), "repair was refused");
         node.local.shutdown().await;
     }
 }

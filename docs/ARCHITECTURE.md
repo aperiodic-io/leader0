@@ -1388,7 +1388,7 @@ the nodes the list adds, and off the nodes it leaves out.
   A majority of them unreachable for good keeps it refusing (runbooks/replace-a-node.md).
 - **A stream a node has promised to an owner takes no plain writer's batch**: a node whose
   owned copy has a live fence above the stream's delete floor refuses a plain writer's local
-  admission, peer replication and repair, and holds an admitted batch's local storage under a
+  admission and peer replication (`store_local` with `fenced`), and holds an admitted batch's local storage under a
   per-stream striped gate (`LocalNode::plain_write_gate`, `owned_fences`; OwnedWriter rules
   `owner_refuses_write`, `commit_check`). A `Promise` or an `Own` that raises a stream's fence
   from not live holds that stream's write guard, so an operation admitted before the promise
@@ -1399,7 +1399,10 @@ the nodes the list adds, and off the nodes it leaves out.
   claim that later fails still leaves the node's fence raised, so plain writers are refused on
   that node for that stream until it is deleted and recreated above the floor; they see a bare
   `Rejected` ack (the node logs the reason; no distinct wire reason). A stream deleted and
-  recreated above the floor takes writers again.
+  recreated above the floor takes writers again. Repair and a hand-off's copies are not
+  admission: they copy a batch a peer already holds, are never refused by a fence and never
+  count toward an acknowledgement, so a batch acknowledged before a promise still reaches a
+  fenced node that missed it (OwnedWriter `Repaired`).
 - **An owner's majority is of every list its nodes name**: each node's answer to an owner
   (`ControlResp::Copy`'s `lists`) names the stream's nodes by the list it goes by and by each
   list since it last settled (`Node::owner_lists`), and an owner's takeover (its promises and

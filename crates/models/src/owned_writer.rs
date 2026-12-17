@@ -13,7 +13,9 @@
 //!   admission, peer replication and repair): node `n` admits a writer's batch, pending until
 //!   `Deliver(n)` stores it durably. Peer and repair admission require a held copy at the
 //!   source. With `owner_refuses_write`, a node that has granted a claim's promise (or holds an
-//!   owner's log) refuses the write at admission.
+//!   owner's log) refuses the write at admission (local or peer). Repair (`Repaired(n)`,
+//!   `store_local(b, false)`) is never refused: it copies what the stream already holds, and
+//!   only admitted copies (`admitted`, the origin's fan-out) count toward the acknowledgement.
 //! - `Deliver(n)`: the pending write is stored durably; a copy set that meets the writer's
 //!   acknowledgement count acknowledges the batch. With `writer_majority`, that count is a
 //!   majority of the stream's nodes; off, the current legal minimum of one copy (a producer's
@@ -75,6 +77,12 @@ struct State {
     evidence: u8,
     /// Nodes with an admitted writer write not yet stored.
     pending: u8,
+    /// Nodes with a repair of a held copy not yet stored (`Node::repair_peer`'s
+    /// `store_local(b, false)`): never refused by a promise, never an acknowledgement.
+    repairing: u8,
+    /// Nodes whose copy was stored by admission (local or peer replication): the copies the
+    /// origin's fan-out counts toward the writer's acknowledgement.
+    admitted: u8,
     /// The writer's batch was acknowledged before any claim's first promise was recorded.
     written_first: bool,
     writer_acked: bool,
@@ -157,7 +165,7 @@ impl OwnedWriter {
             true => MAJORITY,
             false => 1,
         };
-        s.stored.count_ones() >= need
+        s.admitted.count_ones() >= need
     }
 
     /// Whether a claim owns in any generation (`owns` is reset when a generation is recreated).
@@ -187,6 +195,8 @@ impl Model for OwnedWriter {
                 s.evidence & bit != 0,
                 s.stored & bit != 0,
                 s.pending & bit != 0,
+                s.repairing & bit != 0,
+                s.admitted & bit != 0,
                 s.deleted & bit != 0,
                 flags(s.saw),
                 flags(s.recorded),
@@ -206,6 +216,8 @@ impl Model for OwnedWriter {
         t.stored = rename(old.stored);
         t.evidence = rename(old.evidence);
         t.pending = rename(old.pending);
+        t.repairing = rename(old.repairing);
+        t.admitted = rename(old.admitted);
         t.deleted = rename(old.deleted);
         for (j, &i) in order.iter().enumerate() {
             t.fence[j] = old.fence[i];
@@ -244,6 +256,7 @@ impl Model for OwnedWriter {
                     let mut t = *s;
                     t.stored |= bit;
                     t.evidence |= bit;
+                    t.admitted |= bit;
                     if !t.writer_acked && self.ack(&t) {
                         t.writer_acked = true;
                         if !t.promised_any {
@@ -254,27 +267,26 @@ impl Model for OwnedWriter {
                 }
             }
         } else {
-            // Writer admission: local write, peer replication, or repair of a held copy.
+            // Writer admission: local write or peer replication (`Node::append`,
+            // `Node::replicate`); repair of a held copy (`Node::repair_peer`) is not admission.
             for n in 0..NODES {
                 let bit = 1 << n;
-                if s.pending & bit == 0 && s.stored & bit == 0 && s.evidence & bit == 0 {
-                    // local admission
-                    if !(self.r.owner_refuses_write && self.has_promised(s, n)) {
-                        let mut t = *s;
-                        t.pending |= bit;
-                        out.push(t);
-                    }
-                    // peer replication and repair from another stored node
-                    for src in 0..NODES {
-                        if src == n || s.stored & (1 << src) == 0 {
-                            continue;
-                        }
-                        if !(self.r.owner_refuses_write && self.has_promised(s, n)) {
-                            let mut t = *s;
-                            t.pending |= bit;
-                            out.push(t);
-                        }
-                    }
+                if s.pending & bit != 0 || s.repairing & bit != 0 || s.stored & bit != 0 {
+                    continue;
+                }
+                if s.evidence & bit == 0 && !(self.r.owner_refuses_write && self.has_promised(s, n))
+                {
+                    // local admission, or a peer's replication from an origin holding it
+                    let mut t = *s;
+                    t.pending |= bit;
+                    out.push(t);
+                }
+                // repair from another stored node: never refused by a promise (the copy is
+                // already in the stream, on its source), and never an acknowledgement
+                if (0..NODES).any(|src| src != n && s.stored & (1 << src) != 0) {
+                    let mut t = *s;
+                    t.repairing |= bit;
+                    out.push(t);
                 }
             }
             // Deliver: pending write becomes durable, or is dropped by commit-time validation.
@@ -290,6 +302,7 @@ impl Model for OwnedWriter {
                 if !refused {
                     t.stored |= bit;
                     t.evidence |= bit;
+                    t.admitted |= bit;
                     if !t.writer_acked && self.ack(&t) {
                         t.writer_acked = true;
                         if !t.promised_any {
@@ -297,6 +310,18 @@ impl Model for OwnedWriter {
                         }
                     }
                 }
+                out.push(t);
+            }
+            // Repaired: the repair's copy is durable, as evidence, not as an acknowledgement.
+            for n in 0..NODES {
+                let bit = 1 << n;
+                if s.repairing & bit == 0 {
+                    continue;
+                }
+                let mut t = *s;
+                t.repairing &= !bit;
+                t.stored |= bit;
+                t.evidence |= bit;
                 out.push(t);
             }
         }
@@ -307,6 +332,7 @@ impl Model for OwnedWriter {
                 if s.stored & bit != 0 {
                     let mut t = *s;
                     t.stored &= !bit;
+                    t.admitted &= !bit;
                     if !self.r.trim_keeps_end {
                         t.evidence &= !bit;
                     }
@@ -326,6 +352,8 @@ impl Model for OwnedWriter {
                 t.stored &= !bit;
                 t.evidence &= !bit;
                 t.pending &= !bit;
+                t.repairing &= !bit;
+                t.admitted &= !bit;
                 t.owner_log[n] = 0;
                 t.fence[n] = 2;
                 if t.deleted.count_ones() >= MAJORITY {
