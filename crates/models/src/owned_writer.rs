@@ -738,6 +738,7 @@ mod tests {
 
         let mut s = State {
             stored: 0b001,
+            admitted: 0b001,
             ..Default::default()
         };
         assert!(!majority.ack(&s));
@@ -746,7 +747,10 @@ mod tests {
             ..majority
         };
         assert!(one.ack(&s));
+        // (a repaired copy is stored, never an acknowledgement: `Repaired`)
         s.stored = 0b011;
+        assert!(!majority.ack(&s));
+        s.admitted = 0b011;
         assert!(majority.ack(&s));
     }
 
