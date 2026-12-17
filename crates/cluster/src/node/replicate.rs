@@ -520,19 +520,25 @@ impl<T: Tenancy> NodeOf<T> {
     /// ends the pass to it.
     pub(super) async fn resend_unconfirmed(&self, p: &Peer) {
         let bit = 1u32 << p.cfg.id;
-        let mut lowest: Vec<(BatchId, u64, bool)> = (self.under.lock().iter())
-            .filter_map(|(log, m)| {
-                let (&first_seq, &(_, crc, _, _, acked)) =
-                    m.iter().find(|(_, at)| at.3 && at.2 & bit != 0)?;
-                let log = log.clone();
-                Some((BatchId { log, first_seq }, crc, acked))
-            })
-            .collect();
-        // (from the first log past the last the pass before reached: `under` is in log order)
-        if let Some(a) = self.resend_after.lock().get(&p.cfg.id) {
-            let at = lowest.partition_point(|(id, ..)| id.log <= *a);
-            lowest.rotate_left(at);
-        }
+        // (from the first log past the last the pass before reached, round to it: `under` is in
+        // log order; at most a pass's worth looked at under its lock, which appends take too)
+        let after = self.resend_after.lock().get(&p.cfg.id).cloned();
+        let lowest: Vec<(BatchId, u64, bool)> = {
+            use std::ops::Bound::{Excluded, Unbounded};
+            let g = self.under.lock();
+            let start = after.as_ref().map_or(Unbounded, Excluded);
+            let past = g.range::<LogId, _>((start, Unbounded));
+            let upto = after.iter().flat_map(|a| g.range::<LogId, _>(..=a));
+            past.chain(upto)
+                .filter_map(|(log, m)| {
+                    let (&first_seq, &(_, crc, _, _, acked)) =
+                        m.iter().find(|(_, at)| at.3 && at.2 & bit != 0)?;
+                    let log = log.clone();
+                    Some((BatchId { log, first_seq }, crc, acked))
+                })
+                .take(RESEND_BATCHES)
+                .collect()
+        };
         let (mut sent, mut bytes) = (0, 0);
         for (id, crc, acked) in lowest {
             if sent >= RESEND_BATCHES || bytes >= RESEND_BYTES {
