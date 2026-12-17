@@ -6584,12 +6584,15 @@ mod model_acked {
         assert_eq!(named(0).await, 0, "node 0 still names the log to node 1");
     }
 
-    /// Why: a re-send costs repair a batch of up to the frame cap, sequentially, for each log a
-    /// peer is counted for. A peer that refuses (a conflict, a full disk, a closed epoch) would
-    /// take one a log at every pass, holding the pass up: it gets one, and the pass's re-sends
-    /// end there. A pass sends at most `RESEND_BATCHES`, the rest left for the next; `leader0_repair_resent_total` counts what was sent.
+    /// Why (RepairSkip's MC_repairskip_resend_stops, `ResendDrains`): a pass stopped at the
+    /// first batch the peer did not confirm. A log whose batch the peer refuses for good (other
+    /// bytes it keeps) stood first in every pass, and every log after it waited for good, its
+    /// batches counted under-replicated. A refusal skips its log; a pass re-sends at most
+    /// `RESEND_BATCHES`, and a batch refused for good (a closed epoch) is counted no more. A peer
+    /// that cannot take a batch now (Unknown: a full disk, a regrown or gated peer) would take
+    /// none of the rest either: the pass to it ends there, every batch counted still.
     #[tokio::test]
-    async fn a_pass_re_sends_at_most_one_to_a_refusing_peer_and_at_most_its_cap() {
+    async fn a_pass_skips_a_refused_log_re_sends_the_rest_and_at_most_its_cap() {
         let count = |s: String| {
             let log = LogId {
                 stream: s,
@@ -6600,18 +6603,27 @@ mod model_acked {
         };
         // (peers that answer each replicate at once: their answers come well inside the RPC
         // timeout however slow this build is, as a real peer's fsync a batch under coverage did
-        // not, which ended the pass early)
-        for (status, logs, sent) in [
-            (AckStatus::Conflict, 2, 1),
-            (AckStatus::Ok, RESEND_BATCHES + 10, RESEND_BATCHES),
-        ] {
+        // not, which ended the pass early). s0's batch is refused, the others' taken; past the
+        // cap; all refused for good; none taken now.
+        type Answer = fn(&str) -> AckStatus;
+        let some: Answer = |s| match s {
+            "s0" => AckStatus::Conflict,
+            _ => AckStatus::Ok,
+        };
+        let cases: [(Answer, usize, usize, usize); 4] = [
+            (some, 3, 3, 1),
+            (|_| AckStatus::Ok, RESEND_BATCHES + 10, RESEND_BATCHES, 10),
+            (|_| AckStatus::Rejected, 3, 3, 0),
+            (|_| AckStatus::Unknown, 3, 1, 3),
+        ];
+        for (answer, logs, sent, left) in cases {
             let d = tempfile::tempdir().unwrap();
             let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
             c.segment_size = 1 << 20;
             c.peers = vec![PeerConfig {
                 id: 1,
                 domain: "b".into(),
-                addr: format!("tcp://{}", answering_peer(1, status).await.0)
+                addr: format!("tcp://{}", answering_peer_by(1, answer).await.0)
                     .parse()
                     .unwrap(),
             }];
@@ -6624,18 +6636,154 @@ mod model_acked {
                 node.confirmed(&BatchId { log, first_seq: 0 }, 0);
             }
             node.resend_unconfirmed(&peer).await;
-            assert_eq!(
-                node.resent.load(Ordering::Relaxed),
-                sent as u64,
-                "{status:?}"
-            );
-            assert_eq!(
-                node.under.lock().len(),
-                logs - sent * (status == AckStatus::Ok) as usize
-            );
+            assert_eq!(node.resent.load(Ordering::Relaxed), sent as u64, "{logs}");
+            assert_eq!(node.under.lock().len(), left, "{logs}");
             let said = format!("leader0_repair_resent_total {sent}\n");
             assert!(node.local.metrics().contains(&said), "{said}");
         }
+    }
+
+    /// Why (spec/README.md, "Not verified": a peer records a replicate's sender as holding the
+    /// batch, RepairSkip's `from_b`): under write caching a node answers a hand-off's
+    /// `Control::Lacks` from what it wrote, and a power cut takes back what was not fsynced:
+    /// it vouched for a batch it then lacked, and the stream's last copy went with the
+    /// hand-off. It syncs first.
+    #[tokio::test]
+    async fn a_node_syncs_before_it_vouches_for_what_it_holds() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
+        c.segment_size = 1 << 20;
+        c.flush_delay_ms = 60_000;
+        let node = Node::open(c).await.unwrap();
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
+        assert!(node.append_timed(1, b.clone(), vec![]).await.0.is_success());
+        let syncs = node.local.counters().fsyncs;
+        let ask = Control::Lacks {
+            log,
+            batches: vec![(0, Batch::parse(b).unwrap().ident())],
+        };
+        let f = Frame::new(
+            Kind::Control,
+            1,
+            Bytes::from(serde_json::to_vec(&ask).unwrap()),
+        );
+        let f = node.handle(f, Ident::Peer(1, 0)).await.unwrap();
+        let ControlResp::Lacks { seqs } = ControlResp::decode(&f.body).unwrap() else {
+            panic!("not lacks");
+        };
+        assert_eq!(seqs, Vec::<u64>::new(), "it holds it");
+        assert!(node.local.counters().fsyncs > syncs, "it synced first");
+    }
+
+    /// Why (RepairSkip's `send_held`, spec/README.md "Not verified"): a peer records the
+    /// sender of a replicate as holding the batch (`acked_by`), and its inventory leaves the
+    /// log out for it. A write that fails after the fan-out started, without fencing the node,
+    /// left that record standing for a batch the sender does not hold: its repair never
+    /// fetched it. The node fences: it restarts in a new incarnation, which voids the records.
+    #[tokio::test]
+    async fn a_local_write_that_fails_after_the_fan_out_fences_the_node() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
+        c.segment_size = 1 << 20;
+        let node = Node::open(c).await.unwrap();
+        let e = anyhow!("storage: invalid");
+        node.local_failed(false, &e);
+        assert!(
+            !node.local.is_fatal(),
+            "sent to no peer: refused, nothing to void"
+        );
+        node.local_failed(true, &e);
+        assert!(node.local.is_fatal());
+    }
+
+    /// Why: a pass's re-sends are bounded in bytes as well as in count (each batch up to a frame):
+    /// the pass that passes `RESEND_BYTES` ends with that batch, and the next goes on.
+    #[tokio::test]
+    async fn a_pass_re_sends_about_its_byte_budget() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
+        c.segment_size = 256 << 20;
+        let (at, sent) = answering_peer(1, AckStatus::Conflict).await;
+        c.peers = vec![PeerConfig {
+            id: 1,
+            domain: "b".into(),
+            addr: format!("tcp://{at}").parse().unwrap(),
+        }];
+        let node = Node::open(c).await.unwrap();
+        let peer = node.members().peers[0].clone();
+        let payload = vec![7u8; 900 << 10];
+        let mut len = 0;
+        for i in 0..80 {
+            let log = LogId {
+                stream: format!("s{i:02}"),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            let b = Batch::encode(&log, 0, &[(0, &payload[..])]).unwrap();
+            len = b.len();
+            node.append_timed(1, b.clone(), vec![]).await;
+            node.track(&Batch::parse(b).unwrap(), 1 << 1);
+            node.confirmed(&BatchId { log, first_seq: 0 }, 0);
+        }
+        node.resend_unconfirmed(&peer).await;
+        assert_eq!(
+            sent.lock().len(),
+            RESEND_BYTES.div_ceil(len),
+            "batches of {len} bytes"
+        );
+    }
+
+    /// Why (RepairSkip's MC_repairskip_resend_unrotated, `ResendDrains`): a pass began at the
+    /// lowest log each time, so with more logs than its cap the same logs went first in every
+    /// pass and the rest waited while those were refused. A pass begins after the last log the
+    /// one before reached, round the logs.
+    #[tokio::test]
+    async fn a_pass_begins_after_the_last_log_the_one_before_reached() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
+        c.segment_size = 1 << 20;
+        let (at, sent) = answering_peer(1, AckStatus::Conflict).await;
+        c.peers = vec![PeerConfig {
+            id: 1,
+            domain: "b".into(),
+            addr: format!("tcp://{at}").parse().unwrap(),
+        }];
+        let node = Node::open(c).await.unwrap();
+        let peer = node.members().peers[0].clone();
+        let n = RESEND_BATCHES + 40;
+        for i in 0..n {
+            let log = LogId {
+                stream: format!("s{i:03}"),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
+            node.append_timed(1, b.clone(), vec![]).await;
+            node.track(&Batch::parse(b).unwrap(), 1 << 1);
+            node.confirmed(&BatchId { log, first_seq: 0 }, 0);
+        }
+        node.resend_unconfirmed(&peer).await;
+        let first: Vec<String> = sent.lock().drain(..).collect();
+        let want: Vec<String> = (0..RESEND_BATCHES).map(|i| format!("s{i:03}")).collect();
+        assert_eq!(
+            first, want,
+            "the first pass: the cap's logs, in their order"
+        );
+        node.resend_unconfirmed(&peer).await;
+        let second: Vec<String> = sent.lock().drain(..).collect();
+        let want: Vec<String> = (RESEND_BATCHES..n)
+            .chain(0..RESEND_BATCHES - 40)
+            .map(|i| format!("s{i:03}"))
+            .collect();
+        assert_eq!(
+            second, want,
+            "the second: from where the first stopped, round"
+        );
     }
 
     /// A peer, as node `id`, that answers each replicate at once with `status` (`Ok`: one it
@@ -6643,6 +6791,14 @@ mod model_acked {
     async fn answering_peer(
         id: u32,
         status: AckStatus,
+    ) -> (std::net::SocketAddr, Arc<parking_lot::Mutex<Vec<String>>>) {
+        answering_peer_by(id, move |_| status).await
+    }
+
+    /// `answering_peer`, answering each replicate by its stream (`status_of`).
+    async fn answering_peer_by(
+        id: u32,
+        status_of: impl Fn(&str) -> AckStatus + Send + Sync + Copy + 'static,
     ) -> (std::net::SocketAddr, Arc<parking_lot::Mutex<Vec<String>>>) {
         use crate::rpc::read_frame;
         use bytes::BytesMut;
@@ -6668,6 +6824,7 @@ mod model_acked {
                                 };
                                 let b = Batch::parse(b).unwrap();
                                 seen.lock().push(b.id.log.stream.clone());
+                                let status = status_of(&b.id.log.stream);
                                 let crc = ack_crc(b.ident());
                                 let (copies, nodes) = (1, 1 << id);
                                 let a = Ack {
@@ -6693,8 +6850,8 @@ mod model_acked {
         (at, sent)
     }
 
-    /// Why: a pass re-sends a log's lowest unconfirmed batch log by log, and stops at the first
-    /// the peer refuses. It took them in a hash map's order, which differs from one map to the
+    /// Why: a pass re-sends a log's lowest unconfirmed batch log by log, and skips each the peer
+    /// refuses. It took them in a hash map's order, which differs from one map to the
     /// next: which logs went, and where the pass stopped, differed from one run to the next, and
     /// the simulation's seed 208 ran two ways. They go in their logs' order.
     #[tokio::test]
@@ -6722,11 +6879,8 @@ mod model_acked {
             node.confirmed(&BatchId { log, first_seq: 0 }, 0);
         }
         node.resend_unconfirmed(&peer).await;
-        assert_eq!(
-            *sent.lock(),
-            ["s00"],
-            "the first log, refused: the pass ends"
-        );
+        let want: Vec<String> = (0..64).map(|i| format!("s{i:02}")).collect();
+        assert_eq!(*sent.lock(), want, "each refused and skipped, in order");
     }
 
     /// Why: the re-send is only for what the peer is counted for once the append's own attempts

@@ -2214,6 +2214,10 @@ What the mesh provides:
   `writer(epoch=…)`, a reused `Idempotency-Key`), or an application that resumes at an
   `(epoch, seq)` it saved and sends other bytes for a batch whose outcome was unknown. Such an
   application must send the same bytes again for that batch, or start a new epoch.
+  Until a node learns of the conflict (a fan-out's or a resend's Conflict), the stream's nodes
+  can also go on serving different bytes for that batch: repair compares where each log ends,
+  not what it holds. Avoiding this is the writer's responsibility: the cluster does not detect
+  or settle it beyond the above.
 * A batch that returned `Unknown` may still exist. The client retries the same
   bytes, and repair propagates whatever copies exist.
 * Every one of a stream's nodes converges to the union of all its copies (anti-entropy).

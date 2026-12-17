@@ -78,7 +78,7 @@
 //! on the way, whose LSN B's position has passed, and that A's inventory would skip for B in
 //! every page of the rest of its log now.
 
-use crate::checker::{Case, CheckResult, Model, check_safety};
+use crate::checker::{Case, CheckResult, FairModel, Model, check_liveness, check_safety};
 
 const ACKS: usize = 3;
 const SEQS: usize = 5;
@@ -608,6 +608,117 @@ impl Model for Filter {
     }
 }
 
+/// The resend of what peers have not confirmed (`Node::resend_unconfirmed`), over several logs:
+/// log 0's batch the peer refuses for good (a closed epoch, other bytes it keeps), log 1 is
+/// busy (a batch unconfirmed again and again: the adversary's `Arrive`), log 2 is quiet with
+/// one unconfirmed batch. A pass sends at most `budget` batches (count and bytes alike here).
+/// Rules: `rotate` (each pass starts where the last stopped, as `settle_contested`), and
+/// `skip_refused` (a refusal skips its log; only a send that fails stops the pass, the link
+/// down). Today's code had neither: the pass started at the lowest log every time and stopped
+/// at the first refusal, and the quiet log behind the refused one waited for good.
+/// Property `ResendDrains`: under weak fairness of the pass, a log that takes no new batch
+/// is eventually confirmed.
+mod resend {
+    use super::*;
+
+    const LOGS: u8 = 3;
+    const REFUSED: u8 = 0;
+    const BUSY: u8 = 1;
+    const QUIET: u8 = 2;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub struct St {
+        /// Logs with an unconfirmed batch, bits.
+        under: u8,
+        /// Logs a pass sent to and the peer confirmed, bits: the goal is the quiet log's, so a
+        /// pass that clears what it did not send counts nothing.
+        confirmed: u8,
+        /// Where the next pass starts.
+        start: u8,
+    }
+
+    pub struct Resend {
+        pub rotate: bool,
+        pub skip_refused: bool,
+        pub budget: u8,
+    }
+
+    impl Resend {
+        fn pass(&self, s: &St) -> St {
+            let mut ns = *s;
+            let mut sent = 0;
+            let from = if self.rotate { s.start } else { 0 };
+            for k in 0..LOGS {
+                let l = (from + k) % LOGS;
+                if s.under & (1 << l) == 0 {
+                    continue;
+                }
+                if sent == self.budget {
+                    break;
+                }
+                sent += 1;
+                if l == REFUSED {
+                    if !self.skip_refused {
+                        break;
+                    }
+                    continue;
+                }
+                ns.under &= !(1 << l);
+                ns.confirmed |= 1 << l;
+            }
+            if self.rotate {
+                ns.start = (s.start + 1) % LOGS;
+            }
+            ns
+        }
+    }
+
+    impl Model for Resend {
+        type State = St;
+        fn init(&self) -> Vec<St> {
+            vec![St {
+                under: 0b111,
+                confirmed: 0,
+                start: 0,
+            }]
+        }
+        fn next(&self, s: &St, out: &mut Vec<St>) {
+            let mut v = vec![];
+            self.next_fair(s, &mut v);
+            out.extend(v.into_iter().map(|x| x.0));
+        }
+        fn check_inv(&self, _s: &St, _has_next: bool) -> Result<(), &'static str> {
+            Ok(())
+        }
+    }
+
+    impl FairModel for Resend {
+        fn property_name(&self) -> &'static str {
+            "ResendDrains"
+        }
+        fn num_fair_actions(&self) -> usize {
+            1
+        }
+        fn next_fair(&self, s: &St, out: &mut Vec<(St, u64)>) {
+            // Pass (fair)
+            out.push((self.pass(s), 1));
+            // Arrive: the busy log has a new unconfirmed batch (not fair: whenever)
+            if s.under & (1 << BUSY) == 0 {
+                out.push((
+                    St {
+                        under: s.under | 1 << BUSY,
+                        ..*s
+                    },
+                    0,
+                ));
+            }
+        }
+        fn goal(&self, s: &St) -> bool {
+            s.confirmed & (1 << QUIET) != 0
+        }
+    }
+}
+
 pub fn cases() -> Vec<Case> {
     let case = |name, expect, nightly, run: fn() -> CheckResult| Case {
         name,
@@ -618,6 +729,49 @@ pub fn cases() -> Vec<Case> {
         run,
     };
     vec![
+        // the resend rotating and skipping a refused log: the quiet log is confirmed
+        // (`ResendDrains`)...
+        case(
+            "repairskip/MC_repairskip_resend_drains",
+            None,
+            false,
+            || {
+                check_liveness(&resend::Resend {
+                    rotate: true,
+                    skip_refused: true,
+                    budget: 2,
+                })
+            },
+        ),
+        // ...not as the code was, from the lowest log each pass and stopping at the first
+        // refusal: the refused log first, the pass stops, every pass...
+        case(
+            "repairskip/MC_repairskip_resend_stops",
+            Some("ResendDrains"),
+            false,
+            || {
+                check_liveness(&resend::Resend {
+                    rotate: false,
+                    skip_refused: false,
+                    budget: 2,
+                })
+            },
+        ),
+        // ...nor skipping the refusal without rotating: the refused log and the busy one take
+        // the pass's budget each time (`rotate`; `skip_refused` is for the pass's throughput,
+        // and rotation alone drains here)
+        case(
+            "repairskip/MC_repairskip_resend_unrotated",
+            Some("ResendDrains"),
+            false,
+            || {
+                check_liveness(&resend::Resend {
+                    rotate: false,
+                    skip_refused: true,
+                    budget: 2,
+                })
+            },
+        ),
         case("repairskip/MC_c1_safe", None, false, || {
             check_safety(&Filter::Safe)
         }),

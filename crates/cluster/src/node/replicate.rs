@@ -131,8 +131,8 @@ impl<T: Tenancy> NodeOf<T> {
         // the peer holds what it sent, in the incarnation its link's hello said (`Node::append`
         // writes before it fans out; RepairSkip's `from_b`): its repair need not be told of it.
         // Not a hand-off's copy: its sender gives the stream up after.
-        // Limitation: an origin's write that fails without fencing its log (an `Invalid` it did
-        // not check first) leaves this record; spec/README.md, Not verified
+        // An origin's write that fails after its fan-out fences it (`local_failed`): it
+        // restarts in another incarnation, which voids this record.
         // (0: a peer before the hello said it, whose repair a record would not help)
         if fenced && from.1 != 0 {
             self.acked_by(from.0, from.1, &batch.id, batch.end_seq());
@@ -290,6 +290,7 @@ impl<T: Tenancy> NodeOf<T> {
                 }) as BoxFuture<'static, _>
             })
             .collect();
+        let fanned_out = !peers.is_empty();
         let mut fan = Fanout::new(self.local.cfg.id, copies, crc);
         fan.joint = self.joint(&batch.id.log.stream, copies);
         let (mut reply, mut tail): (Option<(Ack, bool)>, _) = (None, None);
@@ -300,6 +301,9 @@ impl<T: Tenancy> NodeOf<T> {
                 let said = tokio::select! {
                     r = &mut local_fut, if !local_done => {
                         local_done = true;
+                        if let Err(e) = &r {
+                            self.local_failed(fanned_out, e);
+                        }
                         if matches!(r, Ok(Local::Stored)) {
                             self.local.count(&batch.id.log.stream, |c| {
                                 c.appended_events += batch.kept();
@@ -365,6 +369,21 @@ impl<T: Tenancy> NodeOf<T> {
             });
         }
         out
+    }
+
+    /// This node's write of a batch failed (`e`), `sent` to its peers already: each recorded
+    /// this node as holding it (`acked_by`, RepairSkip's `from_b`), and its inventory would
+    /// leave the log out of this node's repair. The node fences (RepairSkip's `send_held`):
+    /// it takes nothing more till it restarts, in a new incarnation, which voids the records
+    /// (`reset_on_restart`). An fsync's failure fenced it already.
+    pub(super) fn local_failed(&self, sent: bool, e: &anyhow::Error) {
+        if sent && !self.local.is_fatal() {
+            tracing::error!(
+                "a write failed after its batch went to peers, which take this node for one \
+                 holding it: fenced, the node must restart ({e:#})"
+            );
+            self.local.fence().store(true, Ordering::Release);
+        }
     }
 
     /// Room among the bytes of copies that go on after their ack (`tail`) for a batch of `len`.
@@ -490,25 +509,43 @@ impl<T: Tenancy> NodeOf<T> {
 
     /// Sends `p` again what it has not confirmed of the appends whose attempts are over (a reply
     /// lost, a send that failed): the lowest such batch of each log, once a repair pass, at most
-    /// `RESEND_BATCHES` of them. Its ack (a duplicate's, if it holds it)
+    /// `RESEND_BATCHES` of them and about `RESEND_BYTES`. Its ack (a duplicate's, if it holds it)
     /// clears the count and records it (RepairSkip's `resend`: a peer that took and recorded a
     /// batch leaves its log out of its inventory for this node, so no frontier of its clears it).
-    /// Stops at the first send that fails or that the peer refuses (a conflict, a full disk, a
-    /// closed epoch): it would refuse the next alike, and repair waits for each.
+    /// A pass begins after the last log the pass before reached, round the logs (RepairSkip's
+    /// `resend` model, rule `rotate`), and a log the peer refuses is skipped (rule
+    /// `skip_refused`): one refused for good stood first in every pass, and every log after it
+    /// waited (MC_repairskip_resend_stops). A batch refused for good (a closed epoch) is counted
+    /// no more. A send that fails (the link is down) or that the peer cannot take now (Unknown)
+    /// ends the pass to it.
     pub(super) async fn resend_unconfirmed(&self, p: &Peer) {
         let bit = 1u32 << p.cfg.id;
-        let lowest: Vec<(BatchId, u64, bool)> = (self.under.lock().iter())
-            .filter_map(|(log, m)| {
-                let (&first_seq, &(_, crc, _, _, acked)) =
-                    m.iter().find(|(_, at)| at.3 && at.2 & bit != 0)?;
-                let log = log.clone();
-                Some((BatchId { log, first_seq }, crc, acked))
-            })
-            .take(RESEND_BATCHES)
-            .collect();
-        // Limitation: a count, not bytes (each up to the frame cap): a byte bound if large batches
-        // make a pass's re-sends slow
+        // (from the first log past the last the pass before reached, round to it: `under` is in
+        // log order; at most a pass's worth looked at under its lock, which appends take too)
+        let after = self.resend_after.lock().get(&p.cfg.id).cloned();
+        let lowest: Vec<(BatchId, u64, bool)> = {
+            use std::ops::Bound::{Excluded, Unbounded};
+            let g = self.under.lock();
+            let start = after.as_ref().map_or(Unbounded, Excluded);
+            let past = g.range::<LogId, _>((start, Unbounded));
+            let upto = after.iter().flat_map(|a| g.range::<LogId, _>(..=a));
+            past.chain(upto)
+                .filter_map(|(log, m)| {
+                    let (&first_seq, &(_, crc, _, _, acked)) =
+                        m.iter().find(|(_, at)| at.3 && at.2 & bit != 0)?;
+                    let log = log.clone();
+                    Some((BatchId { log, first_seq }, crc, acked))
+                })
+                .take(RESEND_BATCHES)
+                .collect()
+        };
+        // (at most `RESEND_BATCHES` taken above, and about `RESEND_BYTES` sent)
+        let mut bytes = 0;
         for (id, crc, acked) in lowest {
+            if bytes >= RESEND_BYTES {
+                break;
+            }
+            self.resend_after.lock().insert(p.cfg.id, id.log.clone());
             let Some(b) = self.local.store.get(&id).filter(|b| b.ident() == crc) else {
                 continue; // (`forget_gone`'s)
             };
@@ -517,18 +554,27 @@ impl<T: Tenancy> NodeOf<T> {
             let Ok(f) = self.peer_raw(p, kind, body).await else {
                 return;
             };
+            bytes += b.bytes.len();
             self.resent.fetch_add(1, Ordering::Relaxed);
-            let ack = parse_frame_ack(&f);
-            if !ack.as_ref().is_ok_and(|a| a.confirms(crc, p.cfg.id)) {
+            match parse_frame_ack(&f) {
+                Ok(a) if a.confirms(crc, p.cfg.id) => {
+                    self.acked_by(p.cfg.id, inc, &id, b.end_seq());
+                    self.confirmed(&id, bit);
+                }
                 // (the fan-out's request lost to a partition: the peer's Conflict to it, model
                 // rule `resend_learns`; the pass settles it after, `settle_contested`)
-                if ack.is_ok_and(|a| a.status == AckStatus::Conflict) && !acked {
-                    self.local.contest(&b);
+                Ok(a) if a.status == AckStatus::Conflict => {
+                    if !acked {
+                        self.local.contest(&b);
+                    }
                 }
-                return;
+                // (refused for good: a closed epoch there, a batch it cannot take: no resend
+                // will be confirmed, and counting it under target for good says nothing)
+                Ok(a) if a.status == AckStatus::Rejected => self.confirmed(&id, bit),
+                // (a peer that cannot take it now, a full disk, a regrown or gated peer, takes
+                // none of the rest either: the next pass)
+                _ => return,
             }
-            self.acked_by(p.cfg.id, inc, &id, b.end_seq());
-            self.confirmed(&id, bit);
         }
     }
 
