@@ -10,29 +10,63 @@ use tokio::io::AsyncWriteExt;
 
 type Script = Arc<dyn Fn(Control) -> (Kind, Bytes) + Send + Sync>;
 
-/// A peer that answers its hello, each control request as `script` says, and a replicate
-/// Unknown.
-async fn scripted(script: Script) -> std::net::SocketAddr {
+/// What a scripted peer of id `id` answers a replicate of `b`.
+type Replies = Arc<dyn Fn(&Batch, u32) -> Ack + Send + Sync>;
+
+/// A peer that takes nothing: Unknown.
+fn unknown() -> Replies {
+    Arc::new(|_, _| Ack {
+        status: AckStatus::Unknown,
+        copies: 0,
+        nodes: 0,
+        crc: 0,
+    })
+}
+
+/// A peer that confirms each batch it is sent.
+fn confirming() -> Replies {
+    Arc::new(|b, id| Ack {
+        status: AckStatus::Ok,
+        copies: 1,
+        nodes: 1 << id,
+        crc: ack_crc(b.ident()),
+    })
+}
+
+/// A peer that holds other bytes under each identity, which it shows acknowledged or not.
+fn conflicting(acked: bool) -> Replies {
+    Arc::new(move |_, _| Ack {
+        status: AckStatus::Conflict,
+        copies: if acked { CONFLICT_ACKED } else { 0 },
+        nodes: 0,
+        crc: 0,
+    })
+}
+
+/// A peer of id `id` that answers its hello, each control request as `script` says, and each
+/// replicate as `replies` says.
+async fn scripted(id: u32, script: Script, replies: Replies) -> std::net::SocketAddr {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = l.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
             let (mut s, _) = l.accept().await.unwrap();
-            let script = script.clone();
+            let (script, replies) = (script.clone(), replies.clone());
             tokio::spawn(async move {
                 let mut buf = BytesMut::new();
                 while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
                     let (kind, body) = match f.kind {
                         Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec().into()),
                         Kind::Control => script(serde_json::from_slice(&f.body).unwrap()),
-                        _ => {
-                            let a = Ack {
-                                status: AckStatus::Unknown,
-                                copies: 0,
-                                nodes: 0,
-                                crc: 0,
-                            };
+                        Kind::ReplicateTimed => {
+                            let b = decode_replicate_timed(f.body).unwrap().1[0].1.clone();
+                            let a = replies(&Batch::parse(b).unwrap(), id);
                             (Kind::Ack, encode_acks(&[a]))
+                        }
+                        _ => {
+                            let b = decode_replicate(f.body).unwrap().1;
+                            let a = replies(&Batch::parse(b).unwrap(), id);
+                            (Kind::Ack, a.encode())
                         }
                     };
                     let mut out = BytesMut::new();
@@ -87,10 +121,20 @@ async fn node_with(dir: &std::path::Path, scripts: Vec<Script>) -> Arc<Node> {
 
 /// `node_with`, its `target_copies` as given.
 async fn node_copies(dir: &std::path::Path, scripts: Vec<Script>, copies: u8) -> Arc<Node> {
+    let peers = scripts.into_iter().map(|s| (s, unknown())).collect();
+    node_replying(dir, peers, copies).await
+}
+
+/// `node_copies`, each peer answering replicates as its `Replies` say.
+async fn node_replying(
+    dir: &std::path::Path,
+    peers: Vec<(Script, Replies)>,
+    copies: u8,
+) -> Arc<Node> {
     let mut c = leader0_node::test_util::single(0, "a", dir.into(), "tok".into());
     c.segment_size = 1 << 20;
-    for (i, s) in scripts.into_iter().enumerate() {
-        let at = scripted(s).await;
+    for (i, (s, r)) in peers.into_iter().enumerate() {
+        let at = scripted(i as u32 + 1, s, r).await;
         c.peers.push(PeerConfig {
             id: i as u32 + 1,
             domain: format!("d{i}"),
@@ -422,4 +466,314 @@ async fn an_ack_below_a_majority_of_its_stream_s_nodes_writes_its_mark_whatever_
     let b = Batch::encode(&own, 0, &[(0, &b"x"[..])]).unwrap();
     assert!(node.append(1, b).await.is_success());
     assert_eq!(node.local.store.db().marks().unwrap().len(), 1);
+}
+
+/// Why (`ack_shown`): a frame of marks holds at most `TELL_BATCHES` however many logs they are
+/// of: the second log of a frame takes the room the first left, and the rest wait for the next.
+#[tokio::test]
+async fn a_frame_of_marks_holds_at_most_tell_batches_across_its_logs() {
+    let d = tempfile::tempdir().unwrap();
+    let frames = Arc::new(parking_lot::Mutex::new(vec![]));
+    let seen = frames.clone();
+    let peer = script(move |c| {
+        if let Control::Acked { marks } = c {
+            seen.lock()
+                .push(marks.iter().map(|m| m.1.len()).sum::<usize>());
+        }
+        answer(ControlResp::Committed)
+    });
+    let node = node_with(d.path(), vec![peer]).await;
+    let (a, b) = (
+        LogId {
+            writer: "a".into(),
+            ..log()
+        },
+        LogId {
+            writer: "b".into(),
+            ..log()
+        },
+    );
+    let mark = |log: &LogId, first_seq: u64| {
+        let id = BatchId {
+            log: log.clone(),
+            first_seq,
+        };
+        node.tell_acked(&id, first_seq, &[1]);
+    };
+    mark(&a, 0);
+    (0..TELL_BATCHES as u64).for_each(|s| mark(&b, s));
+    node.flush_tells(&node.members().peers[0].clone()).await;
+    assert_eq!(*frames.lock(), vec![TELL_BATCHES, 1]);
+    assert!(node.tell.lock().is_empty());
+}
+
+/// Why: marks a send failed to tell wait for the next pass, counted once each: counted twice,
+/// the queue would look full and the marks after them be dropped (`untold`).
+#[tokio::test]
+async fn marks_a_send_failed_to_tell_wait_counted_once() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
+    c.segment_size = 1 << 20;
+    // (a peer no one listens for)
+    let at = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    c.peers.push(PeerConfig {
+        id: 1,
+        domain: "d0".into(),
+        addr: format!("tcp://{at}").parse().unwrap(),
+    });
+    let node = Node::open(c).await.unwrap();
+    // (more than a frame: the pass leaves some queued, so its count is not rebuilt from none)
+    let n = TELL_BATCHES + 3;
+    for seq in 0..n as u64 {
+        let id = BatchId {
+            log: log(),
+            first_seq: seq,
+        };
+        node.tell_acked(&id, seq, &[1]);
+    }
+    let p = node.members().peers[0].clone();
+    for _ in 0..2 {
+        node.flush_tells(&p).await;
+        let g = node.tell.lock();
+        let q = &g[&1];
+        assert_eq!((q.0[&log()].len(), q.1), (n, n));
+    }
+}
+
+/// Why (`firsthand_votes`): a peer of a release before `Held` is asked for its bytes, and its
+/// copy counts toward the majority that settles a contest: two of three hold other bytes than
+/// this node's, which it takes. A peer whose answer is too short to hold a batch gives none.
+#[tokio::test]
+async fn an_old_peer_s_copy_makes_a_majority_and_a_short_answer_gives_none() {
+    let d = tempfile::tempdir().unwrap();
+    let (ours, other) = (batch(b"ours"), batch(b"other"));
+    let o = other.ident();
+    let (t1, t2) = (other.clone(), other.clone());
+    let scripts = vec![
+        script(move |c| match c {
+            Control::Held { .. } => held(o, false, true),
+            _ => batches(&t1),
+        }),
+        script(move |c| match c {
+            Control::Held { .. } => refused(),
+            _ => batches(&t2),
+        }),
+    ];
+    let node = node_with(d.path(), scripts).await;
+    holding(&node, &ours).await;
+    node.settle_by_evidence(&ours).await.unwrap();
+    assert_eq!(node.local.store.get(&ours.id).unwrap().bytes, other.bytes);
+
+    let d = tempfile::tempdir().unwrap();
+    let short = script(|c| match c {
+        Control::Held { .. } => refused(),
+        _ => (Kind::Batches, Bytes::from_static(b"\x01\x00")),
+    });
+    let node = node_with(d.path(), vec![short]).await;
+    holding(&node, &ours).await;
+    let e = node
+        .settle_by_evidence(&ours)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("majority"), "{e}");
+}
+
+/// Why (`firsthand_votes`): this node's own copy counts only if it votes: a disk regrown since
+/// holds bytes no ack was built of, and counted, they would make a majority of two of three.
+#[tokio::test]
+async fn this_node_s_copy_that_does_not_vote_is_not_counted() {
+    let d = tempfile::tempdir().unwrap();
+    let (ours, other) = (batch(b"ours"), batch(b"other"));
+    let (i, o) = (ours.ident(), other.ident());
+    let scripts = vec![
+        script(move |_| held(i, false, true)),
+        script(move |_| held(o, false, true)),
+    ];
+    let node = node_with(d.path(), scripts).await;
+    holding(&node, &ours).await;
+    node.set_votes_since(u64::MAX);
+    let e = node
+        .settle_by_evidence(&ours)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("majority"), "{e}");
+}
+
+/// Why (`repair_compares`, RepairSkip's `above_floors`): only a range whose digests differ,
+/// above both floors, is asked for its identities, from its first sequence: equal digests or a
+/// range retention took ask nothing.
+#[tokio::test]
+async fn only_a_range_that_differs_above_the_floors_is_asked_for_from_its_start() {
+    let d = tempfile::tempdir().unwrap();
+    let asked = Arc::new(parking_lot::Mutex::new(vec![]));
+    let seen = asked.clone();
+    let peer = script(move |c| {
+        if let Control::Idents { from, .. } = c {
+            seen.lock().push(from);
+        }
+        answer(ControlResp::Idents { batches: vec![] })
+    });
+    let node = node_with(d.path(), vec![peer]).await;
+    let p = node.members().peers[0].clone();
+    let b = batch(b"x");
+    holding(&node, &b).await;
+    let f = node.local.store.frontier(&log());
+    let ours = node.local.store.digests(&log(), &[0]).ranges[0].1;
+    let compare = |floor: u64, ranges: Vec<(u64, u64)>| {
+        let (node, p, f) = (node.clone(), p.clone(), f.clone());
+        async move {
+            let d = LogDigest { floor, ranges };
+            node.compare_digests(&p, [(f, d)].into_iter())
+                .await
+                .unwrap();
+        }
+    };
+    compare(0, vec![(0, ours)]).await;
+    compare(2 * DIGEST_RANGE, vec![(0, ours ^ 1)]).await;
+    assert!(asked.lock().is_empty(), "equal, or below a floor");
+    compare(0, vec![(1, 12345)]).await;
+    assert_eq!(*asked.lock(), vec![DIGEST_RANGE]);
+}
+
+/// An inventory with nothing in it, in `format`.
+fn empty_inventory(format: u8) -> (Kind, Bytes) {
+    answer(ControlResp::Inventory(Inventory {
+        incarnation: 1,
+        next: 0,
+        end: 0,
+        logs: vec![],
+        format,
+        digests: vec![],
+    }))
+}
+
+/// Why (`digest_incremental_only` off): a full sweep, which compares quiet logs again and asks
+/// a peer that refused format 2 for it again, runs on the first pass after a start, then not
+/// till `FULL_SWEEP_MS` has passed, then again.
+#[tokio::test]
+async fn a_full_sweep_runs_first_then_once_each_full_sweep_ms() {
+    let d = tempfile::tempdir().unwrap();
+    let formats = Arc::new(parking_lot::Mutex::new(vec![]));
+    let seen = formats.clone();
+    let peer = script(move |c| match c {
+        Control::Inventory { format, .. } => {
+            seen.lock().push(format);
+            empty_inventory(format)
+        }
+        Control::Followed => answer(ControlResp::Followed { next: 0 }),
+        _ => answer(ControlResp::Committed),
+    });
+    let node = node_with(d.path(), vec![peer]).await;
+    let p = node.members().peers[0].clone();
+    for (swept, sweeps) in [
+        (0, true),
+        (crate::store::now_ms(), false),
+        (crate::store::now_ms() - FULL_SWEEP_MS, true),
+    ] {
+        node.swept_ms.store(swept, Ordering::Relaxed);
+        p.frontiers_only.store(true, Ordering::Relaxed);
+        formats.lock().clear();
+        node.repair_pass().await;
+        let format = match sweeps {
+            true => INVENTORY_FORMAT,
+            false => INVENTORY_FORMAT_FRONTIERS,
+        };
+        assert_eq!(formats.lock().first(), Some(&format), "last swept {swept}");
+    }
+}
+
+/// Why (`CaughtUp`): a regrown node takes writes again once a majority of its cluster's nodes,
+/// itself counted, followed their logs to their ends: one of two is, two of four is not, three
+/// of five is. A peer that fails an inventory for another reason than its format is not
+/// taken for one of a release before it.
+#[tokio::test]
+async fn a_regrown_node_catches_up_with_a_majority_of_its_cluster() {
+    let follows = |ok: bool| {
+        script(move |c| match c {
+            Control::Followed => answer(ControlResp::Followed { next: 1000 }),
+            Control::Inventory { format, .. } if ok => empty_inventory(format),
+            Control::Inventory { .. } => (Kind::Error, Bytes::from_static(b"busy")),
+            _ => answer(ControlResp::Committed),
+        })
+    };
+    for (followed, failed, caught_up) in [(1, 0, true), (1, 2, false), (2, 2, true)] {
+        let d = tempfile::tempdir().unwrap();
+        let scripts = (0..followed + failed)
+            .map(|i| follows(i < followed))
+            .collect();
+        let node = node_with(d.path(), scripts).await;
+        node.repair_pass().await;
+        let at = format!("{followed} of {} peers followed", followed + failed);
+        assert_eq!(!node.regrown(), caught_up, "{at}");
+        for p in &node.members().peers {
+            assert!(!p.frontiers_only.load(Ordering::Relaxed), "{at}");
+        }
+    }
+}
+
+/// Why (`ack_shown`): a replica that holds other bytes under an identity says, in its
+/// Conflict, whether it knows them acknowledged; and an origin a peer shows other bytes
+/// acknowledged, its own acknowledged too, keeps both and counts them. At a majority (two
+/// copies of three) the ack writes no mark: its first-hand copies keep it.
+#[tokio::test]
+async fn a_conflict_says_whether_the_replica_s_bytes_were_acknowledged() {
+    let d = tempfile::tempdir().unwrap();
+    let (ours, other) = (batch(b"ours"), batch(b"other"));
+    let none = || script(|_| answer(ControlResp::Held { held: None }));
+    let node = node_with(d.path(), vec![none()]).await;
+    holding(&node, &ours).await;
+    let ack = node
+        .replicate(other.bytes.clone(), true, (1, 7), None)
+        .await;
+    assert_eq!(
+        (ack.status, ack.shows_acked()),
+        (AckStatus::Conflict, false)
+    );
+    assert!(node.local.store.mark_acked(&ours.id, ours.ident()));
+    let ack = node
+        .replicate(other.bytes.clone(), true, (1, 7), None)
+        .await;
+    assert_eq!((ack.status, ack.shows_acked()), (AckStatus::Conflict, true));
+
+    let d = tempfile::tempdir().unwrap();
+    let peers = vec![(none(), conflicting(true)), (none(), confirming())];
+    let node = node_replying(d.path(), peers, 3).await;
+    let ack = node.append(2, ours.bytes.clone()).await;
+    assert!(ack.is_success(), "{ack:?}");
+    assert!(node.acked_twice.lock().contains(&ours.id));
+    assert_eq!(
+        node.local.store.db().marks().unwrap(),
+        vec![],
+        "a majority's"
+    );
+}
+
+/// Why (`resend_learns`): a peer's Conflict heard only on a resend (the fan-out's request lost)
+/// contests this node's bytes, unless it knows them acknowledged.
+#[tokio::test]
+async fn a_conflict_heard_on_a_resend_contests_bytes_not_known_acknowledged() {
+    let d = tempfile::tempdir().unwrap();
+    let none = script(|_| answer(ControlResp::Held { held: None }));
+    let node = node_replying(d.path(), vec![(none, conflicting(false))], 2).await;
+    let ours = batch(b"ours");
+    let acked =
+        Batch::parse(Batch::encode(&LogId { epoch: 2, ..log() }, 0, &[(0, &b"a"[..])]).unwrap())
+            .unwrap();
+    for b in [&ours, &acked] {
+        holding(&node, b).await;
+        node.track(b, 1 << 1);
+        node.confirmed(&b.id, 0);
+    }
+    assert!(node.local.store.mark_acked(&acked.id, acked.ident()));
+    node.resend_unconfirmed(&node.members().peers[0].clone())
+        .await;
+    assert_eq!(
+        node.local.contested(),
+        vec![(ours.id.clone(), ours.ident())]
+    );
 }
