@@ -146,9 +146,26 @@ export class Cluster {
     }
   }
 
-  /** Stops node i (SIGSTOP): it takes connections and requests, and answers none, till cont. */
-  stop(i: number): void {
-    this.procs[i]?.kill("SIGSTOP");
+  /** Stops node i (SIGSTOP): it takes connections and requests, and answers none, till cont.
+   * Resolves once the kernel says it is stopped (`T` in /proc/<pid>/stat, where there is one):
+   * a signal is delivered when the process next runs, so a request sent right after `kill`
+   * could still be answered (C13, C16 flaked so). */
+  async stop(i: number): Promise<void> {
+    const p = this.procs[i];
+    if (!p?.pid) return;
+    p.kill("SIGSTOP");
+    const stat = `/proc/${p.pid}/stat`;
+    const state = (): string | undefined => {
+      try {
+        const s = readFileSync(stat, "utf8");
+        return s.slice(s.lastIndexOf(")") + 2, s.lastIndexOf(")") + 3);
+      } catch {
+        return undefined; // (no /proc: not Linux)
+      }
+    };
+    for (let n = 0; n < 500 && state() !== undefined && state() !== "T"; n++) {
+      await new Promise((r) => setTimeout(r, 2));
+    }
   }
 
   cont(i: number): void {

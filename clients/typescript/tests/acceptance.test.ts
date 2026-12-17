@@ -274,7 +274,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     const p = cl.producer("ts.stall", "w", { codec: Codec.None });
     sendNumbered(p, 0, 5);
     await flushSync(p);
-    c.stop(pref);
+    await c.stop(pref);
     try {
       sendNumbered(p, 5, 10);
       await p.flush();
@@ -297,7 +297,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     // asked of the next node, which runs)
     const cl = client({ rpcTimeoutMs: 400 });
     assert.equal(await cl.deletedBelow("ts.del"), 0n);
-    c.stop(pref);
+    await c.stop(pref);
     try {
       await assert.rejects(cl.delete("ts.del"), OutcomeUnknownError);
     } finally {
@@ -331,7 +331,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     const cl = client({ rpcTimeoutMs: 500 }, c.token, [c.dialAddrs[pref]]);
     const o = await cl.own("ts.own.stall");
     assert.equal(await o.append([{ timeUs: 1n, payload: "a" }]), 0n);
-    c.stop(pref);
+    await c.stop(pref);
     try {
       await assert.rejects(o.append([{ timeUs: 2n, payload: "b" }]), OutcomeUnknownError);
     } finally {
