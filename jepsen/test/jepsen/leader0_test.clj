@@ -34,3 +34,18 @@
   (is (= :one (d/lose-policy {:lazyfs true :faults #{:kill} :durability :fsync :lose :one})))
   (is (= :all (d/lose-policy {:lazyfs false :faults #{:disk :kill} :durability :fsync}))
       "without LazyFS nothing is lost anyway: the policy is left as it is"))
+
+;; A wipe loses one node's disk for good: beside kills (with lost tails), restarts, membership
+;; moves or a full disk it can take a majority of a stream's copies, which loses data by
+;; construction. `--nemesis all` leaves it out, a run asks for it by name, and the suite runs
+;; it alone.
+(deftest the-wipe-is-asked-for-by-name-and-never-beside-faults-that-take-copies
+  (let [errors (fn [s] (:errors (clojure.tools.cli/parse-opts ["--nemesis" s] d/cli-opts)))]
+    (is (empty? (errors "wipe")))
+    (is (empty? (errors "wipe,partition,pause,clock")))
+    (is (empty? (errors "all")))
+    (is (not (contains? (d/parse-faults "all") :wipe)))
+    (is (re-find #"wipe cannot run" (str (first (errors "wipe,kill")))))
+    (is (re-find #"wipe cannot run" (str (first (errors "wipe,membership")))))
+    (is (some #{#{:wipe}} d/standard-faults) "the suite runs it alone")
+    (is (not-any? #(and (:wipe %) (< 1 (count %))) d/standard-faults))))

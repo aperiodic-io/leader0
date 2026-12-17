@@ -160,9 +160,10 @@ writes are the runs without `disk`, on a disk with room.
 | `disk` | the data volume filled until 24, 8, 1 or 0 MiB is free, against the write gate's reserve of two segments (32 MiB), then drained |
 | `membership` | the list of nodes shrunk, never below `target_copies`, and grown again with `leader0-node place`, so streams move while clients write. A list refused while the nodes have not settled under the last one waits for the next shrink or grow; the final heal gives its list again until it is taken (failing the test after 3 minutes), so the final reads come after the moves. Owned streams' takeovers are the `owned` workload's |
 | `restart` | the whole cluster killed (with `--lose`) and restarted at once |
+| `wipe` | one node killed, its data directory emptied (a disk lost for good) and started again, every third interval. Only one node at a time: a wipe is skipped until the node wiped before has caught up from its peers (a repair pass after its start, not its first, that fetched nothing, with every peer linked, read from the node's `/metrics`). It is asked for by name: `--nemesis all` leaves it out, and it is refused beside `kill`, `restart`, `membership` and `disk`, which can take a majority of a stream's copies with it (lost tails, moves) or stall its catch-up. The final heal starts every node and waits for the wiped node to catch up (failing the test after 2 minutes) before the final reads |
 
-Faults compose. `--nemesis partition,kill,pause,clock,membership` runs them all at once, and
-`--schedule shifting` runs a changing subset at a time. The suite runs each fault alone and the
+Faults compose, except `wipe` (above). `--nemesis partition,kill,pause,clock,membership` runs them all at once, and
+`--schedule shifting` runs a changing subset at a time. The suite runs each fault alone (`wipe` too) and the
 composed set under fsync, plus `kill` and the composed set under write caching.
 
 ## Reading a failure
