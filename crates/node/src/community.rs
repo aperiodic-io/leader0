@@ -13,9 +13,9 @@ use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
-    name = "leader0-node-community",
+    name = "leader0-node-single",
     version,
-    about = "Leader0 Community node and admin CLI"
+    about = "Leader0 single node and admin CLI"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -128,7 +128,7 @@ fn client_from(path: &std::path::Path) -> Result<std::sync::Arc<MeshClient>> {
     MeshClient::new(addrs, c.token)
 }
 
-/// The binary's `main` (`leader0-node-community`; a build with an addon installs it first).
+/// The binary's `main` (`leader0-node-single`; a build with an addon installs it first).
 pub fn main() -> Result<()> {
     main_as::<crate::addon::NoAddon>()
 }
@@ -361,10 +361,10 @@ mod props_version {
     /// the binary which release it is; it answered `--version` with an unknown argument.
     #[test]
     fn the_binary_says_its_release() {
-        let argv = ["leader0-node-community", "--version"];
+        let argv = ["leader0-node-single", "--version"];
         let e = Cli::try_parse_from(argv).err().unwrap();
         assert_eq!(e.kind(), clap::error::ErrorKind::DisplayVersion);
         let release = env!("CARGO_PKG_VERSION");
-        assert_eq!(e.to_string(), format!("leader0-node-community {release}\n"));
+        assert_eq!(e.to_string(), format!("leader0-node-single {release}\n"));
     }
 }

@@ -16,6 +16,37 @@ env:
   RUSTFLAGS: -D warnings
   FORMAL: "test(/(^|::)(props|model)(_[a-z_]+)?::/)"
 jobs:
+  # Documentation-only pull requests and pushes (README, Markdown, docs/, LICENSE or NOTICE)
+  # keep the DCO check and skip the test, model, proof, fuzz and client jobs.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.changed.outputs.docs_only }}
+      perf: ${{ steps.changed.outputs.perf }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { fetch-depth: 0 }
+      - id: changed
+        env:
+          EVENT: "${{ github.event_name }}"
+          BASE: "${{ github.event.pull_request.base.sha || github.event.before }}"
+          HEAD: "${{ github.event.pull_request.head.sha || github.sha }}"
+        run: |
+          docs_only=false perf=false
+          if [ "$EVENT" = pull_request ] || [ "$EVENT" = push ]; then
+            if [ -n "$BASE" ] && [ "$BASE" != "0000000000000000000000000000000000000000" ] \
+              && scripts/docs-only.sh "$BASE" "$HEAD"; then
+              docs_only=true
+            fi
+            # the perf gate's inputs: the code it measures (the nodes, the SDKs, the bench) and the gate
+            if [ "$EVENT" = pull_request ] \
+              && git diff --name-only "$BASE...$HEAD" | grep -qE '^(crates/|clients/(go|rust)/|bench/perf-gate/|Cargo\.(toml|lock)$)'; then
+              perf=true
+            fi
+          fi
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+          echo "perf=$perf" >> "$GITHUB_OUTPUT"
+
   # Every commit of a pull request carries a Developer Certificate of Origin sign-off
   # (CONTRIBUTING.md): `git commit -s`.
   dco:
@@ -34,6 +65,8 @@ jobs:
           exit $bad
 
   lint:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -43,6 +76,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   deny:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -54,6 +89,8 @@ jobs:
   # formal-coverage gate (scripts/formal-gate.py: every changed line a formal check runs), then
   # the rest over the same counts, for the line-coverage gate.
   test:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -78,6 +115,8 @@ jobs:
 
   # The protocol models (crates/models), their configs at the pull request's bounds
   models:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -91,6 +130,8 @@ jobs:
 
   # The WAL's and the segment log's real threads under shuttle's scheduler
   shuttle:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -101,6 +142,8 @@ jobs:
         run: cargo test --locked -p leader0-storage -p leader0-node --lib model_shuttle
 
   kani:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -117,6 +160,8 @@ jobs:
       - run: env -u RUSTFLAGS cargo kani -p ${{ matrix.crate }}
 
   fuzz:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env: { FUZZ_SECONDS: 20 }
@@ -138,6 +183,8 @@ jobs:
   # clients/c/ci.sh (ASan and UBSan, valgrind, the build on libc alone, the coverage floors, the
   # C++ types, an install read by pkg-config, the fuzz targets 30 s each).
   c-client:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -155,6 +202,8 @@ jobs:
   # on loopback: clients/typescript/ci.sh (types, the build, every suite with the coverage
   # floors, the fuzz test, every suite again under Bun, the package and its exports).
   ts-native-client:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -175,6 +224,8 @@ jobs:
   # 3.10 (the oldest it takes; zstd by zstandard) and 3.14 (the standard library's zstd), fetched
   # by uv.
   python-client:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -196,6 +247,8 @@ jobs:
   # a cgroup, root, a previous release's build or hours (`@memory`, `@lostwrites`, `@disk`,
   # `@upgrade`, `@nightly`, `@stress`): those are the dispatched `nightly` workflow's to add.
   acceptance:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env: { LEADER0_ACCEPTANCE_PORT_BASE: "16100" }
@@ -209,5 +262,56 @@ jobs:
         env: { SKIP: "not @nightly and not @stress and not @memory and not @lostwrites and not @disk and not @upgrade" }
         run: |
           suite=$(ls ../../target/debug/deps/acceptance-* | grep -v '\.d$' | head -1)
-          LEADER0_NODE_BIN=$PWD/../../target/debug/leader0-node-community "$suite" --tags "@community and $SKIP and not @community_build"
+          LEADER0_NODE_BIN=$PWD/../../target/debug/leader0-node-single "$suite" --tags "@community and $SKIP and not @community_build"
           LEADER0_NODE_BIN=$PWD/../../target/debug/leader0-node "$suite" --tags "(@core or @enterprise) and $SKIP"
+
+  # Wall-clock throughput, the pull request against its merge base on this one runner, runs
+  # alternating (bench/perf-gate/gate.py): storage group commit, a 3-node mesh durable and with
+  # write caching, one record a batch through the SDK's window from one producer and from 16,
+  # follows and a catch-up reader, and the Go SDK's batch path. Catches what instruction counts
+  # (crates/cluster/benches/gate.rs) cannot see: fsync, syscalls, threads, the network. The base's
+  # binaries are kept per merge base and workflow: the next push with the same base builds only the
+  # head's.
+  # ponytail: per PR (a PR's caches are its own); main saving each commit's would serve every PR
+  perf-gate:
+    needs: changes
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.perf == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { fetch-depth: 0 }
+      - run: python3 bench/perf-gate/test_gate.py
+      - id: base
+        run: |
+          base=$(git merge-base HEAD origin/"${{ github.base_ref }}")
+          { echo "sha=$base"; echo "key=perf-base-v1-$base-${{ hashFiles('.github/workflows/ci.yml') }}"; } >> "$GITHUB_OUTPUT"
+      - id: kept
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with: { path: "${{ runner.temp }}/base", key: "${{ steps.base.outputs.key }}" }
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with: { save-if: "false", shared-key: perf-gate }
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with: { go-version-file: clients/go/go.mod, cache: false }
+      - id: build
+        run: |
+          build() { # <dir>
+            mkdir -p "$1"
+            cargo build --release --locked -p leader0-cluster --bin leader0-node
+            cargo build --release --locked -p leader0-storage --example throughput
+            # (a merge base from before the bench has none: the gate runs it with the head's)
+            if [ -d crates/bench ]; then cargo build --release --locked -p leader0-bench; cp target/release/leader0-bench "$1"/; fi
+            cp target/release/leader0-node target/release/examples/throughput "$1"/
+            (cd clients/go && go test -c -o "$1/go-sdk.test" .)
+          }
+          if [ "${{ steps.kept.outputs.cache-hit }}" != true ]; then
+            git checkout -q ${{ steps.base.outputs.sha }}
+            build "$RUNNER_TEMP/base"
+            echo "built=true" >> "$GITHUB_OUTPUT"
+            git checkout -q ${{ github.sha }}
+          fi
+          build "$RUNNER_TEMP/head"
+      - if: steps.build.outputs.built == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with: { path: "${{ runner.temp }}/base", key: "${{ steps.base.outputs.key }}" }
+      - run: python3 bench/perf-gate/gate.py --base "$RUNNER_TEMP/base" --head "$RUNNER_TEMP/head"
