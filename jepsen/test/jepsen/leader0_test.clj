@@ -50,3 +50,16 @@
     (is (re-find #"wipe cannot run" (str (first (errors "wipe,membership")))))
     (is (some #{#{:wipe}} d/standard-faults) "the suite runs it alone")
     (is (not-any? #(and (:wipe %) (< 1 (count %))) d/standard-faults))))
+
+;; Producers whose clocks disagree: a producer's epoch is its clock, and one whose clock is
+;; behind another's of the same writer is refused, then goes past the newest epoch the nodes
+;; name (rule R18, clients/ARCHITECTURE.md). The cursor workload, whose readers fold writers'
+;; epochs, runs with its sidecars' clocks skewed unless the run says how far; the others not.
+(deftest the-cursor-workload-runs-with-its-clients-clocks-skewed
+  (is (= 60 (d/client-skew {:workload :cursor})))
+  (is (= 0 (d/client-skew {:workload :cursor :client-skew-s 0})) "a run that says 0")
+  (is (= 5 (d/client-skew {:workload :append :client-skew-s 5})))
+  (is (= 0 (d/client-skew {:workload :append})))
+  (is (nil? (:default (some #(when (= "--client-skew-s S" (second %)) (apply hash-map (drop 3 %)))
+                            d/cli-opts)))
+      "no default on the command line: the workload's"))
