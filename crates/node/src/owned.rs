@@ -16,9 +16,13 @@
 use crate::summary::Db;
 use anyhow::{Context, Result, bail};
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
+use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) mod decide;
+pub(crate) mod replica;
+use replica::{Action, Answer, Event, Observe, Replica};
 
 /// The version of a copy's record (`Copy::encode`). 2: what the owner said was acknowledged of
 /// the log (`Copy::acked`); a record of version 1 reads with none. 3: the stream's checkpoint
@@ -267,9 +271,15 @@ use proofs::crc;
 /// promise forgotten in a restart would let a zombie write again).
 pub struct Copies {
     db: Db,
-    /// Held from a write's start to its `after`: what follows a write follows them in the
-    /// order they were stored (redb takes one write at a time, so it waits on nothing more).
+    /// Held from a write's start through its `Keep`: what follows a write follows them in
+    /// the order they were stored (redb takes one write at a time, so it waits on nothing
+    /// more).
     pub(crate) writes: parking_lot::Mutex<()>,
+    /// This node boot's incarnation, carried in each request's correlation id (`replica::Id`):
+    /// a completion from an earlier boot is stale and releases no reply.
+    incarnation: u64,
+    /// The next request's correlation sequence number for this boot.
+    next_seq: AtomicU64,
 }
 
 impl Copies {
@@ -277,6 +287,12 @@ impl Copies {
     /// of a node before `summary::VERSION` 11, which the release before this one carried into
     /// it) is refused, and kept: a node without it would hold no fence.
     pub fn open(db: &Db, dir: &Path) -> Result<Copies> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self::open_incarnation(db, dir, NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// `open` for a node boot `incarnation` (the incarnation its store booted with).
+    pub fn open_incarnation(db: &Db, dir: &Path, incarnation: u64) -> Result<Copies> {
         let file = dir.join("owned.redb");
         if file.try_exists()? {
             bail!(
@@ -289,6 +305,8 @@ impl Copies {
         Ok(Copies {
             db: db.share(),
             writes: Default::default(),
+            incarnation,
+            next_seq: AtomicU64::new(0),
         })
     }
 
@@ -297,6 +315,21 @@ impl Copies {
     pub(crate) fn open_dir(dir: &Path) -> Result<Copies> {
         let db = Db::open(&dir.join("streams.redb"), 1 << 20).map_err(anyhow::Error::msg)?;
         Copies::open(&db, dir)
+    }
+
+    pub(crate) fn incarnation(&self) -> u64 {
+        self.incarnation
+    }
+
+    pub(crate) fn next_id(&self) -> crate::owned::replica::Id {
+        crate::owned::replica::Id::new(
+            self.incarnation,
+            self.next_seq.fetch_add(1, Ordering::Relaxed),
+        )
+    }
+
+    pub(crate) fn fence_node(&self) {
+        self.db.fence_now();
     }
 
     fn db(&self) -> &redb::Database {
@@ -345,20 +378,35 @@ impl Copies {
         read(stream, tx.open_table(TABLE)?.get(stream)?)
     }
 
-    /// `f` of the stream's copy, in one write of the database (redb takes one at a time), and
-    /// the copy stored before this returns if `f` says it changed; then `after` of the copy
-    /// stored, in the order of the writes (none if the write failed). Unless `wait`, none if
-    /// that would wait on the disk: a write to store, or another's under way (`f` again with
-    /// `wait` does it, off the async workers: `f` changes nothing outside but what `after`
-    /// sets back). Most of an owner's requests store nothing, and are answered here.
-    fn update<T>(
+    /// Runs a replica request's engine while holding the copies write lock (`wait`: block for
+    /// another write; else return Ok(None) when the lock is busy), reading the stream's copy,
+    /// answering the engine's `Observe(Floor)`/`Observe(Pin)` inside this lock (the pin look
+    /// is the same look as any write), writing and `durable`ing a `Persist`, and running the
+    /// `Keep` actions in write order before letting the lock go. Once the engine asks for an
+    /// action outside the lock (`Observe(Held)`, `Acked`, `GoneBelow`, `StoreBatch`, `Reply`)
+    /// it is returned with the engine, so the caller performs it in the request's order.
+    ///
+    /// `start`: creates the engine over the recovered copy and its first request event (used
+    /// when no probe ran, or after a probe found the lock busy). `resume` continues a probe's
+    /// engine when its write is needed: `Replica::restart` rebuilds its request over the copy
+    /// just read under this lock, so the decision and checkpoint pin run in the same look as
+    /// the write (never reusing the probe's earlier look).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn drive<F, P, K>(
         &self,
         stream: &str,
-        f: impl FnOnce(&mut Copy) -> Result<T, Refused>,
-        changed: impl Fn(&T) -> bool,
-        after: impl FnOnce(&Copy),
         wait: bool,
-    ) -> Result<Option<Result<(T, Copy), Refused>>> {
+        floor: u64,
+        resume: Option<Replica>,
+        start: &mut Option<F>,
+        mut pin: P,
+        mut keep: K,
+    ) -> Result<Option<Drive>>
+    where
+        F: FnOnce(Copy) -> (Replica, Event),
+        P: FnMut(u64, &[(u64, u64)]) -> bool,
+        K: FnMut(Option<u64>),
+    {
         let _w = match wait {
             true => self.writes.lock(),
             false => match self.writes.try_lock() {
@@ -366,54 +414,148 @@ impl Copies {
                 None => return Ok(None),
             },
         };
-        let tx = if wait { Some(self.db.write()?) } else { None };
+        let mut tx = if wait { Some(self.db.write()?) } else { None };
         let old = match &tx {
             Some(tx) => read(stream, tx.open_table(TABLE)?.get(stream)?)?,
             None => self.get(stream)?,
         };
-        let mut c = old.clone();
-        let r = f(&mut c);
-        if r.as_ref().is_ok_and(&changed) {
-            let Some(tx) = tx else { return Ok(None) };
-            tx.open_table(TABLE)?
-                .insert(stream, c.encode().as_slice())?;
-            self.db.durable(tx)?;
+        let (mut engine, actions) = match (resume, start.take()) {
+            (Some(mut engine), _) => {
+                // (a probe's decision ran outside the write transaction; rebuild the request
+                // over the copy read under this lock, so its checkpoint pin and decision are
+                // in the same look as the write, as the old blocking retry did)
+                let event = engine
+                    .restart(old)
+                    .context("a pending request to rebuild")?;
+                let actions = engine.step(event);
+                (engine, actions)
+            }
+            (None, Some(make)) => {
+                let (mut engine, event) = make(old);
+                let actions = engine.step(event);
+                (engine, actions)
+            }
+            (None, None) => bail!("owned stream {stream:?}: no request to drive"),
+        };
+        let mut queue: VecDeque<Action> = actions.into();
+        loop {
+            let action = queue.pop_front().context("the replica emitted no reply")?;
+            match action {
+                Action::Observe(Observe::Floor { id }) => {
+                    let next = engine.step(Event::Floor { id, floor });
+                    push_front(&mut queue, next);
+                }
+                Action::Observe(Observe::Pin { id, k, log }) => {
+                    let kept = pin(k, &log);
+                    let next = engine.step(Event::Pin { id, kept });
+                    push_front(&mut queue, next);
+                }
+                Action::Keep(ckpt) => keep(ckpt),
+                Action::Persist { id, record } => {
+                    if !wait {
+                        let _ = record;
+                        return Ok(Some(Drive::Wait { engine }));
+                    }
+                    let tx = tx
+                        .take()
+                        .context("a waiting drive has a write transaction")?;
+                    let written = (|| -> Result<()> {
+                        tx.open_table(TABLE)?
+                            .insert(stream, record.encode().as_slice())?;
+                        self.db.durable(tx)?;
+                        Ok(())
+                    })();
+                    match written {
+                        Ok(()) => {
+                            let next = engine.step(Event::Persisted { id });
+                            push_front(&mut queue, next);
+                        }
+                        Err(e) => {
+                            // (a redb failure is fatal for the node, never retried and then
+                            // acknowledged; `db.write`/`db.durable` already fence on their
+                            // errors, and any table error fences here too)
+                            self.db.fence_now();
+                            let next = engine.step(Event::PersistFailed { id });
+                            for action in next {
+                                if matches!(action, Action::FenceNode) {
+                                    self.fence_node();
+                                }
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                outer @ (Action::Observe(Observe::Held { .. })
+                | Action::Acked { .. }
+                | Action::GoneBelow { .. }
+                | Action::StoreBatch { .. }
+                | Action::Reply { .. }
+                | Action::FenceNode) => {
+                    queue.push_front(outer);
+                    return Ok(Some(Drive::Ready {
+                        engine,
+                        actions: queue.into_iter().collect(),
+                    }));
+                }
+            }
         }
-        after(if r.is_ok() { &c } else { &old });
-        Ok(Some(r.map(|x| (x, c))))
     }
 
     /// The stream given up: its copy keeps its fence alone, stored before this returns
-    /// (`LocalNode::released`). Unless `wait`, none if that would wait on the disk (`update`):
-    /// most streams given up are no owned stream's, and store nothing.
+    /// (`LocalNode::released`). Unless `wait`, none if that would wait on the disk
+    /// (`drive`): most streams given up are no owned stream's, and store nothing.
     pub fn forget(&self, stream: &str, wait: bool) -> Result<Option<()>> {
-        let f = |c: &mut Copy| {
-            let fence = decide::forgotten(c);
-            Ok(std::mem::replace(c, fence) != *c)
+        let id = self.next_id();
+        let inc = self.incarnation;
+        let mut start = Some(move |old: Copy| (Replica::new(inc, old), Event::Release { id }));
+        let Some(drive) = self.drive(stream, wait, 0, None, &mut start, |_, _| false, |_| ())?
+        else {
+            return Ok(None);
         };
-        Ok(self
-            .update(stream, f, |&changed| changed, |_| (), wait)?
-            .map(|_| ()))
+        match drive {
+            Drive::Wait { .. } => Ok(None),
+            Drive::Ready { engine, actions } => {
+                Ok(finish_actions(engine, actions, |_| Ok(()))?.map(|_| ()))
+            }
+        }
     }
 
     /// `Copy::promise` of the stream's copy, stored before it returns: the copy handed over.
     pub fn promise(&self, stream: &str, epoch: u64, floor: u64) -> Result<Result<Copy, Refused>> {
-        Ok(self
-            .update(stream, |c| c.promise(epoch, floor), |_| true, |_| (), true)?
-            .expect("waited")
-            .map(|r| r.0))
+        let id = self.next_id();
+        let inc = self.incarnation;
+        let mut start =
+            Some(move |old: Copy| (Replica::new(inc, old), Event::Promise { id, epoch }));
+        let (engine, actions) =
+            wait_for(self.drive(stream, true, floor, None, &mut start, |_, _| false, |_| ())?)?;
+        let answer = finish_actions(engine, actions, |_| Ok(()))?.expect("a promise answers");
+        let (fence, log, _held, acked, refused, ckpt, gone) =
+            answer.copy_fields().expect("a promise is not a release");
+        match refused {
+            Some(r) => Ok(Err(r)),
+            None => Ok(Ok(Copy {
+                fence,
+                log,
+                acked,
+                ckpt,
+                gone,
+            })),
+        }
     }
 
-    /// `Copy::accept` of the stream's copy, `Copy::mark` of `acked` and `ckpt` (where the node
-    /// `keeps` it: `still` of its own), and `Copy::go` of `gone` (if not 0), stored before it
-    /// returns if the log, the checkpoint or the gone point changed, or if
+    /// `Copy::accept` of the stream's copy, `Copy::mark` of `acked` and `ckpt` (the engine
+    /// computes whether the copy's own checkpoint is still held from `gone`; `still` only
+    /// gates the pin of the checkpoint the request names, through `keeps`), and `Copy::go` of
+    /// `gone` (the request's told gone point, which the engine takes only when `write_mark` is
+    /// true, as `owned_control`'s `told_gone` did), stored before it returns if the log, the
+    /// checkpoint or the gone point changed, or if
     /// the mark grew and `write_mark` (a request with no batch: an owner's tell, off the path
     /// an append waits on): the copy. Then `kept` of the checkpoint stored, if it changed or
     /// `keeps` was asked (it pins: `Store::keep` lets go of what the copy did not take), in
     /// the order of the writes: a write before never sets retention back over a later one's
     /// (an earlier change's review). A checkpoint is on disk before retention goes by it: a restart never
     /// hands a claim one retention took. Unless `wait`, none if it would wait on the disk
-    /// (`update`).
+    /// (`drive`).
     #[allow(clippy::too_many_arguments)]
     pub fn accept(
         &self,
@@ -426,34 +568,141 @@ impl Copies {
         kept: impl FnOnce(Option<u64>),
         wait: bool,
     ) -> Result<Option<Result<Copy, Refused>>> {
-        let (asked, before) = (std::cell::Cell::new(false), std::cell::Cell::new(None));
-        // (`before`: None until the request is read)
-        let keeps = |k| {
-            asked.set(true);
-            keeps(k)
-        };
-        let f = |c: &mut Copy| {
-            // (before the log too: a takeover's `carry` may drop the checkpoint)
-            before.set(Some(c.ckpt));
-            let changed = c.accept(epoch, log, floor)?;
-            let marked = c.mark(acked, ckpt, still, keeps);
-            // (in the same write as the log: no answer says it before it is on disk)
-            let went = gone > 0 && c.go(gone)?;
-            Ok(decide::accept_writes(
-                marked,
-                write_mark,
-                changed,
-                Some(c.ckpt) != before.get(),
-                went,
-            ))
-        };
-        let after = |c: &Copy| {
-            if decide::checkpoint_kept(asked.get(), before.get(), c.ckpt) {
-                kept(c.ckpt)
+        let id = self.next_id();
+        let inc = self.incarnation;
+        let log = log.to_vec();
+        let batch = (!write_mark).then(Vec::new);
+        let mut start = Some(move |old: Copy| {
+            (
+                Replica::new(inc, old),
+                Event::Own {
+                    id,
+                    epoch,
+                    log,
+                    batch,
+                    gone,
+                    acked,
+                    ckpt,
+                },
+            )
+        });
+        let mut kept = Some(kept);
+        let mut keep = move |ckpt| {
+            if let Some(f) = kept.take() {
+                f(ckpt);
             }
         };
-        let r = self.update(stream, f, |&ch| ch, after, wait)?;
-        Ok(r.map(|r| r.map(|r| r.1)))
+        let pin = |k: u64, _log: &[(u64, u64)]| still(k) && keeps(k);
+        let Some(drive) = self.drive(stream, wait, floor, None, &mut start, pin, &mut keep)? else {
+            return Ok(None);
+        };
+        match drive {
+            Drive::Wait { .. } => Ok(None),
+            Drive::Ready { engine, actions } => {
+                // The old helper returned the record without storing a batch; complete the
+                // engine's post-accept actions synthetically (the production adapter performs
+                // them: `LocalNode::owned_control`).
+                Ok(finish_actions(engine, actions, |_| Ok(()))?.map(|answer| {
+                    let (fence, log, _held, acked, refused, ckpt, gone) = answer
+                        .copy_fields()
+                        .expect("an own request is not a release");
+                    match refused {
+                        Some(r) => Err(r),
+                        None => Ok(Copy {
+                            fence,
+                            log,
+                            acked,
+                            ckpt,
+                            gone,
+                        }),
+                    }
+                }))
+            }
+        }
+    }
+}
+
+/// The result of a `Copies::drive` attempt.
+pub(crate) enum Drive {
+    /// The engine reached actions for the caller (after its persistence, if any).
+    Ready {
+        engine: Replica,
+        actions: Vec<Action>,
+    },
+    /// `wait` was false and a write was needed: the probe engine carries the request to
+    /// rebuild under the write lock. (A busy lock returns `Ok(None)`, `drive`.)
+    Wait { engine: Replica },
+}
+
+impl Drive {
+    /// A `wait = true` drive is always ready.
+    pub(crate) fn ready(self) -> (Replica, Vec<Action>) {
+        match self {
+            Drive::Ready { engine, actions } => (engine, actions),
+            Drive::Wait { .. } => unreachable!("a waiting drive is ready"),
+        }
+    }
+}
+
+/// Unwraps a `wait = true` drive's ready actions.
+pub(crate) fn wait_for(d: Option<Drive>) -> Result<(Replica, Vec<Action>)> {
+    Ok(d.expect("a waiting drive is ready").ready())
+}
+
+fn push_front(queue: &mut VecDeque<Action>, actions: Vec<Action>) {
+    for action in actions.into_iter().rev() {
+        queue.push_front(action);
+    }
+}
+
+/// Completes an engine's outside-lock actions for the `Copies` test helpers and old wrappers:
+/// `Observe(Held)` is answered with the whole log held (`u64::MAX`), `StoreBatch` as stored,
+/// and the reply returned. (The production adapter in `node::ownership` does the real store
+/// observations and batch store.)
+fn finish_actions(
+    mut engine: Replica,
+    actions: Vec<Action>,
+    mut on_other: impl FnMut(&Action) -> Result<()>,
+) -> Result<Option<Answer>> {
+    let mut queue: VecDeque<Action> = actions.into();
+    loop {
+        let Some(action) = queue.pop_front() else {
+            return Ok(None);
+        };
+        match action {
+            Action::Observe(Observe::Held { id }) => {
+                let acked = engine.awaiting_copy(id).map_or(0, |c| c.acked);
+                let next = engine.step(Event::Held {
+                    id,
+                    held: u64::MAX,
+                    acked,
+                });
+                push_front(&mut queue, next);
+            }
+            Action::StoreBatch { id, copy, .. } => {
+                let next = engine.step(Event::Stored {
+                    id,
+                    refused: None,
+                    copy,
+                });
+                push_front(&mut queue, next);
+            }
+            Action::Reply { answer, .. } => return Ok(Some(answer)),
+            Action::Acked { .. } | Action::GoneBelow { .. } | Action::Keep(_) => {}
+            Action::Observe(Observe::Floor { id }) => {
+                let next = engine.step(Event::Floor { id, floor: 0 });
+                push_front(&mut queue, next);
+            }
+            Action::Observe(Observe::Pin { id, .. }) => {
+                let next = engine.step(Event::Pin { id, kept: false });
+                push_front(&mut queue, next);
+            }
+            Action::Persist { .. } => {
+                let _ = on_other(&action);
+                bail!("unpersisted write in finish_actions");
+            }
+            Action::FenceNode => bail!("fenced"),
+        }
     }
 }
 

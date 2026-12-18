@@ -1938,3 +1938,8 @@ mod props_gate;
 /// under its dedup id (the producer told it refused); writer `q`, a second feed of `y`.
 #[cfg(test)]
 mod model_dedup_gap;
+
+/// An owned stream's node reopened over its `streams.redb`: its fence is kept, a stale
+/// completion of an earlier incarnation releases nothing, and release clears the caches.
+#[cfg(test)]
+mod model_owned_crash;

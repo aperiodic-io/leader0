@@ -554,3 +554,130 @@ takeover, append, list-mask and adapter event traces run through both the extrac
 and an independent copy of the previous inline logic (no shared quorum or ranking helper),
 and assert equal decisions after every step. The existing protocol model cases remain the
 executable check of the rules themselves (§6).
+
+## 9. Stage 2 replica state machine
+
+Stage 2 moves the replica side of one owned stream behind a deterministic state machine in
+`crates/node/src/owned/replica.rs` (`Replica::step(Event) -> Vec<Action>`). The engine decides
+from a `Copy` and supplied observations, calling only `owned::decide`; it reads no clock,
+starts no task, takes no lock and does no I/O. `crates/node/src/node/ownership.rs`
+(`LocalNode::owned_control`, `LocalNode::released`, `execute_replica`) and
+`crates/node/src/owned.rs` (`Copies::drive`; its test-facing `promise`, `accept` and
+`forget` wrappers drive the same engine) are its host adapter. No wire or durable format changes.
+
+### 9.1 Engine boundary
+
+The host recovers a stream's durable `Copy` from `streams.redb` and creates a `Replica` for the
+node boot (`Copies::incarnation`, the store's boot incarnation). Each request carries a
+correlation `Id { incarnation, seq }`; the host gives the engine storage observations and
+persistence outcomes, and executes the returned actions in order.
+
+**Events**
+
+| Event | Meaning | Source in the host |
+|---|---|---|
+| `Promise { id, epoch }` | a claim asks the node for its copy and a promise at `epoch` | `Control::Promise`; `LocalNode::owned_control` |
+| `Own { id, epoch, log, batch, gone, acked, ckpt }` | an owner offers its runs and an optional batch | `Control::Own`; `LocalNode::owned_control` |
+| `Owned { id }` | a peer's look or operator's read of the copy, no promise | `Control::Owned`; `LocalNode::owned_control` |
+| `Release { id }` | the stream is given up: the copy keeps its fence alone | `LocalNode::released` |
+| `Floor { id, floor }` | the stream's delete floor read from the store | `Store::floor` |
+| `Pin { id, kept }` | whether the store holds the told checkpoint and pinned retention from it | `Store::pin` |
+| `Held { id, held, acked }` | the copy's held prefix and the node's RAM acknowledged mark | `LocalNode::held_copy`, `LocalNode::acked_of` |
+| `Stored { id, refused, copy }` | the batch store's outcome (`None`: stored; `Some`: refused), returning the copy so the reply carries no second allocation | `LocalNode::own_batch` |
+| `Persisted { id }` | the record was written and `Db::durable`d | `Copies::drive` after `Db::durable` |
+| `PersistFailed { id }` | the write or fsync failed | `Copies::drive` on a redb error |
+
+A completion whose id does not equal the pending request's id, including one whose
+`incarnation` is another node boot, is ignored: it releases no reply. After `PersistFailed` the
+engine emits `FenceNode` and ignores all later events.
+
+**Actions**
+
+| Action | Meaning | Host execution |
+|---|---|---|
+| `Persist { id, record }` | write the staged `Copy` and make it durable before answering | `Copies::drive`: one redb transaction, `Db::durable`, then `Event::Persisted` or `PersistFailed` |
+| `Reply { id, answer }` | release the `ControlResp::Copy` fields or `Released`, only after the required persistence (or no persistence needed) | `execute_replica` builds `ControlResp::Copy` (the cluster node adds `lists` after the durable step as before) |
+| `Observe(Floor)` | read the delete floor | `Store::floor` before the gate |
+| `Observe(Pin { k, log })` | the told checkpoint's held/pin look | `pin(&store, stream, log, k)` under the copies write lock, in the same look as the write |
+| `Observe(Held { id })` | read the reply copy's held prefix and RAM mark (`Replica::awaiting_copy`) | `held_copy` and `acked_of` after the durable step and batch/gone actions |
+| `Keep(ckpt)` | set `Store::keep` to the stored or dropped checkpoint | under the copies write lock, in write order |
+| `Acked { log, acked }` | update the RAM acknowledged mark and wake feeds if it grew | `LocalNode::acked` before `GoneBelow` or `StoreBatch` |
+| `GoneBelow { copy, gone }` | apply a catch-up's gone point to each owner log | `LocalNode::gone_below` |
+| `StoreBatch { id, copy, batch }` | store an owner's batch on this node | `LocalNode::own_batch`; its refusal becomes `Event::Stored`, a fatal store error returns the request's error |
+| `FenceNode` | storage failed: fence the node, never retry and acknowledge | `Db::fence_now` and `Copies::fence_node` |
+
+### 9.2 Host obligations kept from stages 0–1
+
+- **Request and write order.** `plain_fence_gate` serializes a first promise or `Own` against
+  admitted plain writer batches; `note_owned_fence` raises the RAM owned fence before the
+  durable step and leaves it raised if the request future is dropped while its blocking write
+  runs. The gate is dropped before the post-durable actions. `Copies::writes` holds the copies
+  lock across the engine's decision look, `pin`, the redb write, `Db::durable` and `Keep`.
+- **Inline no-write path.** An `Own` probes with `Copies::drive(wait = false)` under
+  `try_lock`: if the engine needs no write, its actions run inline with no blocking-pool hop;
+  a write carries the probe engine to the blocking pool, which rebuilds the request with
+  `Replica::restart` over the copy read under the write lock (so the checkpoint pin and the
+  decision are in the same look as the write) and persists.
+- **Same look for pin, kept in write order.** The checkpoint pin is taken in the same locked
+  look as the record decision and write; `Keep` is executed under the write lock after the
+  durable write (or the no-write look), in the order the writes happen.
+- **Persistence before reply.** `Persist` is written to `streams.redb` and passed through
+  `Db::durable` before `Persisted` advances the engine to `Reply`. The engine answers a
+  no-write request with the staged copy (including a mark that grew without a write when
+  `write_mark` is false), identical to the answer the persisting path gives.
+- **Failures fence the node.** Any redb error of the persist write's table open, insert or
+  `Db::durable` fsync returns the error and calls `Db::fence_now` (`PersistFailed` produces
+  `FenceNode`); the request is never retried and then acknowledged. Read errors before a
+  write, and a non-storage error beginning the transaction before the persist step, return
+  the error as before (no acknowledgement is given).
+- **Delayed and cancelled work.** A dropped future releases no reply; a completion from
+  another incarnation, or with another id, releases no reply; the engine's `Replica::restart`
+  keeps a probe's request inputs across a changed copy.
+
+### 9.3 Model, differential check and crash tests
+
+`crates/models/src/owned_replica.rs` (`OwnedReplica`) models one replica and its host through
+`Receive`, `Decide`, `PersistStart`, `PersistDone`, `PersistFail`, `Reply`, `Crash`, `Recover`,
+`StaleCompletion` and `Cancel` (the engine action names in the host's table above). It checks:
+
+- `ReplyAfterPersist`: no reply before its required persistence completes.
+- `RecoveredFence`: after recovery the effective fence is never below any fence a reply
+  stated, and an older append is refused after promise, crash and recovery.
+- `OlderAppendRefused`: an `Own` below a replied promise epoch is refused after recovery.
+- `StaleNoReply`: a completion of an earlier incarnation releases no reply.
+- `FailedFences`: a failed persistence fences the node (no further requests or answers).
+- `CancelledFence`: a cancelled request leaves the fence raised in RAM before the durable step.
+- `CancelledNoReply`: a cancelled request releases no reply.
+- `NoWriteAnswer`: an answer that stores nothing is identical to the persisting path's answer.
+
+Each rule is a switch, and each off configuration fails its named invariant:
+`MC_owned_replica` holds with every rule on (25,192 states); `MC_owned_replica_reply_first`
+(`ReplyAfterPersist`), `MC_owned_replica_forgot_fence` (`RecoveredFence`),
+`MC_owned_replica_old_append` (`OlderAppendRefused`),
+`MC_owned_replica_stale_completion` (`StaleNoReply`),
+`MC_owned_replica_failed_answers` (`FailedFences`),
+`MC_owned_replica_late_fence` (`CancelledFence`),
+`MC_owned_replica_cancelled_reply` (`CancelledNoReply`) and
+`MC_owned_replica_no_write_stale` (`NoWriteAnswer`) each violate it. All run in `leader0-models
+pr` in under a second, and a model test pins each config's verdict and state count (25,192
+with every rule on; 90, 557, 2,617, 1,605, 178, 44, 94 and 1,201 for the rule-off configs).
+
+At the code, `owned::replica::model_replica` differentially runs random traces through the new
+engine/adapter action sequence and an independent reference of the previous inline path (its
+own old `Copy` decisions, sharing no helper with the engine), injecting crash and cancellation
+at every boundary and comparing replies, stored `Copy`, RAM fence, committed mark, keep/pin
+effects and gone ranges after every step. `owned::replica::model_crash` opens the real `Copies`
+database and crashes/reopens at each boundary: after receive, after decision before write,
+after `Db::durable` before reply, after a reply, a delayed completion after restart, a
+failed durable write fencing the node, and a resumed probe re-pinning under the write lock
+(`a_resumed_probe_pins_again_in_the_write_look`). `node::model_owned_crash` reopens a node's `streams.redb`
+and checks its fence and stale completion. The existing acceptance scenario "The node running a
+takeover is killed while it brings a node up: the next claim holds every event, and fences the
+first" (`features/owned.feature`) exercises a node killed mid-claim over the wire.
+
+Not verified by `OwnedReplica`: the model abstracts the batch store outcome (`StoreBatch`'s
+`own_batch` validation and physical log bytes are exercised by the existing node/cluster
+tests), retention trimming interleavings (`Store::pin`/`Store::keep` are host obligations in
+§2 and the existing retention tests), unbounded proofs, and network liveness. The host adapter
+and engine keep the existing durable effects and RAM-effect order; the wall-clock perf gate's
+owned scenario measures a healthy append through an owner and a cold takeover.

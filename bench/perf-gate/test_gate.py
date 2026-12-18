@@ -78,3 +78,20 @@ SIZED = [324.33, 330.07, 452.66, 453.71, 317.04]
 assert not verdict(SIZED, GROWN, 0.15)[0], "the Go SDK's slice growth (3.5x slower) must fail"
 assert verdict(SIZED, list(reversed(SIZED)), 0.15)[0], "the same build's spread must pass"
 print("perf-gate Go SDK row: ok")
+
+# The owned row compares base nodes with base nodes and head nodes with head nodes: when the
+# base's driver is the head's (a base before the owned target), only the driver falls back,
+# never the node the row runs. The row helper must pass the node dir and driver separately.
+import gate as _gate  # noqa: E402
+seen = []
+real_owned = _gate.owned
+def fake_owned(bindir, work, port, bench=None):
+    seen.append((bindir, work, port, bench))
+    return {"msgs_per_sec": 1.0, "takeover_ms": 1.0}
+_gate.owned = fake_owned
+try:
+    _gate.owned_row("base-dir", "head-dir", "/tmp", 3)
+finally:
+    _gate.owned = real_owned
+assert seen == [("base-dir", "/tmp", 18030, "head-dir")], seen
+print("perf-gate owned base node separate from driver: ok")
