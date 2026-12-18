@@ -882,7 +882,7 @@ mod model {
                     4 => prop::collection::vec(0u64..24, 1..4).prop_map(|v| (0u8, v, 0usize)),
                     3 => prop::collection::vec(0u64..24, 1..4).prop_map(|v| (1u8, v, 0usize)),
                     1 => prop::collection::vec(0u64..24, 1..4).prop_map(|v| (2u8, v, 0usize)),
-                    2 => (0u64..6).prop_map(|t| (3u8, vec![t], 0usize)),
+                    2 => (0u64..16).prop_map(|t| (3u8, vec![t], 0usize)),
                     3 => (0usize..5).prop_map(|b| (4u8, vec![], b)),
                 ],
                 1..120,
@@ -915,6 +915,43 @@ mod model {
                 }
                 // (ids kept may differ: an expired one waits in the map for the next sweep, as
                 // it does in a checked stream's; past a cap the answers may too: `capped`'s tests)
+            }
+        }
+    }
+
+    proptest! {
+        /// Why: the node's step indexes across streams under one budget. It never indexes more
+        /// than the budget, keeps the count `total` holds, and never changes what a check says
+        /// of any stream.
+        #[test]
+        fn a_step_across_streams_keeps_its_budget_and_the_count_and_changes_no_answer(
+            ops in prop::collection::vec(
+                (0usize..3, 0u8..3, prop::collection::vec(0u64..16, 1..4), 0usize..6),
+                1..80,
+            ),
+        ) {
+            let names = ["a", "b", "c"];
+            let (mut slow, mut fast) = (Streams::new(30, 3, 1 << 20), Streams::new(30, 3, 1 << 20));
+            let (mut now, mut x, mut y) = (100, vec![], vec![]);
+            for (st, kind, ids, budget) in ops {
+                match kind {
+                    0 => {
+                        slow.check(names[st], &ids, now, &mut x);
+                        fast.check(names[st], &ids, now, &mut y);
+                        prop_assert_eq!(&x, &y);
+                    }
+                    1 => {
+                        slow.record(names[st], &ids, now);
+                        fast.record(names[st], &ids, now);
+                    }
+                    _ => {
+                        now += 1;
+                        let before = fast.entries().1;
+                        let n = fast.index(budget, now);
+                        prop_assert!(n <= budget && n as u64 <= before);
+                    }
+                }
+                prop_assert_eq!(fast.total, fast.len(), "the count it keeps");
             }
         }
     }

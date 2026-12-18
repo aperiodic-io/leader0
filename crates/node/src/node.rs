@@ -1932,3 +1932,5 @@ mod props_gate;
 /// under its dedup id (the producer told it refused); writer `q`, a second feed of `y`.
 #[cfg(test)]
 mod model_dedup_gap;
+#[cfg(test)]
+mod model_dedup_index;
