@@ -3435,3 +3435,108 @@ mod model_iceberg {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod props_iceberg {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn summary() -> impl Strategy<Value = FieldSummaryAvro> {
+        (
+            any::<bool>(),
+            proptest::option::of(any::<bool>()),
+            proptest::option::of(proptest::collection::vec(any::<u8>(), 0..8)),
+            proptest::option::of(proptest::collection::vec(any::<u8>(), 0..8)),
+        )
+            .prop_map(|(a, b, c, d)| FieldSummaryAvro {
+                contains_null: a,
+                contains_nan: b,
+                lower_bound: c,
+                upper_bound: d,
+            })
+    }
+
+    fn manifest() -> impl Strategy<Value = ManifestFileAvro> {
+        (
+            "[a-z0-9/._-]{1,40}",
+            (0..1i64 << 40, 0..4i32, 0..1000i64),
+            (0..1000i64, 0..1i64 << 40, 0..100i32),
+            (0..100i32, 0..100i32),
+            proptest::option::of(proptest::collection::vec(summary(), 0..4)),
+        )
+            .prop_map(|(path, (len, spec, seq), (min, snap, a), (e, d), parts)| {
+                ManifestFileAvro {
+                    manifest_path: path,
+                    manifest_length: len,
+                    partition_spec_id: spec,
+                    content: 0,
+                    sequence_number: seq,
+                    min_sequence_number: min,
+                    added_snapshot_id: snap,
+                    added_files_count: a,
+                    existing_files_count: e,
+                    deleted_files_count: d,
+                    added_rows_count: seq,
+                    existing_rows_count: min,
+                    deleted_rows_count: 0,
+                    partitions: parts,
+                    key_metadata: None,
+                }
+            })
+    }
+
+    fn json(m: &[ManifestFileAvro]) -> Vec<serde_json::Value> {
+        m.iter().map(|x| serde_json::to_value(x).unwrap()).collect()
+    }
+
+    proptest! {
+        /// Why: a manifest list is what says which manifests the table has. It reads back as
+        /// written; a list cut anywhere reads as a prefix of its manifests or is refused, never
+        /// as others; and damage anywhere never panics.
+        #[test]
+        fn a_manifest_list_round_trips_and_a_damaged_one_is_a_prefix_or_refused(
+            list in proptest::collection::vec(manifest(), 0..6),
+            cut in any::<proptest::sample::Index>(),
+            flip in any::<proptest::sample::Index>(),
+            bit in 0u8..8,
+        ) {
+            let bytes = write_manifest_list_bytes(7, Some(6), 3, &list).unwrap();
+            prop_assert_eq!(json(&read_manifest_list_bytes(&bytes).unwrap()), json(&list));
+            let at = cut.index(bytes.len());
+            if let Ok(got) = read_manifest_list_bytes(&bytes[..at]) {
+                prop_assert!(got.len() <= list.len());
+                prop_assert_eq!(json(&got), json(&list[..got.len()]));
+            }
+            let mut bad = bytes.clone();
+            let i = flip.index(bad.len());
+            bad[i] ^= 1 << bit;
+            let _ = read_manifest_list_bytes(&bad);
+        }
+
+        /// Why: the table's metadata is the root of everything this node reads back: it
+        /// round-trips as JSON, and one whose schema or partition spec is not the config's is
+        /// refused (field ids are fixed for a table).
+        #[test]
+        fn the_metadata_round_trips_and_a_changed_schema_is_refused(
+            now in 0u64..1 << 41,
+            which in 0usize..8,
+            id in 100i32..200,
+        ) {
+            let cfg: ExportConfig = serde_json::from_value(serde_json::json!({
+                "url": "file:///x", "format": "iceberg", "hour": true,
+                "columns": [{"name": "n", "from": {"json": "/n"}, "type": "long"}],
+            })).unwrap();
+            let m = new_metadata(&cfg, "file:///x", now).unwrap();
+            let back: Metadata = serde_json::from_slice(&serde_json::to_vec(&m).unwrap()).unwrap();
+            prop_assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&m).unwrap());
+            checkpoint_metadata(&cfg, &back).unwrap();
+            let mut bad = back.clone();
+            let n = bad.schemas[0].fields.len();
+            bad.schemas[0].fields[which % n].id = id;
+            prop_assert!(checkpoint_metadata(&cfg, &bad).is_err());
+            let mut bad = back.clone();
+            bad.format_version = 3;
+            prop_assert!(checkpoint_metadata(&cfg, &bad).is_err());
+        }
+    }
+}
