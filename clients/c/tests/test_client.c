@@ -30,6 +30,10 @@ struct fake {
     const char *json;  /* a control answer */
     int pushes;        /* a tail: batches to push after its confirmation */
     buf push[4];
+    uint64_t ahead;    /* an owner's node: the fence it refuses claims below */
+    bool always;       /* ... or every claim */
+    uint64_t claimed[8]; /* the epochs claimed, in order */
+    int claims;
 };
 
 static bool rd_all(int fd, uint8_t *p, size_t n) {
@@ -932,6 +936,62 @@ static void owners(void) {
     l0_close(c);
 }
 
+/* an owner's node that fences: refuses (fenced, at f->ahead) every claim below f->ahead, or every
+ * claim if f->always, and takes any other; the epochs claimed are recorded */
+static action fencing_node(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
+    REQUIRE(kind == K_OWNER && n >= 4);
+    *rk = K_OWNER;
+    jdoc d;
+    REQUIRE(json_parse((const char *)b + 4, rd32(b), &d));
+    uint64_t epoch = 0;
+    REQUIRE(json_u64(json_get(&d.root, "epoch"), &epoch));
+    if (f->claims < 8) f->claimed[f->claims] = epoch;
+    f->claims++;
+    char a[160];
+    if (f->always || epoch < f->ahead)
+        snprintf(a, sizeof a, "{\"is\":\"refused\",\"code\":\"fenced\",\"at\":%llu,\"why\":\"newer\"}",
+                 (unsigned long long)f->ahead);
+    else
+        snprintf(a, sizeof a, "{\"is\":\"claimed\",\"epoch\":%llu,\"len\":0,\"ckpt\":null}", (unsigned long long)epoch);
+    owner_answer(out, a, NULL, 0);
+    json_free(&d);
+    return REPLY;
+}
+
+/* Why: a claim is refused below a node's fence, and an owner whose clock ran ahead fenced the
+ * nodes past what the clock of the owner after it reads: every claim of the later owner was
+ * refused until its clock caught up. Refused fenced at f above the epoch claimed, l0_own claims
+ * again, once, at max(clock, f + 1) (the OwnedClockAhead model in crates/models/src/owned.rs,
+ * rule past_fence). A fence below the epoch claimed is a newer owner's, and a second refusal is
+ * the answer: neither is claimed past. */
+static void own_past_a_fence(void) {
+    uint64_t ahead = UINT64_MAX / 2;
+    fake *f = fake_new(fencing_node);
+    f->ahead = ahead;
+    l0_client *c = client_of(&f, 1, 300, 300);
+    l0_owner *o = NULL;
+    CHECK(l0_own(c, "o", &o) == L0_OK);
+    CHECK(f->claims == 2 && f->claimed[0] < ahead && f->claimed[1] == ahead + 1);
+    if (o) CHECK(l0_owner_epoch(o) == ahead + 1);
+    l0_owner_free(o);
+    l0_close(c);
+    /* a node that fences the second claim too (a newer owner is there): claimed twice, refused */
+    fake *g = fake_new(fencing_node);
+    g->ahead = UINT64_MAX;
+    g->always = true;
+    c = client_of(&g, 1, 300, 300);
+    CHECK(l0_own(c, "o", &o) == L0_REFUSED && !strcmp(l0_owner_refusal(c, NULL), "fenced") && g->claims == 2);
+    l0_close(c);
+    /* a fence far below the clock (9) is not behind: claimed once, refused */
+    fake *h = fake_new(fencing_node);
+    h->ahead = 9;
+    h->always = true;
+    c = client_of(&h, 1, 300, 300);
+    uint64_t at;
+    CHECK(l0_own(c, "o", &o) == L0_REFUSED && !strcmp(l0_owner_refusal(c, &at), "fenced") && at == 9 && h->claims == 1);
+    l0_close(c);
+}
+
 /* A feed of a set of streams: a part on each stream's preferred node, its answers and pushes
  * merged; a change goes to the part its stream was added to; a part's node gone ends the feed. */
 static void follows(void) {
@@ -999,6 +1059,7 @@ int main(void) {
     connect_and_hello();
     follows();
     owners();
+    own_past_a_fence();
     append_retries();
     append_many();
     producers();

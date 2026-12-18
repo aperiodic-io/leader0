@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -182,12 +183,31 @@ func (cl *Client) ownerOnce(ctx context.Context, stream string, req any) (int, o
 
 // Own takes stream over at a new epoch, the wall clock in nanoseconds (Rust's Client::own).
 // A claim no node answered (its node gone mid-claim) is claimed again, newer: a newer claim
-// fences whatever the lost one did (crates/models/src/owner_rpc.rs, Claim).
+// fences whatever the lost one did (crates/models/src/owner_rpc.rs, Claim). A claim refused
+// Fenced at or above its epoch is claimed again once, past the fence: an owner whose clock ran
+// ahead fenced the nodes past what this clock reads (the OwnedClockAhead model, crates/models/
+// src/owned.rs, rule past_fence). A second refusal, or a fence below the claim (a newer
+// owner's), is the answer.
 func (cl *Client) Own(ctx context.Context, stream string) (*Owner, error) {
-	for tries := len(cl.addrs); ; tries-- {
-		o, err := cl.Takeover(ctx, stream, epochNow())
-		if err == nil || tries <= 1 || ctx.Err() != nil || errors.As(err, new(*Refused)) || errors.As(err, new(*OwnerAnswer)) {
+	fenced := false
+	epoch := epochNow()
+	for tries := len(cl.addrs); ; {
+		o, err := cl.Takeover(ctx, stream, epoch)
+		var r *Refused
+		switch {
+		case err == nil || ctx.Err() != nil || errors.As(err, new(*OwnerAnswer)):
 			return o, err
+		case errors.As(err, &r):
+			if fenced || r.Kind != RefusedFenced || r.Epoch < epoch {
+				return o, err
+			}
+			fenced = true
+			epoch = nextClaim(epochNow(), r.Epoch)
+		default:
+			if tries--; tries < 1 {
+				return o, err
+			}
+			epoch = max(epochNow(), epoch+1)
 		}
 	}
 }
@@ -395,4 +415,17 @@ func (o *Owner) Told(ctx context.Context) error {
 	req := map[string]any{"op": "current", "stream": o.stream, "epoch": o.epoch, "told": true}
 	_, _, _ = o.cl.owner(ctx, o.node, req, nil)
 	return ctx.Err()
+}
+
+// nextClaim is the epoch of a claim after a refusal naming fence: above it, and at least the
+// clock's (the OwnedClockAhead model's past_fence).
+func nextClaim(now, fence uint64) uint64 {
+	return max(now, satAdd(fence, 1))
+}
+
+func satAdd(a, b uint64) uint64 {
+	if a+b < a {
+		return math.MaxUint64
+	}
+	return a + b
 }

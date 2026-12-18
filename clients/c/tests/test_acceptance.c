@@ -592,6 +592,22 @@ static void owned_takeover(cluster *c) {
     l0_close(cl);
 }
 
+/* An owner behind a clock ahead (the OwnedClockAhead model, rule past_fence): a stream taken over
+ * at an epoch an hour ahead of the clock fences every node below it. The next l0_own, claiming at
+ * the clock, is refused fenced above its epoch and claims again past the fence: it owns the
+ * stream at once, not an hour later. */
+static void owner_clock_ahead(cluster *c) {
+    l0_client *cl = connect_to(c, NULL);
+    uint64_t ahead = epoch_now() + 3600ull * 1000000000ull;
+    l0_owner *a, *b;
+    REQUIRE(l0_takeover(cl, "c.ownahead", ahead, &a) == L0_OK);
+    REQUIRE(l0_own(cl, "c.ownahead", &b) == L0_OK);
+    CHECK(l0_owner_epoch(b) > ahead);
+    l0_owner_free(a);
+    l0_owner_free(b);
+    l0_close(cl);
+}
+
 /* A producer keeps a window of batches out (a flush does not wait for its ack): its home node
  * killed while 200 are out, the sync settles every one on the nodes left, each read once, in
  * order. */
@@ -748,6 +764,8 @@ int main(void) {
     fprintf(stderr, "owned_takeover done\n");
     clock_ahead(&c);
     fprintf(stderr, "clock_ahead done\n");
+    owner_clock_ahead(&c);
+    fprintf(stderr, "owner_clock_ahead done\n");
     if (three) {
         node_killed_mid_append(&c);
         fprintf(stderr, "node_killed_mid_append done\n");

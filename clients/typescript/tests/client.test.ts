@@ -25,6 +25,7 @@ import {
   encodeBatch,
   xxh3_64,
 } from "../src/index.ts";
+import { epochNow } from "../src/clock.ts";
 import { K } from "../src/wire.ts";
 import { FakeNode, ack, batches, deadPort, fakes, json, reply, type Req } from "./fake.ts";
 
@@ -887,6 +888,52 @@ describe("owner", () => {
     const o = await client([await deadPort(), n.addr]).own("s");
     assert.equal(o.len, 0n);
     await assert.rejects(client([await deadPort()]).own("s"), NotSentError);
+  });
+
+  // The epoch a claim carries, exact (JSON.parse reads a u64 as a double).
+  const claimEpoch = (r: Req): bigint => {
+    const t = dec.decode(r.body.subarray(4, 4 + new DataView(r.body.buffer).getUint32(0, true)));
+    return BigInt(/"epoch":(\d+)/.exec(t)![1]);
+  };
+  const fencedAt = (at: bigint) => owner(`{"is":"refused","code":"fenced","at":${at},"why":"w"}`);
+
+  test("fenced above the clock: claimed again once, past the fence, and that answer is the answer", async () => {
+    // Why: an owner whose clock ran ahead fenced the nodes at an epoch the clock of the owner
+    // after it does not reach, and every claim of the later owner was refused until its clock
+    // caught up. Refused Fenced(f) at an epoch below f, own claims again, once, at
+    // max(clock, f + 1) (the OwnedClockAhead model in crates/models/src/owned.rs, past_fence).
+    const ahead = epochNow() + 3_600_000_000_000n; // an hour ahead
+    const claims: bigint[] = [];
+    const ns = await cluster(1, (r) => {
+      const e = claimEpoch(r);
+      claims.push(e);
+      return e < ahead ? fencedAt(ahead) : owner(`{"is":"claimed","epoch":${e},"len":0,"ckpt":null}`);
+    });
+    const o = await client(ns).own("s");
+    assert.equal(o.epoch, ahead + 1n);
+    assert.equal(claims.length, 2);
+    assert.ok(claims[0] < ahead, "the first claim was the clock's");
+    // a node that fences the second claim too (a newer owner is there): refused, not claimed
+    // again
+    const again: bigint[] = [];
+    const [m] = await cluster(1, (r) => {
+      again.push(claimEpoch(r));
+      return fencedAt(0xffffffffffffffffn);
+    });
+    await assert.rejects(client([m]).own("s"), (e: unknown) => e instanceof RefusedError && e.reason === "fenced" && e.epoch === 0xffffffffffffffffn);
+    assert.equal(again.length, 2, "claimed again once");
+  });
+
+  test("fenced below the claim is a newer owner's: the answer, not claimed again", async () => {
+    // Why: a fence below the epoch claimed means the claim was not behind: another owner
+    // claimed later and the stream is theirs; claiming past it would take it back.
+    const claims: bigint[] = [];
+    const [n] = await cluster(1, (r) => {
+      claims.push(claimEpoch(r));
+      return fencedAt(9n);
+    });
+    await assert.rejects(client([n]).own("s"), (e: unknown) => e instanceof RefusedError && e.reason === "fenced" && e.epoch === 9n);
+    assert.equal(claims.length, 1);
   });
 
   test("an owner's answer that does not read is a ProtocolError", async () => {

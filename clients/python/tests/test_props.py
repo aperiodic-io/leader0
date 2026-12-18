@@ -251,3 +251,15 @@ def test_r18_an_epoch_after_a_refusal_is_past_its_own_and_the_newest(now: int, o
     assert e > newest or newest == codec.U64
     # (and no further than it must go)
     assert e in (now, min(old + 1, codec.U64), min(newest + 1, codec.U64))
+
+
+@given(u64, u64)
+def test_a_claim_after_a_refusal_is_past_its_fence_and_the_clock(now: int, fence: int) -> None:
+    """Why: an owner's claim after a refusal naming ``fence`` is above it and at least the clock
+    (``next_epoch(now, 0, fence)``, the OwnedClockAhead model's past_fence in
+    crates/models/src/owned.rs): at or below the fence it is refused again, below the clock it
+    is behind a claim this clock already made."""
+    e = codec.next_epoch(now, 0, fence)
+    assert e >= now
+    assert e > fence or fence == codec.U64
+    assert e in (now, min(fence + 1, codec.U64))

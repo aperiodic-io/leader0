@@ -20,8 +20,8 @@ import {
 } from "./errors.ts";
 import { Follow, Tail } from "./feeds.ts";
 import { type JsonObject, type JsonValue, asU64, isObject, parseJson } from "./json.ts";
-import { epochNow } from "./clock.ts";
-import { Owner } from "./owner.ts";
+import { epochNow, nextEpoch } from "./clock.ts";
+import { Owner, fencedAbove } from "./owner.ts";
 import { Consumer, type Start } from "./consumer.ts";
 import { Producer, type ProducerOptions } from "./producer.ts";
 import {
@@ -694,13 +694,27 @@ export class Client {
   async own(stream: string): Promise<Owner> {
     // a claim no node answered (its node gone mid-claim) is claimed again, newer: a newer claim
     // fences whatever the lost one did (crates/models/src/owner_rpc.rs, Claim)
+    // Fenced above the epoch claimed: an owner whose clock ran ahead fenced the nodes past what
+    // this clock reads, and a claim later is a takeover whatever the clocks say. Once, past the
+    // fence (the OwnedClockAhead model in crates/models/src/owned.rs, past_fence); a second
+    // refusal, or a fence below the claim, is a newer owner's, and the answer.
     let last: unknown;
-    for (let left = this.#addrs.length; left > 0; left--) {
+    let fenced = false;
+    let epoch = epochNow();
+    for (let left = this.#addrs.length; left > 0; ) {
       try {
-        return await Owner.takeover(this, stream, epochNow());
+        return await Owner.takeover(this, stream, epoch);
       } catch (e) {
         last = e;
+        const at = fenced ? undefined : fencedAbove(e, epoch);
+        if (at !== undefined) {
+          fenced = true;
+          epoch = nextEpoch(epochNow(), 0n, at);
+          continue;
+        }
         if (!(e instanceof TransportError)) break; // (NotSent and Timeout too: claimed again, newer)
+        left--;
+        epoch = epochNow();
       }
     }
     throw last;
