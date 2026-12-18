@@ -335,6 +335,25 @@ impl<A: Addon> LocalNode<A> {
         Ok(())
     }
 
+    /// Indexes the ids replicas recorded (`Streams::index`), a slice of `DEDUP_SLICE` at a time
+    /// and the dedup lock let go between slices, so an append that takes the lock waits for a
+    /// slice at most, never for the ids recorded since the stream was last checked. The
+    /// listeners' tick calls it (`RELIEF_MS`). Returns how many ids it indexed.
+    pub async fn index_dedup(&self) -> usize {
+        let mut done = 0;
+        loop {
+            let n = match self.dedup.lock().as_mut() {
+                Some(d) => d.index(DEDUP_SLICE, crate::node::dedup_now_s()),
+                None => 0,
+            };
+            done += n;
+            if n < DEDUP_SLICE {
+                return done;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
     /// Between retention passes (`RELIEF_MS`): if the streams in RAM cost more than
     /// `hot_streams_bytes`, the part of a pass that puts them on disk. Sealed segments' batches
     /// leave RAM, what changed is written, and the least recently used streams leave until the

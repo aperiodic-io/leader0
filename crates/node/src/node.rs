@@ -774,6 +774,9 @@ impl<A: Addon> LocalNode<A> {
 /// How often the node checks what its streams in RAM cost (`Node::relieve`), in ms.
 const RELIEF_MS: u64 = 100;
 
+/// How many recorded dedup ids one step of `LocalNode::index_dedup` indexes under the lock.
+const DEDUP_SLICE: usize = 4096;
+
 /// `f` on a blocking thread (`spawn_blocking`): a slow disk holds that, not a worker that
 /// answers requests. In the simulation's build (`sim`, crates/cluster/tests/sim.rs) on the
 /// calling thread, in no virtual time: else when its answer lands among the simulation's

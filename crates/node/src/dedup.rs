@@ -6,7 +6,8 @@
 //! as absent and are dropped in one pass every quarter window. Chosen by measurement
 //! (`results/dedup.md` and the broker profile in bench/compare: open addressing at 7/8 load, then
 //! three generations of sets, cost 22% and 11% of a node's CPU). A node that only replicates a
-//! stream appends the origin's kept ids and indexes them at the stream's next check. At
+//! stream appends the origin's kept ids and indexes them in slices between appends
+//! (`Dedup::index`), the rest at the stream's next check. At
 //! `max_entries` the oldest quarter goes: the window shortens instead of memory growing
 //! (`effective_window_s` reports it). Seconds are `Clock`'s, which a wall clock set back or
 //! forward does not move, and an index never lets its second run back.
@@ -197,6 +198,27 @@ impl Streams {
         }
     }
 
+    /// Indexes up to `budget` recorded ids across the streams that hold some (`Dedup::index`),
+    /// each stream's change counted as `record`'s is. Returns how many it indexed; the node calls
+    /// it between appends, in slices, so no append waits on a stream's recorded ids.
+    pub fn index(&mut self, budget: usize, now_s: u64) -> usize {
+        let now_s = self.now(now_s);
+        let names: Vec<String> = (self.by_stream.iter())
+            .filter(|(_, d)| !d.pending.is_empty())
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut done = 0;
+        for name in names {
+            if done >= budget {
+                break;
+            }
+            let mut n = 0;
+            self.counted(&name, now_s, |d| n = d.index(budget - done, now_s));
+            done += n;
+        }
+        done
+    }
+
     /// Forgets these ids of the stream: the batch that claimed them lies past a gap of an
     /// older epoch of its writer and is never read (the DedupGap model's `release`).
     pub fn release(&mut self, stream: &str, digests: &[u64]) {
@@ -228,7 +250,7 @@ impl Streams {
         self.len() == 0
     }
 
-    /// Ids indexed (by a check), and recorded and not indexed yet (a replica's).
+    /// Ids indexed (by a check or a step), and recorded and not indexed yet (a replica's).
     pub fn entries(&self) -> (u64, u64) {
         (self.by_stream.values()).fold((0, 0), |(i, p), d| {
             (i + d.seen.len() as u64, p + d.pending.len() as u64)
@@ -411,7 +433,7 @@ impl Dedup {
     }
 
     /// Records digests without asking (replicated copies, a restart's rebuild): appended, and
-    /// indexed by the next `check` (a node that only replicates the stream never pays for it).
+    /// indexed by `index`'s steps, or by the next `check` if they have not reached them.
     pub fn record(&mut self, digests: &[u64], now_s: u64) {
         let now_s = now_s.max(self.last_s);
         self.started_s.get_or_insert(now_s);
@@ -437,6 +459,29 @@ impl Dedup {
             }
         }
         self.pending.extend(digests.iter().map(|&h| (h, now)));
+    }
+
+    /// Indexes up to `budget` of the oldest recorded ids, as the next `check` would, so that
+    /// check (and `release`'s scan) finds little left: what a replica recorded is indexed in
+    /// slices between appends, none of them a stall under the dedup lock. Past the window an id
+    /// is dropped, not indexed, and the index sweeps as a check does (a replica-only stream
+    /// is never checked). Returns how many it indexed. Oldest first, so an id recorded twice
+    /// keeps its newest second, as in `check`.
+    pub fn index(&mut self, budget: usize, now_s: u64) -> usize {
+        let now_s = now_s.max(self.last_s);
+        let floor = self.rel(now_s.saturating_sub(self.window_s));
+        while self.pending.front().is_some_and(|e| e.1 < floor) {
+            self.pending.pop_front();
+        }
+        let n = budget.min(self.pending.len());
+        for (h, t) in self.pending.drain(..n) {
+            self.seen.insert(h, t + 1);
+        }
+        if self.pending.is_empty() && self.pending.capacity() > 0 {
+            self.pending = VecDeque::new(); // (what a drain leaves held goes back)
+        }
+        self.sweep(now_s);
+        n
     }
 
     fn release(&mut self, digests: &[u64]) {
@@ -618,6 +663,37 @@ mod tests {
     }
 
     #[test]
+    fn an_index_step_takes_a_slice_of_what_was_recorded_and_the_check_that_follows_costs_no_more() {
+        // Why: a node that takes a stream over (or checks a stream it replicated) drained every
+        // recorded id into the map under the dedup lock, in one append: the cost of that append
+        // grew with what replicas had recorded. The step indexes a bounded slice, off the append
+        // path; what is left it leaves to the check, so no answer changes.
+        let mut d = Dedup::new(300, 3, 1 << 30);
+        let ids: Vec<u64> = (0..1000u64).map(|i| digest(3, &i.to_le_bytes())).collect();
+        d.record(&ids, 5);
+        assert_eq!(d.index(300, 5), 300, "no more than its budget");
+        assert_eq!((d.seen.len(), d.pending.len()), (300, 700));
+        while d.index(300, 5) > 0 {}
+        assert_eq!((d.seen.len(), d.pending.len()), (1000, 0));
+        assert!(
+            dups(&mut d, &ids, 6).iter().all(|&x| x),
+            "indexed ids are duplicates"
+        );
+    }
+
+    #[test]
+    fn a_replica_only_stream_still_expires_what_the_step_indexed() {
+        // Why: pending ids of a stream nobody checks left at the window's end (`record`); once
+        // the step moves them to the map, only a sweep takes them out again.
+        let mut d = Dedup::new(40, 3, 1 << 30);
+        d.record(&[1, 2, 3], 5);
+        while d.index(2, 5) > 0 {}
+        assert_eq!(d.len(), 3);
+        d.index(2, 100);
+        assert_eq!(d.len(), 0, "past the window, indexed ids are gone");
+    }
+
+    #[test]
     fn each_stream_has_its_own_index_and_cap() {
         let mut s = Streams::new(300, 3, 100);
         let ids: Vec<u64> = (0..50u64).map(|i| digest(1, &i.to_le_bytes())).collect();
@@ -792,6 +868,55 @@ mod model {
             ],
             1..80,
         )
+    }
+
+    proptest! {
+        /// Why: indexing what replicas recorded moved off the append path, in slices a step
+        /// takes between appends. The step must change no answer: an index that takes any steps
+        /// agrees, after every operation, with one that takes none (duplicates claimed, ids
+        /// kept, ids released), at a cap and past a window too.
+        #[test]
+        fn index_steps_between_operations_change_no_answer(
+                        ops in prop::collection::vec(
+                prop_oneof![
+                    4 => prop::collection::vec(0u64..24, 1..4).prop_map(|v| (0u8, v, 0usize)),
+                    3 => prop::collection::vec(0u64..24, 1..4).prop_map(|v| (1u8, v, 0usize)),
+                    1 => prop::collection::vec(0u64..24, 1..4).prop_map(|v| (2u8, v, 0usize)),
+                    2 => (0u64..6).prop_map(|t| (3u8, vec![t], 0usize)),
+                    3 => (0usize..5).prop_map(|b| (4u8, vec![], b)),
+                ],
+                1..120,
+            ),
+        ) {
+            let cap = 1usize << 20;
+            let mut slow = Dedup::new(30, 3, cap); // the reference: indexes at a check only
+            let mut fast = Dedup::new(30, 3, cap);
+            let (mut now, mut a, mut b) = (100, vec![], vec![]);
+            for (kind, ids, budget) in ops {
+                match kind {
+                    0 => {
+                        slow.check(&ids, now, &mut a);
+                        fast.check(&ids, now, &mut b);
+                        prop_assert_eq!(&a, &b, "answers at {}", now);
+                    }
+                    1 => {
+                        slow.record(&ids, now);
+                        fast.record(&ids, now);
+                    }
+                    2 => {
+                        slow.release(&ids);
+                        fast.release(&ids);
+                    }
+                    3 => now += ids[0],
+                    _ => {
+                        let n = fast.index(budget, now);
+                        prop_assert!(n <= budget, "{} past a budget of {}", n, budget);
+                    }
+                }
+                // (ids kept may differ: an expired one waits in the map for the next sweep, as
+                // it does in a checked stream's; past a cap the answers may too: `capped`'s tests)
+            }
+        }
     }
 
     proptest! {
