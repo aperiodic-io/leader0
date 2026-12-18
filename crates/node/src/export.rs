@@ -1959,6 +1959,7 @@ impl<X: Ext> Exporter<X> {
             self.cfg.fits(&table)?;
             self.rebuild(node, &table, st).await?;
             st.table = Some(table);
+            st.loaded = true;
         }
         logs.extend(st.read.keys().cloned());
         for log in logs.iter() {
@@ -5990,6 +5991,31 @@ mod model_export {
             }
         }
         out
+    }
+
+    /// Why: a pass that loaded its table notes no log again. `State::loaded` was set by the
+    /// Iceberg pass alone, so a Delta export noted every held log on every pass.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delta_pass_that_loaded_its_table_is_loaded() {
+        let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let node = open_with(
+            data.path(),
+            table.path(),
+            None,
+            &[(
+                "s",
+                StreamConfig {
+                    export: true,
+                    ..Default::default()
+                },
+            )],
+            serde_json::json!({}),
+        )
+        .await;
+        node.export_pass_at(crate::store::now_ms()).await.unwrap();
+        let x = node.exporter.as_ref().unwrap();
+        let states = x.state.lock().await;
+        assert!(!states.is_empty() && states.values().all(|s| s.loaded));
     }
 
     /// Why (mutants of an earlier change): what waits is counted with its messages, each its content and
