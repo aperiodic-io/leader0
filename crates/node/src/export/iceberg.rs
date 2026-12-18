@@ -4198,4 +4198,88 @@ mod model_iceberg_review {
         assert_eq!(operation(table.path()), "replace");
         Ok(())
     }
+    /// Why (mutants): a table's uuid is a version 4 UUID, its version nibble 4 and its variant
+    /// bits `10`, as Iceberg readers parse it.
+    #[test]
+    fn a_table_uuid_is_a_version_4_uuid() {
+        for _ in 0..64 {
+            let u = uuid_v4();
+            let b = u.as_bytes();
+            assert_eq!(u.len(), 36);
+            assert!([8, 13, 18, 23].iter().all(|&i| b[i] == b'-'), "{u}");
+            assert_eq!(b[14], b'4', "{u}");
+            assert!(matches!(b[19], b'8' | b'9' | b'a' | b'b'), "{u}");
+            assert!(
+                u.bytes()
+                    .filter(|&c| c != b'-')
+                    .all(|c| c.is_ascii_hexdigit()),
+                "{u}"
+            );
+        }
+    }
+
+    /// Why (mutants): the key's partition column alone is optional (a row without the key
+    /// is null there); each partition field's source is the schema's column of its name, and
+    /// its id runs from 1000.
+    #[test]
+    fn the_partition_spec_names_its_schema_s_columns() {
+        let cfg: ExportConfig = serde_json::from_value(serde_json::json!({
+            "url": "file:///x", "format": "iceberg", "hour": true,
+            "key": {"name": "k", "from": "dedup_key"},
+            "columns": [{"name": "a", "from": {"json": "/a"}, "type": "long"}],
+        }))
+        .unwrap();
+        let fields = ice_fields(&cfg).unwrap();
+        let parts = partition_fields(&cfg, &fields).unwrap();
+        let names = cfg.layout().columns();
+        assert_eq!(
+            parts.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+            names
+        );
+        for (i, p) in parts.iter().enumerate() {
+            let src = fields.iter().find(|f| f.id == p.source_id).unwrap();
+            assert_eq!(src.name, p.name);
+            assert_eq!(src.required, p.name != "k", "{}", p.name);
+            assert_eq!(p.field_id, 1000 + i as i32);
+        }
+    }
+
+    /// Why (mutants): DuckDB types a manifest's metrics columns as maps by their
+    /// `logicalType: map`, which apache-avro's parser drops (`mark_logical_maps` puts it back).
+    #[test]
+    fn a_manifest_s_metrics_columns_are_logical_maps() {
+        let cfg: ExportConfig =
+            serde_json::from_value(serde_json::json!({"url": "file:///x", "format": "iceberg"}))
+                .unwrap();
+        let (_, parts, _) = schema_json(&cfg).unwrap();
+        let schema = manifest_schema(&parts).unwrap();
+        let mut found = vec![];
+        fn walk(s: &AvroSchema, found: &mut Vec<String>) {
+            if let AvroSchema::Record(r) = s {
+                for f in &r.fields {
+                    if let AvroSchema::Union(u) = &f.schema
+                        && let Some(AvroSchema::Array(a)) = u.variants().get(1)
+                        && a.attributes.get("logicalType")
+                            == Some(&serde_json::Value::String("map".into()))
+                    {
+                        found.push(f.name.clone());
+                    }
+                    walk(&f.schema, found);
+                }
+            }
+        }
+        walk(&schema, &mut found);
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                "column_sizes",
+                "lower_bounds",
+                "nan_value_counts",
+                "null_value_counts",
+                "upper_bounds",
+                "value_counts"
+            ]
+        );
+    }
 }
