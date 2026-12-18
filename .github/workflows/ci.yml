@@ -164,21 +164,22 @@ jobs:
     if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env: { FUZZ_SECONDS: 20 }
+    # (the nightly pinned: rustc nightly 2026-12-17 took more memory than the runner has to
+    # build leader0-node under the sanitizer, and the runner was shut down mid-build; 2026-12-16
+    # builds it in 2.3 GB. Move it forward when a newer nightly builds in the runner's memory)
+    env: { FUZZ_SECONDS: 20, FUZZ_NIGHTLY: nightly-2026-12-16 }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: fuzz, workspaces: fuzz }
       - uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
         with: { tool: cargo-fuzz }
-      - run: rustup toolchain install nightly --profile minimal --no-self-update
-      # (16 codegen units, not cargo-fuzz's 1: leader0-node in one unit under the sanitizer took
-      # more memory than the runner has, and the runner was shut down mid-build)
+      - run: rustup toolchain install "$FUZZ_NIGHTLY" --profile minimal --no-self-update
       - working-directory: fuzz
         run: |
           for t in $(cargo fuzz list); do
             mkdir -p "corpus/$t"
-            env -u RUSTFLAGS cargo +nightly fuzz run --target x86_64-unknown-linux-gnu --codegen-units 16 "$t" "corpus/$t" $(ls -d "seeds/$t" 2>/dev/null) -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048 -max_len=4096
+            env -u RUSTFLAGS cargo "+$FUZZ_NIGHTLY" fuzz run --target x86_64-unknown-linux-gnu "$t" "corpus/$t" $(ls -d "seeds/$t" 2>/dev/null) -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048 -max_len=4096
           done
 
   # The C and C++ SDKs (clients/c, clients/cpp) against real leader0-node processes on loopback:
