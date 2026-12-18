@@ -252,9 +252,10 @@ class Mesh:
             return True, None
         if s in (2, 4):  # Conflict, Rejected: none of it stored, unless an attempt before may have
             msg = f"leader0: append refused (status {s})"
+            reason = "conflict" if s == 2 else "rejected"
             if t.unknown:
-                return True, OutcomeUnknown(msg + " after an attempt whose outcome was unknown")
-            return True, Refused(msg, "conflict" if s == 2 else "rejected")
+                return True, OutcomeUnknown(msg + " after an attempt whose outcome was unknown", reason)
+            return True, Refused(msg, reason)
         t.unknown = True  # (Unknown: fewer copies than asked; retry)
         t.last = OutcomeUnknown(f"leader0: append outcome unknown (status {s}, {ack[1]} copies)")
         return False, None
@@ -322,8 +323,12 @@ class Mesh:
     async def _newest(self, stream: str, writer: str) -> int:
         """The newest epoch of ``writer`` the stream's nodes that answer ``Control::Ends`` name:
         the epoch below which they take no batch of it (``Client::newest``). A node that does not
-        answer, or answers what does not read, is passed over; 0 if none answers."""
-        its, _, _, ok = await self._readers(stream, self.preferred(stream))
+        answer, or answers what does not read, is passed over; 0 if none answers. It raises
+        nothing but a cancellation."""
+        try:
+            its, _, _, ok = await self._readers(stream, self.preferred(stream))
+        except Exception:
+            return 0
         if not ok:
             return 0
         req = codec.ctl_stream("ends", stream)
@@ -332,7 +337,7 @@ class Mesh:
             try:
                 kind, b = await self._call(i, codec.K_CONTROL, req)
                 d = codec.parse_json(b) if kind == codec.K_CONTROL_RESP else None
-            except Leader0Error:
+            except Exception:
                 return 0
             newest = d.get("newest") if isinstance(d, dict) and d.get("op") == "ends" else None
             if not isinstance(newest, list):

@@ -120,7 +120,7 @@ module, and the rules (R1 to R17) and errors are named the same as in the other 
   refused token: the node closes the connection at the hello) did nothing, and the call raises
   `NotSent`. A request a node took and did not answer may have been applied, and an append
   raises `OutcomeUnknown` once its deadline passes. A refusal that follows an attempt whose
-  outcome was unknown is also `OutcomeUnknown`.
+  outcome was unknown is also `OutcomeUnknown`, its `refused` naming the refusal's reason.
 - **Delete.** A delete is sent to one node at most: the first, starting at the stream's
   preferred node, that takes the dial. Applied twice, a delete would also delete a writer that
   started in between. If the node does not answer, another node is asked for the stream's floor.
@@ -137,7 +137,8 @@ module, and the rules (R1 to R17) and errors are named the same as in the other 
   refused `rejected` was below the newest epoch a node holds for its writer, perhaps one
   another producer of the writer took with a clock ahead of this one's: the producer asks the
   stream's nodes (`Control::Ends`) for that epoch and goes past it, so it is refused once, not
-  for as long as the other clock is ahead (R18). A node that has promised the stream to an owner
+  for as long as the other clock is ahead (R18). It does so too for a `rejected` after an
+  attempt of unknown outcome (`OutcomeUnknown`, `refused == "rejected"`). A node that has promised the stream to an owner
   refuses plain writers (a bare `rejected` ack, including after a claim that later failed) until
   the stream is deleted. Epochs are taken under a lock: producers opened at once on several
   threads never share one.

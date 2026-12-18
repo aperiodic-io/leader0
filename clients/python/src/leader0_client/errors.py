@@ -101,7 +101,13 @@ class OwnerRefused(Refused):
 class OutcomeUnknown(Leader0Error):
     """An append (or a delete) whose outcome cannot be known: it may be stored, or not. It is not
     sent again: refused after an attempt whose outcome was unknown, sent after such a batch in
-    its epoch, an owner's append its node took and did not answer, or a delete not answered."""
+    its epoch, an owner's append its node took and did not answer, or a delete not answered.
+    ``refused``: the reason a node refused the last attempt with ("conflict", "rejected", as
+    :class:`Refused`'s) after an earlier attempt of unknown outcome; "" if none did."""
+
+    def __init__(self, msg: str, refused: str = "") -> None:
+        super().__init__(msg)
+        self.refused = refused
 
 
 class StillInFlight(Leader0Error):

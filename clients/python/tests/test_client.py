@@ -349,6 +349,67 @@ def test_r9_producer_refused_refuses_every_batch_after() -> None:
     run(go)
 
 
+def test_r9_producer_still_in_flight_is_kept_and_sent_again() -> None:
+    async def go() -> None:
+        ns = await nodes(1, lambda n, k, b: HANG if k == codec.K_APPEND else acks_ok(n, k, b))
+        async with client(ns, append_deadline=0.6) as c:
+            p = c.producer("s", "w")
+            p.send(1, b"", b"x")
+            await p.flush()
+            with pytest.raises(errors.StillInFlight) as e:
+                await p.sync()
+            assert e.value.sent and p.in_flight == 1
+            ns[0].handler = acks_ok
+            await p.sync()
+            assert p.in_flight == 0
+            bodies = ns[0].of(codec.K_APPEND)
+            assert len(set(bodies)) == 1 and len(bodies) >= 2  # (the very bytes, again)
+            # a node down: never sent
+            await ns[0].stop()
+            p.send(2, b"", b"y")
+            await p.flush()
+            with pytest.raises(errors.StillInFlight) as e:
+                await p.sync()
+            assert not e.value.sent
+
+    run(go)
+
+
+def test_r9_producer_outcome_unknown_when_refused_after_unknown() -> None:
+    async def go() -> None:
+        ns = await nodes(2)
+        async with client(ns) as c:
+            home = c.preferred("s")
+            ns[home].handler = lambda n, k, b: [ack(3)] if k == codec.K_APPEND else acks_ok(n, k, b)
+            ns[1 - home].handler = lambda n, k, b: [ack(2)] if k == codec.K_APPEND else acks_ok(n, k, b)
+            p = c.producer("s", "w")
+            old = p.epoch
+            p.send(1, b"", b"x")
+            await p.flush()
+            with pytest.raises(errors.OutcomeUnknown) as e:
+                await p.sync()
+            assert e.value.refused == "conflict"
+            # (on in a new epoch, from 0: the batch's outcome unknown for good, past it a gap)
+            assert p.in_flight == 0 and p.epoch > old and p.next_seq == 0
+
+    run(go)
+
+
+def test_r9_producer_bad_ack_is_retried() -> None:
+    async def go() -> None:
+        ns = await nodes(2)
+        async with client(ns) as c:
+            home = c.preferred("s")
+            ns[home].handler = lambda n, k, b: [(codec.K_ERROR, b"x")] if k == codec.K_APPEND else acks_ok(n, k, b)
+            p = c.producer("s", "w")
+            p.send(1, b"", b"x")
+            await p.flush()
+            await p.sync()
+            assert len(ns[1 - home].of(codec.K_APPEND)) == 1
+
+    run(go)
+
+
 def ends_node(status: list[int], newest: list[list[Any]] | None) -> Callable[[FakeNode, int, bytes], Reply]:
     """A node that says the stream is on the node asked alone, acks appends with ``status[0]``,
     and answers Control::Ends with ``newest`` as its writers' newest epochs (None: an error)."""
@@ -522,6 +583,98 @@ def test_r18_answers_to_ends_that_do_not_read_name_no_epoch() -> None:
                 await p.sync()
             assert mine < p.epoch < big
             assert "ends" not in [json.loads(b)["op"] for b in n.of(codec.K_CONTROL)]
+
+    run(go)
+
+
+def test_r18_rejected_after_an_unknown_attempt_still_goes_past_the_newest() -> None:
+    """A batch an attempt of unknown outcome went before, then refused Rejected, is
+    OutcomeUnknown to the caller; the fence it met is still the writer's newest, and the producer
+    goes past it, as the Rust and C producers do (or every batch of its next epoch is refused)."""
+    ahead = codec.U64 // 2
+
+    async def go() -> None:
+        ns = await nodes(2)
+        appends = [0]
+
+        def on(i: int) -> Callable[[FakeNode, int, bytes], Reply]:
+            def h(n: FakeNode, k: int, body: bytes) -> Reply:
+                if k != codec.K_CONTROL:
+                    appends[0] += 1  # (the first attempt unknown, the next refused)
+                    return [ack(3 if appends[0] == 1 else 4)]
+                if json.loads(body)["op"] == "nodes":
+                    return [
+                        ctl(
+                            {
+                                "op": "nodes",
+                                "nodes": [{"id": j, "domain": "", "addr": x.addr} for j, x in enumerate(ns)],
+                            }
+                        )
+                    ]
+                return [ctl({"op": "ends", "ends": [], "newest": [["w", ahead]]})]
+
+            return h
+
+        for i, n in enumerate(ns):
+            n.handler = on(i)
+        async with client(ns) as c:
+            p = c.producer("s", "w")
+            p.send(1, b"", b"x")
+            await p.flush()
+            with pytest.raises(errors.OutcomeUnknown) as e:
+                await p.sync()
+            assert e.value.refused == "rejected"
+            assert (p.epoch, p.next_seq) == (ahead + 1, 0)
+
+    run(go)
+
+
+def test_r18_a_lookup_cut_short_leaves_the_producer_in_a_new_epoch() -> None:
+    """Why: the refused batch and every one after it are gone from the window before the nodes
+    are asked for the writer's newest. Cancelled there (or failing), the producer kept its fenced
+    epoch and numbered on past the gap. It takes the clock's epoch and 0 first; the lookup only
+    raises it, and never raises."""
+
+    async def go() -> None:
+        hang = ["ends"]  # (the request of the lookup that hangs)
+
+        def on(n: FakeNode, k: int, body: bytes) -> Reply:
+            if k != codec.K_CONTROL:
+                return [ack(4)]
+            if json.loads(body)["op"] == "nodes":
+                n.state = (n.state or 0) + 1
+                if n.state > 1 and hang[0] == "nodes":
+                    return HANG
+                return [ctl({"op": "nodes", "nodes": [{"id": 0, "domain": "", "addr": ""}]})]
+            return HANG
+
+        [n] = await nodes(1, on)
+        async with client([n], rpc_timeout=30) as c:
+            p = c.producer("s", "w")
+            old = p.epoch
+            p.send(1, b"", b"x")
+            await p.flush()
+            t = asyncio.create_task(p.sync())
+            while not any(json.loads(b)["op"] == "ends" for b in n.of(codec.K_CONTROL)):
+                await asyncio.sleep(0.01)
+            t.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await t
+            assert p.in_flight == 0 and p.epoch > old and p.next_seq == 0
+        # (the client closed under the lookup: the refusal, and a new epoch all the same)
+        n.state, hang[0] = 0, "nodes"
+        c = client([n], rpc_timeout=30)
+        p = c.producer("s", "w")
+        old = p.epoch
+        p.send(1, b"", b"x")
+        await p.flush()
+        t = asyncio.create_task(p.sync())
+        while n.state < 2:
+            await asyncio.sleep(0.01)
+        await c.close()
+        with pytest.raises(errors.Refused):
+            await t
+        assert p.in_flight == 0 and p.epoch > old and p.next_seq == 0
 
     run(go)
 

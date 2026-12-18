@@ -16,6 +16,7 @@ from .connection import Link
 from .errors import (
     InvalidArgument,
     Leader0Error,
+    OutcomeUnknown,
     Refused,
     StillInFlight,
     Timeout,
@@ -231,8 +232,12 @@ class Producer:
         (``Rejected``: an epoch below its writer's newest there, which a producer whose clock is
         ahead of this one's may hold), also past the newest of its writer the stream's nodes
         that answer name (R18; the CursorBound model in crates/models/src/cursor.rs,
-        NewestPlusOne). The node's refusal stays the fence: this only finds the way past it."""
-        fenced = isinstance(out, Refused) and out.reason == "rejected"
-        newest = await self._c._newest(self.stream, self.writer) if fenced else 0
-        self._epoch = codec.next_epoch(codec.epoch_now(), self._epoch, newest)
-        self._next = 0
+        NewestPlusOne): so too a Rejected after an attempt of unknown outcome (OutcomeUnknown
+        to the caller, the fence the same). The node's refusal stays the fence: this only finds
+        the way past it. The clock's epoch and 0 are taken before the nodes are asked: the
+        window's batches are gone, and a lookup cancelled leaves no gap in the epoch it numbers."""
+        reason = out.reason if isinstance(out, Refused) else out.refused if isinstance(out, OutcomeUnknown) else ""
+        now, old = codec.epoch_now(), self._epoch
+        self._epoch, self._next = codec.next_epoch(now, old, 0), 0
+        if reason == "rejected":
+            self._epoch = codec.next_epoch(now, old, await self._c._newest(self.stream, self.writer))
