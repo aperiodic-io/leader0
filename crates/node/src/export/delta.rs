@@ -6,8 +6,7 @@ use std::borrow::Cow;
 /// Whether the Hadoop URI path encoding writes `b` as `%XX`: `%`, space, the ASCII characters
 /// illegal in a URI path, controls, and every byte of a non-ASCII character.
 fn encoded(b: u8) -> bool {
-    b < 0x20
-        || b >= 0x7f
+    !(0x20..0x7f).contains(&b)
         || matches!(
             b,
             b' ' | b'"'
