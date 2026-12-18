@@ -4112,13 +4112,7 @@ mod model_iceberg_review {
                 .await
                 .is_success()
         );
-        x.export_pass_at(crate::store::now_ms()).await?;
-        // (x's second file in the same pass the merge is picked from: x then holds the table
-        // it committed, and y commits before x's next pass)
-        {
-            let ex = x.exporter.as_ref().unwrap();
-            ex.faults.lock().overtaken = 0;
-        }
+        // (x holds the table it committed; y commits before x's merge)
         assert!(
             y.append(1, Batch::encode(&log("b"), 0, &[(1, b"y")])?)
                 .await
