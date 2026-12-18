@@ -1,36 +1,74 @@
 //! Small Delta protocol subsets adapted from `delta-kernel-rs` (Apache-2.0, Copyright Delta Lake
 //! contributors): Hadoop URI path encoding and log-file naming. The rest of the Delta reader
 //! stays in `export.rs`; Delta Kernel's engine/Arrow layers are not linked into the node.
-use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use std::borrow::Cow;
 
-/// Characters encoded by [`uri_encode_path`]: `%`, space, ASCII characters illegal in a URI
-/// path, and controls. Non-ASCII UTF-8 bytes are encoded too (each byte `%XX`).
-pub(crate) const HADOOP_URI_PATH_ENCODE_SET: &AsciiSet = &CONTROLS
-    .add(b' ')
-    .add(b'"')
-    .add(b'#')
-    .add(b'%')
-    .add(b'<')
-    .add(b'>')
-    .add(b'?')
-    .add(b'[')
-    .add(b'\\')
-    .add(b']')
-    .add(b'^')
-    .add(b'`')
-    .add(b'{')
-    .add(b'|')
-    .add(b'}');
+/// Whether the Hadoop URI path encoding writes `b` as `%XX`: `%`, space, the ASCII characters
+/// illegal in a URI path, controls, and every byte of a non-ASCII character.
+fn encoded(b: u8) -> bool {
+    b < 0x20
+        || b >= 0x7f
+        || matches!(
+            b,
+            b' ' | b'"'
+                | b'#'
+                | b'%'
+                | b'<'
+                | b'>'
+                | b'?'
+                | b'['
+                | b'\\'
+                | b']'
+                | b'^'
+                | b'`'
+                | b'{'
+                | b'|'
+                | b'}'
+        )
+}
 
 /// URI percent-encodes a path component as Hadoop's `Path.toUri().toString()` does.
 pub(crate) fn uri_encode_path(path: &str) -> Cow<'_, str> {
-    utf8_percent_encode(path, HADOOP_URI_PATH_ENCODE_SET).into()
+    if !path.bytes().any(encoded) {
+        return Cow::Borrowed(path);
+    }
+    let mut out = String::with_capacity(path.len() + 8);
+    for b in path.bytes() {
+        match encoded(b) {
+            true => out.push_str(&format!("%{b:02X}")),
+            false => out.push(b as char),
+        }
+    }
+    Cow::Owned(out)
 }
 
-/// Percent-decodes a URI path component back into its raw form; `None` if not UTF-8.
+/// Percent-decodes a URI path component back into its raw form; `None` if not UTF-8. A `%` not
+/// followed by two hex digits stands for itself.
 pub(crate) fn uri_decode_path(path: &str) -> Option<Cow<'_, str>> {
-    percent_decode_str(path).decode_utf8().ok()
+    if !path.contains('%') {
+        return Some(Cow::Borrowed(path));
+    }
+    let b = path.as_bytes();
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match (
+            b[i],
+            b.get(i + 1).and_then(|&c| hex(c)),
+            b.get(i + 2).and_then(|&c| hex(c)),
+        ) {
+            (b'%', Some(h), Some(l)) => {
+                out.push(h << 4 | l);
+                i += 3;
+            }
+            (c, _, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok().map(Cow::Owned)
 }
 
 /// A recognized file under `_delta_log/`. Staged commits live in `_staged_commits/`; everything
