@@ -9,6 +9,9 @@ use apache_avro::types::Value as Avro;
 use apache_avro::{Reader as AvroReader, Schema as AvroSchema, Writer as AvroWriter};
 
 const FORMAT_VERSION: u8 = 2;
+/// How many snapshots (and log entries) the metadata keeps: each holds every watermark, so
+/// nothing a restart needs is in an older one, and a commit's cost stays bounded.
+const KEEP_SNAPSHOTS: usize = 100;
 const ENVELOPE_NAMES: [&str; 8] = [
     "stream",
     "writer",
@@ -1373,6 +1376,13 @@ impl<X: Ext> Exporter<X> {
                     kind: "branch".into(),
                 },
             );
+            let cut = |len: usize| len.saturating_sub(KEEP_SNAPSHOTS);
+            let n = cut(meta.snapshots.len());
+            meta.snapshots.drain(..n);
+            let n = cut(meta.snapshot_log.len());
+            meta.snapshot_log.drain(..n);
+            let n = cut(meta.metadata_log.len());
+            meta.metadata_log.drain(..n);
             let version = table.version + 1;
             let bytes = serde_json::to_vec(&meta)?;
             let path = prefix
@@ -2294,6 +2304,67 @@ mod model_iceberg {
             assert!(x.get_object(&v0, 1 << 20).await?.is_some());
             st.ice.as_mut().unwrap().removed.clear();
         }
+        Ok(())
+    }
+
+    /// Why: every commit rewrote a metadata file that held every snapshot ever taken, so a
+    /// table's commits cost more each time, without bound. The metadata keeps the newest
+    /// `KEEP_SNAPSHOTS` (every one holds the watermarks), and a restart loses and repeats nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_metadata_keeps_a_bounded_history() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let table = tempfile::tempdir()?;
+        let url = format!("file://{}", table.path().display());
+        let open = || {
+            let mut cfg = NodeConfig::single(0, "a", data.path().into(), "tok".into());
+            cfg.export = Some(config(&url, serde_json::json!({})));
+            cfg.streams.insert(
+                "trades".into(),
+                StreamConfig {
+                    export: true,
+                    ..Default::default()
+                },
+            );
+            LocalNode::open(cfg)
+        };
+        let node = open().await?;
+        let log = LogId {
+            stream: "trades".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let n = KEEP_SNAPSHOTS as u64 + 20;
+        for seq in 0..n {
+            assert!(
+                node.append(1, Batch::encode(&log, seq, &[(1, b"x")])?)
+                    .await
+                    .is_success()
+            );
+            node.export_pass_at(crate::store::now_ms()).await?;
+        }
+        node.shutdown().await;
+        let mut versions: Vec<(u64, std::path::PathBuf)> =
+            std::fs::read_dir(table.path().join("metadata"))?
+                .flatten()
+                .filter_map(|e| {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    let v = n
+                        .strip_prefix('v')?
+                        .strip_suffix(".metadata.json")?
+                        .parse()
+                        .ok()?;
+                    Some((v, e.path()))
+                })
+                .collect();
+        versions.sort();
+        let m: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&versions.last().unwrap().1)?)?;
+        for k in ["snapshots", "snapshot-log", "metadata-log"] {
+            assert!(m[k].as_array().unwrap().len() <= KEEP_SNAPSHOTS, "{k}");
+        }
+        let node = open().await?;
+        node.export_pass_at(crate::store::now_ms()).await?;
+        assert_eq!(scan_iceberg(&url).await?.len() as u64, n);
         Ok(())
     }
 
