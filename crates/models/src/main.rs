@@ -134,7 +134,7 @@ mod tests {
                 ("export takeover", export::takeover_cases().len(), 6),
                 ("export shared", export::shared_cases().len(), 6),
                 ("export compact", export::compact_cases().len(), 11),
-                ("export iceberg", export_iceberg::cases().len(), 7),
+                ("export iceberg", export_iceberg::cases().len(), 8),
                 ("gate", gate::cases().len(), 9),
                 ("identity", identity::cases().len(), 5),
                 ("kafka", kafka::cases().len(), 8),

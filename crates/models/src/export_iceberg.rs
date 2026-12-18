@@ -27,6 +27,11 @@
 //! - `heal`: a load puts the hint at the version it loaded (`iceberg_load`'s caller,
 //!   `iceberg_ensure_table`/`pass_inner_iceberg`). Off: a crash between a version and its hint
 //!   leaves readers on the older snapshot until the next commit, however long that is.
+//! - `compact_check` (review of this change): a compaction (`merge_iceberg`, which moves no
+//!   watermark) refused reloads the table and goes on only if the watermark of every log the
+//!   pass read is what it read, as a commit does; else it is read again. Off: it adopts a table
+//!   another node moved the log in, the next commit's check compares against that, and the
+//!   events the pass read go in twice.
 //!
 //! The hint is a reader's convenience and the table is its newest version: a node loads by
 //! listing `metadata/`, never by the hint, so a lagging hint costs a reader staleness and
@@ -95,6 +100,7 @@ struct ExportIceberg {
     hint_raise: bool,
     hint_cas: bool,
     heal: bool,
+    compact_check: bool,
 }
 
 impl ExportIceberg {
@@ -105,6 +111,7 @@ impl ExportIceberg {
         hint_raise: true,
         hint_cas: true,
         heal: true,
+        compact_check: true,
     };
 
     /// A crash, or a failed pass: what it read and staged goes (`Exporter::pass`'s reset).
@@ -220,6 +227,28 @@ impl Model for ExportIceberg {
                     }
                 }
             }
+            // Compact: a merge of the table's files while what it read waits; a version that
+            // adds no event and moves no watermark (`merge_iceberg`)
+            if e.buf != 0 && !e.half && self.create {
+                let at = e.ver as usize + 1;
+                if at < V {
+                    let mut ns = *s;
+                    if at < s.nv as usize {
+                        // Refused: the table read again; the logs read checked or adopted
+                        if self.compact_check && s.wm[newest] != e.mark {
+                            Self::forget(&mut ns.ex[i]);
+                        } else {
+                            (ns.ex[i].ver, ns.ex[i].mark) = (newest as u8, s.wm[newest]);
+                        }
+                    } else {
+                        // (and its hint, as every version's: `iceberg_commit_files`)
+                        self.put(&mut ns, at, 0, s.wm[newest]);
+                        (ns.ex[i].ver, ns.ex[i].want, ns.ex[i].seen) =
+                            (at as u8, at as u8 + 1, NONE);
+                    }
+                    out.push(ns);
+                }
+            }
             // The hint: read it, then write what was read about
             if e.want != 0 {
                 if e.seen == NONE {
@@ -312,5 +341,38 @@ pub fn cases() -> Vec<Case> {
         }),
         ice_case!("MC_export_iceberg_no_heal", Some("HintFresh"), |m| m.heal =
             false),
+        ice_case!("MC_export_iceberg_no_compact_check", Some("Once"), |m| m
+            .compact_check =
+            false),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Why: each case holds or fails as its `expect` says, and reaches the states it did (a
+    /// change to the model that leaves a case's verdict but not its reach is still a change).
+    #[test]
+    fn the_cases_reach_the_states_they_did() {
+        let got: Vec<_> = cases()
+            .into_iter()
+            .map(|c| {
+                let r = (c.run)();
+                assert_eq!(r.violated, c.expect, "{}", c.name);
+                (c.name, r.distinct)
+            })
+            .collect();
+        let want: Vec<(&str, usize)> = vec![
+            ("export/MC_export_iceberg", 134613),
+            ("export/MC_export_iceberg_overwrite", 1859),
+            ("export/MC_export_iceberg_apart", 609),
+            ("export/MC_export_iceberg_no_wm_check", 525),
+            ("export/MC_export_iceberg_no_hint_raise", 6615),
+            ("export/MC_export_iceberg_no_hint_cas", 6397),
+            ("export/MC_export_iceberg_no_heal", 2623),
+            ("export/MC_export_iceberg_no_compact_check", 525),
+        ];
+        assert_eq!(got, want);
+    }
 }
