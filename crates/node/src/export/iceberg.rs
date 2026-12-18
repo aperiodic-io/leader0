@@ -2084,6 +2084,11 @@ mod model_iceberg {
         assert_eq!(rows[0].0.topic, "trades");
         let files = live_files_iceberg(&url).await?;
         assert_eq!(files.len(), 1);
+        // (the table's location is the url the node was given)
+        let v0: serde_json::Value = serde_json::from_slice(&std::fs::read(
+            table.path().join("metadata/v0.metadata.json"),
+        )?)?;
+        assert_eq!(v0["location"], url.as_str());
         // A restarted exporter reads the tables and does not duplicate rows.
         node.shutdown().await;
         let restarted = LocalNode::open(cfg).await?;
@@ -2239,6 +2244,11 @@ mod model_iceberg {
                 );
                 LocalNode::open(cfg)
             };
+            if first == "delta" {
+                // (files under `metadata/` that are no Iceberg version are no table)
+                std::fs::create_dir_all(table.path().join("metadata"))?;
+                std::fs::write(table.path().join("metadata/version-hint.text"), "0")?;
+            }
             let node = open(first).await?;
             let log = LogId {
                 stream: "trades".into(),
@@ -3565,5 +3575,53 @@ mod props_iceberg {
             bad.format_version = 3;
             prop_assert!(checkpoint_metadata(&cfg, &bad).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod props_iceberg_mutants {
+    use super::*;
+
+    /// Why (mutants): a partition column's value is its key's by name and none for another name.
+    #[test]
+    fn a_part_gives_the_value_of_its_own_column_alone() {
+        let p = Part {
+            topic: "t".into(),
+            key: Some(("k".into(), Some("v".into()))),
+            dt: "2026-01-02".into(),
+            hr: Some(3),
+        };
+        assert_eq!(p.value("topic").as_deref(), Some("t"));
+        assert_eq!(p.value("hr").as_deref(), Some("03"));
+        assert_eq!(p.value("k").as_deref(), Some("v"));
+        assert_eq!(p.value("other"), None);
+    }
+
+    /// Why (mutants): field ids run on from the envelope's 8 through the promoted columns and
+    /// then the partition columns, each once.
+    #[test]
+    fn the_parquet_field_ids_are_the_tables() {
+        let cfg: ExportConfig = serde_json::from_value(serde_json::json!({
+            "url": "file:///x", "format": "iceberg", "hour": true,
+            "columns": [
+                {"name": "a", "from": {"json": "/a"}, "type": "long"},
+                {"name": "b", "from": {"json": "/b"}, "type": "double"}
+            ],
+        }))
+        .unwrap();
+        let p = Part {
+            topic: "t".into(),
+            key: None,
+            dt: "d".into(),
+            hr: Some(1),
+        };
+        let t = iceberg_parquet_schema(&cfg.columns, &p, &cfg.layout()).unwrap();
+        let ids: Vec<i32> = t
+            .get_fields()
+            .iter()
+            .map(|f| f.get_basic_info().id())
+            .collect();
+        assert_eq!(ids, (1..=ids.len() as i32).collect::<Vec<_>>());
+        assert_eq!(ids.len(), 8 + 2 + cfg.layout().columns().len());
     }
 }
