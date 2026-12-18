@@ -3726,6 +3726,15 @@ mod model_iceberg_review {
         (p, m)
     }
 
+    /// The current snapshot's operation.
+    fn operation(table: &std::path::Path) -> String {
+        let (_, m) = newest(table);
+        let cur = m["current-snapshot-id"].clone();
+        let snaps = m["snapshots"].as_array().unwrap();
+        let snap = snaps.iter().find(|s| s["snapshot-id"] == cur).unwrap();
+        snap["summary"]["operation"].as_str().unwrap().to_string()
+    }
+
     fn open_node(
         data: &std::path::Path,
         url: &str,
@@ -4085,6 +4094,8 @@ mod model_iceberg_review {
         seqs.sort();
         assert_eq!(seqs, [1, 2]);
         assert_eq!(live_files_iceberg(&url).await?.len(), 1);
+        // (a merge that dropped a row changed the table's data)
+        assert_eq!(operation(table.path()), "overwrite");
         Ok(())
     }
 
@@ -4183,6 +4194,8 @@ mod model_iceberg_review {
             1,
             "the next one lands"
         );
+        // (a merge that dropped nothing changed no data: Iceberg's `replace`)
+        assert_eq!(operation(table.path()), "replace");
         Ok(())
     }
 }
