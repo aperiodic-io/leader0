@@ -1848,7 +1848,8 @@ replicas sending the same key, one attempt per batch plus repair; `MC_one_copy`:
 |---|---|---|---|
 | `MC_append` | 1 power loss, 1 lost disk | `AckedSurvive`, `AckedInCopiesDomains`, `NoConflictingAcks`, `EndCoversAcked`, `IndexCoversHeld` | 1,171,030 |
 | `MC_dedup` | 2 power losses | `AckedSurvive`, `DedupLosesNothing`, `IndexCoversHeld` | 455,955 |
-| `MC_one_index` | none, one entry node | `OneCopyPerKey`, `DedupLosesNothing` | 487,933 |
+| `MC_one_index` (expect) | none, one entry node, `drop_acked_only` | `OneCopyPerKey` fails: the rule's cost, a second batch that reaches the node before the first is acknowledged keeps its copy | |
+| `MC_one_index_claimed` | none, one entry node, a key claimed at once | `OneCopyPerKey`, `DedupLosesNothing` | 487,933 |
 | `MC_conflict` | 1 power loss, 1 lost disk; two variants of one identity | `AckedSurvive`, `NoConflictingAcks` | 97,184 |
 | `MC_conflict_told` | 1 power loss; two variants, two attempts each, what the client is told | `AckedSurvive`, `NoConflictingAcks`, `RefusedNotHeld` (by construction with the rule on: a refused variant has no other way into a store, the model has no hedged twins or failover, which `client/MC_hedge` covers; the `expect` config below is the check) | 2,217,837 |
 | `MC_conflict_forwarded` (expect) | `MC_conflict_told` without `conflict_stops` | `RefusedNotHeld` fails: the code before the rule | |

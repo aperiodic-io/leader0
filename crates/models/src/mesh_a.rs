@@ -2522,14 +2522,7 @@ pub fn cases() -> Vec<Case> {
             expect: None,
             nightly: false,
             run: || {
-                // (the yield alone, to the majority's bytes, itself counted: what `replace_with` does)
-                let yields = Contest {
-                    yields: true,
-                    own_majority: true,
-                    replica_learns: true,
-                    ..Contest::OFF
-                };
-                let mut m = contested(yields, 0, 1);
+                let mut m = contested(Contest::BUILT, 0, 1);
                 m.invs.settles = true;
                 check_safety(&m)
             },
@@ -3191,8 +3184,45 @@ pub fn cases() -> Vec<Case> {
                 })
             },
         },
+        // the cost of `drop_acked_only`: a second batch that reaches the node before the first
+        // is acknowledged keeps its copy (a duplicate, never a loss)
         Case {
             name: "mesh/MC_one_index",
+            spec: "MCReplication",
+            source_file: file!(),
+            expect: Some("OneCopyPerKey"),
+            nightly: false,
+            run: || {
+                check_safety(&Replication {
+                    nodes: 3,
+                    entry_mask: 0b001,
+                    num_ids: 2,
+                    has_key: true,
+                    copies: 2,
+                    num_variants: 1,
+                    write_caching: false,
+                    dedup: true,
+                    max_sends: 2,
+                    max_faults: 0,
+                    max_losses: 0,
+                    max_crashes: 0,
+                    end_need: 2,
+                    repair_records: true,
+                    record_refused: false,
+                    conflict_stops: true,
+                    claim: Claim::Acked,
+                    contest: Contest::OFF,
+                    invs: Invs {
+                        one_copy_per_key: true,
+                        dedup_loses_nothing: true,
+                        ..Invs::NONE
+                    },
+                })
+            },
+        },
+        // the index itself, one entry node, the key claimed at once: one copy
+        Case {
+            name: "mesh/MC_one_index_claimed",
             spec: "MCReplication",
             source_file: file!(),
             expect: None,
@@ -3215,7 +3245,7 @@ pub fn cases() -> Vec<Case> {
                     repair_records: true,
                     record_refused: false,
                     conflict_stops: true,
-                    claim: Claim::Acked,
+                    claim: Claim::Immediate,
                     contest: Contest::OFF,
                     invs: Invs {
                         one_copy_per_key: true,
