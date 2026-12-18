@@ -941,6 +941,7 @@ impl<X: Ext> Exporter<X> {
         if let Some(t) = self.iceberg_load(prefix, location, &self.cfg).await? {
             return Ok(t);
         }
+        self.refuse_other_format(prefix).await?;
         let metadata = new_metadata(&self.cfg, location, now)?;
         let bytes = serde_json::to_vec(&metadata)?;
         let path = prefix.clone().join("metadata").join("v0.metadata.json");
@@ -2175,6 +2176,52 @@ mod model_iceberg {
         let node = open().await?;
         node.export_pass_at(crate::store::now_ms()).await?;
         assert_eq!(scan_iceberg(&url).await?.len(), 2, "no row twice");
+        Ok(())
+    }
+
+    /// Why: `export.format` is fixed for a table. Switched, a node started a second table beside
+    /// the first, at watermark 0, and exported every event again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_of_the_other_format_is_refused() -> Result<()> {
+        for (first, second) in [("delta", "iceberg"), ("iceberg", "delta")] {
+            let data = tempfile::tempdir()?;
+            let table = tempfile::tempdir()?;
+            let url = format!("file://{}", table.path().display());
+            let open = |format: &str| {
+                let mut cfg = NodeConfig::single(0, "a", data.path().into(), "tok".into());
+                cfg.export = Some(config(&url, serde_json::json!({ "format": format })));
+                cfg.streams.insert(
+                    "trades".into(),
+                    StreamConfig {
+                        export: true,
+                        ..Default::default()
+                    },
+                );
+                LocalNode::open(cfg)
+            };
+            let node = open(first).await?;
+            let log = LogId {
+                stream: "trades".into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            assert!(
+                node.append(1, Batch::encode(&log, 0, &[(1, b"x")])?)
+                    .await
+                    .is_success()
+            );
+            node.export_pass_at(crate::store::now_ms()).await?;
+            node.shutdown().await;
+            let node = open(second).await?;
+            let e = node
+                .export_pass_at(crate::store::now_ms())
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{e:#}").contains("a table's format is fixed"),
+                "{first}->{second}: {e:#}"
+            );
+        }
         Ok(())
     }
 

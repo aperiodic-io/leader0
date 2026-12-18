@@ -1994,9 +1994,33 @@ impl<X: Ext> Exporter<X> {
 
     /// The table at `prefix` as its log says (`Table::apply`, every commit in order); one with
     /// none is made (protocol and metaData, `PutMode::Create`) of `schema` and `layout`.
+    /// Refuses a table root that holds the other format's table: a table's format is fixed, and
+    /// a second table beside the first would export every event again.
+    pub(crate) async fn refuse_other_format(&self, prefix: &Path) -> Result<()> {
+        let (dir, other) = match self.cfg.format {
+            ExportFormat::Delta => ("metadata", ExportFormat::Iceberg),
+            ExportFormat::Iceberg => ("_delta_log", ExportFormat::Delta),
+        };
+        let listed = self.list_objects(&prefix.clone().join(dir)).await?;
+        let found = listed.iter().any(|m| {
+            m.location.filename().is_some_and(|n| match other {
+                ExportFormat::Iceberg => n.starts_with('v') && n.ends_with(".metadata.json"),
+                ExportFormat::Delta => n.ends_with(".json"),
+            })
+        });
+        ensure!(
+            !found,
+            "export.format {:?} but {prefix} holds a {} table: a table's format is fixed",
+            self.cfg.format.name(),
+            other.name()
+        );
+        Ok(())
+    }
+
     pub async fn replay(&self, prefix: &Path, schema: String, layout: Layout) -> Result<Table> {
         let mut table = self.read_log_table(prefix).await?;
         if table.next == 0 {
+            self.refuse_other_format(prefix).await?;
             let first = [
                 Action {
                     protocol: Some(Protocol {
