@@ -18,6 +18,8 @@ use anyhow::{Context, Result, bail};
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 use std::path::Path;
 
+pub(crate) mod decide;
+
 /// The version of a copy's record (`Copy::encode`). 2: what the owner said was acknowledged of
 /// the log (`Copy::acked`); a record of version 1 reads with none. 3: the stream's checkpoint
 /// (`Copy::ckpt`); a record of version 2 or 1 reads with none. 4: where the log is gone below
@@ -66,13 +68,7 @@ pub struct Copy {
 /// by a majority, or never is, hides nothing acknowledged; a new stream of the name after a
 /// delete (other runs) carries nothing.
 pub fn carry(old: &[(u64, u64)], old_mark: u64, new: &[(u64, u64)], acked: u64) -> u64 {
-    let below = |log: &[(u64, u64)]| -> Vec<(u64, u64)> {
-        log.iter().copied().filter(|r| r.1 < old_mark).collect()
-    };
-    match old == new || below(old) == below(new) {
-        true => old_mark.max(acked),
-        false => acked,
-    }
+    decide::carry(old, old_mark, new, acked)
 }
 
 pub use leader0_wire::proto::Refused;
@@ -83,7 +79,7 @@ impl Copy {
     /// 8: an older owner's entries a newer one took and acknowledged must outrank a middle
     /// owner's left on a minority).
     pub fn rank(&self) -> u64 {
-        self.log.last().map_or(0, |r| r.0)
+        decide::rank(&self.log)
     }
 
     /// The runs a promise or a read of the copy hands over (`LocalNode::owned_control`;
@@ -94,67 +90,34 @@ impl Copy {
     /// ranks by the run it holds to, never above an older copy holding more of what that
     /// owner inherited.
     pub fn runs_held(&self, held: u64) -> Vec<(u64, u64)> {
-        self.log.iter().copied().filter(|r| r.1 <= held).collect()
+        decide::runs_held(&self.log, held)
     }
 
     /// The epoch of the owner log that holds sequence number `seq` on this copy's log.
     pub fn epoch_at(&self, seq: u64) -> Option<u64> {
-        self.log.iter().rev().find(|r| r.1 <= seq).map(|r| r.0)
+        decide::epoch_at(&self.log, seq)
     }
 
     /// How far this copy holds its log without a gap, known to hold it to `from` (0, or
     /// what an earlier call gave for the same log): `next(epoch, seq)` is the end of the
     /// batch of that owner log that starts at `seq`, if the node holds one. A batch that would
     /// run past its run's end is not the log's (a loser's, cut by a later run).
-    pub fn held(&self, from: u64, mut next: impl FnMut(u64, u64) -> Option<u64>) -> u64 {
-        let mut seq = from;
-        for (i, &(epoch, _)) in self.log.iter().enumerate() {
-            let end = self.log.get(i + 1).map_or(u64::MAX, |r| r.1);
-            while seq < end {
-                match next(epoch, seq) {
-                    Some(e) if e > seq && e <= end => seq = e,
-                    _ => return seq,
-                }
-            }
-        }
-        seq
+    pub fn held(&self, from: u64, next: impl FnMut(u64, u64) -> Option<u64>) -> u64 {
+        decide::held(&self.log, from, next)
     }
 
     /// How far from 0 this copy's log is held or went with retention (F1-2): `trimmed(epoch)`
     /// is where that owner log here stops being so (`Frontier::contiguous`). What retention
     /// took is held: an owner numbers on from it, never from 0 again.
     pub fn trimmed_to(&self, trimmed: impl Fn(u64) -> u64) -> u64 {
-        let mut seq = 0;
-        for (i, &(epoch, _)) in self.log.iter().enumerate() {
-            let end = self.log.get(i + 1).map_or(u64::MAX, |r| r.1);
-            let t = trimmed(epoch);
-            if t < end {
-                return seq.max(t);
-            }
-            seq = end;
-        }
-        seq
+        decide::trimmed_to(&self.log, trimmed)
     }
 
     /// How far a reader may read owner log `epoch` of this copy (F1-1): to the end of its
     /// run, and no further than `committed`, what the owner of the log told this node was
     /// acknowledged of it (model rule `reads_committed`). 0: a log not on the runs.
     pub fn visible_end(&self, epoch: u64, committed: u64) -> u64 {
-        let Some(i) = self.log.iter().position(|r| r.0 == epoch) else {
-            return 0;
-        };
-        self.log.get(i + 1).map_or(u64::MAX, |r| r.1).min(committed)
-    }
-
-    /// The copy as it is handed over (`promise`): nothing of it if it names a deleted log.
-    fn live(&self, floor: u64) -> Copy {
-        match self.log.iter().any(|r| r.0 < floor) {
-            true => Copy {
-                fence: self.fence,
-                ..Default::default()
-            },
-            false => self.clone(),
-        }
+        decide::visible_end(&self.log, epoch, committed)
     }
 
     /// An owner of `epoch` taking over asks for this copy (the model's `Promise(o, n)`, of
@@ -162,14 +125,9 @@ impl Copy {
     /// Refused if the stream is deleted below the epoch (model rule `delete_refuses`), or if
     /// the node promised this epoch or a newer one (model rule `fence`).
     pub fn promise(&mut self, epoch: u64, floor: u64) -> Result<Copy, Refused> {
-        if epoch < floor {
-            return Err(Refused::Deleted(floor));
-        }
-        if epoch <= self.fence {
-            return Err(Refused::Fenced(self.fence));
-        }
+        let handed = decide::promise(self, epoch, floor)?;
         self.fence = epoch;
-        Ok(self.live(floor))
+        Ok(handed)
     }
 
     /// The owner of `epoch` writes to this node with its log's runs (the model's `Adopt(o,
@@ -180,31 +138,14 @@ impl Copy {
     /// past and against it is no longer on it). True: the copy changed and is to be stored
     /// before the owner is answered.
     pub fn accept(&mut self, epoch: u64, log: &[(u64, u64)], floor: u64) -> Result<bool, Refused> {
-        if !is_log(log) || log.last().is_none_or(|r| r.0 != epoch) {
-            return Err(Refused::Malformed);
-        }
-        // (the owner's own epoch is the last run's)
-        if log.iter().any(|r| r.0 < floor) {
-            return Err(Refused::Deleted(floor));
-        }
-        if epoch < self.fence {
-            return Err(Refused::Fenced(self.fence));
-        }
-        // (a log ending in `epoch`'s run is this one's only if the fence is `epoch` already)
-        if self.log == log {
+        let Some(next) = decide::accept(self, epoch, log, floor)? else {
             return Ok(false);
-        }
-        // (the checkpoint, as a mark one past it, and the gone point: they carry over as the
-        // mark does)
-        let ckpt = carry(&self.log, self.ckpt.map_or(0, |k| k + 1), log, 0);
-        self.ckpt = ckpt.checked_sub(1);
-        self.gone = carry(&self.log, self.gone, log, 0);
-        // (at least through a checkpoint carried over: it was below the mark, and the new log
-        // holds the same runs through it, so `decode`'s ckpt < acked holds: a takeover above a
-        // delete's floor, spec/README.md)
-        self.acked = carry(&self.log, self.acked, log, 0).max(ckpt);
-        self.fence = epoch;
-        self.log = log.to_vec();
+        };
+        self.acked = next.acked;
+        self.ckpt = next.ckpt;
+        self.gone = next.gone;
+        self.fence = next.fence;
+        self.log = next.log;
         Ok(true)
     }
 
@@ -214,12 +155,8 @@ impl Copy {
     /// its own run) or knows acknowledged: past that its word is no source's; and no log ends
     /// at u64::MAX.
     pub fn go(&mut self, gone: u64) -> Result<bool, Refused> {
-        let bound = self.log.last().map_or(0, |r| r.1).max(self.acked);
-        if gone == u64::MAX || gone > bound {
-            return Err(Refused::Malformed);
-        }
-        let grew = gone > self.gone;
-        self.gone = self.gone.max(gone);
+        let (grew, next) = decide::go(self, gone)?;
+        self.gone = next;
         Ok(grew)
     }
 
@@ -236,12 +173,14 @@ impl Copy {
         still: impl Fn(u64) -> bool,
         keeps: impl Fn(u64) -> bool,
     ) -> bool {
-        let old = (self.acked, self.ckpt);
-        self.acked = self.acked.max(acked);
-        let mine = self.ckpt.filter(|&k| still(k));
-        let told = ckpt.filter(|&k| k < self.acked && (mine == Some(k) || keeps(k)));
-        self.ckpt = mine.max(told);
-        old != (self.acked, self.ckpt)
+        let old_still = self.ckpt.is_some_and(still);
+        let keep = decide::keep_candidate(self.acked, self.ckpt, acked, ckpt, old_still);
+        let told_kept = keep.is_some_and(keeps);
+        let (grew, new_acked, new_ckpt) =
+            decide::mark(self.acked, self.ckpt, acked, ckpt, old_still, told_kept);
+        self.acked = new_acked;
+        self.ckpt = new_ckpt;
+        grew
     }
 
     /// The copy's record: its version, the fence, the mark, one past the checkpoint (0: none),
@@ -311,8 +250,7 @@ impl Copy {
 /// Whether runs are a log: the first at sequence 0, of an owner (epoch 1 or more), and the
 /// epochs and the first sequence numbers rising from run to run.
 fn is_log(log: &[(u64, u64)]) -> bool {
-    let rising = log.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1);
-    log.first().is_some_and(|r| r.0 > 0 && r.1 == 0) && rising
+    decide::is_log(log)
 }
 
 /// The CRC-32C of a copy's record (under Kani any value: the crate's runs CPU instructions
@@ -450,10 +388,7 @@ impl Copies {
     /// most streams given up are no owned stream's, and store nothing.
     pub fn forget(&self, stream: &str, wait: bool) -> Result<Option<()>> {
         let f = |c: &mut Copy| {
-            let fence = Copy {
-                fence: c.fence,
-                ..Default::default()
-            };
+            let fence = decide::forgotten(c);
             Ok(std::mem::replace(c, fence) != *c)
         };
         Ok(self
@@ -501,13 +436,19 @@ impl Copies {
             // (before the log too: a takeover's `carry` may drop the checkpoint)
             before.set(Some(c.ckpt));
             let changed = c.accept(epoch, log, floor)?;
-            let marked = c.mark(acked, ckpt, still, keeps) && write_mark;
+            let marked = c.mark(acked, ckpt, still, keeps);
             // (in the same write as the log: no answer says it before it is on disk)
             let went = gone > 0 && c.go(gone)?;
-            Ok(marked || changed || Some(c.ckpt) != before.get() || went)
+            Ok(decide::accept_writes(
+                marked,
+                write_mark,
+                changed,
+                Some(c.ckpt) != before.get(),
+                went,
+            ))
         };
         let after = |c: &Copy| {
-            if asked.get() || before.get().is_some_and(|b| b != c.ckpt) {
+            if decide::checkpoint_kept(asked.get(), before.get(), c.ckpt) {
                 kept(c.ckpt)
             }
         };
