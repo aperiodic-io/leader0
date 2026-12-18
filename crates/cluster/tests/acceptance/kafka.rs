@@ -950,6 +950,73 @@ async fn holds_records(w: &mut Mesh, topic: String, p: i32, tenant: String, n: u
     }
 }
 
+#[then(
+    regex = r#"^a Kafka consumer of "([^"]+)" asking its (\d+) partitions at once under a (\d+) MiB response limit reads (\d+) records of (\d+) MiB from each, over more than (\d+) fetches$"#
+)]
+async fn wide_fetch(
+    w: &mut Mesh,
+    topic: String,
+    parts: usize,
+    limit: i32,
+    per: i64,
+    mib: usize,
+    fetches: usize,
+) {
+    let mut sock = tenant_conn(w, "acme").await;
+    let mut next = vec![0i64; parts];
+    let mut rounds = 0;
+    while next.iter().any(|&n| n < per) {
+        rounds += 1;
+        assert!(rounds < 50, "no progress: {next:?}");
+        // Fetch v4: replica, max wait, min bytes, max bytes, isolation, topics
+        let mut b = BytesMut::new();
+        b.put_i32(-1);
+        b.put_i32(0);
+        b.put_i32(1);
+        b.put_i32(limit << 20);
+        b.put_i8(0);
+        b.put_i32(1);
+        put_str(&mut b, &topic);
+        b.put_i32(parts as i32);
+        for (p, at) in next.iter().enumerate() {
+            b.put_i32(p as i32);
+            b.put_i64(*at);
+            b.put_i32(4 << 20);
+        }
+        let mut r = rpc(&mut sock, 1, 4, 9, &b).await;
+        r.get_i32(); // throttle
+        assert_eq!(r.get_i32(), 1);
+        skip_str(&mut r);
+        assert_eq!(r.get_i32(), parts as i32);
+        let mut got = 0;
+        for (p, at) in next.iter_mut().enumerate() {
+            assert_eq!(r.get_i32(), p as i32);
+            assert_eq!(r.get_i16(), 0, "partition {p}");
+            assert_eq!(r.get_i64(), per, "its high watermark");
+            r.get_i64(); // last stable offset
+            r.get_i32(); // aborted transactions: none
+            let len = r.get_i32() as usize;
+            let set = r.split_to(len);
+            if set.is_empty() {
+                continue;
+            }
+            // (a record batch: base offset, and its last offset delta)
+            let base = i64::from_be_bytes(set[..8].try_into().unwrap());
+            let delta = i32::from_be_bytes(set[23..27].try_into().unwrap());
+            assert_eq!(base, *at, "partition {p} from where it was");
+            let records = leader0_kafka::decode_record_batches(&set).unwrap();
+            assert_eq!(records.len() as i32, delta + 1);
+            for rec in &records {
+                assert_eq!(rec.value.as_ref().map(|v| v.len()), Some(mib << 20));
+            }
+            *at += records.len() as i64;
+            got += records.len();
+        }
+        assert!(got > 0, "a fetch gives something while there is more");
+    }
+    assert!(rounds > fetches, "{rounds} fetches");
+}
+
 #[when("a Kafka group member commits offset 3 and its session expires")]
 async fn group_session(w: &mut Mesh) {
     let mut sock = tenant_conn(w, "acme").await;

@@ -99,6 +99,15 @@ Feature: Kafka clients read and write through the experimental Kafka listener
     And a Kafka client for tenant "acme" produces 4 records of 3 MiB to "big" partition 0
     Then "big" partition 0 of tenant "acme" holds 4 records of 3 MiB
 
+  Scenario: One Fetch of several partitions under a small response limit hands out each record once, in order, over several fetches
+    Given a 3-node cluster with 8 MiB segments
+    And a Kafka listener where tenant "acme" holds a token for "acme/"
+    When a Kafka client for tenant "acme" creates topic "wide" with 3 partitions
+    And a Kafka client for tenant "acme" produces 3 records of 1 MiB to "wide" partition 0
+    And a Kafka client for tenant "acme" produces 3 records of 1 MiB to "wide" partition 1
+    And a Kafka client for tenant "acme" produces 3 records of 1 MiB to "wide" partition 2
+    Then a Kafka consumer of "wide" asking its 3 partitions at once under a 2 MiB response limit reads 3 records of 1 MiB from each, over more than 3 fetches
+
   Scenario: Transactions and unallocated producer IDs are refused, and nothing is stored
     Given a 3-node cluster with 1 MiB segments
     And a Kafka listener where tenant "acme" holds a token for "acme/"

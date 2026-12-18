@@ -281,7 +281,7 @@ impl Tenant {
         }
         drop(owner);
         if !events.is_empty() {
-            self.appended.notify_waiters();
+            self.appended(stream);
         }
         Ok(outcomes
             .into_iter()

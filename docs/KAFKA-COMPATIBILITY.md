@@ -86,8 +86,11 @@ they came, each answered once that append is acknowledged by a majority: a parti
 append in flight at a time, as before. A partition's record set over 4 MiB,
 on the wire or decompressed, is refused (`MESSAGE_TOO_LARGE`); gzip, snappy (raw and xerial),
 lz4 and zstd are read. Fetch answers uncompressed batches, and at least one record past a
-partition's `max_bytes` (KIP-74). There are no fetch sessions (KIP-227): every partition is
-answered every time.
+partition's `max_bytes` (KIP-74). A Fetch reads its partitions together, and holds them to
+the response's `max_bytes` in the order the request names them: a partition past it is answered
+with no records, and its client asks again from the same offset. A Fetch waiting for records
+is woken by an append to one of its own partitions only. There are no fetch sessions (KIP-227):
+every partition is answered every time.
 
 ## What it refuses
 

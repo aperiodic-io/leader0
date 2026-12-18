@@ -43,7 +43,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use tenant::{OffsetCommitEntry, Position, Tenant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 /// The largest request the listener reads (Kafka's `socket.request.max.bytes`, 100 MiB): a
 /// longer one's connection is closed before its bytes are read. A Produce of 16 partitions of
@@ -1292,20 +1292,19 @@ struct Fetched {
     records: Bytes,
 }
 
-async fn fetch_partition<A: Admission>(
+async fn fetch_partition(
     state: &Tenant,
-    admit: &A,
-    grant: &Granted<A>,
+    grant_read: bool,
     topic: &str,
     f: &FetchPart,
-    budget: usize,
+    max_bytes: usize,
 ) -> Fetched {
     let fail = |code, hwm| Fetched {
         code,
         hwm,
         records: Bytes::new(),
     };
-    if !grant.read {
+    if !grant_read {
         return fail(TOPIC_AUTHORIZATION_FAILED, -1);
     }
     if !state.partition_exists(topic, f.p) {
@@ -1324,10 +1323,10 @@ async fn fetch_partition<A: Admission>(
     if f.offset < 0 || f.offset > hwm {
         return fail(OFFSET_OUT_OF_RANGE, hwm);
     }
-    if f.offset == hwm || budget == 0 {
+    if f.offset == hwm || max_bytes == 0 {
         return fail(0, hwm);
     }
-    let max = f.max.min(budget) as u32;
+    let max = f.max.min(max_bytes) as u32;
     let rows = match state.read(&stream, &mut o, f.offset as u64, max).await {
         Ok(rows) => rows,
         Err(e) => {
@@ -1354,12 +1353,30 @@ async fn fetch_partition<A: Admission>(
     // gives a batch past a partition's, KIP-74)
     let base = recs.first().map_or(0, |r| r.offset);
     let records = encode_record_batch(base, &recs).unwrap_or_default();
-    admit.used(&grant.tenant, Use::ReadBytes, records.len() as u64);
     Fetched {
         code: 0,
         hwm,
         records,
     }
+}
+
+/// Holds the partitions' answers to what one response may carry (`max_bytes`), in the order
+/// the request names them: a partition past it is answered with no records (its client asks
+/// again from the same offset), but the first one with any is always whole (a batch past a
+/// limit, KIP-74). The bytes the answers carry.
+fn fit(answers: &mut [Fetched], max_bytes: usize) -> usize {
+    let mut used = 0;
+    for a in answers {
+        if a.records.is_empty() {
+            continue;
+        }
+        if used > 0 && used + a.records.len() > max_bytes {
+            a.records = Bytes::new();
+        } else {
+            used += a.records.len();
+        }
+    }
+    used
 }
 
 async fn fetch<A: Admission>(
@@ -1422,29 +1439,40 @@ async fn fetch<A: Admission>(
     }
     r.tags()?;
 
-    // Every partition read; with fewer than `min_bytes` and no error, wait for an append to the
-    // prefix (or the deadline) and read again.
+    // Every partition read together; with fewer than `min_bytes` and no error, wait for an
+    // append to one of them (or the deadline) and read again.
+    let notifies: Vec<Arc<Notify>> = (parts.iter())
+        .map(|f| state.notify_of(&state.part_stream(&names[f.topic], f.p)))
+        .collect();
     let deadline = crate::clock::now() + max_wait;
     let answers = loop {
-        let appended = state.appended.notified();
-        tokio::pin!(appended);
-        appended.as_mut().enable();
-        let (mut out, mut budget) = (Vec::with_capacity(parts.len()), max_bytes);
-        for f in &parts {
-            let got = fetch_partition(state, admit, grant, &names[f.topic], f, budget).await;
-            budget = budget.saturating_sub(got.records.len());
-            out.push(got);
+        let mut appended: Vec<_> = notifies.iter().map(|n| Box::pin(n.notified())).collect();
+        for a in &mut appended {
+            a.as_mut().enable();
         }
-        let bytes = max_bytes - budget;
+        let mut out = futures::future::join_all(
+            parts
+                .iter()
+                .map(|f| fetch_partition(state, grant.read, &names[f.topic], f, max_bytes)),
+        )
+        .await;
+        let bytes = fit(&mut out, max_bytes);
         let errored = out.iter().any(|f| f.code != 0);
         if bytes >= min_bytes || errored || parts.is_empty() {
             break out;
         }
-        if tokio::time::timeout_at(deadline, appended).await.is_err() {
+        let waiting = futures::future::select_all(appended);
+        if tokio::time::timeout_at(deadline, waiting).await.is_err() {
             break out;
         }
     };
 
+    // (charged for what the answer carries: a partition read and held back by `fit` is not)
+    for a in &answers {
+        if !a.records.is_empty() {
+            admit.used(&grant.tenant, Use::ReadBytes, a.records.len() as u64);
+        }
+    }
     w.i32(0); // throttle_time_ms
     if v >= 7 {
         w.err(0);

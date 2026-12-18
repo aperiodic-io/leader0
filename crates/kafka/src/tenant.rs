@@ -101,8 +101,8 @@ pub struct Tenant {
     pub(crate) owners: Mutex<Owners>,
     /// The batches queued for each partition's next append (`commit`).
     pub(crate) queues: crate::commit::Queues,
-    /// Told on each append to any of the prefix's partitions: a Fetch waiting for records.
-    pub(crate) appended: Notify,
+    /// Told on each append to a stream (`notify_of`): a Fetch waiting for records of it.
+    appended: parking_lot::Mutex<HashMap<String, Arc<Notify>>>,
     pub(crate) topics: parking_lot::RwLock<BTreeMap<String, i32>>,
     pub(crate) offsets: parking_lot::RwLock<BTreeMap<(String, String, i32), Position>>,
     hydrated: Mutex<bool>,
@@ -139,10 +139,23 @@ impl Tenant {
             producers: Default::default(),
             owners: Mutex::new(owners),
             queues: Default::default(),
-            appended: Notify::new(),
+            appended: Default::default(),
             topics: Default::default(),
             offsets: Default::default(),
             hydrated: Mutex::new(false),
+        }
+    }
+
+    /// What a Fetch of `stream` waits on for an append to it, and `append` and a round tell.
+    pub(crate) fn notify_of(&self, stream: &str) -> Arc<Notify> {
+        let mut appended = self.appended.lock();
+        Arc::clone(appended.entry(stream.to_owned()).or_default())
+    }
+
+    /// Wakes the Fetches waiting for records of `stream`, and no others.
+    pub(crate) fn appended(&self, stream: &str) {
+        if let Some(n) = self.appended.lock().get(stream) {
+            n.notify_waiters();
         }
     }
 
@@ -218,7 +231,7 @@ impl Tenant {
             let res = o.lock().await.append(events).await;
             match res {
                 Ok(seq) => {
-                    self.appended.notify_waiters();
+                    self.appended(stream);
                     return Ok(seq);
                 }
                 Err(e) => {

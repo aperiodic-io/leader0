@@ -75,6 +75,8 @@ struct Scoped {
     refuse: parking_lot::Mutex<Option<Refused>>,
     revoked: AtomicBool,
     used: AtomicU64,
+    /// What was charged for the records sent to consumers (`Use::ReadBytes`) alone.
+    read: AtomicU64,
     /// What each `Admission::seek` charged: 0 before a timestamp lookup's scan, what it read
     /// after.
     seeks: parking_lot::Mutex<Vec<u64>>,
@@ -118,8 +120,11 @@ impl Admission for Arc<Scoped> {
         self.refuse.lock().clone().map_or(Ok(()), Err)
     }
 
-    fn used(&self, _: &(), _: Use, n: u64) {
+    fn used(&self, _: &(), what: Use, n: u64) {
         self.used.fetch_add(n, Ordering::Relaxed);
+        if matches!(what, Use::ReadBytes) {
+            self.read.fetch_add(n, Ordering::Relaxed);
+        }
     }
 
     async fn seek(&self, _: &(), bytes: u64) -> Result<(), Refused> {
@@ -1649,6 +1654,87 @@ async fn pipelined_produces_are_answered_in_order_and_stored_in_order() {
     assert_eq!(got[1].2.len(), 8, "eight batches of one record");
 }
 
+/// Why: a Fetch reads its partitions together now, each as far as its own limit, and the
+/// response's limit holds them back in the order the request names them, after the fact: the
+/// first with records is always whole, the ones after it are whole while they fit and answered
+/// empty (their client asks again from the same offset) once they would not, and what a tenant
+/// is charged for reading is what the response carries.
+#[tokio::test]
+async fn a_fetch_of_several_partitions_is_held_to_the_response_s_limit_in_order() {
+    let n = node().await;
+    let (_d, at, admit) = door(n.at, |_| {}).await;
+    let mut c = Plain::signed_in(at.kafka, "tenant").await;
+    assert_eq!(
+        create_code(&mut c, 0, &create(0, "t", 3, 1, false, false, false)).await,
+        0
+    );
+    for p in 0..3 {
+        assert_eq!(
+            produce_one(&mut c, "t", p, &big(0, 600 << 10)).await,
+            (0, 0)
+        );
+    }
+    let asked = [(0, 0), (1, 0), (2, 0)];
+    // a response of 1 MiB holds the first partition's 600 KiB and not the second's
+    let b = fetch_body_of(4, 0, 1, 1 << 20, 1 << 20, "t", &asked);
+    let got = fetch_raw(&mut c, 4, &b).await;
+    let sizes: Vec<usize> = got.iter().map(|g| g.2.len()).collect();
+    assert!(sizes[0] > 600 << 10, "{sizes:?}");
+    assert_eq!(&sizes[1..], &[0, 0], "the others held back");
+    assert!(got.iter().all(|g| (g.0, g.1) == (0, 1)), "no error, hwm 1");
+    assert_eq!(
+        admit.read.load(Ordering::Relaxed),
+        sizes[0] as u64,
+        "charged what it carried"
+    );
+    // a response of 1.5 MiB holds two, the third is held back; the first ones asked first
+    let b = fetch_body_of(4, 0, 1, 3 << 19, 1 << 20, "t", &asked);
+    let sizes: Vec<usize> = fetch_raw(&mut c, 4, &b)
+        .await
+        .iter()
+        .map(|g| g.2.len())
+        .collect();
+    assert!(sizes[0] > 0 && sizes[1] > 0 && sizes[2] == 0, "{sizes:?}");
+    // the partition asked second, alone with a limit under its batch, still gets the batch
+    let b = fetch_body_of(4, 0, 1, 1 << 10, 1 << 10, "t", &[(2, 0), (1, 0)]);
+    let sizes: Vec<usize> = fetch_raw(&mut c, 4, &b)
+        .await
+        .iter()
+        .map(|g| g.2.len())
+        .collect();
+    assert!(sizes[0] > 0 && sizes[1] == 0, "{sizes:?}");
+}
+
+/// Why: every append woke every Fetch of the prefix, and each read all its partitions again
+/// to find nothing new: an append to a stream wakes the Fetches waiting on that stream only.
+#[tokio::test]
+async fn an_append_wakes_the_fetches_of_its_stream_only() {
+    use futures::FutureExt as _;
+    let n = node().await;
+    let (d, at, _) = door(n.at, |_| {}).await;
+    let mut c = Plain::signed_in(at.kafka, "tenant").await;
+    assert_eq!(
+        create_code(&mut c, 0, &create(0, "t", 2, 1, false, false, false)).await,
+        0
+    );
+    let st = d.tenant("acme/").await.unwrap();
+    let (p0, p1) = (st.part_stream("t", 0), st.part_stream("t", 1));
+    let (n0, n1) = (st.notify_of(&p0), st.notify_of(&p1));
+    let (w0, w1) = (n0.notified(), n1.notified());
+    tokio::pin!(w0, w1);
+    w0.as_mut().enable();
+    w1.as_mut().enable();
+    st.append(&p1, &[(1, b"x")]).await.unwrap();
+    assert!(w1.as_mut().now_or_never().is_some(), "its stream's");
+    assert!(w0.as_mut().now_or_never().is_none(), "not the other's");
+    let rx = st.submit(&p0, vec![(1, Bytes::from_static(b"y"))], None);
+    assert_eq!(rx.await.unwrap(), Ok((0, true)));
+    assert!(
+        w0.now_or_never().is_some(),
+        "a round wakes its stream's too"
+    );
+}
+
 /// Why: a classic group fences a stale generation's and an expired member's heartbeat and
 /// commit, so a consumer that lost its partitions cannot overwrite the position of the one
 /// that has them; committed positions, with their metadata and leader epoch, survive the
@@ -2168,7 +2254,7 @@ async fn a_damaged_catalog_or_offset_log_is_refused_loudly() {
     };
     let admit = Arc::new(Scoped::default());
     let grant = admit.sign_in("tenant").await.unwrap();
-    let got = fetch_partition(&st, &admit, &grant, "t", &f, 1 << 20).await;
+    let got = fetch_partition(&st, grant.read, "t", &f, 1 << 20).await;
     assert_eq!((got.code, got.hwm), (CORRUPT_MESSAGE, 1));
     assert!(st.offset_for_timestamp(&part, 0).await.is_err());
 }
