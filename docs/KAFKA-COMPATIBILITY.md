@@ -73,7 +73,7 @@ at its next request.
 These are the versions librdkafka 2.x, the Java client 3.x/4.x and franz-go pick from. A
 request of any other API or version closes its connection, and is counted
 (`leader0_kafka_closed_total{outcome="unsupported"}`). Before a client signs in the listener
-serves ApiVersions and SASL alone. A request over 8 MiB, or over `inflight_bytes`, closes its
+serves ApiVersions and SASL alone. A request over 100 MiB (Kafka's `socket.request.max.bytes`), or over `inflight_bytes`, closes its
 connection before its body is read.
 
 Acks 1 and all wait for the same owned append (a majority of the stream's nodes); acks 0

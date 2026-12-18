@@ -18,8 +18,8 @@ use bytes::Bytes;
 use leader0_wire::client::NotSent;
 use leader0_wire::owned::ControlEvent;
 use leader0_wire::proto::{
-    Batch, Control, ControlResp, Kind, LogId, OWNER, OwnerCode, OwnerReq, OwnerResp, Refused,
-    encode_owner,
+    Batch, Control, ControlResp, Kind, LogId, MAX_BATCH_BYTES, OWNER, OwnerCode, OwnerReq,
+    OwnerResp, Refused, encode_owner,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -467,7 +467,14 @@ impl<A: Addon> Owner<A> {
             if got.is_empty() {
                 bail!("node {node} holds nothing at {seq}");
             }
+            let mut full = false;
             for b in got {
+                // (the answer is one wire batch of these events: past what one carries, the
+                // reader asks again from `seq`, and a stored batch is never split)
+                if bytes > 0 && bytes + b.bytes.len() as u64 > MAX_BATCH_BYTES as u64 {
+                    full = true;
+                    break;
+                }
                 bytes += b.bytes.len() as u64;
                 for (k, e) in b.events().enumerate() {
                     let at = b.id.first_seq + k as u64;
@@ -477,7 +484,7 @@ impl<A: Addon> Owner<A> {
                 }
                 seq = b.end_seq();
             }
-            if bytes >= max_bytes as u64 {
+            if full || bytes >= max_bytes as u64 {
                 break;
             }
         }
@@ -1392,6 +1399,61 @@ mod props_serve {
         let own = Control::Owned { stream: s.into() };
         let (r, _) = ask(&n, OwnerReq::Peer { own }, &[]).await;
         assert_eq!(code(&r).map(|c| c.0), Some(OwnerCode::Unknown), "{r:?}");
+    }
+
+    /// Why: a read of a backlog with `max_bytes` at the wire's batch limit (a Kafka consumer's
+    /// 8 MiB partition fetch) took the batches until it had `max_bytes` and one batch past it,
+    /// and its answer, one batch of all their events, was over `MAX_BATCH_BYTES`: it failed for
+    /// good, whatever the reader tried again. A read carries what one wire batch carries, at
+    /// least one stored batch, and the reader asks again from where it ended.
+    #[tokio::test]
+    async fn a_read_is_cut_at_what_one_wire_batch_carries() {
+        let d = tempfile::tempdir().unwrap();
+        let n = node(d.path()).await;
+        let s = "acme/big";
+        let (r, _) = ask(
+            &n,
+            OwnerReq::Claim {
+                stream: s.into(),
+                epoch: 1,
+            },
+            &[],
+        )
+        .await;
+        assert!(matches!(r, OwnerResp::Claimed { .. }), "{r:?}");
+        let payload = vec![7u8; 3 << 20];
+        for seq in 0..4u64 {
+            let append = OwnerReq::Append {
+                stream: s.into(),
+                epoch: 1,
+                expect: Some(seq),
+                ckpt: false,
+                told: true,
+            };
+            let (r, _) = ask(&n, append, &batch(s, 1, seq, &payload)).await;
+            assert!(matches!(r, OwnerResp::Stored { .. }), "{r:?}");
+        }
+        for max_bytes in [MAX_BATCH_BYTES as u32, u32::MAX] {
+            let mut from = 0u64;
+            while from < 4 {
+                let read = OwnerReq::Read {
+                    stream: s.into(),
+                    epoch: 1,
+                    from,
+                    max_bytes,
+                };
+                let (r, tail) = ask(&n, read, &[]).await;
+                assert!(
+                    matches!(r, OwnerResp::Events),
+                    "{max_bytes} at {from}: {r:?}"
+                );
+                let b = Batch::parse(tail).unwrap();
+                assert_eq!(b.id.first_seq, from);
+                let got = b.events().count() as u64;
+                assert!((1..=2).contains(&got), "{got} events of 3 MiB in one batch");
+                from += got;
+            }
+        }
     }
 
     /// Why: a node holds owners for every stream claimed through it; past its bound it forgets

@@ -76,12 +76,28 @@ Feature: Kafka clients read and write through the experimental Kafka listener
     Given a 3-node cluster with 1 MiB segments
     And a Kafka listener where tenant "acme" holds a token for "acme/"
     When a Kafka client for tenant "acme" creates topic "big" with 1 partitions
-    Then a Kafka request of 9 MiB from tenant "acme" is refused and its connection closed
+    Then a Kafka request of 101 MiB from tenant "acme" is refused and its connection closed
     And the Kafka listener's log says "over the listener's limit"
     And a record of 5 MiB from tenant "acme" to "big" partition 0 is refused as too large
     And "big" partition 0 of tenant "acme" holds 0 records
     When the Kafka client for tenant "acme" produces the sample records to "big" partition 0 with no compression
     Then the Kafka client for tenant "acme" reads the sample records back from "big" partition 0 byte for byte
+
+  Scenario: A produce of several partitions over 8 MiB is stored, a request only past 100 MiB is closed
+    Given a 3-node cluster with 8 MiB segments
+    And a Kafka listener where tenant "acme" holds a token for "acme/"
+    When a Kafka client for tenant "acme" creates topic "big" with 3 partitions
+    And a Kafka client for tenant "acme" produces one record of 3 MiB to each of the 3 partitions of "big" in one request
+    Then "big" partition 0 of tenant "acme" holds 1 records of 3 MiB
+    And "big" partition 1 of tenant "acme" holds 1 records of 3 MiB
+    And "big" partition 2 of tenant "acme" holds 1 records of 3 MiB
+
+  Scenario: A consumer reads a backlog of more than 8 MiB, asking for 16 MiB a partition
+    Given a 3-node cluster with 8 MiB segments
+    And a Kafka listener where tenant "acme" holds a token for "acme/"
+    When a Kafka client for tenant "acme" creates topic "big" with 1 partitions
+    And a Kafka client for tenant "acme" produces 4 records of 3 MiB to "big" partition 0
+    Then "big" partition 0 of tenant "acme" holds 4 records of 3 MiB
 
   Scenario: Transactions and unallocated producer IDs are refused, and nothing is stored
     Given a 3-node cluster with 1 MiB segments

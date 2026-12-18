@@ -43,9 +43,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Semaphore};
 
-/// The largest request the listener reads (Kafka's `socket.request.max.bytes`): a longer one's
-/// connection is closed before its bytes are read.
-pub const MAX_REQUEST_BYTES: usize = 8 << 20;
+/// The largest request the listener reads (Kafka's `socket.request.max.bytes`, 100 MiB): a
+/// longer one's connection is closed before its bytes are read. A Produce of 16 partitions of
+/// 1 MiB is over 8 MiB, and a client whose connection closes retries the same request.
+pub const MAX_REQUEST_BYTES: usize = 100 << 20;
 /// The longest a Fetch waits for records, whatever it asks.
 const MAX_FETCH_WAIT: Duration = Duration::from_secs(5);
 /// The most a Fetch answers, whatever it asks.

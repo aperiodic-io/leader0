@@ -393,6 +393,19 @@ async fn produce_one<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 fn fetch_body(v: i16, wait_ms: i32, min: i32, max: i32, topic: &str, parts: &[(i32, i64)]) -> Wr {
+    fetch_body_of(v, wait_ms, min, max, 1 << 20, topic, parts)
+}
+
+/// `fetch_body`, with the partitions' own `max_bytes`.
+fn fetch_body_of(
+    v: i16,
+    wait_ms: i32,
+    min: i32,
+    max: i32,
+    part_max: i32,
+    topic: &str,
+    parts: &[(i32, i64)],
+) -> Wr {
     let mut b = body(FETCH, v);
     b.i32(-1);
     b.i32(wait_ms);
@@ -422,7 +435,7 @@ fn fetch_body(v: i16, wait_ms: i32, min: i32, max: i32, topic: &str, parts: &[(i
         if v >= 5 {
             b.i64(-1);
         }
-        b.i32(1 << 20);
+        b.i32(part_max);
         b.tags();
     }
     b.tags();
@@ -442,6 +455,25 @@ async fn fetch<S: AsyncRead + AsyncWrite + Unpin>(
     v: i16,
     b: &Wr,
 ) -> Vec<(i16, i64, Vec<KafkaRecord>)> {
+    let raw = fetch_raw(c, v, b).await;
+    raw.into_iter()
+        .map(|(code, hwm, recs)| {
+            let recs = match recs.is_empty() {
+                true => vec![],
+                false => decode_record_batches(&recs).unwrap(),
+            };
+            (code, hwm, recs)
+        })
+        .collect()
+}
+
+/// `fetch`, with each partition's record set as it came (a read's answer may be past what a
+/// Produce takes, `MAX_RECORDS_BYTES`, which `decode_record_batches` holds to).
+async fn fetch_raw<S: AsyncRead + AsyncWrite + Unpin>(
+    c: &mut Conn<S>,
+    v: i16,
+    b: &Wr,
+) -> Vec<(i16, i64, Vec<u8>)> {
     let a = c.call(FETCH, v, b).await;
     let mut r = Rd::new(&a, b.flex);
     if v >= 1 {
@@ -472,11 +504,7 @@ async fn fetch<S: AsyncRead + AsyncWrite + Unpin>(
         }
         let recs = r.nbytes().unwrap().unwrap();
         r.tags().unwrap();
-        let recs = match recs.is_empty() {
-            true => vec![],
-            false => decode_record_batches(recs).unwrap(),
-        };
-        out.push((code, hwm, recs));
+        out.push((code, hwm, recs.to_vec()));
     }
     r.tags().unwrap();
     r.tags().unwrap();
@@ -786,6 +814,75 @@ async fn sign_in_and_what_closes_a_connection() {
     let mut got = String::new();
     m.read_to_string(&mut got).await.unwrap();
     assert!(got.starts_with("HTTP/1.0 200 OK") && got.contains("leader0_kafka_sent_bytes_total "));
+}
+
+/// A batch of one record whose value is `len` bytes.
+fn big(offset: i64, len: usize) -> Vec<u8> {
+    let rec = KafkaRecord {
+        offset,
+        timestamp_ms: 1_700_000_000_000,
+        key: None,
+        value: Some(Bytes::from(vec![9u8; len])),
+        headers: vec![],
+    };
+    encode_record_batch(0, &[rec]).unwrap().to_vec()
+}
+
+/// Why: a client that batches for a while sends one Produce of every partition it holds, and
+/// 16 partitions of 1 MiB are over 8 MiB: the listener closed its connection, and the client,
+/// which sees a connection error and not a refusal, sent the same request again for good.
+/// Kafka's own limit is 100 MiB (`socket.request.max.bytes`); a partition's record set is
+/// held to `MAX_RECORDS_BYTES` apart.
+#[tokio::test]
+async fn a_produce_of_many_partitions_over_8_mib_is_stored() {
+    let n = node().await;
+    let (_d, at, _) = door(n.at, |_| {}).await;
+    let mut c = Plain::signed_in(at.kafka, "tenant").await;
+    assert_eq!(
+        create_code(&mut c, 0, &create(0, "t", 4, 1, false, false, false)).await,
+        0
+    );
+    let raw = big(0, 3 << 20);
+    let parts: Vec<(i32, Option<&[u8]>)> = (0..3).map(|p| (p, Some(&raw[..]))).collect();
+    assert!(parts.len() * raw.len() > 8 << 20);
+    let b = produce_body(3, None, -1, "t", &parts);
+    assert_eq!(produce(&mut c, 3, &b).await, vec![(0, 0); 3]);
+    // (a request past the limit is still closed before its body is read)
+    let mut c = Plain::signed_in(at.kafka, "tenant").await;
+    c.s.write_i32(MAX_REQUEST_BYTES as i32 + 1).await.unwrap();
+    assert!(c.closed().await, "oversized");
+}
+
+/// Why: a consumer behind by more than one fetch asks with the partition's `max_bytes` at
+/// 8 MiB (franz-go's default is 1 MiB, `fetch.max.partition.bytes` can be raised): the node's
+/// read took batches until it had 8 MiB and one more, its answer was one batch over the wire's
+/// limit, and the partition was answered `KAFKA_STORAGE_ERROR` on every try.
+#[tokio::test]
+async fn a_fetch_of_a_backlog_at_8_mib_is_answered_in_parts() {
+    let n = node().await;
+    let (_d, at, _) = door(n.at, |_| {}).await;
+    let mut c = Plain::signed_in(at.kafka, "tenant").await;
+    assert_eq!(
+        create_code(&mut c, 0, &create(0, "t", 1, 1, false, false, false)).await,
+        0
+    );
+    for i in 0..3 {
+        let raw = big(i, 3 << 20);
+        assert_eq!(produce_one(&mut c, "t", 0, &raw).await, (0, i));
+    }
+    let mut next = 0;
+    while next < 3 {
+        let b = fetch_body_of(4, 0, 1, 8 << 20, 8 << 20, "t", &[(0, next)]);
+        let got = fetch_raw(&mut c, 4, &b).await;
+        let (code, hwm, recs) = &got[0];
+        assert_eq!((*code, *hwm), (0, 3), "from {next}");
+        assert!(!recs.is_empty());
+        // (as a client reads it: one batch, from the offset asked)
+        let base = i64::from_be_bytes(recs[..8].try_into().unwrap());
+        let last = i32::from_be_bytes(recs[23..27].try_into().unwrap());
+        assert_eq!(base, next);
+        next += i64::from(last) + 1;
+    }
 }
 
 /// Why: the request budget (`inflight_bytes`) is reserved before a body is read, so requests
