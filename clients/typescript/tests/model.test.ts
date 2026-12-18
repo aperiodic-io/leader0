@@ -2,7 +2,7 @@
 // FC_RUNS sets the runs): an append's attempts settle as the Pipeline model
 // (crates/models/src/client.rs) says; and three state machines (fc.commands), each checked
 // against a reference after every step under random steps and injected faults: the mesh's
-// retry and failover (rules R1-R5), the producer's window (R9), and the reader's cursor (R11,
+// retry and failover (rules R1-R5), the producer's window (R9, R18), and the reader's cursor (R11,
 // R12). The real side is the client against fake nodes in the process (tests/fake.ts).
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
@@ -198,22 +198,28 @@ test("model: the mesh's retry and failover against a reference, nodes answering,
 // ---- the producer's window: batches flushed, each meeting a fate at its node ----
 
 /** What a batch meets at its node: its first attempt's answer, then every retry's. */
-type Fate = "ok" | "dup" | "unknown-then-ok" | "silent-then-ok" | "close-then-ok" | "conflict" | "unknown-then-conflict";
+type Fate = "ok" | "dup" | "unknown-then-ok" | "silent-then-ok" | "close-then-ok" | "conflict" | "rejected" | "unknown-then-conflict" | "unknown-then-rejected";
+
+/** A batch's identity in the model: its epoch and first seq. */
+const idOf = (epoch: bigint, first: bigint): string => `${epoch}/${first}`;
 
 interface WinModel {
   next: bigint;
-  /** the batches flushed and not yet told, oldest first: (first seq, its fate) */
-  out: { first: bigint; fate: Fate }[];
-  refused: boolean;
-  /** the first seqs told stored */
-  stored: bigint[];
+  /** the epoch the producer is in (the model's: the producer's own, read once a refusal ends one) */
+  epoch: bigint;
+  /** the batches flushed and not yet told, oldest first: (epoch/first seq, its fate) */
+  out: { id: string; fate: Fate }[];
+  /** the batches told stored, epoch/first seq */
+  stored: string[];
 }
 interface WinReal {
   p: Producer;
   node: FakeNode;
-  fates: Map<bigint, Fate>;
+  fates: Map<string, Fate>;
   /** the node takes appends and answers none */
   stalled: { on: boolean };
+  /** the newest epoch of the writer the node names to Ends: one far ahead of the clock */
+  ahead: bigint;
 }
 
 /**
@@ -222,26 +228,26 @@ interface WinReal {
  * the kept one first, its very bytes.
  */
 class Stall implements fc.AsyncCommand<WinModel, WinReal> {
-  check = (m: Readonly<WinModel>) => m.out.length === 0 && !m.refused;
+  check = (m: Readonly<WinModel>) => m.out.length === 0;
   async run(m: WinModel, r: WinReal): Promise<void> {
     r.stalled.on = true;
     const sent = r.node.of(K.Append).length;
     r.p.send(1n, "", "kept");
-    r.fates.set(m.next, "ok");
+    r.fates.set(idOf(m.epoch, m.next), "ok");
     await r.p.flush();
     const e = await r.p.sync().catch((x: unknown) => x);
     assert.ok(e instanceof StillInFlightError && e.mayBeStored, String(e));
     assert.equal(r.p.inFlight, 1);
     const attempts = r.node.of(K.Append).length;
     r.p.send(1n, "", "behind");
-    r.fates.set(m.next + 1n, "ok");
+    r.fates.set(idOf(m.epoch, m.next + 1n), "ok");
     await r.p.flush();
     await new Promise((ok) => setTimeout(ok, 30));
     // (the one behind is not sent ahead of the one kept)
     assert.equal(r.node.of(K.Append).length, attempts);
     assert.ok(attempts > sent);
     r.stalled.on = false;
-    m.out.push({ first: m.next, fate: "ok" }, { first: m.next + 1n, fate: "ok" });
+    m.out.push({ id: idOf(m.epoch, m.next), fate: "ok" }, { id: idOf(m.epoch, m.next + 1n), fate: "ok" });
     m.next += 2n;
   }
   toString = () => "stall";
@@ -256,17 +262,10 @@ class Flush implements fc.AsyncCommand<WinModel, WinReal> {
   check = () => true;
   async run(m: WinModel, r: WinReal): Promise<void> {
     for (let i = 0; i < this.events; i++) r.p.send(BigInt(i), "", `e${m.next + BigInt(i)}`);
-    r.fates.set(m.next, this.fate);
-    const flushed = await r.p.flush().then(
-      () => true,
-      (e: unknown) => {
-        assert.ok(m.refused && e instanceof RefusedError, String(e));
-        return false;
-      },
-    );
-    assert.equal(flushed, !m.refused);
-    if (!flushed) return;
-    m.out.push({ first: m.next, fate: this.fate });
+    r.fates.set(idOf(m.epoch, m.next), this.fate);
+    await r.p.flush();
+    assert.equal(r.p.epoch, m.epoch);
+    m.out.push({ id: idOf(m.epoch, m.next), fate: this.fate });
     m.next += BigInt(this.events);
     assert.equal(r.p.nextSeq, m.next);
     assert.equal(r.p.inFlight, m.out.length);
@@ -277,13 +276,16 @@ class Flush implements fc.AsyncCommand<WinModel, WinReal> {
 class Sync implements fc.AsyncCommand<WinModel, WinReal> {
   check = () => true;
   async run(m: WinModel, r: WinReal): Promise<void> {
-    // the reference: oldest first; the first refusal ends the epoch, every later batch told so
+    // the reference: oldest first; the first refusal ends the epoch, every later batch told so,
+    // and the producer goes on in a new one from 0: past the newest epoch of its writer the node
+    // names if the node's fence refused it (Rejected: R18), else above its own
     let want = "ok";
-    if (m.refused && !m.out.length) want = "refused";
+    let fenced = false;
     for (const b of m.out) {
-      if (b.fate === "conflict") want = "refused";
-      else if (b.fate === "unknown-then-conflict") want = "unknown";
-      else m.stored.push(b.first);
+      if (b.fate === "conflict" || b.fate === "rejected") want = "refused";
+      else if (b.fate === "unknown-then-conflict" || b.fate === "unknown-then-rejected") want = "unknown";
+      else m.stored.push(b.id);
+      fenced = b.fate === "rejected" || b.fate === "unknown-then-rejected";
       if (want !== "ok") break;
     }
     const got = await r.p.sync().then(
@@ -291,15 +293,25 @@ class Sync implements fc.AsyncCommand<WinModel, WinReal> {
       (e: unknown) => (e instanceof RefusedError ? "refused" : e instanceof OutcomeUnknownError ? "unknown" : String(e)),
     );
     assert.equal(got, want);
-    if (want !== "ok") m.refused = true;
     m.out = [];
     assert.equal(r.p.inFlight, 0);
+    if (want !== "ok") {
+      assert.ok(r.p.epoch > m.epoch, `${r.p.epoch} after ${m.epoch}`);
+      // (past the clock the node's newest was, or the producer's own: one more than it)
+      if (m.epoch >= r.ahead) assert.equal(r.p.epoch, m.epoch + 1n);
+      else if (fenced) assert.equal(r.p.epoch, r.ahead + 1n);
+      else assert.ok(r.p.epoch < r.ahead, `${r.p.epoch}: the clock's`);
+      m.epoch = r.p.epoch;
+      m.next = 0n;
+    }
+    assert.equal(r.p.epoch, m.epoch);
+    assert.equal(r.p.nextSeq, m.next);
     // what the node stored is what was told stored, and in the order flushed
     assert.deepEqual(
       r.node.of(K.Append)
         .map((q) => decodeBatch(q.body.subarray(1)))
-        .filter((b) => ["ok", "dup", "unknown-then-ok", "silent-then-ok", "close-then-ok"].includes(r.fates.get(b.firstSeq)!))
-        .map((b) => b.firstSeq)
+        .map((b) => idOf(b.epoch, b.firstSeq))
+        .filter((id) => ["ok", "dup", "unknown-then-ok", "silent-then-ok", "close-then-ok"].includes(r.fates.get(id)!))
         .filter((x, i, a) => a.indexOf(x) === i)
         .filter((x) => m.stored.includes(x)),
       m.stored,
@@ -309,7 +321,7 @@ class Sync implements fc.AsyncCommand<WinModel, WinReal> {
 }
 
 test("model: the producer's window against a reference, each batch meeting a fate at its node", async () => {
-  const fate = fc.constantFrom<Fate>("ok", "dup", "unknown-then-ok", "silent-then-ok", "close-then-ok", "conflict", "unknown-then-conflict");
+  const fate = fc.constantFrom<Fate>("ok", "dup", "unknown-then-ok", "silent-then-ok", "close-then-ok", "conflict", "rejected", "unknown-then-conflict", "unknown-then-rejected");
   await fc.assert(
     fc.asyncProperty(
       fc.commands([fc.tuple(fc.integer({ min: 1, max: 3 }), fate).map(([n, f]) => new Flush(n, f)), fc.constant(new Sync()), fc.constant(new Stall())], {
@@ -317,28 +329,31 @@ test("model: the producer's window against a reference, each batch meeting a fat
       }),
       async (cmds) => {
         const [node] = await fakeNodes(1);
-        const fates = new Map<bigint, Fate>();
-        const tries = new Map<bigint, number>();
+        const fates = new Map<string, Fate>();
+        const tries = new Map<string, number>();
         const stalled = { on: false };
+        const ahead = BigInt(Date.now()) * 1_000_000n + 3_600_000_000_000n;
         node.handler = (q: Req) => {
+          if (q.json?.op === "ends") return json({ op: "ends", ends: [], newest: [["w", ahead], ["v", ahead * 2n]] });
           if (q.kind === K.Control) return json({ op: "nodes", nodes: [] });
           if (stalled.on) return;
-          const first = decodeBatch(q.body.subarray(1)).firstSeq;
-          const k = (tries.get(first) ?? 0) + 1;
-          tries.set(first, k);
-          const f = fates.get(first)!;
+          const b = decodeBatch(q.body.subarray(1));
+          const id = idOf(b.epoch, b.firstSeq);
+          const k = (tries.get(id) ?? 0) + 1;
+          tries.set(id, k);
+          const f = fates.get(id)!;
           if (k === 1 && f === "silent-then-ok") return;
           if (k === 1 && f === "close-then-ok") {
             q.sock.destroy();
             return;
           }
-          const status = { ok: 0, dup: 1, conflict: 2 }[f as "ok"] ?? (k === 1 ? 3 : f === "unknown-then-conflict" ? 2 : 0);
+          const status = { ok: 0, dup: 1, conflict: 2, rejected: 4 }[f as "ok"] ?? (k === 1 ? 3 : f === "unknown-then-conflict" ? 2 : f === "unknown-then-rejected" ? 4 : 0);
           return { kind: K.Ack, body: ack(status) };
         };
         const c = Client.connect([node.addr], "tok", { rpcTimeoutMs: 40, appendDeadlineMs: 200 });
         clients.push(c);
         const p = c.producer("s", "w", { codec: Codec.None });
-        await fc.asyncModelRun(() => ({ model: { next: 0n, out: [], refused: false, stored: [] }, real: { p, node, fates, stalled } }), [...cmds, new Sync()]);
+        await fc.asyncModelRun(() => ({ model: { next: 0n, epoch: p.epoch, out: [], stored: [] }, real: { p, node, fates, stalled, ahead } }), [...cmds, new Sync()]);
         c.close();
       },
     ),

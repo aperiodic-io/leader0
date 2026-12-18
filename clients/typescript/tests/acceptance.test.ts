@@ -238,6 +238,26 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     ]);
   });
 
+  scenario("C21", {}, async () => {
+    // A producer whose clock ran ahead by an hour wrote first; one on the right clock is fenced
+    // by the node (ack Rejected) and goes on past the epoch ahead, not an hour later (R18).
+    const cl = client();
+    const ahead = BigInt(Date.now()) * 1_000_000n + 3_600_000_000_000n;
+    const first = cl.producer("ts.ahead", "w", { epoch: ahead });
+    first.send(1n, "", "ahead");
+    await flushSync(first);
+    const p = cl.producer("ts.ahead", "w");
+    assert.ok(p.epoch < ahead);
+    p.send(2n, "", "refused");
+    const e = await flushSync(p).catch((x: unknown) => x);
+    assert.ok(e instanceof RefusedError && e.reason === "rejected", String(e));
+    assert.ok(p.epoch > ahead, `${p.epoch} not above ${ahead}`);
+    assert.equal(p.nextSeq, 0n);
+    p.send(3n, "", "behind");
+    await flushSync(p);
+    assert.deepEqual(await drain(cl, "ts.ahead"), ["ahead", "behind"]);
+  });
+
   scenario("C11", { skip: !three }, async () => {
     const cl = client();
     const p = cl.producer("ts.kill", "w");

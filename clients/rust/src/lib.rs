@@ -747,6 +747,25 @@ impl Client {
         Ok(out)
     }
 
+    /// The newest epoch of `writer` the nodes of `stream` that answer name
+    /// (`Control::Ends`): the epoch below which they take no batch of it. 0 if none answers.
+    async fn newest(&self, stream: &str, writer: &str) -> u64 {
+        let Ok(its) = self.mc.nodes_of(stream, self.preferred(stream)).await else {
+            return 0;
+        };
+        let q = Control::Ends {
+            stream: stream.into(),
+        };
+        let mut top = 0;
+        for (node, _) in its {
+            if let Ok(Some((_, newest))) = self.mc.control(node, &q).await.map(|r| r.ends()) {
+                let of = newest.into_iter().filter(|(w, _)| w == writer);
+                top = of.fold(top, |top, (_, e)| top.max(e));
+            }
+        }
+        top
+    }
+
     /// The rounds of `ends` a `forget` of `cursor` goes by: `first`, then more, one after the
     /// other, while they still say something of it is gone, up to one more than nodes. None if
     /// a node does not answer one: then nothing is forgotten.
@@ -1075,6 +1094,13 @@ impl<T: Transform> Producer<T> {
     ) {
         self.fly(ids, bytes, retried, tokio::spawn(async move { r }));
     }
+}
+
+/// A producer's epoch after a refusal: above its own (`old`), and above `newest`, the newest
+/// epoch of its writer a node fences below (0: none known), whatever the clock (`now`) reads
+/// (the CursorBound model, NewestPlusOne).
+fn next_epoch(now: u64, old: u64, newest: u64) -> u64 {
+    now.max(old.saturating_add(1)).max(newest.saturating_add(1))
 }
 
 #[cfg(test)]
@@ -1590,8 +1616,22 @@ impl<T: Transform> Producer<T> {
         // task's may be: its outcome unknown for good, and past it the epoch may hold a gap. The
         // new epoch of a producer whose hook is on is never used: it sends nothing more)
         self.unsure = !nothing(&e) || f.retried;
-        self.log.epoch = crate::clock::epoch_nanos().max(self.log.epoch + 1);
+        // (refused by a node's fence: past the newest epoch of the writer its nodes name, which
+        // a producer whose clock is ahead of this one's may hold: CursorBound, NewestPlusOne)
+        let fence = (e.downcast_ref::<mesh::Refused>())
+            .filter(|r| r.0.status == proto::AckStatus::Rejected && !encoded)
+            .map(|r| mesh::Refused(r.0.clone()));
+        // (a new epoch first, and the refusal for the next flush to tell: a wait dropped while
+        // the nodes are asked leaves no batch in the refused epoch, and its refusal told)
+        let (now, old) = (crate::clock::epoch_nanos(), self.log.epoch);
+        self.log.epoch = next_epoch(now, old, 0);
         self.next_seq = 0;
+        if let Some(r) = fence.filter(|_| self.refused.is_none()) {
+            self.refused = Some(anyhow::Error::new(r).context("a batch was refused"));
+            let newest = self.client.newest(&self.log.stream, &self.log.writer).await;
+            self.log.epoch = next_epoch(now, old, newest);
+            self.refused = None;
+        }
         match self.unsure {
             true => Err(OutcomeUnknown::append(format!("{e:#}")).into()),
             false => Err(e),
@@ -3172,6 +3212,133 @@ mod props {
         assert!(x.buffered().is_empty(), "nothing more is buffered");
         let e = x.flush().await.unwrap_err().to_string();
         assert!(e.contains("sends nothing more"), "{e}");
+    }
+
+    proptest! {
+        /// Why: a producer's epoch after a refusal is above its own and above the newest a node
+        /// named, or the node refuses it again; and at least the clock, so a later producer of
+        /// the writer still fences it (CursorBound, NewestPlusOne, Fence).
+        #[test]
+        fn an_epoch_after_a_refusal_is_past_its_own_and_the_newest(
+            now in any::<u64>(), old in any::<u64>(), newest in any::<u64>(),
+        ) {
+            let e = next_epoch(now, old, newest);
+            prop_assert!(e >= now);
+            prop_assert!(e > old || old == u64::MAX);
+            prop_assert!(e > newest || newest == u64::MAX);
+            // (and no further than it must go)
+            prop_assert!(e == now || e == old.saturating_add(1) || e == newest.saturating_add(1));
+        }
+    }
+
+    /// A node over TCP that says it alone holds every stream and answers `Control::Ends` with
+    /// `newest` as its writers' newest epochs.
+    async fn ends_node(newest: Vec<(String, u64)>) -> String {
+        use crate::proto::{Frame, Member};
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("tcp://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let newest = newest.clone();
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                        let json = |r: ControlResp| {
+                            let body = serde_json::to_vec(&r).unwrap();
+                            Frame::new(Kind::ControlResp, f.req_id, body.into())
+                        };
+                        let out = match f.kind {
+                            Kind::Hello => Frame::new(
+                                Kind::Hello,
+                                f.req_id,
+                                crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
+                            ),
+                            _ => match serde_json::from_slice::<Control>(&f.body).unwrap() {
+                                Control::Nodes { .. } => json(ControlResp::Nodes {
+                                    nodes: vec![Member {
+                                        id: 0,
+                                        domain: String::new(),
+                                        addr: String::new(),
+                                    }],
+                                    dedup: None,
+                                }),
+                                Control::Ends { .. } => json(ControlResp::Ends {
+                                    ends: vec![],
+                                    newest: newest.clone(),
+                                }),
+                                other => panic!("{other:?}"),
+                            },
+                        };
+                        let mut b = bytes::BytesMut::new();
+                        out.encode_into(&mut b);
+                        if c.write_all(&b).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// Why: a node refuses a batch of an epoch below its writer's newest there (`Rejected`).
+    /// A producer that re-epoched to its own clock alone (`max(now, old + 1)`) was refused for
+    /// as long as another producer of the writer name had a clock ahead of its own: hours,
+    /// for a clock that ran ahead by hours. Refused, it asks the nodes that answer for the
+    /// writer's newest epoch and goes past it (the CursorBound model in
+    /// crates/models/src/cursor.rs, NewestPlusOne, `WriterResumes`). A refusal of another
+    /// kind, or a node that does not answer, leaves it to its clock.
+    #[tokio::test]
+    async fn a_producer_refused_goes_past_the_newest_epoch_its_writer_has() {
+        let ahead = u64::MAX / 2;
+        let newest = vec![
+            ("w".to_string(), ahead),
+            ("other".to_string(), u64::MAX - 1),
+        ];
+        let addr = ends_node(newest).await;
+        let client = Client::connect(&[addr.as_str()], "tok").unwrap();
+        let mut p = client.producer("s", "w");
+        let mine = p.log.epoch;
+        p.fly_as(
+            vec![],
+            b"x",
+            false,
+            refused_with(proto::AckStatus::Rejected),
+        );
+        assert!(p.take_oldest().await.is_err());
+        assert_eq!((p.log.epoch, p.next_seq), (ahead + 1, 0), "past the newest");
+        // (one the node names below its clock: the clock's)
+        let mut q = client.producer("s", "x");
+        q.fly_as(
+            vec![],
+            b"x",
+            false,
+            refused_with(proto::AckStatus::Rejected),
+        );
+        assert!(q.take_oldest().await.is_err());
+        assert!(q.log.epoch > mine && q.log.epoch < ahead, "{}", q.log.epoch);
+        // (a conflict is no fence: the clock's)
+        let mut c = client.producer("s", "w");
+        c.fly_as(
+            vec![],
+            b"x",
+            false,
+            refused_with(proto::AckStatus::Conflict),
+        );
+        assert!(c.take_oldest().await.is_err());
+        assert!(c.log.epoch < ahead, "{}", c.log.epoch);
+        // (no node answers: the clock's)
+        let down = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+        let mut d = down.producer("s", "w");
+        d.fly_as(
+            vec![],
+            b"x",
+            false,
+            refused_with(proto::AckStatus::Rejected),
+        );
+        assert!(d.take_oldest().await.is_err());
+        assert!(d.log.epoch > mine && d.log.epoch < ahead, "{}", d.log.epoch);
     }
 
     /// Why: a producer whose nodes do not say where its stream is (here, none answers)
@@ -6043,6 +6210,40 @@ mod model_cancel {
         let again = tokio::time::timeout(std::time::Duration::from_secs(10), p.take_oldest()).await;
         assert!(again.is_ok_and(|r| r.is_err_and(|e| e.is::<StillInFlight>())));
         assert!(p.in_flight() == 1 && p.flying.contains(&7));
+    }
+
+    /// Why: refused by a node's fence, a producer asks the nodes for its writer's newest epoch
+    /// (`Client::newest`) after it took the refused batch out of its window. Dropped there (a
+    /// timeout around `sync`, a node that does not answer), it kept its epoch and its next
+    /// sequence: the next batches went out in the fenced epoch, past the refused one's gap,
+    /// and the refusal was told to no one. It goes on in a new epoch from 0 whatever the wait,
+    /// and the next flush tells the refusal.
+    #[tokio::test]
+    async fn a_wait_dropped_while_it_asks_the_newest_epoch_leaves_the_refused_epoch() {
+        let (at, _keep) = silent().await;
+        let client = Client::connect(&[at], "tok").unwrap();
+        let mut p = client.producer("s", "w");
+        (p.next_seq, p.log.epoch) = (5, 7);
+        p.fly_as(
+            vec![],
+            b"a",
+            false,
+            refused_with(proto::AckStatus::Rejected),
+        );
+        let short = std::time::Duration::from_millis(20);
+        assert!(
+            tokio::time::timeout(short, p.take_oldest()).await.is_err(),
+            "it asks a node"
+        );
+        assert!(
+            p.log.epoch > 7 && p.next_seq == 0,
+            "{:?} at {}",
+            p.log,
+            p.next_seq
+        );
+        assert_eq!(p.in_flight(), 0);
+        let told = p.flush().await.unwrap_err();
+        assert!(told.append_refused(), "{told:#}");
     }
 
     /// Why: a flush dropped while it asks where its stream is had counted its batch's bytes

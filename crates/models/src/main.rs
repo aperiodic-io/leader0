@@ -124,7 +124,7 @@ mod tests {
                 ("client", client::cases().len(), 24),
                 ("consumers", consumers::cases().len(), 24),
                 ("control", control::cases().len(), 13),
-                ("cursor", cursor::cases().len(), 21),
+                ("cursor", cursor::cases().len(), 25),
                 ("deletes", deletes::cases().len(), 19),
                 ("editions", editions::cases().len(), 4),
                 ("emptiest", emptiest::cases().len(), 10),

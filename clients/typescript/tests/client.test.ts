@@ -13,6 +13,7 @@ import {
   OldProtocolError,
   OutcomeUnknownError,
   OwnerAnswerError,
+  type Producer,
   ProtocolError,
   ReclaimError,
   RefusedError,
@@ -349,21 +350,152 @@ describe("producer", () => {
     );
   });
 
-  test("a refused batch: it and every one after it in its epoch told refused; the producer refuses more", async () => {
+  test("a refused batch: it and every one after it in its epoch told refused; the producer goes on in a new epoch from 0", async () => {
     const ns = await cluster(1, (r) => {
       if (r.kind === K.Control) return json({ op: "nodes", nodes: [] });
-      return { kind: K.Ack, body: ack(batchOf(r).firstSeq === 1n ? 2 : 0) };
+      const b = batchOf(r);
+      return { kind: K.Ack, body: ack(b.firstSeq === 1n && dec.decode(b.events[0].payload) === "e1" ? 2 : 0) };
     });
     const p = client(ns).producer("s", "w", { codec: Codec.None });
+    const old = p.epoch;
     for (let i = 0; i < 3; i++) {
       p.send(1n, "", `e${i}`);
       await p.flush();
     }
     await assert.rejects(p.sync(), (e: unknown) => e instanceof RefusedError && e.reason === "conflict");
     assert.equal(p.inFlight, 0);
+    assert.ok(p.epoch > old, `${p.epoch} after ${old}`);
+    assert.equal(p.nextSeq, 0n);
+    // (a conflict is no fence: its nodes are not asked for the writer's newest epoch)
+    assert.equal(ns[0].ops("ends").length, 0);
+    await p.sync(); // (nothing out: nothing to tell)
     p.send(1n, "", "more");
-    await assert.rejects(p.flush(), (e: unknown) => e instanceof RefusedError && e.reason === "conflict");
-    await assert.rejects(p.sync(), (e: unknown) => e instanceof RefusedError && e.reason === "conflict");
+    p.send(1n, "", "and more");
+    await p.flush();
+    await p.sync();
+    const last = batchOf(ns[0].of(K.Append).at(-1)!);
+    assert.deepEqual([last.epoch, last.firstSeq, last.count], [p.epoch, 0n, 2]);
+    assert.equal(p.nextSeq, 2n);
+  });
+
+  test("R18: refused by a node's fence, a producer goes past the newest epoch of its writer the nodes that answer name; a conflict, or no answer, leaves it to its clock", async () => {
+    // Why: a node refuses a batch of an epoch below its writer's newest there (ack Rejected). A
+    // producer that re-epoched to its own clock alone (max(clock, old + 1)) was refused for as
+    // long as another producer of the writer name had a clock ahead of its own: hours, for a
+    // clock that ran ahead by hours. Refused so, it asks the stream's nodes that answer
+    // Control::Ends for its writer's newest epoch and goes past it (the Rust SDK's
+    // a_producer_refused_goes_past_the_newest_epoch_its_writer_has; the CursorBound model in
+    // crates/models/src/cursor.rs, NewestPlusOne). Another refusal, or no answer, leaves it to
+    // its clock.
+    const ahead = 1n << 62n; // (2116: a clock far ahead)
+    const max = 0xffffffffffffffffn;
+    let status = 4;
+    const newest: Record<string, [string, bigint][]> = {
+      a: [["w", ahead], ["other", max - 1n], ["x", 5n]],
+      b: [["w", ahead + 5n]],
+    };
+    let bSays: "ends" | "silence" | "error" | "nodes" | "ack" = "ends";
+    const ns = await cluster(2);
+    const members = ns.map((n, i) => ({ id: i, domain: "", addr: n.addr }));
+    ns.forEach((n, i) => {
+      const me = i === 0 ? "a" : "b";
+      n.handler = (r) => {
+        if (r.kind === K.Append) return { kind: K.Ack, body: ack(status) };
+        if (r.json?.op === "nodes") return json({ op: "nodes", nodes: members });
+        if (r.json?.op !== "ends") return;
+        assert.equal(r.json.stream, "s");
+        if (me === "b" && bSays === "silence") return;
+        if (me === "b" && bSays === "error") return { kind: K.Error, body: "no" };
+        if (me === "b" && bSays === "nodes") return json({ op: "nodes", nodes: [] });
+        if (me === "b" && bSays === "ack") return { kind: K.Ack, body: json({ op: "ends", ends: [], newest: [["w", max - 9n]] }).body };
+        return json({ op: "ends", ends: [["w", 1n, 0n, 3n]], newest: newest[me] });
+      };
+    });
+    const c = client(ns, { rpcTimeoutMs: 150, appendDeadlineMs: 2000 });
+    const refused = async (p: Producer, reason: string) => {
+      p.send(1n, "", "x");
+      await p.flush();
+      await assert.rejects(p.sync(), (e: unknown) => e instanceof RefusedError && e.reason === reason);
+      assert.equal(p.nextSeq, 0n);
+    };
+    // (both nodes answer: past the larger of theirs, its own writer's alone)
+    const p = c.producer("s", "w");
+    const mine = p.epoch;
+    await refused(p, "rejected");
+    assert.equal(p.epoch, ahead + 6n);
+    assert.equal(ns[0].ops("ends").length + ns[1].ops("ends").length, 2);
+    // (and it goes on in it: the next batch at that epoch, from 0)
+    status = 0;
+    p.send(1n, "", "y");
+    await p.flush();
+    await p.sync();
+    const sent = [...ns[0].of(K.Append), ...ns[1].of(K.Append)].map(batchOf).filter((b) => b.epoch === ahead + 6n);
+    assert.deepEqual(sent.map((b) => b.firstSeq), [0n]);
+    status = 4;
+    // (one of them does not answer, errs, or answers with no Ends: past the one that answers)
+    for (const says of ["silence", "error", "nodes", "ack"] as const) {
+      bSays = says;
+      const q = c.producer("s", "w");
+      await refused(q, "rejected");
+      assert.equal(q.epoch, ahead + 1n, says);
+    }
+    bSays = "ends";
+    // (one the nodes name below its clock: the clock's)
+    const x = c.producer("s", "x");
+    await refused(x, "rejected");
+    assert.ok(x.epoch > mine && x.epoch < ahead, `${x.epoch}`);
+    // (a conflict is no fence: the clock's, the nodes not asked)
+    const asked = ns[0].ops("ends").length + ns[1].ops("ends").length;
+    status = 2;
+    const k = c.producer("s", "w");
+    await refused(k, "conflict");
+    assert.ok(k.epoch > mine && k.epoch < ahead, `${k.epoch}`);
+    assert.equal(ns[0].ops("ends").length + ns[1].ops("ends").length, asked);
+    // (refused by the fence after an attempt of an outcome unknown: the outcome unknown, the
+    // refusal's reason on it, and past the newest all the same, or its next batch is refused
+    // too; refused by a conflict after one: the clock's)
+    let tries = 0;
+    let then = 4;
+    for (const n of ns) {
+      const h = n.handler;
+      n.handler = (r) => (r.kind === K.Append ? { kind: K.Ack, body: ack(tries++ === 0 ? 3 : then) } : h(r));
+    }
+    const u = c.producer("s", "w");
+    u.send(1n, "", "x");
+    await u.flush();
+    await assert.rejects(u.sync(), (e: unknown) => e instanceof OutcomeUnknownError && e.refused === "rejected");
+    assert.equal(u.epoch, ahead + 6n);
+    [tries, then] = [0, 2];
+    const v = c.producer("s", "w");
+    v.send(1n, "", "x");
+    await v.flush();
+    await assert.rejects(v.sync(), (e: unknown) => e instanceof OutcomeUnknownError && e.refused === "conflict");
+    assert.ok(v.epoch > mine && v.epoch < ahead, `${v.epoch}`);
+    // (no node answers at all: the clock's)
+    const down = await cluster(1, (r) => {
+      if (r.kind === K.Append) return { kind: K.Ack, body: ack(4) };
+    });
+    const d = client(down, { rpcTimeoutMs: 100, appendDeadlineMs: 2000 }).producer("s", "w");
+    await refused(d, "rejected");
+    assert.ok(d.epoch > mine && d.epoch < ahead, `${d.epoch}`);
+    // (a client closed names none)
+    const closed = client(ns);
+    closed.close();
+    assert.equal(await closed.newest("s", "w"), 0n);
+  });
+
+  test("R18: a producer's epoch past the newest is capped at u64's top", async () => {
+    const max = 0xffffffffffffffffn;
+    const ns = await cluster(1, (r) => {
+      if (r.kind === K.Append) return { kind: K.Ack, body: ack(4) };
+      if (r.json?.op === "ends") return json({ op: "ends", ends: [], newest: [["w", max]] });
+      return json({ op: "nodes", nodes: [] });
+    });
+    const p = client(ns).producer("s", "w", { epoch: max - 1n });
+    p.send(1n, "", "x");
+    await p.flush();
+    await assert.rejects(p.sync(), RefusedError);
+    assert.equal(p.epoch, max);
   });
 
   test("the oldest unsettled at its deadline: still in flight, kept, and sent again by the next sync", async () => {

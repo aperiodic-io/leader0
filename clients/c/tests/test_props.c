@@ -365,6 +365,34 @@ static void latest_model(int rounds) {
     }
 }
 
+/* Why: a node refuses a batch of an epoch below its writer's newest there (ack Rejected). A
+ * producer's epoch after a refusal is above its own and above the newest a node named, or the
+ * node refuses it again; and at least the clock, so a later producer of the writer still fences
+ * it; and no further than one of the three takes it (the CursorBound model in
+ * crates/models/src/cursor.rs, NewestPlusOne, Fence). Saturates at UINT64_MAX, never wraps to an
+ * epoch every node refuses. */
+static void epoch_after_refusal(int rounds) {
+    static const uint64_t edge[] = {0, 1, 2, UINT64_MAX / 2, UINT64_MAX - 2, UINT64_MAX - 1, UINT64_MAX};
+    const size_t ne = sizeof edge / sizeof *edge;
+    for (int r = 0; r < rounds; r++) {
+        uint64_t now = below(3) ? next() : edge[below(ne)], old = below(3) ? next() : edge[below(ne)],
+                 newest = below(3) ? next() : edge[below(ne)];
+        if (below(4) == 0) newest = 0; /* (no node answered) */
+        uint64_t e = next_epoch(now, old, newest);
+        uint64_t o1 = old == UINT64_MAX ? old : old + 1, n1 = newest == UINT64_MAX ? newest : newest + 1;
+        CHECK(e >= now);
+        CHECK(e > old || old == UINT64_MAX);
+        CHECK(e > newest || newest == UINT64_MAX);
+        CHECK(e == now || e == o1 || e == n1);
+    }
+    /* (what each term alone takes it to) */
+    CHECK(next_epoch(100, 5, 0) == 100);
+    CHECK(next_epoch(100, 200, 0) == 201);
+    CHECK(next_epoch(100, 5, 300) == 301);
+    CHECK(next_epoch(0, UINT64_MAX, 0) == UINT64_MAX);
+    CHECK(next_epoch(0, 0, UINT64_MAX) == UINT64_MAX);
+}
+
 int main(void) {
     const char *seed = getenv("L0_SEED");
     if (seed) rng = strtoull(seed, NULL, 0);
@@ -375,6 +403,7 @@ int main(void) {
     json_round_trip(2000);
     lz4_blocks();
     latest_model(5000);
+    epoch_after_refusal(20000);
     if (check_failed) return 1;
     printf("test_props: ok\n");
     return 0;

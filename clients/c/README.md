@@ -82,6 +82,13 @@ whole programs. The header documents every call.
   | `L0_CLOSED` | `ErrClosed` | |
   | `L0_REFUSED` + `l0_owner_refusal` "fenced" / "deleted" | `*Refused` | `Error::refused()` |
 
+- **A producer refused** (`L0_REFUSED` from a flush or sync) is told so once, of the refused
+  batch and every later one of its epoch still in flight (they lie past its gap, never read), and
+  goes on in a new epoch from 0: what is sent after is acknowledged there. That epoch is past the
+  clock and the refused one, and, when a node's fence refused the batch (an epoch below the
+  newest of its writer there: a producer of the writer whose clock ran ahead), past the newest
+  epoch of the writer the stream's nodes that answer `ends` name, so a clock behind another
+  producer's does not shut it out (rules R9 and R18 of [`../ARCHITECTURE.md`](../ARCHITECTURE.md)).
 - **Threads.** Every call is synchronous; a client, and what it made, is one thread's. Give each
   thread its own client: a node serves many connections.
 - **Not here (yet)**, which the Go and Rust SDKs have: a producer's coalescing of flushes into
@@ -104,13 +111,17 @@ clients/c/fuzz/run.sh 60 # the fuzz targets, a minute each
 - `test_props`: property and model tests, seeded (`L0_SEED` replays one): batches round-trip and
   refuse any flipped bit or cut; a read's batches against a reference of what a cursor takes;
   JSON; LZ4 blocks; the merge of nodes' newest values against a reference; xxh3 against the
-  reference implementation at a length of each of its branches.
+  reference implementation at a length of each of its branches; a producer's epoch after a
+  refusal (`epoch_after_refusal`).
 - `test_client`: the client against fake nodes in the process: every ack status, a node's
-  error, silence, a closed connection; AppendMany's acks; quorum reads; tails; deletes; owners.
+  error, silence, a closed connection; AppendMany's acks; quorum reads; tails; deletes; owners;
+  a producer refused going on in a new epoch (`producers`, `producer_refused_in_a_flush`), past
+  its writer's newest epoch when a node's fence refused it (`producer_fenced`).
 - `test_acceptance`: real `leader0-node` processes (`$LEADER0_NODE`): a round trip with a
   committed position resumed through another client, large events, a token refused, replicas'
-  duplicates dropped, an owned stream taken over and the old owner fenced, a node killed
-  mid-append, a tail across its node's restart, a producer's window across its node's kill, a
+  duplicates dropped, an owned stream taken over and the old owner fenced, a producer behind a
+  clock ahead refused once and acknowledged past it (`clock_ahead`, conformance C21), a node
+  killed mid-append, a tail across its node's restart, a producer's window across its node's kill, a
   feed of a set of streams across a node's kill, and a cluster over TLS.
 - `fuzz/`: libFuzzer targets for every decoder of bytes from a node (batches, a read's
   answers and frames, JSON answers, the newest values' merge), seeded from the corpus.

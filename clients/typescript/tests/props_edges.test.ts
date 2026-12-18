@@ -13,7 +13,7 @@ import { parseAddr } from "../src/conn.ts";
 import { crc32c } from "../src/crc32c.ts";
 import { asU64, parseJson, stringify } from "../src/json.ts";
 import { lz4Decode, lz4Encode } from "../src/lz4.ts";
-import { Codec, K, cursorFromJson, decodeOwner, encodeAppendMany, encodeFrame, frameHeader, jsonBytes, mergeLatest, takeBatches } from "../src/wire.ts";
+import { Codec, K, cursorFromJson, endsNewest, decodeOwner, encodeAppendMany, encodeFrame, frameHeader, jsonBytes, mergeLatest, takeBatches } from "../src/wire.ts";
 import { oneZstdFrame, zstdDecode, zstdEncode } from "../src/zstd.ts";
 
 const ev = (payload: Uint8Array | string, key?: Uint8Array | string) => ({ timeUs: 1n, key, payload });
@@ -155,6 +155,33 @@ test("edges: answers' shapes refused unless whole", () => {
   assert.equal(cursorFromJson(parseJson('[["w",18446744073709551615,0]]')).get("w", 0xffffffffffffffffn), 0n);
   for (const bad of ["1", "[256]", "[-1]", "[1.5]", '["a"]']) assert.throws(() => jsonBytes(parseJson(bad)), ProtocolError, bad);
   assert.deepEqual([...jsonBytes(parseJson("[0,255]"))], [0, 255]);
+  // ends: an answer of another op, or a part of it that is not whole, refused (R18)
+  const ends = (n: string, e = "[]") => parseJson(`{"op":"ends","ends":${e},"newest":${n}}`);
+  assert.equal(endsNewest(ends('[["w",7],["x",9],["w",5]]'), "w"), 7n);
+  assert.equal(endsNewest(ends("[]", '[["w",1,0,2]]'), "w"), 0n);
+  assert.equal(endsNewest(ends('[["w",18446744073709551615]]'), "w"), 0xffffffffffffffffn);
+  for (const bad of [
+    '{"op":"nodes","ends":[],"newest":[]}',
+    '{"op":"ends","newest":[]}',
+    '{"op":"ends","ends":[]}',
+    '{"op":"ends","ends":{},"newest":[]}',
+    '{"op":"ends","ends":[],"newest":{}}',
+    '{"op":"ends","ends":[],"newest":[["w"]]}',
+    '{"op":"ends","ends":[],"newest":[["w",1,2]]}',
+    '{"op":"ends","ends":[],"newest":[[1,1]]}',
+    '{"op":"ends","ends":[],"newest":[["w",-1]]}',
+    '{"op":"ends","ends":[],"newest":[["w",1.5]]}',
+    '{"op":"ends","ends":[],"newest":["w"]}',
+    '{"op":"ends","ends":[1],"newest":[]}',
+    '{"op":"ends","ends":[["w",1,0]],"newest":[]}',
+    '{"op":"ends","ends":[[1,1,0,2]],"newest":[]}',
+    '{"op":"ends","ends":[["w",1,0,-2]],"newest":[]}',
+    '{"op":"ends","ends":[["w",1,"0",2]],"newest":[]}',
+    '{"op":"ends","ends":[["w","1",0,2]],"newest":[]}',
+    "[]",
+  ]) {
+    assert.throws(() => endsNewest(parseJson(bad), "w"), ProtocolError, bad);
+  }
   // latest: each malformed part refused
   const ok = (e: string, o = "[[1,\"w\",1,1]]", f = "0") => parseJson(`{"op":"latest","entries":${e},"order":${o},"floor":${f}}`);
   assert.throws(() => mergeLatest([parseJson('{"op":"latest"}')]), ProtocolError);

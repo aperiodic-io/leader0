@@ -20,6 +20,7 @@ from __future__ import annotations
 import enum
 import json
 import struct
+import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -768,11 +769,22 @@ def encode_control_event(e: ControlEvent) -> bytes:
 # ---- the clock ----
 
 _last_epoch = 0
+#: the step past the last epoch is one step on every thread: two producers opened at once on two
+#: threads never take one epoch (the Rust SDK's epoch_nanos, Go's epochNow)
+_epoch_lock = threading.Lock()
 
 
 def epoch_now() -> int:
-    """The clock as a producer's epoch: ns, above every epoch this process took."""
+    """The clock as a producer's epoch: ns, above every epoch this process took, on any thread."""
     global _last_epoch
-    now = time.time_ns()
-    _last_epoch = now if now > _last_epoch else _last_epoch + 1
-    return _last_epoch
+    with _epoch_lock:
+        now = time.time_ns()
+        _last_epoch = now if now > _last_epoch else _last_epoch + 1
+        return _last_epoch
+
+
+def next_epoch(now: int, old: int, newest: int) -> int:
+    """A producer's epoch after a refusal: above its own (``old``), and above ``newest``, the
+    newest epoch of its writer a node fences below (0: none known), whatever the clock (``now``)
+    reads; u64 at most (the CursorBound model in crates/models/src/cursor.rs, NewestPlusOne)."""
+    return min(max(now, old + 1, newest + 1), U64)

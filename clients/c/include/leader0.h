@@ -150,13 +150,18 @@ int l0_producer_full(const l0_producer *p);
 /* Sends the buffered events as one batch and numbers on past them, without waiting for its ack:
  * up to 128 batches (8 MiB) wait for theirs at once, on a connection of the producer's own, and
  * past that a flush waits for the oldest. Its result is that of the batches it waited for (L0_OK
- * if none). l0_producer_sync waits for every one. */
+ * if none); one of them refused (L0_REFUSED, as l0_producer_sync says), the flush's own events go
+ * in the new epoch, sent. l0_producer_sync waits for every one. */
 l0_status l0_producer_flush(l0_producer *p);
 /* Waits for every batch flushed to settle, oldest first, each retried with its very bytes on the
  * next node as l0_append retries. L0_OUTCOME_UNKNOWN (or L0_IO if never sent) at the oldest's
  * deadline: it is kept, the oldest still, and the next flush or sync sends it again in its place;
  * no batch after it is told acknowledged first. L0_REFUSED: a batch was refused, and every batch
- * after it in its epoch with it (they lie past its gap, never read): open another producer. */
+ * after it in its epoch with it (they lie past its gap, never read), told once. The producer goes
+ * on in a new epoch from 0, and what is sent after is acknowledged there: an epoch past the clock
+ * and its own; and if a node's fence refused it (an epoch below the newest of its writer there, as
+ * a producer whose clock ran ahead leaves), past the newest epoch of its writer the stream's nodes
+ * that answer name. */
 l0_status l0_producer_sync(l0_producer *p);
 /* The batches flushed and not yet settled. */
 size_t l0_producer_in_flight(const l0_producer *p);

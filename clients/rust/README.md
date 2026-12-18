@@ -113,8 +113,11 @@ three:
 
 - **Refused** (`Error::append_refused`): nothing of it is stored, for example because its key was revoked,
   or because the node has promised the stream to an owner (including after a claim that later failed, until
-  the stream is deleted; the ack is a bare `Rejected`). The
-  producer goes on in a new epoch of its writer. The batches you sent after it in the old epoch
+  the stream is deleted; the ack is a bare `Rejected`), or because a node holds a newer epoch of its
+  writer (another producer of the name, whose clock may be ahead of yours). The
+  producer goes on in a new epoch of its writer: its clock's, and after a `Rejected` past the
+  newest epoch of the writer that the stream's nodes that answer name, so a producer whose
+  clock ran ahead does not shut it out until your clock catches up. The batches you sent after it in the old epoch
   are told refused too, even ones a node stored: they lie past its gap, and no reader reads them.
   Send their events again if you still may, under the same dedup ids or new ones: a copy stored
   past the gap is never read, and its ids leave the nodes' dedup windows once the writer's new

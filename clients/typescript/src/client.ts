@@ -38,6 +38,7 @@ import {
   cursorFromJson,
   encodeAppendMany,
   encodeBatch,
+  endsNewest,
   mergeLatest,
   splitAcks,
 } from "./wire.ts";
@@ -109,9 +110,10 @@ export function settle(t: Tries, f: Frame | undefined, err: unknown): Settled {
   if (st <= 1) return null; // Ok, Duplicate
   if (st === 2 || st === 4) {
     // Conflict, Rejected: none of it stored, unless an attempt before may have stored it
+    const reason = st === 2 ? "conflict" : "rejected";
     return t.unknown
-      ? new OutcomeUnknownError(`leader0: append outcome unknown after ${t.attempt} attempts: ${t.last?.message}, then refused (status ${st})`)
-      : new RefusedError(`leader0: append refused (status ${st})`, st === 2 ? "conflict" : "rejected");
+      ? new OutcomeUnknownError(`leader0: append outcome unknown after ${t.attempt} attempts: ${t.last?.message}, then refused (status ${st})`, { refused: reason })
+      : new RefusedError(`leader0: append refused (status ${st})`, reason);
   }
   // Unknown: fewer copies than asked; retry
   t.unknown = true;
@@ -471,6 +473,29 @@ export class Client {
     const k = its.indexOf(start);
     if (k > 0) [its[0], its[k]] = [its[k], its[0]];
     return { its, total, dedup, answered: true };
+  }
+
+  /**
+   * The newest epoch of `writer` the nodes of `stream` that answer Control::Ends name: the epoch
+   * below which they take no batch of it (`Client::newest`). 0 if none answers (R18).
+   */
+  async newest(stream: string, writer: string): Promise<bigint> {
+    const its = await this.readers(stream, this.preferred(stream)).then(
+      (r) => r.its,
+      () => [], // (the client closed)
+    );
+    const q = ctlStream("ends", stream);
+    const each = await Promise.all(
+      its.map(async (i) => {
+        try {
+          const f = await this.call(i, K.Control, q);
+          return f.kind === K.ControlResp ? endsNewest(parseJson(f.body), writer) : 0n;
+        } catch {
+          return 0n; // (a node that does not answer, or answers no Ends, names nothing)
+        }
+      }),
+    );
+    return each.reduce((a, b) => (b > a ? b : a), 0n);
   }
 
   // ---- positions ----

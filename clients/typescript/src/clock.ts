@@ -9,3 +9,16 @@ export function epochNow(): bigint {
   last = now > last ? now : last + 1n;
   return last;
 }
+
+const MAX = 0xffffffffffffffffn;
+const up = (x: bigint): bigint => (x < MAX ? x + 1n : MAX);
+
+/**
+ * A producer's epoch after a refusal (the Rust SDK's next_epoch): above its own (`old`), and
+ * above `newest`, the newest epoch of its writer a node fences below (0: none known), whatever
+ * the clock (`now`) reads; u64's top at most (the CursorBound model, NewestPlusOne; R18).
+ */
+export function nextEpoch(now: bigint, old: bigint, newest: bigint): bigint {
+  const e = now > up(old) ? now : up(old);
+  return e > up(newest) ? e : up(newest);
+}

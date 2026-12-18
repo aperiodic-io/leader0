@@ -65,6 +65,17 @@
           :none)
       policy)))
 
+(def workload-client-skew
+  "The client skew a workload runs with when the run does not say: the cursor workload's
+  producers' clocks disagree (a producer behind another of its writer is refused, then goes
+  past the newest epoch the nodes name: rule R18)."
+  {:cursor 60})
+
+(defn client-skew
+  "How far each sidecar's clock is off: the run's --client-skew-s, else its workload's."
+  [opts]
+  (or (:client-skew-s opts) (get workload-client-skew (:workload opts) 0)))
+
 (defn leader0-test [opts]
   (let [workload ((w/workloads (:workload opts)) opts)
         db       (ddb/db)
@@ -74,6 +85,7 @@
                         :flush-delay-ms (if cache? (:flush-delay-ms opts) 0)
                         :lose (lose-policy opts)
                         :faketime? (contains? faults :clock)
+                        :client-skew-s (client-skew opts)
                         :binary (str "leader0-node-" (name (:build opts))))
         nem      (dn/package (assoc opts :db db :interval (:nemesis-interval opts)))]
     (merge tests/noop-test
@@ -134,7 +146,7 @@
    [nil "--schedule MODE" "all (every fault at once) or shifting (a changing subset)"
     :default :all :parse-fn keyword :validate [#{:all :shifting} "all or shifting"]]
    [nil "--clock-skew-s S" "a node's wall clock moves up to this far either way" :default 300 :parse-fn parse-long]
-   [nil "--client-skew-s S" "each sidecar's clock (its epochs) off by up to this far" :default 0 :parse-fn parse-long]
+   [nil "--client-skew-s S" "each sidecar's clock (its epochs) off by up to this far (default: the workload's, client-skew)" :parse-fn parse-long]
    [nil "--op-timeout-ms MS" "an operation's deadline in the sidecar" :default 10000 :parse-fn parse-long]
    [nil "--rpc-timeout-ms MS" "the nodes' and the client's RPC timeout" :default 500 :parse-fn parse-long]
    [nil "--target-copies N" "target_copies" :default 3 :parse-fn parse-long]

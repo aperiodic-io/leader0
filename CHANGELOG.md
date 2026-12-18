@@ -15,6 +15,11 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 - `leader0-node demo` waits for the copies the SDKs' producers do, two or fewer on a smaller cluster,
   unless `--copies` says otherwise: on one node it no longer has its appends refused.
 
+- Every SDK's producer refused by a node's fence (ack `Rejected`) goes on past the newest epoch
+  of its writer that the stream's nodes name (`Control::Ends`), not at its clock alone: a
+  producer of the same writer name whose clock ran ahead no longer shuts the others out until
+  their clocks catch up. The Python SDK's epochs are taken under a lock.
+
 - The export's Delta reader now accepts what Delta Kernel and delta-rs write: checkpoint rows in any
   order and a commit with `commitInfo` and no trailing newline. It refuses, by name, what it
   cannot apply: UUID and multi-part checkpoints it would need, `delta.appendOnly`, table

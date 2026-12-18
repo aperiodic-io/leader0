@@ -129,8 +129,15 @@ export class RefusedError extends Leader0Error {
  * sent again: it may be stored, or not.
  */
 export class OutcomeUnknownError extends Leader0Error {
-  constructor(message: string, options?: { cause?: unknown }) {
+  /**
+   * An append's: the reason a node refused it after an attempt whose outcome was unknown
+   * (`conflict`, `rejected`), if one did. A producer refused by a node's fence goes past its
+   * writer's newest epoch all the same (R18).
+   */
+  readonly refused: RefusedReason | undefined;
+  constructor(message: string, options?: { cause?: unknown; refused?: RefusedReason }) {
     super("L0_OUTCOME_UNKNOWN", message, options);
+    this.refused = options?.refused;
   }
 }
 

@@ -543,3 +543,27 @@ export function mergeLatest(answers: readonly JsonValue[]): Entry[] {
   }
   return [...all.values()].map((x) => x.e).sort((a, b) => compare(a.key, b.key));
 }
+
+/**
+ * A node's answer to Control::Ends (proto's ControlResp::Ends): the newest epoch of `writer` it
+ * takes no batch below (0: none), refused unless the answer is whole: per writer log
+ * [writer, epoch, trimmed, end], per writer [writer, epoch] (R18).
+ */
+export function endsNewest(doc: JsonValue, writer: string): bigint {
+  const ends = isObject(doc) && doc.op === "ends" ? doc.ends : undefined;
+  const newest = isObject(doc) ? doc.newest : undefined;
+  if (!Array.isArray(ends) || !Array.isArray(newest)) throw new ProtocolError("leader0: an answer to ends that is not one");
+  for (const e of ends) {
+    if (!Array.isArray(e) || e.length !== 4 || typeof e[0] !== "string" || e.slice(1).some((x) => asU64(x) === undefined)) {
+      throw new ProtocolError("leader0: a bad writer log's end");
+    }
+  }
+  let top = 0n;
+  for (const n of newest) {
+    const [w, x] = Array.isArray(n) && n.length === 2 ? n : [];
+    const e = asU64(x);
+    if (typeof w !== "string" || e === undefined) throw new ProtocolError("leader0: a bad writer's newest epoch");
+    if (w === writer && e > top) top = e;
+  }
+  return top;
+}

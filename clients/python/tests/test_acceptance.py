@@ -733,6 +733,32 @@ def test_c19_a_follow_of_a_set_across_a_parts_nodes_kill(cluster: Cluster) -> No
     run(go)
 
 
+def test_c21_a_producer_behind_a_clock_ahead(cluster: Cluster) -> None:
+    """R9, R18: a producer of a writer at an epoch an hour ahead of the clock (as one whose clock
+    ran ahead takes) syncs a batch; a producer of the same writer at the clock's epoch is Refused
+    (rejected) once, goes past the epoch ahead, and its next batch is acknowledged and read after
+    the first producer's event."""
+
+    async def go() -> None:
+        async with cluster.client() as cl:
+            ahead = codec.epoch_now() + 3600 * 10**9
+            a = cl.producer("py.c21", "w", epoch=ahead)
+            a.send(1, b"", b"ahead")
+            await flush_sync(a)
+            p = cl.producer("py.c21", "w")
+            assert p.epoch < ahead
+            p.send(2, b"", b"refused")
+            with pytest.raises(errors.Refused) as r:
+                await flush_sync(p)
+            assert r.value.reason == "rejected"
+            assert p.epoch > ahead and p.next_seq == 0
+            p.send(3, b"", b"taken")
+            await flush_sync(p)
+            assert await drain(cl, "py.c21") == [b"ahead", b"taken"]
+
+    run(go)
+
+
 def test_the_blocking_client(cluster: Cluster) -> None:
     with sync.Client(cluster.urls, cluster.token) as cl:
         p = cl.producer("py.sync", "w")

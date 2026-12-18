@@ -237,3 +237,17 @@ def test_zstd_frames_read_alone_and_refuse_bytes_after(raw: bytes, junk: bytes) 
         codec._unzstd_exact(block + junk, len(raw))
     with pytest.raises(errors.ProtocolError):
         codec._unzstd_exact(block, len(raw) + 1)
+
+
+@given(u64, u64, u64)
+def test_r18_an_epoch_after_a_refusal_is_past_its_own_and_the_newest(now: int, old: int, newest: int) -> None:
+    """Why: a producer's epoch after a refusal is above its own and above the newest a node named,
+    or the node refuses it again; and at least the clock, so a later producer of the writer still
+    fences it (the CursorBound model in crates/models/src/cursor.rs: NewestPlusOne, Fence)."""
+    e = codec.next_epoch(now, old, newest)
+    assert 0 <= e <= codec.U64
+    assert e >= now
+    assert e > old or old == codec.U64
+    assert e > newest or newest == codec.U64
+    # (and no further than it must go)
+    assert e in (now, min(old + 1, codec.U64), min(newest + 1, codec.U64))

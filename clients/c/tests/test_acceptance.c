@@ -449,6 +449,35 @@ static void replicas_dedup(cluster *c) {
     l0_close(cl);
 }
 
+/* A producer behind a clock ahead (conformance C21, rules R9 and R18): a writer's batch at an
+ * epoch an hour ahead of the clock (as a producer whose clock ran ahead takes) fences every epoch
+ * of the writer below it. A producer at the clock's epoch is refused (Rejected) and goes on in an
+ * epoch past the newest the nodes name (Ends): its next batch is acknowledged at once, not an hour
+ * later, and read after the first one's event (the CursorBound model, NewestPlusOne). */
+static void clock_ahead(cluster *c) {
+    l0_client *cl = connect_to(c, NULL);
+    uint64_t ahead = epoch_now() + 3600ull * 1000000000ull;
+    l0_producer *a, *b;
+    REQUIRE(l0_producer_at(cl, "c.ahead", "w", ahead, 0, &a) == L0_OK);
+    REQUIRE(l0_producer_send(a, 1, NULL, 0, "a", 1) == L0_OK);
+    CHECK(flush_sync(a) == L0_OK);
+    REQUIRE(l0_producer_new(cl, "c.ahead", "w", &b) == L0_OK);
+    CHECK(l0_producer_epoch(b) < ahead);
+    REQUIRE(l0_producer_send(b, 2, NULL, 0, "b", 1) == L0_OK);
+    CHECK(flush_sync(b) == L0_REFUSED);
+    CHECK(l0_producer_epoch(b) > ahead);
+    REQUIRE(l0_producer_send(b, 3, NULL, 0, "c", 1) == L0_OK);
+    CHECK(flush_sync(b) == L0_OK);
+    buf got = {0};
+    drain(cl, "c.ahead", &got);
+    CHECK(got.len == 3 && !memcmp(got.p, "a,c", 3));
+    if (got.len != 3) fprintf(stderr, "  got %.*s\n", (int)got.len, (char *)got.p);
+    buf_free(&got);
+    l0_producer_free(a);
+    l0_producer_free(b);
+    l0_close(cl);
+}
+
 /* The stream's preferred node killed between appends: the next is acknowledged by the others,
  * and every event is read, from the nodes left. */
 static void node_killed_mid_append(cluster *c) {
@@ -717,6 +746,8 @@ int main(void) {
     fprintf(stderr, "replicas_dedup done\n");
     owned_takeover(&c);
     fprintf(stderr, "owned_takeover done\n");
+    clock_ahead(&c);
+    fprintf(stderr, "clock_ahead done\n");
     if (three) {
         node_killed_mid_append(&c);
         fprintf(stderr, "node_killed_mid_append done\n");

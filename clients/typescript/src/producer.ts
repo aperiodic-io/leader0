@@ -6,9 +6,9 @@
 import { u64 } from "./bytes.ts";
 import type { Client, Settled, Tries } from "./client.ts";
 import { appendBody, newTries, settle } from "./client.ts";
-import { epochNow } from "./clock.ts";
+import { epochNow, nextEpoch } from "./clock.ts";
 import type { Frame } from "./conn.ts";
-import { InvalidArgumentError, type Leader0Error, RefusedError, type RefusedReason, StillInFlightError } from "./errors.ts";
+import { InvalidArgumentError, type Leader0Error, OutcomeUnknownError, RefusedError, StillInFlightError } from "./errors.ts";
 import { Codec, type EventIn, K, MAX_EVENTS, encodeBatch } from "./wire.ts";
 import { hasZstd } from "./zstd.ts";
 import { MAX_KEY, dedupKey, xxh3_64 } from "./xxh3.ts";
@@ -39,22 +39,17 @@ interface Flight {
   first: Promise<{ f?: Frame; err?: unknown }> | null;
 }
 
-const REFUSED =
-  "leader0: a batch of this log was refused: a batch after it lies past the gap, and no reader reads it; open another producer";
-
 export class Producer {
   readonly stream: string;
   readonly writer: string;
-  readonly epoch: bigint;
   codec: Codec;
   readonly #c: Client;
+  #epoch: bigint;
   #next: bigint;
   #events: { timeUs: bigint; key: Uint8Array; payload: Uint8Array }[] = [];
   #bytes = 0;
   readonly #fl: Flight[] = [];
   #flBytes = 0;
-  /** the reason a batch of this epoch was refused, once one was */
-  #refused: RefusedReason | undefined;
   #asked = false;
   #home = 0;
   #copies = 0;
@@ -72,9 +67,18 @@ export class Producer {
     this.#c = c;
     this.stream = stream;
     this.writer = writer;
-    this.epoch = o.epoch === undefined ? epochNow() : u64(o.epoch, "epoch");
+    this.#epoch = o.epoch === undefined ? epochNow() : u64(o.epoch, "epoch");
     this.#next = o.nextSeq === undefined ? 0n : u64(o.nextSeq, "nextSeq");
     this.codec = o.codec ?? (hasZstd ? Codec.Zstd : Codec.None);
+  }
+
+  /**
+   * The log's epoch: a new one after a batch of it was refused or its outcome is unknown
+   * (`Producer.finish`), past the newest epoch of its writer the stream's nodes name if a node's
+   * fence refused it (R18).
+   */
+  get epoch(): bigint {
+    return this.#epoch;
   }
 
   /** The sequence the next event buffered takes. */
@@ -120,11 +124,11 @@ export class Producer {
    * deadline: it is kept, the oldest still, and the next flush or sync sends it again; no batch
    * after it is told acknowledged first. RefusedError (or OutcomeUnknownError, refused after an
    * attempt that may have stored it): that batch and every one after it in its epoch (they lie
-   * past its gap, never read): open another producer.
+   * past its gap, never read); the producer goes on in a new epoch from sequence 0, the events
+   * buffered and not flushed in it.
    */
   sync(): Promise<void> {
     return this.#serial(async () => {
-      if (this.#refused && this.#fl.length === 0) throw new RefusedError(REFUSED, this.#refused);
       while (this.#fl.length) await this.#settleOldest();
     });
   }
@@ -136,9 +140,8 @@ export class Producer {
   }
 
   async #flush(): Promise<void> {
-    if (this.#refused) throw new RefusedError(REFUSED, this.#refused);
     if (this.#events.length === 0) return;
-    const b = encodeBatch(this.stream, this.writer, this.epoch, this.#next, this.#events as EventIn[], this.codec);
+    const b = encodeBatch(this.stream, this.writer, this.#epoch, this.#next, this.#events as EventIn[], this.codec);
     await this.#homeOf();
     // (room in the window: the oldest settled first, as many as it takes)
     while (this.#fl.length && (this.#fl.length === MAX_IN_FLIGHT || this.#flBytes + b.length + 1 > MAX_IN_FLIGHT_BYTES)) {
@@ -209,17 +212,24 @@ export class Producer {
     return this.#settled(out);
   }
 
-  #settled(out: Settled): void {
+  async #settled(out: Settled): Promise<void> {
     if (out === null || out === undefined) {
       const f = this.#fl.shift()!;
       this.#flBytes -= f.body.length;
       return;
     }
     // every batch the window holds told refused: past a refused batch of its epoch, stored or
-    // not, none is read (Go's gate)
+    // not, none is read (Go's gate); the producer goes on in a new epoch from 0 (Go's finish).
+    // Refused by a node's fence (Rejected), past the newest epoch of the writer its nodes name,
+    // which a producer whose clock is ahead of this one's may hold (R18; the CursorBound model,
+    // NewestPlusOne): else past its own and the clock
     this.#fl.length = 0;
     this.#flBytes = 0;
-    this.#refused = out instanceof RefusedError ? out.reason : "rejected";
+    // (refused after an attempt of an outcome unknown too: the outcome unknown, the fence there)
+    const fenced = (out instanceof RefusedError ? out.reason : out instanceof OutcomeUnknownError ? out.refused : undefined) === "rejected";
+    const newest = fenced ? await this.#c.newest(this.stream, this.writer) : 0n;
+    this.#epoch = nextEpoch(epochNow(), this.#epoch, newest);
+    this.#next = 0n;
     throw out as Leader0Error;
   }
 }
