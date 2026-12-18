@@ -1,0 +1,788 @@
+   Compiling syn v2.0.119
+   Compiling memchr v2.8.3
+   Compiling zerofrom v0.1.8
+   Compiling serde_core v1.0.229
+   Compiling stable_deref_trait v1.2.1
+   Compiling yoke v0.8.4
+   Compiling serde v1.0.229
+   Compiling zerovec v0.11.9
+   Compiling writeable v0.6.4
+   Compiling getrandom v0.2.17
+   Compiling futures-util v0.3.34
+   Compiling tinystr v0.8.5
+   Compiling icu_locale_core v2.4.0
+   Compiling potential_utf v0.1.6
+   Compiling zerotrie v0.2.5
+   Compiling icu_provider v2.4.0
+   Compiling zstd-sys v2.1.3+zstd.1.5.7
+   Compiling icu_collections v2.4.0
+   Compiling ring v0.17.14
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling rustix v1.1.6
+   Compiling digest v0.10.7
+   Compiling aho-corasick v1.1.5
+   Compiling unicode-segmentation v1.13.3
+   Compiling convert_case v0.10.0
+   Compiling regex-automata v0.4.18
+   Compiling rustls-webpki v0.103.17
+   Compiling serde_json v1.0.157
+   Compiling unicode-xid v0.2.6
+   Compiling either v1.19.0
+   Compiling rustls v0.23.46
+   Compiling tracing-attributes v0.1.31
+   Compiling zerocopy-derive v0.8.63
+   Compiling tracing v0.1.44
+   Compiling derive_more-impl v2.1.1
+   Compiling icu_normalizer v2.4.0
+   Compiling icu_properties v2.4.0
+   Compiling h2 v0.4.20
+   Compiling zstd-safe v8.3.0
+   Compiling rand v0.10.4
+   Compiling idna_adapter v1.2.2
+   Compiling tokio-rustls v0.26.6
+   Compiling futures-executor v0.3.34
+   Compiling crossbeam-utils v0.8.23
+   Compiling icu_locale_fallback_data v2.4.0
+   Compiling httpdate v1.0.3
+   Compiling futures v0.3.34
+   Compiling hyper v1.12.0
+   Compiling zerocopy v0.8.63
+   Compiling idna v1.1.0
+   Compiling ppv-lite86 v0.2.21
+   Compiling crossbeam-epoch v0.9.21
+   Compiling icu_segmenter_data v2.4.0
+   Compiling bytecount v0.6.9
+   Compiling twox-hash v2.1.5
+   Compiling tower v0.5.3
+   Compiling chrono v0.4.45
+   Compiling hyper-util v0.1.21
+   Compiling zstd v0.14.4
+   Compiling url v2.5.9
+   Compiling sealed v0.6.0
+   Compiling terminal_size v0.4.4
+   Compiling crossbeam-deque v0.8.8
+   Compiling crc32fast v1.5.6
+   Compiling clap_builder v4.6.7
+   Compiling synthez-core v0.4.0
+   Compiling derive_more v2.1.1
+   Compiling sha2 v0.10.9
+   Compiling icu_locale_fallback v2.4.0
+   Compiling hyper-rustls v0.27.10
+   Compiling tower-http v0.6.11
+   Compiling rustls-platform-verifier v0.7.1
+   Compiling lz4_flex v0.13.2
+   Compiling itertools v0.15.0
+   Compiling nom v8.0.0
+   Compiling rand_core v0.6.4
+   Compiling bstr v1.13.1
+   Compiling lz4-sys v1.11.1+lz4-1.10.0
+   Compiling peg-runtime v0.6.3
+   Compiling base64 v0.22.1
+   Compiling zstd-safe v7.4.1
+   Compiling snap v1.1.2
+   Compiling simd-adler32 v0.3.10
+   Compiling tinyvec v1.13.3
+   Compiling adler2 v2.0.1
+   Compiling unicode-width v0.2.3
+   Compiling serde_urlencoded v0.7.1
+   Compiling unicode-normalization v0.1.26
+   Compiling miniz_oxide v0.9.1
+   Compiling leader0-wire v0.9.0 (/tmp/leader0-mutants.1QTUxw/tree/crates/wire)
+   Compiling crc-fast v1.10.0
+   Compiling peg-macros v0.6.3
+   Compiling nom_locate v5.0.0
+   Compiling globset v0.4.21
+   Compiling rand_chacha v0.3.1
+   Compiling reqwest v0.13.5
+   Compiling clap v4.6.8
+   Compiling synthez-codegen v0.4.0
+   Compiling icu_segmenter v2.4.0
+   Compiling regex v1.13.1
+   Compiling rand_chacha v0.9.0
+   Compiling ahash v0.8.16
+   Compiling gherkin v0.16.0
+   Compiling half v2.7.1
+   Compiling typed-builder-macro v0.23.2
+   Compiling matchers v0.2.0
+   Compiling anyerror v0.1.13
+   Compiling quick-xml v0.41.0
+   Compiling openraft-macros v0.10.1
+   Compiling libmimalloc-sys v0.1.49
+   Compiling smawk v0.3.3
+   Compiling ref-cast v1.0.27
+   Compiling unicode-bidi v0.3.18
+   Compiling rustversion v1.0.23
+   Compiling thiserror v1.0.69
+   Compiling unicode-properties v0.1.5
+   Compiling parquet v60.2.0
+   Compiling typed-builder v0.23.2
+   Compiling stringprep v0.1.5
+   Compiling textwrap v0.16.4
+   Compiling openraft-rt v0.10.1
+   Compiling tracing-subscriber v0.3.23
+   Compiling tempfile v3.27.0
+   Compiling object_store v0.14.2
+   Compiling validit v0.2.6
+   Compiling flate2 v1.1.11
+   Compiling rand v0.9.5
+   Compiling ignore v0.4.34
+   Compiling cucumber-expressions v0.5.0
+   Compiling synthez v0.4.0
+   Compiling rand v0.8.8
+   Compiling peg v0.6.3
+   Compiling leader0-storage v0.9.0 (/tmp/leader0-mutants.1QTUxw/tree/crates/storage)
+   Compiling pin-project-internal v1.1.13
+   Compiling thiserror-impl v1.0.69
+   Compiling itertools v0.14.0
+   Compiling pbkdf2 v0.12.2
+   Compiling hmac v0.12.1
+   Compiling ref-cast-impl v1.0.27
+   Compiling cty v0.2.2
+   Compiling inflections v1.1.1
+   Compiling cucumber-codegen v0.23.0
+   Compiling rsasl v2.3.1
+   Compiling pin-project v1.1.13
+   Compiling leader0-node v0.9.0 (/tmp/leader0-mutants.1QTUxw/tree/crates/node)
+   Compiling zstd v0.13.5
+   Compiling globwalk v0.9.1
+   Compiling quorum-set v0.6.2
+   Compiling lz4 v1.28.1
+   Compiling openraft-rt-tokio v0.10.1
+   Compiling leader0-client v0.9.0 (/tmp/leader0-mutants.1QTUxw/tree/clients/rust)
+   Compiling console v0.16.6
+   Compiling pem v3.0.6
+   Compiling smart-default v0.7.1
+   Compiling gungraun-macros v0.9.1
+   Compiling proc-macro-error-attr3 v3.1.1
+   Compiling linked-hash-map v0.5.6
+   Compiling bincode-next v3.1.2
+   Compiling inventory v0.3.25
+   Compiling base2histogram v0.2.3
+   Compiling display-more v0.2.7
+   Compiling integer-encoding v4.1.0
+   Compiling peel-off v0.1.1
+   Compiling backoff-series v0.1.1
+   Compiling maplit v1.0.2
+   Compiling openraft v0.10.1
+   Compiling rskafka v0.6.0
+   Compiling cucumber v0.23.0
+   Compiling leader0-kafka v0.9.0 (/tmp/leader0-mutants.1QTUxw/tree/crates/kafka)
+   Compiling proc-macro-error3 v3.1.1
+   Compiling rcgen v0.13.2
+   Compiling rapidhash v4.5.1
+   Compiling mimalloc v0.1.52
+   Compiling either-or-both v0.3.1
+   Compiling gungraun v0.19.4
+   Compiling pastey v0.2.3
+   Compiling unty-next v0.1.2
+   Compiling rusty-fork v0.3.1
+   Compiling gungraun-runner v0.19.4
+   Compiling leader0-cluster v0.9.0 (/tmp/leader0-mutants.1QTUxw/tree/crates/cluster)
+   Compiling proptest v1.12.0
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4m 20s
+info: using target runner `/tmp/leader0-mutants.1QTUxw/runner` defined by environment variable `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER`
+────────────
+ Nextest run ID 05b5245b-7c92-4abe-be65-4311724aa312 with nextest profile: mutants
+    Starting 538 tests across 19 binaries (4 tests skipped)
+        PASS [   0.020s] (  1/538) leader0-cluster archive::model::a_call_is_made_only_if_its_whole_deadline_ends_before_the_look_stops_holding
+        PASS [   0.023s] (  2/538) leader0-cluster archive::model::a_chunk_a_later_pack_of_the_node_s_holds_is_compacted_away
+        PASS [   0.035s] (  3/538) leader0-cluster archive::model::a_pack_removed_takes_its_chunks_and_marks_out_of_the_view
+        PASS [   1.322s] (  4/538) leader0-cluster archive::model::a_pack_whose_turn_comes_after_the_look_is_not_put
+        PASS [   1.348s] (  5/538) leader0-cluster archive::model::a_node_whose_heartbeat_is_not_removed_still_drains
+        PASS [   0.022s] (  6/538) leader0-cluster archive::model::a_test_s_store_that_answers_late_has_answered
+        PASS [   0.072s] (  7/538) leader0-cluster archive::model::an_object_is_read_up_to_the_largest_a_chunk_can_be_and_no_larger
+        PASS [   0.020s] (  8/538) leader0-cluster archive::props::a_store_that_does_not_answer_is_never_passed_over
+        PASS [   0.016s] (  9/538) leader0-cluster archive::props_ids::an_id_let_go_is_held_no_more
+        PASS [   0.036s] ( 10/538) leader0-cluster archive::props_ids::the_index_skips_only_a_copy_within_the_window_of_one_it_kept
+        PASS [   1.530s] ( 11/538) leader0-cluster archive::model::a_node_that_drains_hands_its_streams_on_at_the_next_look
+        PASS [   0.021s] ( 12/538) leader0-cluster cli::model_allocator::the_node_sets_its_allocator_s_purge_delay
+        PASS [   0.019s] ( 13/538) leader0-cluster cli::props::a_build_without_the_simulation_runs_a_node
+        PASS [   0.018s] ( 14/538) leader0-cluster cli::props::a_node_that_has_not_settled_or_did_not_answer_stands_in_the_way_of_a_list
+        PASS [   0.311s] ( 15/538) leader0-cluster archive::model::the_first_fresh_node_finds_a_tomb_for_a_gone_node_s_pack_within_a_pass
+        PASS [   1.626s] ( 16/538) leader0-cluster archive::model::a_stream_s_exporter_is_its_archiver_by_the_last_look
+        PASS [   0.019s] ( 17/538) leader0-cluster cli::props::owner_shows_each_node_s_copy_and_says_which_are_deleted
+        PASS [   0.018s] ( 18/538) leader0-cluster cli::props::the_binary_says_its_release
+        PASS [   0.017s] ( 19/538) leader0-cluster cli::tests::a_list_of_nodes_alone_keeps_the_copies_of_the_newest_list_and_asks_if_configs_differ
+        PASS [   0.018s] ( 20/538) leader0-cluster cli::tests::a_node_goes_by_the_list_given_only_if_version_nodes_and_rules_are_the_same
+        PASS [   0.017s] ( 21/538) leader0-cluster cli::tests::serve_runs_on_one_thread_unless_asked_for_workers
+        PASS [   0.059s] ( 22/538) leader0-cluster consensus::model::a_command_forwarded_waits_past_the_peer_timeout
+        PASS [   0.075s] ( 23/538) leader0-cluster consensus::model::a_caught_up_follower_wiped_rejoins
+        PASS [   0.027s] ( 24/538) leader0-cluster consensus::model::a_commit_still_under_way_is_said_when_another_ends
+        PASS [   0.151s] ( 25/538) leader0-cluster consensus::model::a_core_node_stops_at_a_tenant_s_command_and_its_peers_go_on
+        PASS [   0.045s] ( 26/538) leader0-cluster consensus::model::a_directory_that_holds_only_a_vote_is_not_taken_for_a_lost_one
+        PASS [   0.278s] ( 27/538) leader0-cluster consensus::model::a_commit_stalled_on_its_disk_holds_no_worker
+        PASS [   0.057s] ( 28/538) leader0-cluster consensus::model::a_hand_off_is_refused_by_a_rejoining_node_and_taken_only_from_its_leader
+        PASS [   0.570s] ( 29/538) leader0-cluster cli::props::demo_times_run_backwards_for_any_count
+        PASS [   0.057s] ( 30/538) leader0-cluster consensus::model::a_late_node_of_a_first_start_is_promoted_at_once_once_cleared
+        PASS [   0.648s] ( 31/538) leader0-cluster consensus::model::a_full_state_reaches_a_node_far_behind_in_one_message
+        PASS [   1.185s] ( 32/538) leader0-cluster cli::model_allocator::the_node_s_allocator_gives_freed_pages_back_within_a_few_times_its_purge_delay
+        PASS [   0.019s] ( 33/538) leader0-cluster consensus::model::a_message_of_the_library_ends_at_the_wire_s_deadline_within_the_library_s
+        PASS [   0.063s] ( 34/538) leader0-cluster consensus::model::a_leader_that_cannot_clear_a_node_hands_its_leadership_to_the_voter_it_names
+        PASS [   0.059s] ( 35/538) leader0-cluster consensus::model::a_node_answers_a_probe_with_what_its_directory_holds_from_the_moment_it_is_open
+        PASS [   0.135s] ( 36/538) leader0-cluster consensus::model::a_node_cut_off_stops_taking_keys_and_a_deposed_leader_cannot_confirm
+        PASS [   0.216s] ( 37/538) leader0-cluster consensus::model::a_node_far_behind_gets_a_snapshot_and_a_restart_recovers_it
+        PASS [   0.042s] ( 38/538) leader0-cluster consensus::model::a_plane_stops_once_a_class_this_build_has_not_is_committed
+        PASS [   0.052s] ( 39/538) leader0-cluster consensus::model::a_proposal_no_majority_takes_is_unknown_after_patience_and_no_more
+        PASS [   0.053s] ( 40/538) leader0-cluster consensus::model::a_rejoin_or_a_clear_is_taken_only_from_the_node_it_names
+        PASS [   0.062s] ( 41/538) leader0-cluster consensus::model::a_rejoin_read_under_an_earlier_leader_changes_no_membership
+        PASS [   0.049s] ( 42/538) leader0-cluster consensus::model::a_second_control_plane_on_a_directory_waits_for_the_first_to_stop_or_is_refused
+        PASS [   0.288s] ( 43/538) leader0-cluster consensus::model::a_snapshot_stalled_on_its_disk_holds_no_worker_and_no_reader
+        PASS [   1.051s] ( 44/538) leader0-cluster consensus::model::a_panic_in_the_core_aborts_the_process
+        PASS [   0.415s] ( 45/538) leader0-cluster consensus::model::a_wiped_node_helps_elect_no_leader_that_lacks_what_it_answered_for
+        PASS [   0.062s] ( 46/538) leader0-cluster consensus::model::a_wiped_node_of_two_rejoins
+        PASS [   0.269s] ( 47/538) leader0-cluster consensus::model::a_wiped_node_takes_no_first_start_from_nodes_that_stood_for_election
+        PASS [   0.127s] ( 48/538) leader0-cluster consensus::model::an_entry_discarded_and_committed_elsewhere_is_no_refusal
+        PASS [   0.117s] ( 49/538) leader0-cluster consensus::model::an_entry_discarded_and_never_committed_is_asked_again_and_done
+        PASS [   0.329s] ( 50/538) leader0-cluster consensus::model::bytes_that_are_no_message_are_an_error
+        PASS [   3.541s] ( 51/538) leader0-cluster consensus::model::a_late_node_whose_rejoin_failed_is_promoted_while_commands_keep_coming
+        PASS [   0.114s] ( 52/538) leader0-cluster consensus::model::the_library_s_storage_suite_passes_on_this_log_and_state_machine
+        PASS [   5.080s] ( 53/538) leader0-cluster consensus::model::a_leader_is_elected_while_every_commit_is_slower_than_the_election_timeout
+        PASS [   0.074s] ( 54/538) leader0-cluster consensus::props::a_core_ended_with_its_runtime_is_no_panic
+        PASS [   0.020s] ( 55/538) leader0-cluster consensus::props::a_core_that_ends_without_saying_why_panicked_and_one_that_stopped_did_not
+        PASS [   0.017s] ( 56/538) leader0-cluster consensus::props::a_gated_node_takes_only_what_its_gate_lets_through
+        PASS [   0.018s] ( 57/538) leader0-cluster consensus::props::a_gated_peer_s_answer_makes_no_floor
+        PASS [   0.018s] ( 58/538) leader0-cluster consensus::props::a_leader_hands_its_leadership_to_a_voter_that_can_take_it
+        PASS [   0.017s] ( 59/538) leader0-cluster consensus::props::a_rejoining_node_is_cleared_by_the_newest_leader_at_its_floor
+        PASS [   0.023s] ( 60/538) leader0-cluster consensus::props::a_snapshot_is_kept_whole_and_one_that_is_not_one_is_refused
+        PASS [   0.125s] ( 61/538) leader0-cluster consensus::props::a_snapshot_older_than_one_being_kept_is_never_kept_over_it
+        PASS [   0.028s] ( 62/538) leader0-cluster consensus::props::another_format_or_v1_dir_is_refused
+        PASS [   0.019s] ( 63/538) leader0-cluster consensus::props::the_library_is_given_this_node_s_timeouts_and_snapshot_rule
+        PASS [   0.030s] ( 64/538) leader0-cluster consensus::props::what_the_log_answered_for_is_there_after_a_stop
+        PASS [   6.041s] ( 65/538) leader0-cluster consensus::model::an_election_waits_out_a_stalled_disk_and_then_ends
+        PASS [   0.020s] ( 66/538) leader0-cluster control::props_core::a_core_node_refuses_a_field_it_does_not_know
+        PASS [   2.416s] ( 67/538) leader0-cluster control::props_core::a_core_node_holds_no_entitlement_and_answers_no_tenant
+        PASS [   0.040s] ( 68/538) leader0-cluster history::props::a_batch_nobody_sent_or_other_bytes_are_a_phantom
+        PASS [   0.044s] ( 69/538) leader0-cluster history::props::a_batch_read_after_its_stream_was_deleted_is_resurrected
+        PASS [   0.041s] ( 70/538) leader0-cluster history::props::a_batch_read_twice_is_a_duplicate
+        PASS [   0.039s] ( 71/538) leader0-cluster history::props::a_correct_run_is_accepted
+        PASS [   0.043s] ( 72/538) leader0-cluster history::props::a_list_naming_a_deleted_stream_or_missing_a_live_one_is_refused
+        PASS [   0.020s] ( 73/538) leader0-cluster history::props::a_read_holding_another_stream_s_batch_is_refused
+        PASS [   0.019s] ( 74/538) leader0-cluster history::props::a_refused_batch_that_is_read_was_stored
+        PASS [   0.038s] ( 75/538) leader0-cluster history::props::a_settled_read_without_an_acknowledged_batch_is_a_loss
+        PASS [   0.039s] ( 76/538) leader0-cluster history::props::a_writer_log_read_out_of_order_is_refused
+        PASS [   0.019s] ( 77/538) leader0-cluster history::props::an_acknowledged_batch_replaced_by_other_bytes_is_lost
+        PASS [   0.042s] ( 78/538) leader0-cluster history::props::an_unknown_append_held_by_one_settled_read_and_not_another_is_inconsistent
+        PASS [   0.050s] ( 79/538) leader0-cluster history::props::an_unknown_outcome_binds_nothing_and_a_refusal_binds_absence
+        PASS [   0.026s] ( 80/538) leader0-cluster history::props::every_run_has_reads_to_damage
+        PASS [   0.020s] ( 81/538) leader0-cluster history::props::operations_whose_times_touch_bind_nothing
+        PASS [   0.040s] ( 82/538) leader0-cluster history::props::settled_reads_with_different_bytes_under_one_identity_diverge
+        PASS [   0.335s] ( 83/538) leader0-cluster node::model_drain::a_node_told_to_stop_drains_and_its_run_says_so
+        PASS [   5.079s] ( 84/538) leader0-cluster consensus::model::three_nodes_agree_with_what_was_answered
+        PASS [   0.569s] ( 85/538) leader0-cluster node::peer::model_replicate_many::a_caller_dropped_with_its_frame_out_leaves_the_frame_s_other_replicates_answered
+        PASS [   0.571s] ( 86/538) leader0-cluster node::peer::model_replicate_many::a_caller_s_frame_dropped_with_no_runtime_gives_its_slot_back
+        PASS [   0.710s] ( 87/538) leader0-cluster node::peer::model_replicate_many::a_failed_frame_is_not_sent_again
+        PASS [   0.585s] ( 88/538) leader0-cluster node::peer::model_replicate_many::a_held_frame_goes_while_another_frame_is_out
+        PASS [   2.532s] ( 89/538) leader0-cluster history::props::checking_a_load_s_history_is_not_quadratic
+        PASS [   1.515s] ( 90/538) leader0-cluster node::peer::model_replicate_many::a_replicate_with_room_in_the_window_goes_from_its_caller_not_a_task_queued_behind
+        PASS [   2.513s] ( 91/538) leader0-cluster node::peer::model_replicate_many::a_node_of_this_release_says_its_protocol_to_a_peer_and_takes_its_frames
+        PASS [   0.455s] ( 92/538) leader0-cluster node::peer::model_replicate_many::each_replicate_gets_its_own_ack_of_its_frame_and_a_bad_answer_fails_them_all
+        PASS [   0.375s] ( 93/538) leader0-cluster node::peer::model_replicate_many::replicates_that_overfill_a_frame_go_in_the_next_each_frame_as_full_as_fits
+        PASS [  10.097s] ( 94/538) leader0-cluster consensus::model::five_nodes_agree_with_what_was_answered
+        PASS [   1.103s] ( 95/538) leader0-cluster node::peer::model_replicate_many::under_a_wal_hold_a_frame_of_replicates_goes_as_one_replicate_frame
+        PASS [   0.264s] ( 96/538) leader0-cluster node::peer::props::a_closed_link_is_cleared_after_its_failed_request_unless_another_replaced_it
+        PASS [   1.470s] ( 97/538) leader0-cluster node::peer::model_replicate_many::with_a_frame_out_the_replicates_that_come_go_together_not_each_from_its_caller
+        PASS [   0.023s] ( 98/538) leader0-cluster node::peer::props_take_frame::frames_taken_from_a_queue_keep_its_order_and_the_cap_and_take_as_many_as_fit
+        PASS [   0.017s] ( 99/538) leader0-cluster node::replicate::model_fanout::a_domain_is_one_bit_however_many_nodes_it_has
+        PASS [   0.017s] (100/538) leader0-cluster node::replicate::model_fanout::fanout_bitmask_updates_are_idempotent
+        PASS [   0.038s] (101/538) leader0-cluster node::replicate::model_fanout::the_fanout_agrees_with_reference_model
+        PASS [   0.440s] (102/538) leader0-cluster node::replicate::props::a_batch_a_conflict_hid_is_served_at_its_ack_while_a_copy_is_still_out
+        PASS [   0.112s] (103/538) leader0-cluster node::replicate::props::a_hidden_batch_acked_beside_a_peer_s_conflict_is_served_again
+        PASS [   0.118s] (104/538) leader0-cluster node::replicate::props::a_peer_s_conflict_is_not_acked_and_is_yielded_to_a_majority_or_logged_unresolved
+        PASS [   2.858s] (105/538) leader0-cluster node::peer::model_replicate_many::up_to_replicate_frames_in_flight_frames_go_unanswered_and_no_more
+        PASS [   0.862s] (106/538) leader0-cluster node::replicate::props::an_append_past_a_compacted_stream_s_cap_is_refused_unstored
+        PASS [   8.334s] (107/538) leader0-cluster node::peer::model_replicate_many::a_peer_whose_hello_says_an_older_protocol_is_refused_naming_it
+        PASS [   0.295s] (108/538) leader0-cluster node::tests::model_acked::a_batch_whose_reply_was_lost_is_sent_again_and_stops_counting_under_target
+        PASS [   0.019s] (109/538) leader0-cluster node::tests::model_acked::a_full_record_drops_its_lowest_run_not_the_newest_ack
+        PASS [   0.248s] (110/538) leader0-cluster node::tests::model_acked::a_full_record_says_no_more_than_was_acknowledged
+        PASS [   0.161s] (111/538) leader0-cluster node::tests::model_acked::a_local_write_that_fails_after_the_fan_out_fences_the_node
+        PASS [   4.981s] (112/538) leader0-cluster node::peer::props::a_peer_s_link_is_dialled_again_once_closed_or_silent_for_a_timeout_and_a_failed_dial_waits
+        PASS [   0.629s] (113/538) leader0-cluster node::tests::model_acked::a_node_syncs_before_it_vouches_for_what_it_holds
+        PASS [   0.445s] (114/538) leader0-cluster node::tests::model_acked::a_page_judges_a_log_by_its_own_records_and_the_next_names_what_it_lacks
+        PASS [   1.079s] (115/538) leader0-cluster node::tests::model_acked::a_node_fenced_while_it_hands_off_releases_nothing_after_the_fence
+        PASS [   0.147s] (116/538) leader0-cluster node::tests::model_acked::a_pass_begins_after_the_last_log_the_one_before_reached
+        PASS [   0.481s] (117/538) leader0-cluster node::tests::model_acked::a_pass_re_sends_about_its_byte_budget
+        PASS [   0.706s] (118/538) leader0-cluster node::tests::model_acked::a_pass_follows_a_peer_over_several_pages_to_its_end
+        PASS [   0.114s] (119/538) leader0-cluster node::tests::model_acked::a_pass_re_sends_in_its_logs_order
+        PASS [   0.156s] (120/538) leader0-cluster node::tests::model_acked::a_re_send_sends_only_what_the_peer_is_counted_for_once_the_append_is_over
+        PASS [   0.245s] (121/538) leader0-cluster node::tests::model_acked::a_pass_skips_a_refused_log_re_sends_the_rest_and_at_most_its_cap
+        PASS [   0.054s] (122/538) leader0-cluster node::tests::model_acked::a_re_send_skips_what_this_node_no_longer_holds_and_stops_at_a_peer_it_cannot_reach
+        PASS [   0.210s] (123/538) leader0-cluster node::tests::model_acked::a_stream_that_leaves_ram_drops_its_records_and_is_named_again_once_written
+        PASS [   0.021s] (124/538) leader0-cluster node::tests::model_acked::acks_out_of_order_close_their_hole
+        PASS [   5.473s] (125/538) leader0-cluster node::replicate::props::copies_after_the_ack_hold_their_bytes_within_inflight_bytes
+        PASS [   0.077s] (126/538) leader0-cluster node::tests::model_acked::an_event_is_dropped_only_against_a_batch_acknowledged_here
+        PASS [   0.027s] (127/538) leader0-cluster node::tests::model_acked::an_inventory_leaves_out_only_what_the_asker_acknowledged_whole
+        PASS [   0.027s] (128/538) leader0-cluster node::tests::model_acked::an_inventory_leaves_out_what_the_asker_sent_itself_in_its_incarnation
+        PASS [   0.023s] (129/538) leader0-cluster node::tests::model_acked::in_order_acks_cover_all_of_them
+        PASS [   0.064s] (130/538) leader0-cluster node::tests::model_acked::an_origin_whose_write_fails_after_its_fan_out_refuses_every_later_write
+        PASS [   0.107s] (131/538) leader0-cluster node::tests::model_acked::inventory_requires_the_whole_history_and_keeps_a_former_holder
+        PASS [   0.041s] (132/538) leader0-cluster node::tests::model_acked::it_says_the_peer_holds_only_what_it_acknowledged
+        PASS [   5.940s] (133/538) leader0-cluster node::replicate::props::an_append_waits_for_its_local_write_though_its_peers_confirm_first
+        PASS [   0.133s] (134/538) leader0-cluster node::tests::model_acked::inventory_resolves_each_key_to_its_own_list
+        PASS [   0.535s] (135/538) leader0-cluster node::tests::model_acked::a_timer_fires_while_a_hand_off_waits_on_the_list_s_lock
+        PASS [   0.047s] (136/538) leader0-cluster node::tests::model_acked::two_nodes_leave_out_of_each_other_s_inventory_what_an_append_gave_both
+        PASS [   0.046s] (137/538) leader0-cluster node::tests::model_archive::a_batch_a_node_replaced_is_archived_as_it_is_now
+        PASS [   0.051s] (138/538) leader0-cluster node::tests::model_acked::under_the_write_gate_a_fresh_replicate_is_refused_and_repair_waits_under_its_floor
+        PASS [   0.042s] (139/538) leader0-cluster node::tests::model_archive::a_chunk_put_again_after_a_torn_put_keeps_its_own_ids
+        PASS [   0.054s] (140/538) leader0-cluster node::tests::model_archive::a_batch_is_in_the_archive_once_though_every_node_holds_it
+        PASS [   0.080s] (141/538) leader0-cluster node::tests::model_archive::a_chunk_counts_only_once_the_store_gives_it_back
+        PASS [   0.028s] (142/538) leader0-cluster node::tests::model_archive::a_core_node_has_no_tenants_for_the_archive
+        PASS [   0.070s] (143/538) leader0-cluster node::tests::model_archive::a_copy_in_the_same_writer_s_log_is_told_by_its_own_sequence
+        PASS [   0.058s] (144/538) leader0-cluster node::tests::model_archive::a_delete_and_a_trim_reach_a_packed_archive_as_marks
+        PASS [   0.041s] (145/538) leader0-cluster node::tests::model_archive::a_delete_reaches_the_packs_of_a_fresh_node_that_archived_the_log_before
+        PASS [   0.147s] (146/538) leader0-cluster node::tests::model_archive::a_delete_after_a_node_s_heartbeat_lapsed_reaches_what_the_other_archived
+        PASS [   0.057s] (147/538) leader0-cluster node::tests::model_archive::a_delete_rids_the_node_s_packs_of_the_log_at_its_next_pass
+        PASS [   0.043s] (148/538) leader0-cluster node::tests::model_archive::a_delete_s_chunks_go_at_the_next_pass_and_how_late_is_said_until_then
+        PASS [   0.041s] (149/538) leader0-cluster node::tests::model_archive::a_destination_puts_a_busy_stream_in_a_pack_of_its_own
+        PASS [   0.035s] (150/538) leader0-cluster node::tests::model_archive::a_destination_s_log_that_fails_holds_up_no_other
+        PASS [   0.420s] (151/538) leader0-cluster node::tests::model_acked::same_version_adoption_rejects_an_in_flight_cursor
+        PASS [   0.033s] (152/538) leader0-cluster node::tests::model_archive::a_fenced_node_archives_nothing
+        PASS [   0.051s] (153/538) leader0-cluster node::tests::model_archive::a_destination_whose_listing_outlives_a_look_is_still_archived
+        PASS [   0.023s] (154/538) leader0-cluster node::tests::model_archive::a_log_begins_where_it_is_told_only_if_the_node_holds_nothing_below
+        PASS [   0.078s] (155/538) leader0-cluster node::tests::model_archive::a_listing_longer_than_the_takeover_bound_stops_no_node
+        PASS [   0.028s] (156/538) leader0-cluster node::tests::model_archive::a_log_first_seen_from_its_start_has_no_unknown_start
+        PASS [   0.046s] (157/538) leader0-cluster node::tests::model_archive::a_look_at_everything_follows_the_beat_that_ends_a_handover
+        PASS [   0.062s] (158/538) leader0-cluster node::tests::model_archive::a_look_at_everything_begun_before_a_takeover_is_not_the_look_after
+        PASS [   0.039s] (159/538) leader0-cluster node::tests::model_archive::a_look_at_everything_that_fails_is_taken_again_and_its_logs_wait
+        PASS [   0.029s] (160/538) leader0-cluster node::tests::model_archive::a_moved_mark_of_no_tenant_is_not_the_archive_s
+        PASS [   0.037s] (161/538) leader0-cluster node::tests::model_archive::a_node_new_to_the_heartbeats_waits_for_the_others_to_look_again
+        PASS [   0.047s] (162/538) leader0-cluster node::tests::model_archive::a_node_that_holds_a_delete_puts_its_tomb_before_it_compacts
+        PASS [   0.065s] (163/538) leader0-cluster node::tests::model_archive::a_node_that_takes_the_archive_over_skips_a_copy_of_an_id_the_archive_holds
+        PASS [   0.036s] (164/538) leader0-cluster node::tests::model_archive::a_node_that_waited_looks_at_everything_once_it_acts
+        PASS [   0.043s] (165/538) leader0-cluster node::tests::model_archive::a_node_that_waits_keeps_what_it_is_to_look_at
+        PASS [   0.030s] (166/538) leader0-cluster node::tests::model_archive::a_node_with_no_copy_of_the_tenants_leaves_a_moved_mark_alone
+        PASS [   0.190s] (167/538) leader0-cluster node::tests::model_archive::a_node_that_serves_archives_by_itself
+        PASS [   0.050s] (168/538) leader0-cluster node::tests::model_archive::a_pack_counts_only_once_the_store_gives_it_back
+        PASS [   0.085s] (169/538) leader0-cluster node::tests::model_archive::a_pack_with_too_little_live_is_put_again_and_one_with_none_removed
+        PASS [   0.061s] (170/538) leader0-cluster node::tests::model_archive::a_packed_node_goes_by_what_the_packs_indexes_say
+        PASS [   0.044s] (171/538) leader0-cluster node::tests::model_archive::a_pass_cuts_its_packs_at_the_bound
+        PASS [   0.045s] (172/538) leader0-cluster node::tests::model_archive::a_pass_packs_every_log_s_new_chunk_in_one_object_and_a_restore_reads_it
+        PASS [   0.031s] (173/538) leader0-cluster node::tests::model_archive::a_pass_puts_only_what_its_sync_made_durable
+        PASS [   0.026s] (174/538) leader0-cluster node::tests::model_archive::a_pass_that_outlives_its_look_puts_nothing_more
+        PASS [   0.032s] (175/538) leader0-cluster node::tests::model_archive::a_pass_with_nothing_new_puts_nothing_and_a_restore_counts_what_lies_below
+        PASS [   0.050s] (176/538) leader0-cluster node::tests::model_archive::a_quiet_log_s_trim_reaches_a_packed_archive_as_a_floor
+        PASS [   0.039s] (177/538) leader0-cluster node::tests::model_archive::a_replaced_batch_in_a_pack_is_restored_as_it_is_now
+        PASS [   0.038s] (178/538) leader0-cluster node::tests::model_archive::a_replaced_batch_puts_again_the_chunks_from_the_one_that_holds_it
+        PASS [   1.233s] (179/538) leader0-cluster node::tests::model_archive::a_log_appended_to_during_a_pass_waits_for_the_next
+        PASS [   0.041s] (180/538) leader0-cluster node::tests::model_archive::a_restore_holds_one_chunk_of_a_log_at_a_time
+        PASS [   0.050s] (181/538) leader0-cluster node::tests::model_archive::a_restore_refuses_a_pack_cut_short_or_not_the_archive_s
+        PASS [   0.206s] (182/538) leader0-cluster node::tests::model_archive::a_restore_refuses_an_object_that_does_not_read_or_is_missing
+        PASS [   0.037s] (183/538) leader0-cluster node::tests::model_archive::a_restore_takes_a_batch_archived_whole_and_with_an_event_dropped_once
+        PASS [   0.051s] (184/538) leader0-cluster node::tests::model_archive::a_restored_log_begins_where_its_newest_chunk_says
+        PASS [   0.043s] (185/538) leader0-cluster node::tests::model_archive::a_store_error_on_the_swept_logs_pack_loses_none_of_them
+        PASS [   0.046s] (186/538) leader0-cluster node::tests::model_archive::a_stream_deleted_again_during_a_pass_waits_for_the_next
+        PASS [   0.057s] (187/538) leader0-cluster node::tests::model_archive::a_takeover_is_counted_when_a_heartbeat_lapsed_and_once_for_a_node_gone
+        PASS [   0.672s] (188/538) leader0-cluster node::tests::model_archive::a_takeover_reads_back_only_the_window_and_passes_over_a_chunk_that_does_not_read
+        PASS [   0.061s] (189/538) leader0-cluster node::tests::model_archive::a_torn_chunk_is_not_left_beside_the_one_that_covers_it
+        PASS [   0.537s] (190/538) leader0-cluster node::tests::model_archive::an_archive_that_catches_up_keeps_an_id_sent_again_after_the_window
+        PASS [   0.744s] (191/538) leader0-cluster node::tests::model_archive::an_archive_that_meets_a_later_event_first_keeps_an_earlier_one_of_its_id
+        PASS [   0.047s] (192/538) leader0-cluster node::tests::model_archive::an_enterprise_node_archives_by_its_object_store_and_puts_nothing_twice
+        PASS [   0.067s] (193/538) leader0-cluster node::tests::model_archive::an_object_the_archive_did_not_write_is_not_taken_for_its_own
+        PASS [   0.079s] (194/538) leader0-cluster node::tests::model_archive::another_node_takes_over_from_what_the_store_holds_and_gives_back
+        PASS [   0.052s] (195/538) leader0-cluster node::tests::model_archive::model_tiered::a_cold_read_on_a_node_that_does_not_put_follows_a_compaction_under_it
+        PASS [   0.048s] (196/538) leader0-cluster node::tests::model_archive::model_tiered::a_deleted_tier_log_gets_one_tomb_from_the_node_whose_packs_hold_it
+        PASS [   0.053s] (197/538) leader0-cluster node::tests::model_archive::model_tiered::a_node_behind_its_peers_takes_their_pack_and_puts_none_of_its_own
+        PASS [   0.065s] (198/538) leader0-cluster node::tests::model_archive::model_tiered::a_node_restarted_with_the_store_away_reads_what_it_holds
+        PASS [   4.260s] (199/538) leader0-cluster node::tests::model_archive::a_pass_cuts_its_packs_of_marks_at_the_bound
+        PASS [   0.038s] (200/538) leader0-cluster node::tests::model_archive::model_tiered::a_tier_stream_s_chunks_are_its_batches_whatever_the_dedup_window
+        PASS [   0.039s] (201/538) leader0-cluster node::tests::model_archive::the_archive_holds_a_dedup_id_once_though_the_log_holds_it_twice
+        PASS [   0.017s] (202/538) leader0-cluster node::tests::model_archive::the_archive_s_config_is_read_strictly
+        PASS [   0.037s] (203/538) leader0-cluster node::tests::model_archive::the_first_fresh_node_compacts_the_packs_of_one_that_is_gone
+        PASS [   0.035s] (204/538) leader0-cluster node::tests::model_archive::two_logs_copies_of_one_id_in_one_pass_are_put_once
+        PASS [   0.090s] (205/538) leader0-cluster node::tests::model_archive::what_retention_drops_before_the_first_chunk_is_counted_or_said_unknown
+        PASS [   0.066s] (206/538) leader0-cluster node::tests::model_archive::what_retention_drops_while_the_store_is_away_is_counted
+        PASS [   0.411s] (207/538) leader0-cluster node::tests::model_dedup_gap::a_replica_releases_a_stranded_batch_s_ids_when_its_writer_s_newer_epoch_arrives
+        PASS [   6.361s] (208/538) leader0-cluster node::tests::model_archive::a_cluster_node_s_packs_keep_to_its_upload_limit_and_say_so
+        PASS [   0.177s] (209/538) leader0-cluster node::tests::model_limiter::a_rate_of_zero_is_refused_at_the_open
+        PASS [   0.168s] (210/538) leader0-cluster node::tests::model_limiter::a_rate_s_order_is_the_lists_ids_turned_by_its_key_whatever_order_the_list_is_in
+        PASS [   1.568s] (211/538) leader0-cluster node::tests::model_limiter::a_rate_is_counted_on_the_first_node_of_its_order_whichever_node_is_asked
+        PASS [   0.127s] (212/538) leader0-cluster node::tests::model_owned_gate::a_fenced_node_repairs_a_plain_batch_but_refuses_a_new_one
+        PASS [   0.068s] (213/538) leader0-cluster node::tests::model_owned_gate::plain_write_paths_take_the_gate_once_while_a_promise_waits
+        PASS [   0.295s] (214/538) leader0-cluster node::tests::model_replace::a_grace_of_three_probes_is_taken_and_a_shorter_one_refused
+        PASS [   0.018s] (215/538) leader0-cluster node::tests::model_replace::a_new_leader_waits_the_grace_and_the_floor_counts_domains
+        PASS [   0.018s] (216/538) leader0-cluster node::tests::model_replace::a_node_is_gone_only_past_the_grace
+        PASS [   2.096s] (217/538) leader0-cluster node::tests::model_limiter::a_token_over_its_rate_waits_then_is_refused_and_its_neighbour_is_not_held
+        PASS [   0.919s] (218/538) leader0-cluster node::tests::model_replace::a_node_is_replaced_only_as_the_model_allows
+        PASS [   0.022s] (219/538) leader0-cluster node::tests::model_replace::a_peer_that_answers_is_not_gone_however_long_its_repair_turn
+        PASS [   0.021s] (220/538) leader0-cluster node::tests::model_replace::a_peer_waiting_only_for_the_gone_node_lets_it_be_replaced
+        PASS [   0.019s] (221/538) leader0-cluster node::tests::model_replace::only_the_leader_of_an_operator_s_list_decides
+        PASS [   0.025s] (222/538) leader0-cluster node::tests::model_replicate_many::a_timed_replicate_is_taken_only_from_its_peer_with_its_time
+        PASS [   0.133s] (223/538) leader0-cluster node::tests::model_replicate_many::a_repair_answer_without_times_is_refused_and_logs_nothing
+        PASS [   0.303s] (224/538) leader0-cluster node::tests::model_settle_follow::a_failed_fresh_follow_is_reported_and_waited_for
+        PASS [   0.515s] (225/538) leader0-cluster node::tests::model_replicate_many::each_batch_of_a_frame_is_answered_as_its_own_replicate_in_order
+        PASS [   0.622s] (226/538) leader0-cluster node::tests::props::a_batch_no_segment_can_hold_is_refused_and_the_node_goes_on
+        PASS [   0.024s] (227/538) leader0-cluster node::tests::props::a_replica_that_is_no_batch_is_refused_under_its_own_crc
+        PASS [   0.715s] (228/538) leader0-cluster node::tests::props::a_refused_replica_drops_no_later_event_as_its_duplicate
+        PASS [   0.136s] (229/538) leader0-cluster node::tests::props::a_retry_of_a_batch_stored_under_larger_segments_is_a_duplicate
+        PASS [   0.498s] (230/538) leader0-cluster node::tests::props::a_resent_event_taken_before_its_original_s_copy_arrives_is_kept_twice
+        PASS [   0.302s] (231/538) leader0-cluster node::tests::props::an_inventory_is_answered_in_binary_and_an_ask_for_another_format_is_refused
+        PASS [   0.416s] (232/538) leader0-cluster node::tests::props::an_inventory_page_is_short_and_the_pages_name_every_log
+        PASS [   0.657s] (233/538) leader0-cluster node::tests::props::an_inventory_of_1k_streams_names_each_once_not_a_frontier_per_record
+        PASS [   0.019s] (234/538) leader0-cluster node::tests::props::the_dedup_window_starts_after_the_last_wholly_older_segment
+        PASS [   0.616s] (235/538) leader0-cluster node::tests::props::the_cluster_s_hook_passes_a_local_request_back_to_the_local_node
+        PASS [   1.103s] (236/538) leader0-cluster node::tests::props_audit::only_a_command_about_a_tenant_is_sent_to_be_recorded
+        PASS [   0.726s] (237/538) leader0-cluster node::tests::props_control_metrics::the_control_plane_s_wait_for_its_disk_is_read_in_metrics
+        PASS [   0.039s] (238/538) leader0-cluster node::tests::props_delete::a_delete_goes_above_a_writer_only_its_peer_holds
+        PASS [   0.024s] (239/538) leader0-cluster node::tests::props_delete::a_node_that_learns_of_a_delete_from_its_record_forgets_values_and_dedup_ids_too
+        PASS [   0.287s] (240/538) leader0-cluster node::tests::props_control_stopped::a_node_whose_control_plane_stopped_says_so_and_is_not_ready
+        PASS [   0.133s] (241/538) leader0-cluster node::tests::props_delete::the_node_s_own_records_are_acknowledged_on_a_majority
+        PASS [   0.554s] (242/538) leader0-cluster node::tests::props_export::an_export_refuses_a_placement_file_not_yet_carried
+        PASS [   0.031s] (243/538) leader0-cluster node::tests::props_fence::an_older_epoch_is_refused_as_no_copy_but_a_hand_off_of_it_is_taken
+        PASS [   0.047s] (244/538) leader0-cluster node::tests::props_list::paging_through_the_nodes_pages_names_every_stream_once_in_order
+        PASS [   0.019s] (245/538) leader0-cluster node::tests::props_lists::a_config_list_agrees_only_with_none_other_and_a_strict_majority
+        PASS [   0.059s] (246/538) leader0-cluster node::tests::props_lists::a_node_told_a_list_gives_it_nothing_holds_no_stream_it_did_not
+        PASS [   0.023s] (247/538) leader0-cluster node::tests::props_lists::all_hold_agrees_with_placement
+        PASS [   0.029s] (248/538) leader0-cluster node::tests::props_lists::all_hold_checks_class_copy_boundaries
+        PASS [   0.033s] (249/538) leader0-cluster node::tests::props_metrics::a_reply_does_not_settle_a_batch_and_repair_confirms_only_what_the_peer_holds
+        PASS [   0.029s] (250/538) leader0-cluster node::tests::props_metrics::each_token_s_traffic_is_counted_under_its_prefixes_never_its_secret
+        PASS [   0.761s] (251/538) leader0-cluster node::tests::props_metrics::ingest_is_counted_per_stream_after_dedup_and_every_append_is_timed
+        PASS [   0.424s] (252/538) leader0-cluster node::tests::props_reask::an_append_fans_out_to_each_earlier_node_once_past_its_targets
+        PASS [   0.737s] (253/538) leader0-cluster node::tests::props_reask::reads_that_wait_behind_a_re_ask_go_by_its_answer
+        PASS [   1.549s] (254/538) leader0-cluster node::tests::props_relay::model_a_client_connection_s_relayed_feeds_share_one_link_to_a_node
+        PASS [   1.501s] (255/538) leader0-cluster node::tests::props_restart::a_node_run_returns_once_its_storage_faults
+        PASS [   0.207s] (256/538) leader0-cluster node::tests::props_restart::a_node_shut_down_lets_its_data_directory_and_port_go_while_it_is_still_held
+        PASS [   0.135s] (257/538) leader0-cluster node::tests::props_restart::a_retention_step_returns_its_store_s_error
+        PASS [  14.126s] (258/538) leader0-cluster node::tests::model_archive::model_tiered::a_tier_stream_on_three_nodes_reads_whole_from_any_node
+        PASS [   0.056s] (259/538) leader0-cluster node::tests::props_since::a_list_places_a_stream_on_as_many_of_its_nodes_whatever_their_order
+        PASS [   0.108s] (260/538) leader0-cluster node::tests::props_since::a_placement_keeps_the_lists_since_the_node_last_settled
+        PASS [   1.146s] (261/538) leader0-cluster node::tests::props_tokens::a_client_s_compressed_batch_that_does_not_decompress_is_refused
+        PASS [   9.094s] (262/538) leader0-cluster node::tests::props_export::an_export_is_refused_unless_the_node_holds_every_stream_whole
+        PASS [   2.433s] (263/538) leader0-cluster node::tests::props_tokens::a_commit_the_disk_never_finishes_ends_the_test_at_the_backstop
+        PASS [   0.898s] (264/538) leader0-cluster node::tests::props_tokens::a_connection_is_who_its_token_says_and_only_the_peers_token_makes_a_peer
+        PASS [   4.029s] (265/538) leader0-cluster node::tests::props_tokens::a_commit_the_disk_holds_is_not_taken_for_no_leader
+        PASS [   0.367s] (266/538) leader0-cluster node::tests::props_tokens::a_scoped_reader_s_commit_holds_no_more_than_its_stream_does
+        PASS [   0.735s] (267/538) leader0-cluster node::tests::props_tokens::a_reader_s_names_stay_inside_their_labels
+        PASS [   0.345s] (268/538) leader0-cluster node::tests::props_tokens::every_request_through_the_node_is_refused_exactly_when_its_token_does_not_reach_it
+        PASS [   0.021s] (269/538) leader0-cluster node::tests::props_waits::a_hand_off_waits_for_the_peer_that_did_not_answer
+        PASS [   0.018s] (270/538) leader0-cluster node::tests::props_waits::a_mask_and_its_ids_name_the_same_nodes
+        PASS [   0.334s] (271/538) leader0-cluster node::tests::props_tokens::the_control_plane_s_wire_sends_what_a_frame_carries_and_nothing_larger
+        PASS [   0.023s] (272/538) leader0-cluster node::tests::props_waits::a_node_waits_for_what_held_its_settle_up
+        PASS [   1.540s] (273/538) leader0-cluster node::tests::props_tokens::a_node_that_can_have_no_leader_is_said_to_have_none_in_bounded_time
+        PASS [   1.438s] (274/538) leader0-cluster::cluster a_batch_copied_forward_is_not_new_to_feeds_or_peers
+        PASS [   0.543s] (275/538) leader0-cluster::cluster a_conflict_without_a_majority_changes_nothing
+        PASS [   0.172s] (276/538) leader0-cluster::cluster a_cursor_read_over_rpc_answers_in_frames_that_fit
+        PASS [   0.032s] (277/538) leader0-cluster::cluster a_live_feed_that_joins_behind_a_gap_delivers_everything_after_it
+        PASS [   0.131s] (278/538) leader0-cluster::cluster a_live_subscriber_gets_a_logs_batches_that_land_out_of_order
+        FAIL [   0.056s] (279/538) leader0-cluster::cluster a_node_that_got_a_batch_by_repair_drops_a_later_duplicate_of_its_events
+  stdout ───
+
+    running 1 test
+    test a_node_that_got_a_batch_by_repair_drops_a_later_duplicate_of_its_events ... FAILED
+
+    failures:
+
+    failures:
+        a_node_that_got_a_batch_by_repair_drops_a_later_duplicate_of_its_events
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 149 filtered out; finished in 0.03s
+
+  stderr ───
+
+    thread 'a_node_that_got_a_batch_by_repair_drops_a_later_duplicate_of_its_events' (3266) panicked at crates/cluster/tests/cluster.rs:1078:5:
+    assertion `left == right` failed: b's copy of k is a duplicate
+      left: [[102, 114, 111, 109, 45, 97], [102, 114, 111, 109, 45, 98]]
+     right: [[102, 114, 111, 109, 45, 97]]
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        PASS [   0.174s] (280/538) leader0-cluster::cluster a_node_that_missed_a_batch_gives_up_other_bytes_under_its_identity
+        PASS [   0.142s] (281/538) leader0-cluster::cluster a_position_committed_through_one_node_is_read_on_another
+        FAIL [   0.153s] (282/538) leader0-cluster::cluster a_replicas_dedup_index_is_warm_so_a_failover_still_drops_duplicates
+  stdout ───
+
+    running 1 test
+    test a_replicas_dedup_index_is_warm_so_a_failover_still_drops_duplicates ... FAILED
+
+    failures:
+
+    failures:
+        a_replicas_dedup_index_is_warm_so_a_failover_still_drops_duplicates
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 149 filtered out; finished in 0.13s
+
+  stderr ───
+
+    thread 'a_replicas_dedup_index_is_warm_so_a_failover_still_drops_duplicates' (3546) panicked at crates/cluster/tests/cluster.rs:527:5:
+    assertion `left == right` failed: [("a", b"x"), ("a", b"y"), ("b", b"y"), ("b", b"z")]
+      left: 4
+     right: 3
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        PASS [   0.258s] (283/538) leader0-cluster::cluster a_stopped_node_s_port_is_held_until_it_starts_again
+        PASS [   0.021s] (284/538) leader0-cluster::cluster an_address_prints_as_configured
+        PASS [   0.049s] (285/538) leader0-cluster::cluster an_append_is_acknowledged_only_once_the_accepting_node_holds_it
+        PASS [   0.151s] (286/538) leader0-cluster::cluster an_append_passed_on_is_answered_by_the_first_of_its_nodes
+        PASS [   0.034s] (287/538) leader0-cluster::cluster clients_cannot_replicate_and_bad_tokens_are_refused
+        PASS [   0.148s] (288/538) leader0-cluster::cluster duplicate_domain_labels_do_not_count_as_copies
+        PASS [   0.348s] (289/538) leader0-cluster::cluster idempotent_retry_and_conflict
+        PASS [   0.481s] (290/538) leader0-cluster::cluster live_subscribers_receive_everything_in_writer_order
+        PASS [   4.901s] (291/538) leader0-cluster::capped_memory a_capped_log_under_writer_churn_holds_its_writer_logs_and_index_flat
+        PASS [   0.190s] (292/538) leader0-cluster::cluster model_accept::every_node_holds_a_batch_by_when_it_was_accepted
+        PASS [   0.041s] (293/538) leader0-cluster::cluster model_metrics::a_batch_the_node_no_longer_holds_is_not_counted_below_target
+        PASS [   0.685s] (294/538) leader0-cluster::cluster model_accept::a_log_begun_in_the_format_before_keeps_every_batch_through_retention_and_a_restart
+        PASS [   5.372s] (295/538) leader0-cluster::capped_memory a_capped_cluster_with_a_reader_holds_its_heap
+        PASS [   0.044s] (296/538) leader0-cluster::cluster model_metrics::repair_omits_all_three_copies_outside_placement
+        PASS [   0.052s] (297/538) leader0-cluster::cluster model_metrics::requests_connections_and_what_readers_fetched_are_counted
+        PASS [   0.352s] (298/538) leader0-cluster::cluster model_metrics::a_retry_that_reaches_every_peer_is_not_counted_below_target
+        PASS [   0.308s] (299/538) leader0-cluster::cluster model_metrics::copies_below_target_rise_while_a_peer_is_down_and_fall_after_repair
+        PASS [   0.339s] (300/538) leader0-cluster::cluster props_delete::a_node_alone_does_not_delete
+        PASS [   0.943s] (301/538) leader0-cluster::cluster props_delete::a_batch_its_origin_refuses_is_sent_to_no_peer
+        PASS [  28.959s] (302/538) leader0-cluster node::tests::model_archive::a_restore_gives_back_what_the_nodes_hold
+        PASS [   0.095s] (303/538) leader0-cluster::cluster props_delete::with_every_node_up_a_delete_returns_once_every_node_has_applied_it
+        PASS [   0.688s] (304/538) leader0-cluster::cluster props_delete::a_stream_deleted_while_a_node_was_down_is_deleted_there_too_and_never_comes_back
+        PASS [   0.037s] (305/538) leader0-cluster::cluster props_list::a_stream_acknowledged_with_a_node_down_is_listed_or_the_list_is_an_error
+        PASS [   0.329s] (306/538) leader0-cluster::cluster props_list::a_list_passes_over_expired_idle_streams_without_loading_them
+        PASS [   0.125s] (307/538) leader0-cluster::cluster props_list::any_node_lists_every_stream_of_a_prefix_and_a_tenant_only_its_own
+        PASS [   0.047s] (308/538) leader0-cluster::cluster props_list::every_node_says_what_a_prefix_stores_on_it_and_only_to_who_reads_it
+        PASS [   0.085s] (309/538) leader0-cluster::cluster props_list::with_nodes_down_a_list_is_whole_or_an_error_never_short
+        PASS [   1.673s] (310/538) leader0-cluster::cluster props_deadline::a_large_batch_has_the_time_its_bytes_take_to_reach_a_peer_and_a_small_one_does_not
+        PASS [   0.719s] (311/538) leader0-cluster::cluster props_list::a_list_trims_only_the_streams_in_ram_it_is_asked_about
+        PASS [   0.264s] (312/538) leader0-cluster::cluster props_majority::a_batch_acknowledged_after_a_peer_s_conflict_in_a_fan_out_to_two_stays_readable
+        PASS [   0.257s] (313/538) leader0-cluster::cluster props_majority::a_batch_acknowledged_before_a_peer_s_conflict_in_a_fan_out_to_three_stays_readable
+        PASS [   0.466s] (314/538) leader0-cluster::cluster props_majority::a_batch_a_peer_s_conflict_hid_is_served_once_acknowledged
+        PASS [   0.057s] (315/538) leader0-cluster::cluster props_majority::a_contested_batch_past_the_first_a_pass_tries_is_settled_too
+        PASS [   0.544s] (316/538) leader0-cluster::cluster props_majority::a_batch_acknowledged_before_a_peer_s_conflict_stays_readable
+        PASS [   1.710s] (317/538) leader0-cluster::cluster props_majority::a_node_gives_up_other_bytes_for_the_majority_s_and_keeps_them_through_the_cleaner
+        PASS [   0.547s] (318/538) leader0-cluster::cluster props_majority::a_node_of_two_serves_no_reader_bytes_its_peer_holds_others_under
+        PASS [   3.547s] (319/538) leader0-cluster::cluster props_list::a_stream_whose_every_batch_is_past_its_age_limit_is_not_listed
+        PASS [   0.054s] (320/538) leader0-cluster::cluster props_majority::a_peer_s_repair_takes_a_batch_hidden_from_readers
+        PASS [   0.370s] (321/538) leader0-cluster::cluster props_majority::a_replica_that_answers_conflict_gives_its_bytes_up_for_the_majority_s
+        PASS [   0.050s] (322/538) leader0-cluster::cluster props_majority::a_replica_whose_own_append_is_unacknowledged_settles_it_on_a_peer_s_conflict
+        PASS [   3.190s] (323/538) leader0-cluster::cluster props_majority::a_node_cut_off_from_every_peer_learns_of_their_bytes_by_a_resend_and_gives_its_own_up
+        PASS [   0.984s] (324/538) leader0-cluster::cluster props_majority::a_node_that_stored_bytes_a_majority_does_not_hold_serves_them_to_no_reader_and_gives_them_up
+        PASS [   3.079s] (325/538) leader0-cluster::cluster props_majority::a_node_never_gives_up_a_batch_it_knows_acknowledged_for_a_majority
+        PASS [   0.650s] (326/538) leader0-cluster::cluster props_majority::an_acknowledged_batch_stays_readable_on_its_node_while_a_peer_holds_other_bytes
+        PASS [   0.764s] (327/538) leader0-cluster::cluster props_majority::an_acknowledged_batch_is_not_contested_by_a_conflict_after_its_ack
+        PASS [   0.859s] (328/538) leader0-cluster::cluster props_majority::an_acknowledged_batch_is_never_replaced_by_a_conflict_sent_through_a_node_holding_it
+        PASS [   0.023s] (329/538) leader0-cluster::cluster props_memory::a_first_frame_larger_than_a_hello_closes_the_connection
+        PASS [   0.182s] (330/538) leader0-cluster::cluster props_majority::unresolved_conflict_without_majority_keeps_local_bytes
+        PASS [   0.251s] (331/538) leader0-cluster::cluster props_memory::a_fetch_answers_within_a_frame_and_a_frame_that_is_no_request_is_refused
+        PASS [   0.113s] (332/538) leader0-cluster::cluster props_memory::requests_in_flight_hold_no_more_than_the_budget_and_all_complete
+        PASS [   0.428s] (333/538) leader0-cluster::cluster props_memory::compressed_appends_in_flight_are_charged_their_raw_length
+        PASS [   0.651s] (334/538) leader0-cluster::cluster props_memory::a_reader_that_stops_reading_stalls_only_itself_and_loses_nothing
+        PASS [   0.156s] (335/538) leader0-cluster::cluster props_move::a_batch_is_not_counted_below_target_for_a_node_taken_out_of_the_list
+        PASS [   0.053s] (336/538) leader0-cluster::cluster props_move::a_compacted_stream_given_up_leaves_no_values_behind
+        PASS [   0.479s] (337/538) leader0-cluster::cluster props_memory::streams_leave_ram_between_passes_once_they_cost_more_than_the_budget
+        PASS [   0.048s] (338/538) leader0-cluster::cluster props_move::a_delete_counts_the_answers_of_the_stream_s_nodes_only
+        PASS [   0.097s] (339/538) leader0-cluster::cluster props_move::a_fenced_node_hands_off_nothing_and_keeps_what_it_holds
+        PASS [   0.311s] (340/538) leader0-cluster::cluster props_move::a_cluster_grown_from_three_nodes_to_five_moves_its_streams_and_loses_none
+        PASS [   0.465s] (341/538) leader0-cluster::cluster props_move::a_consumer_reading_while_its_stream_moves_to_new_nodes_misses_no_acknowledged_batch
+        PASS [   0.338s] (342/538) leader0-cluster::cluster props_move::a_hand_off_sends_what_a_node_lacks_in_a_few_fsyncs_not_one_for_each_batch
+        PASS [   0.140s] (343/538) leader0-cluster::cluster props_move::a_node_dropped_while_down_holds_no_settle_up_and_one_still_listed_does
+        PASS [   0.385s] (344/538) leader0-cluster::cluster props_move::a_list_says_how_many_nodes_a_stream_is_on_whatever_each_node_s_config_says
+        PASS [   0.148s] (345/538) leader0-cluster::cluster props_move::a_node_left_out_of_the_list_hands_off_what_it_holds_and_keeps_nothing
+        PASS [   0.024s] (346/538) leader0-cluster::cluster props_move::a_node_that_cannot_write_its_placement_file_says_so_and_tries_again
+        PASS [   0.164s] (347/538) leader0-cluster::cluster props_move::a_node_settles_only_once_every_peer_goes_by_its_list
+        PASS [   0.293s] (348/538) leader0-cluster::cluster props_move::a_node_that_did_not_reach_every_peer_does_not_record_the_list_as_handed_off
+        PASS [   0.481s] (349/538) leader0-cluster::cluster props_move::a_node_restarted_alone_says_nothing_more_till_it_hears_a_peer
+        PASS [   0.311s] (350/538) leader0-cluster::cluster props_move::a_node_that_gave_an_owned_stream_up_says_it_holds_none_of_it
+        PASS [   0.070s] (351/538) leader0-cluster::cluster props_move::a_node_that_has_not_settled_acknowledges_on_the_nodes_of_each_list_since
+        PASS [   0.263s] (352/538) leader0-cluster::cluster props_move::a_node_that_gives_its_streams_up_and_gets_them_back_is_repaired_whole
+        PASS [   0.138s] (353/538) leader0-cluster::cluster props_move::a_node_vouches_only_for_a_stream_that_is_its_own_by_its_own_list
+        PASS [   0.047s] (354/538) leader0-cluster::cluster props_move::a_node_whose_config_list_its_peers_do_not_go_by_says_nothing_more
+        PASS [   0.141s] (355/538) leader0-cluster::cluster props_move::a_peer_back_within_its_down_mark_is_asked_by_a_read_and_agrees
+        PASS [   0.336s] (356/538) leader0-cluster::cluster props_move::a_node_that_heard_its_config_list_agree_answers_with_its_peer_down
+        PASS [   0.125s] (357/538) leader0-cluster::cluster props_move::a_placement_file_of_a_release_before_streams_redb_11_is_refused_naming_it_and_kept
+        PASS [   0.054s] (358/538) leader0-cluster::cluster props_move::a_stream_is_kept_while_one_of_its_nodes_does_not_take_a_batch_of_it
+        PASS [   0.054s] (359/538) leader0-cluster::cluster props_move::a_stream_moved_wholly_to_new_nodes_is_acknowledged_on_both_lists_before_any_settle
+        PASS [   0.129s] (360/538) leader0-cluster::cluster props_move::a_running_node_hands_its_streams_off_by_itself
+        PASS [   0.149s] (361/538) leader0-cluster::cluster props_move::a_read_passed_on_says_nothing_more_for_the_node_that_passed_it
+        PASS [   0.048s] (362/538) leader0-cluster::cluster props_move::a_stream_that_is_the_node_s_again_by_a_newer_list_is_kept
+        PASS [   0.053s] (363/538) leader0-cluster::cluster props_move::a_stream_with_a_write_in_flight_is_not_given_up_until_the_write_is_over
+        PASS [   0.147s] (364/538) leader0-cluster::cluster props_move::a_takeover_from_the_nodes_a_hand_off_reached_keeps_every_entry
+        PASS [   0.530s] (365/538) leader0-cluster::cluster props_move::a_takeover_while_the_stream_moves_waits_for_the_new_nodes_and_keeps_every_entry
+        PASS [   0.803s] (366/538) leader0-cluster::cluster props_move::an_owned_stream_keeps_its_entries_through_shrinks_and_grows
+        PASS [   0.828s] (367/538) leader0-cluster::cluster props_move::an_owned_stream_keeps_its_entries_when_a_node_left_out_was_down
+        PASS [   0.030s] (368/538) leader0-cluster::cluster props_move::reads_that_come_together_before_the_list_is_heard_are_each_answered
+        PASS [   3.890s] (369/538) leader0-cluster::cluster props_majority::two_unacknowledged_contents_settle_once_a_third_node_repairs_from_them
+        PASS [   0.102s] (370/538) leader0-cluster::cluster props_move::repair_stores_a_fetched_page_in_a_few_fsyncs_not_one_for_each_batch
+        PASS [   0.298s] (371/538) leader0-cluster::cluster props_move::nodes_added_do_not_make_the_others_follow_their_peers_from_the_start_again
+        PASS [   0.396s] (372/538) leader0-cluster::cluster props_move::what_a_node_gave_up_stays_given_up_across_a_restart
+        PASS [   0.051s] (373/538) leader0-cluster::cluster props_placement::a_class_s_streams_are_on_as_many_nodes_as_its_config_names
+        PASS [   0.168s] (374/538) leader0-cluster::cluster props_placement::a_consumer_delivers_a_dedup_id_once_though_the_log_holds_it_twice
+        PASS [   1.355s] (375/538) leader0-cluster::cluster props_move::nightly_2026_11_26_minimal_input
+        PASS [   0.920s] (376/538) leader0-cluster::cluster props_move::the_list_a_node_adopted_survives_a_restart_and_only_a_newer_one_replaces_it
+        PASS [   0.169s] (377/538) leader0-cluster::cluster props_placement::a_consumer_resumed_past_a_dedup_id_skips_its_later_copy
+        PASS [   0.060s] (378/538) leader0-cluster::cluster props_placement::a_delete_and_a_commit_through_a_node_that_does_not_hold_the_stream
+        PASS [   0.193s] (379/538) leader0-cluster::cluster props_placement::a_consumer_resumed_where_its_copy_is_missing_waits_rather_than_deliver_the_other
+        PASS [   0.048s] (380/538) leader0-cluster::cluster props_placement::a_delete_passed_on_skips_a_node_that_takes_no_dial
+        PASS [   0.097s] (381/538) leader0-cluster::cluster props_placement::a_feed_carried_for_a_client_ends_with_the_client_and_with_the_stream_s_node
+        PASS [   0.155s] (382/538) leader0-cluster::cluster props_placement::a_feed_of_several_streams_carries_the_members_its_node_does_not_hold
+        PASS [   0.050s] (383/538) leader0-cluster::cluster props_placement::a_live_feed_of_a_stream_is_carried_by_a_node_that_does_not_hold_it
+        PASS [   0.049s] (384/538) leader0-cluster::cluster props_placement::a_node_off_a_stream_s_list_settles_by_a_majority_of_its_nodes
+        PASS [   0.058s] (385/538) leader0-cluster::cluster props_placement::a_node_takes_nothing_of_a_stream_it_does_not_hold
+        PASS [   0.549s] (386/538) leader0-cluster::cluster props_placement::a_delete_passed_on_goes_to_one_of_the_stream_s_nodes_at_most
+        PASS [   0.055s] (387/538) leader0-cluster::cluster props_placement::a_read_passed_on_by_a_node_without_the_stream_stops_where_its_nodes_readers_do
+        PASS [   0.144s] (388/538) leader0-cluster::cluster props_placement::a_reader_follows_a_set_of_streams_and_opens_it_again_when_it_ends
+        PASS [   0.244s] (389/538) leader0-cluster::cluster props_placement::a_stream_is_stored_on_its_nodes_only_and_served_through_every_node
+        PASS [   0.554s] (390/538) leader0-cluster::cluster props_placement::a_read_through_another_node_passes_a_frozen_holder_within_the_client_s_time
+        PASS [   0.147s] (391/538) leader0-cluster::cluster props_placement::a_tenant_s_token_is_checked_before_its_request_is_passed_on
+        PASS [   0.048s] (392/538) leader0-cluster::cluster props_placement::an_append_passed_on_goes_to_the_stream_s_next_node_when_its_first_cannot_store
+        PASS [   0.057s] (393/538) leader0-cluster::cluster props_placement::every_node_says_where_a_stream_is_to_a_token_that_reaches_it
+        PASS [   2.430s] (394/538) leader0-cluster::cluster props_move::streams_keep_their_copies_while_the_list_of_nodes_changes
+        PASS [   0.144s] (395/538) leader0-cluster::cluster props_placement::the_sdk_follows_a_set_of_streams_past_a_node_that_is_down
+        PASS [   0.452s] (396/538) leader0-cluster::cluster props_placement::the_edges_of_a_feed_of_several_streams_carried_by_other_nodes
+        PASS [   1.240s] (397/538) leader0-cluster::cluster props_placement::streams_stay_on_their_nodes_whatever_is_appended_where
+        PASS [   4.690s] (398/538) leader0-cluster::cluster props_placement::a_consumer_no_node_told_its_window_waits_rather_than_deliver_both_copies
+        PASS [   3.050s] (399/538) leader0-cluster::cluster props_placement::the_sdk_tells_a_delete_whose_answer_was_lost_took_effect_by_the_stream_s_floor
+        PASS [   0.029s] (400/538) leader0-cluster::cluster props_repair::a_fenced_node_s_repair_step_pulls_nothing
+        PASS [   0.029s] (401/538) leader0-cluster::cluster props_repair::a_repair_step_pulls_what_a_peer_holds_and_the_node_lacks
+        PASS [   0.323s] (402/538) leader0-cluster::cluster props_refused::a_rejection_after_an_attempt_of_unknown_outcome_is_not_a_refusal
+        PASS [   3.031s] (403/538) leader0-cluster::cluster props_placement::with_none_of_a_stream_s_nodes_up_another_node_says_so
+        PASS [   0.336s] (404/538) leader0-cluster::cluster props_repair::repair_keeps_what_a_node_holds_against_a_peer_s_other_bytes
+        PASS [   0.641s] (405/538) leader0-cluster::cluster props_scrub::a_scrub_takes_no_bytes_but_those_the_node_acknowledged
+        PASS [   0.072s] (406/538) leader0-cluster::cluster props_tail::a_cursor_of_more_writer_logs_than_the_limit_is_refused_by_a_feed_and_a_read
+        PASS [   0.059s] (407/538) leader0-cluster::cluster props_tail::a_feed_its_reader_dropped_ends_on_the_node_while_the_client_lives
+        PASS [   3.064s] (408/538) leader0-cluster::cluster props_placement::with_one_of_its_nodes_down_a_stream_is_written_and_read_and_the_node_catches_up
+        PASS [   0.046s] (409/538) leader0-cluster::cluster props_tail::a_tail_carried_by_another_node_is_told_when_the_stream_s_node_goes
+        PASS [   0.062s] (410/538) leader0-cluster::cluster props_tail::a_tail_is_refused_outside_a_token_s_prefix_and_carried_by_a_node_that_does_not_hold_the_stream
+        PASS [   0.062s] (411/538) leader0-cluster::cluster props_tail::a_tail_on_a_node_its_stream_leaves_ends_and_goes_on_from_its_cursor_elsewhere
+        PASS [   0.075s] (412/538) leader0-cluster::cluster props_tail::a_tail_resumes_from_its_cursor_on_another_node_and_misses_nothing
+        PASS [   0.071s] (413/538) leader0-cluster::cluster props_tls::a_certificate_replaced_on_disk_is_served_and_a_broken_one_is_not
+        PASS [   0.045s] (414/538) leader0-cluster::cluster props_tls::a_cluster_over_tls_serves_those_who_trust_it_and_no_plain_client
+        PASS [   0.142s] (415/538) leader0-cluster::cluster props_tokens::a_connection_carries_a_bounded_number_of_live_feeds
+        PASS [   0.046s] (416/538) leader0-cluster::cluster props_tokens::a_tenant_s_token_reaches_its_streams_on_every_node_and_only_peers_replicate
+        PASS [   0.083s] (417/538) leader0-cluster::cluster repair_follows_a_peers_log_and_wakes_only_the_streams_it_wrote_to
+        PASS [   0.151s] (418/538) leader0-cluster::cluster repair_pulls_what_a_node_lacks_in_as_few_requests_as_it_takes
+        PASS [   0.529s] (419/538) leader0-cluster::cluster props_tls::a_tls_config_that_cannot_hold_is_refused_at_the_open
+        PASS [   0.143s] (420/538) leader0-cluster::cluster restart_recovers_from_wal
+        PASS [   0.030s] (421/538) leader0-cluster::cluster the_client_fails_over_to_the_next_node_when_its_preferred_one_is_down
+        PASS [   0.023s] (422/538) leader0-cluster::cluster the_node_confirms_a_feed_before_it_carries_anything
+        PASS [   0.068s] (423/538) leader0-cluster::cluster three_nodes_replicate_on_one_current_thread_runtime
+        PASS [   0.039s] (424/538) leader0-cluster::compacted a_compacted_stream_serves_the_newest_value_of_every_key
+        PASS [   0.027s] (425/538) leader0-cluster::compacted a_damaged_snapshot_is_refused_loudly
+        PASS [   0.027s] (426/538) leader0-cluster::compacted a_snapshot_of_an_unknown_version_is_refused_even_with_a_valid_checksum
+        PASS [   0.025s] (427/538) leader0-cluster::compacted a_snapshot_that_cannot_be_read_stops_the_node
+        PASS [   0.081s] (428/538) leader0-cluster::compacted newest_values_survive_retention_and_restarts
+        PASS [   0.038s] (429/538) leader0-cluster::dedup a_batch_the_fenced_log_refuses_is_unknown_so_the_client_retries_it
+        PASS [   3.666s] (430/538) leader0-cluster::cluster props_scrub::ci_2026_11_29_minimal_input
+        PASS [   0.028s] (431/538) leader0-cluster::dedup a_retention_pass_keeps_the_window_s_keys
+        PASS [   0.024s] (432/538) leader0-cluster::dedup a_second_replicas_copy_is_dropped_and_its_own_events_kept
+        PASS [   0.017s] (433/538) leader0-cluster::dedup an_omitted_dedup_window_leaves_dedup_off
+        PASS [   2.141s] (434/538) leader0-cluster::dedup a_restart_rebuilds_only_the_last_window_of_the_log
+        PASS [   0.022s] (435/538) leader0-cluster::dedup events_without_a_key_are_never_dropped
+        FAIL [   0.149s] (436/538) leader0-cluster::dedup the_index_is_rebuilt_from_the_log_after_a_restart
+  stdout ───
+
+    running 1 test
+    test the_index_is_rebuilt_from_the_log_after_a_restart ... FAILED
+
+    failures:
+
+    failures:
+        the_index_is_rebuilt_from_the_log_after_a_restart
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.13s
+
+  stderr ───
+
+    thread 'the_index_is_rebuilt_from_the_log_after_a_restart' (10008) panicked at crates/cluster/tests/dedup.rs:106:5:
+    assertion `left == right` failed
+      left: ["a:t1", "a:t2", "b:t2", "b:t9"]
+     right: ["a:t1", "a:t2", "b:t9"]
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        PASS [   0.352s] (437/538) leader0-cluster::dedup dedup_is_off_unless_its_window_is_configured
+        PASS [   0.053s] (438/538) leader0-cluster::dormant a_dormant_stream_wakes_for_an_append_a_read_and_a_subscription_and_answers_as_before
+        PASS [   0.018s] (439/538) leader0-cluster::dormant a_node_keeps_streams_in_ram_for_ten_minutes_within_256_mib_by_default
+        PASS [   0.256s] (440/538) leader0-cluster::dormant a_crash_at_any_step_of_a_pass_that_puts_streams_out_of_ram_loses_nothing
+        PASS [   0.024s] (441/538) leader0-cluster::dormant the_metrics_count_loads_and_their_time_in_microseconds
+        PASS [   0.096s] (442/538) leader0-cluster::dormant appends_racing_the_pass_that_puts_their_stream_out_of_ram_are_all_kept
+        PASS [   0.028s] (443/538) leader0-cluster::go_fixtures go_client_golden_fixture_matches_the_rust_encoders
+        PASS [   3.065s] (444/538) leader0-cluster::cluster tcp_replication_degraded_and_repair
+        PASS [   0.017s] (445/538) leader0-cluster::go_fixtures the_go_producer_s_zstd_batches_read_here
+        PASS [   1.275s] (446/538) leader0-cluster::metrics a_groups_commit_age_is_in_seconds
+        PASS [   0.131s] (447/538) leader0-cluster::metrics a_request_split_across_tcp_writes_is_read_whole
+        PASS [   0.028s] (448/538) leader0-cluster::metrics metrics_report_appends_dedup_and_storage_and_health_follows_the_fence
+        PASS [   0.125s] (449/538) leader0-cluster::metrics metrics_report_each_groups_lag_behind_its_stream
+        PASS [   0.619s] (450/538) leader0-cluster::metrics metrics_say_which_build_and_node_and_what_the_process_uses
+        PASS [   0.093s] (451/538) leader0-cluster::owned a_copy_that_took_a_newer_log_without_its_prefix_never_outranks_an_acknowledged_entry
+        PASS [   0.046s] (452/538) leader0-cluster::owned a_refused_promise_hands_the_runs_the_copy_holds_to
+        PASS [   0.158s] (453/538) leader0-cluster::owned a_restarted_node_keeps_its_fence
+        PASS [   0.134s] (454/538) leader0-cluster::owned a_stopped_node_s_port_is_held_until_it_starts_again
+        PASS [   0.032s] (455/538) leader0-cluster::owned an_owner_log_takes_no_plain_append
+        PASS [   0.074s] (456/538) leader0-cluster::owned model_fenced_delete::a_delete_fenced_at_an_owner_s_epoch_deletes_nothing_once_a_newer_owner_is_promised
+        PASS [   0.362s] (457/538) leader0-cluster::owned model_owned_requests_answer_as_the_copies_do
+        PASS [   0.070s] (458/538) leader0-cluster::owned model_owner::a_claim_reads_the_checkpoint_retention_kept_and_the_handoff_left_last
+        PASS [   0.038s] (459/538) leader0-cluster::owned model_owner::a_fetch_at_a_number_the_node_does_not_hold_is_refused_to_an_owner
+        PASS [   0.043s] (460/538) leader0-cluster::owned model_owner::a_fetch_inside_a_gone_range_that_ends_at_a_hole_is_refused_to_an_owner
+        PASS [   0.222s] (461/538) leader0-cluster::owned model_owner::a_node_down_for_an_idle_owner_s_append_comes_to_read_it
+        PASS [   0.121s] (462/538) leader0-cluster::owned model_owner::a_takeover_after_a_delete_a_node_missed_finds_its_quorum
+        PASS [   0.122s] (463/538) leader0-cluster::owned model_owner::a_takeover_after_a_delete_and_two_kills_reads_its_checkpoint
+        PASS [   0.151s] (464/538) leader0-cluster::owned model_owner::a_takeover_after_retention_and_kills_numbers_on_from_what_was_acknowledged
+        PASS [   0.215s] (465/538) leader0-cluster::owned model_owner::a_takeover_brings_up_a_node_that_was_down_while_retention_ran
+        PASS [   0.148s] (466/538) leader0-cluster::owned model_owner::an_idle_owner_s_last_append_is_read_from_every_node
+        PASS [   0.143s] (467/538) leader0-cluster::owned model_owner::an_owner_goes_on_past_a_node_that_missed_a_delete_or_a_batch
+        PASS [   9.188s] (468/538) leader0-cluster::cluster props_scrub::a_scrub_finds_what_does_not_read_and_restores_what_a_peer_holds
+        PASS [  11.331s] (469/538) leader0-cluster::memory ram_per_retained_batch_stays_within_budget
+        PASS [   0.148s] (470/538) leader0-cluster::owned model_owner_copies::a_plain_write_is_refused_once_an_owner_has_promised_the_stream
+        PASS [   0.091s] (471/538) leader0-cluster::owned model_owner_copies::a_settle_after_a_peer_s_log_grew_keeps_the_old_owner_s_acknowledged_entry
+        PASS [   0.114s] (472/538) leader0-cluster::owned model_owner_copies::an_append_two_of_five_nodes_took_is_not_acknowledged_as_the_copies_grow
+        PASS [   0.152s] (473/538) leader0-cluster::owned model_owner_copies::an_owner_a_node_answers_fenced_acknowledges_nothing_more
+        PASS [   0.224s] (474/538) leader0-cluster::owned model_owner_read::a_read_leaves_out_a_superseded_owner_s_batch_past_its_run
+        PASS [   8.072s] (475/538) leader0-cluster::owned model_owner::one_catch_up_at_most_runs_under_a_stream_of_appends
+        PASS [   0.167s] (476/538) leader0-cluster::owned model_owner_rpc::a_coordinator_restarted_or_given_up_on_loses_and_doubles_nothing
+        PASS [   8.126s] (477/538) leader0-cluster::owned model_owner::owners_keep_the_models_invariants
+        PASS [   0.767s] (478/538) leader0-cluster::owned model_owner_read::an_owner_reads_from_any_sequence_number
+        PASS [   0.149s] (479/538) leader0-cluster::owned props_owner_moved::a_client_s_promise_is_refused_as_an_sdk_to_upgrade
+        PASS [   0.110s] (480/538) leader0-cluster::positions a_committed_position_survives_a_restart_and_the_furthest_commit_wins
+        PASS [   0.159s] (481/538) leader0-cluster::positions a_node_that_gets_two_commits_newest_first_serves_the_newest
+        PASS [   0.082s] (482/538) leader0-cluster::sdk a_client_commits_the_cursor_it_kept_not_how_far_its_reader_got
+        PASS [   0.047s] (483/538) leader0-cluster::sdk a_committed_position_resumes_on_another_node_losing_and_repeating_nothing
+        PASS [   0.073s] (484/538) leader0-cluster::sdk a_new_group_can_start_at_a_time_and_compacted_state_is_served
+        PASS [   0.053s] (485/538) leader0-cluster::sdk a_poll_is_empty_only_when_caught_up_even_past_a_batch_dedup_emptied
+        PASS [   0.041s] (486/538) leader0-cluster::sdk a_producer_keeps_several_batches_in_flight_and_sync_waits_for_all
+        PASS [   1.131s] (487/538) leader0-cluster::sdk a_producer_s_batches_after_one_that_failed_are_read
+        PASS [   0.047s] (488/538) leader0-cluster::sdk a_reader_is_caught_up_only_when_no_node_holds_more_even_when_its_node_is_behind
+        PASS [   0.018s] (489/538) leader0-cluster::sdk dedup_ids_travel_as_themselves
+        PASS [   0.041s] (490/538) leader0-cluster::sdk model_poll::a_node_alone_s_answer_is_enough_to_be_caught_up
+        PASS [   0.046s] (491/538) leader0-cluster::sdk model_poll::a_poll_is_caught_up_only_when_enough_of_the_stream_s_nodes_answered
+        PASS [   0.050s] (492/538) leader0-cluster::sdk producers_compress_by_default_and_readers_decompress
+        PASS [   0.079s] (493/538) leader0-cluster::sdk props_nodes::a_client_asks_where_its_stream_is_once_and_not_with_every_request
+        PASS [   0.143s] (494/538) leader0-cluster::sdk props_nodes::a_producer_and_a_reader_ask_the_stream_s_nodes_and_no_node_passes_anything_on
+        PASS [   2.656s] (495/538) leader0-cluster::owned model_owner_rpc::owners_on_nodes_keep_the_models_invariants
+        PASS [   0.476s] (496/538) leader0-cluster::sdk props_nodes::a_producer_whose_stream_s_first_node_is_down_writes_on_and_a_reader_reads_it
+        PASS [   0.060s] (497/538) leader0-cluster::sdk replicas_publish_the_same_events_and_a_reader_sees_each_once_in_writer_order
+        PASS [   0.147s] (498/538) leader0-cluster::sdk the_end_of_a_stream_is_every_acked_event_even_when_one_node_is_behind
+        PASS [  15.646s] (499/538) leader0-cluster::dormant_memory ram_per_dormant_stream_stays_within_budget
+        PASS [   0.049s] (500/538) leader0-cluster::sdk the_end_of_a_stream_on_four_nodes_merges_enough_ends_to_meet_every_acked_copy
+        PASS [   0.079s] (501/538) leader0-cluster::sdk_model model::a_chunked_reader_reports_what_it_passes_over_once_and_reads_on
+        PASS [   0.462s] (502/538) leader0-cluster::sdk props_nodes::the_end_of_a_stream_is_every_acked_event_through_nodes_that_do_not_hold_it
+        PASS [   0.454s] (503/538) leader0-cluster::sdk_model model::a_deleted_stream_reads_as_empty_and_its_name_works_for_new_producers
+        PASS [   0.229s] (504/538) leader0-cluster::sdk_model model::a_node_that_answers_a_list_with_something_else_or_takes_no_feed_is_an_error
+        PASS [   6.330s] (505/538) leader0-cluster::sdk_model model::a_feed_goes_on_past_more_writer_starts_than_a_cursor_names
+        PASS [  10.935s] (506/538) leader0-cluster::restart_memory a_restart_peaks_near_what_the_writes_did
+        PASS [  13.010s] (507/538) leader0-cluster::sdk_model model::a_cluster_delivers_every_acked_event_once_and_the_newest_values
+        PASS [   0.026s] (508/538) leader0-cluster::sdk_model model::a_reserved_port_is_the_test_s_alone
+        PASS [   0.049s] (509/538) leader0-cluster::sdk_model model::a_retry_of_an_event_in_flight_waits_for_its_first_copy
+        PASS [   1.513s] (510/538) leader0-cluster::sdk_model model::events_larger_than_a_batch_come_back_whole_once_and_in_order
+        PASS [   0.511s] (511/538) leader0-cluster::storage a_crash_anywhere_between_copy_and_delete_keeps_every_retained_batch_once
+        PASS [   0.020s] (512/538) leader0-cluster::storage a_fence_the_node_sets_survives_retention
+        PASS [   0.061s] (513/538) leader0-cluster::storage a_fence_the_node_sets_survives_the_wal_threads_deferred_flush
+        PASS [   0.374s] (514/538) leader0-cluster::storage a_low_volume_stream_keeps_its_own_retention_while_the_node_cap_turns_over
+        PASS [   0.322s] (515/538) leader0-cluster::storage a_node_retaining_many_small_batches_restarts_and_serves_them_from_disk
+        PASS [   0.139s] (516/538) leader0-cluster::storage a_record_the_cleaner_cannot_read_does_not_stop_the_node_cap
+        PASS [   0.027s] (517/538) leader0-cluster::storage a_storage_fault_fences_the_node
+        PASS [   0.074s] (518/538) leader0-cluster::storage age_retention_drops_sealed_segments_older_than_the_limit
+        PASS [   0.157s] (519/538) leader0-cluster::storage batches_are_served_from_disk_after_restart
+        PASS [   0.047s] (520/538) leader0-cluster::storage each_declared_stream_keeps_its_own_retention
+        PASS [   0.019s] (521/538) leader0-cluster::storage omitted_config_fields_take_production_defaults
+        PASS [   0.019s] (522/538) leader0-cluster::storage one_cluster_config_serves_every_statefulset_member
+        PASS [   0.084s] (523/538) leader0-cluster::storage retention_trims_the_log_and_the_metadata
+        PASS [   0.064s] (524/538) leader0-cluster::storage status_reports_recovery_and_segments
+        PASS [   0.182s] (525/538) leader0-cluster::storage streams_over_the_cap_alike_are_cut_alike
+        PASS [   0.530s] (526/538) leader0-cluster::storage under_write_caching_a_failed_deferred_fsync_fences_the_node
+        PASS [   0.024s] (527/538) leader0-cluster::storage under_write_caching_an_append_is_written_by_its_caller_not_the_wal_thread
+        PASS [   0.123s] (528/538) leader0-cluster::storage under_write_caching_past_flush_bytes_the_fsync_runs_without_waiting_out_the_delay
+        PASS [   0.151s] (529/538) leader0-cluster::storage when_streams_retain_more_than_the_cap_the_one_furthest_over_its_share_is_cut
+        PASS [   0.025s] (530/538) leader0-cluster::storage without_write_caching_batches_queued_during_an_fsync_share_the_next_one
+        PASS [   1.536s] (531/538) leader0-cluster::storage write_caching_acks_before_the_fsync_and_flushes_an_idle_node_within_the_delay
+        PASS [  11.395s] (532/538) leader0-cluster::sdk_model model::a_reader_reads_on_past_more_writer_starts_than_a_cursor_names
+        PASS [   1.468s] (533/538) leader0-cluster::warm_memory a_checkpoint_holds_one_stream_s_summary_at_a_time
+        PASS [   2.188s] (534/538) leader0-cluster::warm_memory ram_per_warm_stream_of_one_batch
+        PASS [   0.021s] (535/538) leader0-cluster::bin/leader0-node model_allocator::the_node_allocates_with_mimalloc
+        PASS [  22.109s] (536/538) leader0-cluster::sdk_model model::a_reader_and_a_feed_go_on_past_more_writers_than_a_cursor_names_once_retention_took_them
+        PASS [  18.936s] (537/538) leader0-cluster::sdk_model model::a_reader_from_the_start_folds_away_what_retention_took
+        PASS [  13.259s] (538/538) leader0-cluster::warm_memory ram_per_warm_stream_in_many_segments
+────────────
+     Summary [ 121.053s] 538 tests run: 535 passed, 3 failed, 4 skipped
+error: test run failed
