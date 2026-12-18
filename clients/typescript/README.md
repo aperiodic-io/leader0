@@ -89,7 +89,12 @@ const client = Client.connect(["tls://10.0.0.1:7000"], token, { ca: readFileSync
 
   A refusal after an attempt whose outcome was unknown is `OutcomeUnknownError`: that attempt
   may have stored the batch. A refused batch refuses every batch after it in its producer's
-  epoch (they lie past its gap, never read): open another producer. A node that has promised the
+  epoch (they lie past its gap, never read), and the producer goes on in a new epoch from
+  sequence 0 (`p.epoch`, `p.nextSeq`): `max(clock, old + 1)`. A node fences a writer below the
+  newest epoch it holds of it (a `rejected` ack): refused so, the producer asks the stream's
+  nodes (`Control::Ends`) for that newest epoch and goes past it, `max(clock, old + 1, newest + 1)`,
+  so a producer of the writer whose clock ran ahead does not shut it out for as long as the clock
+  is ahead (R18); with no node answering, the clock's. A node that has promised the
   stream to an owner refuses plain writers (a bare `rejected` ack, including after a claim that
   later failed) until the stream is deleted.
 - **Deletes** go to one node at most, the first from the stream's that takes the dial (a delete
@@ -128,12 +133,13 @@ branches of `src/`.
 - `props.test.ts` (fast-check; `FC_SEED` replays, `FC_RUNS` sets the runs): batches of every codec
   round-trip and refuse any flipped bit, cut or added byte; a read's batches against a reference
   of what a cursor takes; JSON with exact u64s; LZ4 and zstd blocks; the merge of nodes' newest
-  values against a reference; cursors; xxh3 at a length of each of its branches.
+  values against a reference; cursors; xxh3 at a length of each of its branches; a producer's
+  epoch after a refusal, and every epoch the process takes above the one before.
 - `model.test.ts`: an append's settling against the Pipeline model's `unsure`, and three state
   machines (`fc.commands`), each checked against a reference after every step, over fake nodes
   with injected faults: the mesh's retry and failover (nodes acking, refusing, silent, closing,
-  down), the producer's window (each batch a fate; a stall leaving one in flight, none sent
-  ahead of it), and the reader's cursor (the node read first behind, nodes silent or answering
+  down), the producer's window (each batch a fate; a refusal starting a new epoch, past the
+  writer's newest a fencing node names; a stall leaving one in flight, none sent ahead of it), and the reader's cursor (the node read first behind, nodes silent or answering
   garbage). Each was checked to catch a bug put in on purpose.
 - `fuzz.test.ts`: every decoder of a node's bytes over mutations of the corpus (`FUZZ_ITERS`,
   `FUZZ_SEED`): it reads, or refuses with a `ProtocolError`, never anything else.
@@ -146,7 +152,8 @@ branches of `src/`.
   replicas' duplicates dropped and a retry deduplicated, an owned stream taken over and the old
   owner fenced, a node killed mid-append, a producer's window across its node's kill, outcome
   unknown on a stalled node (a producer's batch, a delete, an owner's append), a delete whose
-  node is down, a tail and a follow across a node's kill, and a cluster over TLS.
+  node is down, a tail and a follow across a node's kill, a producer behind one whose clock ran
+  ahead, and a cluster over TLS.
 
 ## Publishing
 

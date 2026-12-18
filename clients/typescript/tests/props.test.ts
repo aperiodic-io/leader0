@@ -8,6 +8,7 @@ import { test } from "node:test";
 
 import fc from "fast-check";
 
+import { epochNow, nextEpoch } from "../src/clock.ts";
 import { crc32c } from "../src/crc32c.ts";
 import { Cursor } from "../src/cursor.ts";
 import {
@@ -27,6 +28,7 @@ import {
   encodeFrame,
   frameHeader,
   mergeLatest,
+  endsNewest,
   ownerRequest,
   splitAcks,
   takeBatches,
@@ -46,6 +48,56 @@ const name = fc
 const bytes = (max: number) => fc.uint8Array({ maxLength: max });
 const event = fc.record({ timeUs: u64, key: bytes(64), payload: fc.oneof(bytes(300), fc.constantFrom(new Uint8Array(200).fill(97))) });
 const codec = fc.constantFrom(Codec.None, Codec.Lz4, Codec.Zstd);
+
+test("props: an epoch after a refusal is past its own and the newest a node named, and at least the clock (R18)", () => {
+  // Why: a producer's epoch after a refusal is above its own and above the newest of its writer
+  // a node named, or the node refuses it again; and at least the clock, so a later producer of
+  // the writer still fences it (the Rust SDK's next_epoch; the CursorBound model, NewestPlusOne,
+  // Fence). It never passes u64's top: an epoch is a u64 on the wire.
+  const max = 0xffffffffffffffffn;
+  const edge = fc.oneof(u64, fc.constantFrom(0n, 1n, max - 1n, max));
+  fc.assert(
+    fc.property(edge, edge, edge, (now, old, newest) => {
+      const e = nextEpoch(now, old, newest);
+      assert.ok(e <= max);
+      assert.ok(e >= now);
+      assert.ok(e > old || old === max);
+      assert.ok(e > newest || newest === max);
+      // (and no further than it must go)
+      const up = (x: bigint) => (x < max ? x + 1n : max);
+      assert.ok(e === now || e === up(old) || e === up(newest), `${e}`);
+    }),
+    params,
+  );
+});
+
+test("props: every epoch the process takes is above the one before, and the wall clock's (R18)", async () => {
+  // Why: two producers never share a writer and an epoch (a batch of one under the other's
+  // identity is a Conflict), and a later one fences an earlier: taken at once, or on a clock
+  // that read the same twice, an epoch is still above the one before (Rust's epoch_nanos).
+  const all = Array.from({ length: 50_000 }, () => epochNow());
+  for (let i = 1; i < all.length; i++) assert.ok(all[i] > all[i - 1], `${all[i]} after ${all[i - 1]}`);
+  assert.ok(all[0] > 1_577_836_800_000_000_000n, `${all[0]}`); // (after 2020-01-01)
+  // (the clock's, in ns: one taken 200 ms later is about 200 ms on)
+  const a = epochNow();
+  await new Promise((ok) => setTimeout(ok, 200));
+  const gone = epochNow() - a;
+  assert.ok(gone >= 150_000_000n && gone < 5_000_000_000n, `${gone} ns`);
+});
+
+test("props: an Ends answer names its writer's newest epoch, and any other shape is refused (R18)", () => {
+  // Why: a producer refused by a node's fence goes past the newest epoch of its writer the node
+  // names; another writer's is not its own, and an answer that does not read names nothing.
+  const writer = fc.constantFrom("w", "x", "é");
+  fc.assert(
+    fc.property(fc.array(fc.tuple(writer, u64), { maxLength: 6 }), writer, (newest, w) => {
+      const doc = parseJson(stringify({ op: "ends", ends: [["w", 1n, 0n, 2n]], newest: newest.map(([a, b]) => [a, b]) }));
+      const mine = newest.filter(([a]) => a === w).map(([, b]) => b);
+      assert.equal(endsNewest(doc, w), mine.reduce((a, b) => (b > a ? b : a), 0n));
+    }),
+    params,
+  );
+});
 
 test("props: a batch of any identity, events and codec reads back as written", () => {
   fc.assert(

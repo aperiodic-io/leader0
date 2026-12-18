@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { Cursor } from "../src/cursor.ts";
 import { ProtocolError } from "../src/errors.ts";
 import { type JsonObject, parseJson } from "../src/json.ts";
-import { decodeBatch, decodeOwner, frameHeader, mergeLatest, splitAcks, takeBatches, cursorFromJson, jsonBytes } from "../src/wire.ts";
+import { decodeBatch, decodeOwner, endsNewest, frameHeader, mergeLatest, splitAcks, takeBatches, cursorFromJson, jsonBytes } from "../src/wire.ts";
 import { clientsDir, fromHex } from "./helpers.ts";
 
 const iters = Number(process.env.FUZZ_ITERS ?? 20000);
@@ -42,6 +42,7 @@ function seeds(): Uint8Array[] {
   const enc = new TextEncoder();
   for (const v of Object.values(w.responses as JsonObject)) out.push(enc.encode(v as string));
   for (const v of Object.values(w.controls as JsonObject)) out.push(enc.encode(v as string));
+  out.push(enc.encode('{"op":"ends","ends":[["w",1,0,5]],"newest":[["w",1],["x",2]]}')); // (Go's seed)
   return out;
 }
 
@@ -118,6 +119,7 @@ function tryAll(input: Uint8Array): void {
         if (d && typeof d === "object" && !Array.isArray(d)) {
           if ("cursor" in d && d.cursor !== null) cursorFromJson(d.cursor);
           if ("entries" in d) mergeLatest([d, d]);
+          if ("newest" in d) endsNewest(d, "w");
           if (Array.isArray(d.entries) && d.entries.length) jsonBytes((d.entries[0] as never[])[0]);
         }
       },

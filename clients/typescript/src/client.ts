@@ -38,6 +38,7 @@ import {
   cursorFromJson,
   encodeAppendMany,
   encodeBatch,
+  endsNewest,
   mergeLatest,
   splitAcks,
 } from "./wire.ts";
@@ -471,6 +472,29 @@ export class Client {
     const k = its.indexOf(start);
     if (k > 0) [its[0], its[k]] = [its[k], its[0]];
     return { its, total, dedup, answered: true };
+  }
+
+  /**
+   * The newest epoch of `writer` the nodes of `stream` that answer Control::Ends name: the epoch
+   * below which they take no batch of it (`Client::newest`). 0 if none answers (R18).
+   */
+  async newest(stream: string, writer: string): Promise<bigint> {
+    const its = await this.readers(stream, this.preferred(stream)).then(
+      (r) => r.its,
+      () => [], // (the client closed)
+    );
+    const q = ctlStream("ends", stream);
+    const each = await Promise.all(
+      its.map(async (i) => {
+        try {
+          const f = await this.call(i, K.Control, q);
+          return f.kind === K.ControlResp ? endsNewest(parseJson(f.body), writer) : 0n;
+        } catch {
+          return 0n; // (a node that does not answer, or answers no Ends, names nothing)
+        }
+      }),
+    );
+    return each.reduce((a, b) => (b > a ? b : a), 0n);
   }
 
   // ---- positions ----
