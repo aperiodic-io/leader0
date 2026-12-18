@@ -2430,20 +2430,38 @@ mod model_iceberg {
                 node.export_pass_at(crate::store::now_ms()).await?;
             }
             node.shutdown().await;
-            let files = |m: &str| -> Vec<std::path::PathBuf> {
-                let mut v: Vec<_> = std::fs::read_dir(table.path().join("metadata"))
-                    .unwrap()
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.to_string_lossy().ends_with(".avro"))
-                    .filter(|p| p.to_string_lossy().contains(m))
-                    .collect();
-                v.sort();
-                v
-            };
+            // (the current snapshot's list, and the last manifest it names: names are random)
+            let dir = table.path().join("metadata");
+            let mut versions: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(&dir)?
+                .flatten()
+                .filter_map(|e| {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    let v = n
+                        .strip_prefix('v')?
+                        .strip_suffix(".metadata.json")?
+                        .parse()
+                        .ok()?;
+                    Some((v, e.path()))
+                })
+                .collect();
+            versions.sort();
+            let m: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&versions.last().unwrap().1)?)?;
+            let cur = m["current-snapshot-id"].clone();
+            let snap = m["snapshots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["snapshot-id"] == cur)
+                .unwrap();
+            let name = |uri: &str| dir.join(uri.rsplit('/').next().unwrap());
+            let list = name(snap["manifest-list"].as_str().unwrap());
+            let last = read_manifest_list_bytes(&std::fs::read(&list)?)?
+                .pop()
+                .unwrap();
             let cut = match what {
-                "manifest" => files("-m").pop().unwrap(),
-                _ => files("snap-").pop().unwrap(),
+                "manifest" => name(&last.manifest_path),
+                _ => list,
             };
             let bytes = std::fs::read(&cut)?;
             let cutdown = match what {
