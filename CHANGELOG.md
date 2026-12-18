@@ -33,9 +33,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   load. See `docs/EXPORT-FORMATS.md`.
 
 - Every SDK's `own` claims again, once, past the fence of a node that refused its claim `Fenced`
-  above its epoch (an owner whose clock ran ahead fenced the nodes before it): a later owner
-  takes the stream over whatever the clocks say, and a fence below its epoch, a newer owner's,
-  is still the answer.
+  (an owner whose clock ran ahead fenced the nodes before it): the later claim takes the stream
+  over whatever the clocks say, as any takeover does, and a second refusal is the answer. Two
+  owners that claim at about the same moment can fence each other once each: an application that
+  claims again on every fence takes turns, so it re-claims on `Reclaim` only.
 
 ## [0.9.0] - 2026-12-15
 

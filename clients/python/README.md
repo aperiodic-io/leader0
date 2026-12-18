@@ -129,9 +129,11 @@ module, and the rules (R1 to R17) and errors are named the same as in the other 
 - **Owners.** An owner's append that its node took and did not answer (or answered "unknown")
   is `OutcomeUnknown`, and so is every later append of that owner: take the stream over again,
   and read (darkfiber#965). A refused append stored nothing. An append that reached no node
-  stored nothing either (`NotSent`), and the owner can go on. `own` claims at the clock; refused
-  `fenced` at or above that epoch (an owner whose clock ran ahead fenced the nodes), it claims
-  again once, past the fence. A fence below its epoch is a newer owner's, and the answer.
+  stored nothing either (`NotSent`), and the owner can go on. `own` claims at the clock; a claim no
+  node answered is claimed again, newer than the lost one. Refused `fenced` at `f`, it claims
+  again once, at `max(clock, f + 1)`, whoever the fence is of: the later claim takes the stream
+  over, as any takeover does. A second refusal is the answer. An answer that names a fence below
+  the epoch claimed (a node does not say it) is not claimed past.
 - **Producers.** Up to 128 batches (8 MiB) are in flight, and their outcomes are told oldest
   first. When a batch is refused, every later batch in its epoch is refused with it (they lie
   past its gap), and the producer goes on in a new epoch, numbering from 0; the events you sent

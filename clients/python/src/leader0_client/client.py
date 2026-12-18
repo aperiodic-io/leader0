@@ -311,11 +311,12 @@ class Client(Mesh):
     async def own(self, stream: str) -> Owner:
         """Takes the stream over at a new epoch (the clock in ns, above every one this process
         took). A claim no node answered (its node gone mid-claim) is claimed again, newer: a newer
-        claim fences whatever the lost one did (crates/models/src/owner_rpc.rs, Claim). A claim
-        refused "fenced" at or above its epoch (an owner whose clock ran ahead fenced the nodes
-        past this clock) is claimed again, once, past the fence: ``max(clock, fence + 1)`` (the
-        OwnedClockAhead model in crates/models/src/owned.rs, past_fence); a fence below the epoch
-        claimed is a newer owner's, and a second refusal is the answer."""
+        claim fences whatever the lost one did (crates/models/src/owner_rpc.rs, Claim), so a retry is
+        at ``max(clock, epoch + 1)``. A claim refused "fenced" at ``f`` is claimed again, once, at
+        ``max(clock, f + 1)``, whoever the fence is of: the later claim takes the stream over, as
+        any takeover does (the OwnedClockAhead model in crates/models/src/owned.rs, past_fence);
+        a second refusal is the answer. An answer that names a fence below the epoch claimed (a
+        node does not say it) is not claimed past."""
         left, fenced = len(self._addrs), False
         epoch = _codec.epoch_now()
         while True:
@@ -325,7 +326,7 @@ class Client(Mesh):
                 left -= 1
                 if left == 0:
                     raise
-                epoch = _codec.epoch_now()
+                epoch = min(max(_codec.epoch_now(), epoch + 1), _codec.U64)
             except OwnerRefused as e:
                 if fenced or e.reason != "fenced" or e.epoch < epoch:
                     raise

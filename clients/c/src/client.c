@@ -1876,12 +1876,12 @@ l0_status l0_takeover(l0_client *c, const char *stream, uint64_t epoch, l0_owner
 }
 
 l0_status l0_own(l0_client *c, const char *stream, l0_owner **out) {
-    /* a claim no node answered (its node gone mid-claim) is claimed again, newer: a newer claim
-     * fences whatever the lost one did (crates/models/src/owner_rpc.rs, Claim). A claim refused
-     * fenced at or above its epoch was behind: an owner whose clock ran ahead fenced the nodes past
-     * this clock, so it is claimed again, once, past the fence (the OwnedClockAhead model in
-     * crates/models/src/owned.rs, past_fence); a fence below the epoch, or a second refusal, is a
-     * newer owner's, and the answer. */
+    /* a claim no node answered (its node gone mid-claim) is claimed again, newer than the lost one:
+     * it may have been taken, and a newer claim fences whatever it did (crates/models/src/owner_rpc.rs,
+     * Claim). Refused Fenced(f), claim again once at max(clock, f+1), whoever the fence is of: the
+     * later claim takes the stream over, as any takeover does; a second refusal is the answer. An
+     * answer naming a fence below the epoch claimed (a node does not say it) is not claimed past
+     * (the OwnedClockAhead model in crates/models/src/owned.rs, past_fence). */
     l0_status st = L0_IO;
     bool fenced = false;
     uint64_t epoch = epoch_now();
@@ -1895,7 +1895,7 @@ l0_status l0_own(l0_client *c, const char *stream, l0_owner **out) {
         }
         if (st != L0_IO && st != L0_TIMEOUT) break;
         left--;
-        epoch = epoch_now();
+        epoch = next_claim(epoch_now(), epoch);
     }
     return st;
 }

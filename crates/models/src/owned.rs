@@ -1978,6 +1978,11 @@ fn run_copies(joint: bool, step_down: bool, len: usize) -> CheckResult {
 ///   again at `max(clock, f + 1)`: epoch 3, above every fence a refusal named. Off, it claims
 ///   at its clock's epoch again (1). The code claims again once; the model lets it while it is
 ///   refused, which only helps it (here a second refusal names no fence above epoch 3).
+///   Whoever the fence is of: a node refuses a claim at or below its fence, so every refusal
+///   names a fence at or above the epoch claimed, and a claimant that was refused by an owner
+///   that claimed at the same moment takes the stream from it. Not modelled: two claimants
+///   that both claim again on every fence (they take turns; an application re-claims on
+///   `Reclaim`, not on being superseded).
 ///
 /// Invariants: `PromiseAboveFence` (a node promises only a claim at or above its fence: the
 /// node's refusal stays the fence, the rule adds nothing a node takes). Liveness

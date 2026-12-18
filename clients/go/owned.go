@@ -184,10 +184,11 @@ func (cl *Client) ownerOnce(ctx context.Context, stream string, req any) (int, o
 // Own takes stream over at a new epoch, the wall clock in nanoseconds (Rust's Client::own).
 // A claim no node answered (its node gone mid-claim) is claimed again, newer: a newer claim
 // fences whatever the lost one did (crates/models/src/owner_rpc.rs, Claim). A claim refused
-// Fenced at or above its epoch is claimed again once, past the fence: an owner whose clock ran
-// ahead fenced the nodes past what this clock reads (the OwnedClockAhead model, crates/models/
-// src/owned.rs, rule past_fence). A second refusal, or a fence below the claim (a newer
-// owner's), is the answer.
+// Fenced (a node refuses a claim at or below its fence) is claimed again once, past the fence:
+// an owner whose clock ran ahead fenced the nodes past what this clock reads, or one claimed at
+// about the same moment, and the later claim takes the stream over as any takeover does (the
+// OwnedClockAhead model, crates/models/src/owned.rs, rule past_fence). A second refusal is the
+// answer, and so is one naming a fence below the claim (a node does not say it).
 func (cl *Client) Own(ctx context.Context, stream string) (*Owner, error) {
 	fenced := false
 	epoch := epochNow()

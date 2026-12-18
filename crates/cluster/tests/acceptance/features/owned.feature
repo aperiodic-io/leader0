@@ -18,7 +18,8 @@ Feature: An owned stream has one owner, who numbers its events densely
 
   # An owner's epoch is its clock's, and a node refuses a claim below its fence. An owner whose
   # clock ran ahead fences the nodes past what the clock of the owner after it reads: that
-  # owner's claim is refused `Fenced`, and `Client::own` claims again, once, past the fence
+  # owner's claim is refused `Fenced` (a node refuses a claim at or below its fence), and
+  # `Client::own` claims again, once, past the fence
   # (the OwnedClockAhead model, crates/models/src/owned.rs). It supersedes the first as any
   # takeover does, and holds every event acknowledged before.
   Scenario: An owner whose clock is behind a superseded owner's takes the stream over past its fence

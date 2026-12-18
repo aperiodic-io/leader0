@@ -694,10 +694,10 @@ export class Client {
   async own(stream: string): Promise<Owner> {
     // a claim no node answered (its node gone mid-claim) is claimed again, newer: a newer claim
     // fences whatever the lost one did (crates/models/src/owner_rpc.rs, Claim)
-    // Fenced above the epoch claimed: an owner whose clock ran ahead fenced the nodes past what
-    // this clock reads, and a claim later is a takeover whatever the clocks say. Once, past the
-    // fence (the OwnedClockAhead model in crates/models/src/owned.rs, past_fence); a second
-    // refusal, or a fence below the claim, is a newer owner's, and the answer.
+    // Refused Fenced(f), claim again once at max(clock, f + 1), whoever the fence is of: the later
+    // claim takes the stream over, as any takeover does (the OwnedClockAhead model in
+    // crates/models/src/owned.rs, past_fence); a second refusal is the answer. An answer naming a
+    // fence below the epoch claimed (a node does not say it) is not claimed past.
     let last: unknown;
     let fenced = false;
     let epoch = epochNow();
@@ -714,7 +714,9 @@ export class Client {
         }
         if (!(e instanceof TransportError)) break; // (NotSent and Timeout too: claimed again, newer)
         left--;
-        epoch = epochNow();
+        // newer than the claim just made, whose answer may be lost after the nodes took it
+        const now = epochNow();
+        epoch = now > epoch ? now : epoch < 0xffffffffffffffffn ? epoch + 1n : epoch;
       }
     }
     throw last;

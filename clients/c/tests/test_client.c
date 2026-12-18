@@ -32,6 +32,7 @@ struct fake {
     buf push[4];
     uint64_t ahead;    /* an owner's node: the fence it refuses claims below */
     bool always;       /* ... or every claim */
+    bool lose;         /* ... and its next taken claim is recorded, its answer lost (connection closed) */
     uint64_t claimed[8]; /* the epochs claimed, in order */
     int claims;
 };
@@ -948,6 +949,12 @@ static action fencing_node(fake *f, uint8_t kind, const uint8_t *b, size_t n, ui
     if (f->claims < 8) f->claimed[f->claims] = epoch;
     f->claims++;
     char a[160];
+    if (f->lose && !f->always && epoch >= f->ahead) {
+        f->lose = false;
+        f->ahead = epoch + 1; /* the node took it: its fence is the epoch */
+        json_free(&d);
+        return CLOSE;
+    }
     if (f->always || epoch < f->ahead)
         snprintf(a, sizeof a, "{\"is\":\"refused\",\"code\":\"fenced\",\"at\":%llu,\"why\":\"newer\"}",
                  (unsigned long long)f->ahead);
@@ -962,8 +969,8 @@ static action fencing_node(fake *f, uint8_t kind, const uint8_t *b, size_t n, ui
  * nodes past what the clock of the owner after it reads: every claim of the later owner was
  * refused until its clock caught up. Refused fenced at f above the epoch claimed, l0_own claims
  * again, once, at max(clock, f + 1) (the OwnedClockAhead model in crates/models/src/owned.rs,
- * rule past_fence). A fence below the epoch claimed is a newer owner's, and a second refusal is
- * the answer: neither is claimed past. */
+ * rule past_fence), whoever the fence is of; a second refusal is the answer, and a fence far below
+ * the clock is not behind. */
 static void own_past_a_fence(void) {
     uint64_t ahead = UINT64_MAX / 2;
     fake *f = fake_new(fencing_node);
@@ -973,6 +980,21 @@ static void own_past_a_fence(void) {
     CHECK(l0_own(c, "o", &o) == L0_OK);
     CHECK(f->claims == 2 && f->claimed[0] < ahead && f->claimed[1] == ahead + 1);
     if (o) CHECK(l0_owner_epoch(o) == ahead + 1);
+    l0_owner_free(o);
+    l0_close(c);
+    /* a claim past the fence taken, its answer lost: the retry claims newer than the lost one, or
+     * the node refuses it at the lost claim's own epoch and no other owner exists */
+    fake *ks[2] = {fake_new(fencing_node), fake_new(fencing_node)};
+    for (int i = 0; i < 2; i++) {
+        ks[i]->ahead = ahead;
+        ks[i]->lose = true;
+    }
+    c = client_of(ks, 2, 300, 300);
+    CHECK(l0_own(c, "o", &o) == L0_OK);
+    /* the stream's preferred node took the claims: its first, refused; its second, taken, lost; its third */
+    fake *k = ks[0]->claims ? ks[0] : ks[1];
+    CHECK(k->claims == 3 && k->claimed[0] < ahead && k->claimed[1] == ahead + 1 && k->claimed[2] > ahead + 1);
+    if (o) CHECK(l0_owner_epoch(o) == k->claimed[2]);
     l0_owner_free(o);
     l0_close(c);
     /* a node that fences the second claim too (a newer owner is there): claimed twice, refused */

@@ -924,9 +924,39 @@ describe("owner", () => {
     assert.equal(again.length, 2, "claimed again once");
   });
 
-  test("fenced below the claim is a newer owner's: the answer, not claimed again", async () => {
-    // Why: a fence below the epoch claimed means the claim was not behind: another owner
-    // claimed later and the stream is theirs; claiming past it would take it back.
+  test("a claim past the fence taken but its answer lost: the transport retry claims newer than it, not at the bare clock", async () => {
+    // Why: after the claim past the fence, the retry went back to the clock, below the claim just
+    // made (taken by the nodes, its answer lost): refused Fenced(its own epoch), with no other
+    // owner. A retried claim must be newer than the lost one (owner_rpc.rs, Claim).
+    const ahead = epochNow() + 3_600_000_000_000n;
+    const claims: bigint[] = [];
+    let fence = 0n;
+    const ns = await cluster(2, (r) => {
+      const e = claimEpoch(r);
+      claims.push(e);
+      if (e <= fence) return fencedAt(fence);
+      if (claims.length === 1) {
+        fence = ahead;
+        return fencedAt(ahead);
+      }
+      fence = e; // the node takes the claim
+      if (claims.length === 2) {
+        r.sock.destroy(); // and its answer is lost
+        return undefined;
+      }
+      return owner(`{"is":"claimed","epoch":${e},"len":0,"ckpt":null}`);
+    });
+    const o = await client(ns).own("s");
+    assert.equal(claims.length, 3);
+    assert.ok(claims[0] < ahead, "the first claim was the clock's");
+    assert.equal(claims[1], ahead + 1n);
+    assert.ok(claims[2] > ahead + 1n, `${claims[2]}`);
+    assert.equal(o.epoch, claims[2]);
+  });
+
+  test("an answer naming a fence below the claim is not claimed past", async () => {
+    // Why: a node refuses a claim only at epoch <= its fence, so it never says this; if one did,
+    // the guard in fencedAbove keeps own from claiming past it: the answer.
     const claims: bigint[] = [];
     const [n] = await cluster(1, (r) => {
       claims.push(claimEpoch(r));
