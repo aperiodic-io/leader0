@@ -723,4 +723,35 @@ mod tests {
         assert!(oblig & 0b010 == 0, "L1 skipped: {oblig:#b}");
         assert_eq!(reply, 0b101);
     }
+
+    /// Each `pr` case's states, pinned (the checker is a serial BFS, so a failing case's count to
+    /// its counterexample is fixed too): a step, a rule or the symmetry reduction changed changes
+    /// them, as a mutant of `next` or `canonicalize` does without changing a verdict.
+    const DISTINCT: [(&str, usize); 10] = [
+        ("owned_skew/MC_owned_skew_raise", 46973),
+        ("owned_skew/MC_owned_skew_raise_no_lists", 71010),
+        ("owned_skew/MC_owned_skew_raise_retained", 70649),
+        ("owned_skew/MC_owned_skew_shrink", 77591),
+        ("owned_skew/MC_owned_skew_shrink_no_lists", 85170),
+        ("owned_skew/MC_owned_skew_shrink_two", 1771420),
+        ("owned_skew/MC_owned_skew_release_early", 36470),
+        ("owned_skew/MC_owned_skew_crash", 64978),
+        ("owned_skew/MC_owned_chain", 81977),
+        ("owned_skew/MC_owned_chain_skips", 79216),
+    ];
+
+    /// Every config the checker's `pr` run takes (`cases()`), as the other models' tests do: the
+    /// design holds and each rule's off config violates the invariant it is for, in the states
+    /// pinned. cargo-mutants runs tests, not the `pr` command: its mutants of the model's own
+    /// transitions (`next`, `canonicalize`, the quorum arithmetic) survived the unit tests above.
+    #[test]
+    fn the_design_holds_and_each_rule_is_needed() {
+        let cases: Vec<_> = cases().into_iter().filter(|c| !c.nightly).collect();
+        assert_eq!(cases.len(), DISTINCT.len(), "a case not pinned");
+        for (c, (name, states)) in cases.into_iter().zip(DISTINCT) {
+            assert_eq!(c.name, name);
+            let r = (c.run)();
+            assert_eq!((r.violated, r.distinct), (c.expect, states), "{name}");
+        }
+    }
 }

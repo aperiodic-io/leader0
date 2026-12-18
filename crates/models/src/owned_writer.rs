@@ -808,4 +808,40 @@ mod tests {
         s.stored = 0b001;
         assert!(one.writer_acked(&s));
     }
+
+    /// Each `pr` case's states, pinned (the checker is a serial BFS, so a failing case's count to
+    /// its counterexample is fixed too): a step, a rule or the symmetry reduction changed changes
+    /// them, as a mutant of `next` or `canonicalize` does without changing a verdict.
+    const DISTINCT: [(&str, usize); 15] = [
+        ("owned_writer/MC_owned_writer", 53257),
+        ("owned_writer/MC_owned_writer_claimed", 1115),
+        ("owned_writer/MC_owned_writer_look_first", 2683),
+        ("owned_writer/MC_owned_writer_by_fence", 2127),
+        ("owned_writer/MC_owned_writer_minority", 541),
+        ("owned_writer/MC_owned_writer_owner_write", 725),
+        ("owned_writer/MC_owned_writer_admitted_before_promise", 725),
+        ("owned_writer/MC_owned_writer_retention", 6050),
+        ("owned_writer/MC_owned_writer_trim_no_end", 2138),
+        ("owned_writer/MC_owned_writer_recreate", 8099),
+        ("owned_writer/MC_owned_writer_recreate_carries_ack", 7103),
+        ("owned_writer/MC_owned_writer_copies", 6627),
+        ("owned_writer/MC_owned_writer_copies_stale_follow", 23248),
+        ("owned_writer/MC_owned_writer_copies_main", 13664),
+        ("owned_writer/MC_owned_writer_copies_minority", 6627),
+    ];
+
+    /// Every config the checker's `pr` run takes (`cases()`), as the other models' tests do: the
+    /// design holds and each rule's off config violates the invariant it is for, in the states
+    /// pinned. cargo-mutants runs tests, not the `pr` command: its mutants of the model's own
+    /// transitions (`next`, `canonicalize`, the quorum arithmetic) survived the unit tests above.
+    #[test]
+    fn the_design_holds_and_each_rule_is_needed() {
+        let cases: Vec<_> = cases().into_iter().filter(|c| !c.nightly).collect();
+        assert_eq!(cases.len(), DISTINCT.len(), "a case not pinned");
+        for (c, (name, states)) in cases.into_iter().zip(DISTINCT) {
+            assert_eq!(c.name, name);
+            let r = (c.run)();
+            assert_eq!((r.violated, r.distinct), (c.expect, states), "{name}");
+        }
+    }
 }
