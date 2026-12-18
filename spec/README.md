@@ -478,6 +478,14 @@ own records (truncate), and the zeroing of every leftover record before the log 
 recycled file starts with records of an older generation in any slot. A kill of the process
 alone (`kills`), after which the unsynced records stay in the page cache and the next open
 reads them, and a later power loss can still drop them.
+The search past the stop passes, at once, every 8-byte step whose first 4 bytes are already
+read and are not the segment's magic (`unwritten_run`): no header can start there, and the
+8-byte walk passed them one at a time (10M steps over the 80 MiB window, 75% of a restart, #40).
+It stops at every step that walk would check. `props_tail_walk` holds the run against that walk
+over buffers with magics and parts of magics anywhere, `log::proofs::unwritten_run_passes_only_
+steps_with_no_header` proves it for any bytes, and the recovery tests of `crates/storage/tests/
+log.rs` (`damage_followed_by_a_later_group_fails_closed`, `recovery_looks_for_later_groups_
+within_two_groups_and_a_record_of_a_torn_write`) still fail closed and truncate through it.
 Not modelled: two fsyncs of one open file description at once (the deferred flush and an
 inline sync share the active segment's, `try_clone`), of which Linux reports a writeback error to
 one only (errseq), so the other succeeded and a group appended meanwhile was taken as synced.
@@ -758,6 +766,7 @@ what the test reads).
 | `log::proofs::manifest_decode_never_panics` | a manifest slot of any bytes decodes or is refused, and says write caching only in format 3 | 0..=125 bytes |
 | `log::proofs::newer_never_panics` | `newer` and `slot_sums` of any bytes never panic; a format is said newer only under its magic and past `SEG_VERSION`; a slot sums only with its body inside it | 0..=29 bytes, any checksum |
 | `log::proofs::index_decode_two_keys`, `index_decode_covers_records` (`index_decode_never_panics` before) | an index file of any bytes decodes or is refused; an accepted one declares what it holds, and its key runs cover its by-key section | 0..=68 bytes: no record, two keys of up to 2 bytes; 0..=162 bytes: one record in each section, one key of up to 4 bytes |
+| `log::proofs::unwritten_run_passes_only_steps_with_no_header` | the tail walk's run (`unwritten_run`) never panics, moves a whole number of steps, at least one, and passes only steps before the window's end whose 8 bytes are read and do not start with the magic | 40 bytes, any start in them, a window of up to 64 bytes, any magic |
 
 CRC-32C is stubbed (unconstrained, or constant for the round trip), so the proofs also cover a
 torn or foreign write whose checksum happens to match.
