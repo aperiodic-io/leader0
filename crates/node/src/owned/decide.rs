@@ -307,15 +307,14 @@ pub(crate) fn handoff(log: &[(u64, u64)], held: u64, acked: u64) -> Option<Hando
 
 /// The owner-log ranges a node marks gone below `gone` (model `skip_trimmed`, `gone_durable`):
 /// each run starting below it to its end or `gone`, whichever is first.
-pub(crate) fn gone_ranges(log: &[(u64, u64)], gone: u64) -> Vec<(u64, u64)> {
-    let mut out = vec![];
-    for (i, &(epoch, start)) in log.iter().enumerate() {
-        let end = log.get(i + 1).map_or(u64::MAX, |r| r.1);
-        if start < gone {
-            out.push((epoch, end.min(gone)));
-        }
-    }
-    out
+/// (An iterator, not a list: the node's loop allocated none before the extraction.)
+pub(crate) fn gone_ranges(log: &[(u64, u64)], gone: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
+    (log.iter().enumerate())
+        .filter(move |&(_, &(_, start))| start < gone)
+        .map(move |(i, &(epoch, _))| {
+            let end = log.get(i + 1).map_or(u64::MAX, |r| r.1);
+            (epoch, end.min(gone))
+        })
 }
 
 /// Whether a stored batch belongs to the copy's current log and run (model `Adopt`/`Own`
