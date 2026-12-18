@@ -21,6 +21,12 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   features, deletion vectors, unknown actions or fields and a key given twice in a line. Add
   paths use Hadoop URI encoding.
 
+- Export format choice (`export.format`): `delta` (the default) or `iceberg`, an Apache Iceberg v2
+  table (metadata JSON, Avro manifests, typed scalar columns, identity partitions, dedup,
+  deletes, retention, compaction) that DuckDB's `iceberg_scan` reads. A table's format is fixed:
+  a table root of the other format is refused. `export.format = "parquet"` is refused at config
+  load. See `docs/EXPORT-FORMATS.md`.
+
 ## [0.9.0] - 2026-12-15
 
 The first public release ([notes](docs/releases/0.9.0.md)).
