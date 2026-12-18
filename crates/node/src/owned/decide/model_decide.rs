@@ -595,12 +595,15 @@ proptest! {
                     from,
                     ok,
                 } => {
-                    let old_asks = Cell::new(0usize);
-                    let new_asks = Cell::new(0usize);
+                    let (old_asks, new_asks) = (Cell::new(0usize), Cell::new(0usize));
+                    let (old_looks, new_looks) = (Cell::new(0usize), Cell::new(0usize));
                     let old_r = old.mark(
                         told_acked,
                         told_ckpt,
-                        |k| k >= from,
+                        |k| {
+                            old_looks.set(old_looks.get() + 1);
+                            k >= from
+                        },
                         |k| {
                             old_asks.set(old_asks.get() + 1);
                             ok && k >= from
@@ -609,14 +612,20 @@ proptest! {
                     let new_r = seed.mark(
                         told_acked,
                         told_ckpt,
-                        |k| k >= from,
+                        |k| {
+                            new_looks.set(new_looks.get() + 1);
+                            k >= from
+                        },
                         |k| {
                             new_asks.set(new_asks.get() + 1);
                             ok && k >= from
                         },
                     );
                     prop_assert_eq!(old_r, new_r);
+                    // (each callback a retention look: asked as often as before, `keeps`
+                    // pins retention)
                     prop_assert_eq!(old_asks.get(), new_asks.get());
+                    prop_assert_eq!(old_looks.get(), new_looks.get());
                     prop_assert_eq!(&old, &OldCopy::from(&seed));
                 }
             }
@@ -873,7 +882,10 @@ proptest! {
         let copy_for_handoff = copy.clone();
         let new_handoff = decide::handoff(&copy.log, held, acked).map(|h| (h.epoch, h.gone));
         prop_assert_eq!(new_handoff, old_handoff(&copy_for_handoff.log, held, acked));
-        prop_assert_eq!(decide::gone_ranges(&copy.log, gone), old_gone_ranges(&copy.log, gone));
+        prop_assert_eq!(
+            decide::gone_ranges(&copy.log, gone).collect::<Vec<_>>(),
+            old_gone_ranges(&copy.log, gone)
+        );
         let log = LogId { stream: batch_stream.into(), writer: batch_writer.into(), epoch: batch_epoch };
         prop_assert_eq!(
             decide::batch_fits(&copy, stream, &log, first_seq, end_seq),
@@ -1025,5 +1037,84 @@ fn quorum_rules_cover_canonical_masks() {
         let new = decide::with_unknown(anyhow::anyhow!("x"), &ids, &lists);
         let old = old_with_unknown(anyhow::anyhow!("x"), &ids, &lists);
         assert_eq!(format!("{new:#}"), format!("{old:#}"));
+    }
+}
+
+/// Why: the ballot boundaries are where a refactor drifts unseen (`<` for `<=`): a promise at
+/// the fence, at the floor and against fence 0, and an accept at the fence and the floor, must
+/// refuse or take exactly as the inline checks did (model rules `fence`, `delete_refuses`).
+#[test]
+fn ballot_boundaries_match_the_old_inline_checks() {
+    let copies = [
+        Replica::default(),
+        Replica {
+            fence: 3,
+            log: vec![(1, 0), (3, 2)],
+            acked: 3,
+            ckpt: Some(1),
+            gone: 1,
+        },
+    ];
+    for copy in copies {
+        let f = copy.fence;
+        for epoch in [0, f.saturating_sub(1), f, f + 1, f + 2] {
+            for floor in [0, epoch.saturating_sub(1), epoch, epoch + 1, 2] {
+                let (mut old, mut new) = (OldCopy::from(&copy), copy.clone());
+                let (a, b) = (old.promise(epoch, floor), new.promise(epoch, floor));
+                assert_eq!(
+                    a.as_ref().err(),
+                    b.as_ref().err(),
+                    "promise {epoch} at {floor}"
+                );
+                if let (Ok(a), Ok(b)) = (a, b) {
+                    assert_eq!(a, OldCopy::from(&b));
+                }
+                assert_eq!(old, OldCopy::from(&new));
+                let log = [(1, 0), (epoch.max(2), 4)];
+                let (mut old, mut new) = (OldCopy::from(&copy), copy.clone());
+                assert_eq!(
+                    old.accept(epoch, &log, floor),
+                    new.accept(epoch, &log, floor),
+                    "accept {epoch} at {floor}"
+                );
+                assert_eq!(old, OldCopy::from(&new));
+            }
+        }
+    }
+}
+
+/// Why: ties in the takeover's ranking pick the same copy as before (`max_by_key` keeps the
+/// last of equals; model rules `stamp_epoch`, `rank_held`), and an empty set adopts nothing.
+#[test]
+fn ranking_ties_pick_the_old_copy() {
+    let c = |node, log: &[(u64, u64)], held, ckpt| Snapshot {
+        node,
+        log: log.to_vec(),
+        held,
+        ckpt,
+    };
+    let sets = [
+        vec![],
+        vec![c(0, &[(1, 0)], 2, None), c(1, &[(1, 0)], 2, None)],
+        vec![
+            c(2, &[(1, 0), (4, 3)], 2, Some(1)),
+            c(0, &[(1, 0)], 2, Some(1)),
+            c(1, &[(1, 0), (4, 5)], 2, Some(0)),
+        ],
+    ];
+    for copies in sets {
+        let (a, b) = (decide::best(&copies), old_best(&copies));
+        assert_eq!(a.map(|c| c.node), b.map(|c| c.node));
+        for floor in 0..5 {
+            let (a, b) = (
+                decide::adopt(&copies, floor, 9),
+                old_adopt(&copies, floor, 9),
+            );
+            assert!(same_snapshot(&a.source, &b.source));
+            assert_eq!(
+                (a.log, a.len, a.ckpt, a.ckpt_node),
+                (b.log, b.len, b.ckpt, b.ckpt_node)
+            );
+        }
     }
 }
