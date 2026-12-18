@@ -27,7 +27,7 @@ the clients, the Kani proofs in `crates/storage`, `crates/wire` and `crates/node
 | The Enterprise entitlement: what a node allows with a valid, expired, missing or unreadable file; its file's decoder | `leader0-models-private` (`Entitlement`), proptest, Kani | A file changes under a running node at any time; the decoder reads bytes an operator mounts | `private:crates/models-private/src/entitlement.rs`, `entitlement::props`, `node_tests::props_entitlement` (`private:crates/tenancy`), `#[cfg(kani)] mod proofs` in `private:crates/tenancy/src/entitlement.rs` |
 | Leaderless appends at k of n, failure domains, retries, conflicts, repair, dedup, write caching, `Client::end` | `leader0-models` | The protocol's failure modes are interleavings of messages, power losses and disk losses across nodes | `Replication` (`crates/models/src/mesh_a.rs`) |
 | Reader-group positions and compacted streams across nodes; cursor reads with failover | `leader0-models` | Commits and batches reach nodes in any order | `Positions`, `Resume` (`crates/models/src/consumers.rs`) |
-| A reader's cursor bounded across writer starts: a writer's epochs folded into one entry, older epochs fenced | `leader0-models`; proptest against the store (`store::tests::model_fence`: the fence of a writer beside two others, one of them next to it in order, so its lookup is of its own logs only: an earlier change); a model test of the SDK past `MAX_CURSOR_LOGS` starts | 3 nodes, 2 epochs of a writer sending at any time, 1 batch each (2 nightly) | `CursorBound` (`crates/models/src/cursor.rs`) |
+| A reader's cursor bounded across writer starts: a writer's epochs folded into one entry, older epochs fenced | `leader0-models`; proptest against the store (`store::tests::model_fence`: the fence of a writer beside two others, one of them next to it in order, so its lookup is of its own logs only: an earlier change); a model test of the SDK past `MAX_CURSOR_LOGS` starts | 3 nodes, 2 epochs of a writer sending at any time, 1 batch each (2 nightly); with `ClockAhead`, a producer whose clock is ahead and a restarted one that must be acknowledged (`WriterResumes`, liveness), its re-epoch past the newest a node names (`NewestPlusOne`; SDK tests of rule R18 in every client) | `CursorBound` (`crates/models/src/cursor.rs`) |
 | A reader's cursor bounded across writers that never come back: a log retention took all of on every node, by a round of answers per node and one more, dropped unfenced (`Forget`) | Rust model checker (`crates/models`, `cursor.rs`); proptest of the SDK's `forget` (Rust, and its Go port) | 3 nodes, 2 copies, 2 epochs, 1 batch each, retention on each node; a node starting with nothing on 2 nodes | `crates/models/src/cursor.rs` |
 | Live subscriptions: the start point, per-log order, held batches, per-stream watch and damage stop | `leader0-models` (`LiveFeed`, `TailWatch`) | Batches become durable out of order around the moment a feed starts; per-stream `Store::watch` with interleaved streams and disk damage | `crates/models/src/livefeed.rs` (`LiveFeed` (`crates/models/src/livefeed.rs`)) |
 | A compacted stream's map capped at `compacted_stream_bytes_max`, and `Latest` past one frame | model test, acceptance | `node::model_compacted_cap`: client puts, peers' copies and repair (fenced or not), and byte-identical retries in any order, against a reference map of each key's value. A put that would grow the map past the cap is refused; one that does not grow it, a retry and a copy are taken; the map serves what the reference holds, past the cap too (failed first: growth taken; then a retry of a put whose key shrank since was refused, now taken by `restorable`). `latest_past_one_frame_says_to_read_the_stream_from_a_consumer`. `features/compacted-cap.feature`: refusal and overwrite; a cap lowered across a restart, the stream past it serving and refusing only growth; `Latest` past a frame. Not verified: puts in flight together may pass the check together (it is before the batch is applied), a few over the cap; a value's pinned batch is not counted. | `crates/node/src/node.rs` (`Compact`), `crates/node/src/node/append.rs` (`compacted_full`), `crates/node/src/node/rpc.rs` (`Latest`), `crates/cluster/src/node/replicate.rs` (`append_timed`) |
@@ -2928,6 +2928,36 @@ reads any node, and a fold asks each node in turn while all that goes on, then d
 | `MC_cursorbound_forget_read` | `ForgetTaken`: the reader at the end, not retention | `Once` fails: an unnamed log is read from its trim, so all of it again |
 | `MC_cursorbound_cap_hold` (9,369,976 states, 18 s; `Forget` on; a cap of no entry, so that one named is over it, as 4,097 are over a node's 4,096) | none; `Hold` on | holds, and `NoRefusedRead` with it |
 | `MC_cursorbound_cap_no_hold` | `Hold`: the client reads with a cursor over the cap | `NoRefusedRead` fails: a node refuses the read (the cursor-writers scenario's "a cursor names at most 4096 writer logs: 4160") |
+| `MC_cursorbound_clock_ahead` (452,970 states, 1 s; the writer's side alone, a node starts with nothing once) | none; `ClockAhead` on | holds: `WriterResumes` |
+| `MC_cursorbound_clock_ahead_own_clock` | `NewestPlusOne`: a producer refused re-epochs to `max(clock, old + 1)` alone | `WriterResumes` fails: every node holds the epoch ahead, and refuses each retry and each epoch the clock gives |
+| `MC_cursorbound_clock_ahead_read` (10,608,028 states, 44 s; 2 nodes, a wipe), `Nightly_cursorbound_clock_ahead_read` (3 nodes) | none; `ClockAhead` with the reader | holds: `NoAckedSkipped`, `Once`, `NoDead` with the epoch past the one ahead |
+
+`ClockAhead`, `WriterResumes`: a producer's epoch is its clock (`epoch_nanos`: `max(now, old + 1)`),
+and the fence refuses a batch below the writer's newest epoch a node holds. A producer whose
+clock ran ahead by Δ takes an epoch past every other producer's clock: one of the same writer
+name started after it (a restart, a failover) is refused, re-epochs to its clock, and is
+refused again, for Δ (and a delete's floor goes above the epoch ahead too). In the model epoch 2
+is the producer ahead, past the bound: no clock reading of the others reaches it, so epoch 1 is
+every epoch the restarted producer reads off its own clock. The restarted producer sends one
+batch, again while it is not acknowledged (a node whose newest is above it refuses it, held
+there or not: `reserve_as`), and `WriterResumes` (a liveness property, under weak fairness of
+the producer's sends and re-epochs and of replication, sync, count and ack) is that it is
+acknowledged. `NewestPlusOne`: refused, it asks the stream's nodes `Control::Ends` and takes
+`max(clock, old + 1, newest + 1)`, newest the largest the nodes that answer name of its writer
+(`next_epoch` and `Client::newest` in `clients/rust`, the same in every SDK: rule R18 of
+`clients/ARCHITECTURE.md`); in the model a node answers (any one, and only those whose answer
+moves it count), and the producer goes to epoch 3. The node's refusal stays the fence: the
+rule adds nothing a node takes, so `NoAckedSkipped` with it is the reader's
+(`MC_cursorbound_clock_ahead_read`). The liveness configs leave the reader out (the checker
+keeps the graph whole for a liveness property; the writer's side alone is 452,970 states).
+The first run of the model failed `WriterResumes` with the rule on: a restarted producer's
+batch repaired onto every node, counted on one, and the model's retry skipped a node that held
+it, so it was never refused and never re-epoched; a node refuses a retry of a batch it holds
+below the newest (`reserve_as`, "a retry of one held is no copy either"), and the model's retry
+does too. Not verified: a delete's floor. A delete deletes below every epoch the nodes hold
+(`delete_floor`), so after one the epoch ahead's floor refuses a producer below it as
+`Expired` (ack `Conflict`, not `Rejected`), and `Control::Ends` says no floor: the producer is
+shut out until its clock passes the floor. Only the writer's own epochs are modelled.
 
 `Forget`: a writer that never comes back (a producer named after its pod,
 say, so every rollout is a new one) is never fenced, so the fold never takes its log, and
