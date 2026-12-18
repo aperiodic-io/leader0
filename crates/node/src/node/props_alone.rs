@@ -180,3 +180,36 @@ async fn only_a_node_alone_for_good_rebuilds_its_window_acknowledged() {
         "rebuilt by a node alone for good: dropped"
     );
 }
+
+/// Why: a write that fails after its batch took dedup ids leaves them claimed in the window,
+/// so the node fences and recovers its index from the log (`finish_local`). A batch that took
+/// none has nothing to recover: a failed write of it fences nothing (`begin_local`'s `claimed`
+/// is the batch's own claims, not any batch's).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_failed_write_of_a_batch_that_took_ids_fences_the_node() {
+    let log = |w: &str| LogId {
+        stream: "s".into(),
+        writer: w.into(),
+        epoch: 1,
+    };
+    let failed = |batch: Bytes| async move {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = config(d.path());
+        c.dedup_window_ms = Some(60_000);
+        let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        c.storage_failpoints.append_error_once = Some(once.clone());
+        let node = Node::open(c).await.unwrap();
+        once.store(true, std::sync::atomic::Ordering::Release);
+        let ack = node.append(1, batch).await;
+        assert!(!ack.is_success(), "the write failed");
+        assert!(
+            !once.load(std::sync::atomic::Ordering::Acquire),
+            "the fault fired"
+        );
+        node.is_fatal()
+    };
+    let keyed = Batch::encode_keyed(&log("a"), 0, &[(0, b"k", b"v")]).unwrap();
+    let plain = Batch::encode(&log("b"), 0, &[(0, b"v")]).unwrap();
+    assert!(failed(keyed).await, "its ids stay claimed: fenced");
+    assert!(!failed(plain).await, "it took none: nothing to recover");
+}
