@@ -9,7 +9,10 @@
 # - `TMPDIR` the run's own directory: the `mutants` nextest profile kills a test at its first
 #   failure (`terminate = "immediate"`), so no `TempDir` is dropped, and every mutant left its
 #   tests' directories behind (44 GB in /tmp on one run of an earlier change's 52 mutants, until the disk
-#   was full). The worktree and that directory go when the run ends, failed or interrupted too.
+#   was full). Each mutant's tests in a directory of their own in it, removed as the next mutant's
+#   tests start (`$run/tests`), and the whole emptied after each group: a run's scratch is one
+#   mutant's, not 12 minutes' of them (22 GB on a mid-sized diff's leader0-node mutants).
+#   The worktree and that directory go when the run ends, failed or interrupted too.
 # - Each mutant against the tests that ran its lines, and against every test of its package if
 #   none did or they missed it: mutate(), below.
 # - One target directory kept between runs (`LEADER0_MUTANTS_TARGET`, default
@@ -64,6 +67,15 @@ esac
 while [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done
 # (cargo-mutants adds `--cap-lints=warn` to the RUSTFLAGS it is given, as its `cap_lints` does)
 echo "flags mutants ${RUSTFLAGS:+$RUSTFLAGS }--cap-lints=warn" >> "$STUB_ARGS"
+# (STUB_RUNS: what a group finds in TMPDIR when it starts, then two nextest runs of its mutants
+# through the runner it is given, the first's killed test leaving its directory behind)
+if [ -n "${STUB_RUNS:-}" ]; then
+  r=${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER:-env}
+  { echo "start $(ls -A "$TMPDIR" | tr '\n' ' ')"
+    NEXTEST_RUN_ID=a "$r" bash -c 'mkdir -p "$TMPDIR/left" && echo "a $TMPDIR" && echo "$TMPDIR" > "$0"' "$STUB_RUNS.a"
+    NEXTEST_RUN_ID=b "$r" bash -c 'echo "b $TMPDIR"; [ ! -e "$(cat "$0")/left" ] || echo "a kept"' "$STUB_RUNS.a"
+  } >> "$STUB_RUNS"
+fi
 touch "$TMPDIR/leaked"
 # (STUB_SWEEP: an earlier mutant's killed test left an hour-old directory, a running one a fresh
 # one; what is left of each once the sweep has run)
@@ -187,6 +199,23 @@ EOF
   (cd "$t/out" && PATH="$t/bin:$PATH" STUB_SAW="$t/saw" STUB_ARGS="$t/args" STUB_SWEEP="$t/swept" \
     LEADER0_MUTANTS_SWEEP_S=1 LEADER0_MUTANTS_TARGET="$t/target" TMPDIR="$t" "$self" HEAD) || true
   [ "$(cat "$t/swept")" = fresh ] || fail "the sweep left: $(tr '\n' ' ' < "$t/swept")"
+  # each nextest run of a mutant's tests in a TMPDIR of its own in the run's, and the earlier
+  # run's (its killed tests' directories) removed when the next starts: the age sweep let them
+  # pile up for its 12 minutes, 22 GB of leader0-node's mutants on a mid-sized diff, until the
+  # disk was full; and a group's TMPDIR emptied when it ends, before the next group starts
+  rm -rf "${t:?}/out" "$t/target" && mkdir -p "$t/out"
+  (cd "$t/out" && PATH="$t/bin:$PATH" STUB_SAW="$t/saw" STUB_ARGS="$t/args" STUB_RUNS="$t/runs" \
+    LEADER0_MUTANTS_TARGET="$t/target" TMPDIR="$t" "$self" HEAD) || true
+  { read -r _; read -r _; read -r tmp; } < "$t/saw"
+  ra=$(sed -n 's/^a //p' "$t/runs" | head -1)
+  rb=$(sed -n 's/^b //p' "$t/runs" | head -1)
+  [ -n "$ra" ] && [ "$ra" != "$tmp" ] && [ "${ra#"$tmp"/}" != "$ra" ] \
+    || fail "a mutant's tests ran in $ra, not a directory of their own in the run's $tmp"
+  [ -n "$rb" ] && [ "$rb" != "$ra" ] || fail "two nextest runs shared the TMPDIR $ra"
+  ! grep -qx 'a kept' "$t/runs" || fail "an earlier nextest run's directory was kept: $ra"
+  [ "$(grep -c '^start ' "$t/runs")" = 2 ] || fail "not two groups: $(tr '\n' '|' < "$t/runs")"
+  [ "$(grep '^start ' "$t/runs" | tail -1)" = "start " ] \
+    || fail "a group found the last one's files: $(grep '^start ' "$t/runs" | tail -1)"
   echo "mutants.sh test: ok"
   exit 0
 fi
@@ -230,9 +259,26 @@ else
 fi
 LLVM_PROFILE_FILE="$d/%p-%m.profraw" exec "$@"
 RUNNER
+# The mutants' tests: each nextest run's (one a mutant) in a TMPDIR of its own, and the earlier
+# runs' removed as the next one's first test starts. cargo-mutants runs one mutant at a time, so
+# they are a mutant's that ended, whose killed tests (`terminate = "immediate"`) dropped no
+# `TempDir`: 22 GB of them within the 12 minutes the age sweep (group(), below) waits, on a
+# mid-sized diff's leader0-node mutants, until the disk was full.
+cat > "$run/tests" <<'TESTS'
+#!/usr/bin/env bash
+if [ -n "${NEXTEST_RUN_ID:-}" ]; then
+  d=$LEADER0_TESTS/$NEXTEST_RUN_ID
+  if [ ! -d "$d" ]; then
+    for o in "$LEADER0_TESTS"/*; do [ "$o" = "$d" ] || rm -rf "$o" 2> /dev/null || true; done
+    mkdir -p "$d"
+  fi
+  export TMPDIR=$d
+fi
+exec "$@"
+TESTS
 # only the workspace's crates instrumented: the dependencies are the mutants' build's
 printf '#!/usr/bin/env bash\nexec "$@" -C instrument-coverage\n' > "$run/wrap"
-chmod +x "$run/runner" "$run/wrap"
+chmod +x "$run/runner" "$run/wrap" "$run/tests"
 # (as cargo-mutants builds: `cap_lints`, deps at opt-level 2; and the models' checks at
 # opt-level 2, 5x faster (their suite: 1,290 s to 260 s), overflow checks and debug assertions
 # on all the same)
@@ -300,13 +346,19 @@ group() {
     find "$run/tmp" -mindepth 1 -maxdepth 1 -mmin +"$age" -exec rm -rf {} + 2>/dev/null || true
   done &
   sweeper=$!
-  cargo_ cargo mutants --no-config --test-tool=nextest --cap-lints=true --in-place \
+  cargo_ env "$runner=$run/tests" LEADER0_TESTS="$run/tmp/tests" \
+    cargo mutants --no-config --test-tool=nextest --cap-lints=true --in-place \
     --in-diff "$run/pr.diff" --no-shuffle --baseline=skip \
     --timeout="$t" "${build[@]/#/--cargo-arg=}" -o "$d/$k" \
     "${fa[@]}" "${ta[@]}" "$@" || y=$?
   kill "$sweeper" 2>/dev/null || true
+  wait "$sweeper" 2>/dev/null || true
+  emptied
   return "$y"
 }
+# The run's TMPDIR emptied: nothing runs once a group or the coverage run has ended, and what its
+# tests left (the last mutant's, a build's) is no next one's
+emptied() { find "$run/tmp" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2> /dev/null || true; }
 mutate() {
   local name=$1 features=$2 d=$run/$1 x=0 y k pk=()
   shift 2
@@ -323,11 +375,13 @@ for p in sorted({m["package"] for m in ms}): print("-p\n" + p)' \
   if ! cargo_ env RUSTFLAGS="$caps" RUSTC_WORKSPACE_WRAPPER="$run/wrap" "$runner=$run/runner" LEADER0_COV="$d/cov" \
       cargo nextest run --no-fail-fast "${pk[@]}" "${build[@]}" "${testargs[@]}" \
       --status-level pass --final-status-level none > "$d/tests.txt" 2>&1; then
+    emptied
     cp "$d/tests.txt" "$out/mutants-$name-baseline.txt"
     echo "mutants.sh: $name: tests fail unmutated (the baseline): mutants-$name-baseline.txt" >&2
     [ 4 -le "$c" ] || c=4
     return
   fi
+  emptied
   { cargo_ env RUSTFLAGS="$caps" RUSTC_WORKSPACE_WRAPPER="$run/wrap" cargo nextest list "${pk[@]}" "${build[@]}" \
       --message-format json | python3 -c 'import json, sys
 print("\n".join(s["binary-path"] for s in json.load(sys.stdin)["rust-suites"].values()))'
