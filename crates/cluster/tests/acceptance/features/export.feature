@@ -1,5 +1,5 @@
 @export @community
-Feature: An export class's streams are a Delta table of Parquet files that engines read
+Feature: An export class's streams are a Delta or Iceberg table of Parquet files that engines read
   An operator gives a node an export table (`export`, a directory or a bucket) and marks a
   class to go there (`export: true`). The node writes the class's events as Parquet files under
   `topic=<stream>/dt=<day>/`, each once, and commits them in a Delta log of its own, so DuckDB's
@@ -82,3 +82,27 @@ Feature: An export class's streams are a Delta table of Parquet files that engin
     And node 0 is started
     And the writer appends 20 more batches within 30 seconds
     Then within 30 seconds the export table holds the writer's 40 events of stream "raw.trades.binance", each once
+
+  Scenario: DuckDB reads the exported topic as an Apache Iceberg table
+    Given a 1-node cluster with 1 MiB segments
+    And the operator exports class "raw.*" of node 0 to a directory every 200 ms as "iceberg"
+    When a writer appends 50 batches of 100 bytes to stream "raw.trades.binance" with 1 copy
+    Then within 30 seconds DuckDB's iceberg_scan of the export table reads stream "raw.trades.binance"'s 50 events once each, under topic "raw.trades.binance" and day "1970-01-01", the one with no event time under the day it was accepted
+
+  Scenario: A node killed while exporting Iceberg resumes with no event twice and none lost
+    Given a 1-node cluster with 1 MiB segments
+    And the operator exports class "raw.*" of node 0 to a directory every 200 ms as "iceberg"
+    When a writer appends 30 batches of 100 bytes to stream "raw.trades.binance" with 1 copy
+    And node 0 is killed once the export table holds a file of stream "raw.trades.binance"
+    And node 0 is started
+    And the writer appends 30 more batches within 30 seconds
+    Then within 30 seconds the export table holds the writer's 60 events of stream "raw.trades.binance", each once
+
+  Scenario: A deleted stream leaves an Iceberg table
+    Given a 1-node cluster with 1 MiB segments
+    And the operator exports class "raw.*" of node 0 to a directory every 200 ms as "iceberg"
+    When a writer appends 20 batches of 100 bytes to stream "raw.trades.binance" with 1 copy
+    And a writer appends 20 batches of 100 bytes to stream "raw.trades.okx" with 1 copy
+    And within 30 seconds the export table holds 20 events of stream "raw.trades.binance"
+    And stream "raw.trades.binance" is deleted through node 0
+    Then within 30 seconds the export table holds no event of stream "raw.trades.binance" and 20 of stream "raw.trades.okx"
