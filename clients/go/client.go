@@ -852,6 +852,23 @@ func backoff(round int) time.Duration {
 // its copy past the gap may hold the old ones).
 var ErrRefused = errors.New("leader0: append refused")
 
+// refusedAck is a node's refusal of an append, with its ack status: 2 (Conflict) or 4
+// (Rejected, below the newest epoch of its writer the node holds: its fence). It is ErrRefused
+// to a caller; the producer tells a Rejected one apart (rule R18, Producer.finish).
+type refusedAck struct{ status byte }
+
+func (r refusedAck) Error() string { return fmt.Sprintf("%v (status %d)", ErrRefused, r.status) }
+func (r refusedAck) Unwrap() error { return ErrRefused }
+
+// ackRejected is the ack status of a batch below its writer's newest epoch on the node.
+const ackRejected = 4
+
+// fenced is whether err is a node's refusal by its fence (ack Rejected).
+func fenced(err error) bool {
+	var r refusedAck
+	return errors.As(err, &r) && r.status == ackRejected
+}
+
 // ErrOutcomeUnknown is a batch whose outcome cannot be known and that is not sent again: refused
 // after an attempt whose outcome was unknown (that attempt may be stored), or sent after such a
 // batch in its epoch. Its events may be read once already, or never: sending them again may store
@@ -903,7 +920,7 @@ func (t *tries) settle(f frame, err error) (bool, error) {
 	case (f.body[0] == 2 || f.body[0] == 4) && t.unknown:
 		return true, fmt.Errorf("%w after %d attempts: %v, then refused (status %d)", ErrOutcomeUnknown, t.attempt, t.last, f.body[0])
 	case f.body[0] == 2 || f.body[0] == 4:
-		return true, fmt.Errorf("%w (status %d)", ErrRefused, f.body[0])
+		return true, refusedAck{f.body[0]}
 	default: // Unknown: fewer copies than asked; retry
 		t.unknown = true
 		t.last = fmt.Errorf("leader0: append outcome unknown (status %d, %d copies)", f.body[0], f.body[1])
@@ -1323,6 +1340,44 @@ func (cl *Client) ends(ctx context.Context, stream string) ([]ends, error) {
 		out = append(out, a)
 	}
 	return out, nil
+}
+
+// newest is the newest epoch of `writer` the nodes of `stream` that answer name
+// (Control::Ends): the epoch below which they take no batch of it. A node that does not answer
+// is passed over; 0 if none answers (Rust's Client::newest).
+func (cl *Client) newest(ctx context.Context, stream, writer string) uint64 {
+	its, _, err := cl.nodesOf(ctx, stream, cl.preferred(stream))
+	if err != nil {
+		return 0
+	}
+	body, err := json.Marshal(control{Op: "ends", Stream: stream})
+	if err != nil {
+		return 0
+	}
+	var top uint64
+	for _, node := range its {
+		f, err := cl.call(ctx, node, kindControl, body)
+		if err != nil || f.kind != kindControlResp {
+			continue
+		}
+		var r controlResp
+		if json.Unmarshal(f.body, &r) != nil {
+			continue
+		}
+		if a, err := r.ends(); err == nil {
+			top = max(top, a.fences[writer])
+		}
+	}
+	return top
+}
+
+// nextEpoch is a producer's epoch after a refusal: above its own (`old`), and above `newest`,
+// the newest epoch of its writer a node fences below (0: none known), whatever the clock (`now`)
+// reads, saturating at MaxUint64 (the CursorBound model in crates/models/src/cursor.rs,
+// NewestPlusOne; Rust's next_epoch).
+func nextEpoch(now, old, newest uint64) uint64 {
+	up := func(e uint64) uint64 { return e + min(1, ^uint64(0)-e) }
+	return max(now, up(old), up(newest))
 }
 
 // nextFold is when a consumer whose cursor is `n` long after a fold (`asked`: it was asked of
@@ -1829,12 +1884,20 @@ func (p *Producer) finish(err error) (bool, error) {
 	case err == nil:
 		return true, nil
 	}
+	// (refused by a node's fence: past the newest epoch of the writer its nodes name, which a
+	// producer whose clock is ahead of this one's may hold: rule R18; CursorBound, NewestPlusOne)
+	var newest uint64
+	if fenced(err) && p.cl != nil {
+		ctx, cancel := context.WithTimeout(p.cl.ctx, p.cl.appendDeadline())
+		newest = p.cl.newest(ctx, p.log.Stream, p.log.Writer)
+		cancel()
+	}
 	// (nothing of it stored, unless an attempt before was of an outcome unknown; past it the
 	// epoch may hold a gap)
 	if !errors.Is(err, ErrOutcomeUnknown) && (retried || !nothing) {
 		err = fmt.Errorf("%w (an attempt before was of an outcome unknown, or the client closed): %v", ErrOutcomeUnknown, err)
 	}
-	p.log.Epoch = max(epochNow(), p.log.Epoch+1)
+	p.log.Epoch = nextEpoch(epochNow(), p.log.Epoch, newest)
 	p.nextSeq = 0
 	p.unsure = errors.Is(err, ErrOutcomeUnknown)
 	return true, err
