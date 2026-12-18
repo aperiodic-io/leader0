@@ -769,7 +769,7 @@ what the test reads).
 | `log::proofs::manifest_decode_never_panics` | a manifest slot of any bytes decodes or is refused, and says write caching only in format 3 | 0..=125 bytes |
 | `log::proofs::newer_never_panics` | `newer` and `slot_sums` of any bytes never panic; a format is said newer only under its magic and past `SEG_VERSION`; a slot sums only with its body inside it | 0..=29 bytes, any checksum |
 | `log::proofs::index_decode_two_keys`, `index_decode_covers_records` (`index_decode_never_panics` before) | an index file of any bytes decodes or is refused; an accepted one declares what it holds, and its key runs cover its by-key section | 0..=68 bytes: no record, two keys of up to 2 bytes; 0..=162 bytes: one record in each section, one key of up to 4 bytes |
-| `log::proofs::unwritten_run_passes_only_steps_with_no_header` | the tail walk's run (`unwritten_run`) never panics, moves a whole number of steps, at least one, and passes only steps before the window's end whose 8 bytes are read and do not start with the magic | 40 bytes, any start in them, a window of up to 64 bytes, any magic |
+| `log::proofs::unwritten_run_passes_only_steps_with_no_header` | the tail walk's run (`unwritten_run`) never panics, moves a whole number of steps, at least one, and passes only steps whose 8 bytes are read and do not start with the magic | 40 bytes, any start in them, any magic |
 
 CRC-32C is stubbed (unconstrained, or constant for the round trip), so the proofs also cover a
 torn or foreign write whose checksum happens to match.

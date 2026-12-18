@@ -3483,7 +3483,7 @@ fn scan(
                 continue;
             }
         }
-        pos += unwritten_run(&w.buf, rel, window_end - pos, magic);
+        pos += unwritten_run(&w.buf, rel, magic);
     }
     // With write caching, a later group may be part of the unsynced tail: everything written
     // past x must then lie within the bound. `dirty` ends at or before the end of the furthest
@@ -3574,14 +3574,13 @@ const SEARCH_WINDOW: u64 = (2 * MAX_GROUP + record::MAX_RECORD) as u64;
 
 /// How far the tail walk moves on from a position (at `rel` in `buf`) where nothing of this
 /// segment was written: one step of 8 bytes, and every next step whose 8 bytes are in `buf`
-/// and do not start with `magic` (no header there, `Window::written_at`), of those that start
-/// before `left` (the window's end; a header there may run past it). The 8-byte walk passed
+/// and do not start with `magic` (no header there, `Window::written_at`). The 8-byte walk passed
 /// each of them one at a time, a `cover_ahead` each: 10M steps over 80 MiB, 75% of a restart
-/// (0.1 s, 0.3 s on a loaded CPU, #40; `props_tail_walk`).
-fn unwritten_run(buf: &[u8], rel: usize, left: u64, magic: u32) -> u64 {
-    // (`left` is within the window, 80 MiB and a record: it fits a usize)
-    let steps = left.div_ceil(8) as usize;
-    let unwritten = (buf[rel..].chunks_exact(8).take(steps).skip(1))
+/// (0.1 s, 0.3 s on a loaded CPU, #40; `props_tail_walk`). A run may pass the window's end
+/// (the buffer reads ahead past it): the walk stops there all the same, and nothing reads where
+/// it stopped unless it found a later group, before the end.
+fn unwritten_run(buf: &[u8], rel: usize, magic: u32) -> u64 {
+    let unwritten = (buf[rel..].chunks_exact(8).skip(1))
         .take_while(|c| u32_at(c, 0) != magic)
         .count();
     8 * (1 + unwritten as u64)
@@ -3954,20 +3953,20 @@ mod proofs {
 
     /// The tail walk's run over bytes read from the disk (`unwritten_run`): no panic wherever in
     /// the buffer it starts, a whole number of 8-byte steps, at least one, and every step it
-    /// passes after the first is one the 8-byte walk passed: before the window's end, its
-    /// 8 bytes in the buffer, no magic at its start.
+    /// passes after the first is one the 8-byte walk passed: its 8 bytes in the buffer, no
+    /// magic at its start.
     #[kani::proof]
     #[kani::unwind(7)]
     fn unwritten_run_passes_only_steps_with_no_header() {
         let b: [u8; 40] = kani::any();
-        let (rel, left, magic): (usize, u64, u32) = (kani::any(), kani::any(), kani::any());
-        kani::assume(rel <= b.len() && left <= 64);
-        let r = unwritten_run(&b, rel, left, magic);
+        let (rel, magic): (usize, u32) = (kani::any(), kani::any());
+        kani::assume(rel <= b.len());
+        let r = unwritten_run(&b, rel, magic);
         assert!(r >= 8 && r % 8 == 0);
         let p: u64 = kani::any();
         kani::assume(p >= 8 && p < r && p % 8 == 0);
         let at = rel + p as usize;
-        assert!(p < left && at + 8 <= b.len() && u32_at(&b, at) != magic);
+        assert!(at + 8 <= b.len() && u32_at(&b, at) != magic);
     }
 
     #[kani::proof]
@@ -6134,11 +6133,11 @@ mod props_tail_walk {
     use proptest::prelude::*;
 
     /// The 8-byte walk `scan` took past a clean end: from `rel`, the first step on whose first 4
-    /// bytes are not all in `buf` or are `magic` (`Window::written_at` may hold there), or the
-    /// first at `left` or past it (the window's end).
-    fn reference(buf: &[u8], rel: usize, left: u64, magic: u32) -> u64 {
+    /// bytes are not all in `buf` or are `magic` (`Window::written_at` may hold there). (Where
+    /// the window ends, the walk stops wherever this does: `unwritten_run`.)
+    fn reference(buf: &[u8], rel: usize, magic: u32) -> u64 {
         let mut p = 8u64;
-        while p < left {
+        loop {
             let at = rel + p as usize;
             if at + 8 > buf.len() || u32_at(buf, at) == magic {
                 break;
@@ -6159,7 +6158,6 @@ mod props_tail_walk {
         fn the_tail_walk_passes_what_the_8_byte_walk_passes_and_stops_where_it_looks(
             len in 0usize..4096,
             rel in 0usize..4096,
-            left in 0u64..5000,
             plants in proptest::collection::vec((0usize..4096, any::<bool>()), 0..6),
             noise in any::<bool>(),
         ) {
@@ -6179,8 +6177,8 @@ mod props_tail_walk {
                 }
             }
             let rel = rel.min(len);
-            let got = unwritten_run(&buf, rel, left, magic);
-            prop_assert_eq!(got, reference(&buf, rel, left, magic));
+            let got = unwritten_run(&buf, rel, magic);
+            prop_assert_eq!(got, reference(&buf, rel, magic));
         }
     }
 }
