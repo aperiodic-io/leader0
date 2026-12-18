@@ -11,6 +11,7 @@ fn config(dir: &std::path::Path) -> NodeConfig {
     let mut c = leader0_node::test_util::single(0, "a", dir.to_path_buf(), "tok".into());
     c.segment_size = 1 << 20;
     c.dedup_window_ms = Some(300_000);
+    c.alone = true; // (the one-node binary: its rebuilt window drops, `NodeConfig::alone`)
     c
 }
 

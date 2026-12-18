@@ -1426,10 +1426,19 @@ pub fn dedup_now_s() -> u64 {
         .now_s()
 }
 
-/// A batch queued to the log by `begin_local`; `claimed`: it took dedup ids.
+/// A batch queued to the log by `begin_local`; `claimed`: it took dedup ids, `claims`.
 pub struct Queued {
     rx: oneshot::Receiver<Result<u64, String>>,
     claimed: bool,
+    claims: Vec<u64>,
+}
+
+impl Queued {
+    /// The dedup ids the batch claimed (unconfirmed: `LocalNode::confirm` once it is
+    /// acknowledged).
+    pub fn claims(&self) -> &[u64] {
+        &self.claims
+    }
 }
 
 pub enum Local {

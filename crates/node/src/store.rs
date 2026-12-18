@@ -254,14 +254,24 @@ impl std::ops::DerefMut for Logs {
 
 /// A log id's hash, for `Inner::fast`. (Tests keep 2 bits of it: their logs clash often.)
 fn log_hash(id: &LogId) -> u64 {
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let seed =
+        *SEED.get_or_init(|| std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0u8));
+    let h = log_hash_with(seed, id);
+    if cfg!(test) { h % 4 } else { h }
+}
+
+/// `log_hash` under `seed`, the process's own (drawn at its start): a client names its
+/// writers and streams, and one that could compute their hashes could pick names that all
+/// land in one bucket of `fast` (each lookup then a walk of them all).
+fn log_hash_with(seed: u64, id: &LogId) -> u64 {
     // (two one-shot hashes, the writer's seeded by the stream's and the epoch: a streaming
     // hasher's state cost more than the names)
-    use xxhash_rust::xxh3::{xxh3_64, xxh3_64_with_seed};
-    let h = xxh3_64_with_seed(
+    use xxhash_rust::xxh3::xxh3_64_with_seed;
+    xxh3_64_with_seed(
         id.writer.as_bytes(),
-        xxh3_64(id.stream.as_bytes()) ^ id.epoch,
-    );
-    if cfg!(test) { h % 4 } else { h }
+        xxh3_64_with_seed(id.stream.as_bytes(), seed) ^ id.epoch,
+    )
 }
 
 /// A hasher of a hash (`log_hash`): `fast` hashes nothing again.
@@ -1671,3 +1681,26 @@ mod model_news;
 /// the schedule, a checkpoint the node took is one it holds.
 #[cfg(all(test, shuttle))]
 mod model_shuttle;
+
+/// Why: `log_hash` is seeded per process, so no client can pick names whose hashes clash in
+/// `Inner::fast`: unseeded, a writer's hash was the same in every node and every run, and
+/// computable by anyone.
+#[cfg(test)]
+mod props_log_hash {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn a_log_s_hash_depends_on_the_process_s_seed(
+            writer in "[a-z]{1,12}", stream in "[a-z]{1,12}", epoch in any::<u64>(),
+            a in any::<u64>(), b in any::<u64>(),
+        ) {
+            prop_assume!(a != b);
+            let id = LogId { stream, writer, epoch };
+            prop_assert_eq!(log_hash_with(a, &id), log_hash_with(a, &id));
+            prop_assert_ne!(log_hash_with(a, &id), log_hash_with(b, &id));
+            prop_assert_eq!(log_hash(&id), log_hash(&id));
+        }
+    }
+}

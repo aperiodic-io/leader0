@@ -196,7 +196,8 @@ async fn run<A: crate::addon::Addon>(cmd: Cmd, stop: Option<crate::sigterm::Stop
     match cmd {
         Cmd::Serve { config, .. } => {
             let bytes = std::fs::read(&config).context("read config")?;
-            let cfg = NodeConfig::parse(&bytes).context("read config")?;
+            let mut cfg = NodeConfig::parse(&bytes).context("read config")?;
+            cfg.alone = true;
             // SIGTERM: at once until the node serves, then a drain (`sigterm`)
             let deadline = std::time::Duration::from_millis(cfg.drain_timeout_ms);
             let node = LocalNode::<A>::start_as(cfg).await?;

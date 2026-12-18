@@ -4,6 +4,7 @@ fn config(dir: &std::path::Path) -> NodeConfig {
     let mut c = NodeConfig::single(0, "a", dir.into(), "tok".into());
     c.target_copies = 1;
     c.dedup_window_ms = Some(300_000);
+    c.alone = true; // (the one-node binary: its rebuilt window drops, `NodeConfig::alone`)
     c
 }
 
