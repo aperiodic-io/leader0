@@ -58,12 +58,12 @@ impl<A: Addon> LocalNode<A> {
                 let write_mark = batch.is_none();
                 // (a gone point only with no batch: a catch-up's word, `Owner::sync`; taken
                 // with the log in one write, `Copy::go`, before anything says it)
-                let told_gone = if write_mark { gone } else { 0 };
+                let told_gone = crate::owned::decide::told_gone(write_mark, gone);
                 let (owned, store, s) = (self.owned.clone(), self.store.clone(), stream.clone());
                 let accept = move |wait| {
                     // (a checkpoint only where this node's retention left it, as this request
                     // leaves it, and pinned in the same look: model rule `ckpt_held`)
-                    let still = |k| k >= gone;
+                    let still = |k| crate::owned::decide::checkpoint_still(k, gone);
                     let keeps = |k| still(k) && pin(&store, &s, &log, k);
                     // retention keeps what the copy took, in the order the copies were stored
                     // (a pin above it let go)
@@ -120,17 +120,15 @@ impl<A: Addon> LocalNode<A> {
         // (the runs it holds to, model rule `rank_held`: an owner of any release that ranks a
         // copy by its last run, at a takeover or a fork's look, ranks it as `best` does; an
         // owner's request, whose catch-up goes by `held`, the runs whole)
-        let log = match own {
-            true => copy.log,
-            false => copy.runs_held(held),
-        };
+        let (fence, ckpt, refused) = (copy.fence, copy.ckpt, answer.err());
+        let log = crate::owned::decide::reply_log(copy, held, own);
         Ok(ControlResp::Copy {
             held,
             acked,
-            fence: copy.fence,
+            fence,
             log,
-            refused: answer.err(),
-            ckpt: copy.ckpt,
+            refused,
+            ckpt,
             // (the cluster's node names its lists: `Node::owned_control`)
             lists: vec![],
         })
@@ -160,19 +158,19 @@ impl<A: Addon> LocalNode<A> {
     /// none of it, and a takeover from such nodes starts at 0.
     pub fn handed_copy(&self, stream: &str) -> Result<Option<Control>> {
         let copy = self.owned.get(stream)?;
-        let Some(&(epoch, start)) = copy.log.last() else {
+        if copy.log.last().is_none() {
             return Ok(None);
-        };
+        }
         let held = self.held_copy(stream, &copy);
         let acked = self.acked_of(stream, &copy);
         // (no further than an owner's word may go, `Copy::go`: what it inherited, or acked)
-        let gone = held.min(start.max(acked));
+        let handoff = crate::owned::decide::handoff(&copy.log, held, acked).expect("a log");
         Ok(Some(Control::Own {
             stream: stream.into(),
-            epoch,
+            epoch: handoff.epoch,
             log: copy.log,
             batch: None,
-            gone,
+            gone: handoff.gone,
             acked,
             ckpt: None,
         }))
@@ -182,8 +180,8 @@ impl<A: Addon> LocalNode<A> {
     /// RAM if it is of the same log (one of another log says nothing of this one), else the
     /// copy's (what a hand-off and a peer's look hand over).
     fn acked_of(&self, stream: &str, copy: &crate::owned::Copy) -> u64 {
-        let mark = self.mark_of(stream).filter(|m| m.0 == copy.log);
-        mark.map_or(0, |m| m.1).max(copy.acked)
+        let mark = self.mark_of(stream);
+        crate::owned::decide::acked_of(copy, mark.as_ref())
     }
 
     /// The owner of `log` says `acked` of it is acknowledged: kept, the mark carried over from
@@ -195,8 +193,7 @@ impl<A: Addon> LocalNode<A> {
         let grew = {
             let mut c = self.committed.lock();
             let old = c.entry(stream.into()).or_default();
-            let mark = crate::owned::carry(&old.0, old.1, log, acked);
-            let grew = mark > old.1;
+            let (mark, grew) = crate::owned::decide::carried_mark(&old.0, old.1, log, acked);
             *old = (log.to_vec(), mark);
             grew
         };
@@ -403,13 +400,7 @@ impl<A: Addon> LocalNode<A> {
             return Ok(Err(Refused::Malformed));
         };
         let (log, first) = (&batch.id.log, batch.id.first_seq);
-        let run_end = (copy.log.iter())
-            .find(|r| r.1 > first)
-            .map_or(u64::MAX, |r| r.1);
-        let ours = log.stream == stream
-            && log.writer == OWNER
-            && copy.epoch_at(first) == Some(log.epoch)
-            && batch.end_seq() <= run_end;
+        let ours = crate::owned::decide::batch_fits(copy, stream, log, first, batch.end_seq());
         if !ours || self.too_large(&batch) {
             return Ok(Err(Refused::Malformed));
         }
@@ -427,16 +418,13 @@ impl<A: Addon> LocalNode<A> {
     /// `skip_trimmed`): what this node lacks of each run's owner log below it is gone here
     /// too (`Store::gone_below`), and how far it holds the log is counted afresh.
     pub(super) fn gone_below(&self, stream: &str, copy: &crate::owned::Copy, gone: u64) {
-        for (i, &(epoch, start)) in copy.log.iter().enumerate() {
-            let end = copy.log.get(i + 1).map_or(u64::MAX, |r| r.1);
-            if start < gone {
-                let log = LogId {
-                    stream: stream.into(),
-                    writer: OWNER.into(),
-                    epoch,
-                };
-                self.store.gone_below(&log, end.min(gone));
-            }
+        for (epoch, end) in crate::owned::decide::gone_ranges(&copy.log, gone) {
+            let log = LogId {
+                stream: stream.into(),
+                writer: OWNER.into(),
+                epoch,
+            };
+            self.store.gone_below(&log, end);
         }
         self.held.lock().remove(stream);
     }
@@ -447,7 +435,7 @@ impl<A: Addon> LocalNode<A> {
         let mut known = self.held.lock();
         // a log that names a deleted owner log holds nothing (its batches are forgotten)
         let floor = self.store.floor(stream);
-        if copy.log.iter().any(|r| r.0 < floor) {
+        if crate::owned::decide::names_deleted(&copy.log, floor) {
             known.remove(stream);
             return 0;
         }
