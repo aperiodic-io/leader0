@@ -212,6 +212,7 @@ Feature: Key-based dedup is the operator's choice
     And node 1 is killed and restarted
     And node 2 is killed and restarted
     And writer "e" appends an event with dedup key "t1" to stream "raw" through its first node
+    And repair has run on every node
     Then stream "raw" holds 3 events on its first node
     And two consumers of stream "raw" each deliver 1 event
 
