@@ -819,13 +819,14 @@ impl<X: Ext> Exporter<X> {
             metadata.location
         );
         let (_, parts, _) = schema_json(cfg)?;
+        // (the current snapshot holds every log's watermark: an engine may expire the others)
         let mut watermarks = BTreeMap::new();
-        for snap in &metadata.snapshots {
-            if let Some(s) = snap.summary.extra.get("leader0.watermarks") {
-                let m: BTreeMap<String, u64> =
-                    serde_json::from_str(s).context("snapshot watermarks")?;
-                watermarks.extend(m);
-            }
+        if let Some(snap) = metadata
+            .current_snapshot_id
+            .and_then(|id| metadata.snapshots.iter().find(|s| s.snapshot_id == id))
+            && let Some(s) = snap.summary.extra.get("leader0.watermarks")
+        {
+            watermarks = serde_json::from_str(s).context("snapshot watermarks")?;
         }
         let mut removed = BTreeMap::new();
         if let Some(snap) = metadata
@@ -1301,10 +1302,15 @@ impl<X: Ext> Exporter<X> {
                 ("total-files-size".into(), total_size.to_string()),
                 ("changed-partition-count".into(), live.len().to_string()),
             ]);
-            if !wm_changed.is_empty() {
+            let all_marks: BTreeMap<String, u64> = {
+                let mut m = table.watermarks.clone();
+                m.extend(wm_changed.clone());
+                m
+            };
+            if !all_marks.is_empty() {
                 extra.insert(
                     "leader0.watermarks".into(),
-                    serde_json::to_string(&wm_changed)?,
+                    serde_json::to_string(&all_marks)?,
                 );
             }
             if !removed_next.is_empty() {
@@ -2108,6 +2114,67 @@ mod model_iceberg {
             .collect();
         seqs.sort();
         assert_eq!(seqs, [0, 1, 2]);
+        Ok(())
+    }
+
+    /// Why: a log's watermark was in the snapshot that last moved it alone, read as the union of
+    /// every snapshot's. An engine's `expire_snapshots` dropped that snapshot, and the restarted
+    /// node read the log from 0 again: its rows twice. Each snapshot now holds every watermark,
+    /// and the current one is read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_watermarks_survive_the_expiry_of_the_snapshots_that_moved_them() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let table = tempfile::tempdir()?;
+        let url = format!("file://{}", table.path().display());
+        let open = || {
+            let mut cfg = NodeConfig::single(0, "a", data.path().into(), "tok".into());
+            cfg.export = Some(config(&url, serde_json::json!({})));
+            cfg.streams.insert(
+                "trades".into(),
+                StreamConfig {
+                    export: true,
+                    ..Default::default()
+                },
+            );
+            LocalNode::open(cfg)
+        };
+        let node = open().await?;
+        for w in ["w1", "w2"] {
+            let log = LogId {
+                stream: "trades".into(),
+                writer: w.into(),
+                epoch: 1,
+            };
+            assert!(
+                node.append(1, Batch::encode(&log, 0, &[(1, b"x")])?)
+                    .await
+                    .is_success()
+            );
+            node.export_pass_at(crate::store::now_ms()).await?;
+        }
+        node.shutdown().await;
+        // an engine expires every snapshot but the current one
+        let dir = table.path().join("metadata");
+        let newest = std::fs::read_dir(&dir)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.to_string_lossy().ends_with(".metadata.json"))
+            .max()
+            .unwrap();
+        let mut m: serde_json::Value = serde_json::from_slice(&std::fs::read(&newest)?)?;
+        let cur = m["current-snapshot-id"].clone();
+        m["snapshots"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|s| s["snapshot-id"] == cur);
+        m["snapshot-log"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|s| s["snapshot-id"] == cur);
+        std::fs::write(&newest, serde_json::to_vec(&m)?)?;
+        let node = open().await?;
+        node.export_pass_at(crate::store::now_ms()).await?;
+        assert_eq!(scan_iceberg(&url).await?.len(), 2, "no row twice");
         Ok(())
     }
 
