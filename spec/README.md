@@ -4842,17 +4842,26 @@ From darkfiber#954 (almostintuitive); what the listener is and is not: docs/KAFK
 **Protocol models.** `KafkaProducer`: one nontransactional producer id on one partition, two
 sequence numbers and two payloads, any retries, the listener's cache forgotten at any step (a
 crash, an eviction, a takeover); each append under the partition's lock is one owned append or
-none (`OwnerRpc` checks that protocol, its fencing included). Rules `replay`, `contiguous`,
-`compare`; invariants `OnceInOrder`, `SameBytes`. `KafkaGroup`: classic dynamic membership of
+none (`OwnerRpc` checks that protocol, its fencing included), of one batch or, as a group commit,
+of two batches queued behind an append in flight, decided in queue order (`Round`: the listener's
+`commit::plan`; no second append of a stream is ever in flight, so the owned protocol is the
+same). Rules `replay`, `contiguous`, `compare`, `in_round`; invariants `OnceInOrder`, `SameBytes`. `KafkaGroup`: classic dynamic membership of
 two members over three generations; a join, an expiry or a restart starts a generation with no
 assignment, a sync installs one, a heartbeat or commit names a member and a generation, a stale
 one delayed. Rules `fence`, `expire`, `immutable`; invariants `CurrentGeneration`,
-`LiveMember`, `StableAssignment`. Eight PR configs: each model with every rule on, and one
+`LiveMember`, `StableAssignment`. Nine PR configs: each model with every rule on, and one
 config per rule turned off that must fail on the invariant it keeps
-(`kafka/MC_producer_no_replay`, `_gap`, `_no_compare`; `kafka/MC_group_no_fence`,
+(`kafka/MC_producer_no_replay`, `_gap`, `_no_in_round`, `_no_compare`; `kafka/MC_group_no_fence`,
 `_no_expire`, `_mutable`).
 
-**The code against the models.** `producer::model_producer` drives `ProducerIndex` with any
+**The code against the models.** `commit::model_commit` drives `commit::plan`, the group
+commit's decisions, with any batches of two producers (retries, conflicts, gaps, the next, and
+batches with no identity) cut into rounds of 1 to 4 and the index dropped and rebuilt from the
+log between some, against the same batches taken one at a time: the outcomes and the log are
+the same, and the offsets stored are dense. `model_door::pipelined_produces_are_answered_in_order_and_stored_in_order`
+runs it through the listener: eight Produce requests of two partitions sent before the first is
+answered, an idempotent producer's sequence numbers among them with a gap, answered in the
+order sent and stored once each. `producer::model_producer` drives `ProducerIndex` with any
 sequence of sends (retries, conflicts, gaps, the next) and forgets (the index rebuilt from the
 log by `scan`), against the model's reference with every rule on, and checks both invariants
 after each step, the five-batch window included. `group::model_group` drives `Group` with any

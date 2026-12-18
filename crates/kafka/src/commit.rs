@@ -1,0 +1,408 @@
+//! A partition's appends, grouped. A partition's owner takes one append at a time, and an append
+//! costs a round to a majority of the stream's nodes however small it is: at 25,000 records a
+//! second a record waited behind twenty queued appends. So the batches that arrive while an
+//! append is in flight wait in the partition's queue, and the next append is all of them in
+//! one (a group commit: `Tenant::commit_round`). The owner, its protocol and the nodes see an ordinary append; no
+//! second one of a stream is in flight, so nothing of the owned protocol changes.
+//!
+//! The rules (`model_commit` checks them against a reference that takes each batch alone):
+//! - **Queue order is request order.** Batches are queued by `Tenant::submit`, synchronously,
+//!   in the order its callers call it (a connection's Produce requests call it in the order
+//!   they came: `Gate`), and one round takes a prefix of the queue, so the log holds them in
+//!   that order and a producer's sequence numbers meet the index in the order they were sent.
+//! - **An answer is its own append's.** A batch is answered stored once the append that carries
+//!   it is acknowledged by a majority (the owner's `append` returns), never before; a batch of
+//!   a round whose append failed is answered the failure. The outcome of a failed append is not
+//!   known, so each batch of the round is answered as one append's would be (a timeout).
+//! - **Identity as for one.** Each idempotent batch is decided (`ProducerIndex::decide`) in
+//!   queue order against what the log holds and the batches before it in the round: a retry
+//!   of one stored is answered where it was stored and stores nothing, a gap or a conflict is
+//!   refused and stores nothing, the next one is stored after the round's earlier ones
+//!   (`plan`). A round whose append fails drops the index, which the log rebuilds.
+use crate::codec::*;
+use crate::producer::{Decision, Identity, ProducerIndex};
+use crate::tenant::{Tenant, fenced};
+use bytes::Bytes;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use tokio::sync::oneshot;
+
+/// The most one round carries, in payload bytes (an append is one wire batch, of at most
+/// `leader0_wire::proto::MAX_BATCH_BYTES` with its events' headers) and events (an append's
+/// limit is `MAX_EVENTS_PER_BATCH`). A round always takes the first batch, whatever it holds:
+/// one is held to what an append takes (`MAX_RECORDS_BYTES`, `MAX_EVENTS_PER_BATCH`).
+pub(crate) const ROUND_BYTES: usize = 5 << 20;
+pub(crate) const ROUND_EVENTS: usize = 49_152;
+
+/// What a stored batch is answered: the offset of its first record, and whether this call stored
+/// it (not a retry of one stored), or the error code.
+pub(crate) type Stored = std::result::Result<(u64, bool), i16>;
+
+/// A batch on its way to its partition's log.
+pub(crate) struct Submit {
+    /// (time in µs, envelope), one a record.
+    pub events: Vec<(u64, Bytes)>,
+    pub identity: Option<Identity>,
+    pub tx: oneshot::Sender<Stored>,
+}
+
+#[derive(Default)]
+struct Inner {
+    queue: Vec<Submit>,
+    /// A task is draining the queue: a batch queued now is taken by it.
+    draining: bool,
+}
+
+/// One partition's queue.
+#[derive(Default)]
+pub(crate) struct Queue(parking_lot::Mutex<Inner>);
+
+/// The queues of a prefix's partitions.
+#[derive(Default)]
+pub(crate) struct Queues(parking_lot::Mutex<HashMap<String, Arc<Queue>>>);
+
+/// What the index and the log make of one batch of a round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// Refused with this code, stores nothing.
+    Refused(i16),
+    /// A retry of the batch stored at this offset, stores nothing.
+    Retry(u64),
+    /// Stored at this offset.
+    Store(u64),
+}
+
+/// Decides a round's batches in order (model rules `contiguous`, `compare`), each as if it were
+/// alone after the ones before it: `base` is the log's length, each batch stored takes the
+/// offsets after the stored ones before it, and the index remembers it as stored there. An item
+/// is its identity and its number of records.
+pub(crate) fn plan(
+    index: &mut ProducerIndex,
+    base: u64,
+    items: &[(Option<Identity>, u64)],
+) -> Vec<Outcome> {
+    let mut next = base;
+    let mut out = Vec::with_capacity(items.len());
+    for &(identity, n) in items {
+        let at = match identity {
+            None => next,
+            Some(id) => match index.decide(id) {
+                Err(code) => {
+                    out.push(Outcome::Refused(code));
+                    continue;
+                }
+                Ok(Decision::Retry(at)) => {
+                    out.push(Outcome::Retry(at));
+                    continue;
+                }
+                Ok(Decision::Append) => {
+                    index.remember(id, next);
+                    next
+                }
+            },
+        };
+        next += n;
+        out.push(Outcome::Store(at));
+    }
+    out
+}
+
+impl Tenant {
+    fn queue(&self, stream: &str) -> Arc<Queue> {
+        let mut queues = self.queues.0.lock();
+        Arc::clone(queues.entry(stream.to_owned()).or_default())
+    }
+
+    /// Queues a batch for `stream`, and returns where its answer will come. It queues before it
+    /// returns: callers that call it one after another are queued in that order.
+    pub(crate) fn submit(
+        self: &Arc<Self>,
+        stream: &str,
+        events: Vec<(u64, Bytes)>,
+        identity: Option<Identity>,
+    ) -> oneshot::Receiver<Stored> {
+        let (tx, rx) = oneshot::channel();
+        let q = self.queue(stream);
+        let start = {
+            let mut inner = q.0.lock();
+            inner.queue.push(Submit {
+                events,
+                identity,
+                tx,
+            });
+            !std::mem::replace(&mut inner.draining, true)
+        };
+        if start {
+            let (me, stream) = (Arc::clone(self), stream.to_owned());
+            tokio::spawn(async move { me.drain(&stream, &q).await });
+        }
+        rx
+    }
+
+    /// Takes the queue's rounds, one after another, until it is empty.
+    async fn drain(self: &Arc<Self>, stream: &str, q: &Queue) {
+        // (a round that panics leaves no task draining: the batches left are dropped, answered
+        // as a failure, and the next batch starts a task again)
+        struct Done<'a>(&'a Queue);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                let mut inner = self.0.0.lock();
+                inner.queue.clear();
+                inner.draining = false;
+            }
+        }
+        let _done = Done(q);
+        loop {
+            let round = {
+                let mut inner = q.0.lock();
+                if inner.queue.is_empty() {
+                    inner.draining = false;
+                    return;
+                }
+                let (mut bytes, mut events, mut k) = (0, 0, 0);
+                for s in &inner.queue {
+                    let n = s.events.len();
+                    let b: usize = s.events.iter().map(|e| e.1.len()).sum();
+                    if k > 0 && (bytes + b > ROUND_BYTES || events + n > ROUND_EVENTS) {
+                        break;
+                    }
+                    (bytes, events, k) = (bytes + b, events + n, k + 1);
+                }
+                inner.queue.drain(..k).collect::<Vec<_>>()
+            };
+            self.commit_round(stream, round).await;
+        }
+    }
+
+    /// One round: the batches appended as one, each answered. An append that fails is tried
+    /// again once on a newer epoch when it was refused as fenced and no batch carries an
+    /// identity (a decision on a log another owner wrote to must be taken again, which the
+    /// producers' retry does).
+    async fn commit_round(self: &Arc<Self>, stream: &str, round: Vec<Submit>) {
+        let idem = round.iter().any(|s| s.identity.is_some());
+        let mut retried = false;
+        loop {
+            let answers = self.append_round(stream, &round, idem).await;
+            match answers {
+                Ok(answers) => {
+                    for (s, a) in round.into_iter().zip(answers) {
+                        let _ = s.tx.send(a);
+                    }
+                    return;
+                }
+                Err((code, newer)) => {
+                    if let Some(newer) = newer.filter(|_| !idem && !retried) {
+                        self.epochs.fetch_max(newer + 1, Ordering::Relaxed);
+                        retried = true;
+                        continue;
+                    }
+                    for s in round {
+                        let answer = code(&s);
+                        let _ = s.tx.send(Err(answer));
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// One try of a round's append: each batch's answer, or the code each is answered with (by
+    /// whether it carries an identity) and the epoch of the newer owner that fenced it.
+    async fn append_round(
+        self: &Arc<Self>,
+        stream: &str,
+        round: &[Submit],
+        idem: bool,
+    ) -> std::result::Result<Vec<Stored>, (fn(&Submit) -> i16, Option<u64>)> {
+        // (as a write that fails is answered when it was one append of its own: a timeout, but
+        // a batch with an identity whose stream cannot be read is a storage error)
+        let timed_out: fn(&Submit) -> i16 = |_| REQUEST_TIMED_OUT;
+        let storage: fn(&Submit) -> i16 = |s| match s.identity {
+            Some(_) => KAFKA_STORAGE_ERROR,
+            None => REQUEST_TIMED_OUT,
+        };
+        let claim = match self.owner_for(stream).await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("kafka: {stream} not appended: {e:#}");
+                return Err((storage, None));
+            }
+        };
+        let index = idem.then(|| {
+            (self.producers.lock().entry(stream.to_owned()))
+                .or_default()
+                .clone()
+        });
+        let mut index = match &index {
+            Some(i) => Some(i.lock().await),
+            None => None,
+        };
+        let mut owner = claim.lock().await;
+        if let Some(ix) = index.as_mut()
+            && let Err(e) = ix.catch_up(&owner).await
+        {
+            tracing::warn!("kafka: {stream} producer history: {e:#}");
+            drop(owner);
+            self.evict(stream).await;
+            return Err((storage, None));
+        }
+        let items: Vec<(Option<Identity>, u64)> = (round.iter())
+            .map(|s| (s.identity, s.events.len() as u64))
+            .collect();
+        let base = owner.len();
+        let outcomes = match index.as_mut() {
+            Some(ix) => plan(ix, base, &items),
+            None => plan(&mut ProducerIndex::default(), base, &items),
+        };
+        let events: Vec<(u64, &[u8])> = (round.iter().zip(&outcomes))
+            .filter(|(_, o)| matches!(o, Outcome::Store(_)))
+            .flat_map(|(s, _)| s.events.iter().map(|(t, b)| (*t, &b[..])))
+            .collect();
+        let at = match events.is_empty() {
+            true => base,
+            false => match owner.append(&events).await {
+                Ok(at) => at,
+                Err(e) => {
+                    let n: usize = round.len();
+                    tracing::warn!("kafka: {stream}: {n} batches not acknowledged: {e:#}");
+                    drop(owner);
+                    if let Some(ix) = index.as_mut() {
+                        // (it holds batches that were not stored: the log rebuilds it)
+                        **ix = ProducerIndex::default();
+                    }
+                    self.evict(stream).await;
+                    return Err((timed_out, fenced(&e)));
+                }
+            },
+        };
+        if let Some(ix) = index.as_mut() {
+            ix.scanned = owner.len();
+        }
+        drop(owner);
+        if !events.is_empty() {
+            self.appended.notify_waiters();
+        }
+        Ok(outcomes
+            .into_iter()
+            .map(|o| match o {
+                Outcome::Refused(code) => Err(code),
+                Outcome::Retry(at) => Ok((at, false)),
+                // (the owner appended where its length was: `at` is `base`)
+                Outcome::Store(planned) => Ok((at + (planned - base), true)),
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod model_commit {
+    //! `plan` against a reference that takes each batch alone, as `ProducerIndex::decide` and an
+    //! append of it would: a round's outcomes are the ones the batches get one after another
+    //! (the log the reference writes is the log the round writes).
+    use super::*;
+    use proptest::prelude::*;
+
+    fn id(producer: i64, seq: i32, count: i32, value: u8) -> Identity {
+        Identity {
+            id: producer,
+            epoch: 0,
+            seq,
+            count,
+            digest: [value; 32],
+        }
+    }
+
+    /// A batch sent: (producer, sequence, records, bytes) or a producer-less one (records).
+    #[derive(Clone, Debug)]
+    enum Send {
+        Idempotent(i64, i32, u8, u8),
+        Plain(u8),
+    }
+
+    fn send() -> impl Strategy<Value = Send> {
+        prop_oneof![
+            4 => (0i64..2, 0i32..10, 1u8..3, 0u8..2).prop_map(|(p, s, n, v)| Send::Idempotent(p, s, n, v)),
+            1 => (1u8..3).prop_map(Send::Plain),
+        ]
+    }
+
+    fn item(s: &Send) -> (Option<Identity>, u64) {
+        match *s {
+            Send::Idempotent(p, seq, n, v) => (Some(id(p, seq, i32::from(n), v)), u64::from(n)),
+            Send::Plain(n) => (None, u64::from(n)),
+        }
+    }
+
+    proptest! {
+        /// Why: a round that took several batches must answer each as if it had been the only
+        /// one in flight after the ones before it: the same offsets, the same retries and
+        /// refusals, the same log (OnceInOrder per producer, the offsets dense), however the
+        /// batches fall into rounds, and after the index is dropped (a failed append) and
+        /// rebuilt from the log.
+        #[test]
+        fn a_round_answers_as_each_batch_alone(
+            sends in proptest::collection::vec(send(), 1..24),
+            cuts in proptest::collection::vec(1usize..5, 1..24),
+            forget in proptest::collection::vec(any::<bool>(), 1..24),
+        ) {
+            // the reference: one batch at a time
+            let mut solo = ProducerIndex::default();
+            let mut solo_log: Vec<(Option<Identity>, u64)> = vec![];
+            let mut want = vec![];
+            for s in &sends {
+                let (identity, n) = item(s);
+                let at = solo_log.iter().map(|l| l.1).sum::<u64>();
+                let o = plan(&mut solo, at, &[(identity, n)])[0];
+                if matches!(o, Outcome::Store(_)) {
+                    solo_log.push((identity, n));
+                }
+                want.push(o);
+            }
+            // the rounds: the same batches, in groups, the index dropped between some of them
+            let mut index = ProducerIndex::default();
+            let mut log: Vec<(Option<Identity>, u64)> = vec![];
+            let mut got = vec![];
+            let mut rest = &sends[..];
+            let mut k = 0;
+            while !rest.is_empty() {
+                let take = cuts[k % cuts.len()].min(rest.len());
+                let (round, tail) = rest.split_at(take);
+                rest = tail;
+                if forget[k % forget.len()] {
+                    // (rebuilt from the log, as `catch_up` does)
+                    index = ProducerIndex::default();
+                    let mut at = 0;
+                    for (identity, n) in &log {
+                        if let Some(id) = identity {
+                            index.remember(*id, at);
+                        }
+                        at += n;
+                    }
+                }
+                k += 1;
+                let items: Vec<_> = round.iter().map(item).collect();
+                let base = log.iter().map(|l| l.1).sum::<u64>();
+                let outcomes = plan(&mut index, base, &items);
+                for (it, o) in items.iter().zip(&outcomes) {
+                    if matches!(o, Outcome::Store(_)) {
+                        log.push(*it);
+                    }
+                }
+                got.extend(outcomes);
+            }
+            prop_assert_eq!(&got, &want);
+            prop_assert_eq!(&log, &solo_log);
+            // the offsets stored are dense: each at the end of the one before
+            let mut next = 0;
+            for o in &got {
+                if let Outcome::Store(at) = o {
+                    prop_assert_eq!(*at, next);
+                    let n = log.iter().map(|l| l.1).scan(0, |s, n| { let a = *s; *s += n; Some((a, n)) })
+                        .find(|(a, _)| a == at).map(|x| x.1).unwrap();
+                    next += n;
+                }
+            }
+        }
+    }
+}
