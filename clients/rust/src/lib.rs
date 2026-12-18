@@ -1618,14 +1618,20 @@ impl<T: Transform> Producer<T> {
         self.unsure = !nothing(&e) || f.retried;
         // (refused by a node's fence: past the newest epoch of the writer its nodes name, which
         // a producer whose clock is ahead of this one's may hold: CursorBound, NewestPlusOne)
-        let fenced = (e.downcast_ref::<mesh::Refused>())
-            .is_some_and(|r| r.0.status == proto::AckStatus::Rejected);
-        let newest = match fenced && !encoded {
-            true => self.client.newest(&self.log.stream, &self.log.writer).await,
-            false => 0,
-        };
-        self.log.epoch = next_epoch(crate::clock::epoch_nanos(), self.log.epoch, newest);
+        let fence = (e.downcast_ref::<mesh::Refused>())
+            .filter(|r| r.0.status == proto::AckStatus::Rejected && !encoded)
+            .map(|r| mesh::Refused(r.0.clone()));
+        // (a new epoch first, and the refusal for the next flush to tell: a wait dropped while
+        // the nodes are asked leaves no batch in the refused epoch, and its refusal told)
+        let (now, old) = (crate::clock::epoch_nanos(), self.log.epoch);
+        self.log.epoch = next_epoch(now, old, 0);
         self.next_seq = 0;
+        if let Some(r) = fence.filter(|_| self.refused.is_none()) {
+            self.refused = Some(anyhow::Error::new(r).context("a batch was refused"));
+            let newest = self.client.newest(&self.log.stream, &self.log.writer).await;
+            self.log.epoch = next_epoch(now, old, newest);
+            self.refused = None;
+        }
         match self.unsure {
             true => Err(OutcomeUnknown::append(format!("{e:#}")).into()),
             false => Err(e),
@@ -6204,6 +6210,40 @@ mod model_cancel {
         let again = tokio::time::timeout(std::time::Duration::from_secs(10), p.take_oldest()).await;
         assert!(again.is_ok_and(|r| r.is_err_and(|e| e.is::<StillInFlight>())));
         assert!(p.in_flight() == 1 && p.flying.contains(&7));
+    }
+
+    /// Why: refused by a node's fence, a producer asks the nodes for its writer's newest epoch
+    /// (`Client::newest`) after it took the refused batch out of its window. Dropped there (a
+    /// timeout around `sync`, a node that does not answer), it kept its epoch and its next
+    /// sequence: the next batches went out in the fenced epoch, past the refused one's gap,
+    /// and the refusal was told to no one. It goes on in a new epoch from 0 whatever the wait,
+    /// and the next flush tells the refusal.
+    #[tokio::test]
+    async fn a_wait_dropped_while_it_asks_the_newest_epoch_leaves_the_refused_epoch() {
+        let (at, _keep) = silent().await;
+        let client = Client::connect(&[at], "tok").unwrap();
+        let mut p = client.producer("s", "w");
+        (p.next_seq, p.log.epoch) = (5, 7);
+        p.fly_as(
+            vec![],
+            b"a",
+            false,
+            refused_with(proto::AckStatus::Rejected),
+        );
+        let short = std::time::Duration::from_millis(20);
+        assert!(
+            tokio::time::timeout(short, p.take_oldest()).await.is_err(),
+            "it asks a node"
+        );
+        assert!(
+            p.log.epoch > 7 && p.next_seq == 0,
+            "{:?} at {}",
+            p.log,
+            p.next_seq
+        );
+        assert_eq!(p.in_flight(), 0);
+        let told = p.flush().await.unwrap_err();
+        assert!(told.append_refused(), "{told:#}");
     }
 
     /// Why: a flush dropped while it asks where its stream is had counted its batch's bytes

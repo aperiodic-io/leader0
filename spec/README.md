@@ -2957,7 +2957,8 @@ below the newest (`reserve_as`, "a retry of one held is no copy either"), and th
 does too. Not verified: a delete's floor. A delete deletes below every epoch the nodes hold
 (`delete_floor`), so after one the epoch ahead's floor refuses a producer below it as
 `Expired` (ack `Conflict`, not `Rejected`), and `Control::Ends` says no floor: the producer is
-shut out until its clock passes the floor. Only the writer's own epochs are modelled.
+shut out until its clock passes the floor. Only the writer's own epochs are modelled. Nor a producer whose token may write the stream and not read it: `Control::Ends` is a read
+(`Need::Read`), so its nodes refuse the ask, and it goes on at its clock as before the rule.
 
 `Forget`: a writer that never comes back (a producer named after its pod,
 say, so every rollout is a new one) is never fenced, so the fold never takes its log, and
