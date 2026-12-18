@@ -48,8 +48,16 @@ a new prefix and a fresh export.
   store without validators two writers racing can lower it; a reader then sees an older, whole
   snapshot until the next commit. The table's single exporter (the stream's archiver) makes
   this rare. A store without conditional create refuses to commit, loudly.
+- Limits found in review and left open: the node needs every `v<N>.metadata.json` from `v0`
+  (do not delete old metadata versions, and do not run an age-based lifecycle rule or
+  `remove_orphan_files` on `metadata/` or `data/`: current manifests and data files are old);
+  a data file is deleted `compact_grace_ms` after it left the current snapshot, so time travel to
+  an older kept snapshot may find files gone; the metadata is rewritten from the fields this node
+  models, so refs (tags, branches) and statistics an engine adds are not kept, and a snapshot
+  older than the newest 100 goes even if a tag names it; every kept snapshot repeats the
+  watermark map, so metadata grows with the number of logs times 100.
 - Not supported: map and list columns, `export.kind` other than the default, schema evolution,
-  time travel past the kept snapshots, deleting orphans (a bucket lifecycle rule does).
+  time travel past the kept snapshots, deleting orphans (nothing does; see the limits above before adding a lifecycle rule).
 - A key value that starts with `_` is stored with one more `_` (Delta's rule too), so
   `WHERE key = '_x'` finds nothing; `_other` is the overflow partition.
 

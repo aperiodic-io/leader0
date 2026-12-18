@@ -827,8 +827,18 @@ impl<X: Ext> Exporter<X> {
         if let Some(snap) = metadata
             .current_snapshot_id
             .and_then(|id| metadata.snapshots.iter().find(|s| s.snapshot_id == id))
-            && let Some(s) = snap.summary.extra.get("leader0.watermarks")
         {
+            let s = snap
+                .summary
+                .extra
+                .get("leader0.watermarks")
+                .with_context(|| {
+                    format!(
+                        "snapshot {} has no leader0.watermarks: not a snapshot of this node's \
+                     (read as every log at 0, every event would be exported again)",
+                        snap.snapshot_id
+                    )
+                })?;
             watermarks = serde_json::from_str(s).context("snapshot watermarks")?;
         }
         let mut removed = BTreeMap::new();
@@ -1200,6 +1210,8 @@ impl<X: Ext> Exporter<X> {
                     break id;
                 }
             };
+            // (never back in time: a node taking over may have a clock behind the last one's)
+            let now = now.max(table.metadata.last_updated_ms.max(0) as u64);
             let new_seq = table.last_seq + 1;
             let mut manifests: Vec<IceManifest> = vec![];
             let mut records: Vec<ManifestFileAvro> = vec![];
@@ -1311,8 +1323,12 @@ impl<X: Ext> Exporter<X> {
             }
             let total_rows: u64 = live.values().map(|f| f.rows).sum();
             let total_size: u64 = live.values().map(|f| f.size).sum();
+            // (`replace` is "no logical data change": a compaction that dropped nothing alone)
             let operation = if !adds.is_empty() && !remove_live.is_empty() {
-                "replace"
+                match with_marks || added_rows != del_rows {
+                    true => "overwrite",
+                    false => "replace",
+                }
             } else if !adds.is_empty() {
                 "append"
             } else {
@@ -1335,12 +1351,10 @@ impl<X: Ext> Exporter<X> {
                 m.extend(wm_changed.clone());
                 m
             };
-            if !all_marks.is_empty() {
-                extra.insert(
-                    "leader0.watermarks".into(),
-                    serde_json::to_string(&all_marks)?,
-                );
-            }
+            extra.insert(
+                "leader0.watermarks".into(),
+                serde_json::to_string(&all_marks)?,
+            );
             if !removed_next.is_empty() {
                 extra.insert(
                     "leader0.removed".into(),
@@ -1569,7 +1583,7 @@ impl<X: Ext> Exporter<X> {
             if files.len() < self.cfg.compact_files {
                 continue;
             }
-            files.sort();
+            files.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
             let mut total = 0u64;
             let picked: Vec<String> = files
                 .into_iter()
@@ -3323,7 +3337,7 @@ mod model_iceberg {
             manifest_list: format!("{url}/{lrel}"),
             summary: SummaryJson {
                 operation: "append".into(),
-                extra: BTreeMap::new(),
+                extra: BTreeMap::from([("leader0.watermarks".to_string(), "{}".to_string())]),
             },
             schema_id: Some(0),
         });
@@ -3642,5 +3656,206 @@ mod props_iceberg_mutants {
             .collect();
         assert_eq!(ids, (1..=ids.len() as i32).collect::<Vec<_>>());
         assert_eq!(ids.len(), 8 + 2 + cfg.layout().columns().len());
+    }
+}
+
+#[cfg(test)]
+mod model_iceberg_review {
+    use super::*;
+    use crate::node::{NodeConfig, StreamConfig};
+
+    fn file(rel: &str, size: u64) -> IceFile {
+        IceFile {
+            rel: rel.into(),
+            uri: format!("file:///t/{rel}"),
+            part: Part {
+                topic: "t".into(),
+                key: None,
+                dt: "d".into(),
+                hr: None,
+            },
+            size,
+            rows: 1,
+            max_accept_ms: 0,
+            max_epoch: 1,
+        }
+    }
+
+    /// Why: a compaction takes the smallest files first, as Delta's does. By name (random hex)
+    /// a big merged file that sorted first ended the pick at one file, and the partition was
+    /// never compacted.
+    #[test]
+    fn a_compaction_picks_the_smallest_files_first() {
+        let cfg: ExportConfig = serde_json::from_value(serde_json::json!({
+            "url": "file:///x", "format": "iceberg", "compact_files": 3, "target_file_bytes": 100,
+        }))
+        .unwrap();
+        let x = Exporter::<NoExt>::open(&cfg).unwrap();
+        let mut t = IceTable {
+            location: "file:///t".into(),
+            version: 0,
+            last_seq: 0,
+            metadata: new_metadata(&cfg, "file:///t", 0).unwrap(),
+            manifests: vec![],
+            files: BTreeMap::new(),
+            watermarks: BTreeMap::new(),
+            removed: BTreeMap::new(),
+        };
+        for (rel, size) in [("a-big", 95), ("b", 1), ("c", 2), ("d", 3)] {
+            t.files.insert(rel.into(), file(rel, size));
+        }
+        assert_eq!(x.picks_iceberg(&t), vec![vec!["b", "c", "d"]]);
+    }
+    fn newest(table: &std::path::Path) -> (std::path::PathBuf, serde_json::Value) {
+        let mut v: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(table.join("metadata"))
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                let v = n
+                    .strip_prefix('v')?
+                    .strip_suffix(".metadata.json")?
+                    .parse()
+                    .ok()?;
+                Some((v, e.path()))
+            })
+            .collect();
+        v.sort();
+        let p = v.pop().unwrap().1;
+        let m = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        (p, m)
+    }
+
+    fn open_node(
+        data: &std::path::Path,
+        url: &str,
+        streams: &[&str],
+    ) -> impl std::future::Future<Output = Result<Arc<LocalNode<crate::addon::NoAddon>>>> {
+        let mut cfg = NodeConfig::single(0, "a", data.into(), "tok".into());
+        cfg.export = Some(
+            serde_json::from_value(serde_json::json!({
+                "url": url, "format": "iceberg", "max_delay_ms": 0, "compact_grace_ms": 0,
+                "compact_files": 0,
+            }))
+            .unwrap(),
+        );
+        for s in streams {
+            cfg.streams.insert(
+                s.to_string(),
+                StreamConfig {
+                    export: true,
+                    ..Default::default()
+                },
+            );
+        }
+        LocalNode::open(cfg)
+    }
+
+    fn log(stream: &str) -> LogId {
+        LogId {
+            stream: stream.into(),
+            writer: "w".into(),
+            epoch: 1,
+        }
+    }
+
+    /// Why: Iceberg's `replace` means no logical data change, and incremental readers skip such
+    /// a snapshot. A commit that adds new rows and removes a deleted stream's files changed data.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commit_that_adds_rows_and_removes_files_is_an_overwrite() -> Result<()> {
+        let (data, table) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let url = format!("file://{}", table.path().display());
+        let node = open_node(data.path(), &url, &["a", "b"]).await?;
+        for s in ["a", "b"] {
+            assert!(
+                node.append(1, Batch::encode(&log(s), 0, &[(1, b"x")])?)
+                    .await
+                    .is_success()
+            );
+        }
+        node.export_pass_at(crate::store::now_ms()).await?;
+        node.delete_stream("a").await?;
+        assert!(
+            node.append(1, Batch::encode(&log("b"), 1, &[(1, b"x")])?)
+                .await
+                .is_success()
+        );
+        node.export_pass_at(crate::store::now_ms()).await?;
+        let (_, m) = newest(table.path());
+        let cur = m["current-snapshot-id"].clone();
+        let snap = m["snapshots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["snapshot-id"] == cur)
+            .unwrap();
+        assert_eq!(snap["summary"]["operation"], "overwrite");
+        Ok(())
+    }
+
+    /// Why: Iceberg engines refuse metadata whose snapshot log goes back in time; a takeover by
+    /// a node whose clock is behind must not write an earlier timestamp.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_metadata_timestamps_never_go_back() -> Result<()> {
+        let (data, table) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let url = format!("file://{}", table.path().display());
+        let node = open_node(data.path(), &url, &["a"]).await?;
+        let now = crate::store::now_ms();
+        for (seq, at) in [(0u64, now), (1, now - 120_000)] {
+            assert!(
+                node.append(1, Batch::encode(&log("a"), seq, &[(1, b"x")])?)
+                    .await
+                    .is_success()
+            );
+            node.export_pass_at(at).await?;
+        }
+        let (_, m) = newest(table.path());
+        let ts: Vec<i64> = m["snapshot-log"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["timestamp-ms"].as_i64().unwrap())
+            .collect();
+        assert!(
+            ts.len() >= 2 && ts.windows(2).all(|w| w[0] <= w[1]),
+            "{ts:?}"
+        );
+        let last = m["last-updated-ms"].as_i64().unwrap();
+        assert!(ts.iter().all(|t| *t <= last), "{ts:?} {last}");
+        Ok(())
+    }
+
+    /// Why: the watermarks are read from the current snapshot alone. One without them (an
+    /// engine's own commit) used to read as every log at 0, and every event was exported again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_current_snapshot_without_watermarks_is_refused() -> Result<()> {
+        let (data, table) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let url = format!("file://{}", table.path().display());
+        let node = open_node(data.path(), &url, &["a"]).await?;
+        assert!(
+            node.append(1, Batch::encode(&log("a"), 0, &[(1, b"x")])?)
+                .await
+                .is_success()
+        );
+        node.export_pass_at(crate::store::now_ms()).await?;
+        node.shutdown().await;
+        let (p, mut m) = newest(table.path());
+        let cur = m["current-snapshot-id"].clone();
+        for s in m["snapshots"].as_array_mut().unwrap() {
+            if s["snapshot-id"] == cur {
+                s["summary"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("leader0.watermarks");
+            }
+        }
+        std::fs::write(&p, serde_json::to_vec(&m)?)?;
+        let node = open_node(data.path(), &url, &["a"]).await?;
+        let e = node
+            .export_pass_at(crate::store::now_ms())
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("leader0.watermarks"), "{e:#}");
+        Ok(())
     }
 }
