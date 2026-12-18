@@ -682,6 +682,19 @@ mod tests {
     }
 
     #[test]
+    fn a_step_that_drains_the_recorded_ids_gives_their_room_back() {
+        // Why: the dedup memory the node reports counts a queue's room, and a drained queue
+        // kept the room of its largest day (the cap's own passes give theirs back).
+        let mut d = Dedup::new(300, 3, 1 << 30);
+        d.record(&(0..1000u64).collect::<Vec<_>>(), 5);
+        assert!(d.pending.capacity() >= 1000);
+        d.index(500, 5);
+        assert!(d.pending.capacity() >= 500, "room kept while ids wait");
+        d.index(500, 5);
+        assert_eq!(d.pending.capacity(), 0);
+    }
+
+    #[test]
     fn a_replica_only_stream_still_expires_what_the_step_indexed() {
         // Why: pending ids of a stream nobody checks left at the window's end (`record`); once
         // the step moves them to the map, only a sweep takes them out again.
