@@ -231,6 +231,22 @@ pub async fn log_cleaned(w: &mut Mesh, secs: u64) {
     assert!(!log.join(format!("{:020}.json", 0)).exists());
 }
 
+#[when(regex = r"^the export table's commits lose their final newline as delta-rs writes them$")]
+pub async fn commits_lose_their_newline(w: &mut Mesh) {
+    let log = table(w).join("_delta_log");
+    let mut n = 0;
+    for e in std::fs::read_dir(&log).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.strip_suffix(".json").is_some_and(|v| v.len() == 20) {
+            let mut b = std::fs::read(e.path()).unwrap();
+            assert_eq!(b.pop(), Some(b'\n'), "{name}");
+            std::fs::write(e.path(), b).unwrap();
+            n += 1;
+        }
+    }
+    assert!(n > 0, "the table has no commit");
+}
+
 #[then(
     regex = r#"^within (\d+) seconds DuckDB's delta_scan of the export table reads stream "([\w./-]+)"'s (\d+) events once each$"#
 )]

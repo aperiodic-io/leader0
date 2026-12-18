@@ -1654,6 +1654,7 @@ dependencies = [
  "object_store",
  "parking_lot",
  "parquet",
+ "percent-encoding",
  "proptest",
  "rand 0.9.5",
  "redb",

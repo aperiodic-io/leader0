@@ -71,3 +71,14 @@ Feature: An export class's streams are a Delta table of Parquet files that engin
     And the writer appends 20 more batches within 30 seconds
     Then within 30 seconds DuckDB's delta_scan of the export table reads stream "raw.trades.binance"'s 40 events once each
     And within 30 seconds the export table holds the writer's 40 events of stream "raw.trades.binance", each once
+
+  Scenario: A restarted node reads a table whose commits end with no final newline, as delta-rs writes them
+    Given a 1-node cluster with 1 MiB segments
+    And the operator exports class "raw.*" of node 0 to a directory every 200 ms
+    When a writer appends 20 batches of 100 bytes to stream "raw.trades.binance" with 1 copy
+    And within 30 seconds the export table holds 20 events of stream "raw.trades.binance"
+    And node 0 is stopped
+    And the export table's commits lose their final newline as delta-rs writes them
+    And node 0 is started
+    And the writer appends 20 more batches within 30 seconds
+    Then within 30 seconds the export table holds the writer's 40 events of stream "raw.trades.binance", each once
