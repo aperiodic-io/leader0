@@ -322,6 +322,7 @@ proptest! {
         c.segment_size = 16 << 10;
         c.hot_streams_bytes = 8 << 10;
         c.dedup_window_ms = Some(300_000); // (off unless configured: its window is rebuilt)
+        c.alone = true; // (the one-node binary: its rebuilt window drops, `NodeConfig::alone`)
         let log = |i: usize| LogId { stream: format!("s{i:04}"), writer: "w".into(), epoch: 1 };
         let batch = |i: usize, seq: u64| match keyed[i] {
             true => Batch::encode_keyed(&log(i), seq, &[(seq, &b"k"[..], &[1u8; 100][..])]),
@@ -370,6 +371,7 @@ proptest! {
         c.segment_size = 16 << 10;
         c.hot_streams_bytes = 8 << 10; // 16 logs: each writer is one
         c.dedup_window_ms = Some(300_000); // (off unless configured: its window is rebuilt)
+        c.alone = true; // (the one-node binary: its rebuilt window drops, `NodeConfig::alone`)
         rt().block_on(async {
             let node = Node::open(c.clone()).await.unwrap();
             for w in 0..writers {

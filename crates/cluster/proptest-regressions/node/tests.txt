@@ -16,3 +16,4 @@ cc e0fa435ae01a013796228a25243758625f33c4a1dffee53e965d4b9f1b6919a8 # shrinks to
 cc 6293db89d521540a390d6352434fbbb88e2cf541c835a334323c5e9891299a99 # shrinks to nodes = 2, copies = 1, gap = true
 cc 23ab9e9a61e4cfc0b4b5f51d94c3737d9f7dfea4ef99c89124adf7a759077a2a # shrinks to same = [true, true], extra = 2
 cc 0d899f92171f55c63cc4446725e9d9a4f8466c09c2d498d87bf79b2edd0db25f # shrinks to same = [], extra = 1
+cc aab8902d082a50b7b1a5931f7199766c419525ef272bf8e270e3dbe59584a2bf # shrinks to ops = [Check, Restart(1), Append(0, 1, 1)]
