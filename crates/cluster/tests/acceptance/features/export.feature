@@ -106,3 +106,14 @@ Feature: An export class's streams are a Delta or Iceberg table of Parquet files
     And within 30 seconds the export table holds 20 events of stream "raw.trades.binance"
     And stream "raw.trades.binance" is deleted through node 0
     Then within 30 seconds the export table holds no event of stream "raw.trades.binance" and 20 of stream "raw.trades.okx"
+
+  Scenario Outline: A node refuses an export format it does not write, before it starts
+    Given a 1-node cluster with 1 MiB segments
+    When node 0 is stopped
+    And node 0's config exports to a directory with the format "<format>"
+    Then node 0 refuses to start, saying "<said>"
+
+    Examples:
+      | format  | said                                |
+      | parquet | is not supported: it was measured   |
+      | orc     | is unknown: use                     |

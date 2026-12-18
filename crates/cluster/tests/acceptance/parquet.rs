@@ -272,6 +272,17 @@ pub async fn commits_lose_their_newline(w: &mut Mesh) {
     assert!(n > 0, "the table has no commit");
 }
 
+#[when(regex = r#"^node (\d+)'s config exports to a directory with the format "(\w+)"$"#)]
+pub async fn config_exports_format(w: &mut Mesh, i: usize, format: String) {
+    let (p, mut v) = node_config(w, i);
+    v["export"] = serde_json::json!({
+        "url": format!("file://{}", table(w).display()),
+        "format": format,
+    });
+    v["streams"]["raw.*"] = serde_json::json!({ "export": true });
+    std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+}
+
 #[then(
     regex = r#"^within (\d+) seconds DuckDB's delta_scan of the export table reads stream "([\w./-]+)"'s (\d+) events once each$"#
 )]

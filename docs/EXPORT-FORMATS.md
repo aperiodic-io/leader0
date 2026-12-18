@@ -1,0 +1,113 @@
+# Export formats: Delta and Iceberg
+
+`export.format` chooses the table the export writes: `delta` (the default) or `iceberg`. The
+default keeps existing tables unchanged; no wire format or node storage format changed. A
+table's format is fixed: a node refuses a table root that holds the other format's table (a
+second table beside the first would export every event again), and `export.format = "parquet"`
+is refused at config load (see "Immutable Parquet" below). Moving a table between formats means
+a new prefix and a fresh export.
+
+## Recommendation
+
+- **Delta stays the default.** It has the full lifecycle (deletes, retention, compaction,
+  checkpoints, shared writers, `Ext` hooks) and the longest acceptance and model history.
+- **Choose Iceberg when engines or catalog tooling want Iceberg.** The native v2 writer uses the
+  node's own Parquet writer and `apache-avro` (no Arrow or Iceberg runtime in the node). It
+  writes identity partitions (topic, key, day, hour), typed scalar columns, dedup, stream
+  deletes, remote retention and compaction. DuckDB's `iceberg_scan` and the Apache Iceberg Rust
+  0.10.1 reader both read the result.
+
+## Iceberg: what is written
+
+- `metadata/v0.metadata.json` (the empty table), then `v<N>.metadata.json` per snapshot;
+  `metadata/<snapshot>-m<rand>.avro` manifests; `metadata/snap-<snapshot>-0-<rand>.avro`
+  manifest lists; `data/<rand>-<max_epoch>-<max_accept_ms>-<rows>.parquet` data files.
+- Schema: envelope field ids 1..8, promoted scalar columns next (config order), then the
+  identity partition columns. Data files carry the Iceberg field ids. The schema and partition
+  spec are fixed for a table: a config that differs is refused on load.
+- Each snapshot's summary holds every log's watermark (`leader0.watermarks`) and the files
+  removed but not yet deleted (`leader0.removed`). The node reads the current snapshot only, so
+  an engine's `expire_snapshots` loses nothing. The metadata keeps the newest 100 snapshots.
+- Physical data files are deleted `compact_grace_ms` after a snapshot stopped listing them, and
+  only under `data/`.
+
+### Commit and crash rules (modelled in `ExportIceberg`)
+
+- The next metadata version is created with `PutMode::Create`. A refused create reloads the
+  newest version and goes on only if every log this pass read still has the watermark it read;
+  else the pass is read again from the table. A commit adds its files and moves the watermark in
+  one snapshot, and a compaction moves no watermark.
+- A node loads by listing `metadata/` and reading the newest version, never by the hint. A crash
+  after the data files and before the metadata leaves orphan files, never a lost or repeated
+  row; a commit whose answer is lost is seen on reload with its watermark.
+- A manifest is read at the length its list records, with the file count it records, and the
+  snapshot's `total-data-files` must be the files read: a cut Avro file is refused, not read as
+  fewer files.
+- `metadata/version-hint.text` is a reader convenience. It is only raised, conditionally where
+  the store has validators, and put at the newest version when a node loads the table. On a
+  store without validators two writers racing can lower it; a reader then sees an older, whole
+  snapshot until the next commit. The table's single exporter (the stream's archiver) makes
+  this rare. A store without conditional create refuses to commit, loudly.
+- Not supported: map and list columns, `export.kind` other than the default, schema evolution,
+  time travel past the kept snapshots, deleting orphans (a bucket lifecycle rule does).
+- A key value that starts with `_` is stored with one more `_` (Delta's rule too), so
+  `WHERE key = '_x'` finds nothing; `_other` is the overflow partition.
+
+## Delta reader compatibility
+
+The Delta reader accepts what Delta Kernel and delta-rs write, using `delta-kernel-rs` 0.31 as
+the reference and, for two pure pieces, as adapted source (Apache-2.0; `NOTICE`):
+
+- Hadoop/RFC 2396 URI path encoding for `add` paths (`export/delta.rs`). Paths this node writes
+  stay byte-identical; non-canonical escapes from elsewhere are refused.
+- The `_delta_log/` file-name grammar: commits and classic checkpoints are read; CRC, staged and
+  compacted files and nested paths are ignored; UUID and multi-part checkpoints are refused by
+  name rather than skipped.
+- Checkpoint rows in any order (protocol and metaData are applied first); `name`, `description`
+  and null maps (`tags`, `configuration`) are accepted; a complete final commit line without a
+  trailing newline is accepted while cut, blank and duplicate-action commits are refused.
+- Table features, deletion vectors, row tracking, clustering, non-parquet formats and unknown
+  actions or fields fail closed.
+
+`delta_kernel` is not linked into the node: in a benchmark it matched append commits and cost
+about twice the binary and memory (32.2 MB vs 10.5 MB stripped, 57.9 MiB vs 21.3 MiB peak RSS),
+and an adapter would still need this node's tags, watermark checks, dedup and deletion policy.
+
+## Measurements
+
+Release build on one 16-vCPU host, the same WAL for each format, default 128 MiB target, no
+compaction or checkpoint; 1, 100 and 1,000 logs with five minutes of 600-event batches each
+(3,000 rows a log), and 5,000 logs with one minute (600 rows a log); payloads about 200 bytes.
+DuckDB 2.0.1, median of five warm runs, one observation per cell. Milliseconds.
+
+| Logs | Format | Publish | Reopen | Files | Parquet MB | EXPLAIN | Aggregate | Writer filter |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | delta | 22.78 | 0.93 | 1 | 0.125 | 10.65 | 17.07 | 17.89 |
+| 1 | iceberg | 46.52 | 1.46 | 1 | 0.126 | 2.95 | 4.73 | 4.49 |
+| 100 | delta | 671.36 | 1.33 | 1 | 10.17 | 13.93 | 38.70 | 23.11 |
+| 100 | iceberg | 586.15 | 2.19 | 1 | 10.17 | 3.35 | 28.93 | 8.23 |
+| 1,000 | delta | 5029.00 | 5.99 | 6 | 101.57 | 11.33 | 104.34 | 46.72 |
+| 1,000 | iceberg | 5893.97 | 13.07 | 6 | 101.58 | 3.48 | 57.07 | 9.63 |
+| 5,000 | delta | 10521.03 | 50.01 | 6 | 100.99 | 26.51 | 164.45 | 39.14 |
+| 5,000 | iceberg | 7344.32 | 45.49 | 6 | 101.01 | 3.36 | 121.22 | 9.41 |
+
+Iceberg's commit path is close to Delta's (faster at 5,000 logs, slower at 1,000: single-run
+noise, not a fixed speedup), its output is within 0.02% of Delta's bytes, and DuckDB's
+`iceberg_scan` was faster than `delta_scan` on these tables. The official Iceberg Rust reader read
+a 100-log fixture to the exact row count and sum.
+
+### Immutable Parquet: measured and dropped
+
+An append-only format of immutable Parquet segments, one object per log and range, published by
+conditional create, was built and measured against the same fixtures, then dropped. It is cheap
+at one log (publish 11.5 ms, reopen 10.3 ms) but its cost grows with the number of logs:
+
+| Logs | Publish ms | Reopen ms | Files | Parquet MB | DuckDB aggregate ms |
+|---:|---:|---:|---:|---:|---:|
+| 100 | 1319.06 | 1047.08 | 100 | 12.55 | 24.93 |
+| 1,000 | 15361.68 | 11343.35 | 1,000 | 125.52 | 158.93 |
+| 5,000 | 116291.59 | 31368.43 | 5,000 | 134.60 | 984.44 |
+
+Files multiply a thousandfold, publish is 11x slower than Delta at 5,000 logs, a restart replays
+the chain (31 s), a scan is 6x slower, and it has no deletes, retention or compaction. A table
+format gives more for less, so `export.format = "parquet"` is refused at config load.
