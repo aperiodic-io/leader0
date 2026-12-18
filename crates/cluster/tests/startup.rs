@@ -67,6 +67,18 @@ fn setup(n: u32) -> Run {
     }
 }
 
+struct Booted(Vec<(Arc<Node>, tokio::task::JoinHandle<()>)>);
+
+impl Booted {
+    async fn stop(self) {
+        for (n, repair) in self.0 {
+            repair.abort();
+            _ = repair.await;
+            n.shutdown().await;
+        }
+    }
+}
+
 fn client(r: &Run) -> Arc<MeshClient> {
     let addrs = r.addrs.iter().map(|a| a.parse().unwrap()).collect();
     MeshClient::new(addrs, "secret-token".into()).unwrap()
@@ -74,8 +86,9 @@ fn client(r: &Run) -> Arc<MeshClient> {
 
 /// Starts every node at once, as three processes are, each with `run`'s repair loop and
 /// controller; returns the nodes, the time until the last listens, and the time until a client's
-/// append is acknowledged on two of them (one alone).
-async fn boot(r: &Run, tag: &str) -> (Vec<Arc<Node>>, Duration, Duration) {
+/// append is acknowledged on two of them (one alone). `stop` ends them, their loops too: a run's
+/// nodes left running would load the next.
+async fn boot(r: &Run, tag: &str) -> (Booted, Duration, Duration) {
     let t0 = Instant::now();
     let hs: Vec<_> = r
         .cfgs
@@ -91,21 +104,22 @@ async fn boot(r: &Run, tag: &str) -> (Vec<Arc<Node>>, Duration, Duration) {
                     println!("open {o:?} listen {:?}", t.elapsed() - o);
                 }
                 let m = n.clone();
-                tokio::spawn(async move {
+                let repair = tokio::spawn(async move {
                     let every = Duration::from_millis(m.local.cfg.repair_interval_ms.max(50));
                     loop {
                         tokio::time::sleep(every).await;
                         m.repair_step().await;
                     }
                 });
+                // (none without `replace_after_ms`, as here)
                 n.spawn_controller();
-                n
+                (n, repair)
             })
         })
         .collect();
-    let mut nodes = vec![];
+    let mut nodes = Booted(vec![]);
     for h in hs {
-        nodes.push(h.await.unwrap());
+        nodes.0.push(h.await.unwrap());
     }
     let listening = t0.elapsed();
     let n = r.cfgs.len() as u8;
@@ -173,18 +187,13 @@ async fn time_to_first_ack() {
                 let mut w = Writer::new(mc.clone(), &format!("s{s}"), "w", 1, 0, nodes as u8);
                 w.append(&[(1, b"x")]).await.unwrap();
             }
-            for n in &ns {
-                n.shutdown().await;
-            }
-            drop(ns);
+            ns.stop().await;
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         let (ns, l, a) = boot(&r, &format!("{k}")).await;
         listen.push(l.as_secs_f64());
         ack.push(a.as_secs_f64());
-        for n in &ns {
-            n.shutdown().await;
-        }
+        ns.stop().await;
     }
     stop.store(true, Ordering::Relaxed);
     for h in spin.into_iter().chain(disk) {
