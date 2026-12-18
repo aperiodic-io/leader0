@@ -13,6 +13,9 @@
 #   tests start (`$run/tests`), and the whole emptied after each group: a run's scratch is one
 #   mutant's, not 12 minutes' of them (22 GB on a mid-sized diff's leader0-node mutants).
 #   The worktree and that directory go when the run ends, failed or interrupted too.
+# - A group's result holds its own mutants only: cargo-mutants 27.1 runs every `delete field` mutant
+#   of a struct expression in every group (`-F` is not asked of them), and the tests of a group
+#   that never run one reported it missed.
 # - Each mutant against the tests that ran its lines, and against every test of its package if
 #   none did or they missed it: mutate(), below.
 # - One target directory kept between runs (`LEADER0_MUTANTS_TARGET`, default
@@ -92,6 +95,9 @@ if [[ "$all" == *--cargo-test-arg=whole* ]]; then
   echo "src/x.rs:1:1: replace f with ()" > "$out/mutants.out/caught.txt"; exit 0
 fi
 echo "src/x.rs:1:1: replace f with ()" > "$out/mutants.out/missed.txt"
+# (STUB_STRAY: a mutant of no group's, which cargo-mutants runs in every group: its `delete field`
+# of a struct expression, whatever `-F` says)
+[ -n "${STUB_STRAY:-}" ] && echo "src/y.rs:9:9: delete field z from struct Y expression in g" >> "$out/mutants.out/missed.txt"
 { pwd; git rev-parse HEAD; echo "$TMPDIR"; } > "$STUB_SAW"
 exit 2
 EOF
@@ -216,6 +222,18 @@ EOF
   [ "$(grep -c '^start ' "$t/runs")" = 2 ] || fail "not two groups: $(tr '\n' '|' < "$t/runs")"
   [ "$(grep '^start ' "$t/runs" | tail -1)" = "start " ] \
     || fail "a group found the last one's files: $(grep '^start ' "$t/runs" | tail -1)"
+  # cargo-mutants 27.1 runs every `delete field` mutant of a struct expression in every group,
+  # `-F` or not (its visit_expr_struct does not ask the options): missed against tests that never
+  # run it (a group of one test: 7 of #53's 8 missed, one mutant), and again against every test
+  # when the package is not nightly's. A group's result holds its own mutants only.
+  rm -rf "${t:?}/out" "$t/target" && mkdir -p "$t/out"
+  c=0
+  (cd "$t/out" && PATH="$t/bin:$PATH" STUB_SAW="$t/saw" STUB_ARGS="$t/args" STUB_STRAY=1 \
+    LEADER0_MUTANTS_TARGET="$t/target" TMPDIR="$t" "$self" HEAD) || c=$?
+  [ "$c" = 2 ] || fail "a run with a stray mutant exited $c"
+  ! grep -rq 'src/y.rs' "$t/out/mutants.out" || fail "a mutant of no group's was kept: $(grep -rl 'src/y.rs' "$t/out/mutants.out" | head -3 | tr '\n' ' ')"
+  [ "$(sort -u "$t/out/mutants.out/missed.txt")" = "src/x.rs:1:1: replace f with ()" ] \
+    || fail "the group's own mutant lost: $(sort -u "$t/out/mutants.out/missed.txt")"
   echo "mutants.sh test: ok"
   exit 0
 fi
@@ -354,6 +372,17 @@ group() {
   kill "$sweeper" 2>/dev/null || true
   wait "$sweeper" 2>/dev/null || true
   emptied
+  # (cargo-mutants runs every `delete field` mutant of a struct expression in every group: the
+  # group's result holds its own mutants only)
+  python3 -c 'import re, sys
+mine = [re.compile(r.rstrip("\n")) for r in open(sys.argv[1])]
+for f in sys.argv[2:]:
+    try:
+        rows = open(f).read().splitlines()
+    except OSError:
+        continue
+    open(f, "w").write("".join(r + "\n" for r in rows if any(m.search(r) for m in mine)))' \
+    "$d/groups/$k.re" "$d/$k"/mutants.out/{caught,missed,timeout,unviable}.txt
   return "$y"
 }
 # The run's TMPDIR emptied: nothing runs once a group or the coverage run has ended, and what its
