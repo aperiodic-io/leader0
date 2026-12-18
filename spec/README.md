@@ -750,7 +750,10 @@ segment). `props_open_reserves::an_open_reserves_its_first_segment_and_a_later_r
 checks the open reserves it (`Stats::spares_zeroed`, `st_blocks`, and the failpoint without
 `fallocate`), that a later roll with no spare still zero-fills, and that what was written to it
 reads back after a reopen; `storage.feature` by `leader0_spares_zeroed_total` on a node started
-on an empty data directory.
+on an empty data directory. A node that fsyncs every group now asks for `fallocate` where it never
+did, so EINVAL and ENOSYS (a filesystem, sandbox or kernel that refuses it) fall back to zeros
+as OPNOTSUPP does, and it still starts (the same test, by failpoints); no room or an I/O error
+fails as zeros would.
 A full disk still fails the roll, not a group commit: `diskfull.feature` and
 `single-node.feature`, with both fills; the shim (`lostwrites.c`) refuses `fallocate` on a full
 disk (`rustix` goes through libc for it, `use-libc`). Not verified: a filesystem that accepts

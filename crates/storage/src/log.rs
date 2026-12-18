@@ -147,7 +147,7 @@ pub struct Failpoints {
     /// fenced) and clears it: a write that fails without an fsync's error, which fences.
     pub append_error_once: Option<Arc<AtomicBool>>,
     /// Fail at a named step ("roll:after_spare_rename", "roll:after_header", "spare:fallocate",
-    /// "spare:full",
+    /// "spare:fallocate-einval", "spare:fallocate-enosys", "spare:full",
     /// "roll:after_manifest", "roll:after_switch", "seal:before_index_sync",
     /// "retain:before_manifest", "retain:after_manifest", "scrub:sync").
     pub fail_at: Option<&'static str>,
@@ -1768,7 +1768,10 @@ impl Spares {
     }
 
     /// Reserves `len` bytes of the spare from `at` with `fallocate`; false where the filesystem
-    /// has none.
+    /// has none: OPNOTSUPP, EINVAL (a filesystem or sandbox that refuses the mode) or ENOSYS (a
+    /// kernel or sandbox without the call). A node that fsyncs every group asks for it at its
+    /// first open (`Log::open`) where it never did: one that zero-filled and started must still
+    /// start (`props_open_reserves`). No room or an I/O error fails, as zeros would.
     fn reserve(&self, f: &File, at: u64, len: u64) -> std::io::Result<bool> {
         #[cfg(not(feature = "sim"))]
         let r = match self.fault {
@@ -1783,7 +1786,9 @@ impl Spares {
         };
         match r {
             Ok(()) => Ok(true),
-            Err(rustix::io::Errno::OPNOTSUPP) => Ok(false),
+            Err(
+                rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS,
+            ) => Ok(false),
             Err(e) => Err(e.into()),
         }
     }
@@ -2225,6 +2230,8 @@ impl Log {
             roll_reserves: cfg.flush_delay_ms > 0,
             fault: match cfg.failpoints.fail_at {
                 Some("spare:fallocate") => Some(rustix::io::Errno::OPNOTSUPP),
+                Some("spare:fallocate-einval") => Some(rustix::io::Errno::INVAL),
+                Some("spare:fallocate-enosys") => Some(rustix::io::Errno::NOSYS),
                 Some("spare:full") => Some(rustix::io::Errno::NOSPC),
                 _ => None,
             },
@@ -6076,16 +6083,24 @@ mod props_open_reserves {
         #[test]
         fn an_open_reserves_its_first_segment_and_a_later_roll_zero_fills(
             kib in 64u64..512,
-            has_fallocate in any::<bool>(),
+            // (how a filesystem, a sandbox or a kernel without it answers: none, OPNOTSUPP,
+            // EINVAL, ENOSYS)
+            no_fallocate in 0usize..4,
             records in 1u64..20,
         ) {
+            let has_fallocate = no_fallocate == 0;
             let d = tempfile::tempdir().unwrap();
             let mut cfg = Config::new(d.path());
             // (no preallocator: every spare is a roll's own, counted here alone)
             (cfg.segment_size, cfg.spares) = (kib << 10, 0);
-            if !has_fallocate {
-                cfg.failpoints.fail_at = Some("spare:fallocate");
-            }
+            cfg.failpoints.fail_at = [
+                None,
+                Some("spare:fallocate"),
+                Some("spare:fallocate-einval"),
+                Some("spare:fallocate-enosys"),
+            ][no_fallocate];
+            // (a node that fsyncs every group never asked for `fallocate` before: one whose
+            // filesystem answers it with an error zero-fills, and starts, as it did)
             let mut log = Log::open(cfg.clone()).unwrap();
             let zeroed = !has_fallocate as u64;
             prop_assert_eq!(log.stats().spares_zeroed, zeroed);
