@@ -20,6 +20,12 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   producer of the same writer name whose clock ran ahead no longer shuts the others out until
   their clocks catch up. The Python SDK's epochs are taken under a lock.
 
+- The export's Delta reader now accepts what Delta Kernel and delta-rs write: checkpoint rows in any
+  order and a commit with `commitInfo` and no trailing newline. It refuses, by name, what it
+  cannot apply: UUID and multi-part checkpoints it would need, `delta.appendOnly`, table
+  features, deletion vectors, unknown actions or fields and a key given twice in a line. Add
+  paths use Hadoop URI encoding.
+
 ## [0.9.0] - 2026-12-15
 
 The first public release ([notes](docs/releases/0.9.0.md)).
