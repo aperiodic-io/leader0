@@ -2131,7 +2131,7 @@ impl<X: Ext> Exporter<X> {
             };
             // (nothing anywhere at or past where the log begins here: none read; behind it, skipped)
             let Some(chunk) = cold else {
-                return Ok(Some(vec![]).filter(|_| local <= at));
+                return Ok((local <= at).then_some(vec![]));
             };
             for b in chunk.parsed()? {
                 got.push((self.accept_of(&b, None), b));
