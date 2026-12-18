@@ -1026,10 +1026,20 @@ pub struct Meta {
     pub format: Format,
     pub schema_string: String,
     pub partition_columns: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub configuration: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_time: Option<u64>,
+}
+
+/// A field another Delta writer sets to `null` for "none" (serde's `default` covers an absent
+/// field only).
+fn null_as_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1048,7 +1058,7 @@ pub struct Add {
     pub modification_time: u64,
     pub data_change: bool,
     /// `maxAcceptMs` and `maxEpoch` of its rows: what retention and deletes go by.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub tags: BTreeMap<String, String>,
 }
 
@@ -3560,6 +3570,33 @@ mod props {
         let back = Table::of_checkpoint(Bytes::from(bytes), a.next - 1).unwrap();
         assert_eq!(back.txns.get("app"), Some(&7));
         assert_eq!(back.files, a.files);
+    }
+
+    /// Why: Delta Kernel and delta-rs write `"tags": null` and `"configuration": null` for
+    /// an absent map; serde's `default` does not cover an explicit null, so
+    /// the export failed on every pass over such a table.
+    #[test]
+    fn a_null_map_reads_as_an_empty_one() {
+        let l = Layout {
+            key: None,
+            hour: false,
+        };
+        let p = Part {
+            topic: "s".into(),
+            key: None,
+            dt: "2026-12-06".into(),
+            hr: None,
+        };
+        let mut meta = serde_json::to_value(&first(&l)[1]).unwrap();
+        meta["metaData"]["configuration"] = serde_json::Value::Null;
+        let mut t = Table::default();
+        let proto = serde_json::to_value(&first(&l)[0]).unwrap();
+        t.apply(format!("{proto}\n{meta}\n").as_bytes()).unwrap();
+        let mut add = serde_json::to_value(add_of(&p, 0, 10, 20, 1)).unwrap();
+        add["add"]["tags"] = serde_json::Value::Null;
+        // (read as no tags, not as a damaged line: this node's own files carry `maxAcceptMs`)
+        let e = t.apply(format!("{add}\n").as_bytes()).unwrap_err();
+        assert!(format!("{e:#}").contains("no maxAcceptMs"), "{e:#}");
     }
 
     /// Why: protocol features, deletion vectors and unknown actions/fields cannot be applied by
