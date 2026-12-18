@@ -457,6 +457,24 @@ def test_c11_a_node_killed_between_appends(cluster: Cluster) -> None:
     run(go)
 
 
+def test_an_owner_after_one_whose_clock_ran_ahead_claims_past_its_fence(cluster: Cluster) -> None:
+    """The OwnedClockAhead model: an owner takes over at the clock + 1h (the low-level takeover),
+    fencing the nodes; ``own`` is refused fenced above its clock, claims again past the fence and
+    is the owner, at a higher epoch."""
+
+    async def go() -> None:
+        async with cluster.client() as cl, cluster.client() as other:
+            ahead = codec.epoch_now() + 3_600 * 10**9
+            a = await cl.takeover("py.ahead", ahead)
+            b = await other.own("py.ahead")
+            assert b.epoch == ahead + 1 or b.epoch > ahead
+            assert await b.append([OwnedEvent(1, b"b0")]) == a.len
+            with pytest.raises(errors.OwnerRefused):
+                await a.append([OwnedEvent(1, b"late")])
+
+    run(go)
+
+
 def test_c13_outcome_unknown_at_a_stalled_node_a_producers_batch(cluster: Cluster) -> None:
     """R9: the producer's node stopped (SIGSTOP); a flush and a sync: StillInFlight, sent (it may
     be stored), the batch kept in flight; the node continued (SIGCONT), the next sync settles it;

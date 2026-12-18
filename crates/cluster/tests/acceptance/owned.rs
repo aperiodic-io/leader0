@@ -34,6 +34,25 @@ pub async fn takes_over(w: &mut Mesh, owner: String, stream: String) {
     w.owned.owners.insert(owner, o);
 }
 
+/// An owner whose clock is `hours` ahead: it takes `stream` over at the epoch of that clock, as
+/// `Client::own` does at its own.
+#[when(regex = r#"^owner "(\w+)" takes stream "([\w/-]+)" over with a clock (\d+) hours? ahead$"#)]
+pub async fn takes_over_ahead(w: &mut Mesh, owner: String, stream: String, hours: u64) {
+    let epoch = leader0_client::epoch_nanos() + hours * 3_600_000_000_000;
+    let o = Owner::takeover(sdk(w).mesh().clone(), &stream, epoch).await;
+    let o = o.unwrap_or_else(|e| panic!("{owner} taking {stream} over ahead: {e:#}"));
+    w.owned.owners.insert(owner, o);
+}
+
+#[then(regex = r#"^owner "(\w+)"'s epoch is above owner "(\w+)"'s$"#)]
+pub async fn epoch_above(w: &mut Mesh, owner: String, other: String) {
+    let (a, b) = (
+        w.owned.owners[&owner].epoch(),
+        w.owned.owners[&other].epoch(),
+    );
+    assert!(a > b, "{owner} at {a}, {other} at {b}");
+}
+
 /// `op` on owner's owner of `stream`; once more after it claims the stream again if the node
 /// that ran its owner restarted or is down (`Error::reclaim`: nothing was stored), as an owner
 /// does.

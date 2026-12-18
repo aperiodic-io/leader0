@@ -16,6 +16,22 @@ Feature: An owned stream has one owner, who numbers its events densely
     When owner "second" appends 5 events to stream "session-1"
     Then owner "second" reads every acknowledged event of stream "session-1" at its number, 15 of them
 
+  # An owner's epoch is its clock's, and a node refuses a claim below its fence. An owner whose
+  # clock ran ahead fences the nodes past what the clock of the owner after it reads: that
+  # owner's claim is refused `Fenced` (a node refuses a claim at or below its fence), and
+  # `Client::own` claims again, once, past the fence
+  # (the OwnedClockAhead model, crates/models/src/owned.rs). It supersedes the first as any
+  # takeover does, and holds every event acknowledged before.
+  Scenario: An owner whose clock is behind a superseded owner's takes the stream over past its fence
+    Given a 3-node cluster with 1 MiB segments
+    When owner "ahead" takes stream "session-ahead" over with a clock 1 hour ahead
+    And owner "ahead" appends 3 events to stream "session-ahead"
+    And owner "second" takes stream "session-ahead" over
+    Then owner "second"'s epoch is above owner "ahead"'s
+    And owner "ahead"'s next append to stream "session-ahead" is refused, as another owner took over
+    When owner "second" appends 2 events to stream "session-ahead"
+    Then owner "second" reads every acknowledged event of stream "session-ahead" at its number, 5 of them
+
   Scenario: No sequence number is lost or given twice across takeovers with a node killed
     Given a 3-node cluster with 1 MiB segments
     When owner "first" takes stream "session-1" over
