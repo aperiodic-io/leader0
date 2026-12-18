@@ -1426,18 +1426,6 @@ pub fn dedup_now_s() -> u64 {
         .now_s()
 }
 
-/// The dedup second a batch's recorded ids count from: when its first node accepted it
-/// (`accept_ms`, 0 if unknown: now), never after now. A replica's, a repair's or a rebuild's
-/// copy arrives later than its batch was taken; counted from its arrival, its ids stayed in
-/// the window that much past their batch's.
-pub fn accepted_s(accept_ms: u64) -> u64 {
-    let now = dedup_now_s();
-    match accept_ms {
-        0 => now,
-        ms => (ms / 1000).min(now),
-    }
-}
-
 /// A batch queued to the log by `begin_local`; `claimed`: it took dedup ids, `claims`.
 pub struct Queued {
     rx: oneshot::Receiver<Result<u64, String>>,

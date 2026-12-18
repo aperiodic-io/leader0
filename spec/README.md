@@ -1946,7 +1946,21 @@ success, and `append_here` once its one copy is durable. A replica's copy, repai
 restart's rebuild record ids unconfirmed: a node that did not accept a batch cannot know it was
 acknowledged, and a durable copy of its own is not enough (the `Durable` row), so they drop
 nothing. A duplicate is the cost, never a loss; a consumer skips a later copy within its window
-(`dedup_read`). Durable ack marks a replica could learn were not built. Tests:
+(`dedup_read`). Limits of the built rule, each a duplicate kept, never a loss: a batch acknowledged only
+on a retry (its first attempt's outcome unknown) confirms nothing, as the retry reserves no
+claim (`begin_local` takes a byte-identical retry as a duplicate before its check); the caps
+(`dedup_max_entries`, `dedup_max_total_entries`) count recorded and unconfirmed entries too,
+which drop nothing, so on a node that mostly replicates the window that drops duplicates is
+shorter than `effective_window_s` says. An ack confirms only entries a check claimed, not a
+record that took a released, expired or capped claim's place (`RECORDED`; a late ack confirmed
+a replica's record, and a copy was dropped against a batch the node never saw acknowledged:
+the review, `a_late_ack_confirms_no_record_that_took_its_claim_s_place`); a claim another batch
+took in its place is confirmed by the first one's ack, which is sound unless the first was
+released as stranded in between. The one-node binary (`NodeConfig::alone`, set by it, never by
+a config file) rebuilds its window as acknowledged: it acknowledged every batch at its one copy
+(`only_a_node_alone_for_good_rebuilds_its_window_acknowledged`; the first version took a node
+with no peers in its config for one alone, and a cluster's node learns its peers after it
+opens). Durable ack marks a replica could learn were not built. Tests:
 `model_acked::an_event_is_dropped_only_against_a_batch_acknowledged_here` (failed first: the
 second batch's event was dropped against the first, which its peer refused),
 `dedup::tests::an_id_is_dropped_only_against_a_claim_confirmed_acknowledged`.
@@ -1960,9 +1974,11 @@ dedup and the yield (two batches, two bytes under one identity, three nodes) is 
 states. Under `Acked` the release is not needed for `DedupLosesNothing`: a claim drops only once
 its batch was acknowledged, and a node does not yield a batch it knows acknowledged
 (`ack_settles`); after a restart nothing is confirmed. The model's `Yield` takes the winner's
-kept bit and releases the loser's claim, as the code does. A recorded copy's ids count from
-when its batch was accepted (`accepted_s`, `Batch::accept_ms` or the record's), not from when
-the copy arrived.
+kept bit and releases the loser's claim, as the code does. A recorded copy's ids still count
+from when the copy arrived, not from when its batch was accepted: under the rule a recorded id
+drops nothing, so its second decides only when its memory is freed, and a record's second is
+kept at or past the index's newest (its recorded ids stay in order; an origin's clock near 1970
+would otherwise put a window's start out of reach of its 30-bit seconds).
 
 **Found and fixed.** A replica recorded the origin's kept keys before it stored the batch, and
 kept them when it then refused it (a conflict, a batch below its floor, a batch no segment of

@@ -285,6 +285,12 @@ pub struct NodeConfig {
     /// for this lock first, so a test that holds it holds the control plane as a slow disk would.
     #[serde(skip)]
     pub hold_control_commit: Option<Arc<std::sync::Mutex<()>>>,
+    /// The node runs alone for good (the one-node binary, `community::run`): it acknowledges
+    /// every batch at its one copy, so a restart's rebuilt dedup window counts as acknowledged
+    /// (`Streams::record_acked`). Set by the binary, never by a config file: a cluster's node
+    /// learns its peers after it opens.
+    #[serde(skip)]
+    pub alone: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -496,6 +502,7 @@ impl NodeConfig {
             storage_failpoints: Default::default(),
             hold_checkpoint: None,
             hold_control_commit: None,
+            alone: false,
         }
     }
 

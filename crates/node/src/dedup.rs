@@ -41,8 +41,12 @@ impl Hasher for Pass {
 const CONFIRMED: u32 = 1 << 31;
 /// An entry claimed by the batch being checked (`Dedup::check`, cleared before it returns).
 const MINE: u32 = 1 << 30;
+/// An entry recorded (a replica's copy, repair, a restart's rebuild), not claimed by a batch
+/// this node accepted: no ack confirms it (`Dedup::confirm`), even one whose claim it took the
+/// place of (released, expired or capped first).
+const RECORDED: u32 = 1 << 29;
 /// An entry's second (`rel`), plus one.
-const SECOND: u32 = MINE - 1;
+const SECOND: u32 = RECORDED - 1;
 
 pub struct Dedup {
     window_s: u64,
@@ -425,7 +429,7 @@ impl Dedup {
         for (h, t) in self.pending.drain(..) {
             let e = self.seen.entry(h).or_insert(0);
             if *e & CONFIRMED == 0 || *e & SECOND <= live {
-                *e = t + 1;
+                *e = (t + 1) | RECORDED;
             }
         }
         self.sweep(now_s);
@@ -458,7 +462,7 @@ impl Dedup {
     /// longer holds (released, expired, capped) stays out.
     pub fn confirm(&mut self, digests: &[u64]) {
         for h in digests {
-            if let Some(t) = self.seen.get_mut(h) {
+            if let Some(t) = self.seen.get_mut(h).filter(|t| **t & RECORDED == 0) {
                 *t |= CONFIRMED;
             }
         }
@@ -510,13 +514,15 @@ impl Dedup {
         for h in digests {
             self.seen.remove(h);
         }
-        // Limitation: a scan of what a replica recorded per release, rare (a writer's new epoch
-        // over a stranded batch); index `pending` if releases turn up in a profile
-        self.pending.retain(|(h, _)| !digests.contains(h));
+        // (a scan of what a replica recorded, against a set: a release is of a stranded batch's
+        // ids or a replaced one's, thousands at most, and `pending` may hold millions)
+        let gone: std::collections::HashSet<u64, BuildHasherDefault<Pass>> =
+            digests.iter().copied().collect();
+        self.pending.retain(|(h, _)| !gone.contains(h));
     }
 
     /// A second as `seen` and `pending` keep it: past the index's first (`started_s`), so a
-    /// u32 holds 34 years of them in its low 30 bits whatever the clock reads (its own second passes u32::MAX in
+    /// u32 holds 17 years of them in its low 29 bits whatever the clock reads (its own second passes u32::MAX in
     /// 2106). One before the first (a clock set back) counts as the first.
     fn rel(&self, s: u64) -> u32 {
         let since = s.saturating_sub(self.started_s.unwrap_or(s));
@@ -595,9 +601,16 @@ mod tests {
         );
         d.confirm(&[1, 3]);
         assert_eq!(dups(&mut d, &[1, 2, 3], 12), [true, false, true]);
-        // (recorded: a replica's, a repair's, a restart's: never confirmed here)
+        // (recorded: a replica's, a repair's, a restart's: never confirmed here; a check claims
+        // it, and its batch's ack confirms it)
         d.record(&[4], 12);
-        assert_eq!(dups(&mut d, &[4], 13), [false]);
+        assert_eq!(dups(&mut d, &[5], 13), [false]); // (indexes 4)
+        d.confirm(&[4]);
+        assert_eq!(
+            dups(&mut d, &[4], 13),
+            [false],
+            "a record is confirmed by no ack"
+        );
         d.confirm(&[4]);
         assert_eq!(dups(&mut d, &[4], 14), [true]);
         // (a confirmed claim past the window is no claim, and confirming one released is nothing)
@@ -609,16 +622,25 @@ mod tests {
 
     /// Why (the counterexample of the model's `without_the_cap_dedup_is_exact`): an
     /// acknowledged claim past the window is no claim, swept or not. A record indexed over one
-    /// not swept yet kept it (confirmed, expired); over one swept, it took its place: a later
-    /// `confirm` of the id made it a duplicate or not by whether a sweep had run first.
+    /// not swept yet kept it (confirmed, expired); over one swept, it took its place: what the
+    /// index held of the id hung on whether a sweep had run first.
     #[test]
     fn a_record_indexed_over_an_expired_acknowledged_claim_takes_its_place() {
         let mut d = Dedup::new(60, 3, 1 << 30);
         assert_eq!(acked(&mut d, &[1], 100), [false]);
         d.record(&[1], 103);
         dups(&mut d, &[2], 161); // indexes the record: 1's claim of 100 has expired
-        d.confirm(&[1]);
-        assert_eq!(dups(&mut d, &[1], 162), [true], "the record's second, 103");
+        let at = d.seen[&1];
+        assert_eq!(
+            (at & SECOND, at & (CONFIRMED | RECORDED)),
+            (d.rel(103) + 1, RECORDED)
+        );
+        d.confirm(&[1]); // (a late ack confirms no record: `a_late_ack_confirms_no_record_…`)
+        assert_eq!(
+            dups(&mut d, &[1], 162),
+            [false],
+            "the record took the claim's place"
+        );
     }
 
     /// Why: a node alone acknowledges a batch at its one copy, once it is durable: every batch
@@ -632,6 +654,21 @@ mod tests {
         d.record(&[3], 10);
         assert_eq!(dups(&mut d, &[1, 2, 3], 11), [true, true, false]);
         assert_eq!(dups(&mut d, &[1], 311), [false], "for the window alone");
+    }
+
+    /// Why: an ack confirms the claims its batch took. One that comes after its claim went
+    /// (released: the batch was stranded past a gap; capped) and a replica's record of the id
+    /// took its place confirmed that record: a later copy was dropped against a batch this
+    /// node never saw acknowledged, which may be lost (the review of `drop_acked_only`).
+    #[test]
+    fn a_late_ack_confirms_no_record_that_took_its_claim_s_place() {
+        let mut d = Dedup::new(300, 3, 1 << 30);
+        assert_eq!(dups(&mut d, &[7], 10), [false]); // (batch A claims 7)
+        d.release(&[7]);
+        d.record(&[7], 11); // (a replica's copy of another batch)
+        assert_eq!(dups(&mut d, &[8], 12), [false]); // (indexes the record)
+        d.confirm(&[7]); // (A's ack)
+        assert_eq!(dups(&mut d, &[7], 13), [false]);
     }
 
     /// Why: at the cap a replica's recorded ids lose their oldest quarter, and the window
@@ -652,7 +689,7 @@ mod tests {
         assert_eq!(dups(&mut d, &[1, 2, 5], 14), [false, false, false]);
     }
 
-    /// Why: the index keeps seconds past its first in a u32. 34 years on (or a clock that
+    /// Why: the index keeps seconds past its first in a u32. 17 years on (or a clock that
     /// jumps that far), a second stays at the last a u32 holds: no overflow, and an id seen in
     /// it is still a duplicate within it.
     #[test]
@@ -988,8 +1025,9 @@ mod model {
     /// confirmed one within the window), and never a duplicate of itself.
     #[derive(Default)]
     struct Ref {
-        /// id -> the second of its last claim, and whether it was confirmed
-        claims: HashMap<u64, (u64, bool)>,
+        /// id -> the second of its last claim, whether it was confirmed, and whether it was
+        /// recorded (never confirmed: `RECORDED`)
+        claims: HashMap<u64, (u64, bool, bool)>,
         /// recorded ids and their second, claims once the next check indexes them
         recorded: Vec<(u64, u64)>,
         /// what each check claimed, until its ack (`Op::Ack`)
@@ -1029,16 +1067,16 @@ mod model {
         fn expect(&mut self, window: u64, ids: &[u64], now: u64) -> Vec<Option<u64>> {
             for (h, t) in std::mem::take(&mut self.recorded) {
                 match self.claims.get(&h) {
-                    Some(&(s, true)) if s + window >= now => {}
+                    Some(&(s, true, _)) if s + window >= now => {}
                     _ => {
-                        self.claims.insert(h, (t, false));
+                        self.claims.insert(h, (t, false, true));
                     }
                 }
             }
             (ids.iter().enumerate())
                 .map(|(i, h)| match self.claims.get(h) {
                     _ if ids[..i].contains(h) => Some(now),
-                    Some(&(s, true)) if s + window >= now => Some(s),
+                    Some(&(s, true, _)) if s + window >= now => Some(s),
                     _ => None,
                 })
                 .collect()
@@ -1049,7 +1087,7 @@ mod model {
         fn checked(&mut self, ids: &[u64], dup: &[bool], now: u64) {
             let mut mine = vec![];
             for (&h, _) in ids.iter().zip(dup).filter(|(_, d)| !**d) {
-                self.claims.insert(h, (now, false));
+                self.claims.insert(h, (now, false, false));
                 self.bound.insert(h, (now, false));
                 mine.push(h);
             }
@@ -1058,7 +1096,7 @@ mod model {
 
         fn confirm(&mut self, ids: &[u64]) {
             for h in ids {
-                if let Some(c) = self.claims.get_mut(h) {
+                if let Some(c) = self.claims.get_mut(h).filter(|c| !c.2) {
                     c.1 = true;
                 }
                 if let Some(c) = self.bound.get_mut(h) {

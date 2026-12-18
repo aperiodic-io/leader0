@@ -34,11 +34,7 @@ impl<A: Addon> LocalNode<A> {
             if let Some(ours) = &ours {
                 d.release(&id.log.stream, &ids(ours));
             }
-            d.record(
-                &id.log.stream,
-                &ids(theirs),
-                accepted_s(theirs.accept_ms.unwrap_or(0)),
-            );
+            d.record(&id.log.stream, &ids(theirs), dedup_now_s());
         }
         if let Some(x) = self.ext() {
             x.replaced(&theirs.id.log, theirs.id.first_seq);

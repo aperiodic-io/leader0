@@ -135,15 +135,48 @@ async fn a_replaced_batch_s_ids_leave_the_window_and_the_winner_s_are_recorded()
     );
 }
 
-/// Why: a recorded copy's ids count from when its batch was accepted (`accepted_s`), not from
-/// when the copy arrived (a repair's, a restart's rebuild's): counted from its arrival they
-/// stayed in the window past their batch's. Never after now, and now when the time is unknown.
-#[test]
-fn a_recorded_copy_s_ids_count_from_its_batch_s_accept() {
-    let now = dedup_now_s();
-    assert_eq!(accepted_s(0), now);
-    assert_eq!(accepted_s(5_999), 5);
-    assert_eq!(accepted_s(u64::MAX), now);
-    let an_hour_ago = (now - 3_600) * 1000;
-    assert_eq!(accepted_s(an_hour_ago + 999), now - 3_600);
+/// Why: a restart rebuilds the dedup window from the log. The one-node binary acknowledged
+/// every batch there at its one copy, so its window counts as acknowledged and a duplicate
+/// across its restart is dropped (`NodeConfig::alone`). Any other node cannot know which
+/// batches were acknowledged (a cluster's node learns its peers after it opens, from its
+/// placement, not its config): its rebuilt ids drop nothing (`drop_acked_only`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_node_alone_for_good_rebuilds_its_window_acknowledged() {
+    let d = tempfile::tempdir().unwrap();
+    let log = |w: &str| LogId {
+        stream: "s".into(),
+        writer: w.into(),
+        epoch: 1,
+    };
+    let keyed = |w: &str| Batch::encode_keyed(&log(w), 0, &[(0, b"k", b"v")]).unwrap();
+    let open = |alone: bool| {
+        let mut c = config(d.path());
+        (c.dedup_window_ms, c.alone) = (Some(60_000), alone);
+        Node::open(c)
+    };
+    let kept = |node: &Node, w: &str| -> u64 {
+        let stored = node.store.log_batches(&log(w), 0, 1 << 20).unwrap();
+        stored
+            .into_iter()
+            .map(|b| Batch::parse(b).unwrap().kept())
+            .sum()
+    };
+    let node = open(false).await.unwrap();
+    assert!(node.append(1, keyed("a")).await.is_success());
+    drop(node);
+    let node = open(false).await.unwrap();
+    assert!(node.append(1, keyed("b")).await.is_success());
+    assert_eq!(
+        kept(&node, "b"),
+        1,
+        "rebuilt by a node that may have peers: kept"
+    );
+    drop(node);
+    let node = open(true).await.unwrap();
+    assert!(node.append(1, keyed("c")).await.is_success());
+    assert_eq!(
+        kept(&node, "c"),
+        0,
+        "rebuilt by a node alone for good: dropped"
+    );
 }
