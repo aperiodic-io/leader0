@@ -851,7 +851,11 @@ fn validate_metadata(v: &serde_json::Value) -> Result<()> {
                 "delta.columnMapping.mode" => {
                     v.as_str().is_none_or(|s| !s.eq_ignore_ascii_case("none"))
                 }
-                "delta.enableDeletionVectors" | "delta.enableRowTracking" => enabled(v.as_str()),
+                // (`appendOnly` forbids the removes this node writes: deletes, retention,
+                // compaction; legal under protocol (1, 2), so refused here by name)
+                "delta.enableDeletionVectors" | "delta.enableRowTracking" | "delta.appendOnly" => {
+                    enabled(v.as_str())
+                }
                 _ => k.starts_with("delta.feature."),
             };
             ensure!(
@@ -1166,15 +1170,25 @@ impl Table {
     /// its partition's.
     pub fn apply(&mut self, bytes: &[u8]) -> Result<()> {
         let text = std::str::from_utf8(bytes).context("a commit not UTF-8")?;
-        let body = text.strip_suffix('\n').unwrap_or(text);
+        // (Delta Kernel and delta-rs may omit the final newline, and their commits carry
+        // `commitInfo`; this node's never omit it, so one of its own without it was cut at a
+        // line's end: refused below, not applied in part)
+        let (body, whole) = match text.strip_suffix('\n') {
+            Some(b) => (b, true),
+            None => (text, false),
+        };
         ensure!(!body.is_empty(), "a commit cut short");
+        let mut info = false;
         let mut next = self.clone();
         let mut protocol = self.next > 0;
         for line in body.split('\n') {
             ensure!(!line.is_empty(), "a commit cut short");
             let raw: serde_json::Value = serde_json::from_str(line).context("a commit's line")?;
             validate_commit_line(&raw)?;
-            let a: Action = serde_json::from_value(raw).context("a commit's line")?;
+            info |= raw.get("commitInfo").is_some();
+            // (from the line itself: a `Value` keeps the last of a key given twice, and the
+            // action would go silently; the derive refuses the duplicate)
+            let a: Action = serde_json::from_str(line).context("a commit's line")?;
             if a == Action::default() {
                 // (commitInfo and other metadata-only actions this reader does not use)
                 continue;
@@ -1239,6 +1253,11 @@ impl Table {
             "a Delta log whose first commit has no metaData"
         );
         ensure!(protocol, "a Delta table whose first commit has no protocol");
+        ensure!(
+            whole || info,
+            "a commit cut short (no final newline and no commitInfo: not a Delta Kernel or \
+             delta-rs commit)"
+        );
         next.next += 1;
         *self = next;
         Ok(())
@@ -2926,6 +2945,7 @@ impl<X: Ext> Exporter<X> {
         let listed = self.list_objects(&dir).await?;
         let mut versions: Vec<(u64, Path)> = vec![];
         let mut checkpoints: Vec<(u64, Path)> = vec![];
+        let mut other: Vec<u64> = vec![];
         for m in &listed {
             let rel = (m.location.prefix_match(&dir))
                 .with_context(|| format!("{}: listed outside {dir}", m.location))?;
@@ -2939,10 +2959,7 @@ impl<X: Ext> Exporter<X> {
                     checkpoints.push((v, m.location.clone()))
                 }
                 Some(delta::LogFile::UuidCheckpoint(v))
-                | Some(delta::LogFile::MultipartCheckpoint(v)) => bail!(
-                    "the Delta log at {prefix} has a UUID or multi-part checkpoint at version {v}: \
-                     this node reads classic single-file checkpoints"
-                ),
+                | Some(delta::LogFile::MultipartCheckpoint(v)) => other.push(v),
                 Some(
                     delta::LogFile::Crc(_)
                     | delta::LogFile::StagedCommit(_)
@@ -2960,6 +2977,15 @@ impl<X: Ext> Exporter<X> {
             table = Table::of_checkpoint(bytes, v).with_context(|| format!("{at}"))?;
         }
         let from = table.next;
+        // (a UUID or multi-part checkpoint is passed over where the commits it covers since the
+        // replay's start are all listed; else the replay would need it, and it is refused)
+        for &v in other.iter().filter(|&&v| v >= from) {
+            ensure!(
+                (from..=v).all(|n| versions.binary_search_by_key(&n, |(x, _)| *x).is_ok()),
+                "the Delta log at {prefix} has a UUID or multi-part checkpoint at version {v}, \
+                 and not every commit up to it: this node reads classic single-file checkpoints"
+            );
+        }
         for (v, path) in versions.into_iter().filter(|(v, _)| *v >= from) {
             ensure!(
                 v == table.next,
@@ -3535,8 +3561,9 @@ mod props {
         let add = add_of(&p, 0, 10, 20, 1);
         let good = encode(std::slice::from_ref(&add));
         assert_eq!(good.last(), Some(&b'\n'));
-        let mut no_nl = good.clone();
-        no_nl.pop();
+        // (as delta-rs writes it: commitInfo first, no final newline)
+        let mut no_nl = b"{\"commitInfo\":{\"timestamp\":1}}\n".to_vec();
+        no_nl.extend_from_slice(&good[..good.len() - 1]);
         let mut a = t.clone();
         a.apply(&no_nl).unwrap();
         let mut b = t.clone();
@@ -3815,6 +3842,122 @@ mod props {
         let m = back.meta.unwrap();
         assert_eq!(m.name.as_deref(), Some("table"));
         assert_eq!(m.description.as_deref(), Some("desc"));
+    }
+
+    /// Why (review): a line is parsed whole into its action, so a key twice in it is refused.
+    /// Read through a `serde_json::Value` first, the last copy won, and an `add` went silently.
+    /// Delta Kernel and delta-rs commits carry `commitInfo`; this node's own never omit their
+    /// final newline. A commit cut at a line's end (its newline gone) with no `commitInfo` is
+    /// one of this node's cut short, and refused, not applied in part.
+    #[test]
+    fn a_doubled_key_and_an_own_commit_cut_at_a_line_s_end_are_refused() {
+        let l = Layout {
+            key: None,
+            hour: false,
+        };
+        let p = Part {
+            topic: "s".into(),
+            key: None,
+            dt: "2026-12-06".into(),
+            hr: None,
+        };
+        let mut t = Table::default();
+        t.apply(&encode(&first(&l))).unwrap();
+        let (a, b) = (add_of(&p, 0, 10, 20, 1), add_of(&p, 1, 10, 20, 1));
+        let body = |x: &Action| serde_json::to_string(x.add.as_ref().unwrap()).unwrap();
+        let twice = format!("{{\"add\":{},\"add\":{}}}\n", body(&a), body(&b));
+        assert!(t.clone().apply(twice.as_bytes()).is_err(), "{twice}");
+        let inner = body(&a).replacen("{", "{\"path\":\"x.parquet\",", 1);
+        let path_twice = format!("{{\"add\":{inner}}}\n");
+        assert!(
+            t.clone().apply(path_twice.as_bytes()).is_err(),
+            "{path_twice}"
+        );
+        // (two adds and a watermark, cut after the first add's line, before its newline)
+        let txn = Action {
+            txn: Some(Txn {
+                app_id: "app".into(),
+                version: 2,
+                last_updated: None,
+            }),
+            ..Default::default()
+        };
+        let whole = encode(&[a.clone(), b.clone(), txn]);
+        let cut = whole.iter().position(|&c| c == b'\n').unwrap();
+        assert!(t.clone().apply(&whole[..cut]).is_err(), "applied in part");
+        let mut whole_t = t.clone();
+        whole_t.apply(&whole).unwrap();
+        assert_eq!(whole_t.files.len(), 2);
+        // (a commit as delta-rs writes it: commitInfo, its actions, no final newline)
+        let info = b"{\"commitInfo\":{\"timestamp\":1,\"operation\":\"WRITE\"}}\n";
+        let mut theirs = info.to_vec();
+        theirs.extend_from_slice(&whole[..whole.len() - 1]);
+        let mut t2 = t.clone();
+        t2.apply(&theirs).unwrap();
+        assert_eq!(t2.files.len(), 2);
+    }
+
+    /// Why (review): `delta.appendOnly` forbids the removes this node writes (deletes,
+    /// retention, compaction) and is legal under protocol (1, 2): refused by name.
+    #[test]
+    fn an_append_only_table_is_refused() {
+        let l = Layout {
+            key: None,
+            hour: false,
+        };
+        for (v, ok) in [("true", false), ("TRUE", false), ("false", true)] {
+            let mut m = first(&l);
+            m[1].meta
+                .as_mut()
+                .unwrap()
+                .configuration
+                .insert("delta.appendOnly".into(), v.into());
+            let r = Table::default().apply(&encode(&m));
+            assert_eq!(r.is_ok(), ok, "{v}: {r:?}");
+            if !ok {
+                assert!(format!("{:#}", r.unwrap_err()).contains("delta.appendOnly"));
+            }
+        }
+    }
+
+    /// Why (review): a UUID or multi-part checkpoint the replay does not need (the commits after
+    /// the newest classic checkpoint are all there) is passed over, as an older reader does.
+    /// Refusing it whatever its version stopped a table for good once another writer put one.
+    #[tokio::test]
+    async fn a_checkpoint_of_another_kind_the_replay_does_not_need_is_passed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("_delta_log");
+        std::fs::create_dir_all(&log).unwrap();
+        let x = Exporter::open(
+            &serde_json::from_value(serde_json::json!({
+                "url": format!("file://{}", dir.path().display())
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let l = Layout {
+            key: None,
+            hour: false,
+        };
+        let p = Part {
+            topic: "s".into(),
+            key: None,
+            dt: "2026-12-06".into(),
+            hr: None,
+        };
+        std::fs::write(log.join(format!("{:020}.json", 0)), encode(&first(&l))).unwrap();
+        std::fs::write(
+            log.join(format!("{:020}.json", 1)),
+            encode(&[add_of(&p, 0, 10, 20, 1)]),
+        )
+        .unwrap();
+        std::fs::write(
+            log.join("00000000000000000001.checkpoint.0000000001.0000000002.parquet"),
+            b"x",
+        )
+        .unwrap();
+        let t = x.read_log_table(&x.prefix).await.unwrap();
+        assert_eq!((t.next, t.files.len()), (2, 1));
     }
 
     #[tokio::test]

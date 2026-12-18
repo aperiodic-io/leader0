@@ -231,14 +231,19 @@ pub async fn log_cleaned(w: &mut Mesh, secs: u64) {
     assert!(!log.join(format!("{:020}.json", 0)).exists());
 }
 
-#[when(regex = r"^the export table's commits lose their final newline as delta-rs writes them$")]
+#[when(
+    regex = r"^the export table's commits are rewritten as delta-rs writes them, with commitInfo and no final newline$"
+)]
 pub async fn commits_lose_their_newline(w: &mut Mesh) {
     let log = table(w).join("_delta_log");
     let mut n = 0;
     for e in std::fs::read_dir(&log).unwrap().flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         if name.strip_suffix(".json").is_some_and(|v| v.len() == 20) {
-            let mut b = std::fs::read(e.path()).unwrap();
+            // (commitInfo first, as delta-rs writes it, and the final newline dropped)
+            let mut b = br#"{"commitInfo":{"timestamp":1,"operation":"WRITE"}}"#.to_vec();
+            b.push(b'\n');
+            b.extend(std::fs::read(e.path()).unwrap());
             assert_eq!(b.pop(), Some(b'\n'), "{name}");
             std::fs::write(e.path(), b).unwrap();
             n += 1;

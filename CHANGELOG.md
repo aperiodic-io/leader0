@@ -16,9 +16,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   unless `--copies` says otherwise: on one node it no longer has its appends refused.
 
 - The export's Delta reader now accepts what Delta Kernel and delta-rs write: checkpoint rows in any
-  order and a complete final commit line with no trailing newline. It refuses, by name, what it
-  cannot apply: UUID and multi-part checkpoints, table features, deletion vectors and unknown
-  actions or fields. Add paths use Hadoop URI encoding.
+  order and a commit with `commitInfo` and no trailing newline. It refuses, by name, what it
+  cannot apply: UUID and multi-part checkpoints it would need, `delta.appendOnly`, table
+  features, deletion vectors, unknown actions or fields and a key given twice in a line. Add
+  paths use Hadoop URI encoding.
 
 ## [0.9.0] - 2026-12-15
 
