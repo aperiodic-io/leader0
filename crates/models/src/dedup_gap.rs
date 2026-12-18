@@ -20,6 +20,13 @@
 //!   `2` once the gap outlives the window (at any step after the refusal). Either is too late
 //!   for a `Q` copy dropped before it: what a node dropped as a duplicate it no longer has.
 //!
+//! - `acked_only` (`drop_acked_only`, the Replication model in crates/models/src/mesh_a.rs,
+//!   `Claim::Acked`): a key is dropped only against a claim whose batch the node saw
+//!   acknowledged. One node holds every copy here, so a batch is acknowledged as it is stored:
+//!   the rule changes no step of this model, and the ceiling of `release` is the same under it
+//!   (a stranded batch was acknowledged by the node; its producer's gap, not the ack, is why no
+//!   one reads it). `MC_gap_release_for_good` is pinned under it, `..._claimed` without.
+//!
 //! Checks: `OneCopy` (no event read twice), `AckedAreRead` (once nothing moves, every event
 //! acked to `P`'s application or to `Q` is read).
 
@@ -70,6 +77,7 @@ pub(crate) struct DedupGap {
     /// cannot send again.
     for_good: bool,
     dead: u8,
+    acked_only: bool,
 }
 
 /// `P`'s ids claimed past the gaps of its epochs below `epoch` leave the window.
@@ -96,13 +104,22 @@ impl DedupGap {
     /// as dropped if the window holds its key.
     fn take(&self, s: &mut State, ev: u8, who: u8, readable: bool) -> u8 {
         let k = ev as usize;
-        if s.window[k] != 0 {
+        // (a claim stands from its batch's ack, which on one node is its store: `acked_only`
+        // drops against the same claims)
+        if s.window[k] != 0 && (!self.acked_only || s.window[k] == Q || self.stored(s, s.window[k]))
+        {
             return DROPPED;
         }
         if readable || !self.readable_only {
             s.window[k] = who;
         }
         ev + 1
+    }
+
+    /// The batch that claimed a key as `who` is stored on the node (acknowledged by it).
+    fn stored(&self, s: &State, who: u8) -> bool {
+        let (e, seq) = (((who - 1) as usize) / SEQS, ((who - 1) as usize) % SEQS);
+        s.slots[e][seq] != 0
     }
 
     /// `readable_only`: the keys of `P`'s slots that became readable, recorded (a key another
@@ -266,6 +283,16 @@ fn run(release: bool, readable_only: bool, for_good: bool) -> crate::checker::Ch
     run_dead(release, readable_only, for_good, 0)
 }
 
+fn run_claimed(for_good: bool) -> crate::checker::CheckResult {
+    check_safety(&DedupGap {
+        release: true,
+        readable_only: false,
+        for_good,
+        dead: 0,
+        acked_only: false,
+    })
+}
+
 fn run_dead(
     release: bool,
     readable_only: bool,
@@ -277,6 +304,7 @@ fn run_dead(
         readable_only,
         for_good,
         dead,
+        acked_only: true,
     })
 }
 
@@ -305,6 +333,13 @@ pub fn cases() -> Vec<Case> {
             Some("AckedAreRead"),
             || run(true, false, true),
         ),
+        // the claim taken at once (the code before `drop_acked_only`): the same
+        case(
+            "dedup/MC_gap_release_for_good_claimed",
+            Some("AckedAreRead"),
+            || run_claimed(true),
+        ),
+        case("dedup/MC_gap_release_claimed", None, || run_claimed(false)),
         // the same, the stranded ids released when P's key is revoked: Q's y dropped before
         case(
             "dedup/MC_gap_release_at_fence",
