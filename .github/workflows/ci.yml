@@ -164,19 +164,23 @@ jobs:
     if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env: { FUZZ_SECONDS: 20 }
+    # The nightly is pinned, not the day's: nightly-2026-12-18 (rustc 781473635) takes past
+    # 13 GB to type-check leader0-node (1.6 GB on the one before), and the runner (16 GB) is
+    # killed mid-build ("The runner has received a shutdown signal", exit 143). Bump the date
+    # after `cargo +nightly-<date> check -p leader0-node` stays small; the cache key follows it.
+    env: { FUZZ_SECONDS: 20, FUZZ_NIGHTLY: nightly-2026-12-17 }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: fuzz, workspaces: fuzz }
+        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: fuzz, key: "${{ env.FUZZ_NIGHTLY }}", workspaces: fuzz }
       - uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
         with: { tool: cargo-fuzz }
-      - run: rustup toolchain install nightly --profile minimal --no-self-update
+      - run: rustup toolchain install "$FUZZ_NIGHTLY" --profile minimal --no-self-update
       - working-directory: fuzz
         run: |
           for t in $(cargo fuzz list); do
             mkdir -p "corpus/$t"
-            env -u RUSTFLAGS cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$t" "corpus/$t" $(ls -d "seeds/$t" 2>/dev/null) -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048 -max_len=4096
+            env -u RUSTFLAGS cargo +"$FUZZ_NIGHTLY" fuzz run --target x86_64-unknown-linux-gnu "$t" "corpus/$t" $(ls -d "seeds/$t" 2>/dev/null) -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048 -max_len=4096
           done
 
   # The C and C++ SDKs (clients/c, clients/cpp) against real leader0-node processes on loopback:
