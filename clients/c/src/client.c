@@ -467,6 +467,7 @@ typedef struct tries {
     unsigned attempt;
     bool unknown;
     bool expired; /* not settled by its deadline: its bytes may be sent again */
+    uint8_t refusal; /* the ack status that refused it (2 Conflict, 4 Rejected), 0 if none */
 } tries;
 
 /* Takes an attempt's answer: true if it settles the append, its outcome in *out. */
@@ -491,6 +492,7 @@ static bool settle(l0_client *c, tries *t, l0_status st, bool sent, uint8_t kind
         return true;
     case 2: /* Conflict */
     case 4: /* Rejected: none of it stored, unless an attempt before may have stored it */
+        t->refusal = ack[0];
         seterr(c, "leader0: append refused (status %u)%s", ack[0],
                t->unknown ? " after an attempt whose outcome was unknown" : "");
         *out = t->unknown ? L0_OUTCOME_UNKNOWN : L0_REFUSED;
@@ -689,7 +691,6 @@ struct l0_producer {
     size_t head, nfl, fl_bytes;
     /* its own connection to its home node, which the window's batches go out on */
     conn *pk;
-    bool refused;
     /* the node it sends to first, and the copies it asks for, once asked (home) */
     bool asked;
     size_t home;
@@ -799,11 +800,54 @@ static void pop(l0_producer *p) {
     p->nfl--;
 }
 
-/* every batch the window holds told refused: past a refused batch of its epoch, stored or not,
- * none is read (Go's gate) */
-static l0_status refuse_all(l0_producer *p, l0_status st) {
+/* The newest epoch of `writer` the nodes of `stream` that answer Ends name: the epoch below which
+ * they take no batch of it (`Client::newest`). 0 if none answers. Leaves the client's message as
+ * it was (the refusal's). */
+static uint64_t newest(l0_client *c, const char *stream, const char *writer) {
+    char why[sizeof c->err];
+    memcpy(why, c->err, sizeof why);
+    size_t *its = calloc(c->n, sizeof *its), k = 0, total;
+    uint64_t top = 0;
+    buf req = {0}, resp = {0};
+    if (its) readers(c, stream, l0_preferred(c, stream), its, &k, &total, NULL);
+    ctl_stream(&req, "ends", stream);
+    size_t wl = strlen(writer);
+    for (size_t m = 0; m < k && !req.oom; m++) {
+        uint8_t kind;
+        bool sent;
+        jdoc d;
+        if (call(c, its[m], K_CONTROL, req.p, req.len, &kind, &resp, &sent) || kind != K_CONTROL_RESP ||
+            !json_parse((const char *)resp.p, resp.len, &d))
+            continue; /* (a node that does not answer names nothing) */
+        const jval *nw = json_get(&d.root, "newest");
+        if (op_of(&d) && strcmp(op_of(&d), "ends") == 0 && nw && nw->t == J_ARR)
+            for (size_t i = 0; i < nw->n; i++) {
+                const jval *e = &nw->kids[i];
+                uint64_t at;
+                if (e->t == J_ARR && e->n == 2 && json_str(&e->kids[0]) && e->kids[0].len == wl &&
+                    !memcmp(e->kids[0].s, writer, wl) && json_u64(&e->kids[1], &at) && at > top)
+                    top = at;
+            }
+        json_free(&d);
+    }
+    buf_free(&req);
+    buf_free(&resp);
+    free(its);
+    memcpy(c->err, why, sizeof why);
+    return top;
+}
+
+/* every batch the window holds told refused, with the oldest: each is of its epoch, and past a
+ * refused batch of its epoch, stored or not, none is read (Go's gate, `Producer.finish`). The
+ * producer goes on in a new epoch from 0 (Rust's `take_oldest`): past the clock and its own, and,
+ * refused by a node's fence (Rejected), past the newest epoch of its writer the stream's nodes
+ * name, which a producer whose clock is ahead of this one's may hold (CursorBound,
+ * NewestPlusOne). */
+static l0_status refuse_all(l0_producer *p, l0_status st, bool fenced) {
     while (p->nfl) pop(p);
-    p->refused = true;
+    uint64_t top = fenced ? newest(p->c, p->stream, p->writer) : 0;
+    p->epoch = next_epoch(epoch_now(), p->epoch, top);
+    p->next = 0;
     return st;
 }
 
@@ -849,8 +893,9 @@ static void await_oldest(l0_producer *p) {
 
 /* Settles the oldest batch: its ack, else its attempts alone from the next node, the same bytes,
  * till its deadline (`appendQueued`). L0_OK: settled and gone; L0_REFUSED and L0_OUTCOME_UNKNOWN
- * (refused after an attempt that may have stored it): settled, and every one after with it;
- * L0_OUTCOME_UNKNOWN or L0_IO with the batch kept: its deadline passed, unsettled. */
+ * (refused after an attempt that may have stored it): settled, and every one after with it (all
+ * of its epoch), the producer in a new epoch from 0; L0_OUTCOME_UNKNOWN or L0_IO with the batch
+ * kept: its deadline passed, unsettled. */
 static l0_status settle_oldest(l0_producer *p) {
     l0_client *c = p->c;
     struct flight *f = oldest(p);
@@ -875,7 +920,7 @@ static l0_status settle_oldest(l0_producer *p) {
         return out;
     }
 settled:
-    if (out != L0_OK) return refuse_all(p, out);
+    if (out != L0_OK) return refuse_all(p, out, f->t.refusal == 4);
     pop(p);
     return L0_OK;
 }
@@ -896,11 +941,6 @@ static void launch(l0_producer *p, struct flight *f) {
 
 l0_status l0_producer_sync(l0_producer *p) {
     p->c->err[0] = 0;
-    if (p->refused && !p->nfl) {
-        seterr(p->c, "leader0: a batch of this log was refused: a batch after it lies past the gap, and no reader "
-                     "reads it; open another producer");
-        return L0_REFUSED;
-    }
     while (p->nfl) {
         l0_status st = settle_oldest(p);
         if (st) return st;
@@ -911,11 +951,6 @@ l0_status l0_producer_sync(l0_producer *p) {
 l0_status l0_producer_flush(l0_producer *p) {
     l0_client *c = p->c;
     c->err[0] = 0;
-    if (p->refused) {
-        seterr(c, "leader0: a batch of this log was refused: a batch after it lies past the gap, and no reader "
-                  "reads it; open another producer");
-        return L0_REFUSED;
-    }
     if (p->n == 0) return L0_OK;
     l0_event_in *in = malloc(p->n * sizeof *in);
     if (!in) return L0_NOMEM;
@@ -925,19 +960,28 @@ l0_status l0_producer_flush(l0_producer *p) {
         in[i] = (l0_event_in){p->ev[i].t, base + p->ev[i].k, p->ev[i].kl, base + p->ev[i].p, p->ev[i].pl};
     uint8_t *b;
     size_t len;
-    l0_status st = l0_batch_encode(p->stream, p->writer, p->epoch, p->next, in, p->n, p->codec, &b, &len);
-    free(in);
-    if (st) {
-        seterr(c, "leader0: a batch that cannot be sent: %s", l0_status_name(st));
-        return st;
-    }
-    home(p);
-    /* (room in the window: the oldest settled first, as many as it takes) */
-    while (p->nfl && (p->nfl == MAX_IN_FLIGHT || p->fl_bytes + len + 1 > MAX_IN_FLIGHT_BYTES))
-        if ((st = settle_oldest(p))) {
-            free(b);
+    l0_status st, told = L0_OK;
+    for (;;) {
+        st = l0_batch_encode(p->stream, p->writer, p->epoch, p->next, in, p->n, p->codec, &b, &len);
+        if (st) {
+            free(in);
+            seterr(c, "leader0: a batch that cannot be sent: %s", l0_status_name(st));
             return st;
         }
+        home(p);
+        /* (room in the window: the oldest settled first, as many as it takes) */
+        while (p->nfl && (p->nfl == MAX_IN_FLIGHT || p->fl_bytes + len + 1 > MAX_IN_FLIGHT_BYTES))
+            if ((st = settle_oldest(p))) break;
+        if (!st) break;
+        free(b);
+        if (p->nfl) { /* (the oldest kept, unsettled at its deadline) */
+            free(in);
+            return st;
+        }
+        /* refused, and every batch of its epoch with it: these events go in the new one */
+        told = st;
+    }
+    free(in);
     struct flight *f = &p->fl[(p->head + p->nfl) % MAX_IN_FLIGHT];
     memset(f, 0, sizeof *f);
     buf_u8(&f->body, p->copies);
@@ -957,7 +1001,7 @@ l0_status l0_producer_flush(l0_producer *p) {
     bool behind = false;
     for (size_t i = 0; i + 1 < p->nfl; i++) behind = behind || !p->fl[(p->head + i) % MAX_IN_FLIGHT].on_pk;
     if (!behind) launch(p, f);
-    return L0_OK;
+    return told;
 }
 
 /* ---- the stream's nodes ---- */
