@@ -741,19 +741,18 @@ once), and no ack waits for the fsync they make cheaper. `model_roll_without_spa
 (`crates/storage/tests/log.rs`) checks both fills and both modes, by `Stats::spares_zeroed`.
 A node whose config does not name the fill reserves by `fallocate` under write caching and
 zero-fills otherwise (`node::props_spare_fill`; `storage.feature`, by `leader0_spares_zeroed_total`).
-The first segment an open rolls to when it finds no spare (an empty data directory) is reserved
-by `fallocate` in either mode, zeros only where the filesystem has none: zeroed, a whole segment
-(1 GiB by default) was written on the opening thread before the node listened, 0.5-0.7 s a node
-and 1.2-1.7 s before a 3-node cluster's first ack on a fast disk (#40). Its fsyncs convert the
-extent, as a reserved spare's do (the throughput example: about 8% less over a 256 MiB first
-segment). `props_open_reserves::an_open_reserves_its_first_segment_and_a_later_roll_zero_fills`
-checks the open reserves it (`Stats::spares_zeroed`, `st_blocks`, and the failpoint without
-`fallocate`), that a later roll with no spare still zero-fills, and that what was written to it
-reads back after a reopen; `storage.feature` by `leader0_spares_zeroed_total` on a node started
-on an empty data directory. A node that fsyncs every group now asks for `fallocate` where it never
-did, so EINVAL and ENOSYS (a filesystem, sandbox or kernel that refuses it) fall back to zeros
-as OPNOTSUPP does, and it still starts (the same test, by failpoints); no room or an I/O error
-fails as zeros would.
+**Decided (#40, PR #61): a fresh log's first segment stays zero-filled.** With no spare (an empty
+data directory) the open zero-fills its first segment on the opening thread, `segment_size` of
+zeros (1 GiB by default, 0.6-0.7 s on a fast disk, 1.3-1.6 s for three nodes on one disk) before
+the node listens. Reserving it by `fallocate` instead was built, measured and dropped: the start
+was 0.7 s sooner, but every fsync over that segment converts its extent, so until 1 GiB is written
+a node that fsyncs every group acknowledged 37-45% fewer MB/s at 1.8x the ack p50 and 2.6x the p99
+(saturating 27 KB appends), and +57% p99 under a light load that may take days to fill it; three
+nodes under load were 12% behind by 10 s, and CI's perf gate failed it (storage row 0.608). A
+throughput-bound node ends that first segment later than with zeros, a light one pays the p99 for
+as long as the segment lasts. Whoever needs a fast start (a test's cluster) sets a small
+`segment_size` (64 MiB: ~40 ms of zeros) or waits for its first ack; write-caching nodes already
+reserve by `fallocate`, where no ack waits for the fsync.
 A full disk still fails the roll, not a group commit: `diskfull.feature` and
 `single-node.feature`, with both fills; the shim (`lostwrites.c`) refuses `fallocate` on a full
 disk (`rustix` goes through libc for it, `use-libc`). Not verified: a filesystem that accepts

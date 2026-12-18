@@ -3931,13 +3931,11 @@ mod model_roll_without_spare {
         (c.prealloc_bytes_per_s, c.fallocate_spares, c.flush_delay_ms) =
             (1, fallocate, flush_delay_ms);
         let mut log = Log::open(c).unwrap();
-        // ~160 KiB: past two segments (the open's own, the first, is reserved by `fallocate`
-        // whatever the fill: `props_open_reserves`)
-        let n = fill(&mut log, 0, 80, 2, 1000);
+        let n = fill(&mut log, 0, 40, 2, 1000); // ~80 KiB: past a segment
         log.flush().unwrap();
         check_all(&log, 0, n, 1000);
         let s = log.stats();
-        assert!(s.roll_stalls >= 3, "rolls found no spare: {s:?}");
+        assert!(s.roll_stalls >= 2, "rolls found no spare: {s:?}");
         s.spares_zeroed
     }
 
