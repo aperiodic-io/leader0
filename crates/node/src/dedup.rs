@@ -65,6 +65,9 @@ pub struct Streams {
     k: usize,
     max_entries: usize,
     by_stream: std::collections::HashMap<String, Dedup>,
+    /// Streams that held no recorded id and now do, oldest first (`index` walks these, not
+    /// every stream; one whose ids a check took is skipped when its turn comes).
+    dirty: VecDeque<String>,
     /// `dedup_max_total_entries`: the ids every stream keeps, at most (`capped`).
     max_total: usize,
     /// What they keep (`len`), kept as they change: a sum over the streams per check would
@@ -91,6 +94,7 @@ impl Streams {
             k,
             max_entries,
             by_stream: Default::default(),
+            dirty: VecDeque::new(),
             max_total: usize::MAX,
             total: 0,
             squeezes: 0,
@@ -132,6 +136,13 @@ impl Streams {
 
     pub fn record(&mut self, stream: &str, digests: &[u64], now_s: u64) {
         let now_s = self.now(now_s);
+        if self
+            .by_stream
+            .get(stream)
+            .is_none_or(|d| d.pending.is_empty())
+        {
+            self.dirty.push_back(stream.to_string());
+        }
         self.counted(stream, now_s, |d| d.record(digests, now_s))
     }
 
@@ -203,18 +214,23 @@ impl Streams {
     /// it between appends, in slices, so no append waits on a stream's recorded ids.
     pub fn index(&mut self, budget: usize, now_s: u64) -> usize {
         let now_s = self.now(now_s);
-        let names: Vec<String> = (self.by_stream.iter())
-            .filter(|(_, d)| !d.pending.is_empty())
-            .map(|(k, _)| k.clone())
-            .collect();
         let mut done = 0;
-        for name in names {
-            if done >= budget {
+        while done < budget {
+            let Some(name) = self.dirty.pop_front() else {
                 break;
-            }
+            };
             let mut n = 0;
-            self.counted(&name, now_s, |d| n = d.index(budget - done, now_s));
+            let mut left = false;
+            if self.by_stream.contains_key(&name) {
+                self.counted(&name, now_s, |d| {
+                    n = d.index(budget - done, now_s);
+                    left = !d.pending.is_empty();
+                });
+            }
             done += n;
+            if left {
+                self.dirty.push_front(name);
+            }
         }
         done
     }
@@ -248,6 +264,11 @@ impl Streams {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Whether a step has recorded ids to visit (a stream's, maybe already taken by a check).
+    pub fn has_recorded(&self) -> bool {
+        !self.dirty.is_empty()
     }
 
     /// Ids indexed (by a check or a step), and recorded and not indexed yet (a replica's).
@@ -447,7 +468,8 @@ impl Dedup {
         while self.pending.front().is_some_and(|e| e.1 < floor) {
             self.pending.pop_front();
         }
-        if self.pending.len() >= self.max_entries {
+        if self.len() >= self.max_entries {
+            // (the indexed count too: a step moves ids to the map, and the cap holds both)
             // the oldest quarter goes and the window shortens past it (as `sweep` does at the
             // cap), but never this second's ids: within a second the cap is soft there too
             let n = (self.pending.len() / 4).min(self.pending.partition_point(|e| e.1 < now));
@@ -692,6 +714,34 @@ mod tests {
         assert!(d.pending.capacity() >= 500, "room kept while ids wait");
         d.index(500, 5);
         assert_eq!(d.pending.capacity(), 0);
+    }
+
+    #[test]
+    fn a_replica_only_stream_with_steps_stays_within_its_cap() {
+        // Why (review): the cap on recorded ids counted `pending` alone, and the step moves
+        // them to the map, so a stream no one checks held about twice `dedup_max_entries`.
+        let mut d = Dedup::new(300, 3, 1000);
+        for sec in 0..40u64 {
+            let ids: Vec<u64> = (0..100).map(|i| sec * 100 + i).collect();
+            d.record(&ids, 5 + sec);
+            d.index(4096, 5 + sec);
+            assert!(d.len() <= 1100, "{} ids held at second {}", d.len(), sec);
+        }
+    }
+
+    #[test]
+    fn the_step_across_streams_visits_only_streams_that_hold_recorded_ids() {
+        // Why (review): a slice scanned and cloned the name of every stream. A stream whose
+        // ids were all indexed is not on the list the step walks.
+        let mut s = Streams::new(300, 3, 1 << 20);
+        for i in 0..50 {
+            s.record(&format!("s{i}"), &[1, 2], 5);
+        }
+        assert_eq!(s.index(60, 5), 60);
+        assert_eq!(s.dirty.len(), 20, "streams still to visit");
+        assert_eq!(s.index(60, 5), 40);
+        assert!(s.dirty.is_empty());
+        assert_eq!(s.index(60, 5), 0);
     }
 
     #[test]

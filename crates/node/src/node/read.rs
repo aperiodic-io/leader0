@@ -340,18 +340,26 @@ impl<A: Addon> LocalNode<A> {
     /// slice at most, never for the ids recorded since the stream was last checked. The
     /// listeners' tick calls it (`RELIEF_MS`). Returns how many ids it indexed.
     pub async fn index_dedup(&self) -> usize {
+        // (what was recorded when it began: ids that keep arriving wait for the next tick,
+        // which the memory relief behind it must not wait out)
+        let mut left = match self.dedup.lock().as_ref() {
+            Some(d) if d.has_recorded() => d.entries().1 as usize,
+            _ => return 0,
+        };
         let mut done = 0;
-        loop {
+        while left > 0 {
             let n = match self.dedup.lock().as_mut() {
                 Some(d) => d.index(DEDUP_SLICE, crate::node::dedup_now_s()),
                 None => 0,
             };
             done += n;
             if n < DEDUP_SLICE {
-                return done;
+                break;
             }
+            left = left.saturating_sub(n);
             tokio::task::yield_now().await;
         }
+        done
     }
 
     /// Between retention passes (`RELIEF_MS`): if the streams in RAM cost more than
