@@ -855,6 +855,13 @@ impl<X: Ext> Exporter<X> {
                 let mrel = strip_location(&record.manifest_path, location)?;
                 let (_, mb) = (self.get_object(&Self::at(prefix, mrel)?, 1 << 30).await?)
                     .with_context(|| format!("{}: manifest gone", record.manifest_path))?;
+                ensure!(
+                    mb.len() as i64 == record.manifest_length,
+                    "{}: {} bytes, its manifest list says {}",
+                    record.manifest_path,
+                    mb.len(),
+                    record.manifest_length
+                );
                 let mut entries = vec![];
                 for raw in read_manifest_entries(&mb, &parts)? {
                     if raw.status == 2 {
@@ -872,7 +879,24 @@ impl<X: Ext> Exporter<X> {
                         file_seq,
                     });
                 }
+                ensure!(
+                    entries.len() as i64
+                        == record.added_files_count as i64 + record.existing_files_count as i64,
+                    "{}: {} files, its manifest list says {}",
+                    record.manifest_path,
+                    entries.len(),
+                    record.added_files_count as i64 + record.existing_files_count as i64
+                );
                 manifests.push(IceManifest { record, entries });
+            }
+            // (a manifest list cut at a block boundary reads as fewer manifests, with no error)
+            if let Some(total) = snap.summary.extra.get("total-data-files") {
+                ensure!(
+                    total.parse::<usize>().ok() == Some(files.len()),
+                    "{}: {} live files, its snapshot says {total}",
+                    snap.manifest_list,
+                    files.len()
+                );
             }
         }
         Ok(Some(IceTable {
@@ -2365,6 +2389,78 @@ mod model_iceberg {
         let node = open().await?;
         node.export_pass_at(crate::store::now_ms()).await?;
         assert_eq!(scan_iceberg(&url).await?.len() as u64, n);
+        Ok(())
+    }
+
+    /// Why: an Avro file cut at a block boundary, or a manifest list cut down to its header,
+    /// reads as fewer entries without an error, and a table that lost files to a cut would
+    /// export their rows again or drop them at the next commit. A manifest is read at the length
+    /// its list records, with the file count it records, and the snapshot's total must be the
+    /// files read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cut_manifest_or_list_is_refused_not_read_as_fewer_files() -> Result<()> {
+        for what in ["manifest", "list"] {
+            let data = tempfile::tempdir()?;
+            let table = tempfile::tempdir()?;
+            let url = format!("file://{}", table.path().display());
+            let open = || {
+                let mut cfg = NodeConfig::single(0, "a", data.path().into(), "tok".into());
+                cfg.export = Some(config(&url, serde_json::json!({})));
+                cfg.streams.insert(
+                    "trades".into(),
+                    StreamConfig {
+                        export: true,
+                        ..Default::default()
+                    },
+                );
+                LocalNode::open(cfg)
+            };
+            let node = open().await?;
+            let log = LogId {
+                stream: "trades".into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            for seq in 0..2u64 {
+                assert!(
+                    node.append(1, Batch::encode(&log, seq, &[(1, b"x")])?)
+                        .await
+                        .is_success()
+                );
+                node.export_pass_at(crate::store::now_ms()).await?;
+            }
+            node.shutdown().await;
+            let files = |m: &str| -> Vec<std::path::PathBuf> {
+                let mut v: Vec<_> = std::fs::read_dir(table.path().join("metadata"))
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.to_string_lossy().ends_with(".avro"))
+                    .filter(|p| p.to_string_lossy().contains(m))
+                    .collect();
+                v.sort();
+                v
+            };
+            let cut = match what {
+                "manifest" => files("-m").pop().unwrap(),
+                _ => files("snap-").pop().unwrap(),
+            };
+            let bytes = std::fs::read(&cut)?;
+            let cutdown = match what {
+                // (a few bytes short of its length)
+                "manifest" => bytes[..bytes.len() - 3].to_vec(),
+                // (a valid list of no manifests: the header alone)
+                _ => AvroWriter::new(&AvroSchema::parse_str(MANIFEST_LIST_SCHEMA)?, Vec::new())?
+                    .into_inner()?,
+            };
+            std::fs::write(&cut, cutdown)?;
+            let node = open().await?;
+            let e = node
+                .export_pass_at(crate::store::now_ms())
+                .await
+                .unwrap_err();
+            assert!(!format!("{e:#}").is_empty(), "{what}");
+        }
         Ok(())
     }
 
