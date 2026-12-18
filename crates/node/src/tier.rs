@@ -2753,6 +2753,28 @@ mod props_tier {
         assert!(!node.alone() && node.uploads().is_none());
     }
 
+    /// Why (`Uploader::epochs`, a delete's floor): a tenant's own destination is listed too, with
+    /// the uploader's deadline, and a stream it holds nothing of adds no epoch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_looks_at_a_tenant_s_destination_and_finds_no_epoch_in_an_empty_one() {
+        let (d, store, dest) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let node = LocalNode::open(alone(d.path(), store.path()))
+            .await
+            .unwrap();
+        let cfg: ObjectStoreConfig = serde_json::from_value(serde_json::json!({
+            "url": format!("file://{}", store.path().display()), "compact_grace_ms": 0,
+            "destinations": { "t": { "url": format!("file://{}", dest.path().display()) } },
+        }))
+        .unwrap();
+        let u = Uploader::open(&cfg).unwrap();
+        assert_eq!(u.dests.len(), 1);
+        assert!(u.epochs(&node, "s").await.unwrap().is_empty());
+    }
+
     fn alone(dir: &std::path::Path, store: &std::path::Path) -> NodeConfig {
         let mut c = NodeConfig::single(0, "a", dir.into(), "tok".into());
         // (small segments: a test's directory holds a few MiB, not a spare 64 MiB segment each)
