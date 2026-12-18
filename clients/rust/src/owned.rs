@@ -512,6 +512,55 @@ mod props {
         assert_eq!(o.epoch, e[2]);
     }
 
+    /// Why: a claim no node answered is claimed again, newer, once for each node of the
+    /// client and no more (each claim's epoch above the one before: a newer claim fences what
+    /// the lost one did); then the failure is the answer.
+    #[tokio::test]
+    async fn a_claim_no_node_answers_is_claimed_again_once_a_node_and_no_more() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let claims = Arc::new(AtomicUsize::new(0));
+        let epochs = Arc::new(parking_lot::Mutex::new(vec![]));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("tcp://{}", l.local_addr().unwrap());
+        let (seen, claimed) = (claims.clone(), epochs.clone());
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let (seen, claimed) = (seen.clone(), claimed.clone());
+                tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                        if f.kind != Kind::Hello {
+                            // (a claim: counted, and never answered: the node goes away)
+                            if let (OwnerReq::Claim { epoch, .. }, _) =
+                                decode_owner(&f.body).unwrap()
+                            {
+                                claimed.lock().push(epoch);
+                            }
+                            seen.fetch_add(1, SeqCst);
+                            return;
+                        }
+                        let out = Frame::new(
+                            Kind::Ack,
+                            f.req_id,
+                            crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
+                        );
+                        let mut b = bytes::BytesMut::new();
+                        out.encode_into(&mut b);
+                        if c.write_all(&b).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let mc = MeshClient::new(vec![addr.parse().unwrap(); 3], "t".into()).unwrap();
+        assert!(own(mc, 0, "s").await.is_err());
+        assert_eq!(claims.load(SeqCst), 3, "a claim a node of the client");
+        let e = epochs.lock().clone();
+        assert!(e.windows(2).all(|w| w[1] > w[0]), "each newer: {e:?}");
+    }
+
     proptest::proptest! {
         /// Why: a claim after a refusal is above the fence the refusal named and at least the
         /// clock (`next_claim`, the OwnedClockAhead model's `past_fence`): below the fence it
@@ -527,9 +576,9 @@ mod props {
         }
     }
 
-    /// A node over TCP that fences every claim below its fence, `ahead` and then the newest
-    /// epoch it took (`Copy::promise`: `Refused::Fenced`), or every claim (`always`), and takes
-    /// any at or above it otherwise; with `lose_one`, the answer to the first claim it takes at
+    /// A node over TCP that fences every claim at or below its fence, `ahead` and then the
+    /// newest epoch it took (`Copy::promise`: `Refused::Fenced`), or every claim (`always`),
+    /// and takes any above it otherwise; with `lose_one`, the answer to the first claim it takes at
     /// or above `ahead` is lost (the node goes away). The epochs claimed, in order.
     async fn fencing_node(
         ahead: u64,
@@ -563,7 +612,7 @@ mod props {
                                     panic!("a claim")
                                 };
                                 seen.lock().push(epoch);
-                                let taken = !always && epoch >= fence.load(SeqCst);
+                                let taken = !always && epoch > fence.load(SeqCst);
                                 if taken {
                                     fence.store(epoch, SeqCst);
                                     // (the claim taken, its answer lost: the node goes away)
