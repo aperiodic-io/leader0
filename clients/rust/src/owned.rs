@@ -62,13 +62,40 @@ async fn ask(
 /// the lost one did (crates/models/src/owner_rpc.rs, `Claim`); a node's answer is the answer.
 pub(crate) async fn own(mc: Arc<MeshClient>, start: usize, stream: &str) -> Result<Owner> {
     let mut tries = mc.node_count();
+    let mut fenced = false;
+    let mut epoch = crate::clock::epoch_nanos();
     loop {
-        let epoch = crate::clock::epoch_nanos();
         match Owner::takeover_(mc.clone(), start, stream, epoch).await {
-            Err(e) if tries > 1 && !answered(&e) => tries -= 1,
+            Err(e) if tries > 1 && !answered(&e) => {
+                tries -= 1;
+                epoch = crate::clock::epoch_nanos().max(epoch + 1);
+            }
+            // Fenced above the epoch claimed: an owner whose clock ran ahead fenced the nodes
+            // past what this clock reads, and a claim later is a takeover whatever the clocks
+            // say. Once, past the fence (the OwnedClockAhead model in crates/models/src/
+            // owned.rs, `past_fence`); a second refusal, or a fence below the claim, is a
+            // newer owner's, and the answer.
+            Err(e) if !fenced && fenced_above(&e, epoch).is_some() => {
+                fenced = true;
+                let at = fenced_above(&e, epoch).unwrap_or_default();
+                epoch = next_claim(crate::clock::epoch_nanos(), at);
+            }
             r => return r,
         }
     }
+}
+
+/// The fence `e` names, if it is a `Refused::Fenced` above `epoch`, the epoch claimed.
+fn fenced_above(e: &anyhow::Error, epoch: u64) -> Option<u64> {
+    match e.downcast_ref::<Refused>() {
+        Some(Refused::Fenced(f)) if *f >= epoch => Some(*f),
+        _ => None,
+    }
+}
+
+/// The epoch of a claim after a refusal naming `fence`: above it, and at least the clock's.
+fn next_claim(now: u64, fence: u64) -> u64 {
+    now.max(fence.saturating_add(1))
 }
 
 /// `e` is a node's answer (a refusal, or the coordinator's), not a request no node answered.
@@ -458,6 +485,104 @@ mod props {
         let e = own(mc, 0, "t").await.err().expect("refused");
         assert_eq!(e.downcast_ref::<Refused>(), Some(&Refused::Fenced(9)));
         assert_eq!(claims.load(SeqCst), 3, "a refusal is not claimed past");
+    }
+
+    proptest::proptest! {
+        /// Why: a claim after a refusal is above the fence the refusal named and at least the
+        /// clock (`next_claim`, the OwnedClockAhead model's `past_fence`): below the fence it
+        /// is refused again, below the clock it is behind a claim this clock already made.
+        #[test]
+        fn a_claim_after_a_refusal_is_past_its_fence_and_the_clock(
+            now in proptest::prelude::any::<u64>(), fence in proptest::prelude::any::<u64>(),
+        ) {
+            let e = next_claim(now, fence);
+            proptest::prop_assert!(e >= now);
+            proptest::prop_assert!(e > fence || fence == u64::MAX);
+            proptest::prop_assert!(e == now || e == fence.saturating_add(1));
+        }
+    }
+
+    /// A node over TCP that fences every claim below `ahead` (`Copy::promise`:
+    /// `Refused::Fenced(ahead)`), or every claim (`always`), and takes any at or above it
+    /// otherwise. The epochs claimed, in order.
+    async fn fencing_node(ahead: u64, always: bool) -> (String, Arc<parking_lot::Mutex<Vec<u64>>>) {
+        let epochs = Arc::new(parking_lot::Mutex::new(vec![]));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("tcp://{}", l.local_addr().unwrap());
+        let seen = epochs.clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                        let out = match f.kind {
+                            Kind::Hello => Frame::new(
+                                Kind::Ack,
+                                f.req_id,
+                                crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
+                            ),
+                            _ => {
+                                let OwnerReq::Claim { epoch, .. } =
+                                    decode_owner(&f.body).unwrap().0
+                                else {
+                                    panic!("a claim")
+                                };
+                                seen.lock().push(epoch);
+                                let h = match always || epoch < ahead {
+                                    true => OwnerResp::Refused {
+                                        code: OwnerCode::Fenced,
+                                        at: ahead,
+                                        why: "w".into(),
+                                    },
+                                    false => OwnerResp::Claimed {
+                                        epoch,
+                                        len: 0,
+                                        ckpt: None,
+                                    },
+                                };
+                                Frame::new(Kind::Owner, f.req_id, encode_owner(&h, &[]))
+                            }
+                        };
+                        let mut b = bytes::BytesMut::new();
+                        out.encode_into(&mut b);
+                        if c.write_all(&b).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, epochs)
+    }
+
+    /// Why: a claim is refused below a node's fence, and an owner whose clock ran ahead fenced
+    /// the nodes at an epoch the clock of the owner after it did not reach: every claim of the
+    /// later owner was refused until its clock caught up. Refused `Fenced(f)` at an epoch
+    /// below `f`, `own` claims again, once, at `max(clock, f + 1)` (the OwnedClockAhead model
+    /// in crates/models/src/owned.rs, `past_fence`). A fence below the epoch claimed is not
+    /// this (the claim is not behind), nor is a second refusal: a newer owner is there.
+    #[tokio::test]
+    async fn an_owner_fenced_above_its_clock_claims_again_past_the_fence() {
+        let ahead = u64::MAX / 2;
+        let (addr, epochs) = fencing_node(ahead, false).await;
+        let mc = MeshClient::new(vec![addr.parse().unwrap()], "t".into()).unwrap();
+        let o = own(mc.clone(), 0, "s").await.unwrap();
+        assert_eq!(o.epoch, ahead + 1);
+        let e = epochs.lock().clone();
+        assert_eq!((e.len(), e[1]), (2, ahead + 1), "{e:?}");
+        assert!(e[0] < ahead, "the first claim was the clock's");
+        // a node that fences the second claim too (a newer owner is there): refused, not
+        // claimed again
+        let (addr, epochs) = fencing_node(u64::MAX, true).await;
+        let mc = MeshClient::new(vec![addr.parse().unwrap()], "t".into()).unwrap();
+        let e = own(mc, 0, "s").await.err().expect("refused");
+        assert_eq!(
+            e.downcast_ref::<Refused>(),
+            Some(&Refused::Fenced(u64::MAX))
+        );
+        assert_eq!(epochs.lock().len(), 2, "claimed again once");
     }
 
     /// Why: the SDK says what the node that runs the owner answered: a refusal at a majority
