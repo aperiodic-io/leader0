@@ -852,21 +852,22 @@ func backoff(round int) time.Duration {
 // its copy past the gap may hold the old ones).
 var ErrRefused = errors.New("leader0: append refused")
 
-// refusedAck is a node's refusal of an append, with its ack status: 2 (Conflict) or 4
-// (Rejected, below the newest epoch of its writer the node holds: its fence). It is ErrRefused
-// to a caller; the producer tells a Rejected one apart (rule R18, Producer.finish).
-type refusedAck struct{ status byte }
+// ackStatus is the ack status a node refused an append with, wrapped in its error (ErrRefused,
+// or ErrOutcomeUnknown after an attempt whose outcome was unknown): 2 (Conflict) or 4
+// (Rejected, below the newest epoch of its writer the node holds: its fence). The producer
+// tells a Rejected one apart (rule R18, Producer.finish).
+type ackStatus byte
 
-func (r refusedAck) Error() string { return fmt.Sprintf("%v (status %d)", ErrRefused, r.status) }
-func (r refusedAck) Unwrap() error { return ErrRefused }
+func (s ackStatus) Error() string { return fmt.Sprintf("status %d", byte(s)) }
 
 // ackRejected is the ack status of a batch below its writer's newest epoch on the node.
-const ackRejected = 4
+const ackRejected ackStatus = 4
 
-// fenced is whether err is a node's refusal by its fence (ack Rejected).
+// fenced is whether err is a node's refusal by its fence (ack Rejected), its outcome unknown
+// or not.
 func fenced(err error) bool {
-	var r refusedAck
-	return errors.As(err, &r) && r.status == ackRejected
+	var s ackStatus
+	return errors.As(err, &s) && s == ackRejected
 }
 
 // ErrOutcomeUnknown is a batch whose outcome cannot be known and that is not sent again: refused
@@ -918,9 +919,9 @@ func (t *tries) settle(f frame, err error) (bool, error) {
 	// Conflict, Rejected: none of it stored, unless an attempt before whose outcome was unknown
 	// stored it (the Pipeline model's `unsure`)
 	case (f.body[0] == 2 || f.body[0] == 4) && t.unknown:
-		return true, fmt.Errorf("%w after %d attempts: %v, then refused (status %d)", ErrOutcomeUnknown, t.attempt, t.last, f.body[0])
+		return true, fmt.Errorf("%w after %d attempts: %v, then refused (%w)", ErrOutcomeUnknown, t.attempt, t.last, ackStatus(f.body[0]))
 	case f.body[0] == 2 || f.body[0] == 4:
-		return true, refusedAck{f.body[0]}
+		return true, fmt.Errorf("%w (%w)", ErrRefused, ackStatus(f.body[0]))
 	default: // Unknown: fewer copies than asked; retry
 		t.unknown = true
 		t.last = fmt.Errorf("leader0: append outcome unknown (status %d, %d copies)", f.body[0], f.body[1])
@@ -1513,6 +1514,9 @@ type Producer struct {
 	gate   gate
 	// the riders in flight, which MaxInFlight does not count: the batches do (Producer.hold)
 	riders int
+	// the epoch began at a refusal by a node's fence; it goes past the writer's newest epoch
+	// its nodes name before a batch of it is sent (pastFence)
+	fenced bool
 }
 
 // gate counts a producer's appends unanswered (CoalesceAt), shared with their goroutines, and
@@ -1680,6 +1684,7 @@ func (p *Producer) Flush(ctx context.Context) error {
 			return err
 		}
 	}
+	p.pastFence(ctx)
 	if p.hold(ids) {
 		return nil
 	}
@@ -1792,6 +1797,7 @@ func (p *Producer) waitOldest(ctx context.Context) error {
 	select {
 	case err := <-p.inFlight[0].ack:
 		_, err = p.finish(err)
+		p.pastFence(ctx)
 		return err
 	case <-ctx.Done():
 		return ctx.Err()
@@ -1803,6 +1809,9 @@ func (p *Producer) waitOldest(ctx context.Context) error {
 // starts a new epoch; one whose outcome is unknown at its deadline is sent again in its place,
 // ErrStillInFlight, and not counted: Reap stops there, as Flush and Sync do). Flush reports a batch only when it needs its slot and Sync waits for all
 // of them; Reap lets a caller learn of each ack as soon as it is there.
+// It asks no node: after a refusal by a node's fence (ack Rejected), the writer's newest epoch
+// the producer goes past is asked by the next Flush, under its context; Sync and Flush ask it
+// as they take the refusal, under theirs (R18).
 func (p *Producer) Reap() (int, error) {
 	n := 0
 	var first error
@@ -1835,6 +1844,8 @@ func (p *Producer) Oldest() <-chan error {
 
 // Reaped finishes the oldest batch in flight with the outcome received from Oldest; but for
 // ErrStillInFlight, which leaves it the oldest, sent again.
+// Like Reap, it waits for no node: after a refusal by a node's fence, the next Flush asks the
+// stream's nodes for the writer's newest epoch, under its context, before it sends (R18).
 func (p *Producer) Reaped(err error) error {
 	_, err = p.finish(err)
 	return err
@@ -1885,22 +1896,32 @@ func (p *Producer) finish(err error) (bool, error) {
 		return true, nil
 	}
 	// (refused by a node's fence: past the newest epoch of the writer its nodes name, which a
-	// producer whose clock is ahead of this one's may hold: rule R18; CursorBound, NewestPlusOne)
-	var newest uint64
-	if fenced(err) && p.cl != nil {
-		ctx, cancel := context.WithTimeout(p.cl.ctx, p.cl.appendDeadline())
-		newest = p.cl.newest(ctx, p.log.Stream, p.log.Writer)
-		cancel()
-	}
+	// producer whose clock is ahead of this one's may hold, asked before it sends next:
+	// p.pastFence; rule R18, CursorBound, NewestPlusOne)
+	p.fenced = fenced(err)
 	// (nothing of it stored, unless an attempt before was of an outcome unknown; past it the
 	// epoch may hold a gap)
 	if !errors.Is(err, ErrOutcomeUnknown) && (retried || !nothing) {
 		err = fmt.Errorf("%w (an attempt before was of an outcome unknown, or the client closed): %v", ErrOutcomeUnknown, err)
 	}
-	p.log.Epoch = nextEpoch(epochNow(), p.log.Epoch, newest)
+	p.log.Epoch = nextEpoch(epochNow(), p.log.Epoch, 0)
 	p.nextSeq = 0
 	p.unsure = errors.Is(err, ErrOutcomeUnknown)
 	return true, err
+}
+
+// pastFence moves an epoch begun at a refusal by a node's fence (p.fenced) past the newest
+// epoch of its writer the stream's nodes that answer name, asked under ctx (none answering by
+// then: its clock's stays). Only while no batch of it is sent: Flush asks before it sends one,
+// Sync and Flush as they take the refusal; Reap and Reaped, which wait for nothing, leave it to
+// the next Flush (rule R18).
+func (p *Producer) pastFence(ctx context.Context) {
+	if !p.fenced || p.cl == nil {
+		return
+	}
+	p.fenced = false
+	newest := p.cl.newest(ctx, p.log.Stream, p.log.Writer)
+	p.log.Epoch = max(p.log.Epoch, nextEpoch(0, 0, newest))
 }
 
 // Consumer reads one stream. It is not safe for concurrent use. Where its nodes keep a dedup

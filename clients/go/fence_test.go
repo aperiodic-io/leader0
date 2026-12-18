@@ -7,7 +7,9 @@ import (
 	"math"
 	"math/rand/v2"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // fenceNode is a node over TCP that answers every append with ack `status` and, if `newest` is
@@ -117,5 +119,115 @@ func TestPropsAnEpochAfterARefusalIsPastItsOwnAndTheNewest(t *testing.T) {
 		if e != now && e != min(old, math.MaxUint64-1)+1 && e != min(newest, math.MaxUint64-1)+1 {
 			t.Fatalf("nextEpoch(%d, %d, %d) = %d: further than it must go", now, old, newest, e)
 		}
+	}
+}
+
+// fenceNodeBy is fenceNode with its acks in turn from `acks` (the last one after) and its
+// answer to Control::Ends `wait` late, or never if `wait` is negative.
+func fenceNodeBy(t *testing.T, acks []byte, wait time.Duration, newest map[string]uint64) string {
+	var n atomic.Int32
+	addr, _ := frameServer(t, func(kind byte, body []byte) (byte, []byte, bool) {
+		switch {
+		case kind == kindAppend:
+			s := acks[min(int(n.Add(1))-1, len(acks)-1)]
+			return kindAck, []byte{s, 1, 0, 0, 0, 0, 0, 0, 0, 0}, true
+		case kind == kindControl && strings.Contains(string(body), `"nodes"`):
+			return kindControlResp, []byte(`{"op":"nodes","nodes":[{"id":0,"domain":"","addr":""}]}`), true
+		case kind == kindControl && strings.Contains(string(body), `"ends"`):
+			if wait < 0 {
+				return 0, nil, false
+			}
+			time.Sleep(wait)
+			var ws []string
+			for w, e := range newest {
+				ws = append(ws, fmt.Sprintf(`[%q,%d]`, w, e))
+			}
+			return kindControlResp, []byte(`{"op":"ends","ends":[],"newest":[` + strings.Join(ws, ",") + `]}`), true
+		}
+		return kindError, []byte("unexpected"), true
+	})
+	return addr
+}
+
+// Why: Reap and Reaped take outcomes without waiting, for a select loop that does other work.
+// A refusal by a node's fence asks the stream's nodes for the writer's newest epoch (R18):
+// asked there, a node slow to answer held the loop for up to the append deadline. It is asked
+// when the producer next sends, under that Flush's or Sync's context; the epoch is only needed
+// then.
+func TestAProducerReapingARefusalWaitsForNoNodeAndAsksWhenItSendsNext(t *testing.T) {
+	const ahead = math.MaxUint64 / 2
+	cl, err := Connect([]string{fenceNodeBy(t, []byte{4}, time.Second, map[string]uint64{"w": ahead})}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	cl.AppendDeadline, cl.RPCTimeout = 10*time.Second, 10*time.Second
+	p := cl.Producer("s", "w")
+	p.Send(0, nil, []byte("x"))
+	if err := p.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := <-p.Oldest()
+	start := time.Now()
+	if err := p.Reaped(got); !errors.Is(err, ErrRefused) {
+		t.Fatalf("%v; want refused", err)
+	}
+	if took := time.Since(start); took > 300*time.Millisecond {
+		t.Fatalf("Reaped took %v: it waited for a node", took)
+	}
+	p.Send(1, nil, []byte("y"))
+	if err := p.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if e := p.inFlight[len(p.inFlight)-1].epoch; e != ahead+1 {
+		t.Fatalf("next batch's epoch %d; want %d, past the newest", e, uint64(ahead+1))
+	}
+}
+
+// Why: Sync waits as long as its context says. A refusal by a node's fence asked the nodes
+// under the client's append deadline instead, past the caller's.
+func TestASyncRefusedByAFenceReturnsByItsContext(t *testing.T) {
+	cl, err := Connect([]string{fenceNodeBy(t, []byte{4}, -1, map[string]uint64{"w": 9})}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	cl.AppendDeadline, cl.RPCTimeout = 10*time.Second, 10*time.Second
+	p := cl.Producer("s", "w")
+	p.Send(0, nil, []byte("x"))
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := p.Sync(ctx); err == nil {
+		t.Fatal("acknowledged")
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("Sync took %v past its context's 300ms", took)
+	}
+}
+
+// Why: a batch answered Unknown (fewer copies), then Rejected when sent again, may be stored
+// by the first attempt: its outcome is unknown to the caller (R3). The node fenced it all the
+// same: going on at the clock alone, the producer was refused again for as long as another
+// producer of the writer had a clock ahead (R18; CursorBound, NewestPlusOne). It goes on past
+// the writer's newest epoch, as the Rust and C SDKs do.
+func TestAProducerRejectedAfterAnUnknownAttemptGoesPastTheNewestEpoch(t *testing.T) {
+	const ahead = math.MaxUint64 / 2
+	cl, err := Connect([]string{fenceNodeBy(t, []byte{3, 4}, 0, map[string]uint64{"w": ahead})}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	p := cl.Producer("s", "w")
+	p.Send(0, nil, []byte("x"))
+	err = p.Sync(context.Background())
+	if !errors.Is(err, ErrOutcomeUnknown) || errors.Is(err, ErrRefused) {
+		t.Fatalf("%v; want the outcome unknown, not refused", err)
+	}
+	if !strings.Contains(err.Error(), "then refused (status 4)") {
+		t.Fatalf("%v; want the status named", err)
+	}
+	if p.log.Epoch != ahead+1 {
+		t.Fatalf("epoch %d; want %d, past the newest", p.log.Epoch, uint64(ahead+1))
 	}
 }
