@@ -1155,18 +1155,18 @@ impl<X: Ext> Exporter<X> {
         let layout = cfg.layout();
         // (a compaction moves no watermark: the rows a pass has read and not written are in no
         // file, and a mark past them would lose them with the pass, as Delta's `merge` has no `txn`)
-        let marks: BTreeMap<String, u64> = match with_marks {
-            true => st
-                .read
-                .iter()
-                .map(|(log, &(_, mark))| (app_id(log), mark))
-                .collect(),
+        let read: BTreeMap<String, u64> = (st.read.iter())
+            .map(|(log, &(_, mark))| (app_id(log), mark))
+            .collect();
+        let marks = match with_marks {
+            true => read.clone(),
             false => BTreeMap::new(),
         };
+        // (every log read is checked on a refused create, a compaction's too: adopting a table
+        // another node moved a log's watermark in would write its rows again)
         let initial: BTreeMap<String, Option<u64>> = {
             let t = st.ice.as_ref().context("no Iceberg table")?;
-            marks
-                .keys()
+            read.keys()
                 .map(|id| (id.clone(), t.watermarks.get(id).copied()))
                 .collect()
         };
@@ -2943,6 +2943,25 @@ mod model_iceberg {
         let b = Batch::encode(&la2, 0, &[(1, b"x")])?;
         assert!(y2.append(1, b).await.is_success());
         y2.export_pass_at(now + 1).await?;
+        // (a compaction's commit, which moves no watermark, is refused by the same check: it
+        // would adopt the other node's table, and the rows this node read would go in twice)
+        {
+            let ex = x2.exporter.as_ref().unwrap();
+            let mut states = ex.state.lock().await;
+            let st = states.get_mut("_").unwrap();
+            st.read.insert(la2.clone(), (1, 1));
+            let theirs = ex
+                .iceberg_load(&st.prefix, &st.url, &ex.cfg)
+                .await?
+                .unwrap();
+            let mut file = theirs.files.values().next().unwrap().clone();
+            file.rel = "data/compacted.parquet".into();
+            let e = ex
+                .iceberg_commit_files(st, vec![file], vec![], &[], now + 3, false)
+                .await
+                .unwrap_err();
+            assert!(format!("{e:#}").contains("another node"), "{e:#}");
+        }
         {
             let ex = x2.exporter.as_ref().unwrap();
             let mut states = ex.state.lock().await;
