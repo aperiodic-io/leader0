@@ -348,10 +348,8 @@ impl<A: Addon> LocalNode<A> {
         };
         let mut done = 0;
         while left > 0 {
-            let n = match self.dedup.lock().as_mut() {
-                Some(d) => d.index(DEDUP_SLICE, crate::node::dedup_now_s()),
-                None => 0,
-            };
+            let n = (self.dedup.lock().as_mut())
+                .map_or(0, |d| d.index(DEDUP_SLICE, crate::node::dedup_now_s()));
             done += n;
             if n < DEDUP_SLICE {
                 break;
