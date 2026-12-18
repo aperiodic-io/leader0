@@ -5,3 +5,8 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc e45ccae1e1e4096a2bdea5e7c706aee83907959bdf23d2a7c2615c6fb90e8923 # shrinks to total = 1, ops = [(0, [Check([0, 1]), Tick(1)])]
+cc 8221d46021d82685e2b1092a090d016b6cbde5d152a3996282b6fb400671c47c # shrinks to ids = {0, 1}, cut = 0
+cc 71f429670ab13c54fdbb2fe2e1a3a588e0046ea5c81cded3ec0e0ee11c6c6a6e # shrinks to start = 4294967255, window = 7, ops = [Check([3]), Tick(2), Tick(1), Ack(0), Record([3]), Tick(5), Check([0]), Confirm([3]), Check([3])]
+cc 4b83f8e6bd276de892ec737bbf478259d3c21bb34a154f65cfc53e1887bfccb1 # shrinks to total = 16, ops = [(1, [Record([1, 3]), Check([0]), Check([0]), Tick(5), Check([2]), Check([18]), Check([4]), Tick(2), Check([6]), Check([7]), Check([0]), Check([0]), Record([8]), Check([0]), Tick(2), Confirm([3]), Record([5]), Check([9, 10]), Check([0]), Record([0, 0]), Tick(3), Record([3, 0, 0]), Check([0]), Confirm([3]), Tick(5)]), (1, [Tick(5), Tick(4), Tick(1), Tick(1), Tick(3), Check([3])])]
+cc 019ce5e6c9f0aa1104b9f41586df981023aea421ccd012b8c161c253465d6e63 # shrinks to window = 1, ops = [Check([5]), Tick(2), Record([5]), Ack(0), Check([0]), Confirm([5]), Check([5])]
+cc 7708b8fc22e1e59d956112991bd1bc5b40e4db9012b67afc8d08f0fb89c586c1 # shrinks to window = 1, cap = 1, ops = [Check([6]), Check([6]), Tick(2), Record([6]), Ack(0), Check([0]), Ack(1), Check([6])]

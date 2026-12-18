@@ -332,6 +332,7 @@ impl<A: Addon> LocalNode<A> {
         storage.progress = rec.steps.clone();
         let wal = open_wal(storage, cfg.commit_delay(), WAL_PATIENCE).await?;
         rec.phase("streams database", "databases", 1);
+        let alone = cfg.peers.is_empty();
         let mut dedup = cfg
             .dedup_window_ms
             .map(|w| Streams::new(w.div_ceil(1000).max(1), 3, cfg.dedup_max_entries))
@@ -477,7 +478,13 @@ impl<A: Addon> LocalNode<A> {
                         if b.id.log.epoch < floor || store.stranded(&b.id) {
                             continue;
                         }
-                        d.record(&b.id.log.stream, &ds, dedup_now_s());
+                        // (a node alone acknowledged each at its one copy: confirmed; with peers
+                        // it cannot know, and its claims drop nothing, `drop_acked_only`)
+                        let at = accepted_s(e.meta.accept_ms);
+                        match alone {
+                            true => d.record_acked(&b.id.log.stream, &ds, at),
+                            false => d.record(&b.id.log.stream, &ds, at),
+                        }
                     }
                 }
             }

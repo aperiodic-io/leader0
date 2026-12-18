@@ -3101,7 +3101,8 @@ impl<T: Tenancy> NodeOf<T> {
                             if let Some(d) = self.local.dedup.lock().as_mut().filter(|_| !stranded)
                             {
                                 let ds: Vec<u64> = digests(b).into_iter().map(|(_, h)| h).collect();
-                                d.record(&b.id.log.stream, &ds, dedup_now_s());
+                                let at = accepted_s(b.accept_ms.unwrap_or(0));
+                                d.record(&b.id.log.stream, &ds, at);
                             }
                         }
                         // (what this node forgot is a peer's to keep, not missing here)

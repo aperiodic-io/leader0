@@ -36,11 +36,19 @@ impl Hasher for Pass {
     }
 }
 
+/// An entry's claim was acknowledged where it was taken (`Dedup::confirm`): only such a claim
+/// drops an event (rule `drop_acked_only`).
+const CONFIRMED: u32 = 1 << 31;
+/// An entry claimed by the batch being checked (`Dedup::check`, cleared before it returns).
+const MINE: u32 = 1 << 30;
+/// An entry's second (`rel`), plus one.
+const SECOND: u32 = MINE - 1;
+
 pub struct Dedup {
     window_s: u64,
     max_entries: usize,
-    /// digest -> the second it was last seen (`rel`), plus one; an entry past the window counts
-    /// as absent
+    /// digest -> the second it was last seen (`rel`), plus one, and `CONFIRMED`; an entry past
+    /// the window counts as absent
     seen: HashMap<u64, u32, BuildHasherDefault<Pass>>,
     /// recorded (replicated) digests not yet indexed, with their second (`rel`) (a deque:
     /// dropping its oldest quarter at the cap moves nothing)
@@ -132,6 +140,20 @@ impl Streams {
     pub fn record(&mut self, stream: &str, digests: &[u64], now_s: u64) {
         let now_s = self.now(now_s);
         self.counted(stream, now_s, |d| d.record(digests, now_s))
+    }
+
+    /// `Dedup::record_acked` of the stream's index.
+    pub fn record_acked(&mut self, stream: &str, digests: &[u64], now_s: u64) {
+        let now_s = self.now(now_s);
+        self.counted(stream, now_s, |d| d.record_acked(digests, now_s))
+    }
+
+    /// `Dedup::confirm` of the stream's index: the batch that claimed these ids was
+    /// acknowledged.
+    pub fn confirm(&mut self, stream: &str, digests: &[u64]) {
+        if let Some(d) = self.by_stream.get_mut(stream) {
+            d.confirm(digests);
+        }
     }
 
     /// `f` on the stream's index, its change counted in `total`, then the cross-stream cap: past
@@ -337,7 +359,7 @@ impl Dedup {
         if full {
             // from the oldest second it holds, as `squeeze`: a burst holds seconds of a window
             // of minutes, and a step through seconds that hold no id takes nothing
-            if let Some(r) = self.seen.values().map(|&t| t - 1).min() {
+            if let Some(r) = self.seen.values().map(|&t| (t & SECOND) - 1).min() {
                 self.oldest_s = self.oldest_s.max(self.abs(r));
             }
             if self.oldest_s < now_s {
@@ -348,8 +370,9 @@ impl Dedup {
         let mut capped = 0;
         self.seen.retain(|_, t| {
             // (kept as second + 1; one past the window's start goes by the cap)
-            capped += (*t <= oldest && *t > floor) as u64;
-            *t > oldest
+            let t = *t & SECOND;
+            capped += (t <= oldest && t > floor) as u64;
+            t > oldest
         });
         self.capped += capped;
         self.swept_s = now_s;
@@ -362,7 +385,7 @@ impl Dedup {
         // from the oldest second it holds: a step through seconds that hold no id takes
         // nothing, and the cap's loop took one a pass (a new index starts at 0: ~23 empty
         // passes for each, every time the cap bit)
-        let held = (self.seen.values().map(|&t| t - 1))
+        let held = (self.seen.values().map(|&t| (t & SECOND) - 1))
             .chain(self.pending.iter().map(|e| e.1))
             .min();
         if let Some(r) = held {
@@ -372,7 +395,7 @@ impl Dedup {
             self.oldest_s += ((now_s - self.oldest_s) / 4).max(1);
         }
         let oldest = self.rel(self.oldest_s);
-        self.seen.retain(|_, t| *t > oldest); // (kept as second + 1)
+        self.seen.retain(|_, t| *t & SECOND > oldest); // (kept as second + 1)
         self.pending.retain(|e| e.1 >= oldest);
         // what the cap takes is given back: a map keeps its capacity otherwise, and the
         // streams' emptied maps held what the cap was to bound (4,000 streams of 2,000 ids:
@@ -386,27 +409,58 @@ impl Dedup {
         self.oldest_s < now_s
     }
 
-    /// For each digest in order: was it seen within the window (a duplicate)? New ones are
-    /// recorded, so a batch's later events see its earlier ones.
+    /// For each digest in order: is it a duplicate, of a claim confirmed acknowledged within
+    /// the window or of an earlier event of this batch? The others are claimed by this batch,
+    /// unconfirmed until its ack (`confirm`): an event dropped against a batch that is then
+    /// lost is lost with it, and a second copy is a duplicate, never a loss (rule
+    /// `drop_acked_only`, the Replication model in crates/models/src/mesh_a.rs, `Claim::Acked`).
     pub fn check(&mut self, digests: &[u64], now_s: u64, dup: &mut Vec<bool>) {
         let now_s = now_s.max(self.last_s); // (a clock stepped back: time does not run back)
         self.started_s.get_or_insert(now_s);
         self.last_s = self.last_s.max(now_s);
+        // what this node recorded as a replica: claims that never drop, a confirmed one kept
+        // while it is live (one past the window is no claim: taken as a sweep would have
+        // taken it first, or the answer to a later confirm hung on whether one had)
+        let live = self.rel(self.oldest_s.max(now_s.saturating_sub(self.window_s)));
         for (h, t) in self.pending.drain(..) {
-            self.seen.insert(h, t + 1); // what this node recorded as a replica
+            let e = self.seen.entry(h).or_insert(0);
+            if *e & CONFIRMED == 0 || *e & SECOND <= live {
+                *e = t + 1;
+            }
         }
         self.sweep(now_s);
         dup.clear();
         let oldest = self.rel(self.oldest_s.max(now_s.saturating_sub(self.window_s)));
         let now = self.rel(now_s) + 1;
+        let mut mine = false;
         for &h in digests {
             // one probe: a new id (the common case) is inserted where the lookup ended
             let t = self.seen.entry(h).or_insert(0); // stored as second + 1: 0 is never seen
-            let fresh = *t > oldest; // (second + 1: 0, never seen, is past any window)
-            if !fresh {
-                *t = now;
+            // (second + 1: 0, never seen, is past any window)
+            let seen = *t & SECOND > oldest && *t & (CONFIRMED | MINE) != 0;
+            if !seen {
+                *t = now | MINE;
+                mine = true;
             }
-            dup.push(fresh);
+            dup.push(seen);
+        }
+        if mine {
+            for (h, _) in digests.iter().zip(dup.iter()).filter(|(_, d)| !**d) {
+                if let Some(t) = self.seen.get_mut(h) {
+                    *t &= !MINE;
+                }
+            }
+        }
+    }
+
+    /// The batch that claimed these ids here was acknowledged (its fan-out reached its copies):
+    /// from now on a later copy of one within the window is a duplicate. An id the window no
+    /// longer holds (released, expired, capped) stays out.
+    pub fn confirm(&mut self, digests: &[u64]) {
+        for h in digests {
+            if let Some(t) = self.seen.get_mut(h) {
+                *t |= CONFIRMED;
+            }
         }
     }
 
@@ -439,6 +493,19 @@ impl Dedup {
         self.pending.extend(digests.iter().map(|&h| (h, now)));
     }
 
+    /// Records digests as claims confirmed acknowledged: a node alone's restart, whose log
+    /// holds only batches acknowledged at their one copy (or retried under their identity).
+    /// Indexed at once (a rebuild runs before any check).
+    pub fn record_acked(&mut self, digests: &[u64], now_s: u64) {
+        let now_s = now_s.max(self.last_s);
+        self.started_s.get_or_insert(now_s);
+        self.last_s = self.last_s.max(now_s);
+        let now = self.rel(now_s) + 1;
+        for &h in digests {
+            self.seen.insert(h, now | CONFIRMED);
+        }
+    }
+
     fn release(&mut self, digests: &[u64]) {
         for h in digests {
             self.seen.remove(h);
@@ -449,11 +516,11 @@ impl Dedup {
     }
 
     /// A second as `seen` and `pending` keep it: past the index's first (`started_s`), so a
-    /// u32 holds 136 years of them whatever the clock reads (its own second passes u32::MAX in
+    /// u32 holds 34 years of them in its low 30 bits whatever the clock reads (its own second passes u32::MAX in
     /// 2106). One before the first (a clock set back) counts as the first.
     fn rel(&self, s: u64) -> u32 {
         let since = s.saturating_sub(self.started_s.unwrap_or(s));
-        since.min(u32::MAX as u64 - 1) as u32
+        since.min(SECOND as u64 - 1) as u32
     }
 
     /// The second `rel` names.
@@ -486,9 +553,91 @@ mod tests {
         out
     }
 
+    /// `dups`, the batch acknowledged at once (`confirm`): what a node's index holds of the
+    /// batches it accepted, the window and the caps alone in question.
+    fn acked(d: &mut Dedup, keys: &[u64], now: u64) -> Vec<bool> {
+        let out = dups(d, keys, now);
+        d.confirm(keys);
+        out
+    }
+
+    /// `acked` on a stream of `Streams`.
+    fn acked_in(s: &mut Streams, stream: &str, keys: &[u64], now: u64) -> Vec<bool> {
+        let mut out = vec![];
+        s.check(stream, keys, now, &mut out);
+        s.confirm(stream, keys);
+        out
+    }
+
+    /// Whether the index holds `h`, indexed or recorded (whatever a check would answer).
+    fn holds(d: &Dedup, h: u64) -> bool {
+        d.seen.contains_key(&h) || d.pending.iter().any(|e| e.0 == h)
+    }
+
+    /// Why: an event is dropped only against a claim this node saw acknowledged (rule
+    /// `drop_acked_only`, the Replication model in crates/models/src/mesh_a.rs: `Claim::Acked`).
+    /// Dropped against a batch not yet acknowledged, the event was lost when that batch was
+    /// (a power loss under write caching, a lost disk) although the dropping batch was
+    /// acknowledged (`mesh/MC_dedup_caching_claimed`). Until the claim is confirmed a second
+    /// copy is kept: a duplicate, never a loss. A batch's own repeats are dropped at once.
+    #[test]
+    fn an_id_is_dropped_only_against_a_claim_confirmed_acknowledged() {
+        let mut d = Dedup::new(300, 3, 1 << 30);
+        assert_eq!(
+            dups(&mut d, &[1, 2, 1], 10),
+            [false, false, true],
+            "a batch sees itself"
+        );
+        assert_eq!(
+            dups(&mut d, &[1, 3], 11),
+            [false, false],
+            "1 is claimed, not acknowledged"
+        );
+        d.confirm(&[1, 3]);
+        assert_eq!(dups(&mut d, &[1, 2, 3], 12), [true, false, true]);
+        // (recorded: a replica's, a repair's, a restart's: never confirmed here)
+        d.record(&[4], 12);
+        assert_eq!(dups(&mut d, &[4], 13), [false]);
+        d.confirm(&[4]);
+        assert_eq!(dups(&mut d, &[4], 14), [true]);
+        // (a confirmed claim past the window is no claim, and confirming one released is nothing)
+        assert_eq!(dups(&mut d, &[1], 400), [false]);
+        d.release(&[2]);
+        d.confirm(&[2]);
+        assert_eq!(dups(&mut d, &[2], 401), [false]);
+    }
+
+    /// Why (the counterexample of the model's `without_the_cap_dedup_is_exact`): an
+    /// acknowledged claim past the window is no claim, swept or not. A record indexed over one
+    /// not swept yet kept it (confirmed, expired); over one swept, it took its place: a later
+    /// `confirm` of the id made it a duplicate or not by whether a sweep had run first.
+    #[test]
+    fn a_record_indexed_over_an_expired_acknowledged_claim_takes_its_place() {
+        let mut d = Dedup::new(60, 3, 1 << 30);
+        assert_eq!(acked(&mut d, &[1], 100), [false]);
+        d.record(&[1], 103);
+        dups(&mut d, &[2], 161); // indexes the record: 1's claim of 100 has expired
+        d.confirm(&[1]);
+        assert_eq!(dups(&mut d, &[1], 162), [true], "the record's second, 103");
+    }
+
+    /// Why: a node alone acknowledges a batch at its one copy, once it is durable: every batch
+    /// its restart finds in its log was acknowledged, or is retried under its identity. Its
+    /// rebuilt window counts as confirmed (`record_acked`), so a duplicate across a restart is
+    /// still dropped there; a node with peers rebuilds unconfirmed (`record`).
+    #[test]
+    fn a_node_alone_rebuilds_its_window_confirmed() {
+        let mut d = Dedup::new(300, 3, 1 << 30);
+        d.record_acked(&[1, 2], 10);
+        d.record(&[3], 10);
+        assert_eq!(dups(&mut d, &[1, 2, 3], 11), [true, true, false]);
+        assert_eq!(dups(&mut d, &[1], 311), [false], "for the window alone");
+    }
+
     /// Why: at the cap a replica's recorded ids lose their oldest quarter, and the window
     /// shortens to just past the newest second dropped, not further: an id of the next second
-    /// is still a duplicate.
+    /// is still held. (Held, not a duplicate: a recorded id never drops an event, rule
+    /// `drop_acked_only`, so what the cap keeps of a replica's is memory and the window.)
     #[test]
     fn a_replica_at_the_cap_forgets_only_the_seconds_it_dropped() {
         let mut d = Dedup::new(100, 3, 4);
@@ -497,35 +646,38 @@ mod tests {
         }
         d.record(&[5], 14); // (at the cap: id 1 of second 10 goes)
         assert_eq!(d.oldest_s, 11);
-        assert_eq!(dups(&mut d, &[1, 2, 5], 14), [false, true, true]);
+        assert_eq!(d.effective_window_s(14), 3, "seconds 11..=14");
+        assert!(!holds(&d, 1) && holds(&d, 2) && holds(&d, 5));
+        assert_eq!(d.len(), 4);
+        assert_eq!(dups(&mut d, &[1, 2, 5], 14), [false, false, false]);
     }
 
-    /// Why: the index keeps seconds past its first in a u32. 136 years on (or a clock that
+    /// Why: the index keeps seconds past its first in a u32. 34 years on (or a clock that
     /// jumps that far), a second stays at the last a u32 holds: no overflow, and an id seen in
     /// it is still a duplicate within it.
     #[test]
     fn seconds_past_what_a_u32_holds_stay_at_its_last() {
         let mut d = Dedup::new(300, 3, 1 << 30);
-        assert_eq!(dups(&mut d, &[1], 0), [false]);
-        assert_eq!(d.rel(1 << 40), u32::MAX - 1);
-        assert_eq!(dups(&mut d, &[2, 2], 1 << 40), [false, true]);
+        assert_eq!(acked(&mut d, &[1], 0), [false]);
+        assert_eq!(d.rel(1 << 40), SECOND - 1);
+        assert_eq!(acked(&mut d, &[2, 2], 1 << 40), [false, true]);
     }
 
     #[test]
     fn a_resend_within_the_window_is_dropped_and_one_far_past_it_is_not() {
         let mut d = Dedup::new(300, 3, 1 << 30);
         assert_eq!(
-            dups(&mut d, &[1, 2, 1], 10),
+            acked(&mut d, &[1, 2, 1], 10),
             [false, false, true],
             "a batch sees itself"
         );
         assert_eq!(
-            dups(&mut d, &[2, 3], 300),
+            acked(&mut d, &[2, 3], 300),
             [true, false],
             "still inside the window"
         );
         // remembered at least the window, at most window * k / (k - 1): long after, forgotten
-        assert_eq!(dups(&mut d, &[1, 2], 10 + 451), [false, false]);
+        assert_eq!(acked(&mut d, &[1, 2], 10 + 451), [false, false]);
     }
 
     #[test]
@@ -534,7 +686,7 @@ mod tests {
         for i in 0..300_000u64 {
             let h = digest(7, &i.to_le_bytes());
             let now = i / 5_000;
-            assert_eq!(dups(&mut d, &[h, h], now), [false, true], "{i}");
+            assert_eq!(acked(&mut d, &[h, h], now), [false, true], "{i}");
         }
         // 5k ids a second for at least 10 s are held, at most 15 s
         assert!((50_000..=80_000).contains(&d.len()), "{}", d.len());
@@ -542,22 +694,34 @@ mod tests {
 
     #[test]
     fn the_entry_cap_shortens_the_window_instead_of_growing() {
+        let id = |i: u64| digest(1, &i.to_le_bytes());
+        let now = 100;
+        // recorded (a replica's): held, the newest kept, though none drops an event
+        // (`drop_acked_only`: a replica never saw their acks)
         let mut d = Dedup::new(300, 3, 10_000);
         for i in 0..100_000u64 {
-            d.record(&[digest(1, &i.to_le_bytes())], i / 1_000);
+            d.record(&[id(i)], i / 1_000);
         }
         assert!(d.len() <= 11_000, "{}", d.len());
-        let now = 100;
         assert!(
             d.effective_window_s(now) < 300,
             "{}",
             d.effective_window_s(now)
         );
-        // the newest ids are still caught
-        assert_eq!(
-            dups(&mut d, &[digest(1, &99_999u64.to_le_bytes())], now),
-            [true]
+        assert!(holds(&d, id(99_999)), "the newest ids are still held");
+        assert_eq!(dups(&mut d, &[id(99_999)], now), [false]);
+        // claimed and acknowledged here: the same bound, and the newest ids are still caught
+        let mut d = Dedup::new(300, 3, 10_000);
+        for i in 0..100_000u64 {
+            acked(&mut d, &[id(i)], i / 1_000);
+        }
+        assert!(d.len() <= 11_000, "{}", d.len());
+        assert!(
+            d.effective_window_s(now) < 300,
+            "{}",
+            d.effective_window_s(now)
         );
+        assert_eq!(acked(&mut d, &[id(99_999)], now), [true]);
     }
 
     #[test]
@@ -569,7 +733,7 @@ mod tests {
             |r: std::ops::Range<u64>| r.map(|i| digest(1, &i.to_le_bytes())).collect::<Vec<_>>();
         let now = 1_000;
         for b in 0..60u64 {
-            dups(&mut d, &ids(b * 500..(b + 1) * 500), now);
+            acked(&mut d, &ids(b * 500..(b + 1) * 500), now);
         }
         assert!(
             d.oldest_s <= now,
@@ -577,29 +741,32 @@ mod tests {
             d.oldest_s
         );
         assert_eq!(
-            dups(&mut d, &ids(29_500..30_000), now),
+            acked(&mut d, &ids(29_500..30_000), now),
             vec![true; 500],
             "the newest batch"
         );
         assert_eq!(
-            dups(&mut d, &[7, 7], now),
+            acked(&mut d, &[7, 7], now),
             [false, true],
             "a batch still sees itself"
         );
     }
 
+    /// Why: a recorded id (a replica's copy, a repair's, a restart's rebuild) is no claim this
+    /// node saw acknowledged, so it drops nothing (rule `drop_acked_only`: dropped against an
+    /// unacknowledged copy, the event is lost with it); and one id in two streams is two ids.
     #[test]
-    fn recorded_ids_are_duplicates_and_streams_do_not_share_ids() {
+    fn recorded_ids_are_not_duplicates_and_streams_do_not_share_ids() {
+        let (a, b) = (
+            digest(stream_seed("a"), b"id-1"),
+            digest(stream_seed("b"), b"id-1"),
+        );
+        assert_ne!(a, b);
         let mut d = Dedup::new(300, 3, 1 << 30);
-        d.record(&[digest(stream_seed("a"), b"id-1")], 5);
-        assert_eq!(
-            dups(&mut d, &[digest(stream_seed("a"), b"id-1")], 6),
-            [true]
-        );
-        assert_eq!(
-            dups(&mut d, &[digest(stream_seed("b"), b"id-1")], 6),
-            [false]
-        );
+        d.record(&[a], 5);
+        assert_eq!(acked(&mut d, &[a], 6), [false], "recorded: claimed again");
+        assert_eq!(dups(&mut d, &[a], 6), [true], "claimed and acknowledged");
+        assert_eq!(acked(&mut d, &[b], 6), [false], "b's id-1 is not a's");
     }
 
     #[test]
@@ -610,11 +777,15 @@ mod tests {
         d.record(&ids, 5);
         assert!(d.seen.is_empty() && d.pending.len() == 1000);
         assert_eq!(d.len(), 1000);
+        // a node taking over never saw their acks: it keeps them (`drop_acked_only`), and its
+        // check indexes them, claimed by its batch
+        assert!(dups(&mut d, &ids, 6).iter().all(|&x| !x));
+        assert!(d.pending.is_empty() && d.seen.len() == 1000);
+        d.confirm(&ids);
         assert!(
-            dups(&mut d, &ids, 6).iter().all(|&x| x),
-            "a node taking over still drops them"
+            dups(&mut d, &ids, 7).iter().all(|&x| x),
+            "acknowledged here"
         );
-        assert!(d.pending.is_empty());
     }
 
     #[test]
@@ -622,6 +793,8 @@ mod tests {
         let mut s = Streams::new(300, 3, 100);
         let ids: Vec<u64> = (0..50u64).map(|i| digest(1, &i.to_le_bytes())).collect();
         s.record("a", &ids, 1);
+        // (recorded: no duplicates, `drop_acked_only`; claimed and acknowledged here instead)
+        assert!(acked_in(&mut s, "a", &ids, 2).iter().all(|&x| !x));
         let mut out = vec![];
         s.check("a", &ids, 2, &mut out);
         assert!(out.iter().all(|&x| x));
@@ -638,26 +811,29 @@ mod tests {
     #[test]
     fn an_id_is_remembered_for_exactly_the_window() {
         let mut d = Dedup::new(300, 3, 1 << 30);
-        assert_eq!(dups(&mut d, &[7], 10), [false]);
-        assert_eq!(dups(&mut d, &[7], 310), [true], "300 s later: still in");
-        assert_eq!(dups(&mut d, &[7], 311), [false], "301 s later: out");
-        // a recorded (replicated) id counts from the second it was recorded, the same way
+        assert_eq!(acked(&mut d, &[7], 10), [false]);
+        assert_eq!(acked(&mut d, &[7], 310), [true], "300 s later: still in");
+        assert_eq!(acked(&mut d, &[7], 311), [false], "301 s later: out");
+        // a recorded (replicated) id is held from the second it was recorded, the same way
+        // (held only: it drops nothing, `drop_acked_only`)
         let mut d = Dedup::new(300, 3, 1 << 30);
         d.record(&[8, 9], 0);
-        assert_eq!(dups(&mut d, &[8], 300), [true]);
-        assert_eq!(dups(&mut d, &[9], 301), [false]);
+        d.record(&[], 300);
+        assert_eq!(d.len(), 2, "300 s later: still in");
+        d.record(&[], 301);
+        assert_eq!(d.len(), 0, "301 s later: out");
     }
 
     #[test]
     fn expired_ids_are_swept_from_memory_every_quarter_window() {
         let mut d = Dedup::new(300, 3, 1 << 30);
-        dups(&mut d, &[1], 9);
-        dups(&mut d, &[2], 10);
-        dups(&mut d, &[3], 310); // a sweep: 9 is past the window, 10 is not yet
+        acked(&mut d, &[1], 9);
+        acked(&mut d, &[2], 10);
+        acked(&mut d, &[3], 310); // a sweep: 9 is past the window, 10 is not yet
         assert_eq!(d.len(), 2);
-        dups(&mut d, &[4], 384); // 2 has expired, but the next sweep is due at 385
+        acked(&mut d, &[4], 384); // 2 has expired, but the next sweep is due at 385
         assert_eq!(d.len(), 3);
-        dups(&mut d, &[5], 385);
+        acked(&mut d, &[5], 385);
         assert_eq!(d.len(), 3, "2 swept");
     }
 
@@ -665,12 +841,12 @@ mod tests {
     fn past_the_cap_the_oldest_quarter_of_the_window_goes() {
         let mut d = Dedup::new(300, 3, 4);
         for (id, t) in [(1, 0), (2, 40), (3, 80), (4, 120), (5, 160)] {
-            dups(&mut d, &[id], t);
+            acked(&mut d, &[id], t);
         }
         assert_eq!(d.len(), 5, "at the cap nothing goes");
-        dups(&mut d, &[6], 170); // over it: the oldest quarter of 170 s (ids before 42) goes
+        acked(&mut d, &[6], 170); // over it: the oldest quarter of 170 s (ids before 42) goes
         assert_eq!(d.len(), 4);
-        assert_eq!(dups(&mut d, &[1, 3], 170), [false, true]);
+        assert_eq!(acked(&mut d, &[1, 3], 170), [false, true]);
         assert_eq!(d.effective_window_s(170), 128);
     }
 
@@ -686,7 +862,7 @@ mod tests {
         let mut d = Dedup::new(300, 3, 10);
         let now = 1_765_000_000; // (a clock's seconds: the window starts far after 0)
         for t in 0..3 {
-            dups(
+            acked(
                 &mut d,
                 &(t * 10..t * 10 + 10).collect::<Vec<u64>>(),
                 now + t,
@@ -700,7 +876,7 @@ mod tests {
         assert_eq!(d.capped, 10);
         assert_eq!(d.effective_window_s(now + 2), 1);
         // (still past it: this batch takes the next second's, and catches the newest)
-        assert_eq!(dups(&mut d, &[0, 10, 20], now + 2), [false, false, true]);
+        assert_eq!(acked(&mut d, &[0, 10, 20], now + 2), [false, false, true]);
     }
 
     #[test]
@@ -717,15 +893,15 @@ mod tests {
         assert_eq!(d.len(), 76);
         // and the window says so: part of second 3 went, so ids from second 4 on are kept
         assert_eq!(d.effective_window_s(5), 1);
-        assert_eq!(
-            dups(&mut d, &[24, 25, 30, 100], 5),
-            [false, false, true, true]
-        );
+        assert!(!holds(&d, 24) && holds(&d, 25) && holds(&d, 30) && holds(&d, 100));
+        // (none drops an event: recorded, `drop_acked_only`)
+        assert_eq!(dups(&mut d, &[24, 25, 30, 100], 5), [false; 4]);
         // this second's ids are never dropped: within a second the cap is soft
         let mut d = Dedup::new(300, 3, 4);
         d.record(&[1, 2, 3, 4], 7);
         d.record(&[5], 7);
-        assert_eq!(dups(&mut d, &[1, 5], 7), [true, true]);
+        assert_eq!(d.len(), 5);
+        assert!(holds(&d, 1) && holds(&d, 5));
     }
 
     #[test]
@@ -743,11 +919,12 @@ mod tests {
             2 * 301,
             "the window's ids (seconds 699..=999), not all 2000"
         );
-        assert_eq!(
-            dups(&mut d, &[2 * 699, 2 * 698], 999),
-            [true, false],
-            "a takeover still catches what the window holds"
+        assert!(
+            holds(&d, 2 * 699) && !holds(&d, 2 * 698),
+            "what the window holds"
         );
+        // (a takeover never saw their acks: it keeps them, `drop_acked_only`)
+        assert_eq!(dups(&mut d, &[2 * 699, 2 * 698], 999), [false, false]);
     }
 
     #[test]
@@ -766,9 +943,10 @@ mod tests {
     }
 }
 
-/// Model-based test: random checks and records over a nondecreasing clock against a map of
-/// each id's last-kept second. A duplicate is never claimed for an id not kept within the
-/// window, and every id kept within `effective_window_s` is caught.
+/// Model-based test: random checks, records and acks over a nondecreasing clock against a
+/// reference of rule `drop_acked_only` (`Ref`). A duplicate is never claimed for an id with no
+/// claim confirmed within the window (nor earlier in its batch), and every such claim within
+/// `effective_window_s` is caught.
 #[cfg(test)]
 mod model {
     use super::*;
@@ -779,6 +957,12 @@ mod model {
     enum Op {
         Check(Vec<u64>),
         Record(Vec<u64>),
+        /// The batch of the `n`th last check not yet acknowledged is: what it claimed is
+        /// confirmed (`confirm`, as the node calls it).
+        Ack(usize),
+        /// These ids confirmed, whatever holds them: ids absent (expired, released, capped,
+        /// never seen) or only recorded stay as they are.
+        Confirm(Vec<u64>),
         Tick(u64),
     }
 
@@ -787,11 +971,112 @@ mod model {
         prop::collection::vec(
             prop_oneof![
                 4 => ids.clone().prop_map(Op::Check),
-                2 => ids.prop_map(Op::Record),
+                2 => ids.clone().prop_map(Op::Record),
+                3 => (0usize..4).prop_map(Op::Ack),
+                1 => ids.prop_map(Op::Confirm),
                 2 => (0u64..6).prop_map(Op::Tick),
             ],
             1..80,
         )
+    }
+
+    /// The reference: rule `drop_acked_only` (the Replication model in
+    /// crates/models/src/mesh_a.rs, `Claim::Acked`) over one stream, without caps. An id is a
+    /// duplicate of a claim confirmed within the window or of an earlier event of its batch;
+    /// a check claims every other id, unconfirmed; an ack confirms the claims present; a
+    /// recorded id is an unconfirmed claim from the next check on (it replaces any claim but a
+    /// confirmed one within the window), and never a duplicate of itself.
+    #[derive(Default)]
+    struct Ref {
+        /// id -> the second of its last claim, and whether it was confirmed
+        claims: HashMap<u64, (u64, bool)>,
+        /// recorded ids and their second, claims once the next check indexes them
+        recorded: Vec<(u64, u64)>,
+        /// what each check claimed, until its ack (`Op::Ack`)
+        batches: Vec<Vec<u64>>,
+        /// The bound past the caps (`may_drop`): id -> the last second it was claimed or
+        /// recorded, and whether it was confirmed since this node last claimed it.
+        bound: HashMap<u64, (u64, bool)>,
+    }
+
+    impl Ref {
+        fn record(&mut self, ids: &[u64], now: u64) {
+            self.recorded.extend(ids.iter().map(|&h| (h, now)));
+            for &h in ids {
+                self.bound.entry(h).or_insert((now, false)).0 = now;
+            }
+        }
+
+        /// What a check of `ids` at `now` may drop whatever the caps took (they take entries
+        /// the reference keeps, and a record may then be indexed in a claim's place): an
+        /// earlier event of its batch, or an id claimed or recorded within the window and
+        /// confirmed acknowledged since this node last claimed it. Never one this node did not
+        /// see acknowledged (`drop_acked_only`), nor one seen past the window.
+        fn may_drop(&self, window: u64, ids: &[u64], now: u64) -> Vec<bool> {
+            (ids.iter().enumerate())
+                .map(|(i, h)| {
+                    ids[..i].contains(h)
+                        || self
+                            .bound
+                            .get(h)
+                            .is_some_and(|&(s, c)| c && s + window >= now)
+                })
+                .collect()
+        }
+
+        /// What a check of `ids` at `now` should answer: for each id, the second of the claim
+        /// it is a duplicate of (now, for an earlier event of its batch), if any.
+        fn expect(&mut self, window: u64, ids: &[u64], now: u64) -> Vec<Option<u64>> {
+            for (h, t) in std::mem::take(&mut self.recorded) {
+                match self.claims.get(&h) {
+                    Some(&(s, true)) if s + window >= now => {}
+                    _ => {
+                        self.claims.insert(h, (t, false));
+                    }
+                }
+            }
+            (ids.iter().enumerate())
+                .map(|(i, h)| match self.claims.get(h) {
+                    _ if ids[..i].contains(h) => Some(now),
+                    Some(&(s, true)) if s + window >= now => Some(s),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The check's outcome (what the index answered, which the caps may make less than
+        /// `expect`): every id it did not drop is claimed by its batch, unconfirmed.
+        fn checked(&mut self, ids: &[u64], dup: &[bool], now: u64) {
+            let mut mine = vec![];
+            for (&h, _) in ids.iter().zip(dup).filter(|(_, d)| !**d) {
+                self.claims.insert(h, (now, false));
+                self.bound.insert(h, (now, false));
+                mine.push(h);
+            }
+            self.batches.push(mine);
+        }
+
+        fn confirm(&mut self, ids: &[u64]) {
+            for h in ids {
+                if let Some(c) = self.claims.get_mut(h) {
+                    c.1 = true;
+                }
+                if let Some(c) = self.bound.get_mut(h) {
+                    c.1 = true;
+                }
+            }
+        }
+
+        /// The `n`th last batch not yet acknowledged, acknowledged: its claims (`Op::Ack`).
+        fn ack(&mut self, n: usize) -> Vec<u64> {
+            if self.batches.is_empty() {
+                return vec![];
+            }
+            let i = self.batches.len() - 1 - n % self.batches.len();
+            let ids = self.batches.remove(i);
+            self.confirm(&ids);
+            ids
+        }
     }
 
     proptest! {
@@ -814,7 +1099,7 @@ mod model {
             ops in prop::collection::vec((0usize..2, ops()), 1..4),
         ) {
             let mut s = Streams::new(30, 3, 1000);
-            let (mut now, mut dup) = (100, vec![]);
+            let (mut now, mut dup, mut checked) = (100, vec![], vec![]);
             let streams = ["a", "b"];
             for (st, ops) in ops {
                 for op in ops {
@@ -822,6 +1107,7 @@ mod model {
                     match op {
                         Op::Check(ids) => {
                             s.check(streams[st], &ids, now, &mut dup);
+                            checked = ids;
                             let d = &s.by_stream[streams[st]];
                             prop_assert_eq!(d.pending.len(), 0, "a check indexes what was recorded");
                             prop_assert!(s.entries().0 > 0);
@@ -831,6 +1117,15 @@ mod model {
                             let d = &s.by_stream[streams[st]];
                             prop_assert!(d.pending.len() >= ids.len(), "recorded ids wait for a check");
                             prop_assert_eq!(s.entries().0, indexed);
+                        }
+                        Op::Ack(_) | Op::Confirm(_) => {
+                            let ids = match op {
+                                Op::Confirm(ids) => ids,
+                                _ => checked.clone(), // (the last check's batch)
+                            };
+                            let before = (s.entries(), s.memory_bytes());
+                            s.confirm(streams[st], &ids);
+                            prop_assert_eq!((s.entries(), s.memory_bytes()), before, "a confirm adds and drops nothing");
                         }
                         Op::Tick(t) => now += t,
                     }
@@ -868,27 +1163,29 @@ mod model {
             ops in prop::collection::vec((0usize..4, ops()), 1..6),
         ) {
             let mut s = Streams::new(30, 3, 1 << 20).capped(total);
-            let mut last: HashMap<(usize, u64), u64> = HashMap::new();
+            let mut refs: HashMap<usize, Ref> = HashMap::new();
             let (mut now, mut dup) = (100, vec![]);
             let names = ["a", "b", "c", "d"];
             for (st, ops) in ops {
                 for op in ops {
+                    let r = refs.entry(st).or_default();
                     match op.clone() {
                         Op::Check(ids) => {
+                            let may = r.may_drop(30, &ids, now);
                             s.check(names[st], &ids, now, &mut dup);
-                            for (&h, &got) in ids.iter().zip(&dup) {
-                                let within = last.get(&(st, h)).is_some_and(|&t| t + 30 >= now);
-                                prop_assert!(!got || within, "id {} of {} claimed at {}", h, st, now);
-                                if !got {
-                                    last.insert((st, h), now);
-                                }
+                            for ((&h, &got), &may) in ids.iter().zip(&dup).zip(&may) {
+                                prop_assert!(!got || may, "id {} of {} claimed at {}", h, st, now);
                             }
+                            r.checked(&ids, &dup, now);
                         }
                         Op::Record(ids) => {
                             s.record(names[st], &ids, now);
-                            for h in ids {
-                                last.insert((st, h), now);
-                            }
+                            r.record(&ids, now);
+                        }
+                        Op::Ack(n) => s.confirm(names[st], &r.ack(n)),
+                        Op::Confirm(ids) => {
+                            s.confirm(names[st], &ids);
+                            r.confirm(&ids);
                         }
                         Op::Tick(t) => now += t,
                     }
@@ -934,7 +1231,9 @@ mod model {
 
         /// Why (DedupGap's `release`): the ids of a batch stranded past a gap leave the
         /// window, no duplicates from then; the stream's others stay duplicates and expire with
-        /// the window as before, and the count the cap keeps stays exact.
+        /// the window as before, and the count the cap keeps stays exact. (Claimed and
+        /// acknowledged on "a", where they can drop an event; recorded on "b", a replica's,
+        /// which drop none, `drop_acked_only`, and leave memory the same way.)
         #[test]
         fn released_ids_leave_the_window_and_the_rest_expire_as_before(
             ids in prop::collection::hash_set(0u64..64, 1..12),
@@ -943,10 +1242,15 @@ mod model {
             let ids: Vec<u64> = ids.into_iter().collect();
             let (gone, kept) = ids.split_at(cut.min(ids.len()));
             let mut s = Streams::new(30, 3, 1 << 20);
-            s.record("a", &ids, 100);
-            s.release("a", gone);
-            prop_assert_eq!(s.total, s.len(), "the count it keeps");
             let mut dup = vec![];
+            s.check("a", &ids, 100, &mut dup);
+            s.confirm("a", &ids);
+            s.record("b", &ids, 100);
+            s.release("a", gone);
+            s.release("b", gone);
+            prop_assert_eq!(s.total, s.len(), "the count it keeps");
+            prop_assert_eq!(s.by_stream["a"].len(), kept.len());
+            prop_assert_eq!(s.by_stream["b"].len(), kept.len(), "a replica's leave too");
             s.check("a", &ids, 101, &mut dup);
             for (h, &got) in ids.iter().zip(&dup) {
                 prop_assert_eq!(got, kept.contains(h), "id {}", h);
@@ -1067,7 +1371,7 @@ mod model {
 
     fn run_from(start: u64, window: u64, cap: usize, ops: Vec<Op>) -> Result<(), TestCaseError> {
         let mut d = Dedup::new(window, 0, cap);
-        let mut last: HashMap<u64, u64> = HashMap::new();
+        let mut r = Ref::default();
         let mut now = start;
         let mut dup = vec![];
         for op in ops {
@@ -1075,33 +1379,35 @@ mod model {
                 Op::Tick(dt) => now += dt,
                 Op::Record(ids) => {
                     d.record(&ids, now);
-                    for h in ids {
-                        last.insert(h, now);
-                    }
+                    r.record(&ids, now);
+                }
+                Op::Ack(n) => d.confirm(&r.ack(n)),
+                Op::Confirm(ids) => {
+                    d.confirm(&ids);
+                    r.confirm(&ids);
                 }
                 Op::Check(ids) => {
+                    let may = r.may_drop(window, &ids, now);
+                    let want = r.expect(window, &ids, now);
                     d.check(&ids, now, &mut dup);
                     let eff = d.effective_window_s(now);
-                    for (&h, &got) in ids.iter().zip(&dup) {
-                        let seen = last.get(&h).copied();
-                        let within = seen.is_some_and(|t| t + window >= now);
-                        prop_assert!(!got || within, "id {} claimed a duplicate at {}", h, now);
+                    for (((&h, &got), &claim), &may) in ids.iter().zip(&dup).zip(&want).zip(&may) {
+                        prop_assert!(!got || may, "id {} claimed a duplicate at {}", h, now);
+                        prop_assert!(claim.is_none() || may, "(the reference within its bound)");
                         if cap >= 1 << 20 {
-                            prop_assert_eq!(got, within, "id {} at {}", h, now);
-                        } else if seen.is_some_and(|t| t + eff >= now) {
+                            prop_assert_eq!(got, claim.is_some(), "id {} at {}", h, now);
+                        } else if claim.is_some_and(|t| t + eff >= now) {
                             prop_assert!(
                                 got,
-                                "id {} kept at {:?} within {}s missed at {}",
+                                "id {} claimed at {:?} within {}s missed at {}",
                                 h,
-                                seen,
+                                claim,
                                 eff,
                                 now
                             );
                         }
-                        if !got {
-                            last.insert(h, now);
-                        }
                     }
+                    r.checked(&ids, &dup, now);
                 }
             }
         }
@@ -1112,29 +1418,34 @@ mod model {
     /// answer may change for it: per stream, exact against the reference, sweeps or not.
     fn streams(window: u64, ops: Vec<(usize, Op, bool)>) -> Result<(), TestCaseError> {
         let mut d = Streams::new(window, 3, 1 << 20);
-        let mut last: HashMap<(usize, u64), u64> = HashMap::new();
+        let mut refs: HashMap<usize, Ref> = HashMap::new();
         // the last second each stream was asked or told of an id
         let mut used: HashMap<usize, u64> = HashMap::new();
         let (mut now, mut dup) = (100, vec![]);
         let name = |s: usize| ["a", "b", "c"][s];
         for (s, op, sweep) in ops {
+            let r = refs.entry(s).or_default();
             match op {
                 Op::Tick(dt) => now += 3 * dt,
                 Op::Record(ids) => {
                     used.insert(s, now);
                     d.record(name(s), &ids, now);
-                    last.extend(ids.into_iter().map(|h| ((s, h), now)));
+                    r.record(&ids, now);
+                }
+                // (an ack names no second: the stream was used at its check)
+                Op::Ack(n) => d.confirm(name(s), &r.ack(n)),
+                Op::Confirm(ids) => {
+                    d.confirm(name(s), &ids);
+                    r.confirm(&ids);
                 }
                 Op::Check(ids) => {
                     used.insert(s, now);
+                    let want = r.expect(window, &ids, now);
                     d.check(name(s), &ids, now, &mut dup);
-                    for (&h, &got) in ids.iter().zip(&dup) {
-                        let within = last.get(&(s, h)).is_some_and(|&t| t + window >= now);
-                        prop_assert_eq!(got, within, "{} id {} at {}", name(s), h, now);
-                        if !got {
-                            last.insert((s, h), now);
-                        }
+                    for ((&h, &got), w) in ids.iter().zip(&dup).zip(&want) {
+                        prop_assert_eq!(got, w.is_some(), "{} id {} at {}", name(s), h, now);
                     }
+                    r.checked(&ids, &dup, now);
                 }
             }
             if sweep {
@@ -1273,6 +1584,13 @@ mod props_clock {
         )
     }
 
+    /// A check of the ids, the batch acknowledged at once (`confirm`): a claim that can drop a
+    /// resend (rule `drop_acked_only`), the clock alone in question.
+    fn acked(d: &mut Dedup, ids: &[u64], now: u64, dup: &mut Vec<bool>) {
+        d.check(ids, now, dup);
+        d.confirm(ids);
+    }
+
     /// Repro: a 60 s window, ids checked at 1000..1100 s, the wall clock set back to 900 s,
     /// a resend at 901 s and again at 1000 s. Both came back new, as the window's floor stayed at
     /// the second before the step.
@@ -1281,9 +1599,9 @@ mod props_clock {
         let mut d = Dedup::new(60, 3, 1 << 20);
         let mut dup = vec![];
         for t in 1000..=1100 {
-            d.check(&[t], t, &mut dup);
+            acked(&mut d, &[t], t, &mut dup);
         }
-        d.check(&[7_000], 900, &mut dup);
+        acked(&mut d, &[7_000], 900, &mut dup);
         assert_eq!(dup, [false]);
         d.check(&[7_000], 901, &mut dup);
         assert_eq!(dup, [true], "a resend a second later, the clock set back");
@@ -1341,7 +1659,7 @@ mod props_clock {
                         let at = base + Duration::from_millis(elapsed);
                         let now = c.at(at);
                         prop_assert_eq!(now, start + elapsed / 1000);
-                        d.check(&[id], now, &mut dup);
+                        acked(&mut d, &[id], now, &mut dup);
                         if let Some(&t) = kept.get(&id)
                             && now <= t + 60
                         {
@@ -1365,7 +1683,7 @@ mod props_clock {
             let mut d = Dedup::new(60, 3, 1 << 20);
             let (mut dup, mut high, mut kept) = (vec![], 0u64, None::<u64>);
             for now in nows {
-                d.check(&[id], now, &mut dup);
+                acked(&mut d, &[id], now, &mut dup);
                 high = high.max(now);
                 if let Some(t) = kept
                     && high <= t + 60

@@ -95,3 +95,55 @@ async fn a_retry_waiting_on_a_write_that_fails_is_not_a_duplicate() {
         assert_eq!(node.store.has(&b.id, b.ident()), !sync_fails);
     }
 }
+
+/// Why: a node that replaces its batch with other bytes under its identity (`replace_with`:
+/// the majority's, or a restore's) no longer holds the events the loser kept. Its claims of
+/// their dedup ids stayed in the window, confirmed, and a later event with one of them was
+/// dropped against an event the node no longer held. The loser's ids leave the window, and
+/// the winner's are recorded (a replica's record: unconfirmed, it drops nothing, rule
+/// `drop_acked_only`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replaced_batch_s_ids_leave_the_window_and_the_winner_s_are_recorded() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = config(d.path());
+    c.dedup_window_ms = Some(60_000);
+    let node = Node::open(c).await.unwrap();
+    let log = |w: &str| LogId {
+        stream: "s".into(),
+        writer: w.into(),
+        epoch: 1,
+    };
+    let keyed = |w: &str, k: &[u8]| Batch::encode_keyed(&log(w), 0, &[(0, k, b"v")]).unwrap();
+    let kept = |w: &str| -> u64 {
+        let stored = node.store.log_batches(&log(w), 0, 1 << 20).unwrap();
+        stored
+            .into_iter()
+            .map(|b| Batch::parse(b).unwrap().kept())
+            .sum()
+    };
+    assert!(node.append(1, keyed("w", b"lost")).await.is_success());
+    assert!(node.append(1, keyed("x", b"lost")).await.is_success());
+    assert_eq!(kept("x"), 0, "a copy of an acknowledged claim is dropped");
+    let winner = Batch::parse(keyed("w", b"won")).unwrap();
+    node.replace_with(&winner).await.unwrap();
+    assert!(node.append(1, keyed("y", b"lost")).await.is_success());
+    assert_eq!(kept("y"), 1, "the loser's id left the window");
+    let entries = node.dedup.lock().as_ref().map(|d| d.len());
+    assert!(
+        entries.is_some_and(|n| n >= 2),
+        "the winner's id recorded: {entries:?}"
+    );
+}
+
+/// Why: a recorded copy's ids count from when its batch was accepted (`accepted_s`), not from
+/// when the copy arrived (a repair's, a restart's rebuild's): counted from its arrival they
+/// stayed in the window past their batch's. Never after now, and now when the time is unknown.
+#[test]
+fn a_recorded_copy_s_ids_count_from_its_batch_s_accept() {
+    let now = dedup_now_s();
+    assert_eq!(accepted_s(0), now);
+    assert_eq!(accepted_s(5_999), 5);
+    assert_eq!(accepted_s(u64::MAX), now);
+    let an_hour_ago = (now - 3_600) * 1000;
+    assert_eq!(accepted_s(an_hour_ago + 999), now - 3_600);
+}

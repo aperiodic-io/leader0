@@ -13,7 +13,7 @@ impl<A: Addon> LocalNode<A> {
             return Ok((batch, None)); // reserve only peeked: store_local reserves again
         }
         let mut batch = batch;
-        let mut claimed = false;
+        let mut claims = vec![];
         let compacted = self.compact.lock().contains_key(&batch.id.log.stream);
         if let Some(d) = g.as_mut().filter(|_| !compacted) {
             self.release_stranded(
@@ -26,7 +26,9 @@ impl<A: Addon> LocalNode<A> {
                 let hs: Vec<u64> = ds.iter().map(|&(_, h)| h).collect();
                 let mut dup = vec![];
                 d.check(&batch.id.log.stream, &hs, dedup_now_s(), &mut dup);
-                claimed = dup.contains(&false);
+                claims = (hs.iter().zip(&dup).filter(|(_, d)| !**d))
+                    .map(|(&h, _)| h)
+                    .collect();
                 if dup.contains(&true) {
                     let n = dup.iter().filter(|&&x| x).count();
                     let mut drop = vec![false; batch.count as usize];
@@ -42,8 +44,16 @@ impl<A: Addon> LocalNode<A> {
                 }
             }
         }
+        let claimed = !claims.is_empty();
         match self.wal.submit(batch.clone()) {
-            Ok(rx) => Ok((batch, Some(Queued { rx, claimed }))),
+            Ok(rx) => Ok((
+                batch,
+                Some(Queued {
+                    rx,
+                    claimed,
+                    claims,
+                }),
+            )),
             Err(e) => {
                 self.store.mark_failed(&batch.id);
                 if claimed {
@@ -51,6 +61,17 @@ impl<A: Addon> LocalNode<A> {
                 }
                 Err(e)
             }
+        }
+    }
+
+    /// The batch that claimed `ids` of `stream` (`Queued::claims`) was acknowledged: a later copy
+    /// of one within the window is a duplicate from now on (rule `drop_acked_only`).
+    pub fn confirm(&self, stream: &str, ids: &[u64]) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Some(d) = self.dedup.lock().as_mut() {
+            d.confirm(stream, ids);
         }
     }
 
@@ -79,7 +100,7 @@ impl<A: Addon> LocalNode<A> {
     /// writer's batch: `store_local_gated` here takes no second gate, so a promise cannot commit
     /// between the two and a read guard is never taken twice under one task.
     pub async fn finish_local(&self, batch: &Batch, submitted: Option<Queued>) -> Result<Local> {
-        let Some(Queued { rx, claimed }) = submitted else {
+        let Some(Queued { rx, claimed, .. }) = submitted else {
             return self.store_local_gated(batch, true).await;
         };
         match Wal::durable(rx).await {
@@ -310,8 +331,11 @@ impl<A: Addon> LocalNode<A> {
                 return (unknown, false);
             }
         };
+        let claims = submitted.as_ref().map_or(vec![], |q| q.claims.clone());
         match self.finish_local(&batch, submitted).await {
             Ok(l @ (Local::Stored | Local::Duplicate)) => {
+                // (acknowledged at its one copy: its claims stand)
+                self.confirm(&batch.id.log.stream, &claims);
                 if let Local::Stored = l {
                     self.count(&batch.id.log.stream, |c| {
                         c.appended_events += batch.kept();

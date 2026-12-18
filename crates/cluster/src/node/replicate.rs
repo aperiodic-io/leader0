@@ -91,7 +91,11 @@ impl<T: Tenancy> NodeOf<T> {
             // as the origin released the ids its writer's older epochs left past their gaps
             self.local.release_stranded(d, &batch.id.log.stream, gaps);
             let ds: Vec<u64> = digests(&batch).into_iter().map(|(_, h)| h).collect();
-            d.record(&batch.id.log.stream, &ds, dedup_now_s());
+            d.record(
+                &batch.id.log.stream,
+                &ds,
+                accepted_s(batch.accept_ms.unwrap_or(0)),
+            );
         }
         match stored {
             Ok(Local::Stored) => {
@@ -268,6 +272,8 @@ impl<T: Tenancy> NodeOf<T> {
                 return (ack, false);
             }
         };
+        // (the dedup ids it claimed here: confirmed once it is acknowledged, `drop_acked_only`)
+        let claims = submitted.as_ref().map_or(vec![], |q| q.claims().to_vec());
         // counted below target from before it is sent, until each peer confirms it: a peer's
         // copy that repair sees first (a reply lost to a timeout) is never missed
         if submitted.is_some() {
@@ -358,6 +364,7 @@ impl<T: Tenancy> NodeOf<T> {
         let acked = out.0.is_success();
         if acked {
             self.acked_here(&batch.id);
+            self.local.confirm(&batch.id.log.stream, &claims);
         }
         // (acknowledged after a peer's Conflict hid it: served again on the spot, `ack_settles`)
         if fan.peer_conflict && acked {
