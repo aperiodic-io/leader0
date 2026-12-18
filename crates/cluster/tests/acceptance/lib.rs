@@ -246,6 +246,8 @@ pub struct Mesh {
     pub refused: Option<Result<String, String>>,
     /// A producer whose sync failed, to sync again (features/dedup.feature).
     pub retrying: Option<leader0_client::Producer>,
+    /// The epoch of a producer whose clock is ahead (features/writer-epochs.feature).
+    pub ahead: u64,
     /// The node a scenario killed that the cluster replaced (features/replace.feature).
     pub replaced: Option<usize>,
     /// The nodes the cluster began with: those past them were added.
@@ -5665,6 +5667,51 @@ pub async fn sdk_sends(w: &mut Mesh, sizes: String, stream: String, zstd: String
         );
     }
     p.sync().await.unwrap();
+}
+
+/// A producer of `writer` whose clock is `hours` ahead: its epoch, the clock in nanoseconds
+/// that far ahead. It sends one event, "ahead", and syncs it.
+#[when(
+    regex = r#"^a producer of writer "(\w+)" of stream "([\w/-]+)" whose clock is (\d+) hours? ahead syncs an event$"#
+)]
+pub async fn producer_ahead(w: &mut Mesh, writer: String, stream: String, hours: u64) {
+    w.ahead = leader0_client::epoch_nanos() + hours * 3_600_000_000_000;
+    let mut p = sdk(w).producer_at(&stream, &writer, w.ahead, 0);
+    p.send(0, b"", b"ahead");
+    p.sync().await.unwrap();
+}
+
+/// A producer of `writer` at its clock's epoch, below the one ahead: its first batch is
+/// refused; its next, past the epoch ahead, is acknowledged.
+#[then(
+    regex = r#"^a producer of writer "(\w+)" of stream "([\w/-]+)" on the clock is refused once, then acknowledged past the epoch ahead$"#
+)]
+pub async fn producer_behind(w: &mut Mesh, writer: String, stream: String) {
+    let mut p = sdk(w).producer(&stream, &writer);
+    assert!(p.position().0.epoch < w.ahead);
+    p.send(0, b"", b"refused");
+    let e = p.sync().await.unwrap_err();
+    assert!(e.append_refused(), "{e:#}");
+    assert!(p.position().0.epoch > w.ahead, "{:?}", p.position());
+    p.send(0, b"", b"after");
+    p.sync().await.unwrap();
+}
+
+/// A reader from the start: the event of the epoch ahead, then the one acknowledged after it.
+#[then(
+    regex = r#"^a reader of stream "([\w/-]+)" reads the event of the epoch ahead, then the next producer's$"#
+)]
+pub async fn read_ahead_then_next(w: &mut Mesh, stream: String) {
+    let mut c = sdk(w).consumer_at(&stream, Default::default());
+    let mut got = vec![];
+    for _ in 0..20 {
+        let evs = c.poll(1 << 20).await.unwrap();
+        if evs.is_empty() && got.len() >= 2 {
+            break;
+        }
+        got.extend(evs.into_iter().map(|e| e.payload.to_vec()));
+    }
+    assert_eq!(got, [b"ahead".to_vec(), b"after".to_vec()]);
 }
 
 /// The SDK, or with `tenant` the tenant's SDK through the gateway (its frames door).

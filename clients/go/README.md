@@ -74,7 +74,11 @@ three:
 - **Refused** (`ErrRefused`): nothing of it is stored, for example because its key was revoked, or
   because the node has promised the stream to an owner (including after a claim that later failed, until the
   stream is deleted; the ack is a bare `Rejected`). The
-  producer goes on in a new epoch of its writer. The batches you sent after it in the old epoch
+  producer goes on in a new epoch of its writer: its clock's, past its old epoch; and, refused
+  by a node's fence (`Rejected`: its epoch below the newest the node holds for its writer, as
+  another producer of the writer whose clock is ahead takes), past the newest epoch of its writer
+  that the stream's nodes that answer name, so its next batch is not refused again for as long
+  as that clock is ahead. The batches you sent after it in the old epoch
   are told refused too, even ones a node stored: they lie past its gap, and no reader reads them.
   Send their events again if you still may, under the same dedup ids or new ones: a copy stored
   past the gap is never read, and its ids leave the nodes' dedup windows once the writer's new

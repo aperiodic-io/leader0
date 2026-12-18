@@ -3,6 +3,11 @@ value a mutant changed without a test noticing. The PR names the survivor each k
 
 from __future__ import annotations
 
+import itertools
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 
 from leader0_client import codec, errors
@@ -119,6 +124,30 @@ def test_epochs_rise_with_a_clock_that_does_not(monkeypatch: pytest.MonkeyPatch)
     assert [codec.epoch_now() for _ in range(3)] == [1000, 1001, 1002]
     monkeypatch.setattr("leader0_client.codec.time.time_ns", lambda: 5000)
     assert codec.epoch_now() == 5000
+
+
+def test_every_epoch_a_process_takes_is_above_the_one_before() -> None:
+    """Why: two producers never share a writer and an epoch: a batch of one under the other's
+    identity is a Conflict. Producers opened at once on several threads took the same nanosecond
+    when the step past the last epoch was not one atomic step (the Rust SDK's clock.rs test of
+    the same name). Every epoch a process takes is above the one before, on every thread."""
+    before = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)  # (threads switched as often as the interpreter lets them)
+    try:
+        start = threading.Barrier(8)
+
+        def take() -> list[int]:
+            start.wait()
+            return [codec.epoch_now() for _ in range(20_000)]
+
+        with ThreadPoolExecutor(8) as ex:
+            taken = list(ex.map(lambda _: take(), range(8)))
+    finally:
+        sys.setswitchinterval(before)
+    for mine in taken:
+        assert all(b > a for a, b in itertools.pairwise(mine)), "a thread's own went back"
+    every = [e for mine in taken for e in mine]
+    assert len(set(every)) == len(every), f"{len(every) - len(set(every))} epochs taken twice"
 
 
 def test_latest_answers_bytes_and_ties() -> None:

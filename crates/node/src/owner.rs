@@ -12,6 +12,7 @@
 
 use crate::addon::{Addon, NoAddon};
 use crate::node::LocalNode;
+use crate::owned::decide;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use leader0_wire::client::NotSent;
@@ -148,55 +149,27 @@ pub const TOLD_WAIT: std::time::Duration = std::time::Duration::from_millis(500)
 /// a promise's runs cut there already; one before it, whole.)
 #[doc(hidden)] // (an addon's fork: `addon::Addon::fork`)
 pub fn best(copies: &[Copy]) -> Option<&Copy> {
-    let rank = |c: &Copy| (c.log.iter().rev().find(|r| r.1 <= c.held)).map_or(0, |r| r.0);
-    copies.iter().max_by_key(|c| (rank(c), c.held))
-}
-
-/// The copy whose checkpoint a takeover of `live` hands its owner, whose log is `log` to
-/// `len`: the latest below `len` whose copy's log agrees with `log` there, the run that holds
-/// it of the same owner (model rule `ckpt_on_log`). A node that missed a delete hands over the
-/// deleted log's checkpoint, at a number the stream created again gave another event.
-fn handed(live: &[Copy], log: &[(u64, u64)], len: u64) -> Option<Copy> {
-    let writer = |log: &[(u64, u64)], k| log.iter().rev().find(|r| r.1 <= k).map(|r| r.0);
-    (live.iter())
-        .filter(|c| {
-            c.ckpt
-                .is_some_and(|k| k < len && writer(&c.log, k) == writer(log, k))
-        })
-        .max_by_key(|c| c.ckpt)
-        .cloned()
+    decide::best(copies)
 }
 
 /// The node a tell's round `round` catches nodes up from (`Owner::tell`): the next, round by
 /// round, of those `held` says hold the log through `len` (one that held it may have gone);
 /// None if none does: a node never catches up from itself.
 fn source(held: &[(usize, u64)], len: u64, round: usize) -> Option<usize> {
-    let holders: Vec<usize> = (0..held.len()).filter(|&i| held[i].1 >= len).collect();
-    holders.get(round % holders.len().max(1)).copied()
+    decide::source(held, len, round)
 }
 
 /// Whether a copy's runs are a log of the owner's: none, or the first from 0 (else `run_of`
 /// finds no run below it). One that is not is passed over as malformed, never taken over.
 #[doc(hidden)] // (an addon's fork: `addon::Addon::fork`)
 pub fn from_zero(log: &[(u64, u64)]) -> bool {
-    log.first().is_none_or(|r| r.1 == 0)
-}
-
-/// The owner's log: the copy's runs cut where it holds them, then `epoch`'s.
-fn runs(c: &Copy, epoch: u64) -> Vec<(u64, u64)> {
-    let mut log: Vec<_> = c.log.iter().copied().filter(|r| r.1 < c.held).collect();
-    log.push((epoch, c.held));
-    log
+    decide::from_zero(log)
 }
 
 /// The epoch of the run that holds `seq`, and where that run ends.
 #[doc(hidden)] // (an addon's fork: `addon::Addon::fork`)
 pub fn run_of(log: &[(u64, u64)], seq: u64) -> (u64, u64) {
-    let i = log
-        .iter()
-        .rposition(|r| r.1 <= seq)
-        .expect("a log starts at 0");
-    (log[i].0, log.get(i + 1).map_or(u64::MAX, |r| r.1))
+    decide::run_of(log, seq)
 }
 
 /// The owner log that holds `seq`, and where a fetch of it from there ends: its run's end, and
@@ -204,26 +177,7 @@ pub fn run_of(log: &[(u64, u64)], seq: u64) -> (u64, u64) {
 /// A seq below the log (one taken over from a copy of no runs starts where it held) is an
 /// error: `run_of` has no run for it.
 fn fetch_bound(log: &[(u64, u64)], len: u64, seq: u64) -> Result<(u64, u64)> {
-    let start = log.first().map_or(0, |r| r.1);
-    anyhow::ensure!(
-        seq >= start,
-        "{seq} is below the log, which starts at {start}"
-    );
-    let (epoch, end) = run_of(log, seq);
-    Ok((epoch, end.min(len)))
-}
-
-/// An error that is a node's refusal at a majority, as `Refused` (`downcast_ref`).
-fn refused(why: Vec<Refused>, got: usize, need: usize) -> anyhow::Error {
-    let worst = why.iter().max_by_key(|r| match r {
-        Refused::Deleted(e) => (2, *e),
-        Refused::Fenced(e) => (1, *e),
-        Refused::Malformed => (0, 0),
-    });
-    match worst {
-        Some(r) => anyhow::Error::new(*r).context(format!("{got} of the {need} nodes needed")),
-        None => anyhow::anyhow!("{got} of the {need} nodes needed answered"),
-    }
+    decide::fetch_bound(log, len, seq)
 }
 
 /// An append fewer than `need` of the stream's `nodes` took: refused only when every node
@@ -239,13 +193,7 @@ fn not_taken(
     got: usize,
     need: usize,
 ) -> anyhow::Error {
-    match !why.is_empty() && why.len() + unsent == nodes {
-        true => refused(why, got, need),
-        false => anyhow::anyhow!(
-            "{got} of the {need} nodes needed took the log, {} of {nodes} refused it: outcome unknown",
-            why.len()
-        ),
-    }
+    decide::not_taken(why, unsent, nodes, got, need)
 }
 
 impl<A: Addon> Owner<A> {
@@ -268,16 +216,11 @@ impl<A: Addon> Owner<A> {
             if let Some(a) = &a {
                 heard.extend(&a.4);
             }
-            match a {
-                Some((log, _, None, _, _)) if !from_zero(&log) => why.push(Refused::Malformed),
-                Some((log, held, None, ckpt, _)) => copies.push(Copy {
-                    node,
-                    log,
-                    held,
-                    ckpt,
-                }),
-                Some((_, _, Some(r), _, _)) => why.push(r),
-                None => {}
+            let answer = a.map(|(log, held, refused, ckpt, _)| (log, held, refused, ckpt));
+            match decide::promise_answer(node, answer) {
+                decide::PromiseAnswer::Copy(copy) => copies.push(copy),
+                decide::PromiseAnswer::Refused(r) => why.push(r),
+                decide::PromiseAnswer::None => {}
             }
         }
         let promised: Vec<usize> = copies.iter().map(|c| c.node).collect();
@@ -309,22 +252,13 @@ impl<A: Addon> Owner<A> {
         // passed over, and the best of the others taken (model rule `delete_refuses`)
         let mut floor = 0;
         loop {
-            let live: Vec<Copy> = (copies.iter())
-                .filter(|c| c.log.iter().all(|r| r.0 >= floor))
-                .cloned()
-                .collect();
-            let empty = Copy {
-                node: 0,
-                log: vec![],
-                held: 0,
-                ckpt: None,
-            };
-            let b = best(&live).cloned().unwrap_or(empty);
-            (o.log, o.len) = (runs(&b, epoch), b.held);
-            // the latest checkpoint a copy handed over, and its node (the model's `Promise`:
-            // a node's is acknowledged, so the owner's log holds it)
-            let c = handed(&live, &o.log, o.len);
-            (o.ckpt, o.ckpt_node) = (c.as_ref().and_then(|c| c.ckpt), c.map(|c| c.node));
+            // the best copy past `floor`, its runs cut where it holds them, and the latest
+            // checkpoint a copy handed over with its node (the model's `Promise`: a node's is
+            // acknowledged, so the owner's log holds it)
+            let adopted = decide::adopt(&copies, floor, epoch);
+            let b = adopted.source;
+            (o.log, o.len) = (adopted.log, adopted.len);
+            (o.ckpt, o.ckpt_node) = (adopted.ckpt, adopted.ckpt_node);
             let (mut synced, mut deleted) = (vec![], floor);
             for i in 0..o.held.len() {
                 match o.sync(i, b.node).await {
@@ -390,9 +324,7 @@ impl<A: Addon> Owner<A> {
             self.need
         );
         // (deleted below `deleted`: an owner under it is deleted)
-        Ok(said
-            .iter()
-            .all(|&(_, f, d)| f <= self.epoch && d <= self.epoch))
+        Ok(decide::current(self.epoch, &said))
     }
 
     /// The sequence number the next event takes: every one below it is acknowledged.
@@ -478,7 +410,7 @@ impl<A: Addon> Owner<A> {
             match a {
                 Ok((_, held, None)) => {
                     self.held[i].1 = held;
-                    if held >= end {
+                    if decide::took(held, end) {
                         got.push(i);
                     }
                 }
@@ -487,8 +419,8 @@ impl<A: Addon> Owner<A> {
             }
         }
         // a node behind (down for a while) takes what it lacks from one that holds it
-        if !self.enough(&got) {
-            let from = self.held.iter().position(|h| h.1 >= end);
+        if decide::append_needs_catch_up(self.enough(&got)) {
+            let from = decide::source_index(&self.held, end);
             for i in 0..self.held.len() {
                 if let Some(f) = from.filter(|_| self.held[i].1 < end) {
                     let f = self.held[f].0;
@@ -500,7 +432,7 @@ impl<A: Addon> Owner<A> {
         }
         // a node that answered fenced promised a newer owner: this one steps down whatever
         // the others took (the outcome not known, as any refusal beside a node that took it)
-        let fenced = why.iter().any(|r| matches!(r, Refused::Fenced(_)));
+        let fenced = decide::fenced(&why);
         if fenced || !self.enough(&got) {
             let e = not_taken(why, unsent, self.held.len(), got.len(), self.need);
             let heard = self.heard.lock().expect("unpoisoned").clone();
@@ -708,12 +640,10 @@ impl<A: Addon> Owner<A> {
             // has) went with its retention, as it holds the log past it: gone at the node
             // too (model `skip_trimmed`; else a node down while the others' retention ran is
             // never brought up)
-            let first = got
-                .first()
-                .map_or(run_of(&self.log, held).1, |b| b.id.first_seq);
+            let first = decide::sync_first(&self.log, held, got.first().map(|b| b.id.first_seq));
             // (each request with the end the node then holds the log to)
-            let gone = first.min(self.len);
-            let sends: Vec<(Control, u64)> = match first > held {
+            let gone = decide::sync_gone(first, self.len);
+            let sends: Vec<(Control, u64)> = match decide::sync_takes_gone(first, held) {
                 true => vec![(self.own(None, gone), gone)],
                 false => (got.iter())
                     .map(|b| (self.own(Some(b.bytes.to_vec()), 0), b.end_seq()))
@@ -801,11 +731,7 @@ pub fn batches(f: &leader0_wire::proto::Frame) -> Result<Vec<Batch>> {
 /// (crates/models/src/owned.rs, OwnedCopies rule `joint`: as the copies change, a majority of
 /// the old number and one of the new may share no node, and two owners each acknowledge).
 fn enough(ids: &[u32], took: &[usize], need: usize, lists: &[u32]) -> bool {
-    let mask = (took.iter())
-        .filter_map(|&i| ids.get(i))
-        .fold(0u32, |m, &id| m | 1u32.checked_shl(id).unwrap_or(0));
-    took.len() >= need
-        && (lists.iter()).all(|&l| l == 0 || (mask & l).count_ones() * 2 > l.count_ones())
+    decide::enough(ids, took, need, lists)
 }
 
 /// A takeover `promised` nodes promised, not what it needs (`enough`): refused as `refused`
@@ -819,29 +745,14 @@ fn not_promised(
     promised: usize,
     need: usize,
 ) -> anyhow::Error {
-    if promised < need {
-        return refused(why, promised, need);
-    }
-    let e = anyhow::anyhow!(
-        "{promised} of the stream's nodes promised, not a majority of each list its nodes name: \
-         its nodes changed under the takeover"
-    );
-    with_unknown(e, ids, lists)
+    decide::not_promised(why, ids, lists, promised, need)
 }
 
 /// `e`, told to take over again if a list of `lists` names a node not among `ids` (the
 /// cluster's nodes as the owner's mesh knew them at its takeover, `Mesh::of`): a node added
 /// since, which this owner never asks, so no request of it is ever taken.
 fn with_unknown(e: anyhow::Error, ids: &[u32], lists: &[u32]) -> anyhow::Error {
-    let known = ids
-        .iter()
-        .fold(0u32, |m, &id| m | 1u32.checked_shl(id).unwrap_or(0));
-    match lists.iter().any(|&l| l & !known != 0) {
-        true => {
-            e.context("a list of the stream names a node added since the takeover: take over again")
-        }
-        false => e,
-    }
+    decide::with_unknown(e, ids, lists)
 }
 
 /// The stream's nodes the client reaches, each asked `c` at once: how many nodes the stream
@@ -1006,10 +917,7 @@ async fn newer_of<A: Addon>(mc: &Mesh<A>, stream: &str) -> Option<(u64, u64)> {
         }
     });
     let said: Vec<(u64, u64)> = futures_lite(asks).await.into_iter().flatten().collect();
-    (said.len() > mc.node_count() / 2).then(|| {
-        let newest = |f: fn(&(u64, u64)) -> u64| said.iter().map(f).max().unwrap_or(0);
-        (newest(|s| s.0), newest(|s| s.1))
-    })
+    decide::newer_of_answers(&said, mc.node_count())
 }
 
 fn refusal(code: OwnerCode, at: u64, why: impl Into<String>) -> OwnerResp {
@@ -1109,18 +1017,18 @@ async fn serve_<A: Addon>(
     // (held by none here: fenced if a node promised a newer owner, never served, rule
     // `no_resume`)
     let Some(pen) = owners.get(stream, epoch) else {
-        let a = match newer_of(&Mesh::of(node), stream).await {
-            Some((_, floor)) if floor > epoch => refusal(
+        let a = match decide::missing_owner(epoch, newer_of(&Mesh::of(node), stream).await) {
+            decide::MissingOwner::Deleted(floor) => refusal(
                 OwnerCode::Deleted,
                 floor,
                 "the stream is deleted above the claim",
             ),
-            Some((fence, _)) if fence > epoch => refusal(
+            decide::MissingOwner::Fenced(fence) => refusal(
                 OwnerCode::Fenced,
                 fence,
                 "a newer claim took the stream over",
             ),
-            _ => refusal(
+            decide::MissingOwner::Reclaim => refusal(
                 OwnerCode::Reclaim,
                 0,
                 "this node holds no owner of the claim's epoch: claim again",
@@ -1133,18 +1041,14 @@ async fn serve_<A: Addon>(
         OwnerReq::Append {
             expect, ckpt, told, ..
         } => {
-            if expect.is_some_and(|x| x != o.len) {
+            if !decide::expect_matches(expect, o.len) {
                 let why = format!("the owner's next sequence number is {}", o.len);
                 return Ok((refusal(OwnerCode::SeqMismatch, o.len, why), Bytes::new()));
             }
             // (the client's batch: of this owner's log at its next number, rule `expect_seq`)
             let b = Batch::parse(tail.clone())?;
             let log = &b.id.log;
-            if log.stream != *stream
-                || log.writer != OWNER
-                || log.epoch != epoch
-                || b.id.first_seq != o.len
-            {
+            if !decide::owner_batch_matches(stream, epoch, o.len, log, b.id.first_seq) {
                 let why = format!("not a batch of this owner's log at {}", o.len);
                 return Ok((refusal(OwnerCode::Malformed, 0, why), Bytes::new()));
             }
@@ -1258,6 +1162,15 @@ mod props {
         }
     }
 
+    /// Why: a promise's returned runs must start at zero to be a log an owner can rank
+    /// (`Owner::takeover`, model `Promise`): a malformed copy is passed over, never adopted.
+    #[test]
+    fn a_copy_s_runs_start_at_zero_or_are_malformed() {
+        assert!(from_zero(&[]));
+        assert!(from_zero(&[(1, 0), (2, 3)]));
+        assert!(!from_zero(&[(1, 2)]));
+    }
+
     fn copy(node: usize, log: &[(u64, u64)], held: u64) -> Copy {
         Copy {
             node,
@@ -1305,16 +1218,16 @@ mod props {
         };
         let missed = ck(copy(2, &[(1, 0), (4, 1)], 1), 0);
         let new = copy(1, &[(5, 0)], 1);
-        let log = runs(&new, 7);
-        assert!(handed(&[new.clone(), missed.clone()], &log, 1).is_none());
+        let log = decide::runs(&new, 7);
+        assert!(decide::handed(&[new.clone(), missed.clone()], &log, 1).is_none());
         // (one on the log, the latest of those below its length)
         let on = ck(copy(0, &[(5, 0)], 2), 1);
-        let log = runs(&on, 7);
-        let got = handed(&[missed, ck(new, 0), on.clone()], &log, 2).unwrap();
+        let log = decide::runs(&on, 7);
+        let got = decide::handed(&[missed, ck(new, 0), on.clone()], &log, 2).unwrap();
         assert_eq!((got.node, got.ckpt), (0, Some(1)));
         // (none at the log's length: past what the owner knows acknowledged)
         let past = ck(copy(1, &[(5, 0), (7, 2)], 3), 2);
-        assert_eq!(handed(&[on, past], &log, 2).unwrap().node, 0);
+        assert_eq!(decide::handed(&[on, past], &log, 2).unwrap().node, 0);
     }
 
     /// Why: what the owner fetches of its log, to read it or to catch a node up, ends where
@@ -1334,14 +1247,14 @@ mod props {
     #[test]
     fn the_log_taken_is_cut_where_the_copy_holds_it() {
         assert_eq!(
-            runs(&copy(0, &[(1, 0), (2, 4)], 3), 5),
+            decide::runs(&copy(0, &[(1, 0), (2, 4)], 3), 5),
             vec![(1, 0), (5, 3)]
         );
         assert_eq!(
-            runs(&copy(0, &[(1, 0), (2, 4)], 6), 5),
+            decide::runs(&copy(0, &[(1, 0), (2, 4)], 6), 5),
             vec![(1, 0), (2, 4), (5, 6)]
         );
-        assert_eq!(runs(&copy(0, &[], 0), 5), vec![(5, 0)]);
+        assert_eq!(decide::runs(&copy(0, &[], 0), 5), vec![(5, 0)]);
         assert_eq!(run_of(&[(1, 0), (2, 4), (5, 6)], 4), (2, 6));
         assert_eq!(run_of(&[(1, 0), (2, 4), (5, 6)], 9), (5, u64::MAX));
     }
@@ -1642,6 +1555,39 @@ mod props_serve {
         assert!(o.sync(0, 0).await.is_err());
         let (_, held, _) = o.ask(0, &o.own(None, 0)).await.unwrap();
         assert_eq!(held, 0, "nothing marked gone");
+    }
+
+    /// Why: an owner catching up a behind node decides the first missing batch, its gone
+    /// point and whether to send gone or batches (`decide::sync_*`; model `CatchUp`,
+    /// `skip_trimmed`). A node with a gap below batches the source still holds is brought up
+    /// through both steps.
+    #[tokio::test]
+    async fn a_behind_node_is_caught_up_with_gone_and_batches() {
+        let d = tempfile::tempdir().unwrap();
+        let n = node(d.path()).await;
+        let mut o = Owner::takeover(Mesh::of(&n), "s", 1).await.unwrap();
+        // (the store holds only seq 1: seq 0 was never written on this node)
+        let b = Batch::parse(batch("s", 1, 1, b"y")).unwrap();
+        n.store_local(&b, false).await.unwrap();
+        // (the owner's log is two entries long, with the node still believing it holds none)
+        o.log = vec![(1, 0)];
+        o.len = 2;
+        o.acked = 2;
+        o.held = vec![(0, 0)];
+        assert_eq!(o.sync(0, 0).await.unwrap(), 2);
+    }
+
+    /// Why: `Owner::current` asks the nodes whether any promised a newer owner or deleted the
+    /// stream above it (model `Read`; rules `fence`, `delete_refuses`): a superseded owner is
+    /// not current, the newest one is.
+    #[tokio::test]
+    async fn a_superseded_owner_is_not_current() {
+        let d = tempfile::tempdir().unwrap();
+        let n = node(d.path()).await;
+        let old = Owner::takeover(Mesh::of(&n), "s", 1).await.unwrap();
+        let new = Owner::takeover(Mesh::of(&n), "s", 2).await.unwrap();
+        assert!(!old.current().await.unwrap());
+        assert!(new.current().await.unwrap());
     }
 
     /// Why: a checkpoint appended is the stream's latest, read back with its state.

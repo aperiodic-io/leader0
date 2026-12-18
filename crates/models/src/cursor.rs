@@ -1,10 +1,26 @@
 //! `CursorBound`: bounded reader cursor across writer starts.
+//!
+//! With `clock_ahead`, also the writer's epochs across producers whose clocks disagree
+//! (`ClockAhead`, `WriterResumes`): epoch 2 is a producer's whose clock ran ahead by more than
+//! the bound (no clock reading of the others reaches it), epoch 1 the class of every epoch a
+//! restarted producer reads off its own clock (`max(now, old + 1)`: clients/rust/src/clock.rs
+//! `epoch_nanos`, all below the one ahead), and epoch 3 what it takes with `newest_plus_one`.
 
-use crate::checker::{Case, CheckResult, Model, check_safety};
+use crate::checker::{Case, CheckResult, FairModel, Model, check_liveness, check_safety};
 
 const MAX_N: usize = 3;
-const E: usize = 2;
-const MAX_BATCHES: usize = 4; // E * max(MaxSeq) = 2 * 2
+const E: usize = 3;
+const MAX_BATCHES: usize = 6; // E * max(MaxSeq) = 3 * 2
+
+// The fair actions of `WriterResumes` (bits of `FairModel::next_fair`'s masks): the restarted
+// producer's and the replication that acknowledges its batch.
+const F_SEND: u64 = 1 << 0;
+const F_REEPOCH: u64 = 1 << 1;
+const F_REPLICATE: u64 = 1 << 2;
+const F_SYNC: u64 = 1 << 3;
+const F_COUNT: u64 = 1 << 4;
+const F_ACK: u64 = 1 << 5;
+const N_FAIR: usize = 6;
 const NONE: i8 = -1;
 
 const PERMS_2: [[usize; MAX_N]; 2] = [[0, 1, 2], [1, 0, 2]];
@@ -54,6 +70,11 @@ struct State {
     gone: [u8; E],
     /// A read was sent with a cursor longer than a node takes, and refused.
     refused: bool,
+    /// `clock_ahead`: the restarted producer's epoch (index: 0, its own clock's, or 2, past
+    /// the newest a node named), and whether a node refused it (`Reserve::Closed`,
+    /// `AckStatus::Rejected`).
+    r_ei: u8,
+    shut: bool,
 }
 
 struct CursorBound {
@@ -92,6 +113,19 @@ struct CursorBound {
     /// till it fits (the client's `poll_batches`: a cursor over the cap is not read from).
     /// Off: it reads with what it has, and a node refuses it.
     hold: bool,
+    /// Epochs the writer sends (`Send`): 2, or 3 with `clock_ahead` (whose sends are its own).
+    epochs: usize,
+    /// ClockAhead: epoch 2's producer's clock is ahead of the restarted producer's (epoch 1)
+    /// by more than the bound; the restarted one sends one batch, retried until acknowledged,
+    /// and must have it acknowledged (`WriterResumes`, a liveness property).
+    clock_ahead: bool,
+    /// NewestPlusOne: a producer refused re-epochs to `max(clock, newest + 1)`, newest the
+    /// largest epoch the nodes that answer its `Control::Ends` name (`Client::ends`). Off: to
+    /// `max(clock, old + 1)` alone, which stays below the epoch ahead (no move in the model).
+    newest_plus_one: bool,
+    /// The reader's actions (Read, Ask and what follows asks). Off: the writer's side alone,
+    /// for `WriterResumes`, whose graph the checker keeps whole.
+    reader: bool,
 }
 
 impl CursorBound {
@@ -218,6 +252,8 @@ impl Model for CursorBound {
             wipes: 0,
             gone: [0; E],
             refused: false,
+            r_ei: 0,
+            shut: false,
         }]
     }
 
@@ -238,17 +274,85 @@ impl Model for CursorBound {
     }
 
     fn next(&self, s: &State, out: &mut Vec<State>) {
+        let mut fair = Vec::new();
+        self.steps(s, &mut fair);
+        out.extend(fair.into_iter().map(|(ns, _)| ns));
+    }
+
+    fn check_inv(&self, s: &State, _has_next: bool) -> Result<(), &'static str> {
+        self.invariants(s)
+    }
+}
+
+impl FairModel for CursorBound {
+    fn property_name(&self) -> &'static str {
+        "WriterResumes"
+    }
+
+    fn num_fair_actions(&self) -> usize {
+        N_FAIR
+    }
+
+    fn next_fair(&self, s: &State, out: &mut Vec<(State, u64)>) {
+        self.steps(s, out)
+    }
+
+    /// WriterResumes: the restarted producer's batch is acknowledged, at the epoch it began
+    /// with or the one it took after a refusal.
+    fn goal(&self, s: &State) -> bool {
+        s.acked & (batch_bit(0, 0) | batch_bit(2, 0)) != 0
+    }
+}
+
+impl CursorBound {
+    /// `Model::next`, each step with the fair actions it takes (`FairModel::next_fair`).
+    fn steps(&self, s: &State, out: &mut Vec<(State, u64)>) {
+        if self.clock_ahead {
+            let bm = batch_bit(s.r_ei as usize, 0);
+            for n in 0..self.nodes {
+                // RSend(n): the restarted producer sends its batch to n, or again (a
+                // byte-identical retry) while it is not acknowledged; a node whose newest
+                // epoch is above it refuses it, held there or not (store/write.rs
+                // `reserve_as`, `Reserve::Closed`: a retry of one held is no copy either).
+                if s.acked & bm == 0 {
+                    let mut ns = *s;
+                    if self.closed(s, n, s.r_ei as usize) {
+                        ns.shut = true;
+                    } else {
+                        ns.pend[n] |= bm & !s.dur[n];
+                    }
+                    out.push((ns, F_SEND));
+                }
+                // Reepoch(n): refused, it asks the nodes' ends (`Client::ends`) and n answers:
+                // it re-epochs past n's newest. The rule is what lets it past an epoch
+                // ahead of its clock; a node that answers with less moves it nowhere.
+                if self.newest_plus_one && s.shut && s.r_ei == 0 && self.newest(s, n) >= 2 {
+                    let mut ns = *s;
+                    (ns.r_ei, ns.shut) = (2, false);
+                    out.push((ns, F_REEPOCH));
+                }
+                // ClockAhead(n): the producer whose clock is ahead sends at its epoch.
+                if s.next[1] < self.max_seq {
+                    let mut ns = *s;
+                    ns.next[1] = s.next[1] + 1;
+                    if !self.closed(s, n, 1) {
+                        ns.pend[n] |= batch_bit(1, s.next[1]);
+                    }
+                    out.push((ns, 0));
+                }
+            }
+        }
         // Send(e, n), Read(n, e), Trim(n, e)
         for ei in 0..E {
             for n in 0..self.nodes {
                 // Send(e, n)
-                if s.next[ei] < self.max_seq {
+                if !self.clock_ahead && ei < self.epochs && s.next[ei] < self.max_seq {
                     let mut ns = *s;
                     ns.next[ei] = s.next[ei] + 1;
                     if !self.closed(s, n, ei) {
                         ns.pend[n] |= batch_bit(ei, s.next[ei]);
                     }
-                    out.push(ns);
+                    out.push((ns, 0));
                 }
 
                 // Read(n, e)
@@ -256,7 +360,7 @@ impl Model for CursorBound {
                 let asking =
                     self.forget && self.ask_then_read && s.asked.iter().any(|a| a.is_some());
                 let over = self.cap.is_some_and(|c| Self::cursor_len(s) > c);
-                if fr != NONE && !asking && !(over && self.hold) {
+                if self.reader && fr != NONE && !asking && !(over && self.hold) {
                     let at = (fr as u8).max(s.trim[n][ei]);
                     if at < self.max_seq {
                         let bm = batch_bit(ei, at);
@@ -265,13 +369,13 @@ impl Model for CursorBound {
                         if (s.dur[n] & bm) != 0 && over {
                             let mut ns = *s;
                             ns.refused = true;
-                            out.push(ns);
+                            out.push((ns, 0));
                         } else if (s.dur[n] & bm) != 0 {
                             let mut ns = *s;
                             ns.twice = s.twice || (s.delivered & bm) != 0;
                             ns.delivered |= bm;
                             ns.pos[ei] = (at + 1) as i8;
-                            out.push(ns);
+                            out.push((ns, 0));
                         }
                     }
                 }
@@ -285,7 +389,7 @@ impl Model for CursorBound {
                         for seq in 0..self.max_seq {
                             ns.dur[n] &= !batch_bit(ei, seq);
                         }
-                        out.push(ns);
+                        out.push((ns, 0));
                     }
                 }
             }
@@ -308,14 +412,14 @@ impl Model for CursorBound {
                     if any_held && !held_n && !self.closed(s, n, ei) && seq >= s.trim[n][ei] {
                         let mut ns = *s;
                         ns.pend[n] |= bm;
-                        out.push(ns);
+                        out.push((ns, F_REPLICATE));
                     }
 
                     // Repair(b, n)
                     if any_dur && !held_n && ep >= s.floor[n] && seq >= s.trim[n][ei] {
                         let mut ns = *s;
                         ns.dur[n] |= bm;
-                        out.push(ns);
+                        out.push((ns, 0));
                     }
 
                     // Sync(n, b)
@@ -324,7 +428,7 @@ impl Model for CursorBound {
                         ns.pend[n] &= !bm;
                         ns.dur[n] |= bm;
                         ns.counted[bi] |= nbit;
-                        out.push(ns);
+                        out.push((ns, F_SYNC));
                     }
 
                     // Count(n, b)
@@ -334,7 +438,7 @@ impl Model for CursorBound {
                     {
                         let mut ns = *s;
                         ns.counted[bi] |= nbit;
-                        out.push(ns);
+                        out.push((ns, F_COUNT));
                     }
                 }
 
@@ -342,15 +446,15 @@ impl Model for CursorBound {
                 if (s.acked & bm) == 0 && s.counted[bi].count_ones() as u8 >= self.copies {
                     let mut ns = *s;
                     ns.acked |= bm;
-                    out.push(ns);
+                    out.push((ns, F_ACK));
                 }
             }
         }
 
         // Ask(n), Delete(n), Wipe(n)
         for n in 0..self.nodes {
-            // Ask(n)
-            if s.asked[n].is_none() {
+            // Ask(n) (and so Fold, Forget and GiveUp, which follow asks)
+            if self.reader && s.asked[n].is_none() {
                 let mask = if self.pending {
                     Self::held(s, n)
                 } else {
@@ -366,7 +470,7 @@ impl Model for CursorBound {
                     ends,
                     trim: s.trim[n],
                 });
-                out.push(ns);
+                out.push((ns, 0));
             }
 
             // Delete(n)
@@ -382,7 +486,7 @@ impl Model for CursorBound {
                         }
                     }
                 }
-                out.push(ns);
+                out.push((ns, 0));
             }
 
             // Wipe(n)
@@ -392,7 +496,7 @@ impl Model for CursorBound {
                 ns.pend[n] = 0;
                 ns.dur[n] = 0;
                 ns.trim[n] = [0; E];
-                out.push(ns);
+                out.push((ns, 0));
             }
         }
 
@@ -460,7 +564,7 @@ impl Model for CursorBound {
                         ns.gone = std::array::from_fn(|ei| (now >> ei) & 1);
                     }
                     ns.asked = [None; MAX_N];
-                    out.push(ns);
+                    out.push((ns, 0));
                 }
             }
         }
@@ -485,7 +589,7 @@ impl Model for CursorBound {
                     }
                 }
                 ns.asked = [None; MAX_N];
-                out.push(ns);
+                out.push((ns, 0));
             }
         }
 
@@ -493,11 +597,11 @@ impl Model for CursorBound {
         if (0..self.nodes).any(|n| s.asked[n].is_some()) {
             let mut ns = *s;
             ns.asked = [None; MAX_N];
-            out.push(ns);
+            out.push((ns, 0));
         }
     }
 
-    fn check_inv(&self, s: &State, _has_next: bool) -> Result<(), &'static str> {
+    fn invariants(&self, s: &State) -> Result<(), &'static str> {
         // TypeOK
         if s.mark > E as u8
             || s.pos
@@ -566,11 +670,34 @@ fn default_model() -> CursorBound {
         ask_then_read: true,
         cap: None,
         hold: true,
+        epochs: 2,
+        clock_ahead: false,
+        newest_plus_one: true,
+        reader: true,
     }
 }
 
 fn run_with(f: fn(&mut CursorBound)) -> CheckResult {
     let mut m = default_model();
+    f(&mut m);
+    check_safety(&m)
+}
+
+/// `WriterResumes` with a producer whose clock is ahead: the writer's side alone (the checker
+/// keeps the graph whole for a liveness property; the reader's invariants are
+/// `run_clock_ahead_read`'s).
+fn run_clock_ahead(f: fn(&mut CursorBound)) -> CheckResult {
+    let mut m = default_model();
+    (m.clock_ahead, m.epochs, m.max_wipes, m.reader) = (true, 3, 1, false);
+    f(&mut m);
+    check_liveness(&m)
+}
+
+/// The reader's invariants (`NoAckedSkipped`, `Once`, ...) with a producer whose clock is ahead
+/// and the restarted one past it.
+fn run_clock_ahead_read(f: fn(&mut CursorBound)) -> CheckResult {
+    let mut m = default_model();
+    (m.clock_ahead, m.epochs) = (true, 3);
     f(&mut m);
     check_safety(&m)
 }
@@ -584,6 +711,38 @@ pub fn cases() -> Vec<Case> {
             expect: None,
             nightly: false,
             run: || run_with(|m| m.max_wipes = 1),
+        },
+        // one producer's clock ahead of the others' by more than the bound; one of the others
+        // restarts and must have a batch acknowledged (re-epoching past the newest epoch a node
+        // names), and every invariant still holds
+        Case {
+            name: "cursor/MC_cursorbound_clock_ahead",
+            spec: "CursorBound",
+            source_file: file!(),
+            expect: None,
+            nightly: false,
+            run: || run_clock_ahead(|_| {}),
+        },
+        // re-epoching to max(clock, old + 1) alone: shut out while the clock is behind
+        Case {
+            name: "cursor/MC_cursorbound_clock_ahead_own_clock",
+            spec: "CursorBound",
+            source_file: file!(),
+            expect: Some("WriterResumes"),
+            nightly: false,
+            run: || run_clock_ahead(|m| m.newest_plus_one = false),
+        },
+        Case {
+            name: "cursor/MC_cursorbound_clock_ahead_read",
+            spec: "CursorBound",
+            source_file: file!(),
+            expect: None,
+            nightly: false,
+            run: || {
+                run_clock_ahead_read(|m| {
+                    (m.nodes, m.max_wipes) = (2, 1);
+                })
+            },
         },
         Case {
             name: "cursor/MC_cursorbound_counts_fenced",
@@ -810,6 +969,14 @@ pub fn cases() -> Vec<Case> {
             expect: Some("NoAckedSkipped"),
             nightly: false,
             run: || run_with(|m| m.name_unread = false),
+        },
+        Case {
+            name: "cursor/Nightly_cursorbound_clock_ahead_read",
+            spec: "CursorBound",
+            source_file: file!(),
+            expect: None,
+            nightly: true,
+            run: || run_clock_ahead_read(|_| {}),
         },
         Case {
             name: "cursor/Nightly_cursorbound",

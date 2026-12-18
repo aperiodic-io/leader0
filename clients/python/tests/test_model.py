@@ -10,7 +10,9 @@ checked against a reference model after every step.
 - ModelProducer: flushes, syncs and faults on the producer's nodes. The window holds at most 128
   batches, numbers its log densely, never stores two byte strings under one batch identity, and
   with every node well a sync settles (at most one StillInFlight first, for a batch whose
-  deadline passed); a refusal is sticky; once synced, every batch flushed is stored.
+  deadline passed); a refusal refuses every batch of its epoch out with it, and the producer
+  goes on in a later epoch from 0, the events it held kept; once synced, every batch flushed in
+  its epoch is stored.
 - ModelReader: a log of two writers on three replicas, appended to while a node is down, lagging
   or answering damaged bytes; polls, and resumes from the cursor in a new consumer. No event is
   given twice, each log's in order; an empty poll means every event on two nodes was given; a
@@ -202,9 +204,10 @@ class ModelProducer(RuleBasedStateMachine):
         self.nodes = [self.lp.run(FakeNode(self._handler(i)).start()) for i in range(N)]
         self.client = Client([n.addr for n in self.nodes], "t", rpc_timeout=0.05, append_deadline=0.4)
         self.p = self.client.producer("s", "w")
-        self.flushed: list[tuple[int, int]] = []  # (first_seq, events) of each batch flushed
-        self.events = 0
-        self.refused = False
+        self.flushed: list[tuple[int, int]] = []  # (first_seq, events) of each batch flushed in its epoch
+        self.events = 0  # (the next sequence number of its epoch)
+        self.pending = 0  # (the events sent and not flushed yet)
+        self.epoch = self.p.epoch
         self.conflicted = False  # (a node refused appends at some point)
         self.faulted = False  # (a node was not well since the last clean sync)
 
@@ -248,8 +251,10 @@ class ModelProducer(RuleBasedStateMachine):
     def _settled(self, e: errors.Leader0Error | None) -> None:
         if isinstance(e, (errors.Refused, errors.OutcomeUnknown)):
             assert self.conflicted, f"settled {type(e).__name__} with no node refusing"
-            self.refused = True
+            # (every batch of the epoch out told so with it; on in a later epoch, from 0)
             assert self.p.in_flight == 0
+            assert self.p.epoch > self.epoch and self.p.next_seq == 0
+            self.epoch, self.flushed, self.events = self.p.epoch, [], 0
         elif isinstance(e, errors.StillInFlight):
             assert self.faulted or self.p.in_flight > 0
             assert self.p.in_flight >= 1
@@ -259,37 +264,28 @@ class ModelProducer(RuleBasedStateMachine):
     @rule(n=st.integers(1, 3))
     def flush(self, n: int) -> None:
         for i in range(n):
-            self.p.send(self.events + i, f"id-{self.events + i}".encode(), b"x")
+            self.p.send(i, f"id-{self.events}-{i}".encode(), b"x")
+        self.pending += n
         try:
             self.lp.run(self.p.flush())
         except errors.Leader0Error as e:
-            if self.refused:
-                assert isinstance(e, errors.Refused)
-                self.p._pending.clear()  # (the events the refused producer kept: dropped here)
-                return
-            # (it waited for the oldest, the window full: as a sync's)
+            # (it waited for the oldest, the window full: as a sync's; the events it holds kept)
             self._settled(e)
-            if self.refused:
-                self.p._pending.clear()
-                return
-        if not self.refused:
-            self.flushed.append((self.events, n))
-            self.events += n
+            return
+        self.flushed.append((self.events, self.pending))
+        self.events += self.pending
+        self.pending = 0
 
     @rule()
     def sync(self) -> None:
         try:
             self.lp.run(self.p.sync())
         except errors.Leader0Error as e:
-            if self.refused:
-                assert isinstance(e, errors.Refused)
-                return
             self._settled(e)
             return
-        assert self.p.in_flight == 0 and not self.refused
+        assert self.p.in_flight == 0
         self._all_stored()
 
-    @precondition(lambda self: not self.refused)
     @rule()
     def heal_and_sync(self) -> None:
         """Every node well: the window settles (one StillInFlight at most, a batch whose
@@ -313,26 +309,24 @@ class ModelProducer(RuleBasedStateMachine):
     def _all_stored(self) -> None:
         stored = {ident for s in self.real for ident in s}
         for first, _ in self.flushed:
-            assert ("s", "w", self.p.epoch, first) in stored, f"batch at {first} acknowledged and not stored"
+            assert ("s", "w", self.epoch, first) in stored, f"batch at {first} acknowledged and not stored"
 
     @invariant()
     def window_shape(self) -> None:
         assert 0 <= self.p.in_flight <= 128
-        if not self.refused:
-            assert self.p.next_seq == self.events
-            assert [f for f, _ in self.flushed] == sorted(f for f, _ in self.flushed)
-            assert all(a + n == b for (a, n), (b, _) in zip(self.flushed, self.flushed[1:], strict=False))
+        assert self.p.epoch == self.epoch and self.p.next_seq == self.events
+        assert len(self.p._pending) == self.pending
+        assert [f for f, _ in self.flushed] == sorted(f for f, _ in self.flushed)
+        assert all(a + n == b for (a, n), (b, _) in zip(self.flushed, self.flushed[1:], strict=False))
 
     @invariant()
     def settled_means_stored(self) -> None:
         """Ack means durable: every batch the window let go of (all but the last in_flight
-        flushed) is stored on a node, unless the producer was refused."""
-        if self.refused:
-            return
+        flushed in its epoch) is stored on a node."""
         stored = {ident for s in self.real for ident in s}
         settled = self.flushed[: len(self.flushed) - self.p.in_flight]
         for first, _ in settled:
-            assert ("s", "w", self.p.epoch, first) in stored, f"batch at {first} settled and stored nowhere"
+            assert ("s", "w", self.epoch, first) in stored, f"batch at {first} settled and stored nowhere"
 
     @invariant()
     def one_byte_string_per_identity(self) -> None:

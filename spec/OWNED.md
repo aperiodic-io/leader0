@@ -463,3 +463,94 @@ Preserved configs and existing tests:
   fix, not only an exclusion invariant; the failed-first node and cluster tests cover it.
 - Liveness, availability through permanent partitions/retained old nodes and performance
   are not established by these safety models.
+
+## 8. Stage 1 decision boundary
+
+Stage 1 extracts the ballot, prefix and quorum decisions behind the existing callers of
+`crates/node/src/owned.rs` (`Copy`), `crates/node/src/owner.rs` (`Owner`) and
+`crates/node/src/node/ownership.rs` (the adapter that feeds them) into
+`crates/node/src/owned/decide.rs`. The functions there take values and slices only: no I/O,
+no async, no locks, no clocks and no tasks. Callers keep the durability, network, scheduling
+and retention operations in the same order and still release answers only after persistence.
+Cluster-level list mask construction (`Node::owner_lists` / `own` masks) and hand-off
+settlement remain host state for stage 3; `owner::enough` consumes those masks unchanged.
+
+Model action and rule names in the right-hand column refer to `crates/models/src/owned.rs`
+(`OwnedStreams`, `OwnedCopies`, `OwnedLists`), `owned_skew.rs` (`OwnedSkew`, `OwnedChain`),
+`owned_writer.rs` (`OwnedWriter`, `WriterCopies`) and `owner_rpc.rs` (`OwnerRpc`).
+
+### 8.1 Replica (`owned.rs`)
+
+| Decision point | Pure function in `owned::decide` | Model action / rule |
+|---|---|---|
+| Whether a previous mark, checkpoint and gone point carry onto a new log | `carry` | `Adopt`, `Trim`, `HandOff`; `reads_committed`, `ckpt_held`, `gone_durable` |
+| Epoch a copy ranks by (its last run's owner) | `rank` | `Promise`, `Read`; `stamp_epoch` |
+| Runs a look or promise hands over (only runs starting at or below held) | `runs_held` | `Promise`, `Read`; `rank_held` |
+| Owner epoch holding a sequence number | `epoch_at` | `Adopt`, `Fetch`, `Read` |
+| Contiguous held prefix from observed batches | `held` | `Promise`, `Read`, `Trim`; `rank_held` and retention's held frontier |
+| Contiguous held or trimmed prefix | `trimmed_to` | `Trim`, `CatchUp`; retention |
+| Last sequence number a reader may see for an owner log | `visible_end` | `Read`, `Append`; `reads_committed` |
+| Whether runs are a well-formed log | `is_log` | `Adopt`; malformed log refusal |
+| Whether a log names a deleted owner | `names_deleted` | `Promise`, `Adopt`; `delete_refuses` |
+| Copy handed over by a promise (blank if it names a deleted log) | `live` | `Promise`; `delete_refuses` |
+| Fence and delete comparisons, fence raise and handed copy of a promise | `promise` | `Promise`, `Record`, `Look`; `fence`, `delete_refuses` |
+| Log adoption: malformed, delete and fence checks, no-op on the same log, carried marks, fence raise | `accept`, `Accepted` | `Adopt`; `fence`, `delete_refuses`, `truncate_losers`, `reads_committed`, `ckpt_held`, `gone_durable` |
+| Gone-point bound validation and growth | `go` | `CatchUp` (`skip_trimmed`), `gone_durable` |
+| Whether a checkpoint is still held past the gone point | `checkpoint_still` | `Adopt`, `Append`; `ckpt_held` |
+| Whether a told checkpoint needs the node's retention look | `keep_candidate` | `Append`, `Adopt`; `ckpt_acked`, `ckpt_held` |
+| Mark and checkpoint merge (carry only below the mark and while held) | `mark` | `Append`, `Adopt`, `Promise`; `ckpt_acked`, `ckpt_held`, `reads_committed` |
+| Copy kept on release (fence alone) | `forgotten` | `Release`; `release_forgets` |
+| Whether an accept/mark/go request must be stored | `accept_writes`, `checkpoint_kept` | `Adopt`, `Append`, `CatchUp`; `ckpt_held`, `gone_durable` |
+
+### 8.2 Coordinator (`owner.rs`)
+
+| Decision point | Pure function in `owned::decide` | Model action / rule |
+|---|---|---|
+| Winning copy from promised copies: newest run held, then furthest held | `best` | `Promise`, `Own`; `stamp_epoch`, `rank_held` (`MC_owned_last_entry_rank`, `MC_owned_split_unheld_rank`) |
+| Checkpoint a takeover takes from a copy (below length, same owner run) | `handed` | `Promise`; `ckpt_on_log` (`MC_owned_checkpoint_deleted_handed`) |
+| Catch-up source in round `r` among nodes holding the log | `source` | `tell` catch-up; `catch_up_idle` |
+| Whether returned runs start at zero | `from_zero` | `Promise`; malformed copy refusal |
+| Owner log cut at the adopted prefix plus the new epoch | `runs` | `Own`, `Adopt`; `truncate_losers` |
+| Run containing a sequence number and its end | `run_of` | `Append`, `Adopt`, `Read`, `Fill` |
+| Fetch bound bounded by the owner's acknowledged length | `fetch_bound` | `Read`, `Fill`, `CatchUp`; `skip_trimmed` |
+| Worst node refusal (deleted over fenced over malformed) | `refused` | `Refuse`, `Serve`; `delete_refuses`, `fence` |
+| Append refusal versus unknown outcome (all refused/unsent means refused) | `not_taken` | `Append`, `Refuse`; `refuse_unheld`, `unknown_not_refused` |
+| Quorum count: `need` nodes and a majority of every list named in replies | `enough` | `Own`, `Append`, `Read`, `OldAck`; `majority_tail`, `joint`, `OwnedSkew`/`OwnedChain` list majorities |
+| Takeover failure: too few promises is refusal, short of a list majority is changed-list unknown | `not_promised` | `Promise`, `Own`; `majority_tail`, `joint` |
+| Whether a named list includes a node the owner cannot ask | `with_unknown` | `Promise`, `Own`, `Append`; `joint`, reply list obligations |
+| Classification of a promise reply (malformed runs, copy, refusal, silence) | `promise_answer` | `Promise`; malformed refusal, `delete_refuses`, `fence` |
+| Copies eligible to adopt after a delete floor | `adoptable` | `Own` floor loop; `delete_refuses` |
+| Copy, log, length and handed checkpoint a takeover adopts | `adopt` | `Own`; `delete_refuses`, `rank_held`, `stamp_epoch`, `ckpt_on_log`, `majority_tail` |
+| Current-owner check: no fence or delete above the epoch | `current` | `Read`, `Own`; `fence`, `delete_refuses` |
+| Majority's newest fence and delete floor | `newer_of_answers` | `Read`; `fence`, `delete_refuses`, `no_resume` |
+| Answer to a request for an owner this node does not hold | `missing_owner`, `MissingOwner` | `Serve`; `no_resume`, `epoch_key`, `fence`, `delete_refuses` |
+| Whether an append answer reaches the batch's end | `took` | `Append`, `Adopt`; acknowledgement at a majority |
+| Whether an append answer fences the owner (step down) | `fenced` | `Append`, `Refuse`; `fence` |
+| Whether an append must try to catch lagging nodes up first | `append_needs_catch_up` | `Append`; `catch_up_idle` |
+| Behind-node catch-up source for an append | `source_index` | `Append` catch-up; `catch_up_idle` |
+| First batch a catch-up source holds, or its run end | `sync_first` | `CatchUp`; `skip_trimmed` |
+| Gone point a catch-up tells a node | `sync_gone` | `CatchUp`, `Adopt`; `skip_trimmed`, `gone_durable` |
+| Whether a catch-up tells gone instead of batches | `sync_takes_gone` | `CatchUp`; `skip_trimmed` |
+| Whether a request's expected sequence matches the owner's length | `expect_matches` | `Serve`, `Append`; `expect_seq` |
+| Whether a batch is of the owner's log at its next sequence | `owner_batch_matches` | `Serve`, `Append`; `expect_seq`, `identity_conflict` |
+
+### 8.3 Node adapter (`node/ownership.rs`)
+
+| Decision point | Pure function in `owned::decide` | Model action / rule |
+|---|---|---|
+| Reply runs: whole log for an owner's request, held runs for a look | `reply_log` | `Promise`, `Read`, `Own`; `rank_held` |
+| Newer acknowledged mark from RAM when it is of the same log, else the copy's | `acked_of` | `Promise`, `Read`; `reads_committed` |
+| Carry a mark to a new log and whether it grew | `carried_mark` | `Adopt`, `Append`; `reads_committed` |
+| Hand-off copy epoch, start and gone point (bounded by inherited start/acknowledged mark) | `handoff` | `HandOff`; `handoff_copy`, `handoff_gone` |
+| Owner-log ranges to mark gone below a catch-up's gone point | `gone_ranges` | `CatchUp`, `Adopt`; `skip_trimmed`, `gone_durable` |
+| Whether a stored batch belongs to the copy's current log and run | `batch_fits` | `Adopt`, `Own` batch; `identity_conflict`, `gone_durable` |
+| Whether a gone point in an `Own` request is applied (only with no batch) | `told_gone` | `CatchUp`, `Adopt`; `skip_trimmed`, `gone_durable` |
+| Whether a copy still holds a checkpoint past the requested gone point | `checkpoint_still` | `Append`, `Adopt`; `ckpt_held` |
+| Whether a copy names a deleted owner log and therefore holds nothing | `names_deleted` | `Promise`, `Read`; `delete_refuses` |
+| Quorum of the reads, appends and takeover decisions after adapter observations | `enough`, `best`, `adopt`, `missing_owner` | as §8.2 |
+
+The stage 1 equivalence checks live in `owned::decide::model_decide`: randomized replication,
+takeover, append, list-mask and adapter event traces run through both the extracted functions
+and an independent copy of the previous inline logic (no shared quorum or ranking helper),
+and assert equal decisions after every step. The existing protocol model cases remain the
+executable check of the rules themselves (§6).

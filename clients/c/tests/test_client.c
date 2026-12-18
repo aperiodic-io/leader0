@@ -366,8 +366,8 @@ static void append_many(void) {
 
 /* A producer numbers its batches on; one refused stops its log; one unknown at its deadline is
  * sent again, the same bytes, by the next flush. */
+static uint64_t fence_at;
 static action producer_node(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
-    (void)b, (void)n;
     if (kind == K_CONTROL) {
         char j[256];
         snprintf(j, sizeof j, "{\"op\":\"nodes\",\"nodes\":[{\"id\":0,\"domain\":\"a\",\"addr\":\"\"}],\"dedup\":[1000,10]}");
@@ -377,6 +377,13 @@ static action producer_node(fake *f, uint8_t kind, const uint8_t *b, size_t n, u
     *rk = K_ACK;
     switch (f->state) {
     case 1: return HANG;
+    case 3: { /* (a fence: a batch of an epoch up to fence_at rejected) */
+        l0_batch bt = {0};
+        bool below = kind == K_APPEND && l0_batch_decode(b + 1, n - 1, &bt) == L0_OK && bt.epoch <= fence_at;
+        l0_batch_free(&bt);
+        ack(out, below ? 4 : 0);
+        break;
+    }
     case 2: ack(out, 2); break;
     default: ack(out, 0);
     }
@@ -434,14 +441,22 @@ static void producers(void) {
     f->state = 0;
     CHECK(l0_producer_sync(p) == L0_OK && l0_producer_next_seq(p) == 304 && l0_producer_in_flight(p) == 0);
     CHECK(f->appends == sent + 1 && f->bodies[sent < 64 ? sent : 63].len > 0);
-    /* refused: the sync says so, and every flush after */
+    /* refused: the sync says so, once, of every batch of its epoch in flight (past the refused one
+     * they lie past its gap, never read); the producer goes on in a new epoch from 0, and a batch
+     * after it is acknowledged there (R9) */
     f->state = 2;
-    CHECK(l0_producer_send(p, 1, NULL, 0, "x", 1) == L0_OK);
-    CHECK(l0_producer_flush(p) == L0_OK);
-    CHECK(l0_producer_sync(p) == L0_REFUSED);
+    uint64_t old = l0_producer_epoch(p);
+    for (int i = 0; i < 3; i++) {
+        CHECK(l0_producer_send(p, 1, NULL, 0, "x", 1) == L0_OK);
+        CHECK(l0_producer_flush(p) == L0_OK);
+    }
+    CHECK(l0_producer_in_flight(p) == 3);
+    CHECK(l0_producer_sync(p) == L0_REFUSED && l0_producer_in_flight(p) == 0);
+    CHECK(l0_producer_epoch(p) > old && l0_producer_next_seq(p) == 0);
     f->state = 0;
-    CHECK(l0_producer_send(p, 1, NULL, 0, "x", 1) == L0_OK);
-    CHECK(l0_producer_flush(p) == L0_REFUSED && l0_producer_sync(p) == L0_REFUSED);
+    CHECK(l0_producer_sync(p) == L0_OK); /* (told once) */
+    CHECK(l0_producer_send(p, 1, NULL, 0, "y", 1) == L0_OK);
+    CHECK(l0_producer_flush(p) == L0_OK && l0_producer_sync(p) == L0_OK && l0_producer_next_seq(p) == 1);
     uint8_t big[1025];
     CHECK(l0_producer_put(p, 1, big, sizeof big, NULL, 0) == L0_INVALID);
     l0_producer_free(p);
@@ -460,6 +475,134 @@ static void producers(void) {
     CHECK(l0_producer_flush(p) == L0_OK);
     CHECK(l0_producer_sync(p) == L0_IO && l0_producer_in_flight(p) == 1);
     l0_producer_free(p);
+    l0_close(c);
+}
+
+/* Why: a refusal a flush learns of, waiting for room in the window, tells every batch of the old
+ * epoch refused, once (R9); the flush's own events, buffered when it came, go in the new epoch
+ * from 0 and are acknowledged there: nothing the caller sent after the refusal is lost to it. */
+static void producer_refused_in_a_flush(void) {
+    fake *f = fake_new(producer_node);
+    l0_client *c = client_of(&f, 1, 300, 2000);
+    l0_producer *p;
+    REQUIRE(l0_producer_new(c, "s", "w", &p) == L0_OK);
+    l0_producer_set_codec(p, L0_CODEC_NONE);
+    uint64_t old = l0_producer_epoch(p);
+    fence_at = old;
+    f->state = 3;
+    for (int i = 0; i < 128; i++) {
+        CHECK(l0_producer_send(p, 1, NULL, 0, "x", 1) == L0_OK);
+        CHECK(l0_producer_flush(p) == L0_OK);
+    }
+    CHECK(l0_producer_in_flight(p) == 128);
+    CHECK(l0_producer_send(p, 1, NULL, 0, "n", 1) == L0_OK);
+    CHECK(l0_producer_flush(p) == L0_REFUSED);
+    CHECK(l0_producer_in_flight(p) <= 1 && l0_producer_epoch(p) > old && l0_producer_next_seq(p) == 1);
+    CHECK(l0_producer_sync(p) == L0_OK && l0_producer_in_flight(p) == 0);
+    l0_producer_free(p);
+    l0_close(c);
+}
+
+/* A node with a fence: Nodes answers fenced_nodes; Ends answers f->json (an Error frame if it
+ * starts with '!'); an append is acked f->state (4: Rejected, 2: Conflict). */
+static char fenced_nodes[256];
+static action fenced_node(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
+    if (kind != K_CONTROL) {
+        *rk = K_ACK;
+        ack(out, (uint8_t)f->state);
+        return REPLY;
+    }
+    char req[512];
+    snprintf(req, sizeof req, "%.*s", (int)n, (const char *)b);
+    if (strstr(req, "\"op\":\"nodes\"")) {
+        buf_str(out, fenced_nodes);
+        return REPLY;
+    }
+    REQUIRE(strstr(req, "\"op\":\"ends\"") && strstr(req, "\"stream\":\"s\""));
+    if (f->json[0] == '!') {
+        *rk = K_ERROR;
+        buf_str(out, f->json + 1);
+    } else {
+        buf_str(out, f->json);
+    }
+    return REPLY;
+}
+
+/* a producer of (s, writer) whose batch is acked `status`: its epoch after the refusal */
+static uint64_t refused_epoch(l0_client *c, const char *writer, uint64_t *before) {
+    l0_producer *p;
+    REQUIRE(l0_producer_new(c, "s", writer, &p) == L0_OK);
+    *before = l0_producer_epoch(p);
+    CHECK(l0_producer_send(p, 1, NULL, 0, "x", 1) == L0_OK && l0_producer_flush(p) == L0_OK);
+    CHECK(l0_producer_sync(p) == L0_REFUSED);
+    CHECK(strstr(l0_errmsg(c), "refused") != NULL); /* (the refusal's, not an Ends request's) */
+    CHECK(l0_producer_next_seq(p) == 0);
+    uint64_t e = l0_producer_epoch(p);
+    l0_producer_free(p);
+    return e;
+}
+
+/* Why: a node refuses a batch of an epoch below its writer's newest there (ack Rejected). A
+ * producer that re-epoched to its own clock alone (max(now, old + 1)) was refused for as long as
+ * another producer of the writer name had a clock ahead of its own: hours, for a clock that ran
+ * ahead by hours. Refused, it asks the stream's nodes that answer Ends for its writer's newest
+ * epoch and goes past it (the CursorBound model in crates/models/src/cursor.rs, NewestPlusOne,
+ * WriterResumes): another writer's newest is not its fence. A refusal of another kind (Conflict),
+ * or no node answering, leaves it to its clock. */
+static void producer_fenced(void) {
+    const uint64_t ahead = UINT64_MAX / 2;
+    char ends[256];
+    snprintf(ends, sizeof ends, "{\"op\":\"ends\",\"ends\":[],\"newest\":[[\"w\",%llu],[\"other\",%llu]]}",
+             (unsigned long long)ahead, (unsigned long long)(UINT64_MAX - 1));
+    snprintf(fenced_nodes, sizeof fenced_nodes,
+             "{\"op\":\"nodes\",\"nodes\":[{\"id\":0,\"domain\":\"a\",\"addr\":\"\"}],\"dedup\":[1000,10]}");
+    fake *f = fake_new(fenced_node);
+    f->json = ends;
+    f->state = 4;
+    l0_client *c = client_of(&f, 1, 300, 1000);
+    uint64_t mine, e;
+    /* rejected: past the newest of its own writer */
+    e = refused_epoch(c, "w", &mine);
+    CHECK(e == ahead + 1);
+    /* (a writer the node names nothing of: its clock's, past its own) */
+    e = refused_epoch(c, "x", &mine);
+    CHECK(e > mine && e < ahead);
+    /* a conflict is no fence: its clock's */
+    f->state = 2;
+    e = refused_epoch(c, "w", &mine);
+    CHECK(e > mine && e < ahead);
+    /* rejected, and no node answers Ends: its clock's */
+    f->state = 4;
+    f->json = "!no ends here";
+    e = refused_epoch(c, "w", &mine);
+    CHECK(e > mine && e < ahead);
+    /* (an answer of another kind, or entries that are not (writer, epoch) of its own: nothing) */
+    const char *damaged[] = {
+        "{\"op\":\"committed\"}",
+        "{\"op\":\"ends\",\"ends\":[],\"newest\":{\"w\":4611686018427387903}}",
+        "{\"op\":\"ends\",\"ends\":[],\"newest\":[[\"w\"],[\"w\",\"9\"],[9,9],\"w\",[\"w\",-1],"
+        "[\"ww\",4611686018427387903],[\"\",4611686018427387903],[\"w\",1,2]]}",
+        "not json",
+    };
+    for (size_t i = 0; i < sizeof damaged / sizeof *damaged; i++) {
+        f->json = damaged[i];
+        e = refused_epoch(c, "w", &mine);
+        CHECK(e > mine && e < ahead);
+    }
+    l0_close(c);
+
+    /* two nodes: one does not answer Ends, the other's newest is taken */
+    fake *two[2] = {fake_new(fenced_node), fake_new(fenced_node)};
+    snprintf(fenced_nodes, sizeof fenced_nodes,
+             "{\"op\":\"nodes\",\"nodes\":[{\"id\":0,\"domain\":\"a\",\"addr\":\"%s\"},"
+             "{\"id\":1,\"domain\":\"b\",\"addr\":\"%s\"}],\"dedup\":[1000,10]}",
+             two[0]->addr, two[1]->addr);
+    two[0]->json = "!no ends here";
+    two[1]->json = ends;
+    two[0]->state = two[1]->state = 4;
+    c = client_of(two, 2, 300, 1000);
+    e = refused_epoch(c, "w", &mine);
+    CHECK(e == ahead + 1);
     l0_close(c);
 }
 
@@ -859,6 +1002,8 @@ int main(void) {
     append_retries();
     append_many();
     producers();
+    producer_fenced();
+    producer_refused_in_a_flush();
     consumers();
     tails();
     streams();

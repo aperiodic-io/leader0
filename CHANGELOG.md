@@ -15,11 +15,22 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 - `leader0-node demo` waits for the copies the SDKs' producers do, two or fewer on a smaller cluster,
   unless `--copies` says otherwise: on one node it no longer has its appends refused.
 
+- Every SDK's producer refused by a node's fence (ack `Rejected`) goes on past the newest epoch
+  of its writer that the stream's nodes name (`Control::Ends`), not at its clock alone: a
+  producer of the same writer name whose clock ran ahead no longer shuts the others out until
+  their clocks catch up. The Python SDK's epochs are taken under a lock.
+
 - The export's Delta reader now accepts what Delta Kernel and delta-rs write: checkpoint rows in any
   order and a commit with `commitInfo` and no trailing newline. It refuses, by name, what it
   cannot apply: UUID and multi-part checkpoints it would need, `delta.appendOnly`, table
   features, deletion vectors, unknown actions or fields and a key given twice in a line. Add
   paths use Hadoop URI encoding.
+
+- Export format choice (`export.format`): `delta` (the default) or `iceberg`, an Apache Iceberg v2
+  table (metadata JSON, Avro manifests, typed scalar columns, identity partitions, dedup,
+  deletes, retention, compaction) that DuckDB's `iceberg_scan` reads. A table's format is fixed:
+  a table root of the other format is refused. `export.format = "parquet"` is refused at config
+  load. See `docs/EXPORT-FORMATS.md`.
 
 ## [0.9.0] - 2026-12-15
 

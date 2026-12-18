@@ -20,6 +20,7 @@ mod deletes;
 mod editions;
 mod emptiest;
 mod export;
+mod export_iceberg;
 mod gate;
 mod identity;
 mod kafka;
@@ -73,6 +74,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(export::takeover_cases());
     out.extend(export::shared_cases());
     out.extend(export::compact_cases());
+    out.extend(export_iceberg::cases());
     out.extend(gate::cases());
     out.extend(livefeed::cases());
     out.extend(livefeed::news_cases());
@@ -122,7 +124,7 @@ mod tests {
                 ("client", client::cases().len(), 24),
                 ("consumers", consumers::cases().len(), 24),
                 ("control", control::cases().len(), 13),
-                ("cursor", cursor::cases().len(), 21),
+                ("cursor", cursor::cases().len(), 25),
                 ("deletes", deletes::cases().len(), 19),
                 ("editions", editions::cases().len(), 4),
                 ("emptiest", emptiest::cases().len(), 10),
@@ -132,6 +134,7 @@ mod tests {
                 ("export takeover", export::takeover_cases().len(), 6),
                 ("export shared", export::shared_cases().len(), 6),
                 ("export compact", export::compact_cases().len(), 11),
+                ("export iceberg", export_iceberg::cases().len(), 8),
                 ("gate", gate::cases().len(), 9),
                 ("identity", identity::cases().len(), 5),
                 ("kafka", kafka::cases().len(), 8),

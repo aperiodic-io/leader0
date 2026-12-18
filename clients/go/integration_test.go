@@ -924,3 +924,40 @@ func TestATokenRefusedStoresNothingAndALargeEventReadsBack(t *testing.T) {
 		t.Fatalf("%d events", len(got))
 	}
 }
+
+// Conformance C21 (rule R18): a producer of a writer whose epoch is far ahead of the clock, as
+// one on a clock that ran ahead takes, fences the writer below it on the node. A producer of
+// that writer at the clock's epoch is refused (Rejected); it went on at its own clock again and
+// was refused for as long as the other's clock was ahead (an hour here). It goes on past the
+// newest epoch its node names: its next batch is acknowledged, and read after the other's.
+func TestAProducerBehindAClockAheadIsRefusedOnceThenGoesOnPastIt(t *testing.T) {
+	c := startAny(t)
+	ctx := context.Background()
+	cl := connect(t, c)
+	first := cl.Producer("raw.ahead", "w")
+	ahead := epochNow() + uint64(time.Hour)
+	first.log.Epoch = ahead
+	first.Send(1, nil, []byte("ahead"))
+	if err := first.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	p := cl.Producer("raw.ahead", "w")
+	p.Send(2, nil, []byte("refused"))
+	if err := p.Sync(ctx); !errors.Is(err, ErrRefused) {
+		t.Fatalf("%v; want refused by the node's fence", err)
+	}
+	if p.log.Epoch <= ahead {
+		t.Fatalf("epoch %d after the refusal; want above %d", p.log.Epoch, ahead)
+	}
+	p.Send(3, nil, []byte("after"))
+	if err := p.Sync(ctx); err != nil {
+		t.Fatalf("%v; want acknowledged past the newest epoch", err)
+	}
+	r, err := cl.Consumer(ctx, "raw.ahead", "reader", Beginning())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := payloads(drain(t, ctx, r, 4096)); strings.Join(got, ",") != "ahead,after" {
+		t.Fatalf("read %v; want ahead, then after", got)
+	}
+}

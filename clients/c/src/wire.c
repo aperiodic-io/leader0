@@ -799,6 +799,14 @@ uint64_t epoch_now(void) {
     return e;
 }
 
+uint64_t next_epoch(uint64_t now, uint64_t old, uint64_t newest) {
+    uint64_t e = now;
+    if (old != UINT64_MAX && old + 1 > e) e = old + 1;
+    if (newest != UINT64_MAX && newest + 1 > e) e = newest + 1;
+    if (old == UINT64_MAX || newest == UINT64_MAX) e = UINT64_MAX;
+    return e;
+}
+
 const char *l0_status_name(l0_status s) {
     static const char *names[] = {"L0_OK",       "L0_INVALID",         "L0_NOMEM",       "L0_IO",
                                   "L0_TIMEOUT",  "L0_PROTOCOL",        "L0_REMOTE",      "L0_OLD_PROTOCOL",

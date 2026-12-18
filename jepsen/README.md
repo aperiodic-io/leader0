@@ -37,7 +37,7 @@ Results go to `jepsen/store/<test>/<time>/` (`store/latest` is the last run). `l
 | `--nemesis-interval` | 10 s | the time between faults (a pause lasts that long) |
 | `--schedule` | `all` | `all`: every chosen fault at once; `shifting`: a changing subset |
 | `--clock-skew-s` | 300 | how far a node's clock moves |
-| `--client-skew-s` | 0 | each sidecar's clock offset (its producers' and owners' epochs) |
+| `--client-skew-s` | the workload's: 60 for `cursor`, else 0 | each sidecar's clock offset (its producers' and owners' epochs) |
 | `--op-timeout-ms` | 10000 | an operation's deadline in the sidecar |
 
 The number of nodes is the number `up` started (`jepsen/nodes`). Use five or more, so that
