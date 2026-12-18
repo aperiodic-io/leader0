@@ -14,9 +14,13 @@ Feature: Key-based dedup is the operator's choice
     When node 0 is killed and restarted
     Then node 0's last start rebuilt no dedup window
 
+  # Across a restart, the one-node binary's rebuilt window drops too: it acknowledged every
+  # batch in its log at its one copy (`NodeConfig::alone`). A node of a cluster cannot know which
+  # batches its log holds were acknowledged (`drop_acked_only`: below).
   @community
-  Scenario: With a dedup window set, a keyed duplicate is dropped, across a restart too
-    Given a 1-node cluster with 4 MiB segments
+  Scenario: With a dedup window set, a keyed duplicate is dropped, across a restart of the one-node binary too
+    Given nodes of the Community edition
+    And a 1-node cluster with 4 MiB segments
     When the nodes log how far their recovery is every 1 ms
     And the operator sets "dedup_window_ms" to 300000 in node 0's config
     And node 0 is killed and restarted
