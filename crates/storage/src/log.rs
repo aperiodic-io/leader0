@@ -104,7 +104,8 @@ pub struct Config {
     /// How fast the background preallocator zero-fills a spare (0: unpaced). Full speed
     /// saturates the disk and the log's fsyncs queue behind it; 64 MiB/s readies a 1 GiB spare
     /// in 16 s. A roll that finds no spare fills one at full speed (counted in `roll_stalls`);
-    /// under write caching it reserves one by `fallocate` instead (`Spares::roll_reserves`).
+    /// under write caching it reserves one by `fallocate` instead (`Spares::roll_reserves`), and
+    /// so does the open's first roll (`Log::open`: an empty directory has no spare).
     /// A sealed segment's index is written at this pace too (`write_index`).
     pub prealloc_bytes_per_s: u64,
     /// A spare's space is reserved with `fallocate` (nothing written) rather than zero-filled,
@@ -1686,8 +1687,9 @@ impl Spares {
     /// Creates one spare file, its space reserved by `fallocate` (`reserve`) or zero-filled,
     /// durably named; `paced`: zeros at `rate`, synced every 4 MiB, so they never flood the disk
     /// the log fsyncs on. Unpaced (a roll that found none, on the caller's thread) under write
-    /// caching it is reserved whatever `fallocate_spares` says (`roll_reserves`).
-    fn make(&self, paced: bool) -> std::io::Result<PathBuf> {
+    /// caching it is reserved whatever `fallocate_spares` says (`roll_reserves`), and so is the
+    /// first segment an open rolls to (`reserved`, `Log::open`).
+    fn make(&self, paced: bool, reserved: bool) -> std::io::Result<PathBuf> {
         if paced {
             drop(self.hold.as_ref().map(|h| h.lock()));
         }
@@ -1698,7 +1700,7 @@ impl Spares {
         self.made.fetch_add(1, Ordering::Relaxed);
         // every failure before the rename removes the file (on a full disk the preallocator
         // retries every 100 ms: one file, and its blocks, a retry)
-        let made = self.fill(&f, &tmp, &path, paced);
+        let made = self.fill(&f, &tmp, &path, paced, reserved);
         drop(f);
         let fallocate = match made {
             Ok(fallocate) => fallocate,
@@ -1715,8 +1717,15 @@ impl Spares {
     /// `make`'s spare from its created file `f` at `tmp` to its name `path`: its space reserved
     /// or zero-filled, synced, renamed (true: reserved by `fallocate`). `make` removes `tmp`
     /// when this fails.
-    fn fill(&self, f: &File, tmp: &Path, path: &Path, paced: bool) -> std::io::Result<bool> {
-        let mut fallocate = self.fallocate || (!paced && self.roll_reserves);
+    fn fill(
+        &self,
+        f: &File,
+        tmp: &Path,
+        path: &Path,
+        paced: bool,
+        reserved: bool,
+    ) -> std::io::Result<bool> {
+        let mut fallocate = self.fallocate || (!paced && (self.roll_reserves || reserved));
         let paced = paced && self.rate > 0;
         self.paced.fetch_add(paced as u64, Ordering::Relaxed);
         // paced, each chunk is synced; the zeros made once some are written (a spare reserved
@@ -1794,7 +1803,7 @@ impl Spares {
                     continue;
                 }
             }
-            match self.make(true) {
+            match self.make(true, false) {
                 Ok(p) => self.pool.lock().unwrap().push(p),
                 Err(_) => {
                     // the roll path creates its own when none is ready; retry later
@@ -2520,13 +2529,18 @@ impl Log {
 
         // Start with an active segment so no append ever waits for a spare to be zero-filled; a
         // segment of an older format takes no record of this one: the first is
-        // rolled to.
+        // rolled to. With no spare yet (a fresh log), that segment is reserved by `fallocate`,
+        // not zero-filled: zeros were a whole segment's write (1 GiB by default) before the node
+        // listened, 0.5-0.7 s a node and seconds on a busy disk (#40,
+        // `an_open_reserves_its_first_segment_and_a_later_roll_zero_fills`). Its fsyncs pay for
+        // converting the extent (the throughput example: ~30% less on that segment alone); every
+        // later segment is a zero-filled spare as before.
         if log
             .active
             .as_ref()
             .is_none_or(|a| a.seg.format < record::FORMAT)
         {
-            log.roll()?;
+            log.roll_with(true)?;
         }
         let sp = log.spares.clone();
         log.prealloc = Some(
@@ -2893,7 +2907,9 @@ impl Log {
         Ok(())
     }
 
-    fn take_spare(&mut self) -> Result<PathBuf> {
+    /// A spare from the pool, or one made now (a roll stall); `reserved`: made by `fallocate`
+    /// (`Spares::make`).
+    fn take_spare(&mut self, reserved: bool) -> Result<PathBuf> {
         let p = {
             let mut pool = self.spares.pool.lock().unwrap();
             let p = pool.pop();
@@ -2907,7 +2923,7 @@ impl Log {
             }
             None => {
                 self.stats.roll_stalls += 1;
-                self.spares.make(false)?
+                self.spares.make(false, reserved)?
             }
         })
     }
@@ -2995,6 +3011,12 @@ impl Log {
     }
 
     fn roll(&mut self) -> Result<()> {
+        self.roll_with(false)
+    }
+
+    /// `roll`; `reserved`: a segment it must make is reserved by `fallocate`, not zero-filled
+    /// (`take_spare`: the open's first, `Log::open`).
+    fn roll_with(&mut self, reserved: bool) -> Result<()> {
         self.join_sealer()?;
         let dir = self.cfg.dir.clone();
         let id = self.manifest.next_segment_id;
@@ -3009,7 +3031,7 @@ impl Log {
             return self.fail(format!("sync of the segment being sealed: {e}"));
         }
         let res: Result<()> = (|| {
-            let spare = self.take_spare()?;
+            let spare = self.take_spare(reserved)?;
             let recycled = self.spares.recycled.lock().unwrap().remove(&spare);
             let path = seg_path(&dir, id);
             fs::rename(&spare, &path)?;
@@ -6000,6 +6022,60 @@ mod props_older_format {
             let log = Log::open(cfg).unwrap();
             assert_eq!(log.next_lsn(), next, "{case}");
             assert!(log.reader().read(0).unwrap().is_some());
+        }
+    }
+}
+
+#[cfg(test)]
+mod props_open_reserves {
+    use super::*;
+    use proptest::prelude::*;
+    use std::os::unix::fs::MetadataExt;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+        /// Why (#40): a log opened with no spare zero-filled its first segment on the opening
+        /// thread, a whole `segment_size` (1 GiB by default) before the node listened: 0.5-0.7 s
+        /// a node here, three nodes on one busy disk many seconds before the first ack. The
+        /// open reserves that segment by `fallocate` instead (zeros only where the filesystem
+        /// has none); a later roll that finds no spare still zero-fills its own, and what was
+        /// written to the reserved segment reads back after a reopen.
+        #[test]
+        fn an_open_reserves_its_first_segment_and_a_later_roll_zero_fills(
+            kib in 64u64..512,
+            has_fallocate in any::<bool>(),
+            records in 1u64..20,
+        ) {
+            let d = tempfile::tempdir().unwrap();
+            let mut cfg = Config::new(d.path());
+            // (no preallocator: every spare is a roll's own, counted here alone)
+            (cfg.segment_size, cfg.spares) = (kib << 10, 0);
+            if !has_fallocate {
+                cfg.failpoints.fail_at = Some("spare:fallocate");
+            }
+            let mut log = Log::open(cfg.clone()).unwrap();
+            let zeroed = !has_fallocate as u64;
+            prop_assert_eq!(log.stats().spares_zeroed, zeroed);
+            let a = log.active.as_ref().unwrap();
+            prop_assert_eq!(a.capacity, cfg.segment_size);
+            if has_fallocate {
+                prop_assert!(a.file.metadata().unwrap().blocks() * 512 >= cfg.segment_size);
+            }
+            let meta = |i: u64| Meta { key: b"k".to_vec(), first_seq: i, time_ms: 1, ..Meta::default() };
+            for i in 0..records {
+                log.append(&[(meta(i), &vec![i as u8; 1000][..])]).unwrap();
+            }
+            // a roll that finds no spare: its own, zero-filled as before
+            prop_assert!(log.seal_active().unwrap());
+            prop_assert_eq!(log.stats().spares_zeroed, zeroed + 1);
+            log.append(&[(meta(records), &[9u8; 10][..])]).unwrap();
+            drop(log);
+            let log = Log::open(cfg).unwrap();
+            let got = log.reader().entries(0, 1000).unwrap();
+            prop_assert_eq!(got.len() as u64, records + 1);
+            for (i, e) in got.iter().enumerate() {
+                prop_assert_eq!(e.meta.first_seq, i as u64);
+            }
         }
     }
 }

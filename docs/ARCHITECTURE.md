@@ -247,7 +247,7 @@ A node serves once `Node::open` is done. Its phases, in order, each single-threa
 
 | Phase (as logged) | What it does | What it reads |
 |---|---|---|
-| `log segments` | `Log::open`: every sealed segment's index file (its CRC and key table), then a scan of the active segment | The index files (about 80 B a batch) and the active segment (up to `segment_size`) |
+| `log segments` | `Log::open`: every sealed segment's index file (its CRC and key table), then a scan of the active segment; with none (an empty data directory), its first segment, reserved by `fallocate` (zeros only where the filesystem has none: written whole, they held a node's start 0.5-0.7 s, #40) | The index files (about 80 B a batch) and the active segment (up to `segment_size`) |
 | `streams database` | Opens `streams.redb` and its checkpoint | A few pages |
 | `index replay` | `Store::open`: the log's index from the checkpoint's `cold_end` on (the unabsorbed segments); without a checkpoint, all of it | 40 B a record and its key; a segment's by-key run for a log once to learn its sequences (and once more when a writer's frontier walks through it), and only for a log whose batches arrived out of sequence |
 | `deletes` | Applies the deletes the log still holds, again | Their records |

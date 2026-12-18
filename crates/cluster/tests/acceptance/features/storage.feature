@@ -334,3 +334,14 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
     Given a 1-node cluster with 1 MiB segments
     When a writer appends 400 batches of 4000 bytes with 1 copy
     Then node 0's metrics count spare segments written with zeros
+
+  # A node started on an empty data directory has no spare yet. Its first segment was
+  # zero-filled on the thread that opens the log, a whole segment (1 GiB by default) before
+  # the node listened: 0.5-0.7 s a node on a fast disk, and seconds before a 3-node cluster's
+  # first ack on a busy runner's shared disk (#40). It is reserved by fallocate instead; the
+  # preallocator still zero-fills the spares after it, in the background, at its pace.
+  @community
+  Scenario: A node started on an empty data directory writes no segment of zeros before it serves
+    Given a 1-node cluster with 1024 MiB segments
+    When a writer appends 1 batches of 4000 bytes with 1 copy
+    Then no node's metrics count a spare segment written with zeros
