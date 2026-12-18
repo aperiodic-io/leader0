@@ -132,9 +132,15 @@ module, and the rules (R1 to R17) and errors are named the same as in the other 
   stored nothing either (`NotSent`), and the owner can go on.
 - **Producers.** Up to 128 batches (8 MiB) are in flight, and their outcomes are told oldest
   first. When a batch is refused, every later batch in its epoch is refused with it (they lie
-  past its gap): open another producer. A node that has promised the stream to an owner refuses
-  plain writers (a bare `rejected` ack, including after a claim that later failed) until the
-  stream is deleted.
+  past its gap), and the producer goes on in a new epoch, numbering from 0; the events you sent
+  and did not flush yet go there. The new epoch is the clock's, above the old one. A batch
+  refused `rejected` was below the newest epoch a node holds for its writer, perhaps one
+  another producer of the writer took with a clock ahead of this one's: the producer asks the
+  stream's nodes (`Control::Ends`) for that epoch and goes past it, so it is refused once, not
+  for as long as the other clock is ahead (R18). A node that has promised the stream to an owner
+  refuses plain writers (a bare `rejected` ack, including after a claim that later failed) until
+  the stream is deleted. Epochs are taken under a lock: producers opened at once on several
+  threads never share one.
 - **Threads.** A `Client` lives in one event loop. A `sync.Client` runs its own loop, so it
   belongs to one thread: give each thread its own client.
 - **TLS.** A `tls://host:port` node's certificate is checked against the system's CAs, or
@@ -170,7 +176,8 @@ LEADER0_NODE=../../target/release/leader0-node ./ci.sh  # what CI runs: lint, my
 - `test_props.py` (hypothesis): batches round-trip in either codec and refuse any flipped bit
   or cut. A read's events are checked against a reference of what a cursor takes, LZ4 blocks
   against a reference encoder, the latest merge against a reference model, and xxh3-64/128
-  against the reference implementation. Cursors and control events round-trip.
+  against the reference implementation. Cursors and control events round-trip, and the epoch
+  past a refusal is above the old one and the newest a node named (R18).
 - `test_model.py` (hypothesis `RuleBasedStateMachine`): the mesh, the producer's window and the
   reader's cursor, driven against fake nodes whose faults change between steps (down, silent
   after storing, unknown, rejecting, conflicting, lagging, damaged), each checked against a
@@ -182,10 +189,10 @@ LEADER0_NODE=../../target/release/leader0-node ./ci.sh  # what CI runs: lint, my
 - `test_client.py`, `test_units.py`: the client against fake nodes in the process. They cover
   every ack status, an error frame, silence, a closed connection, a hello refused or too old,
   AppendMany's acks, the producer's window (lost connection, full window, refusal, still in
-  flight, sent again with the same bytes), quorum reads and positions, tails, feeds, latest, the
-  delete rule, owners and the blocking client.
+  flight, sent again with the same bytes), the epoch past a refusal (R18), quorum reads and
+  positions, tails, feeds, latest, the delete rule, owners and the blocking client.
 - `test_acceptance.py`: real `leader0-node` processes (`$LEADER0_NODE`), one test per scenario
-  of [`scenarios.json`](../conformance/scenarios.json) (`test_c01_` to `test_c20_`). The faults
+  of [`scenarios.json`](../conformance/scenarios.json) (`test_c01_` to `test_c21_`). The faults
   are a node killed (SIGKILL) mid-request, a node stalled (SIGSTOP) with a producer's batch, a
   delete and an owner's append out, a peer down, and a refused token. C07 runs the codecs this
   client writes (none, zstd); it writes no lz4.

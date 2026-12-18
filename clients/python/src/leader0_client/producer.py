@@ -1,7 +1,8 @@
 """The producer layer (clients/ARCHITECTURE.md): one writer log (stream, writer, epoch), its
 events numbered; a batch's identity is (stream, writer, epoch, first_seq) and a retry carries its
 very bytes (R1); a window of 128 batches out; outcomes told oldest first, the oldest unsettled
-at its deadline StillInFlight and sent again, a refusal ending the epoch (R9)."""
+at its deadline StillInFlight and sent again, a refusal ending the epoch (R9), the producer going
+on in a new one past the newest its writer's nodes fence below (R18)."""
 
 from __future__ import annotations
 
@@ -64,8 +65,6 @@ class Producer:
         self._flights: list[_Flight] = []
         self._fl_bytes = 0
         self._link: Link | None = None
-        self._refused = False
-        self._refused_reason = "rejected"
         self._asked = False
         self._home = c.preferred(stream)
         self._copies = c._copies(0)
@@ -101,19 +100,10 @@ class Producer:
         :func:`~leader0_client.codec.dedup_key` says."""
         self.put(time_us, codec.dedup_key(event_id), payload)
 
-    def _refusal(self) -> Refused:
-        return Refused(
-            "leader0: a batch of this log was refused: a batch after it lies past the gap, and no "
-            "reader reads it; open another producer",
-            self._refused_reason,
-        )
-
     async def flush(self) -> None:
         """Sends the buffered events as one batch and numbers on past them, without waiting for
         its ack; past the window's room it waits for the oldest. Raises what a batch it waited
         for raised (as :meth:`sync`)."""
-        if self._refused:
-            raise self._refusal()
         if not self._pending:
             return
         b = codec.encode_batch(self.stream, self.writer, self._epoch, self._next, self._pending, self.codec)
@@ -138,10 +128,9 @@ class Producer:
 
         :class:`StillInFlight`: the oldest's deadline passed unsettled; it is kept, and the next
         flush or sync sends it again in its place. :class:`Refused` / :class:`OutcomeUnknown`: a
-        batch was settled so, and every batch after it in its epoch with it: open another
-        producer."""
-        if self._refused and not self._flights:
-            raise self._refusal()
+        batch was settled so, and every batch after it in its epoch with it (none of those is
+        sent again); the producer goes on in a new epoch (:meth:`_next_epoch`), numbering from 0,
+        the events buffered and not flushed kept for it."""
         while self._flights:
             await self._settle_oldest()
 
@@ -213,7 +202,7 @@ class Producer:
                 f.tries.attempt += 1
                 settled, out = c._settle(f.tries, None, kind, ack)
                 if settled:
-                    return self._done(out)
+                    return await self._done(out)
         if loop.time() >= f.deadline:
             # (never answered on the window: unknown at its deadline, sent again by the next sync)
             f.deadline = loop.time() + c.append_deadline
@@ -223,18 +212,27 @@ class Producer:
             f.tries.expired = False
             f.deadline = loop.time() + c.append_deadline  # (its next try's)
             raise StillInFlight(f"leader0: append outcome unknown so far, sent again: {out}", f.tries.unknown)
-        self._done(out)
+        await self._done(out)
 
-    def _done(self, out: Leader0Error | None) -> None:
+    async def _done(self, out: Leader0Error | None) -> None:
         if out is None:
             f = self._flights.pop(0)
             self._fl_bytes -= len(f.body)
             return
         # (every batch the window holds told so: past a refused batch of its epoch, stored or
-        # not, none is read: Go's gate)
+        # not, none is read: Go's gate; the producer goes on in a new epoch, from 0)
         self._flights.clear()
         self._fl_bytes = 0
-        self._refused = True
-        if isinstance(out, Refused):
-            self._refused_reason = out.reason
+        await self._next_epoch(out)
         raise out
+
+    async def _next_epoch(self, out: Leader0Error) -> None:
+        """The epoch past a refusal: the clock's, above its own (R9). Refused by a node's fence
+        (``Rejected``: an epoch below its writer's newest there, which a producer whose clock is
+        ahead of this one's may hold), also past the newest of its writer the stream's nodes
+        that answer name (R18; the CursorBound model in crates/models/src/cursor.rs,
+        NewestPlusOne). The node's refusal stays the fence: this only finds the way past it."""
+        fenced = isinstance(out, Refused) and out.reason == "rejected"
+        newest = await self._c._newest(self.stream, self.writer) if fenced else 0
+        self._epoch = codec.next_epoch(codec.epoch_now(), self._epoch, newest)
+        self._next = 0

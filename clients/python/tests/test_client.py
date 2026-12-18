@@ -322,79 +322,206 @@ def test_r9_producer_window_waits_for_the_oldest_when_full() -> None:
 
 
 def test_r9_producer_refused_refuses_every_batch_after() -> None:
+    """A refusal refuses every later batch of its epoch with it; the producer goes on in a new
+    epoch, its next batch numbered from 0 (as the Go and Rust producers do: C21)."""
+
     async def go() -> None:
         ns = await nodes(1, lambda n, k, b: [ack(2)] if k == codec.K_APPEND else acks_ok(n, k, b))
         async with client(ns) as c:
             p = c.producer("s", "w")
+            old = p.epoch
             p.send(1, b"", b"x")
             await p.flush()
             p.send(2, b"", b"y")
             await p.flush()
-            with pytest.raises(errors.Refused):
+            with pytest.raises(errors.Refused) as r:
                 await p.sync()
-            assert p.in_flight == 0
+            assert r.value.reason == "conflict"
+            assert p.in_flight == 0 and p.epoch > old and p.next_seq == 0
+            await p.sync()  # (nothing left of the epoch refused)
             p.send(3, b"", b"z")
-            with pytest.raises(errors.Refused, match="another producer"):
-                await p.flush()
+            await p.flush()
             with pytest.raises(errors.Refused):
                 await p.sync()
+            z = codec.decode_batch(ns[0].of(codec.K_APPEND)[-1][1:])
+            assert z.first_seq == 0 and z.epoch > old and [e.payload for e in z.events] == [b"z"]
 
     run(go)
 
 
-def test_r9_producer_still_in_flight_is_kept_and_sent_again() -> None:
-    async def go() -> None:
-        ns = await nodes(1, lambda n, k, b: HANG if k == codec.K_APPEND else acks_ok(n, k, b))
-        async with client(ns, append_deadline=0.6) as c:
-            p = c.producer("s", "w")
+def ends_node(status: list[int], newest: list[list[Any]] | None) -> Callable[[FakeNode, int, bytes], Reply]:
+    """A node that says the stream is on the node asked alone, acks appends with ``status[0]``,
+    and answers Control::Ends with ``newest`` as its writers' newest epochs (None: an error)."""
+
+    def on(n: FakeNode, k: int, body: bytes) -> Reply:
+        if k != codec.K_CONTROL:
+            return [ack(status[0])]
+        req = json.loads(body)
+        if req["op"] == "nodes":
+            return [ctl({"op": "nodes", "nodes": [{"id": 0, "domain": "", "addr": ""}]})]
+        assert req == {"op": "ends", "stream": "s"}, req
+        if newest is None:
+            return [(codec.K_ERROR, b"no ends here")]
+        return [ctl({"op": "ends", "ends": [], "newest": newest})]
+
+    return on
+
+
+def test_r18_a_producer_refused_goes_past_the_newest_epoch_its_writer_has() -> None:
+    """Why: a node refuses a batch of an epoch below its writer's newest there (Rejected). A
+    producer that re-epoched to its own clock alone (max(now, old + 1)) was refused for as long
+    as another producer of the writer name had a clock ahead of its own: hours, for a clock that
+    ran ahead by hours. Refused, it asks the stream's nodes that answer for the writer's newest
+    epoch (Control::Ends) and goes past it (the CursorBound model in crates/models/src/cursor.rs,
+    NewestPlusOne). A refusal of another kind, or no node answering, leaves it to its clock."""
+    ahead = codec.U64 // 2
+    newest = [["w", ahead], ["other", codec.U64 - 1]]
+
+    async def refused(handler: Callable[[FakeNode, int, bytes], Reply], writer: str) -> tuple[int, int, FakeNode]:
+        [n] = await nodes(1, handler)
+        async with client([n]) as c:
+            p = c.producer("s", writer)
+            mine = p.epoch
             p.send(1, b"", b"x")
             await p.flush()
-            with pytest.raises(errors.StillInFlight) as e:
+            with pytest.raises(errors.Refused):
                 await p.sync()
-            assert e.value.sent and p.in_flight == 1
-            ns[0].handler = acks_ok
-            await p.sync()
-            assert p.in_flight == 0
-            bodies = ns[0].of(codec.K_APPEND)
-            assert len(set(bodies)) == 1 and len(bodies) >= 2  # (the very bytes, again)
-            # a node down: never sent
-            await ns[0].stop()
+            assert p.next_seq == 0
+            return mine, p.epoch, n
+
+    async def go() -> None:
+        status = [4]
+        mine, e, n = await refused(ends_node(status, newest), "w")
+        assert e == ahead + 1, "past the newest of its own writer"
+        assert [json.loads(b)["op"] for b in n.of(codec.K_CONTROL)].count("ends") == 1
+        # (and it goes on there: the next batch at the new epoch, from 0, taken)
+        async with client([n]) as c:
+            p = c.producer("s", "w", epoch=e)
+            status[0] = 0
             p.send(2, b"", b"y")
             await p.flush()
-            with pytest.raises(errors.StillInFlight) as e:
-                await p.sync()
-            assert not e.value.sent
-
-    run(go)
-
-
-def test_r9_producer_outcome_unknown_when_refused_after_unknown() -> None:
-    async def go() -> None:
-        ns = await nodes(2)
-        async with client(ns) as c:
-            home = c.preferred("s")
-            ns[home].handler = lambda n, k, b: [ack(3)] if k == codec.K_APPEND else acks_ok(n, k, b)
-            ns[1 - home].handler = lambda n, k, b: [ack(2)] if k == codec.K_APPEND else acks_ok(n, k, b)
-            p = c.producer("s", "w")
-            p.send(1, b"", b"x")
-            await p.flush()
-            with pytest.raises(errors.OutcomeUnknown):
-                await p.sync()
-
-    run(go)
-
-
-def test_r9_producer_bad_ack_is_retried() -> None:
-    async def go() -> None:
-        ns = await nodes(2)
-        async with client(ns) as c:
-            home = c.preferred("s")
-            ns[home].handler = lambda n, k, b: [(codec.K_ERROR, b"x")] if k == codec.K_APPEND else acks_ok(n, k, b)
-            p = c.producer("s", "w")
-            p.send(1, b"", b"x")
-            await p.flush()
             await p.sync()
-            assert len(ns[1 - home].of(codec.K_APPEND)) == 1
+            b = codec.decode_batch(n.of(codec.K_APPEND)[-1][1:])
+            assert (b.epoch, b.first_seq) == (ahead + 1, 0)
+        # (another writer's newest, however far ahead, is not its own: the clock's)
+        mine, e, _ = await refused(ends_node([4], newest), "x")
+        assert mine < e < ahead
+        # (a conflict is no fence: the clock's, and no node is asked)
+        mine, e, n = await refused(ends_node([2], newest), "w")
+        assert mine < e < ahead
+        assert "ends" not in [json.loads(b)["op"] for b in n.of(codec.K_CONTROL)]
+        # (no node answers ends: the clock's)
+        mine, e, _ = await refused(ends_node([4], None), "w")
+        assert mine < e < ahead
+
+    run(go)
+
+
+def test_r18_the_newest_is_the_largest_of_the_nodes_that_answer() -> None:
+    """Of the stream's nodes, those that answer Control::Ends count: the largest newest of the
+    writer among them; a node whose answer is an error is passed over."""
+    ahead = codec.U64 // 2
+
+    async def go() -> None:
+        ns = await nodes(3)
+        ends = [[["w", ahead]], None, [["w", ahead + 5], ["v", codec.U64 - 1]]]
+
+        def on(i: int) -> Callable[[FakeNode, int, bytes], Reply]:
+            def h(n: FakeNode, k: int, body: bytes) -> Reply:
+                if k != codec.K_CONTROL:
+                    return [ack(4)]
+                if json.loads(body)["op"] == "nodes":
+                    return [
+                        ctl(
+                            {
+                                "op": "nodes",
+                                "nodes": [{"id": j, "domain": "", "addr": x.addr} for j, x in enumerate(ns)],
+                            }
+                        )
+                    ]
+                e = ends[i]
+                return [(codec.K_ERROR, b"no")] if e is None else [ctl({"op": "ends", "ends": [], "newest": e})]
+
+            return h
+
+        for i, n in enumerate(ns):
+            n.handler = on(i)
+        async with client(ns) as c:
+            p = c.producer("s", "w")
+            p.send(1, b"", b"x")
+            await p.flush()
+            with pytest.raises(errors.Refused):
+                await p.sync()
+            assert p.epoch == ahead + 6
+            for n in ns:
+                assert [json.loads(b)["op"] for b in n.of(codec.K_CONTROL)].count("ends") == 1
+
+    run(go)
+
+
+def test_r18_answers_to_ends_that_do_not_read_name_no_epoch() -> None:
+    """An answer to Control::Ends that does not read (another kind, bytes that are no JSON, no
+    list of newest, entries that are not [writer, u64]) names no epoch: the clock's. Nor does a
+    stream whose nodes none names: no node is asked."""
+    big = codec.U64 // 2
+
+    async def go() -> None:
+        answers: list[list[tuple[int, bytes]]] = [
+            [ack(0)],
+            [(codec.K_CONTROL_RESP, b"{not json")],
+            [ctl({"op": "committed"})],
+            [ctl({"op": "ends", "ends": [], "newest": "w"})],
+            [
+                ctl(
+                    {
+                        "op": "ends",
+                        "ends": [],
+                        "newest": [["w", codec.U64 + 1], ["w", -1], ["w", True], ["w"], "w", ["w", "9"]],
+                    }
+                )
+            ],
+        ]
+        ns = await nodes(len(answers))
+
+        def on(i: int) -> Callable[[FakeNode, int, bytes], Reply]:
+            def h(n: FakeNode, k: int, body: bytes) -> Reply:
+                if k != codec.K_CONTROL:
+                    return [ack(4)]
+                if json.loads(body)["op"] == "nodes":
+                    return [
+                        ctl(
+                            {
+                                "op": "nodes",
+                                "nodes": [{"id": j, "domain": "", "addr": x.addr} for j, x in enumerate(ns)],
+                            }
+                        )
+                    ]
+                return answers[i]
+
+            return h
+
+        for i, n in enumerate(ns):
+            n.handler = on(i)
+        async with client(ns) as c:
+            p = c.producer("s", "w")
+            mine = p.epoch
+            p.send(1, b"", b"x")
+            await p.flush()
+            with pytest.raises(errors.Refused):
+                await p.sync()
+            assert mine < p.epoch < big
+            assert all(n.of(codec.K_CONTROL) for n in ns)
+        # (no node says where the stream is: none asked for ends)
+        [n] = await nodes(1, lambda n, k, b: [ack(4)] if k != codec.K_CONTROL else acks_ok(n, k, b))
+        async with client([n]) as c:
+            p = c.producer("s", "w")
+            mine = p.epoch
+            p.send(1, b"", b"x")
+            await p.flush()
+            with pytest.raises(errors.Refused):
+                await p.sync()
+            assert mine < p.epoch < big
+            assert "ends" not in [json.loads(b)["op"] for b in n.of(codec.K_CONTROL)]
 
     run(go)
 

@@ -319,6 +319,29 @@ class Mesh:
             its[0], its[k] = its[k], its[0]
         return its, total, dedup, True
 
+    async def _newest(self, stream: str, writer: str) -> int:
+        """The newest epoch of ``writer`` the stream's nodes that answer ``Control::Ends`` name:
+        the epoch below which they take no batch of it (``Client::newest``). A node that does not
+        answer, or answers what does not read, is passed over; 0 if none answers."""
+        its, _, _, ok = await self._readers(stream, self.preferred(stream))
+        if not ok:
+            return 0
+        req = codec.ctl_stream("ends", stream)
+
+        async def of(i: int) -> int:
+            try:
+                kind, b = await self._call(i, codec.K_CONTROL, req)
+                d = codec.parse_json(b) if kind == codec.K_CONTROL_RESP else None
+            except Leader0Error:
+                return 0
+            newest = d.get("newest") if isinstance(d, dict) and d.get("op") == "ends" else None
+            if not isinstance(newest, list):
+                return 0
+            mine = [e[1] for e in newest if isinstance(e, list) and len(e) == 2 and e[0] == writer]
+            return max((e for e in mine if codec.is_u64(e)), default=0)
+
+        return max(await asyncio.gather(*(of(i) for i in its)))
+
     async def _position(self, stream: str, group: str) -> tuple[Cursor | None, int]:
         """The group's position from enough of the client's nodes (``position``), and its
         generation: None if none has one."""
