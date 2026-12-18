@@ -4112,6 +4112,7 @@ mod model_iceberg_review {
                 .await
                 .is_success()
         );
+        x.export_pass_at(crate::store::now_ms()).await?;
         // (x holds the table it committed; y commits before x's merge)
         assert!(
             y.append(1, Batch::encode(&log("b"), 0, &[(1, b"y")])?)
