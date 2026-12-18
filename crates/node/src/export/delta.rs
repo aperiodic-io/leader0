@@ -237,6 +237,17 @@ mod props {
                 "00000000000000000010.checkpoint.not-a-uuid.parquet".to_string(),
                 None,
             ),
+            // (a uuid of the right groups without its dashes, and one cut short)
+            (
+                "00000000000000000010.checkpoint.3a0d65cd_4056-49b8-937b-95f9e3ee90e5.parquet"
+                    .to_string(),
+                None,
+            ),
+            (
+                "00000000000000000010.checkpoint.3a0d65cd-4056-49b8-937b-95f9e3ee90.parquet"
+                    .to_string(),
+                None,
+            ),
             ("00000000000000000010.json.bak".to_string(), None),
             ("00000000000000000010".to_string(), None),
             ("000000000000000000010.json".to_string(), None),

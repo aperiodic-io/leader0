@@ -2927,9 +2927,8 @@ impl<X: Ext> Exporter<X> {
         let mut versions: Vec<(u64, Path)> = vec![];
         let mut checkpoints: Vec<(u64, Path)> = vec![];
         for m in &listed {
-            let Some(rel) = m.location.prefix_match(&dir) else {
-                continue;
-            };
+            let rel = (m.location.prefix_match(&dir))
+                .with_context(|| format!("{}: listed outside {dir}", m.location))?;
             let rel: String = rel
                 .map(|p| p.as_ref().to_string())
                 .collect::<Vec<_>>()
@@ -3719,6 +3718,9 @@ mod props {
             })),
             line(meta_json(&|m| {
                 m["metaData"]["format"]["unknown"] = serde_json::json!(1);
+            })),
+            line(meta_json(&|m| {
+                m["metaData"]["format"] = serde_json::json!(1);
             })),
             line(meta_json(&|m| {
                 m["metaData"]["format"]["provider"] = serde_json::json!(1);
