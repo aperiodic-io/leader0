@@ -671,6 +671,31 @@ mod tests {
         assert_eq!(dups(&mut d, &[7], 13), [false]);
     }
 
+    /// Why: the cross-stream cap's squeeze takes a stream's oldest quarter of seconds, by the
+    /// seconds the entries carry and not their flags (a confirmed claim's top bit, `CONFIRMED`):
+    /// from the oldest second held, one step of a quarter of the way to now, at least one.
+    /// Confirmed claims of seconds 10 to 13, squeezed at 14: the step is 1, so 10 goes and the
+    /// boundary second 11 stays (an entry is kept past `oldest`, not at it).
+    #[test]
+    fn a_squeeze_takes_the_oldest_second_of_confirmed_claims_and_no_other() {
+        let mut d = Dedup::new(100, 3, 1 << 30);
+        for (id, at) in [(1, 10), (2, 11), (3, 12), (4, 13)] {
+            assert_eq!(acked(&mut d, &[id], at), [false]);
+        }
+        assert!(d.squeeze(14), "it kept ids older than now");
+        let held: Vec<u64> = (1..=4).filter(|id| d.seen.contains_key(id)).collect();
+        assert_eq!(held, [2, 3, 4]);
+        assert_eq!(d.oldest_s, 11);
+        // (and a node that squeezes nothing old says so)
+        let mut e = Dedup::new(100, 3, 1 << 30);
+        assert_eq!(acked(&mut e, &[1], 14), [false]);
+        assert!(!e.squeeze(14), "only the current second's: nothing older");
+        assert!(
+            e.seen.contains_key(&1),
+            "the current second's is never taken"
+        );
+    }
+
     /// Why: at the cap a replica's recorded ids lose their oldest quarter, and the window
     /// shortens to just past the newest second dropped, not further: an id of the next second
     /// is still held. (Held, not a duplicate: a recorded id never drops an event, rule
