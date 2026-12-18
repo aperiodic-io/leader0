@@ -2129,7 +2129,10 @@ impl<X: Ext> Exporter<X> {
                 (true, Some(u)) => u.read_cold(node, log, at, &crate::obj::BACKGROUND).await?,
                 _ => None,
             };
-            let Some(chunk) = cold else { return Ok(None) };
+            // (nothing anywhere at or past where the log begins here: none read; behind it, skipped)
+            let Some(chunk) = cold else {
+                return Ok(Some(vec![]).filter(|_| local <= at));
+            };
             for b in chunk.parsed()? {
                 got.push((self.accept_of(&b, None), b));
             }
@@ -2180,9 +2183,6 @@ impl<X: Ext> Exporter<X> {
                 .source_batches(node, log, at, synced, local, class.tier)
                 .await?
             else {
-                if local <= at {
-                    break;
-                }
                 self.stats.skipped.fetch_add(local - at, Relaxed);
                 (at, mark) = (local, local);
                 continue;
@@ -3019,14 +3019,13 @@ fn iceberg_parquet_schema(
 ) -> Result<parquet::schema::types::Type> {
     use parquet::basic::{ConvertedType, Repetition, Type as Physical};
     use parquet::schema::types::{GroupTypeBuilder, Type};
-    let mut fields = vec![];
-    let add = |fields: &mut Vec<Arc<Type>>,
+    let mut fields: Vec<Result<Arc<Type>, parquet::errors::ParquetError>> = vec![];
+    let add = |fields: &mut Vec<Result<Arc<Type>, parquet::errors::ParquetError>>,
                name: &str,
                physical: Physical,
                rep: Repetition,
                converted: ConvertedType,
-               id: i32|
-     -> Result<()> {
+               id: i32| {
         let mut b = Type::primitive_type_builder(name, physical)
             .with_repetition(rep)
             .with_id(Some(id));
@@ -3035,8 +3034,7 @@ fn iceberg_parquet_schema(
                 .with_converted_type(converted)
                 .with_logical_type(Some(parquet::basic::LogicalType::String));
         }
-        fields.push(Arc::new(b.build()?));
-        Ok(())
+        fields.push(b.build().map(Arc::new));
     };
     add(
         &mut fields,
@@ -3045,7 +3043,7 @@ fn iceberg_parquet_schema(
         Repetition::REQUIRED,
         ConvertedType::UTF8,
         1,
-    )?;
+    );
     add(
         &mut fields,
         "writer",
@@ -3053,7 +3051,7 @@ fn iceberg_parquet_schema(
         Repetition::REQUIRED,
         ConvertedType::UTF8,
         2,
-    )?;
+    );
     add(
         &mut fields,
         "epoch",
@@ -3061,7 +3059,7 @@ fn iceberg_parquet_schema(
         Repetition::REQUIRED,
         ConvertedType::NONE,
         3,
-    )?;
+    );
     add(
         &mut fields,
         "seq",
@@ -3069,7 +3067,7 @@ fn iceberg_parquet_schema(
         Repetition::REQUIRED,
         ConvertedType::NONE,
         4,
-    )?;
+    );
     add(
         &mut fields,
         "event_time_us",
@@ -3077,7 +3075,7 @@ fn iceberg_parquet_schema(
         Repetition::REQUIRED,
         ConvertedType::NONE,
         5,
-    )?;
+    );
     add(
         &mut fields,
         "accept_ms",
@@ -3085,7 +3083,7 @@ fn iceberg_parquet_schema(
         Repetition::REQUIRED,
         ConvertedType::NONE,
         6,
-    )?;
+    );
     add(
         &mut fields,
         "key",
@@ -3093,7 +3091,7 @@ fn iceberg_parquet_schema(
         Repetition::REQUIRED,
         ConvertedType::NONE,
         7,
-    )?;
+    );
     add(
         &mut fields,
         "payload",
@@ -3101,7 +3099,7 @@ fn iceberg_parquet_schema(
         Repetition::REQUIRED,
         ConvertedType::NONE,
         8,
-    )?;
+    );
     let mut id = 9;
     for c in cols {
         let (physical, converted) = match c.kind {
@@ -3119,7 +3117,7 @@ fn iceberg_parquet_schema(
             Repetition::OPTIONAL,
             converted,
             id,
-        )?;
+        );
         id += 1;
     }
     for name in layout.columns() {
@@ -3135,9 +3133,10 @@ fn iceberg_parquet_schema(
             },
             ConvertedType::UTF8,
             id,
-        )?;
+        );
         id += 1;
     }
+    let fields = fields.into_iter().collect::<Result<Vec<_>, _>>()?;
     Ok(GroupTypeBuilder::new("leader0")
         .with_fields(fields)
         .build()?)

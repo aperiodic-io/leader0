@@ -2399,7 +2399,7 @@ mod model_iceberg {
     /// files read.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cut_manifest_or_list_is_refused_not_read_as_fewer_files() -> Result<()> {
-        for what in ["manifest", "list"] {
+        for what in ["manifest", "list", "count"] {
             let data = tempfile::tempdir()?;
             let table = tempfile::tempdir()?;
             let url = format!("file://{}", table.path().display());
@@ -2465,6 +2465,12 @@ mod model_iceberg {
             };
             let bytes = std::fs::read(&cut)?;
             let cutdown = match what {
+                // (a list that says a manifest holds one more file than it does)
+                "count" => {
+                    let mut all = read_manifest_list_bytes(&bytes)?;
+                    all.last_mut().unwrap().added_files_count += 1;
+                    write_manifest_list_bytes(7, None, 3, &all)?
+                }
                 // (a few bytes short of its length)
                 "manifest" => bytes[..bytes.len() - 3].to_vec(),
                 // (a valid list of no manifests: the header alone)
@@ -2478,6 +2484,9 @@ mod model_iceberg {
                 .await
                 .unwrap_err();
             assert!(!format!("{e:#}").is_empty(), "{what}");
+            if what == "count" {
+                assert!(format!("{e:#}").contains("its manifest list says"), "{e:#}");
+            }
         }
         Ok(())
     }
