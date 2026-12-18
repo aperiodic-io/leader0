@@ -533,12 +533,12 @@ struct Other {
 }
 
 impl Other {
-    fn new(up: &Uploader, store: &Arc<dyn ObjectStore>) -> Other {
+    fn new(packer: &Packer, store: &Arc<dyn ObjectStore>) -> Other {
         Other {
             store: store.clone(),
-            deadline: up.packer.deadline,
-            faults: up.packer.faults.clone(),
-            patient: up.packer.patient(),
+            deadline: packer.deadline,
+            faults: packer.faults.clone(),
+            patient: packer.patient(),
         }
     }
 }
@@ -1579,7 +1579,7 @@ impl Uploader {
         // Limitation: a LIST of the scope in every destination, and a GET of each pack's index,
         // a delete of a tier stream; the tenant's own destination alone if deletes are many
         for (store, prefix) in self.dests.values() {
-            let other = Other::new(self, store);
+            let other = Other::new(&self.packer, store);
             for m in other
                 .list_objects(&prefix.clone().join(scope(stream)))
                 .await?
@@ -2405,6 +2405,36 @@ mod props_packer {
             "",
             &cfg,
         )
+    }
+
+    /// Why (a test's `patient` packer, the archive's destinations): a call is given up at the
+    /// packer's deadline unless the packer is patient, and a tenant's destination (`Other`)
+    /// is called with its packer's deadline and patience, not the default's.
+    #[tokio::test]
+    async fn a_call_is_given_up_at_the_deadline_unless_the_packer_is_patient() {
+        let d = tempfile::tempdir().unwrap();
+        let mut p = packer(d.path(), 20);
+        let store = p.store.clone();
+        let wait = Duration::from_millis(400);
+        let hang = || std::future::pending::<object_store::Result<()>>();
+        let given_up = |r: Result<object_store::Result<()>, _>| matches!(r, Ok(Err(_)));
+        assert!(given_up(
+            tokio::time::timeout(wait, p.call("GET", hang())).await
+        ));
+        assert!(given_up(
+            tokio::time::timeout(wait, Other::new(&p, &store).call("GET", hang())).await
+        ));
+        p.patient = true;
+        assert!(
+            tokio::time::timeout(wait, p.call("GET", hang()))
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(wait, Other::new(&p, &store).call("GET", hang()))
+                .await
+                .is_err()
+        );
     }
 
     /// Why (the archive's Deadline, leader0-models `archive`): a call that puts or removes is
