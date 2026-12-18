@@ -1118,16 +1118,22 @@ impl<X: Ext> Exporter<X> {
         mut removes: Vec<String>,
         require_live: &[String],
         now: u64,
+        with_marks: bool,
     ) -> Result<bool> {
         let cfg = &self.cfg;
         let (table_schema, parts, _) = schema_json(cfg)?;
         let avro_schema = manifest_schema(&parts)?;
         let layout = cfg.layout();
-        let marks: BTreeMap<String, u64> = st
-            .read
-            .iter()
-            .map(|(log, &(_, mark))| (app_id(log), mark))
-            .collect();
+        // (a compaction moves no watermark: the rows a pass has read and not written are in no
+        // file, and a mark past them would lose them with the pass, as Delta's `merge` has no `txn`)
+        let marks: BTreeMap<String, u64> = match with_marks {
+            true => st
+                .read
+                .iter()
+                .map(|(log, &(_, mark))| (app_id(log), mark))
+                .collect(),
+            false => BTreeMap::new(),
+        };
         let initial: BTreeMap<String, Option<u64>> = {
             let t = st.ice.as_ref().context("no Iceberg table")?;
             marks
@@ -1452,7 +1458,7 @@ impl<X: Ext> Exporter<X> {
             );
         }
         (st.bytes, st.since, st.open) = (0, None, 0);
-        self.iceberg_commit_files(st, adds, removes, &[], now)
+        self.iceberg_commit_files(st, adds, removes, &[], now, true)
             .await?;
         st.read.retain(|_, r| r.0 != r.1);
         Ok(())
@@ -1495,7 +1501,7 @@ impl<X: Ext> Exporter<X> {
             );
         }
         let committed = self
-            .iceberg_commit_files(st, adds, picked.clone(), &picked, now)
+            .iceberg_commit_files(st, adds, picked.clone(), &picked, now, false)
             .await?;
         if committed {
             self.stats.compactions.fetch_add(1, Relaxed);
@@ -2049,6 +2055,62 @@ mod model_iceberg {
         Ok(())
     }
 
+    /// Why: a compaction commits files only, as Delta's `merge` does. It used to record the
+    /// watermark of rows a pass had read and not yet written, so a crash after it lost them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_compaction_commits_no_watermark_of_rows_still_waiting() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let table = tempfile::tempdir()?;
+        let url = format!("file://{}", table.path().display());
+        let open = |extra: serde_json::Value| {
+            let mut cfg = NodeConfig::single(0, "a", data.path().into(), "tok".into());
+            cfg.export = Some(config(&url, extra));
+            cfg.streams.insert(
+                "trades".into(),
+                StreamConfig {
+                    export: true,
+                    ..Default::default()
+                },
+            );
+            LocalNode::open(cfg)
+        };
+        let log = LogId {
+            stream: "trades".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        // two small files in one partition, committed a pass each
+        let node = open(serde_json::json!({})).await?;
+        for seq in 0..2u64 {
+            let b = Batch::encode(&log, seq, &[(seq + 1, b"x")])?;
+            assert!(node.append(1, b).await.is_success());
+            node.export_pass_at(crate::store::now_ms()).await?;
+        }
+        assert_eq!(live_files_iceberg(&url).await?.len(), 2);
+        node.shutdown().await;
+        // a pass that reads a third event and does not write it (its delay is not up), and
+        // merges the two files meanwhile; the node then dies
+        let node = open(serde_json::json!({"compact_files": 2, "max_delay_ms": 3_600_000})).await?;
+        assert!(
+            node.append(1, Batch::encode(&log, 2, &[(3, b"x")])?)
+                .await
+                .is_success()
+        );
+        node.export_pass_at(crate::store::now_ms()).await?;
+        assert_eq!(live_files_iceberg(&url).await?.len(), 1, "merged");
+        node.shutdown().await;
+        let node = open(serde_json::json!({})).await?;
+        node.export_pass_at(crate::store::now_ms()).await?;
+        let mut seqs: Vec<u64> = scan_iceberg(&url)
+            .await?
+            .iter()
+            .map(|(_, r)| r.seq)
+            .collect();
+        seqs.sort();
+        assert_eq!(seqs, [0, 1, 2]);
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn compacts_deletes_expires_and_reads_keys_and_hours() -> Result<()> {
         let data = tempfile::tempdir()?;
@@ -2497,7 +2559,7 @@ mod model_iceberg {
             let st = states.get_mut("_").unwrap();
             st.read.insert(la2.clone(), (1, 1));
             let e = ex
-                .iceberg_commit_files(st, vec![], vec![], &[], now + 2)
+                .iceberg_commit_files(st, vec![], vec![], &[], now + 2, true)
                 .await
                 .unwrap_err();
             assert!(format!("{e:#}").contains("another node"), "{e:#}");
@@ -2568,7 +2630,14 @@ mod model_iceberg {
             unreachable!("x state should not have reloaded");
         }
         let committed = ex
-            .iceberg_commit_files(st, vec![], vec![old_path.clone()], &[old_path], now + 2)
+            .iceberg_commit_files(
+                st,
+                vec![],
+                vec![old_path.clone()],
+                &[old_path],
+                now + 2,
+                false,
+            )
             .await?;
         assert!(
             !committed,
@@ -2900,7 +2969,7 @@ mod model_iceberg {
         };
         // A no-op commit returns false (no new metadata version).
         assert!(
-            !ex.iceberg_commit_files(&mut st, vec![], vec![], &[], 1)
+            !ex.iceberg_commit_files(&mut st, vec![], vec![], &[], 1, true)
                 .await?
         );
         // Rows past remote retention are all dropped in commit, which then no-ops.
@@ -3006,7 +3075,7 @@ mod model_iceberg {
         };
         store.put_fault(".metadata.json", Fault::Fail);
         let e = ex
-            .iceberg_commit_files(&mut cst, vec![file], vec![], &[], 200)
+            .iceberg_commit_files(&mut cst, vec![file], vec![], &[], 200, true)
             .await
             .unwrap_err();
         assert!(format!("{e:#}").contains("fault"), "{e:#}");
