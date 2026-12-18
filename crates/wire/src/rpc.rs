@@ -406,6 +406,18 @@ impl Sub {
     }
 }
 
+/// Takes a request back out of `pending`, or a feed out of `subs`, unless disarmed (its frame
+/// was taken by the connection's queue): `enqueue`, `open`.
+struct Unregister<'a, T>(Option<(&'a Mutex<BTreeMap<u64, T>>, u64)>);
+
+impl<T> Drop for Unregister<'_, T> {
+    fn drop(&mut self) {
+        if let Some((map, id)) = self.0.take() {
+            map.lock().remove(&id);
+        }
+    }
+}
+
 /// Client side of a multiplexed connection.
 pub struct RpcClient {
     tx: mpsc::Sender<Frame>,
@@ -575,15 +587,20 @@ impl RpcClient {
         Ok((self.open(kind, body, Sub::Admitted(tx)).await?, rx))
     }
 
+    /// Registers the feed, then sends its first frame. A caller that gives up before the
+    /// frame is taken by the connection's queue (this future dropped while the queue has no
+    /// room) takes the feed back out, as `enqueue` does its request: a stalled peer does not
+    /// fill `subs`.
     async fn open(&self, kind: Kind, body: bytes::Bytes, sub: Sub) -> Result<u64> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.subs.lock().insert(id, sub);
+        let mut guard = Unregister(Some((&self.subs, id)));
         // (registered, then checked: a reader that ends after this lets go of it)
         if self.is_closed() {
-            self.subs.lock().remove(&id);
             bail!("connection closed");
         }
         self.again(Frame::new(kind, id, body)).await?;
+        guard.0 = None;
         Ok(id)
     }
 
@@ -635,15 +652,6 @@ impl RpcClient {
         kind: Kind,
         body: bytes::Bytes,
     ) -> Result<(u64, oneshot::Receiver<Frame>)> {
-        /// Takes the request back out of `pending` unless disarmed (its frame was taken).
-        struct Unregister<'a>(Option<(&'a Pending, u64)>);
-        impl Drop for Unregister<'_> {
-            fn drop(&mut self) {
-                if let Some((pending, id)) = self.0.take() {
-                    pending.lock().remove(&id);
-                }
-            }
-        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().insert(id, tx);
@@ -1667,6 +1675,34 @@ mod props {
             c.pending.lock().len(),
             taken.len(),
             "requests left registered after their caller gave up"
+        );
+    }
+
+    /// Why: a feed whose opener gave up while its first frame waited for room on the
+    /// connection's way out (`open`'s send, on a peer that reads nothing) was left in `subs`
+    /// for ever, as `enqueue`'s requests once were in `pending`: the timeout dropped the
+    /// future after the insert. What stays registered is the feeds whose frames were taken.
+    #[tokio::test(start_paused = true)]
+    async fn model_a_feed_cancelled_before_its_frame_is_queued_is_not_left_registered() {
+        let (ours, _theirs) = tokio::io::duplex(1); // (never read)
+        let (r, w) = tokio::io::split(ours);
+        let c = RpcClient::start(Box::new(r), Box::new(w));
+        let mut taken = Vec::new();
+        for _ in 0..5000 {
+            let q = tokio::time::timeout(
+                Duration::from_millis(1),
+                c.feed(Kind::Subscribe, bytes::Bytes::new(), 1),
+            )
+            .await;
+            if let Ok(q) = q {
+                taken.push(q.unwrap());
+            }
+        }
+        assert!(taken.len() < 5000, "the channel never filled");
+        assert_eq!(
+            c.subs.lock().len(),
+            taken.len(),
+            "feeds left registered after their opener gave up"
         );
     }
 
