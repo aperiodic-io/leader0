@@ -1438,7 +1438,7 @@ mod replication {
         fn a_resend_due_to_an_expired_peer_is_work_left_and_its_repair_is_not() {
             let m = model();
             let mut s = m.init()[0];
-            s.sends = [m.max_sends; 2];
+            s.sends = [m.max_sends; 4];
             s.st[0][0] = encode_st(0, false, ST_SYNCED);
             s.st[1][0] = s.st[0][0];
             assert!(!m.settled(&s), "node 2 is due a repair");
@@ -1460,7 +1460,7 @@ mod replication {
             };
             for n in 0..m.nodes {
                 let mut s = m.init()[0];
-                s.sends = [m.max_sends; 2];
+                s.sends = [m.max_sends; 4];
                 s.st[n as usize][0] = encode_st(0, false, ST_SYNCED);
                 // its peers' retention took theirs; it learned of other bytes, held nowhere
                 s.expired = (0..m.nodes)
@@ -2246,8 +2246,6 @@ mod under {
 // Case registration (one a config of the four retired TLA+ specs)
 // ============================================================================
 
-/// `MC_conflict` with what clients are told: two variants of one identity, `RefusedNotHeld`.
-
 /// Two batches carrying one event key, dedup on, one fault: a power loss under write caching
 /// (`caching`), else a lost disk; `DedupLosesNothing` with `claim`.
 fn dedup_faults(claim: Claim, caching: bool, losses: u8) -> replication::Replication {
@@ -2280,6 +2278,7 @@ fn dedup_faults(claim: Claim, caching: bool, losses: u8) -> replication::Replica
     }
 }
 
+/// `MC_conflict` with what clients are told: two variants of one identity, `RefusedNotHeld`.
 fn conflict_told(conflict_stops: bool) -> replication::Replication {
     use replication::{Invs, Replication};
     Replication {
