@@ -101,7 +101,15 @@ fn accept_event() -> impl Strategy<Value = (u64, Vec<(u64, u64)>, u64)> {
             log.push((epoch, s));
             (epoch, log, floor)
         });
-    let raw = (any::<u64>(), raw_log(), 0u64..6).prop_map(|(e, log, f)| (e, log, f));
+    // (raw runs, half of them offered by the epoch of their last run: else nearly every one is
+    // refused as another owner's before the runs are looked at)
+    let raw = (any::<u64>(), raw_log(), 0u64..6, any::<bool>()).prop_map(|(e, log, f, own)| {
+        let e = match (own, log.last()) {
+            (true, Some(r)) => r.0,
+            _ => e,
+        };
+        (e, log, f)
+    });
     prop_oneof![3 => valid, 1 => raw]
 }
 
@@ -987,6 +995,8 @@ fn malformed_logs_and_empty_logs_follow_the_old_predicates() {
         vec![(1, 0), (2, 2), (3, 1)],
         vec![(1, 0), (2, 2), (2, 3)],
         vec![(1, 0), (2, 1)],
+        vec![(1, 0), (2, 0)],
+        vec![(1, 0), (2, 3), (4, 3)],
     ] {
         assert_eq!(decide::is_log(&log), old_is_log(&log));
         assert_eq!(decide::from_zero(&log), old_from_zero(&log));
@@ -1116,5 +1126,21 @@ fn ranking_ties_pick_the_old_copy() {
                 (b.log, b.len, b.ckpt, b.ckpt_node)
             );
         }
+    }
+}
+
+/// Why: a log's runs start at rising numbers (`is_log`): one whose two runs start at the same
+/// number names two owners' entries at one number, and an owner offering it is refused as
+/// malformed, the copy left as it was (model `Adopt`; the mutant `<=` for `<` in `is_log` went
+/// unseen by the random traces, whose malformed logs were refused for their epoch first).
+#[test]
+fn a_log_with_two_runs_at_one_number_is_refused() {
+    for log in [vec![(1, 0), (2, 0)], vec![(1, 0), (2, 3), (4, 3)]] {
+        let epoch = log.last().unwrap().0;
+        let copy = Replica::default();
+        let (mut old, mut new) = (OldCopy::from(&copy), copy.clone());
+        assert_eq!(new.accept(epoch, &log, 0), Err(Refused::Malformed));
+        assert_eq!(old.accept(epoch, &log, 0), Err(Refused::Malformed));
+        assert_eq!(new, copy);
     }
 }
