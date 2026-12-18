@@ -2248,6 +2248,15 @@ What the mesh provides:
   or settle it beyond the above.
 * A batch that returned `Unknown` may still exist. The client retries the same
   bytes, and repair propagates whatever copies exist.
+* **A consistent consumer reads an owned stream.** A plain stream gives each reader every
+  acknowledged batch, in each writer's order, as of what the nodes it asks hold: readers that
+  ask other nodes at another moment see the writers' logs interleaved differently, and dedup
+  at the write path is best effort (a node keeps a second copy of an event rather than risk
+  losing one). A workflow or a queue that needs every consumer to agree on one history, and
+  to resume from a decision it made, uses an owned stream (`Client::own`, Enterprise): one
+  owner at a time appends with the number it expects, every node fences an older owner, and
+  the owner's checkpoint (`Owner::checkpoint`, `read_checkpoint`) is the state each consumer
+  resumes from, the same on every node.
 * Every one of a stream's nodes converges to the union of all its copies (anti-entropy).
   Given the same content, reads are deterministic.
 

@@ -1878,7 +1878,12 @@ replicas sending the same key, one attempt per batch plus repair; `MC_one_copy`:
 | `MC_one_copy_write_caching_off` | the same bound without write caching | `AckedSurvive` | 18 |
 | `MC_end4_fixed` | none, four nodes, 3 ends | `EndCoversAcked`, `AckedInCopiesDomains` | 880 |
 | `MC_end4` (expect) | none, four nodes, 2 ends | `EndCoversAcked` fails | |
-| `MC_dedup_caching` (expect) | write caching, 1 power loss | `DedupLosesNothing` fails: open finding below | |
+| `MC_dedup_caching` | write caching, 1 power loss or 1 lost disk; `drop_acked_only` | `DedupLosesNothing`, `AckedSurvive`, `AckedInCopiesDomains` | 4,926,514 |
+| `MC_dedup_caching_claimed` (expect) | as `MC_dedup_caching`, a key claimed at once (the code before the rule) | `DedupLosesNothing` fails: the finding below | |
+| `MC_dedup_caching_durable` | write caching, 1 power loss, no lost disk; a claim counts once its batch is synced on the node | `DedupLosesNothing` | 3,783,827 |
+| `MC_dedup_lost_disk` | no write caching, 1 lost disk; `drop_acked_only` | `DedupLosesNothing`, `AckedSurvive`, `AckedInCopiesDomains` | 791,586 |
+| `MC_dedup_lost_disk_claimed` (expect) | as `MC_dedup_lost_disk`, claimed at once | `DedupLosesNothing` fails | |
+| `MC_dedup_lost_disk_durable` (expect) | as `MC_dedup_lost_disk`, a claim counts once synced on the node | `DedupLosesNothing` fails: the claimer's only copy was on the disk lost | |
 | `MC_repair_unfixed` (expect) | 1 power loss; repair not recording keys | `IndexCoversHeld` fails |
 | `MC_dedup_refused` (expect) | 2 power losses; a replica records the keys of a batch it refuses | `DedupLosesNothing` fails | |
 
@@ -1889,22 +1894,74 @@ events as new (`MC_end4`). Now `n - copies + 1`. Test:
 `the_end_of_a_stream_on_four_nodes_merges_enough_ends_to_meet_every_acked_copy` (failed first:
 `end` was empty).
 
-**Found, open: dedup can lose an acknowledged event.** Batch `a` keeps event key `k`; batch `b`
-(the other producer replica) arrives at the same node, its `k` is dropped as a duplicate, and
-`b` is acknowledged once it is durable on 2 domains. Nothing waits for `a` to be: if `a` is
-still only on the accepting node and that node loses `a` (a power loss before the deferred
-fsync under write caching, as market-data ingestion runs it; or a lost disk), `k` is gone although `b`
-was acknowledged (`MC_dedup_caching`: 8 steps; with a lost disk, `MC_append` with
-`DedupLosesNothing` added). Without write caching and without a lost disk it holds
-(`MC_dedup`). If `a`'s producer keeps retrying `a`, the retry restores `k`; if it crashed too,
-`k` is lost. Fixing it is a design choice, left to the owner:
-1. hold `b`'s ack until every batch that claimed one of its dropped keys is acknowledged (or
-   durable on `copies` domains): no extra copies, a little ack latency for the second replica,
-   and the accepting node has to drive a claimer it could not replicate (today only repair
-   does);
-2. drop a duplicate only once its claimer is acknowledged: no latency, but replicas sending
-   within an ack round trip of each other (the common case) keep both copies;
-3. accept it and document it next to the failover limit (§7.4 of the design notes).
+**Two dedup rewrites of one batch identity.** A client's batch is rewritten by the node that
+accepts it (its duplicate events dropped, `Batch::without`), keeping its identity (`Identity`,
+rule `keep`). Two origins that accept the same batch (a retry that fails over, a hedged
+append) may drop different events of it, by what each one's window holds: the stream's nodes
+then hold two contents under one identity. That is allowed, and loses nothing by itself:
+each content holds every event of the batch that is not a copy of one its origin confirmed
+acknowledged (`drop_acked_only`), and a reader is served one of them (a node settles a
+conflict by the majority's bytes, `yield_to_majority`, or keeps its own). An event one
+content dropped is in the batch its origin confirmed, which was acknowledged on `copies`
+nodes. Two contents written by a client are the writer's responsibility
+(docs/ARCHITECTURE.md, Guarantees); two rewrites are the cluster's, and are these.
+
+**The hashes, and who could choose their inputs.**
+- A batch's identity in format 3 is 64 bits of xxh3 over its bytes (`Batch::ident`), unseeded,
+  so a client can compute it, and could look for two contents of one identity (about 2^32
+  tries for a pair). Such a pair is a conflict under the client's own identity
+  `(stream, writer, epoch, first_seq)`: it can only split the attacker's own batch, which its
+  token already writes. A peer's batch is not checked again.
+- Formats 1 and 2 name a CRC-32 (format 2: as its identity, kept across the upgrade): forgeable
+  at will (`MC_identity_narrow`). A client's batch whose header names a CRC other than its own
+  is refused (`client_refuses`), so a forged identity is again the attacker's own batch.
+- A dedup id up to 1 KiB travels as itself and is hashed by the node under its secret
+  (`dedup::secret`, drawn at start, held in memory): no producer can pick two ids of one digest.
+  An id over 1 KiB travels as its 16-byte xxh3-128, unseeded (R16): two such ids a producer
+  chose to collide are one id, and the second event is dropped as its duplicate. A producer
+  can only drop its own events this way (the window is the stream's, and a key it shares with
+  another writer's events is a key it can write already).
+- `log_hash` (a writer log's place in `Inner::fast`) is seeded per process: names chosen to
+  collide there would make every lookup a walk of them (`store::props_log_hash`).
+
+**Found and fixed: dedup could lose an acknowledged event.** Batch `a` keeps event key `k`;
+batch `b` (the other producer replica) arrives at the same node, its `k` is dropped as a
+duplicate, and `b` is acknowledged once it is durable on 2 domains. Nothing waited for `a` to
+be: if `a` was still only on the accepting node and that node lost it (a power loss before
+the deferred fsync under write caching; a lost disk), `k` was gone although `b` was
+acknowledged (`MC_dedup_caching_claimed`: 8 steps; `MC_dedup_lost_disk_claimed`). Three
+rules were checked against it (`Claim` in `crates/models/src/mesh_a.rs`):
+
+| Rule | Power loss under write caching | Lost disk | Cost |
+|---|---|---|---|
+| `Immediate` (the code before) | fails | fails | none |
+| `Durable`: a claim counts once its batch is synced on the node | holds | fails: the claimer's only copy was on the disk lost | none on the write path; under write caching a claim waits for the deferred fsync |
+| `Acked` (`drop_acked_only`, built): a claim counts once the node that accepted its batch saw it acknowledged | holds | holds | a second copy is kept when the two batches arrive within one ack round trip of each other, or at different nodes |
+
+Built: `Acked`. `Dedup::check` drops an event only against an entry confirmed acknowledged
+(its `CONFIRMED` bit) or an earlier event of its own batch, and claims the rest unconfirmed;
+`Node::append_timed` confirms a batch's claims (`LocalNode::confirm`) once its ack is a
+success, and `append_here` once its one copy is durable. A replica's copy, repair and a
+restart's rebuild record ids unconfirmed: a node that did not accept a batch cannot know it was
+acknowledged, and a durable copy of its own is not enough (the `Durable` row), so they drop
+nothing. A duplicate is the cost, never a loss; a consumer skips a later copy within its window
+(`dedup_read`). Durable ack marks a replica could learn were not built. Tests:
+`model_acked::an_event_is_dropped_only_against_a_batch_acknowledged_here` (failed first: the
+second batch's event was dropped against the first, which its peer refused),
+`dedup::tests::an_id_is_dropped_only_against_a_claim_confirmed_acknowledged`.
+
+`replace_with` (a node logs the majority's bytes, or a restore's, in place of its own under an
+identity) takes the loser's ids out of the window and records the winner's (unconfirmed). A
+confirmed claim of the loser's dropped a later copy of an event the node no longer held. Test:
+`props_alone::a_replaced_batch_s_ids_leave_the_window_and_the_winner_s_are_recorded` (failed
+first: the later event was dropped). Not verified by the model at a bound CI runs: a config with
+dedup and the yield (two batches, two bytes under one identity, three nodes) is over 8 GB of
+states. Under `Acked` the release is not needed for `DedupLosesNothing`: a claim drops only once
+its batch was acknowledged, and a node does not yield a batch it knows acknowledged
+(`ack_settles`); after a restart nothing is confirmed. The model's `Yield` takes the winner's
+kept bit and releases the loser's claim, as the code does. A recorded copy's ids count from
+when its batch was accepted (`accepted_s`, `Batch::accept_ms` or the record's), not from when
+the copy arrived.
 
 **Found and fixed.** A replica recorded the origin's kept keys before it stored the batch, and
 kept them when it then refused it (a conflict, a batch below its floor, a batch no segment of
@@ -4372,7 +4429,9 @@ and `readable_only` (option A: a batch's ids recorded only once it is readable).
 | `dedup/MC_gap` (expect) | neither rule, the code before an earlier change | `AckedAreRead` fails: `y` dropped against the stranded copy |
 | `dedup/MC_gap_release` | `release`, a refusal of `x` alone | holds, 159 states |
 | `dedup/MC_gap_readable_only` (expect) | `readable_only` | `OneCopy` fails: `P`'s `y` stored past the gap, `Q`'s `y` stored, `x` fills the gap |
-| `dedup/MC_gap_release_for_good` (expect) | `release`, `P` refused for good | `AckedAreRead` fails: the ceiling below |
+| `dedup/MC_gap_release_for_good` (expect) | `release`, `P` refused for good, `acked_only` (`drop_acked_only`: on one node a batch is acknowledged as it is stored, so the rule changes no step here) | `AckedAreRead` fails: the ceiling below |
+| `dedup/MC_gap_release_for_good_claimed` (expect) | the same, a key claimed at once (the code before `drop_acked_only`) | `AckedAreRead` fails: the ceiling is the producer's gap, not the ack |
+| `dedup/MC_gap_release_claimed` | `release`, claimed at once | holds |
 | `dedup/MC_gap_release_at_fence` (expect) | the same, the stranded ids also released when `P`'s key is revoked (`dead` 1) | `AckedAreRead` fails |
 | `dedup/MC_gap_release_on_expiry` (expect) | the same, released once the gap outlives the window (`dead` 2: at any step after the refusal, of an epoch `P` left) | `AckedAreRead` fails |
 | `dedup/MC_gap_release_dead` | `release` and `dead` 2, a refusal of `x` alone | holds, 175 states |
