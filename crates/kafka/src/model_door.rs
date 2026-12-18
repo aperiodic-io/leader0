@@ -201,6 +201,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         resp.split_off(if flex { 5 } else { 4 })
     }
 
+    /// Whether the listener closed the connection within `d`.
+    async fn closed_within(&mut self, d: Duration) -> bool {
+        let mut one = [0u8; 1];
+        let read = self.s.read(&mut one);
+        matches!(tokio::time::timeout(d, read).await, Ok(Ok(0) | Err(_)))
+    }
+
     /// Whether the listener closed the connection (within 5 s), with no answer.
     async fn closed(&mut self) -> bool {
         let mut one = [0u8; 1];
@@ -1573,6 +1580,41 @@ async fn an_idempotent_producer_retries_without_duplicates_across_a_restart() {
         produce_one(&mut c, "t", 0, &two).await,
         (UNSUPPORTED_VERSION, -1)
     );
+}
+
+/// Why (review): the request limit is 100 MiB for a client that signed in; before it does, a
+/// peer that sends a length and no body must not hold a share of the request budget (3 such
+/// connections held 200 MiB of 256), so it has 512 KiB, which SASL needs. A body has a second a
+/// MiB on top of its wait, so a slow link's large Produce is not closed and resent for good.
+/// And a Fetch names at most `MAX_FETCH_PARTITIONS`: each is a read and an answer outside the
+/// budget.
+#[tokio::test]
+async fn what_a_peer_may_make_the_listener_hold_before_and_after_it_signs_in() {
+    let n = node().await;
+    let (_d, at, _) = door(n.at, |_| {}).await;
+    let mut c = Plain::connect(at.kafka).await;
+    c.s.write_i32(MAX_UNSIGNED_BYTES as i32 + 1).await.unwrap();
+    assert!(c.closed().await, "unsigned: oversized");
+    let mut c = Plain::signed_in(at.kafka, "tenant").await;
+    c.s.write_i32(MAX_UNSIGNED_BYTES as i32 + 1).await.unwrap();
+    c.s.write_all(&[0; 100]).await.unwrap();
+    assert!(
+        !c.closed_within(Duration::from_millis(300)).await,
+        "signed in: read on"
+    );
+    assert_eq!(
+        body_wait(Duration::from_secs(30), 0),
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        body_wait(Duration::from_secs(30), 64 << 20),
+        Duration::from_millis(95_536)
+    );
+    let mut c = Plain::signed_in(at.kafka, "tenant").await;
+    let parts: Vec<(i32, i64)> = (0..10_001).map(|p| (p, 0)).collect();
+    let b = fetch_body(4, 0, 1, 1 << 20, "t", &parts);
+    c.send(FETCH, 4, &b).await;
+    assert!(c.closed().await, "too many partitions");
 }
 
 /// Why: a classic group fences a stale generation's and an expired member's heartbeat and

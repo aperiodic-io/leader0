@@ -18,8 +18,8 @@ use bytes::Bytes;
 use leader0_wire::client::NotSent;
 use leader0_wire::owned::ControlEvent;
 use leader0_wire::proto::{
-    Batch, Control, ControlResp, Kind, LogId, MAX_BATCH_BYTES, OWNER, OwnerCode, OwnerReq,
-    OwnerResp, Refused, encode_owner,
+    Batch, Control, ControlResp, Kind, LogId, MAX_BATCH_BYTES, MAX_EVENTS_PER_BATCH, OWNER,
+    OwnerCode, OwnerReq, OwnerResp, Refused, encode_owner,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -456,7 +456,7 @@ impl<A: Addon> Owner<A> {
 
     /// `read`, from node `node`.
     async fn read_from(&self, node: usize, from: u64, max_bytes: u32) -> Result<Vec<(u64, Bytes)>> {
-        let (mut out, mut bytes) = (vec![], 0u64);
+        let (mut out, mut bytes, mut count) = (vec![], 0u64, 0u64);
         let mut seq = from;
         while seq < self.len {
             // (from the batch that holds `seq`: `from` may be inside one, and its events before
@@ -469,13 +469,20 @@ impl<A: Addon> Owner<A> {
             }
             let mut full = false;
             for b in got {
-                // (the answer is one wire batch of these events: past what one carries, the
-                // reader asks again from `seq`, and a stored batch is never split)
-                if bytes > 0 && bytes + b.bytes.len() as u64 > MAX_BATCH_BYTES as u64 {
+                // (the answer is one wire batch of these events, as a format-3 batch carries
+                // them: what it holds is what it costs there, not the stored batch's bytes, and
+                // at most `MAX_EVENTS_PER_BATCH` of them. Past that, the reader asks again from
+                // `seq`; a stored batch is never split)
+                let cost: u64 = b.events().map(|e| e.payload.len() as u64 + 14).sum();
+                let n = b.end_seq() - b.id.first_seq;
+                if count > 0
+                    && (bytes + cost > MAX_BATCH_BYTES as u64 - 4096
+                        || count + n > u64::from(MAX_EVENTS_PER_BATCH))
+                {
                     full = true;
                     break;
                 }
-                bytes += b.bytes.len() as u64;
+                (bytes, count) = (bytes + cost, count + n);
                 for (k, e) in b.events().enumerate() {
                     let at = b.id.first_seq + k as u64;
                     if at >= from {
@@ -1453,6 +1460,60 @@ mod props_serve {
                 assert!((1..=2).contains(&got), "{got} events of 3 MiB in one batch");
                 from += got;
             }
+        }
+    }
+
+    /// Why (review): the cut counted the stored batches' own bytes, but the answer is one new
+    /// format-3 batch of all their events, and an event costs 2 bytes more there than in format 1
+    /// (and a compressed batch is larger decompressed): 9 stored batches of 65,536 one-byte
+    /// events (7.5 MiB) were one answer of 8.4 MiB, past `MAX_BATCH_BYTES`, and the read failed
+    /// on every try. The cut counts what the answer will carry.
+    #[tokio::test]
+    async fn a_read_is_cut_at_the_size_it_is_answered_in() {
+        let d = tempfile::tempdir().unwrap();
+        let n = node(d.path()).await;
+        let s = "acme/old";
+        let (r, _) = ask(
+            &n,
+            OwnerReq::Claim {
+                stream: s.into(),
+                epoch: 1,
+            },
+            &[],
+        )
+        .await;
+        assert!(matches!(r, OwnerResp::Claimed { .. }), "{r:?}");
+        let log = LogId {
+            stream: s.into(),
+            writer: OWNER.into(),
+            epoch: 1,
+        };
+        let per = 65_536u64;
+        let events: Vec<(u64, &[u8])> = (0..per).map(|_| (0, &b"x"[..])).collect();
+        for k in 0..9u64 {
+            let b = Batch::encode_v1(&log, k * per, &events).unwrap();
+            let append = OwnerReq::Append {
+                stream: s.into(),
+                epoch: 1,
+                expect: Some(k * per),
+                ckpt: false,
+                told: true,
+            };
+            let (r, _) = ask(&n, append, &b).await;
+            assert!(matches!(r, OwnerResp::Stored { .. }), "{r:?}");
+        }
+        let mut from = 0;
+        while from < 9 * per {
+            let read = OwnerReq::Read {
+                stream: s.into(),
+                epoch: 1,
+                from,
+                max_bytes: u32::MAX,
+            };
+            let (r, tail) = ask(&n, read, &[]).await;
+            assert!(matches!(r, OwnerResp::Events), "at {from}: {r:?}");
+            let b = Batch::parse(tail).unwrap();
+            from += b.events().count() as u64;
         }
     }
 
