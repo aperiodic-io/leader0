@@ -1581,6 +1581,10 @@ impl<X: Ext> Exporter<X> {
                 .collect()
         };
         for p in due {
+            ensure!(
+                p.starts_with("data/") && !p.split('/').any(|c| c == ".." || c == "."),
+                "export: Iceberg removed file {p:?} is outside data/"
+            );
             let at = Self::at(&st.prefix, &p)?;
             self.delete_object(&at).await?;
             if let Some(table) = st.ice.as_mut() {
@@ -1600,6 +1604,8 @@ impl<X: Ext> Exporter<X> {
     ) -> Result<()> {
         if st.ice.is_none() {
             let table = self.iceberg_ensure_table(&st.prefix, &st.url, now).await?;
+            // (a crash between a version and its hint left the hint behind: readers follow it)
+            self.iceberg_version_hint(&st.prefix, table.version).await?;
             self.rebuild_iceberg(node, &table, st).await?;
             st.ice = Some(table);
             st.loaded = true;
@@ -2221,6 +2227,72 @@ mod model_iceberg {
                 format!("{e:#}").contains("a table's format is fixed"),
                 "{first}->{second}: {e:#}"
             );
+        }
+        Ok(())
+    }
+
+    /// Why: the hint is written after a version lands, and a crash between them left readers on
+    /// the older snapshot until the next commit (the ExportIceberg model's `heal`): a node that
+    /// loads a table puts the hint at its newest version.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restart_puts_the_version_hint_at_the_newest_version() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let table = tempfile::tempdir()?;
+        let url = format!("file://{}", table.path().display());
+        let open = || {
+            let mut cfg = NodeConfig::single(0, "a", data.path().into(), "tok".into());
+            cfg.export = Some(config(&url, serde_json::json!({})));
+            cfg.streams.insert(
+                "trades".into(),
+                StreamConfig {
+                    export: true,
+                    ..Default::default()
+                },
+            );
+            LocalNode::open(cfg)
+        };
+        let node = open().await?;
+        let log = LogId {
+            stream: "trades".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        assert!(
+            node.append(1, Batch::encode(&log, 0, &[(1, b"x")])?)
+                .await
+                .is_success()
+        );
+        node.export_pass_at(crate::store::now_ms()).await?;
+        node.shutdown().await;
+        let hint = table.path().join("metadata/version-hint.text");
+        assert_eq!(std::fs::read_to_string(&hint)?, "1");
+        // (a crash after the version and before its hint: the hint at the version before)
+        std::fs::write(&hint, "0")?;
+        let node = open().await?;
+        node.export_pass_at(crate::store::now_ms()).await?;
+        assert_eq!(std::fs::read_to_string(&hint)?, "1");
+        Ok(())
+    }
+
+    /// Why: `leader0.removed` names what a purge deletes; a damaged or foreign entry must not
+    /// reach the table's metadata or anything outside `data/`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_purge_deletes_data_files_alone() -> Result<()> {
+        let u = "memory:///table";
+        let (x, _, _) = script_exporter(u, serde_json::json!({}))?;
+        let mut st = x.state_of("");
+        let t = x.iceberg_ensure_table(&x.prefix, u, 1).await?;
+        st.ice = Some(t);
+        let v0 = x.prefix.clone().join("metadata").join("v0.metadata.json");
+        for p in [
+            "metadata/v0.metadata.json",
+            "data/../metadata/v0.metadata.json",
+        ] {
+            st.ice.as_mut().unwrap().removed.insert(p.into(), 0);
+            let e = x.purge_iceberg(&mut st, u64::MAX).await.unwrap_err();
+            assert!(format!("{e:#}").contains("outside data/"), "{e:#}");
+            assert!(x.get_object(&v0, 1 << 20).await?.is_some());
+            st.ice.as_mut().unwrap().removed.clear();
         }
         Ok(())
     }
