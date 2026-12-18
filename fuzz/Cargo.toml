@@ -71,10 +71,3 @@ path = "fuzz_targets/kafka.rs"
 test = false
 doc = false
 bench = false
-
-# leader0-node under the sanitizer at opt-level 1: at 3, in the one codegen unit cargo-fuzz
-# builds with, its compile took more memory than a CI runner has, and the job was killed
-# (the runner "received a shutdown signal"; here, rustc SIGKILLed at about 14 GB). The
-# targets that reach it fuzz its decoders, which opt-level 1 still inlines.
-[profile.release.package.leader0-node]
-opt-level = 1
