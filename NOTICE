@@ -1,2 +1,6 @@
 Leader0
 Copyright 2026 Aperiodic Limited
+
+Parts of crates/node/src/export/delta.rs are adapted from delta-kernel-rs
+(https://github.com/delta-io/delta-kernel-rs), Copyright Delta Lake contributors,
+licensed under the Apache License, Version 2.0.

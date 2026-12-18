@@ -2,7 +2,8 @@
 # decoders of what the network sends a node (frames, batches, control JSON), and the Kafka
 # listener's (headers, primitives, record sets, envelopes) (cargo-fuzz, a nightly
 # toolchain):
-#   cargo +nightly fuzz run frame -- -max_total_time=60
+#   cargo +nightly-2026-12-17 fuzz run frame -- -max_total_time=60
+# (the nightly CI pins, FUZZ_NIGHTLY in .github/workflows/ci.yml)
 # Its own workspace: libFuzzer and the sanitizer are not part of the product's build.
 [package]
 name = "leader0-fuzz"

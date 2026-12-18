@@ -7318,6 +7318,21 @@ mod model_metrics {
         }
     }
 
+    /// `n`'s append of `b`, sent again while the node answers Unknown, as a client does: a
+    /// peer's copy not confirmed within `rpc_timeout_ms` (500 ms here) is no copy, and a loaded
+    /// runner stalls the nodes' threads past it (Unknown, 1 copy of 2, with the test process
+    /// stopped for 0.6 s). Any other answer is returned as it is.
+    async fn acked(n: &Arc<Node>, copies: u8, b: &Bytes) -> Ack {
+        let t = std::time::Instant::now();
+        loop {
+            let a = n.append(copies, b.clone()).await;
+            if a.status != AckStatus::Unknown || t.elapsed() > Duration::from_secs(10) {
+                return a;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// Why: a client retries a batch whose ack it lost; once the retry reaches the peer that
     /// was down, nothing is left for repair to confirm, and the gauge falls with no pass.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -7326,7 +7341,7 @@ mod model_metrics {
         let n0 = start(&c, 0).await;
         let _n1 = start(&c, 1).await;
         let b = batch("s", 0);
-        assert!(n0.append(2, b.clone()).await.is_success());
+        assert!(acked(&n0, 2, &b).await.is_success());
         let under = |n: &Node| one(&n.local.metrics(), "leader0_under_replicated_batches", "");
         under_reaches(&n0, 1.0).await;
         let _n2 = start(&c, 2).await;
@@ -7338,7 +7353,7 @@ mod model_metrics {
                 "the retry never reached peer 2"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
-            assert!(n0.append(2, b.clone()).await.is_success());
+            assert!(acked(&n0, 2, &b).await.is_success());
         }
         let m = n0.local.metrics();
         assert!(
