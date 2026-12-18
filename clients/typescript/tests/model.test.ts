@@ -198,7 +198,7 @@ test("model: the mesh's retry and failover against a reference, nodes answering,
 // ---- the producer's window: batches flushed, each meeting a fate at its node ----
 
 /** What a batch meets at its node: its first attempt's answer, then every retry's. */
-type Fate = "ok" | "dup" | "unknown-then-ok" | "silent-then-ok" | "close-then-ok" | "conflict" | "rejected" | "unknown-then-conflict";
+type Fate = "ok" | "dup" | "unknown-then-ok" | "silent-then-ok" | "close-then-ok" | "conflict" | "rejected" | "unknown-then-conflict" | "unknown-then-rejected";
 
 /** A batch's identity in the model: its epoch and first seq. */
 const idOf = (epoch: bigint, first: bigint): string => `${epoch}/${first}`;
@@ -283,9 +283,9 @@ class Sync implements fc.AsyncCommand<WinModel, WinReal> {
     let fenced = false;
     for (const b of m.out) {
       if (b.fate === "conflict" || b.fate === "rejected") want = "refused";
-      else if (b.fate === "unknown-then-conflict") want = "unknown";
+      else if (b.fate === "unknown-then-conflict" || b.fate === "unknown-then-rejected") want = "unknown";
       else m.stored.push(b.id);
-      fenced = b.fate === "rejected";
+      fenced = b.fate === "rejected" || b.fate === "unknown-then-rejected";
       if (want !== "ok") break;
     }
     const got = await r.p.sync().then(
@@ -321,7 +321,7 @@ class Sync implements fc.AsyncCommand<WinModel, WinReal> {
 }
 
 test("model: the producer's window against a reference, each batch meeting a fate at its node", async () => {
-  const fate = fc.constantFrom<Fate>("ok", "dup", "unknown-then-ok", "silent-then-ok", "close-then-ok", "conflict", "rejected", "unknown-then-conflict");
+  const fate = fc.constantFrom<Fate>("ok", "dup", "unknown-then-ok", "silent-then-ok", "close-then-ok", "conflict", "rejected", "unknown-then-conflict", "unknown-then-rejected");
   await fc.assert(
     fc.asyncProperty(
       fc.commands([fc.tuple(fc.integer({ min: 1, max: 3 }), fate).map(([n, f]) => new Flush(n, f)), fc.constant(new Sync()), fc.constant(new Stall())], {
@@ -347,7 +347,7 @@ test("model: the producer's window against a reference, each batch meeting a fat
             q.sock.destroy();
             return;
           }
-          const status = { ok: 0, dup: 1, conflict: 2, rejected: 4 }[f as "ok"] ?? (k === 1 ? 3 : f === "unknown-then-conflict" ? 2 : 0);
+          const status = { ok: 0, dup: 1, conflict: 2, rejected: 4 }[f as "ok"] ?? (k === 1 ? 3 : f === "unknown-then-conflict" ? 2 : f === "unknown-then-rejected" ? 4 : 0);
           return { kind: K.Ack, body: ack(status) };
         };
         const c = Client.connect([node.addr], "tok", { rpcTimeoutMs: 40, appendDeadlineMs: 200 });

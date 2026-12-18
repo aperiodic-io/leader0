@@ -451,17 +451,26 @@ describe("producer", () => {
     await refused(k, "conflict");
     assert.ok(k.epoch > mine && k.epoch < ahead, `${k.epoch}`);
     assert.equal(ns[0].ops("ends").length + ns[1].ops("ends").length, asked);
-    // (refused after an attempt of an outcome unknown: no fence it knows of, the clock's)
+    // (refused by the fence after an attempt of an outcome unknown: the outcome unknown, the
+    // refusal's reason on it, and past the newest all the same, or its next batch is refused
+    // too; refused by a conflict after one: the clock's)
     let tries = 0;
+    let then = 4;
     for (const n of ns) {
       const h = n.handler;
-      n.handler = (r) => (r.kind === K.Append ? { kind: K.Ack, body: ack(tries++ === 0 ? 3 : 4) } : h(r));
+      n.handler = (r) => (r.kind === K.Append ? { kind: K.Ack, body: ack(tries++ === 0 ? 3 : then) } : h(r));
     }
     const u = c.producer("s", "w");
     u.send(1n, "", "x");
     await u.flush();
-    await assert.rejects(u.sync(), OutcomeUnknownError);
-    assert.ok(u.epoch > mine && u.epoch < ahead, `${u.epoch}`);
+    await assert.rejects(u.sync(), (e: unknown) => e instanceof OutcomeUnknownError && e.refused === "rejected");
+    assert.equal(u.epoch, ahead + 6n);
+    [tries, then] = [0, 2];
+    const v = c.producer("s", "w");
+    v.send(1n, "", "x");
+    await v.flush();
+    await assert.rejects(v.sync(), (e: unknown) => e instanceof OutcomeUnknownError && e.refused === "conflict");
+    assert.ok(v.epoch > mine && v.epoch < ahead, `${v.epoch}`);
     // (no node answers at all: the clock's)
     const down = await cluster(1, (r) => {
       if (r.kind === K.Append) return { kind: K.Ack, body: ack(4) };

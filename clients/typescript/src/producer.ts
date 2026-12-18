@@ -8,7 +8,7 @@ import type { Client, Settled, Tries } from "./client.ts";
 import { appendBody, newTries, settle } from "./client.ts";
 import { epochNow, nextEpoch } from "./clock.ts";
 import type { Frame } from "./conn.ts";
-import { InvalidArgumentError, type Leader0Error, RefusedError, StillInFlightError } from "./errors.ts";
+import { InvalidArgumentError, type Leader0Error, OutcomeUnknownError, RefusedError, StillInFlightError } from "./errors.ts";
 import { Codec, type EventIn, K, MAX_EVENTS, encodeBatch } from "./wire.ts";
 import { hasZstd } from "./zstd.ts";
 import { MAX_KEY, dedupKey, xxh3_64 } from "./xxh3.ts";
@@ -225,7 +225,8 @@ export class Producer {
     // NewestPlusOne): else past its own and the clock
     this.#fl.length = 0;
     this.#flBytes = 0;
-    const fenced = out instanceof RefusedError && out.reason === "rejected";
+    // (refused after an attempt of an outcome unknown too: the outcome unknown, the fence there)
+    const fenced = (out instanceof RefusedError ? out.reason : out instanceof OutcomeUnknownError ? out.refused : undefined) === "rejected";
     const newest = fenced ? await this.#c.newest(this.stream, this.writer) : 0n;
     this.#epoch = nextEpoch(epochNow(), this.#epoch, newest);
     this.#next = 0n;

@@ -87,14 +87,15 @@ const client = Client.connect(["tls://10.0.0.1:7000"], token, { ca: readFileSync
   | `OwnerAnswerError` (`seq_mismatch`, with `at`) | `*OwnerAnswer` | `OwnerAnswer` | `L0_REMOTE` + `l0_owner_refusal` |
   | `TimeoutError`, `TransportError`, `ProtocolError`, `RemoteError`, `InvalidArgumentError`, `UnsupportedError` | | | `L0_TIMEOUT`, `L0_IO`, `L0_PROTOCOL`, `L0_REMOTE`, `L0_INVALID`, `L0_UNSUPPORTED` |
 
-  A refusal after an attempt whose outcome was unknown is `OutcomeUnknownError`: that attempt
-  may have stored the batch. A refused batch refuses every batch after it in its producer's
+  A refusal after an attempt whose outcome was unknown is `OutcomeUnknownError` (its `refused`
+  the refusal's reason): that attempt may have stored the batch. A refused batch refuses every batch after it in its producer's
   epoch (they lie past its gap, never read), and the producer goes on in a new epoch from
   sequence 0 (`p.epoch`, `p.nextSeq`): `max(clock, old + 1)`. A node fences a writer below the
   newest epoch it holds of it (a `rejected` ack): refused so, the producer asks the stream's
   nodes (`Control::Ends`) for that newest epoch and goes past it, `max(clock, old + 1, newest + 1)`,
   so a producer of the writer whose clock ran ahead does not shut it out for as long as the clock
-  is ahead (R18); with no node answering, the clock's. A node that has promised the
+  is ahead (R18), also when the refusal came after an attempt of an outcome unknown; with no node
+  answering, the clock's. A node that has promised the
   stream to an owner refuses plain writers (a bare `rejected` ack, including after a claim that
   later failed) until the stream is deleted.
 - **Deletes** go to one node at most, the first from the stream's that takes the dial (a delete

@@ -110,9 +110,10 @@ export function settle(t: Tries, f: Frame | undefined, err: unknown): Settled {
   if (st <= 1) return null; // Ok, Duplicate
   if (st === 2 || st === 4) {
     // Conflict, Rejected: none of it stored, unless an attempt before may have stored it
+    const reason = st === 2 ? "conflict" : "rejected";
     return t.unknown
-      ? new OutcomeUnknownError(`leader0: append outcome unknown after ${t.attempt} attempts: ${t.last?.message}, then refused (status ${st})`)
-      : new RefusedError(`leader0: append refused (status ${st})`, st === 2 ? "conflict" : "rejected");
+      ? new OutcomeUnknownError(`leader0: append outcome unknown after ${t.attempt} attempts: ${t.last?.message}, then refused (status ${st})`, { refused: reason })
+      : new RefusedError(`leader0: append refused (status ${st})`, reason);
   }
   // Unknown: fewer copies than asked; retry
   t.unknown = true;
