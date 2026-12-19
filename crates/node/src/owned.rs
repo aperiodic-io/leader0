@@ -284,6 +284,8 @@ pub struct Copies {
     /// The longest a written request waits for others on their way into its group
     /// (`GROUP_WAIT`; a test's own).
     pub(crate) group_wait: std::time::Duration,
+    /// The most streams' writes one group commits (`GROUP_MAX`; a test's own).
+    pub(crate) group_max: usize,
     /// This node boot's incarnation, carried in each request's correlation id (`replica::Id`):
     /// a completion from an earlier boot is stale and releases no reply.
     incarnation: u64,
@@ -367,6 +369,7 @@ impl Copies {
             committed: Default::default(),
             arriving: Default::default(),
             group_wait: GROUP_WAIT,
+            group_max: GROUP_MAX,
             incarnation,
             next_seq: AtomicU64::new(0),
         })
@@ -649,15 +652,16 @@ impl Copies {
     }
 
     /// Waits until the group of `generation` committed: committing it once no request is on
-    /// its way into it, at `GROUP_WAIT`, or at `GROUP_MAX` streams.
+    /// its way into it, at `group_wait`, or at `group_max` streams. (Each commit follows a
+    /// look at `done` under the lock: never a group another request committed meanwhile.)
     fn wait_commit(&self, g: &mut parking_lot::MutexGuard<'_, Group>, generation: u64) {
         let until = crate::clock::now() + self.group_wait;
+        let mut waited = false;
         while g.done < generation {
-            let more = self.arriving.load(Ordering::SeqCst) > 0 && g.busy.len() < GROUP_MAX;
-            if more && !self.committed.wait_until(g, until).timed_out() {
-                continue;
-            }
-            if g.done < generation {
+            let more = self.arriving.load(Ordering::SeqCst) > 0 && g.busy.len() < self.group_max;
+            if more && !waited {
+                waited = self.committed.wait_until(g, until).timed_out();
+            } else {
                 self.commit(g);
             }
         }
@@ -688,8 +692,8 @@ impl Copies {
         g.tx = None;
         g.staged = 0;
         g.failed.get_or_insert((g.open, format!("{e:#}")));
+        // (the failed generation stays the open one: every request of it, and after it, fails)
         g.done = g.open;
-        g.open += 1;
         self.committed.notify_all();
     }
 

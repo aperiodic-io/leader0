@@ -243,12 +243,10 @@ impl Model for OwnedGroup {
                     t.disk[k] = v;
                 }
             }
+            // (a writing job's `Keep` after `Persisted` tells the checkpoint just made durable:
+            // never above the disk, so not checked here)
             for j in t.jobs.iter_mut().flatten() {
-                if let Phase::InGroup { writes } = j.phase {
-                    if writes {
-                        // (the engine's `Keep` after `Persisted`: durable now)
-                        OwnedGroup::keep_after(&mut t.keep_undurable, t.disk, j);
-                    }
+                if let Phase::InGroup { .. } = j.phase {
                     j.phase = Phase::Ready;
                 }
                 j.leader = false;
@@ -308,14 +306,6 @@ impl Model for OwnedGroup {
             return Err("KeepDurable");
         }
         Ok(())
-    }
-}
-
-impl OwnedGroup {
-    fn keep_after(latch: &mut bool, disk: [u8; STREAMS], j: &Job) {
-        if j.answer > disk[j.req.stream as usize] {
-            *latch = true;
-        }
     }
 }
 

@@ -55,11 +55,13 @@ fn promises_of_streams_waiting_together_share_one_commit() {
     assert!(one > 0, "a promise's write is durable");
     let n = 8;
     let before = syncs.load(Ordering::Relaxed);
+    let done = c.writes.lock().done;
     let started = crate::clock::now();
     for r in promises_behind_the_lock(&c, n) {
         assert_eq!(r.unwrap().unwrap().fence, 1);
     }
     let group = syncs.load(Ordering::Relaxed) - before;
+    assert_eq!(c.writes.lock().done - done, 1, "one commit for them all");
     let took = crate::clock::now() - started;
     assert!(
         took < wait / 3,
@@ -113,7 +115,7 @@ fn a_second_request_of_a_stream_waits_for_the_first_s_write() {
         let (own, promise) = (own.join().unwrap(), promise.join().unwrap());
         let copy = c.get("s").unwrap();
         assert_eq!(copy.fence, 2, "round {round}: {promise}");
-        if own.starts_with("Ok(Ok") {
+        if own.starts_with("Ok(Copy") {
             assert_eq!(
                 copy.log,
                 vec![(1, 0)],
@@ -154,7 +156,7 @@ fn a_copy_is_read_in_the_same_write_that_replaces_it() {
         "an older owner's log replaced the fence: {late}"
     );
     assert!(
-        !late.starts_with("Ok(Ok"),
+        !late.starts_with("Ok(Copy"),
         "an owner below the fence was answered: {late}"
     );
 }
@@ -196,6 +198,92 @@ fn a_failed_insert_fails_its_group_and_fences_the_node() {
         0,
         "nothing of the group is on disk"
     );
+}
+
+/// A request that never arrives (`Copies::arriving`), held until `left`: a group waits for it.
+struct Late<'a>(&'a Copies);
+
+impl<'a> Late<'a> {
+    fn new(c: &'a Copies) -> Late<'a> {
+        c.arriving.fetch_add(1, Ordering::SeqCst);
+        Late(c)
+    }
+}
+
+impl Drop for Late<'_> {
+    fn drop(&mut self) {
+        let _g = self.0.writes.lock();
+        self.0.arriving.fetch_sub(1, Ordering::SeqCst);
+        self.0.committed.notify_all();
+    }
+}
+
+/// Why: a stream's second request waits for its first's write to be durable (rule
+/// `one_per_stream`). Its write is in the open group: the request commits the group then
+/// and there, not after the group's wait for the requests still on their way into it.
+#[test]
+fn a_second_request_of_a_stream_commits_its_first_s_group_at_once() {
+    let wait = std::time::Duration::from_secs(30);
+    let (_d, c, _syncs, _db) = copies_waiting(Default::default(), wait);
+    let late = Late::new(&c);
+    let started = crate::clock::now();
+    let first = {
+        let c = c.clone();
+        std::thread::spawn(move || step(&c, "s", Op::Promise(1)))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let second = {
+        let c = c.clone();
+        std::thread::spawn(move || step(&c, "s", Op::Promise(2)))
+    };
+    let first = first.join().unwrap();
+    let took = crate::clock::now() - started;
+    assert!(took < wait / 3, "the first waited {took:?} for its group");
+    assert!(first.starts_with("Ok(Copy"), "{first}");
+    drop(late);
+    let second = second.join().unwrap();
+    assert!(second.starts_with("Ok(Copy"), "{second}");
+    assert_eq!(c.get("s").unwrap().fence, 2);
+}
+
+/// Why: a probe (`drive` without `wait`, the inline look of a request that may store nothing)
+/// of a stream with a write not yet carried on answers nothing: its look would be of the copy
+/// before that write, and its `Keep` ahead of the write's.
+#[test]
+fn a_probe_of_a_stream_with_a_write_in_flight_answers_nothing() {
+    let (_d, c, _syncs, _db) = copies(Default::default());
+    {
+        let mut g = c.writes.lock();
+        let open = g.open;
+        g.busy.insert("s".into(), open);
+    }
+    assert_eq!(c.forget("s", false).unwrap(), None);
+    c.writes.lock().busy.remove("s");
+    assert_eq!(c.forget("s", false).unwrap(), Some(()));
+}
+
+/// Why: a group commits at `GROUP_MAX` streams, whatever is still on its way: a group's
+/// transaction and its requests' wait are bounded.
+#[test]
+fn a_full_group_commits_without_waiting_for_more() {
+    let wait = std::time::Duration::from_secs(30);
+    let d = tempfile::tempdir().unwrap();
+    let db = Db::open_counting(
+        &d.path().join("streams.redb"),
+        Default::default(),
+        Default::default(),
+    );
+    let mut c = Copies::open(&db, d.path()).unwrap();
+    (c.group_wait, c.group_max) = (wait, 2);
+    let c = Arc::new(c);
+    let late = Late::new(&c);
+    let started = crate::clock::now();
+    for r in promises_behind_the_lock(&c, 2) {
+        assert_eq!(r.unwrap().unwrap().fence, 1);
+    }
+    let took = crate::clock::now() - started;
+    assert!(took < wait / 3, "a full group waited {took:?}");
+    drop(late);
 }
 
 #[derive(Clone, Copy, Debug)]
