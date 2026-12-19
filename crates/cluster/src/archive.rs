@@ -59,6 +59,7 @@ use crate::obj::{self, Bucket};
 use crate::proto::{Batch, LogId};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use leader0_node::addon::Addon;
 use leader0_node::node::LocalNode;
 use leader0_node::tier::{
@@ -1336,12 +1337,12 @@ impl<T: Tenancy> Owner for Own<'_, T> {
     fn compacts(&self, pack: &Pack) -> bool {
         Dest::compacts(self.node.local.cfg.id, self.p, pack.owner)
     }
-    async fn ends<A: Addon>(
-        &mut self,
-        _: &LocalNode<A>,
-        log: &LogId,
-    ) -> Result<Option<(u64, u64)>> {
-        self.d.ends(self.node, log).await
+    fn ends<'a, A: Addon>(
+        &'a mut self,
+        _: &'a LocalNode<A>,
+        log: &'a LogId,
+    ) -> BoxFuture<'a, Result<Option<(u64, u64)>>> {
+        Box::pin(async move { self.d.ends(self.node, log).await })
     }
     fn again(&mut self, log: &LogId) -> Option<u64> {
         let seq = *self.again.get(log)?;
@@ -1357,19 +1358,25 @@ impl<T: Tenancy> Owner for Own<'_, T> {
     // (rule `index`: a stream with a dedup window has its ids indexed, `from_archive` at the
     // first look at it of this archive epoch; a tier stream's chunks are as the node holds
     // them, its cold reads' bytes, O4)
-    async fn prepare<A: Addon>(&mut self, _: &LocalNode<A>, log: &LogId) -> Result<()> {
-        let local = &self.node.local;
-        let tier = local.tier_class(&log.stream);
-        self.dedup = (local.cfg.dedup_window_ms)
-            .filter(|_| !tier)
-            .map(|w| (Duration::from_millis(w), local.cfg.dedup_max_entries));
-        if let Some(d) = self.dedup
-            && (self.p.ids.get(&log.stream)).is_none_or(|i| i.epoch != self.p.epoch)
-        {
-            let ids = self.d.index(self.node, &log.stream, d, self.p).await?;
-            self.p.ids.insert(log.stream.clone(), ids);
-        }
-        Ok(())
+    fn prepare<'a, A: Addon>(
+        &'a mut self,
+        _: &'a LocalNode<A>,
+        log: &'a LogId,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let local = &self.node.local;
+            let tier = local.tier_class(&log.stream);
+            self.dedup = (local.cfg.dedup_window_ms)
+                .filter(|_| !tier)
+                .map(|w| (Duration::from_millis(w), local.cfg.dedup_max_entries));
+            if let Some(d) = self.dedup
+                && (self.p.ids.get(&log.stream)).is_none_or(|i| i.epoch != self.p.epoch)
+            {
+                let ids = self.d.index(self.node, &log.stream, d, self.p).await?;
+                self.p.ids.insert(log.stream.clone(), ids);
+            }
+            Ok(())
+        })
     }
     // (a copy of an id the archive holds is put with its event dropped: identity and
     // sequences stay, `Batch::without`)
