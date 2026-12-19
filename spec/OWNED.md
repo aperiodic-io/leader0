@@ -612,7 +612,16 @@ engine emits `FenceNode` and ignores all later events.
   admitted plain writer batches; `note_owned_fence` raises the RAM owned fence before the
   durable step and leaves it raised if the request future is dropped while its blocking write
   runs. The gate is dropped before the post-durable actions. `Copies::writes` holds the copies
-  lock across the engine's decision look, `pin`, the redb write, `Db::durable` and `Keep`.
+  lock across the engine's decision look, `pin` and the record's insert into the open group's
+  transaction, and again from the group's `Db::durable` through `Keep`; between them it lets
+  other streams' requests into the same group (`Copies::drive`, `Group`). A stream's next
+  request waits until its write is durable and carried on past its `Keep` (`Group::busy`), so
+  for one stream the order is the one a lock held throughout gave.
+- **Group commit across streams.** Requests of several streams that wait together share one
+  redb transaction and one `Db::durable` (one fsync): a group commits once no request is on its
+  way into it, after `GROUP_WAIT` (2 ms), or at `GROUP_MAX` (256) streams. No request of a
+  group is answered before its commit; a failed commit fails every request of the group, and
+  every later one, and fences the node (crates/models/src/owned_group.rs, `OwnedGroup`).
 - **Inline no-write path.** An `Own` probes with `Copies::drive(wait = false)` under
   `try_lock`: if the engine needs no write, its actions run inline with no blocking-pool hop;
   a write carries the probe engine to the blocking pool, which rebuilds the request with
