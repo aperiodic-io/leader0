@@ -61,6 +61,8 @@ pub struct Dedup {
     /// recorded ids a step met as another batch's claim (not yet recorded over): left for the next
     /// `check`, as a `confirm` between them must still reach the claim (`Dedup::index`)
     deferred: Vec<(u64, u32)>,
+    /// whether `Streams::dirty` holds this stream's name (once, however many records)
+    queued: bool,
     swept_s: u64,
     /// the oldest second any kept entry may carry (the window, or less after the cap bit)
     oldest_s: u64,
@@ -151,11 +153,8 @@ impl Streams {
 
     pub fn record(&mut self, stream: &str, digests: &[u64], now_s: u64) {
         let now_s = self.now(now_s);
-        if self
-            .by_stream
-            .get(stream)
-            .is_none_or(|d| d.pending.is_empty())
-        {
+        if !digests.is_empty() && !self.of(stream).queued {
+            self.of(stream).queued = true;
             self.dirty.push_back(stream.to_string());
         }
         self.counted(stream, now_s, |d| d.record(digests, now_s))
@@ -243,17 +242,21 @@ impl Streams {
     /// it between appends, in slices, so no append waits on a stream's recorded ids.
     pub fn index(&mut self, budget: usize, now_s: u64) -> usize {
         let now_s = self.now(now_s);
-        let mut done = 0;
-        while done < budget {
+        // (a stream visited counts against the budget as an id does: stale names, of streams
+        // a check emptied or a sweep dropped, are no unbounded walk under the lock)
+        let (mut done, mut visits) = (0, 0);
+        while done < budget && visits < budget {
             let Some(name) = self.dirty.pop_front() else {
                 break;
             };
+            visits += 1;
             let mut n = 0;
             let mut left = false;
             if self.by_stream.contains_key(&name) {
                 self.counted(&name, now_s, |d| {
                     n = d.index(budget - done, now_s);
                     left = !d.pending.is_empty();
+                    d.queued = left;
                 });
             }
             done += n;
@@ -391,6 +394,7 @@ impl Dedup {
             seen: HashMap::default(),
             pending: VecDeque::new(),
             deferred: Vec::new(),
+            queued: false,
             swept_s: 0,
             oldest_s: 0,
             started_s: None,
@@ -577,8 +581,8 @@ impl Dedup {
             }
         }
         self.deferred.retain(|e| e.1 >= floor);
-        if self.pending.is_empty() && self.pending.capacity() > 0 {
-            self.pending = VecDeque::new(); // (what a drain leaves held goes back)
+        if self.pending.len() < self.pending.capacity() / 4 {
+            self.pending.shrink_to_fit(); // (what a drain leaves held goes back)
         }
         self.sweep(now_s);
         n
@@ -1363,6 +1367,46 @@ mod model {
         assert!(
             s.by_stream["a"].deferred.is_empty(),
             "older than the oldest kept"
+        );
+    }
+
+    /// Why (review): the list of streams a step visits held a name for every record that met an
+    /// empty queue, so batches with no dedup ids, or a stream checked and recorded in turn,
+    /// grew it for ever; and a call popped every stale name under the lock.
+    #[test]
+    fn the_stream_list_holds_a_stream_once_and_a_call_visits_no_more_than_its_budget() {
+        let mut s = Streams::new(300, 3, 1 << 20);
+        for _ in 0..50 {
+            s.record("a", &[], 5);
+            s.record("b", &[7], 5);
+            s.check("b", &[7], 5, &mut vec![]);
+        }
+        assert_eq!(s.dirty.len(), 1, "no ids queue nothing; b queues once");
+        let mut s = Streams::new(300, 3, 1 << 20);
+        for i in 0..100 {
+            let name = format!("s{i}");
+            s.record(&name, &[1], 5);
+            s.check(&name, &[2], 5, &mut vec![]); // its recorded id is taken: a stale name
+        }
+        s.record("live", &[9], 5);
+        assert_eq!(s.index(10, 5), 0, "ten visits of stale names, none of live");
+        assert!(s.dirty.len() >= 91, "{} names left", s.dirty.len());
+    }
+
+    /// Why (review): a restart's backlog indexed in one drain held the whole queue and the
+    /// growing map together; the queue gives its room back as it drains.
+    #[test]
+    fn a_step_gives_back_the_room_of_the_ids_it_took() {
+        let mut d = Dedup::new(300, 3, 1 << 30);
+        d.record(&(0..10_000u64).collect::<Vec<_>>(), 5);
+        let before = d.pending.capacity();
+        while d.pending.len() > 1000 {
+            d.index(1000, 5);
+        }
+        assert!(
+            d.pending.capacity() < before / 2,
+            "{} of {before}",
+            d.pending.capacity()
         );
     }
 

@@ -340,21 +340,22 @@ impl<A: Addon> LocalNode<A> {
     /// slice at most, never for the ids recorded since the stream was last checked. The
     /// listeners' tick calls it (`RELIEF_MS`). Returns how many ids it indexed.
     pub async fn index_dedup(&self) -> usize {
-        // (what was recorded when it began: ids that keep arriving wait for the next tick,
-        // which the memory relief behind it must not wait out)
+        // (what was recorded when it began, and a few slices at most: ids that keep arriving
+        // wait for the next tick, which the memory relief behind it must not wait out, and
+        // a restart's backlog is indexed over ticks, not in one drain)
         let mut left = match self.dedup.lock().as_ref() {
-            Some(d) if d.has_recorded() => d.entries().1 as usize,
+            Some(d) if d.has_recorded() => (d.entries().1 as usize).min(DEDUP_SLICE * TICK_SLICES),
             _ => return 0,
         };
         let mut done = 0;
-        while left > 0 {
+        loop {
             let n = (self.dedup.lock().as_mut())
                 .map_or(0, |d| d.index(DEDUP_SLICE, crate::node::dedup_now_s()));
             done += n;
-            if n < DEDUP_SLICE {
+            left = left.saturating_sub(n.max(1));
+            if n < DEDUP_SLICE || left == 0 {
                 break;
             }
-            left = left.saturating_sub(n);
             tokio::task::yield_now().await;
         }
         done
