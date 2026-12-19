@@ -1314,6 +1314,58 @@ mod model {
         }
     }
 
+    /// Why (mutants): what the step defers, the memory it holds, the stream list and the
+    /// squeeze and release of deferred ids, each as the check would meet them.
+    #[test]
+    fn deferred_ids_are_counted_squeezed_and_released_and_the_stream_list_empties() {
+        let seed = |s: &mut Streams| {
+            s.check("a", &[1], 5, &mut vec![]); // a claim of `a`, unconfirmed
+            s.record("a", &[1, 2], 5); // 1 meets it, 2 does not
+        };
+        let mut s = Streams::new(300, 3, 1 << 20);
+        seed(&mut s);
+        assert!(s.has_recorded());
+        assert_eq!(s.index(10, 5), 2);
+        assert!(
+            !s.has_recorded(),
+            "every stream's ids taken: nothing to visit"
+        );
+        let d = &s.by_stream["a"];
+        assert_eq!(
+            (d.deferred.len(), d.pending.len()),
+            (1, 0),
+            "1 waits, 2 is indexed"
+        );
+        assert_eq!(
+            s.entries(),
+            (2, 1),
+            "indexed (the claim and 2), and the one waiting"
+        );
+        let d = &s.by_stream["a"];
+        let room: usize = "a".len()
+            + std::mem::size_of::<Dedup>()
+            + 17 * d.seen.capacity()
+            + 16 * d.pending.capacity()
+            + 16 * d.deferred.capacity();
+        assert!(d.deferred.capacity() > 0);
+        assert_eq!(
+            s.memory_bytes() as usize,
+            s.by_stream.keys().next().unwrap().capacity() + room - 1
+        );
+        // released: the id leaves the claim, the pending and the deferred
+        s.release("a", &[1]);
+        assert!(s.by_stream["a"].deferred.is_empty());
+        // squeezed: the oldest quarter of the deferred goes with the rest
+        let mut s = Streams::new(300, 3, 1 << 20);
+        seed(&mut s);
+        s.index(10, 5);
+        s.by_stream.get_mut("a").unwrap().squeeze(100);
+        assert!(
+            s.by_stream["a"].deferred.is_empty(),
+            "older than the oldest kept"
+        );
+    }
+
     proptest! {
         /// Why: indexing what replicas recorded moved off the append path, in slices a step
         /// takes between appends. The step must change no answer: an index that takes any steps
@@ -1358,8 +1410,17 @@ mod model {
                         fast.confirm(&ids);
                     }
                     _ => {
+                        let claims: HashMap<u64, u32> = (fast.seen.iter())
+                            .filter(|(_, e)| **e != 0 && **e & RECORDED == 0)
+                            .map(|(&h, &e)| (h, e))
+                            .collect();
+                        let held = fast.deferred.len();
                         let n = fast.index(budget, now);
                         prop_assert!(n <= budget, "{} past a budget of {}", n, budget);
+                        // (what a step defers met another batch's claim: nothing else waits)
+                        for (h, _) in &fast.deferred[held.min(fast.deferred.len())..] {
+                            prop_assert!(claims.contains_key(h), "{} deferred, no claim", h);
+                        }
                     }
                 }
                 // (ids kept may differ: an expired one waits in the map for the next sweep, as
