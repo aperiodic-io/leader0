@@ -1459,6 +1459,37 @@ mod props_serve {
         assert!(format!("{e:#}").contains("stopped"), "{e:#}");
     }
 
+    /// Why: a telling waits for the nodes at most `TOLD_WAIT` (it holds an append's caller,
+    /// and a `Current { told }`'s lock): a node that never answers lets it go then.
+    #[tokio::test(start_paused = true)]
+    async fn a_telling_lets_go_of_a_node_that_never_answers() {
+        struct Silent;
+        impl Net for Silent {
+            fn call(
+                &self,
+                _: u32,
+                _: Control,
+            ) -> Pin<Box<dyn Future<Output = Result<leader0_wire::proto::Frame>> + Send>>
+            {
+                Box::pin(std::future::pending())
+            }
+        }
+        let mc = Mesh::<NoAddon>::sim(vec![0, 1, 2], Arc::new(Silent));
+        let (mut co, _) = Coordinator::takeover("s", 1, vec![0, 1, 2]);
+        co.set(vec![(1, 0)], 0, 0, vec![(0, 0), (1, 0), (2, 0)]);
+        let o = Owner {
+            mc,
+            co,
+            tells: Default::default(),
+            live: Default::default(),
+        };
+        let ms = std::time::Duration::from_millis(1);
+        let early = tokio::time::timeout(TOLD_WAIT - ms, o.telling()).await;
+        assert!(early.is_err(), "it waits for the nodes");
+        let done = tokio::time::timeout(TOLD_WAIT + ms, o.telling()).await;
+        assert!(done.is_ok(), "and lets go of them at TOLD_WAIT");
+    }
+
     /// Why (review): the old joins polled every send of a round before the first answer was
     /// handled, so a node whose answer is ready at once (this node's own, the no-write `Own`)
     /// did not hold the others' sends back: one pass starts every send in flight.
