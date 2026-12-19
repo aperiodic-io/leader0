@@ -18,6 +18,7 @@ pub mod admit;
 pub mod batch;
 mod clock;
 pub mod codec;
+mod commit;
 pub mod group;
 pub mod producer;
 pub mod tenant;
@@ -31,17 +32,18 @@ use admit::{Admission, Grant, Refused, Use};
 use anyhow::{Context, Result, ensure};
 use bytes::{BufMut, Bytes, BytesMut};
 use codec::*;
+use futures::stream::{FuturesOrdered, StreamExt};
 use leader0_node::node::TlsConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 use tenant::{OffsetCommitEntry, Position, Tenant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 /// The largest request the listener reads (Kafka's `socket.request.max.bytes`, 100 MiB): a
 /// longer one's connection is closed before its bytes are read. A Produce of 16 partitions of
@@ -260,11 +262,77 @@ fn body_wait(wait: Duration, len: usize) -> Duration {
 }
 
 /// A connection's sign-in.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Session {
     /// A `SaslHandshake` for PLAIN came, and its `SaslAuthenticate` not yet.
     handshake: bool,
     token: Option<String>,
+}
+
+/// A request read, with its room in the listener's request budget (held until it is answered).
+struct Frame {
+    body: Vec<u8>,
+    room: OwnedSemaphorePermit,
+}
+
+/// The most requests of a connection read ahead of the one being answered, and served together.
+const PIPELINE: usize = 16;
+
+/// Whether a request frame is a Produce (its header starts with its API key).
+fn is_produce(frame: &[u8]) -> bool {
+    frame.len() >= 2 && i16::from_be_bytes([frame[0], frame[1]]) == PRODUCE
+}
+
+/// A Produce's place among its connection's: its partitions are queued for their appends once
+/// the Produce before it on the connection has queued its own, so that the log takes a client's
+/// batches in the order it sent them (a producer's sequence numbers meet the index in that
+/// order; `commit`). The request before it that ends in any way, its answer an error or not,
+/// lets the next go.
+struct Gate {
+    prev: Option<oneshot::Receiver<()>>,
+    next: Option<oneshot::Sender<()>>,
+}
+
+impl Gate {
+    fn none() -> Self {
+        Gate {
+            prev: None,
+            next: None,
+        }
+    }
+
+    /// Waits for the request before.
+    async fn enter(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            // (a dropped sender is as good: that request is over)
+            let _ = prev.await;
+        }
+    }
+
+    /// Lets the request after go.
+    fn leave(&mut self) {
+        if let Some(next) = self.next.take() {
+            let _ = next.send(());
+        }
+    }
+}
+
+/// A request that ends before it queued its partitions (a refused header, a parse error)
+/// lets the next go only once the one before it has: else the next would be queued ahead of
+/// a request that came first.
+impl Drop for Gate {
+    fn drop(&mut self) {
+        let Some(next) = self.next.take() else { return };
+        match (self.prev.take(), tokio::runtime::Handle::try_current()) {
+            (Some(prev), Ok(rt)) => {
+                // (a dropped one is as good as a sent one: that request is over)
+                rt.spawn(async move { drop((prev.await, next.send(()))) });
+            }
+            _ => {
+                let _ = next.send(());
+            }
+        }
+    }
 }
 
 /// What a request comes to: an answer, none (`acks = 0`), or the connection closed, with an
@@ -425,32 +493,62 @@ impl<A: Admission> Door<A> {
 
     async fn serve_conn<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
-        mut sock: S,
+        sock: S,
         peer: &str,
         adv: &Advertised,
     ) -> Result<()> {
-        let mut session = Session::default();
+        // (one future reads the next requests while another answers the ones read: a client
+        // pipelines up to 5 a connection, and a Produce is answered once its records are stored,
+        // not before the next is read)
+        let (rd, wr) = tokio::io::split(sock);
+        let signed = AtomicBool::new(false);
+        let settled = Notify::new();
+        let (tx, rx) = mpsc::channel(PIPELINE);
+        let reader = self.read_frames(rd, tx, peer, &signed, &settled);
+        let answers = self.answer_frames(wr, rx, peer, adv, &signed, &settled);
+        tokio::pin!(reader, answers);
+        let mut reading = true;
+        loop {
+            tokio::select! {
+                // (the reader ends on its own at the client's end or a request it closes on:
+                // what it handed over is answered first)
+                _ = &mut reader, if reading => reading = false,
+                r = &mut answers => return r,
+            }
+        }
+    }
+
+    /// Reads a connection's requests, each admitted before its body is read, and hands them
+    /// over, until the connection ends or a request closes it.
+    async fn read_frames<R: AsyncRead + Unpin>(
+        &self,
+        mut sock: R,
+        tx: mpsc::Sender<Frame>,
+        peer: &str,
+        signed: &AtomicBool,
+        settled: &Notify,
+    ) -> Option<()> {
         // (a client that has not signed in, or is part way through a request, has this long
         // for its next bytes: it holds no connection longer)
         let wait = Duration::from_millis(self.cfg.body_timeout_ms.max(1));
         loop {
             let mut len = [0u8; 4];
             let read = sock.read_exact(&mut len);
-            let read = match session.token {
-                Some(_) => read.await,
-                None => match tokio::time::timeout(wait, read).await {
+            let read = match signed.load(Ordering::Acquire) {
+                true => read.await,
+                false => match tokio::time::timeout(wait, read).await {
                     Ok(r) => r,
                     Err(_) => {
                         self.counts.closed("idle_unauthenticated");
-                        return Ok(());
+                        return None;
                     }
                 },
             };
             if read.is_err() {
-                return Ok(());
+                return None;
             }
             let len = i32::from_be_bytes(len);
-            let most = match session.token.is_some() {
+            let most = match signed.load(Ordering::Acquire) {
                 true => MAX_REQUEST_BYTES,
                 false => MAX_UNSIGNED_BYTES,
             };
@@ -461,47 +559,122 @@ impl<A: Admission> Door<A> {
                     "kafka: a request of {len} bytes from {peer} is over the listener's limit of \
                      {limit} bytes: connection closed"
                 );
-                return Ok(());
+                return None;
             }
             // (room is reserved before the body is allocated, and the wait for it is within
             // the body's deadline)
             let deadline = crate::clock::now() + body_wait(wait, len as usize);
             let room = tokio::time::timeout_at(deadline, self.admitted.admit(len as usize));
-            let Ok(Some(_room)) = room.await else {
+            let Ok(Some(room)) = room.await else {
                 self.counts.closed("overloaded");
-                return Ok(());
+                return None;
             };
-            let mut frame = vec![0u8; len as usize];
-            match tokio::time::timeout_at(deadline, sock.read_exact(&mut frame)).await {
+            let mut body = vec![0u8; len as usize];
+            match tokio::time::timeout_at(deadline, sock.read_exact(&mut body)).await {
                 Ok(Ok(_)) => {}
-                Ok(Err(_)) => return Ok(()),
+                Ok(Err(_)) => return None,
                 Err(_) => {
                     self.counts.closed("slow_request");
-                    return Ok(());
+                    return None;
                 }
             }
             let received = 4 + len as u64;
             self.counts.received.fetch_add(received, Ordering::Relaxed);
-            let (answer, why) = match self.dispatch(&frame, &mut session, peer, adv).await {
-                Step::Answer(b) => (Some(b), None),
-                Step::Silent => (None, None),
-                Step::Close(b, why) => (b, Some(why)),
-            };
-            if let Some(body) = answer {
-                let mut out = BytesMut::with_capacity(4 + body.len());
-                out.put_i32(body.len() as i32);
-                out.put_slice(&body);
-                self.counts
-                    .sent
-                    .fetch_add(out.len() as u64, Ordering::Relaxed);
-                sock.write_all(&out).await?;
-            }
-            if let Some(why) = why {
-                self.counts.closed(why);
-                let _ = sock.shutdown().await;
-                return Ok(());
+            let unsigned = !signed.load(Ordering::Acquire);
+            tx.send(Frame { body, room }).await.ok()?;
+            // (what a client that has not signed in sends may sign it in: the next request is
+            // read, and its limits chosen, once that one is answered)
+            if unsigned {
+                settled.notified().await;
             }
         }
+    }
+
+    /// Answers a connection's requests in the order they came. A Produce of a signed-in client
+    /// is served while the ones after it are read and served too (at most `PIPELINE`), and
+    /// answered in order; its partitions are queued in the order the requests came
+    /// (`Gate`). Any other request waits for those before it, and is served alone, as a
+    /// request was before any ran together.
+    async fn answer_frames<W: AsyncWrite + Unpin>(
+        &self,
+        mut sock: W,
+        mut rx: mpsc::Receiver<Frame>,
+        peer: &str,
+        adv: &Advertised,
+        signed: &AtomicBool,
+        settled: &Notify,
+    ) -> Result<()> {
+        let mut session = Session::default();
+        let mut flight = FuturesOrdered::new();
+        let mut last: Option<oneshot::Receiver<()>> = None;
+        let mut reading = true;
+        // (a request that is not one to run with others, held until those before it are answered)
+        let mut barrier: Option<Frame> = None;
+        loop {
+            tokio::select! {
+                Some(step) = flight.next(), if !flight.is_empty() => {
+                    if self.finish(&mut sock, step).await? {
+                        return Ok(());
+                    }
+                }
+                frame = rx.recv(), if reading && barrier.is_none() && flight.len() < PIPELINE => {
+                    let Some(frame) = frame else {
+                        reading = false;
+                        continue;
+                    };
+                    if session.token.is_some() && is_produce(&frame.body) {
+                        let Frame { body, room } = frame;
+                        let (next, after) = oneshot::channel();
+                        let gate = Gate { prev: last.replace(after), next: Some(next) };
+                        let mut snapshot = session.clone();
+                        flight.push_back(async move {
+                            let _room = room;
+                            self.dispatch(&body, &mut snapshot, peer, adv, gate).await
+                        });
+                    } else {
+                        barrier = Some(frame);
+                    }
+                }
+                // (those before it are answered: it is served alone)
+                _ = std::future::ready(()), if barrier.is_some() && flight.is_empty() => {
+                    let Some(Frame { body, room }) = barrier.take() else { continue };
+                    last = None;
+                    let step = self.dispatch(&body, &mut session, peer, adv, Gate::none()).await;
+                    drop(room);
+                    signed.store(session.token.is_some(), Ordering::Release);
+                    settled.notify_one();
+                    if self.finish(&mut sock, step).await? {
+                        return Ok(());
+                    }
+                }
+                // (the client's end, and nothing left to answer)
+                else => return Ok(()),
+            }
+        }
+    }
+
+    /// Writes a request's answer. Whether the connection is closed now.
+    async fn finish<W: AsyncWrite + Unpin>(&self, sock: &mut W, step: Step) -> Result<bool> {
+        let (answer, why) = match step {
+            Step::Answer(b) => (Some(b), None),
+            Step::Silent => (None, None),
+            Step::Close(b, why) => (b, Some(why)),
+        };
+        if let Some(body) = answer {
+            let mut out = BytesMut::with_capacity(4 + body.len());
+            out.put_i32(body.len() as i32);
+            out.put_slice(&body);
+            self.counts
+                .sent
+                .fetch_add(out.len() as u64, Ordering::Relaxed);
+            sock.write_all(&out).await?;
+        }
+        if let Some(why) = why {
+            self.counts.closed(why);
+            let _ = sock.shutdown().await;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     async fn dispatch(
@@ -510,6 +683,7 @@ impl<A: Admission> Door<A> {
         session: &mut Session,
         peer: &str,
         adv: &Advertised,
+        gate: Gate,
     ) -> Step {
         let mut cur = frame;
         let Ok(h) = parse_request_header(&mut cur) else {
@@ -553,7 +727,7 @@ impl<A: Admission> Door<A> {
                     );
                     return Step::Close(None, "unauthenticated");
                 };
-                self.serve(&h, &mut r, &mut w, &grant, adv).await
+                self.serve(&h, &mut r, &mut w, &grant, adv, gate).await
             }
         };
         match done {
@@ -642,6 +816,7 @@ impl<A: Admission> Door<A> {
         w: &mut Wr,
         grant: &Granted<A>,
         adv: &Advertised,
+        gate: Gate,
     ) -> Result<Option<After>> {
         let state = self.tenant(&grant.prefix).await?;
         self.admit.used(&grant.tenant, Use::Requests, 1);
@@ -654,7 +829,7 @@ impl<A: Admission> Door<A> {
             METADATA => metadata(v, r, w, &state, adv)?,
             CREATE_TOPICS => create_topics(v, r, w, &state, a, grant).await?,
             DELETE_TOPICS => delete_topics(v, r, w, grant)?,
-            PRODUCE => return produce(v, r, w, &state, a, grant).await,
+            PRODUCE => return produce(v, r, w, &state, a, grant, gate).await,
             FETCH => fetch(v, r, w, &state, a, grant).await?,
             LIST_OFFSETS => list_offsets(v, r, w, &state, a, grant).await?,
             FIND_COORDINATOR => find_coordinator(v, r, w, adv)?,
@@ -989,8 +1164,19 @@ fn delete_topics<T>(v: i16, r: &mut Rd<'_>, w: &mut Wr, grant: &Grant<T>) -> Res
     Ok(())
 }
 
-/// One partition's Produce: its records stored, or the error code it is answered.
-async fn produce_partition<A: Admission>(
+/// One partition's Produce, checked, admitted and enveloped, ready to be queued for its append.
+struct Prepared {
+    stream: String,
+    /// (time in µs, envelope), one a record.
+    events: Vec<(u64, Bytes)>,
+    identity: Option<producer::Identity>,
+    /// The record set's bytes as they came, and its records.
+    wire: u64,
+    records: u64,
+}
+
+/// One partition's Produce up to its append: the error code it is answered if it is refused.
+async fn prepare_partition<A: Admission>(
     state: &Tenant,
     admit: &A,
     grant: &Granted<A>,
@@ -998,7 +1184,7 @@ async fn produce_partition<A: Admission>(
     topic: &str,
     p: i32,
     records: Option<&[u8]>,
-) -> std::result::Result<i64, i16> {
+) -> std::result::Result<Prepared, i16> {
     if !grant.write {
         return Err(TOPIC_AUTHORIZATION_FAILED);
     }
@@ -1022,42 +1208,32 @@ async fn produce_partition<A: Admission>(
         // client is told to try again)
         Err(r) => return Err(refused_code(&r)),
     }
-    let mut envelopes: Vec<(u64, Bytes)> = (recs.iter())
+    let mut events: Vec<(u64, Bytes)> = (recs.iter())
         .map(|r| (r.timestamp_ms.max(0) as u64).saturating_mul(1000))
         .zip(recs.iter().map(encode_envelope))
         .collect();
     if let Some(id) = identity {
         // (a batch with an identity has records: `decode_one` refuses a count of 0)
-        envelopes[0].1 = batch::mark(&envelopes[0].1, id);
+        events[0].1 = batch::mark(&events[0].1, id);
+        state.check_producer(id).await?;
     }
-    let events: Vec<(u64, &[u8])> = envelopes.iter().map(|(t, b)| (*t, &b[..])).collect();
-    let stored = match identity {
-        Some(id) => state.idempotent_append(&stream, id, &events).await?,
-        None => match state.append(&stream, &events).await {
-            Ok(base) => (base, true),
-            Err(e) => {
-                // (the outcome is not known: a retry may store the records twice, as Kafka's
-                // at-least-once producer expects of a timeout)
-                let n = recs.len();
-                tracing::warn!("kafka: {stream}: {n} records not acknowledged: {e:#}");
-                return Err(REQUEST_TIMED_OUT);
-            }
-        },
-    };
-    if stored.1 {
-        admit.used(&grant.tenant, Use::AppendedEvents, recs.len() as u64);
-        admit.used(&grant.tenant, Use::AppendedWireBytes, raw.len() as u64);
-    }
-    Ok(stored.0 as i64)
+    Ok(Prepared {
+        stream,
+        events,
+        identity,
+        wire: raw.len() as u64,
+        records: recs.len() as u64,
+    })
 }
 
 async fn produce<A: Admission>(
     v: i16,
     r: &mut Rd<'_>,
     w: &mut Wr,
-    state: &Tenant,
+    state: &Arc<Tenant>,
     admit: &A,
     grant: &Granted<A>,
+    mut gate: Gate,
 ) -> Result<Option<After>> {
     let txn = r.nstring()?.is_some();
     let acks = r.i16()?;
@@ -1079,15 +1255,49 @@ async fn produce<A: Admission>(
     // (the whole frame is read before the first append: one cut short stores nothing; a frame
     // that reads still has an error a partition)
     ensure!(r.buf.is_empty(), "trailing bytes in Produce");
+    // (the partitions are prepared together, queued in the order the request names them and
+    // after the request before it on the connection, and stored together)
+    let prepared = futures::future::join_all(topics.iter().flat_map(|(topic, parts)| {
+        parts.iter().map(move |&(p, records)| async move {
+            match acks {
+                -1..=1 => prepare_partition(state, admit, grant, txn, topic, p, records).await,
+                _ => Err(INVALID_REQUIRED_ACKS),
+            }
+        })
+    }))
+    .await;
+    gate.enter().await;
+    let queued: Vec<_> = (prepared.into_iter())
+        .map(|p| {
+            p.map(|p| {
+                let rx = state.submit(&p.stream, p.events, p.identity);
+                (rx, p.wire, p.records)
+            })
+        })
+        .collect();
+    gate.leave();
+    let stored = futures::future::join_all(queued.into_iter().map(|q| async move {
+        let (rx, wire, records) = q?;
+        // (the task that stores it gone is a storage error)
+        match rx.await.unwrap_or(Err(KAFKA_STORAGE_ERROR)) {
+            Ok((at, stored)) => {
+                if stored {
+                    admit.used(&grant.tenant, Use::AppendedEvents, records);
+                    admit.used(&grant.tenant, Use::AppendedWireBytes, wire);
+                }
+                Ok(at as i64)
+            }
+            Err(code) => Err(code),
+        }
+    }))
+    .await;
+    let mut stored = stored.into_iter();
     w.array(topics.len());
     for (topic, parts) in topics {
         w.string(&topic);
         w.array(parts.len());
-        for (p, records) in parts {
-            let res = match acks {
-                -1..=1 => produce_partition(state, admit, grant, txn, &topic, p, records).await,
-                _ => Err(INVALID_REQUIRED_ACKS),
-            };
+        for (p, _) in parts {
+            let res = stored.next().expect("an answer a partition");
             w.i32(p);
             w.err(res.err().unwrap_or(0));
             w.i64(res.unwrap_or(-1));
@@ -1588,3 +1798,87 @@ fn offset_fetch<T>(
 
 #[cfg(test)]
 mod model_door;
+
+#[cfg(test)]
+mod model_gate {
+    use super::*;
+
+    #[test]
+    fn only_a_produce_frame_is_one() {
+        assert!(is_produce(&PRODUCE.to_be_bytes()));
+        assert!(is_produce(&[0, 0, 0, 3, 9, 9]));
+        assert!(!is_produce(&[]));
+        assert!(!is_produce(&[0]));
+        assert!(!is_produce(&FETCH.to_be_bytes()));
+        assert!(!is_produce(&[1, 0]));
+    }
+
+    /// A request enters when the one before it has left, or has gone; leaving lets the next in.
+    #[tokio::test]
+    async fn a_request_enters_after_the_one_before_leaves() {
+        let (tx, rx) = oneshot::channel();
+        let mut first = Gate {
+            prev: None,
+            next: Some(tx),
+        };
+        let mut second = Gate {
+            prev: Some(rx),
+            next: None,
+        };
+        first.enter().await;
+        let waiting = tokio::time::timeout(Duration::from_millis(50), second.enter()).await;
+        assert!(waiting.is_err(), "held while the first has not left");
+        let (tx, rx) = oneshot::channel();
+        let mut first = Gate {
+            prev: None,
+            next: Some(tx),
+        };
+        let mut second = Gate {
+            prev: Some(rx),
+            next: None,
+        };
+        first.leave();
+        tokio::time::timeout(Duration::from_secs(5), second.enter())
+            .await
+            .expect("released by leave");
+        // a request that ends before it entered passes on the wait of the one before it
+        let (tx1, rx1) = oneshot::channel();
+        let mut a = Gate {
+            prev: None,
+            next: Some(tx1),
+        };
+        let (tx2, rx2) = oneshot::channel();
+        let b = Gate {
+            prev: Some(rx1),
+            next: Some(tx2),
+        };
+        let mut c = Gate {
+            prev: Some(rx2),
+            next: None,
+        };
+        drop(b);
+        let held = tokio::time::timeout(Duration::from_millis(100), c.enter()).await;
+        assert!(held.is_err(), "the third waits for the first");
+        a.leave();
+        tokio::time::timeout(Duration::from_secs(5), c.enter())
+            .await
+            .expect("and goes when the first has left");
+        // one with nothing before it lets the next go when dropped
+        let (tx, rx) = oneshot::channel();
+        drop(Gate {
+            prev: None,
+            next: Some(tx),
+        });
+        rx.await.expect("sent");
+        // a dropped one lets the next go too
+        let (tx, rx) = oneshot::channel::<()>();
+        drop(tx);
+        let mut third = Gate {
+            prev: Some(rx),
+            next: None,
+        };
+        tokio::time::timeout(Duration::from_secs(5), third.enter())
+            .await
+            .expect("released by a drop");
+    }
+}

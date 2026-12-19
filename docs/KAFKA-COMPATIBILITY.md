@@ -77,7 +77,13 @@ serves ApiVersions and SASL alone. A request over 100 MiB (Kafka's `socket.reque
 connection before its body is read.
 
 Acks 1 and all wait for the same owned append (a majority of the stream's nodes); acks 0
-answers nothing, and the connection waits for the append. A partition's record set over 4 MiB,
+answers nothing, and the connection waits for the append.
+A connection's Produce requests are served together, up to 16 read ahead, and answered in the
+order they came (the listener reads the next while the earlier are stored; any other request
+waits for those before it). A request's partitions are stored together, and the batches that
+arrive for a partition while its append is in flight are stored as one append, in the order
+they came, each answered once that append is acknowledged by a majority: a partition has one
+append in flight at a time, as before. A partition's record set over 4 MiB,
 on the wire or decompressed, is refused (`MESSAGE_TOO_LARGE`); gzip, snappy (raw and xerial),
 lz4 and zstd are read. Fetch answers uncompressed batches, and at least one record past a
 partition's `max_bytes` (KIP-74). There are no fetch sessions (KIP-227): every partition is

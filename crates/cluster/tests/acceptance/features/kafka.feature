@@ -161,6 +161,17 @@ Feature: Kafka clients read and write through the experimental Kafka listener
     And the Kafka listener is killed and restarted
     Then the producer can retry and continue without duplicates or sequence gaps
 
+  Scenario: Produce requests sent without waiting for an answer are answered in order, and sent again after a restart are stored once
+    Given a 3-node cluster with 1 MiB segments
+    And a Kafka listener where tenant "acme" holds a token for "acme/"
+    When a Kafka client for tenant "acme" creates topic "orders" with 1 partitions
+    And an idempotent producer sends 5 Produce requests of 2 records to "orders" without waiting for an answer
+    Then the 5 answers come in the order sent, each stored after the one before
+    When the Kafka listener is killed and restarted
+    And the same 5 Produce requests are sent again without waiting for an answer
+    Then the 5 answers come in the order sent, each where it was stored
+    And "orders" partition 0 of tenant "acme" holds 10 records of 1000 bytes
+
   Scenario: A classic group fences an expired member and recovers its committed position on restart
     Given a 3-node cluster with 1 MiB segments
     And a Kafka listener where tenant "acme" holds a token for "acme/"

@@ -1617,6 +1617,80 @@ async fn what_a_peer_may_make_the_listener_hold_before_and_after_it_signs_in() {
     assert!(c.closed().await, "too many partitions");
 }
 
+/// Why: a client pipelines up to 5 requests on a connection (franz-go, librdkafka: its
+/// `max.in.flight`), and the listener answered each before it read the next. They are served
+/// together now, and must still be answered in the order they came, each stored where a
+/// serial listener stored it: an idempotent producer's sequence numbers meet the partition in
+/// the order it sent them (else a request is refused as out of order), a request for two
+/// partitions is stored in both, and a request that is refused leaves the ones after it alone.
+#[tokio::test]
+async fn pipelined_produces_are_answered_in_order_and_stored_in_order() {
+    let n = node().await;
+    let (_d, at, _) = door(n.at, |_| {}).await;
+    let mut c = Plain::signed_in(at.kafka, "tenant").await;
+    assert_eq!(
+        create_code(&mut c, 0, &create(0, "t", 2, 1, false, false, false)).await,
+        0
+    );
+    let (code, pid, _) = init_pid(&mut c, 2, None).await;
+    assert_eq!(code, 0);
+    let recs = records(2, 0);
+    let mut sent = vec![];
+    for i in 0..8 {
+        let raw = idempotent(&recs, pid, 0, 2 * i);
+        // (the fifth is a gap: refused, and the ones after it follow the fourth's)
+        let raw = match i {
+            4 => idempotent(&recs, pid, 0, 99),
+            5.. => idempotent(&recs, pid, 0, 2 * (i - 1)),
+            _ => raw,
+        };
+        let plain = encode_record_batch(0, &records(1, 0)).unwrap();
+        let b = produce_body(3, None, -1, "t", &[(0, Some(&raw)), (1, Some(&plain))]);
+        c.send(PRODUCE, 3, &b).await;
+        sent.push(c.corr);
+    }
+    for (i, corr) in sent.iter().enumerate() {
+        let len = c.s.read_i32().await.unwrap();
+        let mut a = vec![0u8; len as usize];
+        c.s.read_exact(&mut a).await.unwrap();
+        assert_eq!(
+            i32::from_be_bytes(a[..4].try_into().unwrap()),
+            *corr,
+            "answer {i} in order"
+        );
+        let mut r = Rd::new(&a[4..], false);
+        assert_eq!(
+            (r.array(1).unwrap(), r.string().unwrap()),
+            (1, "t".to_string())
+        );
+        assert_eq!(r.array(1).unwrap(), 2);
+        let mut got = vec![];
+        for _ in 0..2 {
+            let p = r.i32().unwrap();
+            let code = r.i16().unwrap();
+            let base = r.i64().unwrap();
+            r.i64().unwrap();
+            got.push((p, code, base));
+        }
+        // partition 0: the idempotent batches, the fifth (a gap) refused and the ones after it
+        // stored after the fourth; partition 1: every plain batch, dense
+        assert_eq!(got[1], (1, 0, i as i64), "the plain batch of request {i}");
+        assert_eq!(got[0].0, 0);
+        match i {
+            4 => assert_eq!(got[0].1, OUT_OF_ORDER_SEQUENCE_NUMBER),
+            _ => {
+                let at = if i < 4 { 2 * i } else { 2 * (i - 1) };
+                assert_eq!((got[0].1, got[0].2), (0, at as i64), "request {i}");
+            }
+        }
+    }
+    // the log holds each stored batch once, in the order sent
+    let b = fetch_body(4, 0, 1, 1 << 20, "t", &[(0, 0), (1, 0)]);
+    let got = fetch(&mut c, 4, &b).await;
+    assert_eq!(got[0].2.len(), 14, "seven batches of two records");
+    assert_eq!(got[1].2.len(), 8, "eight batches of one record");
+}
+
 /// Why: a classic group fences a stale generation's and an expired member's heartbeat and
 /// commit, so a consumer that lost its partitions cannot overwrite the position of the one
 /// that has them; committed positions, with their metadata and leader epoch, survive the
@@ -2048,6 +2122,15 @@ async fn claims_are_bounded_fenced_and_claimed_again() {
     n.restart().await;
     assert_eq!(read_all(&st, &stream).await, before);
     assert_eq!(st.append(&stream, &[(4, b"later")]).await.unwrap(), 4);
+    // a plain batch of a round fenced by another owner is stored on a newer epoch, once
+    let other = Owner::takeover(Arc::clone(n.client().mesh()), &stream, high * 4)
+        .await
+        .unwrap();
+    drop(other);
+    let at = st
+        .submit(&stream, vec![(5, Bytes::from_static(b"plain"))], None)
+        .await;
+    assert_eq!(at.unwrap(), Ok((5, true)), "fenced, then above it");
 }
 
 /// Owners of `n` partitions of "held", each held as a request holds it.
@@ -2122,10 +2205,8 @@ async fn a_damaged_catalog_or_offset_log_is_refused_loudly() {
         count: 1,
         digest: [0; 32],
     };
-    assert_eq!(
-        st.idempotent_append(&part, id, &[(1, b"x")]).await,
-        Err(KAFKA_STORAGE_ERROR)
-    );
+    let queued = st.submit(&part, vec![(1, Bytes::from_static(b"x"))], Some(id));
+    assert_eq!(queued.await.unwrap(), Err(KAFKA_STORAGE_ERROR));
     // a record that is not an envelope is answered CORRUPT_MESSAGE, never sent as records
     let part = st.part_stream("t", 0);
     st.set_topic("t", 1).await.unwrap();
@@ -2316,5 +2397,24 @@ fn a_config_that_would_not_confine_its_clients_is_refused() {
             }
         )
         .is_err()
+    );
+}
+
+/// Why (review): the reader runs ahead of the answerer, so the wait for the request after a
+/// sign-in was armed before the sign-in was known: a client signed in that then sat idle for
+/// the body timeout was closed as unauthenticated, and its next request over 512 KiB was
+/// refused as an unsigned peer's.
+#[tokio::test]
+async fn a_client_that_signed_in_is_not_held_to_an_unsigned_peers_limits() {
+    let n = node().await;
+    let (_d, at, _) = door(n.at, |c| c.body_timeout_ms = 300).await;
+    let mut c = Plain::signed_in(at.kafka, "tenant").await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let b = Wr::new(false);
+    let a = c.call(API_VERSIONS, 0, &b).await;
+    assert_eq!(
+        Rd::new(&a, false).i16().unwrap(),
+        0,
+        "answered after idling"
     );
 }
