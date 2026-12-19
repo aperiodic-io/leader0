@@ -63,6 +63,11 @@ pub(crate) mod allocs {
     #[global_allocator]
     static A: Counting = Counting;
 
+    /// This thread's allocations so far (two reads' difference: what ran between them).
+    pub fn count() -> u64 {
+        N.with(Cell::get)
+    }
+
     pub fn of<T>(f: impl FnOnce() -> T) -> u64 {
         let n = N.with(Cell::get);
         drop(f());

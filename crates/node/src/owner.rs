@@ -19,7 +19,7 @@
 use crate::addon::{Addon, NoAddon};
 use crate::node::LocalNode;
 use crate::owned::coordinator::{
-    Action, Answer, Coordinator, Done, Event, Reply, Request, missing,
+    Action, Acts, Answer, Coordinator, Done, Event, Reply, Request, missing,
 };
 use crate::owned::decide;
 use anyhow::{Context, Result, bail};
@@ -28,7 +28,7 @@ use leader0_wire::proto::{
     Batch, Control, ControlResp, Kind, LogId, OWNER, OwnerCode, OwnerReq, OwnerResp, Refused,
     encode_owner,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
@@ -190,40 +190,52 @@ pub fn run_of(log: &[(u64, u64)], seq: u64) -> (u64, u64) {
     decide::run_of(log, seq)
 }
 
+/// The tells an operation started (at most one: its outcome's).
+type Tells = smallvec::SmallVec<[Coordinator; 1]>;
+
 /// A send of a coordinator in flight, or its wait: the event it ends in.
 type Flying = Pin<Box<dyn Future<Output = Event> + Send>>;
 
 /// The sends and waits in flight, in the order made: an answered one leaves (a catch-up of N
-/// batches, one send at a time, holds one, not N).
+/// batches, one send at a time, holds one, not N). Each pass polls every one, as the joins
+/// before the engine did, so a send ready at once holds no later one back; what a pass finds
+/// ready is given in the order made.
 #[derive(Default)]
-struct Flight(VecDeque<Flying>);
+struct Flight {
+    flying: smallvec::SmallVec<[Flying; 3]>,
+    ready: smallvec::SmallVec<[Event; 3]>,
+}
 
 impl Flight {
     fn push(&mut self, f: Flying) {
-        self.0.push_back(f);
+        self.flying.push(f);
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.0.len()
+        self.flying.len() + self.ready.len()
     }
 
-    /// The next event, the earliest-made ready one first; None with nothing in flight.
+    /// The next event; None with nothing in flight.
     async fn next(&mut self) -> Option<Event> {
-        if self.0.is_empty() {
-            return None;
-        }
-        let e = std::future::poll_fn(|cx| {
-            for (i, f) in self.0.iter_mut().enumerate() {
-                if let std::task::Poll::Ready(e) = f.as_mut().poll(cx) {
-                    return std::task::Poll::Ready((i, e));
+        if self.ready.is_empty() && !self.flying.is_empty() {
+            let (flying, ready) = (&mut self.flying, &mut self.ready);
+            std::future::poll_fn(|cx| {
+                flying.retain_mut(|f| match f.as_mut().poll(cx) {
+                    std::task::Poll::Ready(e) => {
+                        ready.push(e);
+                        false
+                    }
+                    std::task::Poll::Pending => true,
+                });
+                match ready.is_empty() {
+                    true => std::task::Poll::Pending,
+                    false => std::task::Poll::Ready(()),
                 }
-            }
-            std::task::Poll::Pending
-        })
-        .await;
-        self.0.remove(e.0);
-        Some(e.1)
+            })
+            .await;
+        }
+        (!self.ready.is_empty()).then(|| self.ready.remove(0))
     }
 }
 
@@ -237,43 +249,48 @@ impl Flight {
 async fn drive<A: Addon>(
     mc: &Arc<Mesh<A>>,
     co: &mut Coordinator,
-    acts: Vec<Action>,
+    acts: Acts,
     tells: &AtomicU64,
-    tells_out: &mut Vec<Coordinator>,
+    tells_out: &mut Tells,
 ) -> Done {
-    let mut queue: VecDeque<Action> = acts.into();
     let mut flying = Flight::default();
+    let mut batch = acts;
     loop {
-        while let Some(a) = queue.pop_front() {
-            match a {
-                Action::Send { call, node, req } => {
-                    let mc = mc.clone();
-                    flying.push(Box::pin(async move {
-                        let reply = mc.exec(node, req).await;
-                        Event::Answered { call, reply }
-                    }));
+        // (the actions in order; what a step returns comes after those before it)
+        while !batch.is_empty() {
+            let mut next = Acts::new();
+            for a in batch.drain(..) {
+                match a {
+                    Action::Send { call, node, req } => {
+                        let mc = mc.clone();
+                        flying.push(Box::pin(async move {
+                            let reply = mc.exec(node, req).await;
+                            Event::Answered { call, reply }
+                        }));
+                    }
+                    Action::Superseded { op } => {
+                        let yes = tells.load(SeqCst) != co.this();
+                        next.extend(co.step(Event::Superseded { op, yes }));
+                    }
+                    Action::Sleep { op, wait } => flying.push(Box::pin(async move {
+                        tokio::time::sleep(wait).await;
+                        Event::Woke { op }
+                    })),
+                    Action::Deadline { op, wait } => flying.push(Box::pin(async move {
+                        tokio::time::sleep(wait).await;
+                        Event::TimedOut { op }
+                    })),
+                    Action::Tell(copy) => tells_out.push(copy),
+                    Action::Done(d) => return d,
                 }
-                Action::Superseded { op } => {
-                    let yes = tells.load(SeqCst) != co.this();
-                    queue.extend(co.step(Event::Superseded { op, yes }));
-                }
-                Action::Sleep { op, wait } => flying.push(Box::pin(async move {
-                    tokio::time::sleep(wait).await;
-                    Event::Woke { op }
-                })),
-                Action::Deadline { op, wait } => flying.push(Box::pin(async move {
-                    tokio::time::sleep(wait).await;
-                    Event::TimedOut { op }
-                })),
-                Action::Tell(copy) => tells_out.push(*copy),
-                Action::Done(d) => return d,
             }
+            batch = next;
         }
         let Some(e) = flying.next().await else {
             // (nothing in flight and no outcome: the coordinator waits for nothing)
             return Done::Failed(anyhow::anyhow!("the coordinator stopped"));
         };
-        queue.extend(co.step(e));
+        batch = co.step(e);
     }
 }
 
@@ -282,7 +299,7 @@ async fn drive<A: Addon>(
 /// `live` until it ends, however it ends.
 fn start_tells<A: Addon>(
     mc: &Arc<Mesh<A>>,
-    copies: Vec<Coordinator>,
+    copies: Tells,
     tells: &Arc<AtomicU64>,
     live: &Arc<AtomicUsize>,
 ) {
@@ -300,7 +317,7 @@ fn start_tells<A: Addon>(
             }
             let _live = Live(live);
             let acts = copy.tell();
-            drive(&mc, &mut copy, acts, &tells, &mut vec![]).await;
+            drive(&mc, &mut copy, acts, &tells, &mut Tells::new()).await;
         });
     }
 }
@@ -324,9 +341,14 @@ impl<A: Addon> Owner<A> {
         Ok(o)
     }
 
+    /// A look's outcome, run on the owner's copy `co` (it starts no tell).
+    async fn look(&self, mut co: Coordinator, acts: Acts) -> Done {
+        drive(&self.mc, &mut co, acts, &self.tells, &mut Tells::new()).await
+    }
+
     /// The coordinator's operation from `acts` to its outcome, its tells started.
-    async fn run(&mut self, acts: Vec<Action>) -> Result<Done> {
-        let mut tells = vec![];
+    async fn run(&mut self, acts: Acts) -> Result<Done> {
+        let mut tells = Tells::new();
         let done = drive(&self.mc, &mut self.co, acts, &self.tells, &mut tells).await;
         start_tells(&self.mc, tells, &self.tells, &self.live);
         Ok(done)
@@ -337,9 +359,10 @@ impl<A: Addon> Owner<A> {
     /// owner, and none deleted the stream above this owner. Then no other owner appended and
     /// no delete took the log, and what this owner knows of the log is all of it. Asking
     /// writes nothing and fences no one (a reader may ask: `Need::Read`).
-    pub async fn current(&mut self) -> Result<bool> {
-        let acts = self.co.current();
-        self.run(acts).await?.current()
+    pub async fn current(&self) -> Result<bool> {
+        let mut co = self.co.scratch();
+        let acts = co.current();
+        self.look(co, acts).await.current()
     }
 
     /// The sequence number the next event takes: every one below it is acknowledged.
@@ -352,16 +375,18 @@ impl<A: Addon> Owner<A> {
     /// from the node that handed it over at the takeover, which keeps it (retention takes
     /// no other node's checkpoint either, but one with none may have taken it), or for the
     /// owner's own from any node of its log.
-    pub async fn read_checkpoint(&mut self) -> Result<Option<(u64, serde_json::Value)>> {
-        let acts = self.co.read_checkpoint();
-        self.run(acts).await?.checkpoint()
+    pub async fn read_checkpoint(&self) -> Result<Option<(u64, serde_json::Value)>> {
+        let mut co = self.co.scratch();
+        let acts = co.read_checkpoint();
+        self.look(co, acts).await.checkpoint()
     }
 
     /// The stream's last event if it is a handoff and retention left it: (sequence number,
     /// from, to, note). A handoff followed by any event is no longer the last word.
-    pub async fn last_handoff(&mut self) -> Result<Option<(u64, u64, String, String)>> {
-        let acts = self.co.last_handoff();
-        self.run(acts).await?.handoff()
+    pub async fn last_handoff(&self) -> Result<Option<(u64, u64, String, String)>> {
+        let mut co = self.co.scratch();
+        let acts = co.last_handoff();
+        self.look(co, acts).await.handoff()
     }
 
     /// Appends `events` (time in µs, payload) as `append` does.
@@ -393,9 +418,10 @@ impl<A: Addon> Owner<A> {
 
     /// The log's events from sequence number `from`, at most about `max_bytes` of them, as
     /// (sequence number, payload): from a node that holds the log through its end.
-    pub async fn read(&mut self, from: u64, max_bytes: u32) -> Result<Vec<(u64, Bytes)>> {
-        let acts = self.co.read(from, max_bytes);
-        self.run(acts).await?.events()
+    pub async fn read(&self, from: u64, max_bytes: u32) -> Result<Vec<(u64, Bytes)>> {
+        let mut co = self.co.scratch();
+        let acts = co.read(from, max_bytes);
+        self.look(co, acts).await.events()
     }
 
     /// Node `held[i]` caught up from node `from` alone: how far it then holds the log.
@@ -412,7 +438,7 @@ impl<A: Addon> Owner<A> {
         let (mc, tells) = (self.mc.clone(), self.tells.clone());
         let (mut co, acts) = self.co.telling();
         async move {
-            drive(&mc, &mut co, acts, &tells, &mut vec![]).await;
+            drive(&mc, &mut co, acts, &tells, &mut Tells::new()).await;
         }
     }
 }
@@ -618,7 +644,7 @@ impl<A: Addon> Owners<A> {
 /// if a majority of the nodes this one asks answers (`Coordinator::lookup`).
 async fn newer_of<A: Addon>(mc: &Arc<Mesh<A>>, stream: &str) -> Option<(u64, u64)> {
     let (mut co, acts) = Coordinator::lookup(stream, mc.ids.clone());
-    drive(mc, &mut co, acts, &AtomicU64::new(0), &mut vec![])
+    drive(mc, &mut co, acts, &AtomicU64::new(0), &mut Tells::new())
         .await
         .newer()
 }
@@ -745,9 +771,12 @@ async fn serve_<A: Addon>(
         OwnerReq::Append {
             expect, ckpt, told, ..
         } => {
+            if let Some((code, at, why)) = o.co.expects(expect) {
+                return Ok((refusal(code, at, why), Bytes::new()));
+            }
             // (the client's batch: of this owner's log at its next number, rule `expect_seq`)
             let b = Batch::parse(tail.clone())?;
-            if let Some((code, at, why)) = o.co.admit(expect, &b) {
+            if let Some((code, at, why)) = o.co.admit(&b) {
                 return Ok((refusal(code, at, why), Bytes::new()));
             }
             match o.append(&tail, ckpt).await {
@@ -1404,8 +1433,8 @@ mod props_serve {
     async fn a_superseded_owner_is_not_current() {
         let d = tempfile::tempdir().unwrap();
         let n = node(d.path()).await;
-        let mut old = Owner::takeover(Mesh::of(&n), "s", 1).await.unwrap();
-        let mut new = Owner::takeover(Mesh::of(&n), "s", 2).await.unwrap();
+        let old = Owner::takeover(Mesh::of(&n), "s", 1).await.unwrap();
+        let new = Owner::takeover(Mesh::of(&n), "s", 2).await.unwrap();
         assert!(!old.current().await.unwrap());
         assert!(new.current().await.unwrap());
     }
@@ -1421,18 +1450,65 @@ mod props_serve {
         let done = drive(
             &Mesh::of(&n),
             &mut co,
-            vec![],
+            Acts::new(),
             &AtomicU64::new(0),
-            &mut vec![],
+            &mut Tells::new(),
         )
         .await;
         let e = done.stored().unwrap_err();
         assert!(format!("{e:#}").contains("stopped"), "{e:#}");
     }
 
+    /// Why (review): the old joins polled every send of a round before the first answer was
+    /// handled, so a node whose answer is ready at once (this node's own, the no-write `Own`)
+    /// did not hold the others' sends back: one pass starts every send in flight.
+    #[tokio::test]
+    async fn one_pass_starts_every_send_in_flight() {
+        let polled = Arc::new(AtomicUsize::new(0));
+        let mut f = Flight::default();
+        for k in 0..3u64 {
+            let polled = polled.clone();
+            f.push(Box::pin(async move {
+                polled.fetch_add(1, SeqCst);
+                Event::Woke { op: k }
+            }));
+        }
+        assert!(matches!(f.next().await, Some(Event::Woke { op: 0 })));
+        assert_eq!(polled.load(SeqCst), 3, "every send started");
+        assert!(matches!(f.next().await, Some(Event::Woke { op: 1 })));
+        assert!(matches!(f.next().await, Some(Event::Woke { op: 2 })));
+        assert!(f.next().await.is_none());
+    }
+
+    /// Why (review): the owner answers an append whose expected number is not its next one
+    /// `seq_mismatch` before it looks at the batch, whatever the tail holds: the client then
+    /// reads the claim's number, rather than claim again on an outcome it was told unknown.
+    #[tokio::test]
+    async fn a_wrong_expect_is_answered_before_the_batch_is_read() {
+        let d = tempfile::tempdir().unwrap();
+        let n = node(d.path()).await;
+        let claim = OwnerReq::Claim {
+            stream: "s".into(),
+            epoch: 1,
+        };
+        assert!(matches!(
+            ask(&n, claim, &[]).await.0,
+            OwnerResp::Claimed { .. }
+        ));
+        let append = OwnerReq::Append {
+            stream: "s".into(),
+            epoch: 1,
+            expect: Some(1),
+            ckpt: false,
+            told: false,
+        };
+        let (r, _) = ask(&n, append, b"not a batch").await;
+        assert_eq!(code(&r), Some((OwnerCode::SeqMismatch, 0)), "{r:?}");
+    }
+
     /// Why (review of the engine's host): `drive` kept every answered send's slot, so a
     /// catch-up of N batches, one send at a time, scanned N slots for each answer (O(N^2)). The
-    /// set holds only what is in flight, and gives the earliest-made ready one first.
+    /// set holds only what is in flight, and gives what a pass finds ready in the order made.
     #[tokio::test]
     async fn the_sends_in_flight_are_only_those_unanswered() {
         let mut f = Flight::default();
@@ -1449,10 +1525,11 @@ mod props_serve {
         for k in 1..=2 {
             f.push(Box::pin(async move { Event::Woke { op: k } }));
         }
+        // (one pass finds 1 and 2 ready, in the order made; 0 once it is)
         assert!(matches!(f.next().await, Some(Event::Woke { op: 1 })));
         tx.send(()).unwrap();
-        assert!(matches!(f.next().await, Some(Event::Woke { op: 0 })));
         assert!(matches!(f.next().await, Some(Event::Woke { op: 2 })));
+        assert!(matches!(f.next().await, Some(Event::Woke { op: 0 })));
         assert!(f.next().await.is_none());
     }
 

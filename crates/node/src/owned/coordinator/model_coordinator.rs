@@ -126,7 +126,20 @@ impl SimNode {
                     self.fence = *epoch;
                     None
                 };
-                self.copy(refused, false)
+                // (`decide::live`: a copy whose log names a deleted owner hands nothing)
+                let deleted = refused.is_none() && self.log.iter().any(|r| r.0 < self.floor);
+                match deleted {
+                    true => {
+                        let blank = SimNode {
+                            fence: self.fence,
+                            floor: self.floor,
+                            lists: self.lists.clone(),
+                            ..SimNode::default()
+                        };
+                        blank.copy(None, false)
+                    }
+                    false => self.copy(refused, false),
+                }
             }
             Control::Own {
                 epoch,
@@ -141,7 +154,10 @@ impl SimNode {
                 let formed = log.first().is_some_and(|r| r.1 == 0)
                     && rising
                     && log.last().is_some_and(|r| r.0 == *epoch);
-                let refused = if !formed {
+                // (`decide::go`: a gone point past the log's last run and the mark is no
+                // number of it)
+                let bound = log.last().map_or(0, |r| r.1).max(self.acked).max(*acked);
+                let refused = if !formed || *gone == u64::MAX || *gone > bound {
                     Some(Refused::Malformed)
                 } else if log.iter().any(|r| r.0 < self.floor) {
                     Some(Refused::Deleted(self.floor))
@@ -399,7 +415,17 @@ impl Net for Sim {
             }
             Fault::Ok => self.nodes.lock().unwrap()[n].answer(&c),
         };
-        Box::pin(std::future::ready(out))
+        // (an answer some calls later: answers complete out of order across nodes)
+        let later = match self.flaky {
+            0 => 0,
+            _ => self.fault(n, k ^ 0x5bd1_e995) as usize % 3,
+        };
+        Box::pin(async move {
+            for _ in 0..later {
+                tokio::task::yield_now().await;
+            }
+            out
+        })
     }
 }
 
@@ -531,9 +557,10 @@ fn request(step: &Step, c: &mut Client, k: usize) -> (OwnerReq, Bytes) {
                 };
                 *evs.last_mut().expect("an event") = h.encode();
             }
+            let garbled = expect == 9;
             let (expect, first) = match expect {
                 0 => (None, c.len),
-                1 => (Some(c.len + 1), c.len),
+                1 | 9 => (Some(c.len + 1), c.len),
                 2 => (Some(c.len), c.len + 1),
                 _ => (Some(c.len), c.len),
             };
@@ -544,7 +571,12 @@ fn request(step: &Step, c: &mut Client, k: usize) -> (OwnerReq, Bytes) {
                 ckpt: ckpt && events == 1,
                 told,
             };
-            (r, owner_batch(epoch, first, &evs))
+            // (9: not a batch at all, at a number not the next)
+            let tail = match garbled {
+                true => Bytes::from_static(b"not a batch"),
+                false => owner_batch(epoch, first, &evs),
+            };
+            (r, tail)
         }
         Step::Read { from, max_bytes } => {
             let r = OwnerReq::Read {
@@ -628,6 +660,7 @@ fn replay(schedule: &[Step], seed: u64, flaky: u64, new: bool) -> (Vec<String>, 
                     let from = nodes[(n + 1) % 3].clone();
                     let node = &mut nodes[*n];
                     (node.log, node.gone, node.acked) = (from.log, from.acked, from.acked);
+                    node.ckpt = from.ckpt.filter(|&k| k < from.acked);
                     node.batches.clear();
                     format!("{step:?}")
                 }
@@ -668,6 +701,12 @@ fn replay(schedule: &[Step], seed: u64, flaky: u64, new: bool) -> (Vec<String>, 
                     }
                 }
             };
+            // (the tells it started run to their next wait before the next step, as between a
+            // client's requests: when a background tell lands among the next request's calls
+            // is the runtime's, and either host may be anywhere in it)
+            for _ in 0..500 {
+                tokio::task::yield_now().await;
+            }
             out.push(format!("{said}\n  nodes {:?}", sim.state()));
         }
         // (the tells left run out)
@@ -803,7 +842,7 @@ mod engine {
     fn run(
         sim: &Sim,
         co: &mut Coordinator,
-        acts: Vec<Action>,
+        acts: Acts,
         pick: &mut dyn FnMut(usize) -> usize,
         dup: bool,
         stale: &[Call],
@@ -828,7 +867,7 @@ mod engine {
         };
         feed_stale(co);
         let (mut queue, mut waiting, mut timers): (VecDeque<Action>, Vec<Event>, Vec<Event>) =
-            (acts.into(), vec![], vec![]);
+            (acts.into_iter().collect(), vec![], vec![]);
         let mut tells = vec![];
         loop {
             while let Some(a) = queue.pop_front() {
@@ -841,7 +880,12 @@ mod engine {
                         let waker = std::task::Waker::noop();
                         let mut cx = std::task::Context::from_waker(waker);
                         let mut fut = fut;
-                        if let std::task::Poll::Ready(r) = fut.as_mut().poll(&mut cx) {
+                        // (an answer a few yields later is polled to it; a hung one never is)
+                        let polled = (0..4).find_map(|_| match fut.as_mut().poll(&mut cx) {
+                            std::task::Poll::Ready(r) => Some(r),
+                            std::task::Poll::Pending => None,
+                        });
+                        if let Some(r) = polled {
                             // (an answer of the wrong kind is fed as it is: the host's own
                             // `Mesh::exec` would make it an error)
                             let reply = r.and_then(|f| match f.kind {
@@ -862,7 +906,7 @@ mod engine {
                     }
                     Action::Sleep { op, .. } => timers.push(Event::Woke { op }),
                     Action::Deadline { op, .. } => timers.push(Event::TimedOut { op }),
-                    Action::Tell(copy) => tells.push(*copy),
+                    Action::Tell(copy) => tells.push(copy),
                     Action::Done(d) => return (format!("{d:?}"), tells),
                 }
             }
@@ -1308,4 +1352,81 @@ fn bench_the_coordinator() {
             );
         }
     });
+}
+
+/// The allocations of `n` serial appends (after a warm-up) and of the claim that then catches
+/// up a node that missed them, by the old owner (`new` false) or the host and engine, over the
+/// same simulated nodes, with no faults and no request log.
+fn allocations(new: bool, n: u64) -> (u64, u64) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        let sim = Sim::new(0, 0, 3);
+        sim.quiet.store(true, std::sync::atomic::Ordering::Relaxed);
+        let net: Arc<dyn Net> = sim.clone();
+        let mesh = Mesh::<NoAddon>::sim(vec![0, 1, 2], net);
+        let mesh = move || mesh.clone();
+        let (owners, old) = (Owners::<NoAddon>::default(), reference::Owners::default());
+        let ask = |req: OwnerReq, tail: Bytes| async {
+            let body = match new {
+                true => owner::serve_with(&owners, &mesh, req, tail).await,
+                false => reference::serve(&old, &mesh, req, tail).await,
+            };
+            decode_owner::<OwnerResp>(&body).unwrap().0
+        };
+        let claim = |epoch| OwnerReq::Claim {
+            stream: STREAM.into(),
+            epoch,
+        };
+        let append = |seq| {
+            let req = OwnerReq::Append {
+                stream: STREAM.into(),
+                epoch: 1,
+                expect: Some(seq),
+                ckpt: false,
+                told: false,
+            };
+            (req, owner_batch(1, seq, &[vec![7u8; 100]]))
+        };
+        let count = std::sync::atomic::AtomicU64::new(0);
+        let counted = |c: u64| count.fetch_add(c, std::sync::atomic::Ordering::Relaxed);
+        ask(claim(1), Bytes::new()).await;
+        for seq in 0..5 {
+            let (req, tail) = append(seq);
+            ask(req, tail).await;
+            tokio::task::yield_now().await;
+        }
+        sim.nodes.lock().unwrap()[2].down = true;
+        for seq in 5..5 + n {
+            let (req, tail) = append(seq);
+            let before = crate::allocs::count();
+            let r = ask(req, tail).await;
+            // (the tell after it runs out, as between a client's appends)
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            counted(crate::allocs::count() - before);
+            assert!(matches!(r, OwnerResp::Stored { .. }), "{r:?}");
+        }
+        let appends = count.swap(0, std::sync::atomic::Ordering::Relaxed);
+        sim.nodes.lock().unwrap()[2].down = false;
+        let before = crate::allocs::count();
+        let r = ask(claim(2), Bytes::new()).await;
+        let claim = crate::allocs::count() - before;
+        assert!(matches!(r, OwnerResp::Claimed { .. }), "{r:?}");
+        (appends, claim)
+    })
+}
+
+/// Why (review): the engine's actions and the host's loop allocated on every step, about a
+/// fifth more per healthy append than the owner before them (24,266 against 20,066 over 200
+/// appends here, the simulated nodes' own included): an append, its tell and a catch-up
+/// allocate no more than they did.
+#[test]
+fn an_append_and_a_catch_up_allocate_no_more_than_before() {
+    let (old, new) = (allocations(false, 200), allocations(true, 200));
+    assert!(new.0 <= old.0, "appends: {} against {}", new.0, old.0);
+    assert!(new.1 <= old.1, "catch-up: {} against {}", new.1, old.1);
 }

@@ -746,7 +746,7 @@ answered) returns no action and changes nothing.
 
 | Action | Meaning | Host execution |
 |---|---|---|
-| `Send { call, node, req }` | send `req` to node `node` (`Request::Control` or `Request::Fetch`) | `drive` pushes the call's future; answers are fed as they complete, the earliest-made first when several are ready |
+| `Send { call, node, req }` | send `req` to node `node` (`Request::Control` or `Request::Fetch`) | `drive` pushes the call's future; each pass polls every send in flight (as the old joins did, so a send answered at once holds no other back) and feeds what it finds ready in the order made |
 | `Superseded { op }` | ask whether this tell is superseded (only a tell's copy asks, before each node's catch-up and each batch) | `drive` compares the count |
 | `Sleep { op, wait }` | wait, then feed `Woke` | `tokio::time::sleep` in `drive` |
 | `Deadline { op, wait }` | feed `TimedOut` unless the operation ended | `tokio::time::sleep` in `drive` |
@@ -766,9 +766,16 @@ answered) returns no action and changes nothing.
 - **Answers by their call.** The host feeds a coordinator only the answers of its own sends; the
   engine still takes an answer only for the operation and send of its `Call` (model rule
   `match_call`), so one dropped mid-flight, doubled, or of another owner changes nothing.
-- **A telling holds nothing of the owner.** `Owner::telling` is a coordinator of its own, so
-  `serve` lets go of the owner's lock before it waits on it; its bound drops the sends still in
-  flight.
+- **A telling holds nothing of the owner.** `Owner::telling` is a coordinator of its own; after
+  an append `serve` lets go of the owner's lock before it waits on it. `Current { told: true }`
+  waits on it holding the lock (up to `TOLD_WAIT`), as the owner before the engine did. Its bound
+  drops the sends still in flight.
+- **Looks take the owner shared.** `Owner::current`, `read`, `read_checkpoint` and
+  `last_handoff` run on a copy of the coordinator (`Coordinator::scratch`) and take `&self`, as
+  before; only a takeover, an append and a tell change the owner.
+- **Every send in flight is polled each pass.** `drive`'s in-flight set polls each send once a
+  pass, as the old joins did, so an answer ready at once (this node's own) holds no other send
+  back; it holds only the sends unanswered (a catch-up of N batches holds one).
 - **Tells stop when superseded.** A tell's copy asks before each catch-up and each batch;
   the owner's drop counts as a newer tell (`Owner`'s `Drop`).
 - **Ack only after a majority.** `Stored` is returned only once a majority of the stream's
@@ -777,8 +784,11 @@ answered) returns no action and changes nothing.
 
 ### 10.3 Model, differential check and tests
 
-`crates/models/src/owned_coordinator.rs` (`OwnedCoordinator`) models one stream's coordinator
-and host over three nodes: `Claim(M)` and a rival's `Rival(M)` (the takeover in one step: the
+`crates/models/src/owned_coordinator.rs` (`OwnedCoordinator`) checks three rules of the
+coordinator's appends, not the engine and host whole: the takeover is one step, and sync and
+catch-up, reads, `current`, the lookup, tells and tellings, and the host's routing (`drive`,
+`start_tells`) are not modelled; the differential below and the owned protocol's models
+(`OwnedStreams` for the takeover and catch-up) are their checks. It models three nodes: `Claim(M)` and a rival's `Rival(M)` (the takeover in one step: the
 promises, the best copy of a majority, its sync), `Send` (an append's round), `Deliver(m)` (a
 node takes the request: fenced, short of the batch, or written over the prefix that agrees with
 the owner's runs), `Answer(m)`, `Lose(m)` (a request or answer lost; a request may still land),
@@ -827,9 +837,21 @@ takes such runs, so only the engine sees them), and outcomes of another operatio
 existing owner tests (`owner::props_serve`, `props_need`, `props`) run against the new host, and
 the `@owned` acceptance scenarios run the real node binaries.
 
+The differential's nodes answer as the replica's decisions do where the coordinator can tell:
+a promise of a copy whose log names a deleted owner hands the blank copy (`decide::live`), a
+gone point past the log's last run and its mark is refused malformed (`decide::go`), a batch
+past a gap is stored when it fits its run (`decide::batch_fits`), and a node taking the stream
+afresh keeps its source's checkpoint below its mark; answers may complete a few polls late, so
+a round's answers come back in any order. Its appends include a tail that is no batch at all.
+
 Not verified: the model abstracts the takeover's internals (`OwnedStreams` checks them) and
-catch-up; the differential's nodes are a simplified replica (the real one's decisions are
-stage 2's, §9), and its schedules are bounded and random, not exhaustive. Tells running beside
+catch-up; the differential's nodes are a simplified replica, not the real one (whose decisions
+are stage 2's, §9: its store, retention and the redb record are not simulated), and its
+schedules are bounded and random, not exhaustive. When a background tell lands among the next
+request's calls is the runtime's: the differential lets each step's tells run to their next
+wait before the next step (else the two hosts, yielding at different points, draw a request's
+faults in another order, and both outcomes are the protocol's), so a tell's interleaving with a
+request is checked only where a request hangs or waits on the clock. Tells running beside
 an append are interleaved by the paused clock only (no Shuttle run: the engine holds no shared
 state, and the host's shared state, the counts of tells and catch-ups, is the atomics it was).
 No unbounded proof or liveness.

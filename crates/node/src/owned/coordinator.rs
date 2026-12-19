@@ -32,6 +32,7 @@ use leader0_wire::proto::{
     Batch, Control, ControlResp, LogId, MAX_BATCH_BYTES, MAX_EVENTS_PER_BATCH, OWNER, OwnerCode,
     Refused,
 };
+use smallvec::{SmallVec, smallvec};
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -78,6 +79,9 @@ pub enum Answer {
     Batches(Vec<Batch>),
 }
 
+/// A step's actions: most are one or two, kept off the heap.
+pub type Acts = SmallVec<[Action; 2]>;
+
 /// An event the host feeds the coordinator.
 #[derive(Debug)]
 pub enum Event {
@@ -93,6 +97,8 @@ pub enum Event {
 }
 
 /// What the host does, in the order returned.
+#[allow(clippy::large_enum_variant)]
+// (inline: boxed, a tell's copy or a step's action was an allocation per append, `an_append_and_a_catch_up_allocate_no_more_than_before`)
 #[derive(Debug)]
 pub enum Action {
     /// Send `req` to node `node` (an index of the coordinator's `ids`), and feed its answer
@@ -110,7 +116,7 @@ pub enum Action {
     /// Feed `Event::TimedOut` after `wait`, unless the operation ended first.
     Deadline { op: u64, wait: Duration },
     /// Start a background tell from this copy (`Coordinator::tell`), numbered by the host.
-    Tell(Box<Coordinator>),
+    Tell(Coordinator),
     /// The operation's outcome: nothing more is sent for it.
     Done(Done),
 }
@@ -241,10 +247,11 @@ pub struct Coordinator {
     /// Operations started (the one in flight is `ops`), and its sends so far.
     ops: u64,
     slots: u32,
-    op: Option<Box<Op>>,
+    op: Option<Op>,
 }
 
 /// A step of a sub-operation: an action to take (its answer comes back to it), or its result.
+#[allow(clippy::large_enum_variant)] // (inline: boxed, a tell's copy or a step's action was an allocation per append, `an_append_and_a_catch_up_allocate_no_more_than_before`)
 enum Step<T> {
     Act(Action),
     Done(T),
@@ -279,7 +286,8 @@ enum SyncAt {
 #[derive(Debug)]
 struct Round {
     first: u32,
-    replies: Vec<Option<Reply>>,
+    /// (inline for a cluster's few nodes: a healthy append's round allocates none)
+    replies: SmallVec<[Option<Reply>; 3]>,
 }
 
 impl Round {
@@ -301,8 +309,9 @@ impl Round {
         self.replies.iter().all(Option::is_some)
     }
 
-    fn replies(&mut self) -> impl Iterator<Item = Reply> + '_ {
-        self.replies.drain(..).map(|r| r.expect("a complete round"))
+    /// The round's replies, by slot (each answered: `complete`).
+    fn replies(&mut self) -> impl Iterator<Item = Reply> + use<> {
+        std::mem::take(&mut self.replies).into_iter().flatten()
     }
 }
 
@@ -334,6 +343,8 @@ struct Takeover {
     i: usize,
 }
 
+#[allow(clippy::large_enum_variant)]
+// (inline: boxed, a tell's copy or a step's action was an allocation per append, `an_append_and_a_catch_up_allocate_no_more_than_before`)
 #[derive(Debug)]
 enum TakeoverAt {
     /// Node `n`'s answer to `Control::Nodes`.
@@ -355,6 +366,7 @@ struct Append {
     at: AppendAt,
 }
 
+#[allow(clippy::large_enum_variant)] // (a round's replies inline: a healthy append's round allocates none)
 #[derive(Debug)]
 enum AppendAt {
     Round(Round),
@@ -417,7 +429,7 @@ type Asked = (Vec<(u64, u64)>, u64, Option<Refused>);
 impl Coordinator {
     /// Takes the stream over at `epoch`, through the nodes `ids` (`Owner::takeover`): the
     /// coordinator and the actions of its first step.
-    pub fn takeover(stream: &str, epoch: u64, ids: Vec<u32>) -> (Coordinator, Vec<Action>) {
+    pub fn takeover(stream: &str, epoch: u64, ids: Vec<u32>) -> (Coordinator, Acts) {
         let mut c = Coordinator::blank(stream.into(), epoch, ids);
         // (every node: one down now takes the log when it is back)
         c.held = (0..c.ids.len()).map(|n| (n, 0)).collect();
@@ -434,16 +446,16 @@ impl Coordinator {
             i: 0,
         };
         if c.ids.is_empty() {
-            return (c, vec![Action::Done(Done::Failed(no_nodes()))]);
+            return (c, smallvec![Action::Done(Done::Failed(no_nodes()))]);
         }
         let (_, a) = c.send(0, Request::Control(c.nodes_req()));
-        c.op = Some(Box::new(Op::Takeover(t)));
-        (c, vec![a])
+        c.op = Some(Op::Takeover(t));
+        (c, smallvec![a])
     }
 
     /// The newest fence and delete floor of the stream's nodes, if a majority of `ids`
     /// answers (`decide::newer_of_answers`): a request of an owner this node does not hold.
-    pub fn lookup(stream: &str, ids: Vec<u32>) -> (Coordinator, Vec<Action>) {
+    pub fn lookup(stream: &str, ids: Vec<u32>) -> (Coordinator, Acts) {
         let mut c = Coordinator::blank(stream.into(), 0, ids);
         c.start();
         let nodes = (0..c.ids.len()).collect();
@@ -496,14 +508,19 @@ impl Coordinator {
         self.this = this;
     }
 
-    /// Whether a client's append of `b` that expects `expect` is refused before it is sent
-    /// (`serve`; model `Serve`, rule `expect_seq`): another next sequence number, or not a
-    /// batch of this owner's log at its next number.
-    pub fn admit(&self, expect: Option<u64>, b: &Batch) -> Option<(OwnerCode, u64, String)> {
+    /// Whether a client's append that expects `expect` is refused before its batch is read
+    /// (`serve`; model `Serve`, rule `expect_seq`): another next sequence number.
+    pub fn expects(&self, expect: Option<u64>) -> Option<(OwnerCode, u64, String)> {
         if !decide::expect_matches(expect, self.len) {
             let why = format!("the owner's next sequence number is {}", self.len);
             return Some((OwnerCode::SeqMismatch, self.len, why));
         }
+        None
+    }
+
+    /// Whether a client's batch `b` is refused before it is sent (`serve`; rule
+    /// `expect_seq`): not a batch of this owner's log at its next number.
+    pub fn admit(&self, b: &Batch) -> Option<(OwnerCode, u64, String)> {
         let (log, first) = (&b.id.log, b.id.first_seq);
         if !decide::owner_batch_matches(&self.stream, self.epoch, self.len, log, first) {
             let why = format!("not a batch of this owner's log at {}", self.len);
@@ -546,17 +563,17 @@ impl Coordinator {
         (call, Action::Send { call, node, req })
     }
 
-    /// A round of `req` to each of `nodes`: one send each, at once.
-    fn round(&mut self, nodes: &[usize], req: Control) -> (Round, Vec<Action>) {
+    /// A round of `req` to each of the first `nodes` nodes: one send each, at once.
+    fn round(&mut self, nodes: usize, req: Control) -> (Round, Acts) {
         let first = self.slots;
-        let mut acts = Vec::with_capacity(nodes.len());
-        if let Some((&last, rest)) = nodes.split_last() {
-            for &n in rest {
-                acts.push(self.send(n, Request::Control(req.clone())).1);
-            }
-            acts.push(self.send(last, Request::Control(req)).1);
+        let mut acts = Acts::with_capacity(nodes);
+        for n in 0..nodes.saturating_sub(1) {
+            acts.push(self.send(n, Request::Control(req.clone())).1);
         }
-        let replies = (0..nodes.len()).map(|_| None).collect();
+        if nodes > 0 {
+            acts.push(self.send(nodes - 1, Request::Control(req)).1);
+        }
+        let replies = (0..nodes).map(|_| None).collect();
         (Round { first, replies }, acts)
     }
 
@@ -642,12 +659,22 @@ impl Coordinator {
             .collect())
     }
 
-    /// The copy a tell runs from (`Owner::tell`): what the owner knows, no operation.
+    /// A copy to run a look of its own on (`current`, a read, the checkpoint, the handoff):
+    /// what the owner knows, no operation, so the owner itself is not changed by it (`Owner`'s
+    /// looks take it shared, as before the engine).
+    pub fn scratch(&self) -> Coordinator {
+        let mut c = self.tell_copy();
+        c.ids.clone_from(&self.ids);
+        c
+    }
+
+    /// The copy a tell runs from (`Owner::tell`): what the owner knows, no operation (and no
+    /// node ids: a tell counts no majority).
     fn tell_copy(&self) -> Coordinator {
         Coordinator {
             stream: self.stream.clone(),
             epoch: self.epoch,
-            ids: self.ids.clone(),
+            ids: vec![],
             log: self.log.clone(),
             len: self.len,
             held: self.held.clone(),
@@ -666,11 +693,11 @@ impl Coordinator {
 
     /// Feeds the coordinator an event: the actions it then needs. A stale one (another
     /// operation's, or a send not awaited) returns none and changes nothing.
-    pub fn step(&mut self, e: Event) -> Vec<Action> {
+    pub fn step(&mut self, e: Event) -> Acts {
         let Some(mut op) = self.op.take() else {
-            return vec![];
+            return Acts::new();
         };
-        let acts = match &mut *op {
+        let acts = match &mut op {
             Op::Takeover(t) => self.step_takeover(t, e),
             Op::Append(a) => self.step_append(a, e),
             Op::Tell(t) => self.step_tell(t, e),
@@ -681,9 +708,9 @@ impl Coordinator {
             Op::Telling(r) => self.step_telling(r, e),
             #[cfg(test)]
             Op::Sync(s) => self.sync_step(s, e).map(|step| match step {
-                Step::Act(a) => vec![a],
-                Step::Done(Ok(h)) => vec![Action::Done(Done::Stored(h))],
-                Step::Done(Err(e)) => vec![Action::Done(Done::Failed(e))],
+                Step::Act(a) => smallvec![a],
+                Step::Done(Ok(h)) => smallvec![Action::Done(Done::Stored(h))],
+                Step::Done(Err(e)) => smallvec![Action::Done(Done::Failed(e))],
             }),
         };
         match acts {
@@ -695,7 +722,7 @@ impl Coordinator {
             }
             None => {
                 self.op = Some(op);
-                vec![]
+                Acts::new()
             }
         }
     }
@@ -852,7 +879,7 @@ impl Coordinator {
 
     // --- takeover --------------------------------------------------------------------------
 
-    fn step_takeover(&mut self, t: &mut Takeover, e: Event) -> Option<Vec<Action>> {
+    fn step_takeover(&mut self, t: &mut Takeover, e: Event) -> Option<Acts> {
         match &mut t.at {
             TakeoverAt::Nodes(n, call) => {
                 let n = *n;
@@ -868,17 +895,16 @@ impl Coordinator {
                         stream: self.stream.clone(),
                         epoch: self.epoch,
                     };
-                    let all: Vec<usize> = (0..self.ids.len()).collect();
-                    let (round, acts) = self.round(&all, promise);
+                    let (round, acts) = self.round(self.ids.len(), promise);
                     t.at = TakeoverAt::Promise(round);
                     return Some(acts);
                 }
                 if n + 1 == self.ids.len() {
-                    return Some(vec![Action::Done(Done::Failed(no_nodes()))]);
+                    return Some(smallvec![Action::Done(Done::Failed(no_nodes()))]);
                 }
                 let (c, a) = self.send(n + 1, Request::Control(self.nodes_req()));
                 t.at = TakeoverAt::Nodes(n + 1, c);
-                Some(vec![a])
+                Some(smallvec![a])
             }
             TakeoverAt::Promise(round) => {
                 let Event::Answered { call, reply } = e else {
@@ -888,13 +914,13 @@ impl Coordinator {
                     return None;
                 }
                 if !round.complete() {
-                    return Some(vec![]);
+                    return Some(Acts::new());
                 }
-                let replies: Vec<Reply> = round.replies().collect();
+                let replies = round.replies();
                 Some(self.promised(t, replies))
             }
             TakeoverAt::Sync(s) => match self.sync_step(s, e)? {
-                Step::Act(a) => Some(vec![a]),
+                Step::Act(a) => Some(smallvec![a]),
                 Step::Done(r) => {
                     match r {
                         Ok(_) => t.synced.push(t.i),
@@ -912,9 +938,9 @@ impl Coordinator {
     }
 
     /// The promises answered: the copies, refusals and lists, then the first adoption.
-    fn promised(&mut self, t: &mut Takeover, replies: Vec<Reply>) -> Vec<Action> {
-        let mut answers = Vec::with_capacity(replies.len());
-        for (n, r) in replies.into_iter().enumerate() {
+    fn promised(&mut self, t: &mut Takeover, replies: impl Iterator<Item = Reply>) -> Acts {
+        let mut answers = Vec::with_capacity(self.ids.len());
+        for (n, r) in replies.enumerate() {
             match r {
                 Ok(Answer::Resp(ControlResp::Copy {
                     log,
@@ -927,7 +953,7 @@ impl Coordinator {
                 // the request itself refused (a door's, a token's: the gateway serves no
                 // owner), said as it is, not as a node that did not answer
                 Err(e) if format!("{e:#}").contains("forbidden") => {
-                    return vec![Action::Done(Done::Failed(e))];
+                    return smallvec![Action::Done(Done::Failed(e))];
                 }
                 _ => answers.push((n, None)),
             }
@@ -948,7 +974,7 @@ impl Coordinator {
         t.promised = t.copies.iter().map(|c| c.node).collect();
         if !decide::enough(&self.ids, &t.promised, need, &heard) {
             let e = decide::not_promised(why, &self.ids, &heard, t.promised.len(), need);
-            return vec![Action::Done(Done::Failed(e))];
+            return smallvec![Action::Done(Done::Failed(e))];
         }
         (self.need, self.heard) = (need, heard);
         self.adopt(t)
@@ -956,7 +982,7 @@ impl Coordinator {
 
     /// The best copy past `floor` is the owner's log: each node takes it in turn (model rule
     /// `delete_refuses` for the floor).
-    fn adopt(&mut self, t: &mut Takeover) -> Vec<Action> {
+    fn adopt(&mut self, t: &mut Takeover) -> Acts {
         let adopted = decide::adopt(&t.copies, t.floor, self.epoch);
         t.source = adopted.source.node;
         (self.log, self.len) = (adopted.log, adopted.len);
@@ -965,24 +991,21 @@ impl Coordinator {
         self.takeover_next(t)
     }
 
-    fn takeover_next(&mut self, t: &mut Takeover) -> Vec<Action> {
+    fn takeover_next(&mut self, t: &mut Takeover) -> Acts {
         if t.i < self.held.len() {
             let (s, a) = self.sync_start(t.i, t.source);
             t.at = TakeoverAt::Sync(s);
-            return vec![a];
+            return smallvec![a];
         }
         // (a majority of each list the syncs' answers named too, OwnedCopies `MC_owned_copies`)
         let took = t.synced.len();
         if self.enough(&t.synced) && self.enough(&t.promised) {
             self.acked = self.len;
-            return vec![
-                Action::Tell(Box::new(self.tell_copy())),
-                Action::Done(Done::Claimed),
-            ];
+            return smallvec![Action::Tell(self.tell_copy()), Action::Done(Done::Claimed),];
         }
         if t.deleted <= t.floor {
             let need = self.need;
-            return vec![Action::Done(Done::Failed(anyhow!(
+            return smallvec![Action::Done(Done::Failed(anyhow!(
                 "{took} of the {need} nodes needed took the log, or the stream's nodes changed under the takeover"
             )))];
         }
@@ -993,16 +1016,16 @@ impl Coordinator {
     // --- append ----------------------------------------------------------------------------
 
     /// Appends `b`, a batch of this owner's log at its next sequence number (`Owner::append`).
-    pub fn append(&mut self, b: &Bytes, ckpt: bool) -> Vec<Action> {
+    pub fn append(&mut self, b: &Bytes, ckpt: bool) -> Acts {
         self.start();
         if self.poisoned {
             let e = anyhow!("an earlier append's outcome is unknown: take over again");
-            return vec![Action::Done(Done::Failed(e))];
+            return smallvec![Action::Done(Done::Failed(e))];
         }
         let seq = self.len;
         let end = match Batch::parse(b.clone()) {
             Ok(b) => b.end_seq(),
-            Err(e) => return vec![Action::Done(Done::Failed(e))],
+            Err(e) => return smallvec![Action::Done(Done::Failed(e))],
         };
         let own = self.own(Some(b.to_vec()), 0);
         // (until the outcome is known: an append dropped mid-flight may be on some nodes, and
@@ -1010,9 +1033,9 @@ impl Coordinator {
         // `poison_first`)
         self.poisoned = true;
         self.heard.clear();
-        let nodes: Vec<usize> = self.held.iter().map(|h| h.0).collect();
-        let (round, acts) = self.round(&nodes, own);
-        self.op = Some(Box::new(Op::Append(Append {
+        // (every node, in `held`'s order: `held[i].0` is `i`)
+        let (round, acts) = self.round(self.held.len(), own);
+        self.op = Some(Op::Append(Append {
             seq,
             end,
             ckpt,
@@ -1022,11 +1045,11 @@ impl Coordinator {
             from: None,
             i: 0,
             at: AppendAt::Round(round),
-        })));
+        }));
         acts
     }
 
-    fn step_append(&mut self, a: &mut Append, e: Event) -> Option<Vec<Action>> {
+    fn step_append(&mut self, a: &mut Append, e: Event) -> Option<Acts> {
         match &mut a.at {
             AppendAt::Round(round) => {
                 let Event::Answered { call, reply } = e else {
@@ -1037,10 +1060,9 @@ impl Coordinator {
                 }
                 // (every node's answer first, model rule `join_round`)
                 if !round.complete() {
-                    return Some(vec![]);
+                    return Some(Acts::new());
                 }
-                let replies: Vec<Reply> = round.replies().collect();
-                for (i, r) in replies.into_iter().enumerate() {
+                for (i, r) in round.replies().enumerate() {
                     match self.asked(r) {
                         Ok((_, held, None)) => {
                             self.held[i].1 = held;
@@ -1060,7 +1082,7 @@ impl Coordinator {
                 Some(self.appended(a))
             }
             AppendAt::CatchUp(s) => match self.sync_step(s, e)? {
-                Step::Act(act) => Some(vec![act]),
+                Step::Act(act) => Some(smallvec![act]),
                 Step::Done(r) => {
                     if r.is_ok_and(|h| h >= a.end) {
                         a.got.push(a.i);
@@ -1072,13 +1094,13 @@ impl Coordinator {
         }
     }
 
-    fn catch_up_next(&mut self, a: &mut Append) -> Vec<Action> {
+    fn catch_up_next(&mut self, a: &mut Append) -> Acts {
         while a.i < self.held.len() {
             if let Some(f) = a.from.filter(|_| self.held[a.i].1 < a.end) {
                 let f = self.held[f].0;
                 let (s, act) = self.sync_start(a.i, f);
                 a.at = AppendAt::CatchUp(s);
-                return vec![act];
+                return smallvec![act];
             }
             a.i += 1;
         }
@@ -1088,21 +1110,21 @@ impl Coordinator {
     /// The append's outcome: stored once a majority holds the log through it and no node
     /// answered fenced (a node that answered fenced promised a newer owner: this one steps
     /// down whatever the others took, the outcome not known).
-    fn appended(&mut self, a: &mut Append) -> Vec<Action> {
+    fn appended(&mut self, a: &mut Append) -> Acts {
         let fenced = decide::fenced(&a.why);
         if fenced || !self.enough(&a.got) {
             let why = std::mem::take(&mut a.why);
             let e = decide::not_taken(why, a.unsent, self.held.len(), a.got.len(), self.need);
             let e = decide::with_unknown(e, &self.ids, &self.heard);
-            return vec![Action::Done(Done::Failed(e))];
+            return smallvec![Action::Done(Done::Failed(e))];
         }
         (self.len, self.poisoned) = (a.end, false);
         self.acked = a.end;
         if a.ckpt {
             (self.ckpt, self.ckpt_node) = (Some(a.seq), None);
         }
-        vec![
-            Action::Tell(Box::new(self.tell_copy())),
+        smallvec![
+            Action::Tell(self.tell_copy()),
             Action::Done(Done::Stored(a.seq)),
         ]
     }
@@ -1114,7 +1136,7 @@ impl Coordinator {
     /// the log, round after round, until each holds it or refuses, a newer tell supersedes
     /// it, or `TELL_TRIES` pass (model rule `catch_up_idle`). Limitation: a node down past
     /// `TELL_TRIES` waits for the owner's next request.
-    pub fn tell(&mut self) -> Vec<Action> {
+    pub fn tell(&mut self) -> Acts {
         self.start();
         let mut t = Tell {
             left: (0..self.held.len()).collect(),
@@ -1127,53 +1149,53 @@ impl Coordinator {
         };
         let acts = self.tell_round(&mut t);
         if !acts.iter().any(|a| matches!(a, Action::Done(_))) {
-            self.op = Some(Box::new(Op::Tell(t)));
+            self.op = Some(Op::Tell(t));
         }
         acts
     }
 
-    fn tell_round(&mut self, t: &mut Tell) -> Vec<Action> {
+    fn tell_round(&mut self, t: &mut Tell) -> Acts {
         let from =
             decide::source(&self.held, self.len, t.round).filter(|_| t.round < TELL_TRIES as usize);
         let Some(from) = from else {
-            return vec![Action::Done(Done::Ended)];
+            return smallvec![Action::Done(Done::Ended)];
         };
         (t.round, t.from, t.k) = (t.round + 1, from, 0);
         t.behind = vec![];
         self.tell_next(t)
     }
 
-    fn tell_next(&mut self, t: &mut Tell) -> Vec<Action> {
+    fn tell_next(&mut self, t: &mut Tell) -> Acts {
         if t.k < t.left.len() {
             t.at = TellAt::Check;
-            return vec![Action::Superseded { op: self.ops }];
+            return smallvec![Action::Superseded { op: self.ops }];
         }
         if t.behind.is_empty() {
-            return vec![Action::Done(Done::Ended)];
+            return smallvec![Action::Done(Done::Ended)];
         }
         t.left = std::mem::take(&mut t.behind);
         t.at = TellAt::Sleep;
-        vec![Action::Sleep {
+        smallvec![Action::Sleep {
             op: self.ops,
             wait: t.wait,
         }]
     }
 
-    fn step_tell(&mut self, t: &mut Tell, e: Event) -> Option<Vec<Action>> {
+    fn step_tell(&mut self, t: &mut Tell, e: Event) -> Option<Acts> {
         match &mut t.at {
             TellAt::Check => match e {
                 Event::Superseded { op, yes } if op == self.ops => match yes {
-                    true => Some(vec![Action::Done(Done::Ended)]),
+                    true => Some(smallvec![Action::Done(Done::Ended)]),
                     false => {
                         let (s, a) = self.sync_start(t.left[t.k], t.from);
                         t.at = TellAt::Sync(s);
-                        Some(vec![a])
+                        Some(smallvec![a])
                     }
                 },
                 _ => None,
             },
             TellAt::Sync(s) => match self.sync_step(s, e)? {
-                Step::Act(a) => Some(vec![a]),
+                Step::Act(a) => Some(smallvec![a]),
                 Step::Done(r) => {
                     let len = self.len;
                     match r {
@@ -1198,11 +1220,10 @@ impl Coordinator {
     /// Tells every node what the owner knows, bounded by `TOLD_WAIT`, as a coordinator of its
     /// own that holds nothing of this one (`Owner::telling`: a caller that holds the owner
     /// behind a lock lets go of it before it waits).
-    pub fn telling(&self) -> (Coordinator, Vec<Action>) {
+    pub fn telling(&self) -> (Coordinator, Acts) {
         let mut c = Coordinator::blank(String::new(), self.epoch, vec![]);
         let op = c.start();
-        let nodes: Vec<usize> = self.held.iter().map(|h| h.0).collect();
-        let (round, mut acts) = c.round(&nodes, self.own(None, 0));
+        let (round, mut acts) = c.round(self.held.len(), self.own(None, 0));
         acts.insert(
             0,
             Action::Deadline {
@@ -1213,23 +1234,23 @@ impl Coordinator {
         if round.replies.is_empty() {
             acts.push(Action::Done(Done::Ended));
         } else {
-            c.op = Some(Box::new(Op::Telling(round)));
+            c.op = Some(Op::Telling(round));
         }
         (c, acts)
     }
 
-    fn step_telling(&mut self, round: &mut Round, e: Event) -> Option<Vec<Action>> {
+    fn step_telling(&mut self, round: &mut Round, e: Event) -> Option<Acts> {
         match e {
             Event::Answered { call, reply } => {
                 if !round.take((self.epoch, self.ops), call, reply) {
                     return None;
                 }
                 Some(match round.complete() {
-                    true => vec![Action::Done(Done::Ended)],
-                    false => vec![],
+                    true => smallvec![Action::Done(Done::Ended)],
+                    false => Acts::new(),
                 })
             }
-            Event::TimedOut { op } if op == self.ops => Some(vec![Action::Done(Done::Ended)]),
+            Event::TimedOut { op } if op == self.ops => Some(smallvec![Action::Done(Done::Ended)]),
             _ => None,
         }
     }
@@ -1238,7 +1259,7 @@ impl Coordinator {
 
     /// Whether this owner still holds the stream, as its nodes answer a read that promises
     /// nothing (`Owner::current`; `decide::current`).
-    pub fn current(&mut self) -> Vec<Action> {
+    pub fn current(&mut self) -> Acts {
         self.start();
         self.heard.clear();
         let nodes: Vec<usize> = self.held.iter().map(|h| h.0).collect();
@@ -1246,11 +1267,11 @@ impl Coordinator {
     }
 
     /// Each of `nodes` asked `Control::Owned` (of an operation just started).
-    fn chains(&mut self, nodes: Vec<usize>, lookup: bool) -> Vec<Action> {
+    fn chains(&mut self, nodes: Vec<usize>, lookup: bool) -> Acts {
         let owned = Control::Owned {
             stream: self.stream.clone(),
         };
-        let mut acts = Vec::with_capacity(nodes.len());
+        let mut acts = Acts::with_capacity(nodes.len());
         let mut calls = Vec::with_capacity(nodes.len());
         for &n in &nodes {
             let (call, a) = self.send(n, Request::Control(owned.clone()));
@@ -1267,13 +1288,13 @@ impl Coordinator {
         let mut c = c;
         match (k, lookup) {
             (0, _) => acts.extend(self.chains_done(&mut c, lookup)),
-            (_, true) => self.op = Some(Box::new(Op::Lookup(c))),
-            (_, false) => self.op = Some(Box::new(Op::Current(c))),
+            (_, true) => self.op = Some(Op::Lookup(c)),
+            (_, false) => self.op = Some(Op::Current(c)),
         }
         acts
     }
 
-    fn step_chains(&mut self, c: &mut Chains, e: Event, lookup: bool) -> Option<Vec<Action>> {
+    fn step_chains(&mut self, c: &mut Chains, e: Event, lookup: bool) -> Option<Acts> {
         let Event::Answered { call, reply } = e else {
             return None;
         };
@@ -1281,7 +1302,7 @@ impl Coordinator {
         c.calls[k] = None;
         let n = c.nodes[k];
         let first = call.slot < c.nodes.len() as u32;
-        let mut acts = vec![];
+        let mut acts = Acts::new();
         match (first, reply) {
             (true, Ok(Answer::Resp(ControlResp::Copy { fence, lists, .. }))) => {
                 if !lookup {
@@ -1308,20 +1329,20 @@ impl Coordinator {
         Some(acts)
     }
 
-    fn chains_done(&mut self, c: &mut Chains, lookup: bool) -> Vec<Action> {
+    fn chains_done(&mut self, c: &mut Chains, lookup: bool) -> Acts {
         let said: Vec<(usize, u64, u64)> = c.said.iter().flatten().copied().collect();
         if lookup {
             let said: Vec<(u64, u64)> = said.iter().map(|s| (s.1, s.2)).collect();
             let newest = decide::newer_of_answers(&said, self.ids.len());
-            return vec![Action::Done(Done::Newer(newest))];
+            return smallvec![Action::Done(Done::Newer(newest))];
         }
         let nodes: Vec<usize> = said.iter().map(|s| s.0).collect();
         if !self.enough(&nodes) {
             let e = anyhow!("{} of the {} nodes needed answered", said.len(), self.need);
-            return vec![Action::Done(Done::Failed(e))];
+            return smallvec![Action::Done(Done::Failed(e))];
         }
         // (deleted below `deleted`: an owner under it is deleted)
-        vec![Action::Done(Done::Current(decide::current(
+        smallvec![Action::Done(Done::Current(decide::current(
             self.epoch, &said,
         )))]
     }
@@ -1330,27 +1351,27 @@ impl Coordinator {
 
     /// The log's events from sequence number `from`, at most about `max_bytes` of them, from
     /// a node that holds the log through its end (`Owner::read`).
-    pub fn read(&mut self, from: u64, max_bytes: u32) -> Vec<Action> {
+    pub fn read(&mut self, from: u64, max_bytes: u32) -> Acts {
         self.start();
         match self.holder() {
             Ok(node) => self.read_from(node, from, max_bytes, Then::Events),
-            Err(e) => vec![Action::Done(Done::Failed(e))],
+            Err(e) => smallvec![Action::Done(Done::Failed(e))],
         }
     }
 
     /// The stream's latest checkpoint the owner knows, read (`Owner::read_checkpoint`): from
     /// the node that handed it over at the takeover, or for the owner's own from any node of
     /// its log.
-    pub fn read_checkpoint(&mut self) -> Vec<Action> {
+    pub fn read_checkpoint(&mut self) -> Acts {
         self.start();
         let Some(k) = self.ckpt else {
-            return vec![Action::Done(Done::Checkpoint(None))];
+            return smallvec![Action::Done(Done::Checkpoint(None))];
         };
         let node = match self.ckpt_node {
             Some(n) => n,
             None => match self.holder() {
                 Ok(n) => n,
-                Err(e) => return vec![Action::Done(Done::Failed(e))],
+                Err(e) => return smallvec![Action::Done(Done::Failed(e))],
             },
         };
         self.read_from(node, k, 1, Then::Checkpoint(k))
@@ -1358,22 +1379,22 @@ impl Coordinator {
 
     /// The stream's last event if it is a handoff and retention left it
     /// (`Owner::last_handoff`).
-    pub fn last_handoff(&mut self) -> Vec<Action> {
+    pub fn last_handoff(&mut self) -> Acts {
         self.start();
         let Some(last) = self.len.checked_sub(1) else {
-            return vec![Action::Done(Done::Handoff(None))];
+            return smallvec![Action::Done(Done::Handoff(None))];
         };
         let node = match self.holder() {
             Ok(n) => n,
-            Err(e) => return vec![Action::Done(Done::Failed(e))],
+            Err(e) => return smallvec![Action::Done(Done::Failed(e))],
         };
         let (epoch, end) = match decide::fetch_bound(&self.log, self.len, last) {
             Ok(b) => b,
-            Err(e) => return vec![Action::Done(Done::Failed(e))],
+            Err(e) => return smallvec![Action::Done(Done::Failed(e))],
         };
         let (call, a) = self.send(node, self.fetch_req(epoch, last, end, 1));
-        self.op = Some(Box::new(Op::Handoff(call, end)));
-        vec![a]
+        self.op = Some(Op::Handoff(call, end));
+        smallvec![a]
     }
 
     fn holder(&self) -> anyhow::Result<usize> {
@@ -1381,7 +1402,7 @@ impl Coordinator {
         Ok(node.context("no node holds the log")?.0)
     }
 
-    fn read_from(&mut self, node: usize, from: u64, max_bytes: u32, then: Then) -> Vec<Action> {
+    fn read_from(&mut self, node: usize, from: u64, max_bytes: u32, then: Then) -> Acts {
         let mut r = Read {
             node,
             from,
@@ -1400,12 +1421,12 @@ impl Coordinator {
         };
         let acts = self.read_next(&mut r);
         if !acts.iter().any(|a| matches!(a, Action::Done(_))) {
-            self.op = Some(Box::new(Op::Read(r)));
+            self.op = Some(Op::Read(r));
         }
         acts
     }
 
-    fn read_next(&mut self, r: &mut Read) -> Vec<Action> {
+    fn read_next(&mut self, r: &mut Read) -> Acts {
         if r.seq >= self.len {
             return self.read_done(r);
         }
@@ -1413,14 +1434,14 @@ impl Coordinator {
         // `from` are let go)
         let (epoch, end) = match decide::fetch_bound(&self.log, self.len, r.seq) {
             Ok(b) => b,
-            Err(e) => return vec![Action::Done(Done::Failed(e))],
+            Err(e) => return smallvec![Action::Done(Done::Failed(e))],
         };
         let (call, a) = self.send(r.node, self.fetch_req(epoch, r.seq, end, r.max_bytes));
         (r.call, r.end) = (call, end);
-        vec![a]
+        smallvec![a]
     }
 
-    fn step_read(&mut self, r: &mut Read, e: Event) -> Option<Vec<Action>> {
+    fn step_read(&mut self, r: &mut Read, e: Event) -> Option<Acts> {
         let Event::Answered { call, reply } = e else {
             return None;
         };
@@ -1429,11 +1450,11 @@ impl Coordinator {
         }
         let got = match Self::fetched(reply, r.seq, r.end, true) {
             Ok(got) => got,
-            Err(e) => return Some(vec![Action::Done(Done::Failed(e))]),
+            Err(e) => return Some(smallvec![Action::Done(Done::Failed(e))]),
         };
         if got.is_empty() {
             let e = anyhow!("node {} holds nothing at {}", r.node, r.seq);
-            return Some(vec![Action::Done(Done::Failed(e))]);
+            return Some(smallvec![Action::Done(Done::Failed(e))]);
         }
         let mut full = false;
         for b in got {
@@ -1462,7 +1483,7 @@ impl Coordinator {
         Some(self.read_next(r))
     }
 
-    fn read_done(&mut self, r: &mut Read) -> Vec<Action> {
+    fn read_done(&mut self, r: &mut Read) -> Acts {
         let out = std::mem::take(&mut r.out);
         let done = match r.then {
             Then::Events => Done::Events(out),
@@ -1473,10 +1494,10 @@ impl Coordinator {
                 _ => Done::Failed(anyhow!("no checkpoint at {k}")),
             },
         };
-        vec![Action::Done(done)]
+        smallvec![Action::Done(done)]
     }
 
-    fn step_handoff(&mut self, at: Call, end: u64, e: Event) -> Option<Vec<Action>> {
+    fn step_handoff(&mut self, at: Call, end: u64, e: Event) -> Option<Acts> {
         let Event::Answered { call, reply } = e else {
             return None;
         };
@@ -1486,7 +1507,7 @@ impl Coordinator {
         let last = self.len - 1;
         let got = match Self::fetched(reply, last, end, true) {
             Ok(got) => got,
-            Err(e) => return Some(vec![Action::Done(Done::Failed(e))]),
+            Err(e) => return Some(smallvec![Action::Done(Done::Failed(e))]),
         };
         let e = (got.iter())
             .flat_map(|b| (b.id.first_seq..).zip(b.events()))
@@ -1495,7 +1516,7 @@ impl Coordinator {
             Some(ControlEvent::Handoff { from, to, note }) => Some((last, from, to, note)),
             _ => None,
         };
-        Some(vec![Action::Done(Done::Handoff(h))])
+        Some(smallvec![Action::Done(Done::Handoff(h))])
     }
 }
 
@@ -1503,11 +1524,11 @@ impl Coordinator {
 impl Coordinator {
     /// Node `held[i]` caught up from node `from` alone, its outcome how far it then holds the
     /// log (`Done::Stored`).
-    pub(crate) fn sync_alone(&mut self, i: usize, from: usize) -> Vec<Action> {
+    pub(crate) fn sync_alone(&mut self, i: usize, from: usize) -> Acts {
         self.start();
         let (s, a) = self.sync_start(i, from);
-        self.op = Some(Box::new(Op::Sync(s)));
-        vec![a]
+        self.op = Some(Op::Sync(s));
+        smallvec![a]
     }
 
     /// The owner's runs and marks, as a request with no batch carries them.
