@@ -801,8 +801,11 @@ At the code, `owned::coordinator::model_coordinator` replays random schedules of
 requests (claims, appends with checkpoints and handoffs, stale epochs and wrong expected
 numbers, reads, current, control) and of faults (each call not sent, lost before or after the
 node took it, taken twice, taken late, never answered: the request cancelled; a refusal of the
-request itself; nodes down and up, a newer fence, a delete floor, lists that change, the
-coordinator's node restarting, time passing) against the owner before this stage
+request itself; an answer of the wrong kind; a newer owner's promise landing right after the
+node answered; a node that answers without taking the request; nodes down and up, a newer
+fence, a delete floor, lists that change, a node's retention taking what it holds, a node
+taking the stream afresh with no runs, the coordinator's node restarting, time passing)
+against the owner before this stage
 (`model_coordinator/reference.rs`, whose decisions are `owned::decide::model_decide`'s
 independent copies of the old inline logic) and the new host and engine, each on simulated
 nodes of its own and a paused clock. After every step it compares the client's answer and every
@@ -811,8 +814,16 @@ every request each node was sent, in order (400 schedules of up to 40 steps per 
 change to the fenced step-down caught in 8 steps). `the_schedules_reach_every_answer` checks the
 schedules reach each kind of answer, a cancellation among them. `model_coordinator::engine`
 runs the engine alone under a host that feeds a round's answers in a random order, feeds each
-answer twice and feeds stale answers of the operations before: the outcomes and the nodes' states
-are those of answers fed in order, and every doubled or stale answer returns no action. The
+answer twice, feeds stale answers of the operations before (and events of no operation in
+flight) before every event, and supersedes a tell's copy at a chosen ask: the outcomes and the
+nodes' states are those of answers fed in order, and every doubled or stale answer returns no
+action. The simulated nodes store a batch past a gap when it fits its run, as
+`decide::batch_fits` does, so a catch-up skips what a node already holds. Hand-fed engine
+tests reach the answers no node of the simulation gives: a source with nothing from where a
+node holds and its call failing, a refused catch-up batch, a fetch answered with a copy, a
+tell superseded between a catch-up's fetch and its batch, a node that takes nothing it is
+sent, a log that starts past the number read (`below_the_log_s_start_is_an_error`: no node
+takes such runs, so only the engine sees them), and outcomes of another operation. The
 existing owner tests (`owner::props_serve`, `props_need`, `props`) run against the new host, and
 the `@owned` acceptance scenarios run the real node binaries.
 

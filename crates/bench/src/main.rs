@@ -24,6 +24,9 @@ use std::time::{Duration, Instant};
 enum Target {
     Mesh,
     Owned,
+    /// Many owned streams, each claimed and given its first append once: the claims' and
+    /// first acks' latencies (p50, p99), for the idle footprint of that many streams.
+    OwnedScale,
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -77,6 +80,9 @@ struct Args {
     /// `owned`: cold takeovers measured (after seeding each stream with one batch).
     #[arg(long, default_value_t = 5)]
     takeovers: usize,
+    /// `owned-scale`: the streams claimed, each once (`--producers` at a time).
+    #[arg(long, default_value_t = 10_000)]
+    streams: usize,
 }
 
 fn topic(args: &Args, p: usize) -> String {
@@ -164,6 +170,9 @@ async fn main() -> Result<()> {
     let addrs: Vec<Addr> = names.iter().map(|v| v.parse()).collect::<Result<_>>()?;
     if matches!(args.target, Target::Owned) {
         return owned(args, token, names, payloads, sh, start).await;
+    }
+    if matches!(args.target, Target::OwnedScale) {
+        return owned_scale(args, token, names, payloads).await;
     }
     let epoch = clock::system_now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -270,6 +279,68 @@ async fn main() -> Result<()> {
             .open(p)?;
         writeln!(f, "{line}")?;
     }
+    Ok(())
+}
+
+/// `owned-scale`: `--streams` owned streams, each claimed once and given one batch of
+/// `--batch` events, `--producers` at a time: each claim's latency and its first ack's, as
+/// p50 and p99 in µs, and how long it all took. The nodes then hold that many streams idle
+/// (their footprint is the driver's to read: `bench/perf-gate` reads none of it).
+async fn owned_scale(
+    args: Args,
+    token: String,
+    names: Vec<&str>,
+    payloads: Arc<Vec<Bytes>>,
+) -> Result<()> {
+    let names: Vec<String> = names.iter().map(|s| (*s).to_string()).collect();
+    let started = clock::now();
+    let mut workers = Vec::new();
+    for w in 0..args.producers.max(1) {
+        let (names, token, payloads) = (names.clone(), token.clone(), payloads.clone());
+        let (n, step, batch) = (args.streams, args.producers.max(1), args.batch.max(1));
+        workers.push(tokio::spawn(async move {
+            let client = leader0_client::Client::connect(&names, &token)?;
+            let (mut claims, mut acks) = (vec![], vec![]);
+            for i in (w..n).step_by(step) {
+                let stream = format!("bench-scale-{i}");
+                let t0 = clock::now();
+                let mut o = client.own(&stream).await?;
+                let t1 = clock::now();
+                let now = wall_us();
+                let evs: Vec<Bytes> = (0..batch)
+                    .map(|k| stamped(&payloads[(i + k) % payloads.len()], now))
+                    .collect();
+                let evs: Vec<(u64, &[u8])> = evs.iter().map(|p| (now, &p[..])).collect();
+                o.append(&evs).await?;
+                let t2 = clock::now();
+                claims.push((t1 - t0).as_micros() as u64);
+                acks.push((t2 - t1).as_micros() as u64);
+            }
+            Ok::<_, anyhow::Error>((claims, acks))
+        }));
+    }
+    let (mut claims, mut acks) = (vec![], vec![]);
+    for h in workers {
+        let (c, a) = h.await??;
+        claims.extend(c);
+        acks.extend(a);
+    }
+    claims.sort_unstable();
+    acks.sort_unstable();
+    let at = |v: &[u64], q: f64| {
+        v.get(((v.len() as f64 * q) as usize).min(v.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or(0)
+    };
+    let r = serde_json::json!({
+        "streams": args.streams,
+        "secs": clock::elapsed(started).as_secs_f64(),
+        "takeover_us_p50": at(&claims, 0.50),
+        "takeover_us_p99": at(&claims, 0.99),
+        "first_ack_us_p50": at(&acks, 0.50),
+        "first_ack_us_p99": at(&acks, 0.99),
+    });
+    println!("{r}");
     Ok(())
 }
 

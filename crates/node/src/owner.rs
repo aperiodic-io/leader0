@@ -18,7 +18,9 @@
 
 use crate::addon::{Addon, NoAddon};
 use crate::node::LocalNode;
-use crate::owned::coordinator::{Action, Coordinator, Done, Event, Reply, Request, missing};
+use crate::owned::coordinator::{
+    Action, Answer, Coordinator, Done, Event, Reply, Request, missing,
+};
 use crate::owned::decide;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -129,11 +131,8 @@ impl<A: Addon> Mesh<A> {
     /// A coordinator's send to node `i` (`Action::Send`), and its answer.
     async fn exec(&self, i: usize, req: Request) -> Reply {
         match req {
-            Request::Control(c) => Reply::Resp(self.control(i, c).await),
-            Request::Fetch(c) => Reply::Batches(match self.call(i, c).await {
-                Ok(f) => batches(&f),
-                Err(e) => Err(e),
-            }),
+            Request::Control(c) => Ok(Answer::Resp(self.control(i, c).await?)),
+            Request::Fetch(c) => Ok(Answer::Batches(batches(&self.call(i, c).await?)?)),
         }
     }
 }
@@ -1388,6 +1387,48 @@ mod props_serve {
         let mut new = Owner::takeover(Mesh::of(&n), "s", 2).await.unwrap();
         assert!(!old.current().await.unwrap());
         assert!(new.current().await.unwrap());
+    }
+
+    /// Why: the host returns an outcome however the coordinator ends: one that sends nothing
+    /// and decides nothing fails its operation rather than wait for an answer that never
+    /// comes.
+    #[tokio::test]
+    async fn a_coordinator_that_waits_for_nothing_fails_its_operation() {
+        let d = tempfile::tempdir().unwrap();
+        let n = node(d.path()).await;
+        let (mut co, _) = Coordinator::takeover("s", 1, vec![]);
+        let done = drive(
+            &Mesh::of(&n),
+            &mut co,
+            vec![],
+            &AtomicU64::new(0),
+            &mut vec![],
+        )
+        .await;
+        let e = done.stored().unwrap_err();
+        assert!(format!("{e:#}").contains("stopped"), "{e:#}");
+    }
+
+    /// Why: an addon's fork asks the stream's nodes and fetches its log with `ask_all` and
+    /// `fetch_log` (`addon::Addon::fork`): each node's copy, and the batches it holds.
+    #[tokio::test]
+    async fn an_addon_asks_the_nodes_and_fetches_the_log() {
+        let d = tempfile::tempdir().unwrap();
+        let n = node(d.path()).await;
+        let mc = Mesh::of(&n);
+        let mut o = Owner::takeover(mc.clone(), "s", 1).await.unwrap();
+        o.append(&batch("s", 1, 0, b"x"), false).await.unwrap();
+        let owned = Control::Owned { stream: "s".into() };
+        let (nodes, answers) = ask_all(&mc, "s", &owned).await.unwrap();
+        assert_eq!(nodes, 1);
+        assert!(
+            matches!(&answers[..], [(0, Some((_, 1, None, _, _)))]),
+            "{answers:?}"
+        );
+        let got = fetch_log(&mc, 0, "s", (1, 0, 1), 1 << 20, true)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 1);
     }
 
     /// Why: a checkpoint appended is the stream's latest, read back with its state.

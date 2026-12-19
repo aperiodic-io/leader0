@@ -69,10 +69,13 @@ pub enum Request {
 }
 
 /// A node's answer as the host got it (an error: the call failed, `NotSent` among them).
+pub type Reply = anyhow::Result<Answer>;
+
+/// What a node answered: a `ControlResp`, or the batches of a fetch.
 #[derive(Debug)]
-pub enum Reply {
-    Resp(anyhow::Result<ControlResp>),
-    Batches(anyhow::Result<Vec<Batch>>),
+pub enum Answer {
+    Resp(ControlResp),
+    Batches(Vec<Batch>),
 }
 
 /// An event the host feeds the coordinator.
@@ -604,7 +607,7 @@ impl Coordinator {
     /// A copy's answer to the owner's runs (`Owner::ask`): the lists it named are heard.
     fn asked(&mut self, reply: Reply) -> anyhow::Result<Asked> {
         match reply {
-            Reply::Resp(Ok(ControlResp::Copy {
+            Ok(Answer::Resp(ControlResp::Copy {
                 log,
                 held,
                 refused,
@@ -614,18 +617,18 @@ impl Coordinator {
                 self.heard.extend(lists);
                 Ok((log, held, refused))
             }
-            Reply::Resp(Ok(r)) => Err(anyhow!("unexpected {r:?}")),
-            Reply::Resp(Err(e)) | Reply::Batches(Err(e)) => Err(e),
-            Reply::Batches(Ok(_)) => Err(anyhow!("unexpected batches")),
+            Ok(Answer::Resp(r)) => Err(anyhow!("unexpected {r:?}")),
+            Ok(a) => Err(anyhow!("unexpected {a:?}")),
+            Err(e) => Err(e),
         }
     }
 
     /// The batches of a fetch's answer from `seq` below `end` (`fetch_log`): from the batch
     /// that holds `seq` if `holding`, else from the first that starts at `seq` or past it.
     fn fetched(reply: Reply, seq: u64, end: u64, holding: bool) -> anyhow::Result<Vec<Batch>> {
-        let got = match reply {
-            Reply::Batches(r) => r?,
-            Reply::Resp(r) => return Err(r.err().unwrap_or_else(|| anyhow!("not batches"))),
+        let got = match reply? {
+            Answer::Batches(got) => got,
+            a => return Err(anyhow!("unexpected {a:?}")),
         };
         Ok(got
             .into_iter()
@@ -859,7 +862,7 @@ impl Coordinator {
                 if c != *call {
                     return None;
                 }
-                if let Reply::Resp(Ok(ControlResp::Nodes { nodes, .. })) = reply {
+                if let Ok(Answer::Resp(ControlResp::Nodes { nodes, .. })) = reply {
                     t.nodes = nodes.len();
                     let promise = Control::Promise {
                         stream: self.stream.clone(),
@@ -913,7 +916,7 @@ impl Coordinator {
         let mut answers = Vec::with_capacity(replies.len());
         for (n, r) in replies.into_iter().enumerate() {
             match r {
-                Reply::Resp(Ok(ControlResp::Copy {
+                Ok(Answer::Resp(ControlResp::Copy {
                     log,
                     held,
                     refused,
@@ -923,7 +926,7 @@ impl Coordinator {
                 })) => answers.push((n, Some((log, held, refused, ckpt, lists)))),
                 // the request itself refused (a door's, a token's: the gateway serves no
                 // owner), said as it is, not as a node that did not answer
-                Reply::Resp(Err(e)) if format!("{e:#}").contains("forbidden") => {
+                Err(e) if format!("{e:#}").contains("forbidden") => {
                     return vec![Action::Done(Done::Failed(e))];
                 }
                 _ => answers.push((n, None)),
@@ -1280,7 +1283,7 @@ impl Coordinator {
         let first = call.slot < c.nodes.len() as u32;
         let mut acts = vec![];
         match (first, reply) {
-            (true, Reply::Resp(Ok(ControlResp::Copy { fence, lists, .. }))) => {
+            (true, Ok(Answer::Resp(ControlResp::Copy { fence, lists, .. }))) => {
                 if !lookup {
                     self.heard.extend(lists);
                 }
@@ -1292,7 +1295,7 @@ impl Coordinator {
                 c.calls[k] = Some(call);
                 acts.push(a);
             }
-            (false, Reply::Resp(Ok(r))) => {
+            (false, Ok(Answer::Resp(r))) => {
                 if let Some(deleted) = r.deleted() {
                     c.said[k] = Some((n, c.fences[k], deleted));
                 }
@@ -1510,6 +1513,11 @@ impl Coordinator {
     /// The owner's runs and marks, as a request with no batch carries them.
     pub(crate) fn own_req(&self) -> Control {
         self.own(None, 0)
+    }
+
+    /// The owner's checkpoint, and the node that handed it, as a test sets them.
+    pub(crate) fn set_ckpt(&mut self, ckpt: Option<u64>, node: Option<usize>) {
+        (self.ckpt, self.ckpt_node) = (ckpt, node);
     }
 
     /// The owner as a test sets it: its log, length, mark and the nodes' held.
