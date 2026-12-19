@@ -830,8 +830,14 @@ impl NewHost {
                         return None;
                     }
                     match action {
-                        Action::Acked { log, acked } => self.store.mark(&log, acked),
-                        Action::GoneBelow { copy, gone } => self.store.gone_below(&copy, gone),
+                        Action::Acked { id } => {
+                            let copy = engine.awaiting_copy(id).expect("a staged copy");
+                            self.store.mark(&copy.log, copy.acked)
+                        }
+                        Action::GoneBelow { id, gone } => {
+                            let copy = engine.awaiting_copy(id).expect("a staged copy");
+                            self.store.gone_below(copy, gone)
+                        }
                         Action::StoreBatch { id, copy, .. } => {
                             // (the old path's `acked` before its batch store; the engine's
                             // host updates it from the same copy the store will use)
@@ -873,6 +879,22 @@ impl NewHost {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[test]
+/// Why: the engine takes its pending request out and puts it back on every step, and most
+/// owner requests (the no-write `Own`) cost only these steps: a request held by value moved
+/// several hundred bytes six times a request (memcpy was 1,350 instructions of its 20,000,
+/// 24% over the code before the engine). A pointer in the engine keeps it a pointer.
+fn the_engine_moves_a_pointer_not_its_request_at_each_step() {
+    let mut r = Replica::new(1, Copy::default());
+    let id = Id::new(1, 0);
+    r.step(Event::Owned { id });
+    // (the field the engine holds is one pointer wide)
+    assert_eq!(
+        std::mem::size_of_val(&r.pending),
+        std::mem::size_of::<usize>()
+    );
+}
 
 #[test]
 /// Why: stale/mismatched observations and the `Copy`/`Released` answer shape are part of the
@@ -1331,4 +1353,70 @@ fn a_promise_after_a_delete_hands_and_replies_the_live_blank_copy() {
         }
         other => panic!("expected a blank copy reply, got {other:?}"),
     }
+}
+
+#[test]
+/// Why: the no-write `Own` is most of an owner's requests, and its `Acked`/`GoneBelow` actions
+/// each carried a clone of the staged log or copy the host read once. They name the request
+/// and the host reads the staged copy it already holds (`Replica::awaiting_copy`): the mark
+/// is what the copy says, and the gone point's copy is the staged one.
+fn acked_and_gone_actions_name_the_staged_copy_by_id() {
+    // no write: the same log, the mark already told
+    let id = Id::new(1, 0);
+    let copy = Copy {
+        fence: 2,
+        log: vec![(2, 0)],
+        acked: 3,
+        ckpt: None,
+        gone: 0,
+    };
+    let mut r = Replica::new(1, copy.clone());
+    r.step(Event::Own {
+        id,
+        epoch: 2,
+        log: vec![(2, 0)],
+        batch: None,
+        gone: 0,
+        acked: 3,
+        ckpt: None,
+    });
+    let actions = r.step(Event::Floor { id, floor: 0 });
+    assert!(
+        matches!(actions[0], Action::Acked { id: a } if a == id),
+        "{actions:?}"
+    );
+    let staged = r.awaiting_copy(id).expect("the staged copy");
+    assert_eq!((staged.log.clone(), staged.acked), (vec![(2, 0)], 3));
+    // a gone point grows the copy: stored first, then named with the same request
+    let id = Id::new(1, 1);
+    let copy = Copy {
+        fence: 2,
+        log: vec![(1, 0), (2, 5)],
+        acked: 6,
+        ckpt: None,
+        gone: 0,
+    };
+    let mut r = Replica::new(1, copy);
+    r.step(Event::Own {
+        id,
+        epoch: 2,
+        log: vec![(1, 0), (2, 5)],
+        batch: None,
+        gone: 4,
+        acked: 6,
+        ckpt: None,
+    });
+    let actions = r.step(Event::Floor { id, floor: 0 });
+    assert!(
+        matches!(actions[..], [Action::Persist { .. }]),
+        "{actions:?}"
+    );
+    let actions = r.step(Event::Persisted { id });
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::GoneBelow { id: g, gone: 4 } if *g == id)),
+        "{actions:?}"
+    );
+    assert_eq!(r.awaiting_copy(id).expect("staged").gone, 4);
 }
