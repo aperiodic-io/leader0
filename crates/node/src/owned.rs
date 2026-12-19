@@ -638,11 +638,9 @@ impl Copies {
         }
     }
 
-    /// `record` into the open group's transaction, opened if none is.
+    /// `record` into the open group's transaction (opened by the read of its copy).
     fn insert(&self, g: &mut Group, stream: &str, record: &Copy) -> Result<()> {
-        if g.tx.is_none() {
-            g.tx = Some(self.db.write()?);
-        }
+        self.db.fault("owned:insert").map_err(anyhow::Error::msg)?;
         let tx = g.tx.as_ref().context("the open group's transaction")?;
         tx.open_table(TABLE)?
             .insert(stream, record.encode().as_slice())?;
@@ -668,10 +666,10 @@ impl Copies {
     /// The open group made durable (one `Db::durable`), or failed: either way done, and its
     /// requests told.
     fn commit(&self, g: &mut Group) {
-        let r = match g.tx.take() {
-            Some(tx) => self.db.durable(tx).map_err(anyhow::Error::from),
-            None => Ok(()),
-        };
+        // (a group commits only with a write in it: its transaction is open)
+        let r = (g.tx.take())
+            .context("the open group's transaction")
+            .and_then(|tx| Ok(self.db.durable(tx)?));
         match r {
             Ok(()) => {
                 g.staged = 0;

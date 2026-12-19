@@ -826,7 +826,7 @@ impl Db {
         self
     }
 
-    fn fault(&self, at: &'static str) -> Result<()> {
+    pub(crate) fn fault(&self, at: &'static str) -> Result<()> {
         match *lock(&self.s().fail_at) == Some(at) {
             true => Err(err(format!("failpoint {at}"))),
             false => Ok(()),

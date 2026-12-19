@@ -137,6 +137,8 @@ fn a_copy_is_read_in_the_same_write_that_replaces_it() {
         fence: 5,
         ..Default::default()
     };
+    // (as `drive`'s read does: the group's transaction, opened before its first record)
+    g.tx = Some(db.write().unwrap());
     a.insert(&mut g, "s", &promised).unwrap();
     let late = {
         let b = b.clone();
@@ -154,6 +156,45 @@ fn a_copy_is_read_in_the_same_write_that_replaces_it() {
     assert!(
         !late.starts_with("Ok(Ok"),
         "an owner below the fence was answered: {late}"
+    );
+}
+
+/// Why: once a group's commit failed the node is fenced, and a request after it stores
+/// nothing and is refused (rule `fail_all`: every later group fails too), never answered
+/// from a database whose last write may be lost.
+#[test]
+fn a_request_after_a_failed_commit_is_refused_and_writes_nothing() {
+    let fail = Arc::new(AtomicBool::new(false));
+    let (_d, c, syncs, _db) = copies(fail.clone());
+    c.promise("first", 1, 0).unwrap().unwrap();
+    fail.store(true, Ordering::Release);
+    assert!(c.promise("second", 1, 0).is_err());
+    fail.store(false, Ordering::Release);
+    let before = syncs.load(Ordering::Relaxed);
+    let later = c.promise("third", 1, 0);
+    assert!(later.is_err(), "answered after a failed commit: {later:?}");
+    assert_eq!(syncs.load(Ordering::Relaxed), before, "it wrote");
+}
+
+/// Why: a record that does not go into the group's transaction fails the group as its commit
+/// would (the transaction is dropped, the node fenced): the requests already in it are
+/// answered as not stored, never committed without the one that failed.
+#[test]
+fn a_failed_insert_fails_its_group_and_fences_the_node() {
+    let (_d, c, _syncs, db) = copies(Default::default());
+    let fatal = Arc::new(AtomicBool::new(false));
+    db.fence_with(fatal.clone());
+    c.promise("first", 1, 0).unwrap().unwrap();
+    db.set_failpoint(Some("owned:insert"));
+    for r in promises_behind_the_lock(&c, 4) {
+        assert!(r.is_err(), "a request of a failed group answered {r:?}");
+    }
+    assert!(fatal.load(Ordering::Acquire), "the node is fenced");
+    db.set_failpoint(None);
+    assert_eq!(
+        c.get("s0").unwrap().fence,
+        0,
+        "nothing of the group is on disk"
     );
 }
 
