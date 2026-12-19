@@ -1,0 +1,906 @@
+//! Differential check of the owned coordinator (spec/OWNED.md §10): the same random schedules
+//! of client requests, faults and timing replayed against the owner before its coordinator was
+//! a state machine (`reference`, the old inline path, which shares no quorum or ranking helper
+//! with the engine: `owned::decide::model_decide`'s copies) and the new host and engine
+//! (`crate::owner::serve_`, `Owner`, `Coordinator::step`). Both run on a paused clock against
+//! simulated nodes of their own, which answer as a replica does and whose faults are drawn
+//! per node and per call: a request not sent (`NotSent`), lost before or after the node took
+//! it, taken twice, taken late (after the next request), a call that never answers (its
+//! operation cancelled: the request's future dropped, as a client gone does), a refusal of the
+//! request itself (`forbidden`); and between requests, nodes down and up, a newer owner's
+//! fence, a delete's floor, lists that change, the coordinator's node restarting (its owners
+//! forgotten), and time passing for the background tells.
+//!
+//! After every step it compares the client-visible answer (`OwnerResp` and its tail) and each
+//! node's state (fence, runs, held, acknowledged mark, checkpoint, gone point, floor), and at
+//! the end every request each node was sent, in order: the permitted effects.
+//!
+//! `engine` below checks the engine alone under a host that feeds a round's answers in any
+//! order, duplicates them, and feeds stale answers of earlier operations: the outcome is that
+//! of answers fed in order, and a stale answer changes nothing.
+
+use super::*;
+use crate::addon::NoAddon;
+use crate::owner::{self, Mesh, Net, Owners};
+use leader0_wire::proto::{Frame, Kind, Member, OwnerReq, OwnerResp, decode_owner};
+use proptest::prelude::*;
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+mod reference;
+
+const STREAM: &str = "s";
+
+// ---------------------------------------------------------------------------------------------
+// Simulated nodes.
+// ---------------------------------------------------------------------------------------------
+
+/// A node's copy of the stream, as `owned::Copy` and its store answer an owner.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SimNode {
+    fence: u64,
+    log: Vec<(u64, u64)>,
+    /// The owner batches it stores, by first sequence number.
+    batches: BTreeMap<u64, (u64, Bytes)>,
+    gone: u64,
+    acked: u64,
+    ckpt: Option<u64>,
+    floor: u64,
+    lists: Vec<u32>,
+    down: bool,
+    /// Not one of the stream's nodes: it refuses an owner's request.
+    stranger: bool,
+}
+
+fn epoch_at(log: &[(u64, u64)], seq: u64) -> Option<u64> {
+    log.iter().rev().find(|r| r.1 <= seq).map(|r| r.0)
+}
+
+impl SimNode {
+    /// How far it holds the log without a gap: from its gone point, the batches of the log.
+    fn held(&self) -> u64 {
+        let mut at = self.gone;
+        for (&s, (epoch, b)) in &self.batches {
+            let end = Batch::parse(b.clone()).expect("stored whole").end_seq();
+            if end <= at {
+                continue;
+            }
+            if s > at || epoch_at(&self.log, s) != Some(*epoch) {
+                break;
+            }
+            at = end;
+        }
+        at
+    }
+
+    fn copy(&self, refused: Option<Refused>, whole: bool) -> ControlResp {
+        let held = self.held();
+        let log = match whole {
+            true => self.log.clone(),
+            false => self.log.iter().copied().filter(|r| r.1 <= held).collect(),
+        };
+        ControlResp::Copy {
+            fence: self.fence,
+            log,
+            held,
+            refused,
+            ckpt: self.ckpt,
+            acked: self.acked,
+            lists: self.lists.clone(),
+        }
+    }
+
+    /// Drops the batches its new runs do not hold (`truncate_losers`).
+    fn adopt(&mut self, log: Vec<(u64, u64)>) {
+        let cut = (self.batches.iter())
+            .find(|(s, (e, _))| epoch_at(&log, **s) != Some(*e))
+            .map(|(s, _)| *s);
+        if let Some(cut) = cut {
+            self.batches.split_off(&cut);
+        }
+        self.log = log;
+    }
+
+    fn answer(&mut self, c: &Control) -> anyhow::Result<Frame> {
+        anyhow::ensure!(!self.stranger, "not one of the stream's nodes");
+        let resp = match c {
+            Control::Nodes { .. } => ControlResp::Nodes {
+                nodes: (0..3)
+                    .map(|id| Member {
+                        id,
+                        domain: String::new(),
+                        addr: String::new(),
+                    })
+                    .collect(),
+                dedup: None,
+            },
+            Control::Promise { epoch, .. } => {
+                let refused = if *epoch < self.floor {
+                    Some(Refused::Deleted(self.floor))
+                } else if *epoch <= self.fence {
+                    Some(Refused::Fenced(self.fence))
+                } else {
+                    self.fence = *epoch;
+                    None
+                };
+                self.copy(refused, false)
+            }
+            Control::Own {
+                epoch,
+                log,
+                batch,
+                gone,
+                acked,
+                ckpt,
+                ..
+            } => {
+                let rising = log.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1);
+                let formed = log.first().is_some_and(|r| r.1 == 0)
+                    && rising
+                    && log.last().is_some_and(|r| r.0 == *epoch);
+                let refused = if !formed {
+                    Some(Refused::Malformed)
+                } else if log.iter().any(|r| r.0 < self.floor) {
+                    Some(Refused::Deleted(self.floor))
+                } else if *epoch < self.fence {
+                    Some(Refused::Fenced(self.fence))
+                } else {
+                    None
+                };
+                if refused.is_none() {
+                    self.fence = *epoch;
+                    if self.log != *log {
+                        self.adopt(log.clone());
+                    }
+                    let held = self.held();
+                    match batch {
+                        Some(bytes) => {
+                            let b = Batch::parse(Bytes::from(bytes.clone()))?;
+                            let first = b.id.first_seq;
+                            if first <= held && epoch_at(log, first) == Some(b.id.log.epoch) {
+                                self.batches.split_off(&first);
+                                self.batches.insert(first, (b.id.log.epoch, b.bytes));
+                            }
+                        }
+                        None if *gone > held => {
+                            self.gone = *gone;
+                            self.batches = self.batches.split_off(gone);
+                        }
+                        None => {}
+                    }
+                    self.acked = self.acked.max(*acked);
+                    if ckpt.is_some_and(|k| k < self.held()) && *ckpt > self.ckpt {
+                        self.ckpt = *ckpt;
+                    }
+                }
+                self.copy(refused, true)
+            }
+            Control::Owned { .. } => self.copy(None, false),
+            Control::Floor { .. } => ControlResp::Deleted { epoch: self.floor },
+            Control::FetchLog {
+                log,
+                from_seq,
+                max_bytes,
+                end,
+                ..
+            } => {
+                let mut body = vec![];
+                let mut size = 0usize;
+                for (e, b) in self.batches.values() {
+                    let parsed = Batch::parse(b.clone()).expect("stored whole");
+                    let past = end.is_some_and(|end| parsed.id.first_seq >= end);
+                    if *e != log.epoch || parsed.end_seq() <= *from_seq || past {
+                        continue;
+                    }
+                    if size > 0 && size + b.len() > *max_bytes as usize {
+                        break;
+                    }
+                    body.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                    body.extend_from_slice(b);
+                    size += b.len();
+                }
+                return Ok(Frame::new(Kind::Batches, 0, body.into()));
+            }
+            c => anyhow::bail!("unexpected {c:?}"),
+        };
+        Ok(Frame::new(
+            Kind::ControlResp,
+            0,
+            serde_json::to_vec(&resp)?.into(),
+        ))
+    }
+}
+
+/// What happens to one call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    Ok,
+    NotSent,
+    LostBefore,
+    LostAfter,
+    Dup,
+    Late,
+    Hang,
+    Forbidden,
+}
+
+/// One side's nodes: their copies, each node's calls so far (its faults are drawn by the
+/// call's number at that node), the requests each was sent, and those that land late.
+struct Sim {
+    seed: u64,
+    flaky: u64,
+    nodes: Mutex<Vec<SimNode>>,
+    calls: Mutex<Vec<u64>>,
+    sent: Mutex<Vec<Vec<String>>>,
+    late: Mutex<Vec<(usize, Control)>>,
+}
+
+impl Sim {
+    fn new(seed: u64, flaky: u64, n: usize) -> Arc<Sim> {
+        Arc::new(Sim {
+            seed,
+            flaky,
+            nodes: Mutex::new(vec![SimNode::default(); n]),
+            calls: Mutex::new(vec![0; n]),
+            sent: Mutex::new(vec![vec![]; n]),
+            late: Mutex::new(vec![]),
+        })
+    }
+
+    fn fault(&self, node: usize, k: u64) -> Fault {
+        let mut h = self.seed ^ (node as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^= k.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h = (h ^ (h >> 31)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 29;
+        let x = h % 1000;
+        // (`flaky` 0: healthy; each level more of each fault)
+        let f = self.flaky * 10;
+        match x {
+            x if x < f => Fault::NotSent,
+            x if x < 2 * f => Fault::LostBefore,
+            x if x < 3 * f => Fault::LostAfter,
+            x if x < 4 * f => Fault::Dup,
+            x if x < 5 * f => Fault::Late,
+            x if x < 5 * f + self.flaky * 2 => Fault::Hang,
+            x if x < 5 * f + self.flaky * 3 => Fault::Forbidden,
+            _ => Fault::Ok,
+        }
+    }
+
+    /// The requests that land late, landed (their answers go nowhere).
+    fn land_late(&self) {
+        let late = std::mem::take(&mut *self.late.lock().unwrap());
+        let mut nodes = self.nodes.lock().unwrap();
+        for (n, c) in late {
+            let _ = nodes[n].answer(&c);
+        }
+    }
+
+    fn state(&self) -> Vec<String> {
+        let nodes = self.nodes.lock().unwrap();
+        (nodes.iter())
+            .map(|n| {
+                format!(
+                    "fence {} log {:?} held {} acked {} ckpt {:?} gone {} floor {}",
+                    n.fence,
+                    n.log,
+                    n.held(),
+                    n.acked,
+                    n.ckpt,
+                    n.gone,
+                    n.floor
+                )
+            })
+            .collect()
+    }
+}
+
+impl Net for Sim {
+    fn call(
+        &self,
+        id: u32,
+        c: Control,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Frame>> + Send>> {
+        let n = id as usize;
+        let k = {
+            let mut calls = self.calls.lock().unwrap();
+            calls[n] += 1;
+            calls[n]
+        };
+        let fault = match self.nodes.lock().unwrap()[n].down {
+            true => Fault::NotSent,
+            false => self.fault(n, k),
+        };
+        let json = serde_json::to_string(&c).expect("a request encodes");
+        self.sent.lock().unwrap()[n].push(format!("{fault:?} {json}"));
+        let lost = || Err(anyhow::anyhow!("node {id}: the answer was lost"));
+        let out = match fault {
+            Fault::NotSent => Err(NotSent(anyhow::anyhow!("node {id} is down")).into()),
+            Fault::Forbidden => Err(anyhow::anyhow!("node {id}: forbidden")),
+            Fault::LostBefore => lost(),
+            Fault::Late => {
+                self.late.lock().unwrap().push((n, c));
+                lost()
+            }
+            Fault::Hang => {
+                let _ = self.nodes.lock().unwrap()[n].answer(&c);
+                return Box::pin(std::future::pending());
+            }
+            Fault::LostAfter => {
+                let _ = self.nodes.lock().unwrap()[n].answer(&c);
+                lost()
+            }
+            Fault::Dup => {
+                let mut nodes = self.nodes.lock().unwrap();
+                let _ = nodes[n].answer(&c);
+                nodes[n].answer(&c)
+            }
+            Fault::Ok => self.nodes.lock().unwrap()[n].answer(&c),
+        };
+        Box::pin(std::future::ready(out))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Schedules.
+// ---------------------------------------------------------------------------------------------
+
+/// A step of a schedule: a client's request (its fields picked from what the client knows
+/// when it is made), or something that happens to the nodes or the coordinator's node.
+#[derive(Clone, Debug)]
+enum Step {
+    /// A claim at the client's next epoch plus `up` (0: the same as its last claim's).
+    Claim {
+        up: u64,
+    },
+    /// An append of `events` events (one a checkpoint if `ckpt`, the last a handoff if
+    /// `handoff`): at the claim's epoch (or `older` below it), at the number the client
+    /// expects (or `wrong`, or none), told or not.
+    Append {
+        events: usize,
+        ckpt: bool,
+        handoff: bool,
+        older: bool,
+        expect: u8,
+        told: bool,
+    },
+    Read {
+        from: u64,
+        max_bytes: u32,
+    },
+    Current {
+        told: bool,
+    },
+    Control,
+    /// The coordinator's node restarts: it holds no owner.
+    Restart,
+    Down(usize),
+    Up(usize),
+    /// A newer owner's promise at node `n`, at the client's epoch plus `up`.
+    Fence(usize, u64),
+    /// The stream deleted at the nodes of `mask`, its floor the client's epoch plus `up`.
+    Delete(u8, u64),
+    /// Node `n` names the lists `lists`.
+    Lists(usize, Vec<u32>),
+    /// Time passes: the background tells run.
+    Wait(u64),
+}
+
+fn steps() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        5 => (0u64..3).prop_map(|up| Step::Claim { up }),
+        8 => (1usize..4, any::<bool>(), any::<bool>(), prop::bool::weighted(0.1), 0u8..10, any::<bool>())
+            .prop_map(|(events, ckpt, handoff, older, expect, told)| Step::Append {
+                events, ckpt, handoff, older, expect, told
+            }),
+        2 => (0u64..8, prop_oneof![Just(1u32), Just(64), Just(1 << 20)])
+            .prop_map(|(from, max_bytes)| Step::Read { from, max_bytes }),
+        1 => any::<bool>().prop_map(|told| Step::Current { told }),
+        1 => Just(Step::Control),
+        1 => prop::bool::weighted(0.5).prop_map(|_| Step::Restart),
+        1 => (0usize..3).prop_map(Step::Down),
+        2 => (0usize..3).prop_map(Step::Up),
+        1 => (0usize..3, 0u64..3).prop_map(|(n, up)| Step::Fence(n, up)),
+        1 => (1u8..8, prop_oneof![4 => Just(0u64), 1 => 1u64..3]).prop_map(|(m, up)| Step::Delete(m, up)),
+        1 => (0usize..3, prop_oneof![
+            3 => Just(vec![]), 1 => Just(vec![0b111]), 1 => Just(vec![0b011]),
+            1 => Just(vec![0b110, 0b111]), 1 => Just(vec![0b1_0011]),
+        ]).prop_map(|(n, l)| Step::Lists(n, l)),
+        2 => (1u64..3000).prop_map(Step::Wait),
+    ]
+}
+
+/// What the client knows: its claim's epoch and the next sequence number it expects.
+#[derive(Default)]
+struct Client {
+    epoch: u64,
+    len: u64,
+}
+
+fn owner_batch(epoch: u64, seq: u64, events: &[Vec<u8>]) -> Bytes {
+    let log = LogId {
+        stream: STREAM.into(),
+        writer: OWNER.into(),
+        epoch,
+    };
+    let ev: Vec<(u64, &[u8])> = events.iter().map(|e| (seq, &e[..])).collect();
+    Batch::encode(&log, seq, &ev).expect("a batch")
+}
+
+/// The request `step` is, given what the client knows.
+fn request(step: &Step, c: &mut Client, k: usize) -> (OwnerReq, Bytes) {
+    let none = Bytes::new();
+    match *step {
+        Step::Claim { up } => {
+            c.epoch += up;
+            let r = OwnerReq::Claim {
+                stream: STREAM.into(),
+                epoch: c.epoch,
+            };
+            (r, none)
+        }
+        Step::Append {
+            events,
+            ckpt,
+            handoff,
+            older,
+            expect,
+            told,
+        } => {
+            let epoch = c.epoch.saturating_sub(older as u64);
+            let mut evs: Vec<Vec<u8>> = (0..events).map(|i| format!("e{k}.{i}").into()).collect();
+            if ckpt {
+                let state = serde_json::json!({ "k": k });
+                evs[0] = ControlEvent::Checkpoint { state }.encode();
+            }
+            if handoff {
+                let h = ControlEvent::Handoff {
+                    from: c.len,
+                    to: "n".into(),
+                    note: format!("{k}"),
+                };
+                *evs.last_mut().expect("an event") = h.encode();
+            }
+            let (expect, first) = match expect {
+                0 => (None, c.len),
+                1 => (Some(c.len + 1), c.len),
+                2 => (Some(c.len), c.len + 1),
+                _ => (Some(c.len), c.len),
+            };
+            let r = OwnerReq::Append {
+                stream: STREAM.into(),
+                epoch,
+                expect,
+                ckpt: ckpt && events == 1,
+                told,
+            };
+            (r, owner_batch(epoch, first, &evs))
+        }
+        Step::Read { from, max_bytes } => {
+            let r = OwnerReq::Read {
+                stream: STREAM.into(),
+                epoch: c.epoch,
+                from,
+                max_bytes,
+            };
+            (r, none)
+        }
+        Step::Current { told } => {
+            let r = OwnerReq::Current {
+                stream: STREAM.into(),
+                epoch: c.epoch,
+                told,
+            };
+            (r, none)
+        }
+        _ => {
+            let r = OwnerReq::Control {
+                stream: STREAM.into(),
+                epoch: c.epoch,
+            };
+            (r, none)
+        }
+    }
+}
+
+/// The answers to a schedule and the nodes' states after each step, and what each node was
+/// sent: `new` runs the host and engine, else the reference.
+fn replay(schedule: &[Step], seed: u64, flaky: u64, new: bool) -> (Vec<String>, Vec<Vec<String>>) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .expect("a runtime");
+    rt.block_on(async move {
+        let sim = Sim::new(seed, flaky, 3);
+        let net: Arc<dyn Net> = sim.clone();
+        let mesh = Mesh::<NoAddon>::sim(vec![0, 1, 2], net);
+        let mesh = move || mesh.clone();
+        let (mut owners, mut old) = (Owners::<NoAddon>::default(), reference::Owners::default());
+        let mut client = Client { epoch: 1, len: 0 };
+        let mut out = vec![];
+        for (k, step) in schedule.iter().enumerate() {
+            sim.land_late();
+            let said = match step {
+                Step::Restart => {
+                    (owners, old) = (Owners::default(), reference::Owners::default());
+                    "restart".into()
+                }
+                Step::Down(n) | Step::Up(n) => {
+                    sim.nodes.lock().unwrap()[*n].down = matches!(step, Step::Down(_));
+                    format!("{step:?}")
+                }
+                Step::Fence(n, up) => {
+                    let f = &mut sim.nodes.lock().unwrap()[*n].fence;
+                    *f = (*f).max(client.epoch + up);
+                    format!("{step:?}")
+                }
+                Step::Delete(mask, up) => {
+                    for (i, n) in sim.nodes.lock().unwrap().iter_mut().enumerate() {
+                        if mask & (1 << i) != 0 {
+                            n.floor = n.floor.max(client.epoch + up);
+                        }
+                    }
+                    format!("{step:?}")
+                }
+                Step::Lists(n, lists) => {
+                    sim.nodes.lock().unwrap()[*n].lists = lists.clone();
+                    format!("{step:?}")
+                }
+                Step::Wait(ms) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(*ms)).await;
+                    format!("{step:?}")
+                }
+                _ => {
+                    let (req, tail) = request(step, &mut client, k);
+                    let asked = format!("{req:?}");
+                    let answer = async {
+                        match new {
+                            true => owner::serve_with(&owners, &mesh, req, tail).await,
+                            false => reference::serve(&old, &mesh, req, tail).await,
+                        }
+                    };
+                    // (a call that never answers: the request's future dropped, as a client
+                    // gone does; the tells in the background go on)
+                    let wait = std::time::Duration::from_secs(120);
+                    match tokio::time::timeout(wait, answer).await {
+                        Err(_) => format!("{asked} -> cancelled"),
+                        Ok(body) => {
+                            let (resp, tail) = decode_owner::<OwnerResp>(&body).expect("an answer");
+                            match &resp {
+                                OwnerResp::Claimed { epoch, len, .. } => {
+                                    (client.epoch, client.len) = (*epoch, *len)
+                                }
+                                OwnerResp::Stored { seq } => {
+                                    let Step::Append { events, .. } = step else {
+                                        unreachable!()
+                                    };
+                                    client.len = seq + *events as u64;
+                                }
+                                _ => {}
+                            }
+                            format!("{asked} -> {resp:?} {tail:?}")
+                        }
+                    }
+                }
+            };
+            out.push(format!("{said}\n  nodes {:?}", sim.state()));
+        }
+        // (the tells left run out)
+        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+        out.push(format!("end\n  nodes {:?}", sim.state()));
+        let sent = sim.sent.lock().unwrap().clone();
+        (out, sent)
+    })
+}
+
+fn same(schedule: &[Step], seed: u64, flaky: u64) -> Result<(), TestCaseError> {
+    let (old, old_sent) = replay(schedule, seed, flaky, false);
+    let (new, new_sent) = replay(schedule, seed, flaky, true);
+    for (k, (o, n)) in old.iter().zip(&new).enumerate() {
+        prop_assert_eq!(o, n, "step {} of {:?}", k, schedule);
+    }
+    for (i, (o, n)) in old_sent.iter().zip(&new_sent).enumerate() {
+        prop_assert_eq!(o, n, "node {}'s requests", i);
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 400, ..ProptestConfig::default() })]
+
+    /// Why (stage 3's exit criterion): the coordinator moved behind a state machine must
+    /// answer every client and leave every node as the owner before it did, step for step,
+    /// whatever is lost, late, doubled, cancelled or restarted (spec/OWNED.md §10).
+    #[test]
+    fn the_engine_answers_and_sends_as_the_old_owner(
+        schedule in prop::collection::vec(steps(), 1..40),
+        seed in any::<u64>(),
+        flaky in 0u64..4,
+    ) {
+        same(&schedule, seed, flaky)?;
+    }
+}
+
+/// Why: a healthy run (no faults) of claims, appends, reads, a checkpoint and a handoff
+/// reaches every operation's success path, which the faults above may skip.
+#[test]
+fn a_healthy_schedule_answers_as_the_old_owner() {
+    let append = |ckpt, handoff, told| Step::Append {
+        events: 1,
+        ckpt,
+        handoff,
+        older: false,
+        expect: 5,
+        told,
+    };
+    let schedule = vec![
+        Step::Claim { up: 1 },
+        append(false, false, true),
+        append(true, false, false),
+        append(false, true, true),
+        Step::Read {
+            from: 0,
+            max_bytes: 1 << 20,
+        },
+        Step::Read {
+            from: 1,
+            max_bytes: 1,
+        },
+        Step::Control,
+        Step::Current { told: true },
+        Step::Down(2),
+        append(false, false, false),
+        Step::Up(2),
+        Step::Wait(100),
+        Step::Claim { up: 1 },
+        Step::Control,
+        Step::Restart,
+        append(false, false, true),
+        Step::Claim { up: 1 },
+        Step::Delete(0b111, 3),
+        Step::Claim { up: 0 },
+        Step::Claim { up: 4 },
+    ];
+    same(&schedule, 7, 0).unwrap();
+}
+
+/// Why: a schedule generator that never reaches an answer checks nothing of it: 150 random
+/// schedules reach each kind of answer the coordinator gives, a request cancelled among them.
+#[test]
+fn the_schedules_reach_every_answer() {
+    use proptest::strategy::ValueTree;
+    let mut runner = proptest::test_runner::TestRunner::deterministic();
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for _ in 0..150 {
+        let strategy = (prop::collection::vec(steps(), 1..40), any::<u64>(), 0u64..4);
+        let (schedule, seed, flaky) = strategy.new_tree(&mut runner).unwrap().current();
+        for o in replay(&schedule, seed, flaky, true).0 {
+            let first = o.lines().next().unwrap_or_default();
+            let Some(answer) = first.split(" -> ").nth(1) else {
+                continue;
+            };
+            let kind = answer.split([' ', '{']).next().unwrap_or_default();
+            let code = answer.split("code: ").nth(1).map(|c| c.split(',').next());
+            let k = format!("{kind}{}", code.flatten().unwrap_or_default());
+            *seen.entry(k).or_default() += 1;
+        }
+    }
+    for k in [
+        "Claimed",
+        "Stored",
+        "Events",
+        "Control",
+        "Current",
+        "cancelled",
+        "RefusedFenced",
+        "RefusedDeleted",
+        "RefusedMalformed",
+        "RefusedReclaim",
+        "RefusedSeqMismatch",
+        "RefusedUnknown",
+    ] {
+        assert!(seen.get(k).is_some_and(|&n| n > 0), "{k}: {seen:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The engine alone: answers in any order, doubled, stale.
+// ---------------------------------------------------------------------------------------------
+
+mod engine {
+    use super::*;
+
+    /// A host that runs `co`'s operation from `acts` against `sim` synchronously: each send
+    /// answered at once (a hung one never), the answers fed in the order `pick` chooses among
+    /// those waiting, each fed answer followed by a copy of it (`dup`), and, before the first,
+    /// each answer of `stale` (another operation's). Every doubled and stale answer must
+    /// return nothing. The outcome, and the tells' copies it started.
+    fn run(
+        sim: &Sim,
+        co: &mut Coordinator,
+        acts: Vec<Action>,
+        pick: &mut dyn FnMut(usize) -> usize,
+        dup: bool,
+        stale: &[Call],
+    ) -> (String, Vec<Coordinator>) {
+        for &call in stale {
+            let reply = Reply::Resp(Err(anyhow::anyhow!("stale")));
+            assert!(
+                co.step(Event::Answered { call, reply }).is_empty(),
+                "stale {call:?}"
+            );
+        }
+        let (mut queue, mut waiting, mut timers): (VecDeque<Action>, Vec<Event>, Vec<Event>) =
+            (acts.into(), vec![], vec![]);
+        let mut tells = vec![];
+        loop {
+            while let Some(a) = queue.pop_front() {
+                match a {
+                    Action::Send { call, node, req } => {
+                        let c = match &req {
+                            Request::Control(c) | Request::Fetch(c) => c.clone(),
+                        };
+                        let fut = sim.call(node as u32, c);
+                        let waker = std::task::Waker::noop();
+                        let mut cx = std::task::Context::from_waker(waker);
+                        let mut fut = fut;
+                        if let std::task::Poll::Ready(r) = fut.as_mut().poll(&mut cx) {
+                            let reply = match req {
+                                Request::Control(_) => Reply::Resp(r.and_then(|f| {
+                                    anyhow::ensure!(f.kind == Kind::ControlResp, "not a copy");
+                                    Ok(serde_json::from_slice(&f.body)?)
+                                })),
+                                Request::Fetch(_) => {
+                                    Reply::Batches(r.and_then(|f| owner::batches(&f)))
+                                }
+                            };
+                            waiting.push(Event::Answered { call, reply });
+                        }
+                    }
+                    Action::Superseded { op } => {
+                        queue.extend(co.step(Event::Superseded { op, yes: false }))
+                    }
+                    Action::Sleep { op, .. } => timers.push(Event::Woke { op }),
+                    Action::Deadline { op, .. } => timers.push(Event::TimedOut { op }),
+                    Action::Tell(copy) => tells.push(*copy),
+                    Action::Done(d) => return (format!("{d:?}"), tells),
+                }
+            }
+            let e = match (waiting.len(), timers.is_empty()) {
+                (0, true) => return ("hung".into(), tells),
+                (0, false) => timers.remove(0),
+                (n, _) => waiting.remove(pick(n) % n),
+            };
+            let again = match &e {
+                Event::Answered { call, .. } if dup => Some(*call),
+                _ => None,
+            };
+            queue.extend(co.step(e));
+            if let Some(call) = again {
+                let reply = Reply::Resp(Err(anyhow::anyhow!("again")));
+                assert!(
+                    co.step(Event::Answered { call, reply }).is_empty(),
+                    "again {call:?}"
+                );
+            }
+        }
+    }
+
+    /// The operations of `ops` (0 claim, 1 append, 2 read, 3 current, 4 checkpoint, 5 handoff,
+    /// 6 telling, 7 lookup) on one coordinator, each tell run out after its operation: their
+    /// outcomes, and the nodes' states.
+    fn ops(seed: u64, flaky: u64, ops: &[u8], order: &[usize], dup: bool) -> Vec<String> {
+        let sim = Sim::new(seed, flaky, 3);
+        let mut k = 0;
+        let mut pick = move |n: usize| {
+            k += 1;
+            order.get(k % order.len().max(1)).copied().unwrap_or(0) % n
+        };
+        let (mut co, acts) = Coordinator::takeover(STREAM, 2, vec![0, 1, 2]);
+        let (mut out, mut tells) = {
+            let (d, t) = run(&sim, &mut co, acts, &mut pick, dup, &[]);
+            (vec![d], t)
+        };
+        let call = |co: &Coordinator, op, slot| Call {
+            epoch: co.epoch(),
+            op,
+            slot,
+        };
+        let mut last: Vec<Call> = vec![call(&co, co.op(), 0), call(&co, co.op(), 1)];
+        for (i, &op) in ops.iter().enumerate() {
+            for mut t in tells.drain(..) {
+                let acts = t.tell();
+                out.push(run(&sim, &mut t, acts, &mut pick, dup, &[]).0);
+            }
+            sim.land_late();
+            let acts = match op % 8 {
+                0 => {
+                    let (c, acts) = Coordinator::takeover(STREAM, 3 + i as u64, vec![0, 1, 2]);
+                    co = c;
+                    acts
+                }
+                1 => co.append(
+                    &owner_batch(co.epoch(), co.len(), &[b"x".to_vec()]),
+                    i % 3 == 0,
+                ),
+                2 => co.read(0, 1 << 20),
+                3 => co.current(),
+                4 => co.read_checkpoint(),
+                5 => co.last_handoff(),
+                6 => {
+                    let (mut t, acts) = co.telling();
+                    out.push(run(&sim, &mut t, acts, &mut pick, dup, &[]).0);
+                    continue;
+                }
+                _ => {
+                    let (mut l, acts) = Coordinator::lookup(STREAM, vec![0, 1, 2]);
+                    out.push(run(&sim, &mut l, acts, &mut pick, dup, &[]).0);
+                    continue;
+                }
+            };
+            let (d, t) = run(&sim, &mut co, acts, &mut pick, dup, &last);
+            out.push(d);
+            tells = t;
+            // (the next operation's stale answers: this one's, and the one before's)
+            last = (0..4)
+                .flat_map(|slot| [call(&co, co.op(), slot), call(&co, co.op() - 1, slot)])
+                .collect();
+        }
+        out.push(format!("{:?}", sim.state()));
+        out
+    }
+
+    proptest! {
+        /// Why: the host feeds a round's answers as they come, in any order, and an answer
+        /// may come twice or after its operation was dropped (model rules `match_call`,
+        /// `join_round`): the outcome is that of the answers fed in order, and a doubled or
+        /// stale answer changes nothing.
+        #[test]
+        fn answers_in_any_order_doubled_or_stale_change_nothing(
+            seed in any::<u64>(),
+            flaky in 0u64..3,
+            script in prop::collection::vec(0u8..8, 0..16),
+            order in prop::collection::vec(0usize..8, 1..8),
+        ) {
+            let in_order = ops(seed, flaky, &script, &[0], false);
+            let any_order = ops(seed, flaky, &script, &order, true);
+            prop_assert_eq!(in_order, any_order);
+        }
+    }
+
+    /// Why: an outcome of another operation is not taken as this one's (`Done`'s accessors):
+    /// it is an error that says what it was, and a lookup that failed is no answer.
+    #[test]
+    fn an_outcome_of_another_operation_is_an_error() {
+        let e = Done::Ended.stored().unwrap_err();
+        assert!(format!("{e:#}").contains("unexpected Ended"), "{e:#}");
+        assert!(Done::Stored(1).claimed().is_err());
+        assert!(Done::Ended.events().is_err());
+        assert!(Done::Ended.current().is_err());
+        assert!(Done::Ended.checkpoint().is_err());
+        assert!(Done::Ended.handoff().is_err());
+        assert_eq!(Done::Ended.newer(), None);
+        assert_eq!(Done::Newer(Some((1, 2))).newer(), Some((1, 2)));
+    }
+
+    /// Why: an event for an operation that is not in flight returns nothing, and a
+    /// coordinator with no nodes to ask fails its takeover rather than wait.
+    #[test]
+    fn an_idle_coordinator_takes_no_event() {
+        let (mut co, acts) = Coordinator::takeover(STREAM, 1, vec![]);
+        assert!(
+            matches!(&acts[..], [Action::Done(Done::Failed(_))]),
+            "{acts:?}"
+        );
+        assert!(co.step(Event::Woke { op: 1 }).is_empty());
+        let (mut l, acts) = Coordinator::lookup(STREAM, vec![]);
+        assert!(
+            matches!(&acts[..], [Action::Done(Done::Newer(None))]),
+            "{acts:?}"
+        );
+        assert!(l.step(Event::TimedOut { op: 1 }).is_empty());
+    }
+}

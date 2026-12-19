@@ -255,7 +255,7 @@ impl OldCopy {
     }
 }
 
-fn old_best(copies: &[Snapshot]) -> Option<&Snapshot> {
+pub(crate) fn old_best(copies: &[Snapshot]) -> Option<&Snapshot> {
     let rank = |c: &Snapshot| {
         c.log
             .iter()
@@ -266,7 +266,7 @@ fn old_best(copies: &[Snapshot]) -> Option<&Snapshot> {
     copies.iter().max_by_key(|c| (rank(c), c.held))
 }
 
-fn old_handed(live: &[Snapshot], log: &[(u64, u64)], len: u64) -> Option<Snapshot> {
+pub(crate) fn old_handed(live: &[Snapshot], log: &[(u64, u64)], len: u64) -> Option<Snapshot> {
     let writer = |log: &[(u64, u64)], k| log.iter().rev().find(|r| r.1 <= k).map(|r| r.0);
     live.iter()
         .filter(|c| {
@@ -277,22 +277,22 @@ fn old_handed(live: &[Snapshot], log: &[(u64, u64)], len: u64) -> Option<Snapsho
         .cloned()
 }
 
-fn old_source(held: &[(usize, u64)], len: u64, round: usize) -> Option<usize> {
+pub(crate) fn old_source(held: &[(usize, u64)], len: u64, round: usize) -> Option<usize> {
     let holders: Vec<usize> = (0..held.len()).filter(|&i| held[i].1 >= len).collect();
     holders.get(round % holders.len().max(1)).copied()
 }
 
-fn old_from_zero(log: &[(u64, u64)]) -> bool {
+pub(crate) fn old_from_zero(log: &[(u64, u64)]) -> bool {
     log.first().is_none_or(|r| r.1 == 0)
 }
 
-fn old_runs(c: &Snapshot, epoch: u64) -> Vec<(u64, u64)> {
+pub(crate) fn old_runs(c: &Snapshot, epoch: u64) -> Vec<(u64, u64)> {
     let mut log: Vec<_> = c.log.iter().copied().filter(|r| r.1 < c.held).collect();
     log.push((epoch, c.held));
     log
 }
 
-fn old_run_of(log: &[(u64, u64)], seq: u64) -> (u64, u64) {
+pub(crate) fn old_run_of(log: &[(u64, u64)], seq: u64) -> (u64, u64) {
     let i = log
         .iter()
         .rposition(|r| r.1 <= seq)
@@ -300,7 +300,11 @@ fn old_run_of(log: &[(u64, u64)], seq: u64) -> (u64, u64) {
     (log[i].0, log.get(i + 1).map_or(u64::MAX, |r| r.1))
 }
 
-fn old_fetch_bound(log: &[(u64, u64)], len: u64, seq: u64) -> anyhow::Result<(u64, u64)> {
+pub(crate) fn old_fetch_bound(
+    log: &[(u64, u64)],
+    len: u64,
+    seq: u64,
+) -> anyhow::Result<(u64, u64)> {
     let start = log.first().map_or(0, |r| r.1);
     ensure!(
         seq >= start,
@@ -310,7 +314,7 @@ fn old_fetch_bound(log: &[(u64, u64)], len: u64, seq: u64) -> anyhow::Result<(u6
     Ok((epoch, end.min(len)))
 }
 
-fn old_refused(why: &[Refused], got: usize, need: usize) -> anyhow::Error {
+pub(crate) fn old_refused(why: &[Refused], got: usize, need: usize) -> anyhow::Error {
     let worst = why.iter().max_by_key(|r| match r {
         Refused::Deleted(e) => (2, *e),
         Refused::Fenced(e) => (1, *e),
@@ -322,7 +326,7 @@ fn old_refused(why: &[Refused], got: usize, need: usize) -> anyhow::Error {
     }
 }
 
-fn old_not_taken(
+pub(crate) fn old_not_taken(
     why: &[Refused],
     unsent: usize,
     nodes: usize,
@@ -338,7 +342,7 @@ fn old_not_taken(
     }
 }
 
-fn old_enough(ids: &[u32], took: &[usize], need: usize, lists: &[u32]) -> bool {
+pub(crate) fn old_enough(ids: &[u32], took: &[usize], need: usize, lists: &[u32]) -> bool {
     let mask = (took.iter())
         .filter_map(|&i| ids.get(i))
         .fold(0u32, |m, &id| m | 1u32.checked_shl(id).unwrap_or(0));
@@ -346,7 +350,7 @@ fn old_enough(ids: &[u32], took: &[usize], need: usize, lists: &[u32]) -> bool {
         && (lists.iter()).all(|&l| l == 0 || (mask & l).count_ones() * 2 > l.count_ones())
 }
 
-fn old_with_unknown(e: anyhow::Error, ids: &[u32], lists: &[u32]) -> anyhow::Error {
+pub(crate) fn old_with_unknown(e: anyhow::Error, ids: &[u32], lists: &[u32]) -> anyhow::Error {
     let known = ids
         .iter()
         .fold(0u32, |m, &id| m | 1u32.checked_shl(id).unwrap_or(0));
@@ -358,7 +362,7 @@ fn old_with_unknown(e: anyhow::Error, ids: &[u32], lists: &[u32]) -> anyhow::Err
     }
 }
 
-fn old_not_promised(
+pub(crate) fn old_not_promised(
     why: &[Refused],
     ids: &[u32],
     lists: &[u32],
@@ -375,13 +379,13 @@ fn old_not_promised(
     old_with_unknown(e, ids, lists)
 }
 
-enum OldAnswer {
+pub(crate) enum OldAnswer {
     Copy(Snapshot),
     Refused(Refused),
     None,
 }
 
-fn old_promise_answer(node: usize, answer: Option<PromiseReply>) -> OldAnswer {
+pub(crate) fn old_promise_answer(node: usize, answer: Option<PromiseReply>) -> OldAnswer {
     match answer {
         Some((log, _, None, _)) if !old_from_zero(&log) => OldAnswer::Refused(Refused::Malformed),
         Some((log, held, None, ckpt)) => OldAnswer::Copy(Snapshot {
@@ -395,15 +399,15 @@ fn old_promise_answer(node: usize, answer: Option<PromiseReply>) -> OldAnswer {
     }
 }
 
-struct OldAdopted {
-    source: Snapshot,
-    log: Vec<(u64, u64)>,
-    len: u64,
-    ckpt: Option<u64>,
-    ckpt_node: Option<usize>,
+pub(crate) struct OldAdopted {
+    pub(crate) source: Snapshot,
+    pub(crate) log: Vec<(u64, u64)>,
+    pub(crate) len: u64,
+    pub(crate) ckpt: Option<u64>,
+    pub(crate) ckpt_node: Option<usize>,
 }
 
-fn old_adopt(copies: &[Snapshot], floor: u64, epoch: u64) -> OldAdopted {
+pub(crate) fn old_adopt(copies: &[Snapshot], floor: u64, epoch: u64) -> OldAdopted {
     let live: Vec<Snapshot> = copies
         .iter()
         .filter(|c| c.log.iter().all(|r| r.0 >= floor))
@@ -427,19 +431,19 @@ fn old_adopt(copies: &[Snapshot], floor: u64, epoch: u64) -> OldAdopted {
     }
 }
 
-fn old_current(epoch: u64, said: &[(usize, u64, u64)]) -> bool {
+pub(crate) fn old_current(epoch: u64, said: &[(usize, u64, u64)]) -> bool {
     said.iter()
         .all(|&(_, fence, deleted)| fence <= epoch && deleted <= epoch)
 }
 
-fn old_newer_of_answers(said: &[(u64, u64)], node_count: usize) -> Option<(u64, u64)> {
+pub(crate) fn old_newer_of_answers(said: &[(u64, u64)], node_count: usize) -> Option<(u64, u64)> {
     (said.len() > node_count / 2).then(|| {
         let newest = |f: fn(&(u64, u64)) -> u64| said.iter().map(f).max().unwrap_or(0);
         (newest(|s| s.0), newest(|s| s.1))
     })
 }
 
-fn old_missing_owner(epoch: u64, newest: Option<(u64, u64)>) -> MissingOwner {
+pub(crate) fn old_missing_owner(epoch: u64, newest: Option<(u64, u64)>) -> MissingOwner {
     match newest {
         Some((_, floor)) if floor > epoch => MissingOwner::Deleted(floor),
         Some((fence, _)) if fence > epoch => MissingOwner::Fenced(fence),

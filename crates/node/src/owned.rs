@@ -20,6 +20,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub(crate) mod coordinator;
 pub(crate) mod decide;
 pub(crate) mod replica;
 use replica::{Action, Answer, Event, Observe, Replica};

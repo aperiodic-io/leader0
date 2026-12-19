@@ -6,30 +6,53 @@
 //! `owned::Copy`), moved here: it talks to each of the stream's nodes itself (`Mesh`), this
 //! one among them.
 //!
+//! Its decisions are a state machine's (`owned::coordinator::Coordinator`, spec/OWNED.md §10):
+//! this module is its host. It sends what the coordinator returns to the nodes, feeds their
+//! answers back as they come (`drive`), waits and times out where it asks, starts the
+//! background tells it returns, and keeps the owners by claim (`Owners`). It holds no
+//! per-stream task, timer or heartbeat: a tell runs only while it brings nodes up.
+//!
 //! Its log is runs of (owner epoch, first sequence number): the log of the copy it took over,
 //! cut where that copy held it, then its own epoch's. A batch is acknowledged once a majority
 //! of the stream's nodes hold the log through it.
 
 use crate::addon::{Addon, NoAddon};
 use crate::node::LocalNode;
+use crate::owned::coordinator::{Action, Coordinator, Done, Event, Reply, Request, missing};
 use crate::owned::decide;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
-use leader0_wire::client::NotSent;
-use leader0_wire::owned::ControlEvent;
 use leader0_wire::proto::{
-    Batch, Control, ControlResp, Kind, LogId, MAX_BATCH_BYTES, MAX_EVENTS_PER_BATCH, OWNER,
-    OwnerCode, OwnerReq, OwnerResp, Refused, encode_owner,
+    Batch, Control, ControlResp, Kind, LogId, OWNER, OwnerCode, OwnerReq, OwnerResp, Refused,
+    encode_owner,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Weak};
+
+pub use crate::owned::coordinator::TOLD_WAIT;
 
 /// The nodes an owner on this node asks (`Owner::takeover`'s, by index): every node of the
 /// cluster as this one lists them, itself among them; a node that is not one of the stream's
 /// refuses an owner's request (`Node::owned_control`), and is passed over.
 pub struct Mesh<A: Addon = NoAddon> {
     node: Weak<LocalNode<A>>,
-    ids: Vec<u32>,
+    pub(crate) ids: Vec<u32>,
+    /// The nodes a differential test answers for (`owned::coordinator::model_coordinator`).
+    #[cfg(test)]
+    net: Option<Arc<dyn Net>>,
+}
+
+/// A test's nodes: node `id`'s answer to `c`, as `LocalNode::owner_call` gives it.
+#[cfg(test)]
+pub(crate) trait Net: Send + Sync {
+    fn call(
+        &self,
+        id: u32,
+        c: Control,
+    ) -> Pin<Box<dyn Future<Output = Result<leader0_wire::proto::Frame>> + Send>>;
 }
 
 impl<A: Addon> Mesh<A> {
@@ -37,27 +60,53 @@ impl<A: Addon> Mesh<A> {
         Arc::new(Mesh {
             node: Arc::downgrade(node),
             ids: node.members(),
+            #[cfg(test)]
+            net: None,
+        })
+    }
+
+    /// The nodes `ids` as `node` reaches them (a test's: one listed twice answers twice).
+    #[cfg(test)]
+    pub(crate) fn with(node: &Arc<LocalNode<A>>, ids: Vec<u32>) -> Arc<Mesh<A>> {
+        Arc::new(Mesh {
+            node: Arc::downgrade(node),
+            ids,
+            net: None,
+        })
+    }
+
+    /// The nodes `ids`, answered by `net`.
+    #[cfg(test)]
+    pub(crate) fn sim(ids: Vec<u32>, net: Arc<dyn Net>) -> Arc<Mesh<A>> {
+        Arc::new(Mesh {
+            node: Weak::new(),
+            ids,
+            net: Some(net),
         })
     }
 
     /// The node's count of its owners' catch-ups running (`Owners::catch_ups`).
     #[doc(hidden)] // (an addon's tests)
-    pub fn live(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+    pub fn live(&self) -> Arc<AtomicUsize> {
         self.node
             .upgrade()
             .map(|n| n.owners.live.clone())
             .unwrap_or_default()
     }
 
-    fn node_count(&self) -> usize {
+    pub(crate) fn node_count(&self) -> usize {
         self.ids.len()
     }
 
     /// Node `i`'s answer to `c`: this node's own, or a peer's (an error that is `NotSent`: it
     /// could not be dialled, and was sent nothing).
-    async fn call(&self, i: usize, c: &Control) -> Result<leader0_wire::proto::Frame> {
+    pub(crate) async fn call(&self, i: usize, c: Control) -> Result<leader0_wire::proto::Frame> {
+        #[cfg(test)]
+        if let Some(net) = &self.net {
+            return net.call(self.ids[i], c).await;
+        }
         let node = self.node.upgrade().context("the node stopped")?;
-        node.owner_call(self.ids[i], c.clone()).await
+        node.owner_call(self.ids[i], c).await
     }
 
     /// What a reader of this node reads (`c`, a read: of a stream it does not hold, one of
@@ -67,7 +116,7 @@ impl<A: Addon> Mesh<A> {
         node.owner_read(c.clone()).await
     }
 
-    async fn control(&self, i: usize, c: &Control) -> Result<ControlResp> {
+    pub(crate) async fn control(&self, i: usize, c: Control) -> Result<ControlResp> {
         let f = self.call(i, c).await?;
         anyhow::ensure!(
             f.kind == Kind::ControlResp,
@@ -75,6 +124,17 @@ impl<A: Addon> Mesh<A> {
             String::from_utf8_lossy(&f.body)
         );
         Ok(serde_json::from_slice(&f.body)?)
+    }
+
+    /// A coordinator's send to node `i` (`Action::Send`), and its answer.
+    async fn exec(&self, i: usize, req: Request) -> Reply {
+        match req {
+            Request::Control(c) => Reply::Resp(self.control(i, c).await),
+            Request::Fetch(c) => Reply::Batches(match self.call(i, c).await {
+                Ok(f) => batches(&f),
+                Err(e) => Err(e),
+            }),
+        }
     }
 }
 
@@ -88,57 +148,23 @@ pub struct Copy {
     pub ckpt: Option<u64>,
 }
 
-/// The stream's owner, at one epoch.
+/// The stream's owner, at one epoch: its coordinator (`owned::coordinator`), the nodes it
+/// asks, and its count of the tells it started (`Owner::tell`'s copies: a background
+/// catch-up stops once a newer one covers it, or the owner is dropped).
 pub struct Owner<A: Addon = NoAddon> {
     mc: Arc<Mesh<A>>,
-    stream: String,
-    epoch: u64,
-    log: Vec<(u64, u64)>,
-    len: u64,
-    /// The stream's nodes (indices of the client's), how far each holds the log, and how
-    /// many make a majority of them.
-    held: Vec<(usize, u64)>,
-    need: usize,
-    /// The lists the nodes that answered this request named (`ControlResp::Copy`'s `lists`,
-    /// masks of node ids): the request is taken by a majority of each (`enough`).
-    heard: std::sync::Mutex<Vec<u32>>,
-    /// An append's outcome is unknown: the owner takes no other until it takes over again.
-    poisoned: bool,
-    /// How much of its log the owner knows acknowledged, which it tells the nodes with every
-    /// request (`Control::Own`'s `acked`): they serve readers that far (F1-1, model rule
-    /// `reads_committed`). Below `len` only while a takeover is not yet held by a majority.
-    acked: u64,
-    /// The stream's latest checkpoint the owner knows acknowledged (F1-4): the latest a copy
-    /// handed it at its takeover, or its own (`checkpoint`), told with every request
-    /// (`Control::Own`'s `ckpt`, model rule `ckpt_acked`); and the node that handed it, which
-    /// keeps it (None: the owner's own, which every node of its log holds).
-    ckpt: Option<u64>,
-    ckpt_node: Option<usize>,
-    /// How many tells this owner started (`tell`): a background catch-up stops once a newer
-    /// one covers it.
-    tells: Arc<std::sync::atomic::AtomicU64>,
-    /// How many of its tells run in the background (`catch_ups`).
-    live: Arc<std::sync::atomic::AtomicUsize>,
-    /// A tell's copy of the owner: which of `tells` it is (0: the owner itself), and stops
-    /// once a newer one, or the owner's drop, supersedes it (`superseded`).
-    this: u64,
+    co: Coordinator,
+    tells: Arc<AtomicU64>,
+    /// How many of the node's owners' tells run in the background (`catch_ups`).
+    live: Arc<AtomicUsize>,
 }
 
 impl<A: Addon> Drop for Owner<A> {
     /// (the owner's background tells stop at their next request: none outlives it)
     fn drop(&mut self) {
-        if self.this == 0 {
-            self.tells.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
+        self.tells.fetch_add(1, SeqCst);
     }
 }
-
-/// How many rounds a tell asks a node that did not take the log and the mark (`Owner::tell`):
-/// about half a minute, with waits doubling to a second.
-const TELL_TRIES: u32 = 36;
-
-/// The longest `Owner::told` waits for the nodes to answer.
-pub const TOLD_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// The copy an owner takes over from: the one whose log is of the newest owner, then the one
 /// that holds it furthest (model rule `stamp_epoch`: by the epoch of the log a copy took, not
@@ -150,13 +176,6 @@ pub const TOLD_WAIT: std::time::Duration = std::time::Duration::from_millis(500)
 #[doc(hidden)] // (an addon's fork: `addon::Addon::fork`)
 pub fn best(copies: &[Copy]) -> Option<&Copy> {
     decide::best(copies)
-}
-
-/// The node a tell's round `round` catches nodes up from (`Owner::tell`): the next, round by
-/// round, of those `held` says hold the log through `len` (one that held it may have gone);
-/// None if none does: a node never catches up from itself.
-fn source(held: &[(usize, u64)], len: u64, round: usize) -> Option<usize> {
-    decide::source(held, len, round)
 }
 
 /// Whether a copy's runs are a log of the owner's: none, or the first from 0 (else `run_of`
@@ -172,36 +191,98 @@ pub fn run_of(log: &[(u64, u64)], seq: u64) -> (u64, u64) {
     decide::run_of(log, seq)
 }
 
-/// The owner log that holds `seq`, and where a fetch of it from there ends: its run's end, and
-/// no further than `len`, what the owner knows acknowledged (past it: an append that failed).
-/// A seq below the log (one taken over from a copy of no runs starts where it held) is an
-/// error: `run_of` has no run for it.
-/// Whether adding a batch (`cost` bytes, `n` events) to a read of `bytes` and `count` would pass
-/// what one wire batch carries; the first batch is always taken whole.
-fn overfull(bytes: u64, count: u64, cost: u64, n: u64) -> bool {
-    count > 0
-        && (bytes + cost > MAX_BATCH_BYTES as u64 - 4096
-            || count + n > u64::from(MAX_EVENTS_PER_BATCH))
+/// A send of a coordinator in flight, or its wait: the event it ends in.
+type Flying = Pin<Box<dyn Future<Output = Event> + Send>>;
+
+/// Runs coordinator `co`'s operation from its first actions `acts` to its outcome: each send
+/// at once, each answer fed back as it comes, in the order the sends were made when several
+/// are ready (`Owner`'s old joins: a round is decided once all of it answered, which the
+/// coordinator waits for). A tell it returns is pushed to `tells_out` for the caller to start;
+/// `tells` is the owner's count, which supersedes a tell's copy. Dropping the future drops
+/// the sends in flight: the coordinator then holds the operation it was in, whose answers
+/// are stale to the next (model rule `match_call`).
+async fn drive<A: Addon>(
+    mc: &Arc<Mesh<A>>,
+    co: &mut Coordinator,
+    acts: Vec<Action>,
+    tells: &AtomicU64,
+    tells_out: &mut Vec<Coordinator>,
+) -> Done {
+    let mut queue: VecDeque<Action> = acts.into();
+    let mut flying: Vec<Option<Flying>> = vec![];
+    loop {
+        while let Some(a) = queue.pop_front() {
+            match a {
+                Action::Send { call, node, req } => {
+                    let mc = mc.clone();
+                    flying.push(Some(Box::pin(async move {
+                        let reply = mc.exec(node, req).await;
+                        Event::Answered { call, reply }
+                    })));
+                }
+                Action::Superseded { op } => {
+                    let yes = tells.load(SeqCst) != co.this();
+                    queue.extend(co.step(Event::Superseded { op, yes }));
+                }
+                Action::Sleep { op, wait } => flying.push(Some(Box::pin(async move {
+                    tokio::time::sleep(wait).await;
+                    Event::Woke { op }
+                }))),
+                Action::Deadline { op, wait } => flying.push(Some(Box::pin(async move {
+                    tokio::time::sleep(wait).await;
+                    Event::TimedOut { op }
+                }))),
+                Action::Tell(copy) => tells_out.push(*copy),
+                Action::Done(d) => return d,
+            }
+        }
+        if flying.iter().all(Option::is_none) {
+            // (nothing in flight and no outcome: the coordinator waits for nothing)
+            return Done::Failed(anyhow::anyhow!("the coordinator stopped"));
+        }
+        let e = std::future::poll_fn(|cx| {
+            for f in flying.iter_mut() {
+                if let Some(Some(e)) = f.as_mut().map(|f| match f.as_mut().poll(cx) {
+                    std::task::Poll::Ready(e) => Some(e),
+                    std::task::Poll::Pending => None,
+                }) {
+                    *f = None;
+                    return std::task::Poll::Ready(e);
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+        queue.extend(co.step(e));
+    }
 }
 
-fn fetch_bound(log: &[(u64, u64)], len: u64, seq: u64) -> Result<(u64, u64)> {
-    decide::fetch_bound(log, len, seq)
-}
-
-/// An append fewer than `need` of the stream's `nodes` took: refused only when every node
-/// refused it or was sent nothing (down: `NotSent`), and one refused, for then none holds it
-/// and no takeover can keep it. A node that took it, or was sent it and did not answer, may
-/// hold it, and a newer owner's takeover may take that copy as the best and acknowledge it:
-/// the outcome is unknown (RefusedNotAcked, crates/models/src/owned.rs, rule `refuse_unheld`;
-/// found by the Jepsen suite).
-fn not_taken(
-    why: Vec<Refused>,
-    unsent: usize,
-    nodes: usize,
-    got: usize,
-    need: usize,
-) -> anyhow::Error {
-    decide::not_taken(why, unsent, nodes, got, need)
+/// Starts each tell's copy in `copies` in the background (`Coordinator::tell`), numbered by
+/// the owner's count `tells` (a newer one, or the owner's drop, supersedes it), counted in
+/// `live` until it ends, however it ends.
+fn start_tells<A: Addon>(
+    mc: &Arc<Mesh<A>>,
+    copies: Vec<Coordinator>,
+    tells: &Arc<AtomicU64>,
+    live: &Arc<AtomicUsize>,
+) {
+    for mut copy in copies {
+        let this = tells.fetch_add(1, SeqCst) + 1;
+        copy.set_tell(this);
+        live.fetch_add(1, SeqCst);
+        let (mc, tells, live) = (mc.clone(), tells.clone(), live.clone());
+        tokio::spawn(async move {
+            struct Live(Arc<AtomicUsize>);
+            impl Drop for Live {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, SeqCst);
+                }
+            }
+            let _live = Live(live);
+            let acts = copy.tell();
+            drive(&mc, &mut copy, acts, &tells, &mut vec![]).await;
+        });
+    }
 }
 
 impl<A: Addon> Owner<A> {
@@ -211,89 +292,24 @@ impl<A: Addon> Owner<A> {
     /// it as its own log before it returns. Refused (`Refused::Fenced`) if a majority promised
     /// a newer owner, and `Refused::Deleted` if the stream is deleted below `epoch`.
     pub async fn takeover(mc: Arc<Mesh<A>>, stream: &str, epoch: u64) -> Result<Owner<A>> {
-        let promise = Control::Promise {
-            stream: stream.into(),
-            epoch,
-        };
-        let (nodes, answers) = ask_all(&mc, stream, &promise).await?;
-        let need = nodes / 2 + 1;
-        let mut copies = vec![];
-        let mut why = vec![];
-        let mut heard = vec![];
-        for (node, a) in answers {
-            if let Some(a) = &a {
-                heard.extend(&a.4);
-            }
-            let answer = a.map(|(log, held, refused, ckpt, _)| (log, held, refused, ckpt));
-            match decide::promise_answer(node, answer) {
-                decide::PromiseAnswer::Copy(copy) => copies.push(copy),
-                decide::PromiseAnswer::Refused(r) => why.push(r),
-                decide::PromiseAnswer::None => {}
-            }
-        }
-        let promised: Vec<usize> = copies.iter().map(|c| c.node).collect();
-        if !enough(&mc.ids, &promised, need, &heard) {
-            return Err(not_promised(why, &mc.ids, &heard, promised.len(), need));
-        }
-        let (mc_nodes, live) = (mc.node_count(), mc.live());
+        let live = mc.live();
+        let (co, acts) = Coordinator::takeover(stream, epoch, mc.ids.clone());
         let mut o = Owner {
             mc,
-            stream: stream.into(),
-            epoch,
-            log: vec![],
-            len: 0,
-            // (every node: one down now takes the log when it is back)
-            held: (0..mc_nodes).map(|n| (n, 0)).collect(),
-            need,
-            heard: std::sync::Mutex::new(heard),
-            poisoned: false,
-            acked: 0,
-            ckpt: None,
-            ckpt_node: None,
+            co,
             tells: Default::default(),
             live,
-            this: 0,
         };
-        // the copy taken is now the owner's log: a majority takes it, with what it lacks of
-        // it. A node that missed a delete hands over what the delete forgot, which the nodes
-        // that have it refuse: the copies that name a log below the floor they refuse by are
-        // passed over, and the best of the others taken (model rule `delete_refuses`)
-        let mut floor = 0;
-        loop {
-            // the best copy past `floor`, its runs cut where it holds them, and the latest
-            // checkpoint a copy handed over with its node (the model's `Promise`: a node's is
-            // acknowledged, so the owner's log holds it)
-            let adopted = decide::adopt(&copies, floor, epoch);
-            let b = adopted.source;
-            (o.log, o.len) = (adopted.log, adopted.len);
-            (o.ckpt, o.ckpt_node) = (adopted.ckpt, adopted.ckpt_node);
-            let (mut synced, mut deleted) = (vec![], floor);
-            for i in 0..o.held.len() {
-                match o.sync(i, b.node).await {
-                    // (`sync` answers once the node holds the log through `o.len`)
-                    Ok(_) => synced.push(i),
-                    Err(e) => {
-                        if let Some(Refused::Deleted(f)) = e.downcast_ref::<Refused>() {
-                            deleted = deleted.max(*f);
-                        }
-                    }
-                }
-            }
-            // (a majority of each list the syncs' answers named too: one the copies changed to
-            // since the promises names nodes that promised nothing, and an older owner that
-            // never heard of it may take them, OwnedCopies `MC_owned_copies` before the rule)
-            let took = synced.len();
-            if o.enough(&synced) && o.enough(&promised) {
-                o.acked = o.len;
-                o.tell();
-                return Ok(o);
-            }
-            anyhow::ensure!(
-                deleted > floor,
-                "{took} of the {need} nodes needed took the log, or the stream's nodes changed under the takeover"
-            );
-            floor = deleted;
-        }
+        o.run(acts).await?.claimed()?;
+        Ok(o)
+    }
+
+    /// The coordinator's operation from `acts` to its outcome, its tells started.
+    async fn run(&mut self, acts: Vec<Action>) -> Result<Done> {
+        let mut tells = vec![];
+        let done = drive(&self.mc, &mut self.co, acts, &self.tells, &mut tells).await;
+        start_tells(&self.mc, tells, &self.tells, &self.live);
+        Ok(done)
     }
 
     /// Whether this owner still holds the stream, as its nodes answer a read that promises
@@ -301,91 +317,41 @@ impl<A: Addon> Owner<A> {
     /// owner, and none deleted the stream above this owner. Then no other owner appended and
     /// no delete took the log, and what this owner knows of the log is all of it. Asking
     /// writes nothing and fences no one (a reader may ask: `Need::Read`).
-    pub async fn current(&self) -> Result<bool> {
-        let owned = Control::Owned {
-            stream: self.stream.clone(),
-        };
-        let floor = Control::Floor {
-            stream: self.stream.clone(),
-        };
-        self.heard.lock().expect("unpoisoned").clear();
-        let asks = self.held.iter().map(|&(n, _)| {
-            let (owned, floor) = (&owned, &floor);
-            async move {
-                let fence = match self.mc.control(n, owned).await {
-                    Ok(ControlResp::Copy { fence, lists, .. }) => {
-                        self.heard.lock().expect("unpoisoned").extend(lists);
-                        fence
-                    }
-                    _ => return None,
-                };
-                let deleted = self.mc.control(n, floor).await.ok()?.deleted()?;
-                Some((n, fence, deleted))
-            }
-        });
-        let said: Vec<(usize, u64, u64)> = futures_lite(asks).await.into_iter().flatten().collect();
-        let nodes: Vec<usize> = said.iter().map(|s| s.0).collect();
-        anyhow::ensure!(
-            self.enough(&nodes),
-            "{} of the {} nodes needed answered",
-            said.len(),
-            self.need
-        );
-        // (deleted below `deleted`: an owner under it is deleted)
-        Ok(decide::current(self.epoch, &said))
+    pub async fn current(&mut self) -> Result<bool> {
+        let acts = self.co.current();
+        self.run(acts).await?.current()
     }
 
     /// The sequence number the next event takes: every one below it is acknowledged.
     #[allow(clippy::len_without_is_empty)] // (a length, never asked if empty)
     pub fn len(&self) -> u64 {
-        self.len
+        self.co.len()
     }
 
     /// The stream's latest checkpoint the owner knows, read: (sequence number, its state),
     /// from the node that handed it over at the takeover, which keeps it (retention takes
     /// no other node's checkpoint either, but one with none may have taken it), or for the
     /// owner's own from any node of its log.
-    pub async fn read_checkpoint(&self) -> Result<Option<(u64, serde_json::Value)>> {
-        let Some(k) = self.ckpt else {
-            return Ok(None);
-        };
-        let got = match self.ckpt_node {
-            Some(n) => self.read_from(n, k, 1).await?,
-            None => self.read(k, 1).await?,
-        };
-        // (the first event read is `k`'s: `fetch_log` keeps the batch that holds it, no later)
-        match got.first().and_then(|e| ControlEvent::parse(&e.1)) {
-            Some(ControlEvent::Checkpoint { state }) => Ok(Some((k, state))),
-            _ => bail!("no checkpoint at {k}"),
-        }
+    pub async fn read_checkpoint(&mut self) -> Result<Option<(u64, serde_json::Value)>> {
+        let acts = self.co.read_checkpoint();
+        self.run(acts).await?.checkpoint()
     }
 
     /// The stream's last event if it is a handoff and retention left it: (sequence number,
     /// from, to, note). A handoff followed by any event is no longer the last word.
-    pub async fn last_handoff(&self) -> Result<Option<(u64, u64, String, String)>> {
-        let Some(last) = self.len.checked_sub(1) else {
-            return Ok(None);
-        };
-        let node = (self.held.iter().find(|h| h.1 >= self.len)).context("no node holds the log")?;
-        let (epoch, end) = fetch_bound(&self.log, self.len, last)?;
-        let got = fetch_log(&self.mc, node.0, &self.stream, (epoch, last, end), 1, true).await?;
-        let e = (got.iter())
-            .flat_map(|b| (b.id.first_seq..).zip(b.events()))
-            .find(|e| e.0 == last);
-        Ok(match e.and_then(|e| ControlEvent::parse(&e.1.payload)) {
-            Some(ControlEvent::Handoff { from, to, note }) => Some((last, from, to, note)),
-            _ => None,
-        })
+    pub async fn last_handoff(&mut self) -> Result<Option<(u64, u64, String, String)>> {
+        let acts = self.co.last_handoff();
+        self.run(acts).await?.handoff()
     }
 
     /// Appends `events` (time in µs, payload) as `append` does.
     pub async fn append_as(&mut self, events: &[(u64, &[u8])], ckpt: bool) -> Result<u64> {
         let log = LogId {
-            stream: self.stream.clone(),
+            stream: self.co.stream().into(),
             writer: OWNER.into(),
-            epoch: self.epoch,
+            epoch: self.co.epoch(),
         };
-        let b = Batch::encode(&log, self.len, events)?;
+        let b = Batch::encode(&log, self.co.len(), events)?;
         self.append(&b, ckpt).await
     }
 
@@ -401,289 +367,33 @@ impl<A: Addon> Owner<A> {
     /// did not answer, is an outcome not known: the owner takes no other append, and its
     /// client claims again (crates/models/src/owner_rpc.rs, rule `unknown_not_refused`).
     pub async fn append(&mut self, b: &Bytes, ckpt: bool) -> Result<u64> {
-        anyhow::ensure!(
-            !self.poisoned,
-            "an earlier append's outcome is unknown: take over again"
-        );
-        let seq = self.len;
-        let end = Batch::parse(b.clone())?.end_seq();
-        let own = self.own(Some(b.to_vec()), 0);
-        // (until the outcome is known: an append dropped mid-flight may be on some nodes, and
-        // other bytes at its number would be a second log of the epoch)
-        self.poisoned = true;
-        self.heard.lock().expect("unpoisoned").clear();
-        let answers = futures_lite(self.held.iter().map(|&(n, _)| self.ask(n, &own))).await;
-        let (mut got, mut why, mut unsent) = (vec![], vec![], 0);
-        for (i, a) in answers.into_iter().enumerate() {
-            match a {
-                Ok((_, held, None)) => {
-                    self.held[i].1 = held;
-                    if decide::took(held, end) {
-                        got.push(i);
-                    }
-                }
-                Ok((_, _, Some(r))) => why.push(r),
-                Err(e) => unsent += e.downcast_ref::<NotSent>().is_some() as usize,
-            }
-        }
-        // a node behind (down for a while) takes what it lacks from one that holds it
-        if decide::append_needs_catch_up(self.enough(&got)) {
-            let from = decide::source_index(&self.held, end);
-            for i in 0..self.held.len() {
-                if let Some(f) = from.filter(|_| self.held[i].1 < end) {
-                    let f = self.held[f].0;
-                    if self.sync(i, f).await.is_ok_and(|h| h >= end) {
-                        got.push(i);
-                    }
-                }
-            }
-        }
-        // a node that answered fenced promised a newer owner: this one steps down whatever
-        // the others took (the outcome not known, as any refusal beside a node that took it)
-        let fenced = decide::fenced(&why);
-        if fenced || !self.enough(&got) {
-            let e = not_taken(why, unsent, self.held.len(), got.len(), self.need);
-            let heard = self.heard.lock().expect("unpoisoned").clone();
-            return Err(with_unknown(e, &self.mc.ids, &heard));
-        }
-        (self.len, self.poisoned) = (end, false);
-        self.acked = end;
-        if ckpt {
-            (self.ckpt, self.ckpt_node) = (Some(seq), None);
-        }
-        self.tell();
-        Ok(seq)
+        let acts = self.co.append(b, ckpt);
+        self.run(acts).await?.stored()
     }
 
     /// The log's events from sequence number `from`, at most about `max_bytes` of them, as
     /// (sequence number, payload): from a node that holds the log through its end.
-    pub async fn read(&self, from: u64, max_bytes: u32) -> Result<Vec<(u64, Bytes)>> {
-        let node = (self.held.iter().find(|h| h.1 >= self.len)).context("no node holds the log")?;
-        self.read_from(node.0, from, max_bytes).await
+    pub async fn read(&mut self, from: u64, max_bytes: u32) -> Result<Vec<(u64, Bytes)>> {
+        let acts = self.co.read(from, max_bytes);
+        self.run(acts).await?.events()
     }
 
-    /// `read`, from node `node`.
-    async fn read_from(&self, node: usize, from: u64, max_bytes: u32) -> Result<Vec<(u64, Bytes)>> {
-        let (mut out, mut bytes, mut count) = (vec![], 0u64, 0u64);
-        let mut seq = from;
-        while seq < self.len {
-            // (from the batch that holds `seq`: `from` may be inside one, and its events before
-            // `from` are let go)
-            let (epoch, end) = fetch_bound(&self.log, self.len, seq)?;
-            let run = (epoch, seq, end);
-            let got = fetch_log(&self.mc, node, &self.stream, run, max_bytes, true).await?;
-            if got.is_empty() {
-                bail!("node {node} holds nothing at {seq}");
-            }
-            let mut full = false;
-            for b in got {
-                // (the answer is one wire batch of these events, as a format-3 batch carries
-                // them: what it holds is what it costs there, not the stored batch's bytes, and
-                // at most `MAX_EVENTS_PER_BATCH` of them. Past that, the reader asks again from
-                // `seq`; a stored batch is never split)
-                let cost: u64 = b.events().map(|e| e.payload.len() as u64 + 14).sum();
-                let n = b.end_seq() - b.id.first_seq;
-                if overfull(bytes, count, cost, n) {
-                    full = true;
-                    break;
-                }
-                (bytes, count) = (bytes + cost, count + n);
-                for (k, e) in b.events().enumerate() {
-                    let at = b.id.first_seq + k as u64;
-                    if at >= from {
-                        out.push((at, e.payload));
-                    }
-                }
-                seq = b.end_seq();
-            }
-            if full || bytes >= max_bytes as u64 {
-                break;
-            }
-        }
-        Ok(out)
-    }
-
-    /// Tells every node what the owner knows acknowledged, in the background: the next
-    /// request carries it too, but an owner that goes idle would otherwise leave its last
-    /// append unread.
-    /// A node behind (it missed an append: down, or its request failed) is brought up too,
-    /// from a node that holds the log (`sync`), and a node that does not answer is asked again,
-    /// until each holds the log and the mark, refuses (a newer owner, a delete), a newer tell
-    /// covers this one, or `TELL_TRIES` pass (model rule `catch_up_idle`: else nothing brings
-    /// it up while the owner is idle, and its readers read short for good).
-    /// Limitation: a node down past `TELL_TRIES` waits for the owner's next request.
-    fn tell(&self) {
-        use std::sync::atomic::Ordering::SeqCst;
-        // (a copy of what the owner knows, to catch up from: it appends nothing of its own)
-        let this = self.tells.fetch_add(1, SeqCst) + 1;
-        let mut o = Owner {
-            this,
-            mc: self.mc.clone(),
-            stream: self.stream.clone(),
-            log: self.log.clone(),
-            held: self.held.clone(),
-            tells: self.tells.clone(),
-            live: self.live.clone(),
-            ckpt_node: self.ckpt_node,
-            heard: Default::default(),
-            ..*self
-        };
-        o.live.fetch_add(1, SeqCst);
-        tokio::spawn(async move {
-            // (counted until it ends, however it ends)
-            struct Live(Arc<std::sync::atomic::AtomicUsize>);
-            impl Drop for Live {
-                fn drop(&mut self) {
-                    self.0.fetch_sub(1, SeqCst);
-                }
-            }
-            let _live = Live(o.live.clone());
-            let mut left: Vec<usize> = (0..o.held.len()).collect();
-            let mut wait = std::time::Duration::from_millis(50);
-            let mut round = 0;
-            while let Some(from) =
-                source(&o.held, o.len, round).filter(|_| round < TELL_TRIES as usize)
-            {
-                round += 1;
-                let mut behind = vec![];
-                for i in left {
-                    if o.superseded() {
-                        return;
-                    }
-                    match o.sync(i, from).await {
-                        Ok(h) if h >= o.len => {}
-                        Err(e) if e.downcast_ref::<Refused>().is_some() => {}
-                        _ => behind.push(i),
-                    }
-                }
-                if behind.is_empty() {
-                    return;
-                }
-                left = behind;
-                tokio::time::sleep(wait).await;
-                wait = (wait * 2).min(std::time::Duration::from_secs(1));
-            }
-        });
-    }
-
-    /// `told`, as a future of its own that holds nothing of the owner: a caller that holds the
-    /// owner behind a lock lets go of it before it waits.
-    pub fn telling(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let (mc, own) = (self.mc.clone(), self.own(None, 0));
-        let nodes: Vec<usize> = self.held.iter().map(|h| h.0).collect();
-        async move {
-            let asked = futures_lite(nodes.iter().map(|&n| mc.control(n, &own)));
-            let _ = tokio::time::timeout(TOLD_WAIT, asked).await;
-        }
-    }
-
-    fn own(&self, batch: Option<Vec<u8>>, gone: u64) -> Control {
-        Control::Own {
-            stream: self.stream.clone(),
-            epoch: self.epoch,
-            log: self.log.clone(),
-            batch,
-            gone,
-            acked: self.acked,
-            ckpt: self.ckpt,
-        }
-    }
-
-    async fn ask(
-        &self,
-        node: usize,
-        c: &Control,
-    ) -> Result<(Vec<(u64, u64)>, u64, Option<Refused>)> {
-        match self.mc.control(node, c).await? {
-            ControlResp::Copy {
-                log,
-                held,
-                refused,
-                lists,
-                ..
-            } => {
-                self.heard.lock().expect("unpoisoned").extend(lists);
-                Ok((log, held, refused))
-            }
-            r => bail!("unexpected {r:?}"),
-        }
-    }
-
-    /// The nodes `took` (indices of the client's) are what a request of this owner needs:
-    /// `enough` of them by the lists its answers named.
-    fn enough(&self, took: &[usize]) -> bool {
-        let heard = self.heard.lock().expect("unpoisoned");
-        enough(&self.mc.ids, took, self.need, &heard)
-    }
-
-    /// The batches of the log from `seq` that node `from` holds, up to their run's end and no
-    /// further than the owner's length (`fetch_bound`).
-    async fn fetch(&self, from: usize, seq: u64, max_bytes: u32) -> Result<Vec<Batch>> {
-        let (epoch, end) = fetch_bound(&self.log, self.len, seq)?;
-        fetch_log(
-            &self.mc,
-            from,
-            &self.stream,
-            (epoch, seq, end),
-            max_bytes,
-            false,
-        )
-        .await
-    }
-
-    /// A tell's copy that a newer tell, or the owner's drop, superseded (never the owner).
-    fn superseded(&self) -> bool {
-        self.this != 0 && self.tells.load(std::sync::atomic::Ordering::SeqCst) != self.this
-    }
-
-    /// Node `self.held[i]` takes the owner's log (model `Adopt`), and each batch it lacks of
-    /// it, from node `from`: how far it then holds the log. A superseded tell's copy stops
-    /// before its next fetch (review of an earlier change: else as many catch-ups of a node ran at once as
-    /// appends came).
+    /// Node `held[i]` caught up from node `from` alone: how far it then holds the log.
+    #[cfg(test)]
     async fn sync(&mut self, i: usize, from: usize) -> Result<u64> {
-        let node = self.held[i].0;
-        let (_, mut held, r) = self.ask(node, &self.own(None, 0)).await?;
-        if let Some(r) = r {
-            return Err(r.into());
+        let acts = self.co.sync_alone(i, from);
+        self.run(acts).await?.stored()
+    }
+
+    /// Tells every node what the owner knows acknowledged, as its next request would, at most
+    /// `TOLD_WAIT`: a future of its own that holds nothing of the owner, so a caller that
+    /// holds the owner behind a lock lets go of it before it waits.
+    pub fn telling(&self) -> impl Future<Output = ()> + Send + 'static {
+        let (mc, tells) = (self.mc.clone(), self.tells.clone());
+        let (mut co, acts) = self.co.telling();
+        async move {
+            drive(&mc, &mut co, acts, &tells, &mut vec![]).await;
         }
-        while held < self.len {
-            let got = self.fetch(from, held, 1 << 20).await?;
-            // (nothing from `held` on: gone with its retention only if it still holds the log
-            // past it; one that gave the stream up since answers a peer's fetch with nothing,
-            // as it holds nothing, and is no source)
-            if got.is_empty() {
-                let (_, h, _) = self.ask(from, &self.own(None, 0)).await?;
-                anyhow::ensure!(h >= self.len, "node {from} no longer holds the log");
-            }
-            // what node `from` lacks from `held` on (of the run, or up to the first batch it
-            // has) went with its retention, as it holds the log past it: gone at the node
-            // too (model `skip_trimmed`; else a node down while the others' retention ran is
-            // never brought up)
-            let first = decide::sync_first(&self.log, held, got.first().map(|b| b.id.first_seq));
-            // (each request with the end the node then holds the log to)
-            let gone = decide::sync_gone(first, self.len);
-            let sends: Vec<(Control, u64)> = match decide::sync_takes_gone(first, held) {
-                true => vec![(self.own(None, gone), gone)],
-                false => (got.iter())
-                    .map(|b| (self.own(Some(b.bytes.to_vec()), 0), b.end_seq()))
-                    .collect(),
-            };
-            for (c, end) in sends {
-                // (one it holds past a gap: the append that found it behind sent it)
-                if end <= held {
-                    continue;
-                }
-                anyhow::ensure!(!self.superseded(), "a newer tell catches node {node} up");
-                let (_, h, r) = self.ask(node, &c).await?;
-                if let Some(r) = r {
-                    return Err(r.into());
-                }
-                anyhow::ensure!(h >= end, "node {node} took nothing at {held}");
-                held = h;
-            }
-        }
-        self.held[i].1 = held;
-        Ok(held)
     }
 }
 
@@ -711,7 +421,7 @@ pub async fn fetch_log<A: Addon>(
         end: Some(end),
     };
     let mut out = vec![];
-    for x in batches(&mc.call(from, &c).await?)? {
+    for x in batches(&mc.call(from, c).await?)? {
         // (the node answers from the batch that holds `seq`: kept if `holding`, else from the
         // first batch that starts at `seq` or past it)
         let from = match holding {
@@ -744,36 +454,6 @@ pub fn batches(f: &leader0_wire::proto::Frame) -> Result<Vec<Batch>> {
     Ok(out)
 }
 
-/// Whether the nodes `took` (indices of `ids`, the client's node ids) are what an owner needs:
-/// `need` of them (a majority of the stream's nodes as one node said at the takeover), and a
-/// majority of each list of `lists` (masks of node ids) that the nodes that answered named
-/// (crates/models/src/owned.rs, OwnedCopies rule `joint`: as the copies change, a majority of
-/// the old number and one of the new may share no node, and two owners each acknowledge).
-fn enough(ids: &[u32], took: &[usize], need: usize, lists: &[u32]) -> bool {
-    decide::enough(ids, took, need, lists)
-}
-
-/// A takeover `promised` nodes promised, not what it needs (`enough`): refused as `refused`
-/// says when fewer than `need` promised. Enough of them but not a majority of each list their
-/// nodes named is no refusal (a minority's fence was the takeover's to outbid): the stream's
-/// nodes changed under it, and a claim again reads them afresh.
-fn not_promised(
-    why: Vec<Refused>,
-    ids: &[u32],
-    lists: &[u32],
-    promised: usize,
-    need: usize,
-) -> anyhow::Error {
-    decide::not_promised(why, ids, lists, promised, need)
-}
-
-/// `e`, told to take over again if a list of `lists` names a node not among `ids` (the
-/// cluster's nodes as the owner's mesh knew them at its takeover, `Mesh::of`): a node added
-/// since, which this owner never asks, so no request of it is ever taken.
-fn with_unknown(e: anyhow::Error, ids: &[u32], lists: &[u32]) -> anyhow::Error {
-    decide::with_unknown(e, ids, lists)
-}
-
 /// The stream's nodes the client reaches, each asked `c` at once: how many nodes the stream
 /// has, and each one's copy as it answered, with the lists it named (None: not one of the
 /// stream's, or no answer).
@@ -794,14 +474,14 @@ pub async fn ask_all<A: Addon>(
     };
     let mut nodes = None;
     for n in 0..mc.node_count() {
-        if let Ok(ControlResp::Nodes { nodes: v, .. }) = mc.control(n, &ask_nodes).await {
+        if let Ok(ControlResp::Nodes { nodes: v, .. }) = mc.control(n, ask_nodes.clone()).await {
             nodes = Some(v.len());
             break;
         }
     }
     let nodes = nodes.context("no node said which nodes the stream has")?;
     let asks = (0..mc.node_count()).map(|n| async move {
-        match mc.control(n, c).await {
+        match mc.control(n, c.clone()).await {
             Ok(ControlResp::Copy {
                 log,
                 held,
@@ -915,28 +595,12 @@ impl<A: Addon> Owners<A> {
 }
 
 /// The newest fence and delete floor of the stream's nodes (`Control::Owned`, `Control::Floor`),
-/// if a majority of the nodes this one asks answers.
-async fn newer_of<A: Addon>(mc: &Mesh<A>, stream: &str) -> Option<(u64, u64)> {
-    let (owned, floor) = (
-        Control::Owned {
-            stream: stream.into(),
-        },
-        Control::Floor {
-            stream: stream.into(),
-        },
-    );
-    let asks = (0..mc.node_count()).map(|n| {
-        let (owned, floor) = (&owned, &floor);
-        async move {
-            let fence = match mc.control(n, owned).await {
-                Ok(ControlResp::Copy { fence, .. }) => fence,
-                _ => return None,
-            };
-            Some((fence, mc.control(n, floor).await.ok()?.deleted()?))
-        }
-    });
-    let said: Vec<(u64, u64)> = futures_lite(asks).await.into_iter().flatten().collect();
-    decide::newer_of_answers(&said, mc.node_count())
+/// if a majority of the nodes this one asks answers (`Coordinator::lookup`).
+async fn newer_of<A: Addon>(mc: &Arc<Mesh<A>>, stream: &str) -> Option<(u64, u64)> {
+    let (mut co, acts) = Coordinator::lookup(stream, mc.ids.clone());
+    drive(mc, &mut co, acts, &AtomicU64::new(0), &mut vec![])
+        .await
+        .newer()
 }
 
 fn refusal(code: OwnerCode, at: u64, why: impl Into<String>) -> OwnerResp {
@@ -965,23 +629,40 @@ fn answer_of<A: Addon>(e: &anyhow::Error) -> OwnerResp {
 /// Answers an owned stream's request on this node (`Kind::Owner`; the model's `Serve`): its
 /// owner's answer, then the tail (a read's batch). `tail`: an append's batch.
 pub async fn serve<A: Addon>(node: &Arc<LocalNode<A>>, req: OwnerReq, tail: Bytes) -> Bytes {
-    let (head, tail) = match serve_(node, req, tail).await {
+    let mesh = || Mesh::of(node);
+    let (head, tail) = match serve_(&node.owners, &mesh, req, tail).await {
         Ok(r) => r,
         Err(e) => (answer_of::<A>(&e), Bytes::new()),
     };
     encode_owner(&head, &tail)
 }
 
+/// `serve` of the owners `owners` holds, whose nodes `mesh` gives (a test's nodes).
+#[cfg(test)]
+pub(crate) async fn serve_with<A: Addon>(
+    owners: &Owners<A>,
+    mesh: &(dyn Fn() -> Arc<Mesh<A>> + Send + Sync),
+    req: OwnerReq,
+    tail: Bytes,
+) -> Bytes {
+    let (head, tail) = match serve_(owners, mesh, req, tail).await {
+        Ok(r) => r,
+        Err(e) => (answer_of::<A>(&e), Bytes::new()),
+    };
+    encode_owner(&head, &tail)
+}
+
+/// `serve`'s answer, from the owners `owners` holds, whose nodes `mesh` gives.
 async fn serve_<A: Addon>(
-    node: &Arc<LocalNode<A>>,
+    owners: &Owners<A>,
+    mesh: &(dyn Fn() -> Arc<Mesh<A>> + Send + Sync),
     req: OwnerReq,
     tail: Bytes,
 ) -> Result<(OwnerResp, Bytes)> {
-    let owners = &node.owners;
     let (stream, epoch) = match &req {
         OwnerReq::Claim { stream, epoch } => {
-            let o = Owner::takeover(Mesh::of(node), stream, *epoch).await?;
-            let (len, ckpt) = (o.len, o.ckpt);
+            let o = Owner::takeover(mesh(), stream, *epoch).await?;
+            let (len, ckpt) = (o.len(), o.co.ckpt());
             owners.claimed(stream, *epoch, o);
             let at = OwnerResp::Claimed {
                 epoch: *epoch,
@@ -1007,9 +688,9 @@ async fn serve_<A: Addon>(
                 })
             };
             let _copying = lock.lock().await;
-            let at = match A::fork(&Mesh::of(node), from, *at, to, *epoch).await? {
+            let at = match A::fork(&mesh(), from, *at, to, *epoch).await? {
                 (Some(o), bytes) => {
-                    let len = o.len;
+                    let len = o.len();
                     owners.claimed(to, *epoch, o);
                     OwnerResp::Forked {
                         whole: false,
@@ -1036,40 +717,18 @@ async fn serve_<A: Addon>(
     // (held by none here: fenced if a node promised a newer owner, never served, rule
     // `no_resume`)
     let Some(pen) = owners.get(stream, epoch) else {
-        let a = match decide::missing_owner(epoch, newer_of(&Mesh::of(node), stream).await) {
-            decide::MissingOwner::Deleted(floor) => refusal(
-                OwnerCode::Deleted,
-                floor,
-                "the stream is deleted above the claim",
-            ),
-            decide::MissingOwner::Fenced(fence) => refusal(
-                OwnerCode::Fenced,
-                fence,
-                "a newer claim took the stream over",
-            ),
-            decide::MissingOwner::Reclaim => refusal(
-                OwnerCode::Reclaim,
-                0,
-                "this node holds no owner of the claim's epoch: claim again",
-            ),
-        };
-        return Ok((a, Bytes::new()));
+        let (code, at, why) = missing(epoch, newer_of(&mesh(), stream).await);
+        return Ok((refusal(code, at, why), Bytes::new()));
     };
     let mut o = pen.lock().await;
     match req {
         OwnerReq::Append {
             expect, ckpt, told, ..
         } => {
-            if !decide::expect_matches(expect, o.len) {
-                let why = format!("the owner's next sequence number is {}", o.len);
-                return Ok((refusal(OwnerCode::SeqMismatch, o.len, why), Bytes::new()));
-            }
             // (the client's batch: of this owner's log at its next number, rule `expect_seq`)
             let b = Batch::parse(tail.clone())?;
-            let log = &b.id.log;
-            if !decide::owner_batch_matches(stream, epoch, o.len, log, b.id.first_seq) {
-                let why = format!("not a batch of this owner's log at {}", o.len);
-                return Ok((refusal(OwnerCode::Malformed, 0, why), Bytes::new()));
+            if let Some((code, at, why)) = o.co.admit(expect, &b) {
+                return Ok((refusal(code, at, why), Bytes::new()));
             }
             match o.append(&tail, ckpt).await {
                 Ok(seq) => {
@@ -1137,11 +796,11 @@ mod props_need {
     fn a_takeover_short_of_a_list_s_majority_is_not_refused_by_a_minority_s_fence() {
         let ids = [0, 1, 2, 3, 4];
         let (three, five) = (0b00111, 0b11111);
-        let e = not_promised(vec![Refused::Fenced(9)], &ids, &[three, five], 2, 2);
+        let e = decide::not_promised(vec![Refused::Fenced(9)], &ids, &[three, five], 2, 2);
         assert!(e.downcast_ref::<Refused>().is_none(), "{e:#}");
         assert!(format!("{e:#}").contains("each list"), "{e:#}");
         // (too few promised: refused as before, by the worst refusal)
-        let e = not_promised(vec![Refused::Fenced(9)], &ids, &[three, five], 1, 2);
+        let e = decide::not_promised(vec![Refused::Fenced(9)], &ids, &[three, five], 1, 2);
         assert_eq!(e.downcast_ref::<Refused>(), Some(&Refused::Fenced(9)));
     }
 
@@ -1151,9 +810,9 @@ mod props_need {
     #[test]
     fn a_list_naming_a_node_the_owner_does_not_know_says_take_over_again() {
         let ids = [0, 1, 2];
-        let e = not_promised(vec![], &ids, &[0b11001], 3, 2);
+        let e = decide::not_promised(vec![], &ids, &[0b11001], 3, 2);
         assert!(format!("{e:#}").contains("take over again"), "{e:#}");
-        let e = not_promised(vec![], &ids, &[0b00111], 3, 2);
+        let e = decide::not_promised(vec![], &ids, &[0b00111], 3, 2);
         assert!(!format!("{e:#}").contains("take over again"), "{e:#}");
     }
 }
@@ -1172,7 +831,7 @@ mod props {
         fn a_tell_catches_up_from_each_holder_in_turn(held in prop::collection::vec(0u64..4, 0..5), len in 0u64..4) {
             let held: Vec<(usize, u64)> = held.into_iter().enumerate().collect();
             let holders: Vec<usize> = (0..held.len()).filter(|&i| held[i].1 >= len).collect();
-            let picked: Vec<Option<usize>> = (0..holders.len().max(1)).map(|r| source(&held, len, r)).collect();
+            let picked: Vec<Option<usize>> = (0..holders.len().max(1)).map(|r| decide::source(&held, len, r)).collect();
             if holders.is_empty() {
                 prop_assert_eq!(picked, vec![None]);
             } else {
@@ -1256,9 +915,9 @@ mod props {
     #[test]
     fn a_fetch_ends_where_the_log_is_acknowledged() {
         let log = [(1, 0), (2, 4), (5, 6)];
-        assert_eq!(fetch_bound(&log, 9, 7).unwrap(), (5, 9));
-        assert_eq!(fetch_bound(&log, 9, 4).unwrap(), (2, 6));
-        assert_eq!(fetch_bound(&log, 5, 4).unwrap(), (2, 5));
+        assert_eq!(decide::fetch_bound(&log, 9, 7).unwrap(), (5, 9));
+        assert_eq!(decide::fetch_bound(&log, 9, 4).unwrap(), (2, 6));
+        assert_eq!(decide::fetch_bound(&log, 5, 4).unwrap(), (2, 5));
     }
 
     /// Why: the owner's log is the copy's as far as the copy holds it, then its own: a run
@@ -1283,6 +942,9 @@ mod props {
 #[cfg(test)]
 mod props_serve {
     use super::*;
+    use crate::owned::coordinator::overfull;
+    use leader0_wire::owned::ControlEvent;
+    use leader0_wire::proto::{MAX_BATCH_BYTES, MAX_EVENTS_PER_BATCH};
 
     #[test]
     fn a_read_is_cut_exactly_at_the_wire_batch_limits() {
@@ -1575,10 +1237,7 @@ mod props_serve {
         let d = tempfile::tempdir().unwrap();
         let n = node(d.path()).await;
         // nodes 0 and 1 are this node (one copy, answering twice), 2 is down
-        let mc = Arc::new(Mesh {
-            node: Arc::downgrade(&n),
-            ids: vec![1, 1, 2],
-        });
+        let mc = Mesh::with(&n, vec![1, 1, 2]);
         let mut o = Owner::takeover(mc.clone(), "s", 1).await.unwrap();
         assert_eq!(o.append(&batch("s", 1, 0, b"x"), false).await.unwrap(), 0);
         assert_eq!(o.append(&batch("s", 1, 1, b"y"), false).await.unwrap(), 1);
@@ -1600,13 +1259,8 @@ mod props_serve {
     async fn a_node_holding_no_owner_answers_by_a_majority_s_fence() {
         let d = tempfile::tempdir().unwrap();
         let n = node(d.path()).await;
-        let mesh = |ids: Vec<u32>| Mesh {
-            node: Arc::downgrade(&n),
-            ids,
-        };
-        Owner::takeover(Arc::new(mesh(vec![1])), "s", 5)
-            .await
-            .unwrap();
+        let mesh = |ids: Vec<u32>| Mesh::with(&n, ids);
+        Owner::takeover(mesh(vec![1]), "s", 5).await.unwrap();
         // two of three (this node twice) answer; one of three (two down) is no majority
         assert_eq!(newer_of(&mesh(vec![1, 1, 2]), "s").await, Some((5, 0)));
         assert_eq!(newer_of(&mesh(vec![1, 2, 3]), "s").await, None);
@@ -1699,7 +1353,10 @@ mod props_serve {
         let empty = node(e.path()).await;
         o.mc = Mesh::of(&empty);
         assert!(o.sync(0, 0).await.is_err());
-        let (_, held, _) = o.ask(0, &o.own(None, 0)).await.unwrap();
+        let held = match o.mc.control(0, o.co.own_req()).await.unwrap() {
+            ControlResp::Copy { held, .. } => held,
+            r => panic!("{r:?}"),
+        };
         assert_eq!(held, 0, "nothing marked gone");
     }
 
@@ -1716,10 +1373,7 @@ mod props_serve {
         let b = Batch::parse(batch("s", 1, 1, b"y")).unwrap();
         n.store_local(&b, false).await.unwrap();
         // (the owner's log is two entries long, with the node still believing it holds none)
-        o.log = vec![(1, 0)];
-        o.len = 2;
-        o.acked = 2;
-        o.held = vec![(0, 0)];
+        o.co.set(vec![(1, 0)], 2, 2, vec![(0, 0)]);
         assert_eq!(o.sync(0, 0).await.unwrap(), 2);
     }
 
@@ -1730,8 +1384,8 @@ mod props_serve {
     async fn a_superseded_owner_is_not_current() {
         let d = tempfile::tempdir().unwrap();
         let n = node(d.path()).await;
-        let old = Owner::takeover(Mesh::of(&n), "s", 1).await.unwrap();
-        let new = Owner::takeover(Mesh::of(&n), "s", 2).await.unwrap();
+        let mut old = Owner::takeover(Mesh::of(&n), "s", 1).await.unwrap();
+        let mut new = Owner::takeover(Mesh::of(&n), "s", 2).await.unwrap();
         assert!(!old.current().await.unwrap());
         assert!(new.current().await.unwrap());
     }

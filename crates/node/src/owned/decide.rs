@@ -648,4 +648,4 @@ pub(crate) fn owner_batch_matches(
 }
 
 #[cfg(test)]
-mod model_decide;
+pub(crate) mod model_decide;
