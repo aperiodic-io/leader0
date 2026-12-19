@@ -193,6 +193,40 @@ pub fn run_of(log: &[(u64, u64)], seq: u64) -> (u64, u64) {
 /// A send of a coordinator in flight, or its wait: the event it ends in.
 type Flying = Pin<Box<dyn Future<Output = Event> + Send>>;
 
+/// The sends and waits in flight, in the order made: an answered one leaves (a catch-up of N
+/// batches, one send at a time, holds one, not N).
+#[derive(Default)]
+struct Flight(VecDeque<Flying>);
+
+impl Flight {
+    fn push(&mut self, f: Flying) {
+        self.0.push_back(f);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The next event, the earliest-made ready one first; None with nothing in flight.
+    async fn next(&mut self) -> Option<Event> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let e = std::future::poll_fn(|cx| {
+            for (i, f) in self.0.iter_mut().enumerate() {
+                if let std::task::Poll::Ready(e) = f.as_mut().poll(cx) {
+                    return std::task::Poll::Ready((i, e));
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+        self.0.remove(e.0);
+        Some(e.1)
+    }
+}
+
 /// Runs coordinator `co`'s operation from its first actions `acts` to its outcome: each send
 /// at once, each answer fed back as it comes, in the order the sends were made when several
 /// are ready (`Owner`'s old joins: a round is decided once all of it answered, which the
@@ -208,50 +242,37 @@ async fn drive<A: Addon>(
     tells_out: &mut Vec<Coordinator>,
 ) -> Done {
     let mut queue: VecDeque<Action> = acts.into();
-    let mut flying: Vec<Option<Flying>> = vec![];
+    let mut flying = Flight::default();
     loop {
         while let Some(a) = queue.pop_front() {
             match a {
                 Action::Send { call, node, req } => {
                     let mc = mc.clone();
-                    flying.push(Some(Box::pin(async move {
+                    flying.push(Box::pin(async move {
                         let reply = mc.exec(node, req).await;
                         Event::Answered { call, reply }
-                    })));
+                    }));
                 }
                 Action::Superseded { op } => {
                     let yes = tells.load(SeqCst) != co.this();
                     queue.extend(co.step(Event::Superseded { op, yes }));
                 }
-                Action::Sleep { op, wait } => flying.push(Some(Box::pin(async move {
+                Action::Sleep { op, wait } => flying.push(Box::pin(async move {
                     tokio::time::sleep(wait).await;
                     Event::Woke { op }
-                }))),
-                Action::Deadline { op, wait } => flying.push(Some(Box::pin(async move {
+                })),
+                Action::Deadline { op, wait } => flying.push(Box::pin(async move {
                     tokio::time::sleep(wait).await;
                     Event::TimedOut { op }
-                }))),
+                })),
                 Action::Tell(copy) => tells_out.push(*copy),
                 Action::Done(d) => return d,
             }
         }
-        if flying.iter().all(Option::is_none) {
+        let Some(e) = flying.next().await else {
             // (nothing in flight and no outcome: the coordinator waits for nothing)
             return Done::Failed(anyhow::anyhow!("the coordinator stopped"));
-        }
-        let e = std::future::poll_fn(|cx| {
-            for f in flying.iter_mut() {
-                if let Some(Some(e)) = f.as_mut().map(|f| match f.as_mut().poll(cx) {
-                    std::task::Poll::Ready(e) => Some(e),
-                    std::task::Poll::Pending => None,
-                }) {
-                    *f = None;
-                    return std::task::Poll::Ready(e);
-                }
-            }
-            std::task::Poll::Pending
-        })
-        .await;
+        };
         queue.extend(co.step(e));
     }
 }
@@ -1407,6 +1428,32 @@ mod props_serve {
         .await;
         let e = done.stored().unwrap_err();
         assert!(format!("{e:#}").contains("stopped"), "{e:#}");
+    }
+
+    /// Why (review of the engine's host): `drive` kept every answered send's slot, so a
+    /// catch-up of N batches, one send at a time, scanned N slots for each answer (O(N^2)). The
+    /// set holds only what is in flight, and gives the earliest-made ready one first.
+    #[tokio::test]
+    async fn the_sends_in_flight_are_only_those_unanswered() {
+        let mut f = Flight::default();
+        for k in 0..1000u64 {
+            f.push(Box::pin(async move { Event::Woke { op: k } }));
+            assert!(matches!(f.next().await, Some(Event::Woke { op }) if op == k));
+            assert_eq!(f.len(), 0);
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        f.push(Box::pin(async move {
+            let _ = rx.await;
+            Event::Woke { op: 0 }
+        }));
+        for k in 1..=2 {
+            f.push(Box::pin(async move { Event::Woke { op: k } }));
+        }
+        assert!(matches!(f.next().await, Some(Event::Woke { op: 1 })));
+        tx.send(()).unwrap();
+        assert!(matches!(f.next().await, Some(Event::Woke { op: 0 })));
+        assert!(matches!(f.next().await, Some(Event::Woke { op: 2 })));
+        assert!(f.next().await.is_none());
     }
 
     /// Why: an addon's fork asks the stream's nodes and fetches its log with `ask_all` and
