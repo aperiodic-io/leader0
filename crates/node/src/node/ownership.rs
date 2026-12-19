@@ -7,6 +7,12 @@ impl<A: Addon> LocalNode<A> {
     /// An owner's requests (`Control::Promise`, `Own`, `Owned`), on this node's copy of the
     /// stream alone: an owner asks each of the stream's nodes itself (a cluster's node checks
     /// it is one of them first: `Node::owned_control`).
+    ///
+    /// This is the host adapter for the replica engine (`owned::replica`): it reads the
+    /// delete floor and takes `plain_fence_gate`, raises the RAM owned fence before the
+    /// durable step, drives the engine's `Observe`/`Persist` actions under the copies lock
+    /// (`Copies::drive`), drops the gate, and executes the remaining actions (`Acked`,
+    /// `GoneBelow`, `StoreBatch`, `Observe(Held)`, `Reply`) in order.
     pub async fn owned_control(&self, c: Control) -> Result<ControlResp> {
         let (Control::Promise { stream, .. }
         | Control::Own { stream, .. }
@@ -29,16 +35,31 @@ impl<A: Addon> LocalNode<A> {
                 // (serialize a promise against plain writer batches admitted before it on
                 // this stream: `plain_fence_gate`; an admitted write finishes before the
                 // promise commits, and a plain write after it sees this fence)
-                let gate = self.plain_fence_gate(&stream).await;
-                // (raised before the durable step, under the gate: a request dropped while its
-                // commit runs on the blocking pool still leaves the fence raised in RAM. A
-                // promise refused leaves it where it was: Fenced is at or below it, Deleted
-                // below the floor.)
+                let mut gate = self.plain_fence_gate(&stream).await;
+                // (raised before the durable step, under the gate: rule `early_fence`; a
+                // request dropped while its commit runs on the blocking pool still leaves the
+                // fence raised in RAM. A promise refused leaves it where it was: Fenced is at
+                // or below it, Deleted below the floor.)
                 self.note_owned_fence(&stream, epoch);
+                let id = self.owned.next_id();
+                let inc = self.owned.incarnation();
                 let (owned, s) = (self.owned.clone(), stream.clone());
-                let r = blocking(move || owned.promise(&s, epoch, floor)).await??;
-                drop(gate);
-                r
+                let mut start = Some(move |old: crate::owned::Copy| {
+                    (
+                        crate::owned::replica::Replica::new(inc, old),
+                        crate::owned::replica::Event::Promise { id, epoch },
+                    )
+                });
+                let driven = blocking(move || -> Result<_> {
+                    let drive =
+                        owned.drive(&s, true, floor, None, &mut start, |_, _| false, |_| ())?;
+                    crate::owned::wait_for(drive)
+                })
+                .await;
+                drop(gate.take());
+                let (engine, actions) = driven??;
+                self.execute_replica(&stream, engine, actions, false)
+                    .await?
             }
             Control::Own {
                 epoch,
@@ -51,77 +72,79 @@ impl<A: Addon> LocalNode<A> {
             } => {
                 // (only an `Own` that can raise the fence takes the write gate: once the
                 // stream has a live fence, plain writes are refused before the gate)
-                let gate = self.plain_fence_gate(&stream).await;
-                // (before the durable step, as a promise's: an `Own` refused leaves it where
-                // it was, and one taken raises the fence to its epoch)
+                let mut gate = self.plain_fence_gate(&stream).await;
+                // (before the durable step, as a promise's (rule `early_fence`): an `Own`
+                // refused leaves it where it was, and one taken raises the fence to its epoch)
                 self.note_owned_fence(&stream, epoch);
-                let write_mark = batch.is_none();
-                // (a gone point only with no batch: a catch-up's word, `Owner::sync`; taken
-                // with the log in one write, `Copy::go`, before anything says it)
-                let told_gone = crate::owned::decide::told_gone(write_mark, gone);
-                let (owned, store, s) = (self.owned.clone(), self.store.clone(), stream.clone());
-                let accept = move |wait| {
-                    // (a checkpoint only where this node's retention left it, as this request
-                    // leaves it, and pinned in the same look: model rule `ckpt_held`)
-                    let still = |k| crate::owned::decide::checkpoint_still(k, gone);
-                    let keeps = |k| still(k) && pin(&store, &s, &log, k);
-                    // retention keeps what the copy took, in the order the copies were stored
-                    // (a pin above it let go)
-                    let kept = |k| store.keep(&s, k);
-                    let told = (&log[..], acked, ckpt, told_gone);
-                    owned.accept(
-                        &s,
-                        epoch,
-                        told,
-                        floor,
-                        write_mark,
-                        (still, keeps),
-                        kept,
-                        wait,
+                let id = self.owned.next_id();
+                let inc = self.owned.incarnation();
+                let mut start = Some(move |old: crate::owned::Copy| {
+                    (
+                        crate::owned::replica::Replica::new(inc, old),
+                        crate::owned::replica::Event::Own {
+                            id,
+                            epoch,
+                            log,
+                            batch,
+                            gone,
+                            acked,
+                            ckpt,
+                        },
                     )
-                };
+                });
                 // (here if it stores nothing, as most requests; else its write, and fsync, on a
-                // blocking thread: a slow disk holds no worker, an earlier change's current-thread runtime
-                // least of all)
-                let accepted = match accept(false)? {
-                    Some(r) => r,
-                    None => blocking(move || accept(true)).await??.expect("waited"),
-                };
-                drop(gate);
-                let gone = told_gone;
-                match accepted {
-                    Ok(copy) => {
-                        self.acked(&stream, &copy.log, copy.acked);
-                        match batch {
-                            None if gone > 0 => {
-                                // (the store's view of it, after the copy holds it on disk:
-                                // `held_copy` counts from `Copy::gone` either way)
-                                self.gone_below(&stream, &copy, gone);
-                                Ok(copy)
-                            }
-                            Some(b) => self
-                                .own_batch(&stream, &copy, b.into())
-                                .await?
-                                .map(|()| copy),
-                            None => Ok(copy),
-                        }
+                // blocking thread: a slow disk holds no worker)
+                let probe_pin = |k: u64, log: &[(u64, u64)]| pin(&self.store, &stream, log, k);
+                let probe_keep = |ckpt: Option<u64>| self.store.keep(&stream, ckpt);
+                let probe = self.owned.drive(
+                    &stream, false, floor, None, &mut start, probe_pin, probe_keep,
+                );
+                let probe = probe?;
+                let mut ready = None;
+                let mut resume = None;
+                match probe {
+                    Some(crate::owned::Drive::Ready { engine, actions }) => {
+                        ready = Some((engine, actions));
                     }
-                    r => r,
+                    Some(crate::owned::Drive::Wait { engine }) => {
+                        resume = Some(engine);
+                    }
+                    None => {}
                 }
+                let (engine, actions) = match ready {
+                    Some(r) => {
+                        drop(gate.take());
+                        r
+                    }
+                    None => {
+                        let (owned, store, s) =
+                            (self.owned.clone(), self.store.clone(), stream.clone());
+                        let driven = blocking(move || -> Result<_> {
+                            let pin = |k: u64, log: &[(u64, u64)]| pin(&store, &s, log, k);
+                            let keep = |ckpt: Option<u64>| store.keep(&s, ckpt);
+                            let drive = owned.drive(&s, true, floor, resume, &mut start, pin, keep);
+                            let drive = drive?;
+                            crate::owned::wait_for(drive)
+                        })
+                        .await;
+                        drop(gate.take());
+                        driven??
+                    }
+                };
+                self.execute_replica(&stream, engine, actions, own).await?
             }
-            _ => Ok(self.owned.get(&stream)?),
+            _ => {
+                let id = self.owned.next_id();
+                let inc = self.owned.incarnation();
+                let copy = self.owned.get(&stream)?;
+                let mut engine = crate::owned::replica::Replica::new(inc, copy);
+                let actions = engine.step(crate::owned::replica::Event::Owned { id });
+                self.execute_replica(&stream, engine, actions, false)
+                    .await?
+            }
         };
-        let copy = match &answer {
-            Ok(c) => c.clone(),
-            Err(_) => self.owned.get(&stream)?,
-        };
-        let held = self.held_copy(&stream, &copy);
-        let acked = self.acked_of(&stream, &copy);
-        // (the runs it holds to, model rule `rank_held`: an owner of any release that ranks a
-        // copy by its last run, at a takeover or a fork's look, ranks it as `best` does; an
-        // owner's request, whose catch-up goes by `held`, the runs whole)
-        let (fence, ckpt, refused) = (copy.fence, copy.ckpt, answer.err());
-        let log = crate::owned::decide::reply_log(copy, held, own);
+        let (fence, log, held, acked, refused, ckpt, _gone) =
+            answer.copy_fields().context("not an owner's request")?;
         Ok(ControlResp::Copy {
             held,
             acked,
@@ -134,16 +157,136 @@ impl<A: Addon> LocalNode<A> {
         })
     }
 
+    /// Executes a replica engine's outside-lock actions in order: the RAM mark, the batch or
+    /// gone point, the held look, and the reply. A storage error is fatal for the node.
+    pub(super) async fn execute_replica(
+        &self,
+        stream: &str,
+        mut engine: crate::owned::replica::Replica,
+        actions: Vec<crate::owned::replica::Action>,
+        own: bool,
+    ) -> Result<crate::owned::replica::Answer> {
+        use crate::owned::replica::{Action, Event, Observe};
+        let mut queue: std::collections::VecDeque<Action> = actions.into();
+        loop {
+            let Some(action) = queue.pop_front() else {
+                bail!("the replica answered nothing");
+            };
+            match action {
+                Action::Acked { log, acked } => self.acked(stream, &log, acked),
+                Action::GoneBelow { copy, gone } => self.gone_below(stream, &copy, gone),
+                Action::Observe(Observe::Held { id }) => {
+                    let (held, acked) = {
+                        let copy = engine
+                            .awaiting_copy(id)
+                            .context("a held observation for another request")?;
+                        (self.held_copy(stream, copy), self.acked_of(stream, copy))
+                    };
+                    let next = engine.step(Event::Held { id, held, acked });
+                    for action in next.into_iter().rev() {
+                        queue.push_front(action);
+                    }
+                }
+                Action::StoreBatch { id, copy, batch } => {
+                    // (`LocalNode::acked` before the batch store, from the same copy; the
+                    // engine carries the copy through `StoreBatch`/`Stored` without a second
+                    // allocation)
+                    self.acked(stream, &copy.log, copy.acked);
+                    let r = self.own_batch(stream, &copy, batch.into()).await?;
+                    let next = engine.step(Event::Stored {
+                        id,
+                        refused: r.err(),
+                        copy,
+                    });
+                    for action in next.into_iter().rev() {
+                        queue.push_front(action);
+                    }
+                }
+                Action::Reply { id, answer } => {
+                    anyhow::ensure!(
+                        id.incarnation == self.owned.incarnation(),
+                        "owned stream {stream:?}: a reply of another incarnation"
+                    );
+                    // (the old adapter re-read the stored copy after an error answer: an
+                    // `Own`'s refused batch or a refused promise/accept answers with the
+                    // copy as it is now, and the held look and mark of that copy)
+                    let answer = match answer {
+                        crate::owned::replica::Answer::Copy {
+                            refused: Some(r), ..
+                        } => {
+                            let copy = self.owned.get(stream)?;
+                            let held = self.held_copy(stream, &copy);
+                            let acked = self.acked_of(stream, &copy);
+                            let log = crate::owned::decide::reply_log(copy.clone(), held, own);
+                            crate::owned::replica::Answer::Copy {
+                                fence: copy.fence,
+                                log,
+                                held,
+                                acked,
+                                refused: Some(r),
+                                ckpt: copy.ckpt,
+                                gone: copy.gone,
+                            }
+                        }
+                        other => other,
+                    };
+                    return Ok(answer);
+                }
+                Action::FenceNode => {
+                    self.owned.fence_node();
+                    bail!("owned stream {stream:?}: the replica's storage failed");
+                }
+                Action::Persist { .. }
+                | Action::Keep(_)
+                | Action::Observe(Observe::Floor { .. })
+                | Action::Observe(Observe::Pin { .. }) => {
+                    bail!("a replica action that needs the copies lock escaped it")
+                }
+            }
+        }
+    }
+
     /// The stream given up (`Store::release`): the node holds none of it, and says so to an
     /// owner. Its copy keeps its fence alone (a superseded owner stays fenced), and the held
     /// cache, the mark and the checkpoint's pin go (crates/models/src/owned.rs, OwnedLists
     /// rule `release_forgets`: else, back on a list, it says it holds the log, and an owner
     /// takes it as the best copy and as a source).
     pub async fn released(&self, stream: &str) -> Result<()> {
-        let (owned, s) = (self.owned.clone(), stream.to_string());
-        if owned.forget(&s, false)?.is_none() {
-            blocking(move || owned.forget(&s, true)).await??;
+        let id = self.owned.next_id();
+        let inc = self.owned.incarnation();
+        let (owned, s0) = (self.owned.clone(), stream.to_string());
+        let mut start = Some(move |old: crate::owned::Copy| {
+            (
+                crate::owned::replica::Replica::new(inc, old),
+                crate::owned::replica::Event::Release { id },
+            )
+        });
+        let probe = owned.drive(&s0, false, 0, None, &mut start, |_, _| false, |_| ())?;
+        let mut ready = None;
+        let mut resume = None;
+        match probe {
+            Some(crate::owned::Drive::Ready { engine, actions }) => {
+                ready = Some((engine, actions));
+            }
+            Some(crate::owned::Drive::Wait { engine }) => {
+                resume = Some(engine);
+            }
+            None => {}
         }
+        let (engine, actions) = match ready {
+            Some(r) => r,
+            None => {
+                let (owned, s) = (owned, s0);
+                let driven = blocking(move || -> Result<_> {
+                    let drive =
+                        owned.drive(&s, true, 0, resume, &mut start, |_, _| false, |_| ())?;
+                    crate::owned::wait_for(drive)
+                })
+                .await;
+                driven??
+            }
+        };
+        let _released = self.execute_replica(stream, engine, actions, false).await?;
         self.held.lock().remove(stream);
         self.committed.lock().remove(stream);
         self.store.keep(stream, None);
