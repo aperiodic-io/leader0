@@ -325,10 +325,8 @@ impl Drop for Gate {
         let Some(next) = self.next.take() else { return };
         match (self.prev.take(), tokio::runtime::Handle::try_current()) {
             (Some(prev), Ok(rt)) => {
-                rt.spawn(async move {
-                    let _ = prev.await;
-                    let _ = next.send(());
-                });
+                // (a dropped one is as good as a sent one: that request is over)
+                rt.spawn(async move { drop((prev.await, next.send(()))) });
             }
             _ => {
                 let _ = next.send(());
