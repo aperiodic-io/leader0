@@ -271,15 +271,66 @@ use proofs::crc;
 /// promise forgotten in a restart would let a zombie write again).
 pub struct Copies {
     db: Db,
-    /// Held from a write's start through its `Keep`: what follows a write follows them in
-    /// the order they were stored (redb takes one write at a time, so it waits on nothing
-    /// more).
-    pub(crate) writes: parking_lot::Mutex<()>,
+    /// The copies' open group (`Group`), held while a request reads its stream's copy, runs
+    /// its engine to its write and inserts it, while a group commits, and from a write's
+    /// commit through its `Keep`: what follows a stream's write follows them in the order
+    /// they were stored.
+    pub(crate) writes: parking_lot::Mutex<Group>,
+    /// A group's commit, or a stream's request carried on past it (`Group::busy`).
+    committed: parking_lot::Condvar,
+    /// The requests on their way into a group (`drive` with `wait`, before their write is in
+    /// it or they found none to make): a group commits once none is, or at `GROUP_WAIT`.
+    arriving: std::sync::atomic::AtomicUsize,
     /// This node boot's incarnation, carried in each request's correlation id (`replica::Id`):
     /// a completion from an earlier boot is stale and releases no reply.
     incarnation: u64,
     /// The next request's correlation sequence number for this boot.
     next_seq: AtomicU64,
+}
+
+/// The longest a written request waits for others on their way into its group before it
+/// commits the group itself (`drive`).
+const GROUP_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
+/// The most streams' writes one group commits.
+const GROUP_MAX: usize = 256;
+
+/// The copies' group commit (`Copies::drive`; crates/models/src/owned_group.rs, `OwnedGroup`):
+/// the requests of several streams that wait together insert their records into one redb
+/// write transaction, and one durable commit (`Db::durable`, one fsync) covers them all. A
+/// request is answered only after its group's commit (rule `reply_after_commit`), a group
+/// takes one write of a stream (rule `one_per_stream`: a second request of it waits for the
+/// first's commit and `Keep`, and then reads what is durable), and a failed commit fails every
+/// request of it, and every one after (rule `fail_all`: the node is fenced).
+#[derive(Default)]
+pub(crate) struct Group {
+    /// The open group's transaction, from its first write to its commit.
+    tx: Option<redb::WriteTransaction>,
+    /// The open group's generation (the next commit's), from 1.
+    open: u64,
+    /// The last generation committed (or failed).
+    done: u64,
+    /// The first generation whose commit failed: it and every later one fail.
+    failed: Option<(u64, String)>,
+    /// Each stream with a write in the open group, or committed and its request not yet
+    /// carried on past its `Keep`: the generation of its write.
+    busy: std::collections::HashMap<String, u64>,
+}
+
+impl Group {
+    fn failed(&self, generation: u64) -> Option<&str> {
+        let (from, why) = self.failed.as_ref()?;
+        (generation >= *from).then_some(why.as_str())
+    }
+}
+
+/// A request on its way into a group (`Copies::arriving`), until dropped.
+struct Arriving<'a>(&'a Copies);
+
+impl Drop for Arriving<'_> {
+    fn drop(&mut self) {
+        self.0.arriving.fetch_sub(1, Ordering::SeqCst);
+        self.0.committed.notify_all();
+    }
 }
 
 impl Copies {
@@ -304,7 +355,12 @@ impl Copies {
         }
         Ok(Copies {
             db: db.share(),
-            writes: Default::default(),
+            writes: parking_lot::Mutex::new(Group {
+                open: 1,
+                ..Default::default()
+            }),
+            committed: Default::default(),
+            arriving: Default::default(),
             incarnation,
             next_seq: AtomicU64::new(0),
         })
@@ -379,12 +435,14 @@ impl Copies {
     }
 
     /// Runs a replica request's engine while holding the copies write lock (`wait`: block for
-    /// another write; else return Ok(None) when the lock is busy), reading the stream's copy,
-    /// answering the engine's `Observe(Floor)`/`Observe(Pin)` inside this lock (the pin look
-    /// is the same look as any write), writing and `durable`ing a `Persist`, and running the
-    /// `Keep` actions in write order before letting the lock go. Once the engine asks for an
-    /// action outside the lock (`Observe(Held)`, `Acked`, `GoneBelow`, `StoreBatch`, `Reply`)
-    /// it is returned with the engine, so the caller performs it in the request's order.
+    /// another write; else return Ok(None) when the lock is busy, or the stream has a write
+    /// not yet carried on), reading the stream's copy, answering the engine's
+    /// `Observe(Floor)`/`Observe(Pin)` inside this lock (the pin look is the same look as any
+    /// write), writing a `Persist` into the open group and waiting for the group's durable
+    /// commit (`Group`), and running the `Keep` actions in write order before letting the lock
+    /// go. Once the engine asks for an action outside the lock (`Observe(Held)`, `Acked`,
+    /// `GoneBelow`, `StoreBatch`, `Reply`) it is returned with the engine, so the caller
+    /// performs it in the request's order.
     ///
     /// `start`: creates the engine over the recovered copy and its first request event (used
     /// when no probe ran, or after a probe found the lock busy). `resume` continues a probe's
@@ -407,23 +465,36 @@ impl Copies {
         P: FnMut(u64, &[(u64, u64)]) -> bool,
         K: FnMut(Option<u64>),
     {
-        let _w = match wait {
+        let mut arriving = wait.then(|| {
+            self.arriving.fetch_add(1, Ordering::SeqCst);
+            Arriving(self)
+        });
+        let mut g = match wait {
             true => self.writes.lock(),
             false => match self.writes.try_lock() {
-                Some(w) => w,
-                None => return Ok(None),
+                Some(g) if !g.busy.contains_key(stream) => g,
+                _ => return Ok(None),
             },
         };
-        let mut tx = if wait { Some(self.db.write()?) } else { None };
-        let old = match &tx {
-            Some(tx) => read(stream, tx.open_table(TABLE)?.get(stream)?)?,
-            None => self.get(stream)?,
-        };
+        // (a stream's write waits for the one before it to be durable and carried on past its
+        // `Keep`, rule `one_per_stream`; then the copy read here is the durable one, as no
+        // other write of it is in the open group)
+        loop {
+            if let Some(why) = g.failed(g.open) {
+                bail!("owned stream {stream:?}: the copies' database failed: {why}");
+            }
+            match g.busy.get(stream) {
+                None => break,
+                Some(&generation) if generation == g.open => self.commit(&mut g),
+                Some(_) => self.committed.wait(&mut g),
+            }
+        }
+        let old = self.get(stream)?;
         let (mut engine, actions) = match (resume, start.take()) {
             (Some(mut engine), _) => {
-                // (a probe's decision ran outside the write transaction; rebuild the request
-                // over the copy read under this lock, so its checkpoint pin and decision are
-                // in the same look as the write, as the old blocking retry did)
+                // (a probe's decision ran outside the write lock; rebuild the request over the
+                // copy read under this lock, so its checkpoint pin and decision are in the
+                // same look as the write, as the old blocking retry did)
                 let event = engine
                     .restart(old)
                     .context("a pending request to rebuild")?;
@@ -438,6 +509,7 @@ impl Copies {
             (None, None) => bail!("owned stream {stream:?}: no request to drive"),
         };
         let mut queue: VecDeque<Action> = actions.into();
+        let mut wrote = false;
         loop {
             let action = queue.pop_front().context("the replica emitted no reply")?;
             match action {
@@ -456,32 +528,40 @@ impl Copies {
                         let _ = record;
                         return Ok(Some(Drive::Wait { engine }));
                     }
-                    let tx = tx
-                        .take()
-                        .context("a waiting drive has a write transaction")?;
-                    let written = (|| -> Result<()> {
-                        tx.open_table(TABLE)?
-                            .insert(stream, record.encode().as_slice())?;
-                        self.db.durable(tx)?;
-                        Ok(())
-                    })();
-                    match written {
-                        Ok(()) => {
+                    anyhow::ensure!(
+                        !wrote,
+                        "owned stream {stream:?}: a second write of a request"
+                    );
+                    wrote = true;
+                    let generation = g.open;
+                    let written = self.insert(&mut g, stream, &record);
+                    if let Err(e) = &written {
+                        self.fail(&mut g, e);
+                    } else {
+                        g.busy.insert(stream.to_string(), generation);
+                        // (in the group: a commit waits no more for this request)
+                        drop(arriving.take());
+                        self.wait_commit(&mut g, generation);
+                        g.busy.remove(stream);
+                        self.committed.notify_all();
+                    }
+                    match g.failed(generation) {
+                        None => {
                             let next = engine.step(Event::Persisted { id });
                             push_front(&mut queue, next);
                         }
-                        Err(e) => {
+                        Some(why) => {
                             // (a redb failure is fatal for the node, never retried and then
                             // acknowledged; `db.write`/`db.durable` already fence on their
-                            // errors, and any table error fences here too)
-                            self.db.fence_now();
+                            // errors, and any table error fences here too, `fail`)
+                            let why = why.to_string();
                             let next = engine.step(Event::PersistFailed { id });
                             for action in next {
                                 if matches!(action, Action::FenceNode) {
                                     self.fence_node();
                                 }
                             }
-                            return Err(e);
+                            return Err(written.err().unwrap_or_else(|| anyhow::anyhow!(why)));
                         }
                     }
                 }
@@ -499,6 +579,60 @@ impl Copies {
                 }
             }
         }
+    }
+
+    /// `record` into the open group's transaction, opened if none is.
+    fn insert(&self, g: &mut Group, stream: &str, record: &Copy) -> Result<()> {
+        if g.tx.is_none() {
+            g.tx = Some(self.db.write()?);
+        }
+        let tx = g.tx.as_ref().context("the open group's transaction")?;
+        tx.open_table(TABLE)?
+            .insert(stream, record.encode().as_slice())?;
+        Ok(())
+    }
+
+    /// Waits until the group of `generation` committed: committing it once no request is on
+    /// its way into it, at `GROUP_WAIT`, or at `GROUP_MAX` streams.
+    fn wait_commit(&self, g: &mut parking_lot::MutexGuard<'_, Group>, generation: u64) {
+        let until = crate::clock::now() + GROUP_WAIT;
+        while g.done < generation {
+            let more = self.arriving.load(Ordering::SeqCst) > 0 && g.busy.len() < GROUP_MAX;
+            if more && !self.committed.wait_until(g, until).timed_out() {
+                continue;
+            }
+            if g.done < generation {
+                self.commit(g);
+            }
+        }
+    }
+
+    /// The open group made durable (one `Db::durable`), or failed: either way done, and its
+    /// requests told.
+    fn commit(&self, g: &mut Group) {
+        let r = match g.tx.take() {
+            Some(tx) => self.db.durable(tx).map_err(anyhow::Error::from),
+            None => Ok(()),
+        };
+        match r {
+            Ok(()) => {
+                g.done = g.open;
+                g.open += 1;
+                self.committed.notify_all();
+            }
+            Err(e) => self.fail(g, &e),
+        }
+    }
+
+    /// The open group failed (its transaction dropped uncommitted): it and every later one
+    /// fail, and the node is fenced (Ack means durable).
+    fn fail(&self, g: &mut Group, e: &anyhow::Error) {
+        self.db.fence_now();
+        g.tx = None;
+        g.failed.get_or_insert((g.open, format!("{e:#}")));
+        g.done = g.open;
+        g.open += 1;
+        self.committed.notify_all();
     }
 
     /// The stream given up: its copy keeps its fence alone, stored before this returns
@@ -745,6 +879,9 @@ impl Copies {
         Ok(r.expect("waited"))
     }
 }
+
+#[cfg(test)]
+mod model_group;
 
 #[cfg(test)]
 mod props_owned {

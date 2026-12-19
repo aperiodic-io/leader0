@@ -762,10 +762,21 @@ impl Db {
         path: &std::path::Path,
         fail: Arc<std::sync::atomic::AtomicBool>,
     ) -> Db {
+        Db::open_counting(path, fail, Default::default())
+    }
+
+    /// `open_failing`, counting in `syncs` the fsyncs the database asks for (tests).
+    #[cfg(test)]
+    pub(crate) fn open_counting(
+        path: &std::path::Path,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+        syncs: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Db {
         #[derive(Debug)]
         struct Failing(
             redb::backends::InMemoryBackend,
             Arc<std::sync::atomic::AtomicBool>,
+            Arc<std::sync::atomic::AtomicU64>,
         );
         impl redb::StorageBackend for Failing {
             fn len(&self) -> std::io::Result<u64> {
@@ -778,6 +789,7 @@ impl Db {
                 self.0.set_len(len)
             }
             fn sync_data(&self) -> std::io::Result<()> {
+                self.2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 match self.1.load(std::sync::atomic::Ordering::Acquire) {
                     true => Err(std::io::Error::from_raw_os_error(5)), // EIO
                     false => self.0.sync_data(),
@@ -789,7 +801,7 @@ impl Db {
         }
         let create = || {
             let b = redb::backends::InMemoryBackend::new();
-            let db = redb::Database::builder().create_with_backend(Failing(b, fail));
+            let db = redb::Database::builder().create_with_backend(Failing(b, fail, syncs));
             Db::shared(db.map_err(err)?)
         };
         Db(Some(OPEN.open(path, create).unwrap()))
