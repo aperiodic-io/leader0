@@ -7,11 +7,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
 fn copies(fail: Arc<AtomicBool>) -> (tempfile::TempDir, Arc<Copies>, Arc<AtomicU64>, Db) {
+    copies_waiting(fail, GROUP_WAIT)
+}
+
+/// `copies` whose written requests wait up to `wait` for others on their way into a group.
+fn copies_waiting(
+    fail: Arc<AtomicBool>,
+    wait: std::time::Duration,
+) -> (tempfile::TempDir, Arc<Copies>, Arc<AtomicU64>, Db) {
     let d = tempfile::tempdir().unwrap();
     let syncs = Arc::new(AtomicU64::new(0));
     let db = Db::open_counting(&d.path().join("streams.redb"), fail, syncs.clone());
-    let c = Arc::new(Copies::open(&db, d.path()).unwrap());
-    (d, c, syncs, db)
+    let mut c = Copies::open(&db, d.path()).unwrap();
+    c.group_wait = wait;
+    (d, Arc::new(c), syncs, db)
 }
 
 /// `n` promises of `n` streams, each on a thread of its own, all waiting on the copies' write
@@ -32,10 +41,13 @@ fn promises_behind_the_lock(c: &Arc<Copies>, n: usize) -> Vec<Result<Result<Copy
 /// Why: the copies' durable write was one transaction and one fsync a request, under one lock,
 /// so a node's owned streams queued behind each other's fsyncs and an append's latency grew
 /// with the streams appended to at once (a Kafka listener's partitions). Requests that wait
-/// together share one commit.
+/// together share one commit. (A group's wait is long here, so a slow runner's thread is
+/// still taken into it; and a request that is told late, a lost wakeup, holds the commit the
+/// whole wait: the review of this change.)
 #[test]
 fn promises_of_streams_waiting_together_share_one_commit() {
-    let (_d, c, syncs, _db) = copies(Default::default());
+    let wait = std::time::Duration::from_secs(30);
+    let (_d, c, syncs, _db) = copies_waiting(Default::default(), wait);
     c.promise("first", 1, 0).unwrap().unwrap();
     let before = syncs.load(Ordering::Relaxed);
     c.promise("second", 1, 0).unwrap().unwrap();
@@ -43,10 +55,16 @@ fn promises_of_streams_waiting_together_share_one_commit() {
     assert!(one > 0, "a promise's write is durable");
     let n = 8;
     let before = syncs.load(Ordering::Relaxed);
+    let started = crate::clock::now();
     for r in promises_behind_the_lock(&c, n) {
         assert_eq!(r.unwrap().unwrap().fence, 1);
     }
     let group = syncs.load(Ordering::Relaxed) - before;
+    let took = crate::clock::now() - started;
+    assert!(
+        took < wait / 3,
+        "the group waited {took:?} for requests already in it"
+    );
     assert!(
         group <= 2 * one,
         "{n} streams' promises took {group} fsyncs, one alone {one}"
@@ -103,6 +121,40 @@ fn a_second_request_of_a_stream_waits_for_the_first_s_write() {
             );
         }
     }
+}
+
+/// Why: two `Copies` can share one database (a node opened again in this process while the
+/// one closing still holds it, `summary::Registry`), and their write locks and groups are their
+/// own. A request reads its copy in the same redb write as its record (redb takes one writer at
+/// a time), never before it: else it decides on a copy another's open group is replacing, and
+/// its record replaces a newer fence on disk (the review of this change).
+#[test]
+fn a_copy_is_read_in_the_same_write_that_replaces_it() {
+    let (d, a, _syncs, db) = copies(Default::default());
+    let b = Arc::new(Copies::open(&db, d.path()).unwrap());
+    let mut g = a.writes.lock();
+    let promised = Copy {
+        fence: 5,
+        ..Default::default()
+    };
+    a.insert(&mut g, "s", &promised).unwrap();
+    let late = {
+        let b = b.clone();
+        std::thread::spawn(move || step(&b, "s", Op::Own(4, 0)))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    a.commit(&mut g);
+    drop(g);
+    let late = late.join().unwrap();
+    assert_eq!(
+        b.get("s").unwrap().fence,
+        5,
+        "an older owner's log replaced the fence: {late}"
+    );
+    assert!(
+        !late.starts_with("Ok(Ok"),
+        "an owner below the fence was answered: {late}"
+    );
 }
 
 #[derive(Clone, Copy, Debug)]

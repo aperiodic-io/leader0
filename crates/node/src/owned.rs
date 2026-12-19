@@ -281,6 +281,9 @@ pub struct Copies {
     /// The requests on their way into a group (`drive` with `wait`, before their write is in
     /// it or they found none to make): a group commits once none is, or at `GROUP_WAIT`.
     arriving: std::sync::atomic::AtomicUsize,
+    /// The longest a written request waits for others on their way into its group
+    /// (`GROUP_WAIT`; a test's own).
+    pub(crate) group_wait: std::time::Duration,
     /// This node boot's incarnation, carried in each request's correlation id (`replica::Id`):
     /// a completion from an earlier boot is stale and releases no reply.
     incarnation: u64,
@@ -305,6 +308,8 @@ const GROUP_MAX: usize = 256;
 pub(crate) struct Group {
     /// The open group's transaction, from its first write to its commit.
     tx: Option<redb::WriteTransaction>,
+    /// The records inserted into it.
+    staged: usize,
     /// The open group's generation (the next commit's), from 1.
     open: u64,
     /// The last generation committed (or failed).
@@ -361,6 +366,7 @@ impl Copies {
             }),
             committed: Default::default(),
             arriving: Default::default(),
+            group_wait: GROUP_WAIT,
             incarnation,
             next_seq: AtomicU64::new(0),
         })
@@ -465,10 +471,9 @@ impl Copies {
         P: FnMut(u64, &[(u64, u64)]) -> bool,
         K: FnMut(Option<u64>),
     {
-        let mut arriving = wait.then(|| {
+        if wait {
             self.arriving.fetch_add(1, Ordering::SeqCst);
-            Arriving(self)
-        });
+        }
         let mut g = match wait {
             true => self.writes.lock(),
             false => match self.writes.try_lock() {
@@ -476,6 +481,45 @@ impl Copies {
                 _ => return Ok(None),
             },
         };
+        // (declared after the lock, so dropped before it: a commit waiting for this request is
+        // told under the lock, never between its look at `arriving` and its wait, the review
+        // of this change)
+        let mut arriving = wait.then(|| Arriving(self));
+        let r = self.drive_locked(
+            &mut g,
+            &mut arriving,
+            (stream, wait, floor),
+            resume,
+            start,
+            &mut pin,
+            &mut keep,
+        );
+        drop(arriving);
+        // (a write opened for a look alone lets the database's other writers in)
+        if g.staged == 0 {
+            g.tx = None;
+        }
+        r
+    }
+
+    /// `drive` once its lock is taken (`g`), `arriving` its request's mark until its write is
+    /// in the group.
+    #[allow(clippy::too_many_arguments)]
+    fn drive_locked<F, P, K>(
+        &self,
+        g: &mut parking_lot::MutexGuard<'_, Group>,
+        arriving: &mut Option<Arriving<'_>>,
+        (stream, wait, floor): (&str, bool, u64),
+        resume: Option<Replica>,
+        start: &mut Option<F>,
+        pin: &mut P,
+        keep: &mut K,
+    ) -> Result<Option<Drive>>
+    where
+        F: FnOnce(Copy) -> (Replica, Event),
+        P: FnMut(u64, &[(u64, u64)]) -> bool,
+        K: FnMut(Option<u64>),
+    {
         // (a stream's write waits for the one before it to be durable and carried on past its
         // `Keep`, rule `one_per_stream`; then the copy read here is the durable one, as no
         // other write of it is in the open group)
@@ -485,11 +529,24 @@ impl Copies {
             }
             match g.busy.get(stream) {
                 None => break,
-                Some(&generation) if generation == g.open => self.commit(&mut g),
-                Some(_) => self.committed.wait(&mut g),
+                Some(&generation) if generation == g.open => self.commit(g),
+                Some(_) => self.committed.wait(g),
             }
         }
-        let old = self.get(stream)?;
+        // (read in the write that stores its record, under redb's one writer: another `Copies`
+        // of the same database, a node opened again while the one closing still holds it, may
+        // be committing a newer record of the stream, the review of this change; the look of a
+        // probe, which stores nothing, reads what is committed)
+        let old = match wait {
+            true => {
+                if g.tx.is_none() {
+                    g.tx = Some(self.db.write()?);
+                }
+                let tx = g.tx.as_ref().context("the open group's transaction")?;
+                read(stream, tx.open_table(TABLE)?.get(stream)?)?
+            }
+            false => self.get(stream)?,
+        };
         let (mut engine, actions) = match (resume, start.take()) {
             (Some(mut engine), _) => {
                 // (a probe's decision ran outside the write lock; rebuild the request over the
@@ -534,14 +591,14 @@ impl Copies {
                     );
                     wrote = true;
                     let generation = g.open;
-                    let written = self.insert(&mut g, stream, &record);
+                    let written = self.insert(g, stream, &record);
                     if let Err(e) = &written {
-                        self.fail(&mut g, e);
+                        self.fail(g, e);
                     } else {
                         g.busy.insert(stream.to_string(), generation);
                         // (in the group: a commit waits no more for this request)
                         drop(arriving.take());
-                        self.wait_commit(&mut g, generation);
+                        self.wait_commit(g, generation);
                         g.busy.remove(stream);
                         self.committed.notify_all();
                     }
@@ -589,13 +646,14 @@ impl Copies {
         let tx = g.tx.as_ref().context("the open group's transaction")?;
         tx.open_table(TABLE)?
             .insert(stream, record.encode().as_slice())?;
+        g.staged += 1;
         Ok(())
     }
 
     /// Waits until the group of `generation` committed: committing it once no request is on
     /// its way into it, at `GROUP_WAIT`, or at `GROUP_MAX` streams.
     fn wait_commit(&self, g: &mut parking_lot::MutexGuard<'_, Group>, generation: u64) {
-        let until = crate::clock::now() + GROUP_WAIT;
+        let until = crate::clock::now() + self.group_wait;
         while g.done < generation {
             let more = self.arriving.load(Ordering::SeqCst) > 0 && g.busy.len() < GROUP_MAX;
             if more && !self.committed.wait_until(g, until).timed_out() {
@@ -616,6 +674,7 @@ impl Copies {
         };
         match r {
             Ok(()) => {
+                g.staged = 0;
                 g.done = g.open;
                 g.open += 1;
                 self.committed.notify_all();
@@ -629,6 +688,7 @@ impl Copies {
     fn fail(&self, g: &mut Group, e: &anyhow::Error) {
         self.db.fence_now();
         g.tx = None;
+        g.staged = 0;
         g.failed.get_or_insert((g.open, format!("{e:#}")));
         g.done = g.open;
         g.open += 1;
