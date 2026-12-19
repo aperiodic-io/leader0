@@ -168,7 +168,7 @@
 //! - `handoff_advisory`: a handoff fences no one (off: a node holding a handoff promises only
 //!   its successor, and one that never comes leaves the stream with no owner for good).
 
-use crate::checker::{Case, CheckResult, Model, check_safety};
+use crate::checker::{Case, CheckResult, FairModel, Model, check_liveness, check_safety};
 
 const NODES: usize = 3;
 const MAJORITY: u32 = 2;
@@ -1958,6 +1958,164 @@ fn run_copies(joint: bool, step_down: bool, len: usize) -> CheckResult {
     })
 }
 
+// ============================================================================
+// OwnedClockAhead
+// ============================================================================
+
+/// `OwnedClockAhead`: an owner's epoch is its claim's, the clock in nanoseconds (`Client::own`,
+/// clients/rust/src/owned.rs), and a node refuses a claim below its fence (`Copy::promise`:
+/// `Refused::Fenced(fence)`). A takeover is a claim of a newer owner over an older one, the
+/// later claim winning; but an owner whose clock ran ahead by more than the bound fenced the
+/// nodes at an epoch no clock reading of the claimant after it reaches, and every claim of
+/// the later owner (a restart, a failover) was refused for as long as the clock was behind.
+///
+/// Three nodes. The owner `A` of epoch 2, whose clock is ahead, has been promised by any of
+/// them (`AheadPromised(n)`: the claim of `A` that reached node `n`, which raised its fence).
+/// The claimant `B` reads its clock: epoch 1, below every reading it can take again; it claims
+/// at each node in turn (`Claim(n)`: `Copy::promise` through the owner's node) and owns once a
+/// majority promised (`Own`).
+/// - `Reclaim` (rule `past_fence`, `Client::own`): refused `Fenced(f)`, the claimant claims
+///   again at `max(clock, f + 1)`: epoch 3, above every fence a refusal named. Off, it claims
+///   at its clock's epoch again (1). The code claims again once; the model lets it while it is
+///   refused, which only helps it (here a second refusal names no fence above epoch 3).
+///   Whoever the fence is of: a node refuses a claim at or below its fence, so every refusal
+///   names a fence at or above the epoch claimed, and a claimant that was refused by an owner
+///   that claimed at the same moment takes the stream from it. Not modelled: two claimants
+///   that both claim again on every fence (they take turns; an application re-claims on
+///   `Reclaim`, not on being superseded).
+///
+/// Invariants: `PromiseAboveFence` (a node promises only a claim at or above its fence: the
+/// node's refusal stays the fence, the rule adds nothing a node takes). Liveness
+/// `OwnerResumes` (`<>[]owns`): the claimant owns, under weak fairness of its claims and of the
+/// re-claim.
+struct OwnedClockAhead {
+    past_fence: bool,
+    /// Nodes at most: how many hold `A`'s fence (a majority of them in some runs).
+    nodes: usize,
+}
+
+const CA_AHEAD: u8 = 2;
+const CA_CLOCK: u8 = 1;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct CaState {
+    /// Each node's fence.
+    fence: [u8; NODES],
+    /// `B`'s claim's epoch, the nodes whose promise it holds (a bit each), the nodes it has
+    /// asked at this epoch, and the newest fence a refusal named (0: none).
+    epoch: u8,
+    promised: u8,
+    asked: u8,
+    refused_at: u8,
+    owns: bool,
+}
+
+const CA_CLAIM: u64 = 1;
+const CA_RECLAIM: u64 = 1 << 1;
+const CA_OWN: u64 = 1 << 2;
+
+impl OwnedClockAhead {
+    fn steps(&self, s: &CaState, out: &mut Vec<(CaState, u64)>) {
+        // AheadPromised(n): the claim of A, whose clock is ahead, reaches node n
+        for n in 0..self.nodes {
+            if s.fence[n] < CA_AHEAD {
+                let mut ns = *s;
+                ns.fence[n] = CA_AHEAD;
+                out.push((ns, 0));
+            }
+        }
+        if s.owns {
+            return;
+        }
+        // Claim(n) (`Copy::promise`): a claim at or above the fence is promised, and raises it;
+        // below, refused, naming the fence (`Refused::Fenced`)
+        for n in 0..self.nodes {
+            if s.asked & (1 << n) != 0 {
+                continue;
+            }
+            let mut ns = *s;
+            ns.asked |= 1 << n;
+            if s.epoch >= s.fence[n] {
+                ns.fence[n] = s.epoch;
+                ns.promised |= 1 << n;
+            } else {
+                ns.refused_at = ns.refused_at.max(s.fence[n]);
+            }
+            out.push((ns, CA_CLAIM));
+        }
+        // Reclaim (`Client::own`): refused, a claim again at `max(clock, f + 1)`, once
+        if s.refused_at > 0 && s.epoch <= s.refused_at {
+            let mut ns = *s;
+            ns.epoch = match self.past_fence {
+                true => CA_CLOCK.max(s.refused_at + 1),
+                false => CA_CLOCK,
+            };
+            (ns.promised, ns.asked, ns.refused_at) = (0, 0, 0);
+            if ns != *s {
+                out.push((ns, CA_RECLAIM));
+            }
+        }
+        // Own: a majority promised
+        if s.promised.count_ones() >= MAJORITY {
+            let mut ns = *s;
+            ns.owns = true;
+            out.push((ns, CA_OWN));
+        }
+    }
+}
+
+impl Model for OwnedClockAhead {
+    type State = CaState;
+
+    fn init(&self) -> Vec<CaState> {
+        vec![CaState {
+            fence: [0; NODES],
+            epoch: CA_CLOCK,
+            promised: 0,
+            asked: 0,
+            refused_at: 0,
+            owns: false,
+        }]
+    }
+
+    fn next(&self, s: &CaState, out: &mut Vec<CaState>) {
+        let mut steps = vec![];
+        self.steps(s, &mut steps);
+        out.extend(steps.into_iter().map(|(ns, _)| ns));
+    }
+
+    fn check_inv(&self, s: &CaState, _: bool) -> Result<(), &'static str> {
+        // PromiseAboveFence: a promise is at an epoch the node's fence now is, at least
+        let bad = (0..self.nodes).any(|n| s.promised & (1 << n) != 0 && s.fence[n] < s.epoch);
+        match bad {
+            true => Err("PromiseAboveFence"),
+            false => Ok(()),
+        }
+    }
+}
+
+impl FairModel for OwnedClockAhead {
+    fn property_name(&self) -> &'static str {
+        "OwnerResumes"
+    }
+
+    fn num_fair_actions(&self) -> usize {
+        3
+    }
+
+    fn next_fair(&self, s: &CaState, out: &mut Vec<(CaState, u64)>) {
+        self.steps(s, out)
+    }
+
+    fn goal(&self, s: &CaState) -> bool {
+        s.owns
+    }
+}
+
+fn run_clock_ahead(past_fence: bool, nodes: usize) -> CheckResult {
+    check_liveness(&OwnedClockAhead { past_fence, nodes })
+}
+
 pub fn cases() -> Vec<Case> {
     let case = |name, expect, nightly, run| Case {
         name,
@@ -1975,6 +2133,14 @@ pub fn cases() -> Vec<Case> {
         nightly,
         run,
     };
+    let clock_ahead = |name, expect, run| Case {
+        name,
+        spec: "OwnedClockAhead",
+        source_file: file!(),
+        expect,
+        nightly: false,
+        run,
+    };
     let lists = |name, expect, nightly, run| Case {
         name,
         spec: "OwnedLists",
@@ -1985,6 +2151,15 @@ pub fn cases() -> Vec<Case> {
     };
     vec![
         // the copies raised under an owned stream (OwnedCopies, above)
+        // an owner whose clock is behind a node's fence claims past it (OwnedClockAhead, below)
+        clock_ahead("owned/MC_owned_clock_ahead", None, || {
+            run_clock_ahead(true, 3)
+        }),
+        clock_ahead(
+            "owned/MC_owned_clock_ahead_own_clock",
+            Some("OwnerResumes"),
+            || run_clock_ahead(false, 3),
+        ),
         copies("owned/MC_owned_copies", None, false, || {
             run_copies(true, true, 1)
         }),

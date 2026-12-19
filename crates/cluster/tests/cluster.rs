@@ -501,10 +501,17 @@ async fn live_subscribers_receive_everything_in_writer_order() {
     );
 }
 
+/// Why: a replica records the ids the origin kept (a warm index), but cannot know their batch
+/// was acknowledged, so its record drops nothing (`drop_acked_only`, `MC_dedup_caching`): after
+/// a failover the other producer replica's copy is kept (a duplicate, never a loss; a consumer
+/// skips it within its window). That copy, acknowledged on the node that took it, is a claim the
+/// node knows acknowledged, and the next copy is dropped. The test failed first on the rule
+/// before it, which dropped b's copy of t2 on the replica.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_replicas_dedup_index_is_warm_so_a_failover_still_drops_duplicates() {
+async fn a_replicas_record_drops_nothing_and_its_own_acknowledged_claim_drops_the_next() {
     // Producer replica a's events land on node 0 and are replicated; replica b's copies then
-    // reach node 1 (as after node 0 fails): node 1 drops them, having recorded a's ids.
+    // reach node 1 (as after node 0 fails): node 1 keeps them, having recorded a's ids only;
+    // replica c's copy of one of b's is dropped there.
     let c = cluster(3, &["a", "b", "c"]);
     let nodes: Vec<_> = futures::future::join_all((0..3).map(|i| start(&c, i))).await;
     let mc = client(&c).await;
@@ -518,14 +525,20 @@ async fn a_replicas_dedup_index_is_warm_so_a_failover_still_drops_duplicates() {
     let b = Batch::encode_keyed(&log("b"), 0, &[(1, b"t2", b"y"), (3, b"t3", b"z")]).unwrap();
     let r = mc.append(1, &b, 3).await.unwrap();
     assert_eq!(r.node, 1);
-    let (evs, _) = nodes[1].local.store.read("raw.trades.x", 0, 100).unwrap();
-    let mut got: Vec<_> = evs
-        .iter()
-        .map(|e| (e.writer.clone(), e.payload.clone()))
-        .collect();
-    got.sort();
-    assert_eq!(got.len(), 3, "{got:?}");
-    assert!(nodes[1].local.status().dedup_dropped >= 1);
+    let count = || {
+        let (evs, _) = nodes[1].local.store.read("raw.trades.x", 0, 100).unwrap();
+        evs.len()
+    };
+    assert_eq!(
+        count(),
+        4,
+        "b's t2 is kept: a's record is not known acknowledged"
+    );
+    assert_eq!(nodes[1].local.status().dedup_dropped, 0);
+    let cc = Batch::encode_keyed(&log("c"), 0, &[(1, b"t3", b"z"), (4, b"t4", b"w")]).unwrap();
+    assert_eq!(mc.append(1, &cc, 3).await.unwrap().node, 1);
+    assert_eq!(count(), 5, "c's t3 is a duplicate of b's acknowledged one");
+    assert_eq!(nodes[1].local.status().dedup_dropped, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1046,11 +1059,18 @@ async fn a_batch_copied_forward_is_not_new_to_feeds_or_peers() {
     );
 }
 
+/// Why: a node that got a batch only by repair records its keys (`MC_repair_unfixed`,
+/// `IndexCoversHeld`) but cannot know the batch was acknowledged, so its record drops nothing
+/// (`drop_acked_only`, `MC_dedup_caching`): a producer replica's copy landing on it is kept (a
+/// duplicate, never a loss: the original may be lost with the node's copy, and a consumer
+/// skips the later copy within its window). Once that copy is acknowledged here it is a claim
+/// the node knows acknowledged, and the next copy is dropped. The test failed first on the rule
+/// before it, which dropped the second copy: the assertion that it is kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_node_that_got_a_batch_by_repair_drops_a_later_duplicate_of_its_events() {
+async fn a_node_that_got_a_batch_by_repair_keeps_a_later_duplicate_and_drops_the_next() {
     // node 2 was down while producer a's event went to nodes 0 and 1; once it has repaired, a
-    // producer replica's copy of that event landing on node 2 (its preferred node, back) is a
-    // duplicate there too
+    // producer replica's copy of that event landing on node 2 (its preferred node, back) is
+    // kept; the one after it is dropped
     let c = cluster(3, &["a", "b", "c"]);
     let _n0 = start(&c, 0).await;
     let _n1 = start(&c, 1).await;
@@ -1067,15 +1087,33 @@ async fn a_node_that_got_a_batch_by_repair_drops_a_later_duplicate_of_its_events
     let n2 = start(&c, 2).await;
     let (fetched, errors) = pass(&n2).await;
     assert!(errors.is_empty() && fetched == 1, "{fetched} {errors:?}");
-    let ev: [(u64, &[u8], &[u8]); 1] = [(2, b"k", b"from-b")];
-    assert!(
-        n2.append(1, Batch::encode_keyed(&log("b"), 0, &ev).unwrap())
-            .await
-            .is_success()
+    assert_eq!(
+        n2.local.dedup.lock().as_ref().map(|d| d.len()),
+        Some(1),
+        "repair recorded the key"
     );
-    let (evs, _) = n2.local.store.read("s", 0, 1000).unwrap();
-    let got: Vec<&[u8]> = evs.iter().map(|e| &e.payload[..]).collect();
-    assert_eq!(got, [&b"from-a"[..]], "b's copy of k is a duplicate");
+    let send = async |w: &str, seq: u64, payload: &'static [u8]| {
+        let ev: [(u64, &[u8], &[u8]); 1] = [(seq, b"k", payload)];
+        assert!(
+            n2.append(1, Batch::encode_keyed(&log(w), 0, &ev).unwrap())
+                .await
+                .is_success()
+        );
+        let (evs, _) = n2.local.store.read("s", 0, 1000).unwrap();
+        evs.iter().map(|e| e.payload.to_vec()).collect::<Vec<_>>()
+    };
+    let got = send("b", 2, b"from-b").await;
+    assert_eq!(
+        got,
+        [b"from-a".to_vec(), b"from-b".to_vec()],
+        "b's copy of k is kept: the record of a's batch is not known acknowledged"
+    );
+    let got = send("c", 3, b"from-c").await;
+    assert_eq!(
+        got.len(),
+        2,
+        "c's copy is a duplicate of b's acknowledged one: {got:?}"
+    );
 }
 
 mod props_majority {

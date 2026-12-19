@@ -157,6 +157,41 @@ def mesh(bindir, work, port, flush_ms=0, producers=6, single=False, bench=None, 
         shutil.rmtree(d, ignore_errors=True)
 
 
+def owned(bindir, work, port, bench=None):
+    """An owned stream's healthy appends through owners on 3 nodes, and cold takeovers (ms):
+    the owners' `Control::Own` path (`LocalNode::owned_control`), each stream's owner on its
+    preferred node. `bench` is the head's driver when the base has no owned target; the nodes
+    run `bindir`'s always."""
+    d = tempfile.mkdtemp(dir=work)
+    procs = []
+    bench = bench or bindir
+    try:
+        subprocess.run([f"{bindir}/leader0-node", "init", "--nodes", "3", "--dir", d, "--base-port", str(port),
+                        "--segment-mb", "64"], check=True, capture_output=True, timeout=60)
+        for i in range(3):
+            log = open(f"{d}/n{i}.log", "w")
+            procs.append(subprocess.Popen([f"{bindir}/leader0-node", "serve", "--config", f"{d}/node-{i}.json"],
+                                          stdout=subprocess.DEVNULL, stderr=log))
+        for i in range(3):
+            wait_port(port + i)
+        out = f"{d}/r.jsonl"
+        run([f"{bench}/leader0-bench", "owned", "--cluster", f"{d}/cluster.json", "--producers", "12",
+             "--batch", "100", "--duration", "6", "--warmup", "1", "--takeovers", "5",
+             "--json", out], 180, d)
+        return json.loads(open(out).read().strip().splitlines()[-1])
+    finally:
+        for p in procs:
+            p.send_signal(signal.SIGKILL)
+            p.wait()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def owned_row(b, bench, work, k):
+    """One owned-row call: the nodes of `b`, the driver `bench` (base's, or the head's when
+    the base predates the owned target)."""
+    return owned(b, work, 18000 + 10 * k, bench=bench)
+
+
 def pipelines(bindir, flag="--pipelined"):
     """Whether `bindir`'s leader0-bench has `flag` (`--pipelined`: drives the SDK's producer;
     `--burst`): a merge base from before it has none, and its runs that need it take the head's
@@ -234,6 +269,9 @@ def main():
     catchup_bench = {d: (d if pipelines(d, "--catchup") else a.head) for d in (a.base, a.head)}
     if catchup_bench[a.base] != a.base:
         print("the base's leader0-bench has no --catchup: its catch-up runs use the head's", flush=True)
+    owned_bench = {d: (d if pipelines(d, "--takeovers") else a.head) for d in (a.base, a.head)}
+    if owned_bench[a.base] != a.base:
+        print("the base's leader0-bench has no owned target: its runs use the head's", flush=True)
     if follow_bench[a.base] != a.base:
         print("the base's leader0-bench has no --follow: its follow runs use the head's", flush=True)
     # (a merge base whose Go SDK has no benchmark, or no test binary: its row is the head's)
@@ -314,6 +352,13 @@ def main():
             mesh(b, work, 18000 + 10 * k, flush_ms=100, producers=32, catchup=True, bench=catchup_bench[b])),
          [("mesh write-caching-2 msg/s beside a reader catching up (32 producers, 10 live feeds)", a.threshold, False),
           ("mesh write-caching-2 live feed e2e p99 ms beside a reader catching up (lower is better)", 0.5, True)]),
+        # an owned stream's healthy appends through an owner (mutation of Control::Own: its
+        # copy, mark, checkpoint and batch) and the latency of a cold takeover (promise, sync,
+        # own). The owner runs on a node and each append is a majority's durable copy.
+        (lambda b, k: (lambda r: (r["msgs_per_sec"], r["takeover_ms"]))(
+            owned_row(b, owned_bench[b], work, k)),
+         [("owned healthy append msg/s (3 nodes, 12 owners, batches of 100)", a.threshold, False),
+          ("owned cold takeover ms (lower is better)", 0.5, True)]),
         # the Go SDK's producer and subscriber CPU path, which the Rust leader0-bench above never runs
         (lambda b, k: (go_sdk(go_dir[b], work),), [("Go SDK batch path MB/s (4,096 events of 200 B)", a.threshold, False)]),
     ]

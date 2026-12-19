@@ -9,6 +9,8 @@ import { test } from "node:test";
 import fc from "fast-check";
 
 import { epochNow, nextEpoch } from "../src/clock.ts";
+import { fencedAbove } from "../src/owner.ts";
+import { RefusedError } from "../src/errors.ts";
 import { crc32c } from "../src/crc32c.ts";
 import { Cursor } from "../src/cursor.ts";
 import {
@@ -66,6 +68,28 @@ test("props: an epoch after a refusal is past its own and the newest a node name
       // (and no further than it must go)
       const up = (x: bigint) => (x < max ? x + 1n : max);
       assert.ok(e === now || e === up(old) || e === up(newest), `${e}`);
+    }),
+    params,
+  );
+});
+
+test("props: a claim after a refusal is past its fence and the clock; only a fence at or above the claim is retried", () => {
+  // Why: a claim after a refusal is above the fence the refusal named and at least the clock
+  // (nextEpoch(now, 0, fence); the OwnedClockAhead model, past_fence): below the fence it is
+  // refused again, below the clock it is behind a claim this clock already made. A fence below
+  // the claim is a newer owner's, and the answer (fencedAbove names none).
+  const max = 0xffffffffffffffffn;
+  const edge = fc.oneof(u64, fc.constantFrom(0n, 1n, max - 1n, max));
+  fc.assert(
+    fc.property(edge, edge, edge, (now, fence, claimed) => {
+      const e = nextEpoch(now, 0n, fence);
+      assert.ok(e >= now);
+      assert.ok(e > fence || fence === max);
+      assert.ok(e === now || e === (fence < max ? fence + 1n : max) || e === 1n);
+      const refused = new RefusedError("w", "fenced", fence);
+      assert.equal(fencedAbove(refused, claimed), fence >= claimed ? fence : undefined);
+      assert.equal(fencedAbove(new RefusedError("w", "deleted", fence), claimed), undefined);
+      assert.equal(fencedAbove(new Error("x"), claimed), undefined);
     }),
     params,
   );

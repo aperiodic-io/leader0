@@ -20,8 +20,8 @@ import {
 } from "./errors.ts";
 import { Follow, Tail } from "./feeds.ts";
 import { type JsonObject, type JsonValue, asU64, isObject, parseJson } from "./json.ts";
-import { epochNow } from "./clock.ts";
-import { Owner } from "./owner.ts";
+import { epochNow, nextEpoch } from "./clock.ts";
+import { Owner, fencedAbove } from "./owner.ts";
 import { Consumer, type Start } from "./consumer.ts";
 import { Producer, type ProducerOptions } from "./producer.ts";
 import {
@@ -694,13 +694,29 @@ export class Client {
   async own(stream: string): Promise<Owner> {
     // a claim no node answered (its node gone mid-claim) is claimed again, newer: a newer claim
     // fences whatever the lost one did (crates/models/src/owner_rpc.rs, Claim)
+    // Refused Fenced(f), claim again once at max(clock, f + 1), whoever the fence is of: the later
+    // claim takes the stream over, as any takeover does (the OwnedClockAhead model in
+    // crates/models/src/owned.rs, past_fence); a second refusal is the answer. An answer naming a
+    // fence below the epoch claimed (a node does not say it) is not claimed past.
     let last: unknown;
-    for (let left = this.#addrs.length; left > 0; left--) {
+    let fenced = false;
+    let epoch = epochNow();
+    for (let left = this.#addrs.length; left > 0; ) {
       try {
-        return await Owner.takeover(this, stream, epochNow());
+        return await Owner.takeover(this, stream, epoch);
       } catch (e) {
         last = e;
+        const at = fenced ? undefined : fencedAbove(e, epoch);
+        if (at !== undefined) {
+          fenced = true;
+          epoch = nextEpoch(epochNow(), 0n, at);
+          continue;
+        }
         if (!(e instanceof TransportError)) break; // (NotSent and Timeout too: claimed again, newer)
+        left--;
+        // newer than the claim just made, whose answer may be lost after the nodes took it
+        const now = epochNow();
+        epoch = now > epoch ? now : epoch < 0xffffffffffffffffn ? epoch + 1n : epoch;
       }
     }
     throw last;

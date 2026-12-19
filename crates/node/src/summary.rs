@@ -829,6 +829,14 @@ impl Db {
         *lock(&self.s().fence) = Some(fatal);
     }
 
+    /// Fences the node now: a failed write of the database stops it answering, as an fsync
+    /// failure of its log does (`Ack means durable`).
+    pub(crate) fn fence_now(&self) {
+        if let Some(f) = &*lock(&self.s().fence) {
+            f.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     fn fenced<T, E>(&self, r: std::result::Result<T, E>) -> std::result::Result<T, E> {
         if r.is_err()
             && let Some(f) = &*lock(&self.s().fence)

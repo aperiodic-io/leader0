@@ -99,6 +99,8 @@ pub struct Tenant {
     pub(crate) groups: parking_lot::Mutex<HashMap<String, Arc<Mutex<Group>>>>,
     pub(crate) producers: parking_lot::Mutex<HashMap<String, Arc<Mutex<ProducerIndex>>>>,
     pub(crate) owners: Mutex<Owners>,
+    /// The batches queued for each partition's next append (`commit`).
+    pub(crate) queues: crate::commit::Queues,
     /// Told on each append to any of the prefix's partitions: a Fetch waiting for records.
     pub(crate) appended: Notify,
     pub(crate) topics: parking_lot::RwLock<BTreeMap<String, i32>>,
@@ -107,7 +109,7 @@ pub struct Tenant {
 }
 
 /// The epoch an owner refused as `Fenced` names, if that is the refusal.
-fn fenced(e: &leader0_client::Error) -> Option<u64> {
+pub(crate) fn fenced(e: &leader0_client::Error) -> Option<u64> {
     match e.downcast_ref::<OwnerRefused>() {
         Some(OwnerRefused::Fenced(newer)) => Some(*newer),
         _ => None,
@@ -136,6 +138,7 @@ impl Tenant {
             groups: Default::default(),
             producers: Default::default(),
             owners: Mutex::new(owners),
+            queues: Default::default(),
             appended: Notify::new(),
             topics: Default::default(),
             offsets: Default::default(),

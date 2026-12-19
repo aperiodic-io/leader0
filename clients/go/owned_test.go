@@ -4,16 +4,22 @@ package leader0
 // runs the owner (leader0_node::owner), so what is tested here is what the SDK says of it.
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"reflect"
 	"slices"
+	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/quick"
+	"time"
 )
 
 // Why: the node runs the owner, and the SDK only says what it answered: a claim's next number
@@ -330,5 +336,117 @@ func TestAnAppendItsNodeDidNotAnswerIsAnOutcomeUnknown(t *testing.T) {
 		if _, err := o.Append(ctx, []OwnedEvent{{0, []byte(p)}}); !errors.Is(err, ErrOutcomeUnknown) {
 			t.Fatalf("append %s: %v", p, err)
 		}
+	}
+}
+
+// fencingNode is a node over TCP that refuses (Fenced at ahead) every claim below ahead, or
+// every claim when always, and takes the others; the epochs claimed, in order.
+func fencingNode(t *testing.T, ahead uint64, always bool) (string, func() []uint64) {
+	var mu sync.Mutex
+	var epochs []uint64
+	addr, _ := frameServer(t, func(_ byte, body []byte) (byte, []byte, bool) {
+		n := binary.LittleEndian.Uint32(body)
+		e := epochFromJSON(body[4 : 4+n])
+		mu.Lock()
+		epochs = append(epochs, e)
+		mu.Unlock()
+		if always || e < ahead {
+			return kindOwner, encodeOwner(json.RawMessage(fmt.Sprintf(`{"is":"refused","code":"fenced","at":%d,"why":"w"}`, ahead)), nil), true
+		}
+		return kindOwner, encodeOwner(json.RawMessage(fmt.Sprintf(`{"is":"claimed","epoch":%d,"len":0}`, e)), nil), true
+	})
+	return addr, func() []uint64 {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(epochs)
+	}
+}
+
+// epochFromJSON reads the claim's epoch exactly (a float64 loses a nanosecond clock's low bits).
+func epochFromJSON(b []byte) uint64 {
+	var v struct {
+		Epoch json.Number `json:"epoch"`
+	}
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.UseNumber()
+	d.Decode(&v)
+	n, _ := strconv.ParseUint(v.Epoch.String(), 10, 64)
+	return n
+}
+
+// Why: an owner whose clock ran ahead fenced the nodes past what a later owner's clock reads
+// (the OwnedClockAhead model, crates/models/src/owned.rs): every claim of the later owner is
+// refused until its clock catches up. Claimed behind a fence, Own claims again once, past the
+// fence (rule past_fence), and the answer of that claim is the answer. A second refusal, or a
+// fence below the claim (a newer owner's), is the answer (Rust's an_owner_fenced_above_its_
+// clock_claims_again_past_the_fence).
+func TestAnOwnerFencedAboveItsClockClaimsAgainPastTheFence(t *testing.T) {
+	ctx := context.Background()
+	ahead := epochNow() + uint64(time.Hour)
+	addr, claimed := fencingNode(t, ahead, false)
+	cl, err := Connect([]string{addr}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := cl.Own(ctx, "s")
+	if got := claimed(); err != nil || len(got) != 2 || got[0] >= ahead || o.Epoch() != ahead+1 {
+		t.Fatalf("claims %v, owner %+v, %v; want a refused claim, then one at %d", got, o, err, ahead+1)
+	}
+
+	addr, claimed = fencingNode(t, ahead, true)
+	if cl, err = Connect([]string{addr}, "tok"); err != nil {
+		t.Fatal(err)
+	}
+	var r *Refused
+	if _, err := cl.Own(ctx, "s"); !errors.As(err, &r) || r.Kind != RefusedFenced || r.Epoch != ahead || len(claimed()) != 2 {
+		t.Fatalf("a second refusal is the answer: %v, claims %v", err, claimed())
+	}
+
+	addr, claimed = fencingNode(t, 9, true)
+	if cl, err = Connect([]string{addr}, "tok"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cl.Own(ctx, "s"); !errors.As(err, &r) || r.Epoch != 9 || len(claimed()) != 1 {
+		t.Fatalf("a fence below the claim is not claimed past: %v, claims %v", err, claimed())
+	}
+}
+
+// Why: a claim after a refusal is above the fence the refusal named and at least the clock
+// (nextClaim, the OwnedClockAhead model's past_fence): below the fence it is refused again,
+// below the clock it is behind a claim this clock already made.
+func TestAClaimAfterARefusalIsPastItsFenceAndTheClock(t *testing.T) {
+	if err := quick.Check(func(now, fence uint64) bool {
+		e := nextClaim(now, fence)
+		return e >= now && (e > fence || fence == math.MaxUint64) && (e == now || e == fence+1)
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ now, fence, want uint64 }{
+		{5, 9, 10}, {50, 9, 50}, {10, 9, 10}, {0, math.MaxUint64, math.MaxUint64},
+	} {
+		if got := nextClaim(c.now, c.fence); got != c.want {
+			t.Fatalf("nextClaim(%d, %d) = %d; want %d", c.now, c.fence, got, c.want)
+		}
+	}
+}
+
+// Why: against real nodes, an owner that took the stream over at a clock an hour ahead fenced
+// the nodes past the later owner's clock; Own claims again past the fence and takes the stream
+// over (the OwnedClockAhead model, rule past_fence).
+func TestOwnTakesOverFromAnOwnerWhoseClockRanAhead(t *testing.T) {
+	c := startAny(t)
+	ctx := context.Background()
+	ahead := epochNow() + uint64(time.Hour)
+	first, err := connect(t, c).Takeover(ctx, "ahead/s", ahead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := connect(t, c).Own(ctx, "ahead/s")
+	if err != nil || second.Epoch() != ahead+1 {
+		t.Fatalf("own: %+v %v; want epoch %d", second, err, ahead+1)
+	}
+	var r *Refused
+	if _, err := first.Append(ctx, []OwnedEvent{{1, []byte("x")}}); !errors.As(err, &r) || r.Kind != RefusedFenced {
+		t.Fatalf("the earlier owner's append: %v; want fenced", err)
 	}
 }

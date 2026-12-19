@@ -95,3 +95,121 @@ async fn a_retry_waiting_on_a_write_that_fails_is_not_a_duplicate() {
         assert_eq!(node.store.has(&b.id, b.ident()), !sync_fails);
     }
 }
+
+/// Why: a node that replaces its batch with other bytes under its identity (`replace_with`:
+/// the majority's, or a restore's) no longer holds the events the loser kept. Its claims of
+/// their dedup ids stayed in the window, confirmed, and a later event with one of them was
+/// dropped against an event the node no longer held. The loser's ids leave the window, and
+/// the winner's are recorded (a replica's record: unconfirmed, it drops nothing, rule
+/// `drop_acked_only`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replaced_batch_s_ids_leave_the_window_and_the_winner_s_are_recorded() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = config(d.path());
+    c.dedup_window_ms = Some(60_000);
+    let node = Node::open(c).await.unwrap();
+    let log = |w: &str| LogId {
+        stream: "s".into(),
+        writer: w.into(),
+        epoch: 1,
+    };
+    let keyed = |w: &str, k: &[u8]| Batch::encode_keyed(&log(w), 0, &[(0, k, b"v")]).unwrap();
+    let kept = |w: &str| -> u64 {
+        let stored = node.store.log_batches(&log(w), 0, 1 << 20).unwrap();
+        stored
+            .into_iter()
+            .map(|b| Batch::parse(b).unwrap().kept())
+            .sum()
+    };
+    assert!(node.append(1, keyed("w", b"lost")).await.is_success());
+    assert!(node.append(1, keyed("x", b"lost")).await.is_success());
+    assert_eq!(kept("x"), 0, "a copy of an acknowledged claim is dropped");
+    let winner = Batch::parse(keyed("w", b"won")).unwrap();
+    node.replace_with(&winner).await.unwrap();
+    assert!(node.append(1, keyed("y", b"lost")).await.is_success());
+    assert_eq!(kept("y"), 1, "the loser's id left the window");
+    let entries = node.dedup.lock().as_ref().map(|d| d.len());
+    assert!(
+        entries.is_some_and(|n| n >= 2),
+        "the winner's id recorded: {entries:?}"
+    );
+}
+
+/// Why: a restart rebuilds the dedup window from the log. The one-node binary acknowledged
+/// every batch there at its one copy, so its window counts as acknowledged and a duplicate
+/// across its restart is dropped (`NodeConfig::alone`). Any other node cannot know which
+/// batches were acknowledged (a cluster's node learns its peers after it opens, from its
+/// placement, not its config): its rebuilt ids drop nothing (`drop_acked_only`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_node_alone_for_good_rebuilds_its_window_acknowledged() {
+    let d = tempfile::tempdir().unwrap();
+    let log = |w: &str| LogId {
+        stream: "s".into(),
+        writer: w.into(),
+        epoch: 1,
+    };
+    let keyed = |w: &str| Batch::encode_keyed(&log(w), 0, &[(0, b"k", b"v")]).unwrap();
+    let open = |alone: bool| {
+        let mut c = config(d.path());
+        (c.dedup_window_ms, c.alone) = (Some(60_000), alone);
+        Node::open(c)
+    };
+    let kept = |node: &Node, w: &str| -> u64 {
+        let stored = node.store.log_batches(&log(w), 0, 1 << 20).unwrap();
+        stored
+            .into_iter()
+            .map(|b| Batch::parse(b).unwrap().kept())
+            .sum()
+    };
+    let node = open(false).await.unwrap();
+    assert!(node.append(1, keyed("a")).await.is_success());
+    drop(node);
+    let node = open(false).await.unwrap();
+    assert!(node.append(1, keyed("b")).await.is_success());
+    assert_eq!(
+        kept(&node, "b"),
+        1,
+        "rebuilt by a node that may have peers: kept"
+    );
+    drop(node);
+    let node = open(true).await.unwrap();
+    assert!(node.append(1, keyed("c")).await.is_success());
+    assert_eq!(
+        kept(&node, "c"),
+        0,
+        "rebuilt by a node alone for good: dropped"
+    );
+}
+
+/// Why: a write that fails after its batch took dedup ids leaves them claimed in the window,
+/// so the node fences and recovers its index from the log (`finish_local`). A batch that took
+/// none has nothing to recover: a failed write of it fences nothing (`begin_local`'s `claimed`
+/// is the batch's own claims, not any batch's).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_failed_write_of_a_batch_that_took_ids_fences_the_node() {
+    let log = |w: &str| LogId {
+        stream: "s".into(),
+        writer: w.into(),
+        epoch: 1,
+    };
+    let failed = |batch: Bytes| async move {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = config(d.path());
+        c.dedup_window_ms = Some(60_000);
+        let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        c.storage_failpoints.append_error_once = Some(once.clone());
+        let node = Node::open(c).await.unwrap();
+        once.store(true, std::sync::atomic::Ordering::Release);
+        let ack = node.append(1, batch).await;
+        assert!(!ack.is_success(), "the write failed");
+        assert!(
+            !once.load(std::sync::atomic::Ordering::Acquire),
+            "the fault fired"
+        );
+        node.is_fatal()
+    };
+    let keyed = Batch::encode_keyed(&log("a"), 0, &[(0, b"k", b"v")]).unwrap();
+    let plain = Batch::encode(&log("b"), 0, &[(0, b"v")]).unwrap();
+    assert!(failed(keyed).await, "its ids stay claimed: fenced");
+    assert!(!failed(plain).await, "it took none: nothing to recover");
+}

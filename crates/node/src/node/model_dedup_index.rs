@@ -24,7 +24,7 @@ async fn a_node_indexes_every_slice_of_what_replicas_recorded_and_no_more() {
 
 /// Why (review): one call of the tick's step is bounded by what was recorded when it began,
 /// so ids that keep arriving never hold the tick from the memory relief behind it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
 async fn a_call_indexes_no_more_than_was_recorded_when_it_began() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = NodeConfig::single(0, "a", dir.path().into(), "tok".into());

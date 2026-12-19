@@ -28,6 +28,9 @@ pub fn kafka_bin() -> &'static Path {
 pub struct Kafka {
     listeners: HashMap<String, Listener>,
     pid: Option<i64>,
+    /// A pipelined run's answers: the first time, and sent again.
+    first: Vec<(i32, i16, i64)>,
+    again: Vec<(i32, i16, i64)>,
 }
 
 struct Listener {
@@ -419,6 +422,75 @@ async fn holds_none(w: &mut Mesh, topic: String, p: i32, tenant: String) {
     assert_eq!(pc.get_offset(OffsetAt::Latest).await.unwrap(), 0);
 }
 
+#[when(
+    regex = r#"^a Kafka client for tenant "(\w+)" produces one record of (\d+) MiB to each of the (\d+) partitions of "([^"]+)" in one request$"#
+)]
+async fn produce_to_each(w: &mut Mesh, tenant: String, mib: usize, parts: i32, topic: String) {
+    let big = leader0_kafka::KafkaRecord {
+        offset: 0,
+        timestamp_ms: 1_700_000_000_000,
+        key: None,
+        value: Some(bytes::Bytes::from(vec![7u8; mib << 20])),
+        headers: vec![],
+    };
+    let records = leader0_kafka::encode_record_batch(0, &[big]).unwrap();
+    let mut sock = tenant_conn(w, &tenant).await;
+    let mut pb = BytesMut::new();
+    pb.put_i16(-1);
+    pb.put_i16(-1);
+    pb.put_i32(5000);
+    pb.put_i32(1);
+    put_str(&mut pb, &topic);
+    pb.put_i32(parts);
+    for p in 0..parts {
+        pb.put_i32(p);
+        pb.put_i32(records.len() as i32);
+        pb.put_slice(&records);
+    }
+    assert!(
+        pb.len() > 8 << 20,
+        "a request past what the listener once read"
+    );
+    let mut r = rpc(&mut sock, 0, 3, 4, &pb).await;
+    assert_eq!(r.get_i32(), 1);
+    skip_str(&mut r);
+    assert_eq!(r.get_i32(), parts);
+    for p in 0..parts {
+        assert_eq!(r.get_i32(), p);
+        assert_eq!(r.get_i16(), 0, "partition {p} stored");
+        assert_eq!(r.get_i64(), 0, "base offset");
+        assert_eq!(r.get_i64(), -1, "log append time: CreateTime");
+    }
+}
+
+#[when(
+    regex = r#"^a Kafka client for tenant "(\w+)" produces (\d+) records of (\d+) MiB to "([^"]+)" partition (\d+)$"#
+)]
+async fn produce_big(w: &mut Mesh, tenant: String, n: usize, mib: usize, topic: String, p: i32) {
+    let pc = partition(w, &tenant, &topic, p).await;
+    for _ in 0..n {
+        let big = Record {
+            key: None,
+            value: Some(vec![7u8; mib << 20]),
+            headers: BTreeMap::new(),
+            timestamp: Utc.timestamp_millis_opt(1_700_000_000_000).unwrap(),
+        };
+        pc.produce(vec![big], Compression::NoCompression)
+            .await
+            .unwrap();
+    }
+}
+
+#[then(regex = r#"^"([^"]+)" partition (\d+) of tenant "(\w+)" holds (\d+) records of (\d+) MiB$"#)]
+async fn holds_big(w: &mut Mesh, topic: String, p: i32, tenant: String, n: usize, mib: usize) {
+    let got = read_all(w, &tenant, &topic, p).await;
+    assert_eq!(got.len(), n);
+    for (i, (offset, r)) in got.iter().enumerate() {
+        assert_eq!(*offset, i as i64);
+        assert_eq!(r.value.as_ref().map(Vec::len), Some(mib << 20));
+    }
+}
+
 #[then(
     regex = r#"^a damaged (\w+) batch from tenant "(\w+)" to "([^"]+)" partition (\d+) is refused as corrupt$"#
 )]
@@ -788,6 +860,94 @@ async fn idempotent_resume(w: &mut Mesh) {
     assert_eq!(read_all(w, "acme", "orders", 0).await.len(), 4);
     let pid = w.ext.peek::<Kafka>().unwrap().pid.unwrap();
     assert_ne!(producer_id(w).await, pid);
+}
+
+/// Produce v3 requests of one idempotent producer's batches 0, 2, 4, ... of 2 records each to
+/// "orders" partition 0, `n` of them written back to back on one connection, then the
+/// connection's `n` answers read: (correlation id, error code, base offset) each.
+async fn pipelined_produces(w: &Mesh, n: i32) -> Vec<(i32, i16, i64)> {
+    let pid = w.ext.peek::<Kafka>().unwrap().pid.unwrap();
+    let mut sock = tenant_conn(w, "acme").await;
+    for i in 0..n {
+        let mut batch = leader0_kafka::encode_record_batch(0, &listener_records(2))
+            .unwrap()
+            .to_vec();
+        batch[43..51].copy_from_slice(&pid.to_be_bytes());
+        batch[51..53].copy_from_slice(&0i16.to_be_bytes());
+        batch[53..57].copy_from_slice(&(2 * i).to_be_bytes());
+        reseal(&mut batch);
+        let mut b = BytesMut::new();
+        b.put_i16(0);
+        b.put_i16(3);
+        b.put_i32(100 + i);
+        put_str(&mut b, "pipeline");
+        b.put_i16(-1); // transactional id: none
+        b.put_i16(-1);
+        b.put_i32(5000);
+        b.put_i32(1);
+        put_str(&mut b, "orders");
+        b.put_i32(1);
+        b.put_i32(0);
+        b.put_i32(batch.len() as i32);
+        b.put_slice(&batch);
+        sock.write_i32(b.len() as i32).await.unwrap();
+        sock.write_all(&b).await.unwrap();
+    }
+    let mut answers = vec![];
+    for _ in 0..n {
+        let len = sock.read_i32().await.unwrap() as usize;
+        let mut body = vec![0u8; len];
+        sock.read_exact(&mut body).await.unwrap();
+        let mut r = bytes::Bytes::from(body);
+        let corr = r.get_i32();
+        assert_eq!(r.get_i32(), 1);
+        skip_str(&mut r);
+        assert_eq!(r.get_i32(), 1);
+        assert_eq!(r.get_i32(), 0);
+        answers.push((corr, r.get_i16(), r.get_i64()));
+    }
+    answers
+}
+
+#[when(
+    regex = r#"^an idempotent producer sends (\d+) Produce requests of 2 records to "orders" without waiting for an answer$"#
+)]
+async fn pipelined_start(w: &mut Mesh, n: i32) {
+    let id = producer_id(w).await;
+    kafka(w).pid = Some(id);
+    let got = pipelined_produces(w, n).await;
+    kafka(w).first = got;
+}
+
+#[when(regex = r#"^the same (\d+) Produce requests are sent again without waiting for an answer$"#)]
+async fn pipelined_again(w: &mut Mesh, n: i32) {
+    let got = pipelined_produces(w, n).await;
+    kafka(w).again = got;
+}
+
+#[then(regex = r#"^the (\d+) answers come in the order sent, each stored after the one before$"#)]
+async fn pipelined_in_order(w: &mut Mesh, n: i32) {
+    let got = kafka(w).first.clone();
+    let want: Vec<_> = (0..n).map(|i| (100 + i, 0, 2 * i as i64)).collect();
+    assert_eq!(got, want);
+}
+
+#[then(regex = r#"^the (\d+) answers come in the order sent, each where it was stored$"#)]
+async fn pipelined_where_stored(w: &mut Mesh, n: i32) {
+    let got = kafka(w).again.clone();
+    let want: Vec<_> = (0..n).map(|i| (100 + i, 0, 2 * i as i64)).collect();
+    assert_eq!(got, want);
+}
+
+#[then(
+    regex = r#"^"([^"]+)" partition (\d+) of tenant "(\w+)" holds (\d+) records of (\d+) bytes$"#
+)]
+async fn holds_records(w: &mut Mesh, topic: String, p: i32, tenant: String, n: usize, len: usize) {
+    let got = read_all(w, &tenant, &topic, p).await;
+    assert_eq!(got.len(), n);
+    for (_, r) in &got {
+        assert_eq!(r.value.as_ref().map(Vec::len), Some(len));
+    }
 }
 
 #[when("a Kafka group member commits offset 3 and its session expires")]

@@ -1071,6 +1071,97 @@ def owner_node(n: FakeNode, k: int, b: bytes) -> Reply:
     return [owner({"is": "what"})]
 
 
+def fencing_owner_node(ahead: int, always: bool, claims: list[int]) -> Callable[[FakeNode, int, bytes], Reply]:
+    """A node that refuses a claim below ``ahead`` (or every claim) Fenced(ahead), as a node an
+    owner with a clock ahead fenced does, and takes any other; the epochs claimed go to ``claims``."""
+
+    def handler(n: FakeNode, k: int, b: bytes) -> Reply:
+        if k != codec.K_OWNER:
+            return acks_ok(n, k, b)
+        hl = int.from_bytes(b[:4], "little")
+        head = json.loads(b[4 : 4 + hl])
+        claims.append(head["epoch"])
+        if always or head["epoch"] < ahead:
+            return [owner({"is": "refused", "code": "fenced", "at": ahead, "why": "newer"})]
+        return [owner({"is": "claimed", "epoch": head["epoch"], "len": 0, "ckpt": None})]
+
+    return handler
+
+
+def lossy_fencing_owner_node(ahead: int, claims: list[int]) -> Callable[[FakeNode, int, bytes], Reply]:
+    """A node whose fence is ``ahead``: it refuses an epoch at or below its fence, Fenced(fence),
+    and takes any other (the fence rises to it); the claim at ``ahead + 1`` is taken and its
+    answer lost (the connection closed). The epochs claimed go to ``claims``."""
+    fence = [ahead]
+
+    def handler(n: FakeNode, k: int, b: bytes) -> Reply:
+        if k != codec.K_OWNER:
+            return acks_ok(n, k, b)
+        hl = int.from_bytes(b[:4], "little")
+        epoch = json.loads(b[4 : 4 + hl])["epoch"]
+        claims.append(epoch)
+        if epoch <= fence[0]:
+            return [owner({"is": "refused", "code": "fenced", "at": fence[0], "why": "newer"})]
+        fence[0] = epoch
+        if epoch == ahead + 1:
+            return CLOSE
+        return [owner({"is": "claimed", "epoch": epoch, "len": 0, "ckpt": None})]
+
+    return handler
+
+
+def test_a_claim_retried_after_the_fence_is_newer_than_the_lost_claim() -> None:
+    """Why: the claim past a fence may be taken by the nodes and its answer lost; the transport
+    retry at the bare clock (below it) is then refused Fenced(that claim's own epoch), and with
+    the fenced retry used, ``own`` gave up with no other owner. A retried claim is newer than the
+    lost one: max(clock, epoch + 1) (crates/models/src/owner_rpc.rs, Claim)."""
+
+    async def go() -> None:
+        ahead = codec.U64 // 2
+        claims: list[int] = []
+        ns = [await FakeNode(lossy_fencing_owner_node(ahead, claims)).start() for _ in range(2)]
+        async with client(ns) as c:
+            o = await c.own("s")
+            assert len(claims) == 3 and claims[1] == ahead + 1 and claims[0] < ahead, claims
+            assert claims[2] > ahead + 1 and o.epoch == claims[2], claims
+
+    run(go)
+
+
+def test_an_owner_fenced_above_its_clock_claims_again_past_the_fence() -> None:
+    """Why: an owner whose clock ran ahead fenced the nodes past what the clock of the owner after
+    it reads, and every claim of the later one was refused until its clock caught up. Refused
+    Fenced(f) at an epoch below f, ``own`` claims again, once, at max(clock, f + 1) (the
+    OwnedClockAhead model in crates/models/src/owned.rs, past_fence). A fence below the epoch
+    claimed (a node does not say it) is not claimed past, and a second refusal is the answer too."""
+
+    async def go() -> None:
+        ahead = codec.U64 // 2
+        claims: list[int] = []
+        [n] = await nodes(1, fencing_owner_node(ahead, False, claims))
+        async with client([n]) as c:
+            o = await c.own("s")
+            assert o.epoch == ahead + 1
+            assert len(claims) == 2 and claims[1] == ahead + 1 and claims[0] < ahead, claims
+        # fenced again at the second claim: the answer, after exactly two claims
+        claims = []
+        [n] = await nodes(1, fencing_owner_node(codec.U64, True, claims))
+        async with client([n]) as c:
+            with pytest.raises(errors.OwnerRefused) as r:
+                await c.own("s")
+            assert (r.value.reason, r.value.epoch) == ("fenced", codec.U64)
+            assert len(claims) == 2
+        # a fence below the epoch claimed (a node does not say it): not claimed past
+        claims = []
+        [n] = await nodes(1, fencing_owner_node(9, True, claims))
+        async with client([n]) as c:
+            with pytest.raises(errors.OwnerRefused):
+                await c.own("s")
+            assert len(claims) == 1
+
+    run(go)
+
+
 def test_owner_appends_checkpoints_handoffs_reads() -> None:
     async def go() -> None:
         ns = await nodes(3, owner_node)

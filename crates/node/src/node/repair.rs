@@ -13,8 +13,29 @@ impl<A: Addon> LocalNode<A> {
             self.store.replaceable(theirs),
             "the majority's batch has another range"
         );
+        // (the loser's bytes, for its dedup ids: read before its place is taken)
+        let id = &theirs.id;
+        let ours = (self
+            .store
+            .log_batches(&id.log, id.first_seq, 1)
+            .unwrap_or_default())
+        .into_iter()
+        .filter_map(|b| Batch::parse(b).ok())
+        .find(|b| b.id == *id);
         let lsn = self.wal.append_replacing(theirs.clone()).await?;
         self.store.replace(theirs, lsn);
+        // the events this node held under the identity are the winner's now: the loser's ids
+        // leave the window (a claim of one, confirmed, dropped a later copy of an event the
+        // node no longer held), and the winner's are recorded as a replica's are (they drop
+        // nothing: `drop_acked_only`)
+        let compacted = self.compact.lock().contains_key(&id.log.stream);
+        if let Some(d) = self.dedup.lock().as_mut().filter(|_| !compacted) {
+            let ids = |b: &Batch| -> Vec<u64> { digests(b).into_iter().map(|(_, h)| h).collect() };
+            if let Some(ours) = &ours {
+                d.release(&id.log.stream, &ids(ours));
+            }
+            d.record(&id.log.stream, &ids(theirs), dedup_now_s());
+        }
         if let Some(x) = self.ext() {
             x.replaced(&theirs.id.log, theirs.id.first_seq);
         }

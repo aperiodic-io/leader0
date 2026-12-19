@@ -18,6 +18,7 @@ from .errors import (
     NotSent,
     OldProtocol,
     OutcomeUnknown,
+    OwnerRefused,
     ProtocolError,
     RemoteError,
     TransportError,
@@ -310,11 +311,24 @@ class Client(Mesh):
     async def own(self, stream: str) -> Owner:
         """Takes the stream over at a new epoch (the clock in ns, above every one this process
         took). A claim no node answered (its node gone mid-claim) is claimed again, newer: a newer
-        claim fences whatever the lost one did (crates/models/src/owner_rpc.rs, Claim)."""
-        for left in range(len(self._addrs), 0, -1):
+        claim fences whatever the lost one did (crates/models/src/owner_rpc.rs, Claim), so a retry is
+        at ``max(clock, epoch + 1)``. A claim refused "fenced" at ``f`` is claimed again, once, at
+        ``max(clock, f + 1)``, whoever the fence is of: the later claim takes the stream over, as
+        any takeover does (the OwnedClockAhead model in crates/models/src/owned.rs, past_fence);
+        a second refusal is the answer. An answer that names a fence below the epoch claimed (a
+        node does not say it) is not claimed past."""
+        left, fenced = len(self._addrs), False
+        epoch = _codec.epoch_now()
+        while True:
             try:
-                return await self.takeover(stream, _codec.epoch_now())
+                return await self.takeover(stream, epoch)
             except TransportError:
-                if left == 1:
+                left -= 1
+                if left == 0:
                     raise
-        raise AssertionError("unreachable")  # pragma: no cover
+                epoch = min(max(_codec.epoch_now(), epoch + 1), _codec.U64)
+            except OwnerRefused as e:
+                if fenced or e.reason != "fenced" or e.epoch < epoch:
+                    raise
+                fenced = True
+                epoch = _codec.next_epoch(_codec.epoch_now(), 0, e.epoch)

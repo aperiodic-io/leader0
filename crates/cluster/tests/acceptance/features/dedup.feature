@@ -1,7 +1,7 @@
 @dedup
 Feature: Key-based dedup is the operator's choice
-  A node drops an event whose dedup key it saw within `dedup_window_ms`, from any writer, and
-  rebuilds that window from its log when it restarts. A config without `dedup_window_ms` (as
+  A node drops an event whose dedup key a batch it accepted and saw acknowledged carried within
+  `dedup_window_ms`, from any writer, and rebuilds that window from its log when it restarts. A config without `dedup_window_ms` (as
   `leader0-node init` writes it) leaves dedup off: every event is stored, the node holds no ids,
   and a restart rebuilds no window. An operator who wants dedup sets the window.
 
@@ -14,9 +14,13 @@ Feature: Key-based dedup is the operator's choice
     When node 0 is killed and restarted
     Then node 0's last start rebuilt no dedup window
 
+  # Across a restart, the one-node binary's rebuilt window drops too: it acknowledged every
+  # batch in its log at its one copy (`NodeConfig::alone`). A node of a cluster cannot know which
+  # batches its log holds were acknowledged (`drop_acked_only`: below).
   @community
-  Scenario: With a dedup window set, a keyed duplicate is dropped, across a restart too
-    Given a 1-node cluster with 4 MiB segments
+  Scenario: With a dedup window set, a keyed duplicate is dropped, across a restart of the one-node binary too
+    Given nodes of the Community edition
+    And a 1-node cluster with 4 MiB segments
     When the nodes log how far their recovery is every 1 ms
     And the operator sets "dedup_window_ms" to 300000 in node 0's config
     And node 0 is killed and restarted
@@ -196,14 +200,15 @@ Feature: Key-based dedup is the operator's choice
     Then the node refuses it as a hash-only append that was removed
     And the old standby collector's next append of stream "ab" is stored on node 0
 
-  # an earlier change (crates/models/src/seed.rs): each node hashes dedup ids by a secret of its own, drawn
-  # at its start and never sent or stored, so no producer can craft two ids of one digest. A
-  # replica records a batch's ids by its own hashes of its keys, and a restarted node rebuilds its
-  # window from its log by its new secret: a retry within the window is dropped through a
-  # failover to a node of another secret, and through a restart of every node (each with a new
-  # one).
+  # Rule `drop_acked_only` (crates/models/src/mesh_a.rs, `Claim::Acked`): a node drops an event
+  # only against a batch it accepted and saw acknowledged. A replica's copy, and the window a
+  # restart of a node with peers rebuilds, cannot know their batches were acknowledged (one held
+  # on one node alone may still be lost with it), so they drop nothing: a duplicate through a
+  # failover, or after a restart, is stored again, never lost, and each consumer delivers the id
+  # once. A batch the node accepted and acknowledged drops a later copy, by the node's own secret
+  # (crates/models/src/seed.rs).
   @enterprise
-  Scenario: Dedup ids hashed by each node's own secret are met through a failover and a restart of every node
+  Scenario: A duplicate through a failover or after a restart is stored again, never dropped against a claim the node cannot know acknowledged
     Given a 3-node cluster with 1 MiB segments
     When the operator sets "dedup_window_ms" to 300000 in node 0's config
     And the operator sets "dedup_window_ms" to 300000 in node 1's config
@@ -212,15 +217,21 @@ Feature: Key-based dedup is the operator's choice
     And node 1 is killed and restarted
     And node 2 is killed and restarted
     And writer "a" appends an event with dedup key "t1" to stream "raw" through its first node
-    And the first node of stream "raw" is stopped
-    And writer "b" appends an event with dedup key "t1" to stream "raw" through its second node
+    And writer "b" appends an event with dedup key "t1" to stream "raw" through its first node
+    Then stream "raw" holds 1 event on its first node
+    When the first node of stream "raw" is stopped
+    And writer "c" appends an event with dedup key "t1" to stream "raw" through its second node
+    And writer "d" appends an event with dedup key "t1" to stream "raw" through its second node
     And the first node of stream "raw" is started
-    Then stream "raw" holds 1 event on its second node
+    Then stream "raw" holds 2 events on its second node
+    And two consumers of stream "raw" each deliver 1 event
     When node 0 is killed and restarted
     And node 1 is killed and restarted
     And node 2 is killed and restarted
-    And writer "c" appends an event with dedup key "t1" to stream "raw" through its first node
-    Then stream "raw" holds 1 event on its first node
+    And writer "e" appends an event with dedup key "t1" to stream "raw" through its first node
+    And repair has run on every node
+    Then stream "raw" holds 3 events on its first node
+    And two consumers of stream "raw" each deliver 1 event
 
   # Rule `known` (crates/models/src/dedup_read.rs; the Jepsen suite's `dedup` under a pause of
   # every node): a consumer that no node told its stream's window yet waits for one. Before, it

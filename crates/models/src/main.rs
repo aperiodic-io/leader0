@@ -32,6 +32,7 @@ mod mesh_b;
 mod multifeed;
 mod multirelay;
 mod owned;
+mod owned_replica;
 mod owned_skew;
 mod owned_writer;
 mod owner_rpc;
@@ -85,6 +86,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(multirelay::cases());
     out.extend(manifest_chain::cases());
     out.extend(owned::cases());
+    out.extend(owned_replica::cases());
     out.extend(owned_skew::cases());
     out.extend(owned_writer::cases());
     out.extend(owner_rpc::cases());
@@ -119,7 +121,7 @@ mod tests {
                 ("append_many", append_many::cases().len(), 7),
                 ("archive", archive::cases().len(), 21),
                 ("archive_pack", archive_pack::cases().len(), 21),
-                ("dedup_gap", dedup_gap::cases().len(), 7),
+                ("dedup_gap", dedup_gap::cases().len(), 9),
                 ("dedup_read", dedup_read::cases().len(), 14),
                 ("client", client::cases().len(), 24),
                 ("consumers", consumers::cases().len(), 24),
@@ -137,17 +139,18 @@ mod tests {
                 ("export iceberg", export_iceberg::cases().len(), 8),
                 ("gate", gate::cases().len(), 9),
                 ("identity", identity::cases().len(), 5),
-                ("kafka", kafka::cases().len(), 8),
+                ("kafka", kafka::cases().len(), 9),
                 ("livefeed", livefeed::cases().len(), 15),
                 ("livefeed news", livefeed::news_cases().len(), 3),
                 ("livefeed push", livefeed::push_cases().len(), 9),
-                ("mesh_a", mesh_a::cases().len(), 53),
+                ("mesh_a", mesh_a::cases().len(), 59),
                 ("mesh_b", mesh_b::cases().len(), 49),
                 ("multifeed", multifeed::cases().len(), 9),
                 ("multirelay", multirelay::cases().len(), 5),
                 ("latest", latest::cases().len(), 4),
                 ("manifest_chain", manifest_chain::cases().len(), 8),
-                ("owned", owned::cases().len(), 66),
+                ("owned", owned::cases().len(), 68),
+                ("owned_replica", owned_replica::cases().len(), 9),
                 ("owned_skew", owned_skew::cases().len(), 10),
                 ("owned_writer", owned_writer::cases().len(), 15),
                 ("owner_rpc", owner_rpc::cases().len(), 8),

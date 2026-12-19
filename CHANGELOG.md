@@ -32,6 +32,12 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   a table root of the other format is refused. `export.format = "parquet"` is refused at config
   load. See `docs/EXPORT-FORMATS.md`.
 
+- Every SDK's `own` claims again, once, past the fence of a node that refused its claim `Fenced`
+  (an owner whose clock ran ahead fenced the nodes before it): the later claim takes the stream
+  over whatever the clocks say, as any takeover does, and a second refusal is the answer. Two
+  owners that claim at about the same moment can fence each other once each: an application that
+  claims again on every fence takes turns, so it re-claims on `Reclaim` only.
+
 ## [0.9.0] - 2026-12-15
 
 The first public release ([notes](docs/releases/0.9.0.md)).

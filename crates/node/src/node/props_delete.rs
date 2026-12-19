@@ -103,6 +103,7 @@ async fn a_delete_takes_a_compacted_stream_s_values_and_the_stream_s_dedup_ids()
     let mut c = NodeConfig::single(0, "a", d.path().into(), "tok".into());
     c.segment_size = 1 << 20;
     c.dedup_window_ms = Some(300_000); // (off unless configured: the stream's ids go too)
+    c.alone = true; // (the one-node binary: its rebuilt window drops, `NodeConfig::alone`)
     let compacted = StreamConfig {
         compacted: true,
         ..Default::default()

@@ -77,7 +77,7 @@ impl ProducerIndex {
 
     /// Reads what `owner`'s log holds past what this index scanned, in bounded chunks: once a
     /// claim, then only what this claim appended. A claim of another epoch starts over.
-    async fn catch_up(&mut self, owner: &Owner) -> Result<()> {
+    pub(crate) async fn catch_up(&mut self, owner: &Owner) -> Result<()> {
         if self.epoch != owner.epoch() {
             *self = Self {
                 epoch: owner.epoch(),
@@ -152,16 +152,10 @@ impl Tenant {
         Ok(())
     }
 
-    /// Stores an idempotent batch's `events` in `stream`, or answers where a retry of it was
-    /// stored: (its first offset, whether this call stored it). The claim is held across the
-    /// replay, the decision and the append: a write never goes to a new owner without the
-    /// decision taken again on its log.
-    pub(crate) async fn idempotent_append(
-        &self,
-        stream: &str,
-        batch: Identity,
-        events: &[(u64, &[u8])],
-    ) -> Result<(u64, bool), i16> {
+    /// Whether `batch`'s producer id is one this tenant gave out, and its epoch the one they
+    /// all have (0): the code a batch of another is refused with. An id once given stays given,
+    /// so the check needs no more than the allocation log's length now.
+    pub(crate) async fn check_producer(&self, batch: Identity) -> Result<(), i16> {
         if batch.epoch != 0 {
             return Err(INVALID_PRODUCER_EPOCH);
         }
@@ -170,36 +164,7 @@ impl Tenant {
         if batch.id as u64 >= ids.lock().await.len() {
             return Err(UNKNOWN_PRODUCER_ID);
         }
-        let claim = self.owner_for(stream).await;
-        let claim = claim.map_err(|_| KAFKA_STORAGE_ERROR)?;
-        let index = (self.producers.lock().entry(stream.to_owned()))
-            .or_default()
-            .clone();
-        let mut index = index.lock().await;
-        let mut owner = claim.lock().await;
-        if let Err(e) = index.catch_up(&owner).await {
-            tracing::warn!("kafka: {stream} producer history: {e:#}");
-            drop(owner);
-            self.evict(stream).await;
-            return Err(KAFKA_STORAGE_ERROR);
-        }
-        if let Decision::Retry(at) = index.decide(batch)? {
-            return Ok((at, false));
-        }
-        match owner.append(events).await {
-            Ok(at) => {
-                index.remember(batch, at);
-                index.scanned = owner.len();
-                self.appended.notify_waiters();
-                Ok((at, true))
-            }
-            Err(e) => {
-                tracing::warn!("kafka: {stream} idempotent append: {e:#}");
-                drop(owner);
-                self.evict(stream).await;
-                Err(REQUEST_TIMED_OUT)
-            }
-        }
+        Ok(())
     }
 }
 

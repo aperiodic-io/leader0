@@ -68,6 +68,15 @@ async function ownerCall(c: Client, node: number, head: string, tail?: Uint8Arra
 const ownerHead = (op: string, stream: string, epoch: bigint, rest = ""): string =>
   `{"op":${jstr(op)},"stream":${jstr(stream)},"epoch":${epoch}${rest}}`;
 
+/**
+ * The fence `e` names, if it is a Fenced refusal at or above `epoch`, the epoch claimed (a node
+ * refuses a claim exactly when epoch <= its fence, so every answer to a claim is). A fence below
+ * (a node does not say it) is not claimed past (the Rust SDK's fenced_above).
+ */
+export function fencedAbove(e: unknown, epoch: bigint): bigint | undefined {
+  return e instanceof RefusedError && e.reason === "fenced" && e.epoch !== undefined && e.epoch >= epoch ? e.epoch : undefined;
+}
+
 /** An owned stream's owner at one epoch, on the node that runs it. Not for concurrent use. */
 export class Owner {
   readonly stream: string;

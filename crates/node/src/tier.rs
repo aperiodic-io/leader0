@@ -41,6 +41,7 @@ use crate::store::Store;
 use crate::summary::{Db, Remote};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode};
 use serde::{Deserialize, Serialize};
@@ -521,19 +522,38 @@ async fn index_of(bucket: &(impl Bucket + ?Sized), path: &Path, size: u64) -> Re
 }
 
 /// One of `Uploader::dests`, a tenant's own destination, called with the uploader's deadline.
-struct Other<'a>(&'a Uploader, &'a Arc<dyn ObjectStore>);
+///
+/// It owns what it needs and borrows nothing (not the `Uploader`): a `Bucket` that carried a
+/// lifetime made rustc nightly-2026-12-18 take 13 GB to prove `Uploader::epochs`' future `Send`.
+struct Other {
+    store: Arc<dyn ObjectStore>,
+    deadline: Duration,
+    faults: Hooks,
+    patient: bool,
+}
 
-impl Bucket for Other<'_> {
+impl Other {
+    fn new(packer: &Packer, store: &Arc<dyn ObjectStore>) -> Other {
+        Other {
+            store: store.clone(),
+            deadline: packer.deadline,
+            faults: packer.faults.clone(),
+            patient: packer.patient(),
+        }
+    }
+}
+
+impl Bucket for Other {
     fn store(&self) -> &Arc<dyn ObjectStore> {
-        self.1
+        &self.store
     }
 
-    fn call<T: Send>(
+    async fn call<T: Send>(
         &self,
         what: &str,
         f: impl Future<Output = object_store::Result<T>> + Send,
-    ) -> impl Future<Output = object_store::Result<T>> + Send {
-        self.0.packer.call(what, f)
+    ) -> object_store::Result<T> {
+        call_bounded(what, self.deadline, &self.faults, self.patient, f).await
     }
 }
 
@@ -566,40 +586,45 @@ pub struct Packer {
     pub patient: bool,
 }
 
+/// One call to a store given up at `deadline` (`Bucket::call`), and a test's faults
+/// (`faults`; `patient`: its deadline never passes).
+#[cfg_attr(not(any(test, feature = "test-util")), allow(unused_variables))]
+async fn call_bounded<T: Send>(
+    what: &str,
+    deadline: Duration,
+    faults: &Hooks,
+    patient: bool,
+    f: impl Future<Output = object_store::Result<T>> + Send,
+) -> object_store::Result<T> {
+    #[cfg(any(test, feature = "test-util"))]
+    let deadline = {
+        {
+            let mut f = faults.lock();
+            let refused = (what == "GET" && f.get_down) || (what == "DELETE" && f.refuse_deletes);
+            if f.down || refused {
+                return Err(lost());
+            }
+            // (a lag passes on the look's clock alone: nothing waits)
+            if let Some(lag) = f.lag {
+                f.skew += lag;
+            }
+        }
+        if patient { Duration::MAX } else { deadline }
+    };
+    obj::bounded(&obj::BACKGROUND, deadline, f).await
+}
+
 impl Bucket for Packer {
     fn store(&self) -> &Arc<dyn ObjectStore> {
         &self.store
     }
 
-    #[cfg_attr(not(any(test, feature = "test-util")), allow(unused_variables))]
     async fn call<T: Send>(
         &self,
         what: &str,
         f: impl Future<Output = object_store::Result<T>> + Send,
     ) -> object_store::Result<T> {
-        #[cfg(any(test, feature = "test-util"))]
-        let deadline = {
-            {
-                let mut f = self.faults.lock();
-                let refused =
-                    (what == "GET" && f.get_down) || (what == "DELETE" && f.refuse_deletes);
-                if f.down || refused {
-                    return Err(lost());
-                }
-                // (a lag passes on the look's clock alone: nothing waits)
-                if let Some(lag) = f.lag {
-                    f.skew += lag;
-                }
-            }
-            if self.patient {
-                Duration::MAX
-            } else {
-                self.deadline
-            }
-        };
-        #[cfg(not(any(test, feature = "test-util")))]
-        let deadline = self.deadline;
-        obj::bounded(&obj::BACKGROUND, deadline, f).await
+        call_bounded(what, self.deadline, &self.faults, self.patient(), f).await
     }
 
     fn uploads(&self) -> Option<&obj::Uploads> {
@@ -608,6 +633,15 @@ impl Bucket for Packer {
 }
 
 impl Packer {
+    /// Whether a test's calls are never given up by their deadline (`patient`).
+    fn patient(&self) -> bool {
+        #[cfg(any(test, feature = "test-util"))]
+        let patient = self.patient;
+        #[cfg(not(any(test, feature = "test-util")))]
+        let patient = false;
+        patient
+    }
+
     /// The packs of `cfg` in the store at `store` and `prefix`, as destination `dest` ("" for
     /// the default).
     pub fn new(
@@ -1545,7 +1579,7 @@ impl Uploader {
         // Limitation: a LIST of the scope in every destination, and a GET of each pack's index,
         // a delete of a tier stream; the tenant's own destination alone if deletes are many
         for (store, prefix) in self.dests.values() {
-            let other = Other(self, store);
+            let other = Other::new(&self.packer, store);
             for m in other
                 .list_objects(&prefix.clone().join(scope(stream)))
                 .await?
@@ -1718,6 +1752,11 @@ pub fn first_seen(floor: u64) -> (u64, bool) {
 /// log of its one store; a cluster's destination (leader0-cluster's `Dest`, Enterprise) owns the
 /// streams it is the first fresh node of, within its look, and drops a copy of a dedup id it
 /// holds. The SyncLoop model (crates/models/src/sync.rs) is the loop with both.
+///
+/// `ends` and `prepare` return a boxed `Send` future, not an `async fn`'s opaque one: the
+/// loop's `log` awaits them, and a task that holds it (`Uploader::pass`, spawned) would
+/// otherwise have the compiler prove the future `Send` through each impl's body (rustc
+/// nightly-2026-12-18 type-checks `leader0-node` in 13 GB that way, 0.6 GB with the box).
 #[allow(async_fn_in_trait)] // (implemented in this workspace only: no caller needs its bounds)
 pub trait Owner {
     fn packer(&self) -> &Packer;
@@ -1734,12 +1773,12 @@ pub trait Owner {
         true
     }
     /// Where `REMOTE`'s chunks of `log` in this destination end, the first and the last.
-    async fn ends<A: Addon>(
-        &mut self,
-        node: &LocalNode<A>,
-        log: &LogId,
-    ) -> Result<Option<(u64, u64)>> {
-        node.store.db().remote_ends(log).map_err(anyhow::Error::msg)
+    fn ends<'a, A: Addon>(
+        &'a mut self,
+        node: &'a LocalNode<A>,
+        log: &'a LogId,
+    ) -> BoxFuture<'a, Result<Option<(u64, u64)>>> {
+        Box::pin(async move { node.store.db().remote_ends(log).map_err(anyhow::Error::msg) })
     }
     /// The lowest sequence of `log` replaced by other bytes since its chunks were put, as the
     /// pass began; the owner then forgets it (it is put again a generation on).
@@ -1750,8 +1789,12 @@ pub trait Owner {
     /// counts from), and whether that is known (`first_seen`).
     fn since(&mut self) -> &mut BTreeMap<LogId, (u64, bool)>;
     /// Before `log`'s batches are read: what `bytes` needs of the store (the dedup ids).
-    async fn prepare<A: Addon>(&mut self, _node: &LocalNode<A>, _log: &LogId) -> Result<()> {
-        Ok(())
+    fn prepare<'a, A: Addon>(
+        &'a mut self,
+        _node: &'a LocalNode<A>,
+        _log: &'a LogId,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { Ok(()) })
     }
     /// The bytes a chunk holds of batch `b` of `log`, taken by the node at `came` (ms).
     fn bytes(&mut self, _log: &LogId, b: Batch, _came: Option<u64>) -> Result<Bytes> {
@@ -2364,6 +2407,36 @@ mod props_packer {
         )
     }
 
+    /// Why (a test's `patient` packer, the archive's destinations): a call is given up at the
+    /// packer's deadline unless the packer is patient, and a tenant's destination (`Other`)
+    /// is called with its packer's deadline and patience, not the default's.
+    #[tokio::test]
+    async fn a_call_is_given_up_at_the_deadline_unless_the_packer_is_patient() {
+        let d = tempfile::tempdir().unwrap();
+        let mut p = packer(d.path(), 20);
+        let store = p.store.clone();
+        let wait = Duration::from_millis(400);
+        let hang = || std::future::pending::<object_store::Result<()>>();
+        let given_up = |r: Result<object_store::Result<()>, _>| matches!(r, Ok(Err(_)));
+        assert!(given_up(
+            tokio::time::timeout(wait, p.call("GET", hang())).await
+        ));
+        assert!(given_up(
+            tokio::time::timeout(wait, Other::new(&p, &store).call("GET", hang())).await
+        ));
+        p.patient = true;
+        assert!(
+            tokio::time::timeout(wait, p.call("GET", hang()))
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(wait, Other::new(&p, &store).call("GET", hang()))
+                .await
+                .is_err()
+        );
+    }
+
     /// Why (the archive's Deadline, leader0-models `archive`): a call that puts or removes is
     /// made only if it ends, its deadline whole, before the look stops holding; a node alone's
     /// (no look) always may. A test's lag moves the look's clock on by itself at every call,
@@ -2678,6 +2751,28 @@ mod props_tier {
         assert!(node.alone() && node.uploads().is_some());
         let _cluster = crate::node::fake_ext::Fake::default().attach(&node);
         assert!(!node.alone() && node.uploads().is_none());
+    }
+
+    /// Why (`Uploader::epochs`, a delete's floor): a tenant's own destination is listed too, with
+    /// the uploader's deadline, and a stream it holds nothing of adds no epoch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_looks_at_a_tenant_s_destination_and_finds_no_epoch_in_an_empty_one() {
+        let (d, store, dest) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let node = LocalNode::open(alone(d.path(), store.path()))
+            .await
+            .unwrap();
+        let cfg: ObjectStoreConfig = serde_json::from_value(serde_json::json!({
+            "url": format!("file://{}", store.path().display()), "compact_grace_ms": 0,
+            "destinations": { "t": { "url": format!("file://{}", dest.path().display()) } },
+        }))
+        .unwrap();
+        let u = Uploader::open(&cfg).unwrap();
+        assert_eq!(u.dests.len(), 1);
+        assert!(u.epochs(&node, "s").await.unwrap().is_empty());
     }
 
     fn alone(dir: &std::path::Path, store: &std::path::Path) -> NodeConfig {

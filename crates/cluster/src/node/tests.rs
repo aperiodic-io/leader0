@@ -1050,7 +1050,7 @@ mod props_metrics {
         /// counted apart, so the two add up to what the node holds. Every append is timed,
         /// under what its client was told. Against a model of the node: which identities it
         /// holds (a new one is stored, the same bytes again are a duplicate, other bytes a
-        /// conflict) and which keys each stream has seen.
+        /// conflict) and which keys each stream's acknowledged client batches carried.
         #[test]
         fn ingest_is_counted_per_stream_after_dedup_and_every_append_is_timed(
             ops in prop::collection::vec(prop_oneof![
@@ -1107,7 +1107,11 @@ mod props_metrics {
                     None => {
                         held.insert((s, w, q), (v, k));
                         let dup = client && seen.contains(&(s, k));
-                        seen.insert((s, k));
+                        // (a client's batch, acknowledged at its one copy, claims its key; a
+                        // peer's copy records it, and drops nothing: `drop_acked_only`)
+                        if client {
+                            seen.insert((s, k));
+                        }
                         let to = if client { &mut events } else { &mut copies };
                         *to.entry(key.clone()).or_insert(0u64) += !dup as u64;
                         if dup {
@@ -6382,6 +6386,15 @@ mod model_acked {
         dir: &std::path::Path,
         disk_reserve_bytes: Option<u64>,
     ) -> Vec<Arc<Node>> {
+        configured_pair(dir, disk_reserve_bytes, |_| {}).await
+    }
+
+    /// `reserving_pair`, each node's config as `f` leaves it.
+    async fn configured_pair(
+        dir: &std::path::Path,
+        disk_reserve_bytes: Option<u64>,
+        f: impl Fn(&mut NodeConfig),
+    ) -> Vec<Arc<Node>> {
         let mut held = vec![];
         let mut addrs = vec![];
         for _ in 0..2 {
@@ -6403,11 +6416,56 @@ mod model_acked {
                 addr: format!("tcp://{}", addrs[1 - i as usize]).parse().unwrap(),
             }];
             (c.rpc_timeout_ms, c.disk_reserve_bytes) = (2000, disk_reserve_bytes);
+            f(&mut c);
             let node = Node::open(c).await.unwrap();
             node.spawn_listeners().await.unwrap();
             nodes.push(node);
         }
         nodes
+    }
+
+    /// Why: an event is dropped as a duplicate only against a batch this node saw acknowledged
+    /// (rule `drop_acked_only`: `mesh/MC_dedup_caching`, `mesh/MC_dedup_lost_disk`). A batch
+    /// that claimed its keys and was not acknowledged (its peer refused it here: the write
+    /// gate) may be lost with the copy that holds them, and a later event dropped against it
+    /// was lost with it although its own batch was acknowledged (`MC_dedup_caching_claimed`).
+    /// Kept, it is a duplicate at worst. Once a batch of the key is acknowledged, a later copy
+    /// is dropped as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_event_is_dropped_only_against_a_batch_acknowledged_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let window = |c: &mut NodeConfig| c.dedup_window_ms = Some(300_000);
+        let nodes = configured_pair(dir.path(), None, window).await;
+        let reserve = nodes[1].local.gate.reserve[leader0_node::gate::DISK];
+        nodes[1]
+            .local
+            .free_seen
+            .store(reserve - 1, Ordering::Relaxed);
+        nodes[1].local.look(None);
+        let log = |w: &str| LogId {
+            stream: "s".into(),
+            writer: w.into(),
+            epoch: 1,
+        };
+        let b = |w: &str| Batch::encode_keyed(&log(w), 0, &[(0, b"k", b"x")]).unwrap();
+        let kept = |w: &str| -> u64 {
+            let stored = nodes[0]
+                .local
+                .store
+                .log_batches(&log(w), 0, 1 << 20)
+                .unwrap();
+            stored
+                .into_iter()
+                .map(|b| Batch::parse(b).unwrap().kept())
+                .sum()
+        };
+        let ack = nodes[0].append(2, b("a")).await;
+        assert_eq!(ack.status, AckStatus::Unknown, "its peer refused it");
+        assert_eq!(kept("a"), 1);
+        assert_eq!(nodes[0].append(1, b("b")).await.status, AckStatus::Ok);
+        assert_eq!(kept("b"), 1, "dropped against a batch not acknowledged");
+        assert_eq!(nodes[0].append(1, b("c")).await.status, AckStatus::Ok);
+        assert_eq!(kept("c"), 0, "kept again past an acknowledged one");
     }
 
     /// Why: the write gate (crates/models/src/gate.rs). A fresh replicate is a new write here:

@@ -332,6 +332,7 @@ impl<A: Addon> LocalNode<A> {
         storage.progress = rec.steps.clone();
         let wal = open_wal(storage, cfg.commit_delay(), WAL_PATIENCE).await?;
         rec.phase("streams database", "databases", 1);
+        let alone = cfg.alone;
         let mut dedup = cfg
             .dedup_window_ms
             .map(|w| Streams::new(w.div_ceil(1000).max(1), 3, cfg.dedup_max_entries))
@@ -477,7 +478,13 @@ impl<A: Addon> LocalNode<A> {
                         if b.id.log.epoch < floor || store.stranded(&b.id) {
                             continue;
                         }
-                        d.record(&b.id.log.stream, &ds, dedup_now_s());
+                        // (a node alone acknowledged each at its one copy: confirmed; with peers
+                        // it cannot know, and its claims drop nothing, `drop_acked_only`)
+                        let at = dedup_now_s();
+                        match alone {
+                            true => d.record_acked(&b.id.log.stream, &ds, at),
+                            false => d.record(&b.id.log.stream, &ds, at),
+                        }
                     }
                 }
             }
@@ -511,7 +518,11 @@ impl<A: Addon> LocalNode<A> {
         store.end_checkpoint(p, synced)?;
         store.set_failpoint(cfg.storage_failpoints.fail_at); // tests: faults past the open
         let copy_credit = copy_credit_most(&cfg);
-        let owned = Arc::new(crate::owned::Copies::open(store.db(), &cfg.data_dir)?);
+        let owned = Arc::new(crate::owned::Copies::open_incarnation(
+            store.db(),
+            &cfg.data_dir,
+            incarnation,
+        )?);
         let owned_fences: HashMap<u64, u64> = owned
             .fences()?
             .into_iter()

@@ -23,6 +23,7 @@ import {
   StillInFlightError,
   TimeoutError,
 } from "../src/index.ts";
+import { epochNow } from "../src/clock.ts";
 import { Cluster, nodeBin } from "./cluster.ts";
 
 const bin = nodeBin();
@@ -208,6 +209,17 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     for (const e of numbered(0, 20)) assert.equal(got.filter((x) => x === e).length, 1, `${e} in ${got}`);
     assert.equal(got.filter((x) => x === "x").length, 1);
     assert.equal(got.length, 21);
+  });
+
+  test("an owner whose clock ran ahead fenced the nodes: the next claim goes past the fence", async () => {
+    // Why: Client.own claims at its clock; an owner an hour ahead fenced the nodes past it, and
+    // the claim is refused Fenced(f) with f above it. It claims again once at f+1 (the
+    // OwnedClockAhead model, past_fence), a takeover whatever the clocks say.
+    const cl = client();
+    const ahead = await cl.takeover("ts.owned.ahead", epochNow() + 3_600_000_000_000n);
+    const o = await cl.own("ts.owned.ahead");
+    assert.equal(o.epoch, ahead.epoch + 1n);
+    await assert.rejects(ahead.append([{ timeUs: 1n, payload: "late" }]), (e: unknown) => e instanceof RefusedError && e.reason === "fenced" && e.epoch === o.epoch);
   });
 
   scenario("C10", {}, async () => {

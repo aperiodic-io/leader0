@@ -393,6 +393,24 @@ static void epoch_after_refusal(int rounds) {
     CHECK(next_epoch(0, 0, UINT64_MAX) == UINT64_MAX);
 }
 
+/* Why: a claim after a refusal naming `fence` is above it and at least the clock (next_claim,
+ * the OwnedClockAhead model's past_fence): below the fence it is refused again, below the clock
+ * it is behind a claim this clock already made. Saturates at UINT64_MAX. */
+static void claim_after_a_fence(int rounds) {
+    static const uint64_t edge[] = {0, 1, UINT64_MAX / 2, UINT64_MAX - 1, UINT64_MAX};
+    const size_t ne = sizeof edge / sizeof *edge;
+    for (int r = 0; r < rounds; r++) {
+        uint64_t now = below(3) ? next() : edge[below(ne)], fence = below(3) ? next() : edge[below(ne)];
+        uint64_t e = next_claim(now, fence);
+        CHECK(e >= now);
+        CHECK(e > fence || fence == UINT64_MAX);
+        CHECK(e == now || e == (fence == UINT64_MAX ? fence : fence + 1));
+    }
+    CHECK(next_claim(100, 5) == 100);
+    CHECK(next_claim(100, 200) == 201);
+    CHECK(next_claim(0, UINT64_MAX) == UINT64_MAX);
+}
+
 int main(void) {
     const char *seed = getenv("L0_SEED");
     if (seed) rng = strtoull(seed, NULL, 0);
@@ -404,6 +422,7 @@ int main(void) {
     lz4_blocks();
     latest_model(5000);
     epoch_after_refusal(20000);
+    claim_after_a_fence(20000);
     if (check_failed) return 1;
     printf("test_props: ok\n");
     return 0;

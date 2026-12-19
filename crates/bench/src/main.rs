@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Target {
     Mesh,
+    Owned,
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -73,6 +74,9 @@ struct Args {
     /// Feeds of every stream that take a batch every 20 ms: slow readers.
     #[arg(long, default_value_t = 0)]
     slow_subscribers: usize,
+    /// `owned`: cold takeovers measured (after seeding each stream with one batch).
+    #[arg(long, default_value_t = 5)]
+    takeovers: usize,
 }
 
 fn topic(args: &Args, p: usize) -> String {
@@ -91,6 +95,8 @@ struct Report {
     /// Events a feed was delivered a second, in the window (the median feed).
     sub_msgs_per_sec_each: f64,
     e2e_us_p99: u64,
+    /// `owned`: mean cold takeover time in ms (0 for mesh).
+    takeover_ms: f64,
 }
 
 struct Shared {
@@ -123,7 +129,6 @@ type Done = (u64, u64, u64);
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let Target::Mesh = args.target;
     let payloads: Arc<Vec<Bytes>> = Arc::new(
         (0..1024)
             .map(|_| {
@@ -154,6 +159,9 @@ async fn main() -> Result<()> {
         .filter_map(|v| v.as_str())
         .collect();
     let addrs: Vec<Addr> = names.iter().map(|v| v.parse()).collect::<Result<_>>()?;
+    if matches!(args.target, Target::Owned) {
+        return owned(args, token, names, payloads, sh, start).await;
+    }
     let epoch = clock::system_now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_micros() as u64;
@@ -245,6 +253,125 @@ async fn main() -> Result<()> {
             .get(lat.len().saturating_sub(1) * 99 / 100)
             .copied()
             .unwrap_or(0),
+        takeover_ms: 0.0,
+    };
+    let line = serde_json::to_string(&r)?;
+    println!("{line}");
+    if let Some(p) = &args.json {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)?;
+        writeln!(f, "{line}")?;
+    }
+    Ok(())
+}
+
+/// The owned-stream scenario: healthy appends through an owner on each producer's own
+/// stream, then cold takeovers (claim a stream after its old owner went idle). Every owner
+/// runs on a node of the cluster and its append needs a majority's durable copy, so this
+/// exercises `LocalNode::owned_control`'s `Own` path, including the inline no-write look and
+/// the batch's write, without a per-stream task or heartbeat.
+async fn owned(
+    args: Args,
+    token: String,
+    names: Vec<&str>,
+    payloads: Arc<Vec<Bytes>>,
+    sh: Arc<Shared>,
+    start: Instant,
+) -> Result<()> {
+    let owned_names: Vec<String> = names.iter().map(|s| (*s).to_string()).collect();
+    let mut producers = Vec::new();
+    for p in 0..args.producers {
+        let (names, token) = (owned_names.clone(), token.clone());
+        let (args2, payloads, sh) = (args.clone(), payloads.clone(), sh.clone());
+        producers.push(tokio::spawn(async move {
+            let client = leader0_client::Client::connect(&names, &token)?;
+            let stream = format!("bench-owned-{p}");
+            let mut o = client.own(&stream).await?;
+            let (mut batches, mut msgs, mut k) = (0u64, 0u64, 0usize);
+            let mut stall = Stall::new(&sh);
+            let mut pace = Pace::new(args2.rate);
+            while !sh.stop.load(Ordering::Acquire) {
+                pace.wait().await;
+                let now = wall_us();
+                let owned: Vec<Bytes> = (0..args2.batch)
+                    .map(|i| stamped(&payloads[(k + i) % payloads.len()], now))
+                    .collect();
+                let evs: Vec<(u64, &[u8])> = owned.iter().map(|p| (now, &p[..])).collect();
+                k += args2.batch;
+                let t0 = clock::now();
+                match o.append(&evs).await {
+                    Ok(_) => {
+                        let t1 = clock::now();
+                        stall.ack(t1);
+                        if t0 >= sh.measure_from {
+                            batches += 1;
+                            msgs += args2.batch as u64;
+                        }
+                    }
+                    Err(e) => {
+                        error(&sh, "owned append error", e);
+                        break;
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>((batches, msgs, stall.finish()))
+        }));
+    }
+    let total = Duration::from_secs(args.warmup + args.duration);
+    tokio::time::sleep(total.saturating_sub(clock::elapsed(start))).await;
+    sh.stop.store(true, Ordering::Release);
+    let mut done = vec![];
+    for h in producers {
+        done.push(h.await??);
+    }
+    // Cold takeovers: seed each stream with a small acknowledged batch under an owner that
+    // then goes idle, then time the next owner's claim through the same client.
+    let takeovers = args.takeovers.max(1);
+    let mut seed = vec![];
+    for i in 0..takeovers {
+        let stream = format!("bench-owned-takeover-{i}");
+        let (names, token) = (owned_names.clone(), token.clone());
+        let now = wall_us();
+        let owned: Vec<Bytes> = (0..args.batch.min(32))
+            .map(|k| stamped(&payloads[k % payloads.len()], now))
+            .collect();
+        seed.push(tokio::spawn(async move {
+            let client = leader0_client::Client::connect(&names, &token)?;
+            let mut o = client.own(&stream).await?;
+            let evs: Vec<(u64, &[u8])> = owned.iter().map(|p| (now, &p[..])).collect();
+            o.append(&evs).await?;
+            Ok::<_, anyhow::Error>(stream)
+        }));
+    }
+    let streams = {
+        let mut v = vec![];
+        for h in seed {
+            v.push(h.await??);
+        }
+        v
+    };
+    let client = leader0_client::Client::connect(&owned_names, &token)?;
+    // (connect every node's link before the cold-takeover timer starts: `Client::connect`
+    // only parses addresses, so the first timed claim would otherwise include dialling)
+    for n in 0..client.mesh().node_count() {
+        client.mesh().streams("", n).await?;
+    }
+    let started = clock::now();
+    for stream in &streams {
+        let _o = client.own(stream).await?;
+    }
+    let takeover_ms = (clock::now() - started).as_secs_f64() * 1000.0 / streams.len() as f64;
+    let secs = args.duration.max(1) as f64;
+    let r = Report {
+        msgs_per_sec: done.iter().map(|d| d.1).sum::<u64>() as f64 / secs,
+        errors: sh.errors.load(Ordering::Relaxed),
+        producer_max_stall_ms: done.iter().map(|d| d.2).collect(),
+        sub_msgs_per_sec_each: 0.0,
+        e2e_us_p99: 0,
+        takeover_ms,
     };
     let line = serde_json::to_string(&r)?;
     println!("{line}");

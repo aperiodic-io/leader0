@@ -148,6 +148,9 @@ uint64_t epoch_now(void);
  * writer a node fences below (0: none known), and at least the clock (now); UINT64_MAX at most
  * (the CursorBound model, crates/models/src/cursor.rs, NewestPlusOne). */
 uint64_t next_epoch(uint64_t now, uint64_t old, uint64_t newest);
+/* An owner's claim after a refusal (fenced) naming `fence`: past it and at least the clock; saturates
+ * at UINT64_MAX (the OwnedClockAhead model, crates/models/src/owned.rs, past_fence). */
+uint64_t next_claim(uint64_t now, uint64_t fence);
 
 /* sets a client's message */
 void seterr(l0_client *c, const char *fmt, ...)
