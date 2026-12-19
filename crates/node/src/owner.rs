@@ -176,6 +176,14 @@ pub fn run_of(log: &[(u64, u64)], seq: u64) -> (u64, u64) {
 /// no further than `len`, what the owner knows acknowledged (past it: an append that failed).
 /// A seq below the log (one taken over from a copy of no runs starts where it held) is an
 /// error: `run_of` has no run for it.
+/// Whether adding a batch (`cost` bytes, `n` events) to a read of `bytes` and `count` would pass
+/// what one wire batch carries; the first batch is always taken whole.
+fn overfull(bytes: u64, count: u64, cost: u64, n: u64) -> bool {
+    count > 0
+        && (bytes + cost > MAX_BATCH_BYTES as u64 - 4096
+            || count + n > u64::from(MAX_EVENTS_PER_BATCH))
+}
+
 fn fetch_bound(log: &[(u64, u64)], len: u64, seq: u64) -> Result<(u64, u64)> {
     decide::fetch_bound(log, len, seq)
 }
@@ -475,10 +483,7 @@ impl<A: Addon> Owner<A> {
                 // `seq`; a stored batch is never split)
                 let cost: u64 = b.events().map(|e| e.payload.len() as u64 + 14).sum();
                 let n = b.end_seq() - b.id.first_seq;
-                if count > 0
-                    && (bytes + cost > MAX_BATCH_BYTES as u64 - 4096
-                        || count + n > u64::from(MAX_EVENTS_PER_BATCH))
-                {
+                if overfull(bytes, count, cost, n) {
                     full = true;
                     break;
                 }
@@ -1278,6 +1283,24 @@ mod props {
 #[cfg(test)]
 mod props_serve {
     use super::*;
+
+    #[test]
+    fn a_read_is_cut_exactly_at_the_wire_batch_limits() {
+        let room = MAX_BATCH_BYTES as u64 - 4096;
+        let ev = u64::from(MAX_EVENTS_PER_BATCH);
+        // the first batch is taken whole, however large
+        assert!(!overfull(0, 0, room * 3, ev * 3));
+        // bytes: the last that fits, one past it
+        assert!(!overfull(room - 10, 1, 10, 1));
+        assert!(overfull(room - 10, 1, 11, 1));
+        // events: the last that fits, one past it
+        assert!(!overfull(1, ev - 1, 1, 1));
+        assert!(overfull(1, ev - 1, 1, 2));
+        // sums, not products
+        assert!(overfull(room / 2 + 1, 1, room / 2, 1));
+        assert!(!overfull(3, ev / 2, 3, ev / 2));
+    }
+
     use crate::node::{LocalNode, NodeConfig};
     use leader0_wire::proto::Frame;
 
