@@ -494,7 +494,8 @@ impl Copies {
                     queue.push_front(outer);
                     return Ok(Some(Drive::Ready {
                         engine,
-                        actions: queue.into_iter().collect(),
+                        // (the queue's own buffer: no second allocation per request)
+                        actions: Vec::from(queue),
                     }));
                 }
             }
@@ -649,7 +650,13 @@ pub(crate) fn wait_for(d: Option<Drive>) -> Result<(Replica, Vec<Action>)> {
     Ok(d.expect("a waiting drive is ready").ready())
 }
 
-fn push_front(queue: &mut VecDeque<Action>, actions: Vec<Action>) {
+/// `actions` in front of what the `queue` holds. A queue just emptied (the request's usual
+/// step) takes the step's own `Vec` whole: pushing each action grew a queue sized for one.
+pub(crate) fn push_front(queue: &mut VecDeque<Action>, actions: Vec<Action>) {
+    if queue.is_empty() {
+        *queue = actions.into();
+        return;
+    }
     for action in actions.into_iter().rev() {
         queue.push_front(action);
     }

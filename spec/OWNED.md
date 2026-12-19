@@ -601,8 +601,8 @@ engine emits `FenceNode` and ignores all later events.
 | `Observe(Pin { k, log })` | the told checkpoint's held/pin look | `pin(&store, stream, log, k)` under the copies write lock, in the same look as the write |
 | `Observe(Held { id })` | read the reply copy's held prefix and RAM mark (`Replica::awaiting_copy`) | `held_copy` and `acked_of` after the durable step and batch/gone actions |
 | `Keep(ckpt)` | set `Store::keep` to the stored or dropped checkpoint | under the copies write lock, in write order |
-| `Acked { log, acked }` | update the RAM acknowledged mark and wake feeds if it grew | `LocalNode::acked` before `GoneBelow` or `StoreBatch` |
-| `GoneBelow { copy, gone }` | apply a catch-up's gone point to each owner log | `LocalNode::gone_below` |
+| `Acked { id }` | update the RAM acknowledged mark of the request's staged copy (`awaiting_copy`) and wake feeds if it grew | `LocalNode::acked` before `GoneBelow` |
+| `GoneBelow { id, gone }` | apply a catch-up's gone point to each owner log of the request's staged copy | `LocalNode::gone_below` |
 | `StoreBatch { id, copy, batch }` | store an owner's batch on this node | `LocalNode::own_batch`; its refusal becomes `Event::Stored`, a fatal store error returns the request's error |
 | `FenceNode` | storage failed: fence the node, never retry and acknowledge | `Db::fence_now` and `Copies::fence_node` |
 

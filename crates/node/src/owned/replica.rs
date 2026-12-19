@@ -183,14 +183,15 @@ pub enum Action {
     /// `Store::keep(stream, ckpt)`, executed under the write lock after a durable write (or
     /// the no-write path's look), in write order.
     Keep(Option<u64>),
-    /// `LocalNode::acked` for an `Own` whose copy was taken; before `GoneBelow`/`StoreBatch`.
+    /// `LocalNode::acked` of the staged copy of an `Own` that was taken (`Replica::awaiting_copy`
+    /// of `id`: its log and mark, read by the host, not cloned into the action); before
+    /// `GoneBelow`.
     Acked {
-        log: Vec<(u64, u64)>,
-        acked: u64,
+        id: Id,
     },
-    /// `LocalNode::gone_below(stream, &copy, gone)`.
+    /// `LocalNode::gone_below(stream, &copy, gone)` of the same staged copy.
     GoneBelow {
-        copy: Copy,
+        id: Id,
         gone: u64,
     },
     /// Store the owner's batch (`LocalNode::own_batch`), then feed `Event::Stored` with the
@@ -255,8 +256,8 @@ struct Pending {
 }
 
 impl Pending {
-    fn new(id: Id, kind: Kind) -> Pending {
-        Pending {
+    fn new(id: Id, kind: Kind) -> Box<Pending> {
+        Box::new(Pending {
             id,
             kind,
             phase: Phase::WaitFloor,
@@ -278,7 +279,7 @@ impl Pending {
             reply_handed: false,
             refused: None,
             own: true,
-        }
+        })
     }
 }
 
@@ -287,7 +288,9 @@ pub struct Replica {
     incarnation: u64,
     /// The durable copy last read or stored for this stream.
     copy: Copy,
-    pending: Option<Pending>,
+    /// Boxed: every step takes the request out of the engine and puts it back, and a `Pending`
+    /// is several hundred bytes (the copies it stages): a pointer moves instead.
+    pending: Option<Box<Pending>>,
     /// A failed persistence fences the node: no further answers.
     dead: bool,
 }
@@ -692,13 +695,10 @@ impl Replica {
                 batch,
             });
         } else {
-            actions.push(Action::Acked {
-                log: p.staged.log.clone(),
-                acked: p.staged.acked,
-            });
+            actions.push(Action::Acked { id: p.id });
             if p.told_gone > 0 {
                 actions.push(Action::GoneBelow {
-                    copy: p.staged.clone(),
+                    id: p.id,
                     gone: p.told_gone,
                 });
             }

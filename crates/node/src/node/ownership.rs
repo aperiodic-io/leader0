@@ -173,8 +173,18 @@ impl<A: Addon> LocalNode<A> {
                 bail!("the replica answered nothing");
             };
             match action {
-                Action::Acked { log, acked } => self.acked(stream, &log, acked),
-                Action::GoneBelow { copy, gone } => self.gone_below(stream, &copy, gone),
+                Action::Acked { id } => {
+                    let copy = engine
+                        .awaiting_copy(id)
+                        .context("an acked mark for another request")?;
+                    self.acked(stream, &copy.log, copy.acked);
+                }
+                Action::GoneBelow { id, gone } => {
+                    let copy = engine
+                        .awaiting_copy(id)
+                        .context("a gone point for another request")?;
+                    self.gone_below(stream, copy, gone);
+                }
                 Action::Observe(Observe::Held { id }) => {
                     let (held, acked) = {
                         let copy = engine
@@ -183,9 +193,7 @@ impl<A: Addon> LocalNode<A> {
                         (self.held_copy(stream, copy), self.acked_of(stream, copy))
                     };
                     let next = engine.step(Event::Held { id, held, acked });
-                    for action in next.into_iter().rev() {
-                        queue.push_front(action);
-                    }
+                    crate::owned::push_front(&mut queue, next);
                 }
                 Action::StoreBatch { id, copy, batch } => {
                     // (`LocalNode::acked` before the batch store, from the same copy; the
@@ -198,9 +206,7 @@ impl<A: Addon> LocalNode<A> {
                         refused: r.err(),
                         copy,
                     });
-                    for action in next.into_iter().rev() {
-                        queue.push_front(action);
-                    }
+                    crate::owned::push_front(&mut queue, next);
                 }
                 Action::Reply { id, answer } => {
                     anyhow::ensure!(
