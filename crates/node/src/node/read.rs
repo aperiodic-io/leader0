@@ -343,14 +343,19 @@ impl<A: Addon> LocalNode<A> {
         // (what was recorded when it began, and a few slices at most: ids that keep arriving
         // wait for the next tick, which the memory relief behind it must not wait out, and
         // a restart's backlog is indexed over ticks, not in one drain)
-        let mut left = match self.dedup.lock().as_ref() {
-            Some(d) if d.has_recorded() => (d.entries().1 as usize).min(DEDUP_SLICE * TICK_SLICES),
-            _ => return 0,
+        // (`try_lock`: the tick runs on a runtime worker, which never waits for the dedup lock
+        // an append, a status or a scrape's walk holds on another thread; a tick that finds it
+        // held indexes nothing more, and the next takes what is left)
+        let recorded = |d: &Streams| d.has_recorded().then(|| d.entries().1 as usize);
+        let left = self
+            .dedup
+            .try_lock()
+            .and_then(|g| g.as_ref().and_then(recorded));
+        let Some(mut left) = left.map(|n| n.min(DEDUP_SLICE * TICK_SLICES)) else {
+            return 0;
         };
         let mut done = 0;
-        loop {
-            let n = (self.dedup.lock().as_mut())
-                .map_or(0, |d| d.index(DEDUP_SLICE, crate::node::dedup_now_s()));
+        while let Some(n) = self.index_slice() {
             done += n;
             left = left.saturating_sub(n.max(1));
             if n < DEDUP_SLICE || left == 0 {
@@ -359,6 +364,12 @@ impl<A: Addon> LocalNode<A> {
             tokio::task::yield_now().await;
         }
         done
+    }
+
+    /// One slice of `index_dedup`, if the dedup lock is free: how many ids it indexed.
+    fn index_slice(&self) -> Option<usize> {
+        let mut g = self.dedup.try_lock()?;
+        Some((g.as_mut()).map_or(0, |d| d.index(DEDUP_SLICE, crate::node::dedup_now_s())))
     }
 
     /// Between retention passes (`RELIEF_MS`): if the streams in RAM cost more than
