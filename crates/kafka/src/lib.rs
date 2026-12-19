@@ -529,7 +529,7 @@ impl<A: Admission> Door<A> {
         peer: &str,
         signed: &AtomicBool,
         settled: &Notify,
-    ) {
+    ) -> Option<()> {
         // (a client that has not signed in, or is part way through a request, has this long
         // for its next bytes: it holds no connection longer)
         let wait = Duration::from_millis(self.cfg.body_timeout_ms.max(1));
@@ -542,12 +542,12 @@ impl<A: Admission> Door<A> {
                     Ok(r) => r,
                     Err(_) => {
                         self.counts.closed("idle_unauthenticated");
-                        return;
+                        return None;
                     }
                 },
             };
             if read.is_err() {
-                return;
+                return None;
             }
             let len = i32::from_be_bytes(len);
             let most = match signed.load(Ordering::Acquire) {
@@ -561,7 +561,7 @@ impl<A: Admission> Door<A> {
                     "kafka: a request of {len} bytes from {peer} is over the listener's limit of \
                      {limit} bytes: connection closed"
                 );
-                return;
+                return None;
             }
             // (room is reserved before the body is allocated, and the wait for it is within
             // the body's deadline)
@@ -569,23 +569,21 @@ impl<A: Admission> Door<A> {
             let room = tokio::time::timeout_at(deadline, self.admitted.admit(len as usize));
             let Ok(Some(room)) = room.await else {
                 self.counts.closed("overloaded");
-                return;
+                return None;
             };
             let mut body = vec![0u8; len as usize];
             match tokio::time::timeout_at(deadline, sock.read_exact(&mut body)).await {
                 Ok(Ok(_)) => {}
-                Ok(Err(_)) => return,
+                Ok(Err(_)) => return None,
                 Err(_) => {
                     self.counts.closed("slow_request");
-                    return;
+                    return None;
                 }
             }
             let received = 4 + len as u64;
             self.counts.received.fetch_add(received, Ordering::Relaxed);
             let unsigned = !signed.load(Ordering::Acquire);
-            if tx.send(Frame { body, room }).await.is_err() {
-                return;
-            }
+            tx.send(Frame { body, room }).await.ok()?;
             // (what a client that has not signed in sends may sign it in: the next request is
             // read, and its limits chosen, once that one is answered)
             if unsigned {
@@ -612,6 +610,8 @@ impl<A: Admission> Door<A> {
         let mut flight = FuturesOrdered::new();
         let mut last: Option<oneshot::Receiver<()>> = None;
         let mut reading = true;
+        // (a request that is not one to run with others, held until those before it are answered)
+        let mut barrier: Option<Frame> = None;
         loop {
             tokio::select! {
                 Some(step) = flight.next(), if !flight.is_empty() => {
@@ -619,12 +619,13 @@ impl<A: Admission> Door<A> {
                         return Ok(());
                     }
                 }
-                frame = rx.recv(), if reading && flight.len() < PIPELINE => {
-                    let Some(Frame { body, room }) = frame else {
+                frame = rx.recv(), if reading && barrier.is_none() && flight.len() < PIPELINE => {
+                    let Some(frame) = frame else {
                         reading = false;
                         continue;
                     };
-                    if session.token.is_some() && is_produce(&body) {
+                    if session.token.is_some() && is_produce(&frame.body) {
+                        let Frame { body, room } = frame;
                         let (next, after) = oneshot::channel();
                         let gate = Gate { prev: last.replace(after), next: Some(next) };
                         let mut snapshot = session.clone();
@@ -632,14 +633,13 @@ impl<A: Admission> Door<A> {
                             let _room = room;
                             self.dispatch(&body, &mut snapshot, peer, adv, gate).await
                         });
-                        continue;
+                    } else {
+                        barrier = Some(frame);
                     }
-                    // (not one to run with others: those before it are answered first)
-                    while let Some(step) = flight.next().await {
-                        if self.finish(&mut sock, step).await? {
-                            return Ok(());
-                        }
-                    }
+                }
+                // (those before it are answered: it is served alone)
+                _ = std::future::ready(()), if barrier.is_some() && flight.is_empty() => {
+                    let Some(Frame { body, room }) = barrier.take() else { continue };
                     last = None;
                     let step = self.dispatch(&body, &mut session, peer, adv, Gate::none()).await;
                     drop(room);
@@ -1280,17 +1280,16 @@ async fn produce<A: Admission>(
     gate.leave();
     let stored = futures::future::join_all(queued.into_iter().map(|q| async move {
         let (rx, wire, records) = q?;
-        match rx.await {
-            Ok(Ok((at, stored))) => {
+        // (the task that stores it gone is a storage error)
+        match rx.await.unwrap_or(Err(KAFKA_STORAGE_ERROR)) {
+            Ok((at, stored)) => {
                 if stored {
                     admit.used(&grant.tenant, Use::AppendedEvents, records);
                     admit.used(&grant.tenant, Use::AppendedWireBytes, wire);
                 }
                 Ok(at as i64)
             }
-            Ok(Err(code)) => Err(code),
-            // (the task that stores it is gone)
-            Err(_) => Err(KAFKA_STORAGE_ERROR),
+            Err(code) => Err(code),
         }
     }))
     .await;
@@ -1866,6 +1865,13 @@ mod model_gate {
         tokio::time::timeout(Duration::from_secs(5), c.enter())
             .await
             .expect("and goes when the first has left");
+        // one with nothing before it lets the next go when dropped
+        let (tx, rx) = oneshot::channel();
+        drop(Gate {
+            prev: None,
+            next: Some(tx),
+        });
+        rx.await.expect("sent");
         // a dropped one lets the next go too
         let (tx, rx) = oneshot::channel::<()>();
         drop(tx);

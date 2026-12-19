@@ -2122,6 +2122,15 @@ async fn claims_are_bounded_fenced_and_claimed_again() {
     n.restart().await;
     assert_eq!(read_all(&st, &stream).await, before);
     assert_eq!(st.append(&stream, &[(4, b"later")]).await.unwrap(), 4);
+    // a plain batch of a round fenced by another owner is stored on a newer epoch, once
+    let other = Owner::takeover(Arc::clone(n.client().mesh()), &stream, high * 4)
+        .await
+        .unwrap();
+    drop(other);
+    let at = st
+        .submit(&stream, vec![(5, Bytes::from_static(b"plain"))], None)
+        .await;
+    assert_eq!(at.unwrap(), Ok((5, true)), "fenced, then above it");
 }
 
 /// Owners of `n` partitions of "held", each held as a request holds it.
