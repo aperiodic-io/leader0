@@ -483,6 +483,14 @@ own records (truncate), and the zeroing of every leftover record before the log 
 recycled file starts with records of an older generation in any slot. A kill of the process
 alone (`kills`), after which the unsynced records stay in the page cache and the next open
 reads them, and a later power loss can still drop them.
+The search past the stop passes, at once, every 8-byte step whose first 4 bytes are already
+read and are not the segment's magic (`unwritten_run`): no header can start there, and the
+8-byte walk passed them one at a time (10M steps over the 80 MiB window, 75% of a restart, #40).
+It stops at every step that walk would check. `props_tail_walk` holds the run against that walk
+over buffers with magics and parts of magics anywhere, `log::proofs::unwritten_run_passes_only_
+steps_with_no_header` proves it for any bytes, and the recovery tests of `crates/storage/tests/
+log.rs` (`damage_followed_by_a_later_group_fails_closed`, `recovery_looks_for_later_groups_
+within_two_groups_and_a_record_of_a_torn_write`) still fail closed and truncate through it.
 Not modelled: two fsyncs of one open file description at once (the deferred flush and an
 inline sync share the active segment's, `try_clone`), of which Linux reports a writeback error to
 one only (errseq), so the other succeeded and a group appended meanwhile was taken as synced.
@@ -738,6 +746,18 @@ once), and no ack waits for the fsync they make cheaper. `model_roll_without_spa
 (`crates/storage/tests/log.rs`) checks both fills and both modes, by `Stats::spares_zeroed`.
 A node whose config does not name the fill reserves by `fallocate` under write caching and
 zero-fills otherwise (`node::props_spare_fill`; `storage.feature`, by `leader0_spares_zeroed_total`).
+**Decided (#40, PR #61): a fresh log's first segment stays zero-filled.** With no spare (an empty
+data directory) the open zero-fills its first segment on the opening thread, `segment_size` of
+zeros (1 GiB by default, 0.6-0.7 s on a fast disk, 1.3-1.6 s for three nodes on one disk) before
+the node listens. Reserving it by `fallocate` instead was built, measured and dropped: the start
+was 0.7 s sooner, but every fsync over that segment converts its extent, so until 1 GiB is written
+a node that fsyncs every group acknowledged 37-45% fewer MB/s at 1.8x the ack p50 and 2.6x the p99
+(saturating 27 KB appends), and +57% p99 under a light load that may take days to fill it; three
+nodes under load were 12% behind by 10 s, and CI's perf gate failed it (storage row 0.608). A
+throughput-bound node ends that first segment later than with zeros, a light one pays the p99 for
+as long as the segment lasts. Whoever needs a fast start (a test's cluster) sets a small
+`segment_size` (64 MiB: ~40 ms of zeros) or waits for its first ack; write-caching nodes already
+reserve by `fallocate`, where no ack waits for the fsync.
 A full disk still fails the roll, not a group commit: `diskfull.feature` and
 `single-node.feature`, with both fills; the shim (`lostwrites.c`) refuses `fallocate` on a full
 disk (`rustix` goes through libc for it, `use-libc`). Not verified: a filesystem that accepts
@@ -753,6 +773,7 @@ what the test reads).
 | `log::proofs::manifest_decode_never_panics` | a manifest slot of any bytes decodes or is refused, and says write caching only in format 3 | 0..=125 bytes |
 | `log::proofs::newer_never_panics` | `newer` and `slot_sums` of any bytes never panic; a format is said newer only under its magic and past `SEG_VERSION`; a slot sums only with its body inside it | 0..=29 bytes, any checksum |
 | `log::proofs::index_decode_two_keys`, `index_decode_covers_records` (`index_decode_never_panics` before) | an index file of any bytes decodes or is refused; an accepted one declares what it holds, and its key runs cover its by-key section | 0..=68 bytes: no record, two keys of up to 2 bytes; 0..=162 bytes: one record in each section, one key of up to 4 bytes |
+| `log::proofs::unwritten_run_passes_only_steps_with_no_header` | the tail walk's run (`unwritten_run`) never panics, moves a whole number of steps, at least one, and passes only steps whose 8 bytes are read and do not start with the magic | 40 bytes, any start in them, any magic |
 
 CRC-32C is stubbed (unconstrained, or constant for the round trip), so the proofs also cover a
 torn or foreign write whose checksum happens to match.
