@@ -162,6 +162,19 @@ Feature: Key-based dedup is the operator's choice
     And node 0's metrics say the cap dropped dedup ids of a stream's window
     And node 0's log says "dedup: md past dedup_max_entries"
 
+  # A replica records the ids of the batches it stores, and indexes them in slices between
+  # appends, not when a stream is first checked: an operator reads the ids as indexed, none
+  # pending, on a node no client ever appended to.
+  @enterprise
+  Scenario: A replica indexes the dedup ids it recorded on its own, with no client appending to it
+    Given a 2-node cluster with 4 MiB segments
+    When the operator sets "dedup_window_ms" to 300000 in node 0's config
+    And the operator sets "dedup_window_ms" to 300000 in node 1's config
+    And node 0 is killed and restarted
+    And node 1 is killed and restarted
+    And stream "md" gets 2 batches of 500 events with dedup ids of their own, a second apart
+    Then within 10 seconds node 1's metrics say it indexed 1000 dedup ids and holds none pending
+
   # Batch identity, not dedup: an append that cannot reach its second copy has an unknown
   # outcome, and the producer sends the same bytes again once the peer is back. A byte-identical
   # retry is a duplicate: each node holds each event once. (Kept from the A/B standby's scenario
