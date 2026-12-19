@@ -1001,13 +1001,14 @@ impl Coordinator {
         let took = t.synced.len();
         if self.enough(&t.synced) && self.enough(&t.promised) {
             self.acked = self.len;
-            return smallvec![Action::Tell(self.tell_copy()), Action::Done(Done::Claimed),];
+            return smallvec![Action::Tell(self.tell_copy()), Action::Done(Done::Claimed)];
         }
         if t.deleted <= t.floor {
             let need = self.need;
-            return smallvec![Action::Done(Done::Failed(anyhow!(
+            let e = anyhow!(
                 "{took} of the {need} nodes needed took the log, or the stream's nodes changed under the takeover"
-            )))];
+            );
+            return smallvec![Action::Done(Done::Failed(e))];
         }
         t.floor = t.deleted;
         self.adopt(t)
@@ -1123,10 +1124,10 @@ impl Coordinator {
         if a.ckpt {
             (self.ckpt, self.ckpt_node) = (Some(a.seq), None);
         }
-        smallvec![
-            Action::Tell(self.tell_copy()),
-            Action::Done(Done::Stored(a.seq)),
-        ]
+        // (each action made before the list: a line of a macro's argument is the macro's
+        // to the coverage gate)
+        let tell = Action::Tell(self.tell_copy());
+        smallvec![tell, Action::Done(Done::Stored(a.seq))]
     }
 
     // --- tell ------------------------------------------------------------------------------
@@ -1175,10 +1176,8 @@ impl Coordinator {
         }
         t.left = std::mem::take(&mut t.behind);
         t.at = TellAt::Sleep;
-        smallvec![Action::Sleep {
-            op: self.ops,
-            wait: t.wait,
-        }]
+        let (op, wait) = (self.ops, t.wait);
+        smallvec![Action::Sleep { op, wait }]
     }
 
     fn step_tell(&mut self, t: &mut Tell, e: Event) -> Option<Acts> {
@@ -1342,9 +1341,8 @@ impl Coordinator {
             return smallvec![Action::Done(Done::Failed(e))];
         }
         // (deleted below `deleted`: an owner under it is deleted)
-        smallvec![Action::Done(Done::Current(decide::current(
-            self.epoch, &said,
-        )))]
+        let current = decide::current(self.epoch, &said);
+        smallvec![Action::Done(Done::Current(current))]
     }
 
     // --- reads -----------------------------------------------------------------------------
