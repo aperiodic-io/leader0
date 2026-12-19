@@ -97,6 +97,9 @@ struct Report {
     e2e_us_p99: u64,
     /// `owned`: mean cold takeover time in ms (0 for mesh).
     takeover_ms: f64,
+    /// `owned`: one append's ack latency in the window, median and p99, in microseconds.
+    owned_p50_us: u64,
+    owned_p99_us: u64,
 }
 
 struct Shared {
@@ -254,6 +257,8 @@ async fn main() -> Result<()> {
             .copied()
             .unwrap_or(0),
         takeover_ms: 0.0,
+        owned_p50_us: 0,
+        owned_p99_us: 0,
     };
     let line = serde_json::to_string(&r)?;
     println!("{line}");
@@ -293,6 +298,7 @@ async fn owned(
             let (mut batches, mut msgs, mut k) = (0u64, 0u64, 0usize);
             let mut stall = Stall::new(&sh);
             let mut pace = Pace::new(args2.rate);
+            let mut lat: Vec<u64> = vec![];
             while !sh.stop.load(Ordering::Acquire) {
                 pace.wait().await;
                 let now = wall_us();
@@ -309,6 +315,7 @@ async fn owned(
                         if t0 >= sh.measure_from {
                             batches += 1;
                             msgs += args2.batch as u64;
+                            lat.push((t1 - t0).as_micros() as u64);
                         }
                     }
                     Err(e) => {
@@ -317,15 +324,18 @@ async fn owned(
                     }
                 }
             }
-            Ok::<_, anyhow::Error>((batches, msgs, stall.finish()))
+            Ok::<_, anyhow::Error>((batches, msgs, stall.finish(), lat))
         }));
     }
     let total = Duration::from_secs(args.warmup + args.duration);
     tokio::time::sleep(total.saturating_sub(clock::elapsed(start))).await;
     sh.stop.store(true, Ordering::Release);
     let mut done = vec![];
+    let mut lat: Vec<u64> = vec![];
     for h in producers {
-        done.push(h.await??);
+        let (b, m, st, l) = h.await??;
+        lat.extend(l);
+        done.push((b, m, st));
     }
     // Cold takeovers: seed each stream with a small acknowledged batch under an owner that
     // then goes idle, then time the next owner's claim through the same client.
@@ -372,6 +382,8 @@ async fn owned(
         sub_msgs_per_sec_each: 0.0,
         e2e_us_p99: 0,
         takeover_ms,
+        owned_p50_us: percentile(&mut lat, 50),
+        owned_p99_us: percentile(&mut lat, 99),
     };
     let line = serde_json::to_string(&r)?;
     println!("{line}");
@@ -384,6 +396,15 @@ async fn owned(
         writeln!(f, "{line}")?;
     }
     Ok(())
+}
+
+/// The `p`th percentile of `v` (sorted here), 0 for none.
+fn percentile(v: &mut [u64], p: usize) -> u64 {
+    v.sort_unstable();
+    match v.len() {
+        0 => 0,
+        n => v[(n * p / 100).min(n - 1)],
+    }
 }
 
 /// The longest wait between acks inside the measured window.
