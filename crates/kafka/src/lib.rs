@@ -43,7 +43,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use tenant::{OffsetCommitEntry, Position, Tenant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 /// The largest request the listener reads (Kafka's `socket.request.max.bytes`, 100 MiB): a
 /// longer one's connection is closed before its bytes are read. A Produce of 16 partitions of
@@ -317,6 +317,26 @@ impl Gate {
     }
 }
 
+/// A request that ends before it queued its partitions (a refused header, a parse error)
+/// lets the next go only once the one before it has: else the next would be queued ahead of
+/// a request that came first.
+impl Drop for Gate {
+    fn drop(&mut self) {
+        let Some(next) = self.next.take() else { return };
+        match (self.prev.take(), tokio::runtime::Handle::try_current()) {
+            (Some(prev), Ok(rt)) => {
+                rt.spawn(async move {
+                    let _ = prev.await;
+                    let _ = next.send(());
+                });
+            }
+            _ => {
+                let _ = next.send(());
+            }
+        }
+    }
+}
+
 /// What a request comes to: an answer, none (`acks = 0`), or the connection closed, with an
 /// answer first or not, and why (`leader0_kafka_closed_total{outcome}`).
 enum Step {
@@ -484,9 +504,10 @@ impl<A: Admission> Door<A> {
         // not before the next is read)
         let (rd, wr) = tokio::io::split(sock);
         let signed = AtomicBool::new(false);
+        let settled = Notify::new();
         let (tx, rx) = mpsc::channel(PIPELINE);
-        let reader = self.read_frames(rd, tx, peer, &signed);
-        let answers = self.answer_frames(wr, rx, peer, adv, &signed);
+        let reader = self.read_frames(rd, tx, peer, &signed, &settled);
+        let answers = self.answer_frames(wr, rx, peer, adv, &signed, &settled);
         tokio::pin!(reader, answers);
         let mut reading = true;
         loop {
@@ -507,6 +528,7 @@ impl<A: Admission> Door<A> {
         tx: mpsc::Sender<Frame>,
         peer: &str,
         signed: &AtomicBool,
+        settled: &Notify,
     ) {
         // (a client that has not signed in, or is part way through a request, has this long
         // for its next bytes: it holds no connection longer)
@@ -560,8 +582,14 @@ impl<A: Admission> Door<A> {
             }
             let received = 4 + len as u64;
             self.counts.received.fetch_add(received, Ordering::Relaxed);
+            let unsigned = !signed.load(Ordering::Acquire);
             if tx.send(Frame { body, room }).await.is_err() {
                 return;
+            }
+            // (what a client that has not signed in sends may sign it in: the next request is
+            // read, and its limits chosen, once that one is answered)
+            if unsigned {
+                settled.notified().await;
             }
         }
     }
@@ -578,6 +606,7 @@ impl<A: Admission> Door<A> {
         peer: &str,
         adv: &Advertised,
         signed: &AtomicBool,
+        settled: &Notify,
     ) -> Result<()> {
         let mut session = Session::default();
         let mut flight = FuturesOrdered::new();
@@ -615,6 +644,7 @@ impl<A: Admission> Door<A> {
                     let step = self.dispatch(&body, &mut session, peer, adv, Gate::none()).await;
                     drop(room);
                     signed.store(session.token.is_some(), Ordering::Release);
+                    settled.notify_one();
                     if self.finish(&mut sock, step).await? {
                         return Ok(());
                     }
@@ -1814,6 +1844,28 @@ mod model_gate {
         tokio::time::timeout(Duration::from_secs(5), second.enter())
             .await
             .expect("released by leave");
+        // a request that ends before it entered passes on the wait of the one before it
+        let (tx1, rx1) = oneshot::channel();
+        let mut a = Gate {
+            prev: None,
+            next: Some(tx1),
+        };
+        let (tx2, rx2) = oneshot::channel();
+        let b = Gate {
+            prev: Some(rx1),
+            next: Some(tx2),
+        };
+        let mut c = Gate {
+            prev: Some(rx2),
+            next: None,
+        };
+        drop(b);
+        let held = tokio::time::timeout(Duration::from_millis(100), c.enter()).await;
+        assert!(held.is_err(), "the third waits for the first");
+        a.leave();
+        tokio::time::timeout(Duration::from_secs(5), c.enter())
+            .await
+            .expect("and goes when the first has left");
         // a dropped one lets the next go too
         let (tx, rx) = oneshot::channel::<()>();
         drop(tx);

@@ -109,16 +109,35 @@ pub(crate) fn plan(
 }
 
 /// How many of the queue's batches (payload bytes, events) one round takes: a prefix within
-/// `ROUND_BYTES` and `ROUND_EVENTS`, and at least the first.
-fn round_len(batches: impl Iterator<Item = (usize, usize)>) -> usize {
-    let (mut bytes, mut events, mut k) = (0, 0, 0);
-    for (b, n) in batches {
-        if k > 0 && (bytes + b > ROUND_BYTES || events + n > ROUND_EVENTS) {
+/// `ROUND_BYTES` and `ROUND_EVENTS` that are all with an identity or all without, and at
+/// least the first.
+fn round_len(batches: impl Iterator<Item = (usize, usize, bool)>) -> usize {
+    let (mut bytes, mut events, mut k, mut idem) = (0, 0, 0, false);
+    for (b, n, i) in batches {
+        // (a round is all with an identity or all without: a failure of the producers' history,
+        // or of an owner that was replaced, is the first's alone, and a plain batch is tried
+        // again once as before)
+        if k > 0 && (bytes + b > ROUND_BYTES || events + n > ROUND_EVENTS || i != idem) {
             break;
         }
-        (bytes, events, k) = (bytes + b, events + n, k + 1);
+        (bytes, events, k, idem) = (bytes + b, events + n, k + 1, i);
     }
     k
+}
+
+/// A drain task's guard. A round that panics leaves no task draining: the batches left are
+/// dropped (answered as a failure) and the next batch starts a task again. A task that ends
+/// normally leaves the queue alone: it said `draining = false` under the lock when it saw the
+/// queue empty, and a batch queued since then belongs to the task that batch started.
+struct Done<'a>(&'a Queue);
+impl Drop for Done<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let mut inner = self.0.0.lock();
+            inner.queue.clear();
+            inner.draining = false;
+        }
+    }
 }
 
 impl Tenant {
@@ -155,16 +174,6 @@ impl Tenant {
 
     /// Takes the queue's rounds, one after another, until it is empty.
     async fn drain(self: &Arc<Self>, stream: &str, q: &Queue) {
-        // (a round that panics leaves no task draining: the batches left are dropped, answered
-        // as a failure, and the next batch starts a task again)
-        struct Done<'a>(&'a Queue);
-        impl Drop for Done<'_> {
-            fn drop(&mut self) {
-                let mut inner = self.0.0.lock();
-                inner.queue.clear();
-                inner.draining = false;
-            }
-        }
         let _done = Done(q);
         loop {
             let round = {
@@ -173,12 +182,13 @@ impl Tenant {
                     inner.draining = false;
                     return;
                 }
-                let k = round_len(
-                    inner
-                        .queue
-                        .iter()
-                        .map(|s| (s.events.iter().map(|e| e.1.len()).sum(), s.events.len())),
-                );
+                let k = round_len(inner.queue.iter().map(|s| {
+                    (
+                        s.events.iter().map(|e| e.1.len()).sum(),
+                        s.events.len(),
+                        s.identity.is_some(),
+                    )
+                }));
                 inner.queue.drain(..k).collect::<Vec<_>>()
             };
             self.commit_round(stream, round).await;
@@ -313,32 +323,89 @@ mod model_commit {
     use super::*;
     use proptest::prelude::*;
 
+    /// Review: a drain task that ended normally dropped what a newer task was to take, and
+    /// cleared the `draining` of a task that ran.
+    #[test]
+    fn a_drain_task_that_ends_leaves_the_queue_and_the_flag_to_the_next() {
+        let q = Queue::default();
+        let (tx, mut rx) = oneshot::channel();
+        {
+            let mut inner = q.0.lock();
+            inner.queue.push(Submit {
+                events: vec![],
+                identity: None,
+                tx,
+            });
+            inner.draining = true; // (the next task's)
+        }
+        drop(Done(&q));
+        let inner = q.0.lock();
+        assert_eq!(inner.queue.len(), 1);
+        assert!(inner.draining);
+        assert!(rx.try_recv().is_err(), "not answered a failure");
+    }
+
+    #[test]
+    fn a_drain_task_that_panics_drops_the_queue_and_the_flag() {
+        let q = Queue::default();
+        let (tx, _rx) = oneshot::channel();
+        {
+            let mut inner = q.0.lock();
+            inner.queue.push(Submit {
+                events: vec![],
+                identity: None,
+                tx,
+            });
+            inner.draining = true;
+        }
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _d = Done(&q);
+            panic!("a round");
+        }));
+        assert!(r.is_err());
+        let inner = q.0.lock();
+        assert!(inner.queue.is_empty());
+        assert!(!inner.draining);
+    }
+
+    fn rl(v: &[(usize, usize)]) -> usize {
+        round_len(v.iter().map(|&(b, n)| (b, n, false)))
+    }
+
+    /// Review: a round with one batch with an identity failed the plain batches in it too.
+    #[test]
+    fn a_round_is_all_with_an_identity_or_all_without() {
+        let v = |x: &[bool]| round_len(x.iter().map(|&i| (1, 1, i)));
+        assert_eq!(v(&[true, true, false]), 2);
+        assert_eq!(v(&[false, false, true, false]), 2);
+        assert_eq!(v(&[false, true]), 1);
+        assert_eq!(v(&[true, false]), 1);
+        assert_eq!(v(&[true]), 1);
+    }
+
     #[test]
     fn a_round_is_cut_exactly_at_its_limits() {
         assert_eq!(ROUND_BYTES, 5 * 1024 * 1024);
-        assert_eq!(round_len(std::iter::empty()), 0);
+        assert_eq!(rl(&[]), 0);
         // the first batch is taken whole, however large
-        assert_eq!(
-            round_len([(ROUND_BYTES * 2, ROUND_EVENTS * 2)].into_iter()),
-            1
-        );
-        assert_eq!(round_len([(ROUND_BYTES * 2, 1), (1, 1)].into_iter()), 1);
+        assert_eq!(rl(&[(ROUND_BYTES * 2, ROUND_EVENTS * 2)]), 1);
+        assert_eq!(rl(&[(ROUND_BYTES * 2, 1), (1, 1)]), 1);
         // bytes: the last that fits, one past it
         let half = ROUND_BYTES / 2;
-        assert_eq!(round_len([(half, 1), (half, 1), (1, 1)].into_iter()), 2);
-        assert_eq!(round_len([(half, 1), (half + 1, 1)].into_iter()), 1);
-        assert_eq!(round_len([(half + 1, 1), (half + 1, 1)].into_iter()), 1);
-        assert_eq!(round_len([(half, 1), (half, 1), (0, 1)].into_iter()), 3);
+        assert_eq!(rl(&[(half, 1), (half, 1), (1, 1)]), 2);
+        assert_eq!(rl(&[(half, 1), (half + 1, 1)]), 1);
+        assert_eq!(rl(&[(half + 1, 1), (half + 1, 1)]), 1);
+        assert_eq!(rl(&[(half, 1), (half, 1), (0, 1)]), 3);
         // events: the last that fits, one past it
         let h = ROUND_EVENTS / 2;
-        assert_eq!(round_len([(1, h), (1, h), (1, 1)].into_iter()), 2);
-        assert_eq!(round_len([(1, h), (1, h + 1)].into_iter()), 1);
-        assert_eq!(round_len([(1, h + 1), (1, h + 1)].into_iter()), 1);
+        assert_eq!(rl(&[(1, h), (1, h), (1, 1)]), 2);
+        assert_eq!(rl(&[(1, h), (1, h + 1)]), 1);
+        assert_eq!(rl(&[(1, h + 1), (1, h + 1)]), 1);
         // sums, not differences or products
-        assert_eq!(round_len([(3, 3), (ROUND_BYTES - 2, 3)].into_iter()), 1);
-        assert_eq!(round_len([(3, 3), (ROUND_BYTES - 3, 3)].into_iter()), 2);
-        assert_eq!(round_len([(3, 3), (3, ROUND_EVENTS - 2)].into_iter()), 1);
-        assert_eq!(round_len([(3, 3), (3, ROUND_EVENTS - 3)].into_iter()), 2);
+        assert_eq!(rl(&[(3, 3), (ROUND_BYTES - 2, 3)]), 1);
+        assert_eq!(rl(&[(3, 3), (ROUND_BYTES - 3, 3)]), 2);
+        assert_eq!(rl(&[(3, 3), (3, ROUND_EVENTS - 2)]), 1);
+        assert_eq!(rl(&[(3, 3), (3, ROUND_EVENTS - 3)]), 2);
     }
 
     fn id(producer: i64, seq: i32, count: i32, value: u8) -> Identity {

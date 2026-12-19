@@ -2390,3 +2390,22 @@ fn a_config_that_would_not_confine_its_clients_is_refused() {
         .is_err()
     );
 }
+
+/// Why (review): the reader runs ahead of the answerer, so the wait for the request after a
+/// sign-in was armed before the sign-in was known: a client signed in that then sat idle for
+/// the body timeout was closed as unauthenticated, and its next request over 512 KiB was
+/// refused as an unsigned peer's.
+#[tokio::test]
+async fn a_client_that_signed_in_is_not_held_to_an_unsigned_peers_limits() {
+    let n = node().await;
+    let (_d, at, _) = door(n.at, |c| c.body_timeout_ms = 300).await;
+    let mut c = Plain::signed_in(at.kafka, "tenant").await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let b = Wr::new(false);
+    let a = c.call(API_VERSIONS, 0, &b).await;
+    assert_eq!(
+        Rd::new(&a, false).i16().unwrap(),
+        0,
+        "answered after idling"
+    );
+}
