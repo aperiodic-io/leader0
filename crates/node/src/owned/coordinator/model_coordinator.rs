@@ -1280,7 +1280,7 @@ fn bench_the_coordinator() {
         if behind {
             sim.nodes.lock().unwrap()[2].down = true;
         }
-        let started = std::time::Instant::now();
+        let started = crate::clock::now();
         for seq in 0..n {
             let req = OwnerReq::Append {
                 stream: STREAM.into(),
@@ -1294,13 +1294,13 @@ fn bench_the_coordinator() {
             // (the tell after it runs out, as between a client's appends)
             tokio::task::yield_now().await;
         }
-        println!("appends {n}: {:?}", started.elapsed());
+        println!("appends {n}: {:?}", crate::clock::now() - started);
         if behind {
             sim.nodes.lock().unwrap()[2].down = false;
-            let started = std::time::Instant::now();
+            let started = crate::clock::now();
             let r = ask(claim(2), Bytes::new()).await;
             assert!(matches!(r, OwnerResp::Claimed { .. }), "{r:?}");
-            println!("claim catching up {n}: {:?}", started.elapsed());
+            println!("claim catching up {n}: {:?}", crate::clock::now() - started);
             assert!(
                 sim.state()[2].contains(&format!("held {n}")),
                 "{:?}",
