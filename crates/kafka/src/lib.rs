@@ -43,9 +43,15 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Semaphore};
 
-/// The largest request the listener reads (Kafka's `socket.request.max.bytes`): a longer one's
-/// connection is closed before its bytes are read.
-pub const MAX_REQUEST_BYTES: usize = 8 << 20;
+/// The largest request the listener reads (Kafka's `socket.request.max.bytes`, 100 MiB): a
+/// longer one's connection is closed before its bytes are read. A Produce of 16 partitions of
+/// 1 MiB is over 8 MiB, and a client whose connection closes retries the same request.
+pub const MAX_REQUEST_BYTES: usize = 100 << 20;
+/// The largest request of a client that has not signed in (ApiVersions, SASL: Kafka's 512 KiB):
+/// it holds room in the request budget for its body before it has proved who it is.
+pub const MAX_UNSIGNED_BYTES: usize = 512 << 10;
+/// The most partitions one Fetch names: each is a read and an answer outside the request budget.
+const MAX_FETCH_PARTITIONS: usize = 10_000;
 /// The longest a Fetch waits for records, whatever it asks.
 const MAX_FETCH_WAIT: Duration = Duration::from_secs(5);
 /// The most a Fetch answers, whatever it asks.
@@ -247,6 +253,12 @@ pub struct Door<A: Admission> {
     pub counts: Counts,
 }
 
+/// How long a request's body has to arrive: `wait`, and a second for each MiB (a link of 1 MiB/s
+/// at least gets a request of any size through).
+fn body_wait(wait: Duration, len: usize) -> Duration {
+    wait + Duration::from_millis((len >> 10) as u64)
+}
+
 /// A connection's sign-in.
 #[derive(Default)]
 struct Session {
@@ -438,7 +450,11 @@ impl<A: Admission> Door<A> {
                 return Ok(());
             }
             let len = i32::from_be_bytes(len);
-            let limit = MAX_REQUEST_BYTES.min(self.admitted.limit());
+            let most = match session.token.is_some() {
+                true => MAX_REQUEST_BYTES,
+                false => MAX_UNSIGNED_BYTES,
+            };
+            let limit = most.min(self.admitted.limit());
             if len <= 0 || len as usize > limit {
                 self.counts.closed("oversized");
                 tracing::warn!(
@@ -449,7 +465,7 @@ impl<A: Admission> Door<A> {
             }
             // (room is reserved before the body is allocated, and the wait for it is within
             // the body's deadline)
-            let deadline = crate::clock::now() + wait;
+            let deadline = crate::clock::now() + body_wait(wait, len as usize);
             let room = tokio::time::timeout_at(deadline, self.admitted.admit(len as usize));
             let Ok(Some(_room)) = room.await else {
                 self.counts.closed("overloaded");
@@ -1221,6 +1237,10 @@ async fn fetch<A: Admission>(
                 offset,
                 max,
             });
+            ensure!(
+                parts.len() <= MAX_FETCH_PARTITIONS,
+                "too many partitions in Fetch"
+            );
         }
         r.tags()?;
     }

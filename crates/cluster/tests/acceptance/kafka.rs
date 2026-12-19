@@ -419,6 +419,75 @@ async fn holds_none(w: &mut Mesh, topic: String, p: i32, tenant: String) {
     assert_eq!(pc.get_offset(OffsetAt::Latest).await.unwrap(), 0);
 }
 
+#[when(
+    regex = r#"^a Kafka client for tenant "(\w+)" produces one record of (\d+) MiB to each of the (\d+) partitions of "([^"]+)" in one request$"#
+)]
+async fn produce_to_each(w: &mut Mesh, tenant: String, mib: usize, parts: i32, topic: String) {
+    let big = leader0_kafka::KafkaRecord {
+        offset: 0,
+        timestamp_ms: 1_700_000_000_000,
+        key: None,
+        value: Some(bytes::Bytes::from(vec![7u8; mib << 20])),
+        headers: vec![],
+    };
+    let records = leader0_kafka::encode_record_batch(0, &[big]).unwrap();
+    let mut sock = tenant_conn(w, &tenant).await;
+    let mut pb = BytesMut::new();
+    pb.put_i16(-1);
+    pb.put_i16(-1);
+    pb.put_i32(5000);
+    pb.put_i32(1);
+    put_str(&mut pb, &topic);
+    pb.put_i32(parts);
+    for p in 0..parts {
+        pb.put_i32(p);
+        pb.put_i32(records.len() as i32);
+        pb.put_slice(&records);
+    }
+    assert!(
+        pb.len() > 8 << 20,
+        "a request past what the listener once read"
+    );
+    let mut r = rpc(&mut sock, 0, 3, 4, &pb).await;
+    assert_eq!(r.get_i32(), 1);
+    skip_str(&mut r);
+    assert_eq!(r.get_i32(), parts);
+    for p in 0..parts {
+        assert_eq!(r.get_i32(), p);
+        assert_eq!(r.get_i16(), 0, "partition {p} stored");
+        assert_eq!(r.get_i64(), 0, "base offset");
+        assert_eq!(r.get_i64(), -1, "log append time: CreateTime");
+    }
+}
+
+#[when(
+    regex = r#"^a Kafka client for tenant "(\w+)" produces (\d+) records of (\d+) MiB to "([^"]+)" partition (\d+)$"#
+)]
+async fn produce_big(w: &mut Mesh, tenant: String, n: usize, mib: usize, topic: String, p: i32) {
+    let pc = partition(w, &tenant, &topic, p).await;
+    for _ in 0..n {
+        let big = Record {
+            key: None,
+            value: Some(vec![7u8; mib << 20]),
+            headers: BTreeMap::new(),
+            timestamp: Utc.timestamp_millis_opt(1_700_000_000_000).unwrap(),
+        };
+        pc.produce(vec![big], Compression::NoCompression)
+            .await
+            .unwrap();
+    }
+}
+
+#[then(regex = r#"^"([^"]+)" partition (\d+) of tenant "(\w+)" holds (\d+) records of (\d+) MiB$"#)]
+async fn holds_big(w: &mut Mesh, topic: String, p: i32, tenant: String, n: usize, mib: usize) {
+    let got = read_all(w, &tenant, &topic, p).await;
+    assert_eq!(got.len(), n);
+    for (i, (offset, r)) in got.iter().enumerate() {
+        assert_eq!(*offset, i as i64);
+        assert_eq!(r.value.as_ref().map(Vec::len), Some(mib << 20));
+    }
+}
+
 #[then(
     regex = r#"^a damaged (\w+) batch from tenant "(\w+)" to "([^"]+)" partition (\d+) is refused as corrupt$"#
 )]
