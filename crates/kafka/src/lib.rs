@@ -528,7 +528,7 @@ impl<A: Admission> Door<A> {
                 return;
             }
             let len = i32::from_be_bytes(len);
-            let most = match session.token.is_some() {
+            let most = match signed.load(Ordering::Acquire) {
                 true => MAX_REQUEST_BYTES,
                 false => MAX_UNSIGNED_BYTES,
             };
@@ -1771,3 +1771,58 @@ fn offset_fetch<T>(
 
 #[cfg(test)]
 mod model_door;
+
+#[cfg(test)]
+mod model_gate {
+    use super::*;
+
+    #[test]
+    fn only_a_produce_frame_is_one() {
+        assert!(is_produce(&PRODUCE.to_be_bytes()));
+        assert!(is_produce(&[0, 0, 0, 3, 9, 9]));
+        assert!(!is_produce(&[]));
+        assert!(!is_produce(&[0]));
+        assert!(!is_produce(&FETCH.to_be_bytes()));
+        assert!(!is_produce(&[1, 0]));
+    }
+
+    /// A request enters when the one before it has left, or has gone; leaving lets the next in.
+    #[tokio::test]
+    async fn a_request_enters_after_the_one_before_leaves() {
+        let (tx, rx) = oneshot::channel();
+        let mut first = Gate {
+            prev: None,
+            next: Some(tx),
+        };
+        let mut second = Gate {
+            prev: Some(rx),
+            next: None,
+        };
+        first.enter().await;
+        let waiting = tokio::time::timeout(Duration::from_millis(50), second.enter()).await;
+        assert!(waiting.is_err(), "held while the first has not left");
+        let (tx, rx) = oneshot::channel();
+        let mut first = Gate {
+            prev: None,
+            next: Some(tx),
+        };
+        let mut second = Gate {
+            prev: Some(rx),
+            next: None,
+        };
+        first.leave();
+        tokio::time::timeout(Duration::from_secs(5), second.enter())
+            .await
+            .expect("released by leave");
+        // a dropped one lets the next go too
+        let (tx, rx) = oneshot::channel::<()>();
+        drop(tx);
+        let mut third = Gate {
+            prev: Some(rx),
+            next: None,
+        };
+        tokio::time::timeout(Duration::from_secs(5), third.enter())
+            .await
+            .expect("released by a drop");
+    }
+}

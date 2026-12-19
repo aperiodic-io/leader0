@@ -108,6 +108,19 @@ pub(crate) fn plan(
     out
 }
 
+/// How many of the queue's batches (payload bytes, events) one round takes: a prefix within
+/// `ROUND_BYTES` and `ROUND_EVENTS`, and at least the first.
+fn round_len(batches: impl Iterator<Item = (usize, usize)>) -> usize {
+    let (mut bytes, mut events, mut k) = (0, 0, 0);
+    for (b, n) in batches {
+        if k > 0 && (bytes + b > ROUND_BYTES || events + n > ROUND_EVENTS) {
+            break;
+        }
+        (bytes, events, k) = (bytes + b, events + n, k + 1);
+    }
+    k
+}
+
 impl Tenant {
     fn queue(&self, stream: &str) -> Arc<Queue> {
         let mut queues = self.queues.0.lock();
@@ -160,15 +173,12 @@ impl Tenant {
                     inner.draining = false;
                     return;
                 }
-                let (mut bytes, mut events, mut k) = (0, 0, 0);
-                for s in &inner.queue {
-                    let n = s.events.len();
-                    let b: usize = s.events.iter().map(|e| e.1.len()).sum();
-                    if k > 0 && (bytes + b > ROUND_BYTES || events + n > ROUND_EVENTS) {
-                        break;
-                    }
-                    (bytes, events, k) = (bytes + b, events + n, k + 1);
-                }
+                let k = round_len(
+                    inner
+                        .queue
+                        .iter()
+                        .map(|s| (s.events.iter().map(|e| e.1.len()).sum(), s.events.len())),
+                );
                 inner.queue.drain(..k).collect::<Vec<_>>()
             };
             self.commit_round(stream, round).await;
@@ -302,6 +312,34 @@ mod model_commit {
     //! (the log the reference writes is the log the round writes).
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn a_round_is_cut_exactly_at_its_limits() {
+        assert_eq!(ROUND_BYTES, 5 * 1024 * 1024);
+        assert_eq!(round_len(std::iter::empty()), 0);
+        // the first batch is taken whole, however large
+        assert_eq!(
+            round_len([(ROUND_BYTES * 2, ROUND_EVENTS * 2)].into_iter()),
+            1
+        );
+        assert_eq!(round_len([(ROUND_BYTES * 2, 1), (1, 1)].into_iter()), 1);
+        // bytes: the last that fits, one past it
+        let half = ROUND_BYTES / 2;
+        assert_eq!(round_len([(half, 1), (half, 1), (1, 1)].into_iter()), 2);
+        assert_eq!(round_len([(half, 1), (half + 1, 1)].into_iter()), 1);
+        assert_eq!(round_len([(half + 1, 1), (half + 1, 1)].into_iter()), 1);
+        assert_eq!(round_len([(half, 1), (half, 1), (0, 1)].into_iter()), 3);
+        // events: the last that fits, one past it
+        let h = ROUND_EVENTS / 2;
+        assert_eq!(round_len([(1, h), (1, h), (1, 1)].into_iter()), 2);
+        assert_eq!(round_len([(1, h), (1, h + 1)].into_iter()), 1);
+        assert_eq!(round_len([(1, h + 1), (1, h + 1)].into_iter()), 1);
+        // sums, not differences or products
+        assert_eq!(round_len([(3, 3), (ROUND_BYTES - 2, 3)].into_iter()), 1);
+        assert_eq!(round_len([(3, 3), (ROUND_BYTES - 3, 3)].into_iter()), 2);
+        assert_eq!(round_len([(3, 3), (3, ROUND_EVENTS - 2)].into_iter()), 1);
+        assert_eq!(round_len([(3, 3), (3, ROUND_EVENTS - 3)].into_iter()), 2);
+    }
 
     fn id(producer: i64, seq: i32, count: i32, value: u8) -> Identity {
         Identity {
