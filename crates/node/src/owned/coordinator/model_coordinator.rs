@@ -44,7 +44,8 @@ struct SimNode {
     fence: u64,
     log: Vec<(u64, u64)>,
     /// The owner batches it stores, by first sequence number.
-    batches: BTreeMap<u64, (u64, Bytes)>,
+    /// (its owner epoch, its end, its bytes)
+    batches: BTreeMap<u64, (u64, u64, Bytes)>,
     gone: u64,
     acked: u64,
     ckpt: Option<u64>,
@@ -63,12 +64,11 @@ impl SimNode {
     /// How far it holds the log without a gap: from its gone point, the batches of the log.
     fn held(&self) -> u64 {
         let mut at = self.gone;
-        for (&s, (epoch, b)) in &self.batches {
-            let end = Batch::parse(b.clone()).expect("stored whole").end_seq();
+        for (&s, &(epoch, end, _)) in &self.batches {
             if end <= at {
                 continue;
             }
-            if s > at || epoch_at(&self.log, s) != Some(*epoch) {
+            if s > at || epoch_at(&self.log, s) != Some(epoch) {
                 break;
             }
             at = end;
@@ -96,7 +96,7 @@ impl SimNode {
     /// Drops the batches its new runs do not hold (`truncate_losers`).
     fn adopt(&mut self, log: Vec<(u64, u64)>) {
         let cut = (self.batches.iter())
-            .find(|(s, (e, _))| epoch_at(&log, **s) != Some(*e))
+            .find(|(s, (e, _, _))| epoch_at(&log, **s) != Some(*e))
             .map(|(s, _)| *s);
         if let Some(cut) = cut {
             self.batches.split_off(&cut);
@@ -165,12 +165,17 @@ impl SimNode {
                             let run_end =
                                 log.iter().find(|r| r.1 > first).map_or(u64::MAX, |r| r.1);
                             if epoch_at(log, first) == Some(b.id.log.epoch) && end <= run_end {
-                                self.batches.retain(|&s, (_, x)| {
-                                    let e =
-                                        Batch::parse(x.clone()).expect("stored whole").end_seq();
-                                    e <= first || s >= end
-                                });
-                                self.batches.insert(first, (b.id.log.epoch, b.bytes));
+                                // (those it overlaps go: from the one that may hold `first`)
+                                let from = (self.batches.range(..first).next_back())
+                                    .map_or(first, |(&s, _)| s);
+                                let gone: Vec<u64> = (self.batches.range(from..end))
+                                    .filter(|&(&s, &(_, e, _))| e > first && s < end)
+                                    .map(|(&s, _)| s)
+                                    .collect();
+                                for s in gone {
+                                    self.batches.remove(&s);
+                                }
+                                self.batches.insert(first, (b.id.log.epoch, end, b.bytes));
                             }
                         }
                         None if *gone > held => {
@@ -197,10 +202,10 @@ impl SimNode {
             } => {
                 let mut body = vec![];
                 let mut size = 0usize;
-                for (e, b) in self.batches.values() {
-                    let parsed = Batch::parse(b.clone()).expect("stored whole");
-                    let past = end.is_some_and(|end| parsed.id.first_seq >= end);
-                    if *e != log.epoch || parsed.end_seq() <= *from_seq || past {
+                let from = (self.batches.range(..=*from_seq).next_back()).map_or(0, |(&s, _)| s);
+                for (&first, (e, last, b)) in self.batches.range(from..) {
+                    let past = end.is_some_and(|end| first >= end);
+                    if *e != log.epoch || *last <= *from_seq || past {
                         continue;
                     }
                     if size > 0 && size + b.len() > *max_bytes as usize {
@@ -260,6 +265,8 @@ struct Sim {
     calls: Mutex<Vec<u64>>,
     sent: Mutex<Vec<Vec<String>>>,
     late: Mutex<Vec<(usize, Control)>>,
+    /// Keep no log of the requests (a measure's: its cost is the coordinator's alone).
+    quiet: std::sync::atomic::AtomicBool,
 }
 
 impl Sim {
@@ -271,6 +278,7 @@ impl Sim {
             calls: Mutex::new(vec![0; n]),
             sent: Mutex::new(vec![vec![]; n]),
             late: Mutex::new(vec![]),
+            quiet: Default::default(),
         })
     }
 
@@ -342,8 +350,10 @@ impl Net for Sim {
             true => Fault::NotSent,
             false => self.fault(n, k),
         };
-        let json = serde_json::to_string(&c).expect("a request encodes");
-        self.sent.lock().unwrap()[n].push(format!("{fault:?} {json}"));
+        if !self.quiet.load(std::sync::atomic::Ordering::Relaxed) {
+            let json = serde_json::to_string(&c).expect("a request encodes");
+            self.sent.lock().unwrap()[n].push(format!("{fault:?} {json}"));
+        }
         let lost = || Err(anyhow::anyhow!("node {id}: the answer was lost"));
         let out = match fault {
             Fault::NotSent => Err(NotSent(anyhow::anyhow!("node {id} is down")).into()),
@@ -1232,4 +1242,70 @@ mod engine {
         );
         assert!(l.step(Event::TimedOut { op: 1 }).is_empty());
     }
+}
+
+/// Measures (run by hand, `--ignored`): the old owner's cost against the new host's and
+/// engine's over the same simulated nodes, no faults. `BENCH_SIDE` old or new (default new),
+/// `BENCH_N` the appends (default 3,000), `BENCH_BEHIND`: node 2 is down for the appends and
+/// back for a claim, which catches it up (the claim's time is printed).
+#[test]
+#[ignore]
+fn bench_the_coordinator() {
+    let new = std::env::var("BENCH_SIDE").map_or(true, |s| s != "old");
+    let n: u64 = std::env::var("BENCH_N").map_or(3000, |s| s.parse().unwrap());
+    let behind = std::env::var("BENCH_BEHIND").is_ok();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        let sim = Sim::new(0, 0, 3);
+        sim.quiet.store(true, std::sync::atomic::Ordering::Relaxed);
+        let net: Arc<dyn Net> = sim.clone();
+        let mesh = Mesh::<NoAddon>::sim(vec![0, 1, 2], net);
+        let mesh = move || mesh.clone();
+        let (owners, old) = (Owners::<NoAddon>::default(), reference::Owners::default());
+        let ask = |req: OwnerReq, tail: Bytes| async {
+            let body = match new {
+                true => owner::serve_with(&owners, &mesh, req, tail).await,
+                false => reference::serve(&old, &mesh, req, tail).await,
+            };
+            decode_owner::<OwnerResp>(&body).unwrap().0
+        };
+        let claim = |epoch| OwnerReq::Claim {
+            stream: STREAM.into(),
+            epoch,
+        };
+        ask(claim(1), Bytes::new()).await;
+        if behind {
+            sim.nodes.lock().unwrap()[2].down = true;
+        }
+        let started = std::time::Instant::now();
+        for seq in 0..n {
+            let req = OwnerReq::Append {
+                stream: STREAM.into(),
+                epoch: 1,
+                expect: Some(seq),
+                ckpt: false,
+                told: false,
+            };
+            let r = ask(req, owner_batch(1, seq, &[vec![7u8; 100]])).await;
+            assert!(matches!(r, OwnerResp::Stored { .. }), "{r:?}");
+            // (the tell after it runs out, as between a client's appends)
+            tokio::task::yield_now().await;
+        }
+        println!("appends {n}: {:?}", started.elapsed());
+        if behind {
+            sim.nodes.lock().unwrap()[2].down = false;
+            let started = std::time::Instant::now();
+            let r = ask(claim(2), Bytes::new()).await;
+            assert!(matches!(r, OwnerResp::Claimed { .. }), "{r:?}");
+            println!("claim catching up {n}: {:?}", started.elapsed());
+            assert!(
+                sim.state()[2].contains(&format!("held {n}")),
+                "{:?}",
+                sim.state()[2]
+            );
+        }
+    });
 }
