@@ -1,5 +1,5 @@
 //! `Voters`: the control plane's fixed voter set and the changes an operator makes to it
-//! (`crates/cluster/src/consensus.rs`: `Consensus::member`, `change_one`; docs/ARCHITECTURE.md,
+//! (`crates/cluster/src/consensus.rs`: `Consensus::change`, `change_local`, `rejoin_at`; docs/ARCHITECTURE.md,
 //! "The control plane's voters"). Raft's log with a voter set in its entries: a node in no
 //! voter set is a learner, which holds the log and counts for nothing; a change adds or
 //! removes one voter, and the nodes use the newest set in their logs, committed or not.
@@ -9,11 +9,11 @@
 //!   or a commit's (`LearnerCounted`). Code: only the voters of the membership are asked, and
 //!   counted, by the library; `Consensus::open` gives learners no vote to cast.
 //! - `one_at_a_time`: a leader appends a change only once its newest one is committed
-//!   (`Consensus::change_one` waits for the change before it answers, and a leader that
+//!   (`Consensus::change_local` commits each step before the next, and a leader that
 //!   finds one pending does not add another: the library refuses it, `InProgress`). Two
 //!   changes at once are two voters apart from the committed set, whose majorities need not meet.
 //! - `own_term`: a leader appends a change only once an entry of its own term is committed
-//!   (the library's leader appends a blank entry at the start of its term and `change_one`
+//!   (the library's leader appends a blank entry at the start of its term and `change_local`
 //!   asks for the leader's commit, `Raft::ensure_linearizable`, first). Without it a leader that
 //!   was elected on a set a change in flight has since altered may commit a change the next
 //!   election cannot see: the known single-server bug (Ongaro, 2015).
@@ -23,7 +23,7 @@
 //! it (`CommittedAgree`).
 //!
 //! Bounds: five nodes, the first three the voters (the default), the others learners a change may add; three
-//! terms; three entries a log (a leader's blank entry at the start of its term, and at most two changes in all), states one under which of the first three nodes and of the last two is which (`canonicalize`). The atomic steps
+//! terms; four entries a log (a leader's blank entry at the start of its term, and at most two changes in all: a change, a leader change, and a second change by the new leader, as a `--replace` split across a leader change makes), states one under which of the first three nodes and of the last two is which (`canonicalize`). The atomic steps
 //! (an election's votes, an append's prefix) stand for messages, and a vote or an append not
 //! sent is a step not taken: loss, and a crash, which drops a leader's role and keeps its term
 //! and log (`Crash`).
@@ -31,7 +31,7 @@
 use crate::checker::{Case, Model, check_safety};
 
 const N: usize = 5;
-const L: usize = 3;
+const L: usize = 4;
 const T: u8 = 3;
 /// The voters before any change: nodes 0 to 2, the default of three.
 const THREE: u8 = 0b00111;
@@ -397,7 +397,7 @@ mod tests {
         let learner = off(Voters::new(THREE, false, true, true));
         assert_eq!(learner, (Some("LearnerCounted"), 37));
         let two = off(Voters::new(THREE, true, false, true));
-        assert_eq!(two, (Some("OneLeaderPerTerm"), 111_328));
+        assert_eq!(two, (Some("OneLeaderPerTerm"), 144_605));
     }
 
     /// The rules hold at smaller bounds too (two terms, one change), and the states reached
@@ -414,6 +414,6 @@ mod tests {
         let counts = [small(THREE, 2, 1), small(FOUR, 2, 1), small(FOUR, 2, 2)];
         assert!(counts.iter().all(|c| c.violated.is_none()), "{counts:?}");
         let distinct: Vec<usize> = counts.iter().map(|c| c.distinct).collect();
-        assert_eq!(distinct, vec![40_071, 30_583, 125_057]);
+        assert_eq!(distinct, vec![40_071, 30_583, 278_257]);
     }
 }
