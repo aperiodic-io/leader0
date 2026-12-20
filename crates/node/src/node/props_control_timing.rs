@@ -77,3 +77,13 @@ async fn a_voter_count_other_than_3_or_5_is_refused_and_a_node_alone_has_no_vote
         Edition::Cluster("the control plane's voters")
     );
 }
+
+/// Why: the control plane's voters are on every node's copy of its log, not on a stream's
+/// nodes: a request for them is answered by the node asked (`on_its_nodes` None), as a
+/// request about one stream is sent to that stream's nodes.
+#[test]
+fn a_request_for_the_voters_is_answered_by_any_node() {
+    assert_eq!(on_its_nodes(&Control::Voters { change: None }), None);
+    let floor = Control::Floor { stream: "s".into() };
+    assert_eq!(on_its_nodes(&floor), Some("s"));
+}

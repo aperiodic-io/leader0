@@ -69,6 +69,9 @@ struct Voters {
     /// The orders of the nodes that keep the voters the voters and the learners the learners
     /// (`canonicalize`).
     perms: Vec<[usize; N]>,
+    /// The bounds: terms (at most `T`) and changes in all (`pr`'s: 3 and 2).
+    terms: u8,
+    changes: u8,
 }
 
 /// The voters a log makes: its newest change's set, committed or not, else the first.
@@ -104,6 +107,8 @@ impl Voters {
             one_at_a_time,
             own_term,
             perms: perms.collect(),
+            terms: T,
+            changes: 2,
         }
     }
 
@@ -169,7 +174,7 @@ impl Model for Voters {
         for c in 0..N {
             let own = self.voters(s, c);
             // (a node outside its own voters stands for nothing: a learner never does)
-            if own & (1 << c) == 0 || s.term[c] >= T {
+            if own & (1 << c) == 0 || s.term[c] >= self.terms {
                 continue;
             }
             let t = s.term[c] + 1;
@@ -220,7 +225,7 @@ impl Model for Voters {
             // Change(l, x): one voter added or removed.
             let ready = (!self.one_at_a_time || self.change_settled(s, l))
                 && (!self.own_term || self.own_term_committed(s, l));
-            if ready && s.changes < 2 && (s.len[l] as usize) < L {
+            if ready && s.changes < self.changes && (s.len[l] as usize) < L {
                 let v = self.voters(s, l);
                 for x in 0..N {
                     let next = v ^ (1 << x);
@@ -378,7 +383,9 @@ pub fn cases() -> Vec<Case> {
 mod tests {
     use super::*;
 
-    /// Each rule off breaks the model (the passing configs are `pr`'s: tens of seconds).
+    /// Each rule off breaks the model. (`own_term`'s counterexample needs `pr`'s bounds, minutes
+    /// in a debug build: `MC_voters_no_own_term` there; at small bounds its rule's absence
+    /// changes the count below.)
     #[test]
     fn each_rule_off_fails() {
         let off = |v: Voters| check_safety(&v).violated;
@@ -390,9 +397,22 @@ mod tests {
             off(Voters::new(THREE, true, false, true)),
             Some("OneLeaderPerTerm")
         );
-        assert_eq!(
-            off(Voters::new(FOUR, true, true, false)),
-            Some("OneLeaderPerTerm")
-        );
+    }
+
+    /// The rules hold at smaller bounds too (two terms, one change), and the states reached
+    /// are as many as the model's steps make: a step changed, or a state told apart from one
+    /// it equals (`canonicalize`), changes the count (the mutants of the model are killed
+    /// here, not in `pr` alone).
+    #[test]
+    fn every_rule_holds_at_small_bounds_over_so_many_states() {
+        let small = |init, terms, changes| {
+            let mut v = Voters::new(init, true, true, true);
+            (v.terms, v.changes) = (terms, changes);
+            check_safety(&v)
+        };
+        let counts = [small(THREE, 2, 1), small(FOUR, 2, 1)];
+        assert!(counts.iter().all(|c| c.violated.is_none()), "{counts:?}");
+        let distinct: Vec<usize> = counts.iter().map(|c| c.distinct).collect();
+        assert_eq!(distinct, vec![40_071, 30_583]);
     }
 }
