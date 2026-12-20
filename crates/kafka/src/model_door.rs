@@ -2264,12 +2264,12 @@ async fn with_the_node_gone_requests_are_refused_not_acknowledged() {
         produce_one(&mut c, "t", 1, &raw).await,
         (REQUEST_TIMED_OUT, -1)
     );
+    // (each partition was claimed when its topic was created, `Tenant::claim_partitions`: a
+    // stream no owner has held needs every node's promise, so a produce later needs a majority;
+    // with the node gone its appends time out)
     let raw = idempotent(&records(1, 0), pid, 0, 0);
-    assert_eq!(
-        produce_one(&mut c, "t", 2, &raw).await.0,
-        KAFKA_STORAGE_ERROR
-    );
-    // (no claim: no high watermark; a claim held: its own)
+    assert_eq!(produce_one(&mut c, "t", 2, &raw).await.0, REQUEST_TIMED_OUT);
+    // (a claim its failed append dropped: no high watermark; a claim held: its own)
     for (p, hwm) in [(2, -1), (3, 1)] {
         let b = fetch_body(4, 0, 1, 1 << 20, "t", &[(p, 0)]);
         let got = fetch(&mut c, 4, &b).await.remove(0);

@@ -181,6 +181,20 @@ impl Tenant {
         }
     }
 
+    /// Claims each partition of a topic just created. A stream no owner has held needs every one
+    /// of its nodes' promises (crates/models/src/owned_writer.rs, rule `fence_set`: nothing says
+    /// no plain writer's batch is on one node alone); claimed now, while the topic's creator
+    /// reaches every node, a produce later needs a majority. A partition not claimed now (a
+    /// node down) is claimed at its first produce, which then needs every node.
+    async fn claim_partitions(&self, topic: &str, partitions: i32) {
+        for p in 0..partitions {
+            let stream = self.part_stream(topic, p);
+            if let Err(e) = self.owner_for(&stream).await {
+                tracing::info!("kafka: {stream}: not claimed at its topic's creation: {e:#}");
+            }
+        }
+    }
+
     /// A live (not poisoned) owner of `stream`, taken over if this listener holds none.
     pub(crate) async fn owner_for(&self, stream: &str) -> Result<Arc<Mutex<Owner>>> {
         // Limitation: one lock over the prefix's owners while one is taken over (a partition's
@@ -339,6 +353,8 @@ impl Tenant {
             match o.append(&[(now_us(), &entry)]).await {
                 Ok(_) => {
                     self.topics.write().insert(topic.to_string(), partitions);
+                    drop(o);
+                    self.claim_partitions(topic, partitions).await;
                     return Ok(0);
                 }
                 Err(e) => {
