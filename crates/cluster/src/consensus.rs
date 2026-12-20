@@ -1695,14 +1695,17 @@ impl<T: Tenancy> ConsensusOf<T> {
                 .then_some((remove, "demoted to a learner"));
             steps.extend(marked.into_iter().chain(voter));
         }
+        // (a step not made, its leader deposed or another change under way: none after it,
+        // and the change is asked again, `ask`)
+        let mut made = true;
         for (change, what) in steps {
-            let made = self.raft.change_membership_if(change, true, still()).await;
-            if changed(made)?.is_none() {
-                return Ok(None);
+            if made {
+                let step = self.raft.change_membership_if(change, true, still()).await;
+                made = changed(step)?.is_some();
+                made.then(|| tracing::warn!("the control plane's voters: {c:?}, {what}"));
             }
-            tracing::warn!("the control plane's voters: {c:?}, {what}");
         }
-        Ok(Some(Ok(self.members())))
+        Ok(made.then(|| Ok(self.members())))
     }
 
     /// Whether the log marks node `id` as a voter that rejoins (`Rejoins`).
@@ -2669,6 +2672,9 @@ mod model {
     }
 
     struct Cluster {
+        /// A node's commits to `state.redb` wait for its lock (`Config::hold_commit`), set
+        /// before the node is opened: a disk that stalls.
+        holds: Mutex<HashMap<u64, Arc<std::sync::Mutex<()>>>>,
         n: u64,
         /// The voters of the first start (`Config::voters`): every node unless `start_with`.
         voters: Vec<u64>,
@@ -2724,6 +2730,7 @@ mod model {
         async fn start_with(n: u64, voters: Vec<u64>) -> Cluster {
             let planes = (0..n).map(|_| Arc::new(Plane::default())).collect();
             let cluster = Cluster {
+                holds: Default::default(),
                 n,
                 voters,
                 net: Arc::default(),
@@ -2756,6 +2763,7 @@ mod model {
                 dir: self.dir.path().join(id.to_string()),
                 voters: self.voters.clone(),
                 nodes: (1..=self.n).collect(),
+                hold_commit: self.holds.lock().get(&id).cloned(),
                 ..Default::default()
             };
             let wire = Arc::new(Link(id, self.net.clone()));
@@ -3957,6 +3965,7 @@ mod model {
             let n = 3;
             let planes = (0..n).map(|_| Arc::new(Plane::default())).collect();
             let c = Cluster {
+                holds: Default::default(),
                 n,
                 voters: (1..=n).collect(),
                 net: Arc::default(),
@@ -4014,6 +4023,7 @@ mod model {
             let n = 3;
             let planes = (0..n).map(|_| Arc::new(Plane::default())).collect();
             let c = Arc::new(Cluster {
+                holds: Default::default(),
                 n,
                 voters: (1..=n).collect(),
                 net: Arc::default(),
@@ -4545,6 +4555,7 @@ mod model {
     fn no_first_start_is_taken_while_two_configs_name_other_voters() {
         paused(async {
             let mut c = Cluster {
+                holds: Default::default(),
                 n: 3,
                 voters: vec![1, 2, 3],
                 net: Arc::default(),
@@ -4810,6 +4821,7 @@ mod model {
     fn a_typo_in_a_peer_s_first_voters_holds_no_first_start_once_mended() {
         paused(async {
             let mut c = Cluster {
+                holds: Default::default(),
                 n: 3,
                 voters: vec![1, 2, 3],
                 net: Arc::default(),
@@ -4847,6 +4859,27 @@ mod model {
             let m = m.unwrap().unwrap();
             assert_eq!(m.voters, vec![1, 2, 3, 4]);
             assert_eq!(m.leader, Some(leader));
+        });
+    }
+
+    /// Why: the leader makes one change of the membership at a time (`changing`): while one
+    /// holds it, a rejoin and an operator's change say they did nothing (asked again, of
+    /// whoever leads then) and `reconcile` makes none.
+    #[test]
+    fn a_change_while_another_is_under_way_does_nothing_and_is_asked_again() {
+        paused(async {
+            let c = Cluster::start_with(5, vec![1, 2, 3]).await;
+            c.learners().await;
+            let leader = c.node(1).unwrap().leader().unwrap();
+            let n = c.node(leader).unwrap();
+            {
+                let _held = n.changing.lock().await;
+                assert_eq!(n.change_local(VoterChange::Promote(4)).await.unwrap(), None);
+                let voter = (1..=3).find(|&v| v != leader).unwrap();
+                assert_eq!(n.rejoin_local(voter).await.unwrap(), None);
+                n.reconcile(&set([1, 2, 3, 4])).await.unwrap();
+            }
+            assert_eq!(roles(&c, leader), (set([1, 2, 3]), set([4, 5])));
         });
     }
 
@@ -5085,6 +5118,7 @@ mod model {
         runtime.block_on(async {
             let n = 3;
             let c = Cluster {
+                holds: Default::default(),
                 n,
                 voters: (1..=n).collect(),
                 net: Arc::default(),
