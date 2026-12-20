@@ -4465,3 +4465,282 @@ mod props_manifest_create {
         assert_eq!(segment_files(d.path()), before);
     }
 }
+
+mod props_torn_bytes {
+    //! A crash that cuts the unsynced writes at any byte, not at a record's or a page's edge:
+    //! each unsynced group keeps a prefix of its bytes of any length (the disk wrote that much
+    //! of it), the groups independently (the kernel writes back in any order), after any number
+    //! of fsyncs that completed. Recovery keeps every record an fsync covered (ack means
+    //! durable), serves only whole records of the unsynced writes, a prefix of them in order,
+    //! and refuses to open on damage that a later group's record follows.
+    use super::*;
+    use proptest::prelude::*;
+
+    /// How the log is written: an fsync per group whose `synced`th fails (the group it was for
+    /// is written, not synced, and the log is fenced), or write caching with a flush after
+    /// `synced` groups and none after.
+    #[derive(Clone, Copy, Debug)]
+    enum Mode {
+        FsyncEach,
+        Caching,
+    }
+
+    /// The records of the log's only segment as the file holds them: (offset, length), in LSN
+    /// order.
+    fn on_disk(seg: &Path) -> Vec<(u64, u64)> {
+        let (_, generation, _) = header_of(seg);
+        let data = std::fs::read(seg).unwrap();
+        let (mut off, mut v) = (4096usize, vec![]);
+        while let record::Decoded::Record { header, next, .. } =
+            record::decode(&data, off, generation)
+        {
+            v.push((off as u64, u64::from(header.len)));
+            off = next;
+        }
+        v
+    }
+
+    fn config(d: &Path, mode: Mode, fail_after: Option<u64>) -> Config {
+        let mut c = match mode {
+            Mode::FsyncEach => cfg(d, 1 << 20),
+            Mode::Caching => deferred(d, 1 << 20, 1 << 30),
+        };
+        c.failpoints.fail_data_sync_after = fail_after;
+        c
+    }
+
+    /// Writes `groups` (each its records' payload sizes), the first `synced` of them covered by
+    /// an fsync; returns the number of records of each group.
+    fn write(d: &Path, mode: Mode, groups: &[Vec<usize>], synced: usize) -> Vec<u64> {
+        // (the syncs an open makes, for the failpoint to count past)
+        drop(Log::open(config(d, mode, None)).unwrap());
+        let opened = Log::open(config(d, mode, None)).unwrap().stats().syncs;
+        let fail = matches!(mode, Mode::FsyncEach).then_some(opened + synced as u64);
+        let mut log = Log::open(config(d, mode, fail)).unwrap();
+        let mut lsn = 0;
+        let mut counts = vec![];
+        for (g, sizes) in groups.iter().enumerate() {
+            let items: Vec<(Meta, Vec<u8>)> = (sizes.iter().enumerate())
+                .map(|(k, &n)| (meta(lsn + k as u64), payload(lsn + k as u64, n)))
+                .collect();
+            let refs: Vec<(Meta, &[u8])> = items.iter().map(|(m, p)| (m.clone(), &p[..])).collect();
+            let r = log.append(&refs);
+            match mode {
+                Mode::FsyncEach if g == synced => {
+                    assert!(matches!(r, Err(Error::Fatal(_))), "group {g}: {r:?}");
+                    counts.push(sizes.len() as u64);
+                    break;
+                }
+                _ => assert_eq!(r.unwrap(), lsn, "group {g}"),
+            }
+            lsn += sizes.len() as u64;
+            counts.push(sizes.len() as u64);
+            if matches!(mode, Mode::Caching) && g + 1 == synced {
+                log.flush().unwrap();
+            }
+        }
+        counts
+    }
+
+    /// One case: returns what the open did, checked against the rules.
+    fn case(
+        mode: Mode,
+        groups: Vec<Vec<usize>>,
+        synced: usize,
+        cuts: Vec<f64>,
+        damage: Option<(f64, f64)>,
+    ) -> Result<(), TestCaseError> {
+        let d = tempfile::tempdir().unwrap();
+        let counts = write(d.path(), mode, &groups, synced);
+        check(d.path(), mode, &groups, &counts, synced, &cuts, damage)
+    }
+
+    /// The crash and the open of a log `write` left in `d`.
+    fn check(
+        d: &Path,
+        mode: Mode,
+        groups: &[Vec<usize>],
+        counts: &[u64],
+        synced: usize,
+        cuts: &[f64],
+        damage: Option<(f64, f64)>,
+    ) -> Result<(), TestCaseError> {
+        let seg = segment_files(d).pop().unwrap();
+        let written = std::fs::read(&seg).unwrap();
+        let recs = on_disk(&seg);
+        let total: u64 = counts.iter().sum();
+        prop_assert_eq!(recs.len() as u64, total, "every group is in the file");
+        // each record's group, and each group's bytes [from, to)
+        let group_of: Vec<usize> = (counts.iter().enumerate())
+            .flat_map(|(g, &n)| std::iter::repeat_n(g, n as usize))
+            .collect();
+        let first_of = |g: usize| counts[..g].iter().sum::<u64>() as usize;
+        let span = |g: usize| {
+            let (a, last) = (first_of(g), first_of(g) + counts[g] as usize - 1);
+            (recs[a].0, recs[last].0 + recs[last].1)
+        };
+        let acked: u64 = counts[..synced].iter().sum();
+        // the crash: each unsynced group keeps a prefix of its bytes, cut at any byte
+        for (g, cut) in (synced..counts.len()).zip(cuts.iter().cycle()) {
+            let (a, b) = span(g);
+            let keep = a + ((b - a) as f64 * cut) as u64;
+            patch(&seg, keep, &vec![0u8; (b - keep) as usize]);
+        }
+        // and, in a synced group, a byte the disk no longer reads back as written
+        let flipped = damage.filter(|_| synced > 0).map(|(gf, at)| {
+            let r = ((acked as f64 * gf) as usize).min(acked as usize - 1);
+            let (off, len) = recs[r];
+            let at = off + ((len as f64 * at) as u64).min(len - 1);
+            let b = std::fs::read(&seg).unwrap()[at as usize];
+            patch(&seg, at, &[b ^ 0x5A]);
+            r
+        });
+        let now = std::fs::read(&seg).unwrap();
+        let whole = |r: usize| {
+            let (off, len) = (recs[r].0 as usize, recs[r].1 as usize);
+            now[off..off + len] == written[off..off + len]
+        };
+        let opened = Log::open(config(d, mode, None));
+        if let Some(r) = flipped {
+            // damage followed by a whole record of a later group: refused, never cut away
+            let later = (r + 1..recs.len()).any(|j| group_of[j] > group_of[r] && whole(j));
+            return match opened {
+                Err(Error::Corrupt(_)) if later => Ok(()),
+                Err(e) => Err(TestCaseError::fail(format!("record {r} damaged: {e}"))),
+                Ok(log) if later => Err(TestCaseError::fail(format!(
+                    "opened at {} past damage at {r}",
+                    log.next_lsn()
+                ))),
+                // (damage that nothing follows is a torn final write to the open: the disk's
+                // loss, past what a crash does, and a lost tail is a peer's to bring back)
+                Ok(log) => {
+                    prop_assert!(log.next_lsn() <= r as u64);
+                    check_records(&log, groups, log.next_lsn())
+                }
+            };
+        }
+        let mut log = opened.map_err(|e| TestCaseError::fail(format!("open: {e}")))?;
+        let n = log.next_lsn();
+        // ack means durable: everything an fsync covered
+        prop_assert!(n >= acked, "{} of {} acknowledged records", n, acked);
+        // and past it whole unsynced records only, a prefix of them
+        let intact = (acked as usize..recs.len())
+            .take_while(|&r| whole(r))
+            .count() as u64;
+        prop_assert!(
+            n <= acked + intact,
+            "{} records, {} whole",
+            n,
+            acked + intact
+        );
+        if matches!(mode, Mode::FsyncEach) {
+            // (one torn group: its whole records are kept, the rest cut)
+            prop_assert_eq!(n, acked + intact);
+        } else {
+            // (whole groups before the first torn one are kept; that group's whole records may
+            // go with it)
+            let groups_whole = (synced..counts.len())
+                .take_while(|&g| (first_of(g)..first_of(g) + counts[g] as usize).all(whole))
+                .map(|g| counts[g])
+                .sum::<u64>();
+            prop_assert!(
+                n >= acked + groups_whole,
+                "{} records, {} in whole groups",
+                n,
+                acked + groups_whole
+            );
+        }
+        check_records(&log, groups, n)?;
+        // what the open served survives the next one, and the log takes appends past it
+        let items = [(meta(n), payload(n, 10))];
+        log.append(&[(items[0].0.clone(), &items[0].1[..])])
+            .unwrap();
+        log.flush().unwrap();
+        drop(log);
+        let log = Log::open(config(d, mode, None)).unwrap();
+        prop_assert_eq!(log.next_lsn(), n + 1);
+        check_records(&log, groups, n)?;
+        let s = log.stats();
+        prop_assert_eq!(
+            (s.recovery_truncated_records, s.recovery_truncated_bytes),
+            (0, 0)
+        );
+        Ok(())
+    }
+
+    /// The log's first `n` records are those written, byte for byte.
+    fn check_records(log: &Log, groups: &[Vec<usize>], n: u64) -> Result<(), TestCaseError> {
+        let sizes: Vec<usize> = groups.iter().flatten().copied().collect();
+        let r = log.reader();
+        for i in 0..n {
+            let rec = r
+                .read(i)
+                .unwrap()
+                .ok_or_else(|| TestCaseError::fail(format!("{i} missing")))?;
+            prop_assert_eq!(&rec.meta, &meta(i));
+            prop_assert_eq!(
+                &rec.payload[..],
+                &payload(i, sizes[i as usize])[..],
+                "lsn {}",
+                i
+            );
+        }
+        Ok(())
+    }
+
+    fn groups() -> impl Strategy<Value = Vec<Vec<usize>>> {
+        prop::collection::vec(prop::collection::vec(0usize..700, 1..4), 1..7)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
+
+        /// Why: the storage tests tore the last write at a record's edge, a fraction of it with
+        /// every fsync done, or at 512-byte blocks (`sim_disk`); a disk can keep any number of
+        /// bytes of a write, and a crash comes after any fsync.
+        #[test]
+        fn a_crash_that_cuts_the_unsynced_writes_at_any_byte_loses_nothing_synced(
+            caching in any::<bool>(),
+            (groups, synced) in groups().prop_flat_map(|g| { let n = g.len(); (Just(g), 0..n) }),
+            cuts in prop::collection::vec(0.0f64..=1.0, 1..7),
+        ) {
+            let mode = if caching { Mode::Caching } else { Mode::FsyncEach };
+            case(mode, groups, synced, cuts, None)?;
+        }
+
+        /// Why: recovery tells a torn final write (cut) from damage (refused) by a later
+        /// group's record past it; with the unsynced writes cut at any byte, a flipped byte of
+        /// a synced record is refused whenever a whole record of a later group follows it.
+        #[test]
+        fn damage_to_a_synced_record_that_a_later_group_follows_is_refused(
+            (groups, synced) in prop::collection::vec(prop::collection::vec(0usize..700, 1..4), 2..7)
+                .prop_flat_map(|g| { let n = g.len(); (Just(g), 1..n) }),
+            cuts in prop::collection::vec(0.0f64..=1.0, 1..7),
+            damage in (0.0f64..1.0, 0.0f64..1.0),
+        ) {
+            case(Mode::FsyncEach, groups, synced, cuts, Some(damage))?;
+        }
+    }
+
+    /// Every byte offset of a two-record group's write, one at a time, after two synced
+    /// groups: the cut keeps exactly the records whole on disk.
+    #[test]
+    fn every_cut_offset_of_one_group() {
+        let groups = vec![vec![40], vec![3], vec![100, 61]];
+        let template = tempfile::tempdir().unwrap();
+        let counts = write(template.path(), Mode::FsyncEach, &groups, 2);
+        let recs = on_disk(&segment_files(template.path()).pop().unwrap());
+        let (a, b) = (recs[2].0, recs[3].0 + recs[3].1);
+        for keep in a..=b {
+            let d = tempfile::tempdir().unwrap();
+            for e in std::fs::read_dir(template.path()).unwrap() {
+                let p = e.unwrap().path();
+                std::fs::copy(&p, d.path().join(p.file_name().unwrap())).unwrap();
+            }
+            // (the middle of the byte, so the fraction lands on it)
+            let cut = (((keep - a) as f64 + 0.5) / (b - a) as f64).min(1.0);
+            check(d.path(), Mode::FsyncEach, &groups, &counts, 2, &[cut], None)
+                .unwrap_or_else(|e| panic!("cut at {keep}: {e}"));
+        }
+    }
+}
