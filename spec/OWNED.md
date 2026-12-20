@@ -991,3 +991,163 @@ request is checked only where a request hangs or waits on the clock. Tells runni
 an append are interleaved by the paused clock only (no Shuttle run: the engine holds no shared
 state, and the host's shared state, the counts of tells and catch-ups, is the atomics it was).
 No unbounded proof or liveness.
+
+## 11. Membership by per-epoch configurations (modelled; the build waits on a format change)
+
+### 11.1 Sources
+
+- **Matchmaker Paxos**: M. Whittaker, N. Giridharan, A. Szekeres, J. M. Hellerstein, H. Howard,
+  F. Nawab, I. Stoica, "Matchmaker Paxos: A Reconfigurable Consensus Protocol", Journal of
+  Systems Research 1(1), 2021 (arXiv:2007.09468).
+  - §3.2: the proposer of round `i` registers its configuration `C_i` with the matchmakers
+    (MatchA/MatchB) and learns every earlier one not retired, `H_i`. It runs phase 1 against a
+    phase-1 quorum of every configuration in `H_i`, then phase 2 in `C_i` alone.
+  - §3.3: the proof, by `P(i)`: no value other than the one proposed in round `i` is chosen
+    below `i`.
+  - §3.4–3.5 and appendix A: the configurations below `i` may be retired (GarbageA, the
+    matchmakers' `w`) once a value is chosen in round `i`, or round `i`'s phase 1 found none,
+    or the chosen value is stored on `f + 1` machines and a phase-2 quorum of `C_i` is told so.
+  - §4.5: MultiPaxos.
+  - §5: reconfiguring the matchmakers themselves.
+- **Delos**: M. Balakrishnan et al., "Virtual Consensus in Delos", OSDI 2020.
+  - §3.2: a reconfiguration seals the active loglet, reads its tail (`checkTail`), and installs
+    the next chain in the MetaStore by a conditional write. An append on a sealed loglet fails.
+  - §3.4: originally stated that `checkTail` and its seal check may run in parallel.
+- **Erratum** to "Virtual Consensus in Delos", D. Geraghty, M. Balakrishnan, S. Mapara and
+  D. Devecsery, 11 July 2025 (maheshba.bitbucket.io/papers/delos-erratum.pdf).
+  - A tail check must be linearized before its seal check, and an append before its seal check.
+  - The failure they correct: a tail read after a seal returns a position below one an earlier
+    read had seen, and an acknowledged append falls outside the new chain.
+  - Some zombie appends (those the reconfiguration's tail check saw) do join the log.
+
+### 11.2 The design checked
+
+The design maps those sources onto owned streams:
+- **Round and configuration.** A claim at epoch `e` is round `e`. Its configuration `C_e` is the
+  stream's nodes by the list its node goes by, chosen alongside the claim.
+- **Matchmakers.** These are the stream's own nodes, not the control plane. A promise records
+  `(e, C_e)` in the node's chain, durably (`register_at_promise`), and hands over the
+  configurations it holds that are not retired.
+- **The seal.** It is the promise's fence: a node fenced at `e` refuses an older owner's
+  appends.
+- **Phase 1.** It needs a majority of every configuration the claim hears of
+  (`phase1_all`), and of every list its promisers go by (`lists_in_replies`, `Node::owner_lists`
+  as today). While no owner's log is handed over, it needs every node of each (§4.1).
+- **List changes.** A node whose list changes, a member of both lists too, takes the chain and
+  entries of a majority of the list it left before it promises under the new one
+  (`settle_pulls`).
+- **Retirement.** A claim retires the configurations below its own only once its log is
+  adopted by a majority of `C_e` (`retire_after_adopt`; Matchmaker Paxos's first scenario).
+- **Release.** A node the list leaves out answers no claim once it has released
+  (`released_silent`).
+- **The erratum's orderings.** An append's store and fence check are one step
+  (`append_before_seal_check`), and a promise looks at what it holds after its fence is
+  recorded (`tail_after_seal`).
+
+### 11.3 Model and results
+
+`OwnedConfig` (crates/models/src/owned_config.rs) has five nodes and three scenarios:
+- a raise, ABC → ABCDE;
+- a shrink, ABCDE → ABC;
+- ABC → ABCDE → ABC, with A and B skipping the middle list.
+
+The old owner's append and the new claim overlap, and so do list changes and releases. The
+model starts from claim 0 established, after an owner before it, so claim 0 needed only a
+majority. It checks `NoLostAck`, `Agreement`, `SafeRetirement` and `ExclusiveMode`.
+
+| Config | Rule off | Verdict |
+|---|---|---|
+| `MC_owned_config_raise` | none | holds, 855,072 states |
+| `MC_owned_config_shrink` | none | holds, 22,035,001 states (about 100 s) |
+| `MC_owned_config_writer` | none (one list, a plain writer acknowledged on one node) | holds |
+| `MC_owned_config_phase1_view` | `phase1_all` (raise) | `NoLostAck` |
+| `MC_owned_config_unregistered` | `register_at_promise` (skip) | `NoLostAck` |
+| `MC_owned_config_no_pull` | `settle_pulls` (raise) | `NoLostAck` |
+| `MC_owned_config_retire_early` | `retire_after_adopt` (shrink) | `SafeRetirement` |
+| `MC_owned_config_seal_first` | `append_before_seal_check` (raise; the erratum) | `NoLostAck` |
+| `MC_owned_config_tail_first` | `tail_after_seal` (raise; the erratum) | `NoLostAck` |
+| `MC_owned_config_lists_unnamed` | `lists_in_replies` (shrink) | `NoLostAck` |
+| `MC_owned_config_release_early` | `released_silent` (shrink) | `NoLostAck` |
+
+The model found three rules its first draft lacked, each with a counterexample:
+
+1. **Registration at the promisers alone does not reach a later claim across a shrink.**
+   Claim 0's configuration was registered on C, D and E. A and B, then on ABC, gave a
+   majority of ABC that never heard it.
+   - Matchmaker Paxos's fixed set of matchmakers has no counterpart here.
+   - The intersection is carried by list changes instead: every node whose list changes pulls
+     from a majority of the list it left (`settle_pulls`, wider than the code's pull for a new
+     member).
+   - And every reply names its node's list (`lists_in_replies`).
+2. **With four nodes, every rule-off config held**: any majority of ABCD meets any majority of
+   ABC. The bounds stay at five, the smallest where a majority of the new list can miss a
+   majority of the old.
+3. **Waiting for retirement before releasing is not a safety rule** once a released node
+   answers no claim; it keeps a shrink below a majority of the old configuration available.
+
+**Not verified.** `MC_owned_config_skip` with every rule on runs past 13 GB, above a CI
+runner's memory, so it is in neither `pr` nor `nightly`. The skipping scenario is checked only
+by `MC_owned_config_unregistered`, which finds its violation early. `OwnedChain` (§5.2) remains
+the check of a skipped list's obligation under the code's rules.
+
+The model abstracts several steps to fit:
+- a list change and its settling are one step (a crash between copying and settling is
+  `MC_owned_skew_crash`, which holds);
+- claim 1's adoption and the old owner's append (with the erratum's rule on) are one step
+  each;
+- claim 0's promise round is not modelled (`OwnedStreams`).
+
+The existing `OwnedSkew` and `OwnedChain` configs are unchanged and keep their verdicts.
+
+### 11.4 What the code has, and what it lacks
+
+| Rule | In the code today |
+|---|---|
+| `append_before_seal_check` | Yes: an `Own`'s fence check and its write are one look under the copies lock (`Copies::drive`) |
+| `tail_after_seal` | Yes: a promise answers what it holds after its fence is durable (`Observe(Held)` after `Persisted`) |
+| `released_silent` | Yes: a node not of the stream by its list refuses an owner's request (`Node::owned_control`) |
+| `lists_in_replies` | Yes: `Node::owner_lists` |
+| `phase1_all` | For lists, not for per-epoch configurations: `decide::enough` needs a majority of each list named |
+| `settle_pulls` | Only for a node new to the stream (`Node::pull_copies`, `gained`); a member of both lists names its `since` lists until it settles instead |
+| `register_at_promise` | No: a promise records only the fence; nothing names the configuration a claim used |
+| `retire_after_adopt` | No: `since` is cleared when the node settles (`record_handed_off`), not when a claim is established under the new list |
+
+### 11.5 Stopped: the durable evidence the current format lacks
+
+`register_at_promise` and `retire_after_adopt` need each stream's configuration chain stored
+durably on its own nodes. A promise must record `(epoch, configuration)` before it answers, and
+retirement must record the epoch below which configurations are forgotten.
+
+The copy's record in `streams.redb` (`owned::Copy::encode`, version 4) holds only the fence,
+mark, checkpoint, gone point and runs. As the plan requires, the build stops here with a
+versioned migration proposed:
+
+- **Record version 5.** Version 4's fields, then the chain: a count, and per entry
+  - the epoch,
+  - the placement list's version,
+  - the configuration's node mask (64-bit, so a node id up to 63);
+
+  then `retired_below` (the epoch below which entries were retired). A chain entry costs
+  24 bytes. Retirement keeps a stream's chain at a few entries, since a settled stream holds
+  its last claim's alone.
+- **Reading.** Version 4 records read with an empty chain and `retired_below = 0`. A claim on
+  such a copy hears its configuration only from the lists replies name, which is today's rule,
+  until the next promise registers one. `OLDEST` stays 3 (N-1).
+- **Rolling back.** A node of the release before refuses a version-5 record by name
+  (`decode_named`), as it refuses any newer version. A rollback after a claim of the new
+  release therefore needs the copy rewritten at version 4. The proposal is that the new release
+  writes version 5 only once every node of the cluster runs it (the cluster's lowest peer
+  protocol), so a rollback inside a rolling upgrade loses nothing.
+- **N-1 upgrade test.** A node of the release before writes version-4 copies. They are read by
+  the new release, claimed, and written as version 5 once the cluster's lowest protocol allows
+  it. A version-5 record offered to a release-before node is refused by name.
+- **Wire.** `ControlResp::Copy` gains the chain (`chain: Vec<(u64, u32, u64)>`, a defaulted
+  JSON field), and `Control::Promise` the claim's configuration. An owner of the release before
+  sends no configuration, and nodes register none for it.
+- **Ad-hoc settlement it supersedes, once built.** `record_handed_off`'s clearing of `since`
+  is replaced by retirement on a claim's establishment. The new-member-only `pull_copies` is
+  replaced by a pull for every node whose list changed. `since` lists in replies stay
+  (`lists_in_replies`).
+
+The control plane's state is unchanged: the chain is per stream, on that stream's nodes, and
+an owner's failover still takes no Raft step.

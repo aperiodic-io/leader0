@@ -32,6 +32,7 @@ mod mesh_b;
 mod multifeed;
 mod multirelay;
 mod owned;
+mod owned_config;
 mod owned_coordinator;
 mod owned_group;
 mod owned_replica;
@@ -95,6 +96,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(owned_replica::cases());
     out.extend(owned_skew::cases());
     out.extend(owned_writer::cases());
+    out.extend(owned_config::cases());
     out.extend(owner_rpc::cases());
     out.extend(peer_link::cases());
     out.extend(repairskip::cases());
@@ -157,6 +159,7 @@ mod tests {
                 ("latest", latest::cases().len(), 4),
                 ("manifest_chain", manifest_chain::cases().len(), 8),
                 ("owned", owned::cases().len(), 68),
+                ("owned_config", owned_config::cases().len(), 11),
                 ("owned_coordinator", owned_coordinator::cases().len(), 4),
                 ("owned_group", owned_group::cases().len(), 4),
                 ("owned_replica", owned_replica::cases().len(), 9),

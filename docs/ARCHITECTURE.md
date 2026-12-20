@@ -1546,6 +1546,11 @@ the nodes the list adds, and off the nodes it leaves out.
   answer (a claim it runs fails, its outcome not known). Not covered: a plain writer's batch of
   a recreated stream acknowledged before the delete reached a majority of its nodes (no
   promise then names the floor).
+- **Membership by per-epoch configurations is designed, not built**: a claim's configuration
+  recorded on its promisers and retired once a later claim is established (Matchmaker Paxos),
+  sealed by the promise's fence (Delos), is modelled (`OwnedConfig`, spec/OWNED.md §11) and
+  waits on a version 5 of the owned copy's record, which must hold each stream's configuration
+  chain. Until then the rules below (lists named in replies, `since`, the fresh follow) hold.
 - **An owner's majority is of every list its nodes name**: each node's answer to an owner
   (`ControlResp::Copy`'s `lists`) names the stream's nodes by the list it goes by and by each
   list since it last settled (`Node::owner_lists`), and an owner's takeover (its promises and
