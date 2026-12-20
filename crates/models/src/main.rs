@@ -158,7 +158,7 @@ mod tests {
                 ("owned_group", owned_group::cases().len(), 4),
                 ("owned_replica", owned_replica::cases().len(), 9),
                 ("owned_skew", owned_skew::cases().len(), 10),
-                ("owned_writer", owned_writer::cases().len(), 35),
+                ("owned_writer", owned_writer::cases().len(), 37),
                 ("owner_rpc", owner_rpc::cases().len(), 8),
                 ("peer_link", peer_link::cases().len(), 5),
                 ("repairskip", repairskip::cases().len(), 39),

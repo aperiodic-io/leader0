@@ -134,8 +134,10 @@ struct State {
     logged: [u8; CLAIMS],
     owns: [bool; CLAIMS],
     /// Nodes that go by a list naming the stream's owned class (`Rules::owned`), each taken
-    /// at its own time.
+    /// at its own time, and those the claim's node heard going by it (`peers_newest`).
     cls: u8,
+    seen: u8,
+    wiped: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -175,6 +177,11 @@ struct Rules {
     /// A claim needs only a majority by the class once every node of the stream goes by it
     /// (the claim's node knows the lists its peers go by). Off, once its promisers do.
     class_settled: bool,
+    /// A node that starts acknowledges nothing before it has asked its peers' lists and goes by
+    /// the newest (Placement rule `restart_looks`, `Node::look` in `append_timed`): a node wiped
+    /// and back on a config without the class takes the class again, its store empty, before it
+    /// takes a plain write. Off, it takes plain writes by its config's list.
+    restart_looks: bool,
 }
 
 const ALL: Rules = Rules {
@@ -193,6 +200,7 @@ const ALL: Rules = Rules {
     class_refuses: true,
     adopt_clean: true,
     class_settled: true,
+    restart_looks: true,
 };
 
 /// `ALL` with the fence-set rule on.
@@ -222,6 +230,8 @@ struct OwnedWriter {
     stale: bool,
     /// The stream's owned class, taken by each node at its own time (the list's skew).
     class: bool,
+    /// A node may be wiped once (`Wipe`).
+    wipe: bool,
 }
 
 impl OwnedWriter {
@@ -264,7 +274,7 @@ impl OwnedWriter {
         let all = (1u8 << NODES) - 1;
         match (self.class, self.r.class_settled) {
             (false, _) => false,
-            (true, true) => s.cls == all,
+            (true, true) => s.seen == all,
             (true, false) => s.promised[c] != 0 && s.promised[c] & !s.cls == 0,
         }
     }
@@ -312,7 +322,7 @@ impl Model for OwnedWriter {
                 s.pending & bit != 0,
                 s.repairing & bit != 0,
                 s.admitted & bit != 0,
-                (s.deleted & bit != 0, s.cls & bit != 0),
+                (s.deleted & bit != 0, s.cls & bit != 0, s.seen & bit != 0),
                 flags(s.saw),
                 flags(s.recorded),
                 flags(s.looked),
@@ -335,6 +345,7 @@ impl Model for OwnedWriter {
         t.admitted = rename(old.admitted);
         t.deleted = rename(old.deleted);
         t.cls = rename(old.cls);
+        t.seen = rename(old.seen);
         for (j, &i) in order.iter().enumerate() {
             t.fence[j] = old.fence[i];
             t.owner_log[j] = old.owner_log[i];
@@ -459,6 +470,29 @@ impl Model for OwnedWriter {
                 if s.cls & bit == 0 && !(self.r.adopt_clean && held) {
                     let mut t = *s;
                     t.cls |= bit;
+                    out.push(t);
+                }
+                // Heard(n): the claim's node hears node `n`'s list (a repair pass)
+                let heard = match s.cls & bit != 0 {
+                    true => s.seen | bit,
+                    false => s.seen & !bit,
+                };
+                if heard != s.seen {
+                    let mut t = *s;
+                    t.seen = heard;
+                    out.push(t);
+                }
+                // Wipe(n): node `n` comes back empty on a config without the class (once, and
+                // only a node that holds no promise: its fences are its own matter)
+                if self.wipe && !s.wiped && s.cls & bit != 0 && s.fence[n] == 0 {
+                    let mut t = *s;
+                    if !self.r.restart_looks {
+                        t.cls &= !bit;
+                    }
+                    (t.stored, t.evidence) = (s.stored & !bit, s.evidence & !bit);
+                    (t.admitted, t.pending) = (s.admitted & !bit, s.pending & !bit);
+                    t.repairing &= !bit;
+                    t.wiped = true;
                     out.push(t);
                 }
             }
@@ -603,6 +637,7 @@ fn run_writer(
         exclusive_first: false,
         stale: false,
         class: false,
+        wipe: false,
     })
 }
 
@@ -620,6 +655,7 @@ fn run_k(r: Rules, k: u32) -> CheckResult {
         exclusive_first: true,
         stale: false,
         class: false,
+        wipe: false,
     })
 }
 
@@ -636,6 +672,24 @@ fn run_classed(r: Rules) -> CheckResult {
         exclusive_first: true,
         stale: false,
         class: true,
+        wipe: false,
+    })
+}
+
+/// `run_classed` with a node wiped once, back on a config without the class.
+fn run_classed_wiped(r: Rules) -> CheckResult {
+    check_safety(&OwnedWriter {
+        r,
+        claims: 2,
+        retention: false,
+        lifecycle: false,
+        extended: true,
+        k: 1,
+        shortcut: true,
+        exclusive_first: true,
+        stale: false,
+        class: true,
+        wipe: true,
     })
 }
 
@@ -652,6 +706,7 @@ fn run_k_recreated(r: Rules) -> CheckResult {
         exclusive_first: true,
         stale: true,
         class: false,
+        wipe: false,
     })
 }
 
@@ -1019,6 +1074,14 @@ pub fn cases() -> Vec<Case> {
             Some("ExclusiveMode"),
             || run_classed(fs(|r| r.class_settled = false)),
         ),
+        w("owned_writer/MC_owned_writer_class_wiped", None, || {
+            run_classed_wiped(FENCE_SET)
+        }),
+        w(
+            "owned_writer/MC_owned_writer_class_unlooked",
+            Some("ExclusiveMode"),
+            || run_classed_wiped(fs(|r| r.restart_looks = false)),
+        ),
         // The same rule while the copies change: on a raise every old node is in the new list,
         // so a claim of all of it meets the writer's node even with the stale follow; on a
         // shrink the writer's node may leave, and only the fresh follow carries its evidence.
@@ -1063,6 +1126,7 @@ mod tests {
             exclusive_first: false,
             stale: false,
             class: false,
+            wipe: false,
         };
         let s = State::default();
         assert!(m.refuses(true, &s, 0, true));
@@ -1091,6 +1155,7 @@ mod tests {
             exclusive_first: false,
             stale: false,
             class: false,
+            wipe: false,
         };
 
         let mut s = State {
@@ -1121,6 +1186,7 @@ mod tests {
             exclusive_first: false,
             stale: false,
             class: false,
+            wipe: false,
         };
         let with = |n: usize| State {
             stored: 1 << n,
@@ -1185,6 +1251,7 @@ mod tests {
             exclusive_first: true,
             stale: false,
             class: false,
+            wipe: false,
         };
         let s = State::default();
         let needs = |r: Rules| [1, 2, 3].map(|k| m(k, r).need(&s, 0));
@@ -1240,7 +1307,7 @@ mod tests {
     /// Each `pr` case's states, pinned (the checker is a serial BFS, so a failing case's count to
     /// its counterexample is fixed too): a step, a rule or the symmetry reduction changed changes
     /// them, as a mutant of `next` or `canonicalize` does without changing a verdict.
-    const DISTINCT: [(&str, usize); 35] = [
+    const DISTINCT: [(&str, usize); 37] = [
         ("owned_writer/MC_owned_writer", 53257),
         ("owned_writer/MC_owned_writer_claimed", 1115),
         ("owned_writer/MC_owned_writer_look_first", 2683),
@@ -1267,10 +1334,12 @@ mod tests {
         ("owned_writer/MC_owned_writer_k1_fence_as_log", 7609),
         ("owned_writer/MC_owned_writer_k1_recreate", 505585),
         ("owned_writer/MC_owned_writer_k1_stale_log", 434758),
-        ("owned_writer/MC_owned_writer_class", 90578),
-        ("owned_writer/MC_owned_writer_class_takes_writes", 78511),
-        ("owned_writer/MC_owned_writer_class_over_a_batch", 75522),
-        ("owned_writer/MC_owned_writer_class_by_promisers", 23980),
+        ("owned_writer/MC_owned_writer_class", 182119),
+        ("owned_writer/MC_owned_writer_class_takes_writes", 418067),
+        ("owned_writer/MC_owned_writer_class_over_a_batch", 421058),
+        ("owned_writer/MC_owned_writer_class_by_promisers", 33059),
+        ("owned_writer/MC_owned_writer_class_wiped", 333827),
+        ("owned_writer/MC_owned_writer_class_unlooked", 406235),
         ("owned_writer/MC_owned_writer_copies_k1", 6522),
         ("owned_writer/MC_owned_writer_copies_k1_stale", 23286),
         ("owned_writer/MC_owned_writer_copies_k1_short", 23298),
