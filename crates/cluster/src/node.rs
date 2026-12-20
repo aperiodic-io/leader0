@@ -609,8 +609,9 @@ pub struct NodeOf<T: Tenancy> {
     peer_lists: parking_lot::Mutex<HashMap<u32, (u64, u64)>>,
     /// The last list each peer answered with, kept while it does not answer: a node that starts
     /// takes no plain write before it goes by the newest list its peers do (Placement rule
-    /// `restart_looks`), so a peer down since goes by that one or a newer (`classed`).
-    peers_newest: parking_lot::Mutex<HashMap<u32, (u64, u64)>>,
+    /// `restart_looks`), so a peer down since goes by that one or a newer (`classed`); with
+    /// that list's owned classes, which a newer list need not keep.
+    peers_newest: parking_lot::Mutex<HashMap<u32, ((u64, u64), Arc<Rules>)>>,
     /// The peers of the lists since the node settled that its own list leaves out
     /// (`Node::fan_also`), kept so each append does not dial them anew.
     old_peers: parking_lot::Mutex<Vec<Arc<Peer>>>,
@@ -2185,14 +2186,16 @@ impl<T: Tenancy> NodeOf<T> {
 
     /// Peer `id`'s list as last heard (`peer_lists`; None: it did not answer with one), and the
     /// last it answered with (`peers_newest`, kept while it does not answer).
-    fn heard_list(&self, id: u32, key: Option<(u64, u64)>) {
-        let Some(key) = key else {
+    fn heard_list(&self, id: u32, list: Option<((u64, u64), &Rules)>) {
+        let Some((key, rules)) = list else {
             self.peer_lists.lock().remove(&id);
             return;
         };
         self.peer_lists.lock().insert(id, key);
         // (what it answers now, an older list included: a peer wiped and back on its config)
-        self.peers_newest.lock().insert(id, key);
+        self.peers_newest
+            .lock()
+            .insert(id, (key, Arc::new(rules.clone())));
     }
 
     /// Whether a claim of `stream` needs only a majority by its owned class (`Ext::classed`):
@@ -2217,9 +2220,11 @@ impl<T: Tenancy> NodeOf<T> {
         // and that refused it, holding a plain batch, is down at the settle, `forget_dropped`,
         // and is heard on the list before)
         m.peers.iter().all(|p| {
-            heard
-                .get(&p.cfg.id)
-                .is_some_and(|&(v, k)| v > m.version || (v, k) == m.key)
+            heard.get(&p.cfg.id).is_some_and(|((v, k), r)| {
+                // (a newer list goes by its own classes: one that never took this one, a
+                // peer gone from its config's list straight to it, does not own the stream)
+                (*v > m.version && owned_by(r, stream)) || (*v, *k) == m.key
+            })
         })
     }
 
@@ -2351,7 +2356,7 @@ impl<T: Tenancy> NodeOf<T> {
                 self.heard_list(p.cfg.id, None);
                 return None;
             };
-            self.heard_list(p.cfg.id, Some(list_key(version, &nodes, &rules)));
+            self.heard_list(p.cfg.id, Some((list_key(version, &nodes, &rules), &rules)));
             Some((version, nodes, rules))
         });
         // (a read's re-ask ends once the list agrees: a peer that hangs holds up no read whose
@@ -3065,7 +3070,7 @@ impl<T: Tenancy> NodeOf<T> {
                 nodes,
                 rules,
                 ..
-            }) => Some(list_key(*version, nodes, rules)),
+            }) => Some((list_key(*version, nodes, rules), rules)),
             _ => None,
         };
         self.heard_list(p.cfg.id, key);

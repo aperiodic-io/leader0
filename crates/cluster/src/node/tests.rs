@@ -8346,15 +8346,13 @@ mod model_owned_class {
         assert!(matches!(repaired, Local::Stored), "repair refused");
         // (a peer is taken as going by the list it last answered with, kept while it is down: a
         // node back takes no plain write before it goes by the newest, `restart_looks`)
-        node.heard_list(7, Some((1, 1)));
-        node.heard_list(7, Some((0, 0)));
-        assert_eq!(node.peers_newest.lock().get(&7), Some(&(0, 0)));
+        let r = node.members().rules.clone();
+        node.heard_list(7, Some(((1, 1), &r)));
+        node.heard_list(7, Some(((0, 0), &r)));
+        let newest = || node.peers_newest.lock().get(&7).map(|x| x.0);
+        assert_eq!(newest(), Some((0, 0)));
         node.heard_list(7, None);
-        assert_eq!(
-            node.peers_newest.lock().get(&7),
-            Some(&(0, 0)),
-            "forgot one down"
-        );
+        assert_eq!(newest(), Some((0, 0)), "forgot one down");
     }
 
     /// Why (rule `adopt_clean`): a node that took a plain batch of a stream before its list
@@ -8425,6 +8423,92 @@ mod model_owned_class {
             ..m.rules.clone()
         };
         assert!(node.adopt_list(1, m.nodes.clone(), none).await.unwrap());
+    }
+
+    /// Why (review of the owned class, rule `class_settled`): a peer that answers a newer list
+    /// goes by that list, which need not own the stream: one that went from its config's list
+    /// straight to it never took the class. A claim takes the majority by the class only from a
+    /// peer whose list owns the stream.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_on_a_newer_list_counts_for_the_class_only_if_its_list_owns_the_stream() {
+        use crate::rpc::read_frame;
+        use bytes::BytesMut;
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let mut c = leader0_node::test_util::single(0, "a", d.path().join("n"), "tok".into());
+        c.peers = vec![PeerConfig {
+            id: 1,
+            domain: "b".into(),
+            addr: format!("tcp://{at}").parse().unwrap(),
+        }];
+        let node = Node::open(c).await.unwrap();
+        let m = node.members();
+        let rules = |owned: &[&str]| Rules {
+            scheme: match owned.is_empty() {
+                true => PLACEMENT_SCHEME,
+                false => PLACEMENT_SCHEME_OWNED,
+            },
+            owned: owned.iter().map(|k| (k.to_string(), true)).collect(),
+            ..m.rules.clone()
+        };
+        assert!(
+            node.adopt_list(1, m.nodes.clone(), rules(&["o/*"]))
+                .await
+                .unwrap()
+        );
+        // (settled under it, as `hand_off` records once its peers go by it)
+        node.since.lock().clear();
+        // the peer answers a newer list, version 2: with the class, then without it
+        let said = Arc::new(parking_lot::Mutex::new(Bytes::new()));
+        let answer = said.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else {
+                    return;
+                };
+                let answer = answer.clone();
+                tokio::spawn(async move {
+                    let mut buf = BytesMut::new();
+                    while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
+                        let (kind, body) = match f.kind {
+                            Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec().into()),
+                            _ => (Kind::ControlResp, answer.lock().clone()),
+                        };
+                        let mut out = BytesMut::new();
+                        Frame::new(kind, f.req_id, body).encode_into(&mut out);
+                        if s.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let list = |version: u64, owned: &[&str]| {
+            let r = ControlResp::Placement {
+                version,
+                nodes: m.nodes.clone(),
+                rules: rules(owned),
+                settled: true,
+                waits: vec![],
+            };
+            Bytes::from(serde_json::to_vec(&r).unwrap())
+        };
+        assert!(!node.classed("o/x"), "the peer never answered");
+        // its own list, then a newer one that drops the class (which this node refuses)
+        for (version, owned, classed) in [(1, &["o/*"][..], true), (2, &[][..], false)] {
+            *said.lock() = list(version, owned);
+            let p = node.members().peers[0].clone();
+            *p.down_until.lock() = None;
+            let _ = node.repair_peer(&p).await;
+            assert_eq!(node.members().version, 1);
+            assert_eq!(
+                node.classed("o/x"),
+                classed,
+                "the peer's list {version} owns {owned:?}"
+            );
+        }
     }
 
     /// Why (review: rule `adopt_clean` covers a batch on its way): a plain batch admitted under
