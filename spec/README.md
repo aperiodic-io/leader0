@@ -3561,6 +3561,110 @@ Not checked: real hardware (plan item R2's power cuts on the rented machines), t
 filesystem's own journal, a disk that reorders or drops synced writes, and redb's files
 beyond their writes and syncs.
 
+### Damage on one node of three, and on two: `features/damage.feature`
+
+The faults Jepsen's NATS JetStream analysis used, on real `leader0-node` processes and their
+files: one node of a 3-node cluster (three copies of each batch) stopped, a file of its data
+directory damaged or cut short, the node started again while the other two are healthy; then
+two nodes damaged. Each scenario checks what the damaged node does at its start, that the
+healthy ones serve every acknowledged batch, and, once the copy is replaced (the data
+directory emptied, as an operator does) or scrubbed, that the node holds every acknowledged
+batch again, byte for byte (`every acknowledged batch is readable from node 1` reads that node
+alone).
+
+| Damage (node 1) | What the node does | Then |
+|---|---|---|
+| The active segment's last record cut at byte 24, 37, 2000 or 4067 (zeros past the cut) | Starts; recovery cuts the torn group, logs "recovery truncated the end of the log" and counts the bytes, and no record that still read | Repair fills the batch from the peers: 600 of 600 |
+| The active segment's last 20 records lost (acknowledged ones), after a start's checkpoint | Refuses to start: "the streams database covers the log up to lsn ..." | Replaced empty, filled by repair |
+| An early record of the active segment damaged, later records after it | Refuses to start: "corrupt" (damage followed by a later group) | Replaced empty, filled by repair |
+| The oldest sealed segment cut short in a record's middle | Starts (the open reads the segment's index, not the segment); a read of each batch it lost fails, every other is served whole | A scrub restores each from a peer; a second finds nothing |
+| The oldest sealed segment's index damaged | Starts: the index is rebuilt from its segment | A scrub finds nothing damaged |
+| One MANIFEST slot damaged; then both | Starts on the other slot; with both, refuses: "both manifest slots are invalid" | Replaced empty, filled by repair |
+| Nodes 1 and 2: an early record of each active segment damaged | Both refuse to start; node 0 serves every batch; a 3-copy append is not acknowledged | Both replaced, filled by repair |
+| An owned stream's copy record in `streams.redb` changed by one byte | Refuses to start, naming the stream (below) | Replaced empty; the next owner's takeover fences it again, a plain writer is refused by it, and the owner reads all 15 events |
+
+A cut that keeps fewer than a record's first 24 bytes (its magic to its segment's generation)
+reads as never written: there is nothing to cut, and the next append writes over it. A disk
+that loses acknowledged records past the last checkpoint leaves a log that reads as one that
+ends early, and the node starts without them; in a cluster repair brings them back (the first
+row's repair does the same). The scenario pins the loss below a checkpoint, which is refused.
+
+**Found.** A node's start read its owned streams' fences (`Copies::fences`, the gate against a
+plain writer's batch on an owned stream) and marks (`Copies::all`) from every copy record and
+left out one that did not decode. A record damaged on disk forgot the stream's fence: the
+node took a new plain writer's batch on a stream an owner held (`features/damage.feature`,
+failed first: `Ok` where `Rejected`), and its readers would read past the copy's mark. Both now
+fail on such a record, naming the stream, as `Copies::get` always did; the start refuses, and
+the operator replaces the node empty or restores it. Test:
+`owned::props_owned::a_damaged_record_fails_the_start_s_reads` (any copy, any bit flipped,
+beside 0 to 2 good records; failed first: the damaged record read). No protocol changed: a node
+that refuses to start is a node down, which the `OwnedStreams` model has.
+
+Not checked here: damage while a node runs (the scrub scenarios, `features/scrub.feature`, and
+the storage tests); redb's own pages damaged (redb's checksums, and `features/upgrade.feature`'s
+refusals); every node of three damaged on the same batch (`features/scrub.feature`'s
+one-node scrub says what no peer holds).
+
+### A crash cut at any byte: `props_torn_bytes` in `crates/storage/tests/log.rs`
+
+The crash tests tore the last write at a record's edge, at a fraction of it with every fsync
+done (`props::crash_inside_the_last_write_recovers_a_prefix`), or at 512-byte sectors
+(`props_caching_crash`, `sim_disk`). Here a crash comes after any number of fsyncs that
+completed and cuts each unsynced write at any byte: with an fsync a group, the group whose
+fsync fails (written, not synced, the log fenced); with write caching, every group past the
+last flush, each cut independently (the kernel writes them back in any order).
+
+| Property | Check | Bound |
+|---|---|---|
+| Every record an fsync covered is there, byte for byte; past them only whole records of the unsynced writes, a prefix of them in order; with an fsync a group exactly the whole ones; with caching at least those of the whole groups before the first cut one; what the open served is there at the next, with an append past it, and that open cuts nothing | `a_crash_that_cuts_the_unsynced_writes_at_any_byte_loses_nothing_synced` | 128 cases: 1 to 6 groups of 1 to 3 records of 0 to 699 bytes, any fsync count |
+| A byte of a synced record damaged as well: refused (`Corrupt`) whenever a whole record of a later group follows it, never cut away; with nothing whole after it, read as a torn final write (the log keeps what is before its group) | `damage_to_a_synced_record_that_a_later_group_follows_is_refused` | 128 cases |
+| Every byte offset of a two-record group's write after two synced groups, one at a time | `every_cut_offset_of_one_group` | every offset from the group's first byte to its last |
+
+They could fail: with the record's CRC check taken out of `record::decode`, all three fail;
+with `scan`'s refusal of damage followed by a later group taken out, the second fails. They
+found nothing in the code. `sim_disk` now tears its unsynced writes at single bytes, 512-byte
+sectors or 4 KiB pages, by the seed (900 seeds pass).
+
+Not checked: a write whose later bytes reach disk before its earlier ones (a cut keeps a
+prefix of each write; `torn_final_group_is_dropped_even_if_later_pages_reached_disk` has the
+one case by example), and a synced record damaged at its very end with nothing after it, which
+no recovery can tell from a torn write (below).
+
+### A clean-shutdown marker: evaluated, not built
+
+A marker written at a clean stop (a versioned file, created, fsynced, and its directory
+fsynced; removed, durably, at the next open before any write) would let recovery tell a
+clean stop from a crash. What recovery does now:
+
+- It does not tell them apart. Every open is a recovery: the active segment is scanned and a
+  torn final group cut (`scan`), and a drain's last step is a log sync, not a marker.
+- What it checks across a stop of either kind is the streams database's checkpoint, written at
+  the end of each start and each retention pass: a log that ends before the lsn it covers is
+  refused (the second row above).
+
+What a marker would add: after a clean stop no group is torn, so a final group that does not
+read, or a log that ends before where the stop left it, is damage to synced records, and could
+be refused instead of cut. That is the one case the checks above leave: records acknowledged
+since the last checkpoint, damaged or lost at rest across a clean stop with nothing written
+after them. It closes nothing after a crash, where the same damage is a torn write to any
+reader, and nothing for damage while the node runs.
+
+Why not built:
+
+- The case needs the disk to damage exactly the last records, at rest, between a stop and a
+  start. Damage one group earlier is already refused (a later group follows it). In a cluster
+  the cut records are refilled by repair (the first row); a one-node log says what it cut
+  (`leader0_recovery_truncated_records`, "recovery truncated the end of the log").
+- Its cost is a format (a new versioned file, its own refusal of a newer version, a rollback
+  rule for an older release that neither writes nor removes it) and a hazard the code does not
+  have now: a marker not removed, durably, before the first write after a start turns the next
+  ordinary crash into a refusal to start (a real torn write read as damage after a "clean"
+  stop). That needs its own model in `crates/models` (marker written, removed, crashes between)
+  for a case the cluster already repairs.
+- Should the case matter, a checkpoint at the end of a drain closes it with no new format: the
+  existing `contiguous` check then covers every record acknowledged before the stop, and the
+  next start replays less.
+
 ### Jepsen: `jepsen/`
 
 The Jepsen suite (`jepsen/README.md`) runs the real nodes, five or more in Docker and built from
@@ -4586,7 +4690,8 @@ order.
   blocks the seed keeps (a torn write), and the files whose entry was never synced. So a
   crash after a failed sync leaves a torn final group, and the open's recovery truncates it
   (or keeps its whole records: each is its own batch).
-  `crates/storage/tests/sim_disk.rs` (`model_crash`) runs the log alone on that disk, opened,
+  `crates/storage/tests/sim_disk.rs` (`model_crash`) runs the log alone on that disk (its
+  blocks of 1 byte, 512 bytes or 4 KiB, by the seed: a write torn at any byte), opened,
   appended to and crashed 20 times a seed: what an append acknowledged is there after every
   crash, in its order; past it only a prefix of the group whose sync failed; what an open
   served survives the next crash; and over the sweep some groups tore and some were lost

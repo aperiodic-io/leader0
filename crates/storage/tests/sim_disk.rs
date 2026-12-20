@@ -1,7 +1,8 @@
 //! The segment log on the simulated disk (the `sim` feature, turmoil's `unstable-fs`), crashed
 //! or killed at random and opened again, over many seeds: what an append acknowledged is still there, in
 //! its order, and past it at most a prefix of the one group whose sync failed (written, not
-//! synced: lost or torn at the crash, at 512-byte blocks); what an open served survives the
+//! synced: lost or torn at the crash, at single bytes, 512-byte sectors or 4 KiB pages, by the
+//! seed); what an open served survives the
 //! next crash. The deterministic simulation's disk
 //! (spec/README.md, "Deterministic simulation") on the log alone, where a failure is small.
 //!
@@ -104,7 +105,9 @@ mod model_crash {
         let mut b = turmoil::Builder::new();
         b.rng_seed(seed)
             .simulation_duration(Duration::from_secs(3_600));
-        b.fs().block_size(512);
+        // (what of an unsynced write survives a crash: a prefix of it, cut at any byte, at a
+        // sector or at a page, the writes independently)
+        b.fs().block_size([1, 512, 4096][(seed % 3) as usize]);
         let mut sim = b.build();
         let told: Arc<Mutex<Told>> = Arc::default();
         let rng = Arc::new(Mutex::new(StdRng::seed_from_u64(seed)));

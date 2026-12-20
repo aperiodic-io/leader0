@@ -403,16 +403,17 @@ impl Copies {
     }
 
     /// Every stream's copy that has taken a log (`LocalNode::committed` starts from their
-    /// marks). One that does not decode is left out here: reading it alone is the error
-    /// (`get`). Limitation: a read of every record at a node's start; by stream on first use if
-    /// owned streams grow to millions a node.
+    /// marks). One that does not decode is an error, as it is to `get`: left out, its stream's
+    /// readers would read past its mark. Limitation: a read of every record at a node's start;
+    /// by stream on first use if owned streams grow to millions a node.
     pub fn all(&self) -> Result<Vec<(String, Copy)>> {
         let tx = self.db().begin_read()?;
         let t = tx.open_table(TABLE)?;
         let mut out = vec![];
         for r in t.iter()? {
             let (k, v) = r?;
-            if let Some(c) = Copy::decode(v.value()).filter(|c| !c.log.is_empty()) {
+            let c = decode_named(k.value(), v.value())?;
+            if !c.log.is_empty() {
                 out.push((k.value().to_string(), c));
             }
         }
@@ -421,16 +422,17 @@ impl Copies {
 
     /// The fence of every stream whose record holds one (`Copy::fence` > 0), including a
     /// promise that has not yet taken a log: the node's in-memory gate against plain writer
-    /// batches on a stream an owner has promised.
+    /// batches on a stream an owner has promised. A record that does not decode is an error:
+    /// left out, it forgot the fence, and the node took a plain writer's batch on the stream
+    /// (features/damage.feature).
     pub fn fences(&self) -> Result<Vec<(String, u64)>> {
         let tx = self.db().begin_read()?;
         let t = tx.open_table(TABLE)?;
         let mut out = vec![];
         for r in t.iter()? {
             let (k, v) = r?;
-            if let Some(c) = Copy::decode(v.value())
-                && c.fence != 0
-            {
+            let c = decode_named(k.value(), v.value())?;
+            if c.fence != 0 {
                 out.push((k.value().to_string(), c.fence));
             }
         }
@@ -927,7 +929,10 @@ fn decode_named(stream: &str, b: &[u8]) -> Result<Copy> {
         );
     }
     Copy::decode(b).with_context(|| {
-        format!("owned stream {stream:?}: its copy's record is damaged or of an unknown version")
+        format!(
+            "owned stream {stream:?}: its copy's record is damaged or of an unknown version: \
+             replace the node empty (the design notes), or restore its data directory"
+        )
     })
 }
 
@@ -1002,6 +1007,36 @@ mod props_owned {
             prop_assert_eq!(Copy::decode(&d), None);
             prop_assert_eq!(Copy::decode(&b[..cut.index(b.len())]), None);
             prop_assert_eq!(Copy::decode(&[&b[..], &[0]].concat()), None);
+        }
+
+        /// Why: a node's start reads its copies' fences (the gate against a plain writer's
+        /// batch on an owned stream) and marks (how far its readers read) from every record,
+        /// and left out one that did not decode: a record damaged on disk forgot the stream's
+        /// fence, and the node took a plain writer's batch on a stream an owner had promised
+        /// (features/damage.feature). A damaged record fails both reads, as it fails `get`,
+        /// naming the stream; the copies beside it do not hide it.
+        #[test]
+        fn a_damaged_record_fails_the_start_s_reads(c in copy(), at in any::<prop::sample::Index>(), bit in 0u8..8, others in 0usize..3) {
+            let dir = tempfile::tempdir().unwrap();
+            let copies = Copies::open_dir(dir.path()).unwrap();
+            let mut d = c.encode();
+            let i = at.index(d.len());
+            d[i] ^= 1 << bit;
+            let tx = copies.db().begin_write().unwrap();
+            {
+                let mut t = tx.open_table(TABLE).unwrap();
+                for i in 0..others {
+                    t.insert(format!("ok-{i}").as_str(), &c.encode()[..]).unwrap();
+                }
+                t.insert("damaged", &d[..]).unwrap();
+            }
+            tx.commit().unwrap();
+            for e in [copies.fences().map(|_| ()), copies.all().map(|_| ()), copies.get("damaged").map(|_| ())] {
+                let e = format!("{:#}", e.expect_err("a damaged record read"));
+                prop_assert!(e.contains("\"damaged\""), "{}", e);
+            }
+            // (an undamaged one reads as before)
+            prop_assert_eq!(copies.get("ok-0").ok().filter(|_| others > 0), (others > 0).then(|| c.clone()));
         }
     }
 

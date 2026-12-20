@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 pub mod archive;
 pub mod churn;
 pub mod conns;
+pub mod damage;
 pub mod drain;
 pub mod export;
 pub mod followed;

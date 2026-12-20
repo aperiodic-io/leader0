@@ -6,6 +6,12 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- A node whose copy record of an owned stream in `streams.redb` does not read refuses to start, naming
+  the stream: it no longer starts without that stream's fence (which let a plain writer's batch in on
+  an owned stream). Replace the node empty, or restore its data directory. A record of version 1 or 2
+  (written by a release older than the one before this), refused by name before at the stream's first use, is refused at the
+  start the same way.
+
 - The one-node binary `leader0-node-community` is now `leader0-node-single`: anything that builds or runs it by name
   (`cargo build --bin`, the release tarballs, `LEADER0_NODE_BIN`) must switch.
 
