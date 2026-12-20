@@ -906,7 +906,7 @@ mod engine {
                     }
                     Action::Sleep { op, .. } => timers.push(Event::Woke { op }),
                     Action::Deadline { op, .. } => timers.push(Event::TimedOut { op }),
-                    Action::Tell(copy) => tells.push(copy),
+                    Action::Tell => tells.push(co.tell_copy()),
                     Action::Done(d) => return (format!("{d:?}"), tells),
                 }
             }
@@ -1285,6 +1285,15 @@ mod engine {
             "{acts:?}"
         );
         assert!(l.step(Event::TimedOut { op: 1 }).is_empty());
+    }
+
+    /// Why: every step returns its actions by value, and the host moves each one: an action
+    /// that held a coordinator (a tell's copy, 824 bytes) made each step's return a copy of
+    /// 1.6 KB, 13% of the coordinator's instructions per append.
+    #[test]
+    fn an_action_is_small() {
+        let n = std::mem::size_of::<Action>();
+        assert!(n <= 256, "an action is {n} bytes");
     }
 
     /// Why: a fetch's answer is kept from the batch that holds `seq` (a read: none that ends

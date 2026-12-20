@@ -280,7 +280,7 @@ async fn drive<A: Addon>(
                         tokio::time::sleep(wait).await;
                         Event::TimedOut { op }
                     })),
-                    Action::Tell(copy) => tells_out.push(copy),
+                    Action::Tell => tells_out.push(co.tell_copy()),
                     Action::Done(d) => return d,
                 }
             }

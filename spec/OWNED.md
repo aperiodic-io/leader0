@@ -750,7 +750,7 @@ answered) returns no action and changes nothing.
 | `Superseded { op }` | ask whether this tell is superseded (only a tell's copy asks, before each node's catch-up and each batch) | `drive` compares the count |
 | `Sleep { op, wait }` | wait, then feed `Woke` | `tokio::time::sleep` in `drive` |
 | `Deadline { op, wait }` | feed `TimedOut` unless the operation ended | `tokio::time::sleep` in `drive` |
-| `Tell(copy)` | start a background tell from this copy | `start_tells`: numbered by the owner's count, counted in `Owners::catch_ups` until it ends, spawned |
+| `Tell` | start a background tell from a copy of the coordinator as it is now | `drive` takes the copy (`tell_copy`; the action carries none, so actions stay small); `start_tells`: numbered by the owner's count, counted in `Owners::catch_ups` until it ends, spawned |
 | `Done(outcome)` | the operation's outcome; nothing more is sent for it | `drive` returns it; `Done`'s accessors (`stored`, `claimed`, ...) give it or its error |
 
 ### 10.2 Host obligations

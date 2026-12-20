@@ -97,8 +97,6 @@ pub enum Event {
 }
 
 /// What the host does, in the order returned.
-#[allow(clippy::large_enum_variant)]
-// (inline: boxed, a tell's copy or a step's action was an allocation per append, `an_append_and_a_catch_up_allocate_no_more_than_before`)
 #[derive(Debug)]
 pub enum Action {
     /// Send `req` to node `node` (an index of the coordinator's `ids`), and feed its answer
@@ -115,8 +113,11 @@ pub enum Action {
     Sleep { op: u64, wait: Duration },
     /// Feed `Event::TimedOut` after `wait`, unless the operation ended first.
     Deadline { op: u64, wait: Duration },
-    /// Start a background tell from this copy (`Coordinator::tell`), numbered by the host.
-    Tell(Coordinator),
+    /// Start a background tell from a copy of the coordinator as it is now
+    /// (`Coordinator::tell_copy`, then `Coordinator::tell`), numbered by the host: the host
+    /// takes the copy, so an action is small and a step's actions are not copied with it,
+    /// and none is allocated (`an_append_and_a_catch_up_allocate_no_more_than_before`).
+    Tell,
     /// The operation's outcome: nothing more is sent for it.
     Done(Done),
 }
@@ -670,7 +671,7 @@ impl Coordinator {
 
     /// The copy a tell runs from (`Owner::tell`): what the owner knows, no operation (and no
     /// node ids: a tell counts no majority).
-    fn tell_copy(&self) -> Coordinator {
+    pub fn tell_copy(&self) -> Coordinator {
         Coordinator {
             stream: self.stream.clone(),
             epoch: self.epoch,
@@ -1001,7 +1002,7 @@ impl Coordinator {
         let took = t.synced.len();
         if self.enough(&t.synced) && self.enough(&t.promised) {
             self.acked = self.len;
-            return smallvec![Action::Tell(self.tell_copy()), Action::Done(Done::Claimed)];
+            return smallvec![Action::Tell, Action::Done(Done::Claimed)];
         }
         if t.deleted <= t.floor {
             let need = self.need;
@@ -1124,10 +1125,7 @@ impl Coordinator {
         if a.ckpt {
             (self.ckpt, self.ckpt_node) = (Some(a.seq), None);
         }
-        // (each action made before the list: a line of a macro's argument is the macro's
-        // to the coverage gate)
-        let tell = Action::Tell(self.tell_copy());
-        smallvec![tell, Action::Done(Done::Stored(a.seq))]
+        smallvec![Action::Tell, Action::Done(Done::Stored(a.seq))]
     }
 
     // --- tell ------------------------------------------------------------------------------
