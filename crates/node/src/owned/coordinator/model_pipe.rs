@@ -305,7 +305,7 @@ mod model {
                 // (an answer reaches the coordinator, once or twice)
                 3 | 4 if !self.waiting.is_empty() => {
                     let (call, reply) = self.waiting.remove(pick % self.waiting.len());
-                    let twice = n % 5 == 0;
+                    let twice = n.is_multiple_of(5);
                     let copy = match (&reply, twice) {
                         (Ok(Answer::Resp(r)), true) => Some(Ok(Answer::Resp(r.clone()))),
                         _ => None,
@@ -319,15 +319,15 @@ mod model {
                 // (a request lost, before its node took it or after)
                 5 if !self.pending.is_empty() => {
                     let (call, node, c) = self.pending.remove(pick % self.pending.len());
-                    if n % 2 == 0 {
-                        deliver(&self.sim, node, c);
+                    if n.is_multiple_of(2) {
+                        let _ = deliver(&self.sim, node, c);
                     }
                     let reply = Err(anyhow!("node {node}: lost"));
                     let acts = self.co.step(Event::Answered { call, reply });
                     self.take(acts, false);
                 }
                 // (a rival's claim lands on a node: it refuses this owner from now on)
-                6 if n % 3 == 0 => {
+                6 if n.is_multiple_of(3) => {
                     self.sim.nodes.lock().unwrap()[pick % 3].fence = 3;
                 }
                 _ => {}
@@ -400,5 +400,384 @@ mod model {
             }
             prop_assert_eq!(h.co.in_flight(), 0, "every append settled");
         }
+    }
+}
+
+/// Why: a request whose append was in flight is dropped (its client gone, or timed out): the
+/// host stops pipelining (`abandon`), and as with an append `append` started, the owner takes
+/// no other, its next number its length, until a takeover (`poison_first`).
+#[test]
+fn an_abandoned_pipeline_takes_no_other_append() {
+    let mut co = owner();
+    assert_eq!(sends(&co.pipe(&batch(0, 1), false)).len(), 3);
+    co.abandon();
+    assert_eq!((co.next(), co.in_flight()), (0, 0));
+    let acts = co.pipe(&batch(1, 1), false);
+    assert!(sends(&acts).is_empty());
+    assert!(
+        matches!(&outcomes(&acts)[..], [Err(e)] if e.contains("unknown")),
+        "{acts:?}"
+    );
+}
+
+mod model_host {
+    //! The node's host of a pipeline (`owner::serve`, its `Lane`): appends of one owner
+    //! requested together, over simulated nodes whose answers a gate holds back.
+    use super::super::model_coordinator::Sim;
+    use super::*;
+    use crate::addon::NoAddon;
+    use crate::owner::{self, Mesh, Net, Owners};
+    use leader0_wire::proto::{Frame, OwnerReq, OwnerResp, decode_owner};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    /// The simulated nodes, each request taken at once, its answer held back while `hold`.
+    struct Gate {
+        sim: Arc<Sim>,
+        hold: AtomicBool,
+        /// No permits while held; opened with many.
+        open: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl Net for Gate {
+        fn call(
+            &self,
+            id: u32,
+            c: Control,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<Frame>> + Send>> {
+            let answer = self.sim.call(id, c);
+            let open = self.hold.load(SeqCst).then(|| self.open.clone());
+            Box::pin(async move {
+                let r = answer.await;
+                if let Some(open) = open {
+                    let _pass = open.acquire().await;
+                }
+                r
+            })
+        }
+    }
+
+    fn append(expect: u64) -> OwnerReq {
+        OwnerReq::Append {
+            stream: STREAM.into(),
+            epoch: 2,
+            expect: Some(expect),
+            ckpt: false,
+            told: false,
+        }
+    }
+
+    /// The nodes' requests so far, all told.
+    fn requests(sim: &Sim) -> usize {
+        sim.sent.lock().unwrap().iter().map(Vec::len).sum()
+    }
+
+    /// The simulated nodes behind a gate, an owner of epoch 2 claimed on them.
+    async fn setup() -> (
+        Arc<Sim>,
+        Arc<Gate>,
+        impl Fn() -> Arc<Mesh<NoAddon>>,
+        Owners<NoAddon>,
+    ) {
+        let sim = Sim::new(0, 0, 3);
+        let open = Arc::new(tokio::sync::Semaphore::new(0));
+        let gate = Arc::new(Gate {
+            sim: sim.clone(),
+            hold: false.into(),
+            open,
+        });
+        let mesh = Mesh::<NoAddon>::sim(vec![0, 1, 2], gate.clone());
+        let mesh = move || mesh.clone();
+        let owners = Owners::<NoAddon>::default();
+        let claim = OwnerReq::Claim {
+            stream: STREAM.into(),
+            epoch: 2,
+        };
+        owner::serve_with(&owners, &mesh, claim, Bytes::new()).await;
+        gate.hold.store(true, SeqCst);
+        (sim, gate, mesh, owners)
+    }
+
+    fn polled<F: Future + ?Sized>(f: Pin<&mut F>) -> Option<F::Output> {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match f.poll(&mut cx) {
+            std::task::Poll::Ready(v) => Some(v),
+            std::task::Poll::Pending => None,
+        }
+    }
+
+    fn resp(b: &Bytes) -> OwnerResp {
+        decode_owner::<OwnerResp>(b).unwrap().0
+    }
+
+    /// Why: requests sent together may come apart: one whose `expect` is past the owner's next
+    /// number while appends are in flight waits for the one before it, and both are stored in
+    /// their order (`ADMIT_WAIT`).
+    #[test]
+    fn an_append_that_comes_before_the_one_before_it_waits_for_it() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (_sim, gate, mesh, owners) = setup().await;
+            let mut a = Box::pin(owner::serve_with(&owners, &mesh, append(0), batch(0, 1)));
+            let mut c = Box::pin(owner::serve_with(&owners, &mesh, append(2), batch(2, 1)));
+            let mut b = Box::pin(owner::serve_with(&owners, &mesh, append(1), batch(1, 1)));
+            assert!(polled(a.as_mut()).is_none());
+            assert!(
+                polled(c.as_mut()).is_none(),
+                "it waits for the one before it"
+            );
+            assert!(polled(b.as_mut()).is_none());
+            gate.hold.store(false, SeqCst);
+            gate.open.add_permits(1 << 20);
+            let (a, b, c) = tokio::join!(a, b, c);
+            let seqs: Vec<_> = [a, b, c].iter().map(resp).collect();
+            assert!(
+                matches!(
+                    seqs[..],
+                    [
+                        OwnerResp::Stored { seq: 0 },
+                        OwnerResp::Stored { seq: 1 },
+                        OwnerResp::Stored { seq: 2 }
+                    ]
+                ),
+                "{seqs:?}"
+            );
+        });
+    }
+
+    /// Why: at most `DEPTH` appends are in flight; one more waits for one of them to settle,
+    /// then goes out (`ADMIT_WAIT`).
+    #[test]
+    fn an_append_past_depth_waits_for_one_in_flight() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (sim, gate, mesh, owners) = setup().await;
+            let mut fs: Vec<_> = (0..=DEPTH as u64)
+                .map(|k| Box::pin(owner::serve_with(&owners, &mesh, append(k), batch(k, 1))))
+                .collect();
+            let before = requests(&sim);
+            for _ in 0..10 {
+                for f in &mut fs {
+                    assert!(polled(f.as_mut()).is_none());
+                }
+            }
+            assert_eq!(
+                requests(&sim) - before,
+                3 * DEPTH,
+                "the one past DEPTH waits"
+            );
+            gate.hold.store(false, SeqCst);
+            gate.open.add_permits(1 << 20);
+            let got = futures_join(fs).await;
+            for (k, b) in got.iter().enumerate() {
+                assert!(
+                    matches!(resp(b), OwnerResp::Stored { seq } if seq == k as u64),
+                    "{k}"
+                );
+            }
+        });
+    }
+
+    async fn futures_join<F: Future>(fs: Vec<Pin<Box<F>>>) -> Vec<F::Output> {
+        let mut out = vec![];
+        for f in fs {
+            out.push(f.await);
+        }
+        out
+    }
+
+    /// Why: the request that drives the owner's sends is dropped (its client gone): a waiting
+    /// one takes them up, and the dropped one's append is driven to its outcome too (stored
+    /// here: the next is at the number after both). One whose outcome is never known (its
+    /// sends hung) leaves the owner taking no other (`Coordinator::abandon`; the differential
+    /// check's cancelled requests).
+    #[test]
+    fn a_dropped_driver_hands_the_sends_on() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (_sim, gate, mesh, owners) = setup().await;
+            let mut a = Box::pin(owner::serve_with(&owners, &mesh, append(0), batch(0, 1)));
+            let mut b = Box::pin(owner::serve_with(&owners, &mesh, append(1), batch(1, 1)));
+            for _ in 0..10 {
+                assert!(polled(a.as_mut()).is_none());
+                assert!(polled(b.as_mut()).is_none());
+            }
+            drop(a);
+            gate.hold.store(false, SeqCst);
+            gate.open.add_permits(1 << 20);
+            assert!(matches!(resp(&b.await), OwnerResp::Stored { seq: 1 }));
+            let c = owner::serve_with(&owners, &mesh, append(2), batch(2, 1)).await;
+            assert!(
+                matches!(resp(&c), OwnerResp::Stored { seq: 2 }),
+                "{:?}",
+                resp(&c)
+            );
+        });
+    }
+
+    /// Why: a request dropped while its append's sends hang (no node answers): its outcome is
+    /// not known, and the owner takes no other append, its next number still its length, as
+    /// before pipelining (`Coordinator::abandon`, `poison_first`).
+    #[test]
+    fn a_request_dropped_while_its_append_hangs_poisons_the_owner() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (_sim, _gate, mesh, owners) = setup().await;
+            let mut a = Box::pin(owner::serve_with(&owners, &mesh, append(0), batch(0, 1)));
+            for _ in 0..10 {
+                assert!(polled(a.as_mut()).is_none());
+            }
+            drop(a);
+            let c = owner::serve_with(&owners, &mesh, append(0), batch(0, 1)).await;
+            match resp(&c) {
+                OwnerResp::Refused { why, .. } => assert!(why.contains("unknown"), "{why}"),
+                r => panic!("{r:?}"),
+            }
+        });
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(300))]
+        /// Why: the host's appends requested together, polled in any order, their answers
+        /// let through one at a time, some requests dropped: once everything is let through,
+        /// every request left is answered, each stored at its own number, and each stored is
+        /// held by a majority of the nodes (model `OwnerPipeline`'s `AckHeld`).
+        #[test]
+        fn requests_in_any_order_are_answered_and_their_acks_held(
+            n in 2usize..6,
+            steps in prop::collection::vec((0u8..8, any::<usize>()), 0..80),
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let (sim, gate, mesh, owners) = setup().await;
+                let mut fs: Vec<Option<Pin<Box<dyn Future<Output = Bytes> + '_>>>> = (0..n as u64)
+                    .map(|k| {
+                        let f = owner::serve_with(&owners, &mesh, append(k), batch(k, 1));
+                        Some(Box::pin(f) as Pin<Box<dyn Future<Output = Bytes>>>)
+                    })
+                    .collect();
+                let mut got: Vec<Option<OwnerResp>> = vec![None; n];
+                let mut dropped = vec![false; n];
+                for &(what, pick) in &steps {
+                    let i = pick % n;
+                    match what {
+                        // (polled, often; an answer let through; rarely, a request dropped)
+                        0..=3 => {
+                            if let Some(f) = fs[i].as_mut()
+                                && let Some(b) = polled(f.as_mut())
+                            {
+                                got[i] = Some(resp(&b));
+                                fs[i] = None;
+                            }
+                        }
+                        4..=6 => gate.open.add_permits(1),
+                        _ => {
+                            if fs[i].take().is_some() {
+                                dropped[i] = true;
+                            }
+                        }
+                    }
+                }
+                gate.hold.store(false, SeqCst);
+                gate.open.add_permits(1 << 20);
+                std::future::poll_fn(|cx| {
+                    let mut left = false;
+                    for (i, f) in fs.iter_mut().enumerate() {
+                        if let Some(fut) = f.as_mut() {
+                            match fut.as_mut().poll(cx) {
+                                std::task::Poll::Ready(b) => {
+                                    got[i] = Some(resp(&b));
+                                    *f = None;
+                                }
+                                std::task::Poll::Pending => left = true,
+                            }
+                        }
+                    }
+                    match left {
+                        true => std::task::Poll::Pending,
+                        false => std::task::Poll::Ready(()),
+                    }
+                })
+                .await;
+                let nodes = sim.nodes.lock().unwrap();
+                for (k, g) in got.iter().enumerate() {
+                    assert!(dropped[k] || g.is_some(), "request {k} answered");
+                    if let Some(OwnerResp::Stored { seq }) = g {
+                        assert_eq!(*seq, k as u64, "stored at its number");
+                        let b = batch(k as u64, 1);
+                        let holding = (nodes.iter())
+                            .filter(|x| x.held() > k as u64 && x.batches.get(seq).is_some_and(|y| y.2 == b))
+                            .count();
+                        assert!(holding >= 2, "AckHeld: {k} held by {holding}");
+                    }
+                }
+            });
+        }
+    }
+
+    /// Why: a client's second append, requested while its first is unanswered, goes to the
+    /// nodes at once, and the two are answered stored in their order: the pipeline's host
+    /// takes several of an owner's appends in flight, which before it took one at a time.
+    #[test]
+    fn a_second_append_goes_out_while_the_first_is_unanswered() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let sim = Sim::new(0, 0, 3);
+            let open = Arc::new(tokio::sync::Semaphore::new(0));
+            let gate = Arc::new(Gate {
+                sim: sim.clone(),
+                hold: false.into(),
+                open,
+            });
+            let mesh = Mesh::<NoAddon>::sim(vec![0, 1, 2], gate.clone());
+            let mesh = move || mesh.clone();
+            let owners = Owners::<NoAddon>::default();
+            let claim = OwnerReq::Claim {
+                stream: STREAM.into(),
+                epoch: 2,
+            };
+            owner::serve_with(&owners, &mesh, claim, Bytes::new()).await;
+            gate.hold.store(true, SeqCst);
+            let before = requests(&sim);
+            let first = owner::serve_with(&owners, &mesh, append(0), batch(0, 1));
+            let second = owner::serve_with(&owners, &mesh, append(1), batch(1, 2));
+            let (mut first, mut second) = (Box::pin(first), Box::pin(second));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            for _ in 0..10 {
+                assert!(first.as_mut().poll(&mut cx).is_pending());
+                assert!(second.as_mut().poll(&mut cx).is_pending());
+            }
+            assert_eq!(requests(&sim) - before, 6, "both appends' requests sent");
+            gate.hold.store(false, SeqCst);
+            gate.open.add_permits(1 << 20);
+            let (a, b) = tokio::join!(first, second);
+            let a = decode_owner::<OwnerResp>(&a).unwrap().0;
+            let b = decode_owner::<OwnerResp>(&b).unwrap().0;
+            assert!(matches!(a, OwnerResp::Stored { seq: 0 }), "{a:?}");
+            assert!(matches!(b, OwnerResp::Stored { seq: 1 }), "{b:?}");
+        });
     }
 }

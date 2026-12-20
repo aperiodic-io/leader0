@@ -19,7 +19,7 @@
 use crate::addon::{Addon, NoAddon};
 use crate::node::LocalNode;
 use crate::owned::coordinator::{
-    Action, Acts, Answer, Coordinator, Done, Event, Reply, Request, missing,
+    Action, Acts, Answer, Coordinator, DEPTH, Done, Event, Reply, Request, missing,
 };
 use crate::owned::decide;
 use anyhow::{Context, Result, bail};
@@ -156,6 +156,8 @@ pub struct Owner<A: Addon = NoAddon> {
     tells: Arc<AtomicU64>,
     /// How many of the node's owners' tells run in the background (`catch_ups`).
     live: Arc<AtomicUsize>,
+    /// The appends `serve` has in flight (`Coordinator::pipe`), and who drives them.
+    lane: Arc<Lane>,
 }
 
 impl<A: Addon> Drop for Owner<A> {
@@ -214,6 +216,10 @@ impl Flight {
     #[cfg(test)]
     fn len(&self) -> usize {
         self.flying.len() + self.ready.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.flying.is_empty() && self.ready.is_empty()
     }
 
     /// The next event; None with nothing in flight.
@@ -322,6 +328,220 @@ fn start_tells<A: Addon>(
     }
 }
 
+/// How long an append waits to be admitted (`serve`): for the appends before it, requested
+/// first but not arrived yet (its `expect` past the owner's next number: requests sent
+/// together, a fraction of a millisecond apart), or for one of the `DEPTH` in flight to
+/// settle. Then it is answered as it is (`SeqMismatch`, or refused). With none in flight it
+/// waits for nothing. Limitation: two appends sent together to an owner with none in flight
+/// may arrive apart, and the later is then refused `SeqMismatch`, as before pipelining.
+const ADMIT_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The appends of an owner `serve` has in flight (`Coordinator::pipe`, model `OwnerPipeline`),
+/// without a task of their own: the sends in flight are parked here, and a request that
+/// waits for its outcome takes them and drives them (feeding each answer to the coordinator
+/// under the owner's lock, settling every request's outcome), and parks them again once its
+/// own is settled; another waiting takes them up. A request dropped before its outcome
+/// (its caller gone) parks them too, and the owner then takes no other append
+/// (`Coordinator::abandon`: its outcome is not known, as before pipelining).
+#[derive(Default)]
+struct Lane {
+    st: parking_lot::Mutex<LaneState>,
+    wake: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct LaneState {
+    /// The sends in flight; None while a request drives them.
+    flight: Option<Flight>,
+    /// The actions of appends admitted since the driver last looked, for it to start.
+    inbox: Vec<Action>,
+    /// The appends in flight whose requests wait, by number, in order.
+    waiting: std::collections::VecDeque<u64>,
+    /// The outcomes settled, for their requests to take.
+    settled: Vec<(u64, Result<u64>)>,
+    /// A request was dropped before its append's outcome.
+    abandoned: bool,
+}
+
+impl Lane {
+    /// Admits append `seq`, its first actions `acts`, for a request to wait for.
+    fn admit(&self, seq: u64, acts: Acts) {
+        let mut st = self.st.lock();
+        if st.flight.is_none() && st.inbox.is_empty() && st.waiting.is_empty() {
+            st.flight = Some(Flight::default());
+        }
+        st.inbox.extend(acts);
+        st.waiting.push_back(seq);
+        drop(st);
+        self.wake.notify_waiters();
+    }
+
+    /// Whether a request was dropped before its append's outcome (and forgets it).
+    fn take_abandoned(&self) -> bool {
+        std::mem::take(&mut self.st.lock().abandoned)
+    }
+
+    /// The outcome of a step, `d`: append `seq` stored settles it; a failure is the first in
+    /// flight's, and every one after it fails too (`poison_later`), its outcome not known.
+    fn settle(st: &mut LaneState, d: Done) {
+        match d {
+            Done::Stored(seq) => {
+                if let Some(k) = st.waiting.iter().position(|&s| s == seq) {
+                    st.waiting.remove(k);
+                    st.settled.push((seq, Ok(seq)));
+                }
+            }
+            d => {
+                let mut e = Some(d.other());
+                for seq in std::mem::take(&mut st.waiting) {
+                    let e = e.take().unwrap_or_else(|| {
+                        anyhow::anyhow!("an earlier append's outcome is unknown: take over again")
+                    });
+                    st.settled.push((seq, Err(e)));
+                }
+            }
+        }
+    }
+}
+
+/// A request waiting for its append's outcome (`Lane`): the sends while it drives them, put
+/// back however it ends; dropped before its outcome, the owner takes no other append.
+struct Waiter<'a> {
+    lane: &'a Lane,
+    seq: u64,
+    flight: Option<Flight>,
+    done: bool,
+}
+
+impl Waiter<'_> {
+    fn park(&mut self) {
+        if let Some(f) = self.flight.take() {
+            self.lane.st.lock().flight = Some(f);
+            self.lane.wake.notify_waiters();
+        }
+    }
+}
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        self.park();
+        if !self.done {
+            let mut st = self.lane.st.lock();
+            st.waiting.retain(|&s| s != self.seq);
+            st.abandoned = true;
+            drop(st);
+            self.lane.wake.notify_waiters();
+        }
+    }
+}
+
+/// Append `seq`'s outcome (`serve`), driving the owner's sends in flight while no other
+/// request does.
+async fn piped<A: Addon>(pen: &Pen<A>, lane: &Lane, seq: u64) -> Result<u64> {
+    let mut me = Waiter {
+        lane,
+        seq,
+        flight: None,
+        done: false,
+    };
+    loop {
+        let wake = lane.wake.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        {
+            let mut st = lane.st.lock();
+            if let Some(k) = st.settled.iter().position(|x| x.0 == seq) {
+                me.done = true;
+                return st.settled.swap_remove(k).1;
+            }
+            me.flight = st.flight.take();
+        }
+        match me.flight.is_some() {
+            true => drive_lane(pen, &mut me).await,
+            false => wake.await,
+        }
+        me.park();
+    }
+}
+
+/// Drives the lane's sends until `me`'s append is settled: the actions of appends admitted
+/// meanwhile started, each answer fed to the coordinator, its outcomes settled.
+async fn drive_lane<A: Addon>(pen: &Pen<A>, me: &mut Waiter<'_>) {
+    let lane = me.lane;
+    loop {
+        let wake = lane.wake.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        let inbox = {
+            let st = &mut *lane.st.lock();
+            if st.settled.iter().any(|x| x.0 == me.seq) {
+                return;
+            }
+            std::mem::take(&mut st.inbox)
+        };
+        let flight = me.flight.as_mut().expect("driving");
+        if !inbox.is_empty() {
+            let o = pen.lock().await;
+            start(&o.mc, flight, inbox);
+            continue;
+        }
+        if flight.is_empty() {
+            wake.await;
+            continue;
+        }
+        let e = tokio::select! {
+            e = flight.next() => e,
+            () = &mut wake => continue,
+        };
+        let Some(e) = e else { continue };
+        let mut o = pen.lock().await;
+        let mut batch = o.co.step(e);
+        let mut tells = Tells::new();
+        while !batch.is_empty() {
+            let mut next = Acts::new();
+            for a in batch.drain(..) {
+                match a {
+                    Action::Tell => tells.push(o.co.tell_copy()),
+                    Action::Done(d) => Lane::settle(&mut lane.st.lock(), d),
+                    Action::Superseded { op } => {
+                        let yes = o.tells.load(SeqCst) != o.co.this();
+                        next.extend(o.co.step(Event::Superseded { op, yes }));
+                    }
+                    a => start(&o.mc, flight, [a].into_iter().collect()),
+                }
+            }
+            batch = next;
+        }
+        let o = &*o;
+        start_tells(&o.mc, tells, &o.tells, &o.live);
+        lane.wake.notify_waiters();
+    }
+}
+
+/// Starts each send and wait of `acts` in `flight` (`drive`'s).
+fn start<A: Addon>(mc: &Arc<Mesh<A>>, flight: &mut Flight, acts: Vec<Action>) {
+    for a in acts {
+        match a {
+            Action::Send { call, node, req } => {
+                let mc = mc.clone();
+                flight.push(Box::pin(async move {
+                    let reply = mc.exec(node, req).await;
+                    Event::Answered { call, reply }
+                }));
+            }
+            Action::Sleep { op, wait } => flight.push(Box::pin(async move {
+                tokio::time::sleep(wait).await;
+                Event::Woke { op }
+            })),
+            Action::Deadline { op, wait } => flight.push(Box::pin(async move {
+                tokio::time::sleep(wait).await;
+                Event::TimedOut { op }
+            })),
+            a => unreachable!("an append's first actions are its sends: {a:?}"),
+        }
+    }
+}
+
 impl<A: Addon> Owner<A> {
     /// Takes the stream over at `epoch`, above every owner before it (a clock in nanoseconds
     /// is: `Client::own`). A majority of the stream's nodes must promise (model rule
@@ -336,6 +556,7 @@ impl<A: Addon> Owner<A> {
             co,
             tells: Default::default(),
             live,
+            lane: Default::default(),
         };
         o.run(acts).await?.claimed()?;
         Ok(o)
@@ -771,6 +992,32 @@ async fn serve_<A: Addon>(
         OwnerReq::Append {
             expect, ckpt, told, ..
         } => {
+            let lane = o.lane.clone();
+            // (admitted once the appends before it are, and one of `DEPTH` in flight is free:
+            // waiting for them a while, as requests sent together may come apart)
+            let admit_by = tokio::time::sleep(ADMIT_WAIT);
+            tokio::pin!(admit_by);
+            let mut late = false;
+            loop {
+                if lane.take_abandoned() {
+                    o.co.abandon();
+                }
+                // (with none in flight there is none to wait for: answered at once, as before)
+                let flying = o.co.in_flight();
+                let ahead = flying > 0 && expect.is_some_and(|x| x > o.co.next());
+                if late || !(ahead || flying >= DEPTH) {
+                    break;
+                }
+                let wake = lane.wake.notified();
+                tokio::pin!(wake);
+                wake.as_mut().enable();
+                drop(o);
+                tokio::select! {
+                    () = wake => {}
+                    () = &mut admit_by => late = true,
+                }
+                o = pen.lock().await;
+            }
             if let Some((code, at, why)) = o.co.expects(expect) {
                 return Ok((refusal(code, at, why), Bytes::new()));
             }
@@ -779,17 +1026,28 @@ async fn serve_<A: Addon>(
             if let Some((code, at, why)) = o.co.admit(&b) {
                 return Ok((refusal(code, at, why), Bytes::new()));
             }
-            match o.append(&tail, ckpt).await {
+            let seq = o.co.next();
+            let acts = o.co.pipe(&tail, ckpt);
+            if matches!(acts.last(), Some(Action::Done(_))) {
+                // (refused at once, sending nothing: poisoned, or `DEPTH` in flight)
+                let Some(Action::Done(d)) = acts.into_iter().last() else {
+                    unreachable!("an outcome last")
+                };
+                drop(o);
+                owners.failed(stream, epoch);
+                return Err(d.other());
+            }
+            lane.admit(seq, acts);
+            drop(o);
+            match piped(&pen, &lane, seq).await {
                 Ok(seq) => {
-                    let telling = o.telling();
-                    drop(o);
                     if told {
+                        let telling = pen.lock().await.telling();
                         telling.await;
                     }
                     Ok((OwnerResp::Stored { seq }, Bytes::new()))
                 }
                 Err(e) => {
-                    drop(o);
                     owners.failed(stream, epoch);
                     Err(e)
                 }
@@ -1482,6 +1740,7 @@ mod props_serve {
             co,
             tells: Default::default(),
             live: Default::default(),
+            lane: Default::default(),
         };
         let ms = std::time::Duration::from_millis(1);
         let early = tokio::time::timeout(TOLD_WAIT - ms, o.telling()).await;

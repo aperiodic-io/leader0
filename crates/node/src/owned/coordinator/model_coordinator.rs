@@ -279,7 +279,7 @@ pub(super) struct Sim {
     flaky: u64,
     pub(super) nodes: Mutex<Vec<SimNode>>,
     calls: Mutex<Vec<u64>>,
-    sent: Mutex<Vec<Vec<String>>>,
+    pub(super) sent: Mutex<Vec<Vec<String>>>,
     late: Mutex<Vec<(usize, Control)>>,
     /// Keep no log of the requests (a measure's: its cost is the coordinator's alone).
     quiet: std::sync::atomic::AtomicBool,

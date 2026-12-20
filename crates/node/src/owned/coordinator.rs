@@ -205,7 +205,7 @@ impl Done {
     }
 
     /// The error of an outcome that is not the operation's: its failure, or another's.
-    fn other(self) -> anyhow::Error {
+    pub fn other(self) -> anyhow::Error {
         match self {
             Done::Failed(e) => e,
             d => anyhow!("unexpected {d:?}"),
@@ -1141,6 +1141,15 @@ impl Coordinator {
                 }
                 acts
             }
+        }
+    }
+
+    /// The pipeline's host lost one of its requests before its append's outcome (dropped):
+    /// no other append follows those in flight, and as with an append `append` started, the
+    /// owner takes no other (its outcome not known: `poison_first`).
+    pub fn abandon(&mut self) {
+        if let Some(Op::Append(p)) = &mut self.op {
+            p.piped = false;
         }
     }
 
