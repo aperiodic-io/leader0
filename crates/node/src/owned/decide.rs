@@ -132,6 +132,18 @@ pub(crate) fn promise(copy: &Replica, epoch: u64, floor: u64) -> Result<Replica,
     Ok(next)
 }
 
+/// A promise's handed copy, unless the node holds a writer's log of the stream (`written`)
+/// and no owner's log: a writer's stream, refused (OwnedWriter rules `refuse_written`,
+/// `by_log`: by the absence of an owner's log, not by the fence, which a refused promise
+/// leaves where it was). With a claim's need (`claim_need`), every claim then meets a node
+/// that holds any batch a plain writer had acknowledged, and that node refuses.
+pub(crate) fn written(handed: Replica, written: bool) -> Result<Replica, Refused> {
+    match written && handed.log.is_empty() {
+        true => Err(Refused::Written),
+        false => Ok(handed),
+    }
+}
+
 /// The new marks an accepted log takes in place of the old copy's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Accepted {
@@ -420,6 +432,7 @@ pub(crate) fn refused(why: Vec<Refused>, got: usize, need: usize) -> anyhow::Err
     let worst = why.iter().max_by_key(|r| match r {
         Refused::Deleted(e) => (2, *e),
         Refused::Fenced(e) => (1, *e),
+        Refused::Written => (0, 1),
         Refused::Malformed => (0, 0),
     });
     match worst {
@@ -454,6 +467,55 @@ pub(crate) fn enough(ids: &[u32], took: &[usize], need: usize, lists: &[u32]) ->
         .fold(0u32, |m, &id| m | 1u32.checked_shl(id).unwrap_or(0));
     took.len() >= need
         && (lists.iter()).all(|&l| l == 0 || (mask & l).count_ones() * 2 > l.count_ones())
+}
+
+/// The nodes a plain writer's batch may be acknowledged on, at the fewest: a producer's
+/// `copies` of 1 (`Node::append_timed`). Nothing on a stream's nodes records the count a
+/// writer used, so a claim assumes the fewest.
+pub(crate) const WRITER_COPIES: usize = 1;
+
+/// The promises a claim needs of `nodes` nodes (crates/models/src/owned_writer.rs, rule
+/// `fence_set`): `n - k + 1`, `k` a plain writer's fewest copies (`WRITER_COPIES`), never fewer
+/// than a majority, so every claim meets every node set a writer's batch was acknowledged on.
+/// With `k = 1` that is every node. `owned`: a promise handed over an owner's log, adopted
+/// after a claim that every node promised and each of which refuses plain writes since
+/// (rule `owned_log`; a raised fence alone is no such sign): a majority.
+pub(crate) fn claim_need(nodes: usize, owned: bool) -> usize {
+    let majority = nodes / 2 + 1;
+    match owned {
+        true => majority,
+        false => majority.max((nodes + 1).saturating_sub(WRITER_COPIES)),
+    }
+}
+
+/// Whether the nodes `took` hold a claim (model `Own`): `claim_need` of the stream's `nodes`,
+/// and `claim_need` of each list named in the answers (rule `joint`; a writer's batch was
+/// acknowledged on the nodes of the list its node went by).
+pub(crate) fn claimed(
+    ids: &[u32],
+    took: &[usize],
+    nodes: usize,
+    lists: &[u32],
+    owned: bool,
+) -> bool {
+    let mask = (took.iter())
+        .filter_map(|&i| ids.get(i))
+        .fold(0u32, |m, &id| m | 1u32.checked_shl(id).unwrap_or(0));
+    let of = |l: u32| claim_need(l.count_ones() as usize, owned);
+    took.len() >= claim_need(nodes, owned)
+        && (lists.iter()).all(|&l| l == 0 || (mask & l).count_ones() as usize >= of(l))
+}
+
+/// A takeover's failure `e`, told why when the claim needed every node: no node handed over
+/// an owner's log, so a plain writer's batch may be on any one node.
+pub(crate) fn unclaimed(e: anyhow::Error, owned: bool, nodes: usize) -> anyhow::Error {
+    match owned || claim_need(nodes, false) == nodes / 2 + 1 {
+        true => e,
+        false => e.context(format!(
+            "no owner has held the stream: a claim needs all {nodes} of its nodes' promises, \
+             as a plain writer's batch may be on one node alone"
+        )),
+    }
 }
 
 /// A takeover `promised` nodes promised, not what it needs: refused as `refused` says when

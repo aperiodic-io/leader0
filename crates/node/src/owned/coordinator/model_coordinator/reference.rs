@@ -170,8 +170,26 @@ impl<A: Addon> Owner<A> {
             }
         }
         let promised: Vec<usize> = copies.iter().map(|c| c.node).collect();
-        if !enough(&mc.ids, &promised, need, &heard) {
-            return Err(not_promised(why, &mc.ids, &heard, promised.len(), need));
+        // (the fence-set rule, OwnedWriter `fence_set`/`owned_log`: with no owner's log handed
+        // over, every node of the stream and of each list named; else a majority)
+        let owner_held = copies.iter().any(|c| !c.log.is_empty());
+        let of = (promised.iter())
+            .filter_map(|&i| mc.ids.get(i))
+            .fold(0u32, |m, &id| m | 1u32.checked_shl(id).unwrap_or(0));
+        let claimed = match owner_held {
+            true => enough(&mc.ids, &promised, need, &heard),
+            false => promised.len() >= nodes && heard.iter().all(|&l| l & !of == 0),
+        };
+        if !claimed {
+            let want = if owner_held { need } else { nodes.max(need) };
+            let e = not_promised(why, &mc.ids, &heard, promised.len(), want);
+            return Err(match owner_held || nodes <= 2 {
+                true => e,
+                false => e.context(format!(
+                    "no owner has held the stream: a claim needs all {nodes} of its nodes' \
+                     promises, as a plain writer's batch may be on one node alone"
+                )),
+            });
         }
         let (mc_nodes, live) = (mc.node_count(), mc.live());
         let mut o = Owner {
@@ -898,6 +916,7 @@ fn answer_of<A: Addon>(e: &anyhow::Error) -> OwnerResp {
         Some(Refused::Fenced(f)) => refusal(OwnerCode::Fenced, *f, why),
         Some(Refused::Deleted(f)) => refusal(OwnerCode::Deleted, *f, why),
         Some(Refused::Malformed) => refusal(OwnerCode::Malformed, 0, why),
+        Some(Refused::Written) => refusal(OwnerCode::Exists, 0, why),
         None => refusal(OwnerCode::Unknown, 0, why),
     }
 }

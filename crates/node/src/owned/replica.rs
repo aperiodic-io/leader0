@@ -46,9 +46,13 @@ impl Id {
 /// the outcome of a persistence or batch store.
 #[derive(Clone, Debug)]
 pub enum Event {
+    /// `written`: the node holds a writer's log of the stream (`Store::ends`), looked at by
+    /// the host under the stream's plain-write gate (`plain_fence_gate`), so no plain batch
+    /// lands between the look and the promise (OwnedWriter rule `look_after`).
     Promise {
         id: Id,
         epoch: u64,
+        written: bool,
     },
     Own {
         id: Id,
@@ -207,7 +211,7 @@ pub enum Action {
 
 #[derive(Clone, Debug)]
 enum Kind {
-    Promise { epoch: u64 },
+    Promise { epoch: u64, written: bool },
     Own,
     Owned,
     Release,
@@ -329,7 +333,11 @@ impl Replica {
         let p = self.pending.take()?;
         self.copy = copy;
         match p.kind {
-            Kind::Promise { epoch } => Some(Event::Promise { id: p.id, epoch }),
+            Kind::Promise { epoch, written } => Some(Event::Promise {
+                id: p.id,
+                epoch,
+                written,
+            }),
             Kind::Own => Some(Event::Own {
                 id: p.id,
                 epoch: p.epoch,
@@ -349,7 +357,9 @@ impl Replica {
             return Vec::new();
         }
         match event {
-            Event::Promise { id, epoch } => self.receive(id, Kind::Promise { epoch }),
+            Event::Promise { id, epoch, written } => {
+                self.receive(id, Kind::Promise { epoch, written })
+            }
             Event::Own {
                 id,
                 epoch,
@@ -519,11 +529,14 @@ impl Replica {
         let mut p = self.pending.take().expect("the matching floor observation");
         p.floor = Some(floor);
         match p.kind {
-            Kind::Promise { epoch } => {
+            Kind::Promise { epoch, written } => {
                 // (`owned::decide::promise`: the handed copy and fence raise; stored record
                 // raises its fence alone, as `Copy::promise` leaves the old runs for a
-                // deleted stream's record while handing the live blank copy)
-                match decide::promise(&self.copy, epoch, floor) {
+                // deleted stream's record while handing the live blank copy; a writer's
+                // stream is refused with nothing stored, `decide::written`)
+                let promised = decide::promise(&self.copy, epoch, floor)
+                    .and_then(|handed| decide::written(handed, written));
+                match promised {
                     Ok(handed) => {
                         let mut record = self.copy.clone();
                         record.fence = handed.fence;

@@ -668,6 +668,8 @@ fn answer_of<A: Addon>(e: &anyhow::Error) -> OwnerResp {
         Some(Refused::Fenced(f)) => refusal(OwnerCode::Fenced, *f, why),
         Some(Refused::Deleted(f)) => refusal(OwnerCode::Deleted, *f, why),
         Some(Refused::Malformed) => refusal(OwnerCode::Malformed, 0, why),
+        // (the stream exists, as a plain writer's: no owner's to claim)
+        Some(Refused::Written) => refusal(OwnerCode::Exists, 0, why),
         None => refusal(OwnerCode::Unknown, 0, why),
     }
 }

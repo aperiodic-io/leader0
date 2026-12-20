@@ -973,8 +973,14 @@ impl Coordinator {
             }
         }
         t.promised = t.copies.iter().map(|c| c.node).collect();
-        if !decide::enough(&self.ids, &t.promised, need, &heard) {
-            let e = decide::not_promised(why, &self.ids, &heard, t.promised.len(), need);
+        // (a claim needs every node unless a promise handed over an owner's log:
+        // crates/models/src/owned_writer.rs, rules `fence_set`, `owned_log`; its appends need
+        // a majority)
+        let owned = t.copies.iter().any(|c| !c.log.is_empty());
+        if !decide::claimed(&self.ids, &t.promised, t.nodes, &heard, owned) {
+            let claim = decide::claim_need(t.nodes, owned);
+            let e = decide::not_promised(why, &self.ids, &heard, t.promised.len(), claim);
+            let e = decide::unclaimed(e, owned, t.nodes);
             return smallvec![Action::Done(Done::Failed(e))];
         }
         (self.need, self.heard) = (need, heard);

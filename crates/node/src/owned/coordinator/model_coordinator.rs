@@ -54,6 +54,9 @@ struct SimNode {
     down: bool,
     /// Not one of the stream's nodes: it refuses an owner's request.
     stranger: bool,
+    /// It holds a plain writer's batch of the stream: with no owner's log it refuses a
+    /// claim, storing nothing (`decide::written`).
+    written: bool,
 }
 
 fn epoch_at(log: &[(u64, u64)], seq: u64) -> Option<u64> {
@@ -118,16 +121,19 @@ impl SimNode {
                 dedup: None,
             },
             Control::Promise { epoch, .. } => {
+                // (`decide::live`: a copy whose log names a deleted owner hands nothing)
+                let names_deleted = self.log.iter().any(|r| r.0 < self.floor);
                 let refused = if *epoch < self.floor {
                     Some(Refused::Deleted(self.floor))
                 } else if *epoch <= self.fence {
                     Some(Refused::Fenced(self.fence))
+                } else if self.written && (self.log.is_empty() || names_deleted) {
+                    Some(Refused::Written)
                 } else {
                     self.fence = *epoch;
                     None
                 };
-                // (`decide::live`: a copy whose log names a deleted owner hands nothing)
-                let deleted = refused.is_none() && self.log.iter().any(|r| r.0 < self.floor);
+                let deleted = refused.is_none() && names_deleted;
                 match deleted {
                     true => {
                         let blank = SimNode {
@@ -476,6 +482,8 @@ enum Step {
     /// Node `n` takes the stream afresh from the next node's copy (`Node::pull_copies`): its
     /// runs, and the log gone as far as that copy was told acknowledged.
     Fresh(usize),
+    /// A plain writer's batch lands on node `n` (before a claim it holds back, or by repair).
+    Written(usize),
     /// Time passes: the background tells run.
     Wait(u64),
 }
@@ -503,6 +511,7 @@ fn steps() -> impl Strategy<Value = Step> {
         2 => (1u64..3000).prop_map(Step::Wait),
         1 => (0usize..3).prop_map(Step::Trim),
         1 => (0usize..3).prop_map(Step::Fresh),
+        1 => (0usize..3).prop_map(Step::Written),
     ]
 }
 
@@ -662,6 +671,10 @@ fn replay(schedule: &[Step], seed: u64, flaky: u64, new: bool) -> (Vec<String>, 
                     (node.log, node.gone, node.acked) = (from.log, from.acked, from.acked);
                     node.ckpt = from.ckpt.filter(|&k| k < from.acked);
                     node.batches.clear();
+                    format!("{step:?}")
+                }
+                Step::Written(n) => {
+                    sim.nodes.lock().unwrap()[*n].written = true;
                     format!("{step:?}")
                 }
                 Step::Wait(ms) => {

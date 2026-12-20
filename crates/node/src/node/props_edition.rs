@@ -2090,8 +2090,9 @@ async fn plain_write_paths_take_the_gate_once_while_a_promise_waits() {
         .expect("finish_local's fallback waited on its own read guard")
         .unwrap();
     assert!(matches!(stored, Local::Stored));
-    // The paths that take the gate wait behind the promise and then see its fence; neither
-    // deadlocks on a second read guard.
+    // The paths that take the gate wait behind the promise; neither deadlocks on a second
+    // read guard. The promise looks after the batch stored under the guard (OwnedWriter rule
+    // `look_after`): a writer's stream, refused, its fence not raised, so they store theirs.
     let appended = {
         let (node, bytes) = (node.clone(), plain(stream, 1));
         tokio::spawn(async move { node.append(1, bytes).await })
@@ -2107,18 +2108,24 @@ async fn plain_write_paths_take_the_gate_once_while_a_promise_waits() {
         .expect("the queued promise did not finish")
         .unwrap()
         .unwrap();
-    assert!(matches!(promise, ControlResp::Copy { .. }));
+    assert!(matches!(
+        promise,
+        ControlResp::Copy {
+            refused: Some(Refused::Written),
+            ..
+        }
+    ));
     let ack = tokio::time::timeout(Duration::from_secs(2), appended)
         .await
         .expect("append_here did not finish")
         .unwrap();
-    assert_eq!(ack.status, AckStatus::Rejected);
+    assert_eq!(ack.status, AckStatus::Ok);
     let stored = tokio::time::timeout(Duration::from_secs(2), replicated)
         .await
         .expect("store_local did not finish")
         .unwrap()
         .unwrap();
-    assert!(matches!(stored, Local::Closed(_)));
+    assert!(matches!(stored, Local::Stored));
 }
 
 #[tokio::test]
@@ -2209,7 +2216,9 @@ async fn a_retry_of_an_acknowledged_plain_batch_is_a_duplicate_after_a_promise()
     // Why (review of #44): a byte-identical retry is a duplicate (batch identity). A
     // producer whose ack was lost retries; an owner's promise in between must not turn the
     // retry into a refusal, which the producer reads as "nothing stored" and resends its
-    // events under new ids. Only a new batch is refused.
+    // events under new ids. Only a new batch is refused. (A promise of a stream a writer
+    // wrote is granted only where an owner's log is held, `decide::written`: here an owner's
+    // `Own` took the stream first.)
     let d = tempfile::tempdir().unwrap();
     let node = LocalNode::start(community(d.path())).await.unwrap();
     let plain = |seq: u64| {
@@ -2221,9 +2230,19 @@ async fn a_retry_of_an_acknowledged_plain_batch_is_a_duplicate_after_a_promise()
         Batch::encode(&log, seq, &[(seq, &b"plain"[..])]).unwrap()
     };
     assert_eq!(node.append(1, plain(0)).await.status, AckStatus::Ok);
-    let promise = Control::Promise {
+    let owned = Control::Own {
         stream: "s".into(),
         epoch: 1,
+        log: vec![(1, 0)],
+        batch: None,
+        gone: 0,
+        acked: 0,
+        ckpt: None,
+    };
+    assert_eq!(ask_copy(&node, owned).await.1, None);
+    let promise = Control::Promise {
+        stream: "s".into(),
+        epoch: 2,
     };
     assert_eq!(ask_copy(&node, promise).await.1, None);
     // (`Duplicate` has the guarantees of `Ok`: either is the retry's success)
@@ -2255,4 +2274,56 @@ async fn a_retry_of_an_acknowledged_plain_batch_is_a_duplicate_after_a_promise()
         matches!(node.store_local(&new, false).await.unwrap(), Local::Stored),
         "repair was refused after a promise"
     );
+}
+
+#[tokio::test]
+async fn a_claim_of_a_stream_a_writer_wrote_is_refused_and_the_writer_writes_on() {
+    // Why (OwnedWriter, rules `refuse_written`, `look_after`, `by_log`; with the claim's need of
+    // `decide::claim_need`, every claim meets a node holding any acknowledged plain batch): a
+    // node holding a writer's log of a stream and no owner's log refuses a claim's promise,
+    // and the refusal stores nothing and raises no fence, so the plain writer is not shut out
+    // of its own stream by a claim that failed. A later claim is refused too: by the absence
+    // of an owner's log, not by a fence a refused promise left behind. A node with an owner's
+    // log still promises (the owner's stream).
+    let d = tempfile::tempdir().unwrap();
+    let node = LocalNode::start(community(d.path())).await.unwrap();
+    let promise = |stream: &str, epoch| Control::Promise {
+        stream: stream.into(),
+        epoch,
+    };
+    let plain = |stream: &str, seq| {
+        let log = LogId {
+            stream: stream.into(),
+            writer: "w".into(),
+            epoch: 0,
+        };
+        Batch::encode(&log, seq, &[(seq + 1, &b"plain"[..])]).unwrap()
+    };
+    assert_eq!(node.append(1, plain("p", 0)).await.status, AckStatus::Ok);
+    let refused = ask_copy(&node, promise("p", 1)).await.1;
+    assert_eq!(
+        format!("{refused:?}"),
+        "Some(Written)",
+        "a writer's stream claimed"
+    );
+    assert_eq!(
+        node.owned_fence("p").unwrap(),
+        0,
+        "a refused claim raised the fence"
+    );
+    assert_eq!(
+        node.append(1, plain("p", 1)).await.status,
+        AckStatus::Ok,
+        "a refused claim shut the writer out of its stream"
+    );
+    let refused = ask_copy(&node, promise("p", 2)).await.1;
+    assert_eq!(format!("{refused:?}"), "Some(Written)", "rule `by_log`");
+    // an owner's stream: its claims go on
+    assert_eq!(ask_copy(&node, promise("session", 1)).await.1, None);
+    let b = obatch(1, 0, 1);
+    assert_eq!(
+        ask_copy(&node, own(1, &[(1, 0)], Some(&b), 0)).await,
+        (1, None)
+    );
+    assert_eq!(ask_copy(&node, promise("session", 2)).await.1, None);
 }

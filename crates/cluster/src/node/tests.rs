@@ -8043,10 +8043,6 @@ mod model_owned_gate {
             let (node, b) = (node.clone(), bytes(1));
             tokio::spawn(async move { node.replicate(b, true, (0, 0), None).await })
         };
-        let repair = {
-            let (node, b) = (node.clone(), Batch::parse(bytes(2)).unwrap());
-            tokio::spawn(async move { node.local.store_local(&b, false).await })
-        };
         tokio::time::sleep(Duration::from_millis(20)).await;
         drop(gate);
         let promise = tokio::time::timeout(Duration::from_secs(5), promise)
@@ -8054,7 +8050,13 @@ mod model_owned_gate {
             .expect("the promise did not finish")
             .unwrap()
             .unwrap();
-        assert!(matches!(promise, ControlResp::Copy { .. }));
+        assert!(matches!(promise, ControlResp::Copy { refused: None, .. }));
+        // (a repair before the promise would put a writer's batch here, and the promise would
+        // refuse the stream as a writer's, OwnedWriter `refuse_written`: it runs after it)
+        let repair = {
+            let (node, b) = (node.clone(), Batch::parse(bytes(2)).unwrap());
+            tokio::spawn(async move { node.local.store_local(&b, false).await })
+        };
         let ack = tokio::time::timeout(Duration::from_secs(5), append)
             .await
             .expect("the append path did not finish")

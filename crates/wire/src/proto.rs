@@ -1759,6 +1759,11 @@ pub enum Refused {
     Deleted(u64),
     /// The owner's runs are not a log, or its batch is not of the log they name.
     Malformed,
+    /// A claim (`Control::Promise`) of a stream the node holds a writer's log of and no
+    /// owner's log: a plain writer's stream, not an owner's to take (crates/models/src/
+    /// owned_writer.rs, rules `refuse_written`, `by_log`). A node of a release before it
+    /// promises such a claim; an owner of a release before reads this answer as none.
+    Written,
 }
 
 impl std::fmt::Display for Refused {
@@ -1767,6 +1772,7 @@ impl std::fmt::Display for Refused {
             Refused::Fenced(e) => write!(f, "fenced: an owner of epoch {e} took over"),
             Refused::Deleted(e) => write!(f, "the stream is deleted below epoch {e}"),
             Refused::Malformed => write!(f, "not a log of the owner's"),
+            Refused::Written => write!(f, "a writer's stream: the node holds a writer's batches"),
         }
     }
 }
@@ -1914,7 +1920,8 @@ pub enum OwnerCode {
     /// A malformed request (a batch not of the owner's log), or a copy that is not a log.
     Malformed,
     /// A fork's refusals (`ForkRefused`): `from` is not owned; `at` is past its `at` events;
-    /// `to` is a fork of `from` at another point; `to` is no fork of `from`.
+    /// `to` is a fork of `from` at another point; `to` is no fork of `from`. `Exists` is a
+    /// claim's too: the stream is a plain writer's (`Refused::Written`). Nothing was stored.
     NotOwned,
     BeyondEnd,
     Conflict,

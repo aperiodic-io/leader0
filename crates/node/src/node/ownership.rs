@@ -36,18 +36,25 @@ impl<A: Addon> LocalNode<A> {
                 // this stream: `plain_fence_gate`; an admitted write finishes before the
                 // promise commits, and a plain write after it sees this fence)
                 let mut gate = self.plain_fence_gate(&stream).await;
+                // (whether a writer wrote the stream here, looked at under the gate, so no plain
+                // batch lands between this look and the promise: OwnedWriter rule `look_after`.
+                // The engine refuses a writer's stream with no owner's log, `decide::written`)
+                let written = self.written(&stream, floor)?;
                 // (raised before the durable step, under the gate: rule `early_fence`; a
                 // request dropped while its commit runs on the blocking pool still leaves the
                 // fence raised in RAM. A promise refused leaves it where it was: Fenced is at
-                // or below it, Deleted below the floor.)
-                self.note_owned_fence(&stream, epoch);
+                // or below it, Deleted below the floor. A writer's stream raises nothing: it
+                // is refused unless the node holds an owner's log, whose fence is live already)
+                if !written {
+                    self.note_owned_fence(&stream, epoch);
+                }
                 let id = self.owned.next_id();
                 let inc = self.owned.incarnation();
                 let (owned, s) = (self.owned.clone(), stream.clone());
                 let mut start = Some(move |old: crate::owned::Copy| {
                     (
                         crate::owned::replica::Replica::new(inc, old),
-                        crate::owned::replica::Event::Promise { id, epoch },
+                        crate::owned::replica::Event::Promise { id, epoch, written },
                     )
                 });
                 let driven = blocking(move || -> Result<_> {
@@ -155,6 +162,14 @@ impl<A: Addon> LocalNode<A> {
             // (the cluster's node names its lists: `Node::owned_control`)
             lists: vec![],
         })
+    }
+
+    /// Whether the node holds a writer's log of `stream` above its delete floor (`Store::ends`,
+    /// which keeps a log retention took all of): a plain writer's stream, which no claim
+    /// takes (OwnedWriter rules `refuse_written`, `trim_keeps_end`).
+    fn written(&self, stream: &str, floor: u64) -> Result<bool> {
+        let (ends, _) = self.store.ends(stream)?;
+        Ok(ends.keys().any(|l| l.writer != OWNER && l.epoch >= floor))
     }
 
     /// Executes a replica engine's outside-lock actions in order: the RAM mark, the batch or
