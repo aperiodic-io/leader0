@@ -1286,6 +1286,115 @@ mod engine {
         );
         assert!(l.step(Event::TimedOut { op: 1 }).is_empty());
     }
+
+    /// Why: a fetch's answer is kept from the batch that holds `seq` (a read: none that ends
+    /// at it) or from the first that starts there (a catch-up), and never past `end`: a peer
+    /// that answers more than it was asked for is not believed past it.
+    #[test]
+    fn a_fetch_keeps_the_batches_from_seq_below_end() {
+        let one = |seq| Batch::parse(owner_batch(2, seq, &[b"x".to_vec()])).unwrap();
+        let two = |seq| Batch::parse(owner_batch(2, seq, &[b"x".to_vec(), b"y".to_vec()]));
+        let firsts = |got: anyhow::Result<Vec<Batch>>| -> Vec<u64> {
+            got.unwrap().iter().map(|x| x.id.first_seq).collect()
+        };
+        let ones = || Ok(Answer::Batches((0..4).map(one).collect()));
+        assert_eq!(firsts(Coordinator::fetched(ones(), 1, 3, true)), [1, 2]);
+        assert_eq!(firsts(Coordinator::fetched(ones(), 1, 3, false)), [1, 2]);
+        let twos = || Ok(Answer::Batches(vec![two(0).unwrap(), two(2).unwrap()]));
+        assert_eq!(firsts(Coordinator::fetched(twos(), 1, 4, true)), [0, 2]);
+        assert_eq!(firsts(Coordinator::fetched(twos(), 1, 4, false)), [2]);
+        assert_eq!(firsts(Coordinator::fetched(twos(), 1, 3, true)), [0]);
+    }
+
+    /// Why: a read answers what one wire batch carries (`overfull`): stored batches whole,
+    /// until the next would pass its bytes (each event its payload and 14 bytes) or its
+    /// count of events, each stored batch counted by its events.
+    #[test]
+    fn a_read_takes_what_one_wire_batch_carries() {
+        let read = |stored: Vec<Bytes>, len| {
+            let (mut co, _) = Coordinator::takeover(STREAM, 2, vec![0, 1, 2]);
+            co.set(vec![(2, 0)], len, len, vec![(0, len), (1, len), (2, len)]);
+            let mut acts = co.read(0, u32::MAX);
+            loop {
+                let call = match &acts[..] {
+                    [Action::Send { call, .. }] => *call,
+                    [Action::Done(Done::Events(v))] => return v.len(),
+                    a => panic!("{a:?}"),
+                };
+                let got = stored.iter().map(|b| Batch::parse(b.clone()).unwrap());
+                let reply = Ok(Answer::Batches(got.collect()));
+                acts = co.step(Event::Answered { call, reply });
+            }
+        };
+        // (four events of 2 MiB: three fit in 8 MiB less 4 KiB, the fourth does not)
+        let big = vec![0u8; 2 << 20];
+        let stored = (0..4)
+            .map(|k| owner_batch(2, k, std::slice::from_ref(&big)))
+            .collect();
+        assert_eq!(read(stored, 4), 3);
+        // (one event, then a batch of the rest of `MAX_EVENTS_PER_BATCH`: one wire batch;
+        // one more is past it)
+        let max = u64::from(leader0_wire::proto::MAX_EVENTS_PER_BATCH);
+        let rest = vec![vec![]; max as usize - 1];
+        let stored = vec![
+            owner_batch(2, 0, &[vec![]]),
+            owner_batch(2, 1, &rest),
+            owner_batch(2, max, &[vec![]]),
+        ];
+        assert_eq!(read(stored, max + 1), max as usize);
+    }
+
+    /// Why: a tell's copy asks whether it is superseded before each batch it sends (the
+    /// owner itself never asks), and one superseded stops there: a newer tell, or the
+    /// owner's drop, is what catches the node up now.
+    #[test]
+    fn a_tell_asks_before_each_batch_and_a_newer_one_stops_it() {
+        let copy = |held| {
+            Ok(Answer::Resp(ControlResp::Copy {
+                fence: 2,
+                log: vec![(2, 0)],
+                held,
+                refused: None,
+                ckpt: None,
+                acked: 0,
+                lists: vec![],
+            }))
+        };
+        let call = |acts: &[Action]| match acts {
+            [Action::Send { call, .. }] => *call,
+            a => panic!("{a:?}"),
+        };
+        let (mut co, _) = Coordinator::takeover(STREAM, 2, vec![0, 1, 2]);
+        co.set(vec![(2, 0)], 1, 1, vec![(0, 1), (1, 1), (2, 0)]);
+        let mut tell = co.tell_copy();
+        tell.set_tell(1);
+        for (c, asks) in [(&mut co, false), (&mut tell, true)] {
+            let acts = c.sync_alone(2, 0);
+            let reply = copy(0);
+            let acts = c.step(Event::Answered {
+                call: call(&acts),
+                reply,
+            });
+            let batch = Batch::parse(owner_batch(2, 0, &[b"x".to_vec()])).unwrap();
+            let reply = Ok(Answer::Batches(vec![batch]));
+            let acts = c.step(Event::Answered {
+                call: call(&acts),
+                reply,
+            });
+            if !asks {
+                call(&acts);
+                continue;
+            }
+            let [Action::Superseded { op }] = &acts[..] else {
+                panic!("{acts:?}")
+            };
+            let acts = c.step(Event::Superseded { op: *op, yes: true });
+            let [Action::Done(Done::Failed(e))] = &acts[..] else {
+                panic!("{acts:?}")
+            };
+            assert!(format!("{e:#}").contains("a newer tell"), "{e:#}");
+        }
+    }
 }
 
 /// Measures (run by hand, `--ignored`): the old owner's cost against the new host's and

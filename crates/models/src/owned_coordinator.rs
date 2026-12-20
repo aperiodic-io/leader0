@@ -446,10 +446,58 @@ pub fn cases() -> Vec<Case> {
 mod tests {
     use super::*;
 
+    /// Why: each config's verdict, and the states it reaches to it: a change to an action, a
+    /// bound or a rule changes the count even where no invariant notices.
     #[test]
     fn the_design_holds_and_each_rule_is_needed() {
-        for c in cases() {
-            assert_eq!((c.run)().violated, c.expect, "{}", c.name);
+        let states = [2_613_083, 6_687, 496_386, 12_668];
+        for (c, n) in cases().into_iter().zip(states) {
+            let r = (c.run)();
+            assert_eq!((r.violated, r.distinct), (c.expect, n), "{}", c.name);
         }
+    }
+
+    /// Why: with every rule on, the model reaches what its invariants are about, so that
+    /// they hold is not because it never gets there: an append acknowledged, one refused (by
+    /// its event), one decided with a call that failed, a lost request that still lands, and
+    /// a node fenced by a rival's claim.
+    #[test]
+    fn the_design_reaches_each_outcome() {
+        use std::collections::{HashSet, VecDeque};
+        type Goal = (&'static str, fn(&State) -> bool);
+        let goals: [Goal; 5] = [
+            ("acked", |s| s.acked.iter().any(|a| a.0 != 0)),
+            ("refused", |s| {
+                s.refused
+                    .iter()
+                    .enumerate()
+                    .any(|(k, r)| r.0 != 0 && r.1 == k as u8 + 1)
+            }),
+            ("failed", |s| {
+                s.owner.op.is_some_and(|o| o.answers.contains(&FAILED))
+            }),
+            ("ghost lands", |s| s.msgs.iter().any(|m| m.live && m.ghost)),
+            ("fenced", |s| {
+                s.owner.op.is_some_and(|o| o.answers.contains(&FENCED))
+            }),
+        ];
+        let mut left: Vec<_> = goals.to_vec();
+        let (mut seen, mut queue, mut next) = (HashSet::new(), VecDeque::new(), vec![]);
+        queue.extend(ALL.init());
+        while let Some(s) = queue.pop_front() {
+            left.retain(|g| !(g.1)(&s));
+            if left.is_empty() {
+                return;
+            }
+            next.clear();
+            ALL.next(&s, &mut next);
+            for n in next.drain(..) {
+                if seen.insert(n) {
+                    queue.push_back(n);
+                }
+            }
+        }
+        let left: Vec<_> = left.iter().map(|g| g.0).collect();
+        panic!("never reached: {left:?}");
     }
 }

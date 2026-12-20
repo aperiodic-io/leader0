@@ -1574,16 +1574,75 @@ mod props_serve {
         let mut o = Owner::takeover(mc.clone(), "s", 1).await.unwrap();
         o.append(&batch("s", 1, 0, b"x"), false).await.unwrap();
         let owned = Control::Owned { stream: "s".into() };
+        let ev = ControlEvent::Checkpoint {
+            state: serde_json::json!({"k": 1}),
+        }
+        .encode();
+        o.append(&batch("s", 1, 1, &ev), true).await.unwrap();
+        o.append(&batch("s", 1, 2, b"y"), false).await.unwrap();
         let (nodes, answers) = ask_all(&mc, "s", &owned).await.unwrap();
         assert_eq!(nodes, 1);
-        assert!(
-            matches!(&answers[..], [(0, Some((_, 1, None, _, _)))]),
-            "{answers:?}"
-        );
-        let got = fetch_log(&mc, 0, "s", (1, 0, 1), 1 << 20, true)
+        // (the copy as the node holds it: the owner's run from 0, three events, the
+        // checkpoint at 1, no list named)
+        let want = (vec![(1, 0)], 3, None, Some(1), vec![]);
+        assert_eq!(answers, vec![(0, Some(want))]);
+        // (a node of the mesh that is not the stream's, or does not answer: None)
+        let (_, answers) = ask_all(&Mesh::with(&n, vec![1, 2]), "s", &owned)
             .await
             .unwrap();
-        assert_eq!(got.len(), 1);
+        assert!(
+            matches!(&answers[..], [(0, Some(_)), (1, None)]),
+            "{answers:?}"
+        );
+        let got = fetch_log(&mc, 0, "s", (1, 0, 3), 1 << 20, true)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 3);
+    }
+
+    /// Why: `append_as` writes the owner's own batch (its stream, its epoch, the owner's
+    /// writer) at the log's next sequence number, and answers it.
+    #[tokio::test]
+    async fn append_as_writes_the_owner_s_batch_at_the_next_sequence_number() {
+        let d = tempfile::tempdir().unwrap();
+        let n = node(d.path()).await;
+        let mc = Mesh::of(&n);
+        let mut o = Owner::takeover(mc.clone(), "s", 7).await.unwrap();
+        assert_eq!(o.append_as(&[(5, b"x")], false).await.unwrap(), 0);
+        assert_eq!(
+            o.append_as(&[(6, b"y"), (6, b"z")], false).await.unwrap(),
+            1
+        );
+        let got = fetch_log(&mc, 0, "s", (7, 0, 3), 1 << 20, true)
+            .await
+            .unwrap();
+        let ids: Vec<_> = got.iter().map(|b| (b.id.clone(), b.end_seq())).collect();
+        let log = LogId {
+            stream: "s".into(),
+            writer: OWNER.into(),
+            epoch: 7,
+        };
+        let id = |first_seq| crate::proto::BatchId {
+            log: log.clone(),
+            first_seq,
+        };
+        assert_eq!(ids, vec![(id(0), 1), (id(1), 3)]);
+    }
+
+    /// Why: a background tell is counted while it runs (`Owners::catch_ups`), and no longer
+    /// once it ends: a count that only grows would read as catch-ups that never finish.
+    #[tokio::test]
+    async fn a_tell_that_ends_is_no_longer_counted() {
+        let d = tempfile::tempdir().unwrap();
+        let n = node(d.path()).await;
+        let mut o = Owner::takeover(Mesh::of(&n), "s", 1).await.unwrap();
+        o.append(&batch("s", 1, 0, b"x"), false).await.unwrap();
+        assert!(n.owners.catch_ups() > 0);
+        let end = crate::clock::now() + std::time::Duration::from_secs(5);
+        while n.owners.catch_ups() > 0 {
+            assert!(crate::clock::now() < end, "{}", n.owners.catch_ups());
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 
     /// Why: a checkpoint appended is the stream's latest, read back with its state.
