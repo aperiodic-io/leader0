@@ -7,8 +7,8 @@
 //! acknowledged) or `Owned(epoch)` (a claim has a majority's promises). A partial promise is
 //! only `promised`, never `Owned`.
 //!
-//! Three nodes, one writer's batch and two claims (epochs 1 and 2; a recreated generation's are
-//! 3 and 4):
+//! Three nodes, one writer's batch and two claims (epochs 1 and 2; a delete's floor is 3, and a
+//! recreated generation's claims are 4 and 5):
 //! - `AdmitLocal(n)`, `AdmitPeer(n, m)`, `AdmitRepair(n, m)` (`Node::append`'s local
 //!   admission, peer replication and repair): node `n` admits a writer's batch, pending until
 //!   `Deliver(n)` stores it durably. Peer and repair admission require a held copy at the
@@ -89,6 +89,9 @@ use crate::checker::{Case, CheckResult, Model, check_safety};
 const NODES: usize = 3;
 const MAJORITY: u32 = 2;
 const CLAIMS: usize = 2;
+/// A delete's floor: above every claim's epoch of the generation it deletes (1 and 2), so the
+/// next generation's claims are 4 and 5.
+const FLOOR: u8 = CLAIMS as u8 + 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 struct State {
@@ -153,6 +156,13 @@ struct Rules {
     /// since (`owner_refuses_write`). Off, the claim takes the stream as claimed before on a
     /// raised fence alone, which a claim refused by a writer's node leaves behind.
     owned_log: bool,
+    /// The shortcut counts only an owner's log of the stream's current generation. A node
+    /// that missed a delete still hands over the deleted generation's; each promise names the
+    /// node's delete floor, and a claim's promises meet the delete's majority, so the claim
+    /// counts only logs above the highest floor named (`decide::claimed` over
+    /// `decide::adoptable`). Off, a stale log lets a majority claim a recreated stream a
+    /// writer wrote.
+    live_log: bool,
 }
 
 const ALL: Rules = Rules {
@@ -167,6 +177,7 @@ const ALL: Rules = Rules {
     fence_set: false,
     claim_short: false,
     owned_log: true,
+    live_log: true,
 };
 
 /// `ALL` with the fence-set rule on.
@@ -190,11 +201,15 @@ struct OwnedWriter {
     shortcut: bool,
     /// Report `ExclusiveMode` before its writer-first case `WriterStreamUnclaimed`.
     exclusive_first: bool,
+    /// A recreation leaves the nodes that missed the delete with their copy as it was: its
+    /// fence and its owner's log, of the deleted generation (a liveness delay until they learn
+    /// the floor, spec/OWNED.md §1.4).
+    stale: bool,
 }
 
 impl OwnedWriter {
     fn epoch(&self, c: usize, s: &State) -> u8 {
-        c as u8 + 1 + 2 * s.generation
+        c as u8 + 1 + FLOOR * s.generation
     }
 
     /// Whether node `n` has granted ownership to any claim, or taken an owner's log.
@@ -235,6 +250,7 @@ impl OwnedWriter {
             return false;
         }
         match self.r.owned_log {
+            true if self.r.live_log => s.owner_log[n] > FLOOR * s.generation,
             true => s.owner_log[n] != 0,
             false => !fence0,
         }
@@ -310,9 +326,14 @@ impl Model for OwnedWriter {
             if self.lifecycle && s.generation == 0 {
                 let mut t = State {
                     generation: 1,
-                    fence: [2; NODES],
+                    fence: [FLOOR; NODES],
                     ..Default::default()
                 };
+                if self.stale {
+                    for n in (0..NODES).filter(|&n| s.deleted & (1 << n) == 0) {
+                        (t.fence[n], t.owner_log[n]) = (s.fence[n], s.owner_log[n]);
+                    }
+                }
                 if !self.r.new_generation {
                     t.writer_acked = s.writer_acked;
                     t.written_first = s.written_first;
@@ -428,7 +449,7 @@ impl Model for OwnedWriter {
                 t.repairing &= !bit;
                 t.admitted &= !bit;
                 t.owner_log[n] = 0;
-                t.fence[n] = 2;
+                t.fence[n] = FLOOR;
                 if t.deleted.count_ones() >= MAJORITY {
                     t.closed = true;
                 }
@@ -536,6 +557,7 @@ fn run_writer(
         k,
         shortcut: false,
         exclusive_first: false,
+        stale: false,
     })
 }
 
@@ -551,6 +573,22 @@ fn run_k(r: Rules, k: u32) -> CheckResult {
         k,
         shortcut: true,
         exclusive_first: true,
+        stale: false,
+    })
+}
+
+/// `run_k` across a delete and a recreation, the nodes that missed the delete left stale.
+fn run_k_recreated(r: Rules) -> CheckResult {
+    check_safety(&OwnedWriter {
+        r,
+        claims: 2,
+        retention: false,
+        lifecycle: true,
+        extended: true,
+        k: 1,
+        shortcut: true,
+        exclusive_first: true,
+        stale: true,
     })
 }
 
@@ -886,6 +924,16 @@ pub fn cases() -> Vec<Case> {
             Some("ExclusiveMode"),
             || run_k(fs(|r| r.owned_log = false), 1),
         ),
+        // Across a delete and a recreation with a node that missed the delete: its owner's log
+        // of the deleted generation is no sign the new one was claimed (`live_log`).
+        w("owned_writer/MC_owned_writer_k1_recreate", None, || {
+            run_k_recreated(FENCE_SET)
+        }),
+        w(
+            "owned_writer/MC_owned_writer_k1_stale_log",
+            Some("ExclusiveMode"),
+            || run_k_recreated(fs(|r| r.live_log = false)),
+        ),
         // The same rule while the copies change: on a raise every old node is in the new list,
         // so a claim of all of it meets the writer's node even with the stale follow; on a
         // shrink the writer's node may leave, and only the fresh follow carries its evidence.
@@ -928,6 +976,7 @@ mod tests {
             k: 2,
             shortcut: false,
             exclusive_first: false,
+            stale: false,
         };
         let s = State::default();
         assert!(m.refuses(true, &s, 0, true));
@@ -954,6 +1003,7 @@ mod tests {
             k: 2,
             shortcut: false,
             exclusive_first: false,
+            stale: false,
         };
 
         let mut s = State {
@@ -982,6 +1032,7 @@ mod tests {
             k: 2,
             shortcut: false,
             exclusive_first: false,
+            stale: false,
         };
         let with = |n: usize| State {
             stored: 1 << n,
@@ -1044,6 +1095,7 @@ mod tests {
             k,
             shortcut: true,
             exclusive_first: true,
+            stale: false,
         };
         let s = State::default();
         let needs = |r: Rules| [1, 2, 3].map(|k| m(k, r).need(&s, 0));
@@ -1099,7 +1151,7 @@ mod tests {
     /// Each `pr` case's states, pinned (the checker is a serial BFS, so a failing case's count to
     /// its counterexample is fixed too): a step, a rule or the symmetry reduction changed changes
     /// them, as a mutant of `next` or `canonicalize` does without changing a verdict.
-    const DISTINCT: [(&str, usize); 29] = [
+    const DISTINCT: [(&str, usize); 31] = [
         ("owned_writer/MC_owned_writer", 53257),
         ("owned_writer/MC_owned_writer_claimed", 1115),
         ("owned_writer/MC_owned_writer_look_first", 2683),
@@ -1124,6 +1176,8 @@ mod tests {
         ("owned_writer/MC_owned_writer_k1_look_first", 20509),
         ("owned_writer/MC_owned_writer_k1_by_fence", 15806),
         ("owned_writer/MC_owned_writer_k1_fence_as_log", 7609),
+        ("owned_writer/MC_owned_writer_k1_recreate", 505585),
+        ("owned_writer/MC_owned_writer_k1_stale_log", 434758),
         ("owned_writer/MC_owned_writer_copies_k1", 6522),
         ("owned_writer/MC_owned_writer_copies_k1_stale", 23286),
         ("owned_writer/MC_owned_writer_copies_k1_short", 23298),
