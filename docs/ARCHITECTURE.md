@@ -268,6 +268,26 @@ written is the manifest's to say (format 3, `Manifest::caching`, written before 
 append of a run), not the config the node starts with: a log written with an fsync per group
 and damaged refuses to start though the operator has turned caching on, and a power loss under
 caching is a lost tail though caching was turned off since.
+What a start does with each file it finds damaged (one node of three, `features/damage.feature`;
+the checks are spec/README.md's "Damage on one node of three, and on two"):
+
+| Damaged | The start |
+|---|---|
+| The active segment's final group torn (cut at any byte past its record's first 24 bytes) | Cuts it and serves; in a cluster repair refills an acknowledged batch it held |
+| A record of the active segment, a later group after it | Refuses ("corrupt") |
+| The log shorter than the streams database's checkpoint covers (acknowledged records lost) | Refuses ("the streams database covers the log up to lsn ...") |
+| A sealed segment's records (bytes changed, or the file cut short) | Serves: the open reads its index, not the segment; each read of a lost batch fails, never served short, and a scrub takes each back from a peer |
+| A sealed segment's index | Rebuilds it from the segment |
+| One MANIFEST slot; both | Reads the other; refuses ("both manifest slots are invalid") |
+| An owned stream's copy record in `streams.redb` | Refuses, naming the stream: left out, the stream's fence would be forgotten |
+
+A refusal is the operator's to act on: replace the node empty (its data directory emptied, as
+the message says), and repair fills it from its peers. With two of three copies refused, the
+third serves what it holds and an append that needs three copies is not acknowledged.
+
+A start does not tell a clean stop from a crash: every start is a recovery, and no marker says
+how the last run ended (spec/README.md, "A clean-shutdown marker: evaluated, not built").
+
 What a start cut from the end of the log is counted (`leader0_recovery_truncated_records`, the
 records that still read and were dropped with it, none acknowledged on the node's fsync, and
 `leader0_recovery_truncated_bytes`, the bytes it zeroed past the new end, through the header of
