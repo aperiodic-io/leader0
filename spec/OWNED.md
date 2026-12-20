@@ -410,6 +410,7 @@ All cases are in `crates/models` and run under `leader0-models pr` unless marked
 | `WriterCopies` (`owned_writer.rs`) | 5 nodes, lists ABC → ABCDE, one claim, per-node adoption and follow; `MC_owned_writer_copies` and `MC_owned_writer_copies_minority` 6,627 states; `MC_owned_writer_copies_stale_follow` and `MC_owned_writer_copies_main` fail `ExclusiveMode`. |
 | `OwnedSkew` (`owned_skew.rs`) | 5 nodes, per-node list delivery, follow, pull, settlement conditions, handoff and crash; `MC_owned_skew_raise` 46,973 states; `MC_owned_skew_raise_retained` 70,649 states; `MC_owned_skew_shrink` 77,591 states; `MC_owned_skew_shrink_two` 1,771,420 states; `MC_owned_skew_crash` 64,978 states; stale-follow and release-early configs fail `NoLostAck`/`AckKept`. |
 | `OwnedChain` (`owned_skew.rs`) | 5 nodes, L0=L2=ABC and L1=ABCDE, 3 states per node for list progress; `MC_owned_chain` 81,977 states; `MC_owned_chain_skips` fails `NoLostAck`. |
+| `OwnedCoordinator` (`owned_coordinator.rs`) | 3 nodes, a log of 2, 3 events, 3 claims (the client's and a rival's), 5 messages in flight; `MC_owned_coordinator` 2,613,083 states; `MC_owned_coordinator_late_poison`, `MC_owned_coordinator_stale_answer` and `MC_owned_coordinator_early_refusal` fail `OneLogPerEpoch`, `AckHeld` and `RefusedHeldNowhere` (§10.3). |
 
 Preserved configs and existing tests:
 
@@ -690,3 +691,167 @@ tests), retention trimming interleavings (`Store::pin`/`Store::keep` are host ob
 §2 and the existing retention tests), unbounded proofs, and network liveness. The host adapter
 and engine keep the existing durable effects and RAM-effect order; the wall-clock perf gate's
 owned scenario measures a healthy append through an owner and a cold takeover.
+
+## 10. Stage 3 coordinator state machine
+
+Stage 3 moves the coordinator of one owned stream (the owner a node runs for its clients,
+`crates/node/src/owner.rs`) behind a deterministic state machine in
+`crates/node/src/owned/coordinator.rs` (`Coordinator::step(Event) -> Vec<Action>`). The engine
+decides from values (the owner's runs, length, each node's held prefix, the lists heard, the
+poisoned flag, the acknowledged mark and checkpoint) and the answers it is fed, calling only
+`owned::decide`; it reads no clock, starts no task, takes no lock and does no I/O.
+`crates/node/src/owner.rs` is its host: `drive` performs the actions against the `Mesh`,
+`start_tells` starts the background tells, `Owner` keeps a coordinator and its count of tells,
+and `Owners` keeps the owners by claim. No wire or durable format changes; the healthy append
+is still one round of `Control::Own` with its batch (a tell after it, in the background, as
+before); no per-stream task, timer, heartbeat or resident coordinator is added: a tell runs only
+while it brings nodes up, as before.
+
+Cluster-level list masks (`Node::owner_lists`, the `lists` an answer names) and hand-off
+settlement (`crates/cluster/src/node.rs`) stay host state: the engine consumes the lists the
+answers carry, as `decide::enough` did, and needs nothing more to express a decision.
+
+### 10.1 Engine boundary
+
+Each operation starts with a call of the coordinator (below) that returns its first actions;
+the host executes them in order and feeds every answer back. Each send carries a correlation
+id `Call { epoch, op, slot }`: the owner's epoch, the operation (counted per coordinator; a new
+operation drops the one in flight) and the send's place in it. An answer whose `Call` is not
+one the operation in flight waits for (another owner's, a dropped operation's, a send already
+answered) returns no action and changes nothing.
+
+**Operations**
+
+| Call | What it does (same per-node request order as the owner before) | Outcome |
+|---|---|---|
+| `Coordinator::takeover(stream, epoch, ids)` | `Control::Nodes` to each node in turn until one answers; a `Control::Promise` round; then each node `sync`ed in turn from the best copy, again above a delete floor a sync refused by | `Done::Claimed` (and a tell), or `Failed` |
+| `append(batch, ckpt)` | poisons the owner, a `Control::Own` round with the batch; then each node behind `sync`ed from the first that holds it, if not enough took it | `Stored(seq)` (and a tell), or `Failed` (refused or unknown) |
+| `tell()` (of a copy the host numbered with `set_tell`) | rounds of `sync` of each node left, from each holder in turn, waits doubling from 50 ms to 1 s between rounds, at most `TELL_TRIES` | `Ended` |
+| `telling()` | a `Control::Own` round to each node, bounded by `TOLD_WAIT` (a coordinator of its own: it holds nothing of the owner) | `Ended` |
+| `current()` | each node's `Control::Owned`, then its `Control::Floor` once it answered | `Current(bool)` or `Failed` |
+| `read(from, max)`, `read_checkpoint()`, `last_handoff()` | `Control::FetchLog`s of the run that holds each number, cut at what one wire batch carries | `Events`, `Checkpoint`, `Handoff`, or `Failed` |
+| `Coordinator::lookup(stream, ids)` | each node's `Control::Owned` then `Control::Floor` | `Newer(Option<(fence, floor)>)`, of a majority |
+| `admit(expect, batch)`, `missing(epoch, newer)` | (no sends) an append refused before it is sent; the refusal of a request whose owner this node does not hold | a refusal, or none |
+
+**Events**
+
+| Event | Meaning | Source in the host |
+|---|---|---|
+| `Answered { call, reply }` | a node's answer: `Reply::Resp` (a `ControlResp`, or the call's error, `NotSent` among them) or `Reply::Batches` | `Mesh::exec` (`Mesh::control`, `Mesh::call` and `batches`), in `drive` as each completes |
+| `Superseded { op, yes }` | whether this tell's copy is superseded (a newer tell started, or the owner was dropped) | `drive`: the owner's count of tells against the copy's number |
+| `Woke { op }` | a tell's wait between rounds passed | `drive`'s sleep |
+| `TimedOut { op }` | a telling's bound passed | `drive`'s deadline |
+
+**Actions**
+
+| Action | Meaning | Host execution |
+|---|---|---|
+| `Send { call, node, req }` | send `req` to node `node` (`Request::Control` or `Request::Fetch`) | `drive` pushes the call's future; each pass polls every send in flight (as the old joins did, so a send answered at once holds no other back) and feeds what it finds ready in the order made |
+| `Superseded { op }` | ask whether this tell is superseded (only a tell's copy asks, before each node's catch-up and each batch) | `drive` compares the count |
+| `Sleep { op, wait }` | wait, then feed `Woke` | `tokio::time::sleep` in `drive` |
+| `Deadline { op, wait }` | feed `TimedOut` unless the operation ended | `tokio::time::sleep` in `drive` |
+| `Tell` | start a background tell from a copy of the coordinator as it is now | `drive` takes the copy (`tell_copy`; the action carries none, so actions stay small); `start_tells`: numbered by the owner's count, counted in `Owners::catch_ups` until it ends, spawned |
+| `Done(outcome)` | the operation's outcome; nothing more is sent for it | `drive` returns it; `Done`'s accessors (`stored`, `claimed`, ...) give it or its error |
+
+### 10.2 Host obligations
+
+- **A round is decided once all of it answered.** The engine waits for every answer of a
+  `Promise` or `Own` round before it decides (model rule `join_round`), as the joined futures
+  did; the host feeds answers as they come, in any order.
+- **Poisoned as the sends go.** An append marks the owner poisoned before its round is
+  returned (model rule `poison_first`): a request future dropped mid-append (its client gone)
+  leaves the owner held and poisoned, so it takes no other append, which `serve` answers as an
+  outcome not known and the client claims again. A failed append's owner is forgotten
+  (`Owners::failed`).
+- **Answers by their call.** The host feeds a coordinator only the answers of its own sends; the
+  engine still takes an answer only for the operation and send of its `Call` (model rule
+  `match_call`), so one dropped mid-flight, doubled, or of another owner changes nothing.
+- **A telling holds nothing of the owner.** `Owner::telling` is a coordinator of its own; after
+  an append `serve` lets go of the owner's lock before it waits on it. `Current { told: true }`
+  waits on it holding the lock (up to `TOLD_WAIT`), as the owner before the engine did. Its bound
+  drops the sends still in flight.
+- **Looks take the owner shared.** `Owner::current`, `read`, `read_checkpoint` and
+  `last_handoff` run on a copy of the coordinator (`Coordinator::scratch`) and take `&self`, as
+  before; only a takeover, an append and a tell change the owner.
+- **Every send in flight is polled each pass.** `drive`'s in-flight set polls each send once a
+  pass, as the old joins did, so an answer ready at once (this node's own) holds no other send
+  back; it holds only the sends unanswered (a catch-up of N batches holds one).
+- **Tells stop when superseded.** A tell's copy asks before each catch-up and each batch;
+  the owner's drop counts as a newer tell (`Owner`'s `Drop`).
+- **Ack only after a majority.** `Stored` is returned only once a majority of the stream's
+  nodes, and of each list their answers named, hold the log through the batch, with no node
+  fenced (`decide::enough`, `decide::fenced`), as before.
+
+### 10.3 Model, differential check and tests
+
+`crates/models/src/owned_coordinator.rs` (`OwnedCoordinator`) checks three rules of the
+coordinator's appends, not the engine and host whole: the takeover is one step, and sync and
+catch-up, reads, `current`, the lookup, tells and tellings, and the host's routing (`drive`,
+`start_tells`) are not modelled; the differential below and the owned protocol's models
+(`OwnedStreams` for the takeover and catch-up) are their checks. It models three nodes: `Claim(M)` and a rival's `Rival(M)` (the takeover in one step: the
+promises, the best copy of a majority, its sync), `Send` (an append's round), `Deliver(m)` (a
+node takes the request: fenced, short of the batch, or written over the prefix that agrees with
+the owner's runs), `Answer(m)`, `Lose(m)` (a request or answer lost; a request may still land),
+`Decide` and `Cancel` (the request's future dropped). It checks:
+
+- `OneLogPerEpoch`: no two nodes hold different entries at one number of one owner's epoch.
+- `AckHeld`: an acknowledged entry is held at its number by a majority.
+- `RefusedHeldNowhere`: an entry told refused is held by no node.
+
+`MC_owned_coordinator` holds with every rule on (2,613,083 states, about 10 s in `pr`); each
+rule-off config fails its named invariant: `MC_owned_coordinator_late_poison` (`poison_first`
+off: a dropped append leaves the owner serving the next event at the same number;
+`OneLogPerEpoch`, 6,687 states), `MC_owned_coordinator_stale_answer` (`match_call` off: a new
+owner's append counts an answer of the previous owner's dropped one; `AckHeld`, 496,386
+states) and `MC_owned_coordinator_early_refusal` (`join_round` off: refused once a majority
+refused, and the third node takes it; `RefusedHeldNowhere`, 12,668 states). The model test
+pins each verdict.
+
+At the code, `owned::coordinator::model_coordinator` replays random schedules of client
+requests (claims, appends with checkpoints and handoffs, stale epochs and wrong expected
+numbers, reads, current, control) and of faults (each call not sent, lost before or after the
+node took it, taken twice, taken late, never answered: the request cancelled; a refusal of the
+request itself; an answer of the wrong kind; a newer owner's promise landing right after the
+node answered; a node that answers without taking the request; nodes down and up, a newer
+fence, a delete floor, lists that change, a node's retention taking what it holds, a node
+taking the stream afresh with no runs, the coordinator's node restarting, time passing)
+against the owner before this stage
+(`model_coordinator/reference.rs`, whose decisions are `owned::decide::model_decide`'s
+independent copies of the old inline logic) and the new host and engine, each on simulated
+nodes of its own and a paused clock. After every step it compares the client's answer and every
+node's fence, runs, held prefix, acknowledged mark, checkpoint, gone point and floor; at the end,
+every request each node was sent, in order (400 schedules of up to 40 steps per run, a planted
+change to the fenced step-down caught in 8 steps). `the_schedules_reach_every_answer` checks the
+schedules reach each kind of answer, a cancellation among them. `model_coordinator::engine`
+runs the engine alone under a host that feeds a round's answers in a random order, feeds each
+answer twice, feeds stale answers of the operations before (and events of no operation in
+flight) before every event, and supersedes a tell's copy at a chosen ask: the outcomes and the
+nodes' states are those of answers fed in order, and every doubled or stale answer returns no
+action. The simulated nodes store a batch past a gap when it fits its run, as
+`decide::batch_fits` does, so a catch-up skips what a node already holds. Hand-fed engine
+tests reach the answers no node of the simulation gives: a source with nothing from where a
+node holds and its call failing, a refused catch-up batch, a fetch answered with a copy, a
+tell superseded between a catch-up's fetch and its batch, a node that takes nothing it is
+sent, a log that starts past the number read (`below_the_log_s_start_is_an_error`: no node
+takes such runs, so only the engine sees them), and outcomes of another operation. The
+existing owner tests (`owner::props_serve`, `props_need`, `props`) run against the new host, and
+the `@owned` acceptance scenarios run the real node binaries.
+
+The differential's nodes answer as the replica's decisions do where the coordinator can tell:
+a promise of a copy whose log names a deleted owner hands the blank copy (`decide::live`), a
+gone point past the log's last run and its mark is refused malformed (`decide::go`), a batch
+past a gap is stored when it fits its run (`decide::batch_fits`), and a node taking the stream
+afresh keeps its source's checkpoint below its mark; answers may complete a few polls late, so
+a round's answers come back in any order. Its appends include a tail that is no batch at all.
+
+Not verified: the model abstracts the takeover's internals (`OwnedStreams` checks them) and
+catch-up; the differential's nodes are a simplified replica, not the real one (whose decisions
+are stage 2's, §9: its store, retention and the redb record are not simulated), and its
+schedules are bounded and random, not exhaustive. When a background tell lands among the next
+request's calls is the runtime's: the differential lets each step's tells run to their next
+wait before the next step (else the two hosts, yielding at different points, draw a request's
+faults in another order, and both outcomes are the protocol's), so a tell's interleaving with a
+request is checked only where a request hangs or waits on the clock. Tells running beside
+an append are interleaved by the paused clock only (no Shuttle run: the engine holds no shared
+state, and the host's shared state, the counts of tells and catch-ups, is the atomics it was).
+No unbounded proof or liveness.

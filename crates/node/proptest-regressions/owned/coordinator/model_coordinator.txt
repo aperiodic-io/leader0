@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c14f8417d09f1b69b2238a6a7378622384629982bb3560ce0157a237396d2ea2 # shrinks to schedule = [Claim { up: 0 }, Append { events: 1, ckpt: false, handoff: false, older: false, expect: 3, told: false }, Claim { up: 1 }, Claim { up: 1 }, Claim { up: 0 }, Claim { up: 0 }, Fence(0, 1), Append { events: 1, ckpt: false, handoff: false, older: false, expect: 3, told: false }], seed = 533866754164509974, flaky = 0
+cc 6857ac7a269493256c1b887a30b9888199edf8d954ef7d995d4164e98bd55634 # shrinks to seed = 0, flaky = 0, script = [0], order = [0]
+cc 1c7b15f95d0b68e2b990202b6f313fec5c0a9b290aa3b8a1c074e8bb5fd79fac # shrinks to seed = 0, flaky = 0, script = [0, 6], order = [0]
