@@ -2333,7 +2333,10 @@ impl<T: Tenancy> NodeOf<T> {
         if was && (!read || self.config_agrees()) {
             return true;
         }
-        if was {
+        // (a read's look, the first too, dials a peer marked down: one back within the mark
+        // may be the one the read needs, and the read is refused without it)
+        let dial_down = was || read;
+        if dial_down {
             // (at most once a down mark's time, 250 ms: a read that comes sooner waits out the
             // rest and asks then, not refused for the wait: a peer may just have come back)
             let gap = Duration::from_millis(250);
@@ -2347,9 +2350,7 @@ impl<T: Tenancy> NodeOf<T> {
         }
         let m = self.members();
         let asks = m.peers.iter().map(|p| async move {
-            // (a read's re-ask dials a peer marked down too: one back within the mark may be
-            // the majority the read needs, and the read is refused without it)
-            if was {
+            if dial_down {
                 *p.down_until.lock() = None;
             }
             let f = self.peer_control(p, &Control::Placement).await.ok();
@@ -2376,9 +2377,21 @@ impl<T: Tenancy> NodeOf<T> {
         // (one peer heard, or none to hear. Limitation: one peer, not a majority of the stream's
         // nodes: the same at the model's bound, a stream's list of three; none at all fails,
         // `MC_move_end_no_look`; a majority if a bound of five shows one stale peer is short)
-        let looked = was || !heard.is_empty() || m.peers.is_empty();
+        let mut looked = was || !heard.is_empty() || m.peers.is_empty();
+        // (a peer's config's list, version 0, is never adopted: no newer list to take)
+        let newest = (heard.iter())
+            .filter(|(v, _, _)| *v != 0)
+            .map(|(v, n, r)| rank(*v, n, r))
+            .max();
         for (version, nodes, rules) in heard {
             let _ = self.adopt_list(version, nodes, rules).await;
+        }
+        // (and it goes by the newest list it heard: one it could not take, a list over a plain
+        // batch of a class it makes owned among them, leaves it on its own, by which it
+        // acknowledges nothing, rule `restart_looks`; the refusal says why in its log)
+        let now = self.members();
+        if !was && newest.is_some_and(|r| r > rank(now.version, &now.nodes, &now.rules)) {
+            looked = false;
         }
         if looked {
             self.looked.store(true, Ordering::Release);

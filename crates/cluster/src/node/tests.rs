@@ -7936,6 +7936,53 @@ mod props_reask {
     use std::sync::atomic::AtomicUsize;
     use tokio::io::AsyncWriteExt;
 
+    /// Why (OwnedWriter rule `restart_looks`; mesh.feature, "A reader with only a node that
+    /// missed a batch ..."): a node that has not yet heard a peer answers no read with nothing
+    /// more. Its peers marked down since they did not answer, a read's first look that kept to
+    /// the marks dialled none of them, the one back too, and the read was refused for as long
+    /// as the marks lasted. A read's look dials a peer marked down, as its re-ask does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_read_s_first_look_dials_a_peer_marked_down() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let mut c = NodeConfig::single(0, "a", d.path().join("n0"), "tok".into());
+        c.peers = vec![PeerConfig {
+            id: 1,
+            domain: "b".into(),
+            addr: format!("tcp://{at}").parse().unwrap(),
+        }];
+        let node = Node::open(c).await.unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = BytesMut::new();
+                    while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
+                        let (kind, body) = match f.kind {
+                            Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec().into()),
+                            _ => (Kind::ControlResp, super::list_answer()),
+                        };
+                        let mut out = BytesMut::new();
+                        Frame::new(kind, f.req_id, body).encode_into(&mut out);
+                        if s.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        // (down a while yet, as a peer that did not answer is)
+        let p = node.members().peers[0].clone();
+        *p.down_until.lock() = Some(tokio::time::Instant::now() + Duration::from_secs(60));
+        assert!(
+            node.look(true).await,
+            "a read's first look kept to the down mark"
+        );
+    }
+
     /// Why (Placement rule `joint_fanout`, `Node::fan_also`): a node that has not settled sends
     /// an append to the stream's nodes by each list since too, past its targets by its list:
     /// never to a target again (the peer would be sent the batch twice), nor to itself, nor
@@ -8553,6 +8600,74 @@ mod model_owned_class {
         assert!(said.contains("failpoint"), "{said}");
         assert_eq!(node.members().version, 0);
         assert!(node.adopt_list(1, m.nodes.clone(), rules).await.unwrap());
+    }
+
+    /// Why (review of the first look, rule `restart_looks`): a node looks before its first
+    /// acknowledgement so that it goes by the newest list its peers do. One that heard a newer
+    /// list and could not take it (here it makes a class owned that the node holds a plain
+    /// batch of) still goes by its config's, and acknowledges nothing: it has not looked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_that_cannot_take_the_newer_list_it_heard_has_not_looked() {
+        use crate::rpc::read_frame;
+        use bytes::BytesMut;
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let mut c = leader0_node::test_util::single(0, "a", d.path().join("n"), "tok".into());
+        c.peers = vec![PeerConfig {
+            id: 1,
+            domain: "b".into(),
+            addr: format!("tcp://{at}").parse().unwrap(),
+        }];
+        let node = Node::open(c).await.unwrap();
+        // (a plain batch it holds, as repair copied it)
+        let b = Batch::parse(plain("o/x", 0)).unwrap();
+        node.local.store_local(&b, false).await.unwrap();
+        let m = node.members();
+        let r = ControlResp::Placement {
+            version: 1,
+            nodes: m.nodes.clone(),
+            rules: Rules {
+                scheme: PLACEMENT_SCHEME_OWNED,
+                owned: [("o/*".to_string(), true)].into(),
+                ..m.rules.clone()
+            },
+            settled: true,
+            waits: vec![],
+        };
+        let said = Bytes::from(serde_json::to_vec(&r).unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else {
+                    return;
+                };
+                let said = said.clone();
+                tokio::spawn(async move {
+                    let mut buf = BytesMut::new();
+                    while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
+                        let (kind, body) = match f.kind {
+                            Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec().into()),
+                            _ => (Kind::ControlResp, said.clone()),
+                        };
+                        let mut out = BytesMut::new();
+                        Frame::new(kind, f.req_id, body).encode_into(&mut out);
+                        if s.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        assert!(
+            !node.look(false).await,
+            "looked on a list it could not take"
+        );
+        assert_eq!(node.members().version, 0);
+        assert_eq!(
+            node.append(1, plain("p/x", 0)).await.status,
+            AckStatus::Unknown
+        );
     }
 
     /// Why (review: rule `adopt_clean` covers a batch on its way): a plain batch admitted under

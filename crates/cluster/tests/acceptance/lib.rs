@@ -1553,13 +1553,18 @@ pub async fn its_node(w: &Mesh, stream: &str, k: &str) -> usize {
 }
 
 #[when(
-    regex = r#"^the (first|second|third) node of stream "([\w/-]+)" is (stopped|started|frozen)$"#
+    regex = r#"^the (first|second|third) node of stream "([\w/-]+)" is (stopped|started|frozen|started and has heard its peers)$"#
 )]
 pub async fn its_node_is(w: &mut Mesh, k: String, stream: String, how: String) {
     let i = its_node(w, &stream, &k).await;
     match how.as_str() {
         "stopped" => stop(w, i).await,
         "started" => start(w, i).await,
+        // (a node with peers acknowledges nothing till one answered it, `restart_looks`)
+        "started and has heard its peers" => {
+            start(w, i).await;
+            looked_within(w, i, 10).await;
+        }
         _ => freeze(w, i).await,
     }
 }
@@ -7570,7 +7575,10 @@ pub async fn place_owned(w: &mut Mesh, n: usize, class: String) {
 
 /// A node restarted with what it held says nothing more of a stream till it heard a peer
 /// (Placement rule `restart_looks`): it has, within the bound (`leader0_looked`).
+/// A read of a stream it holds nothing of has a node that has not looked ask (an append does
+/// too): a node whose repair passes do not run looks at a client's first request.
 #[given(regex = r"^node (\d+) says it has heard its peers since it started, within (\d+) seconds$")]
+#[when(regex = r"^node (\d+) says it has heard its peers since it started, within (\d+) seconds$")]
 #[then(regex = r"^node (\d+) says it has heard its peers since it started, within (\d+) seconds$")]
 pub async fn looked_within(w: &mut Mesh, node: usize, secs: u64) {
     let deadline = Instant::now() + Duration::from_secs(secs);
@@ -7579,6 +7587,14 @@ pub async fn looked_within(w: &mut Mesh, node: usize, secs: u64) {
             Instant::now() < deadline,
             "node {node} has not heard a peer"
         );
+        let read = Control::ReadCursor {
+            stream: "nothing-yet".into(),
+            cursor: vec![],
+            max_bytes: 1 << 10,
+            times: false,
+        };
+        let body = Bytes::from(serde_json::to_vec(&read).unwrap());
+        let _ = w.client().call(node, Kind::Control, body).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }

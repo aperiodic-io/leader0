@@ -96,10 +96,13 @@ Feature: Key-based dedup is the operator's choice
     And node 0 is killed and restarted
     And node 1 is killed and restarted
     And node 2 is killed and restarted
+    And node 0 says it has heard its peers since it started, within 10 seconds
+    And node 1 says it has heard its peers since it started, within 10 seconds
+    And node 2 says it has heard its peers since it started, within 10 seconds
     And the third node of stream "raw" is stopped
     And the second node of stream "raw" is stopped
     And writer "a" appends an event with dedup key "t1" to stream "raw" through its first node
-    And the second node of stream "raw" is started
+    And the second node of stream "raw" is started and has heard its peers
     And the first node of stream "raw" is frozen
     And writer "b" appends an event with dedup key "t1" to stream "raw" through its second node
     And the frozen nodes run again
@@ -121,9 +124,11 @@ Feature: Key-based dedup is the operator's choice
     And node 1 is stopped
     And writer "a" appends an event with dedup key "t1" to stream "raw" through node 0
     And stream "raw" comes to hold 1 event on node 2
+    And the operator sets "repair_interval_ms" to 3600000 in node 1's config
+    And node 1 is started
+    And node 1 says it has heard its peers since it started, within 10 seconds
     And node 2 is stopped
     And node 0 is frozen
-    And node 1 is started
     And writer "b" appends an event with dedup key "t1" to stream "raw" through node 1
     And 17 seconds pass
     And the frozen nodes run again
