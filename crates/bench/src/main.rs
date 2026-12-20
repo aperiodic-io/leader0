@@ -300,30 +300,43 @@ async fn owned_scale(
         let (n, step, batch) = (args.streams, args.producers.max(1), args.batch.max(1));
         workers.push(tokio::spawn(async move {
             let client = leader0_client::Client::connect(&names, &token)?;
-            let (mut claims, mut acks) = (vec![], vec![]);
+            let (mut claims, mut acks, mut again) = (vec![], vec![], [0u64; 2]);
             for i in (w..n).step_by(step) {
                 let stream = format!("bench-scale-{i}");
-                let t0 = clock::now();
-                let mut o = client.own(&stream).await?;
-                let t1 = clock::now();
                 let now = wall_us();
                 let evs: Vec<Bytes> = (0..batch)
                     .map(|k| stamped(&payloads[(i + k) % payloads.len()], now))
                     .collect();
                 let evs: Vec<(u64, &[u8])> = evs.iter().map(|p| (now, &p[..])).collect();
-                o.append(&evs).await?;
-                let t2 = clock::now();
-                claims.push((t1 - t0).as_micros() as u64);
-                acks.push((t2 - t1).as_micros() as u64);
+                // (a node holds a bounded number of owners and forgets idle ones past it:
+                // the append of one forgotten since its claim is answered `reclaim`, and its
+                // client claims again, as the SDK's producers do)
+                loop {
+                    let t0 = clock::now();
+                    let mut o = client.own(&stream).await?;
+                    let t1 = clock::now();
+                    match o.append(&evs).await {
+                        Ok(_) => {
+                            claims.push((t1 - t0).as_micros() as u64);
+                            acks.push(clock::elapsed(t1).as_micros() as u64);
+                            break;
+                        }
+                        Err(e) if e.reclaim() => again[0] += 1,
+                        // (an outcome not known: the client claims again and sends it again)
+                        Err(e) if e.outcome_unknown() => again[1] += 1,
+                        Err(e) => return Err(anyhow::Error::from(e)),
+                    }
+                }
             }
-            Ok::<_, anyhow::Error>((claims, acks))
+            Ok::<_, anyhow::Error>((claims, acks, again))
         }));
     }
-    let (mut claims, mut acks) = (vec![], vec![]);
+    let (mut claims, mut acks, mut again) = (vec![], vec![], [0; 2]);
     for h in workers {
-        let (c, a) = h.await??;
+        let (c, a, n) = h.await??;
         claims.extend(c);
         acks.extend(a);
+        (again[0], again[1]) = (again[0] + n[0], again[1] + n[1]);
     }
     claims.sort_unstable();
     acks.sort_unstable();
@@ -339,6 +352,8 @@ async fn owned_scale(
         "takeover_us_p99": at(&claims, 0.99),
         "first_ack_us_p50": at(&acks, 0.50),
         "first_ack_us_p99": at(&acks, 0.99),
+        "reclaims": again[0],
+        "unknowns": again[1],
     });
     println!("{r}");
     Ok(())
