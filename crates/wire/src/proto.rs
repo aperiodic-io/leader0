@@ -1649,6 +1649,14 @@ pub enum Control {
     },
     /// The list of the cluster's nodes this node goes by (`Node::adopt`).
     Placement,
+    /// The control plane's voters and learners, as this node's copy of its log has them, after
+    /// `change` if one is given (made by the leader, one voter at a time: `leader0-node
+    /// voters`). For the cluster's own token only. A node of a version before it refuses it as
+    /// an unknown op: it needs no `PEER_PROTOCOL`.
+    Voters {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change: Option<VoterChange>,
+    },
     /// Go by this list of nodes from now on, if it is newer than the node's (a higher
     /// version). Every node of the cluster is sent it, those it adds and those it leaves out.
     Place {
@@ -2080,6 +2088,13 @@ pub enum ControlResp {
     Placed {
         adopted: bool,
     },
+    /// The control plane's voters and learners, and the leader, as the node that answers has
+    /// them (`Control::Voters`), once the change asked for is committed.
+    Voters {
+        voters: Vec<u64>,
+        learners: Vec<u64>,
+        leader: Option<u64>,
+    },
     Lacks {
         seqs: Vec<u64>,
     },
@@ -2154,6 +2169,21 @@ pub struct Rules {
 }
 
 /// A node of the cluster: its id, its failure domain and where its peers reach it.
+/// An operator's change of the control plane's voters, one voter at a time (`Control::Voters`;
+/// the Voters model's `one_at_a_time`, crates/models/src/voters.rs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoterChange {
+    /// A learner that answers and holds the leader's log becomes a voter.
+    Promote(u64),
+    /// A voter becomes a learner. Refused if it would leave fewer than three voters in a
+    /// cluster of three nodes or more, or none.
+    Demote(u64),
+    /// A learner takes a voter's place, and the voter (dead, or to be taken out of the list)
+    /// is a learner from then on: a promotion, then a demotion, each committed before the next.
+    Replace { dead: u64, with: u64 },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
     pub id: u32,

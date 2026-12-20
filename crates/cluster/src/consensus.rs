@@ -721,20 +721,7 @@ enum Msg {
     Change(VoterChange),
 }
 
-/// An operator's change of the control plane's voters, one voter at a time (the Voters model's
-/// `one_at_a_time`): `leader0-node voters` (`Control::Voters`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VoterChange {
-    /// A learner that holds the leader's log becomes a voter.
-    Promote(u64),
-    /// A voter becomes a learner. Refused if it would leave fewer than three voters in a
-    /// cluster of three nodes or more, or none.
-    Demote(u64),
-    /// A learner takes a voter's place, the voter (dead, or to be taken out of the list)
-    /// a learner from then on: a promotion, then a demotion, each committed before the next.
-    Replace { dead: u64, with: u64 },
-}
+pub use crate::proto::VoterChange;
 
 /// The control plane's voters and learners, as a node's copy of the log has them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

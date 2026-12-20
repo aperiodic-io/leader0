@@ -596,7 +596,7 @@ pub fn patch(path: &Path, offset: u64, bytes: &[u8]) {
 // ---------------------------------------------------------------------------
 
 #[given(
-    regex = r#"^a (\d+)-node cluster with (\d+) MiB segments(?: and (\d+) MiB retention)?(?:, where stream "([\w/*-]+)" (?:retains (\d+) MiB|keeps (\d+) seconds|has (\d+) copies|is (compacted|owned)))?((?:, where (?:a batch is acknowledged once written|idle streams leave RAM|the nodes keep the control plane|the nodes keep an audit log|the nodes serve TLS|its copies are not bounded|a log held at a gap counts after a second|the nodes keep a dedup window|only a scenario's repair runs|a stream holds at most \d+ writer logs|a feed holds at most \d+ batches behind gaps|a compacted stream holds at most \d+ bytes))*)(?:, with (\d+) KiB for streams in RAM)?(?:, where a node unreachable for (\d+) seconds is replaced)?(?:, where tenant "(\w+)" holds a token for "([\w/]+)"(?: at (\d+) KiB a second)? and peers have their own token)?$"#
+    regex = r#"^a (\d+)-node cluster with (\d+) MiB segments(?: and (\d+) MiB retention)?(?:, where stream "([\w/*-]+)" (?:retains (\d+) MiB|keeps (\d+) seconds|has (\d+) copies|is (compacted|owned)))?((?:, where (?:a batch is acknowledged once written|idle streams leave RAM|the nodes keep the control plane|every node votes in the control plane|the nodes keep an audit log|the nodes serve TLS|its copies are not bounded|a log held at a gap counts after a second|the nodes keep a dedup window|only a scenario's repair runs|a stream holds at most \d+ writer logs|a feed holds at most \d+ batches behind gaps|a compacted stream holds at most \d+ bytes))*)(?:, with (\d+) KiB for streams in RAM)?(?:, where a node unreachable for (\d+) seconds is replaced)?(?:, where tenant "(\w+)" holds a token for "([\w/]+)"(?: at (\d+) KiB a second)? and peers have their own token)?$"#
 )]
 #[allow(clippy::too_many_arguments)]
 pub async fn cluster(
@@ -708,6 +708,11 @@ pub async fn cluster(
         }
         if control {
             v["control"] = true.into();
+        }
+        // (five: every node of a cluster of five, as a cluster before the fixed set had)
+        if flags.contains("every node votes in the control plane") {
+            v["control"] = true.into();
+            v["control_voters"] = 5.into();
         }
         if audit {
             v["audit"] = true.into();
@@ -3591,6 +3596,177 @@ pub async fn control_timing(w: &mut Mesh, heartbeat: u64, low: u64, high: u64) {
         let (p, mut v) = node_config(w, i);
         v["control_heartbeat_ms"] = heartbeat.into();
         v["control_election_ms"] = serde_json::json!([low, high]);
+        std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    }
+    for i in 0..w.n {
+        w.start(i);
+    }
+    for i in 0..w.n {
+        w.wait_ready(i).await;
+    }
+}
+
+/// The control plane's voters and learners as node `i` answers `leader0-node voters`
+/// (`Control::Voters`), None if it does not answer.
+async fn voters_of(w: &Mesh, i: usize, change: &[&str]) -> Result<(Vec<u64>, Vec<u64>), String> {
+    let node = i.to_string();
+    let mut args = vec!["voters", "--node", &node];
+    args.extend(change);
+    let (ok, said) = operator(w, &args).await;
+    if !ok {
+        return Err(said);
+    }
+    let v: serde_json::Value = serde_json::from_str(&said).map_err(|e| format!("{e}: {said}"))?;
+    let ids = |k: &str| -> Vec<u64> {
+        let mut ids: Vec<u64> = (v[k].as_array().into_iter().flatten())
+            .filter_map(|x| x.as_u64())
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    Ok((ids("voters"), ids("learners")))
+}
+
+/// A node that runs, to ask.
+fn an_up_node(w: &Mesh) -> usize {
+    (0..w.n).find(|&i| w.is_up(i)).expect("a node that runs")
+}
+
+#[then(
+    regex = r"^within (\d+) seconds every node that is up says the control plane's voters are nodes ([\d, and]+) and its learners (?:are nodes ([\d, and]+)|none)$"
+)]
+pub async fn control_voters_are(w: &mut Mesh, secs: u64, voters: String, learners: String) {
+    let want = |s: &str| -> Vec<u64> {
+        let mut v: Vec<u64> = ids(s).into_iter().map(|i| i as u64).collect();
+        v.sort_unstable();
+        v
+    };
+    let want = (want(&voters), want(&learners));
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let mut seen = Vec::new();
+        for i in (0..w.n).filter(|&i| w.is_up(i)) {
+            seen.push((i, voters_of(w, i, &[]).await));
+        }
+        if seen.iter().all(|(_, v)| v.as_ref() == Ok(&want)) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "want {want:?}, the nodes say {seen:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Every node that runs confirmed its copy of the control plane since the step began: its
+/// leader answered a question that a majority of the voters answered it (`Consensus::confirm`,
+/// `leader0_control_confirm_age_seconds`), which no learner counts toward.
+#[then(
+    regex = r"^within (\d+) seconds every node that is up has confirmed its copy of the control plane$"
+)]
+pub async fn control_confirmed(w: &mut Mesh, secs: u64) {
+    let began = Instant::now();
+    let deadline = began + Duration::from_secs(secs);
+    loop {
+        let mut ages = Vec::new();
+        for i in (0..w.n).filter(|&i| w.is_up(i)) {
+            ages.push((i, gauge(w, i, "leader0_control_confirm_age_seconds").await));
+        }
+        let since = began.elapsed().as_secs_f64();
+        if ages.iter().all(|&(_, age)| age < since) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "not confirmed since the step began: {ages:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// No node that runs confirmed its copy of the control plane in the last `secs` seconds: no
+/// leader had a majority of the voters answer it (a leader that lost its majority may still
+/// say it leads, `leader0_control_leader_known`, but answers no question).
+#[then(regex = r"^no node that is up confirms its copy of the control plane for (\d+) seconds$")]
+pub async fn control_unconfirmed(w: &mut Mesh, secs: u64) {
+    // (a confirmation under way at the step's start is a lease's at most)
+    tokio::time::sleep(Duration::from_secs(secs)).await;
+    for i in (0..w.n).filter(|&i| w.is_up(i)) {
+        let age = gauge(w, i, "leader0_control_confirm_age_seconds").await;
+        assert!(
+            age >= secs as f64 / 2.0,
+            "node {i} confirmed its copy {age} s ago"
+        );
+    }
+}
+
+#[when(regex = r"^the operator gives the nodes that are up the list of nodes ([\d, and]+)$")]
+pub async fn place_ids_up(w: &mut Mesh, which: String) {
+    let said = run_place(w, members(w, ids(&which).into_iter()));
+    let up = (0..w.n).filter(|&i| w.is_up(i)).count();
+    assert!(
+        said.contains(&format!("with {up} of {} nodes", w.n)),
+        "{said}"
+    );
+}
+
+#[when(regex = r"^nodes ([\d, and]+) are killed$")]
+pub async fn kill_nodes(w: &mut Mesh, which: String) {
+    for i in ids(&which) {
+        w.kill(i);
+    }
+}
+
+#[when(regex = r"^nodes ([\d, and]+) are started$")]
+pub async fn start_nodes(w: &mut Mesh, which: String) {
+    for i in ids(&which) {
+        w.start(i);
+    }
+    for i in ids(&which) {
+        w.wait_ready(i).await;
+    }
+}
+
+#[when(
+    regex = r"^the operator (promotes node (\d+) to a voter|demotes voter (\d+) to a learner|replaces voter (\d+) with node (\d+)) of the control plane$"
+)]
+pub async fn change_voters(w: &mut Mesh, what: String) {
+    let said = voters_change(w, &what).await;
+    assert!(said.is_ok(), "{what}: {said:?}");
+}
+
+#[then(
+    regex = r#"^the operator is refused when it (promotes node (\d+) to a voter|demotes voter (\d+) to a learner|replaces voter (\d+) with node (\d+)), told "([^"]+)"$"#
+)]
+pub async fn change_voters_refused(w: &mut Mesh, what: String, told: String) {
+    let said = voters_change(w, &what).await;
+    assert!(
+        matches!(&said, Err(e) if e.contains(&told)),
+        "{what}: {said:?}"
+    );
+}
+
+/// `leader0-node voters` with the change a step names, through a node that runs.
+async fn voters_change(w: &Mesh, what: &str) -> Result<(Vec<u64>, Vec<u64>), String> {
+    let n: Vec<String> = (what.split(' '))
+        .filter(|t| t.parse::<u64>().is_ok())
+        .map(String::from)
+        .collect();
+    let args: Vec<&str> = match what.split(' ').next() {
+        Some("promotes") => vec!["--promote", &n[0]],
+        Some("demotes") => vec!["--demote", &n[0]],
+        _ => vec!["--replace", &n[0], "--with", &n[1]],
+    };
+    voters_of(w, an_up_node(w), &args).await
+}
+
+#[when(regex = r"^every node is restarted with (\d+) control-plane voters in its config$")]
+pub async fn restart_with_voters(w: &mut Mesh, voters: u64) {
+    for i in 0..w.n {
+        w.kill(i);
+        let (p, mut v) = node_config(w, i);
+        v["control_voters"] = voters.into();
         std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
     }
     for i in 0..w.n {

@@ -152,6 +152,7 @@ pub fn control_edition(c: &Control) -> Edition {
         Control::Placement | Control::Place { .. } => {
             Edition::Cluster("the cluster's placement")
         }
+        Control::Voters { .. } => Edition::Cluster("the control plane's voters"),
         Control::Admit { .. } => Edition::Enterprise("a tenant's rate across the cluster"),
         // (one node is a majority of 1: the design notes, decision 4)
         Control::Promise { .. }
@@ -1664,6 +1665,7 @@ pub fn need(c: &Control) -> Need<'_> {
         | Control::Inventory { .. }
         | Control::Placement
         | Control::Place { .. }
+        | Control::Voters { .. }
         | Control::Tenant { .. }
         | Control::Tenants
         | Control::Scope { .. }
@@ -1710,6 +1712,7 @@ fn on_its_nodes(c: &Control) -> Option<&str> {
         | Control::Inventory { .. }
         | Control::Placement
         | Control::Place { .. }
+        | Control::Voters { .. }
         | Control::Lacks { .. } => None,
     }
 }

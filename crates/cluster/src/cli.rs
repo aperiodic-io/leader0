@@ -175,6 +175,25 @@ pub enum Cmd {
         #[arg(long, default_value_t = 100)]
         limit: u32,
     },
+    /// The control plane's voters and learners, and its leader, as one node has them. With
+    /// `--promote ID`, `--demote ID` or `--replace DEAD --with ID`, after the leader made that
+    /// change, one voter at a time: a learner promoted must answer and hold the log, and no
+    /// demotion leaves fewer than three voters of three nodes or more (replace a dead voter
+    /// instead). Asked again after an error, it does nothing done twice.
+    Voters {
+        #[arg(long)]
+        cluster: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        node: usize,
+        #[arg(long, conflicts_with_all = ["demote", "replace"])]
+        promote: Option<u64>,
+        #[arg(long, conflicts_with = "replace")]
+        demote: Option<u64>,
+        #[arg(long, requires = "with")]
+        replace: Option<u64>,
+        #[arg(long, requires = "replace")]
+        with: Option<u64>,
+    },
     /// Trigger an anti-entropy pass on one node.
     Repair {
         #[arg(long)]
@@ -213,6 +232,18 @@ pub enum Cmd {
 pub enum Runtime {
     MultiThread,
     CurrentThread,
+}
+
+/// The change `voters` asks for, if any (clap keeps the flags apart).
+fn voter_change(
+    promote: Option<u64>,
+    demote: Option<u64>,
+    replace: Option<(u64, u64)>,
+) -> Option<crate::proto::VoterChange> {
+    use crate::proto::VoterChange;
+    (promote.map(VoterChange::Promote))
+        .or(demote.map(VoterChange::Demote))
+        .or(replace.map(|(dead, with)| VoterChange::Replace { dead, with }))
 }
 
 /// `place --nodes`: the list of nodes alone (streams are placed as they are now), or with
@@ -600,6 +631,23 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             println!(
                 "{}",
                 serde_json::to_string_pretty(&c.control(node, &Control::Status).await?)?
+            );
+            Ok(())
+        }
+        Cmd::Voters {
+            cluster,
+            node,
+            promote,
+            demote,
+            replace,
+            with,
+        } => {
+            let change = voter_change(promote, demote, replace.zip(with));
+            let c = client_from(&cluster)?;
+            let asked = Control::Voters { change };
+            println!(
+                "{}",
+                serde_json::to_string(&c.control(node, &asked).await?)?
             );
             Ok(())
         }

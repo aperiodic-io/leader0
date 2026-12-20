@@ -1658,6 +1658,20 @@ impl<T: Tenancy> NodeOf<T> {
                     waits: ids(self.waits()),
                 }
             }
+            Control::Voters { change } => {
+                let c = (self.consensus.get()).context("this node keeps no control plane")?;
+                if let Some(change) = change {
+                    // (an answer lost to a stop of the leader: the operator asks again, and sees
+                    // what the log holds)
+                    (c.change(change).await?).map_err(|why| anyhow::anyhow!("refused: {why}"))?;
+                }
+                let m = c.members();
+                ControlResp::Voters {
+                    voters: m.voters,
+                    learners: m.learners,
+                    leader: m.leader,
+                }
+            }
             Control::Place {
                 version,
                 nodes,
@@ -3610,6 +3624,19 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
             let dropped = self.audit_dropped.load(Ordering::Relaxed);
             let wait = (self.consensus.get().and_then(|c| c.commit_wait()))
                 .map_or(0.0, |w| w.as_secs_f64());
+            // (who votes, as this node's copy of the log says: `Consensus::members`)
+            let members = self
+                .consensus
+                .get()
+                .map(|c| c.members())
+                .unwrap_or_default();
+            let voter = members.voters.contains(&(self.local.cfg.id as u64)) as u8;
+            let (voters, learners) = (members.voters.len(), members.learners.len());
+            out.push_str(&format!(
+                "# TYPE leader0_control_voter gauge\nleader0_control_voter {voter}\n\
+                 # TYPE leader0_control_voters gauge\nleader0_control_voters {voters}\n\
+                 # TYPE leader0_control_learners gauge\nleader0_control_learners {learners}\n"
+            ));
             out.push_str(&format!(
                 "# TYPE leader0_control_commit_wait_seconds gauge\n\
                  leader0_control_commit_wait_seconds {wait:.3}\n\

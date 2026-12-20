@@ -300,10 +300,10 @@ impl Model for Voters {
             {
                 let e = |e: Entry| (e.0, mask(e.1, p));
                 let mut ns = s.clone();
-                for i in 0..N {
-                    ns.term[p[i]] = s.term[i];
-                    ns.len[p[i]] = s.len[i];
-                    ns.log[p[i]] = s.log[i].map(e);
+                for (i, &to) in p.iter().enumerate() {
+                    ns.term[to] = s.term[i];
+                    ns.len[to] = s.len[i];
+                    ns.log[to] = s.log[i].map(e);
                 }
                 ns.leader = mask(s.leader, p);
                 ns.committed = s.committed.map(e);
