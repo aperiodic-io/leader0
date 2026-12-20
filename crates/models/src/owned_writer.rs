@@ -133,6 +133,9 @@ struct State {
     /// stream was claimed before (`decide::claim_need`).
     logged: [u8; CLAIMS],
     owns: [bool; CLAIMS],
+    /// Nodes that go by a list naming the stream's owned class (`Rules::owned`), each taken
+    /// at its own time.
+    cls: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -163,6 +166,15 @@ struct Rules {
     /// `decide::adoptable`). Off, a stale log lets a majority claim a recreated stream a
     /// writer wrote.
     live_log: bool,
+    /// A node going by the owned class refuses a plain write (a client's or a peer's; repair
+    /// as before). Off, it takes one.
+    class_refuses: bool,
+    /// A node takes the class only while it holds nothing of a plain writer's (no batch, none
+    /// on its way): one that does refuses the list. Off, it takes it, its batch kept.
+    adopt_clean: bool,
+    /// A claim needs only a majority by the class once every node of the stream goes by it
+    /// (the claim's node knows the lists its peers go by). Off, once its promisers do.
+    class_settled: bool,
 }
 
 const ALL: Rules = Rules {
@@ -178,6 +190,9 @@ const ALL: Rules = Rules {
     claim_short: false,
     owned_log: true,
     live_log: true,
+    class_refuses: true,
+    adopt_clean: true,
+    class_settled: true,
 };
 
 /// `ALL` with the fence-set rule on.
@@ -205,6 +220,8 @@ struct OwnedWriter {
     /// fence and its owner's log, of the deleted generation (a liveness delay until they learn
     /// the floor, spec/OWNED.md §1.4).
     stale: bool,
+    /// The stream's owned class, taken by each node at its own time (the list's skew).
+    class: bool,
 }
 
 impl OwnedWriter {
@@ -235,11 +252,21 @@ impl OwnedWriter {
     /// The promises claim `c` needs to own (`decide::claim_need`): a majority, or with the
     /// fence-set rule `n - k + 1`, unless a promise handed over an owner's log.
     fn need(&self, s: &State, c: usize) -> u32 {
-        if !self.r.fence_set || (self.shortcut && s.logged[c] != 0) {
+        if !self.r.fence_set || (self.shortcut && s.logged[c] != 0) || self.classed(s, c) {
             return MAJORITY;
         }
         let need = MAJORITY.max(NODES as u32 - self.k + 1);
         need - u32::from(self.r.claim_short)
+    }
+
+    /// Whether claim `c` may take the stream by its owned class with a majority.
+    fn classed(&self, s: &State, c: usize) -> bool {
+        let all = (1u8 << NODES) - 1;
+        match (self.class, self.r.class_settled) {
+            (false, _) => false,
+            (true, true) => s.cls == all,
+            (true, false) => s.promised[c] != 0 && s.promised[c] & !s.cls == 0,
+        }
     }
 
     /// Whether node `n`'s granted promise tells the claim the stream was claimed before: an
@@ -285,7 +312,7 @@ impl Model for OwnedWriter {
                 s.pending & bit != 0,
                 s.repairing & bit != 0,
                 s.admitted & bit != 0,
-                s.deleted & bit != 0,
+                (s.deleted & bit != 0, s.cls & bit != 0),
                 flags(s.saw),
                 flags(s.recorded),
                 flags(s.looked),
@@ -307,6 +334,7 @@ impl Model for OwnedWriter {
         t.repairing = rename(old.repairing);
         t.admitted = rename(old.admitted);
         t.deleted = rename(old.deleted);
+        t.cls = rename(old.cls);
         for (j, &i) in order.iter().enumerate() {
             t.fence[j] = old.fence[i];
             t.owner_log[j] = old.owner_log[i];
@@ -368,7 +396,10 @@ impl Model for OwnedWriter {
                 if s.pending & bit != 0 || s.repairing & bit != 0 || s.stored & bit != 0 {
                     continue;
                 }
-                if s.evidence & bit == 0 && !(self.r.owner_refuses_write && self.has_promised(s, n))
+                let classed = self.class && self.r.class_refuses && s.cls & bit != 0;
+                if s.evidence & bit == 0
+                    && !classed
+                    && !(self.r.owner_refuses_write && self.has_promised(s, n))
                 {
                     // local admission, or a peer's replication from an origin holding it
                     let mut t = *s;
@@ -417,6 +448,19 @@ impl Model for OwnedWriter {
                 t.stored |= bit;
                 t.evidence |= bit;
                 out.push(t);
+            }
+        }
+        // AdoptClass(n): node `n` goes by the list naming the owned class (`Node::adopt_list`);
+        // with `adopt_clean`, refused while it holds a plain writer's batch or one on its way.
+        if self.class {
+            for n in 0..NODES {
+                let bit = 1 << n;
+                let held = (s.evidence | s.pending | s.repairing) & bit != 0;
+                if s.cls & bit == 0 && !(self.r.adopt_clean && held) {
+                    let mut t = *s;
+                    t.cls |= bit;
+                    out.push(t);
+                }
             }
         }
         // Trim: retention takes the batch; the writer log's end stays as evidence.
@@ -558,6 +602,7 @@ fn run_writer(
         shortcut: false,
         exclusive_first: false,
         stale: false,
+        class: false,
     })
 }
 
@@ -574,6 +619,23 @@ fn run_k(r: Rules, k: u32) -> CheckResult {
         shortcut: true,
         exclusive_first: true,
         stale: false,
+        class: false,
+    })
+}
+
+/// `run_k` with the stream's owned class, taken by each node at its own time.
+fn run_classed(r: Rules) -> CheckResult {
+    check_safety(&OwnedWriter {
+        r,
+        claims: 2,
+        retention: false,
+        lifecycle: false,
+        extended: true,
+        k: 1,
+        shortcut: true,
+        exclusive_first: true,
+        stale: false,
+        class: true,
     })
 }
 
@@ -589,6 +651,7 @@ fn run_k_recreated(r: Rules) -> CheckResult {
         shortcut: true,
         exclusive_first: true,
         stale: true,
+        class: false,
     })
 }
 
@@ -934,6 +997,28 @@ pub fn cases() -> Vec<Case> {
             Some("ExclusiveMode"),
             || run_k_recreated(fs(|r| r.live_log = false)),
         ),
+        // The owned class (`Rules::owned`): a node going by it refuses plain writes, takes it
+        // only while it holds no plain batch, and a claim needs a majority by it once every
+        // node goes by it. Each rule off lets a claim take a stream a writer acknowledged on
+        // one node.
+        w("owned_writer/MC_owned_writer_class", None, || {
+            run_classed(FENCE_SET)
+        }),
+        w(
+            "owned_writer/MC_owned_writer_class_takes_writes",
+            Some("ExclusiveMode"),
+            || run_classed(fs(|r| r.class_refuses = false)),
+        ),
+        w(
+            "owned_writer/MC_owned_writer_class_over_a_batch",
+            Some("ExclusiveMode"),
+            || run_classed(fs(|r| r.adopt_clean = false)),
+        ),
+        w(
+            "owned_writer/MC_owned_writer_class_by_promisers",
+            Some("ExclusiveMode"),
+            || run_classed(fs(|r| r.class_settled = false)),
+        ),
         // The same rule while the copies change: on a raise every old node is in the new list,
         // so a claim of all of it meets the writer's node even with the stale follow; on a
         // shrink the writer's node may leave, and only the fresh follow carries its evidence.
@@ -977,6 +1062,7 @@ mod tests {
             shortcut: false,
             exclusive_first: false,
             stale: false,
+            class: false,
         };
         let s = State::default();
         assert!(m.refuses(true, &s, 0, true));
@@ -1004,6 +1090,7 @@ mod tests {
             shortcut: false,
             exclusive_first: false,
             stale: false,
+            class: false,
         };
 
         let mut s = State {
@@ -1033,6 +1120,7 @@ mod tests {
             shortcut: false,
             exclusive_first: false,
             stale: false,
+            class: false,
         };
         let with = |n: usize| State {
             stored: 1 << n,
@@ -1096,6 +1184,7 @@ mod tests {
             shortcut: true,
             exclusive_first: true,
             stale: false,
+            class: false,
         };
         let s = State::default();
         let needs = |r: Rules| [1, 2, 3].map(|k| m(k, r).need(&s, 0));
@@ -1151,7 +1240,7 @@ mod tests {
     /// Each `pr` case's states, pinned (the checker is a serial BFS, so a failing case's count to
     /// its counterexample is fixed too): a step, a rule or the symmetry reduction changed changes
     /// them, as a mutant of `next` or `canonicalize` does without changing a verdict.
-    const DISTINCT: [(&str, usize); 31] = [
+    const DISTINCT: [(&str, usize); 35] = [
         ("owned_writer/MC_owned_writer", 53257),
         ("owned_writer/MC_owned_writer_claimed", 1115),
         ("owned_writer/MC_owned_writer_look_first", 2683),
@@ -1178,6 +1267,10 @@ mod tests {
         ("owned_writer/MC_owned_writer_k1_fence_as_log", 7609),
         ("owned_writer/MC_owned_writer_k1_recreate", 505585),
         ("owned_writer/MC_owned_writer_k1_stale_log", 434758),
+        ("owned_writer/MC_owned_writer_class", 90578),
+        ("owned_writer/MC_owned_writer_class_takes_writes", 78511),
+        ("owned_writer/MC_owned_writer_class_over_a_batch", 75522),
+        ("owned_writer/MC_owned_writer_class_by_promisers", 23980),
         ("owned_writer/MC_owned_writer_copies_k1", 6522),
         ("owned_writer/MC_owned_writer_copies_k1_stale", 23286),
         ("owned_writer/MC_owned_writer_copies_k1_short", 23298),
