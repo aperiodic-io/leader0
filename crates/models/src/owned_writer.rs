@@ -329,10 +329,10 @@ impl Model for OwnedWriter {
                     fence: [FLOOR; NODES],
                     ..Default::default()
                 };
+                // (a node that applied the delete holds the floor and no owner's log already:
+                // what the recreated generation starts from)
                 if self.stale {
-                    for n in (0..NODES).filter(|&n| s.deleted & (1 << n) == 0) {
-                        (t.fence[n], t.owner_log[n]) = (s.fence[n], s.owner_log[n]);
-                    }
+                    (t.fence, t.owner_log) = (s.fence, s.owner_log);
                 }
                 if !self.r.new_generation {
                     t.writer_acked = s.writer_acked;
