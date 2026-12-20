@@ -36,3 +36,44 @@ async fn the_control_plane_s_timing_is_the_config_s_and_a_bad_one_is_refused() {
         );
     }
 }
+
+/// Why: the control plane's voters at a first start are 3 or 5 (`control_voters`): any other
+/// count would be a set a majority of which is no better than a smaller one's, or a typo that
+/// every node must share. It is refused at the start, before the directory is written; and a
+/// node on its own (the Community binary) answers a request for the voters with what it
+/// cannot do, as for every request only a cluster keeps.
+#[tokio::test]
+async fn a_voter_count_other_than_3_or_5_is_refused_and_a_node_alone_has_no_voters() {
+    let d = tempfile::tempdir().unwrap();
+    for n in [0, 1, 4, 7] {
+        let mut c = NodeConfig::single(0, "a", d.path().join("n"), "t".into());
+        c.control_voters = Some(n);
+        let e = LocalNode::open(c).await.err().unwrap().to_string();
+        assert!(
+            e.contains(&format!("control_voters {n}: 3 or 5")),
+            "{n}: {e}"
+        );
+        assert!(
+            !d.path().join("n").exists(),
+            "a refused start wrote its directory"
+        );
+    }
+    let mut c = NodeConfig::single(0, "a", d.path().join("ok"), "t".into());
+    c.control_voters = Some(5);
+    c.target_copies = 1;
+    let node = LocalNode::start(c).await.unwrap();
+    let asked = Control::Voters { change: None };
+    let body = Bytes::from(serde_json::to_vec(&asked).unwrap());
+    let e = node
+        .handle(Frame::new(Kind::Control, 1, body), Ident::Client)
+        .await;
+    let e = e.unwrap_err().to_string();
+    assert!(
+        e.contains("this node is one node") || e.contains("cluster"),
+        "{e}"
+    );
+    assert_eq!(
+        control_edition(&asked),
+        Edition::Cluster("the control plane's voters")
+    );
+}

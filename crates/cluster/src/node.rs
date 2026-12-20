@@ -1284,10 +1284,9 @@ impl<T: Tenancy> NodeOf<T> {
                         .map(|m| m.id as u64)
                         .collect::<BTreeSet<u64>>()
                 });
-                if let Some(listed) = listed
-                    && let Err(e) = c.reconcile(&listed).await
-                {
-                    tracing::debug!("the control plane's learners: {e:#}");
+                // (one refused, or given up, is made by a later pass)
+                if let Some(listed) = listed {
+                    let _ = c.reconcile(&listed).await;
                 }
                 tokio::time::sleep(Duration::from_millis(crate::control::CONFIRM_MS)).await;
             }
@@ -3752,6 +3751,56 @@ fn ack_unknown(f: &Frame) -> bool {
 // route them through `crate::clock` (as the src/ reads are) once a simulated clock drives them
 #[allow(clippy::disallowed_methods)]
 mod tests;
+
+/// `Control::Voters` on a node that keeps the control plane (`Consensus::members`, `change`):
+/// the Voters model's operator steps, through the request an operator's command sends.
+#[cfg(test)]
+mod model_voters {
+    use super::*;
+
+    async fn ask(
+        node: &Arc<Node>,
+        change: Option<crate::proto::VoterChange>,
+    ) -> Result<ControlResp> {
+        let body = Bytes::from(serde_json::to_vec(&Control::Voters { change }).unwrap());
+        let f = node
+            .local
+            .handle(Frame::new(Kind::Control, 1, body), Ident::Client)
+            .await?;
+        ControlResp::decode(&f.body)
+    }
+
+    /// Why: an operator reads and changes the voters through any node: it answers what its
+    /// copy of the log holds, a change once committed, and a refusal saying "refused:" (the
+    /// command line asks again on anything else); a node without the control plane says so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_voters_are_read_and_a_change_refused_through_the_request() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = leader0_node::test_util::single(0, "a", d.path().join("n"), "t".into());
+        c.control = true;
+        let node = Node::open(c).await.unwrap();
+        node.spawn_listeners().await.unwrap();
+        let want = serde_json::json!({"op": "voters", "voters": [0], "learners": [], "leader": 0});
+        let mut said = None;
+        for _ in 0..100 {
+            let r = ask(&node, None).await;
+            said = r.ok().map(|r| serde_json::to_value(r).unwrap());
+            if said.as_ref() == Some(&want) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(said, Some(want));
+        let promote = Some(crate::proto::VoterChange::Promote(5));
+        let e = ask(&node, promote).await.unwrap_err().to_string();
+        assert!(e.contains("refused: node 5 is no learner"), "{e}");
+        let mut c = leader0_node::test_util::single(1, "a", d.path().join("m"), "t".into());
+        c.control = false;
+        let alone = Node::open(c).await.unwrap();
+        let e = ask(&alone, None).await.unwrap_err().to_string();
+        assert!(e.contains("keeps no control plane"), "{e}");
+    }
+}
 
 /// `Node::run` against SIGTERM's rule (leader0-node's `sigterm`): once the node serves, `stop`
 /// drains it (`Node::drain`) and `run` says so, true, where a storage fault says false

@@ -4414,6 +4414,62 @@ mod model {
         });
     }
 
+    /// Why (review): a change the library refused because another was under way (`InProgress`:
+    /// the leader's own `reconcile`, a rejoin, another operator) was an error to the operator,
+    /// with a replacement half made. Changes asked at once are each made, one after the other.
+    #[test]
+    fn changes_asked_at_once_are_each_made() {
+        paused(async {
+            let c = Cluster::start_with(5, vec![1, 2, 3]).await;
+            c.learners().await;
+            let ask = |ch| {
+                let n = c.node(1).unwrap();
+                async move { n.change(ch).await.unwrap() }
+            };
+            let (a, b) = tokio::join!(ask(VoterChange::Promote(4)), ask(VoterChange::Promote(5)));
+            assert_eq!((a, b), (Ok(()), Ok(())));
+            assert_eq!(roles(&c, 2), (set([1, 2, 3, 4, 5]), set([])));
+            let (a, b) = tokio::join!(ask(VoterChange::Demote(4)), ask(VoterChange::Demote(5)));
+            assert_eq!((a, b), (Ok(()), Ok(())));
+            assert_eq!(roles(&c, 2), (set([1, 2, 3]), set([4, 5])));
+            // (a node that does not lead does nothing, and says so)
+            let follower = (1..=5)
+                .find(|&id| c.node(id).unwrap().led_term().is_none())
+                .unwrap();
+            let n = c.node(follower).unwrap();
+            assert_eq!(n.change_local(VoterChange::Promote(4)).await.unwrap(), None);
+            assert!(n.reconcile(&set([1, 2, 3, 4, 5, 6])).await.is_ok());
+        });
+    }
+
+    /// Why: the voters are the log's first entry, the same on every node: a node whose config
+    /// names others is told so, and no first start is taken while two configs disagree; once
+    /// the config is mended the cluster forms.
+    #[test]
+    fn no_first_start_is_taken_while_two_configs_name_other_voters() {
+        paused(async {
+            let mut c = Cluster {
+                n: 3,
+                voters: vec![1, 2, 3],
+                net: Arc::default(),
+                dir: tempfile::tempdir().unwrap(),
+                planes: (0..3).map(|_| Arc::new(Plane::default())).collect(),
+            };
+            c.open(1).await;
+            c.open(2).await;
+            c.voters = vec![1, 2];
+            c.open(3).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let gated = (1..=3).all(|id| *c.node(id).unwrap().gate.lock() != Gate::Open);
+            assert!(gated, "a first start on two first entries");
+            c.stop(3).await;
+            c.voters = vec![1, 2, 3];
+            c.open(3).await;
+            c.settled().await;
+            c.commit(3, &acme()[0]).await.unwrap();
+        });
+    }
+
     /// Two commands to begin with: a tenant and its key, or in Core two lists of a node.
     fn acme() -> [Command; 2] {
         let second = Command::IssueKey {
