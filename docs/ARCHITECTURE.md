@@ -1372,9 +1372,11 @@ the nodes the list adds, and off the nodes it leaves out.
   each class, and the number of its placement scheme (1: `placement::nodes_of`). They no
   longer come from each node's config once a list is given. `place` takes the nodes alone
   (a JSON array: streams are placed as the newest list says) or
-  `{"nodes": [...], "target_copies": 3, "copies": {"scratch/*": 2}}`. A node refuses a list
-  of a scheme it does not know, or of 0 copies: it stays on its own list and takes nothing
-  that list does not give it. A node's config still names its classes' retention.
+  `{"nodes": [...], "target_copies": 3, "copies": {"scratch/*": 2}}`, with
+  `"owned": {"sessions/*": true}` for the owned classes (below; a list naming any is of
+  scheme 2, which a node of a release before refuses). A node refuses a list of a scheme it
+  does not know, or of 0 copies: it stays on its own list and takes nothing that list does not
+  give it. A node's config still names its classes' retention.
 - **The command says which nodes did not take the list**: one that did not answer (it takes
   the list from a peer), and one that goes by another list as new, for which the command
   fails: of two lists given one version the cluster ends on one.
@@ -1446,10 +1448,23 @@ the nodes the list adds, and off the nodes it leaves out.
   listener claims a topic's partitions when it creates the topic (docs/KAFKA-COMPATIBILITY.md). The alternatives were the stream's class config (a minimum writer copies, a config
   field every operator sets and a list format change) and the copies count recorded with the
   writer's log (a disk-format change, and it would be read only from the nodes that hold the
-  batch, which already refuse). **Limitation (availability):** a stream's first claim, and
-  the first after a delete, needs every one of its nodes up; with one down it fails, saying
-  so (`decide::unclaimed`), and the client claims again once the node is back. Later claims
-  need a majority as before. A stream claimed by a release before this one, by a majority,
+  batch, which already refuse). **Owned classes** close the gap for the streams an operator
+  names: a class the list makes owned (`Rules::owned`, `StreamConfig::owned`) takes no plain
+  writer's batch on any node going by the list (a client's or a peer's; repair as before,
+  `plain_write_refused`), so no batch of it can be acknowledged anywhere, and a claim of it
+  needs a majority, its first included, once every node of the stream was heard going by
+  that list or a newer one (`Node::classed`; OwnedWriter rule `class_settled`). Lists come to
+  nodes at their own times, so a node refuses a list that makes a stream owned while it holds
+  a plain writer's batch of it (`Node::owned_classes_clean`, rule `adopt_clean`: delete the
+  stream first) or that drops an owned class, and a node whose config's own list does so
+  refuses to start. A config's own list (version 0) refuses plain writes of its owned classes
+  but claims no stream by them: a node restarted with another config could drop one. Kafka
+  partitions are owned streams: give the list an owned class for the listener's prefix
+  (`<tenant>/kafka/*`, docs/KAFKA-COMPATIBILITY.md). **Limitation (availability):** a stream
+  of no owned class needs every one of its nodes up for its first claim, and the first after
+  a delete; with one down it fails, saying so (`decide::unclaimed`), and the client claims
+  again once the node is back. Later claims, and every claim of an owned class, need a
+  majority. A stream claimed by a release before this one, by a majority,
   keeps a majority's claims; while a cluster rolls, a node of the release before promises a
   writer's stream and names no floor, and an owner of the release before reads `Written` as no
   answer (a claim it runs fails, its outcome not known). Not covered: a plain writer's batch of

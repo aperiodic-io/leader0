@@ -77,13 +77,15 @@ serves ApiVersions and SASL alone. A request over 100 MiB (Kafka's `socket.reque
 connection before its body is read.
 
 Acks 1 and all wait for the same owned append (a majority of the stream's nodes); acks 0
-answers nothing, and the connection waits for the append. A stream no owner has held needs
-every one of its nodes for its first claim (docs/ARCHITECTURE.md, the fence-set rule), so the
-listener claims each partition when it creates its topic (`Tenant::claim_partitions`); a
-produce after that needs a majority. A partition whose claim failed at its topic's creation
-(a node down), and the offsets and producer-id streams at their first use, are claimed at
-their first request, which with a node down fails (`KAFKA_STORAGE_ERROR`) until the node is
-back.
+answers nothing, and the connection waits for the append. The listener's streams
+(`<prefix>kafka/*`: partitions, the catalog, offsets and producer ids) are owned streams:
+give the cluster's list an owned class for them (`"owned": {"acme/kafka/*": true}`,
+docs/ARCHITECTURE.md), and each is claimed by a majority, so a topic is created and produced
+to with a node down. Without one, a stream no owner has held needs every one of its nodes for
+its first claim (the fence-set rule): the listener claims each partition when it creates its
+topic (`Tenant::claim_partitions`), and a partition whose claim failed then, and the offsets
+and producer-id streams at their first use, fail with a node down (`KAFKA_STORAGE_ERROR`)
+until it is back.
 A connection's Produce requests are served together, up to 16 read ahead, and answered in the
 order they came (the listener reads the next while the earlier are stored; any other request
 waits for those before it). A request's partitions are stored together, and the batches that

@@ -254,6 +254,37 @@ stream any more; a raised fence is no such sign, since a partial or refused clai
   changes; the wire gains one `Refused` variant, which a node of the release before reads
   as no answer (its claim fails, outcome unknown).
 
+*Owned classes (rules `class_refuses`, `adopt_clean`, `class_settled`; the owner's decision
+after the first review).* The availability cost below is too high for streams made all the
+time (sessions, forks, Kafka topics), so the class alternative is built beside the worst case:
+an operator's list names owned classes (`Rules::owned`, scheme 2); every node going by it
+refuses a plain writer's batch of them (a client's or a peer's; repair as before), so `k` is
+irrelevant there, and a claim needs a majority. Lists reach nodes at their own times (the
+config skew), which `OwnedWriter`'s class configs model, each node taking the class at its own
+step: a node takes it only while it holds no plain writer's batch of the stream, none on its
+way (`adopt_clean`; `Node::owned_classes_clean` refuses the list, and a list that drops an
+owned class), and a claim takes the majority by the class only once every node of the stream
+goes by it (`class_settled`; `Node::classed`: each node heard going by the operator's list or a
+newer one). `MC_owned_writer_class` holds (90,578 states); `_class_takes_writes`
+(`class_refuses` off, 78,511), `_class_over_a_batch` (`adopt_clean` off, 75,522) and
+`_class_by_promisers` (a majority once the claim's promisers go by it, 23,980) fail
+`ExclusiveMode`. A change of a stream's class while it holds data is so refused, not made: the
+stream is deleted first (a new generation), or the class names streams yet to be made. A
+config's own list (version 0) refuses plain writes of its owned classes but takes no claim by
+them, as a node restarted with another config could drop one; an operator's list persists and
+is never dropped. Versioning: a list naming an owned class is of scheme 2
+(`PLACEMENT_SCHEME_OWNED`), which a node of the release before refuses, so no node takes a
+plain write of an owned class while the cluster goes by it; a list of the release before
+(scheme 1, no `owned`) reads with none and is the bytes it was
+(`a_list_s_owned_classes_read_back_and_a_list_before_reads_with_none`). Tests:
+`node::tests::model_owned_class` (a plain write refused, repair taken, the claim by the class;
+a list over a plain batch, one that drops a class, a scheme-1 list naming one and a config's
+list at a start refused), `model_coordinator::engine::a_stream_of_an_owned_class_is_claimed_by_a_majority_with_a_node_down`,
+and the scenarios "A stream of an owned class takes no plain writer, and is claimed by a
+majority with a node down" (`features/owned.feature`) and "With its topics' class owned, a
+topic is created and produced to while a node is down" (`features/kafka.feature`), each of
+which failed first without the class ("a claim needs all 3 of its nodes' promises").
+
 *A log of the current generation (rule `live_log`, found by the review of this change).* A
 node that missed a stream's delete still hands over the deleted generation's owner's log. Taken
 for a sign the recreated stream was claimed, it let a majority claim a stream a plain writer
@@ -268,8 +299,8 @@ floor at 3) holds at 505,585 states;
 failed first (`Claimed`). Not covered: a writer's batch of the recreated stream acknowledged
 before the delete reached a majority (no promise then names the floor).
 
-*Availability cost.* A stream's first claim (and the first after a delete) needs every node of
-the stream up; with one down it fails and says why (`decide::unclaimed`: "no owner has held
+*Availability cost.* A stream of no owned class needs every node of the stream up for its first
+claim (and the first after a delete); with one down it fails and says why (`decide::unclaimed`: "no owner has held
 the stream: a claim needs all 3 of its nodes' promises"). A refused promise stores nothing and
 raises no fence (`decide::written`), so a failed claim does not shut the writer out of its own
 stream at the node that refused.
