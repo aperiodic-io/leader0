@@ -1439,7 +1439,11 @@ the nodes the list adds, and off the nodes it leaves out.
   node's promise, unless a promise hands over an owner's log. That log was adopted after a
   claim every node promised, and each of them refuses plain writes since, so a majority then
   suffices (rule `owned_log`; a fence alone is no such sign: a refused or partial claim leaves
-  one). The alternatives were the stream's class config (a minimum writer copies, a config
+  one). Only a log of the stream's current generation counts: each promise names the node's
+  delete floor (`ControlResp::Copy`'s `floor`), and a log with a run below the highest floor
+  named is the deleted stream's, handed over by a node that missed the delete (rule
+  `live_log`; a claim's promises meet the delete's majority, `decide::owned_above`). The Kafka
+  listener claims a topic's partitions when it creates the topic (docs/KAFKA-COMPATIBILITY.md). The alternatives were the stream's class config (a minimum writer copies, a config
   field every operator sets and a list format change) and the copies count recorded with the
   writer's log (a disk-format change, and it would be read only from the nodes that hold the
   batch, which already refuse). **Limitation (availability):** a stream's first claim, and
@@ -1447,8 +1451,10 @@ the nodes the list adds, and off the nodes it leaves out.
   so (`decide::unclaimed`), and the client claims again once the node is back. Later claims
   need a majority as before. A stream claimed by a release before this one, by a majority,
   keeps a majority's claims; while a cluster rolls, a node of the release before promises a
-  writer's stream, and an owner of the release before reads `Written` as no answer (a claim
-  it runs fails, its outcome not known).
+  writer's stream and names no floor, and an owner of the release before reads `Written` as no
+  answer (a claim it runs fails, its outcome not known). Not covered: a plain writer's batch of
+  a recreated stream acknowledged before the delete reached a majority of its nodes (no
+  promise then names the floor).
 - **An owner's majority is of every list its nodes name**: each node's answer to an owner
   (`ControlResp::Copy`'s `lists`) names the stream's nodes by the list it goes by and by each
   list since it last settled (`Node::owner_lists`), and an owner's takeover (its promises and

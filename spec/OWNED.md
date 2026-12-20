@@ -254,6 +254,20 @@ stream any more; a raised fence is no such sign, since a partial or refused clai
   changes; the wire gains one `Refused` variant, which a node of the release before reads
   as no answer (its claim fails, outcome unknown).
 
+*A log of the current generation (rule `live_log`, found by the review of this change).* A
+node that missed a stream's delete still hands over the deleted generation's owner's log. Taken
+for a sign the recreated stream was claimed, it let a majority claim a stream a plain writer
+had written on one node (`MC_owned_writer_k1_stale_log` fails `ExclusiveMode`, 434,758
+states). Each promise now names the node's delete floor (`ControlResp::Copy`'s `floor`, 0 from
+a node of the release before), and the claim counts only logs whose runs are all at or above
+the highest floor named (`decide::owned_above`): its promises meet the delete's majority, so a
+node of them knows the floor before any adoption is sent. `MC_owned_writer_k1_recreate` (a
+delete with a node that missed it, the old generation's claims at epochs 1 and 2 and the
+floor at 3) holds at 505,585 states;
+`owned::coordinator::model_coordinator::engine::an_owner_s_log_from_before_a_delete_does_not_let_a_majority_claim`
+failed first (`Claimed`). Not covered: a writer's batch of the recreated stream acknowledged
+before the delete reached a majority (no promise then names the floor).
+
 *Availability cost.* A stream's first claim (and the first after a delete) needs every node of
 the stream up; with one down it fails and says why (`decide::unclaimed`: "no owner has held
 the stream: a claim needs all 3 of its nodes' promises"). A refused promise stores nothing and
@@ -463,7 +477,7 @@ All cases are in `crates/models` and run under `leader0-models pr` unless marked
 | Model | Cases and bounds |
 |---|---|
 | `OwnedWriter` (`owned_writer.rs`) | 3 nodes, one writer batch, up to 2 claims; `MC_owned_writer` 23,082 states; retention config 894 states; recreation config 2,459 states; each rule-off config above fails its named invariant. |
-| `OwnedWriter`, fence-set rule | `k` = 1, 2, 3 of 3 nodes, two claims, the owner's-log shortcut; `MC_owned_writer_k1` 30,411, `_k2` 61,841, `_k3` 59,640 states; `_k1_short`, `_k2_short`, `_k1_claimed`, `_k1_look_first`, `_k1_by_fence`, `_k1_fence_as_log` fail `ExclusiveMode` (§4.1). |
+| `OwnedWriter`, fence-set rule | `k` = 1, 2, 3 of 3 nodes, two claims, the owner's-log shortcut; `MC_owned_writer_k1` 30,411, `_k2` 61,841, `_k3` 59,640 states; `_k1_short`, `_k2_short`, `_k1_claimed`, `_k1_look_first`, `_k1_by_fence`, `_k1_fence_as_log` fail `ExclusiveMode` (§4.1); across a delete with a node that missed it, `MC_owned_writer_k1_recreate` 505,585 states, `_k1_stale_log` fails `ExclusiveMode`. |
 | `WriterCopies` (`owned_writer.rs`) | 5 nodes, lists ABC → ABCDE (and ABCDE → ABC), one claim, per-node adoption and follow; `MC_owned_writer_copies` and `MC_owned_writer_copies_minority` 6,627 states; `MC_owned_writer_copies_stale_follow` and `MC_owned_writer_copies_main` fail `ExclusiveMode`; with the fence-set rule `_copies_k1` 6,522, `_copies_k1_stale` 23,286, `_copies_shrink_k1` 24,880 states, `_copies_k1_short` and `_copies_shrink_stale` fail `ExclusiveMode` (§4.3). |
 | `OwnedSkew` (`owned_skew.rs`) | 5 nodes, per-node list delivery, follow, pull, settlement conditions, handoff and crash; `MC_owned_skew_raise` 46,973 states; `MC_owned_skew_raise_retained` 70,649 states; `MC_owned_skew_shrink` 77,591 states; `MC_owned_skew_shrink_two` 1,771,420 states; `MC_owned_skew_crash` 64,978 states; stale-follow and release-early configs fail `NoLostAck`/`AckKept`. |
 | `OwnedChain` (`owned_skew.rs`) | 5 nodes, L0=L2=ABC and L1=ABCDE, 3 states per node for list progress; `MC_owned_chain` 81,977 states; `MC_owned_chain_skips` fails `NoLostAck`. |
