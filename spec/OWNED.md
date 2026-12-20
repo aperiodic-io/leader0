@@ -263,10 +263,10 @@ irrelevant there, and a claim needs a majority. Lists reach nodes at their own t
 config skew), which `OwnedWriter`'s class configs model, each node taking the class at its own
 step: a node takes it only while it holds no plain writer's batch of the stream, none on its
 way (`adopt_clean`; `Node::owned_classes_clean` refuses the list, and a list that drops an
-owned class), and a claim takes the majority by the class only once every node of the stream
+owned class), and a claim takes the majority by the class only once every node of the list
 goes by it (`class_settled`; `Node::classed`: the node settled under the operator's list, so
-the stream's nodes by each list before go by it too, and each node of the stream last answered
-going by that list or a newer one, kept while it is down). A node wiped and back on a config
+the stream's nodes by each list before go by it too, and each node of the list last answered
+going by that list or a newer one that owns the stream, kept while it is down). A node wiped and back on a config
 without the class takes no plain write before it goes by the newest list its peers do
 (`restart_looks`, Placement's rule), a node that starts empty among them: a node whose
 config names peers asks them for their lists before its first acknowledgement, and with no
@@ -291,7 +291,19 @@ first (a new generation), or the class names streams yet to be made. A config's 
 restarted with another config could drop one; an operator's list persists and is never
 dropped. Found by the review of the class: a `false` value, a batch on its way, a claim before
 the node settled, and a peer kept at the newest list ever heard (each now a test of
-`node::tests::model_owned_class`). Versioning: a list naming an owned class is of scheme 2
+`node::tests::model_owned_class`). Found by its second review, each with a test that failed
+first: a config's list (version 0) naming the class let the operator's list owning it skip the
+look (a version-0 list's classes now count as none at adoption); a peer that last answered a
+newer list counted as going by the class whether that list owned the stream or not (now only
+if it does); the look listed what `Store::frontiers` could read and left out a log with no
+batch durable yet, and repair's plain batches took no gate, so one could land between the look
+and the list (now `Store::held_logs`, whose error refuses the list, and repair waits on the
+gate in read mode, never refused); a node on its own (leader0-node-single) took a plain writer
+of its config's owned class (it now goes by its config, its only list); and a claim adopted
+from floor 0, though its promises named a higher floor, and checked the claim at its promises
+only, so a delete that landed before its syncs left a majority claim standing on a deleted
+generation's log (it now adopts above the highest floor named and checks the claim again at
+the floor the log is adopted at, as `OwnedWriter` evaluates a claim's need at `Own`). Versioning: a list naming an owned class is of scheme 2
 (`PLACEMENT_SCHEME_OWNED`), which a node of the release before refuses, so no node takes a
 plain write of an owned class while the cluster goes by it; a list of the release before
 (scheme 1, no `owned`) reads with none and is the bytes it was
@@ -528,6 +540,7 @@ All cases are in `crates/models` and run under `leader0-models pr` unless marked
 |---|---|
 | `OwnedWriter` (`owned_writer.rs`) | 3 nodes, one writer batch, up to 2 claims; `MC_owned_writer` 23,082 states; retention config 894 states; recreation config 2,459 states; each rule-off config above fails its named invariant. |
 | `OwnedWriter`, fence-set rule | `k` = 1, 2, 3 of 3 nodes, two claims, the owner's-log shortcut; `MC_owned_writer_k1` 30,411, `_k2` 61,841, `_k3` 59,640 states; `_k1_short`, `_k2_short`, `_k1_claimed`, `_k1_look_first`, `_k1_by_fence`, `_k1_fence_as_log` fail `ExclusiveMode` (§4.1); across a delete with a node that missed it, `MC_owned_writer_k1_recreate` 505,585 states, `_k1_stale_log` fails `ExclusiveMode`. |
+| `OwnedWriter`, owned class | each node takes the class at its own step (the list's skew), two claims; `MC_owned_writer_class` 182,119 states; `_class_takes_writes` (`class_refuses` off) 418,067, `_class_over_a_batch` (`adopt_clean` off) 421,058 and `_class_by_promisers` (`class_settled` off: a majority once the claim's promisers go by it) 33,059 fail `ExclusiveMode`; a node wiped and back on a config without the class, `MC_owned_writer_class_wiped` 333,827 states holds, `_class_wiped_fresh` (an empty node taken as looked, `restart_looks` off for it) 406,235 fails `ExclusiveMode` (§4.1). |
 | `WriterCopies` (`owned_writer.rs`) | 5 nodes, lists ABC → ABCDE (and ABCDE → ABC), one claim, per-node adoption and follow; `MC_owned_writer_copies` and `MC_owned_writer_copies_minority` 6,627 states; `MC_owned_writer_copies_stale_follow` and `MC_owned_writer_copies_main` fail `ExclusiveMode`; with the fence-set rule `_copies_k1` 6,522, `_copies_k1_stale` 23,286, `_copies_shrink_k1` 24,880 states, `_copies_k1_short` and `_copies_shrink_stale` fail `ExclusiveMode` (§4.3). |
 | `OwnedSkew` (`owned_skew.rs`) | 5 nodes, per-node list delivery, follow, pull, settlement conditions, handoff and crash; `MC_owned_skew_raise` 46,973 states; `MC_owned_skew_raise_retained` 70,649 states; `MC_owned_skew_shrink` 77,591 states; `MC_owned_skew_shrink_two` 1,771,420 states; `MC_owned_skew_crash` 64,978 states; stale-follow and release-early configs fail `NoLostAck`/`AckKept`. |
 | `OwnedChain` (`owned_skew.rs`) | 5 nodes, L0=L2=ABC and L1=ABCDE, 3 states per node for list progress; `MC_owned_chain` 81,977 states; `MC_owned_chain_skips` fails `NoLostAck`. |

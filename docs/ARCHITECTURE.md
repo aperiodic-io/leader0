@@ -1461,16 +1461,19 @@ the nodes the list adds, and off the nodes it leaves out.
   writer's batch on any node going by the list (a client's or a peer's; repair as before,
   `plain_write_refused`), so no batch of it can be acknowledged anywhere, and a claim of it
   needs a majority, its first included, once the claim's node settled under that list and
-  each node of the stream last answered going by it or a newer one (`Node::classed`;
+  each node of the list last answered going by it or a newer one that owns the stream
+  (`Node::classed`;
   OwnedWriter rule `class_settled`). Lists come to nodes at their own times, so a node refuses
   a list that makes a stream owned while it holds a plain writer's batch of it, looking with
-  every plain-write gate held (`Node::owned_classes_clean`, rule `adopt_clean`: delete the
-  stream first), that drops an owned class, or that names one `false`. A config's own list
-  (version 0) refuses plain writes of its owned classes but claims no stream by them: a node
-  restarted with another config could drop one. **Limitation (open):** a node replaced empty
-  takes plain writes by its config's list until its first repair pass adopts the cluster's
-  (a node that starts empty counts as having looked), so give it a config that names the
-  cluster's owned classes (spec/OWNED.md §4.1). Kafka
+  every plain-write gate held, repair's batches waiting too, at every log it holds or keeps a
+  record of (`Node::owned_classes_clean`, `Store::held_logs`, rule `adopt_clean`: delete the
+  stream first; a summary that does not read refuses the list), that drops an owned class, or
+  that names one `false`. A config's own list (version 0) refuses plain writes of its owned
+  classes but claims no stream by them, and owns nothing at adoption: a node restarted with
+  another config could drop one, and the operator's list is checked against what the node
+  holds all the same. A node on its own (leader0-node-single) goes by its config's classes. A
+  node replaced empty, or new, asks its peers' lists before its first acknowledgement (above,
+  Recovery), so it goes by the cluster's classes before it takes a write. Kafka
   partitions are owned streams: give the list an owned class for the listener's prefix
   (`<tenant>/kafka/*`, docs/KAFKA-COMPATIBILITY.md). **Limitation (availability):** a stream
   of no owned class needs every one of its nodes up for its first claim, and the first after

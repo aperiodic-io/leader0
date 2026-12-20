@@ -174,8 +174,9 @@ struct Rules {
     /// A node takes the class only while it holds nothing of a plain writer's (no batch, none
     /// on its way): one that does refuses the list. Off, it takes it, its batch kept.
     adopt_clean: bool,
-    /// A claim needs only a majority by the class once every node of the stream goes by it
-    /// (the claim's node knows the lists its peers go by). Off, once its promisers do.
+    /// A claim needs only a majority by the class once every node of the list goes by it
+    /// (the claim's node knows the lists its peers go by; `Node::classed`, a peer's newer
+    /// list counting only if it owns the stream). Off, once its promisers do.
     class_settled: bool,
     /// A node that starts acknowledges nothing before it has asked its peers' lists and goes by
     /// the newest (Placement rule `restart_looks`, `Node::look` in `append_timed`): a node wiped
