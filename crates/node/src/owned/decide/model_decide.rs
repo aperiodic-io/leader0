@@ -724,6 +724,14 @@ fn valid_log_value(epoch: u64) -> Vec<(u64, u64)> {
     vec![(epoch, 0)]
 }
 
+/// Why: a node a claim's answers name twice is one node: it covers its list once, and two of
+/// its answers are not two nodes of it (cargo-mutants: `^` for `|` in `claimed`'s mask).
+#[test]
+fn a_node_named_twice_covers_its_list_once() {
+    assert!(decide::claimed(&[1], &[0, 0], 1, &[0b10], false));
+    assert!(!decide::claimed(&[1, 2], &[0, 0], 2, &[0b110], false));
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(500))]
     /// Why (crates/models/src/owned_writer.rs, rules `fence_set`, `owned_log`): a claim's

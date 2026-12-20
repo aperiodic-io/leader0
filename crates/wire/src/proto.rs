@@ -3017,6 +3017,16 @@ mod props {
             }
         }
 
+        /// Why: a refusal's words are what an SDK's error and the node's log say: each names
+        /// what refused, the epoch where it has one.
+        #[test]
+        fn a_refusal_says_why(e in any::<u64>()) {
+            prop_assert_eq!(Refused::Fenced(e).to_string(), format!("fenced: an owner of epoch {e} took over"));
+            prop_assert_eq!(Refused::Deleted(e).to_string(), format!("the stream is deleted below epoch {e}"));
+            prop_assert_eq!(Refused::Malformed.to_string(), "not a log of the owner's");
+            prop_assert_eq!(Refused::Written.to_string(), "a writer's stream: the node holds a writer's batches");
+        }
+
         /// Why (OwnedWriter rule `live_log`): a claim counts an owner's log only above the
         /// highest delete floor its promises name: the floor reads back as sent, is left out
         /// when 0, and an answer of a node before it reads as 0.

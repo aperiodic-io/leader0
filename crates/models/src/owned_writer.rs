@@ -726,7 +726,7 @@ impl Model for WriterCopies {
         // evidence when the draft rule is on; a new member promises after settling.
         for n in 0..WC_NODES {
             let bit = 1 << n;
-            if self.new & bit == 0 || s.promised & bit != 0 || s.owns || s.settled & bit == 0 {
+            if self.new & bit == 0 || s.owns || s.settled & bit == 0 {
                 continue;
             }
             if self.refuse_written && s.evidence & bit != 0 {
