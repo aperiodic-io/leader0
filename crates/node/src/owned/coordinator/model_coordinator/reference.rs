@@ -60,6 +60,9 @@ pub struct Owner<A: Addon = NoAddon> {
     /// A tell's copy of the owner: which of `tells` it is (0: the owner itself), and stops
     /// once a newer one, or the owner's drop, supersedes it (`superseded`).
     this: u64,
+    /// The highest delete floor the nodes' copies named since the promises: a claim by an
+    /// owner's log holds only above it (the engine's `floor_seen`).
+    floor_seen: std::sync::Mutex<u64>,
 }
 
 impl<A: Addon> Drop for Owner<A> {
@@ -213,12 +216,14 @@ impl<A: Addon> Owner<A> {
             tells: Default::default(),
             live,
             this: 0,
+            floor_seen: std::sync::Mutex::new(top),
         };
         // the copy taken is now the owner's log: a majority takes it, with what it lacks of
         // it. A node that missed a delete hands over what the delete forgot, which the nodes
         // that have it refuse: the copies that name a log below the floor they refuse by are
         // passed over, and the best of the others taken (model rule `delete_refuses`)
-        let mut floor = 0;
+        // (from the highest floor a promise named: rule `live_log`)
+        let mut floor = top;
         loop {
             // the best copy past `floor`, its runs cut where it holds them, and the latest
             // checkpoint a copy handed over with its node (the model's `Promise`: a node's is
@@ -243,7 +248,28 @@ impl<A: Addon> Owner<A> {
             // since the promises names nodes that promised nothing, and an older owner that
             // never heard of it may take them, OwnedCopies `MC_owned_copies` before the rule)
             let took = synced.len();
-            if o.enough(&synced) && o.enough(&promised) {
+            // (and still claimed at that floor: a delete since makes the owner's log handed
+            // over a deleted generation's, rules `owned_log`, `live_log`)
+            let at = floor.max(*o.floor_seen.lock().expect("unpoisoned"));
+            let owner_held =
+                (copies.iter()).any(|c| !c.log.is_empty() && c.log.iter().all(|r| r.0 >= at));
+            let heard = o.heard.lock().expect("unpoisoned").clone();
+            let claimed = match owner_held {
+                true => enough(&o.mc.ids, &promised, need, &heard),
+                false => promised.len() >= nodes && heard.iter().all(|&l| l & !of == 0),
+            };
+            if !claimed {
+                let want = if owner_held { need } else { nodes.max(need) };
+                let e = not_promised(vec![], &o.mc.ids, &heard, promised.len(), want);
+                return Err(match owner_held || nodes <= 2 {
+                    true => e,
+                    false => e.context(format!(
+                        "no owner has held the stream: a claim needs all {nodes} of its nodes' \
+                         promises, as a plain writer's batch may be on one node alone"
+                    )),
+                });
+            }
+            if o.enough(&synced) {
                 o.acked = o.len;
                 o.tell();
                 return Ok(o);
@@ -486,6 +512,7 @@ impl<A: Addon> Owner<A> {
             live: self.live.clone(),
             ckpt_node: self.ckpt_node,
             heard: Default::default(),
+            floor_seen: std::sync::Mutex::new(*self.floor_seen.lock().expect("unpoisoned")),
             ..*self
         };
         o.live.fetch_add(1, SeqCst);
@@ -560,9 +587,12 @@ impl<A: Addon> Owner<A> {
                 held,
                 refused,
                 lists,
+                floor,
                 ..
             } => {
                 self.heard.lock().expect("unpoisoned").extend(lists);
+                let mut seen = self.floor_seen.lock().expect("unpoisoned");
+                *seen = (*seen).max(floor);
                 Ok((log, held, refused))
             }
             r => bail!("unexpected {r:?}"),

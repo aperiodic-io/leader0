@@ -1111,6 +1111,64 @@ mod engine {
         );
     }
 
+    /// Why (review of the fence-set rule; rule `live_log`): the log a claim adopts is the best
+    /// above the highest delete floor its promises named, from the first adopt: a node that
+    /// missed the delete hands the deleted generation's owner's log, and a claim by the class
+    /// (a majority, the node with the floor among it) sent it on as the stream's.
+    #[test]
+    fn a_claim_adopts_no_log_below_a_floor_a_promise_named() {
+        let sim = Sim::new(0, 0, 3);
+        {
+            let mut nodes = sim.nodes.lock().unwrap();
+            nodes[0].down = true;
+            nodes[1].floor = 10;
+            // (two events of the deleted generation)
+            (nodes[2].fence, nodes[2].log) = (1, vec![(1, 0)]);
+            let b = owner_batch(1, 0, &[b"a".to_vec(), b"b".to_vec()]);
+            nodes[2].batches.insert(0, (1, 2, b));
+        }
+        let (mut co, acts) = Coordinator::takeover(STREAM, 11, vec![0, 1, 2]);
+        co.set_classed(true);
+        let mut first = |_: usize| 0;
+        let (said, _) = run(&sim, &mut co, acts, &mut first, false, &[], 0);
+        assert!(said.contains("Claimed"), "{said}");
+        let sent = sim.sent.lock().unwrap().concat();
+        let stale = sent.iter().filter(|r| r.contains("\"log\":[[1,"));
+        assert_eq!(stale.count(), 0, "{sent:#?}");
+    }
+
+    /// Why (review of the fence-set rule; rules `owned_log`, `live_log`): a claim by an owner's
+    /// log handed over needs a majority only while that log is the stream's. A delete that lands
+    /// during the claim (a sync answered with a floor above the log) makes it a deleted
+    /// generation's: the claim adopted again above the floor needs every node, as one no owner
+    /// has held, and with a node down fails.
+    #[test]
+    fn a_delete_during_a_claim_takes_the_owner_s_log_s_majority_away() {
+        let sim = Sim::new(0, 0, 3);
+        {
+            let mut nodes = sim.nodes.lock().unwrap();
+            nodes[0].down = true;
+            for n in &mut nodes[1..] {
+                (n.fence, n.log) = (5, vec![(5, 0)]);
+            }
+        }
+        // (once both promised, the stream is deleted on them: floor 8)
+        let mut pick = |_: usize| {
+            let promised = sim.sent.lock().unwrap()[1..]
+                .iter()
+                .all(|s| s.iter().any(|r| r.contains("\"op\":\"promise\"")));
+            if promised {
+                for n in &mut sim.nodes.lock().unwrap()[1..] {
+                    n.floor = n.floor.max(8);
+                }
+            }
+            0
+        };
+        let (mut co, acts) = Coordinator::takeover(STREAM, 11, vec![0, 1, 2]);
+        let (said, _) = run(&sim, &mut co, acts, &mut pick, false, &[], 0);
+        assert!(!said.contains("Claimed"), "{said}");
+    }
+
     /// Why: `Owner::append` is public (an addon's fork appends through it): bytes that are no
     /// batch fail the append before anything is sent, and a telling of no nodes ends at once.
     #[test]
