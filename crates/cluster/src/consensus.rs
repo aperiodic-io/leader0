@@ -1564,10 +1564,9 @@ impl<T: Tenancy> ConsensusOf<T> {
     /// the log already holds is skipped: a change asked again after leadership went between its
     /// steps, or of the leader itself (it steps down once demoted), is answered done.
     async fn change_local(&self, c: VoterChange) -> anyhow::Result<Option<Result<(), String>>> {
-        if led(self.raft.ensure_linearizable(ReadPolicy::ReadIndex).await)?.is_none() {
-            return Ok(None);
-        }
-        let Some(at) = self.led_at() else {
+        // (not the leader, or no longer by the time it reads its vote)
+        let read = led(self.raft.ensure_linearizable(ReadPolicy::ReadIndex).await)?;
+        let Some(at) = read.and_then(|_| self.led_at()) else {
             return Ok(None);
         };
         let Members {
