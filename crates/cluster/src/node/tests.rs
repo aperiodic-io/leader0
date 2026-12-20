@@ -8283,7 +8283,25 @@ mod model_owned_class {
                 .await
                 .unwrap()
         );
+        // (and settled under it: the nodes of the list before may hold a plain batch of it)
+        assert!(
+            !node.classed("o/x"),
+            "claimed by the class before it settled"
+        );
+        let (_, errors) = node.hand_off().await;
+        assert!(errors.is_empty(), "{errors:?}");
         assert!(node.classed("o/x") && !node.classed("p/x"));
+        // (a peer is taken as going by the list it last answered with, kept while it is down: a
+        // node back takes no plain write before it goes by the newest, `restart_looks`)
+        node.heard_list(7, Some((1, 1)));
+        node.heard_list(7, Some((0, 0)));
+        assert_eq!(node.peers_newest.lock().get(&7), Some(&(0, 0)));
+        node.heard_list(7, None);
+        assert_eq!(
+            node.peers_newest.lock().get(&7),
+            Some(&(0, 0)),
+            "forgot one down"
+        );
     }
 
     /// Why (rule `adopt_clean`): a node that took a plain batch of a stream before its list
@@ -8318,23 +8336,44 @@ mod model_owned_class {
             ..owned("q/*")
         };
         assert!(node.adopt_list(3, m.nodes.clone(), wrong).await.is_err());
-        node.shutdown().await;
-        // its config's own list, at a start: refused the same way
+        // (a `false` under an owned class would let its streams take plain writes)
+        let mut off = owned("q/*");
+        off.owned.insert("q/x/*".into(), false);
+        let said = format!(
+            "{:#}",
+            node.adopt_list(4, m.nodes.clone(), off).await.unwrap_err()
+        );
+        assert!(said.contains("named `true`"), "{said}");
+    }
+
+    /// Why (review: rule `adopt_clean` covers a batch on its way): a plain batch admitted under
+    /// the list before, not yet stored, is one the look at what the node holds would miss; the
+    /// list that makes its stream owned waits for it, then refuses.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_list_owning_a_stream_waits_for_its_plain_batch_on_its_way() {
         let d = tempfile::tempdir().unwrap();
         let node = node_with(d.path(), &[]).await;
-        assert_eq!(node.append(1, plain("o/x", 0)).await.status, AckStatus::Ok);
-        node.shutdown().await;
-        drop(node);
-        let mut again = leader0_node::test_util::single(0, "a", d.path().join("n"), "tok".into());
-        again.segment_size = 1 << 20;
-        again.streams.insert(
-            "o/*".into(),
-            StreamConfig {
-                owned: true,
-                ..Default::default()
-            },
+        let gate = node.local.plain_write_gate("o/x", || false).await.unwrap();
+        let m = node.members();
+        let rules = Rules {
+            scheme: PLACEMENT_SCHEME_OWNED,
+            owned: [("o/*".to_string(), true)].into(),
+            ..m.rules.clone()
+        };
+        let adopt = {
+            let (node, nodes) = (node.clone(), m.nodes.clone());
+            tokio::spawn(async move { node.adopt_list(1, nodes, rules).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !adopt.is_finished(),
+            "the list did not wait for the batch on its way"
         );
-        let said = format!("{:#}", Node::open(again).await.err().unwrap());
-        assert!(said.contains("the config's owned classes"), "{said}");
+        let b = Batch::parse(plain("o/x", 0)).unwrap();
+        let stored = node.local.store_local_gated(&b, true).await.unwrap();
+        assert!(matches!(stored, Local::Stored));
+        drop(gate);
+        let said = format!("{:#}", adopt.await.unwrap().unwrap_err());
+        assert!(said.contains("holds a plain writer's batch"), "{said}");
     }
 }
