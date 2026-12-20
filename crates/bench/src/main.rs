@@ -433,42 +433,46 @@ async fn owned(
         done.push((b, m, st));
     }
     // Cold takeovers: seed each stream with a small acknowledged batch under an owner that
-    // then goes idle, then time the next owner's claim through the same client.
-    let takeovers = args.takeovers.max(1);
-    let mut seed = vec![];
-    for i in 0..takeovers {
-        let stream = format!("bench-owned-takeover-{i}");
-        let (names, token) = (owned_names.clone(), token.clone());
-        let now = wall_us();
-        let owned: Vec<Bytes> = (0..args.batch.min(32))
-            .map(|k| stamped(&payloads[k % payloads.len()], now))
-            .collect();
-        seed.push(tokio::spawn(async move {
-            let client = leader0_client::Client::connect(&names, &token)?;
-            let mut o = client.own(&stream).await?;
-            let evs: Vec<(u64, &[u8])> = owned.iter().map(|p| (now, &p[..])).collect();
-            o.append(&evs).await?;
-            Ok::<_, anyhow::Error>(stream)
-        }));
-    }
-    let streams = {
-        let mut v = vec![];
-        for h in seed {
-            v.push(h.await??);
+    // then goes idle, then time the next owner's claim through the same client. `--takeovers 0`
+    // skips this section entirely (takeover_ms is 0).
+    let takeovers = args.takeovers;
+    let mut takeover_ms = 0.0;
+    if takeovers > 0 {
+        let mut seed = vec![];
+        for i in 0..takeovers {
+            let stream = format!("bench-owned-takeover-{i}");
+            let (names, token) = (owned_names.clone(), token.clone());
+            let now = wall_us();
+            let owned: Vec<Bytes> = (0..args.batch.min(32))
+                .map(|k| stamped(&payloads[k % payloads.len()], now))
+                .collect();
+            seed.push(tokio::spawn(async move {
+                let client = leader0_client::Client::connect(&names, &token)?;
+                let mut o = client.own(&stream).await?;
+                let evs: Vec<(u64, &[u8])> = owned.iter().map(|p| (now, &p[..])).collect();
+                o.append(&evs).await?;
+                Ok::<_, anyhow::Error>(stream)
+            }));
         }
-        v
-    };
-    let client = leader0_client::Client::connect(&owned_names, &token)?;
-    // (connect every node's link before the cold-takeover timer starts: `Client::connect`
-    // only parses addresses, so the first timed claim would otherwise include dialling)
-    for n in 0..client.mesh().node_count() {
-        client.mesh().streams("", n).await?;
+        let streams = {
+            let mut v = vec![];
+            for h in seed {
+                v.push(h.await??);
+            }
+            v
+        };
+        let client = leader0_client::Client::connect(&owned_names, &token)?;
+        // (connect every node's link before the cold-takeover timer starts: `Client::connect`
+        // only parses addresses, so the first timed claim would otherwise include dialling)
+        for n in 0..client.mesh().node_count() {
+            client.mesh().streams("", n).await?;
+        }
+        let started = clock::now();
+        for stream in &streams {
+            let _o = client.own(stream).await?;
+        }
+        takeover_ms = (clock::now() - started).as_secs_f64() * 1000.0 / streams.len() as f64;
     }
-    let started = clock::now();
-    for stream in &streams {
-        let _o = client.own(stream).await?;
-    }
-    let takeover_ms = (clock::now() - started).as_secs_f64() * 1000.0 / streams.len() as f64;
     let secs = args.duration.max(1) as f64;
     let r = Report {
         msgs_per_sec: done.iter().map(|d| d.1).sum::<u64>() as f64 / secs,

@@ -206,6 +206,11 @@ def single_stream(bindir, work, port, kind, bench=None, rate=100, batch=100, dur
         subprocess.run([f"{bindir}/leader0-node", "init", "--nodes", "3", "--dir", d, "--base-port", str(port),
                         "--segment-mb", "64"], check=True, capture_output=True, timeout=60)
         for i in range(3):
+            path = f"{d}/node-{i}.json"
+            cfg = json.load(open(path))
+            cfg["flush_delay_ms"] = 0  # durable: fsync before the ack, no write caching
+            json.dump(cfg, open(path, "w"))
+        for i in range(3):
             log = open(f"{d}/n{i}.log", "w")
             procs.append(subprocess.Popen([f"{bindir}/leader0-node", "serve", "--config", f"{d}/node-{i}.json"],
                                           stdout=subprocess.DEVNULL, stderr=log))
@@ -213,7 +218,7 @@ def single_stream(bindir, work, port, kind, bench=None, rate=100, batch=100, dur
             wait_port(port + i)
         out = f"{d}/r.jsonl"
         if kind == "owned":
-            run([f"{bench}/leader0-bench", "owned", "--cluster", f"{d}/cluster.json", "--copies", "2",
+            run([f"{bench}/leader0-bench", "owned", "--cluster", f"{d}/cluster.json",
                  "--producers", "1", "--batch", str(batch), "--rate", str(rate),
                  "--duration", str(duration), "--warmup", str(warmup), "--takeovers", "0",
                  "--json", out], 180, d)
