@@ -596,7 +596,7 @@ pub fn patch(path: &Path, offset: u64, bytes: &[u8]) {
 // ---------------------------------------------------------------------------
 
 #[given(
-    regex = r#"^a (\d+)-node cluster with (\d+) MiB segments(?: and (\d+) MiB retention)?(?:, where stream "([\w/*-]+)" (?:retains (\d+) MiB|keeps (\d+) seconds|has (\d+) copies|is (compacted)))?((?:, where (?:a batch is acknowledged once written|idle streams leave RAM|the nodes keep the control plane|the nodes keep an audit log|the nodes serve TLS|its copies are not bounded|a log held at a gap counts after a second|the nodes keep a dedup window|only a scenario's repair runs|a stream holds at most \d+ writer logs|a feed holds at most \d+ batches behind gaps|a compacted stream holds at most \d+ bytes))*)(?:, with (\d+) KiB for streams in RAM)?(?:, where a node unreachable for (\d+) seconds is replaced)?(?:, where tenant "(\w+)" holds a token for "([\w/]+)"(?: at (\d+) KiB a second)? and peers have their own token)?$"#
+    regex = r#"^a (\d+)-node cluster with (\d+) MiB segments(?: and (\d+) MiB retention)?(?:, where stream "([\w/*-]+)" (?:retains (\d+) MiB|keeps (\d+) seconds|has (\d+) copies|is (compacted|owned)))?((?:, where (?:a batch is acknowledged once written|idle streams leave RAM|the nodes keep the control plane|the nodes keep an audit log|the nodes serve TLS|its copies are not bounded|a log held at a gap counts after a second|the nodes keep a dedup window|only a scenario's repair runs|a stream holds at most \d+ writer logs|a feed holds at most \d+ batches behind gaps|a compacted stream holds at most \d+ bytes))*)(?:, with (\d+) KiB for streams in RAM)?(?:, where a node unreachable for (\d+) seconds is replaced)?(?:, where tenant "(\w+)" holds a token for "([\w/]+)"(?: at (\d+) KiB a second)? and peers have their own token)?$"#
 )]
 #[allow(clippy::too_many_arguments)]
 pub async fn cluster(
@@ -745,7 +745,8 @@ pub async fn cluster(
             v["streams"] = serde_json::json!({ stream.clone(): { "copies": n } });
         }
         if !compacted.is_empty() {
-            v["streams"] = serde_json::json!({ stream.clone(): { "compacted": true } });
+            // ("is compacted" or "is owned": the class's flag of that name)
+            v["streams"] = serde_json::json!({ stream.clone(): { compacted.clone(): true } });
         }
         if !tenant.is_empty() {
             // as an operator writes it: `read` and `write` left out
@@ -7545,6 +7546,26 @@ pub async fn place(w: &mut Mesh, all: String, without: String, copies: String, c
         said.contains(&format!("with {0} of {0} nodes", w.n)),
         "{said}"
     );
+}
+
+/// A list of every node that makes a class of streams owned (`Rules::owned`, scheme 2), as an
+/// operator writes it.
+#[when(
+    regex = r#"^the operator gives every node the list of all (\d+) nodes, where the streams "([\w/*-]+)" are owned$"#
+)]
+pub async fn place_owned(w: &mut Mesh, n: usize, class: String) {
+    assert_eq!(n, w.n);
+    let list = serde_json::json!({
+        "nodes": members(w, 0..w.n), "target_copies": 3, "owned": { class: true }
+    });
+    let said = run_place(w, list);
+    assert!(
+        said.contains(&format!("with {0} of {0} nodes", w.n)),
+        "{said}"
+    );
+    // (a node's claim by the class waits till its repair pass heard each peer go by the list:
+    // a pass a second)
+    tokio::time::sleep(Duration::from_secs(3)).await;
 }
 
 /// A node restarted with what it held says nothing more of a stream till it heard a peer

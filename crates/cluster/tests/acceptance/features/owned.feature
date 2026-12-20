@@ -273,6 +273,19 @@ Feature: An owned stream has one owner, who numbers its events densely
     And owner "second" takes stream "session-13" over
     Then owner "second" reads every acknowledged event of stream "session-13" at its number, 2 of them
 
+  Scenario: A stream of an owned class takes no plain writer, and is claimed by a majority with a node down
+    An operator's list makes a class of streams owned: no node takes a plain writer's batch of
+    one, so no batch can be acknowledged on one node alone, and a stream of it no owner has held
+    is claimed by a majority, not every node.
+    Given a 3-node cluster with 1 MiB segments
+    When the operator gives every node the list of all 3 nodes, where the streams "session/*" are owned
+    And node 2 is stopped
+    Then a new writer of stream "session/1" is refused by node 0
+    When owner "first" takes stream "session/1" over
+    And owner "first" appends 2 events to stream "session/1"
+    And node 2 is started
+    Then owner "first" reads every acknowledged event of stream "session/1" at its number, 2 of them
+
   Scenario: An owner's event of 5 MiB, past what a batch in JSON held, is stored whole and read back
     Given a 3-node cluster with 8 MiB segments
     When owner "first" takes stream "session-12" over
