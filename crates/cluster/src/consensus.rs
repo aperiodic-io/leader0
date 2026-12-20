@@ -4510,12 +4510,44 @@ mod model {
             roles_become(&c, 3, (set([1, 2, 4]), set([3, 5]))).await;
             // the leader drains: another voter leads
             let leader = c.node(1).unwrap().leader().unwrap();
-            c.node(leader).unwrap().leave().await;
+            let gone = c.node(leader).unwrap();
+            gone.leave().await;
+            // (handed on before it stopped: another voter leads at once, no election's timer)
+            assert!(gone.stopped(), "a node that left runs on");
+            let other = (1..=5).find(|&id| id != leader).unwrap();
+            let handed = c.node(other).unwrap().leader();
+            assert!(
+                handed.is_some_and(|l| l != leader),
+                "{handed:?} leads after the leave"
+            );
             c.net.nodes.lock().remove(&leader);
             let next = c.commit(5, &acme()[1]).await;
             assert!(next.is_ok());
             let now = c.node(5).unwrap().leader().unwrap();
             assert!(now != leader && [1, 2, 4].contains(&now), "{now} leads");
+        });
+    }
+
+    /// Why: a rejoin's answer may be lost after the leader demoted the node: the node asks
+    /// again, of this leader or the next, which finds it a learner. The mark the demotion
+    /// left says it was a voter, and it is promoted, not left a learner for good.
+    #[test]
+    fn a_voter_whose_rejoin_answer_was_lost_after_its_demotion_is_promoted() {
+        paused(async {
+            let c = Cluster::start_with(5, vec![1, 2, 3]).await;
+            c.learners().await;
+            c.commit(1, &acme()[0]).await.unwrap();
+            let leader = c.node(1).unwrap().leader().unwrap();
+            let voter = (1..=3).find(|&v| v != leader).unwrap();
+            // (as the first rejoin left it: marked, demoted, and the node's answer lost)
+            let n = c.node(leader).unwrap();
+            let mark = ChangeMembers::SetNodes(BTreeMap::from([(voter, Some(true))]));
+            n.raft.change_membership(mark, true).await.unwrap();
+            let demote = ChangeMembers::RemoveVoters(BTreeSet::from([voter]));
+            n.raft.change_membership(demote, true).await.unwrap();
+            c.wipe(voter).await;
+            c.settled().await;
+            roles_become(&c, leader, (set([1, 2, 3]), set([4, 5]))).await;
         });
     }
 

@@ -388,15 +388,16 @@ mod tests {
     /// changes the count below.)
     #[test]
     fn each_rule_off_fails() {
-        let off = |v: Voters| check_safety(&v).violated;
-        assert_eq!(
-            off(Voters::new(THREE, false, true, true)),
-            Some("LearnerCounted")
-        );
-        assert_eq!(
-            off(Voters::new(THREE, true, false, true)),
-            Some("OneLeaderPerTerm")
-        );
+        // (and the states the search took to the counterexample: a step of the rule off
+        // changed, or an invariant's check, changes them)
+        let off = |v: Voters| {
+            let r = check_safety(&v);
+            (r.violated, r.distinct)
+        };
+        let learner = off(Voters::new(THREE, false, true, true));
+        assert_eq!(learner, (Some("LearnerCounted"), 37));
+        let two = off(Voters::new(THREE, true, false, true));
+        assert_eq!(two, (Some("OneLeaderPerTerm"), 111_328));
     }
 
     /// The rules hold at smaller bounds too (two terms, one change), and the states reached
@@ -410,9 +411,9 @@ mod tests {
             (v.terms, v.changes) = (terms, changes);
             check_safety(&v)
         };
-        let counts = [small(THREE, 2, 1), small(FOUR, 2, 1)];
+        let counts = [small(THREE, 2, 1), small(FOUR, 2, 1), small(FOUR, 2, 2)];
         assert!(counts.iter().all(|c| c.violated.is_none()), "{counts:?}");
         let distinct: Vec<usize> = counts.iter().map(|c| c.distinct).collect();
-        assert_eq!(distinct, vec![40_071, 30_583]);
+        assert_eq!(distinct, vec![40_071, 30_583, 125_057]);
     }
 }
