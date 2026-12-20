@@ -188,10 +188,8 @@ impl Tenant {
     /// node down) is claimed at its first produce, which then needs every node.
     async fn claim_partitions(&self, topic: &str, partitions: i32) {
         for p in 0..partitions {
-            let stream = self.part_stream(topic, p);
-            if let Err(e) = self.owner_for(&stream).await {
-                tracing::info!("kafka: {stream}: not claimed at its topic's creation: {e:#}");
-            }
+            // (one not claimed now is claimed at its first request, which says why it fails)
+            self.owner_for(&self.part_stream(topic, p)).await.ok();
         }
     }
 
