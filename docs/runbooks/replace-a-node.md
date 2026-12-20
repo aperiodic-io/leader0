@@ -28,8 +28,8 @@ leader0-node voters --cluster cluster.json --replace 2 --with 4
 - The learner must be up and hold the leader's log; else the command is refused ("does not
   hold the leader's log (is it up?)"): pick another, or wait for it.
 - It promotes the learner, then demotes the dead voter, one change at a time. An error on the
-  way (the leader killed meanwhile) leaves either step done: run `voters` and finish it with
-  `--promote` or `--demote`; a step done twice is refused, and changes nothing.
+  way (no leader answered in time) may leave a step done: run the same command again. A step
+  the log already holds is answered done, and changes nothing.
 - No learner to take its place (a cluster of three nodes): the control plane goes on with two
   of three voters. Add a node (step 3), then replace.
 - `--demote` alone is refused while it would leave fewer than three voters.

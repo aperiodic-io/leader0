@@ -231,9 +231,15 @@ fn format_of(rejoin: bool, learners: bool) -> u8 {
 /// Whether `entries` make a learner.
 fn make_learners(entries: &[EntryOf<Types>]) -> bool {
     entries.iter().any(|e| match &e.payload {
-        EntryPayload::Membership(m) => m.non_write_voter_ids().next().is_some(),
+        EntryPayload::Membership(m) => makes_format_4(m),
         _ => false,
     })
+}
+
+/// Whether a membership needs format 4: it makes a learner, or holds a node's mark
+/// (`Rejoins`), which a node of the release before cannot read.
+fn makes_format_4(m: &openraft::Membership<u64, Rejoins>) -> bool {
+    m.non_write_voter_ids().next().is_some() || m.nodes().any(|(_, n)| n.is_some())
 }
 
 /// Marks the store format 4 in `tx` if what it commits makes a learner (`learners`; `FORMAT`):
@@ -564,8 +570,7 @@ impl<T: Tenancy> Machine<T> {
             return Ok(());
         }
         let meta_bytes = serde_json::to_vec(&meta)?;
-        let membership = meta.last_membership.membership();
-        let learners = membership.non_write_voter_ids().next().is_some();
+        let learners = makes_format_4(meta.last_membership.membership());
         let (db, hold, applied) = (self.db.clone(), self.hold.clone(), self.applied.clone());
         let keep = move || {
             commit_now(&db, hold.as_ref(), |tx| {
@@ -737,12 +742,17 @@ pub struct Members {
 /// turn, the domains by name and their nodes by id, so that a domain lost takes as few voters as
 /// it can; the same set whatever order the nodes are named in.
 pub fn voter_set(nodes: &[(u64, &str)], count: Option<usize>) -> Vec<u64> {
+    // (a node named twice is one node, of the first domain it is named in)
+    let mut seen = BTreeSet::new();
+    let nodes: Vec<(u64, &str)> = (nodes.iter().copied())
+        .filter(|&(id, _)| seen.insert(id))
+        .collect();
     let mut want = count.unwrap_or(3).min(nodes.len());
     if want > 2 && want.is_multiple_of(2) {
         want -= 1;
     }
     let mut domains: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
-    for &(id, domain) in nodes {
+    for &(id, domain) in &nodes {
         domains.entry(domain).or_default().push(id);
     }
     let mut domains: Vec<std::collections::VecDeque<u64>> = (domains.into_values())
@@ -1047,6 +1057,22 @@ where
     }
 }
 
+/// What the leader answered a change of the membership; None, as `led`'s, if this node does
+/// not lead, and also if the library has another change under way (`InProgress`), or this node
+/// no longer leads the term the change was asked under (`PreconditionFailed`): asked again.
+fn changed<A>(
+    answer: Result<A, RaftError<Types, ClientWriteError<Types>>>,
+) -> anyhow::Result<Option<A>> {
+    use openraft::errors::ChangeMembershipError;
+    match answer {
+        Err(RaftError::APIError(
+            ClientWriteError::ChangeMembershipError(ChangeMembershipError::InProgress(_))
+            | ClientWriteError::PreconditionFailed(_),
+        )) => Ok(None),
+        answer => led(answer),
+    }
+}
+
 /// How long a runtime takes to end, after it drops the core's task (`core_panicked`).
 const ENDED: Duration = Duration::from_secs(1);
 
@@ -1346,8 +1372,15 @@ impl<T: Tenancy> ConsensusOf<T> {
     /// learner again, and a promotion is made on what this leader saw (`MC_wiped_promoted_early`
     /// is a promotion before the learner holds the log).
     async fn rejoin_local(&self, id: u64) -> anyhow::Result<Option<bool>> {
+        // (of the config's nodes, or of the log's: a node a newer list added)
+        let logged = || {
+            use openraft::async_runtime::watch::WatchReceiver;
+            let m = self.raft.metrics();
+            let m = m.borrow_watched();
+            m.membership_config.membership().get_node(&id).is_some()
+        };
         anyhow::ensure!(
-            id != self.id && self.nodes.contains(&id),
+            id != self.id && (self.nodes.contains(&id) || logged()),
             "{id} is no other node of this cluster"
         );
         let (voter, at) = {
@@ -1465,62 +1498,78 @@ impl<T: Tenancy> ConsensusOf<T> {
 
     /// The leader's step of `reconcile`: every node of `nodes` (the cluster's list) that the
     /// log has neither as a voter nor as a learner is added as a learner, one at a time, and a
-    /// learner the list no longer names is removed. A voter the list leaves out stays one: only
-    /// an operator changes the voters (`change`). Nothing if this node does not lead. Called
-    /// after every confirmation of the node's copy; a change the library refuses (one under way)
-    /// is made by a later call.
+    /// learner the list no longer names is removed, unless it is a voter that rejoins (marked:
+    /// `Rejoins`). A voter the list leaves out stays one: only an operator changes the voters
+    /// (`change`). Nothing if this node does not lead; each change only while it still leads
+    /// (`change_membership_if`). Called after every confirmation of the node's copy, and given up
+    /// after `PATIENCE` (a leader cut off from the voters commits nothing): a change refused or
+    /// given up is made by a later call.
     pub async fn reconcile(&self, nodes: &BTreeSet<u64>) -> anyhow::Result<()> {
-        if self.led_term().is_none() {
+        let Some(at) = self.led_at() else {
             return Ok(());
-        }
-        let Members {
-            voters, learners, ..
-        } = self.members();
-        let known = |id: &u64| voters.contains(id) || learners.contains(id);
-        if let Some(&id) = nodes.iter().find(|id| !known(id)) {
-            led(self.raft.add_learner(id, None, false).await)?;
-            tracing::info!("node {id} added to the control plane as a learner");
+        };
+        let still = [openraft::Precondition::CommittedLeaderId {
+            committed_leader_id: at,
+        }];
+        let (known, gone): (BTreeSet<u64>, BTreeSet<u64>) = {
+            use openraft::async_runtime::watch::WatchReceiver;
+            let m = self.raft.metrics();
+            let m = m.borrow_watched();
+            let membership = m.membership_config.membership();
+            let known = membership.nodes().map(|(&id, _)| id).collect();
+            let gone = (membership.non_write_voter_ids())
+                .filter(|id| !nodes.contains(id) && membership.get_node(id) != Some(&Some(true)))
+                .collect();
+            (known, gone)
+        };
+        let change = if let Some(&id) = nodes.iter().find(|id| !known.contains(id)) {
+            tracing::info!("node {id} joins the control plane as a learner");
+            ChangeMembers::AddNodes(BTreeMap::from([(id, None)]))
+        } else if !gone.is_empty() {
+            tracing::info!("learners {gone:?} leave the control plane with the list");
+            ChangeMembers::RemoveNodes(gone)
+        } else {
             return Ok(());
-        }
-        let gone: BTreeSet<u64> = (learners.iter().copied())
-            .filter(|id| !nodes.contains(id))
-            .collect();
-        if !gone.is_empty() {
-            let remove = ChangeMembers::RemoveNodes(gone.clone());
-            led(self.raft.change_membership(remove, false).await)?;
-            tracing::info!("learners {gone:?} left the control plane with the list");
-        }
+        };
+        let changed = self.raft.change_membership_if(change, true, still);
+        tokio::time::timeout(PATIENCE, changed).await??;
         Ok(())
     }
 
-    /// An operator's change of the voters (`VoterChange`), from any node: Ok(Ok(())) once it is
-    /// committed; Ok(Err(why)) if the leader refused it and changed nothing; Err if no leader
-    /// answered in time (it may be done yet).
+    /// The leader this node is, as of its committed vote: None if it does not lead.
+    fn led_at(&self) -> Option<openraft::type_config::alias::CommittedLeaderIdOf<Types>> {
+        use openraft::async_runtime::watch::WatchReceiver;
+        use openraft::vote::RaftLeaderId;
+        self.led_term()?;
+        let m = self.raft.metrics();
+        let m = m.borrow_watched();
+        (m.vote.is_committed()).then(|| m.vote.leader_id().to_committed())
+    }
+
+    /// An operator's change of the voters (`VoterChange`), from any node: Ok(Ok(())) once the
+    /// log holds it; Ok(Err(why)) if the leader refused it and changed nothing; Err if no leader
+    /// answered in time (it may be done yet: asked again, what is done is answered done).
     pub async fn change(&self, c: VoterChange) -> anyhow::Result<Result<(), String>> {
         let msg = Msg::Change(c);
         self.ask(&msg, || self.change_local(c)).await
     }
 
-    /// `change` on the leader; None if this node does not lead and did nothing. Each step is
-    /// one voter (Voters' `one_at_a_time`; the library makes a change of one voter in one
-    /// entry, and refuses one while another is under way), made only once this leader has
-    /// committed an entry of its own term (Voters' `own_term`: `ensure_linearizable` waits for
-    /// it, and the library refuses a change before it, `UncommittedLeaderLog`), and only while
-    /// it still leads (`change_membership_if`).
+    /// `change` on the leader; None if this node does not lead, or the library has another
+    /// change under way, or this leader was deposed between two steps: `ask` asks again, of
+    /// whoever leads then. Each step is one voter (Voters' `one_at_a_time`; the library makes a
+    /// change of one voter in one entry, and refuses one while another is under way), made only
+    /// once this leader has committed an entry of its own term (Voters' `own_term`:
+    /// `ensure_linearizable` waits for it, and the library refuses a change before it,
+    /// `UncommittedLeaderLog`), and only while it still leads (`change_membership_if`). A step
+    /// the log already holds is skipped: a change asked again after leadership went between its
+    /// steps, or of the leader itself (it steps down once demoted), is answered done.
     async fn change_local(&self, c: VoterChange) -> anyhow::Result<Option<Result<(), String>>> {
-        use openraft::vote::RaftLeaderId;
         if led(self.raft.ensure_linearizable(ReadPolicy::ReadIndex).await)?.is_none() {
             return Ok(None);
         }
-        let at = {
-            use openraft::async_runtime::watch::WatchReceiver;
-            let m = self.raft.metrics();
-            let m = m.borrow_watched();
-            m.vote
-                .is_committed()
-                .then(|| m.vote.leader_id().to_committed())
+        let Some(at) = self.led_at() else {
+            return Ok(None);
         };
-        let Some(at) = at else { return Ok(None) };
         let Members {
             voters, learners, ..
         } = self.members();
@@ -1533,22 +1582,20 @@ impl<T: Tenancy> ConsensusOf<T> {
             }
             VoterChange::Replace { dead, with } => (Some(with), Some(dead)),
         };
+        // (done already: skipped)
+        let promote = promote.filter(|id| !voters.contains(id));
+        let demote = demote.filter(|id| !learners.contains(id) || self.marked(*id));
         if let Some(id) = promote
             && !learners.contains(&id)
         {
-            let what = if voters.contains(&id) {
-                "already a voter"
-            } else {
-                "no learner"
-            };
-            return refused(format!("node {id} is {what}"));
+            return refused(format!("node {id} is no learner"));
         }
         if let Some(id) = demote {
-            if !voters.contains(&id) {
+            if !voters.contains(&id) && !learners.contains(&id) {
                 return refused(format!("node {id} is no voter"));
             }
             // (the voters left after the whole change)
-            let left = voters.len() + promote.is_some() as usize - 1;
+            let left = voters.len() + promote.is_some() as usize - voters.contains(&id) as usize;
             if left == 0 || (self.nodes.len() >= 3 && left < 3) {
                 return refused(format!(
                     "demoting node {id} would leave {left} voters: at least 3 in a cluster of 3 \
@@ -1560,6 +1607,10 @@ impl<T: Tenancy> ConsensusOf<T> {
             [openraft::Precondition::CommittedLeaderId {
                 committed_leader_id: at,
             }]
+        };
+        let step = async |change| -> anyhow::Result<bool> {
+            let made = self.raft.change_membership_if(change, true, still()).await;
+            Ok(changed(made)?.is_some())
         };
         if let Some(id) = promote {
             // (a learner that holds the leader's log: a voter that lags holds back every commit
@@ -1576,25 +1627,35 @@ impl<T: Tenancy> ConsensusOf<T> {
                     "learner {id} does not hold the leader's log (is it up?)"
                 ));
             }
-            let add = ChangeMembers::AddVoterIds(BTreeSet::from([id]));
-            if led(self.raft.change_membership_if(add, true, still()).await)?.is_none() {
+            if !step(ChangeMembers::AddVoterIds(BTreeSet::from([id]))).await? {
                 return Ok(None);
             }
             tracing::warn!("node {id} promoted to a voter of the control plane");
         }
         if let Some(id) = demote {
-            let remove = ChangeMembers::RemoveVoters(BTreeSet::from([id]));
-            if led(self.raft.change_membership_if(remove, true, still()).await)?.is_none() {
+            // (first no mark of a rejoin it once made, so that wiped it rejoins a learner: a
+            // step left undone after it is a voter's demotion, asked again)
+            if self.marked(id)
+                && !step(ChangeMembers::SetNodes(BTreeMap::from([(id, None)]))).await?
+            {
                 return Ok(None);
             }
-            // (no mark of a rejoin it once made: wiped, it rejoins a learner)
-            let unmark = ChangeMembers::SetNodes(BTreeMap::from([(id, None)]));
-            if led(self.raft.change_membership_if(unmark, true, still()).await)?.is_none() {
+            if voters.contains(&id)
+                && !step(ChangeMembers::RemoveVoters(BTreeSet::from([id]))).await?
+            {
                 return Ok(None);
             }
             tracing::warn!("node {id} demoted to a learner of the control plane");
         }
         Ok(Some(Ok(())))
+    }
+
+    /// Whether the log marks node `id` as a voter that rejoins (`Rejoins`).
+    fn marked(&self, id: u64) -> bool {
+        use openraft::async_runtime::watch::WatchReceiver;
+        let m = self.raft.metrics();
+        let m = m.borrow_watched();
+        m.membership_config.membership().get_node(&id) == Some(&Some(true))
     }
 
     /// Peer `from`'s message (whatever `Wire::send` carried; `from` as its connection was
@@ -2012,6 +2073,32 @@ mod props {
         assert_ne!(d.purge_batch_size, SNAPSHOT_EVERY);
         assert_ne!(d.install_snapshot_timeout, SNAPSHOT_MS);
         assert!(c.validate().is_ok());
+    }
+
+    /// Why (review): a store was marked format 4 only for a learner, and a rejoin's mark on a
+    /// voter promoted again (no learner left) is a value a node of the release before cannot
+    /// read: it failed to decode it rather than refuse the store. Any mark makes format 4.
+    #[test]
+    fn a_membership_with_a_mark_and_no_learner_is_format_4() {
+        type M = openraft::Membership<u64, Rejoins>;
+        let voters = || vec![BTreeSet::from([1u64, 2])];
+        let marked = M::new(voters(), BTreeMap::from([(1, None), (2, Some(true))])).unwrap();
+        assert!(makes_format_4(&marked));
+        assert!(!makes_format_4(
+            &M::new(voters(), BTreeMap::from([(1, None), (2, None)])).unwrap()
+        ));
+        let learner = BTreeMap::from([(1, None), (2, None), (3, None)]);
+        assert!(makes_format_4(&M::new(voters(), learner).unwrap()));
+    }
+
+    /// Why (review): `voter_set` counted the nodes before it put aside an id named twice, and
+    /// looped for good once every domain was empty: a config listing a peer twice held a node's
+    /// start at 100% CPU. The set is of distinct ids, each once.
+    #[test]
+    fn a_node_named_twice_is_one_voter_and_the_set_ends() {
+        assert_eq!(voter_set(&[(1, "a"), (2, "b"), (2, "b")], None), vec![1, 2]);
+        assert_eq!(voter_set(&[(1, "a"), (2, "b"), (2, "c")], None), vec![1, 2]);
+        assert_eq!(voter_set(&[(1, "a"), (1, "a"), (1, "a")], Some(5)), vec![1]);
     }
 
     proptest! {
@@ -4077,11 +4164,12 @@ mod model {
             c.learners().await;
             let n = c.node(1).unwrap();
             let why = |r: Result<(), String>| r.expect_err("a change done");
-            assert!(
-                why(n.change(VoterChange::Promote(2)).await.unwrap()).contains("already a voter")
-            );
+            // (done already: answered done, and nothing changed)
+            assert_eq!(n.change(VoterChange::Promote(2)).await.unwrap(), Ok(()));
+            assert_eq!(n.change(VoterChange::Demote(4)).await.unwrap(), Ok(()));
+            assert_eq!(roles(&c, 1), (set([1, 2, 3]), set([4, 5])));
             assert!(why(n.change(VoterChange::Promote(9)).await.unwrap()).contains("no learner"));
-            assert!(why(n.change(VoterChange::Demote(4)).await.unwrap()).contains("no voter"));
+            assert!(why(n.change(VoterChange::Demote(9)).await.unwrap()).contains("no voter"));
             assert!(
                 why(n.change(VoterChange::Demote(2)).await.unwrap()).contains("leave 2 voters")
             );
@@ -4229,6 +4317,100 @@ mod model {
                     assert_eq!(open_db(&dir).is_ok(), readable, "format {f}");
                 }
             }
+        });
+    }
+
+    /// Why (review): a change made in steps was asked again whole on the next leader when
+    /// leadership went between them, and refused there ("no voter") though the log held it:
+    /// demoting the leader always took that path. A change is what the log ends up holding: a
+    /// step the log already shows is done, so the leader demoted, or a change asked again, is
+    /// answered done.
+    #[test]
+    fn a_change_asked_again_or_of_the_leader_is_answered_done() {
+        paused(async {
+            let c = Cluster::start_with(5, vec![1, 2, 3]).await;
+            c.learners().await;
+            assert_eq!(change(&c, 1, VoterChange::Promote(4)).await, Ok(()));
+            assert_eq!(
+                change(&c, 1, VoterChange::Promote(4)).await,
+                Ok(()),
+                "asked again"
+            );
+            let leader = c.node(1).unwrap().leader().unwrap();
+            assert_eq!(change(&c, 5, VoterChange::Demote(leader)).await, Ok(()));
+            let left: BTreeSet<u64> = set([1, 2, 3, 4])
+                .into_iter()
+                .filter(|&v| v != leader)
+                .collect();
+            assert_eq!(roles(&c, 5).0, left);
+            assert_eq!(
+                change(&c, 5, VoterChange::Demote(leader)).await,
+                Ok(()),
+                "asked again"
+            );
+            let replace = VoterChange::Replace {
+                dead: *left.iter().next().unwrap(),
+                with: leader,
+            };
+            assert_eq!(change(&c, 5, replace).await, Ok(()));
+            assert_eq!(change(&c, 5, replace).await, Ok(()), "asked again");
+            c.commit(5, &acme()[0]).await.unwrap();
+        });
+    }
+
+    /// Why (review): `reconcile` removed every learner the list left out, a voter its rejoin had
+    /// just demoted among them: a list without it, or a stale one, took a voter out with no
+    /// operator. A learner marked as rejoining stays; and a leader cut off from the voters is
+    /// not held in `reconcile`, whose caller confirms the node's copy next.
+    #[test]
+    fn reconcile_keeps_a_rejoining_voter_and_waits_no_longer_than_its_patience() {
+        paused(async {
+            let c = Cluster::start_with(4, vec![1, 2, 3]).await;
+            c.learners().await;
+            c.commit(1, &acme()[0]).await.unwrap();
+            let leader = c.node(1).unwrap().leader().unwrap();
+            let voter = (1..=3).find(|&v| v != leader).unwrap();
+            // (as `rejoin_at` leaves it: marked, then demoted)
+            let n = c.node(leader).unwrap();
+            let mark = ChangeMembers::SetNodes(BTreeMap::from([(voter, Some(true))]));
+            n.raft.change_membership(mark, true).await.unwrap();
+            let demote = ChangeMembers::RemoveVoters(BTreeSet::from([voter]));
+            n.raft.change_membership(demote, true).await.unwrap();
+            let without: BTreeSet<u64> = (1..=4).filter(|&v| v != voter).collect();
+            n.reconcile(&without).await.unwrap();
+            assert!(
+                roles(&c, leader).1.contains(&voter),
+                "a rejoining voter removed"
+            );
+            // a node new to the list, and the leader cut off from every other node
+            for id in (1..=4).filter(|&id| id != leader) {
+                c.cut(leader, id);
+            }
+            let t = crate::clock::tokio_now();
+            let _ = n.reconcile(&set([1, 2, 3, 4, 7])).await;
+            let took = crate::clock::tokio_now() - t;
+            assert!(took <= PATIENCE + Duration::from_secs(1), "{took:?}");
+        });
+    }
+
+    /// Why (review): a node the list added, a learner that no config of the older nodes names,
+    /// was refused a rejoin ("no other node of this cluster") after its directory was lost, and
+    /// stayed gated for good. The leader takes a rejoin of any node its log has.
+    #[test]
+    fn a_learner_no_older_config_names_rejoins() {
+        paused(async {
+            let mut c = Cluster::start_with(3, vec![1, 2, 3]).await;
+            c.n = 4;
+            c.planes.push(Arc::new(Plane::default()));
+            // (the list the leader goes by names it: `reconcile` adds it, and it is taken)
+            c.open(4).await;
+            c.learners().await;
+            c.settled().await;
+            c.commit(1, &acme()[0]).await.unwrap();
+            assert!(!c.node(1).unwrap().nodes.contains(&4));
+            c.wipe(4).await;
+            c.settled().await;
+            assert_eq!(roles(&c, 4), (set([1, 2, 3]), set([4])));
         });
     }
 

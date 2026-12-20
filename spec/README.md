@@ -3418,7 +3418,15 @@ A rejoin's demotion marks the node in the membership (`Rejoins`), so that a lead
 whose answer was lost promotes it too:
 `a_wiped_node_helps_elect_no_leader_that_lacks_what_it_answered_for` failed on the first
 version without the mark (the node, demoted by an attempt whose answer was lost, came back a
-learner). On real nodes: `features/control-voters.feature`.
+learner). The review of this change found, each test first: a change asked again after leadership went
+between its steps was refused though the log held it
+(`a_change_asked_again_or_of_the_leader_is_answered_done`); `reconcile` removed a voter its
+rejoin had demoted, and could wait for good on a leader cut off
+(`reconcile_keeps_a_rejoining_voter_and_waits_no_longer_than_its_patience`); a node a newer list
+added was refused its rejoin (`a_learner_no_older_config_names_rejoins`); a rejoin's mark with no
+learner was format 2 (`a_membership_with_a_mark_and_no_learner_is_format_4`); `voter_set` looped
+for good on an id named twice (`a_node_named_twice_is_one_voter_and_the_set_ends`, which hung).
+On real nodes: `features/control-voters.feature`.
 
 **Not verified, and why.**
 - The library's own membership code (joint configs, which a change of one voter never needs,

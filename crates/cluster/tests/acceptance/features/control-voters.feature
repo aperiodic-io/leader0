@@ -32,7 +32,7 @@ Feature: The control plane has a fixed set of voters, and every other node is a 
     Then the operator is refused when it demotes voter 1 to a learner, told "would leave 2 voters"
     When the operator promotes node 3 to a voter of the control plane
     Then within 10 seconds every node that is up says the control plane's voters are nodes 0, 1, 2 and 3 and its learners are nodes 4
-    And the operator is refused when it promotes node 1 to a voter, told "already a voter"
+    And the operator is refused when it promotes node 7 to a voter, told "no learner"
     When the operator demotes voter 1 to a learner of the control plane
     Then within 10 seconds every node that is up says the control plane's voters are nodes 0, 2 and 3 and its learners are nodes 1 and 4
     When node 0 is killed

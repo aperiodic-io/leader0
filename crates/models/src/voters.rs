@@ -346,7 +346,7 @@ pub fn cases() -> Vec<Case> {
         ),
         (
             "voters/MC_voters_no_own_term",
-            Some("NoCommittedLost"),
+            Some("OneLeaderPerTerm"),
             (FOUR, true, true, false),
         ),
         // (from three the bug is out of reach: a config of the rules, not of a counterexample)
