@@ -243,6 +243,14 @@ node).
 
 ## Recovery: what a start does, what it costs, what it says
 
+Once open, a node whose config names peers acknowledges no append until a peer has answered its
+list, and goes by the newest list it hears (`Node::look`; `leader0_looked` is 1 once it has).
+That holds for every start, a new or wiped node's first included: such a node may be on a
+config older than its cluster's list, which can make a class of streams owned. With no peer
+answering it acknowledges nothing (`Unknown`, which a client sends again) and keeps asking
+under the peer timeouts; it does not fall back to its config's list. A new cluster's first
+appends wait one list round trip for this. A node with no peers is not held.
+
 A node serves once `Node::open` is done. Its phases, in order, each single-threaded:
 
 | Phase (as logged) | What it does | What it reads |

@@ -7570,6 +7570,7 @@ pub async fn place_owned(w: &mut Mesh, n: usize, class: String) {
 
 /// A node restarted with what it held says nothing more of a stream till it heard a peer
 /// (Placement rule `restart_looks`): it has, within the bound (`leader0_looked`).
+#[given(regex = r"^node (\d+) says it has heard its peers since it started, within (\d+) seconds$")]
 #[then(regex = r"^node (\d+) says it has heard its peers since it started, within (\d+) seconds$")]
 pub async fn looked_within(w: &mut Mesh, node: usize, secs: u64) {
     let deadline = Instant::now() + Duration::from_secs(secs);

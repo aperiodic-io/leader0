@@ -268,15 +268,16 @@ goes by it (`class_settled`; `Node::classed`: the node settled under the operato
 the stream's nodes by each list before go by it too, and each node of the stream last answered
 going by that list or a newer one, kept while it is down). A node wiped and back on a config
 without the class takes no plain write before it goes by the newest list its peers do
-(`restart_looks`, Placement's rule) — **except a node that starts empty**, which counts as
-having looked (`fresh` in `Node::open`): **open finding**, the model's
-`MC_owned_writer_class_wiped_fresh` (`restart_looks` off, as the code is for such a node) fails
-`ExclusiveMode`: a node wiped and back on a config without the class takes a plain write of the
-class before its first repair pass adopts the list, beside an owner a majority claimed. The fix
-(a node whose config names peers looks before its first acknowledgement, `_class_wiped`,
-333,827 states, holds) changes every new cluster's first appends and the tests that count on a
-fresh node acknowledging at once; it waits on the owner's decision. Until then: a node replaced
-empty is given a config that names the cluster's owned classes. `MC_owned_writer_class` holds
+(`restart_looks`, Placement's rule), a node that starts empty among them: a node whose
+config names peers asks them for their lists before its first acknowledgement, and with no
+peer answering acknowledges nothing yet (`fresh` in `Node::open` only for a node with no
+peers). `MC_owned_writer_class_wiped` (333,827 states) holds; the counterexample stays,
+`MC_owned_writer_class_wiped_fresh` (`restart_looks` off for a node that starts empty, as the
+code was) fails `ExclusiveMode`: such a node, wiped and back on a config without the class,
+takes a plain write of the class before its first repair pass adopts the list, beside an owner
+a majority claimed. The wait costs a new cluster one list round trip on its first appends
+(about 0.2 ms on one host: p50 1.05 ms from the nodes up to the first acknowledgement at 2
+copies, 0.87 ms without it). `MC_owned_writer_class` holds
 (182,119 states); `_class_takes_writes` (`class_refuses` off,
 418,067), `_class_over_a_batch` (`adopt_clean` off, 421,058) and `_class_by_promisers` (a
 majority once the claim's promisers go by it, 33,059) fail `ExclusiveMode`. Each node of the

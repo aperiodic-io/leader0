@@ -1127,6 +1127,19 @@ mod props {
                     tokio::spawn(async move {
                         let mut buf = BytesMut::new();
                         while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
+                            // (a list, as a peer answers a node that looks before its first
+                            // acknowledgement)
+                            let placement = || {
+                                serde_json::from_slice::<Control>(&f.body)
+                                    .is_ok_and(|c| matches!(c, Control::Placement))
+                            };
+                            if f.kind == Kind::Control && placement() {
+                                let mut out = BytesMut::new();
+                                let r = crate::node::tests::list_answer();
+                                Frame::new(Kind::ControlResp, f.req_id, r).encode_into(&mut out);
+                                s.write_all(&out).await.unwrap();
+                                continue;
+                            }
                             if f.kind == Kind::Hello {
                                 let body = PEER_PROTOCOL.to_le_bytes().to_vec().into();
                                 let mut out = BytesMut::new();
@@ -1256,10 +1269,17 @@ mod props {
                                     let n = decode_replicate_timed(f.body).unwrap().1.len();
                                     (Kind::Ack, encode_acks(&vec![a; n]))
                                 }
-                                Kind::Control => {
-                                    seen.lock().push(serde_json::from_slice(&f.body).unwrap());
-                                    (Kind::ControlResp, Bytes::new())
-                                }
+                                Kind::Control => match serde_json::from_slice(&f.body).unwrap() {
+                                    // (a list, as a peer answers a node that looks before
+                                    // its first acknowledgement)
+                                    Control::Placement => {
+                                        (Kind::ControlResp, crate::node::tests::list_answer())
+                                    }
+                                    c => {
+                                        seen.lock().push(c);
+                                        (Kind::ControlResp, Bytes::new())
+                                    }
+                                },
                                 _ => (Kind::ControlResp, Bytes::new()),
                             };
                             let mut out = BytesMut::new();
@@ -1412,6 +1432,19 @@ mod props {
                     tokio::spawn(async move {
                         let mut buf = BytesMut::new();
                         while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
+                            // (a list, as a peer answers a node that looks before its first
+                            // acknowledgement)
+                            let placement = || {
+                                serde_json::from_slice::<Control>(&f.body)
+                                    .is_ok_and(|c| matches!(c, Control::Placement))
+                            };
+                            if f.kind == Kind::Control && placement() {
+                                let mut out = BytesMut::new();
+                                let r = crate::node::tests::list_answer();
+                                Frame::new(Kind::ControlResp, f.req_id, r).encode_into(&mut out);
+                                s.write_all(&out).await.unwrap();
+                                continue;
+                            }
                             let body = match (f.kind, ok) {
                                 (Kind::Hello, _) => PEER_PROTOCOL.to_le_bytes().to_vec().into(),
                                 (Kind::ReplicateTimed, None) => continue,

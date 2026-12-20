@@ -243,6 +243,7 @@ Feature: An owned stream has one owner, who numbers its events densely
     promise: with the writer's node down it cannot complete, and says why; with it up, that
     node refuses, as the stream is a writer's.
     Given a 3-node cluster with 1 MiB segments
+    And node 0 says it has heard its peers since it started, within 10 seconds
     When node 1 is stopped
     And node 2 is stopped
     And a writer appends a batch to stream "plain-1" through node 0 with 1 copies
@@ -285,6 +286,26 @@ Feature: An owned stream has one owner, who numbers its events densely
     And owner "first" appends 2 events to stream "session/1"
     And node 2 is started
     Then owner "first" reads every acknowledged event of stream "session/1" at its number, 2 of them
+
+  Scenario: A node wiped and started on a config that lacks an owned class refuses a plain writer of it, once it has heard a peer
+    A node whose config names peers asks them for their list before it acknowledges anything,
+    and goes by the newest: a node that lost its data takes no plain writer of a class its
+    peers' list made owned, though its own config says nothing of the class.
+    Given a 3-node cluster with 1 MiB segments
+    When the operator gives every node the list of all 3 nodes, where the streams "session/*" are owned
+    And node 2 is stopped
+    And node 2's data directory is wiped
+    And node 2 is started
+    Then node 2 says it has heard its peers since it started, within 10 seconds
+    And a new writer of stream "session/2" is refused by node 2
+
+  Scenario: A new cluster's first appends are acknowledged
+    Each node of a new cluster asks its peers for their list before its first acknowledgement:
+    the first appends through each node, straight after the nodes start, are acknowledged.
+    Given a 3-node cluster with 1 MiB segments
+    When a writer appends a batch to stream "first-0" through node 0 with 2 copies
+    And a writer appends a batch to stream "first-1" through node 1 with 2 copies
+    And a writer appends a batch to stream "first-2" through node 2 with 2 copies
 
   Scenario: An owner's event of 5 MiB, past what a batch in JSON held, is stored whole and read back
     Given a 3-node cluster with 8 MiB segments

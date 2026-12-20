@@ -813,11 +813,14 @@ impl<T: Tenancy> NodeOf<T> {
         // answer by: it looked; one that restarts with what it held asks its peers first,
         // `restart_looks`. Its config's list naming streams it lacks is a joiner's window,
         // MC_move_join, closed by a read that says its list's version)
-        // Limitation (open, OwnedWriter `MC_owned_writer_class_wiped_fresh`): a node wiped and
-        // back on a config without an owned class of the cluster's list takes a plain write of
-        // it by its config's list before its first repair pass adopts the list.
-        let fresh =
-            local.store.db().placement()?.is_none() && local.store.frontiers(None).is_empty();
+        // A node whose config names peers asks them all the same, before its first
+        // acknowledgement: an operator's list may make a class owned that its config does not,
+        // and one wiped and back would take a plain write of it by its config's list (OwnedWriter
+        // rule `restart_looks`, `MC_owned_writer_class_wiped_fresh`). No peer answering, it
+        // acknowledges nothing yet.
+        let fresh = local.store.db().placement()?.is_none()
+            && local.store.frontiers(None).is_empty()
+            && local.cfg.peers.is_empty();
         let (members, handed_off, since) = members_of(&local)?;
         // the deletes the log still holds: their chunks in the archive, by the pass that looks
         // at everything first
@@ -2308,26 +2311,25 @@ impl<T: Tenancy> NodeOf<T> {
         if was && (!read || self.config_agrees()) {
             return true;
         }
-        // (one at a time: a read that comes while another asks waits for its answer, and goes by
-        // it, rather than being refused before it is in)
-        let mut at = match was {
-            true => Some(self.reasked.lock().await),
-            false => None,
-        };
-        if let Some(at) = at.as_mut() {
-            if self.config_agrees() {
-                return true;
-            }
+        // (one at a time, the first look too: a read or an append that comes while another asks
+        // waits for its answer, and goes by it, rather than being refused before it is in or
+        // asking every peer again)
+        let mut at = self.reasked.lock().await;
+        let was = self.looked.load(Ordering::Acquire);
+        if was && (!read || self.config_agrees()) {
+            return true;
+        }
+        if was {
             // (at most once a down mark's time, 250 ms: a read that comes sooner waits out the
             // rest and asks then, not refused for the wait: a peer may just have come back)
             let gap = Duration::from_millis(250);
-            if let Some(t) = **at {
+            if let Some(t) = *at {
                 let since = crate::clock::now() - t;
                 if since < gap {
                     tokio::time::sleep(gap - since).await;
                 }
             }
-            **at = Some(crate::clock::now());
+            *at = Some(crate::clock::now());
         }
         let m = self.members();
         let asks = m.peers.iter().map(|p| async move {

@@ -95,6 +95,54 @@ async fn start(c: &Cluster, i: usize) -> Arc<Node> {
     node
 }
 
+/// Node `n` of `c`, once it heard a peer: a node whose config names peers acknowledges nothing
+/// till one answered its list (OwnedWriter rule `restart_looks`, `MC_owned_writer_class_wiped`).
+/// A peer is started for that and stopped again, its port held: the test goes on with `n` as
+/// the only node up.
+async fn heard(c: &Cluster, n: &Arc<Node>) {
+    let me = c.cfgs.iter().position(|x| x.id == n.local.cfg.id).unwrap();
+    let peer = start(c, (me + 1) % c.cfgs.len()).await;
+    let looked = || n.local.metrics().lines().any(|l| l == "leader0_looked 1");
+    for _ in 0..100 {
+        if looked() {
+            break;
+        }
+        n.repair_pass().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(looked(), "node {} never heard its peer", n.local.cfg.id);
+    peer.shutdown().await;
+}
+
+/// Node `n` (node `i` to `mc`), once it heard a peer up now: a read of a stream it holds
+/// nothing of has it ask its peers' lists, as an append does, and changes nothing (no repair).
+async fn looked(mc: &MeshClient, i: usize, n: &Node) {
+    let looked = || n.local.metrics().lines().any(|l| l == "leader0_looked 1");
+    for _ in 0..100 {
+        if looked() {
+            return;
+        }
+        let c = Control::ReadCursor {
+            stream: "nothing-yet".into(),
+            cursor: vec![],
+            max_bytes: 1 << 10,
+            times: false,
+        };
+        let _ = mc
+            .call(i, Kind::Control, serde_json::to_vec(&c).unwrap().into())
+            .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(looked(), "node {i} never heard its peer");
+}
+
+/// `start`, its peers down once it heard one (`heard`).
+async fn start_alone(c: &Cluster, i: usize) -> Arc<Node> {
+    let n = start(c, i).await;
+    heard(c, &n).await;
+    n
+}
+
 /// Why: a node a test stops and starts again keeps its port meanwhile. Let go, it was free to
 /// another test's bind to port 0, and a node there (the same token, the same ids) took a
 /// peer's replicate as the stopped node's: an earlier change's test (1), where a standby's fill was
@@ -738,7 +786,7 @@ async fn repair_pulls_what_a_node_lacks_in_as_few_requests_as_it_takes() {
     for cfg in &mut c.cfgs {
         cfg.segment_size = 64 << 20;
     }
-    let n1 = start(&c, 1).await;
+    let n1 = start_alone(&c, 1).await;
     let (proxy, fetches) = counting_proxy(c.cfgs[1].listen_tcp.unwrap()).await;
     c.cfgs[0].peers[0].addr = proxy;
     let log = LogId {
@@ -917,7 +965,7 @@ async fn a_node_that_missed_a_batch_gives_up_other_bytes_under_its_identity() {
 async fn a_conflict_without_a_majority_changes_nothing() {
     // Why: one node against one is no majority; neither may give up its bytes for the other's
     let c = cluster(2, &["a", "b"]);
-    let _n0 = start(&c, 0).await;
+    let _n0 = start_alone(&c, 0).await;
     let mc = client(&c).await;
     let log = LogId {
         stream: "s".into(),
@@ -1336,7 +1384,7 @@ mod props_majority {
         // and 2, and node 0 answers Conflict: a majority holds Y, but node 0 knows X
         // acknowledged and keeps it (a head count would destroy an acknowledged batch).
         let c = cluster(3, &["a", "b", "c"]);
-        let n0 = start(&c, 0).await;
+        let n0 = start_alone(&c, 0).await;
         let mc = client(&c).await;
         let log = LogId {
             stream: "s".into(),
@@ -1369,7 +1417,7 @@ mod props_majority {
         // node 1 knows Y acknowledged and keeps serving it (two acknowledged contents of one
         // identity, `copies` not a majority: neither is wrong to read).
         let c = cluster(2, &["a", "b"]);
-        let n0 = start(&c, 0).await;
+        let n0 = start_alone(&c, 0).await;
         let mc = client(&c).await;
         let log = LogId {
             stream: "s".into(),
@@ -1400,7 +1448,7 @@ mod props_majority {
         // it, its own repair passes resending X to node 1 included (the review of an earlier change, M3:
         // node 0 hid X for good on node 1's Conflict).
         let c = cluster(2, &["a", "b"]);
-        let n0 = start(&c, 0).await;
+        let n0 = start_alone(&c, 0).await;
         let mc = client(&c).await;
         let log = LogId {
             stream: "s".into(),
@@ -1505,7 +1553,7 @@ mod props_majority {
         };
         let x = Batch::encode(&log, 0, &[(1, b"x")]).unwrap();
         let y = Batch::encode(&log, 0, &[(1, b"y")]).unwrap();
-        let n0 = start(&c, 0).await;
+        let n0 = start_alone(&c, 0).await;
         let _ = mc.append(0, &x, 2).await; // (an outcome unknown)
         tokio::time::sleep(Duration::from_millis(500)).await; // (its attempts are over)
         let n2 = start(&c, 2).await;
@@ -1918,7 +1966,7 @@ mod props_majority {
             .unwrap();
         rt.block_on(async {
             let c = cluster(3, &["a", "b", "c"]);
-            let n0 = start(&c, 0).await;
+            let n0 = start_alone(&c, 0).await;
             let mc = client(&c).await;
             let log = LogId {
                 stream: "s".into(),
@@ -2131,7 +2179,7 @@ mod props_scrub {
             .unwrap();
         rt.block_on(async {
             let c = patient_cluster();
-            let n0 = start(&c, 0).await;
+            let n0 = start_alone(&c, 0).await;
             let mc = patient(&c);
             let log = LogId {
                 stream: "s".into(),
@@ -2198,7 +2246,7 @@ async fn repair_follows_a_peers_log_and_wakes_only_the_streams_it_wrote_to() {
         cfg.dormant_after_ms = 0;
         cfg.segment_size = 16 << 10;
     }
-    let n0 = start(&c, 0).await;
+    let n0 = start_alone(&c, 0).await;
     let log = |i: u64| LogId {
         stream: format!("d{i}"),
         writer: "w".into(),
@@ -2271,7 +2319,7 @@ mod props_repair {
             epoch: 1,
         };
         let b = Batch::encode(&log, 0, &[(0, &b"x"[..])]).unwrap();
-        let n1 = start(&c, 1).await;
+        let n1 = start_alone(&c, 1).await;
         assert!(n1.append(1, b.clone()).await.is_success());
         let n0 = Node::open(c.cfgs[0].clone()).await.unwrap();
         let mut fetched = 0;
@@ -2303,7 +2351,7 @@ mod props_repair {
             epoch: 1,
         };
         let b = Batch::encode(&log, 0, &[(0, &b"x"[..])]).unwrap();
-        let n1 = start(&c, 1).await;
+        let n1 = start_alone(&c, 1).await;
         assert!(n1.append(1, b.clone()).await.is_success());
         let n0 = Node::open(c.cfgs[0].clone()).await.unwrap();
         n0.local
@@ -2328,14 +2376,21 @@ mod props_repair {
             writer: "w".into(),
             epoch: 1,
         };
+        // (each held as a copy the node logged, not an append of its own: with its peer not
+        // listening it acknowledges none, OwnedWriter rule `restart_looks`)
+        let hold = async |n: &Node, b: &Bytes| {
+            let b = Batch::parse(b.clone()).unwrap();
+            n.local.store_local(&b, false).await.unwrap();
+        };
         // node 1 holds sequence 1 alone, before node 0 listens (nothing reaches it)
         let n1 = Node::open(c.cfgs[1].clone()).await.unwrap();
         let mine = Batch::encode(&log, 1, &[(1, &b"mine"[..])]).unwrap();
-        assert!(n1.append(1, mine.clone()).await.is_success());
+        hold(&n1, &mine).await;
         // node 0 holds 0..2 as one batch, and node 1 does not listen
-        let n0 = start(&c, 0).await;
+        let n0 = Node::open(c.cfgs[0].clone()).await.unwrap();
         let theirs = Batch::encode(&log, 0, &[(0, &b"a"[..]), (1, &b"theirs"[..])]).unwrap();
-        assert!(n0.append(1, theirs.clone()).await.is_success());
+        hold(&n0, &theirs).await;
+        n0.spawn_listeners().await.unwrap();
         // (node 0 was down to node 1's replication: it is dialled again after a moment)
         let mut errors = pass(&n1).await.1;
         for _ in 0..50 {
@@ -2711,7 +2766,7 @@ mod props_delete {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_node_alone_does_not_delete() {
         let c = cluster(3, &["a", "b", "c"]);
-        let n0 = start(&c, 0).await;
+        let n0 = start_alone(&c, 0).await;
         let mc = client(&c).await;
         assert!(n0.append(1, batch("s", 5, 0)).await.is_success());
         let e = delete(&mc, 0, "s").await.err().unwrap().to_string();
@@ -3487,6 +3542,10 @@ mod props_placement {
         for i in 0..2 {
             nodes.push(Some(start(&c, i).await));
         }
+        let mc = client(&c).await;
+        for (i, n) in nodes.iter().enumerate() {
+            looked(&mc, i, n.as_ref().unwrap()).await;
+        }
         let keyed = |writer: &str| {
             let log = LogId {
                 stream: "feed".into(),
@@ -3495,7 +3554,6 @@ mod props_placement {
             };
             Batch::encode_keyed(&log, 0, &[(1, &b"x"[..], &b"x"[..])]).unwrap()
         };
-        let mc = client(&c).await;
         // each copy on one node alone: the other was down, and no repair runs
         for (at, writer) in [(0usize, "a"), (1, "b")] {
             nodes[1 - at].take().unwrap().shutdown().await;
@@ -3505,6 +3563,8 @@ mod props_placement {
             let ack = leader0_cluster::node::parse_frame_ack(&f.unwrap()).unwrap();
             assert_eq!(ack.status, AckStatus::Ok);
             nodes[1 - at] = Some(start(&c, 1 - at).await);
+            // (heard its peer before that peer is the one down)
+            looked(&mc, 1 - at, nodes[1 - at].as_ref().unwrap()).await;
         }
         let addrs: Vec<String> = c.addrs.iter().map(|a| a.to_string()).collect();
         let sdk = leader0_client::Client::connect(&addrs, "secret-token").unwrap();
@@ -4872,7 +4932,7 @@ mod props_move {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn repair_stores_a_fetched_page_in_a_few_fsyncs_not_one_for_each_batch() {
         let c = cluster(2, &["a", "b"]);
-        let n1 = start(&c, 1).await;
+        let n1 = start_alone(&c, 1).await;
         for seq in 0..300 {
             assert!(n1.append(1, batch("s", seq)).await.is_success());
         }
@@ -8823,7 +8883,7 @@ mod model_accept {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn every_node_holds_a_batch_by_when_it_was_accepted() {
         let c = cluster(2, &["a", "b"]);
-        let n1 = start(&c, 1).await;
+        let n1 = start_alone(&c, 1).await;
         for seq in 0..5 {
             assert!(n1.append(1, batch("s", seq)).await.is_success());
         }

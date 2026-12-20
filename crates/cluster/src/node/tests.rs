@@ -6425,6 +6425,7 @@ mod model_acked {
             node.spawn_listeners().await.unwrap();
             nodes.push(node);
         }
+        super::ready(&nodes).await;
         nodes
     }
 
@@ -6528,6 +6529,13 @@ mod model_acked {
         // repair under the floor fetches nothing, and says why
         let (ack, _) = nodes[0].append_timed(1, b(1), vec![]).await;
         assert_eq!(ack.status, AckStatus::Ok);
+        // (lists asked before the passes: the node's looks at its start)
+        let lists = |m: &str| -> u64 {
+            m.lines()
+                .find_map(|l| l.strip_prefix("leader0_peer_requests_total{kind=\"Placement\"} "))
+                .map_or(0, |n| n.parse().unwrap())
+        };
+        let looked = lists(&nodes[1].local.metrics());
         let (fetched, errors) = nodes[1].repair_pass().await;
         assert_eq!(fetched, 0);
         assert!(errors.iter().any(|e| e.contains("floor")), "{errors:?}");
@@ -6556,9 +6564,9 @@ mod model_acked {
         assert_eq!(fetched, 2);
         assert!(held(1));
         let m = nodes[1].local.metrics();
+        assert_eq!(lists(&m) - looked, 3, "a list asked each pass");
         for line in [
             "leader0_repair_pass_seconds_count 3",
-            "leader0_peer_requests_total{kind=\"Placement\"} 3",
             "leader0_peer_requests_total{kind=\"Inventory\"} 3",
             "leader0_peer_requests_total{kind=\"FetchLog\"} 3",
             "leader0_inventory_frontiers_total 3",
@@ -6916,6 +6924,19 @@ mod model_acked {
                 tokio::spawn(async move {
                     let mut buf = BytesMut::new();
                     while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
+                        // (a list, as a peer answers a node that looks before its first
+                        // acknowledgement, rule `restart_looks`)
+                        let placement = || {
+                            serde_json::from_slice::<Control>(&f.body)
+                                .is_ok_and(|c| matches!(c, Control::Placement))
+                        };
+                        if f.kind == Kind::Control && placement() {
+                            let mut out = BytesMut::new();
+                            let r = Frame::new(Kind::ControlResp, f.req_id, super::list_answer());
+                            r.encode_into(&mut out);
+                            s.write_all(&out).await.unwrap();
+                            continue;
+                        }
                         let body = match f.kind {
                             Kind::Hello => PEER_PROTOCOL.to_le_bytes().to_vec().into(),
                             Kind::Replicate | Kind::ReplicateTimed => {
@@ -7034,14 +7055,26 @@ mod model_acked {
             .unwrap();
         let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
         c.segment_size = 1 << 20;
-        c.peers = vec![PeerConfig {
-            id: 1,
-            domain: "b".into(),
-            addr: format!("tcp://{gone}").parse().unwrap(),
-        }];
+        // (and one that answers its list: a node with peers acknowledges nothing till one
+        // did, OwnedWriter rule `restart_looks`)
+        let (lists, _) = answering_peer(2, AckStatus::Ok).await;
+        c.peers = vec![
+            PeerConfig {
+                id: 1,
+                domain: "b".into(),
+                addr: format!("tcp://{gone}").parse().unwrap(),
+            },
+            PeerConfig {
+                id: 2,
+                domain: "c".into(),
+                addr: format!("tcp://{lists}").parse().unwrap(),
+            },
+        ];
         c.rpc_timeout_ms = 500;
         let node = Node::open(c).await.unwrap();
+        super::ready(std::slice::from_ref(&node)).await;
         let peer = node.members().peers[0].clone();
+        assert_eq!(peer.cfg.id, 1);
         let counted = |s: &str, held: bool| {
             let log = LogId {
                 stream: s.into(),
@@ -7472,6 +7505,19 @@ mod model_replicate_many {
                 tokio::spawn(async move {
                     let mut buf = BytesMut::new();
                     while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
+                        // (a list, as a peer answers a node that looks before its first
+                        // acknowledgement)
+                        let placement = || {
+                            serde_json::from_slice::<Control>(&f.body)
+                                .is_ok_and(|c| matches!(c, Control::Placement))
+                        };
+                        if f.kind == Kind::Control && placement() {
+                            let mut out = BytesMut::new();
+                            let r = crate::node::tests::list_answer();
+                            Frame::new(Kind::ControlResp, f.req_id, r).encode_into(&mut out);
+                            s.write_all(&out).await.unwrap();
+                            continue;
+                        }
                         let (k, body) = match f.kind {
                             Kind::Hello => (
                                 Kind::Ack,
@@ -7574,9 +7620,12 @@ mod props_export {
             let said = rt.block_on(async {
                 let node = Node::open(c).await.unwrap();
                 let log = LogId { stream: "s".into(), writer: "w".into(), epoch: 1 };
+                // (held as a copy: its peers never answer, and a node with peers
+                // acknowledges no append of its own till one did, rule `restart_looks`)
                 for seq in [0, if gap { 2 } else { 1 }] {
                     let b = Batch::encode(&log, seq, &[(seq, &b"x"[..])]).unwrap();
-                    node.local.append(1, b).await;
+                    let ack = node.replicate(b, false, (0, 0), None).await;
+                    assert_eq!(ack.status, AckStatus::Ok);
                 }
                 short_export(&node.local).unwrap()
             });
@@ -7946,9 +7995,11 @@ mod props_reask {
             addr: format!("tcp://{at}").parse().unwrap(),
         }];
         let node = Node::open(c).await.unwrap();
+        // (a fresh node with peers has not looked: it asks them before its first
+        // acknowledgement, OwnedWriter rule `restart_looks`)
         assert!(
-            node.looked.load(Ordering::Acquire),
-            "a fresh node has looked"
+            !node.looked.load(Ordering::Acquire),
+            "a fresh node with peers took itself as looked"
         );
         // a peer that goes by the same list, and takes 300 ms to say so
         let m = node.members();
@@ -8208,6 +8259,7 @@ mod model_settle_follow {
                 });
             }
         });
+        super::ready(std::slice::from_ref(&node)).await;
         node.look.store(false, Ordering::Release);
         node.followed.store(true, Ordering::Release);
         let (gave, errors) = node.hand_off().await;
@@ -8375,5 +8427,40 @@ mod model_owned_class {
         drop(gate);
         let said = format!("{:#}", adopt.await.unwrap().unwrap_err());
         assert!(said.contains("holds a plain writer's batch"), "{said}");
+    }
+}
+
+/// A peer's answer to `Control::Placement`: its config's list, of itself alone. A test's fake
+/// peer gives it, as a real peer does to a node that looks before its first acknowledgement
+/// (OwnedWriter rule `restart_looks`).
+pub(crate) fn list_answer() -> Bytes {
+    let r = ControlResp::Placement {
+        version: 0,
+        nodes: vec![],
+        rules: Rules {
+            scheme: PLACEMENT_SCHEME,
+            target_copies: 1,
+            copies: Default::default(),
+            owned: Default::default(),
+        },
+        settled: true,
+        waits: vec![],
+    };
+    Bytes::from(serde_json::to_vec(&r).unwrap())
+}
+
+/// Each node has asked its peers' lists, as a node with peers does before its first
+/// acknowledgement (OwnedWriter rule `restart_looks`).
+pub(crate) async fn ready(nodes: &[Arc<Node>]) {
+    for n in nodes {
+        let t = Instant::now();
+        while !n.look(false).await {
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "node {} never looked",
+                n.local.cfg.id
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
