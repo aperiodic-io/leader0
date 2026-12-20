@@ -8,7 +8,7 @@ votes in it, the voters change first. docs/ARCHITECTURE.md has why each step is 
 
 ```sh
 leader0-node voters --cluster cluster.json
-# {"voters":[0,1,2],"learners":[3,4],"leader":0}
+# {"op":"voters","voters":[0,1,2],"learners":[3,4],"leader":0}
 ```
 
 Ask a node that is up (`--node N`, its index in `cluster.json`). A learner, or a node of a
@@ -27,7 +27,7 @@ before anything else.
 
 ```sh
 leader0-node voters --cluster cluster.json --replace 2 --with 4
-# {"voters":[0,1,4],"learners":[2,3],"leader":0}
+# {"op":"voters","voters":[0,1,4],"learners":[2,3],"leader":0}
 ```
 
 - The learner must be up and hold the leader's log; else the command is refused ("does not

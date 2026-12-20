@@ -722,7 +722,7 @@ enum Msg {
     /// hands its leadership to another voter instead, whose replication starts afresh.)
     Clear(u64, Option<u64>),
     /// An operator's change of the voters, if you are the leader (`Consensus::change`):
-    /// `Option<Result<(), String>>`, None if not.
+    /// `Option<Result<Members, String>>`, the voters after it, None if not.
     Change(VoterChange),
 }
 
@@ -896,6 +896,10 @@ pub struct ConsensusOf<T: Tenancy> {
     nodes: BTreeSet<u64>,
     /// The end of the election range (`Config::election_ms`): `heard`.
     lease: Duration,
+    /// Held by the leader's changes of the membership that read it first (a rejoin, an
+    /// operator's change, `reconcile`): each reads it and makes its steps alone, so that one
+    /// does not undo or outrun another's (two demotions that each counted four voters).
+    changing: tokio::sync::Mutex<()>,
     raft: Raft<Types, Machine<T>>,
     gate: Mutex<Gate>,
     /// `settle`, while it runs.
@@ -1165,6 +1169,7 @@ impl<T: Tenancy> ConsensusOf<T> {
             nodes: (cfg.nodes.iter().chain(&cfg.voters).copied()).collect(),
             first: cfg.voters.into_iter().collect(),
             lease: Duration::from_millis(cfg.election_ms.1),
+            changing: tokio::sync::Mutex::new(()),
             raft,
             gate: Mutex::new(if gated { Gate::Shut } else { Gate::Open }),
             settling: Mutex::new(None),
@@ -1217,7 +1222,12 @@ impl<T: Tenancy> ConsensusOf<T> {
                 .into_iter()
                 .flatten()
                 .collect();
-            let named = (answers.iter()).flat_map(|(_, a)| a.3.iter().copied());
+            // (of a node that heard from a leader alone: a pristine one names its config's,
+            // which may be a typo, `told`'s `agree`)
+            let knows = |a: &Probed| !a.2 && (a.0.is_committed() || a.1.is_some_and(|i| i > 0));
+            let named = (answers.iter())
+                .filter(|(_, a)| knows(a))
+                .flat_map(|(_, a)| a.3.iter().copied());
             let new: BTreeSet<u64> = named
                 .filter(|&v| v != self.id && !others.contains(&v))
                 .collect();
@@ -1314,7 +1324,8 @@ impl<T: Tenancy> ConsensusOf<T> {
             *self.gate.lock() = Gate::Open;
             self.raft.runtime_config().elect(true);
             if rejoin.is_some() {
-                tracing::warn!("rejoined the control plane as a voter");
+                let role = if self.votes() { "a voter" } else { "a learner" };
+                tracing::warn!("rejoined the control plane as {role}");
             }
         }
     }
@@ -1397,6 +1408,11 @@ impl<T: Tenancy> ConsensusOf<T> {
             id != self.id && (self.nodes.contains(&id) || logged()),
             "{id} is no other node of this cluster"
         );
+        // (the role read, and every step made, under the lock: an operator's demotion of the
+        // node meanwhile is not undone by its promotion)
+        let Ok(_alone) = tokio::time::timeout(PATIENCE / 2, self.changing.lock()).await else {
+            return Ok(None);
+        };
         let (voter, at) = {
             use openraft::async_runtime::watch::WatchReceiver;
             use openraft::vote::RaftLeaderId;
@@ -1442,21 +1458,21 @@ impl<T: Tenancy> ConsensusOf<T> {
         // first, so that a leader after this one, its answer lost, promotes it too.)
         if voter && self.log_voters().contains(&id) {
             let mark = ChangeMembers::SetNodes(BTreeMap::from([(id, Some(true))]));
-            if led(self.raft.change_membership_if(mark, true, still()).await)?.is_none() {
+            if changed(self.raft.change_membership_if(mark, true, still()).await)?.is_none() {
                 return Ok(None);
             }
             let demote = ChangeMembers::RemoveVoters(one.clone());
             let removed = self.raft.change_membership_if(demote, true, still());
-            if led(removed.await)?.is_none() {
+            if changed(removed.await)?.is_none() {
                 return Ok(None);
             }
         }
         let mark = voter.then_some(true);
-        let Some(added) = led(self.raft.add_learner(id, mark, false).await)? else {
+        let Some(added) = changed(self.raft.add_learner(id, mark, false).await)? else {
             return Ok(None);
         };
         // Check: it holds this leader's log, as far as the entry that made it a learner
-        let held = self.raft.wait(Some(PATIENCE));
+        let held = self.raft.wait(Some(PATIENCE / 2));
         held.replication(id, Some(added.log_id.index()), u64::MAX)
             .await?;
         if !voter {
@@ -1465,7 +1481,7 @@ impl<T: Tenancy> ConsensusOf<T> {
         // Promote
         let promote = ChangeMembers::AddVoterIds(one);
         let promoted = self.raft.change_membership_if(promote, false, still());
-        Ok(led(promoted.await)?.map(|_| true))
+        Ok(changed(promoted.await)?.map(|_| true))
     }
 
     /// The voters of the log, as this node has it (its membership's, committed or not: the
@@ -1525,6 +1541,10 @@ impl<T: Tenancy> ConsensusOf<T> {
         let Some(at) = self.led_at() else {
             return Ok(());
         };
+        // (another change of the membership under way: the next call)
+        let Ok(_alone) = self.changing.try_lock() else {
+            return Ok(());
+        };
         let still = [openraft::Precondition::CommittedLeaderId {
             committed_leader_id: at,
         }];
@@ -1563,10 +1583,10 @@ impl<T: Tenancy> ConsensusOf<T> {
         (m.vote.is_committed()).then(|| m.vote.leader_id().to_committed())
     }
 
-    /// An operator's change of the voters (`VoterChange`), from any node: Ok(Ok(())) once the
-    /// log holds it; Ok(Err(why)) if the leader refused it and changed nothing; Err if no leader
+    /// An operator's change of the voters (`VoterChange`), from any node: Ok(Ok(the leader's
+    /// voters and learners after it)) once the log holds it; Ok(Err(why)) if the leader refused it and changed nothing; Err if no leader
     /// answered in time (it may be done yet: asked again, what is done is answered done).
-    pub async fn change(&self, c: VoterChange) -> anyhow::Result<Result<(), String>> {
+    pub async fn change(&self, c: VoterChange) -> anyhow::Result<Result<Members, String>> {
         let msg = Msg::Change(c);
         self.ask(&msg, || self.change_local(c)).await
     }
@@ -1580,10 +1600,17 @@ impl<T: Tenancy> ConsensusOf<T> {
     /// `UncommittedLeaderLog`), and only while it still leads (`change_membership_if`). A step
     /// the log already holds is skipped: a change asked again after leadership went between its
     /// steps, or of the leader itself (it steps down once demoted), is answered done.
-    async fn change_local(&self, c: VoterChange) -> anyhow::Result<Option<Result<(), String>>> {
+    async fn change_local(
+        &self,
+        c: VoterChange,
+    ) -> anyhow::Result<Option<Result<Members, String>>> {
         // (not the leader, or no longer by the time it reads its vote)
         let read = led(self.raft.ensure_linearizable(ReadPolicy::ReadIndex).await)?;
         let Some(at) = read.and_then(|_| self.led_at()) else {
+            return Ok(None);
+        };
+        // (one change at a time, each read as the membership is under it: `changing`)
+        let Ok(_alone) = tokio::time::timeout(PATIENCE / 2, self.changing.lock()).await else {
             return Ok(None);
         };
         let Members {
@@ -1675,7 +1702,7 @@ impl<T: Tenancy> ConsensusOf<T> {
             }
             tracing::warn!("the control plane's voters: {c:?}, {what}");
         }
-        Ok(Some(Ok(())))
+        Ok(Some(Ok(self.members())))
     }
 
     /// Whether the log marks node `id` as a voter that rejoins (`Rejoins`).
@@ -3758,7 +3785,9 @@ mod model {
             let before = membership();
             // (a handler stopped half way leaves the node a learner: none of its steps may be
             // taken, so the membership is the one it was)
-            assert!(leader.rejoin_at(v, true, stale).await.is_err());
+            // (answered as by a node that does not lead: the rejoining node asks again)
+            let stale_rejoin = leader.rejoin_at(v, true, stale).await;
+            assert!(!matches!(stale_rejoin, Ok(Some(_))), "{stale_rejoin:?}");
             tokio::time::sleep(Duration::from_secs(1)).await;
             let after = membership();
             assert_eq!(
@@ -4095,7 +4124,7 @@ mod model {
     async fn change(c: &Cluster, via: u64, ch: VoterChange) -> Result<(), String> {
         for _ in 0..20 {
             if let Ok(answer) = c.node(via).unwrap().change(ch).await {
-                return answer;
+                return answer.map(drop);
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -4205,21 +4234,33 @@ mod model {
             let n = c.node(1).unwrap();
             let why = |r: Result<(), String>| r.expect_err("a change done");
             // (done already: answered done, and nothing changed)
-            assert_eq!(n.change(VoterChange::Promote(2)).await.unwrap(), Ok(()));
-            assert_eq!(n.change(VoterChange::Demote(4)).await.unwrap(), Ok(()));
+            assert_eq!(
+                n.change(VoterChange::Promote(2)).await.unwrap().map(drop),
+                Ok(())
+            );
+            assert_eq!(
+                n.change(VoterChange::Demote(4)).await.unwrap().map(drop),
+                Ok(())
+            );
             roles_become(&c, 1, (set([1, 2, 3]), set([4, 5]))).await;
-            assert!(why(n.change(VoterChange::Promote(9)).await.unwrap()).contains("no learner"));
-            assert!(why(n.change(VoterChange::Demote(9)).await.unwrap()).contains("no voter"));
             assert!(
-                why(n.change(VoterChange::Demote(2)).await.unwrap()).contains("leave 2 voters")
+                why(n.change(VoterChange::Promote(9)).await.unwrap().map(drop))
+                    .contains("no learner")
+            );
+            assert!(
+                why(n.change(VoterChange::Demote(9)).await.unwrap().map(drop)).contains("no voter")
+            );
+            assert!(
+                why(n.change(VoterChange::Demote(2)).await.unwrap().map(drop))
+                    .contains("leave 2 voters")
             );
             let itself = VoterChange::Replace { dead: 2, with: 2 };
-            assert!(why(n.change(itself).await.unwrap()).contains("itself"));
+            assert!(why(n.change(itself).await.unwrap().map(drop)).contains("itself"));
             c.stop(5).await;
             // (unheard from for longer than a lease: down, for all the leader can tell)
             let lease = leader0_node::node::control_election_ms().1;
             tokio::time::sleep(Duration::from_millis(2 * lease)).await;
-            let down = n.change(VoterChange::Promote(5)).await.unwrap();
+            let down = n.change(VoterChange::Promote(5)).await.unwrap().map(drop);
             assert!(why(down).contains("does not hold"));
             assert_eq!(
                 roles(&c, 1).0,
@@ -4227,9 +4268,18 @@ mod model {
                 "a refused change changed the voters"
             );
             c.open(5).await;
-            assert_eq!(n.change(VoterChange::Promote(5)).await.unwrap(), Ok(()));
-            assert_eq!(n.change(VoterChange::Promote(4)).await.unwrap(), Ok(()));
-            assert_eq!(n.change(VoterChange::Demote(2)).await.unwrap(), Ok(()));
+            assert_eq!(
+                n.change(VoterChange::Promote(5)).await.unwrap().map(drop),
+                Ok(())
+            );
+            assert_eq!(
+                n.change(VoterChange::Promote(4)).await.unwrap().map(drop),
+                Ok(())
+            );
+            assert_eq!(
+                n.change(VoterChange::Demote(2)).await.unwrap().map(drop),
+                Ok(())
+            );
             roles_become(&c, 3, (set([1, 3, 4, 5]), set([2]))).await;
             c.commit(2, &acme()[0]).await.unwrap();
         });
@@ -4254,8 +4304,14 @@ mod model {
             c.commit(2, &acme()[1]).await.unwrap();
             roles_become(&c, 4, (set([1, 2, 3, 4, 5]), set([]))).await;
             let n = c.node(3).unwrap();
-            assert_eq!(n.change(VoterChange::Demote(5)).await.unwrap(), Ok(()));
-            assert_eq!(n.change(VoterChange::Demote(4)).await.unwrap(), Ok(()));
+            assert_eq!(
+                n.change(VoterChange::Demote(5)).await.unwrap().map(drop),
+                Ok(())
+            );
+            assert_eq!(
+                n.change(VoterChange::Demote(4)).await.unwrap().map(drop),
+                Ok(())
+            );
             roles_become(&c, 1, (set([1, 2, 3]), set([4, 5]))).await;
             c.stop(4).await;
             c.stop(5).await;
@@ -4464,7 +4520,7 @@ mod model {
             c.learners().await;
             let ask = |ch| {
                 let n = c.node(1).unwrap();
-                async move { n.change(ch).await.unwrap() }
+                async move { n.change(ch).await.unwrap().map(drop) }
             };
             let (a, b) = tokio::join!(ask(VoterChange::Promote(4)), ask(VoterChange::Promote(5)));
             assert_eq!((a, b), (Ok(()), Ok(())));
@@ -4682,6 +4738,115 @@ mod model {
             let list: BTreeSet<u64> = (1..=5).filter(|&id| id != voter).collect();
             c.reconcile(&list).await;
             assert!(!n.members().learners.contains(&voter));
+        });
+    }
+
+    /// Why (review of #75): two demotions asked at once of four voters each saw four, and
+    /// each left three: both were made, two voters of five. The leader makes one change of
+    /// the voters at a time, each checked against the membership as it is then.
+    #[test]
+    fn two_demotions_asked_at_once_leave_no_fewer_than_three_voters() {
+        paused(async {
+            let c = Cluster::start_with(5, vec![1, 2, 3]).await;
+            c.learners().await;
+            assert_eq!(change(&c, 1, VoterChange::Promote(4)).await, Ok(()));
+            let leader = c.node(1).unwrap().leader().unwrap();
+            let ours: Vec<u64> = (1..=4).filter(|&v| v != leader).take(2).collect();
+            let n = c.node(leader).unwrap();
+            let (a, b) = tokio::join!(
+                n.change(VoterChange::Demote(ours[0])),
+                n.change(VoterChange::Demote(ours[1])),
+            );
+            let done = [a.unwrap(), b.unwrap()];
+            assert_eq!(done.iter().filter(|r| r.is_ok()).count(), 1, "{done:?}");
+            assert_eq!(n.members().voters.len(), 3);
+        });
+    }
+
+    /// Why (review of #75): a rejoin read the node a voter, then waited for it to hold the log;
+    /// an operator's demotion meanwhile (the rejoin given up) was undone by the rejoin's
+    /// promotion: a voter the operator took out, four voters. The leader's rejoin and an
+    /// operator's change are made one at a time, and the rejoin reads the node's role under it.
+    #[test]
+    fn a_demotion_during_a_rejoin_is_not_undone_by_it() {
+        paused(async {
+            let c = Cluster::start_with(5, vec![1, 2, 3]).await;
+            c.learners().await;
+            c.commit(1, &acme()[0]).await.unwrap();
+            let leader = c.node(1).unwrap().leader().unwrap();
+            let voter = (1..=3).find(|&v| v != leader).unwrap();
+            let n = c.node(leader).unwrap();
+            // (as a rejoin left it: marked, demoted; the node down, so the next rejoin waits)
+            let mark = ChangeMembers::SetNodes(BTreeMap::from([(voter, Some(true))]));
+            n.raft.change_membership(mark, true).await.unwrap();
+            let demote = ChangeMembers::RemoveVoters(BTreeSet::from([voter]));
+            n.raft.change_membership(demote, true).await.unwrap();
+            c.stop(voter).await;
+            assert_eq!(change(&c, leader, VoterChange::Promote(4)).await, Ok(()));
+            let rejoin = tokio::spawn({
+                let n = n.clone();
+                async move { n.rejoin_local(voter).await }
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let given_up = tokio::spawn({
+                let n = n.clone();
+                async move { n.change(VoterChange::Demote(voter)).await }
+            });
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            c.open(voter).await;
+            let _ = rejoin.await.unwrap();
+            let _ = given_up.await.unwrap();
+            let m = n.members();
+            assert!(!m.voters.contains(&voter), "{m:?}");
+            assert!(m.rejoining.is_empty(), "{m:?}");
+        });
+    }
+
+    /// Why (review of #75): a first start's probe took the voters a pristine peer named into
+    /// the nodes it asks: a peer's typo (`[1, 2, 4]`) left a node waiting for node 4, which is
+    /// none, until it was itself restarted. Only a peer that heard from a leader names voters
+    /// to ask.
+    #[test]
+    fn a_typo_in_a_peer_s_first_voters_holds_no_first_start_once_mended() {
+        paused(async {
+            let mut c = Cluster {
+                n: 3,
+                voters: vec![1, 2, 3],
+                net: Arc::default(),
+                dir: tempfile::tempdir().unwrap(),
+                planes: (0..3).map(|_| Arc::new(Plane::default())).collect(),
+            };
+            c.open(1).await;
+            c.open(2).await;
+            c.voters = vec![1, 2, 4];
+            c.open(3).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            c.stop(3).await;
+            c.voters = vec![1, 2, 3];
+            c.open(3).await;
+            c.settled().await;
+            c.commit(1, &acme()[0]).await.unwrap();
+        });
+    }
+
+    /// Why (review of #75): `leader0-node voters --promote` through a node that does not lead
+    /// printed that node's voters, which had not applied the change yet. A change answers the
+    /// leader's voters once the log holds it.
+    #[test]
+    fn a_change_answers_the_leader_s_voters_after_it() {
+        paused(async {
+            let c = Cluster::start_with(5, vec![1, 2, 3]).await;
+            c.learners().await;
+            let leader = c.node(1).unwrap().leader().unwrap();
+            let follower = (1..=5).find(|&id| id != leader).unwrap();
+            let m = c
+                .node(follower)
+                .unwrap()
+                .change(VoterChange::Promote(4))
+                .await;
+            let m = m.unwrap().unwrap();
+            assert_eq!(m.voters, vec![1, 2, 3, 4]);
+            assert_eq!(m.leader, Some(leader));
         });
     }
 

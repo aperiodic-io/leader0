@@ -2172,7 +2172,6 @@ pub struct Rules {
     pub owned: std::collections::BTreeMap<String, bool>,
 }
 
-/// A node of the cluster: its id, its failure domain and where its peers reach it.
 /// An operator's change of the control plane's voters, one voter at a time (`Control::Voters`;
 /// the Voters model's `one_at_a_time`, crates/models/src/voters.rs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2188,6 +2187,7 @@ pub enum VoterChange {
     Replace { dead: u64, with: u64 },
 }
 
+/// A node of the cluster: its id, its failure domain and where its peers reach it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
     pub id: u32,

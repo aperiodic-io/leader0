@@ -1264,6 +1264,7 @@ impl<T: Tenancy> NodeOf<T> {
         tokio::spawn(async move {
             // (said when it changes, not every quarter of a lease: `/metrics` has how long)
             let mut answered = true;
+            let mut reconciling: Option<tokio::task::JoinHandle<()>> = None;
             while node.strong_count() > 0 {
                 let confirmed = c.confirm().await;
                 match (&confirmed, answered) {
@@ -1277,16 +1278,21 @@ impl<T: Tenancy> NodeOf<T> {
                 }
                 answered = confirmed.is_ok();
                 // (the leader adds the list's nodes the log lacks as learners, and removes
-                // the learners the list leaves out: `Consensus::reconcile`)
+                // the learners the list leaves out: `Consensus::reconcile`. Only once confirmed,
+                // and in a task of its own, one at a time: a change that waits on the voters
+                // holds up no confirmation. One refused, or given up, is made by a later pass)
                 let listed = node.upgrade().map(|n| {
                     let m = n.members();
                     (m.nodes.iter())
                         .map(|m| m.id as u64)
                         .collect::<BTreeSet<u64>>()
                 });
-                // (one refused, or given up, is made by a later pass)
-                if let Some(listed) = listed {
-                    let _ = c.reconcile(&listed).await;
+                let idle = reconciling.as_ref().is_none_or(|r| r.is_finished());
+                if let Some(listed) = listed.filter(|_| answered && idle) {
+                    let c = c.clone();
+                    reconciling = Some(tokio::spawn(async move {
+                        let _ = c.reconcile(&listed).await;
+                    }));
                 }
                 tokio::time::sleep(Duration::from_millis(crate::control::CONFIRM_MS)).await;
             }
@@ -1659,12 +1665,14 @@ impl<T: Tenancy> NodeOf<T> {
             }
             Control::Voters { change } => {
                 let c = (self.consensus.get()).context("this node keeps no control plane")?;
-                if let Some(change) = change {
-                    // (an answer lost to a stop of the leader: the operator asks again, and sees
-                    // what the log holds)
-                    (c.change(change).await?).map_err(|why| anyhow::anyhow!("refused: {why}"))?;
-                }
-                let m = c.members();
+                // (after a change, the leader's members once the log holds it: this node may
+                // not have applied it yet. An answer lost to a stop of the leader: the operator
+                // asks again, and a step done is answered done)
+                let m = match change {
+                    Some(change) => (c.change(change).await?)
+                        .map_err(|why| anyhow::anyhow!("refused: {why}"))?,
+                    None => c.members(),
+                };
                 ControlResp::Voters {
                     voters: m.voters,
                     learners: m.learners,

@@ -3392,9 +3392,13 @@ ones under `cargo test`):
 | `one_at_a_time`: a change only once the newest is committed | `change_local` waits for each step's commit before the next (`--replace` is a promotion, then a demotion); the library refuses a change while one is under way | `MC_voters_two_at_once`: `OneLeaderPerTerm` (two learners added at once: majorities of three and of five that do not meet) |
 | `own_term`: a change only once an entry of the leader's own term is committed | `change_local` asks `ensure_linearizable` first; the library refuses a change before (`UncommittedLeaderLog`) | `MC_voters_no_own_term`, from four voters (from three the majorities of any two sets one step apart meet, and the bug is out of reach: `MC_voters_no_own_term_three` passes): `OneLeaderPerTerm`, the single-server bug (Ongaro, raft-dev, 2015) |
 
-With every rule: `MC_voters` (from three voters), 2,008,697 states, 18 s; `MC_voters_four` (from
-four), 1,642,269 states, 22 s, both in `pr`. Bounds: terms up to 3, three entries a log, two
-changes in all.
+With every rule: `MC_voters` (from three voters), 6,954,379 states, 74 s; `MC_voters_four`
+(from four), 5,218,213 states, 78 s, both in `pr`; `MC_voters_no_own_term_three` 13,844,585, 137
+s. Bounds: terms up to 3, four entries a log (a change, a leader change and a second change by
+the new leader: a `--replace` split across a leader change), two changes in all. `cargo test`
+(`voters::tests`) runs smaller bounds and pins their state counts, for the mutants (two terms
+and one change: 40,071 and 30,583; two changes from four voters: 278,257), and the counts to each
+quick counterexample (37 to `LearnerCounted`, 144,605 to `OneLeaderPerTerm`).
 
 **The code against it** (`consensus::model`, real `state.redb` stores under tokio's paused
 clock, `consensus::props`): five nodes of which three vote commit with a voter and both learners
@@ -3409,7 +3413,13 @@ every node votes keeps them with configs naming three
 rejoins a learner and a wiped voter a voter
 (`a_wiped_learner_rejoins_a_learner_and_a_wiped_voter_a_voter`); a rejoin's half of the voters
 the answers name, and a first start that waits while two configs name other voters
-(`a_learner_s_answer_counts_toward_no_half`); `voter_set` is the nodes' alone, whatever order,
+(`a_learner_s_answer_counts_toward_no_half`); the leader's changes of the membership one at a
+time (`Consensus::changing`, a rejoin, an operator's change and `reconcile`:
+`a_demotion_during_a_rejoin_is_not_undone_by_it`, failed without it; and
+`two_demotions_asked_at_once_leave_no_fewer_than_three_voters`, which the library's
+`InProgress` refusal with the re-read already passed: the window the lock closes, a check before
+another's commit and a submit after it, is one a test of the paused clock does not schedule);
+`voter_set` is the nodes' alone, whatever order,
 of the count asked and as many domains as it can
 (`the_voters_are_the_nodes_alone_spread_across_their_domains`, proptest); format 4 once a log
 made a learner, format 2 where every node votes, and the N-1 formats 2 and 3 read, 1 and 5

@@ -843,15 +843,17 @@ nothing.
   other voters", while two configs disagree. Any other count is refused at the start.
 - **Then the log says who votes, not the config.** Changing `control_voters` later changes
   nothing. The leader adds every node of the list that the log lacks as a learner, and removes
-  a learner the list leaves out (`Consensus::reconcile`, after each confirmation); a voter
+  a learner the list leaves out (`Consensus::reconcile`, after each confirmation that succeeded, in a task of its own so that
+  a change waiting on the voters holds up no confirmation); a voter
   the list leaves out stays a voter until an operator changes it.
 - **An operator changes the voters one at a time**, through any node (`leader0-node voters
   --cluster cluster.json [--promote ID | --demote ID | --replace DEAD --with ID]`,
-  `Control::Voters`, the cluster's token; it prints the voters, learners and leader after the
+  `Control::Voters`, the cluster's token; it prints the leader's voters, learners and leader once the log holds the
   change). A promoted learner must answer the leader and hold its log; a demotion that would
   leave fewer than three voters in a cluster of three nodes or more is refused (promote a
   learner first, or replace). `--replace` promotes, then demotes, each committed before the
-  next; the dead node is then a learner, and goes once the list leaves it out (`leader0-node
+  next, and the leader makes one change of the membership at a time (a rejoin, an operator's
+  change, `reconcile`: `Consensus::changing`); the dead node is then a learner, and goes once the list leaves it out (`leader0-node
   place`, or `replace_after_ms`). A leader changes the voters only once it has committed an
   entry of its own term, and one change at a time (the library refuses another under way):
   each rule's absence is a failing config of the model. A refusal says "refused:". A change
@@ -866,12 +868,15 @@ nothing.
   added).
 - **A cluster upgraded from a release where every node voted keeps every node a voter**: its
   log says so. The operator shrinks it with `--demote`, one voter at a time, when it suits;
-  nothing changes the voters by itself during a rolling upgrade, while nodes of two releases
-  serve together. (The alternative, a shrink at the first start of the new release, would be
-  a membership change made by whichever node leads in the middle of the rollout.)
+  nothing changes the voters by itself during a rolling upgrade. (The alternative, a shrink at
+  the first start of the new release, would be a membership change made by whichever node
+  leads in the middle of the rollout.)
 - **Formats.** Control-plane messages are version 5 (`consensus::WIRE`: `Change`, and a
-  probe's answer names the answerer's voters); a control plane serves nodes of one version, as
-  before. A store whose log made a learner is format 4 (`consensus::FORMAT`), which a node of
+  probe's answer names the answerer's voters). The streams' data path serves nodes of two
+  releases together during a rollout; the control plane does not: a node of version 5 refuses a
+  message of version 4 and the other way round, as at every `WIRE` bump before, so the control
+  plane commits nothing while a majority of its voters is not on one version, and goes on once
+  the rollout is past half of them. Roll the voters last and in quick succession. A store whose log made a learner is format 4 (`consensus::FORMAT`), which a node of
   the release before refuses loudly rather than take every node of its config for a voter; a
   cluster where every node votes stays format 2, and can be rolled back. A rejoin's demotion
   makes a learner too: a node that has rejoined is format 4.
@@ -892,7 +897,7 @@ asks the leader to rejoin it. The leader marks it, makes it a learner (`change_m
 `add_learner`), waits until it holds the log, promotes it, and answers (a node that was a
 learner is answered once it holds the log, and stays one; the mark in the membership is what
 a leader after a lost answer promotes by); the node logs
-"rejoined the control plane as a voter" and votes again. A leader that changes on the way does
+"rejoined the control plane as a voter" (or "as a learner", a learner's rejoin) and votes again. A leader that changes on the way does
 it all again, and so does a node stopped on the way (`meta["rejoin"]` in `state.redb`).
 While it is a learner, the other voters must all be up to commit (two of a cluster of three).
 
