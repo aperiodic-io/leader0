@@ -320,8 +320,8 @@ pub mod ext {
             false
         }
         /// Whether a claim of the stream needs only a majority by its owned class: the node's
-        /// list owns it and every one of the stream's nodes goes by that list or a newer one
-        /// (crates/models/src/owned_writer.rs, rule `class_settled`).
+        /// list owns it and every node of that list goes by it, or by a newer one that owns
+        /// it (crates/models/src/owned_writer.rs, rule `class_settled`).
         fn classed(&self, _stream: &str) -> bool {
             false
         }

@@ -362,3 +362,18 @@ async fn the_bytes_a_frame_on_its_way_holds_are_counted_by_whose_it_is() {
     }
     assert_eq!(node.admitted_bytes(), (1_004, 2_004));
 }
+
+/// Why (OwnedWriter rule `class_settled`): a cluster that says nothing of owned classes (an
+/// addon's hooks, which do not override them) makes no stream owned and claims none by a
+/// class: a plain writer is taken, and a claim needs what the fence-set rule says.
+#[tokio::test]
+async fn a_cluster_that_names_no_owned_class_claims_nothing_by_one() {
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    let _x = Fake::default().attach(&node);
+    assert!(!node.owned_classed("s"));
+    assert_eq!(
+        append(&node, Ident::Client, batch("s", 0)).await,
+        AckStatus::Ok
+    );
+}
