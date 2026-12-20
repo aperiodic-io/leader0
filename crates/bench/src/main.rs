@@ -2,6 +2,7 @@
 //! cluster, closed loop, and optionally feeds of every stream and readers replaying a backlog.
 //! Prints one JSON line (`--json`, appended) with what the gate reads: the acked rate, each
 //! producer's longest wait for an ack, and the feeds' delivery rate and end-to-end p99.
+//! With `--latency`, the mesh target also reports each ack's latency as p50/p99.
 //!
 //!   leader0-bench mesh --cluster <dir>/cluster.json --copies 2 --producers 6 --duration 6
 //!
@@ -83,6 +84,9 @@ struct Args {
     /// `owned-scale`: the streams claimed, each once (`--producers` at a time).
     #[arg(long, default_value_t = 10_000)]
     streams: usize,
+    /// Collect per-ack latency percentiles (the mesh target's `closed` writer).
+    #[arg(long)]
+    latency: bool,
 }
 
 fn topic(args: &Args, p: usize) -> String {
@@ -103,7 +107,8 @@ struct Report {
     e2e_us_p99: u64,
     /// `owned`: mean cold takeover time in ms (0 for mesh).
     takeover_ms: f64,
-    /// `owned`: one append's ack latency in the window, median and p99, in microseconds.
+    /// One append's ack latency in the window, median and p99, in microseconds (`owned`, or
+    /// the mesh target with `--latency`).
     owned_p50_us: u64,
     owned_p99_us: u64,
 }
@@ -116,6 +121,8 @@ struct Shared {
     delivered: AtomicU64,
     /// Each feed's (events in the window, their latencies in microseconds).
     feeds: std::sync::Mutex<Vec<(u64, Vec<u64>)>>,
+    /// Per-ack latencies in microseconds, when `--latency` is set.
+    latencies: std::sync::Mutex<Vec<u64>>,
 }
 
 fn wall_us() -> u64 {
@@ -157,6 +164,7 @@ async fn main() -> Result<()> {
         errors: AtomicU64::new(0),
         delivered: AtomicU64::new(0),
         feeds: Default::default(),
+        latencies: Default::default(),
     });
     let cf: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&args.cluster).context("cluster file")?)?;
@@ -256,6 +264,7 @@ async fn main() -> Result<()> {
         .flat_map(|f| f.1.clone())
         .collect();
     lat.sort();
+    let mut acks = sh.latencies.lock().unwrap().clone();
     let r = Report {
         msgs_per_sec: done.iter().map(|d| d.1).sum::<u64>() as f64 / secs,
         errors: sh.errors.load(Ordering::Relaxed),
@@ -266,8 +275,8 @@ async fn main() -> Result<()> {
             .copied()
             .unwrap_or(0),
         takeover_ms: 0.0,
-        owned_p50_us: 0,
-        owned_p99_us: 0,
+        owned_p50_us: percentile(&mut acks, 50),
+        owned_p99_us: percentile(&mut acks, 99),
     };
     let line = serde_json::to_string(&r)?;
     println!("{line}");
@@ -574,6 +583,12 @@ async fn closed(
                 if t0 >= sh.measure_from {
                     batches += 1;
                     msgs += args.batch as u64;
+                    if args.latency {
+                        sh.latencies
+                            .lock()
+                            .unwrap()
+                            .push((t1 - t0).as_micros() as u64);
+                    }
                 }
             }
             Err(e) => error(&sh, "mesh append error", e),

@@ -192,6 +192,51 @@ def owned_row(b, bench, work, k):
     return owned(b, work, 18000 + 10 * k, bench=bench)
 
 
+def single_stream(bindir, work, port, kind, bench=None, rate=100, batch=100, duration=6, warmup=1):
+    """One producer on one stream at a fixed offered rate (`rate` batches/s of `batch`
+    records, so `rate * batch` msgs/s), on 3 nodes with 2 copies and fsync before the ack
+    (no write caching). `kind` is `owned` (one owner through the SDK's `Owner`) or `mesh`
+    (one plain writer through the mesh client, with `--latency` for the ack percentiles).
+    Reports msgs/s and the ack latency p50/p99 in µs. `bench` is the driver's directory:
+    the base's, or the head's when the base predates the target or flag."""
+    d = tempfile.mkdtemp(dir=work)
+    procs = []
+    bench = bench or bindir
+    try:
+        subprocess.run([f"{bindir}/leader0-node", "init", "--nodes", "3", "--dir", d, "--base-port", str(port),
+                        "--segment-mb", "64"], check=True, capture_output=True, timeout=60)
+        for i in range(3):
+            log = open(f"{d}/n{i}.log", "w")
+            procs.append(subprocess.Popen([f"{bindir}/leader0-node", "serve", "--config", f"{d}/node-{i}.json"],
+                                          stdout=subprocess.DEVNULL, stderr=log))
+        for i in range(3):
+            wait_port(port + i)
+        out = f"{d}/r.jsonl"
+        if kind == "owned":
+            run([f"{bench}/leader0-bench", "owned", "--cluster", f"{d}/cluster.json", "--copies", "2",
+                 "--producers", "1", "--batch", str(batch), "--rate", str(rate),
+                 "--duration", str(duration), "--warmup", str(warmup), "--takeovers", "0",
+                 "--json", out], 180, d)
+        else:
+            run([f"{bench}/leader0-bench", "mesh", "--cluster", f"{d}/cluster.json", "--copies", "2",
+                 "--producers", "1", "--batch", str(batch), "--rate", str(rate),
+                 "--duration", str(duration), "--warmup", str(warmup), "--latency",
+                 "--json", out], 180, d)
+        return json.loads(open(out).read().strip().splitlines()[-1])
+    finally:
+        for p in procs:
+            p.send_signal(signal.SIGKILL)
+            p.wait()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def single_stream_row(b, bench, work, k, kind):
+    """One single-stream call: the nodes of `b`, the driver `bench` (base's, or the head's when
+    the base predates the target or flag). `kind` is `owned` or `mesh`; the mesh uses a port
+    5 higher so the two rows of a group do not collide."""
+    return single_stream(b, work, 18000 + 10 * k + (0 if kind == "owned" else 5), kind, bench=bench)
+
+
 def pipelines(bindir, flag="--pipelined"):
     """Whether `bindir`'s leader0-bench has `flag` (`--pipelined`: drives the SDK's producer;
     `--burst`): a merge base from before it has none, and its runs that need it take the head's
@@ -272,6 +317,9 @@ def main():
     owned_bench = {d: (d if pipelines(d, "--takeovers") else a.head) for d in (a.base, a.head)}
     if owned_bench[a.base] != a.base:
         print("the base's leader0-bench has no owned target: its runs use the head's", flush=True)
+    latency_bench = {d: (d if pipelines(d, "--latency") else a.head) for d in (a.base, a.head)}
+    if latency_bench[a.base] != a.base:
+        print("the base's leader0-bench has no --latency: its single-stream mesh runs use the head's", flush=True)
     if follow_bench[a.base] != a.base:
         print("the base's leader0-bench has no --follow: its follow runs use the head's", flush=True)
     # (a merge base whose Go SDK has no benchmark, or no test binary: its row is the head's)
@@ -359,6 +407,18 @@ def main():
             owned_row(b, owned_bench[b], work, k)),
          [("owned healthy append msg/s (3 nodes, 12 owners, batches of 100)", a.threshold, False),
           ("owned cold takeover ms (lower is better)", 0.5, True)]),
+        # one producer on one stream at a fixed offered rate (100 batches/s of 100 = 10k
+        # msgs/s), durable (2 copies, fsync before the ack): owned vs plain at the same shape,
+        # so per-stream throughput and ack latency can be compared and protected. The p50 is
+        # one run's median ack, noisier than a rate: it fails at twice worse
+        (lambda b, k: (lambda ro, rm: (ro["msgs_per_sec"], ro["owned_p50_us"] / 1000.0,
+                                       rm["msgs_per_sec"], rm["owned_p50_us"] / 1000.0))(
+            single_stream_row(b, owned_bench[b], work, k, "owned"),
+            single_stream_row(b, latency_bench[b], work, k, "mesh")),
+         [("owned single-stream msg/s (3 nodes, 1 owner, batches of 100)", a.threshold, False),
+          ("owned single-stream ack p50 ms at 10k msgs/s (lower is better)", 0.5, True),
+          ("plain single-stream msg/s (3 nodes, 1 producer, batches of 100, durable)", a.threshold, False),
+          ("plain single-stream ack p50 ms at 10k msgs/s (lower is better)", 0.5, True)]),
         # the Go SDK's producer and subscriber CPU path, which the Rust leader0-bench above never runs
         (lambda b, k: (go_sdk(go_dir[b], work),), [("Go SDK batch path MB/s (4,096 events of 200 B)", a.threshold, False)]),
     ]

@@ -268,7 +268,9 @@ jobs:
   # Wall-clock throughput, the pull request against its merge base on this one runner, runs
   # alternating (bench/perf-gate/gate.py): storage group commit, a 3-node mesh durable and with
   # write caching, one record a batch through the SDK's window from one producer and from 16,
-  # follows and a catch-up reader, and the Go SDK's batch path. Catches what instruction counts
+  # follows and a catch-up reader, owned healthy appends and cold takeovers, owned vs plain
+  # single-stream at a fixed offered rate (one producer on one stream, batches of 100, durable),
+  # and the Go SDK's batch path. Catches what instruction counts
   # (crates/cluster/benches/gate.rs) cannot see: fsync, syscalls, threads, the network. The base's
   # binaries are kept per merge base and workflow: the next push with the same base builds only the
   # head's.

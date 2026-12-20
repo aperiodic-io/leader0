@@ -95,3 +95,54 @@ finally:
     _gate.owned = real_owned
 assert seen == [("base-dir", "/tmp", 18030, "head-dir")], seen
 print("perf-gate owned base node separate from driver: ok")
+
+# The single-stream rows: one producer on one stream at a fixed offered rate, owned vs plain.
+# The msg/s rows are higher-is-better at the gate's threshold; the p50 latency rows are
+# lower-is-better at 0.5, like the other latency rows.
+SS_BASE = [10000.0, 10100.0, 9900.0, 10050.0, 10000.0]
+SS_HEAD = [9950.0, 10080.0, 9920.0, 10040.0, 9980.0]
+assert verdict(SS_BASE, SS_HEAD, 0.15)[0], "identical single-stream msg/s must pass"
+assert not verdict(SS_BASE, [0.7 * x for x in SS_BASE], 0.15)[0], "30% slower single-stream must fail"
+LAT_BASE = [100.0, 105.0, 98.0, 102.0, 100.0]
+LAT_HEAD = [101.0, 104.0, 99.0, 103.0, 100.0]
+assert verdict(LAT_BASE, LAT_HEAD, 0.5, lower=True)[0], "identical single-stream p50 must pass"
+assert not verdict(LAT_BASE, [3.0 * x for x in LAT_BASE], 0.5, lower=True)[0], "3x slower p50 must fail"
+print("perf-gate single-stream verdict: ok")
+
+# The single-stream row helper passes the node dir and the driver separately: when the base's
+# bench lacks the target or flag (a merge base from before --latency), only the driver falls
+# back to the head's, never the node the row runs on.
+seen = []
+real_single_stream = _gate.single_stream
+def fake_single_stream(bindir, work, port, kind, bench=None, **kw):
+    seen.append((bindir, work, port, kind, bench))
+    return {"msgs_per_sec": 1.0, "owned_p50_us": 1000}
+_gate.single_stream = fake_single_stream
+try:
+    _gate.single_stream_row("base-dir", "head-dir", "/tmp", 3, "owned")
+    _gate.single_stream_row("base-dir", "head-dir", "/tmp", 3, "mesh")
+finally:
+    _gate.single_stream = real_single_stream
+assert seen == [("base-dir", "/tmp", 18030, "owned", "head-dir"),
+                ("base-dir", "/tmp", 18035, "mesh", "head-dir")], seen
+print("perf-gate single-stream base node separate from driver: ok")
+
+# The --latency flag is what a merge base lacks: pipelines() must find it in --help.
+from unittest import mock as _mock  # noqa: E402
+
+class FakeProc:
+    def __init__(self, stdout=""):
+        self.stdout = stdout
+        self.returncode = 0
+
+def _fake_run(cmd, **kw):
+    if cmd[1] == "--help":
+        return FakeProc("Usage: leader0-bench <TARGET>\\n    --latency\\n    --takeovers")
+    return FakeProc()
+
+with _mock.patch.object(_gate.subprocess, "run", _fake_run), \
+     _mock.patch.object(_gate.os.path, "exists", lambda p: True):
+    assert _gate.pipelines("/fake", "--latency"), "--latency must be detected"
+    assert _gate.pipelines("/fake", "--takeovers"), "--takeovers must be detected"
+    assert not _gate.pipelines("/fake", "--nonexistent"), "a missing flag must not be detected"
+print("perf-gate pipelines detects --latency: ok")
