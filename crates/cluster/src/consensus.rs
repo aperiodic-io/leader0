@@ -4075,6 +4075,18 @@ mod model {
         panic!("no leader in reach took {ch:?}");
     }
 
+    /// Until node `id` has applied the membership `want` (a follower applies a change a little
+    /// after its leader answered it).
+    async fn roles_become(c: &Cluster, id: u64, want: (BTreeSet<u64>, BTreeSet<u64>)) {
+        for _ in 0..100 {
+            if roles(c, id) == want {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(roles(c, id), want, "node {id}");
+    }
+
     /// The voters and learners node `id` has, as sets.
     fn roles(c: &Cluster, id: u64) -> (BTreeSet<u64>, BTreeSet<u64>) {
         let m = c.node(id).unwrap().members();
@@ -4099,7 +4111,7 @@ mod model {
             let c = Cluster::start_with(5, vec![1, 2, 3]).await;
             c.learners().await;
             for id in 1..=5 {
-                assert_eq!(roles(&c, id), (set([1, 2, 3]), set([4, 5])), "node {id}");
+                roles_become(&c, id, (set([1, 2, 3]), set([4, 5]))).await;
             }
             // a learner asks the leader, as any node does
             c.commit(4, &acme()[0]).await.unwrap();
@@ -4142,7 +4154,7 @@ mod model {
             let replace = VoterChange::Replace { dead: 3, with: 4 };
             assert_eq!(change(&c, 5, replace).await, Ok(()));
             for id in [1, 2, 4, 5] {
-                assert_eq!(roles(&c, id), (set([1, 2, 4]), set([3, 5])), "node {id}");
+                roles_become(&c, id, (set([1, 2, 4]), set([3, 5]))).await;
             }
             c.stop(2).await;
             c.open(2).await;
@@ -4150,7 +4162,7 @@ mod model {
             c.commit(2, &acme()[1]).await.unwrap();
             c.open(1).await;
             c.reconcile(&set([1, 2, 4, 5])).await;
-            assert_eq!(roles(&c, 1), (set([1, 2, 4]), set([5])));
+            roles_become(&c, 1, (set([1, 2, 4]), set([5]))).await;
         });
     }
 
@@ -4168,7 +4180,7 @@ mod model {
             // (done already: answered done, and nothing changed)
             assert_eq!(n.change(VoterChange::Promote(2)).await.unwrap(), Ok(()));
             assert_eq!(n.change(VoterChange::Demote(4)).await.unwrap(), Ok(()));
-            assert_eq!(roles(&c, 1), (set([1, 2, 3]), set([4, 5])));
+            roles_become(&c, 1, (set([1, 2, 3]), set([4, 5]))).await;
             assert!(why(n.change(VoterChange::Promote(9)).await.unwrap()).contains("no learner"));
             assert!(why(n.change(VoterChange::Demote(9)).await.unwrap()).contains("no voter"));
             assert!(
@@ -4191,7 +4203,7 @@ mod model {
             assert_eq!(n.change(VoterChange::Promote(5)).await.unwrap(), Ok(()));
             assert_eq!(n.change(VoterChange::Promote(4)).await.unwrap(), Ok(()));
             assert_eq!(n.change(VoterChange::Demote(2)).await.unwrap(), Ok(()));
-            assert_eq!(roles(&c, 3), (set([1, 3, 4, 5]), set([2])));
+            roles_become(&c, 3, (set([1, 3, 4, 5]), set([2]))).await;
             c.commit(2, &acme()[0]).await.unwrap();
         });
     }
@@ -4213,11 +4225,11 @@ mod model {
             }
             c.learners().await;
             c.commit(2, &acme()[1]).await.unwrap();
-            assert_eq!(roles(&c, 4), (set([1, 2, 3, 4, 5]), set([])));
+            roles_become(&c, 4, (set([1, 2, 3, 4, 5]), set([]))).await;
             let n = c.node(3).unwrap();
             assert_eq!(n.change(VoterChange::Demote(5)).await.unwrap(), Ok(()));
             assert_eq!(n.change(VoterChange::Demote(4)).await.unwrap(), Ok(()));
-            assert_eq!(roles(&c, 1), (set([1, 2, 3]), set([4, 5])));
+            roles_become(&c, 1, (set([1, 2, 3]), set([4, 5]))).await;
             c.stop(4).await;
             c.stop(5).await;
             c.stop(1).await;
@@ -4238,12 +4250,12 @@ mod model {
             c.wipe(5).await;
             c.settled().await;
             c.learners().await;
-            assert_eq!(roles(&c, 5), (set([1, 2, 3]), set([4, 5])));
+            roles_become(&c, 5, (set([1, 2, 3]), set([4, 5]))).await;
             assert!(!c.node(5).unwrap().votes());
             c.wipe(3).await;
             c.settled().await;
             c.learners().await;
-            assert_eq!(roles(&c, 3), (set([1, 2, 3]), set([4, 5])));
+            roles_become(&c, 3, (set([1, 2, 3]), set([4, 5]))).await;
             c.commit(3, &acme()[1]).await.unwrap();
         });
     }
@@ -4411,7 +4423,7 @@ mod model {
             assert!(!c.node(1).unwrap().nodes.contains(&4));
             c.wipe(4).await;
             c.settled().await;
-            assert_eq!(roles(&c, 4), (set([1, 2, 3]), set([4])));
+            roles_become(&c, 4, (set([1, 2, 3]), set([4]))).await;
         });
     }
 
@@ -4429,10 +4441,10 @@ mod model {
             };
             let (a, b) = tokio::join!(ask(VoterChange::Promote(4)), ask(VoterChange::Promote(5)));
             assert_eq!((a, b), (Ok(()), Ok(())));
-            assert_eq!(roles(&c, 2), (set([1, 2, 3, 4, 5]), set([])));
+            roles_become(&c, 2, (set([1, 2, 3, 4, 5]), set([]))).await;
             let (a, b) = tokio::join!(ask(VoterChange::Demote(4)), ask(VoterChange::Demote(5)));
             assert_eq!((a, b), (Ok(()), Ok(())));
-            assert_eq!(roles(&c, 2), (set([1, 2, 3]), set([4, 5])));
+            roles_become(&c, 2, (set([1, 2, 3]), set([4, 5]))).await;
             // (a node that does not lead does nothing, and says so)
             let follower = (1..=5)
                 .find(|&id| c.node(id).unwrap().led_term().is_none())
@@ -4496,7 +4508,7 @@ mod model {
             c.wipe(3).await;
             c.settled().await;
             c.learners().await;
-            assert_eq!(roles(&c, 3), (set([1, 2, 4]), set([3, 5])));
+            roles_become(&c, 3, (set([1, 2, 4]), set([3, 5]))).await;
             // the leader drains: another voter leads
             let leader = c.node(1).unwrap().leader().unwrap();
             c.node(leader).unwrap().leave().await;
