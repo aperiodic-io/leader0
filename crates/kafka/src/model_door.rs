@@ -2133,6 +2133,95 @@ async fn claims_are_bounded_fenced_and_claimed_again() {
     assert_eq!(at.unwrap(), Ok((5, true)), "fenced, then above it");
 }
 
+/// Why: a partition's batches come from many requests at once and go out in rounds several
+/// in flight (`commit::ROUNDS`): each stored batch is answered the offset the log holds it at,
+/// an idempotent producer's in order, and its retry the offset of the one it repeats.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batches_of_many_requests_at_once_are_answered_where_the_log_holds_them() {
+    let n = node().await;
+    let (d, _, _) = door(n.at, |_| {}).await;
+    let st = d.tenant("acme/").await.unwrap();
+    st.set_topic("busy", 1).await.unwrap();
+    let part = st.part_stream("busy", 0);
+    let id = |seq| producer::Identity {
+        id: 7,
+        epoch: 0,
+        seq,
+        count: 1,
+        digest: [seq as u8; 32],
+    };
+    let mut plain = vec![];
+    for t in 0..30 {
+        let (st, part) = (st.clone(), part.clone());
+        plain.push(tokio::spawn(async move {
+            let mut got = vec![];
+            for k in 0..5 {
+                let b = Bytes::from(format!("p{t}-{k}"));
+                let at = st.submit(&part, vec![(1, b.clone())], None).await.unwrap();
+                got.push((b, at));
+            }
+            got
+        }));
+    }
+    // (one producer's batches queued in order, each answered later)
+    let idem: Vec<_> = (0..20)
+        .map(|seq| {
+            let b = Bytes::from(format!("i{seq}"));
+            (b.clone(), st.submit(&part, vec![(1, b)], Some(id(seq))))
+        })
+        .collect();
+    let mut all = vec![];
+    for (b, rx) in idem {
+        all.push((b, rx.await.unwrap()));
+    }
+    // (a retry of its last batch: one past the batches a partition remembers of a producer
+    // is refused out of order, as a Kafka broker's)
+    let again = st.submit(&part, vec![(1, Bytes::from("i19"))], Some(id(19)));
+    let again = again.await.unwrap();
+    for t in plain {
+        all.extend(t.await.unwrap());
+    }
+    let log: std::collections::HashMap<u64, Bytes> =
+        read_all(&st, &part).await.into_iter().collect();
+    assert_eq!(log.len(), all.len(), "each batch stored once");
+    for (b, at) in &all {
+        let (at, new) = at.expect("stored");
+        assert!(new, "a first send is stored");
+        assert_eq!(log.get(&at), Some(b), "answered where the log holds it");
+    }
+    let last = all
+        .iter()
+        .find(|(b, _)| &b[..] == b"i19")
+        .unwrap()
+        .1
+        .unwrap()
+        .0;
+    assert_eq!(
+        again,
+        Ok((last, false)),
+        "a retry answered the offset of the one it repeats"
+    );
+    let mut idem_at: Vec<u64> = (0..20)
+        .map(|seq| {
+            let b = format!("i{seq}");
+            all.iter()
+                .find(|(x, _)| x[..] == *b.as_bytes())
+                .unwrap()
+                .1
+                .unwrap()
+                .0
+        })
+        .collect();
+    let sorted = {
+        let mut v = idem_at.clone();
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(idem_at, sorted, "one producer's batches in its order");
+    idem_at.dedup();
+    assert_eq!(idem_at.len(), 20);
+}
+
 /// Owners of `n` partitions of "held", each held as a request holds it.
 async fn futures_join(st: &Tenant, n: i32) -> Vec<Arc<Mutex<Owner>>> {
     let mut out = vec![];

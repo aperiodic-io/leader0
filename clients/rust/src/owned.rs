@@ -14,6 +14,7 @@ use crate::proto::{
 };
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
+use std::future::Future;
 use std::sync::Arc;
 
 pub use leader0_wire::owned::ControlEvent;
@@ -119,6 +120,27 @@ impl std::fmt::Display for OwnerAnswer {
 
 impl std::error::Error for OwnerAnswer {}
 
+/// An append's answer: the sequence number it was stored at, or why not and whether its
+/// outcome is not known (sent and not answered, or answered unknown:
+/// `Error::outcome_unknown`). A refusal stored nothing: the claim is over, its owner refused
+/// or gone.
+fn stored(r: Result<(OwnerResp, Bytes)>) -> std::result::Result<u64, (anyhow::Error, bool)> {
+    match r {
+        Ok((OwnerResp::Stored { seq }, _)) => Ok(seq),
+        // (an answer of another kind: its outcome is not known, said as it is)
+        Ok((r, _)) => Err((anyhow::anyhow!("unexpected {r:?}"), true)),
+        Err(e) => {
+            let code = e.downcast_ref::<OwnerAnswer>().map(|a| a.0);
+            let unknown = code.is_none_or(|c| c == OwnerCode::Unknown);
+            let unknown = unknown && e.downcast_ref::<Refused>().is_none();
+            Err(match unknown {
+                true => (crate::OutcomeUnknown::append(format!("{e:#}")).into(), true),
+                false => (e, false),
+            })
+        }
+    }
+}
+
 impl Owner {
     /// Takes the stream over at `epoch`, above every owner before it (a clock in nanoseconds
     /// is: `Client::own`), on the first node from `node` that takes the dial: a majority of
@@ -218,7 +240,8 @@ impl Owner {
         }
     }
 
-    /// The sequence number the next event takes: every one below it is acknowledged.
+    /// The sequence number the next event takes: every one below it is acknowledged, or sent
+    /// with `pipe` and its outcome not taken yet.
     pub fn len(&self) -> u64 {
         self.len
     }
@@ -295,19 +318,11 @@ impl Owner {
         };
         // (until the outcome is known)
         self.poisoned = true;
-        let seq = match ask(&self.mc, self.node, &req, &b).await {
-            Ok((OwnerResp::Stored { seq }, _)) => seq,
-            Ok((r, _)) => bail!("unexpected {r:?}"),
-            // (a refusal stored nothing: the claim is over, its owner refused or gone)
-            Err(e) => {
-                let code = e.downcast_ref::<OwnerAnswer>().map(|a| a.0);
-                let unknown = code.is_none_or(|c| c == OwnerCode::Unknown);
-                self.poisoned = unknown && e.downcast_ref::<Refused>().is_none();
-                // (sent and not answered, or answered unknown: `Error::outcome_unknown`)
-                return Err(match self.poisoned {
-                    true => crate::OutcomeUnknown::append(format!("{e:#}")).into(),
-                    false => e,
-                });
+        let seq = match stored(ask(&self.mc, self.node, &req, &b).await) {
+            Ok(seq) => seq,
+            Err((e, unknown)) => {
+                self.poisoned = unknown;
+                return Err(e);
             }
         };
         (self.len, self.poisoned) = (seq + events.len() as u64, false);
@@ -315,6 +330,41 @@ impl Owner {
             self.ckpt = Some(seq);
         }
         Ok(seq)
+    }
+
+    /// Sends `events` (time in µs, payload) at the next sequence numbers without waiting for
+    /// the appends before it: the future of its outcome, as `append`'s. The node keeps a few
+    /// of an owner's appends in flight at once and answers them in their order; once one
+    /// fails, every one after it fails too (its outcome not known), and the owner is of no
+    /// more use: its caller takes over again (a new `Owner`). Its outcome is the caller's to
+    /// wait for; dropped, it is not known.
+    pub fn pipe(
+        &mut self,
+        events: &[(u64, &[u8])],
+    ) -> crate::Result<impl Future<Output = crate::Result<u64>> + Send + 'static + use<>> {
+        if self.poisoned {
+            let why = "an earlier append's outcome is unknown: take over again";
+            return Err(Error(crate::OutcomeUnknown::append(why).into()));
+        }
+        let log = LogId {
+            stream: self.stream.clone(),
+            writer: OWNER.into(),
+            epoch: self.epoch,
+        };
+        let b = Batch::encode(&log, self.len, events).map_err(Error)?;
+        let req = OwnerReq::Append {
+            stream: self.stream.clone(),
+            epoch: self.epoch,
+            expect: Some(self.len),
+            ckpt: false,
+            told: false,
+        };
+        self.len += events.len() as u64;
+        let (mc, node) = (self.mc.clone(), self.node);
+        Ok(async move {
+            let r = ask(&mc, node, &req, &b).await;
+            stored(r).map_err(|(e, _)| Error(e))
+        })
     }
 
     /// The stream's latest checkpoint the owner knows: its sequence number.
@@ -418,6 +468,73 @@ pub fn refusal(r: OwnerResp) -> Result<OwnerResp> {
 mod props {
     use super::*;
     use crate::proto::Frame;
+
+    /// Why: a second append is sent while the first is unanswered (`Owner::pipe`): the node
+    /// here answers no append until it holds two, each at the number its `expect` says, the
+    /// second's the first's next.
+    #[tokio::test]
+    async fn a_piped_append_goes_out_before_the_one_before_it_is_answered() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("tcp://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    let mut buf = bytes::BytesMut::new();
+                    let mut held = vec![];
+                    while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                        let outs = match f.kind {
+                            Kind::Hello => {
+                                let v = crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec();
+                                vec![Frame::new(Kind::Ack, f.req_id, v.into())]
+                            }
+                            _ => match decode_owner(&f.body).unwrap().0 {
+                                OwnerReq::Claim { epoch, .. } => {
+                                    let h = OwnerResp::Claimed {
+                                        epoch,
+                                        len: 0,
+                                        ckpt: None,
+                                    };
+                                    vec![Frame::new(Kind::Owner, f.req_id, encode_owner(&h, &[]))]
+                                }
+                                OwnerReq::Append { expect, .. } => {
+                                    held.push((f.req_id, expect.unwrap()));
+                                    match held.len() {
+                                        2 => std::mem::take(&mut held)
+                                            .into_iter()
+                                            .map(|(id, seq)| {
+                                                let h = OwnerResp::Stored { seq };
+                                                Frame::new(Kind::Owner, id, encode_owner(&h, &[]))
+                                            })
+                                            .collect(),
+                                        _ => vec![],
+                                    }
+                                }
+                                r => panic!("{r:?}"),
+                            },
+                        };
+                        let mut b = bytes::BytesMut::new();
+                        for out in outs {
+                            out.encode_into(&mut b);
+                        }
+                        if c.write_all(&b).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let mc = MeshClient::new(vec![addr.parse().unwrap()], "t".into()).unwrap();
+        let mut o = own(mc, 0, "s").await.unwrap();
+        let first = o.pipe(&[(1, b"a"), (1, b"b")]).unwrap();
+        let second = o.pipe(&[(2, b"c")]).unwrap();
+        assert_eq!(o.len(), 3, "the next number past both");
+        let wait = std::time::Duration::from_secs(10);
+        let (a, b) = tokio::time::timeout(wait, async { tokio::join!(first, second) })
+            .await
+            .expect("both answered: the second went out before the first was");
+        assert_eq!((a.unwrap(), b.unwrap()), (0, 2));
+    }
 
     /// Why: a claim whose node went away before it answered (a restart, a connection
     /// closed) is claimed again, newer, through the node that answers; a node's refusal is

@@ -24,6 +24,7 @@ use crate::producer::{Decision, Identity, ProducerIndex};
 use crate::tenant::{Tenant, fenced};
 use bytes::Bytes;
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::oneshot;
@@ -54,9 +55,59 @@ struct Inner {
     draining: bool,
 }
 
-/// One partition's queue.
+/// One partition's queue, and its drain's wake-up (a batch queued while it waits for a round
+/// in flight).
 #[derive(Default)]
-pub(crate) struct Queue(parking_lot::Mutex<Inner>);
+pub(crate) struct Queue(parking_lot::Mutex<Inner>, tokio::sync::Notify);
+
+/// A partition's rounds in flight at once (`Owner::pipe`; the node keeps at most
+/// `leader0_node::owned::coordinator::DEPTH` of an owner's appends in flight): a round taken
+/// while others are unanswered goes out at once, and the rounds are answered in their order.
+pub(crate) const ROUNDS: usize = 3;
+
+type Pending = std::pin::Pin<Box<dyn Future<Output = leader0_client::Result<u64>> + Send>>;
+
+/// A round sent: its batches, what each comes to (`plan`), the log's length it was planned
+/// at, and its append's outcome to come (none when it stores nothing).
+struct Sent {
+    round: Vec<Submit>,
+    outcomes: Vec<Outcome>,
+    base: u64,
+    idem: bool,
+    pending: Option<Pending>,
+}
+
+/// Each batch's answer of a round planned at `base` whose append landed at `at`.
+fn answers(outcomes: Vec<Outcome>, base: u64, at: u64) -> Vec<Stored> {
+    (outcomes.into_iter())
+        .map(|o| match o {
+            Outcome::Refused(code) => Err(code),
+            Outcome::Retry(at) => Ok((at, false)),
+            // (the owner appended where its length was: `at` is `base`)
+            Outcome::Store(planned) => Ok((at + (planned - base), true)),
+        })
+        .collect()
+}
+
+/// A round's batches answered a failure: a timeout, but a batch with an identity whose
+/// stream cannot be read is a storage error.
+fn timed_out(_: &Submit) -> i16 {
+    REQUEST_TIMED_OUT
+}
+
+fn storage(s: &Submit) -> i16 {
+    match s.identity {
+        Some(_) => KAFKA_STORAGE_ERROR,
+        None => REQUEST_TIMED_OUT,
+    }
+}
+
+fn fail(round: Vec<Submit>, code: fn(&Submit) -> i16) {
+    for s in round {
+        let a = code(&s);
+        let _ = s.tx.send(Err(a));
+    }
+}
 
 /// The queues of a prefix's partitions.
 #[derive(Default)]
@@ -165,6 +216,8 @@ impl Tenant {
             });
             !std::mem::replace(&mut inner.draining, true)
         };
+        // (a drain waiting for a round in flight takes it now)
+        q.1.notify_waiters();
         if start {
             let (me, stream) = (Arc::clone(self), stream.to_owned());
             tokio::spawn(async move { me.drain(&stream, &q).await });
@@ -172,27 +225,170 @@ impl Tenant {
         rx
     }
 
-    /// Takes the queue's rounds, one after another, until it is empty.
+    /// The queue's next round, if a batch is queued; with none and `last`, the drain ends
+    /// (`draining` cleared under the lock that a batch queued after it sees).
+    fn take_round(q: &Queue, last: bool) -> Option<Vec<Submit>> {
+        let mut inner = q.0.lock();
+        if inner.queue.is_empty() {
+            if last {
+                inner.draining = false;
+            }
+            return None;
+        }
+        let k = round_len(inner.queue.iter().map(|s| {
+            (
+                s.events.iter().map(|e| e.1.len()).sum(),
+                s.events.len(),
+                s.identity.is_some(),
+            )
+        }));
+        Some(inner.queue.drain(..k).collect())
+    }
+
+    /// Takes the queue's rounds until it is empty, up to `ROUNDS` of them in flight: each
+    /// sent as it is taken, the batches queued while they are in flight the next, and each
+    /// answered in its order. A round that fails fails every one after it (their outcomes not
+    /// known: the node's pipeline fails them too), its owner dropped and its producers'
+    /// history read again, as one round that fails did before.
     async fn drain(self: &Arc<Self>, stream: &str, q: &Queue) {
         let _done = Done(q);
+        let mut flying: std::collections::VecDeque<Sent> = Default::default();
         loop {
-            let round = {
-                let mut inner = q.0.lock();
-                if inner.queue.is_empty() {
-                    inner.draining = false;
-                    return;
+            let wake = q.1.notified();
+            tokio::pin!(wake);
+            wake.as_mut().enable();
+            if flying.len() < ROUNDS
+                && let Some(round) = Self::take_round(q, flying.is_empty())
+            {
+                match self.send_round(stream, round, !flying.is_empty()).await {
+                    Ok(sent) => flying.push_back(sent),
+                    Err((round, code)) => fail(round, code),
                 }
-                let k = round_len(inner.queue.iter().map(|s| {
-                    (
-                        s.events.iter().map(|e| e.1.len()).sum(),
-                        s.events.len(),
-                        s.identity.is_some(),
-                    )
-                }));
-                inner.queue.drain(..k).collect::<Vec<_>>()
+                continue;
+            }
+            let room = flying.len() < ROUNDS;
+            let Some(front) = flying.front_mut() else {
+                return;
             };
-            self.commit_round(stream, round).await;
+            let r = match front.pending.as_mut() {
+                None => Ok(front.base),
+                Some(p) => tokio::select! {
+                    r = p => r,
+                    () = &mut wake, if room => continue,
+                },
+            };
+            let s = flying.pop_front().expect("the front");
+            match r {
+                Ok(at) => {
+                    if s.pending.is_some() {
+                        self.appended.notify_waiters();
+                    }
+                    for (b, a) in s.round.into_iter().zip(answers(s.outcomes, s.base, at)) {
+                        let _ = b.tx.send(a);
+                    }
+                }
+                Err(e) => {
+                    let n = s.round.len();
+                    tracing::warn!("kafka: {stream}: {n} batches not acknowledged: {e:#}");
+                    if let Some(ix) = self.producers.lock().get(stream) {
+                        // (it holds batches that were not stored: the log rebuilds it)
+                        if let Ok(mut ix) = ix.try_lock() {
+                            *ix = ProducerIndex::default();
+                        }
+                    }
+                    self.evict(stream).await;
+                    // (a plain round fenced, alone in flight: once more on a newer epoch, as
+                    // before; the rounds after one that fails are not known)
+                    let newer = fenced(&e).filter(|_| !s.idem && flying.is_empty());
+                    match newer {
+                        Some(newer) => {
+                            self.epochs.fetch_max(newer + 1, Ordering::Relaxed);
+                            self.commit_round(stream, s.round).await;
+                        }
+                        None => fail(s.round, timed_out),
+                    }
+                    for later in flying.drain(..) {
+                        fail(later.round, timed_out);
+                    }
+                }
+            }
         }
+    }
+
+    /// Sends one round (`Owner::pipe`), planned at the owner's next number: past the rounds in
+    /// flight, whose batches the producers' index holds already (`behind`); with none in
+    /// flight, the index is first read up to the log. The round back, with the code its
+    /// batches are answered, if it could not be sent.
+    async fn send_round(
+        self: &Arc<Self>,
+        stream: &str,
+        round: Vec<Submit>,
+        behind: bool,
+    ) -> std::result::Result<Sent, (Vec<Submit>, fn(&Submit) -> i16)> {
+        let idem = round.iter().any(|s| s.identity.is_some());
+        let claim = match self.owner_for(stream).await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("kafka: {stream} not appended: {e:#}");
+                return Err((round, storage));
+            }
+        };
+        let index = idem.then(|| {
+            (self.producers.lock().entry(stream.to_owned()))
+                .or_default()
+                .clone()
+        });
+        let mut index = match &index {
+            Some(i) => Some(i.lock().await),
+            None => None,
+        };
+        let mut owner = claim.lock().await;
+        if let Some(ix) = index.as_mut()
+            && !behind
+            && let Err(e) = ix.catch_up(&owner).await
+        {
+            tracing::warn!("kafka: {stream} producer history: {e:#}");
+            drop(owner);
+            self.evict(stream).await;
+            return Err((round, storage));
+        }
+        let items: Vec<(Option<Identity>, u64)> = (round.iter())
+            .map(|s| (s.identity, s.events.len() as u64))
+            .collect();
+        let base = owner.len();
+        let outcomes = match index.as_mut() {
+            Some(ix) => plan(ix, base, &items),
+            None => plan(&mut ProducerIndex::default(), base, &items),
+        };
+        let events: Vec<(u64, &[u8])> = (round.iter().zip(&outcomes))
+            .filter(|(_, o)| matches!(o, Outcome::Store(_)))
+            .flat_map(|(s, _)| s.events.iter().map(|(t, b)| (*t, &b[..])))
+            .collect();
+        let pending = match events.is_empty() {
+            true => None,
+            false => match owner.pipe(&events) {
+                Ok(p) => Some(Box::pin(p) as Pending),
+                Err(e) => {
+                    tracing::warn!("kafka: {stream}: not sent: {e:#}");
+                    drop(owner);
+                    if let Some(ix) = index.as_mut() {
+                        **ix = ProducerIndex::default();
+                    }
+                    self.evict(stream).await;
+                    return Err((round, timed_out));
+                }
+            },
+        };
+        if let Some(ix) = index.as_mut() {
+            ix.scanned = owner.len();
+        }
+        Ok(Sent {
+            round,
+            outcomes,
+            base,
+            idem,
+            pending,
+        })
     }
 
     /// One round: the batches appended as one, each answered. An append that fails is tried
