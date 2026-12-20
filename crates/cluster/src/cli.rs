@@ -1010,6 +1010,46 @@ mod props {
     use super::*;
     use proptest::prelude::*;
 
+    /// Why: `leader0-node voters` asks for the change its flags name, and for none without
+    /// them (it then only reads the voters): a flag dropped would print the voters and change
+    /// nothing, which the operator would take for the change made.
+    #[test]
+    fn the_voters_command_asks_for_the_change_its_flags_name() {
+        use crate::proto::VoterChange;
+        let parsed = |args: &[&str]| {
+            let all = [&["leader0-node", "voters", "--cluster", "c.json"][..], args].concat();
+            match Cli::<NoCommands>::try_parse_from(all).unwrap().cmd {
+                Of::Core(Cmd::Voters {
+                    promote,
+                    demote,
+                    replace,
+                    with,
+                    ..
+                }) => voter_change(promote, demote, replace.zip(with)),
+                _ => panic!("not voters"),
+            }
+        };
+        assert_eq!(parsed(&[]), None);
+        assert_eq!(parsed(&["--promote", "4"]), Some(VoterChange::Promote(4)));
+        assert_eq!(parsed(&["--demote", "2"]), Some(VoterChange::Demote(2)));
+        let replace = Some(VoterChange::Replace { dead: 2, with: 4 });
+        assert_eq!(parsed(&["--replace", "2", "--with", "4"]), replace);
+        let both = [
+            "leader0-node",
+            "voters",
+            "--cluster",
+            "c",
+            "--promote",
+            "1",
+            "--demote",
+            "2",
+        ];
+        assert!(
+            Cli::<NoCommands>::try_parse_from(both).is_err(),
+            "two changes at once"
+        );
+    }
+
     /// Why: the release's check of its images and archives (release.yml), and an operator, ask
     /// the binary which release it is; it answered `--version` with an unknown argument.
     #[test]
