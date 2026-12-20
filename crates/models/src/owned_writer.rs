@@ -180,7 +180,9 @@ struct Rules {
     /// A node that starts acknowledges nothing before it has asked its peers' lists and goes by
     /// the newest (Placement rule `restart_looks`, `Node::look` in `append_timed`): a node wiped
     /// and back on a config without the class takes the class again, its store empty, before it
-    /// takes a plain write. Off, it takes plain writes by its config's list.
+    /// takes a plain write. Off, it takes plain writes by its config's list: the code today for
+    /// a node that starts empty (`fresh`, which counts as looked), an open finding
+    /// (`MC_owned_writer_class_wiped_fresh`, spec/OWNED.md §4.1).
     restart_looks: bool,
 }
 
@@ -1078,7 +1080,7 @@ pub fn cases() -> Vec<Case> {
             run_classed_wiped(FENCE_SET)
         }),
         w(
-            "owned_writer/MC_owned_writer_class_unlooked",
+            "owned_writer/MC_owned_writer_class_wiped_fresh",
             Some("ExclusiveMode"),
             || run_classed_wiped(fs(|r| r.restart_looks = false)),
         ),
@@ -1339,7 +1341,7 @@ mod tests {
         ("owned_writer/MC_owned_writer_class_over_a_batch", 421058),
         ("owned_writer/MC_owned_writer_class_by_promisers", 33059),
         ("owned_writer/MC_owned_writer_class_wiped", 333827),
-        ("owned_writer/MC_owned_writer_class_unlooked", 406235),
+        ("owned_writer/MC_owned_writer_class_wiped_fresh", 406235),
         ("owned_writer/MC_owned_writer_copies_k1", 6522),
         ("owned_writer/MC_owned_writer_copies_k1_stale", 23286),
         ("owned_writer/MC_owned_writer_copies_k1_short", 23298),

@@ -813,6 +813,9 @@ impl<T: Tenancy> NodeOf<T> {
         // answer by: it looked; one that restarts with what it held asks its peers first,
         // `restart_looks`. Its config's list naming streams it lacks is a joiner's window,
         // MC_move_join, closed by a read that says its list's version)
+        // Limitation (open, OwnedWriter `MC_owned_writer_class_wiped_fresh`): a node wiped and
+        // back on a config without an owned class of the cluster's list takes a plain write of
+        // it by its config's list before its first repair pass adopts the list.
         let fresh =
             local.store.db().placement()?.is_none() && local.store.frontiers(None).is_empty();
         let (members, handed_off, since) = members_of(&local)?;
@@ -2186,7 +2189,7 @@ impl<T: Tenancy> NodeOf<T> {
 
     /// Whether a claim of `stream` needs only a majority by its owned class (`Ext::classed`):
     /// the operator's list the node goes by owns it, the node settled under it, and each other
-    /// node of the stream last answered going by this very list or a newer one, down since or
+    /// node of the list last answered going by this very list or a newer one, down since or
     /// not (lists never drop an owned class: `owned_classes_clean`; one back takes none before
     /// it goes by the newest, `restart_looks`).
     pub(crate) fn classed(&self, stream: &str) -> bool {
@@ -2202,7 +2205,10 @@ impl<T: Tenancy> NodeOf<T> {
             return false;
         }
         let heard = self.peers_newest.lock();
-        self.holders(stream).iter().all(|p| {
+        // (every node of the list, not the stream's alone: one the list moved the stream from
+        // and that refused it, holding a plain batch, is down at the settle, `forget_dropped`,
+        // and is heard on the list before)
+        m.peers.iter().all(|p| {
             heard
                 .get(&p.cfg.id)
                 .is_some_and(|&(v, k)| v > m.version || (v, k) == m.key)

@@ -268,11 +268,20 @@ goes by it (`class_settled`; `Node::classed`: the node settled under the operato
 the stream's nodes by each list before go by it too, and each node of the stream last answered
 going by that list or a newer one, kept while it is down). A node wiped and back on a config
 without the class takes no plain write before it goes by the newest list its peers do
-(`restart_looks`, Placement's rule). `MC_owned_writer_class` holds (182,119 states), and with a
-node wiped once `_class_wiped` holds (333,827); `_class_takes_writes` (`class_refuses` off,
-418,067), `_class_over_a_batch` (`adopt_clean` off, 421,058), `_class_by_promisers` (a majority
-once the claim's promisers go by it, 33,059) and `_class_unlooked` (`restart_looks` off,
-406,235) fail `ExclusiveMode`. The node's look at what it holds runs with every stream's
+(`restart_looks`, Placement's rule) — **except a node that starts empty**, which counts as
+having looked (`fresh` in `Node::open`): **open finding**, the model's
+`MC_owned_writer_class_wiped_fresh` (`restart_looks` off, as the code is for such a node) fails
+`ExclusiveMode`: a node wiped and back on a config without the class takes a plain write of the
+class before its first repair pass adopts the list, beside an owner a majority claimed. The fix
+(a node whose config names peers looks before its first acknowledgement, `_class_wiped`,
+333,827 states, holds) changes every new cluster's first appends and the tests that count on a
+fresh node acknowledging at once; it waits on the owner's decision. Until then: a node replaced
+empty is given a config that names the cluster's owned classes. `MC_owned_writer_class` holds
+(182,119 states); `_class_takes_writes` (`class_refuses` off,
+418,067), `_class_over_a_batch` (`adopt_clean` off, 421,058) and `_class_by_promisers` (a
+majority once the claim's promisers go by it, 33,059) fail `ExclusiveMode`. Each node of the
+list counts, not the stream's alone: one the list moved the stream from, that refused it over a
+plain batch, may be down when the claim's node settles. The node's look at what it holds runs with every stream's
 plain-write gate held, through the list going live (`LocalNode::hold_plain_writes`), so a
 batch on its way is waited for and seen. A list names an owned class `true` or not at all. A
 change of a stream's class while it holds data is so refused, not made: the stream is deleted

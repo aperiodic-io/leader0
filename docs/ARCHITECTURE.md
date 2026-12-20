@@ -1459,7 +1459,10 @@ the nodes the list adds, and off the nodes it leaves out.
   every plain-write gate held (`Node::owned_classes_clean`, rule `adopt_clean`: delete the
   stream first), that drops an owned class, or that names one `false`. A config's own list
   (version 0) refuses plain writes of its owned classes but claims no stream by them: a node
-  restarted with another config could drop one. Kafka
+  restarted with another config could drop one. **Limitation (open):** a node replaced empty
+  takes plain writes by its config's list until its first repair pass adopts the cluster's
+  (a node that starts empty counts as having looked), so give it a config that names the
+  cluster's owned classes (spec/OWNED.md §4.1). Kafka
   partitions are owned streams: give the list an owned class for the listener's prefix
   (`<tenant>/kafka/*`, docs/KAFKA-COMPATIBILITY.md). **Limitation (availability):** a stream
   of no owned class needs every one of its nodes up for its first claim, and the first after

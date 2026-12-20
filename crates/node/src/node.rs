@@ -670,7 +670,6 @@ fn owned_fence_key(stream: &str) -> u64 {
 }
 
 impl<A: Addon> LocalNode<A> {
-    /// The stripe of `plain_gates` a stream's plain writes and fence changes serialize on.
     /// Every stream's plain-write gate held: each plain writer's batch admitted before is
     /// durable, and none is admitted till the guards go (`Node::adopt_list` making a class
     /// owned: its look at what the node holds, then the list, with no plain batch between;
@@ -683,6 +682,7 @@ impl<A: Addon> LocalNode<A> {
         held
     }
 
+    /// The stripe of `plain_gates` a stream's plain writes and fence changes serialize on.
     fn plain_gate_for(&self, stream: &str) -> &tokio::sync::RwLock<()> {
         &self.plain_gates[(owned_fence_key(stream) as usize) % PLAIN_GATE_STRIPES]
     }
