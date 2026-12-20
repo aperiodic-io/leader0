@@ -598,10 +598,18 @@ impl NodeConfig {
     /// How the list of this config places streams (`Rules`).
     pub fn rules(&self) -> Rules {
         let copies = |(k, c): (&String, &StreamConfig)| Some((k.clone(), c.copies?));
+        let owned: std::collections::BTreeMap<String, bool> = (self.streams.iter())
+            .filter(|(_, c)| c.owned)
+            .map(|(k, _)| (k.clone(), true))
+            .collect();
         Rules {
-            scheme: PLACEMENT_SCHEME,
+            scheme: match owned.is_empty() {
+                true => PLACEMENT_SCHEME,
+                false => PLACEMENT_SCHEME_OWNED,
+            },
             target_copies: self.target_copies,
             copies: self.streams.iter().filter_map(copies).collect(),
+            owned,
         }
     }
 
@@ -867,6 +875,17 @@ pub struct StreamConfig {
     /// (with `remote_retention_ms`) a file once its newest row is past it. Needs `export`.
     #[serde(default)]
     pub export: bool,
+    /// The stream, or class, is owned: its nodes refuse a plain writer's batch of it, and a
+    /// claim of it needs a majority (`Rules::owned`), where a stream of no owned class needs
+    /// every node for its first claim (docs/ARCHITECTURE.md, the fence-set rule). In a cluster
+    /// it goes in the list (`leader0-node place`), which every node then goes by.
+    #[serde(default)]
+    pub owned: bool,
+}
+
+/// Whether `rules` place `stream` in an owned class (`Rules::owned`).
+pub fn owned_by(rules: &Rules, stream: &str) -> bool {
+    class_of(&rules.owned, stream).is_some_and(|(_, &o)| o)
 }
 
 fn dedup_window_ms() -> Option<u64> {

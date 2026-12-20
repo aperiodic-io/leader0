@@ -96,6 +96,11 @@ impl<A: Addon> Mesh<A> {
             .unwrap_or_default()
     }
 
+    /// Whether a claim of `stream` needs only a majority by its owned class (`Ext::classed`).
+    pub(crate) fn classed(&self, stream: &str) -> bool {
+        self.node.upgrade().is_some_and(|n| n.owned_classed(stream))
+    }
+
     pub(crate) fn node_count(&self) -> usize {
         self.ids.len()
     }
@@ -330,7 +335,8 @@ impl<A: Addon> Owner<A> {
     /// a newer owner, and `Refused::Deleted` if the stream is deleted below `epoch`.
     pub async fn takeover(mc: Arc<Mesh<A>>, stream: &str, epoch: u64) -> Result<Owner<A>> {
         let live = mc.live();
-        let (co, acts) = Coordinator::takeover(stream, epoch, mc.ids.clone());
+        let (mut co, acts) = Coordinator::takeover(stream, epoch, mc.ids.clone());
+        co.set_classed(mc.classed(stream));
         let mut o = Owner {
             mc,
             co,

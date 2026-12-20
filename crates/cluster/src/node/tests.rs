@@ -45,6 +45,7 @@ mod props_lists {
                 .map(|c| ("scratch/*".to_string(), c))
                 .into_iter()
                 .collect(),
+            owned: Default::default(),
         })
     }
 
@@ -162,6 +163,7 @@ mod props_lists {
                 scheme: PLACEMENT_SCHEME,
                 target_copies: 3,
                 copies: [("scratch/*".to_string(), copies)].into_iter().collect(),
+                owned: Default::default(),
             };
             assert_eq!(all_hold(true, &nodes, &r), want, "class copies={copies}");
         }
@@ -5177,6 +5179,7 @@ mod props_audit {
                 scheme: 1,
                 target_copies: 3,
                 copies: Default::default(),
+                owned: Default::default(),
             },
         };
         assert!(
@@ -5299,6 +5302,7 @@ mod model_replace {
             scheme: PLACEMENT_SCHEME,
             target_copies: 3,
             copies: Default::default(),
+            owned: Default::default(),
         }
     }
 
@@ -8156,6 +8160,7 @@ mod model_settle_follow {
             scheme: PLACEMENT_SCHEME,
             target_copies: 2,
             copies: Default::default(),
+            owned: Default::default(),
         };
         assert!(
             node.adopt_list(1, nodes.clone(), rules.clone())
@@ -8216,5 +8221,120 @@ mod model_settle_follow {
             metrics.contains("leader0_settle_waits_for{node=\"1\"} 1"),
             "{metrics}"
         );
+    }
+}
+
+#[cfg(test)]
+mod model_owned_class {
+    use super::*;
+
+    fn plain(stream: &str, seq: u64) -> Bytes {
+        let log = LogId {
+            stream: stream.into(),
+            writer: "w".into(),
+            epoch: 0,
+        };
+        Batch::encode(&log, seq, &[(seq, &b"plain"[..])]).unwrap()
+    }
+
+    async fn node_with(dir: &std::path::Path, owned: &[&str]) -> Arc<Node> {
+        let mut c = leader0_node::test_util::single(0, "a", dir.join("n"), "tok".into());
+        c.segment_size = 1 << 20;
+        for k in owned {
+            let class = StreamConfig {
+                owned: true,
+                ..Default::default()
+            };
+            c.streams.insert(k.to_string(), class);
+        }
+        Node::open(c).await.unwrap()
+    }
+
+    /// Why (crates/models/src/owned_writer.rs, rule `class_refuses`): a stream of an owned
+    /// class takes no plain writer's batch, from a client or a peer, so none is acknowledged
+    /// on one node alone and a claim of it needs only a majority (`classed`); repair copies
+    /// what a peer holds, and is not refused. A stream of no owned class takes plain writes.
+    #[tokio::test]
+    async fn an_owned_class_takes_no_plain_write_and_is_claimed_by_a_majority() {
+        let d = tempfile::tempdir().unwrap();
+        let node = node_with(d.path(), &["o/*"]).await;
+        assert_eq!(node.members().rules.scheme, PLACEMENT_SCHEME_OWNED);
+        assert_eq!(
+            node.append(1, plain("o/x", 0)).await.status,
+            AckStatus::Rejected
+        );
+        let peer = node.replicate(plain("o/x", 1), true, (0, 0), None).await;
+        assert_eq!(
+            peer.status,
+            AckStatus::Rejected,
+            "a peer's plain batch taken"
+        );
+        let b = Batch::parse(plain("o/x", 2)).unwrap();
+        let repaired = node.local.store_local(&b, false).await.unwrap();
+        assert!(matches!(repaired, Local::Stored), "repair refused");
+        assert_eq!(node.append(1, plain("p/x", 0)).await.status, AckStatus::Ok);
+        // (its config's own list: no claim by the class, `classed`, as a node restarted with
+        // another config could go by one that drops it; an operator's list, every node of it
+        // heard going by it, here one node alone)
+        assert!(!node.classed("o/x"));
+        let m = node.members();
+        assert!(
+            node.adopt_list(1, m.nodes.clone(), m.rules.clone())
+                .await
+                .unwrap()
+        );
+        assert!(node.classed("o/x") && !node.classed("p/x"));
+    }
+
+    /// Why (rule `adopt_clean`): a node that took a plain batch of a stream before its list
+    /// owned it holds a batch a majority's claim need not meet; it refuses the list, and its
+    /// config's, until the stream is deleted. A list that drops an owned class would let its
+    /// nodes take plain writes again: refused too. A clean list is taken.
+    #[tokio::test]
+    async fn a_list_owning_a_stream_a_node_holds_a_plain_batch_of_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let node = node_with(d.path(), &[]).await;
+        assert_eq!(node.append(1, plain("o/x", 0)).await.status, AckStatus::Ok);
+        let m = node.members();
+        let owned = |k: &str| Rules {
+            scheme: PLACEMENT_SCHEME_OWNED,
+            owned: [(k.to_string(), true)].into(),
+            ..m.rules.clone()
+        };
+        let said = node.adopt_list(1, m.nodes.clone(), owned("o/*")).await;
+        let said = format!("{:#}", said.unwrap_err());
+        assert!(said.contains("holds a plain writer's batch"), "{said}");
+        assert!(
+            node.adopt_list(1, m.nodes.clone(), owned("q/*"))
+                .await
+                .unwrap()
+        );
+        let dropped = node.adopt_list(2, m.nodes.clone(), m.rules.clone()).await;
+        let said = format!("{:#}", dropped.unwrap_err());
+        assert!(said.contains("drops the owned class"), "{said}");
+        // (a list of scheme 1 naming an owned class is no list this node goes by)
+        let wrong = Rules {
+            scheme: PLACEMENT_SCHEME,
+            ..owned("q/*")
+        };
+        assert!(node.adopt_list(3, m.nodes.clone(), wrong).await.is_err());
+        node.shutdown().await;
+        // its config's own list, at a start: refused the same way
+        let d = tempfile::tempdir().unwrap();
+        let node = node_with(d.path(), &[]).await;
+        assert_eq!(node.append(1, plain("o/x", 0)).await.status, AckStatus::Ok);
+        node.shutdown().await;
+        drop(node);
+        let mut again = leader0_node::test_util::single(0, "a", d.path().join("n"), "tok".into());
+        again.segment_size = 1 << 20;
+        again.streams.insert(
+            "o/*".into(),
+            StreamConfig {
+                owned: true,
+                ..Default::default()
+            },
+        );
+        let said = format!("{:#}", Node::open(again).await.err().unwrap());
+        assert!(said.contains("the config's owned classes"), "{said}");
     }
 }

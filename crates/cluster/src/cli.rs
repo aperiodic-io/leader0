@@ -226,6 +226,9 @@ enum PlaceFile {
         target_copies: u8,
         #[serde(default)]
         copies: std::collections::BTreeMap<String, u8>,
+        /// The owned classes (`Rules::owned`): a list naming any is of scheme 2.
+        #[serde(default)]
+        owned: std::collections::BTreeMap<String, bool>,
     },
 }
 
@@ -280,12 +283,17 @@ fn place_rules(
             nodes,
             target_copies,
             copies,
+            owned,
         } => Ok((
             nodes,
             Rules {
-                scheme: PLACEMENT_SCHEME,
+                scheme: match owned.is_empty() {
+                    true => PLACEMENT_SCHEME,
+                    false => crate::proto::PLACEMENT_SCHEME_OWNED,
+                },
                 target_copies,
                 copies,
+                owned,
             },
         )),
         PlaceFile::Nodes(nodes) => {
@@ -1069,6 +1077,7 @@ mod tests {
                 .map(|c| ("scratch/*".to_string(), c))
                 .into_iter()
                 .collect(),
+            owned: Default::default(),
         };
         let file = |text: &str| serde_json::from_str::<PlaceFile>(text).unwrap();
         let node = r#"{"id": 1, "domain": "a", "addr": "tcp://h:1"}"#;
@@ -1116,6 +1125,7 @@ mod tests {
             scheme: PLACEMENT_SCHEME,
             target_copies: target,
             copies: Default::default(),
+            owned: Default::default(),
         };
         let place = Control::Place {
             version: 4,

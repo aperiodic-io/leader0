@@ -1067,6 +1067,24 @@ mod engine {
         assert_eq!(Done::Newer(Some((1, 2))).newer(), Some((1, 2)));
     }
 
+    /// Why (OwnedWriter rule `class_settled`): a stream of an owned class every one of its nodes
+    /// goes by takes no plain writer's batch anywhere, so its first claim needs a majority, not
+    /// every node: with one down it is claimed. Not of one, the same claim needs every node.
+    #[test]
+    fn a_stream_of_an_owned_class_is_claimed_by_a_majority_with_a_node_down() {
+        for classed in [true, false] {
+            let sim = Sim::new(0, 0, 3);
+            sim.nodes.lock().unwrap()[2].down = true;
+            let (mut co, acts) = Coordinator::takeover(STREAM, 1, vec![0, 1, 2]);
+            co.set_classed(classed);
+            let mut first = |_: usize| 0;
+            let (said, _) = run(&sim, &mut co, acts, &mut first, false, &[], 0);
+            assert_eq!(said.contains("Claimed"), classed, "{said}");
+            // (a tell copy keeps what the owner knows)
+            assert_eq!(co.tell_copy().classed, classed);
+        }
+    }
+
     /// Why (review of the fence-set rule; OwnedWriter rule `live_log`): a node that missed a
     /// stream's delete still hands over the deleted generation's owner's log. Taken for a sign
     /// the recreated stream was claimed, it let a majority claim a stream a plain writer wrote

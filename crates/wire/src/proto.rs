@@ -2127,6 +2127,11 @@ pub enum ControlResp {
 /// xxh3-64 of the stream's name seeded with the node's id, one node per failure domain.
 pub const PLACEMENT_SCHEME: u8 = 1;
 
+/// Scheme 1's placement with owned classes (`Rules::owned`): a list that names any is of
+/// scheme 2, which a node of a release before refuses (`Node::adopt_list`), so no node takes
+/// a plain writer's batch of an owned class while going by such a list.
+pub const PLACEMENT_SCHEME_OWNED: u8 = 2;
+
 /// How a list of nodes places streams: part of the list, so every node that goes by the list
 /// places a stream alike whatever its own config says, and a node that does not know the
 /// scheme refuses the list (`Node::adopt_list`) and does not place streams by another.
@@ -2138,6 +2143,14 @@ pub struct Rules {
     /// The nodes a stream, or a class of streams (`"acme/*"`), is on.
     #[serde(default)]
     pub copies: std::collections::BTreeMap<String, u8>,
+    /// The streams, or classes of streams, that are owned (`StreamConfig::owned`): every node
+    /// going by the list refuses a plain writer's batch of them (a client's or a peer's), so a
+    /// claim of one needs a majority once every node of it goes by the list
+    /// (crates/models/src/owned_writer.rs, rules `class_refuses`, `class_settled`). A node takes
+    /// a list that adds one only while it holds no plain writer's batch of it, and refuses a
+    /// list that drops one (`adopt_clean`). Empty, and left out, in a list of scheme 1.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub owned: std::collections::BTreeMap<String, bool>,
 }
 
 /// A node of the cluster: its id, its failure domain and where its peers reach it.
@@ -3015,6 +3028,20 @@ mod props {
                 ControlResp::Copy { acked: back, .. } => prop_assert_eq!(back, acked),
                 r => prop_assert!(false, "{r:?}"),
             }
+        }
+
+        /// Why (OwnedWriter rule `class_refuses`): a list's owned classes read back as sent, are
+        /// left out when there are none (a list of scheme 1 is the bytes it always was), and a
+        /// list of a release before reads with none.
+        #[test]
+        fn a_list_s_owned_classes_read_back_and_a_list_before_reads_with_none(owned in prop::collection::btree_map("[a-z]{1,3}/\\*", any::<bool>(), 0..3)) {
+            let r = Rules { scheme: PLACEMENT_SCHEME_OWNED, target_copies: 3, copies: Default::default(), owned: owned.clone() };
+            let json = serde_json::to_string(&r).unwrap();
+            prop_assert_eq!(json.contains("owned"), !owned.is_empty());
+            prop_assert_eq!(serde_json::from_str::<Rules>(&json).unwrap(), r);
+            let before: Rules = serde_json::from_str(r#"{"scheme":1,"target_copies":3,"copies":{}}"#).unwrap();
+            prop_assert!(before.owned.is_empty());
+            prop_assert!(PLACEMENT_SCHEME_OWNED > PLACEMENT_SCHEME);
         }
 
         /// Why: a refusal's words are what an SDK's error and the node's log say: each names

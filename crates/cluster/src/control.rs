@@ -796,6 +796,7 @@ mod props_core {
                 scheme: 1,
                 target_copies: 3,
                 copies: Default::default(),
+                owned: Default::default(),
             },
         }
     }

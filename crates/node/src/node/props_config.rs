@@ -93,6 +93,21 @@ fn the_rules_are_the_target_copies_and_each_class_s_own() {
     let r = c.rules();
     assert_eq!((r.scheme, r.target_copies), (PLACEMENT_SCHEME, 3));
     assert_eq!(r.copies, BTreeMap::from([("acme/*".to_string(), 2)]));
+    assert!(r.owned.is_empty());
+    // (an owned class: a list of scheme 2, its streams owned by it, the longest class's say)
+    let owned = StreamConfig {
+        owned: true,
+        ..Default::default()
+    };
+    c.streams.insert("acme/kafka/*".into(), owned);
+    let r = c.rules();
+    assert_eq!(r.scheme, PLACEMENT_SCHEME_OWNED);
+    assert_eq!(
+        r.owned,
+        BTreeMap::from([("acme/kafka/*".to_string(), true)])
+    );
+    assert!(owned_by(&r, "acme/kafka/orders/0"));
+    assert!(!owned_by(&r, "acme/plain") && !owned_by(&r, "__acme/kafka/x"));
 }
 
 /// Why: a token with `read` alone reads its prefixes and writes nothing; one with both does

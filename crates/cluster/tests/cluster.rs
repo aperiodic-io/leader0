@@ -4712,6 +4712,7 @@ mod props_move {
             scheme: PLACEMENT_SCHEME,
             target_copies: target,
             copies: classes.iter().map(|(k, c)| (k.to_string(), *c)).collect(),
+            owned: Default::default(),
         }
     }
 

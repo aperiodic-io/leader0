@@ -231,6 +231,9 @@ pub struct Coordinator {
     /// majority of the stream's.
     held: Vec<(usize, u64)>,
     need: usize,
+    /// The stream is of an owned class every one of its nodes goes by (`Ext::classed`): no
+    /// plain writer's batch can be acknowledged on it, and a claim needs a majority.
+    classed: bool,
     /// The lists the nodes that answered this operation named (`ControlResp::Copy`'s
     /// `lists`): an operation is taken by a majority of each (`enough`).
     heard: Vec<u32>,
@@ -476,6 +479,7 @@ impl Coordinator {
             len: 0,
             held: vec![],
             need: 0,
+            classed: false,
             heard: vec![],
             poisoned: false,
             acked: 0,
@@ -497,6 +501,13 @@ impl Coordinator {
     /// The latest checkpoint the owner knows acknowledged.
     pub fn ckpt(&self) -> Option<u64> {
         self.ckpt
+    }
+
+    /// Tells the takeover in flight that the stream is of an owned class every one of its
+    /// nodes goes by (crates/models/src/owned_writer.rs, rule `class_settled`): its claim
+    /// needs a majority of promises, not every node's.
+    pub fn set_classed(&mut self, yes: bool) {
+        self.classed = yes;
     }
 
     pub fn epoch(&self) -> u64 {
@@ -683,6 +694,7 @@ impl Coordinator {
             len: self.len,
             held: self.held.clone(),
             need: self.need,
+            classed: self.classed,
             heard: vec![],
             poisoned: self.poisoned,
             acked: self.acked,
@@ -983,7 +995,7 @@ impl Coordinator {
         // (a claim needs every node unless a promise handed over an owner's log:
         // crates/models/src/owned_writer.rs, rules `fence_set`, `owned_log`; its appends need
         // a majority)
-        let owned = decide::owned_above(&t.copies, t.floor_heard);
+        let owned = decide::owned_above(&t.copies, t.floor_heard) || self.classed;
         if !decide::claimed(&self.ids, &t.promised, t.nodes, &heard, owned) {
             let claim = decide::claim_need(t.nodes, owned);
             let e = decide::not_promised(why, &self.ids, &heard, t.promised.len(), claim);

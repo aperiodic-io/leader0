@@ -1773,6 +1773,7 @@ mod model_owner_copies {
                 scheme: PLACEMENT_SCHEME,
                 target_copies: 5,
                 copies: Default::default(),
+                owned: Default::default(),
             };
             // old owner on the three-node list, no event yet
             let old_owner = Owner::takeover_on(c.mc.clone(), on[0], stream, 1)
@@ -1909,6 +1910,7 @@ mod model_owner_copies {
                 scheme: PLACEMENT_SCHEME,
                 target_copies: 3,
                 copies: Default::default(),
+                owned: Default::default(),
             };
             assert!(c.nodes[0].adopt_list(1, members, rules).await.unwrap());
             c.nodes[2].shutdown().await;
@@ -1961,6 +1963,7 @@ mod model_owner_copies {
                 scheme: PLACEMENT_SCHEME,
                 target_copies: 5,
                 copies: Default::default(),
+                owned: Default::default(),
             };
             for n in &c.nodes {
                 assert!(

@@ -314,6 +314,17 @@ pub mod ext {
         /// The class a stream the config does not name is kept by: its tenant's (under the
         /// key `<tenant>/*`, which `LocalNode::class` makes: an append reads no key).
         fn class(&self, stream: &str) -> Option<StreamConfig>;
+        /// Whether the list the node goes by places the stream in an owned class
+        /// (`Rules::owned`): it refuses a plain writer's batch of it.
+        fn owned_class(&self, _stream: &str) -> bool {
+            false
+        }
+        /// Whether a claim of the stream needs only a majority by its owned class: the node's
+        /// list owns it and every one of the stream's nodes goes by that list or a newer one
+        /// (crates/models/src/owned_writer.rs, rule `class_settled`).
+        fn classed(&self, _stream: &str) -> bool {
+            false
+        }
         /// Whether the stream's requests wait for the node's first copy of the tenants' classes.
         fn class_unknown(&self, stream: &str) -> bool;
         /// Whether a request of `ident` for the stream goes to one of the stream's nodes.
@@ -681,8 +692,10 @@ impl<A: Addon> LocalNode<A> {
             .copied()
             .unwrap_or(0);
         // (a promise at the floor's own epoch is the new stream's owner, `Copy::promise`; a
-        // delete's floor is above every fence it saw)
+        // delete's floor is above every fence it saw; a stream of an owned class takes no
+        // plain writer's batch at all, OwnedWriter rule `class_refuses`)
         fence > 0 && fence >= self.store.floor(stream)
+            || self.ext().is_some_and(|x| x.owned_class(stream))
     }
 
     /// The gate a plain writer batch holds across its local admission and durable storage
@@ -726,6 +739,11 @@ impl<A: Addon> LocalNode<A> {
     /// The cluster this node is part of, if any.
     fn ext(&self) -> Option<Arc<dyn ext::Ext>> {
         self.ext.get().and_then(std::sync::Weak::upgrade)
+    }
+
+    /// Whether a claim of `stream` needs only a majority by its owned class (`Ext::classed`).
+    pub(crate) fn owned_classed(&self, stream: &str) -> bool {
+        self.ext().is_some_and(|x| x.classed(stream))
     }
 
     /// This node's failure domain.

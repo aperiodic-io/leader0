@@ -2607,6 +2607,7 @@ mod model {
                     scheme: 1,
                     target_copies: 3,
                     copies: Default::default(),
+                    owned: Default::default(),
                 },
             };
             // (formed: every node has confirmed its copy)
