@@ -8321,9 +8321,6 @@ mod model_owned_class {
             AckStatus::Rejected,
             "a peer's plain batch taken"
         );
-        let b = Batch::parse(plain("o/x", 2)).unwrap();
-        let repaired = node.local.store_local(&b, false).await.unwrap();
-        assert!(matches!(repaired, Local::Stored), "repair refused");
         assert_eq!(node.append(1, plain("p/x", 0)).await.status, AckStatus::Ok);
         // (its config's own list: no claim by the class, `classed`, as a node restarted with
         // another config could go by one that drops it; an operator's list, every node of it
@@ -8343,6 +8340,10 @@ mod model_owned_class {
         let (_, errors) = node.hand_off().await;
         assert!(errors.is_empty(), "{errors:?}");
         assert!(node.classed("o/x") && !node.classed("p/x"));
+        // (repair copies a peer's batch all the same: it holds what a peer took)
+        let b = Batch::parse(plain("o/x", 2)).unwrap();
+        let repaired = node.local.store_local(&b, false).await.unwrap();
+        assert!(matches!(repaired, Local::Stored), "repair refused");
         // (a peer is taken as going by the list it last answered with, kept while it is down: a
         // node back takes no plain write before it goes by the newest, `restart_looks`)
         node.heard_list(7, Some((1, 1)));
@@ -8396,6 +8397,34 @@ mod model_owned_class {
             node.adopt_list(4, m.nodes.clone(), off).await.unwrap_err()
         );
         assert!(said.contains("named `true`"), "{said}");
+    }
+
+    /// Why (review of the owned class, rule `adopt_clean`): a node's config's list is no
+    /// list the cluster went by, and a node that took a plain batch of a stream before its config
+    /// named the stream's class holds one a majority's claim need not meet. The operator's list
+    /// that owns the class is checked against what the node holds all the same, as one that
+    /// adds the class: refused.
+    #[tokio::test]
+    async fn a_config_naming_an_owned_class_does_not_excuse_the_list_s_check() {
+        let d = tempfile::tempdir().unwrap();
+        let node = node_with(d.path(), &[]).await;
+        assert_eq!(node.append(1, plain("o/x", 0)).await.status, AckStatus::Ok);
+        node.shutdown().await;
+        drop(node);
+        let node = node_with(d.path(), &["o/*"]).await;
+        let m = node.members();
+        assert_eq!(m.version, 0);
+        assert!(m.rules.owned.contains_key("o/*"));
+        let said = node.adopt_list(1, m.nodes.clone(), m.rules.clone()).await;
+        let said = format!("{:#}", said.unwrap_err());
+        assert!(said.contains("holds a plain writer's batch"), "{said}");
+        // (and the config's class is no class the operator's list must keep)
+        let none = Rules {
+            scheme: PLACEMENT_SCHEME,
+            owned: Default::default(),
+            ..m.rules.clone()
+        };
+        assert!(node.adopt_list(1, m.nodes.clone(), none).await.unwrap());
     }
 
     /// Why (review: rule `adopt_clean` covers a batch on its way): a plain batch admitted under

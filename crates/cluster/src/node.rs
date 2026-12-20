@@ -2095,17 +2095,22 @@ impl<T: Tenancy> NodeOf<T> {
         let new = Members::new(&self.local.cfg, version, nodes, rules, &old.peers);
         let new = new.inspect_err(|e| tracing::error!("a list of nodes it cannot go by: {e:#}"))?;
         // (a list that makes a class owned: no plain batch admitted between the look at what
-        // the node holds and the list going live, rule `adopt_clean`)
-        let adds = new
-            .rules
-            .owned
-            .keys()
-            .any(|k| !old.rules.owned.contains_key(k));
+        // the node holds and the list going live, rule `adopt_clean`. The config's list, version
+        // 0, owns nothing the cluster went by: a node may have taken a plain batch of a class
+        // before its config named it)
+        let was = match old.version {
+            0 => Rules {
+                owned: Default::default(),
+                ..old.rules.clone()
+            },
+            _ => old.rules.clone(),
+        };
+        let adds = new.rules.owned.keys().any(|k| !was.owned.contains_key(k));
         let _held = match adds {
             true => Some(self.local.hold_plain_writes().await),
             false => None,
         };
-        let clean = self.owned_classes_clean(&old.rules, &new.rules);
+        let clean = self.owned_classes_clean(&was, &new.rules);
         clean.inspect_err(|e| tracing::error!("a list of nodes it cannot go by: {e:#}"))?;
         // (the list it went by, kept till it settles under this one: OwnedLists `List`)
         let mut since = self.since.lock().clone();
