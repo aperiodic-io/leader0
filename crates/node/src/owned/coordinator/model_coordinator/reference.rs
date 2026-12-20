@@ -158,11 +158,13 @@ impl<A: Addon> Owner<A> {
         let mut copies = vec![];
         let mut why = vec![];
         let mut heard = vec![];
+        let mut top = 0;
         for (node, a) in answers {
             if let Some(a) = &a {
                 heard.extend(&a.4);
+                top = top.max(a.5);
             }
-            let answer = a.map(|(log, held, refused, ckpt, _)| (log, held, refused, ckpt));
+            let answer = a.map(|(log, held, refused, ckpt, _, _)| (log, held, refused, ckpt));
             match old_promise_answer(node, answer) {
                 OldAnswer::Copy(copy) => copies.push(copy),
                 OldAnswer::Refused(r) => why.push(r),
@@ -172,7 +174,9 @@ impl<A: Addon> Owner<A> {
         let promised: Vec<usize> = copies.iter().map(|c| c.node).collect();
         // (the fence-set rule, OwnedWriter `fence_set`/`owned_log`: with no owner's log handed
         // over, every node of the stream and of each list named; else a majority)
-        let owner_held = copies.iter().any(|c| !c.log.is_empty());
+        // (an owner's log of this generation: every run at or above the highest floor named)
+        let owner_held =
+            (copies.iter()).any(|c| !c.log.is_empty() && c.log.iter().all(|r| r.0 >= top));
         let of = (promised.iter())
             .filter_map(|&i| mc.ids.get(i))
             .fold(0u32, |m, &id| m | 1u32.checked_shl(id).unwrap_or(0));
@@ -744,7 +748,14 @@ pub async fn ask_all<A: Addon>(
     usize,
     Vec<(
         usize,
-        Option<(Vec<(u64, u64)>, u64, Option<Refused>, Option<u64>, Vec<u32>)>,
+        Option<(
+            Vec<(u64, u64)>,
+            u64,
+            Option<Refused>,
+            Option<u64>,
+            Vec<u32>,
+            u64,
+        )>,
     )>,
 )> {
     let ask_nodes = Control::Nodes {
@@ -766,8 +777,9 @@ pub async fn ask_all<A: Addon>(
                 refused,
                 ckpt,
                 lists,
+                floor,
                 ..
-            }) => Ok((n, Some((log, held, refused, ckpt, lists)))),
+            }) => Ok((n, Some((log, held, refused, ckpt, lists, floor)))),
             // the request itself refused (a door's, a token's: the gateway serves no owner),
             // said as it is, not as a node that did not answer
             Err(e) if format!("{e:#}").contains("forbidden") => Err(e),

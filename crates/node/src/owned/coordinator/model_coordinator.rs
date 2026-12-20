@@ -93,6 +93,7 @@ impl SimNode {
             ckpt: self.ckpt,
             acked: self.acked,
             lists: self.lists.clone(),
+            floor: self.floor,
         }
     }
 
@@ -1066,6 +1067,32 @@ mod engine {
         assert_eq!(Done::Newer(Some((1, 2))).newer(), Some((1, 2)));
     }
 
+    /// Why (review of the fence-set rule; OwnedWriter rule `live_log`): a node that missed a
+    /// stream's delete still hands over the deleted generation's owner's log. Taken for a sign
+    /// the recreated stream was claimed, it let a majority claim a stream a plain writer wrote
+    /// on one node. Each promise names the node's delete floor, and a log below the highest one
+    /// is no such sign: the claim needs every node, and the writer's node refuses it.
+    #[test]
+    fn an_owner_s_log_from_before_a_delete_does_not_let_a_majority_claim() {
+        let sim = Sim::new(0, 0, 3);
+        {
+            let mut nodes = sim.nodes.lock().unwrap();
+            // (node 0 took a plain writer's batch of the recreated stream; node 1 is blank above
+            // the floor; node 2 missed the delete and still holds the old owner's log)
+            (nodes[0].floor, nodes[0].fence, nodes[0].written) = (10, 0, true);
+            (nodes[1].floor, nodes[1].fence) = (10, 0);
+            (nodes[2].fence, nodes[2].log) = (1, vec![(1, 0)]);
+        }
+        let (mut co, acts) = Coordinator::takeover(STREAM, 11, vec![0, 1, 2]);
+        let mut first = |_: usize| 0;
+        let (said, _) = run(&sim, &mut co, acts, &mut first, false, &[], 0);
+        assert!(said.contains("no owner has held the stream"), "{said}");
+        assert!(
+            sim.nodes.lock().unwrap()[0].log.is_empty(),
+            "the writer's node took a log"
+        );
+    }
+
     /// Why: `Owner::append` is public (an addon's fork appends through it): bytes that are no
     /// batch fail the append before anything is sent, and a telling of no nodes ends at once.
     #[test]
@@ -1112,6 +1139,7 @@ mod engine {
             ckpt: None,
             acked: 0,
             lists: vec![],
+            floor: 0,
         };
         let reply = Ok(Answer::Resp(copy));
         let acts = co.step(Event::Answered { call: *call, reply });
@@ -1137,6 +1165,7 @@ mod engine {
                 ckpt: None,
                 acked: 0,
                 lists: vec![],
+                floor: 0,
             }))
         };
         let call = |acts: &[Action]| match acts {
@@ -1180,6 +1209,7 @@ mod engine {
                 ckpt: None,
                 acked: 0,
                 lists: vec![],
+                floor: 0,
             }))
         };
         let call = |acts: &[Action]| match acts {
@@ -1380,6 +1410,7 @@ mod engine {
                 ckpt: None,
                 acked: 0,
                 lists: vec![],
+                floor: 0,
             }))
         };
         let call = |acts: &[Action]| match acts {

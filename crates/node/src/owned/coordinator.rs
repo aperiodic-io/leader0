@@ -338,6 +338,8 @@ struct Takeover {
     copies: Vec<Snapshot>,
     promised: Vec<usize>,
     floor: u64,
+    /// The highest delete floor the promises' answers named (`ControlResp::Copy::floor`).
+    floor_heard: u64,
     source: usize,
     synced: Vec<usize>,
     deleted: u64,
@@ -441,6 +443,7 @@ impl Coordinator {
             copies: vec![],
             promised: vec![],
             floor: 0,
+            floor_heard: 0,
             source: 0,
             synced: vec![],
             deleted: 0,
@@ -949,8 +952,12 @@ impl Coordinator {
                     refused,
                     ckpt,
                     lists,
+                    floor,
                     ..
-                })) => answers.push((n, Some((log, held, refused, ckpt, lists)))),
+                })) => {
+                    t.floor_heard = t.floor_heard.max(floor);
+                    answers.push((n, Some((log, held, refused, ckpt, lists))))
+                }
                 // the request itself refused (a door's, a token's: the gateway serves no
                 // owner), said as it is, not as a node that did not answer
                 Err(e) if format!("{e:#}").contains("forbidden") => {
@@ -976,7 +983,7 @@ impl Coordinator {
         // (a claim needs every node unless a promise handed over an owner's log:
         // crates/models/src/owned_writer.rs, rules `fence_set`, `owned_log`; its appends need
         // a majority)
-        let owned = t.copies.iter().any(|c| !c.log.is_empty());
+        let owned = decide::owned_above(&t.copies, t.floor_heard);
         if !decide::claimed(&self.ids, &t.promised, t.nodes, &heard, owned) {
             let claim = decide::claim_need(t.nodes, owned);
             let e = decide::not_promised(why, &self.ids, &heard, t.promised.len(), claim);

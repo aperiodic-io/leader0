@@ -488,6 +488,14 @@ pub(crate) fn claim_need(nodes: usize, owned: bool) -> usize {
     }
 }
 
+/// Whether a promise handed over an owner's log of the stream's current generation: one above
+/// `floor`, the highest delete floor the answers named (crates/models/src/owned_writer.rs,
+/// rule `live_log`: a node that missed a delete hands over the deleted generation's log, which
+/// says nothing of the new one; a claim's promises meet the delete's majority).
+pub(crate) fn owned_above(copies: &[Snapshot], floor: u64) -> bool {
+    adoptable(copies, floor).iter().any(|c| !c.log.is_empty())
+}
+
 /// Whether the nodes `took` hold a claim (model `Own`): `claim_need` of the stream's `nodes`,
 /// and `claim_need` of each list named in the answers (rule `joint`; a writer's batch was
 /// acknowledged on the nodes of the list its node went by).

@@ -2113,6 +2113,13 @@ pub enum ControlResp {
         /// release before it: an owner then needs the majority it read at its takeover.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         lists: Vec<u32>,
+        /// The stream's delete floor at the node (`Store::floor`): a claim counts an owner's log
+        /// as a sign the stream was claimed only if it is above the highest floor its promises
+        /// name (crates/models/src/owned_writer.rs, rule `live_log`: a node that missed a
+        /// delete hands over the deleted generation's log). 0 from a node of a release before
+        /// it, and of a stream never deleted.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        floor: u64,
     },
 }
 
@@ -3001,11 +3008,25 @@ mod props {
         /// reads back as sent, is left out when 0, and an answer of a node before it reads as 0.
         #[test]
         fn a_copy_says_what_was_acknowledged_only_when_it_is_not_0(acked in prop_oneof![Just(0u64), any::<u64>()]) {
-            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked, lists: vec![] };
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked, lists: vec![], floor: 0 };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("acked"), acked != 0);
             match serde_json::from_str::<ControlResp>(&json).unwrap() {
                 ControlResp::Copy { acked: back, .. } => prop_assert_eq!(back, acked),
+                r => prop_assert!(false, "{r:?}"),
+            }
+        }
+
+        /// Why (OwnedWriter rule `live_log`): a claim counts an owner's log only above the
+        /// highest delete floor its promises name: the floor reads back as sent, is left out
+        /// when 0, and an answer of a node before it reads as 0.
+        #[test]
+        fn a_copy_s_floor_reads_back_and_is_left_out_when_0(floor in prop_oneof![Just(0u64), any::<u64>()]) {
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked: 0, lists: vec![], floor };
+            let json = serde_json::to_string(&r).unwrap();
+            prop_assert_eq!(json.contains("floor"), floor != 0);
+            match serde_json::from_str::<ControlResp>(&json).unwrap() {
+                ControlResp::Copy { floor: back, .. } => prop_assert_eq!(back, floor),
                 r => prop_assert!(false, "{r:?}"),
             }
         }
@@ -3015,7 +3036,7 @@ mod props {
         /// it reads what it always read), and an answer of a node before it reads as none.
         #[test]
         fn a_copy_s_lists_read_back_and_their_absence_is_none(lists in prop::collection::vec(any::<u32>(), 0..4)) {
-            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked: 0, lists: lists.clone() };
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked: 0, lists: lists.clone(), floor: 0 };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("lists"), !lists.is_empty());
             match serde_json::from_str::<ControlResp>(&json).unwrap() {
@@ -3065,7 +3086,7 @@ mod props {
                 Control::Own { ckpt: back, .. } => prop_assert_eq!(back, ckpt),
                 c => prop_assert!(false, "{c:?}"),
             }
-            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt, acked: 0, lists: vec![] };
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt, acked: 0, lists: vec![], floor: 0 };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("ckpt"), ckpt.is_some());
             match serde_json::from_str::<ControlResp>(&json).unwrap() {
