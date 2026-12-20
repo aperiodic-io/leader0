@@ -234,6 +234,12 @@ impl<A: Addon> LocalNode<A> {
         {
             bail!("stream {k:?}: remote_retention_ms takes tier");
         }
+        if let Some(n) = cfg.control_voters {
+            anyhow::ensure!(
+                matches!(n, 3 | 5),
+                "control_voters {n}: 3 or 5 (a cluster of fewer nodes has every node vote)"
+            );
+        }
         anyhow::ensure!(
             cfg.replace_after_ms.is_none() || cfg.control,
             "replace_after_ms needs control: the control plane's leader replaces a node"

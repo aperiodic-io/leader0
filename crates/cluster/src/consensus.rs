@@ -14,12 +14,15 @@
 //! - **Formats are versioned**: `FORMAT` in the `meta` table (format 1 `log`/`snapshot` files
 //!   are refused loudly), `WIRE` before a message.
 //!
-//! The voters are the configuration's. A node that finds its directory empty is not one
-//! until a leader has seen it hold the log and promoted it (WipedVoter, `Consensus::settle`
-//! and `Consensus::rejoin_local`), unless every other node is as new as it is: then the
-//! cluster starts for the first time. Adding or replacing a node will need the same
-//! `add_learner` and `change_membership`, the new node's address known to the `Wire` of every
-//! other, and `open` taking the voters from the log.
+//! The voters are a fixed set (`voter_set`: three by default, spread across the failure
+//! domains), named by the log's first entry at the cluster's first start; every other node of
+//! the list is a learner, which the leader adds (`Consensus::reconcile`): it holds and applies
+//! the log and counts toward no quorum. From then on the log says who votes, not the config:
+//! an operator promotes a learner, demotes a voter, or replaces a dead voter
+//! (`Consensus::change`), one voter at a time (the Voters model, crates/models/src/voters.rs).
+//! A node that finds its directory empty is not a voter until a leader has seen it hold the log
+//! and promoted it again (WipedVoter, `Consensus::settle` and `Consensus::rejoin_local`), unless
+//! every other node is as new as it is: then the cluster starts for the first time.
 
 use crate::control::{Command, Edition, PlaneOf, StateOf, Tenancy};
 use anyhow::{Context, bail};
@@ -58,13 +61,17 @@ use std::time::Duration;
 /// The format of the control-plane store (`state.redb`), stored in `meta["format"]`.
 /// (1: custom framed `log` and `snapshot` files, refused loudly. 3: a store marked
 /// `meta["rejoin"]`, the node found its directory empty and is no voter yet; a node of format
-/// 2 refuses it rather than start it as a voter. Every other store is format 2, which both
-/// read, so a node that has rejoined can be rolled back.)
-pub const FORMAT: u8 = 3;
+/// 2 refuses it rather than start it as a voter. 4: a store whose log has made a node a
+/// learner of a fixed voter set (`meta["learners"]`): a node of format 3 would take every node
+/// of its config for a voter, and count a learner's answer toward a rejoin's half
+/// (`told`); it refuses the store instead. Every other store is format 2, which all three
+/// read, so a node of a cluster where every node votes can be rolled back.)
+pub const FORMAT: u8 = 4;
 /// The format of a message between nodes: its first byte. (2: a snapshot's state follows
 /// its message as it is, where 1 had it inside, a JSON array of numbers four times its size.
-/// 3: `Probe`, `Rejoin` and `Clear`. 4: `Transfer`.)
-pub const WIRE: u8 = 4;
+/// 3: `Probe`, `Rejoin` and `Clear`. 4: `Transfer`. 5: `Change`, and a probe's answer names
+/// the answerer's voters.)
+pub const WIRE: u8 = 5;
 // (a snapshot's message is a frame: the largest state, and room for the rest of it)
 const _: () = assert!(crate::control::MAX_STATE_BYTES + (1 << 20) <= crate::proto::MAX_FRAME_BYTES);
 
@@ -86,8 +93,13 @@ pub struct Config {
     pub id: u64,
     /// Its durable log and vote live under here.
     pub dir: PathBuf,
-    /// Every node of the cluster, this one included.
+    /// The voters of a first start (`voter_set`), the log's first entry: every node's config
+    /// must name the same (a probe's answer says them, and a first start waits until they
+    /// agree). A cluster that has a log goes by the log's.
     pub voters: Vec<u64>,
+    /// Every node of the cluster, this one included; empty: the voters. The others are
+    /// learners, and every one is asked whether the cluster has a log (`settle`).
+    pub nodes: Vec<u64>,
     pub heartbeat_ms: u64,
     /// An election timeout is drawn from this range. A follower stands for election after the
     /// leader's lease (the range's end) and then this: a dead leader is replaced in two to
@@ -103,6 +115,7 @@ impl Default for Config {
             id: 0,
             dir: PathBuf::new(),
             voters: Vec::new(),
+            nodes: Vec::new(),
             heartbeat_ms: leader0_node::node::control_heartbeat_ms(),
             election_ms: leader0_node::node::control_election_ms(),
             hold_commit: None,
@@ -125,8 +138,9 @@ pub trait Wire: Send + Sync + 'static {
 }
 
 openraft::declare_raft_types!(
-    /// The library's types here: a `Command` an entry, its refusal the answer, a node an id.
-    Types: D = Command, R = Result<(), String>, Node = ()
+    /// The library's types here: a `Command` an entry, its refusal the answer, a node an id,
+    /// and what the membership says of a node, `Rejoins`.
+    Types: D = Command, R = Result<(), String>, Node = Rejoins
 );
 
 /// What the library is told: this node's timeouts, a snapshot every `SNAPSHOT_EVERY` entries
@@ -177,9 +191,10 @@ fn open_db(dir: &Path) -> anyhow::Result<Arc<redb::Database>> {
     drop(meta);
     drop(tx);
     anyhow::ensure!(
-        format == Some(vec![FORMAT]) || format == Some(vec![2]),
-        "{}: not a control-plane store of format {FORMAT}",
-        path.display()
+        format.as_deref().is_some_and(|f| matches!(f, [2..=FORMAT])),
+        "{}: not a control-plane store of format {FORMAT} or one before it (format {:?})",
+        path.display(),
+        format,
     );
     Ok(Arc::new(db))
 }
@@ -197,10 +212,46 @@ fn set_rejoining(db: &redb::Database, on: bool) -> anyhow::Result<()> {
             true => drop(meta.insert("rejoin", [1u8].as_slice())?),
             false => drop(meta.remove("rejoin")?),
         }
-        let format = if on { FORMAT } else { 2 };
-        meta.insert("format", [format].as_slice())?;
+        let learners = meta.get("learners")?.is_some();
+        meta.insert("format", [format_of(on, learners)].as_slice())?;
     }
     Ok(tx.commit()?)
+}
+
+/// The oldest format that reads a store: 4 once its log made a learner, 3 while the node
+/// rejoins, else 2 (`FORMAT`).
+fn format_of(rejoin: bool, learners: bool) -> u8 {
+    match (rejoin, learners) {
+        (_, true) => 4,
+        (true, false) => 3,
+        (false, false) => 2,
+    }
+}
+
+/// Whether `entries` make a learner.
+fn make_learners(entries: &[EntryOf<Types>]) -> bool {
+    entries.iter().any(|e| match &e.payload {
+        EntryPayload::Membership(m) => m.non_write_voter_ids().next().is_some(),
+        _ => false,
+    })
+}
+
+/// Marks the store format 4 in `tx` if what it commits makes a learner (`learners`; `FORMAT`):
+/// in the commit that writes its entries or its snapshot, so that no node of format 3 reads a
+/// log with a learner as one without.
+fn mark_learners(tx: &redb::WriteTransaction, learners: bool) -> io::Result<()> {
+    if !learners {
+        return Ok(());
+    }
+    let mut meta = tx.open_table(META).map_err(io::Error::other)?;
+    let marked = meta.get("learners").map_err(io::Error::other)?.is_some();
+    if !marked {
+        meta.insert("learners", [1u8].as_slice())
+            .map_err(io::Error::other)?;
+        meta.insert("format", [FORMAT].as_slice())
+            .map_err(io::Error::other)?;
+    }
+    Ok(())
 }
 
 /// The commits of the library's log and vote under way, and since when the oldest: what
@@ -335,7 +386,9 @@ impl RaftLogStorage<Types> for Log {
         let rows = (batch.iter())
             .map(|e| Ok((e.index(), serde_json::to_vec(e)?)))
             .collect::<io::Result<Vec<_>>>()?;
+        let learners = make_learners(&batch);
         self.commit(move |tx| {
+            mark_learners(tx, learners)?;
             let mut table = tx.open_table(ENTRIES).map_err(io::Error::other)?;
             for (index, bytes) in &rows {
                 table
@@ -511,9 +564,12 @@ impl<T: Tenancy> Machine<T> {
             return Ok(());
         }
         let meta_bytes = serde_json::to_vec(&meta)?;
+        let membership = meta.last_membership.membership();
+        let learners = membership.non_write_voter_ids().next().is_some();
         let (db, hold, applied) = (self.db.clone(), self.hold.clone(), self.applied.clone());
         let keep = move || {
             commit_now(&db, hold.as_ref(), |tx| {
+                mark_learners(tx, learners)?;
                 let mut tbl = tx.open_table(META).map_err(io::Error::other)?;
                 tbl.insert("snapshot_meta", meta_bytes.as_slice())
                     .map_err(io::Error::other)?;
@@ -648,8 +704,9 @@ enum Msg {
     Propose(Command),
     /// How far is the log committed, if you are still the leader: `Option<u64>`, None if not.
     ReadIndex,
-    /// Your vote and your log's last index: `(VoteOf<Types>, Option<u64>)`. An entry past
-    /// the first (index 0, the voters'), or a committed vote: you heard from a leader.
+    /// Your vote, your log's last index, whether you are gated, and your voters (`Probed`).
+    /// An entry past the first (index 0, the voters'), or a committed vote: you heard from a
+    /// leader.
     Probe,
     /// Make this node, which found its directory empty, a learner, and a voter once it holds
     /// your log, if you are the leader: `Option<bool>`, Some(true) once it is a voter.
@@ -659,6 +716,67 @@ enum Msg {
     /// further when its directory went would see its log go back, where the library stops: it
     /// hands its leadership to another voter instead, whose replication starts afresh.)
     Clear(u64, Option<u64>),
+    /// An operator's change of the voters, if you are the leader (`Consensus::change`):
+    /// `Option<Result<(), String>>`, None if not.
+    Change(VoterChange),
+}
+
+/// An operator's change of the control plane's voters, one voter at a time (the Voters model's
+/// `one_at_a_time`): `leader0-node voters` (`Control::Voters`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoterChange {
+    /// A learner that holds the leader's log becomes a voter.
+    Promote(u64),
+    /// A voter becomes a learner. Refused if it would leave fewer than three voters in a
+    /// cluster of three nodes or more, or none.
+    Demote(u64),
+    /// A learner takes a voter's place, the voter (dead, or to be taken out of the list)
+    /// a learner from then on: a promotion, then a demotion, each committed before the next.
+    Replace { dead: u64, with: u64 },
+}
+
+/// The control plane's voters and learners, as a node's copy of the log has them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Members {
+    pub voters: Vec<u64>,
+    pub learners: Vec<u64>,
+    pub leader: Option<u64>,
+}
+
+/// The voters of a cluster's first start (`Config::voters`): `count` of `nodes` (id, failure
+/// domain), by default three, or every node of a cluster of fewer; never an even number above
+/// two (the one past an odd count adds no failure it survives). One node of each domain in
+/// turn, the domains by name and their nodes by id, so that a domain lost takes as few voters as
+/// it can; the same set whatever order the nodes are named in.
+pub fn voter_set(nodes: &[(u64, &str)], count: Option<usize>) -> Vec<u64> {
+    let mut want = count.unwrap_or(3).min(nodes.len());
+    if want > 2 && want.is_multiple_of(2) {
+        want -= 1;
+    }
+    let mut domains: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+    for &(id, domain) in nodes {
+        domains.entry(domain).or_default().push(id);
+    }
+    let mut domains: Vec<std::collections::VecDeque<u64>> = (domains.into_values())
+        .map(|mut ids| {
+            ids.sort_unstable();
+            ids.dedup();
+            ids.into()
+        })
+        .collect();
+    let mut out = Vec::new();
+    while out.len() < want {
+        for d in &mut domains {
+            if out.len() < want
+                && let Some(id) = d.pop_front()
+            {
+                out.push(id);
+            }
+        }
+    }
+    out.sort_unstable();
+    out
 }
 
 fn encode(msg: &impl Serialize) -> Bytes {
@@ -682,6 +800,11 @@ fn decode<M: DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<M> {
     anyhow::ensure!(rest.is_empty(), "bytes after a control-plane message");
     Ok(msg)
 }
+
+/// What the membership holds of a node beside its id: `Some(true)` for a learner that is a
+/// voter demoted while it rejoins (`Consensus::rejoin_at`), promoted again once it holds the
+/// log; else `None`. (A node of the release before held `()`, written `null`: `None`.)
+pub type Rejoins = Option<bool>;
 
 /// The library's calls to one peer.
 struct Peer {
@@ -713,7 +836,7 @@ struct Network(Arc<dyn Wire>);
 impl RaftNetworkFactory<Types> for Network {
     type Network = Peer;
 
-    async fn new_client(&mut self, to: u64, _: &()) -> Peer {
+    async fn new_client(&mut self, to: u64, _: &Rejoins) -> Peer {
         Peer {
             to,
             wire: self.0.clone(),
@@ -766,7 +889,12 @@ impl RaftNetworkV2<Types> for Peer {
 /// A node's part in the control plane's log, of the edition `T` (`control::Tenancy`).
 pub struct ConsensusOf<T: Tenancy> {
     id: u64,
-    voters: BTreeSet<u64>,
+    /// The voters of a first start (`Config::voters`).
+    first: BTreeSet<u64>,
+    /// Every node of the cluster, this one included (`Config::nodes`).
+    nodes: BTreeSet<u64>,
+    /// The end of the election range (`Config::election_ms`): `heard`.
+    lease: Duration,
     raft: Raft<Types, Machine<T>>,
     gate: Mutex<Gate>,
     /// `settle`, while it runs.
@@ -811,32 +939,41 @@ enum Gate {
     Open,
 }
 
-/// A peer's answer to `Msg::Probe`: its vote, its log's last index, and whether it is gated
-/// before its own probe has settled or its rejoin (`Gate::Shut`, `Gate::Floor`).
-type Probed = (VoteOf<Types>, Option<u64>, bool);
+/// A peer's answer to `Msg::Probe`: its vote, its log's last index, whether it is gated
+/// before its own probe has settled or its rejoin (`Gate::Shut`, `Gate::Floor`), and its
+/// voters: its log's, or its config's first start's if it has no log.
+type Probed = (VoteOf<Types>, Option<u64>, bool, Vec<u64>);
 
-/// What a node gated at `open` makes of its peers' answers (`others` of them asked, of a
-/// cluster of `voters`): its gate, or None to ask again. A first start if every other node
-/// answered and none heard from a leader (no entry past its log's first, no committed vote:
-/// a log is the durable word, a vote is committed only until its node stands for election,
-/// `MC_wiped_known_by_vote`); a rejoin at the newest vote among them if one did and half the
-/// cluster, itself not counted, answered (every majority it helped elect meets them), of the
-/// nodes not gated themselves.
-fn told(answers: &[Probed], others: usize, voters: usize) -> Option<Gate> {
+/// What a node gated at `open` makes of its peers' answers (each with the node that gave
+/// it; `others` of them asked, `first` the voters of its config's first start): its gate, or
+/// None to ask again. A first start if every other node answered, none heard from a leader
+/// (no entry past its log's first, no committed vote: a log is the durable word, a vote is
+/// committed only until its node stands for election, `MC_wiped_known_by_vote`) and every one
+/// names `first` its voters (the log's first entry is the same on every node); a rejoin at the
+/// newest vote among them if one did and half the voters, itself not counted, answered (every
+/// majority it helped elect meets them), of the nodes not gated themselves. The voters are
+/// those the answers name, every one's (a learner, which never voted, counts for no half).
+fn told(answers: &[(u64, Probed)], others: usize, first: &BTreeSet<u64>) -> Option<Gate> {
     let heard =
-        (answers.iter()).any(|(v, last, _)| v.is_committed() || last.is_some_and(|i| i > 0));
+        (answers.iter()).any(|(_, (v, last, ..))| v.is_committed() || last.is_some_and(|i| i > 0));
     // (a gated node's vote is one it does not remember: no floor, and it counts for no half)
-    let kept: Vec<VoteOf<Types>> = (answers.iter()).filter(|a| !a.2).map(|a| a.0).collect();
-    let floor = kept
-        .iter()
-        .copied()
-        .reduce(|m, v| if v > m { v } else { m });
+    let ungated = || answers.iter().filter(|(_, a)| !a.2);
+    let voters: BTreeSet<u64> = ungated().flat_map(|(_, a)| a.3.iter().copied()).collect();
+    let voters = if voters.is_empty() { first } else { &voters };
+    let kept: Vec<VoteOf<Types>> = (ungated())
+        .filter(|(id, _)| voters.contains(id))
+        .map(|(_, a)| a.0)
+        .collect();
+    let floor = (ungated().map(|(_, a)| a.0)).reduce(|m, v| if v > m { v } else { m });
+    let agree = (answers.iter()).all(|(_, a)| a.3.iter().eq(first.iter()));
     match floor {
-        Some(floor) if heard && kept.len() * 2 >= voters => Some(Gate::Floor {
+        Some(floor) if heard && kept.len() * 2 >= voters.len() => Some(Gate::Floor {
             floor,
             leader: None,
         }),
-        _ if !heard && answers.len() == others => Some(floor.map_or(Gate::Open, Gate::Fresh)),
+        _ if !heard && answers.len() == others && agree => {
+            Some(floor.map_or(Gate::Open, Gate::Fresh))
+        }
         _ => None,
     }
 }
@@ -871,6 +1008,7 @@ fn clearer(
 /// cannot lead (down, or rejoining too, which refuses it): the election timer is then the
 /// fallback.
 fn handoff(voters: &BTreeSet<u64>, me: u64, id: u64) -> Option<u64> {
+    // (a learner leads nothing: only a voter of the log is named)
     voters.iter().copied().find(|&v| v != me && v != id)
 }
 
@@ -1007,7 +1145,9 @@ impl<T: Tenancy> ConsensusOf<T> {
             .await?;
         let c = Arc::new(ConsensusOf {
             id: cfg.id,
-            voters: cfg.voters.into_iter().collect(),
+            nodes: (cfg.nodes.iter().chain(&cfg.voters).copied()).collect(),
+            first: cfg.voters.into_iter().collect(),
+            lease: Duration::from_millis(cfg.election_ms.1),
             raft,
             gate: Mutex::new(if gated { Gate::Shut } else { Gate::Open }),
             settling: Mutex::new(None),
@@ -1023,7 +1163,7 @@ impl<T: Tenancy> ConsensusOf<T> {
             db,
         });
         // (a cluster of one has no one to ask)
-        if gated && c.voters.len() == 1 {
+        if gated && c.nodes.len() == 1 {
             c.clone().settle(store).await;
         } else if gated {
             *c.settling.lock() = Some(tokio::spawn(c.clone().settle(store)));
@@ -1042,21 +1182,35 @@ impl<T: Tenancy> ConsensusOf<T> {
     /// cluster; one node that never comes holds a first start back.
     async fn settle(self: Arc<Self>, db: Arc<redb::Database>) {
         let others: Vec<u64> = self
-            .voters
+            .nodes
             .iter()
             .copied()
             .filter(|&v| v != self.id)
             .collect();
         // (None: a first start; else the floor it rejoins at)
+        let mut said = false;
         let rejoin = loop {
+            let me = &self;
             let probes = others
                 .iter()
-                .map(|&to| self.call::<Probed>(to, &Msg::Probe));
-            let answers: Vec<Probed> = (futures::future::join_all(probes).await)
+                .map(|&to| async move { Some((to, me.call::<Probed>(to, &Msg::Probe).await?)) });
+            let answers: Vec<(u64, Probed)> = (futures::future::join_all(probes).await)
                 .into_iter()
                 .flatten()
                 .collect();
-            if let Some(gate) = told(&answers, others.len(), self.voters.len()) {
+            // (a node that heard from no leader names its config's first voters, or its log's
+            // first entry's, the same)
+            let pristine = |a: &Probed| !a.0.is_committed() && a.1.is_none_or(|i| i == 0);
+            let differs =
+                (answers.iter()).any(|(_, a)| pristine(a) && !a.3.iter().eq(self.first.iter()));
+            if differs && !std::mem::replace(&mut said, true) {
+                tracing::error!(
+                    "the control plane's first start: a peer's config names other voters than \
+                     this node's {:?} (`control_voters` and the list must be the same on every node)",
+                    self.first
+                );
+            }
+            if let Some(gate) = told(&answers, others.len(), &self.first) {
                 *self.gate.lock() = gate;
                 match gate {
                     Gate::Floor { floor, .. } => break Some(floor),
@@ -1100,7 +1254,16 @@ impl<T: Tenancy> ConsensusOf<T> {
             }
         } else {
             // (refused if it initialized before a stop: then there is nothing to do)
-            let _ = self.raft.initialize(self.voters.clone()).await;
+            // (a learner is in no first entry: refused, and the leader adds it, `reconcile`)
+            let _ = self
+                .raft
+                .initialize(
+                    self.first
+                        .iter()
+                        .map(|&id| (id, None))
+                        .collect::<BTreeMap<u64, Rejoins>>(),
+                )
+                .await;
             // A vote it forgot is not given again lower: it votes and takes entries at the
             // floor and above, and stands for no election, until its own vote is there. (The
             // node of the newest vote is there at once, and stands.)
@@ -1177,7 +1340,7 @@ impl<T: Tenancy> ConsensusOf<T> {
         }
         // (to another voter: a leader re-elected keeps none of its replication, but one that
         // leads already starts no election of its own)
-        if let Some(to) = handoff(&self.voters, self.id, id) {
+        if let Some(to) = handoff(&self.log_voters(), self.id, id) {
             self.handoffs.fetch_add(1, Ordering::Relaxed);
             let _ = self.raft.trigger().transfer_leader(to).await;
             return None;
@@ -1197,7 +1360,7 @@ impl<T: Tenancy> ConsensusOf<T> {
     /// is a promotion before the learner holds the log).
     async fn rejoin_local(&self, id: u64) -> anyhow::Result<Option<bool>> {
         anyhow::ensure!(
-            id != self.id && self.voters.contains(&id),
+            id != self.id && self.nodes.contains(&id),
             "{id} is no other node of this cluster"
         );
         let (voter, at) = {
@@ -1205,7 +1368,10 @@ impl<T: Tenancy> ConsensusOf<T> {
             use openraft::vote::RaftLeaderId;
             let metrics = self.raft.metrics();
             let m = metrics.borrow_watched();
-            let voter = (m.membership_config.membership().voter_ids()).any(|v| v == id);
+            let membership = m.membership_config.membership();
+            // (a voter, or one demoted by a rejoin before this one whose answer was lost)
+            let voter = membership.voter_ids().any(|v| v == id)
+                || membership.get_node(&id) == Some(&Some(true));
             (
                 voter,
                 m.vote
@@ -1222,6 +1388,9 @@ impl<T: Tenancy> ConsensusOf<T> {
     /// only while `at` is still the leader. A handler's future is dropped at `PATIENCE`, and
     /// the change it asked for goes on in the library: one that outlived its leadership would
     /// make a node promoted since a learner again, for good.
+    /// A learner (one the log never made a voter, or demoted) rejoins as a learner: it is
+    /// added again, and answered once it holds the log; only a voter is promoted, so that a
+    /// wiped learner does not take a place the fixed set does not give it.
     async fn rejoin_at(
         &self,
         id: u64,
@@ -1235,25 +1404,210 @@ impl<T: Tenancy> ConsensusOf<T> {
         };
         let one = BTreeSet::from([id]);
         // Demote: what it answers counts for nothing while it has not the log. (Kept a
-        // learner: a leader after this one sends it the log, so it learns whom to ask.)
-        if voter {
+        // learner: a leader after this one sends it the log, so it learns whom to ask. Marked
+        // first, so that a leader after this one, its answer lost, promotes it too.)
+        if voter && self.log_voters().contains(&id) {
+            let mark = ChangeMembers::SetNodes(BTreeMap::from([(id, Some(true))]));
+            if led(self.raft.change_membership_if(mark, true, still()).await)?.is_none() {
+                return Ok(None);
+            }
             let demote = ChangeMembers::RemoveVoters(one.clone());
             let removed = self.raft.change_membership_if(demote, true, still());
             if led(removed.await)?.is_none() {
                 return Ok(None);
             }
         }
-        let Some(added) = led(self.raft.add_learner(id, (), false).await)? else {
+        let mark = voter.then_some(true);
+        let Some(added) = led(self.raft.add_learner(id, mark, false).await)? else {
             return Ok(None);
         };
         // Check: it holds this leader's log, as far as the entry that made it a learner
         let held = self.raft.wait(Some(PATIENCE));
         held.replication(id, Some(added.log_id.index()), u64::MAX)
             .await?;
+        if !voter {
+            return Ok(Some(true));
+        }
         // Promote
         let promote = ChangeMembers::AddVoterIds(one);
         let promoted = self.raft.change_membership_if(promote, false, still());
         Ok(led(promoted.await)?.map(|_| true))
+    }
+
+    /// The voters of the log, as this node has it (its membership's, committed or not: the
+    /// library's leader counts by the newest).
+    fn log_voters(&self) -> BTreeSet<u64> {
+        use openraft::async_runtime::watch::WatchReceiver;
+        let m = self.raft.metrics();
+        let m = m.borrow_watched();
+        m.membership_config.membership().voter_ids().collect()
+    }
+
+    /// Whether this node, leading, has heard from node `id` within the election range's end
+    /// (the lease: a follower that long unheard from is taken for one that may be down).
+    fn heard(&self, id: u64) -> bool {
+        use openraft::async_runtime::watch::WatchReceiver;
+        let m = self.raft.metrics();
+        let m = m.borrow_watched();
+        let last = (m.heartbeat.as_ref()).and_then(|h| h.get(&id).copied().flatten());
+        last.is_some_and(|t| openraft::Instant::elapsed(&*t) <= self.lease)
+    }
+
+    /// The voters and learners of the log, as this node has it, and the leader it knows of.
+    pub fn members(&self) -> Members {
+        use openraft::async_runtime::watch::WatchReceiver;
+        let (voters, learners) = {
+            let m = self.raft.metrics();
+            let m = m.borrow_watched();
+            let membership = m.membership_config.membership();
+            let voters: Vec<u64> = membership.voter_ids().collect();
+            let learners: Vec<u64> = membership.non_write_voter_ids().collect();
+            (voters, learners)
+        };
+        Members {
+            voters,
+            learners,
+            leader: self.leader(),
+        }
+    }
+
+    /// Whether the log makes this node a voter.
+    pub fn votes(&self) -> bool {
+        self.log_voters().contains(&self.id)
+    }
+
+    /// The leader's step of `reconcile`: every node of `nodes` (the cluster's list) that the
+    /// log has neither as a voter nor as a learner is added as a learner, one at a time, and a
+    /// learner the list no longer names is removed. A voter the list leaves out stays one: only
+    /// an operator changes the voters (`change`). Nothing if this node does not lead. Called
+    /// after every confirmation of the node's copy; a change the library refuses (one under way)
+    /// is made by a later call.
+    pub async fn reconcile(&self, nodes: &BTreeSet<u64>) -> anyhow::Result<()> {
+        if self.led_term().is_none() {
+            return Ok(());
+        }
+        let Members {
+            voters, learners, ..
+        } = self.members();
+        let known = |id: &u64| voters.contains(id) || learners.contains(id);
+        if let Some(&id) = nodes.iter().find(|id| !known(id)) {
+            led(self.raft.add_learner(id, None, false).await)?;
+            tracing::info!("node {id} added to the control plane as a learner");
+            return Ok(());
+        }
+        let gone: BTreeSet<u64> = (learners.iter().copied())
+            .filter(|id| !nodes.contains(id))
+            .collect();
+        if !gone.is_empty() {
+            let remove = ChangeMembers::RemoveNodes(gone.clone());
+            led(self.raft.change_membership(remove, false).await)?;
+            tracing::info!("learners {gone:?} left the control plane with the list");
+        }
+        Ok(())
+    }
+
+    /// An operator's change of the voters (`VoterChange`), from any node: Ok(Ok(())) once it is
+    /// committed; Ok(Err(why)) if the leader refused it and changed nothing; Err if no leader
+    /// answered in time (it may be done yet).
+    pub async fn change(&self, c: VoterChange) -> anyhow::Result<Result<(), String>> {
+        let msg = Msg::Change(c);
+        self.ask(&msg, || self.change_local(c)).await
+    }
+
+    /// `change` on the leader; None if this node does not lead and did nothing. Each step is
+    /// one voter (Voters' `one_at_a_time`; the library makes a change of one voter in one
+    /// entry, and refuses one while another is under way), made only once this leader has
+    /// committed an entry of its own term (Voters' `own_term`: `ensure_linearizable` waits for
+    /// it, and the library refuses a change before it, `UncommittedLeaderLog`), and only while
+    /// it still leads (`change_membership_if`).
+    async fn change_local(&self, c: VoterChange) -> anyhow::Result<Option<Result<(), String>>> {
+        use openraft::vote::RaftLeaderId;
+        if led(self.raft.ensure_linearizable(ReadPolicy::ReadIndex).await)?.is_none() {
+            return Ok(None);
+        }
+        let at = {
+            use openraft::async_runtime::watch::WatchReceiver;
+            let m = self.raft.metrics();
+            let m = m.borrow_watched();
+            m.vote
+                .is_committed()
+                .then(|| m.vote.leader_id().to_committed())
+        };
+        let Some(at) = at else { return Ok(None) };
+        let Members {
+            voters, learners, ..
+        } = self.members();
+        let refused = |why: String| Ok(Some(Err(why)));
+        let (promote, demote) = match c {
+            VoterChange::Promote(id) => (Some(id), None),
+            VoterChange::Demote(id) => (None, Some(id)),
+            VoterChange::Replace { dead, with } if dead == with => {
+                return refused(format!("node {dead} cannot replace itself"));
+            }
+            VoterChange::Replace { dead, with } => (Some(with), Some(dead)),
+        };
+        if let Some(id) = promote
+            && !learners.contains(&id)
+        {
+            let what = if voters.contains(&id) {
+                "already a voter"
+            } else {
+                "no learner"
+            };
+            return refused(format!("node {id} is {what}"));
+        }
+        if let Some(id) = demote {
+            if !voters.contains(&id) {
+                return refused(format!("node {id} is no voter"));
+            }
+            // (the voters left after the whole change)
+            let left = voters.len() + promote.is_some() as usize - 1;
+            if left == 0 || (self.nodes.len() >= 3 && left < 3) {
+                return refused(format!(
+                    "demoting node {id} would leave {left} voters: at least 3 in a cluster of 3 \
+                     nodes or more (promote a learner first, or replace it)"
+                ));
+            }
+        }
+        let still = || {
+            [openraft::Precondition::CommittedLeaderId {
+                committed_leader_id: at,
+            }]
+        };
+        if let Some(id) = promote {
+            // (a learner that holds the leader's log: a voter that lags holds back every commit
+            // it counts in)
+            let last = {
+                use openraft::async_runtime::watch::WatchReceiver;
+                self.raft.metrics().borrow_watched().last_log_index
+            };
+            let held = self.raft.wait(Some(PATIENCE));
+            // (and answers now: one down that held the log when it went would be a voter
+            // that answers nothing)
+            if held.replication(id, last, u64::MAX).await.is_err() || !self.heard(id) {
+                return refused(format!(
+                    "learner {id} does not hold the leader's log (is it up?)"
+                ));
+            }
+            let add = ChangeMembers::AddVoterIds(BTreeSet::from([id]));
+            if led(self.raft.change_membership_if(add, true, still()).await)?.is_none() {
+                return Ok(None);
+            }
+            tracing::warn!("node {id} promoted to a voter of the control plane");
+        }
+        if let Some(id) = demote {
+            let remove = ChangeMembers::RemoveVoters(BTreeSet::from([id]));
+            if led(self.raft.change_membership_if(remove, true, still()).await)?.is_none() {
+                return Ok(None);
+            }
+            // (no mark of a rejoin it once made: wiped, it rejoins a learner)
+            let unmark = ChangeMembers::SetNodes(BTreeMap::from([(id, None)]));
+            if led(self.raft.change_membership_if(unmark, true, still()).await)?.is_none() {
+                return Ok(None);
+            }
+            tracing::warn!("node {id} demoted to a learner of the control plane");
+        }
+        Ok(Some(Ok(())))
     }
 
     /// Peer `from`'s message (whatever `Wire::send` carried; `from` as its connection was
@@ -1312,7 +1666,11 @@ impl<T: Tenancy> ConsensusOf<T> {
                     let m = self.raft.metrics();
                     let m = m.borrow_watched();
                     let gated = matches!(*self.gate.lock(), Gate::Shut | Gate::Floor { .. });
-                    encode(&(m.vote, m.last_log_index, gated))
+                    let voters: Vec<u64> = match m.last_log_index {
+                        Some(_) => m.membership_config.membership().voter_ids().collect(),
+                        None => self.first.iter().copied().collect(),
+                    };
+                    encode(&(m.vote, m.last_log_index, gated, voters))
                 }
                 // (a node asks for itself alone: a demotion of another, late or replayed, could
                 // leave a healthy voter a learner)
@@ -1320,6 +1678,7 @@ impl<T: Tenancy> ConsensusOf<T> {
                     bail!("{from} asks for {id}")
                 }
                 Msg::Rejoin(id) => encode(&self.rejoin_local(id).await?),
+                Msg::Change(c) => encode(&self.change_local(c).await?),
                 Msg::Clear(id, last) => encode(&self.clear_local(id, last).await),
             })
         };
@@ -1516,7 +1875,7 @@ impl<T: Tenancy> ConsensusOf<T> {
     /// the election to the timer.
     pub async fn leave(&self) {
         if self.led_term().is_some()
-            && let Some(to) = handoff(&self.voters, self.id, self.id)
+            && let Some(to) = handoff(&self.log_voters(), self.id, self.id)
         {
             self.handoffs.fetch_add(1, Ordering::Relaxed);
             let _ = self.raft.trigger().transfer_leader(to).await;
@@ -1575,6 +1934,7 @@ mod probe {
 mod props {
     use super::*;
     use crate::control::test_edition::Tenanted;
+    use proptest::prelude::*;
     type Machine = super::Machine<Tenanted>;
 
     type State = StateOf<Tenanted>;
@@ -1667,6 +2027,41 @@ mod props {
         assert!(c.validate().is_ok());
     }
 
+    proptest! {
+        /// Why: a cluster's first start names the voters in its log's first entry, which
+        /// must be the same on every node: the set is a function of the nodes alone, whatever
+        /// order each config lists them in; it holds the count asked for (three by default,
+        /// never an even number above two, never more than the nodes) and as many failure
+        /// domains as it can, so that a domain lost takes as few voters as it can.
+        #[test]
+        fn the_voters_are_the_nodes_alone_spread_across_their_domains(
+            nodes in prop::collection::btree_map(1u64..40, 0u8..4, 1..9),
+            count in prop::option::of(prop::sample::select(vec![3usize, 5])),
+            seed in any::<u64>(),
+        ) {
+            let named: Vec<(u64, String)> = nodes.iter().map(|(&id, &d)| (id, format!("d{d}"))).collect();
+            let as_given = |list: &[(u64, String)]| {
+                let list: Vec<(u64, &str)> = list.iter().map(|(id, d)| (*id, &**d)).collect();
+                voter_set(&list, count)
+            };
+            let voters = as_given(&named);
+            let mut shuffled = named.clone();
+            let n = shuffled.len();
+            for i in (1..n).rev() {
+                shuffled.swap(i, (seed.wrapping_mul(i as u64 + 7) % (i as u64 + 1)) as usize);
+            }
+            prop_assert_eq!(&as_given(&shuffled), &voters);
+            let mut want = count.unwrap_or(3).min(n);
+            if want > 2 && want.is_multiple_of(2) { want -= 1; }
+            prop_assert_eq!(voters.len(), want);
+            prop_assert!(voters.windows(2).all(|w| w[0] < w[1]));
+            prop_assert!(voters.iter().all(|v| nodes.contains_key(v)));
+            let domains: BTreeSet<u8> = nodes.values().copied().collect();
+            let held: BTreeSet<u8> = voters.iter().map(|v| nodes[v]).collect();
+            prop_assert_eq!(held.len(), want.min(domains.len()));
+        }
+    }
+
     /// Why: the floor is the newest vote of half the cluster, so that every leader the
     /// wiped node helped elect is at or under it. A node that is itself gated (its directory
     /// lost too, its probe not settled) answers with a vote it does not remember: of five,
@@ -1682,6 +2077,15 @@ mod props {
             } else {
                 v
             }
+        };
+        // (the answers of nodes 2 on, each naming every node of `n` its voters, as a cluster
+        // where every node votes)
+        let told = |answers: &[(VoteOf<Types>, Option<u64>, bool)], others: usize, n: u64| {
+            let all: Vec<u64> = (1..=n).collect();
+            let answers: Vec<(u64, Probed)> = (answers.iter().zip(2..))
+                .map(|(&(v, last, gated), id)| (id, (v, last, gated, all.clone())))
+                .collect();
+            super::told(&answers, others, &all.iter().copied().collect())
         };
         let (x, c) = (vote(0, 2, false), vote(4, 3, true));
         let answers = [(x, None, true), (c, Some(9), false), (c, Some(9), false)];
@@ -1811,7 +2215,7 @@ mod props {
         let db = open_db(dir.path()).unwrap();
         assert_eq!(format(&db), [2], "a new store");
         set_rejoining(&db, true).unwrap();
-        assert_eq!(format(&db), [FORMAT], "a store marked rejoin");
+        assert_eq!(format(&db), [3], "a store marked rejoin");
         drop(db);
         let db = open_db(dir.path()).expect("format 3 refused");
         assert!(rejoining(&db).unwrap());
@@ -2137,6 +2541,8 @@ mod model {
 
     struct Cluster {
         n: u64,
+        /// The voters of the first start (`Config::voters`): every node unless `start_with`.
+        voters: Vec<u64>,
         net: Arc<Net>,
         dir: tempfile::TempDir,
         planes: Vec<Arc<Plane>>,
@@ -2181,9 +2587,16 @@ mod model {
 
     impl Cluster {
         async fn start(n: u64) -> Cluster {
+            Cluster::start_with(n, (1..=n).collect()).await
+        }
+
+        /// A cluster of `n` nodes whose first start names `voters`; the leader adds the others
+        /// as learners (`learners`).
+        async fn start_with(n: u64, voters: Vec<u64>) -> Cluster {
             let planes = (0..n).map(|_| Arc::new(Plane::default())).collect();
             let cluster = Cluster {
                 n,
+                voters,
                 net: Arc::default(),
                 dir: tempfile::tempdir().unwrap(),
                 planes,
@@ -2212,7 +2625,8 @@ mod model {
             let cfg = Config {
                 id,
                 dir: self.dir.path().join(id.to_string()),
-                voters: (1..=self.n).collect(),
+                voters: self.voters.clone(),
+                nodes: (1..=self.n).collect(),
                 ..Default::default()
             };
             let wire = Arc::new(Link(id, self.net.clone()));
@@ -2227,6 +2641,34 @@ mod model {
             if let Some(node) = node {
                 node.shutdown().await;
             }
+        }
+
+        /// The leader's `reconcile` of the list of every node, as a node calls it after each
+        /// confirmation, until every running node's log has every other node a voter or a
+        /// learner.
+        async fn learners(&self) {
+            let all: BTreeSet<u64> = (1..=self.n).collect();
+            self.reconcile(&all).await;
+        }
+
+        async fn reconcile(&self, list: &BTreeSet<u64>) {
+            for _ in 0..200 {
+                let nodes: Vec<_> = self.net.nodes.lock().values().cloned().collect();
+                for n in &nodes {
+                    let _ = n.reconcile(list).await;
+                }
+                let has = |m: &Members| {
+                    let mut known: BTreeSet<u64> = m.learners.iter().copied().collect();
+                    known.extend(m.voters.iter().copied());
+                    let voters: BTreeSet<u64> = m.voters.iter().copied().collect();
+                    known == (list | &voters)
+                };
+                if nodes.iter().all(|n| has(&n.members())) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("the learners of {list:?} are not on every node");
         }
 
         fn node(&self, id: u64) -> Option<Arc<Consensus>> {
@@ -2709,7 +3151,7 @@ mod model {
             c.stop(2).await;
             c.open(2).await;
             let probed = c.node(1).unwrap().call::<Probed>(2, &Msg::Probe).await;
-            let (vote, last, _) = probed.expect("no answer");
+            let (vote, last, ..) = probed.expect("no answer");
             let heard = vote.is_committed() || last.is_some_and(|i| i > 0);
             assert!(
                 heard,
@@ -3385,6 +3827,7 @@ mod model {
             let planes = (0..n).map(|_| Arc::new(Plane::default())).collect();
             let c = Cluster {
                 n,
+                voters: (1..=n).collect(),
                 net: Arc::default(),
                 dir: tempfile::tempdir().unwrap(),
                 planes,
@@ -3441,6 +3884,7 @@ mod model {
             let planes = (0..n).map(|_| Arc::new(Plane::default())).collect();
             let c = Arc::new(Cluster {
                 n,
+                voters: (1..=n).collect(),
                 net: Arc::default(),
                 dir: tempfile::tempdir().unwrap(),
                 planes,
@@ -3540,6 +3984,263 @@ mod model {
             c.settled().await;
             for id in [1, 2] {
                 assert_eq!(*c.confirmed(id).await, both, "node {id}");
+            }
+        });
+    }
+
+    /// An operator's change through node `via`, asked again while no leader answers (the one
+    /// it knew may be stopped: an election takes a lease and more).
+    async fn change(c: &Cluster, via: u64, ch: VoterChange) -> Result<(), String> {
+        for _ in 0..20 {
+            if let Ok(answer) = c.node(via).unwrap().change(ch).await {
+                return answer;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        panic!("no leader in reach took {ch:?}");
+    }
+
+    /// The voters and learners node `id` has, as sets.
+    fn roles(c: &Cluster, id: u64) -> (BTreeSet<u64>, BTreeSet<u64>) {
+        let m = c.node(id).unwrap().members();
+        (
+            m.voters.into_iter().collect(),
+            m.learners.into_iter().collect(),
+        )
+    }
+
+    fn set<const K: usize>(ids: [u64; K]) -> BTreeSet<u64> {
+        BTreeSet::from(ids)
+    }
+
+    /// Why: every node was a voter, for good: a write waited on a majority of all of them, and
+    /// a dead node stayed a voter. Of five nodes, three vote and two are learners: the log goes
+    /// on with a voter and both learners down, and stops with two voters down whatever the
+    /// learners do, which never vote, lead or count toward a commit (the Voters model,
+    /// `learners_uncounted`). (Failed first: there were no learners, every node a voter.)
+    #[test]
+    fn of_five_nodes_three_vote_and_the_learners_count_toward_no_commit() {
+        paused(async {
+            let c = Cluster::start_with(5, vec![1, 2, 3]).await;
+            c.learners().await;
+            for id in 1..=5 {
+                assert_eq!(roles(&c, id), (set([1, 2, 3]), set([4, 5])), "node {id}");
+            }
+            // a learner asks the leader, as any node does
+            c.commit(4, &acme()[0]).await.unwrap();
+            assert!(!c.node(4).unwrap().votes() && c.node(1).unwrap().votes());
+            c.stop(4).await;
+            c.stop(5).await;
+            c.stop(3).await;
+            c.commit(1, &acme()[1]).await.unwrap();
+            // two voters down: the learners up again do not make a majority
+            c.open(4).await;
+            c.open(5).await;
+            c.stop(2).await;
+            let refused = c.node(4).unwrap().propose(probe::command("bolt")).await;
+            assert!(refused.is_err(), "committed by one voter and two learners");
+            assert!(
+                (4..=5).all(|id| c.node(id).unwrap().led_term().is_none()),
+                "a learner leads"
+            );
+            c.mend().await;
+            c.commit(1, &probe::command("bolt")).await.unwrap();
+            assert_eq!(
+                probe::count(&*c.confirmed(5).await),
+                2,
+                "the learner applies the log"
+            );
+        });
+    }
+
+    /// Why: a dead voter stayed one for good. The operator replaces it with a learner (a
+    /// promotion, then the demotion: one voter at a time); the log goes on with the dead node
+    /// still down and a second voter down too, and once the list leaves the node out its
+    /// learner goes (`reconcile`).
+    #[test]
+    fn a_dead_voter_is_replaced_by_a_learner_and_then_leaves_with_the_list() {
+        paused(async {
+            let c = Cluster::start_with(5, vec![1, 2, 3]).await;
+            c.learners().await;
+            c.commit(1, &acme()[0]).await.unwrap();
+            c.stop(3).await;
+            let replace = VoterChange::Replace { dead: 3, with: 4 };
+            assert_eq!(change(&c, 5, replace).await, Ok(()));
+            for id in [1, 2, 4, 5] {
+                assert_eq!(roles(&c, id), (set([1, 2, 4]), set([3, 5])), "node {id}");
+            }
+            c.stop(2).await;
+            c.open(2).await;
+            c.stop(1).await; // (with 3 down: 2 and 4 of the voters 1, 2, 4)
+            c.commit(2, &acme()[1]).await.unwrap();
+            c.open(1).await;
+            c.reconcile(&set([1, 2, 4, 5])).await;
+            assert_eq!(roles(&c, 1), (set([1, 2, 4]), set([5])));
+        });
+    }
+
+    /// Why: an operator's change must leave the voters a majority can keep: one that is not
+    /// a learner is not promoted, a learner that does not hold the log is not (a voter that
+    /// lags holds back every commit it counts in), and a demotion that would leave fewer than
+    /// three voters of five nodes is refused, until a learner is promoted first.
+    #[test]
+    fn a_change_that_would_weaken_the_voters_is_refused() {
+        paused(async {
+            let c = Cluster::start_with(5, vec![1, 2, 3]).await;
+            c.learners().await;
+            let n = c.node(1).unwrap();
+            let why = |r: Result<(), String>| r.expect_err("a change done");
+            assert!(
+                why(n.change(VoterChange::Promote(2)).await.unwrap()).contains("already a voter")
+            );
+            assert!(why(n.change(VoterChange::Promote(9)).await.unwrap()).contains("no learner"));
+            assert!(why(n.change(VoterChange::Demote(4)).await.unwrap()).contains("no voter"));
+            assert!(
+                why(n.change(VoterChange::Demote(2)).await.unwrap()).contains("leave 2 voters")
+            );
+            let itself = VoterChange::Replace { dead: 2, with: 2 };
+            assert!(why(n.change(itself).await.unwrap()).contains("itself"));
+            c.stop(5).await;
+            // (unheard from for longer than a lease: down, for all the leader can tell)
+            let lease = leader0_node::node::control_election_ms().1;
+            tokio::time::sleep(Duration::from_millis(2 * lease)).await;
+            let down = n.change(VoterChange::Promote(5)).await.unwrap();
+            assert!(why(down).contains("does not hold"));
+            assert_eq!(
+                roles(&c, 1).0,
+                set([1, 2, 3]),
+                "a refused change changed the voters"
+            );
+            c.open(5).await;
+            assert_eq!(n.change(VoterChange::Promote(5)).await.unwrap(), Ok(()));
+            assert_eq!(n.change(VoterChange::Promote(4)).await.unwrap(), Ok(()));
+            assert_eq!(n.change(VoterChange::Demote(2)).await.unwrap(), Ok(()));
+            assert_eq!(roles(&c, 3), (set([1, 3, 4, 5]), set([2])));
+            c.commit(2, &acme()[0]).await.unwrap();
+        });
+    }
+
+    /// Why: an upgraded cluster's log names every node a voter, and its configs now name three
+    /// (the default): the log, not the config, says who votes, so nothing changes until an
+    /// operator demotes, and a demotion of one voter at a time shrinks it.
+    #[test]
+    fn a_cluster_where_every_node_votes_keeps_them_until_an_operator_demotes() {
+        paused(async {
+            let mut c = Cluster::start(5).await;
+            c.commit(1, &acme()[0]).await.unwrap();
+            for id in 1..=5 {
+                c.stop(id).await;
+            }
+            c.voters = vec![1, 2, 3];
+            for id in 1..=5 {
+                c.open(id).await;
+            }
+            c.learners().await;
+            c.commit(2, &acme()[1]).await.unwrap();
+            assert_eq!(roles(&c, 4), (set([1, 2, 3, 4, 5]), set([])));
+            let n = c.node(3).unwrap();
+            assert_eq!(n.change(VoterChange::Demote(5)).await.unwrap(), Ok(()));
+            assert_eq!(n.change(VoterChange::Demote(4)).await.unwrap(), Ok(()));
+            assert_eq!(roles(&c, 1), (set([1, 2, 3]), set([4, 5])));
+            c.stop(4).await;
+            c.stop(5).await;
+            c.stop(1).await;
+            c.commit(2, &probe::command("bolt")).await.unwrap();
+        });
+    }
+
+    /// Why: a node that lost its directory came back a voter whatever it had been, and its
+    /// rejoin counted every answer toward the half of the cluster it needs: a learner, which
+    /// never voted, is in no majority it helped elect. A wiped learner rejoins a learner, and
+    /// a wiped voter a voter, the half counted of the voters the answers name.
+    #[test]
+    fn a_wiped_learner_rejoins_a_learner_and_a_wiped_voter_a_voter() {
+        paused(async {
+            let c = Cluster::start_with(5, vec![1, 2, 3]).await;
+            c.learners().await;
+            c.commit(1, &acme()[0]).await.unwrap();
+            c.wipe(5).await;
+            c.settled().await;
+            c.learners().await;
+            assert_eq!(roles(&c, 5), (set([1, 2, 3]), set([4, 5])));
+            assert!(!c.node(5).unwrap().votes());
+            c.wipe(3).await;
+            c.settled().await;
+            c.learners().await;
+            assert_eq!(roles(&c, 3), (set([1, 2, 3]), set([4, 5])));
+            c.commit(3, &acme()[1]).await.unwrap();
+        });
+    }
+
+    /// Why: the voters of a rejoin's half are those the answers name. Of five nodes, three of
+    /// them voters, a wiped voter's answers from the two learners and one voter are not half
+    /// the voters (one voter answered, the other in the majority it may have helped elect
+    /// unheard): it asks again. Counted as every node's answers, three of four were half of five.
+    #[test]
+    fn a_learner_s_answer_counts_toward_no_half() {
+        let c = openraft::Vote::new_committed(4, 1);
+        let voters = vec![1, 2, 3];
+        let a = |id| (id, (c, Some(9), false, voters.clone()));
+        let first = set([1, 2, 3]);
+        assert_eq!(told(&[a(2), a(4), a(5)], 4, &first), None);
+        assert_eq!(
+            told(&[a(1), a(2), a(4)], 4, &first),
+            Some(Gate::Floor {
+                floor: c,
+                leader: None
+            })
+        );
+        // a first start waits while a peer's config names other voters
+        let pristine =
+            |id, voters: Vec<u64>| (id, (openraft::Vote::new(0, id), None, true, voters));
+        let agree = [pristine(2, vec![1, 2, 3]), pristine(3, vec![1, 2, 3])];
+        assert_eq!(told(&agree, 2, &first), Some(Gate::Open));
+        let other = [pristine(2, vec![1, 2, 3]), pristine(3, vec![1, 2])];
+        assert_eq!(
+            told(&other, 2, &first),
+            None,
+            "a first start on two first entries"
+        );
+    }
+
+    /// Why: a node of the release before reads `state.redb` of format 2 or 3 and takes every
+    /// node of its config for a voter; a store whose log made a learner is format 4, which it
+    /// refuses. A cluster where every node votes stays format 2, and rolls back. (N-1: format
+    /// 2 and 3 stores are read; format 5 and 1 are refused.)
+    #[test]
+    fn a_store_whose_log_made_a_learner_is_format_4_and_one_where_every_node_votes_is_not() {
+        let format = |dir: &Path| {
+            let db = redb::Database::open(dir.join("state.redb")).unwrap();
+            let tx = db.begin_read().unwrap();
+            let meta = tx.open_table(META).unwrap();
+            meta.get("format").unwrap().unwrap().value().to_vec()
+        };
+        paused(async {
+            let c = Cluster::start_with(4, vec![1, 2, 3]).await;
+            c.learners().await;
+            c.commit(1, &acme()[0]).await.unwrap();
+            let all = Cluster::start(3).await;
+            all.commit(1, &acme()[0]).await.unwrap();
+            for id in 1..=4 {
+                c.stop(id).await;
+                assert_eq!(format(&c.dir.path().join(id.to_string())), [4], "node {id}");
+            }
+            for id in 1..=3 {
+                all.stop(id).await;
+                let dir = all.dir.path().join(id.to_string());
+                assert_eq!(format(&dir), [2], "node {id}");
+                open_db(&dir).unwrap();
+                for (f, readable) in [(1u8, false), (3, true), (4, true), (5, false)] {
+                    let db = redb::Database::open(dir.join("state.redb")).unwrap();
+                    let tx = db.begin_write().unwrap();
+                    tx.open_table(META)
+                        .unwrap()
+                        .insert("format", [f].as_slice())
+                        .unwrap();
+                    tx.commit().unwrap();
+                    drop(db);
+                    assert_eq!(open_db(&dir).is_ok(), readable, "format {f}");
+                }
             }
         });
     }
@@ -3780,6 +4481,7 @@ mod model {
             let n = 3;
             let c = Cluster {
                 n,
+                voters: (1..=n).collect(),
                 net: Arc::default(),
                 dir: tempfile::tempdir().unwrap(),
                 planes: (0..n).map(|_| Arc::new(Plane::default())).collect(),

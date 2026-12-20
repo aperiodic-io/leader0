@@ -1195,11 +1195,20 @@ impl<T: Tenancy> NodeOf<T> {
     /// Opens the control plane's log and keeps this node's copy of its state confirmed
     /// (the KeyLease model in crates/models/src/control.rs: a question to the leader every quarter of a lease).
     async fn open_control(self: &Arc<Self>) -> Result<()> {
-        let voters = self.local.cfg.peers.iter().map(|p| p.id as u64);
+        // (the config's list and this node: a cluster's first start, which names the voters, is
+        // of the nodes every config names)
+        let cfg = &self.local.cfg;
+        let me = (cfg.id, &*cfg.domain);
+        let nodes: Vec<(u64, &str)> = (cfg.peers.iter().map(|p| (p.id, &*p.domain)))
+            .chain([me])
+            .map(|(id, d)| (id as u64, d))
+            .collect();
+        let voters = crate::consensus::voter_set(&nodes, cfg.control_voters);
         let cfg = crate::consensus::Config {
             id: self.local.cfg.id as u64,
             dir: self.local.cfg.data_dir.join("control"),
-            voters: voters.chain([self.local.cfg.id as u64]).collect(),
+            voters,
+            nodes: nodes.iter().map(|n| n.0).collect(),
             heartbeat_ms: self.local.cfg.control_heartbeat_ms,
             election_ms: self.local.cfg.control_election_ms,
             hold_commit: self.local.cfg.hold_control_commit.clone(),
@@ -1267,6 +1276,19 @@ impl<T: Tenancy> NodeOf<T> {
                     _ => {}
                 }
                 answered = confirmed.is_ok();
+                // (the leader adds the list's nodes the log lacks as learners, and removes
+                // the learners the list leaves out: `Consensus::reconcile`)
+                let listed = node.upgrade().map(|n| {
+                    let m = n.members();
+                    (m.nodes.iter())
+                        .map(|m| m.id as u64)
+                        .collect::<BTreeSet<u64>>()
+                });
+                if let Some(listed) = listed
+                    && let Err(e) = c.reconcile(&listed).await
+                {
+                    tracing::debug!("the control plane's learners: {e:#}");
+                }
                 tokio::time::sleep(Duration::from_millis(crate::control::CONFIRM_MS)).await;
             }
             c.shutdown().await;
