@@ -67,9 +67,9 @@ Within one stream generation a node's observable mode is:
 - `Unclaimed`: no plain writer batch is acknowledged and no owner has a majority of
   promises.
 - `Writer`: a plain writer batch is acknowledged and no owner has a majority of promises.
-- `Owned(epoch)`: a claim at `epoch` has a majority of promises (and, when established,
-  has an owner log adopted by a majority). A partial promise below the majority is not
-  `Owned`.
+- `Owned(epoch)`: a claim at `epoch` has the promises the fence-set rule needs (§4.1: every
+  node until an owner's log is handed over, then a majority) and, when established, an owner
+  log adopted by a majority. A partial promise is not `Owned`.
 - `mixed` is forbidden by the exclusive-mode invariant. The forbidden state is an
   acknowledged plain writer batch together with a successful ownership claim.
 
@@ -119,7 +119,8 @@ Evidence rules:
 existing `OwnedStreams`/`OwnedCopies`):**
 
 - `Takeover`: gather distinct promises and copies, rank only prefixes actually held,
-  require a majority of each list named by replies (and of the count read), persist
+  require the fence-set rule's promises of each list named by replies and of the count read
+  (§4.1: all of them, or a majority once a promise handed over an owner's log), persist
   adoption on a majority, and only then treat the claim as successful (`Own`). A partial
   promise or failed adoption is not ownership.
 - `Append`/`OldAck(S)`: reserve the next position before dispatch; a node's acceptance
@@ -222,10 +223,59 @@ different availability or product cost:
 - claims are refused on streams whose writers may acknowledge below a majority;
 - a stream records its mode (plain or owned) when it is created.
 
-**Current code on main does not have the fixed-list refusal rules from the draft writer
-model** (`refuse_written`, `look_after`, `by_log`): a plainly written stream can be claimed
-even when the writer acknowledged on a majority. Those rules remain the draft fix;
-`OwnedWriter` models them as switches and keeps the counterexample with them off.
+**The fence-set rule (built).** The policy chosen is the first alternative: a claim needs
+`n - k + 1` promises, `k` the number of nodes a plain writer's batch may be acknowledged on,
+never fewer than a majority (`OwnedWriter` rule `fence_set`; `decide::claim_need`). Every
+claim set then meets every writer acknowledgement set at a node that holds the writer's data,
+and with the fixed-list refusal rules (`refuse_written`, `look_after`, `by_log`, now in the
+code) that node refuses. The rules are taken over from the draft fix of leader0#42, which this
+change supersedes: its refusal (`Refused::Written`, answered `OwnerCode::Exists`) is kept, its
+look moved under the plain-write gate and into the replica engine, and the claim's quorum
+added, without which its refusal covered only majority writers.
+
+*How a claim learns `k`.* Nothing on a stream's nodes records the `copies` a producer used
+for a batch (it is the append request's, `encode_append`), so the code takes the fewest a
+writer may use, `k = 1` (`decide::WRITER_COPIES`): a claim needs every node of the stream and
+of each list its answers name. One exception keeps later claims available: a claim one of
+whose promises handed over an owner's log needs a majority (rule `owned_log`). That log was
+adopted after a claim that every node promised, and each node that promised refuses plain
+writes from then on (`owner_refuses_write`), so no writer's batch can be acknowledged on the
+stream any more; a raised fence is no such sign, since a partial or refused claim leaves one
+(`MC_owned_writer_k1_fence_as_log` fails `ExclusiveMode`). The alternatives considered:
+
+- *The stream's class or config*: a minimum writer `copies` per class, with plain appends
+  below it refused. It needs a field every operator sets correctly and a placement-list
+  format change, and a wrong setting breaks exclusion silently.
+- *The copies count recorded with the writer's log on the nodes, reported in promise
+  replies*: a segment or index format change, and the count would be read only from the
+  nodes that hold the batch, which refuse the claim anyway; a claim that never reaches them
+  learns nothing from it.
+- *The worst case (`k = 1`)*: chosen, with the owner's-log exception. No disk or list format
+  changes; the wire gains one `Refused` variant, which a node of the release before reads
+  as no answer (its claim fails, outcome unknown).
+
+*Availability cost.* A stream's first claim (and the first after a delete) needs every node of
+the stream up; with one down it fails and says why (`decide::unclaimed`: "no owner has held
+the stream: a claim needs all 3 of its nodes' promises"). A refused promise stores nothing and
+raises no fence (`decide::written`), so a failed claim does not shut the writer out of its own
+stream at the node that refused.
+
+Model results (each `pr`, pinned in `owned_writer::tests`): `MC_owned_writer_k1` (30,411
+states), `_k2` (61,841) and `_k3` (59,640) hold with the shortcut on; `_k1_short` and
+`_k2_short` (a claim at `n - k`, the "one too few" switch `claim_short`) fail `ExclusiveMode`,
+as `MC_owned_writer_minority` (the same claim at a majority, rule off) fails
+`WriterStreamUnclaimed`; the rule without one of the refusal rules fails
+(`_k1_claimed`, `_k1_look_first`, `_k1_by_fence`). Every earlier config keeps its verdict and
+state count.
+
+At the code: `decide::written` and `decide::claim_need`/`claimed` (property test against a
+reference written from the rule), the replica engine's `Event::Promise { written }` (the host
+looks at `Store::ends` under `plain_fence_gate`, and raises the RAM fence only when the node
+holds no writer's log), the coordinator's takeover (`Coordinator::promised`). The replica and
+coordinator differentials (`model_replica`, `model_coordinator`) run their references through
+the same steps, with written streams in their schedules;
+`node::props_edition::a_claim_of_a_stream_a_writer_wrote_is_refused_and_the_writer_writes_on`
+failed first (`left: "None"`, `right: "Some(Written)"`).
 
 ### 4.2 Reverse rule: a promised owner refuses an incompatible plain write
 
@@ -296,11 +346,17 @@ batch already stored on A or B is learned by new nodes C, D and E during the fol
   peer is followed, even a one-copy writer acknowledgement is learned
   (`MC_owned_writer_copies_minority` holds).
 
-Required policy/protocol changes for copy changes therefore remain: a safe writer
-acknowledgement policy (a majority, or one of the alternatives in §4.1), the draft
-fixed-list refusal rules, and fresh follow/evidence transfer before settlement. Local
-refusal alone still cannot establish exclusion for a sub-majority writer whose copies lie
-outside the claim majority (`MC_owned_writer_minority`).
+With the fence-set rule (§4.1) on the new list (`WriterCopies`, `k = 1`): on a raise every
+old node is on the new list, so a claim of all of it meets the writer's node even on the
+stale follow (`MC_owned_writer_copies_k1_stale` holds, 23,286 states;
+`MC_owned_writer_copies_k1` 6,522; one too few, `_copies_k1_short`, fails `ExclusiveMode`).
+On a shrink the writer's node may leave the list, which the rule alone does not reach: the
+fresh follow carries its evidence (`MC_owned_writer_copies_shrink_k1` holds, 24,880 states;
+`_copies_shrink_stale` fails `ExclusiveMode`). The fence-set rule is therefore sufficient on
+a fixed list and on a raise, and on a shrink together with the fresh follow the code already
+has (§5.1). Not modelled: a plain writer acknowledged on a node added after a claim (owner
+first, then writer); its rules are the joint acknowledgement (`Node::joint`, a batch accepted
+by a node not yet settled needs copies on each list since) and `pull_copies` before settling.
 
 ### 4.4 Retention, deletion and recreation
 
@@ -407,7 +463,8 @@ All cases are in `crates/models` and run under `leader0-models pr` unless marked
 | Model | Cases and bounds |
 |---|---|
 | `OwnedWriter` (`owned_writer.rs`) | 3 nodes, one writer batch, up to 2 claims; `MC_owned_writer` 23,082 states; retention config 894 states; recreation config 2,459 states; each rule-off config above fails its named invariant. |
-| `WriterCopies` (`owned_writer.rs`) | 5 nodes, lists ABC → ABCDE, one claim, per-node adoption and follow; `MC_owned_writer_copies` and `MC_owned_writer_copies_minority` 6,627 states; `MC_owned_writer_copies_stale_follow` and `MC_owned_writer_copies_main` fail `ExclusiveMode`. |
+| `OwnedWriter`, fence-set rule | `k` = 1, 2, 3 of 3 nodes, two claims, the owner's-log shortcut; `MC_owned_writer_k1` 30,411, `_k2` 61,841, `_k3` 59,640 states; `_k1_short`, `_k2_short`, `_k1_claimed`, `_k1_look_first`, `_k1_by_fence`, `_k1_fence_as_log` fail `ExclusiveMode` (§4.1). |
+| `WriterCopies` (`owned_writer.rs`) | 5 nodes, lists ABC → ABCDE (and ABCDE → ABC), one claim, per-node adoption and follow; `MC_owned_writer_copies` and `MC_owned_writer_copies_minority` 6,627 states; `MC_owned_writer_copies_stale_follow` and `MC_owned_writer_copies_main` fail `ExclusiveMode`; with the fence-set rule `_copies_k1` 6,522, `_copies_k1_stale` 23,286, `_copies_shrink_k1` 24,880 states, `_copies_k1_short` and `_copies_shrink_stale` fail `ExclusiveMode` (§4.3). |
 | `OwnedSkew` (`owned_skew.rs`) | 5 nodes, per-node list delivery, follow, pull, settlement conditions, handoff and crash; `MC_owned_skew_raise` 46,973 states; `MC_owned_skew_raise_retained` 70,649 states; `MC_owned_skew_shrink` 77,591 states; `MC_owned_skew_shrink_two` 1,771,420 states; `MC_owned_skew_crash` 64,978 states; stale-follow and release-early configs fail `NoLostAck`/`AckKept`. |
 | `OwnedChain` (`owned_skew.rs`) | 5 nodes, L0=L2=ABC and L1=ABCDE, 3 states per node for list progress; `MC_owned_chain` 81,977 states; `MC_owned_chain_skips` fails `NoLostAck`. |
 | `OwnedCoordinator` (`owned_coordinator.rs`) | 3 nodes, a log of 2, 3 events, 3 claims (the client's and a rival's), 5 messages in flight; `MC_owned_coordinator` 2,613,083 states; `MC_owned_coordinator_late_poison`, `MC_owned_coordinator_stale_answer` and `MC_owned_coordinator_early_refusal` fail `OneLogPerEpoch`, `AckHeld` and `RefusedHeldNowhere` (§10.3). |
@@ -444,19 +501,21 @@ Preserved configs and existing tests:
 - Production changes in this stage are the confirmed settlement race (`follow_peers` in
   `hand_off` before `record_handed_off`, with the cluster test above) and the reverse
   plain-write refusal plus serialization gate (`plain_gates`, `owned_fences`,
-  `plain_write_gate`, `plain_fence_gate`; node and cluster tests above). The current code
-  still does not enforce a writer-majority policy for all producers or the draft fixed-list
-  refusal rules (`refuse_written`, `look_after`, `by_log`); those counterexamples are
-  follow-up protocol/policy work, kept independent of any later extraction. `retain_lists`
+  `plain_write_gate`, `plain_fence_gate`; node and cluster tests above). The fence-set
+  rule and the fixed-list refusal rules (`refuse_written`, `look_after`, `by_log`) are built
+  since (§4.1). `retain_lists`
   and `carry_chain` are not separate gaps in the code: `MC_owned_skew_raise` (and the shrink
   configs) hold with `retain_lists` off once `fresh_follow` is on, and `OwnedChain` is a
   model under `retain_lists` on with `fresh_follow` and settlement gating omitted; with the
   code's fresh follow before `record_handed_off`, the old list's replies need not be kept
   after settlement and no intermediate list definition needs to be carried in adoption.
-- The reverse plain-write gate uses the live owned fence and delete floor. A future
-  fixed-list refusal that leaves a fence raised on a writer-only stream must keep its
-  distinction from a granted owner promise when it lands; the model keeps `promised`
-  separate from the raised fence.
+- The reverse plain-write gate uses the live owned fence and delete floor. The fixed-list
+  refusal keeps its distinction from a granted promise by raising no fence at all: the model's
+  `Record` raises the fence before `Look` refuses, and the code instead looks first under the
+  plain-write gate (no plain batch is admitted between the look and the record, so the look
+  sees what the model's later look sees) and stores nothing when it refuses. A fence the
+  refusal does not raise lets an older claim record at that node; it is refused there all the
+  same, by the writer's log.
 - Readers of a stream read every writer log by cursor (`Store::read_logs_timed`,
   `Store::read_kept`, with owner logs capped by `LocalNode::owner_ends` rather than other
   logs filtered out), so a plain writer's batch stored after an owner promise would appear

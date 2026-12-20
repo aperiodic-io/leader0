@@ -1415,14 +1415,40 @@ the nodes the list adds, and off the nodes it leaves out.
   becomes durable before the promise commits; an `Own` at an already live fence takes no gate
   and waits on no plain write. Once a fence is live, plain batches on the stream are refused
   before the gate. `owned_fences` holds `xxh3_64(stream)` and its fence (16 bytes a stream in
-  RAM; a collision can only refuse a plain write on another stream). A failed promise or a
-  claim that later fails still leaves the node's fence raised, so plain writers are refused on
-  that node for that stream until it is deleted and recreated above the floor; they see a bare
+  RAM; a collision can only refuse a plain write on another stream). A promise granted for a
+  claim that later fails still leaves the node's fence raised (a promise refused as a writer's
+  stream, below, raises nothing), so plain writers are refused on that node for that stream
+  until it is deleted and recreated above the floor; they see a bare
   `Rejected` ack (the node logs the reason; no distinct wire reason). A stream deleted and
   recreated above the floor takes writers again. Repair and a hand-off's copies are not
   admission: they copy a batch a peer already holds, are never refused by a fence and never
   count toward an acknowledgement, so a batch acknowledged before a promise still reaches a
   fenced node that missed it (OwnedWriter `Repaired`).
+- **A writer's stream is no owner's to claim, and a claim of a stream no owner has held
+  needs every node**: a node that holds a plain writer's log of a stream (`Store::ends`, which
+  keeps a log retention took all of) and no owner's log refuses a promise
+  (`Refused::Written`, answered to an SDK as `OwnerCode::Exists`), storing nothing and raising
+  no fence (`decide::written`). It looks under the stream's plain-write gate, so no plain
+  batch lands between the look and the promise (`Node::owned_control`; OwnedWriter rules
+  `refuse_written`, `look_after`, `by_log`). A local refusal alone is not enough: a producer's
+  batch may be acknowledged on `copies` = 1 node, and a claim of a majority need never ask
+  it. A claim therefore needs `n - k + 1` promises (the fence-set rule, `decide::claim_need`,
+  `n` the stream's nodes and those of each list named, `k` the fewest copies a plain batch is
+  acknowledged on), so it meets every node set a writer's batch was acknowledged on. Nothing
+  on the nodes records the `copies` a writer used, so `k` is taken as 1: a claim needs every
+  node's promise, unless a promise hands over an owner's log. That log was adopted after a
+  claim every node promised, and each of them refuses plain writes since, so a majority then
+  suffices (rule `owned_log`; a fence alone is no such sign: a refused or partial claim leaves
+  one). The alternatives were the stream's class config (a minimum writer copies, a config
+  field every operator sets and a list format change) and the copies count recorded with the
+  writer's log (a disk-format change, and it would be read only from the nodes that hold the
+  batch, which already refuse). **Limitation (availability):** a stream's first claim, and
+  the first after a delete, needs every one of its nodes up; with one down it fails, saying
+  so (`decide::unclaimed`), and the client claims again once the node is back. Later claims
+  need a majority as before. A stream claimed by a release before this one, by a majority,
+  keeps a majority's claims; while a cluster rolls, a node of the release before promises a
+  writer's stream, and an owner of the release before reads `Written` as no answer (a claim
+  it runs fails, its outcome not known).
 - **An owner's majority is of every list its nodes name**: each node's answer to an owner
   (`ControlResp::Copy`'s `lists`) names the stream's nodes by the list it goes by and by each
   list since it last settled (`Node::owner_lists`), and an owner's takeover (its promises and
