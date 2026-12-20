@@ -102,6 +102,9 @@ fn ids(mask: u32) -> Vec<u32> {
     (0..32).filter(|id| mask & (1 << id) != 0).collect()
 }
 
+/// A peer's last list: its `list_key`, and its rules (`Node::peers_newest`).
+type LastList = ((u64, u64), Arc<Rules>);
+
 fn mask(ids: &[u32]) -> u32 {
     ids.iter()
         .filter(|&&id| id < 32)
@@ -611,7 +614,7 @@ pub struct NodeOf<T: Tenancy> {
     /// takes no plain write before it goes by the newest list its peers do (Placement rule
     /// `restart_looks`), so a peer down since goes by that one or a newer (`classed`); with
     /// that list's owned classes, which a newer list need not keep.
-    peers_newest: parking_lot::Mutex<HashMap<u32, ((u64, u64), Arc<Rules>)>>,
+    peers_newest: parking_lot::Mutex<HashMap<u32, LastList>>,
     /// The peers of the lists since the node settled that its own list leaves out
     /// (`Node::fan_also`), kept so each append does not dial them anew.
     old_peers: parking_lot::Mutex<Vec<Arc<Peer>>>,
@@ -2171,8 +2174,9 @@ impl<T: Tenancy> NodeOf<T> {
         }
         let store = &self.local.store;
         let newly = |s: &str| owned_by(new, s) && !owned_by(old, s);
-        for f in store.frontiers(None) {
-            let l = &f.log;
+        // (every log it holds or keeps a record of, one with no batch durable yet too; one it
+        // cannot read refuses the list)
+        for l in &store.held_logs()? {
             if l.writer != OWNER && newly(&l.stream) && l.epoch >= store.floor(&l.stream) {
                 bail!(
                     "the list makes {:?} owned, and this node holds a plain writer's batch of \

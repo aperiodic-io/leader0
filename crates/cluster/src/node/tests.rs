@@ -8511,6 +8511,50 @@ mod model_owned_class {
         }
     }
 
+    /// Why (review of the owned class, rule `adopt_clean`): repair is never refused, but a
+    /// plain batch it stores between the look at what the node holds and the list going live
+    /// is one that look missed. While a list that makes a class owned holds the plain-write
+    /// gates, a repair's plain batch waits; an owner's batch does not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repair_s_plain_batch_waits_while_a_list_makes_a_class_owned() {
+        let d = tempfile::tempdir().unwrap();
+        let node = node_with(d.path(), &[]).await;
+        let held = node.local.hold_plain_writes().await;
+        let repair = {
+            let node = node.clone();
+            tokio::spawn(async move {
+                let b = Batch::parse(plain("o/x", 0)).unwrap();
+                node.local.store_local(&b, false).await.unwrap()
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!repair.is_finished(), "a repair stored under the hold");
+        drop(held);
+        assert!(matches!(repair.await.unwrap(), Local::Stored));
+    }
+
+    /// Why (review of the owned class, rule `adopt_clean`): the look at what the node holds
+    /// reads its streams' summaries; one that does not read is no look, and the list that makes
+    /// a class owned is refused, not taken as clean.
+    #[tokio::test]
+    async fn a_list_owning_a_class_is_refused_when_the_node_cannot_read_what_it_holds() {
+        let d = tempfile::tempdir().unwrap();
+        let node = node_with(d.path(), &[]).await;
+        let m = node.members();
+        let rules = Rules {
+            scheme: PLACEMENT_SCHEME_OWNED,
+            owned: [("o/*".to_string(), true)].into(),
+            ..m.rules.clone()
+        };
+        node.local.store.set_failpoint(Some("summary:read"));
+        let said = node.adopt_list(1, m.nodes.clone(), rules.clone()).await;
+        node.local.store.set_failpoint(None);
+        let said = format!("{:#}", said.unwrap_err());
+        assert!(said.contains("failpoint"), "{said}");
+        assert_eq!(node.members().version, 0);
+        assert!(node.adopt_list(1, m.nodes.clone(), rules).await.unwrap());
+    }
+
     /// Why (review: rule `adopt_clean` covers a batch on its way): a plain batch admitted under
     /// the list before, not yet stored, is one the look at what the node holds would miss; the
     /// list that makes its stream owned waits for it, then refuses.

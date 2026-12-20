@@ -179,7 +179,8 @@ impl<A: Addon> LocalNode<A> {
     /// one) holds its stream's plain-write gate and is refused once an owner has promised the
     /// stream. Repair (`fenced` false) is not admission: it copies a batch a peer already holds,
     /// is never refused by a promise and never counts toward an acknowledgement (OwnedWriter,
-    /// `Repaired`), so an acknowledged batch a fenced node missed still reaches it.
+    /// `Repaired`), so an acknowledged batch a fenced node missed still reaches it. Its plain
+    /// batches still wait while every gate is held (`hold_plain_writes`).
     pub async fn store_local(&self, batch: &Batch, fenced: bool) -> Result<Local> {
         let _gate = match fenced && batch.id.log.writer != OWNER {
             true => match (self.plain_write_gate(&batch.id.log.stream, || {
@@ -195,6 +196,12 @@ impl<A: Addon> LocalNode<A> {
                     )));
                 }
             },
+            // (repair is never refused, but takes the gate all the same: a list that makes a
+            // class owned holds every gate across its look at what the node holds, and a plain
+            // batch stored under it would be one the look missed, rule `adopt_clean`)
+            false if batch.id.log.writer != OWNER => {
+                Some(self.plain_gate_for(&batch.id.log.stream).read().await)
+            }
             false => None,
         };
         self.store_local_gated(batch, fenced).await
