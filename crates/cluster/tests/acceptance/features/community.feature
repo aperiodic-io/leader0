@@ -24,6 +24,15 @@ Feature: The Community edition is one node that keeps one copy
       | an object store with a tenant's destination | object_store.destinations |
       | an object store with a takeover bound       | object_store.takeover_ms  |
 
+  Scenario: A Community node takes no plain writer of a class its config makes owned, and an owner writes it
+    A class of streams owned in the node's config takes no plain writer's batch, as a cluster's
+    list makes it; an owner claims a stream of it and appends.
+    Given a 1-node cluster with 1 MiB segments, where stream "session/*" is owned
+    Then a new writer of stream "session/1" is refused by node 0
+    When owner "first" takes stream "session/1" over
+    And owner "first" appends 2 events to stream "session/1"
+    Then owner "first" reads every acknowledged event of stream "session/1" at its number, 2 of them
+
   Scenario: The files init writes hold the cluster's token, and are the operator's alone
     Given a 1-node cluster with 1 MiB segments
     Then the files init writes are the operator's alone under a umask of 022, and again when it runs over them

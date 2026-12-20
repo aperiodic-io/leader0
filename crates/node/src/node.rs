@@ -705,9 +705,13 @@ impl<A: Addon> LocalNode<A> {
             .unwrap_or(0);
         // (a promise at the floor's own epoch is the new stream's owner, `Copy::promise`; a
         // delete's floor is above every fence it saw; a stream of an owned class takes no
-        // plain writer's batch at all, OwnedWriter rule `class_refuses`)
-        fence > 0 && fence >= self.store.floor(stream)
-            || self.ext().is_some_and(|x| x.owned_class(stream))
+        // plain writer's batch at all, OwnedWriter rule `class_refuses`: a cluster's node by
+        // the list it goes by, a node on its own by its config, its only list)
+        let class = match self.ext() {
+            Some(x) => x.owned_class(stream),
+            None => self.cfg.stream(stream).is_some_and(|(_, c)| c.owned),
+        };
+        fence > 0 && fence >= self.store.floor(stream) || class
     }
 
     /// The gate a plain writer batch holds across its local admission and durable storage

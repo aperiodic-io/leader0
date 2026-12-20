@@ -2327,3 +2327,32 @@ async fn a_claim_of_a_stream_a_writer_wrote_is_refused_and_the_writer_writes_on(
     );
     assert_eq!(ask_copy(&node, promise("session", 2)).await.1, None);
 }
+
+/// Why (review of the owned class, rule `class_refuses`): a node on its own (the Community
+/// binary) takes the owned class from its config, its only list: a plain writer's batch of a
+/// stream of the class is refused, as a cluster's node refuses it by its list; another stream
+/// takes it.
+#[tokio::test]
+async fn a_node_on_its_own_refuses_a_plain_writer_of_an_owned_class_in_its_config() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = community(d.path());
+    let class = crate::node::config::StreamConfig {
+        owned: true,
+        ..Default::default()
+    };
+    c.streams.insert("o/*".into(), class);
+    let node = LocalNode::start(c).await.unwrap();
+    let plain = |stream: &str| {
+        let log = LogId {
+            stream: stream.into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        Batch::encode(&log, 0, &[(0, &b"plain"[..])]).unwrap()
+    };
+    assert_eq!(
+        node.append(1, plain("o/x")).await.status,
+        AckStatus::Rejected
+    );
+    assert_eq!(node.append(1, plain("p/x")).await.status, AckStatus::Ok);
+}
