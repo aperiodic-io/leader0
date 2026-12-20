@@ -2420,10 +2420,11 @@ async fn a_client_that_signed_in_is_not_held_to_an_unsigned_peers_limits() {
 }
 
 /// Why (review of `Tenant::claim_partitions`): a topic's partitions are claimed as it is
-/// created, one at a time under the owners' lock. One that cannot be claimed (here a plain
-/// writer's batch on its stream; in a cluster, a node down) says the next would fail the
-/// same way, each waiting out its peers' timeouts with every partition's request behind it.
-/// The first failure ends the claims: those left are claimed at their first request.
+/// created, one at a time under the owners' lock. One that cannot be claimed (in a cluster
+/// a node down, which the next shares; here, standing in for it, a plain writer's batch on
+/// the stream) would have each wait out its peers' timeouts with every partition's request
+/// behind it. The first failure, of any kind, ends the claims: those left are claimed at
+/// their first request.
 #[tokio::test]
 async fn a_topic_s_claims_stop_at_the_first_that_fails() {
     let n = node().await;

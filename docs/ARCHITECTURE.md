@@ -1471,7 +1471,9 @@ the nodes the list adds, and off the nodes it leaves out.
   that names one `false`. A config's own list (version 0) refuses plain writes of its owned
   classes but claims no stream by them, and owns nothing at adoption: a node restarted with
   another config could drop one, and the operator's list is checked against what the node
-  holds all the same. A node on its own (leader0-node-single) goes by its config's classes. A
+  holds all the same. A node on its own (leader0-node-single) goes by its config's classes; it opens on a config
+  that makes owned a stream a plain writer wrote, whose writers it then refuses and whose
+  claim the writer's batch refuses too, so delete such a stream before naming its class. A
   node replaced empty, or new, asks its peers' lists before its first acknowledgement (above,
   Recovery), so it goes by the cluster's classes before it takes a write. Kafka
   partitions are owned streams: give the list an owned class for the listener's prefix
