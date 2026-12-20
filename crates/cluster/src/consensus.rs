@@ -733,6 +733,10 @@ pub use crate::proto::VoterChange;
 pub struct Members {
     pub voters: Vec<u64>,
     pub learners: Vec<u64>,
+    /// The learners that are voters demoted while they rejoin (`Rejoins`): the voters they
+    /// will be once they hold the log. One whose machine is gone for good is given up with a
+    /// demotion (`VoterChange::Demote`).
+    pub rejoining: Vec<u64>,
     pub leader: Option<u64>,
 }
 
@@ -1194,7 +1198,9 @@ impl<T: Tenancy> ConsensusOf<T> {
     /// Limitation: a first start waits for every node to answer, and a rejoin for half the
     /// cluster; one node that never comes holds a first start back.
     async fn settle(self: Arc<Self>, db: Arc<redb::Database>) {
-        let others: Vec<u64> = self
+        // (the config's nodes, and the voters the answers name: a voter a newer list added is
+        // in no config of the nodes before it)
+        let mut others: Vec<u64> = self
             .nodes
             .iter()
             .copied()
@@ -1211,6 +1217,14 @@ impl<T: Tenancy> ConsensusOf<T> {
                 .into_iter()
                 .flatten()
                 .collect();
+            let named = (answers.iter()).flat_map(|(_, a)| a.3.iter().copied());
+            let new: BTreeSet<u64> = named
+                .filter(|&v| v != self.id && !others.contains(&v))
+                .collect();
+            if !new.is_empty() {
+                others.extend(new);
+                continue;
+            }
             // (a node that heard from no leader names its config's first voters, or its log's
             // first entry's, the same)
             let pristine = |a: &Probed| !a.0.is_committed() && a.1.is_none_or(|i| i == 0);
@@ -1476,17 +1490,20 @@ impl<T: Tenancy> ConsensusOf<T> {
     /// The voters and learners of the log, as this node has it, and the leader it knows of.
     pub fn members(&self) -> Members {
         use openraft::async_runtime::watch::WatchReceiver;
-        let (voters, learners) = {
+        let (voters, learners, rejoining) = {
             let m = self.raft.metrics();
             let m = m.borrow_watched();
             let membership = m.membership_config.membership();
             let voters: Vec<u64> = membership.voter_ids().collect();
             let learners: Vec<u64> = membership.non_write_voter_ids().collect();
-            (voters, learners)
+            let marked = |id: &&u64| membership.get_node(id) == Some(&Some(true));
+            let rejoining = learners.iter().filter(marked).copied().collect();
+            (voters, learners, rejoining)
         };
         Members {
             voters,
             learners,
+            rejoining,
             leader: self.leader(),
         }
     }
@@ -1581,6 +1598,15 @@ impl<T: Tenancy> ConsensusOf<T> {
             }
             VoterChange::Replace { dead, with } => (Some(with), Some(dead)),
         };
+        // (a replacement whose promotion is to do replaces a voter, or one that rejoins: a
+        // learner named is a mistake, not a demotion done)
+        if let VoterChange::Replace { dead, with } = c
+            && !voters.contains(&with)
+            && !voters.contains(&dead)
+            && !self.marked(dead)
+        {
+            return refused(format!("node {dead} is no voter"));
+        }
         // (done already: skipped)
         let promote = promote.filter(|id| !voters.contains(id));
         let demote = demote.filter(|id| !learners.contains(id) || self.marked(*id));
@@ -1593,9 +1619,10 @@ impl<T: Tenancy> ConsensusOf<T> {
             if !voters.contains(&id) && !learners.contains(&id) {
                 return refused(format!("node {id} is no voter"));
             }
-            // (the voters left after the whole change)
+            // (the voters left after the whole change, of the nodes the membership has)
             let left = voters.len() + promote.is_some() as usize - voters.contains(&id) as usize;
-            if left == 0 || (self.nodes.len() >= 3 && left < 3) {
+            let nodes = self.nodes.len().max(voters.len() + learners.len());
+            if left == 0 || (nodes >= 3 && left < 3) {
                 return refused(format!(
                     "demoting node {id} would leave {left} voters: at least 3 in a cluster of 3 \
                      nodes or more (promote a learner first, or replace it)"
@@ -1616,10 +1643,11 @@ impl<T: Tenancy> ConsensusOf<T> {
                 use openraft::async_runtime::watch::WatchReceiver;
                 self.raft.metrics().borrow_watched().last_log_index
             };
-            let held = self.raft.wait(Some(PATIENCE));
             // (and answers now: one down that held the log when it went would be a voter
-            // that answers nothing)
-            if held.replication(id, last, u64::MAX).await.is_err() || !self.heard(id) {
+            // that answers nothing. Asked first, and the wait half the asker's patience, so
+            // that the refusal reaches it)
+            let held = self.raft.wait(Some(PATIENCE / 2));
+            if !self.heard(id) || held.replication(id, last, u64::MAX).await.is_err() {
                 return refused(format!(
                     "learner {id} does not hold the leader's log (is it up?)"
                 ));
@@ -4548,6 +4576,112 @@ mod model {
             c.wipe(voter).await;
             c.settled().await;
             roles_become(&c, leader, (set([1, 2, 3]), set([4, 5]))).await;
+        });
+    }
+
+    /// Why (second review): a wiped voter asked only the nodes of its config: with a voter a
+    /// newer list added among the voters, it found too few of them for its half and stayed
+    /// gated for good. It asks the voters the answers name too.
+    #[test]
+    fn a_wiped_voter_asks_the_voters_a_newer_list_added() {
+        paused(async {
+            let mut c = Cluster::start_with(3, vec![1, 2, 3]).await;
+            c.n = 4;
+            c.planes.push(Arc::new(Plane::default()));
+            c.open(4).await;
+            c.learners().await;
+            c.settled().await;
+            assert_eq!(
+                change(&c, 3, VoterChange::Replace { dead: 2, with: 4 }).await,
+                Ok(())
+            );
+            c.stop(2).await;
+            // (its config names nodes 1 to 3 alone)
+            c.n = 3;
+            c.wipe(1).await;
+            c.n = 4;
+            c.settled().await;
+            roles_become(&c, 1, (set([1, 3, 4]), set([2]))).await;
+        });
+    }
+
+    /// Why (second review): `--replace 3 --with 4` with 3 a learner (a typo for a voter)
+    /// promoted 4, demoted nothing and was answered done: four voters, the dead one counting.
+    /// A replacement of a node that is no voter is refused while its promotion is to do; and
+    /// the fewest voters a demotion may leave is counted of the membership's nodes, not of
+    /// this node's config (a cluster grown by lists from two nodes to five).
+    #[test]
+    fn a_replacement_of_no_voter_is_refused_and_the_least_voters_are_the_membership_s() {
+        paused(async {
+            let c = Cluster::start_with(5, vec![1, 2, 3]).await;
+            c.learners().await;
+            let typo = VoterChange::Replace { dead: 4, with: 5 };
+            let r = change(&c, 1, typo).await;
+            assert!(r.as_ref().is_err_and(|e| e.contains("no voter")), "{r:?}");
+            roles_become(&c, 1, (set([1, 2, 3]), set([4, 5]))).await;
+            let mut small = Cluster::start_with(2, vec![1, 2]).await;
+            small.n = 4;
+            small
+                .planes
+                .extend((0..2).map(|_| Arc::new(Plane::default())));
+            small.open(3).await;
+            small.open(4).await;
+            small.learners().await;
+            small.settled().await;
+            assert_eq!(change(&small, 1, VoterChange::Promote(3)).await, Ok(()));
+            let r = change(&small, 1, VoterChange::Demote(1)).await;
+            assert!(
+                r.as_ref().is_err_and(|e| e.contains("leave 2 voters")),
+                "{r:?}"
+            );
+        });
+    }
+
+    /// Why (second review): a promotion of a learner that is down waited for its replication as
+    /// long as the operator's request may take, and the request timed out ("deadline has
+    /// elapsed") before the refusal the runbook promises. It is refused in time.
+    #[test]
+    fn a_promotion_of_a_learner_that_is_down_is_refused_in_time() {
+        paused(async {
+            let c = Cluster::start_with(5, vec![1, 2, 3]).await;
+            c.learners().await;
+            c.stop(5).await;
+            c.commit(1, &acme()[0]).await.unwrap();
+            let lease = leader0_node::node::control_election_ms().1;
+            tokio::time::sleep(Duration::from_millis(2 * lease)).await;
+            let r = c.node(2).unwrap().change(VoterChange::Promote(5)).await;
+            assert!(
+                matches!(&r, Ok(Err(e)) if e.contains("does not hold")),
+                "{r:?}"
+            );
+        });
+    }
+
+    /// Why (second review): a voter whose rejoin stopped after its demotion (its machine gone
+    /// for good) was an ordinary learner to the operator, kept for good by `reconcile`, and
+    /// promoted again by any machine later started under its id. The answer names it as
+    /// rejoining; a demotion gives the rejoin up, and the list then takes it out.
+    #[test]
+    fn a_voter_whose_rejoin_stopped_is_named_and_a_demotion_gives_it_up() {
+        paused(async {
+            let c = Cluster::start_with(5, vec![1, 2, 3]).await;
+            c.learners().await;
+            c.commit(1, &acme()[0]).await.unwrap();
+            let leader = c.node(1).unwrap().leader().unwrap();
+            let voter = (1..=3).find(|&v| v != leader).unwrap();
+            let n = c.node(leader).unwrap();
+            let mark = ChangeMembers::SetNodes(BTreeMap::from([(voter, Some(true))]));
+            n.raft.change_membership(mark, true).await.unwrap();
+            let demote = ChangeMembers::RemoveVoters(BTreeSet::from([voter]));
+            n.raft.change_membership(demote, true).await.unwrap();
+            c.stop(voter).await;
+            assert_eq!(n.members().rejoining, vec![voter]);
+            assert_eq!(change(&c, leader, VoterChange::Promote(4)).await, Ok(()));
+            assert_eq!(change(&c, leader, VoterChange::Demote(voter)).await, Ok(()));
+            assert!(n.members().rejoining.is_empty());
+            let list: BTreeSet<u64> = (1..=5).filter(|&id| id != voter).collect();
+            c.reconcile(&list).await;
+            assert!(!n.members().learners.contains(&voter));
         });
     }
 

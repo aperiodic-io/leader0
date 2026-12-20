@@ -859,7 +859,11 @@ nothing.
   again after an error, or the leader's own demotion (it steps down once the log holds it), is
   answered done; a leader deposed between two steps, or one with another change under way
   (the leader's own `reconcile`), leaves the rest to whoever leads next. A learner marked as a
-  rejoining voter is not removed with the list.
+  rejoining voter is not removed with the list: `voters` names it (`"rejoining"`), and a
+  `--demote` gives the rejoin up. A replacement names a voter as `DEAD`, or is refused; the
+  fewest voters a demotion may leave are counted of the membership's nodes. A wiped voter
+  probes the voters the answers name as well as its config's nodes (a voter a newer list
+  added).
 - **A cluster upgraded from a release where every node voted keeps every node a voter**: its
   log says so. The operator shrinks it with `--demote`, one voter at a time, when it suits;
   nothing changes the voters by itself during a rolling upgrade, while nodes of two releases

@@ -2094,6 +2094,10 @@ pub enum ControlResp {
         voters: Vec<u64>,
         learners: Vec<u64>,
         leader: Option<u64>,
+        /// The learners that are voters rejoining after their directory was lost: given up
+        /// with a demotion if the node is gone for good.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rejoining: Vec<u64>,
     },
     Lacks {
         seqs: Vec<u64>,

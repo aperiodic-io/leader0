@@ -15,6 +15,11 @@ Ask a node that is up (`--node N`, its index in `cluster.json`). A learner, or a
 cluster without the control plane, needs nothing here: go to step 3. A learner down changes
 nothing for the control plane meanwhile.
 
+A node listed under `"rejoining"` is a voter that lost its directory and was demoted while it
+catches up: it is a voter again once it holds the log. If it is gone for good, give its place
+up: promote a learner (`--promote ID`), then `--demote` the rejoining node (it is then a plain
+learner, and step 3 takes it out). A rejoining node is never taken out by a list alone.
+
 ## 2. Replace the voter with a learner
 
 With three voters, one dead leaves the control plane one failure from stopping: replace it
@@ -27,6 +32,8 @@ leader0-node voters --cluster cluster.json --replace 2 --with 4
 
 - The learner must be up and hold the leader's log; else the command is refused ("does not
   hold the leader's log (is it up?)"): pick another, or wait for it.
+- `DEAD` must be a voter (or a rejoining one): a learner named there is refused ("no voter"),
+  not taken for a replacement done.
 - It promotes the learner, then demotes the dead voter, one change at a time. An error on the
   way (no leader answered in time) may leave a step done: run the same command again. A step
   the log already holds is answered done, and changes nothing.

@@ -1669,6 +1669,7 @@ impl<T: Tenancy> NodeOf<T> {
                     voters: m.voters,
                     learners: m.learners,
                     leader: m.leader,
+                    rejoining: m.rejoining,
                 }
             }
             Control::Place {
