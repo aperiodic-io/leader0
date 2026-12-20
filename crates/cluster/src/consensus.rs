@@ -1216,11 +1216,11 @@ impl<T: Tenancy> ConsensusOf<T> {
             let pristine = |a: &Probed| !a.0.is_committed() && a.1.is_none_or(|i| i == 0);
             let differs =
                 (answers.iter()).any(|(_, a)| pristine(a) && !a.3.iter().eq(self.first.iter()));
+            let first = &self.first;
             if differs && !std::mem::replace(&mut said, true) {
                 tracing::error!(
                     "the control plane's first start: a peer's config names other voters than \
-                     this node's {:?} (`control_voters` and the list must be the same on every node)",
-                    self.first
+                     this node's {first:?} (`control_voters` and the list must be the same on every node)"
                 );
             }
             if let Some(gate) = told(&answers, others.len(), &self.first) {
@@ -1608,10 +1608,8 @@ impl<T: Tenancy> ConsensusOf<T> {
                 committed_leader_id: at,
             }]
         };
-        let step = async |change| -> anyhow::Result<bool> {
-            let made = self.raft.change_membership_if(change, true, still()).await;
-            Ok(changed(made)?.is_some())
-        };
+        // (the steps, each one voter, each committed before the next)
+        let mut steps = Vec::new();
         if let Some(id) = promote {
             // (a learner that holds the leader's log: a voter that lags holds back every commit
             // it counts in)
@@ -1627,25 +1625,28 @@ impl<T: Tenancy> ConsensusOf<T> {
                     "learner {id} does not hold the leader's log (is it up?)"
                 ));
             }
-            if !step(ChangeMembers::AddVoterIds(BTreeSet::from([id]))).await? {
-                return Ok(None);
-            }
-            tracing::warn!("node {id} promoted to a voter of the control plane");
+            steps.push((
+                ChangeMembers::AddVoterIds(BTreeSet::from([id])),
+                "promoted to a voter",
+            ));
         }
         if let Some(id) = demote {
             // (first no mark of a rejoin it once made, so that wiped it rejoins a learner: a
             // step left undone after it is a voter's demotion, asked again)
-            if self.marked(id)
-                && !step(ChangeMembers::SetNodes(BTreeMap::from([(id, None)]))).await?
-            {
+            let unmark = ChangeMembers::SetNodes(BTreeMap::from([(id, None)]));
+            let remove = ChangeMembers::RemoveVoters(BTreeSet::from([id]));
+            let marked = self.marked(id).then_some((unmark, "unmarked"));
+            let voter = voters
+                .contains(&id)
+                .then_some((remove, "demoted to a learner"));
+            steps.extend(marked.into_iter().chain(voter));
+        }
+        for (change, what) in steps {
+            let made = self.raft.change_membership_if(change, true, still()).await;
+            if changed(made)?.is_none() {
                 return Ok(None);
             }
-            if voters.contains(&id)
-                && !step(ChangeMembers::RemoveVoters(BTreeSet::from([id]))).await?
-            {
-                return Ok(None);
-            }
-            tracing::warn!("node {id} demoted to a learner of the control plane");
+            tracing::warn!("the control plane's voters: {c:?}, {what}");
         }
         Ok(Some(Ok(())))
     }
@@ -4467,6 +4468,43 @@ mod model {
             c.open(3).await;
             c.settled().await;
             c.commit(3, &acme()[0]).await.unwrap();
+        });
+    }
+
+    /// Why: a voter that rejoined is marked in the membership (`Rejoins`), so that a leader
+    /// after one whose answer was lost promotes it too; demoted by an operator it must lose
+    /// the mark, or wiped again it would come back a voter the operator took out of the set.
+    /// And a leader that drains hands its leadership to a voter of the log, not to a learner.
+    #[test]
+    fn a_voter_demoted_after_a_rejoin_rejoins_a_learner_and_a_leader_hands_off_to_a_voter() {
+        paused(async {
+            let c = Cluster::start_with(5, vec![1, 2, 3]).await;
+            c.learners().await;
+            c.commit(1, &acme()[0]).await.unwrap();
+            c.wipe(3).await;
+            c.settled().await;
+            c.learners().await;
+            assert!(
+                c.node(1).unwrap().marked(3),
+                "a rejoined voter keeps its mark"
+            );
+            assert_eq!(
+                change(&c, 1, VoterChange::Replace { dead: 3, with: 4 }).await,
+                Ok(())
+            );
+            assert!(!c.node(1).unwrap().marked(3));
+            c.wipe(3).await;
+            c.settled().await;
+            c.learners().await;
+            assert_eq!(roles(&c, 3), (set([1, 2, 4]), set([3, 5])));
+            // the leader drains: another voter leads
+            let leader = c.node(1).unwrap().leader().unwrap();
+            c.node(leader).unwrap().leave().await;
+            c.net.nodes.lock().remove(&leader);
+            let next = c.commit(5, &acme()[1]).await;
+            assert!(next.is_ok());
+            let now = c.node(5).unwrap().leader().unwrap();
+            assert!(now != leader && [1, 2, 4].contains(&now), "{now} leads");
         });
     }
 
