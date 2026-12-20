@@ -161,7 +161,7 @@ mod tests {
                 ("owned_replica", owned_replica::cases().len(), 9),
                 ("owned_skew", owned_skew::cases().len(), 10),
                 ("owned_writer", owned_writer::cases().len(), 15),
-                ("owner_pipeline", owner_pipeline::cases().len(), 5),
+                ("owner_pipeline", owner_pipeline::cases().len(), 8),
                 ("owner_rpc", owner_rpc::cases().len(), 8),
                 ("peer_link", peer_link::cases().len(), 5),
                 ("repairskip", repairskip::cases().len(), 39),

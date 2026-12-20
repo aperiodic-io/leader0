@@ -40,12 +40,12 @@ const STREAM: &str = "s";
 
 /// A node's copy of the stream, as `owned::Copy` and its store answer an owner.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct SimNode {
-    fence: u64,
+pub(super) struct SimNode {
+    pub(super) fence: u64,
     log: Vec<(u64, u64)>,
     /// The owner batches it stores, by first sequence number.
     /// (its owner epoch, its end, its bytes)
-    batches: BTreeMap<u64, (u64, u64, Bytes)>,
+    pub(super) batches: BTreeMap<u64, (u64, u64, Bytes)>,
     gone: u64,
     acked: u64,
     ckpt: Option<u64>,
@@ -62,7 +62,7 @@ fn epoch_at(log: &[(u64, u64)], seq: u64) -> Option<u64> {
 
 impl SimNode {
     /// How far it holds the log without a gap: from its gone point, the batches of the log.
-    fn held(&self) -> u64 {
+    pub(super) fn held(&self) -> u64 {
         let mut at = self.gone;
         for (&s, &(epoch, end, _)) in &self.batches {
             if end <= at {
@@ -274,10 +274,10 @@ enum Fault {
 
 /// One side's nodes: their copies, each node's calls so far (its faults are drawn by the
 /// call's number at that node), the requests each was sent, and those that land late.
-struct Sim {
+pub(super) struct Sim {
     seed: u64,
     flaky: u64,
-    nodes: Mutex<Vec<SimNode>>,
+    pub(super) nodes: Mutex<Vec<SimNode>>,
     calls: Mutex<Vec<u64>>,
     sent: Mutex<Vec<Vec<String>>>,
     late: Mutex<Vec<(usize, Control)>>,
@@ -286,7 +286,7 @@ struct Sim {
 }
 
 impl Sim {
-    fn new(seed: u64, flaky: u64, n: usize) -> Arc<Sim> {
+    pub(super) fn new(seed: u64, flaky: u64, n: usize) -> Arc<Sim> {
         Arc::new(Sim {
             seed,
             flaky,

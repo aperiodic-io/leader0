@@ -38,6 +38,8 @@ use std::time::Duration;
 
 #[cfg(test)]
 mod model_coordinator;
+#[cfg(test)]
+mod model_pipe;
 
 /// How many rounds a tell asks a node that did not take the log and the mark (`Tell`): about
 /// half a minute, with waits doubling to a second.
@@ -47,6 +49,10 @@ pub const TELL_TRIES: u32 = 36;
 pub const TOLD_WAIT: Duration = Duration::from_millis(500);
 
 /// A tell's first wait between rounds, and its longest.
+/// The most appends an owner keeps in flight at once (`Coordinator::append`, model
+/// `OwnerPipeline`'s `DEPTH`): one past it is refused at once.
+pub const DEPTH: usize = 4;
+
 const TELL_WAIT: Duration = Duration::from_millis(50);
 const TELL_WAIT_MAX: Duration = Duration::from_secs(1);
 
@@ -294,6 +300,12 @@ struct Round {
 impl Round {
     /// Takes `reply` if `call` is one of the round's (of operation `at` of owner `epoch`),
     /// unanswered. Whether it was.
+    /// Whether `call` is one of this round's sends (answered yet or not).
+    fn owns(&self, (epoch, at): (u64, u64), call: Call) -> bool {
+        let k = call.slot.wrapping_sub(self.first) as usize;
+        call.epoch == epoch && call.op == at && k < self.replies.len()
+    }
+
     fn take(&mut self, (epoch, at): (u64, u64), call: Call, reply: Reply) -> bool {
         let k = call.slot.wrapping_sub(self.first) as usize;
         let ours = call.epoch == epoch && call.op == at;
@@ -319,7 +331,7 @@ impl Round {
 #[derive(Debug)]
 enum Op {
     Takeover(Takeover),
-    Append(Append),
+    Append(Pipe),
     Tell(Tell),
     Current(Chains),
     Lookup(Chains),
@@ -354,11 +366,32 @@ enum TakeoverAt {
     Sync(Sync),
 }
 
+/// The appends in flight, in their order: the first is decided first (rule `in_order`), and
+/// its failure fails every one after it (rule `poison_later`). One op id for them all, each
+/// append's sends its own slots.
+#[derive(Debug)]
+struct Pipe {
+    q: VecDeque<Append>,
+    /// Started by `pipe`: its host drives each append to its outcome, however its request
+    /// ends, so another may follow it. One `append` started is not one: dropped mid-flight,
+    /// its outcome is not known and the owner takes no other (`poison_first`).
+    piped: bool,
+}
+
 #[derive(Debug)]
 struct Append {
     seq: u64,
     end: u64,
     ckpt: bool,
+    /// The batch, sent again to a node that answered short of it (`behind`).
+    batch: Bytes,
+    /// Sent while an append before it was in flight: a node that took its request before
+    /// the other's answers short, and is sent it again, once (model `Resend`).
+    behind: bool,
+    /// Sent again to the nodes short of it (`behind`): no more.
+    resent: bool,
+    /// The nodes that answered short of it holding none of it (`behind`).
+    short: SmallVec<[usize; 3]>,
     got: Vec<usize>,
     why: Vec<Refused>,
     unsent: usize,
@@ -371,6 +404,9 @@ struct Append {
 #[derive(Debug)]
 enum AppendAt {
     Round(Round),
+    /// The batch sent again to the nodes that answered short of it: each call, its node,
+    /// and the calls not answered yet.
+    Resend(SmallVec<[(Call, usize); 3]>, usize),
     CatchUp(Sync),
 }
 
@@ -383,6 +419,26 @@ struct Tell {
     from: usize,
     wait: Duration,
     at: TellAt,
+}
+
+impl Append {
+    fn new(seq: u64, end: u64, ckpt: bool, batch: &Bytes, behind: bool, round: Round) -> Append {
+        Append {
+            seq,
+            end,
+            ckpt,
+            batch: batch.clone(),
+            behind,
+            resent: false,
+            short: SmallVec::new(),
+            got: vec![],
+            why: vec![],
+            unsent: 0,
+            from: None,
+            i: 0,
+            at: AppendAt::Round(round),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -512,19 +568,38 @@ impl Coordinator {
     /// Whether a client's append that expects `expect` is refused before its batch is read
     /// (`serve`; model `Serve`, rule `expect_seq`): another next sequence number.
     pub fn expects(&self, expect: Option<u64>) -> Option<(OwnerCode, u64, String)> {
-        if !decide::expect_matches(expect, self.len) {
-            let why = format!("the owner's next sequence number is {}", self.len);
-            return Some((OwnerCode::SeqMismatch, self.len, why));
+        let next = self.next();
+        if !decide::expect_matches(expect, next) {
+            let why = format!("the owner's next sequence number is {next}");
+            return Some((OwnerCode::SeqMismatch, next, why));
         }
         None
+    }
+
+    /// The log's next sequence number: its length past every append in flight (model
+    /// `OwnerPipeline`'s `Send`: each at the number after the one before it).
+    pub fn next(&self) -> u64 {
+        match &self.op {
+            Some(Op::Append(p)) if p.piped => p.q.back().map_or(self.len, |a| a.end),
+            _ => self.len,
+        }
+    }
+
+    /// How many appends `pipe` has in flight (at most `DEPTH`).
+    pub fn in_flight(&self) -> usize {
+        match &self.op {
+            Some(Op::Append(p)) if p.piped => p.q.len(),
+            _ => 0,
+        }
     }
 
     /// Whether a client's batch `b` is refused before it is sent (`serve`; rule
     /// `expect_seq`): not a batch of this owner's log at its next number.
     pub fn admit(&self, b: &Batch) -> Option<(OwnerCode, u64, String)> {
         let (log, first) = (&b.id.log, b.id.first_seq);
-        if !decide::owner_batch_matches(&self.stream, self.epoch, self.len, log, first) {
-            let why = format!("not a batch of this owner's log at {}", self.len);
+        let next = self.next();
+        if !decide::owner_batch_matches(&self.stream, self.epoch, next, log, first) {
+            let why = format!("not a batch of this owner's log at {next}");
             return Some((OwnerCode::Malformed, 0, why));
         }
         None
@@ -700,7 +775,7 @@ impl Coordinator {
         };
         let acts = match &mut op {
             Op::Takeover(t) => self.step_takeover(t, e),
-            Op::Append(a) => self.step_append(a, e),
+            Op::Append(p) => self.step_pipe(p, e),
             Op::Tell(t) => self.step_tell(t, e),
             Op::Current(c) => self.step_chains(c, e, false),
             Op::Lookup(c) => self.step_chains(c, e, true),
@@ -716,7 +791,11 @@ impl Coordinator {
         };
         match acts {
             Some(acts) => {
-                if !acts.iter().any(|a| matches!(a, Action::Done(_))) {
+                let keep = match &op {
+                    Op::Append(p) => !p.q.is_empty(),
+                    _ => !acts.iter().any(|a| matches!(a, Action::Done(_))),
+                };
+                if keep {
                     self.op = Some(op);
                 }
                 acts
@@ -1037,18 +1116,97 @@ impl Coordinator {
         self.heard.clear();
         // (every node, in `held`'s order: `held[i].0` is `i`)
         let (round, acts) = self.round(self.held.len(), own);
-        self.op = Some(Op::Append(Append {
-            seq,
-            end,
-            ckpt,
-            got: vec![],
-            why: vec![],
-            unsent: 0,
-            from: None,
-            i: 0,
-            at: AppendAt::Round(round),
-        }));
+        let a = Append::new(seq, end, ckpt, b, false, round);
+        let q = [a].into();
+        self.op = Some(Op::Append(Pipe { q, piped: false }));
         acts
+    }
+
+    /// `append`, for a host that drives each append to its outcome however its request ends
+    /// (`serve`): with appends in flight, this one at the number after the last, its round at
+    /// once (model `OwnerPipeline`'s `Send`). An outcome `pipe` returns is this append's own;
+    /// one `step` returns is the first in flight's, and its failure fails every one after it.
+    pub fn pipe(&mut self, b: &Bytes, ckpt: bool) -> Acts {
+        match self.op.take() {
+            Some(Op::Append(mut p)) if p.piped => {
+                let acts = self.pipe_append(&mut p, b, ckpt);
+                self.op = Some(Op::Append(p));
+                acts
+            }
+            op => {
+                self.op = op;
+                let acts = self.append(b, ckpt);
+                if let Some(Op::Append(p)) = &mut self.op {
+                    p.piped = true;
+                }
+                acts
+            }
+        }
+    }
+
+    /// An append while others are in flight (`append`): at the number after the last, its
+    /// round at once; refused at once, sending nothing, past `DEPTH` (an outcome `append`
+    /// returns is that append's own; one `step` returns is the first in flight's).
+    fn pipe_append(&mut self, p: &mut Pipe, b: &Bytes, ckpt: bool) -> Acts {
+        if p.q.len() >= DEPTH {
+            let e = anyhow!("{DEPTH} appends of this owner are in flight already");
+            return smallvec![Action::Done(Done::Failed(e))];
+        }
+        let seq = p.q.back().map_or(self.len, |a| a.end);
+        let end = match Batch::parse(b.clone()) {
+            Ok(b) => b.end_seq(),
+            Err(e) => return smallvec![Action::Done(Done::Failed(e))],
+        };
+        let own = self.own(Some(b.to_vec()), 0);
+        let (round, acts) = self.round(self.held.len(), own);
+        p.q.push_back(Append::new(seq, end, ckpt, b, true, round));
+        acts
+    }
+
+    /// The pipeline fed `e`: an answer of a later append's round is kept until it is first;
+    /// the first's step, then each next one whose round is complete, in order (`in_order`);
+    /// a failure fails every append after it (`poison_later`).
+    fn step_pipe(&mut self, p: &mut Pipe, e: Event) -> Option<Acts> {
+        let at = (self.epoch, self.ops);
+        let e = match e {
+            Event::Answered { call, reply } => {
+                for a in p.q.iter_mut().skip(1) {
+                    if let AppendAt::Round(r) = &mut a.at
+                        && r.owns(at, call)
+                    {
+                        return r.take(at, call, reply).then(Acts::new);
+                    }
+                }
+                Event::Answered { call, reply }
+            }
+            e => e,
+        };
+        let mut acts = self.step_append(p.q.front_mut()?, e)?;
+        loop {
+            match acts.last() {
+                Some(Action::Done(Done::Stored(_))) => {
+                    p.q.pop_front();
+                }
+                Some(Action::Done(_)) => {
+                    p.q.clear();
+                    return Some(acts);
+                }
+                _ => return Some(acts),
+            }
+            let Some(a) = p.q.front_mut() else {
+                return Some(acts);
+            };
+            // (appends still in flight: an outcome of theirs is not known yet)
+            self.poisoned = true;
+            let AppendAt::Round(r) = &a.at else {
+                return Some(acts);
+            };
+            if !r.complete() {
+                return Some(acts);
+            }
+            let next = self.round_done(a);
+            acts.extend(next);
+        }
     }
 
     fn step_append(&mut self, a: &mut Append, e: Event) -> Option<Acts> {
@@ -1064,25 +1222,9 @@ impl Coordinator {
                 if !round.complete() {
                     return Some(Acts::new());
                 }
-                for (i, r) in round.replies().enumerate() {
-                    match self.asked(r) {
-                        Ok((_, held, None)) => {
-                            self.held[i].1 = held;
-                            if decide::took(held, a.end) {
-                                a.got.push(i);
-                            }
-                        }
-                        Ok((_, _, Some(r))) => a.why.push(r),
-                        Err(e) => a.unsent += e.downcast_ref::<NotSent>().is_some() as usize,
-                    }
-                }
-                // a node behind (down for a while) takes what it lacks from one that holds it
-                if decide::append_needs_catch_up(self.enough(&a.got)) {
-                    a.from = decide::source_index(&self.held, a.end);
-                    return Some(self.catch_up_next(a));
-                }
-                Some(self.appended(a))
+                Some(self.round_done(a))
             }
+            AppendAt::Resend(..) => self.step_resend(a, e),
             AppendAt::CatchUp(s) => match self.sync_step(s, e)? {
                 Step::Act(act) => Some(smallvec![act]),
                 Step::Done(r) => {
@@ -1094,6 +1236,99 @@ impl Coordinator {
                 }
             },
         }
+    }
+
+    /// The batch sent again fed `e`: once each node it went to answered, the outcome.
+    fn step_resend(&mut self, a: &mut Append, e: Event) -> Option<Acts> {
+        let Event::Answered { call, reply } = e else {
+            return None;
+        };
+        let AppendAt::Resend(calls, left) = &mut a.at else {
+            return None;
+        };
+        let k = calls.iter().position(|c| c.0 == call)?;
+        let (_, i) = calls.swap_remove(k);
+        *left -= 1;
+        let more = *left > 0;
+        match self.asked(reply) {
+            // (a node that refuses it again may hold it from its first request, past a gap
+            // then: not a refusal of the append, whose outcome is then not known)
+            Ok((_, _, Some(_))) => {}
+            r => self.holds(a, i, r.map(|(log, held, _)| (log, held))),
+        }
+        match more {
+            true => Some(Acts::new()),
+            false => Some(self.decide_append(a)),
+        }
+    }
+
+    /// An append's round, every node answered: what each holds, then its outcome (or the
+    /// nodes short of it sent it again, `behind`).
+    fn round_done(&mut self, a: &mut Append) -> Acts {
+        let AppendAt::Round(round) = &mut a.at else {
+            unreachable!("a round's decision of an append at its round")
+        };
+        let replies: SmallVec<[Reply; 3]> = round.replies().collect();
+        for (i, r) in replies.into_iter().enumerate() {
+            self.answered(a, i, r);
+        }
+        // (a node that took a later append's request before an earlier one's held none of it:
+        // once it holds the one before, it is sent it again; model `Resend`)
+        let again: SmallVec<[usize; 3]> = (a.short.iter().copied())
+            .filter(|&i| a.behind && !a.resent && self.held[i].1 >= a.seq)
+            .collect();
+        if !again.is_empty() {
+            let own = self.own(Some(a.batch.to_vec()), 0);
+            let mut calls = SmallVec::new();
+            let mut acts = Acts::new();
+            for &i in &again {
+                let (call, act) = self.send(self.held[i].0, Request::Control(own.clone()));
+                calls.push((call, i));
+                acts.push(act);
+            }
+            (a.resent, a.at) = (true, AppendAt::Resend(calls, again.len()));
+            return acts;
+        }
+        self.decide_append(a)
+    }
+
+    /// Node `i`'s answer to an append: what it holds (no less than it was known to, for a
+    /// later append's: the answer may be older than an earlier one's), or why not.
+    fn answered(&mut self, a: &mut Append, i: usize, r: Reply) {
+        match self.asked(r) {
+            Ok((_, _, Some(r))) => a.why.push(r),
+            r => self.holds(a, i, r.map(|(log, held, _)| (log, held))),
+        }
+    }
+
+    /// Node `i`'s answer that refused nothing: a later append's by the most the node is known
+    /// to hold, as its answer to the one before may be newer (it took this one's request
+    /// first, past a gap, and holds it once the gap is filled).
+    fn holds(&mut self, a: &mut Append, i: usize, r: anyhow::Result<(Vec<(u64, u64)>, u64)>) {
+        match r {
+            Ok((_, held)) => {
+                let held = match a.behind {
+                    true => self.held[i].1.max(held),
+                    false => held,
+                };
+                self.held[i].1 = held;
+                match decide::took(held, a.end) {
+                    true => a.got.push(i),
+                    false => a.short.push(i),
+                }
+            }
+            Err(e) => a.unsent += e.downcast_ref::<NotSent>().is_some() as usize,
+        }
+    }
+
+    /// An append's outcome once its nodes answered: a node behind (down for a while) takes
+    /// what it lacks from one that holds it first.
+    fn decide_append(&mut self, a: &mut Append) -> Acts {
+        if decide::append_needs_catch_up(self.enough(&a.got)) {
+            a.from = decide::source_index(&self.held, a.end);
+            return self.catch_up_next(a);
+        }
+        self.appended(a)
     }
 
     fn catch_up_next(&mut self, a: &mut Append) -> Acts {
