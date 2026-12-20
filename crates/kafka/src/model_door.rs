@@ -2418,3 +2418,30 @@ async fn a_client_that_signed_in_is_not_held_to_an_unsigned_peers_limits() {
         "answered after idling"
     );
 }
+
+/// Why (review of `Tenant::claim_partitions`): a topic's partitions are claimed as it is
+/// created, one at a time under the owners' lock. One that cannot be claimed (here a plain
+/// writer's batch on its stream; in a cluster, a node down) says the next would fail the
+/// same way, each waiting out its peers' timeouts with every partition's request behind it.
+/// The first failure ends the claims: those left are claimed at their first request.
+#[tokio::test]
+async fn a_topic_s_claims_stop_at_the_first_that_fails() {
+    let n = node().await;
+    let (d, _, _) = door(n.at, |_| {}).await;
+    let st = d.tenant("acme/").await.unwrap();
+    let log = leader0_wire::proto::LogId {
+        stream: st.part_stream("t", 0),
+        writer: "w".into(),
+        epoch: 1,
+    };
+    let b = leader0_wire::proto::Batch::encode(&log, 0, &[(0, &b"plain"[..])]).unwrap();
+    assert!(n.node.append(1, b).await.is_success());
+    assert_eq!(st.set_topic("t", 3).await.unwrap(), 0);
+    let map = &st.owners.lock().await.map;
+    for p in 1..3 {
+        assert!(
+            !map.contains_key(&st.part_stream("t", p)),
+            "{p} claimed past a failure"
+        );
+    }
+}

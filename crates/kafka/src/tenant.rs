@@ -186,10 +186,14 @@ impl Tenant {
     /// no plain writer's batch is on one node alone); claimed now, while the topic's creator
     /// reaches every node, a produce later needs a majority. A partition not claimed now (a
     /// node down) is claimed at its first produce, which then needs every node.
+    /// The first that fails ends the claims: the next would fail the same way (a node down),
+    /// each waiting out its peers' timeouts under the owners' lock.
     async fn claim_partitions(&self, topic: &str, partitions: i32) {
         for p in 0..partitions {
             // (one not claimed now is claimed at its first request, which says why it fails)
-            self.owner_for(&self.part_stream(topic, p)).await.ok();
+            if self.owner_for(&self.part_stream(topic, p)).await.is_err() {
+                return;
+            }
         }
     }
 
