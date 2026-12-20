@@ -37,6 +37,7 @@ mod owned_group;
 mod owned_replica;
 mod owned_skew;
 mod owned_writer;
+mod owner_pipeline;
 mod owner_rpc;
 mod peer_link;
 mod repairskip;
@@ -93,6 +94,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(owned_replica::cases());
     out.extend(owned_skew::cases());
     out.extend(owned_writer::cases());
+    out.extend(owner_pipeline::cases());
     out.extend(owner_rpc::cases());
     out.extend(peer_link::cases());
     out.extend(repairskip::cases());
@@ -159,6 +161,7 @@ mod tests {
                 ("owned_replica", owned_replica::cases().len(), 9),
                 ("owned_skew", owned_skew::cases().len(), 10),
                 ("owned_writer", owned_writer::cases().len(), 15),
+                ("owner_pipeline", owner_pipeline::cases().len(), 5),
                 ("owner_rpc", owner_rpc::cases().len(), 8),
                 ("peer_link", peer_link::cases().len(), 5),
                 ("repairskip", repairskip::cases().len(), 39),
