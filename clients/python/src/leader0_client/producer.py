@@ -124,14 +124,15 @@ class Producer:
             await self._launch(f)
 
     async def sync(self) -> None:
-        """Waits for every batch flushed to settle, oldest first, each retried with its very bytes
-        on the next node as :meth:`Client.append` retries.
+        """Flushes what is buffered, then waits for every batch sent to settle, oldest first, each
+        retried with its very bytes on the next node as :meth:`Client.append` retries.
 
         :class:`StillInFlight`: the oldest's deadline passed unsettled; it is kept, and the next
         flush or sync sends it again in its place. :class:`Refused` / :class:`OutcomeUnknown`: a
         batch was settled so, and every batch after it in its epoch with it (none of those is
         sent again); the producer goes on in a new epoch (:meth:`_next_epoch`), numbering from 0,
         the events buffered and not flushed kept for it."""
+        await self.flush()
         while self._flights:
             await self._settle_oldest()
 

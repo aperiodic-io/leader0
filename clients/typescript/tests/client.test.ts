@@ -308,6 +308,18 @@ describe("producer", () => {
     assert.equal(ns[0].of(K.Append).length, 2);
   });
 
+  test("sync alone sends what send buffered", async () => {
+    const ns = await cluster(1, (r) => (r.kind === K.Append ? { kind: K.Ack, body: ack(0) } : json({ op: "nodes", nodes: [] })));
+    const p = client(ns).producer("s", "w", { codec: Codec.None });
+    p.send(1n, "id-1", "a");
+    p.put(2n, "k", "b");
+    await p.sync(); // (no flush: Rust's and Go's sync flush first)
+    assert.equal(p.inFlight, 0);
+    assert.equal(p.nextSeq, 2n);
+    const all = ns[0].of(K.Append).map(batchOf);
+    assert.deepEqual(all.map((b) => b.count), [2]);
+  });
+
   test("a full window waits for its oldest before the next flush goes", async () => {
     const ns = await cluster(1, (r) => (r.kind === K.Append ? { kind: K.Ack, body: ack(0) } : json({ op: "nodes", nodes: [] })));
     const p = client(ns).producer("s", "w", { codec: Codec.None });
