@@ -6,7 +6,7 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
-- A node with no cluster (`leader0-node-single`) runs an owned stream's owner on its own copy of the
+- A node with no cluster (`leader0-node`) runs an owned stream's owner on its own copy of the
   stream, with no multi-node coordinator: the answers an owner's client sees are the same.
 
 - A node whose copy record of an owned stream in `streams.redb` does not read refuses to start, naming
@@ -15,14 +15,19 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   (written by a release older than the one before this), refused by name before at the stream's first use, is refused at the
   start the same way.
 
-- The one-node binary `leader0-node-community` is now `leader0-node-single`: anything that builds or runs it by name
-  (`cargo build --bin`, the release tarballs, `LEADER0_NODE_BIN`) must switch.
+- leader0 is one node: clustering (replication, repair, placement, moves, failover, the control
+  plane, archive takeover) is the Enterprise edition's and leaves this repository with
+  `crates/cluster`, its models and the Jepsen suite. The one-node binary (`leader0-node-community`
+  in 0.9.0) is now `leader0-node`, the image's and the tarballs' only binary. It refuses a
+  cluster's config by name (`peers`, `target_copies > 1`, `control`, write caching), as 0.9.0's
+  one-node binary did, now saying that clustering is the Enterprise edition's. `leader0-node
+  demo`, a command of the clustered binary, is gone: write with an SDK (README's quickstart).
+  `serve --runtime multi-thread` is `serve --threads N`. The clustered binary's mimalloc went with
+  it: the node allocates with glibc's malloc, as the one-node binary always has, and holds more
+  memory at many thousands of streams (docs/MEMORY.md, finding 18).
 
 - The Community image `ghcr.io/aperiodic-io/leader0-community` is no longer published (the 0.9.0 tags stay).
   Run one node from `ghcr.io/aperiodic-io/leader0` with a one-node config (`leader0-node init --nodes 1`).
-
-- `leader0-node demo` waits for the copies the SDKs' producers do, two or fewer on a smaller cluster,
-  unless `--copies` says otherwise: on one node it no longer has its appends refused.
 
 - Every SDK's producer refused by a node's fence (ack `Rejected`) goes on past the newest epoch
   of its writer that the stream's nodes name (`Control::Ends`), not at its clock alone: a

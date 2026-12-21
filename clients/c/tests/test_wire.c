@@ -104,7 +104,7 @@ static void batch_corpus(void) {
     free(text);
 }
 
-/* the inputs crates/cluster/tests/go_fixtures.rs encodes */
+/* the inputs crates/wire/tests/go_fixtures.rs encodes */
 #define STREAM "raw.trades.x"
 #define WRITER "producer-a"
 #define EPOCH 1700000000123456789ull

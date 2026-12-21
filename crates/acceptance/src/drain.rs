@@ -184,6 +184,11 @@ pub async fn held_exactly(w: &mut Mesh, a: usize, b: usize) {
     );
 }
 
+#[then(regex = r"^node (\d+) holds exactly the appends it acknowledged$")]
+pub async fn alone_held_exactly(w: &mut Mesh, i: usize) {
+    held_exactly(w, i, i).await;
+}
+
 #[when(
     regex = r#"^a client asks (?:node (\d+)|the node that leads the control plane) for stream "([\w/-]+)" (\d+) times, and reads none of the answers$"#
 )]

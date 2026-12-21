@@ -298,7 +298,7 @@ newer list counted as going by the class whether that list owned the stream or n
 if it does); the look listed what `Store::frontiers` could read and left out a log with no
 batch durable yet, and repair's plain batches took no gate, so one could land between the look
 and the list (now `Store::held_logs`, whose error refuses the list, and repair waits on the
-gate in read mode, never refused); a node on its own (leader0-node-single) took a plain writer
+gate in read mode, never refused); a node on its own (leader0-node) took a plain writer
 of its config's owned class (it now goes by its config, its only list); and a claim adopted
 from floor 0, though its promises named a higher floor, and checked the claim at its promises
 only, so a delete that landed before its syncs left a majority claim standing on a deleted
@@ -994,7 +994,7 @@ No unbounded proof or liveness.
 
 ## 11. One node's owner
 
-A node with no cluster (the one-node binary, `leader0-node-single`) runs each owned stream's
+A node with no cluster (the one-node binary, `leader0-node`) runs each owned stream's
 owner on its own copy, with no coordinator: `owner::Local` (`crates/node/src/owner/local.rs`).
 A node of a cluster serves its owners the way its cluster's layer supplies (`Ext::owner`, which
 the cluster's `NodeOf` answers with the coordinator of §10, `owner::serve`); the default, None,

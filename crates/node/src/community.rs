@@ -1,6 +1,5 @@
-//! The Community node and its admin CLI: one node, one copy, no cluster (the design notes,
-//! "Edition boundary"). The Enterprise node is leader0-cluster's `leader0-node`, with the same
-//! commands and more; their configs and `cluster.json` are the same files.
+//! The node and its admin CLI (`leader0-node`): one node, one copy. A cluster is the Enterprise
+//! edition's node, whose configs and `cluster.json` are the same files.
 
 use crate::backup;
 use crate::client::MeshClient;
@@ -13,7 +12,7 @@ use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
-    name = "leader0-node-single",
+    name = "leader0-node",
     version,
     about = "Leader0 single node and admin CLI"
 )]
@@ -128,7 +127,7 @@ fn client_from(path: &std::path::Path) -> Result<std::sync::Arc<MeshClient>> {
     MeshClient::new(addrs, c.token)
 }
 
-/// The binary's `main` (`leader0-node-single`; a build with an addon installs it first).
+/// The binary's `main` (`leader0-node`; a build with an addon installs it first).
 pub fn main() -> Result<()> {
     main_as::<crate::addon::NoAddon>()
 }
@@ -362,10 +361,10 @@ mod props_version {
     /// the binary which release it is; it answered `--version` with an unknown argument.
     #[test]
     fn the_binary_says_its_release() {
-        let argv = ["leader0-node-single", "--version"];
+        let argv = ["leader0-node", "--version"];
         let e = Cli::try_parse_from(argv).err().unwrap();
         assert_eq!(e.kind(), clap::error::ErrorKind::DisplayVersion);
         let release = env!("CARGO_PKG_VERSION");
-        assert_eq!(e.to_string(), format!("leader0-node-single {release}\n"));
+        assert_eq!(e.to_string(), format!("leader0-node {release}\n"));
     }
 }

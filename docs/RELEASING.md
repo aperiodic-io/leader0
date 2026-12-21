@@ -10,7 +10,7 @@ checked before anything is published.
 | Artifact | Registry | Name |
 |---|---|---|
 | Core node image | ghcr.io | `ghcr.io/aperiodic-io/leader0:<version>`, `:<major.minor>`, `:latest` (linux/amd64, linux/arm64) |
-| Binaries (`leader0-node`, `leader0-node-single`) | GitHub release | `leader0-<version>-{x86_64,aarch64}-unknown-linux-gnu.tar.gz` |
+| Binary (`leader0-node`) | GitHub release | `leader0-<version>-{x86_64,aarch64}-unknown-linux-gnu.tar.gz` |
 | C client | GitHub release | `leader0-client-c-<version>.tar.gz` (headers, sources, CMake, pkg-config template, examples; library and pkg-config `leader0-client`) |
 | C++ client | GitHub release | `leader0-client-cpp-<version>.tar.gz` (`cpp/` and the C client it builds, `c/`; library and pkg-config `leader0-client++`) |
 | Checksums | GitHub release | `SHA256SUMS` of every tarball |
@@ -19,7 +19,7 @@ checked before anything is published.
 | TypeScript SDK | npm | `@aperiodic-io/leader0-client` (with provenance), only with the repository variable `NPM_PUBLISH` = `true`: off by default, and off for 0.9.0 |
 | Python SDK | PyPI | `leader0-client` (trusted publishing) |
 
-The crates `leader0-storage`, `leader0-node`, `leader0-cluster` and `leader0-models` are not
+The crates `leader0-storage`, `leader0-node` and `leader0-models` are not
 published; the node ships as binaries and images.
 
 The images hold the release's own binaries, the ones in its tarballs. The aarch64 binaries are

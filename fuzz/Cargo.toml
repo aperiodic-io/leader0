@@ -19,7 +19,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 leader0-client = { path = "../clients/rust" }
 leader0-wire = { path = "../crates/wire" }
-leader0-node = { path = "../crates/node" }
+leader0-node = { path = "../crates/node", default-features = false }
 leader0-kafka = { path = "../crates/kafka" }
 # (the archive and batch targets seal what they hand the decoders)
 crc32c = "0.6"

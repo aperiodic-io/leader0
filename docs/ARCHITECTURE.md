@@ -48,14 +48,14 @@ on arrival play no part in read order.
 | `transport.rs` | TCP, and TLS ("TLS"). |
 | `client.rs` | The writer owns the sequence numbers. On a timeout, a transport error or an `Unknown` ack it retries the **same bytes** on the next node until a deadline. Failover sticks to the node that answered. |
 
-Tests are in `crates/{storage,wire,node,cluster}/src` (unit) and `crates/cluster/tests/cluster.rs`
-(multi-node over real TCP sockets). Run them with `cargo test`.
+Tests are in `crates/{storage,wire,node}/src` (unit), `crates/node/tests` (a node over real TCP
+sockets, its memory budgets) and `crates/acceptance` (the node's binary). Run them with `cargo test`.
 
 ## What a node keeps in RAM
 
 A node retains tens of millions of small batches (a market-data deployment keeps ~74 GiB per node, and
 its producers flush one batch per writer log every 100 ms), so RAM per retained batch decides
-whether it fits its pod. `crates/cluster/tests/memory.rs` measures it and fails past a budget.
+whether it fits its pod. `crates/node/tests/memory.rs` measures it and fails past a budget.
 
 | Kept in RAM | Why |
 |---|---|
@@ -84,7 +84,7 @@ metadata, without the store's lock, so it does not stall appends. Recovery strea
 a chunk at a time and absorbs each sealed segment as it goes, so it never holds the whole
 index either.
 
-Measured (`tests/memory.rs`, 200k batches, heap per retained batch): 1092 B before this
+Measured (`crates/node/tests/memory.rs`, 200k batches, heap per retained batch): 1092 B before this
 layout, 338 B with interned logs and waiters only while pending, 6 B with sealed segments on
 disk. The active segment's batches still cost ~340 B each: with 1 GiB segments and 2 KiB
 batches that is ~170 MB, independent of retention.
@@ -146,7 +146,7 @@ a checkpoint is in flight. A market-data deployment's 62 streams are written eve
 **What stays in RAM per dormant stream: nothing** of the store's (its log indexes are reused),
 plus 8 bytes per sealed segment holding its batches (that segment's key table) and its dedup
 ids until they expire (`dedup::Streams::sweep` drops a stream's index once it saw no id for a
-window). Measured by `tests/dormant_memory.rs`: 37 B of heap per dormant stream, 2,649 B
+window). Measured by `crates/node/tests/dormant_memory.rs`: 37 B of heap per dormant stream, 2,649 B
 before.
 
 **On disk.** One redb database per node (`<data_dir>/streams.redb`; redb was already a
@@ -236,7 +236,7 @@ size `segment_size` so the active segment's batches fit RAM (they stay until sea
 Tests: `store::model_dormant` (a twin store, see spec/README.md), the `dormant` reruns of the
 store's tests (every stream out of RAM after every batch and before every query),
 `absorbed_segments_answer_every_query_as_ram_does` and `a_batch_copied_forward_answers_every_query_as_before`
-(also dozing and restarted from the checkpoint), `tests/dormant.rs` (wakes, crashes at every
+(also dozing and restarted from the checkpoint), `crates/node/tests/dormant.rs` (wakes, crashes at every
 failpoint of a pass, appends racing evictions, restart cost), `repair_follows_a_peers_log_and_wakes_only_the_streams_it_wrote_to`,
 `node::props_cleaner` (dozing), and `features/dormant.feature` (3 nodes, a restart, a replaced
 node).
@@ -1531,7 +1531,7 @@ the nodes the list adds, and off the nodes it leaves out.
   that names one `false`. A config's own list (version 0) refuses plain writes of its owned
   classes but claims no stream by them, and owns nothing at adoption: a node restarted with
   another config could drop one, and the operator's list is checked against what the node
-  holds all the same. A node on its own (leader0-node-single) goes by its config's classes; it opens on a config
+  holds all the same. A node on its own (leader0-node) goes by its config's classes; it opens on a config
   that makes owned a stream a plain writer wrote, whose writers it then refuses and whose
   claim the writer's batch refuses too, so delete such a stream before naming its class. A
   node replaced empty, or new, asks its peers' lists before its first acknowledgement (above,
@@ -1943,7 +1943,7 @@ destination, and `destinations` those a tenant can name, by `object_store`'s url
 (anything `object_store::parse_url_opts` takes; `file:///dir` for a mounted filesystem, which
 the node has sync each object and its directories before a PUT is answered), credentials in the
 options or the `AWS_*` variables. Every node of a cluster has the same. With no
-`object_store` nothing changes on any path. The one-node binary (`leader0-node-single`) takes `object_store` and refuses
+`object_store` nothing changes on any path. The one-node binary (`leader0-node`) takes `object_store` and refuses
 `takeover_ms` and `destinations` by name: they are a cluster's, and a cluster is `leader0-node`'s (Core).
 
 **Packs** (private:results/archive-packing.md, `crates/models/src/archive_pack.rs` is the model,
@@ -2412,7 +2412,7 @@ What Iggy's VSR provides and the mesh deliberately does not:
   "complete enough". The `coverage`/frontier fields exist for that, but
   finalized watermarks are not implemented.
 * **Linearizable consumer offsets.** A consumer group's position is stored on every
-  node (`__positions`; `crates/cluster/tests/positions.rs`); it is not a consensus value. The Raft control
+  node (`__positions`; `crates/node/tests/positions.rs`); it is not a consensus value. The Raft control
   plane holds membership, placement and cuts, off the data path.
 * **Reads that never go backwards across nodes.** A read from one node covers what
   that node has. After repair, all nodes agree. A reader that needs a particular

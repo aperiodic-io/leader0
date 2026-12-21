@@ -121,6 +121,11 @@ jobs:
         run: scripts/formal-gate.py formal.lcov "origin/${{ github.base_ref }}"
       - run: $RUN -E "not ($FORMAL)" && cargo llvm-cov report --lcov --output-path lcov.info
       - run: scripts/coverage-gate.sh lcov.info
+      # (leader0-node's `enterprise` feature, which no crate here turns on: the tests only a build
+      # with it holds, or that take its branch. They go when the feature does)
+      - run: >-
+          cargo nextest run --locked -p leader0-node --features enterprise -E
+          'test(/node::(model_append_many|props_(cleaner|cluster_hooks|delete|edition|ident|metrics|recovery|tokens))::/)'
 
   # The protocol models (crates/models), their configs at the pull request's bounds
   models:
@@ -158,7 +163,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: ["leader0-storage -Z stubbing", leader0-wire, "leader0-kafka -Z stubbing", leader0-cluster --lib, leader0-node --lib --features export]
+        crate: ["leader0-storage -Z stubbing", leader0-wire, "leader0-kafka -Z stubbing", leader0-node --lib --features export]
     name: kani (${{ matrix.crate }})
     env: { KANI: 0.68.0 }
     steps:
@@ -251,10 +256,10 @@ jobs:
       - env: { LEADER0_NODE: "${{ github.workspace }}/target/release/leader0-node", PYTHON: "${{ matrix.python }}" }
         run: clients/python/ci.sh "$RUNNER_TEMP/py"
 
-  # The acceptance scenarios (crates/cluster/tests/acceptance/features) against the node's
-  # binaries: the one-node binary's (`@node`, `@community`), then the cluster's (`@cluster`, `@core`). Not the scenarios that need
-  # a cgroup, root, a previous release's build or hours (`@memory`, `@lostwrites`, `@disk`,
-  # `@upgrade`, `@nightly`, `@stress`): those are the dispatched `nightly` workflow's to add.
+  # The acceptance scenarios (crates/acceptance/features) against the node's binary. Not the
+  # scenarios that need a cgroup, root, a previous release's build or hours (`@memory`,
+  # `@lostwrites`, `@disk`, `@upgrade`, `@nightly`, `@stress`): those are the dispatched `nightly`
+  # workflow's to add.
   acceptance:
     needs: changes
     if: needs.changes.outputs.docs_only != 'true'
@@ -265,27 +270,22 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: acceptance }
-      # (the one-node binary with its test hooks, as the cluster's is in its test build: the
-      # `@node` scenarios' faults, `LEADER0_PANIC_AT`; a release builds it without. `enterprise`
-      # and `export` as the release's build has them, from leader0-cluster's)
+      # (the node with its test hooks, the scenarios' faults, `LEADER0_PANIC_AT`: a release
+      # builds it without)
       - run: |
-          cargo build --locked && cargo build --locked -p leader0-node --features enterprise,export,test-util --bin leader0-node-single
-          cargo test --locked -p leader0-cluster --test acceptance --no-run
+          cargo build --locked && cargo build --locked -p leader0-node --features test-util --bin leader0-node
+          cargo test --locked -p leader0-acceptance --test acceptance --no-run
       - run: scripts/duckdb.sh
-      - working-directory: crates/cluster
-        env: { SKIP: "not @nightly and not @stress and not @memory and not @lostwrites and not @disk and not @upgrade" }
-        run: |
-          suite=$(ls ../../target/debug/deps/acceptance-* | grep -v '\.d$' | head -1)
-          LEADER0_NODE_BIN=$PWD/../../target/debug/leader0-node-single "$suite" --tags "(@community or @node) and $SKIP and not @community_build"
-          LEADER0_NODE_BIN=$PWD/../../target/debug/leader0-node "$suite" --tags "(@core or @cluster) and not @node and $SKIP"
+      - env: { SKIP: "not @nightly and not @stress and not @memory and not @lostwrites and not @disk and not @upgrade" }
+        run: cargo test --locked -p leader0-acceptance --test acceptance -- --tags "$SKIP"
 
   # Wall-clock throughput, the pull request against its merge base on this one runner, runs
-  # alternating (bench/perf-gate/gate.py): storage group commit, a 3-node mesh durable and with
-  # write caching, one record a batch through the SDK's window from one producer and from 16,
-  # follows and a catch-up reader, owned healthy appends and cold takeovers, one owned stream
-  # against one plain stream (one producer, batches of 100, durable: msg/s and ack p99), and the
-  # Go SDK's batch path. Catches what instruction counts
-  # (crates/cluster/benches/gate.rs) cannot see: fsync, syscalls, threads, the network. The base's
+  # alternating (bench/perf-gate/gate.py): storage group commit, one node's durable appends, one
+  # record a batch through the SDK's window from one producer and from 16, follows and a catch-up
+  # reader, owned healthy appends and cold takeovers, one owned stream against one plain stream
+  # (one producer, batches of 100, durable: msg/s and ack p99), and the Go SDK's batch path.
+  # Catches what instruction counts (crates/storage/benches/gate.rs) cannot see: fsync, syscalls,
+  # threads, the network. The base's
   # binaries are kept per merge base and workflow: the next push with the same base builds only the
   # head's.
   # ponytail: per PR (a PR's caches are its own); main saving each commit's would serve every PR
@@ -313,7 +313,14 @@ jobs:
         run: |
           build() { # <dir>
             mkdir -p "$1"
-            cargo build --release --locked -p leader0-cluster --bin leader0-node
+            # (a merge base from before the split has the one-node binary as leader0-node-single:
+            # both sides then run one node)
+            if [ -d crates/cluster ]; then
+              cargo build --release --locked -p leader0-node --bin leader0-node-single
+              cp target/release/leader0-node-single target/release/leader0-node
+            else
+              cargo build --release --locked -p leader0-node --bin leader0-node
+            fi
             cargo build --release --locked -p leader0-storage --example throughput
             # (a merge base from before the bench has none: the gate runs it with the head's)
             if [ -d crates/bench ]; then cargo build --release --locked -p leader0-bench; cp target/release/leader0-bench "$1"/; fi

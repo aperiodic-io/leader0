@@ -10,7 +10,7 @@
 set -euo pipefail
 repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 cd "$repo"
-cargo build --release --locked -p leader0-cluster --bin leader0-node
+cargo build --release --locked -p leader0-node --bin leader0-node
 cargo build --release --locked -p leader0-kafka
 dir=$(mktemp -d "${DATA_DIR:-${TMPDIR:-/tmp}}/leader0-kafka-bench.XXXXXX")
 trap 'kill $(jobs -p) 2>/dev/null || true; wait; rm -rf "$dir"' EXIT
