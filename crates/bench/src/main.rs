@@ -2,7 +2,7 @@
 //! cluster, closed loop, and optionally feeds of every stream and readers replaying a backlog.
 //! Prints one JSON line (`--json`, appended) with what the gate reads: the acked rate, each
 //! producer's longest wait for an ack, and the feeds' delivery rate and end-to-end p99.
-//! With `--latency`, the mesh target also reports each ack's latency as p50/p99.
+//! With `--latency`, the mesh target's writers also report their acks' p50 and p99.
 //!
 //!   leader0-bench mesh --cluster <dir>/cluster.json --copies 2 --producers 6 --duration 6
 //!
@@ -84,7 +84,8 @@ struct Args {
     /// `owned-scale`: the streams claimed, each once (`--producers` at a time).
     #[arg(long, default_value_t = 10_000)]
     streams: usize,
-    /// Collect per-ack latency percentiles (the mesh target's `closed` writer).
+    /// The mesh target's writers (one append in flight each, not `--pipelined`) report their
+    /// acks' latency in the window as p50 and p99 (`ack_p50_us`, `ack_p99_us`).
     #[arg(long)]
     latency: bool,
 }
@@ -109,8 +110,8 @@ struct Report {
     takeover_ms: f64,
     /// One append's ack latency in the window, median and p99, in microseconds (`owned`, or
     /// the mesh target with `--latency`).
-    owned_p50_us: u64,
-    owned_p99_us: u64,
+    ack_p50_us: u64,
+    ack_p99_us: u64,
 }
 
 struct Shared {
@@ -275,8 +276,8 @@ async fn main() -> Result<()> {
             .copied()
             .unwrap_or(0),
         takeover_ms: 0.0,
-        owned_p50_us: percentile(&mut acks, 50),
-        owned_p99_us: percentile(&mut acks, 99),
+        ack_p50_us: percentile(&mut acks, 50),
+        ack_p99_us: percentile(&mut acks, 99),
     };
     let line = serde_json::to_string(&r)?;
     println!("{line}");
@@ -433,46 +434,42 @@ async fn owned(
         done.push((b, m, st));
     }
     // Cold takeovers: seed each stream with a small acknowledged batch under an owner that
-    // then goes idle, then time the next owner's claim through the same client. `--takeovers 0`
-    // skips this section entirely (takeover_ms is 0).
-    let takeovers = args.takeovers;
-    let mut takeover_ms = 0.0;
-    if takeovers > 0 {
-        let mut seed = vec![];
-        for i in 0..takeovers {
-            let stream = format!("bench-owned-takeover-{i}");
-            let (names, token) = (owned_names.clone(), token.clone());
-            let now = wall_us();
-            let owned: Vec<Bytes> = (0..args.batch.min(32))
-                .map(|k| stamped(&payloads[k % payloads.len()], now))
-                .collect();
-            seed.push(tokio::spawn(async move {
-                let client = leader0_client::Client::connect(&names, &token)?;
-                let mut o = client.own(&stream).await?;
-                let evs: Vec<(u64, &[u8])> = owned.iter().map(|p| (now, &p[..])).collect();
-                o.append(&evs).await?;
-                Ok::<_, anyhow::Error>(stream)
-            }));
-        }
-        let streams = {
-            let mut v = vec![];
-            for h in seed {
-                v.push(h.await??);
-            }
-            v
-        };
-        let client = leader0_client::Client::connect(&owned_names, &token)?;
-        // (connect every node's link before the cold-takeover timer starts: `Client::connect`
-        // only parses addresses, so the first timed claim would otherwise include dialling)
-        for n in 0..client.mesh().node_count() {
-            client.mesh().streams("", n).await?;
-        }
-        let started = clock::now();
-        for stream in &streams {
-            let _o = client.own(stream).await?;
-        }
-        takeover_ms = (clock::now() - started).as_secs_f64() * 1000.0 / streams.len() as f64;
+    // then goes idle, then time the next owner's claim through the same client.
+    let takeovers = args.takeovers.max(1);
+    let mut seed = vec![];
+    for i in 0..takeovers {
+        let stream = format!("bench-owned-takeover-{i}");
+        let (names, token) = (owned_names.clone(), token.clone());
+        let now = wall_us();
+        let owned: Vec<Bytes> = (0..args.batch.min(32))
+            .map(|k| stamped(&payloads[k % payloads.len()], now))
+            .collect();
+        seed.push(tokio::spawn(async move {
+            let client = leader0_client::Client::connect(&names, &token)?;
+            let mut o = client.own(&stream).await?;
+            let evs: Vec<(u64, &[u8])> = owned.iter().map(|p| (now, &p[..])).collect();
+            o.append(&evs).await?;
+            Ok::<_, anyhow::Error>(stream)
+        }));
     }
+    let streams = {
+        let mut v = vec![];
+        for h in seed {
+            v.push(h.await??);
+        }
+        v
+    };
+    let client = leader0_client::Client::connect(&owned_names, &token)?;
+    // (connect every node's link before the cold-takeover timer starts: `Client::connect`
+    // only parses addresses, so the first timed claim would otherwise include dialling)
+    for n in 0..client.mesh().node_count() {
+        client.mesh().streams("", n).await?;
+    }
+    let started = clock::now();
+    for stream in &streams {
+        let _o = client.own(stream).await?;
+    }
+    let takeover_ms = (clock::now() - started).as_secs_f64() * 1000.0 / streams.len() as f64;
     let secs = args.duration.max(1) as f64;
     let r = Report {
         msgs_per_sec: done.iter().map(|d| d.1).sum::<u64>() as f64 / secs,
@@ -481,8 +478,8 @@ async fn owned(
         sub_msgs_per_sec_each: 0.0,
         e2e_us_p99: 0,
         takeover_ms,
-        owned_p50_us: percentile(&mut lat, 50),
-        owned_p99_us: percentile(&mut lat, 99),
+        ack_p50_us: percentile(&mut lat, 50),
+        ack_p99_us: percentile(&mut lat, 99),
     };
     let line = serde_json::to_string(&r)?;
     println!("{line}");

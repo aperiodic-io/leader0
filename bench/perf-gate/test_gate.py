@@ -96,53 +96,49 @@ finally:
 assert seen == [("base-dir", "/tmp", 18030, "head-dir")], seen
 print("perf-gate owned base node separate from driver: ok")
 
-# The single-stream rows: one producer on one stream at a fixed offered rate, owned vs plain.
-# The msg/s rows are higher-is-better at the gate's threshold; the p50 latency rows are
-# lower-is-better at 0.5, like the other latency rows.
-SS_BASE = [10000.0, 10100.0, 9900.0, 10050.0, 10000.0]
-SS_HEAD = [9950.0, 10080.0, 9920.0, 10040.0, 9980.0]
-assert verdict(SS_BASE, SS_HEAD, 0.15)[0], "identical single-stream msg/s must pass"
-assert not verdict(SS_BASE, [0.7 * x for x in SS_BASE], 0.15)[0], "30% slower single-stream must fail"
-LAT_BASE = [100.0, 105.0, 98.0, 102.0, 100.0]
-LAT_HEAD = [101.0, 104.0, 99.0, 103.0, 100.0]
-assert verdict(LAT_BASE, LAT_HEAD, 0.5, lower=True)[0], "identical single-stream p50 must pass"
-assert not verdict(LAT_BASE, [3.0 * x for x in LAT_BASE], 0.5, lower=True)[0], "3x slower p50 must fail"
-print("perf-gate single-stream verdict: ok")
-
-# The single-stream row helper passes the node dir and the driver separately: when the base's
-# bench lacks the target or flag (a merge base from before --latency), only the driver falls
-# back to the head's, never the node the row runs on.
-seen = []
-real_single_stream = _gate.single_stream
-def fake_single_stream(bindir, work, port, kind, bench=None, **kw):
-    seen.append((bindir, work, port, kind, bench))
-    return {"msgs_per_sec": 1.0, "owned_p50_us": 1000}
-_gate.single_stream = fake_single_stream
+# The single-stream rows: one owned stream against one plain stream at the same shape (one
+# producer, batches of 100, one append in flight, 3 nodes, 2 copies, fsync before the ack). Each
+# runs unthrottled: a fixed offered rate below capacity made msg/s the offered rate (10,016.7 on
+# every run), a row that cannot fail. With one append in flight, nothing queues behind it, so the
+# same run's ack p99 is the path's latency, not a queue's. The p99 is in microseconds: the
+# verdict reads a lower-is-better value below 1 as 1, and ~0.6 ms rows judged 1.000 on any head.
+import json as _json  # noqa: E402
+cmds, configs = [], []
+class FakeNode:
+    pid = 0
+    def send_signal(self, _): pass
+    def wait(self): pass
+def fake_subprocess_run(cmd, **kw):  # `leader0-node init`: the nodes' configs as it writes them
+    d = cmd[cmd.index("--dir") + 1]
+    for i in range(3):
+        _json.dump({"flush_delay_ms": 0}, open(f"{d}/node-{i}.json", "w"))
+def fake_run(cmd, timeout, d):  # the bench: what it was asked, and its report
+    cmds.append(cmd)
+    configs.extend(_json.load(open(f"{d}/node-{i}.json")) for i in range(3))
+    owned = cmd[1] == "owned"
+    open(cmd[cmd.index("--json") + 1], "w").write(_json.dumps(
+        {"msgs_per_sec": 160e3 if owned else 170e3, "ack_p99_us": 900 if owned else 800}) + "\n")
+saved = (_gate.subprocess.run, _gate.subprocess.Popen, _gate.wait_port, _gate.cpu_secs, _gate.run)
+_gate.subprocess.run, _gate.subprocess.Popen = fake_subprocess_run, lambda *a, **kw: FakeNode()
+_gate.wait_port, _gate.cpu_secs, _gate.run = (lambda port: None), (lambda pid: 0.0), fake_run
+_gate.HEAD = "head-dir"  # (main sets it: the mesh's driver when a directory has no leader0-bench)
 try:
-    _gate.single_stream_row("base-dir", "head-dir", "/tmp", 3, "owned")
-    _gate.single_stream_row("base-dir", "head-dir", "/tmp", 3, "mesh")
+    with tempfile.TemporaryDirectory() as w:
+        got = _gate.single_stream("base-dir", w, 18030, "head-dir")
 finally:
-    _gate.single_stream = real_single_stream
-assert seen == [("base-dir", "/tmp", 18030, "owned", "head-dir"),
-                ("base-dir", "/tmp", 18035, "mesh", "head-dir")], seen
-print("perf-gate single-stream base node separate from driver: ok")
-
-# The --latency flag is what a merge base lacks: pipelines() must find it in --help.
-from unittest import mock as _mock  # noqa: E402
-
-class FakeProc:
-    def __init__(self, stdout=""):
-        self.stdout = stdout
-        self.returncode = 0
-
-def _fake_run(cmd, **kw):
-    if cmd[1] == "--help":
-        return FakeProc("Usage: leader0-bench <TARGET>\\n    --latency\\n    --takeovers")
-    return FakeProc()
-
-with _mock.patch.object(_gate.subprocess, "run", _fake_run), \
-     _mock.patch.object(_gate.os.path, "exists", lambda p: True):
-    assert _gate.pipelines("/fake", "--latency"), "--latency must be detected"
-    assert _gate.pipelines("/fake", "--takeovers"), "--takeovers must be detected"
-    assert not _gate.pipelines("/fake", "--nonexistent"), "a missing flag must not be detected"
-print("perf-gate pipelines detects --latency: ok")
+    (_gate.subprocess.run, _gate.subprocess.Popen, _gate.wait_port, _gate.cpu_secs, _gate.run) = saved
+assert got == (160e3, 900, 170e3, 800), got
+assert [c[:2] for c in cmds] == [["head-dir/leader0-bench", "owned"], ["head-dir/leader0-bench", "mesh"]], cmds
+arg = lambda c, f: c[c.index(f) + 1] if f in c else None
+for c in cmds:
+    assert (arg(c, "--producers"), arg(c, "--batch")) == ("1", "100"), c
+    assert arg(c, "--rate") in (None, "0"), f"a single-stream run must be unthrottled: {c}"
+    assert "--pipelined" not in c, f"one append in flight, as an owner has: {c}"
+assert arg(cmds[1], "--copies") == "2" and "--latency" in cmds[1], cmds[1]
+assert all(c["flush_delay_ms"] == 0 for c in configs), configs
+# a head whose ack is 3x slower fails its row; the same code's spread passes
+P99_BASE = [880.0, 910.0, 1250.0, 870.0, 905.0]
+P99_SAME = [900.0, 1400.0, 890.0, 915.0, 880.0]
+assert not verdict(P99_BASE, [3 * x for x in P99_BASE], 0.5, lower=True)[0], "a 3x slower ack p99 must fail"
+assert verdict(P99_BASE, P99_SAME, 0.5, lower=True)[0], "the same code's p99 spread must pass"
+print("perf-gate single-stream rows: ok")
