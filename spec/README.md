@@ -2326,16 +2326,17 @@ batches from 64 bytes under a segment's room to 64 over, keyed or not): a batch 
 with a replacement's key, fits the room is acknowledged, one that does not is `Rejected` by
 the node a client sent it to and by a peer it is replicated to, the node never fences, and it
 takes the next batch. Against the rule spelled out (`encoded_len` of the replacing key and
-the batch), not against `Wal::fits`. `features/oversize.feature` is the same on three real
-nodes; on the release before it showed an acknowledged event that no node held (SESSION-LOG §8).
+the batch), not against `Wal::fits`. `features/single-node.feature` is the same on a real
+node. On three nodes, the release before acknowledged an event that no node held (SESSION-LOG
+§8); no scenario here runs a peer's replicate of such a batch now, only this property does.
 
 `a_retry_of_a_batch_stored_under_larger_segments_is_a_duplicate` (one case, not a property:
 64 KiB segments, a 40 KiB batch from a client and one from a peer, the node reopened with
 16 KiB segments): the size is checked only of a batch the node does not hold
 (`Node::too_large`), so a byte-identical retry is a duplicate whatever `segment_size` is
 now. It was `Rejected` before (the test failed first), which tells a client whose first answer
-was lost that nothing is stored. `features/oversize.feature` has the scenario on three nodes
-restarted with smaller segments (it failed first too).
+was lost that nothing is stored. `features/single-node.feature` has the scenario on a node
+restarted with smaller segments (it failed first too, then on three nodes).
 
 ### The dedup window: `dedup::model`
 
@@ -2543,9 +2544,9 @@ subset with the newest: NoRewind, NoSkip, NoResurrect); `node::model_positions::
 `a_reopen_joins_the_answers_of_nodes_before_rule_a_*` and `props::a_rewind_is_the_next_generation_*`;
 the Go SDK's `TestARewindIsTheNextGenerationAndALateCommitDoesNotUndoIt` and
 `TestAJoinKeepsAFoldedLogReadAndAnUnreadOneNamed`; the door's
-`http::model::a_late_commit_through_the_door_*`; `features/cursor.feature`'s late commit through
-another node and rewind with a reader from before it, each across a node restarted (both fail
-against nodes of 8).
+`http::model::a_late_commit_through_the_door_*`; `features/cursor.feature`'s late commit and
+rewind with a reader from before it, each across a node restarted, on one node (a late commit
+through another node has no scenario here: Rule A across nodes is the model's alone).
 
 **Not verified / ceilings.** A rewind whose call failed may take effect later, as any failed
 write (no reopen while one is in flight). More than one group or rewind; more than one log
@@ -3083,7 +3084,7 @@ something gone, and rounds of one set of nodes only. No wire or format changes:
 `Control::Ends` already says each log's trim. A first version also required every node's trim
 past the reader (a node that never held the log says (0, 0)); CI's acceptance run showed what
 that costs: the logs of every writer that sent while a node was down stayed named for good,
-997 of 1,000 in `cursor-writers.feature`. `Hold`: a cursor stays over the cap a node reads from
+997 of 1,000 in `cursor-writers.feature` (then on three nodes, one down while they sent). `Hold`: a cursor stays over the cap a node reads from
 while retention has not taken enough of its logs on every node (more writers live than the
 cap, a node behind, a node down that holds the fold up); the clients sent it anyway, and every
 node refused the read. They send none over the cap (`poll_batches` in `clients/rust`, `poll` in
@@ -3649,7 +3650,7 @@ A full disk and a failing fsync (`features/diskfull.feature`) use the same shim:
 switch file exists, a write that would grow a file and a new file fail with ENOSPC, or every
 fsync fails with EIO. The node exits with status 70, does not start while the fault lasts
 (its recovery seals the segment it was rolling, which needs room; an open fsyncs), and once it
-is gone starts and is repaired whole. These acceptance scenarios cover fsync failure on real
+is gone starts and recovers everything it acknowledged. These acceptance scenarios cover fsync failure on real
 processes (the permanently skipped `fsync-failure` harness stub was removed).
 
 Not checked: real hardware (plan item R2's power cuts on the rented machines), the
@@ -4959,8 +4960,8 @@ needs Docker and was not run locally: its first CI run is its record. No SDK tes
 Community node for want of something the edition boundary promises.
 
 `ci-changes.sh`'s `community` output skips the `@community` scenarios for a change to the
-Enterprise crates alone (`crates/cluster` but its scenarios, its `Cargo.toml` and
-`src/history.rs`, which the steps use); the Community
+Enterprise crates alone (`crates/cluster` but its scenarios and its `Cargo.toml`; and
+`crates/acceptance/src/history.rs`, which the steps use); the Community
 build's unit tests still run, as a change there can break them (`community` in its self-check).
 
 ## A node's drain on SIGTERM: `node::model_drain`, the cluster's `node::model_drain`, `Archive`'s Leave

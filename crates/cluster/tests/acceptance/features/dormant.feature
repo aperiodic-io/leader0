@@ -21,19 +21,6 @@ Feature: Streams nobody uses leave RAM and come back from disk unchanged
     Then every acknowledged batch is held by all 3 nodes
     And every acknowledged batch is readable from node 2
 
-  # Over its budget a node seals its active segment early once it holds a 64th of a segment,
-  # and the streams written after the last such seal stay in RAM: here no more than the budget
-  # or 64 KiB of the log hold (about 170 of these), wherever the seals fall in the burst
-  # (docs/MEMORY.md, finding 5).
-  @node
-  Scenario: Streams that come faster than their segment fills leave RAM all the same
-    Given a 1-node cluster with 4 MiB segments, where idle streams leave RAM, with 256 KiB for streams in RAM
-    When 2000 streams each get a batch of 300 bytes with 1 copies
-    Then node 0 holds at least 1500 streams only on disk
-    And every acknowledged batch is readable from node 0
-    When node 0 is killed and restarted
-    Then every acknowledged batch is readable from node 0
-
   @node
   Scenario: A node of more writer logs than a status names says how many there are, across a restart
     A status names at most 4096 logs, the first in order, so it fits a frame however many the

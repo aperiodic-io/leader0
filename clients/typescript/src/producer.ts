@@ -124,8 +124,9 @@ export class Producer {
    * deadline: it is kept, the oldest still, and the next flush or sync sends it again; no batch
    * after it is told acknowledged first. RefusedError (or OutcomeUnknownError, refused after an
    * attempt that may have stored it): that batch and every one after it in its epoch (they lie
-   * past its gap, never read); the producer goes on in a new epoch from sequence 0, the events
-   * buffered and not flushed in it.
+   * past its gap, never read: lost unless sent again, this sync's own flush included); the
+   * producer goes on in a new epoch from sequence 0, the events still buffered (a flush that
+   * threw waiting for room) in it.
    */
   sync(): Promise<void> {
     return this.#serial(async () => {
@@ -142,6 +143,7 @@ export class Producer {
 
   async #flush(): Promise<void> {
     if (this.#events.length === 0) return;
+    const n = this.#events.length;
     const b = encodeBatch(this.stream, this.writer, this.#epoch, this.#next, this.#events as EventIn[], this.codec);
     await this.#homeOf();
     // (room in the window: the oldest settled first, as many as it takes)
@@ -153,9 +155,10 @@ export class Producer {
     const behind = this.#fl.some((x) => x.first === null);
     this.#fl.push(f);
     this.#flBytes += f.body.length;
-    this.#next += BigInt(this.#events.length);
-    this.#events = [];
-    this.#bytes = 0;
+    // (only the events in this batch: one sent while it waited stays for the next flush)
+    const sent = this.#events.splice(0, n);
+    this.#next += BigInt(n);
+    for (const e of sent) this.#bytes -= e.key.length + e.payload.length;
     if (!behind) {
       f.first = this.#c.call(this.#home, K.Append, f.body).then(
         (fr) => ({ f: fr }),
