@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::node::NodeConfig;
+use leader0_wire::proto::Frame;
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 
@@ -163,8 +164,12 @@ async fn restart(node: Arc<LocalNode>, c: &NodeConfig) -> Arc<LocalNode> {
     LocalNode::start(c.clone()).await.unwrap()
 }
 
+/// `req` through the node's door, as a client sends it (`Kind::Owner`).
 async fn ask(node: &Arc<LocalNode>, req: OwnerReq, tail: Bytes) -> Said {
-    said(&Local::serve(node, req, tail).await)
+    let f = Frame::new(Kind::Owner, 1, encode_owner(&req, &tail));
+    let f = node.handle(f, crate::node::Ident::Client).await.unwrap();
+    assert_eq!(f.kind, Kind::Owner);
+    said(&f.body)
 }
 
 fn batch(e: u64, seq: u64, p: &[u8]) -> Bytes {
@@ -329,4 +334,31 @@ async fn an_append_past_the_length_or_below_the_floor_is_refused() {
         Step::Current(5),
     ])
     .await;
+}
+
+/// Why: a cluster's layer supplies its own owner (`Ext::owner`, the cluster's coordinator): its
+/// answer is the node's, and the node's own owner is not asked; a cluster that supplies none
+/// leaves the node's (`owner::Local`), as a node with no cluster has.
+#[tokio::test]
+async fn a_cluster_s_owner_answers_in_place_of_the_node_s() {
+    use crate::node::fake_ext::Fake;
+    let claim = || OwnerReq::Claim {
+        stream: STREAM.into(),
+        epoch: 4,
+    };
+    let theirs = encode_owner(&refusal(OwnerCode::Unknown, 9, "the cluster's"), &[]);
+    for (supplied, want) in [
+        (Some(theirs), Said::Refused(OwnerCode::Unknown, 9)),
+        (None, Said::Claimed(0)),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let node = LocalNode::start(config(d.path())).await.unwrap();
+        let fake = Fake {
+            owner: supplied,
+            ..Fake::default()
+        };
+        let _x = fake.attach(&node);
+        assert_eq!(ask(&node, claim(), Bytes::new()).await, want);
+        node.shutdown().await;
+    }
 }
