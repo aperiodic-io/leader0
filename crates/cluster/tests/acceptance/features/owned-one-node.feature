@@ -1,5 +1,5 @@
-# Run against the one-node binary (ci.yml, `acceptance`: LEADER0_NODE_BIN=leader0-node-single).
-@community @owned
+# `@node`: run against the one-node binary (ci.yml, `acceptance`: LEADER0_NODE_BIN=leader0-node-single).
+@node @owned
 Feature: One node runs an owned stream's owner by itself
   A node with no cluster runs each owned stream's owner on its own copy of the stream
   (crates/models/src/owned_local.rs): a claim is answered once its fence is on disk, a claim
