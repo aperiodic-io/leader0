@@ -13,10 +13,10 @@ Feature: A tenant's token reaches its own streams and nothing else
     When node 0 is killed and restarted
     Then the tenant "acme" reads 30 batches of stream "acme/session-1" from every node
 
-  @node
+  @cluster
   Scenario: A tenant is refused everything outside its prefix
-    Given a 1-node cluster with 1 MiB segments, where tenant "acme" holds a token for "acme/" and peers have their own token
-    When a writer appends 5 batches of 500 bytes to stream "other/session-9" with 1 copy
+    Given a 3-node cluster with 1 MiB segments, where tenant "acme" holds a token for "acme/" and peers have their own token
+    When a writer appends 5 batches of 500 bytes to stream "other/session-9" with 2 copies
     Then the tenant "acme" is refused an append to stream "acme-not/session-1" and nothing is stored
     And the tenant "acme" is refused a read and a live feed of stream "other/session-9"
     And the tenant "acme" is refused the status of every node and a live feed of every stream
