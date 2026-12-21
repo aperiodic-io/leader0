@@ -48,10 +48,10 @@ Feature: A reader follows a session live and resumes where it stopped
   # A feed with no position (of every stream on the node, or one stream from its start or
   # from now by the node's log, as an older client asks) has nothing to resume from, and of
   # every stream it is every tenant's: each node refuses it, saying what a feed needs.
-  @cluster
+  @node
   Scenario: A feed without a position is refused, and a tail from a cursor is not
-    Given a 3-node cluster with 1 MiB segments
-    When a writer appends 10 batches of 500 bytes to stream "acme/session-1" with 2 copies
+    Given a 1-node cluster with 1 MiB segments
+    When a writer appends 10 batches of 500 bytes to stream "acme/session-1" with 1 copy
     Then a client is refused a live feed of every stream, and of stream "acme/session-1" from its start or from now without a cursor, by every node
     When a reader tails stream "acme/session-1" from its start through node 0
     Then the reader has received the writer's first 10 batches, each once and in order

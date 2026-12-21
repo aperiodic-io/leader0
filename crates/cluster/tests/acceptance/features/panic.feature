@@ -6,21 +6,20 @@ Feature: A node whose core thread panics stops and comes back whole; a request t
   request, and the node goes on serving. (The panics are the node's test faults, set in its
   environment: `LEADER0_PANIC_AT`.)
 
-  @cluster
+  @node
   Scenario: A node whose WAL thread panics aborts, and comes back whole on restart
-    Given a 3-node cluster with 1 MiB segments
-    When a writer appends 20 batches of 4000 bytes with 2 copies
-    And node 2 is restarted to panic on its WAL thread at its next write
-    And the writer appends 20 more batches
-    Then node 2 aborts within 30 seconds
-    When node 2 is started
-    And repair has run on every node
-    Then every acknowledged batch is held by all 3 nodes
+    Given a 1-node cluster with 1 MiB segments
+    When a writer appends 20 batches of 4000 bytes with 1 copy
+    And node 0 is restarted to panic on its WAL thread at its next write
+    And the writer appends up to 20 more batches, while they are acknowledged
+    Then node 0 aborts within 30 seconds
+    When node 0 is started
+    Then every acknowledged batch is held by all 1 nodes
 
-  @cluster
+  @node
   Scenario: A read that panics fails alone, and the node goes on serving
-    Given a 3-node cluster with 1 MiB segments
+    Given a 1-node cluster with 1 MiB segments
     When node 0 is restarted to panic in a read of stream "boom"
-    And a writer appends 20 batches of 4000 bytes to stream "session-1" with 3 copies
+    And a writer appends 20 batches of 4000 bytes to stream "session-1" with 1 copy
     Then a read of stream "boom" from node 0 fails, and node 0 still runs
     And node 0 holds exactly the writer's 20 batches

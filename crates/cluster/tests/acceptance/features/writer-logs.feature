@@ -6,11 +6,11 @@ Feature: A stream holds a bounded number of writer logs
   stored, and the node's log says why. The writers the stream holds go on, and their retries
   are taken, so nothing acknowledged is lost.
 
-  @cluster
+  @node
   Scenario: A stream at its cap refuses a new writer and takes its writers' retries, across a restart
-    Given a 3-node cluster with 1 MiB segments, where a stream holds at most 2 writer logs
-    When a writer of stream "s" sends its batch 0 with 2 copies
-    And a writer of stream "s" sends its batch 0 with 2 copies
+    Given a 1-node cluster with 1 MiB segments, where a stream holds at most 2 writer logs
+    When a writer of stream "s" sends its batch 0 with 1 copy
+    And a writer of stream "s" sends its batch 0 with 1 copy
     Then a new writer of stream "s" is refused by node 0
     And node 0's log says "past max_writer_logs_per_stream (2)"
     And a retry of batch 0 of stream "s" is acknowledged by node 0

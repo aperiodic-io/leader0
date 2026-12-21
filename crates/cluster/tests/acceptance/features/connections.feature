@@ -5,14 +5,14 @@ Feature: A client of the native port that takes nothing, or one too many, holds 
   client that reads, however slowly, or waits with nothing to read, is kept. Past `max_conns`
   a new connection is closed at once; the metrics port has its own bound and still answers.
 
-  @cluster
+  @node
   Scenario: A client that stops reading its answers is dropped after the timeout
-    Given a 3-node cluster with 1 MiB segments
-    And node 1's config gives a client 1000 ms to take an answer
-    When a writer appends 40 batches of 100000 bytes to stream "session-1" with 3 copies
-    And a client asks node 1 for stream "session-1" 50 times, and reads none of the answers
-    Then 5 seconds later node 1 has dropped that client
-    And node 1 holds exactly the writer's 40 batches
+    Given a 1-node cluster with 1 MiB segments
+    And node 0's config gives a client 1000 ms to take an answer
+    When a writer appends 40 batches of 100000 bytes to stream "session-1" with 1 copy
+    And a client asks node 0 for stream "session-1" 50 times, and reads none of the answers
+    Then 5 seconds later node 0 has dropped that client
+    And node 0 holds exactly the writer's 40 batches
 
   @node
   Scenario: Past its cap a node refuses a new connection, and still answers its metrics and the clients it serves

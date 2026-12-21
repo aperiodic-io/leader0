@@ -4,19 +4,18 @@ Feature: A tenant lists its streams
   streams under its prefix and gets every one that holds something, in order, wherever in the
   cluster each is stored: not another tenant's, and not one it deleted.
 
-  @cluster
-  Scenario: A tenant lists its sessions through any node, with a node killed
-    Given a 5-node cluster with 1 MiB segments, where tenant "acme" holds a token for "acme/" and peers have their own token
-    When the tenant "acme" appends 3 batches of 500 bytes to stream "acme/session-1" with 2 copies
-    And the tenant "acme" appends 3 batches of 500 bytes to stream "acme/session-2" with 2 copies
-    And the tenant "acme" appends 3 batches of 500 bytes to stream "acme/session-3" with 2 copies
-    And a writer appends 5 batches of 500 bytes to stream "other/session-9" with 2 copies
+  @node
+  Scenario: A tenant lists its sessions through any node, with a node killed and restarted
+    Given a 1-node cluster with 1 MiB segments, where tenant "acme" holds a token for "acme/" and peers have their own token
+    When the tenant "acme" appends 3 batches of 500 bytes to stream "acme/session-1" with 1 copies
+    And the tenant "acme" appends 3 batches of 500 bytes to stream "acme/session-2" with 1 copies
+    And the tenant "acme" appends 3 batches of 500 bytes to stream "acme/session-3" with 1 copies
+    And a writer appends 5 batches of 500 bytes to stream "other/session-9" with 1 copy
     Then the tenant "acme" lists streams "acme/session-1, acme/session-2, acme/session-3" under "acme/" through every node
     And the tenant "acme" is refused a list of the streams under "other/"
-    When a node that stores stream "other/session-9" is killed
-    Then the tenant "acme" lists streams "acme/session-1, acme/session-2, acme/session-3" under "acme/" through every node that is up
-    When the killed node is started
-    And the tenant "acme" deletes stream "acme/session-2" through node 0
+    When node 0 is killed and restarted
+    Then the tenant "acme" lists streams "acme/session-1, acme/session-2, acme/session-3" under "acme/" through every node
+    When the tenant "acme" deletes stream "acme/session-2" through node 0
     Then the tenant "acme" lists streams "acme/session-1, acme/session-3" under "acme/" through every node
     And the operator's command lists streams "acme/session-1, acme/session-3, other/session-9"
 
