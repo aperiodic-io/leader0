@@ -251,10 +251,10 @@ jobs:
       - env: { LEADER0_NODE: "${{ github.workspace }}/target/release/leader0-node", PYTHON: "${{ matrix.python }}" }
         run: clients/python/ci.sh "$RUNNER_TEMP/py"
 
-  # The acceptance scenarios (crates/cluster/tests/acceptance/features) against the node's
-  # binaries: the one-node binary's (`@node`, `@community`), then the cluster's (`@cluster`, `@core`). Not the scenarios that need
-  # a cgroup, root, a previous release's build or hours (`@memory`, `@lostwrites`, `@disk`,
-  # `@upgrade`, `@nightly`, `@stress`): those are the dispatched `nightly` workflow's to add.
+  # The acceptance scenarios (crates/acceptance/features) against the node's binary. Not the
+  # scenarios that need a cgroup, root, a previous release's build or hours (`@memory`,
+  # `@lostwrites`, `@disk`, `@upgrade`, `@nightly`, `@stress`): those are the dispatched `nightly`
+  # workflow's to add.
   acceptance:
     needs: changes
     if: needs.changes.outputs.docs_only != 'true'
@@ -265,19 +265,14 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: acceptance }
-      # (the one-node binary with its test hooks, as the cluster's is in its test build: the
-      # `@node` scenarios' faults, `LEADER0_PANIC_AT`; a release builds it without. `enterprise`
-      # and `export` as the release's build has them, from leader0-cluster's)
+      # (the node with its test hooks, the scenarios' faults, `LEADER0_PANIC_AT`: a release
+      # builds it without)
       - run: |
-          cargo build --locked && cargo build --locked -p leader0-node --features enterprise,export,test-util --bin leader0-node-single
-          cargo test --locked -p leader0-cluster --test acceptance --no-run
+          cargo build --locked && cargo build --locked -p leader0-node --features test-util --bin leader0-node
+          cargo test --locked -p leader0-acceptance --test acceptance --no-run
       - run: scripts/duckdb.sh
-      - working-directory: crates/cluster
-        env: { SKIP: "not @nightly and not @stress and not @memory and not @lostwrites and not @disk and not @upgrade" }
-        run: |
-          suite=$(ls ../../target/debug/deps/acceptance-* | grep -v '\.d$' | head -1)
-          LEADER0_NODE_BIN=$PWD/../../target/debug/leader0-node-single "$suite" --tags "(@community or @node) and $SKIP and not @community_build"
-          LEADER0_NODE_BIN=$PWD/../../target/debug/leader0-node "$suite" --tags "(@core or @cluster) and not @node and $SKIP"
+      - env: { SKIP: "not @nightly and not @stress and not @memory and not @lostwrites and not @disk and not @upgrade" }
+        run: cargo test --locked -p leader0-acceptance --test acceptance -- --tags "$SKIP and not @community_build"
 
   # Wall-clock throughput, the pull request against its merge base on this one runner, runs
   # alternating (bench/perf-gate/gate.py): storage group commit, one node's durable appends, one
