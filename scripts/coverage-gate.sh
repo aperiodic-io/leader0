@@ -40,9 +40,7 @@ fi
 [ "$#" -gt 0 ] || set -- lcov.info
 # measured at 96.5% when the gate was set; raise it as tests grow
 gate 'crates/storage/src/' leader0-storage 95 "$@"
-# the CLI binary is exercised by the acceptance suite only (85% overall when set)
-gate 'crates/cluster/src/' leader0-cluster 83 "$@"
-# the local node, out of the mesh (crates/node): at the mesh's level, which it was part of
+# the node (crates/node): at the level the clustered node's gate was set to (83%)
 gate 'crates/node/src/' leader0-node 83 "$@"
 # the trace codec and the SDKs' C ABI over it (clients/codec): at the mesh's level, where the tree
 # holds it (Leader0's export does not: no codec there)

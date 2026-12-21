@@ -4,7 +4,7 @@ An audit of every structure and allocation in a node whose size depends on what 
 files on disk or the operator's config give it: what bounds it, and what happens at the bound.
 It was made by reading the code (`crates/node/src`, `crates/cluster/src`, `crates/storage/src`), not the docs, and
 each row that says "unbounded" or "weak" was then driven by a scenario of the memory suite
-(`crates/cluster/tests/acceptance/features/memory.feature`, "The suite" below), which runs real
+(`crates/acceptance/features/memory.feature`, "The suite" below), which runs real
 `leader0-node` processes under a cgroup limit.
 
 How to read the last column:
@@ -194,7 +194,7 @@ Each was reproduced by a scenario before it was fixed; "The suite" has the numbe
     from 400 to 830 MiB. *Fixed*: `relieve_in_pass`.
 15. **Resident memory is not the heap.** glibc keeps an arena per thread and does not give
     freed memory back to the kernel: after streams leave RAM the heap is small again
-    (`tests/dormant_memory.rs` measures it) but the process stays at its high-water mark, and
+    (`crates/node/tests/dormant_memory.rs` measures it) but the process stays at its high-water mark, and
     memory freed by another thread than the one that allocated it (the WAL thread, the
     runtime's) is not reused across arenas. Writing 300,000 streams peaked at 398 MiB; with
     `MALLOC_ARENA_MAX=1` in the node's environment, 253 MiB. *Not changed here* (it may cost
@@ -245,7 +245,7 @@ suite at a size the node survives. 6 and 7 (`Status`) and 12 are fixed; 8,
 
 ## The suite
 
-`crates/cluster/tests/acceptance/features/memory.feature` (steps in `crates/acceptance/src/memory.rs`).
+`crates/acceptance/features/memory.feature` (steps in `crates/acceptance/src/memory.rs`).
 Each scenario starts real `leader0-node` processes in a memory cgroup of their own (v2
 `memory.max`, or v1 `memory.limit_in_bytes`; no swap), so a node that outgrows its limit is
 killed by the kernel, and ends with one check: no node was killed or exited, every node still
@@ -307,7 +307,7 @@ sealed segment (a writer log's ranges, a stream's totals), thought to outlive th
 under the copies, and the allocator. This is what was measured here, at a small scale, and it
 does not explain the staging rate: see "What it explains" before reading it as the cause.
 
-**How.** `tests/capped_memory.rs`: a node (and three of them over TCP, with a reader, its
+**How.** `tests/capped_memory.rs` (the Enterprise edition's since clustering left this repository: it runs three nodes too): a node (and three of them over TCP, with a reader, its
 position and repair) with a counting allocator in the test binary, small segments and a cap of
 8 to 64 of them, fast streams the cap drops and slow ones the cleaner copies forward at every
 pass, and writers replaced by new epochs every few passes. It counts the live heap, resident
@@ -376,7 +376,7 @@ times what the restarts account for.
 
 A second part is bounded and was not a leak: the batches of the active segment are in RAM,
 the cleaner's copies in it included, until it is sealed and absorbed (150 B each as
-`tests/memory.rs` measures them; 490 B by the first table's rows, the segment's index entry
+`crates/node/tests/memory.rs` measures them; 490 B by the first table's rows, the segment's index entry
 and its key included). A node at its cap holds its retained batches in 74 segments, so about
 `leader0_batches` / 74 of them are in RAM as a segment fills: 54,000 at the 4.0M batches the
 issue starts from, 243,000 at the 18M it reached as streams retained more small batches

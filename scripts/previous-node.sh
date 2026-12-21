@@ -24,8 +24,8 @@ if ! [ -x "$bin" ]; then
   git worktree prune
   git worktree add -q --detach "$dir/src" "$sha" >&2
   # (the package that has the binary at that release, and the binary's name then: mesh before
-  # cluster, tenancy since the tenancy split)
-  for c in tenancy cluster mesh; do
+  # cluster, tenancy since the tenancy split, the node's own since clustering left the repository)
+  for c in tenancy cluster mesh node; do
     b=$(ls "$dir/src/crates/$c/src/bin/"*-node.rs 2> /dev/null | head -1) && [ -n "$b" ] && break
   done
   n=$(basename "$b" .rs) && p=${n%-node}-$c

@@ -55,7 +55,7 @@ Tests are in `crates/{storage,wire,node,cluster}/src` (unit) and `crates/cluster
 
 A node retains tens of millions of small batches (a market-data deployment keeps ~74 GiB per node, and
 its producers flush one batch per writer log every 100 ms), so RAM per retained batch decides
-whether it fits its pod. `crates/cluster/tests/memory.rs` measures it and fails past a budget.
+whether it fits its pod. `crates/node/tests/memory.rs` measures it and fails past a budget.
 
 | Kept in RAM | Why |
 |---|---|
@@ -84,7 +84,7 @@ metadata, without the store's lock, so it does not stall appends. Recovery strea
 a chunk at a time and absorbs each sealed segment as it goes, so it never holds the whole
 index either.
 
-Measured (`tests/memory.rs`, 200k batches, heap per retained batch): 1092 B before this
+Measured (`crates/node/tests/memory.rs`, 200k batches, heap per retained batch): 1092 B before this
 layout, 338 B with interned logs and waiters only while pending, 6 B with sealed segments on
 disk. The active segment's batches still cost ~340 B each: with 1 GiB segments and 2 KiB
 batches that is ~170 MB, independent of retention.
@@ -146,7 +146,7 @@ a checkpoint is in flight. A market-data deployment's 62 streams are written eve
 **What stays in RAM per dormant stream: nothing** of the store's (its log indexes are reused),
 plus 8 bytes per sealed segment holding its batches (that segment's key table) and its dedup
 ids until they expire (`dedup::Streams::sweep` drops a stream's index once it saw no id for a
-window). Measured by `tests/dormant_memory.rs`: 37 B of heap per dormant stream, 2,649 B
+window). Measured by `crates/node/tests/dormant_memory.rs`: 37 B of heap per dormant stream, 2,649 B
 before.
 
 **On disk.** One redb database per node (`<data_dir>/streams.redb`; redb was already a
@@ -236,7 +236,7 @@ size `segment_size` so the active segment's batches fit RAM (they stay until sea
 Tests: `store::model_dormant` (a twin store, see spec/README.md), the `dormant` reruns of the
 store's tests (every stream out of RAM after every batch and before every query),
 `absorbed_segments_answer_every_query_as_ram_does` and `a_batch_copied_forward_answers_every_query_as_before`
-(also dozing and restarted from the checkpoint), `tests/dormant.rs` (wakes, crashes at every
+(also dozing and restarted from the checkpoint), `crates/node/tests/dormant.rs` (wakes, crashes at every
 failpoint of a pass, appends racing evictions, restart cost), `repair_follows_a_peers_log_and_wakes_only_the_streams_it_wrote_to`,
 `node::props_cleaner` (dozing), and `features/dormant.feature` (3 nodes, a restart, a replaced
 node).
@@ -2412,7 +2412,7 @@ What Iggy's VSR provides and the mesh deliberately does not:
   "complete enough". The `coverage`/frontier fields exist for that, but
   finalized watermarks are not implemented.
 * **Linearizable consumer offsets.** A consumer group's position is stored on every
-  node (`__positions`; `crates/cluster/tests/positions.rs`); it is not a consensus value. The Raft control
+  node (`__positions`; `crates/node/tests/positions.rs`); it is not a consensus value. The Raft control
   plane holds membership, placement and cuts, off the data path.
 * **Reads that never go backwards across nodes.** A read from one node covers what
   that node has. After repair, all nodes agree. A reader that needs a particular
