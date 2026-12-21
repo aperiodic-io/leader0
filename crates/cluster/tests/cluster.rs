@@ -6182,7 +6182,9 @@ mod props_move {
         for &i in &on[1..] {
             nodes[i] = Some(start(&c, i).await);
         }
-        for &i in &off {
+        // (the two the list dropped hand off first: the others' settle waits for them to say
+        // they did, OwnedConfig `wait_hand_off`)
+        for &i in on[1..].iter().chain(&off) {
             let n = nodes[i].as_ref().unwrap();
             // (a peer a failed dial marked down is dialled again after a moment)
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -6515,7 +6517,7 @@ mod props_move {
         let file = cfg.data_dir.join("placement.json");
         let text = placement_of(&cfg);
         assert!(text.contains("\"format\": 4"), "{text}");
-        for other in [1, 5] {
+        for other in [1, 6] {
             let other_text = text.replace("\"format\": 4", &format!("\"format\": {other}"));
             set_placement(&cfg, other_text.as_bytes());
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -6770,6 +6772,26 @@ mod props_move {
         for p in &peers {
             assert!(p.adopt(1, list(&c, &[0, 1])).await.unwrap());
         }
+        // (nor while node 2, which the list dropped, has not said it handed off: its batches
+        // reach this node by its own hand-off, OwnedConfig `wait_hand_off`. It follows this
+        // node before it says so: served from here on)
+        assert_eq!(n.hand_off().await, (0, vec![]));
+        n.spawn_listeners().await.unwrap();
+        assert!(file().contains("\"handed_off\": false"), "{}", file());
+        let settled = || placement_of(&c.cfgs[2]).contains("\"handed_off\": true");
+        for _ in 0..40 {
+            peers[1].repair_pass().await;
+            peers[1].hand_off().await;
+            if settled() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            settled(),
+            "node 2 never settled: {}",
+            placement_of(&c.cfgs[2])
+        );
         assert_eq!(n.hand_off().await, (0, vec![]));
         assert!(file().contains("\"handed_off\": true"), "{}", file());
     }
