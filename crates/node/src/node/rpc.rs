@@ -525,7 +525,11 @@ impl<A: Addon> LocalNode<A> {
                 if let OwnerReq::Fork { from, .. } = &req {
                     self.allow(ident, Need::Read(from))?;
                 }
-                let answer = crate::owner::serve(self, req, tail).await;
+                // (the cluster's owner, else this node's own: `Ext::owner`)
+                let answer = match self.ext().and_then(|x| x.owner(&req, &tail)) {
+                    Some(cluster) => cluster.await,
+                    None => crate::owner::Local::serve(self, req, tail).await,
+                };
                 Ok(Frame::new(Kind::Owner, id, answer))
             }
             k => bail!("unexpected frame {k:?}"),

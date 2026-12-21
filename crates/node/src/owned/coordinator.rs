@@ -28,10 +28,7 @@ use anyhow::{Context, anyhow};
 use bytes::Bytes;
 use leader0_wire::client::NotSent;
 use leader0_wire::owned::ControlEvent;
-use leader0_wire::proto::{
-    Batch, Control, ControlResp, LogId, MAX_BATCH_BYTES, MAX_EVENTS_PER_BATCH, OWNER, OwnerCode,
-    Refused,
-};
+use leader0_wire::proto::{Batch, Control, ControlResp, LogId, OWNER, OwnerCode, Refused};
 use smallvec::{SmallVec, smallvec};
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -207,13 +204,7 @@ impl Done {
     }
 }
 
-/// Whether adding a batch (`cost` bytes, `n` events) to a read of `bytes` and `count` would
-/// pass what one wire batch carries; the first batch is always taken whole.
-pub(crate) fn overfull(bytes: u64, count: u64, cost: u64, n: u64) -> bool {
-    count > 0
-        && (bytes + cost > MAX_BATCH_BYTES as u64 - 4096
-            || count + n > u64::from(MAX_EVENTS_PER_BATCH))
-}
+pub(crate) use decide::overfull;
 
 /// The stream's owner at one epoch, as values: its log (runs of (owner epoch, first sequence
 /// number): the log of the copy it took over, cut where that copy held it, then its own

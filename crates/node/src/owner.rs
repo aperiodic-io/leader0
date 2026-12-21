@@ -36,6 +36,9 @@ use std::sync::{Arc, Weak};
 
 pub use crate::owned::coordinator::TOLD_WAIT;
 
+mod local;
+pub use local::Local;
+
 /// The nodes an owner on this node asks (`Owner::takeover`'s, by index): every node of the
 /// cluster as this one lists them, itself among them; a node that is not one of the stream's
 /// refuses an owner's request (`Node::owned_control`), and is passed over.
@@ -620,6 +623,12 @@ impl<A: Addon> Owners<A> {
     /// How many of this node's owners' tells run in the background, catching nodes up.
     pub fn catch_ups(&self) -> usize {
         self.live.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether this node holds an owner of the claim of `stream` at `epoch` (a fork's, on a
+    /// node whose owners are `owner::Local`'s).
+    pub(crate) fn holds(&self, stream: &str, epoch: u64) -> bool {
+        self.held.lock().contains_key(&(stream.into(), epoch))
     }
 
     /// The owner of the claim of `stream` at `epoch`, if this node holds it (a superseded

@@ -991,3 +991,34 @@ request is checked only where a request hangs or waits on the clock. Tells runni
 an append are interleaved by the paused clock only (no Shuttle run: the engine holds no shared
 state, and the host's shared state, the counts of tells and catch-ups, is the atomics it was).
 No unbounded proof or liveness.
+
+## 11. One node's owner
+
+A node with no cluster (the one-node binary, `leader0-node-single`) runs each owned stream's
+owner on its own copy, with no coordinator: `owner::Local` (`crates/node/src/owner/local.rs`).
+A node of a cluster serves its owners the way its cluster's layer supplies (`Ext::owner`, which
+the cluster's `NodeOf` answers with the coordinator of §10, `owner::serve`); the default, None,
+is `owner::Local`. A claim is the copy's promise (`Control::Promise`, `Copy::promise`, durable
+before it answers) and the copy taking the claim's log (`Control::Own`: its runs cut where it
+holds them, `decide::adopt`, then the claim's); an append is a `Control::Own` with the batch
+at the claim's length, answered once the copy holds it, then one telling the copy it is
+acknowledged (before the answer if the request is `told`, else in the background, as the
+coordinator tells its nodes; what it comes to is not the append's: the batch is durable, and on
+the log of any claim that came between).
+The claims are in RAM alone, as `Owners`' are: a restart answers a claim it held `reclaim`, or
+`fenced`/`deleted` by the copy's fence and floor (`decide::missing_owner`). A fork, and a claim
+a fork made, are still the coordinator's.
+
+Modelled first (`crates/models/src/owned_local.rs`, `OwnedLocal`): 3 epochs with 2 claims each,
+a log of 3, two crashes and a delete; 513,441 states with every rule on, and each rule off
+fails: `fence_durable` (`MC_owned_local_answer_first`, `OneOwnerPerEpoch`: a claim answered
+before its fence is on disk, a restart, and a claim at that epoch answered again),
+`refuse_at_fence` (`MC_owned_local_equal_fence`, `OneOwnerPerEpoch`), `dense`
+(`MC_owned_local_gaps`, `Dense`) and `delete_floor` (`MC_owned_local_no_floor`,
+`DeletedStays`). At the code (`owner::local::model_local`): random walks of claims (some cut by
+a restart between the promise and the answer), appends at the claim's length or one past it,
+restarts, deletes, reads and looks, on a real node, answered as a reference that takes the same
+steps answers; acceptance: `owned-one-node.feature` against the one-node binary. Not verified:
+retention, checkpoints and handoffs on one node are the code's §8–9 decisions (`decide`), run
+by `owner::Local` as by the coordinator, and checked by the acceptance scenarios and the
+replica's tests, not by `OwnedLocal`, whose log has neither.

@@ -402,6 +402,17 @@ pub mod ext {
             c: Control,
             ident: Ident,
         ) -> BoxFuture<'static, Result<ControlResp>>;
+        /// The owner of an owned stream's request (`Kind::Owner`, `OwnerReq`; `tail`: an
+        /// append's batch), when the cluster runs it: its answer as `owner::serve` encodes it.
+        /// None: the node runs it alone (`owner::Local`, crates/models/src/owned_local.rs), as
+        /// a node with no cluster does.
+        fn owner(
+            self: Arc<Self>,
+            _req: &OwnerReq,
+            _tail: &Bytes,
+        ) -> Option<BoxFuture<'static, Bytes>> {
+            None
+        }
         /// The cluster's nodes by its list, this one among them: those an owner on this node
         /// asks (`owner::Mesh`).
         fn members(&self) -> Vec<u32>;
@@ -645,6 +656,8 @@ pub struct LocalNode<A: Addon = NoAddon> {
     hidden: AtomicUsize,
     /// The owners of owned streams this node runs for clients (`Kind::Owner`, `owner`).
     pub owners: crate::owner::Owners<A>,
+    /// The owners of owned streams this node runs alone, with no cluster's (`owner::Local`).
+    pub owner_local: crate::owner::Local,
     /// Striped per-stream gates serializing a plain writer's admission and durable storage
     /// against an owner's first promise or log taken on its stream (`owned_fences`;
     /// OwnedWriter, rules `owner_refuses_write`, `commit_check`): plain writer batches hold a
