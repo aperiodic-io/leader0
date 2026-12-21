@@ -107,7 +107,7 @@ def mesh(bindir, work, port, flush_ms=0, producers=6, single=False, bench=None, 
     over that many streams, and one feed of them all (`--follow`: the SDKs' Follow). `bench`: the
     directory of the leader0-bench to drive it with (default `bindir`'s).
     The nodes run the runtime `serve` gives by default (`current-thread`), as operators run them;
-    `runtime`: other `serve` flags (`--runtime multi-thread`). Before, `--threads 1` here ran
+    `runtime`: other `serve` flags (`--threads N`: the multi-thread runtime). Before, `--threads 1` here ran
     every row on the multi-thread scheduler with one worker: a runtime no default gives.
     `catchup`: a backlog of 3 streams written first (5 s of batches of 100), then 10 live feeds of
     them with a reader replaying them from their start and a slow feed beside them. `latency`:
@@ -326,12 +326,12 @@ def main():
               # its 0 was 0.79-0.91 pair by pair, 0.874 best and 0.903 pairs; identical builds
               # 0.964 on both at their worst: fails at 8% worse, test_gate.py holds both)
               ("node durable node CPU us/msg (lower is better)", 0.08, True)]),
-        # the same on `--runtime multi-thread` (all cores), the option an operator sets for peak
+        # the same on `--threads <cores>` (the multi-thread runtime), the option an operator sets for peak
         # throughput: it must not become a trap (multi-thread runs
         # lost to current-thread under small batches)
         (lambda b, k: (mesh(b, work, 18000 + 10 * k, producers=128,
-                            runtime=("--runtime", "multi-thread"))["msgs_per_sec"],),
-         [("node durable msg/s, --runtime multi-thread (128 producers)", a.threshold, False)]),
+                            runtime=("--threads", str(os.cpu_count())))["msgs_per_sec"],),
+         [("node durable msg/s, --threads <cores> (128 producers)", a.threshold, False)]),
         # one record a batch through the SDK's window, as a feed handler sends each message as it
         # comes: one writer log alone (its window over the round trip), and 16 of them (the nodes'
         # cost of a batch)
