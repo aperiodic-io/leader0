@@ -1180,6 +1180,121 @@ pub fn cases() -> Vec<Case> {
 mod tests {
     use super::*;
 
+    /// Why: the faults `downs` adds are only as good as the steps they forbid and the record a
+    /// settle keeps. A node down takes no step and keeps what it holds (`Node` is not
+    /// running): it takes no write, no claim's request, no retire. A settle waits for a node
+    /// of its own list that is down (it must follow it), and passes one the list dropped only
+    /// by recording it; a node promises no first claim while one it recorded has not handed
+    /// off (`heeds_forgotten`). The configs that hold with a node down are minutes long; this
+    /// walks the first states of `MC_owned_config_writer_shrink_down` and checks each step
+    /// against those rules, and the same with C, a node the shrink keeps, down instead (no
+    /// config takes one down), with a plain writer and with an owner's stream.
+    #[test]
+    fn a_node_down_takes_no_step_and_a_settle_records_the_dropped_nodes_it_passed() {
+        let dropped = walk(SHRINK_ONE_NEW_S, Start::Writer, D);
+        assert!(
+            dropped.writes_while_down > 0 && dropped.passed > 0,
+            "{dropped:?}"
+        );
+        assert!(dropped.promised_forgot > 0, "{dropped:?}");
+        let kept = walk(SHRINK_ONE_NEW_S, Start::Writer, 0b00100);
+        assert!(kept.held > 0 && kept.promised > 0, "{kept:?}");
+        let owned = walk(SHRINK_ONE_S, Start::Claimed, 0b00100);
+        assert!(owned.stayed_down > 0 && owned.promised > 0, "{owned:?}");
+    }
+
+    /// What `walk` saw: steps of others while a node stayed down, writes taken while a node
+    /// was down, settles a node of the settling node's own list down held up, settles that
+    /// passed a dropped node down, promises, and promises by a node that recorded one.
+    #[derive(Debug, Default)]
+    struct Walked {
+        stayed_down: usize,
+        writes_while_down: usize,
+        held: usize,
+        passed: usize,
+        promised: usize,
+        promised_forgot: usize,
+    }
+
+    /// What node `j` holds, all of it a step of another node leaves alone.
+    fn own(s: &State, j: usize) -> Vec<u8> {
+        let b = |v: u8| v >> j & 1;
+        let mut v = vec![s.list[j], s.since[j], s.fence[j], s.chain[j], s.retired[j]];
+        v.extend([
+            s.forgot[j],
+            b(s.x),
+            b(s.olog),
+            b(s.wev),
+            b(s.released),
+            b(s.handed),
+        ]);
+        v.extend([b(s.checked), b(s.took_x)]);
+        v.extend(s.promised.iter().chain(&s.adopted).map(|&p| b(p)));
+        v
+    }
+
+    /// `a_node_down_takes_no_step_…`'s walk of the scenario with `downs` down.
+    fn walk((lists, view, skippers, groups): Scenario, start: Start, downs: u8) -> Walked {
+        let m = OwnedConfig {
+            r: ALL,
+            lists,
+            view,
+            skippers,
+            writer: start == Start::Writer,
+            groups,
+            start,
+            goal: false,
+            downs,
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut queue: std::collections::VecDeque<State> = m.init().into();
+        let mut w = Walked::default();
+        while let Some(s) = queue.pop_front() {
+            if seen.len() > 60_000 {
+                break;
+            }
+            let mut out = vec![];
+            m.next(&s, &mut out);
+            w.held += (0..N)
+                .filter(|&n| s.down & 1 << n == 0 && s.since[n] != 0)
+                .filter(|&n| m.lists[s.list[n] as usize] & s.down != 0)
+                .count();
+            for t in out {
+                for j in (0..N).filter(|&j| s.down & t.down & 1 << j != 0) {
+                    assert_eq!(own(&s, j), own(&t, j), "node {j} down took a step: {s:?}");
+                    w.stayed_down += 1;
+                }
+                let wrote = t.wev & !s.wev;
+                assert_eq!(wrote & s.down, 0, "a node down took a write: {s:?}");
+                w.writes_while_down += usize::from(wrote != 0 && s.down != 0);
+                for n in (0..N).filter(|&n| s.since[n] != 0 && t.since[n] == 0) {
+                    let cur = m.lists[s.list[n] as usize];
+                    let all = (0..m.lists.len())
+                        .filter(|&l| s.since[n] & 1 << l != 0)
+                        .fold(0u8, |a, l| a | m.lists[l]);
+                    let gone = cur & s.down & !(1 << n);
+                    assert_eq!(gone, 0, "settled past a node of its list down: {s:?}");
+                    let dropped = all & !cur & s.down;
+                    assert_eq!(t.forgot[n] & dropped, dropped, "passed unrecorded: {s:?}");
+                    w.passed += usize::from(dropped != 0);
+                }
+                for c in 0..CLAIMS {
+                    for n in (0..N).filter(|&n| t.promised[c] & !s.promised[c] & 1 << n != 0) {
+                        let bit = 1 << n;
+                        let waits = s.forgot[n] & !s.handed != 0 && s.olog & bit == 0;
+                        assert!(!waits, "node {n} promised past a node passed down: {s:?}");
+                        w.promised += 1;
+                        w.promised_forgot += usize::from(s.forgot[n] != 0);
+                    }
+                }
+                if seen.insert(m.canonicalize(t)) {
+                    queue.push_back(t);
+                }
+            }
+        }
+        w
+    }
+
     fn model((lists, view, skippers, groups): Scenario, start: Start, r: Rules) -> OwnedConfig {
         OwnedConfig {
             r,
