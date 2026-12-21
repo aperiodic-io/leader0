@@ -545,7 +545,15 @@ fn read_manifest_list_bytes(bytes: &[u8]) -> Result<Vec<ManifestFileAvro>> {
     let reader = AvroReader::new(bytes)?;
     let mut out = vec![];
     for v in reader {
-        out.push(apache_avro::from_value::<ManifestFileAvro>(&v?)?);
+        let m = apache_avro::from_value::<ManifestFileAvro>(&v?)?;
+        // (this node writes data manifests alone: one of deletes is not read as data)
+        ensure!(
+            m.content == 0,
+            "{}: a manifest of content {}, not of data files",
+            m.manifest_path,
+            m.content
+        );
+        out.push(m);
     }
     Ok(out)
 }
@@ -606,13 +614,21 @@ fn read_manifest_entries(bytes: &[u8], parts: &[PartitionFieldJson]) -> Result<V
     let mut out = vec![];
     for v in reader {
         let v = v?;
-        let status = i32::try_from(avro_i64(avro_field(&v, "status")?)?)
-            .context("an Avro manifest status outside an int")?;
+        // (0 EXISTING, 1 ADDED, 2 DELETED: any other is no status a live file is read by)
+        let status = avro_i64(avro_field(&v, "status")?)?;
+        ensure!(
+            (0..=2).contains(&status),
+            "an Avro manifest entry of status {status}"
+        );
+        let status = status as i32;
         let snapshot_id = avro_opt_i64(avro_field(&v, "snapshot_id")?)?;
         let seq = avro_opt_i64(avro_field(&v, "sequence_number")?)?;
         let file_seq = avro_opt_i64(avro_field(&v, "file_sequence_number")?)?;
         let df = un_union(avro_field(&v, "data_file")?);
         let uri = avro_str(avro_field(df, "file_path")?)?;
+        // (a delete file, content 1 or 2, is not read as one of data)
+        let content = avro_i64(avro_field(df, "content")?)?;
+        ensure!(content == 0, "{uri}: a file of content {content}, not data");
         let rows = u64::try_from(avro_i64(avro_field(df, "record_count")?)?)
             .context("an Avro manifest record count outside a u64")?;
         let size = u64::try_from(avro_i64(avro_field(df, "file_size_in_bytes")?)?)
@@ -1220,7 +1236,8 @@ impl<X: Ext> Exporter<X> {
             };
             // (never back in time: a node taking over may have a clock behind the last one's)
             let now = now.max(table.metadata.last_updated_ms.max(0) as u64);
-            let new_seq = table.last_seq + 1;
+            let new_seq = (table.last_seq.checked_add(1))
+                .context("an Iceberg table at its last sequence number")?;
             let mut manifests: Vec<IceManifest> = vec![];
             let mut records: Vec<ManifestFileAvro> = vec![];
             for m in &table.manifests {
@@ -2207,6 +2224,79 @@ mod model_iceberg {
         restarted.export_pass_at(crate::store::now_ms()).await?;
         let rows = scan_iceberg(&url).await?;
         assert_eq!(rows.len(), 4);
+        Ok(())
+    }
+
+    /// Why (review of this change): the next snapshot's sequence number is the metadata's last
+    /// one plus one, and the metadata is read from the store: at `i64::MAX` the addition
+    /// overflowed (a panic, or a wrapped negative number in a release build). The commit is
+    /// refused, and the table is as it was: no metadata, manifest or data file is added.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commit_past_the_last_sequence_number_is_refused_without_changing_the_table()
+    -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let table = tempfile::tempdir()?;
+        let url = format!("file://{}", table.path().display());
+        let mut cfg = NodeConfig::single(0, "a", data.path().into(), "tok".into());
+        cfg.export = Some(config(&url, serde_json::json!({})));
+        cfg.streams.insert(
+            "trades".into(),
+            StreamConfig {
+                export: true,
+                ..Default::default()
+            },
+        );
+        let log = LogId {
+            stream: "trades".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let node = LocalNode::open(cfg.clone()).await?;
+        assert!(
+            node.append(1, Batch::encode(&log, 0, &[(1, b"x")])?)
+                .await
+                .is_success()
+        );
+        node.export_pass_at(crate::store::now_ms()).await?;
+        node.shutdown().await;
+        let newest = table.path().join("metadata/v1.metadata.json");
+        let mut m: serde_json::Value = serde_json::from_slice(&std::fs::read(&newest)?)?;
+        m["last-sequence-number"] = i64::MAX.into();
+        std::fs::write(&newest, serde_json::to_vec(&m)?)?;
+        let files = |dir: &std::path::Path| {
+            let mut out = vec![];
+            let mut todo = vec![dir.to_path_buf()];
+            while let Some(d) = todo.pop() {
+                for e in std::fs::read_dir(d).unwrap().flatten() {
+                    match e.path().is_dir() {
+                        true => todo.push(e.path()),
+                        false => out.push(e.path()),
+                    }
+                }
+            }
+            out.sort();
+            out
+        };
+        let before = files(table.path());
+        let node = LocalNode::open(cfg).await?;
+        assert!(
+            node.append(1, Batch::encode(&log, 1, &[(2, b"y")])?)
+                .await
+                .is_success()
+        );
+        let refused = node.export_pass_at(crate::store::now_ms()).await;
+        assert!(refused.is_err(), "{refused:?}");
+        // (the pass's data file is written before its commit: an orphan, never in the table)
+        let after: Vec<_> = files(table.path())
+            .into_iter()
+            .filter(|p| !p.starts_with(table.path().join("data")))
+            .collect();
+        let kept: Vec<_> = before
+            .into_iter()
+            .filter(|p| !p.starts_with(table.path().join("data")))
+            .collect();
+        assert_eq!(after, kept);
+        assert_eq!(std::fs::read(&newest)?, serde_json::to_vec(&m)?);
         Ok(())
     }
 
@@ -3672,6 +3762,22 @@ mod props_iceberg {
             let _ = read_manifest_list_bytes(&bad);
         }
 
+        /// Why (review of this change): a manifest of delete files (content 1) was read as one
+        /// of data files, its deletes taken for rows. This node writes data manifests alone, so
+        /// a list naming another kind is refused.
+        #[test]
+        fn a_manifest_list_naming_a_delete_manifest_is_refused(
+            mut list in proptest::collection::vec(manifest(), 1..4),
+            which in any::<proptest::sample::Index>(),
+            content in prop_oneof![1i32..3, any::<i32>()],
+        ) {
+            prop_assume!(content != 0);
+            let i = which.index(list.len());
+            list[i].content = content;
+            let bytes = write_manifest_list_bytes(7, Some(6), 3, &list).unwrap();
+            prop_assert!(read_manifest_list_bytes(&bytes).is_err());
+        }
+
         /// Why: the table's metadata is the root of everything this node reads back: it
         /// round-trips as JSON, and one whose schema or partition spec is not the config's is
         /// refused (field ids are fixed for a table).
@@ -3731,7 +3837,8 @@ mod props_iceberg_numbers {
     proptest! {
         #[test]
         fn manifest_numbers_are_refused_or_read_exactly(
-            status in any::<i64>(),
+            status in prop_oneof![0i64..4, any::<i64>()],
+            content in prop_oneof![0i32..3, any::<i32>()],
             rows in any::<i64>(),
             size in any::<i64>(),
         ) {
@@ -3765,17 +3872,20 @@ mod props_iceberg_numbers {
             let data_file = field_mut(&mut entry, "data_file");
             *field_mut(data_file, "record_count") = Avro::Long(rows);
             *field_mut(data_file, "file_size_in_bytes") = Avro::Long(size);
+            *field_mut(data_file, "content") = Avro::Int(content);
             let bytes = write_manifest_bytes(&avro_schema, &schema, &parts, &[entry]).unwrap();
             let decoded = read_manifest_entries(&bytes, &parts);
-            match (i32::try_from(status), u64::try_from(rows), u64::try_from(size)) {
-                (Ok(status), Ok(rows), Ok(size)) => {
+            // (review of this change: a status past 2, DELETED, read as a live file, and a
+            // delete file, content 1 or 2, as a data file)
+            match ((0..=2).contains(&status).then_some(status as i32), content, u64::try_from(rows), u64::try_from(size)) {
+                (Some(status), 0, Ok(rows), Ok(size)) => {
                     let got = decoded.unwrap();
                     prop_assert_eq!(got.len(), 1);
                     prop_assert_eq!(got[0].status, status);
                     prop_assert_eq!(got[0].rows, rows);
                     prop_assert_eq!(got[0].size, size);
                 }
-                _ => prop_assert!(decoded.is_err(), "status {status}, rows {rows}, size {size} accepted as {:?}", decoded.map(|v| v.into_iter().map(|e| (e.status, e.rows, e.size)).collect::<Vec<_>>())),
+                _ => prop_assert!(decoded.is_err(), "status {status}, content {content}, rows {rows}, size {size} accepted as {:?}", decoded.map(|v| v.into_iter().map(|e| (e.status, e.rows, e.size)).collect::<Vec<_>>())),
             }
         }
     }
