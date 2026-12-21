@@ -6,7 +6,7 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
-- A node with no cluster (`leader0-node-single`) runs an owned stream's owner on its own copy of the
+- A node with no cluster (`leader0-node`) runs an owned stream's owner on its own copy of the
   stream, with no multi-node coordinator: the answers an owner's client sees are the same.
 
 - A node whose copy record of an owned stream in `streams.redb` does not read refuses to start, naming

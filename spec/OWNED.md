@@ -994,7 +994,7 @@ No unbounded proof or liveness.
 
 ## 11. One node's owner
 
-A node with no cluster (the one-node binary, `leader0-node-single`) runs each owned stream's
+A node with no cluster (the one-node binary, `leader0-node`) runs each owned stream's
 owner on its own copy, with no coordinator: `owner::Local` (`crates/node/src/owner/local.rs`).
 A node of a cluster serves its owners the way its cluster's layer supplies (`Ext::owner`, which
 the cluster's `NodeOf` answers with the coordinator of §10, `owner::serve`); the default, None,
