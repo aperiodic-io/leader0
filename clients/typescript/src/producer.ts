@@ -124,8 +124,9 @@ export class Producer {
    * deadline: it is kept, the oldest still, and the next flush or sync sends it again; no batch
    * after it is told acknowledged first. RefusedError (or OutcomeUnknownError, refused after an
    * attempt that may have stored it): that batch and every one after it in its epoch (they lie
-   * past its gap, never read); the producer goes on in a new epoch from sequence 0, the events
-   * buffered and not flushed in it.
+   * past its gap, never read: lost unless sent again, this sync's own flush included); the
+   * producer goes on in a new epoch from sequence 0, the events still buffered (a flush that
+   * threw waiting for room) in it.
    */
   sync(): Promise<void> {
     return this.#serial(async () => {

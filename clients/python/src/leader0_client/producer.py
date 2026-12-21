@@ -133,8 +133,9 @@ class Producer:
         :class:`StillInFlight`: the oldest's deadline passed unsettled; it is kept, and the next
         flush or sync sends it again in its place. :class:`Refused` / :class:`OutcomeUnknown`: a
         batch was settled so, and every batch after it in its epoch with it (none of those is
-        sent again); the producer goes on in a new epoch (:meth:`_next_epoch`), numbering from 0,
-        the events buffered and not flushed kept for it."""
+        sent again: those events are lost unless sent again, this sync's own flush included); the
+        producer goes on in a new epoch (:meth:`_next_epoch`), numbering from 0, the events still
+        buffered (a flush that raised waiting for room) kept for it."""
         await self.flush()
         while self._flights:
             await self._settle_oldest()
