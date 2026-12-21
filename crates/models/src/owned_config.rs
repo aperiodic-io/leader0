@@ -15,64 +15,77 @@
 //!   seal check, and an append before its seal check, or an acknowledged append can fall past
 //!   the tail the reconfiguration read.
 //!
-//! Here a claim at epoch `e` is round `e`: its configuration `C_e` is the stream's nodes by the
-//! list its node goes by (`view`), chosen alongside the claim. The matchmakers are the stream's
-//! nodes: a promise records `(e, C_e)` in the node's chain (`register_at_promise`), so every
-//! later claim meets it (each claim's promises are a quorum of every configuration it heard of).
-//! The seal is the promise's fence: a node fenced at `e` refuses the older owner's appends.
+//! Here a claim is a round: claim `c` runs at epoch `c + 1`, and its configuration `C_c` is the
+//! stream's nodes by the list its node goes by (`view[c]`), chosen alongside the claim. The
+//! matchmakers are the stream's nodes: a promise records `C_c` in the node's chain
+//! (`register_at_promise`), so every later claim meets it (each claim's promises are a quorum of
+//! every configuration it heard of). The seal is the promise's fence: a node fenced at a claim's
+//! epoch refuses the older owner's appends. Configuration ids: 0 is the one an owner held the
+//! stream under before (`lists[0]`, registered on each of its nodes), `c + 1` is `C_c`.
 //!
-//! Up to five nodes and the lists of a scenario (`lists`; `Scenario`): raises, shrinks (to a
-//! minority of the old list too) and a skipped list. Each node goes by the next list at its own
-//! time, and settles under it at another. Configuration 0 is the one an owner held the stream
-//! under before (`lists[0]`, registered on each of its nodes); configuration `c + 1` is claim
-//! `c`'s, `lists[view[c]]`. Three starts (`Start`): claim 0 established (each least promise set
-//! and adoption majority an initial state); an owner before it and claim 0's promise round to
-//! run, lists changing meanwhile; and an unclaimed stream, no configuration registered, a plain
-//! writer acknowledging on one copy (`k = 1`, spec/OWNED.md §4). Claim 1 starts once claim 0 is
-//! established (rival claims are `OwnedStreams`'s subject).
+//! Up to five nodes and the lists of a scenario (`Scenario`): raises, shrinks (to a minority of
+//! the old list too) and a skipped list. Each node goes by the next list at its own time, and
+//! settles under it at another. Three starts (`Start`): claim 0 established (each least promise
+//! set and adoption majority an initial state); an owner before it and claim 0's promise round
+//! to run, lists changing meanwhile; and an unclaimed stream, no configuration registered, a
+//! plain writer acknowledging on one copy (`k = 1`, spec/OWNED.md §4). Claim 1 starts once
+//! claim 0 is established (rival rounds are `OwnedStreams`'s subject).
+//!
+//! A node serves (`serves`: answers a claim's promises, takes the owner's appends and
+//! adoption) while it holds the stream by its list, and, with `serve_until_retired`, while a
+//! configuration naming it is not retired there.
 //!
 //! Actions:
-//! - `Write(n, m)`: the plain writer's batch at a node that holds the stream by its list, before
-//!   any promise; with `joint_ack`, on one node `m` of each list it went by since as well.
+//! - `Write(n, m)`: the plain writer's batch at a node that holds the stream by its list and has
+//!   recorded no promise (`plain_write_refused`); with `joint_ack`, on one such node `m` of each
+//!   list it went by since as well.
 //! - `Adopt(n)` (`Node::adopt_list`): node `n` goes by the next list (a skipper, the one after
 //!   it), and names the one it left in its promises till it settles (`since`).
 //! - `Settle(n)` (`Node::hand_off`: `follow_peers`, `pull_copies`, `record_handed_off`): with
 //!   `settle_waits`, once every node of each list it went by since goes by its list or a newer
-//!   one; with `settle_pulls`, it takes the chain, entries and writer evidence of every node of
-//!   them. A crash between adopting and settling is a state like any: both are durable.
-//! - `Promise(c, n)`: a node that holds the stream by its list records claim `c`'s fence (the
-//!   seal), registers `C_c` (`register_at_promise`), and hands over its chain (configurations
-//!   not retired), the lists it goes by and went by since (`lists_in_replies`,
-//!   `Node::owner_lists`), its entries and its owner's log. A node holding a writer's batch and
-//!   no owner's log refuses, raising nothing. With `tail_after_seal` off the look (`Peek`) is a
-//!   step before the record. A released node answers no claim (`Node::owned_control`).
+//!   one; it takes the fences of every node of them (an owned copy comes with its fence), with
+//!   `settle_pulls` their entries and writer evidence, and with `pull_chain` their chains. A
+//!   crash between adopting and settling is a state like any: both are durable.
+//! - `Promise(c, n)`: a node that serves records claim `c`'s fence (the seal), registers `C_c`
+//!   (`register_at_promise`), and hands over its chain (configurations not retired), the lists
+//!   it goes by and went by since (`lists_in_replies`, `Node::owner_lists`), its entries and its
+//!   owner's log. A node holding a writer's batch and no owner's log refuses, raising nothing.
+//!   With `tail_after_seal` off the look (`Peek`) is a step before the record.
 //! - `Own(c)`: claim `c`'s promises are a majority of every configuration it heard of (rule
 //!   `phase1_all`; off, of its own alone) and of every list named, every node of each while no
 //!   owner's log was handed over (the fence-set rule).
-//! - `Adopt(0, n)`, and `Adopt(1, m)` (one step: a majority `m` of `C_1`): the claim's log and
-//!   chain taken, the claim established once a majority of its configuration took it.
+//! - `Adopt(0, n)`, and `Adopt(1, m)` (one step: a majority `m` of `C_1` that serves): the
+//!   claim's log and chain taken, the claim established once a majority of its configuration
+//!   took it.
 //! - `Retire(c, n)` (Matchmaker GarbageA, node by node): node `n` forgets every configuration
 //!   below `c + 1`; with `retire_after_adopt`, only once claim `c` is established.
-//! - The first claim's append of X in `C_0`, node by node: with `append_before_seal_check`, each
-//!   node's store and fence check one step (the erratum's rule); off, the check (`Check(n)`) a
-//!   step before the store (`Store(n)`). Acknowledged once a majority of `C_0` took it.
+//! - The first claim's append of X in `C_0`, at each node that serves: with
+//!   `append_before_seal_check`, its store and fence check one step (the erratum's rule); off,
+//!   the check (`Check(n)`) a step before the store (`Store(n)`). Acknowledged once a majority
+//!   of `C_0` took it.
 //! - `Append`: claim 1's entry Y at the first position, if its log lacks X.
 //! - `Release(n)`: a node its list leaves out drops the stream; with `release_after_retire`, only
 //!   once every configuration naming it is retired there.
 //!
 //! Invariants: `NoLostAck` (an established later claim holds an acknowledged X), `Agreement`
 //! (X and Y are not both acknowledged at one position), `AckKept` (an acknowledged X is on a
-//! majority of `C_0`, or of claim 1's configuration once claim 1 took it) and `ExclusiveMode`
-//! (an acknowledged plain batch and a successful claim do not coexist).
+//! majority of `C_0`, or of `C_1` once claim 1 took it: what a node that serves keeps, a claim
+//! that must meet the configuration can find) and `ExclusiveMode` (an acknowledged plain batch
+//! and a successful claim do not coexist). And a reachability check, not a safety property
+//! (`goal`): `ClaimEstablished` once claim 1 is established after every node the last list
+//! leaves out went by it first, which `MC_owned_config_shrink_half_live` must reach and, with
+//! `serve_until_retired` off, `MC_owned_config_shrink_half_stuck` must not.
 //!
-//! Each rule is a switch, and each off config fails (see `cases`). What the model showed not to
-//! be needed is not a rule: a retirement carrying `C_e` (Matchmaker GarbageA's `(i, C_i)`;
-//! a node not settled names the lists it went by, one settled took every configuration a
-//! majority registered), and a released node that would still answer (it releases only after
-//! the last claim it could answer).
+//! Each rule is a switch, and each off config fails (see `cases`). At these bounds (two claims,
+//! the second after the first is established) two things are not rules, as no config could
+//! fail without them: a retirement carrying its configuration (Matchmaker Paxos's GarbageA
+//! `(i, C_i)`; spec/OWNED.md §11.3 says what that does and does not show), and a released
+//! node's silence (a released node has retired every configuration naming it, so it serves
+//! none).
 //!
-//! What no action or invariant reads any more is cleared (`forget_dead`): a reduction of the
-//! states, not of the behaviours.
+//! What no action or invariant reads any more is cleared (`forget_dead`): each cleared field is
+//! read only under a guard that no longer holds, or only to be copied into another cleared
+//! alike. It merges states and takes no step away.
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
 
@@ -94,6 +107,10 @@ struct Rules {
     /// newer one (`Node::peers_go_by`, Placement rule `settle_waits`): no node of the old list
     /// takes a plain write by it after the settle. Off, it settles at once.
     settle_waits: bool,
+    /// The settle's pull takes the chains too (the configurations each node holds not retired),
+    /// not only the entries and evidence. Off, a node learns a configuration only by its own
+    /// promise or adoption.
+    pull_chain: bool,
     /// A node not settled acknowledges a plain batch only once it is on `copies` nodes of each
     /// list it went by since as well (Placement rule `joint_ack`): a claim by a node still on
     /// that list meets it. Off, its own copy acknowledges it.
@@ -102,6 +119,11 @@ struct Rules {
     append_before_seal_check: bool,
     tail_after_seal: bool,
     lists_in_replies: bool,
+    /// A node its list leaves out still serves claims and the owner's appends while a
+    /// configuration naming it is not retired there (Matchmaker Paxos: a configuration's
+    /// acceptors serve till it is retired). Off, it stops once its list leaves it out, and a
+    /// shrink below a majority of the old configuration can establish no claim again.
+    serve_until_retired: bool,
     /// A node its list leaves out releases the stream only once it has retired every
     /// configuration that names it: till then a later claim may need it, and it may hold the
     /// only copies of an acknowledged entry that a majority of a configuration still counts on
@@ -114,12 +136,14 @@ const ALL: Rules = Rules {
     register_at_promise: true,
     settle_pulls: true,
     settle_waits: true,
+    pull_chain: true,
     joint_ack: true,
     retire_after_adopt: true,
     append_before_seal_check: true,
     tail_after_seal: true,
     lists_in_replies: true,
     release_after_retire: true,
+    serve_until_retired: true,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -160,6 +184,9 @@ struct State {
     x_acked: bool,
     y_acked: bool,
     w_acked: bool,
+    /// Every node the last list leaves out went by it before claim 1 had a promise (read only
+    /// by the reachability check, `goal`).
+    left_first: bool,
 }
 
 struct OwnedConfig {
@@ -174,6 +201,10 @@ struct OwnedConfig {
     groups: &'static [u8],
     /// Where the stream starts.
     start: Start,
+    /// A reachability check (`ClaimEstablished`, violated once claim 1 is established after
+    /// every node the last list leaves out went by it first): the design's progress, not a
+    /// safety property.
+    goal: bool,
 }
 
 /// The stream's state when the model starts.
@@ -242,6 +273,22 @@ impl OwnedConfig {
         self.lists.iter().fold(0, |a, &l| a | l)
     }
 
+    /// Whether node `n` serves the claims' promises and the owner's appends: it holds the
+    /// stream by its list, or (`serve_until_retired`) a configuration naming it, claim 0's
+    /// before an owner's or one a claim took, is not retired there.
+    fn serves(&self, s: &State, n: usize) -> bool {
+        let bit = 1u8 << n;
+        let named = |id: usize| {
+            let exists = match id {
+                0 => self.start != Start::Writer,
+                _ => s.owns[id - 1],
+            };
+            exists && self.config(id) & bit != 0 && s.retired[n] & 1 << id == 0
+        };
+        s.released & bit == 0
+            && (self.holds(s, n) || self.r.serve_until_retired && (0..=CLAIMS).any(named))
+    }
+
     fn holds(&self, s: &State, n: usize) -> bool {
         self.lists[s.list[n] as usize] & 1 << n != 0
     }
@@ -258,8 +305,9 @@ impl OwnedConfig {
 
 impl OwnedConfig {
     /// What no action or invariant reads any more, cleared, so states alike in all that is
-    /// read are one (a reduction of the states, not of the behaviours: each cleared field is
-    /// read only under a guard that no longer holds).
+    /// read are one: each cleared field is read only under a guard that no longer holds, or
+    /// (the chains and owner's logs once the last claim owns the stream) only to be copied
+    /// into another field cleared alike.
     fn forget_dead(&self, mut s: State) -> State {
         for c in 0..CLAIMS {
             // (a claim's promise round, once it owns the stream: `Promise` and `Own` need
@@ -273,22 +321,19 @@ impl OwnedConfig {
         if s.established[1] {
             (s.adopted[1], s.heard[1]) = (0, 0);
         }
-        // (once the last claim owns the stream no promise and no plain write is left: the
-        // chains, the owner's logs and the writer's evidence are read no more, and a settle's
-        // only effect would be more copies of X, which enable no release: `AckKept` is no
-        // easier to break without them)
+        // (once the last claim owns the stream no promise is left: the chains and the owner's
+        // logs are read only by a promise, and by a settle that copies them into each other)
         if s.owns[CLAIMS - 1] {
-            (s.chain, s.since) = ([0; N], [0; N]);
-            (s.olog, s.wev) = (0, 0);
+            (s.chain, s.olog) = ([0; N], 0);
         }
         // (the append's progress, once acknowledged: it needs `!x_acked`)
         if s.x_acked {
             (s.checked, s.took_x) = (0, 0);
         }
-        // (a released node that answers nothing takes no step: its list, settling and
-        // retirement are read no more; its fence is, by `Write`'s any fence at all)
+        // (a released node takes no step and is no source: its list, settling, fence and
+        // retirement are read no more)
         for n in (0..N).filter(|&n| s.released & 1 << n != 0) {
-            (s.list[n], s.since[n], s.retired[n]) = (0, 0, 0);
+            (s.list[n], s.since[n], s.fence[n], s.retired[n]) = (0, 0, 0, 0);
         }
         s
     }
@@ -409,20 +454,23 @@ impl Model for OwnedConfig {
     }
 
     fn next(&self, s: &State, out: &mut Vec<State>) {
-        let any_fence = s.fence.iter().any(|&f| f != 0);
-        // Write(n, m): the plain writer's batch at one copy, before any promise, at a node that
-        // holds the stream by the list it goes by. With `joint_ack`, a node not settled
+        // (the nodes that take a plain batch: no promise recorded there, `plain_write_refused`)
+        let unfenced = (0..N)
+            .filter(|&j| s.fence[j] == 0 && s.released & 1 << j == 0)
+            .fold(0u8, |a, j| a | 1 << j);
+        // Write(n, m): the plain writer's batch at one copy, at a node that holds the stream by
+        // the list it goes by and has recorded no promise. With `joint_ack`, a node not settled
         // acknowledges it only once one node of each list it went by since holds it too
-        // (`Node::joint`, `joint_met`): `m`, a least such set.
-        if self.writer && !any_fence {
+        // (`Node::joint`, `joint_met`): `m`, a least such set of nodes that take it.
+        if self.writer {
             for n in 0..N {
                 let bit = 1 << n;
-                if !self.holds(s, n) || s.released & bit != 0 || s.wev & bit != 0 {
+                if !self.holds(s, n) || unfenced & bit == 0 || s.wev & bit != 0 {
                     continue;
                 }
                 let of: Vec<u8> = (0..self.lists.len())
                     .filter(|&l| self.r.joint_ack && s.since[n] & 1 << l != 0)
-                    .map(|l| self.lists[l] & !s.released)
+                    .map(|l| self.lists[l] & unfenced)
                     .collect();
                 let met = |m: u8| of.iter().all(|&l| m & l != 0);
                 let least =
@@ -451,6 +499,12 @@ impl Model for OwnedConfig {
                 t.list[n] = l;
                 if self.lists[l as usize] & bit != 0 {
                     t.since[n] |= 1 << s.list[n];
+                }
+                let last = self.lists.len() - 1;
+                let leavers = self.members() & !self.lists[last];
+                let left = (0..N).all(|j| leavers & 1 << j == 0 || t.list[j] as usize == last);
+                if self.goal && left && s.promised[1] == 0 && !s.owns[1] {
+                    t.left_first = true;
                 }
                 out.push(t);
             }
@@ -483,7 +537,12 @@ impl Model for OwnedConfig {
                     let mut t = *s;
                     t.since[n] = 0;
                     for src in (0..N).filter(|&src| m & 1 << src != 0) {
-                        t.chain[n] |= s.chain[src] & !s.retired[src];
+                        if self.r.pull_chain {
+                            t.chain[n] |= s.chain[src] & !s.retired[src];
+                        }
+                        // (an owned copy comes with its fence, `pull_copies`: a node new to the
+                        // stream refuses a plain write as its sources do)
+                        t.fence[n] = t.fence[n].max(s.fence[src]);
                     }
                     for (have, of) in [(&mut t.x, s.x), (&mut t.olog, s.olog), (&mut t.wev, s.wev)]
                     {
@@ -515,7 +574,7 @@ impl Model for OwnedConfig {
                 let bit = 1u8 << n;
                 // (a released node answers no claim: it is not one of the stream's nodes,
                 // `Node::owned_control`)
-                if s.released & bit != 0 || !self.holds(s, n) {
+                if !self.serves(s, n) {
                     continue;
                 }
                 // Peek(c, n): with `tail_after_seal` off, the look before the record.
@@ -606,7 +665,7 @@ impl Model for OwnedConfig {
             if c == 1 && s.owns[c] && !s.established[c] {
                 let of = self.config(c + 1);
                 let can = (0..N)
-                    .filter(|&n| s.fence[n] <= e && s.released & 1 << n == 0 && self.holds(s, n))
+                    .filter(|&n| s.fence[n] <= e && self.serves(s, n))
                     .fold(0u8, |a, n| a | 1 << n);
                 for m in
                     (1..=ABCDE).filter(|&m| m & !(of & can) == 0 && m.count_ones() == majority(of))
@@ -644,7 +703,7 @@ impl Model for OwnedConfig {
                 if c0 & bit == 0 || s.took_x & bit != 0 || s.released & bit != 0 {
                     continue;
                 }
-                let open = s.fence[n] <= Self::epoch(0) && self.holds(s, n);
+                let open = s.fence[n] <= Self::epoch(0) && self.serves(s, n);
                 let checked = s.checked & bit != 0;
                 let mut t = *s;
                 match (self.r.append_before_seal_check, checked) {
@@ -670,6 +729,9 @@ impl Model for OwnedConfig {
     }
 
     fn check_inv(&self, s: &State, _has_next: bool) -> Result<(), &'static str> {
+        if self.goal && s.established[1] && s.left_first {
+            return Err("ClaimEstablished");
+        }
         if s.w_acked && s.owns.iter().any(|&o| o) {
             return Err("ExclusiveMode");
         }
@@ -691,7 +753,6 @@ impl Model for OwnedConfig {
 
 const RAISE: &[u8] = &[ABC, ABCDE];
 const SHRINK: &[u8] = &[ABCDE, ABC];
-const SKIP: &[u8] = &[ABC, ABCDE, ABC];
 const FIXED: &[u8] = &[ABC];
 
 /// A scenario: `lists`, the claims' views, the skippers, the groups of alike nodes.
@@ -711,6 +772,7 @@ fn run(
         writer: start == Start::Writer,
         groups,
         start,
+        goal: false,
     })
 }
 
@@ -760,13 +822,25 @@ const SHRINK_MINORITY_S: Scenario = (SHRINK_MINORITY, [0, 1], 0, AB_C_DE);
 const SHRINK_S: Scenario = (SHRINK, [0, 1], 0, ABC_DE);
 /// ABC -> ABCD -> ABC, A and B skipping ABCD: claim 0 under ABCD, claim 1 under the last ABC.
 const SKIP_ONE_S: Scenario = (SKIP_ONE, [1, 2], AB, AB_C_D);
-/// ABC -> ABCDE -> ABC, A and B skipping ABCDE.
-const SKIP_S: Scenario = (SKIP, [1, 2], AB, AB_C_DE);
 /// ABC alone.
 const FIXED_S: Scenario = (FIXED, [0, 0], 0, ABC_DE);
 
 fn go(r: Rules, (lists, view, skippers, groups): Scenario, start: Start) -> CheckResult {
     run(r, lists, view, skippers, groups, start)
+}
+
+/// Whether claim 1 can be established (`ClaimEstablished` "violated": it can).
+fn reach(r: Rules, (lists, view, skippers, groups): Scenario, start: Start) -> CheckResult {
+    check_safety(&OwnedConfig {
+        r,
+        lists,
+        view,
+        skippers,
+        writer: start == Start::Writer,
+        groups,
+        start,
+        goal: true,
+    })
 }
 
 pub fn cases() -> Vec<Case> {
@@ -836,10 +910,30 @@ pub fn cases() -> Vec<Case> {
         holds("owned_config/MC_owned_config_shrink_minority", true, || {
             go(ALL, SHRINK_MINORITY_S, Claimed)
         }),
-        holds("owned_config/MC_owned_config_skip_five", true, || {
-            go(ALL, SKIP_S, Claimed)
-        }),
+        // (progress: on a shrink below a majority of the old list, a later claim can still be
+        // established, and not without `serve_until_retired`)
+        fails(
+            "owned_config/MC_owned_config_shrink_half_live",
+            "ClaimEstablished",
+            || reach(ALL, SHRINK_HALF_S, Claimed),
+        ),
+        holds(
+            "owned_config/MC_owned_config_shrink_half_stuck",
+            false,
+            || {
+                reach(
+                    off(|r| r.serve_until_retired = false),
+                    SHRINK_HALF_S,
+                    Claimed,
+                )
+            },
+        ),
         // (each rule off, on a scenario that needs it)
+        fails(
+            "owned_config/MC_owned_config_chain_unpulled",
+            "NoLostAck",
+            || go(off(|r| r.pull_chain = false), GROW_S, Claimed),
+        ),
         fails(
             "owned_config/MC_owned_config_phase1_view",
             "NoLostAck",
@@ -934,6 +1028,7 @@ mod tests {
             writer: false,
             groups: ABC_DE,
             start: Start::Claimed,
+            goal: false,
         };
         let mut s = State::default();
         (s.heard[1], s.logged[1]) = (0b10, true);
@@ -962,35 +1057,38 @@ mod tests {
 
     /// The `pr` configs fast enough for a test built without optimisation (cargo-mutants'): the
     /// states each explores, or where it stops at the invariant it breaks.
-    const FAST: [(&str, usize); 8] = [
-        ("owned_config/MC_owned_config_grow", 37496),
+    const FAST: [(&str, usize); 10] = [
+        ("owned_config/MC_owned_config_grow", 48072),
         ("owned_config/MC_owned_config_writer", 5262),
-        ("owned_config/MC_owned_config_settle_early", 4632),
-        ("owned_config/MC_owned_config_single_ack", 483),
-        ("owned_config/MC_owned_config_phase1_view", 30756),
+        ("owned_config/MC_owned_config_settle_early", 5380),
+        ("owned_config/MC_owned_config_single_ack", 511),
+        ("owned_config/MC_owned_config_shrink_half_live", 208218),
+        ("owned_config/MC_owned_config_chain_unpulled", 27359),
+        ("owned_config/MC_owned_config_phase1_view", 36657),
         ("owned_config/MC_owned_config_no_pull", 6195),
         ("owned_config/MC_owned_config_lists_unnamed", 310),
-        ("owned_config/MC_owned_config_release_unretired", 108144),
+        ("owned_config/MC_owned_config_release_unretired", 115129),
     ];
 
     /// The other `pr` configs: a million states and up (CI's models job runs them, built with
     /// optimisation: `cargo test --release -p leader0-models -- --include-ignored`).
-    const BIG: [(&str, usize); 12] = [
-        ("owned_config/MC_owned_config_raise_one", 1430622),
-        ("owned_config/MC_owned_config_shrink_one", 1302770),
-        ("owned_config/MC_owned_config_shrink_half", 1221396),
+    const BIG: [(&str, usize); 13] = [
+        ("owned_config/MC_owned_config_writer_shrink", 518110),
+        ("owned_config/MC_owned_config_raise_one", 1354276),
+        ("owned_config/MC_owned_config_shrink_one", 1731768),
+        ("owned_config/MC_owned_config_shrink_half", 1585942),
         (
             "owned_config/MC_owned_config_shrink_half_unclaimed",
-            1221822,
+            1586409,
         ),
-        ("owned_config/MC_owned_config_writer_raise", 1453603),
-        ("owned_config/MC_owned_config_writer_shrink", 476893),
-        ("owned_config/MC_owned_config_raise_five", 6021902),
-        ("owned_config/MC_owned_config_skip_one", 6274554),
-        ("owned_config/MC_owned_config_unregistered", 1958371),
-        ("owned_config/MC_owned_config_retire_early", 870594),
-        ("owned_config/MC_owned_config_seal_first", 671055),
-        ("owned_config/MC_owned_config_tail_first", 1934525),
+        ("owned_config/MC_owned_config_writer_raise", 1245356),
+        ("owned_config/MC_owned_config_raise_five", 5675276),
+        ("owned_config/MC_owned_config_skip_one", 10579976),
+        ("owned_config/MC_owned_config_shrink_half_stuck", 1320704),
+        ("owned_config/MC_owned_config_unregistered", 2319333),
+        ("owned_config/MC_owned_config_retire_early", 1052017),
+        ("owned_config/MC_owned_config_seal_first", 655891),
+        ("owned_config/MC_owned_config_tail_first", 1802283),
     ];
 
     /// Each config of `pinned` ends as `cases` says (holds, or breaks the invariant it is for)

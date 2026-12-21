@@ -1554,7 +1554,12 @@ the nodes the list adds, and off the nodes it leaves out.
   The model also shows two of today's rules are needed: a node settles only once the old
   list's nodes went by the new one (`peers_go_by`), and a node not settled acknowledges a plain
   batch only once the old list's nodes hold it too (`Node::joint`). What it adds: a node the
-  list leaves out releases a stream only once its configurations are retired.
+  list leaves out serves the stream's claims till its configurations are retired, and releases
+  it only then (without that, a shrink below a majority of the old list could never be claimed
+  again). **Limitation (today's code):** a node only an earlier list names holds a settle up only
+  while it answers (`forget_dropped`), and its batches reach the new nodes only by its own
+  hand-off, so a plain batch acknowledged on one copy on a node removed while down is missed by
+  a claim of the new list's nodes (spec/OWNED.md §11.4).
 - **An owner's majority is of every list its nodes name**: each node's answer to an owner
   (`ControlResp::Copy`'s `lists`) names the stream's nodes by the list it goes by and by each
   list since it last settled (`Node::owner_lists`), and an owner's takeover (its promises and
