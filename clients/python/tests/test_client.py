@@ -1436,3 +1436,45 @@ def _everything(n: FakeNode, k: int, body: bytes) -> Reply:
     if op == "latest":
         return [ctl({"op": "latest", "entries": [], "order": [], "floor": 0})]
     return reader([batch(0, 5)])(n, k, body)
+
+
+# ---- sync sends what send() buffered ----
+
+
+def test_sync_alone_sends_what_send_buffered() -> None:
+    """Rust's and Go's ``sync`` flush first; a caller who sends then syncs must not lose events."""
+
+    async def go() -> None:
+        [n] = await nodes(1)
+        async with client([n]) as c:
+            p = c.producer("s", "w")
+            p.send(1, b"id-1", b"x")
+            p.put(2, b"k", b"v")
+            await p.sync()  # (no flush)
+            assert p.in_flight == 0 and p.next_seq == 2
+            [body] = n.of(codec.K_APPEND)
+            assert [e.key for e in codec.decode_batch(body[1:]).events] == [codec.dedup_key(b"id-1"), b"k"]
+
+    run(go)
+
+
+def test_blocking_sync_alone_sends_what_send_buffered() -> None:
+    import threading
+
+    from leader0_client import sync
+
+    loop = asyncio.new_event_loop()
+    n = loop.run_until_complete(FakeNode(acks_ok).start())
+    t = threading.Thread(target=loop.run_forever, daemon=True)
+    t.start()
+    try:
+        with sync.Client([n.addr], "tok", rpc_timeout=0.5, append_deadline=2) as c:
+            p = c.producer("s", "w")
+            p.send(1, b"id-1", b"x")
+            p.sync()  # (no flush)
+            assert p.next_seq == 1 and len(n.of(codec.K_APPEND)) == 1
+    finally:
+        asyncio.run_coroutine_threadsafe(n.stop(), loop).result()
+        loop.call_soon_threadsafe(loop.stop)
+        t.join()
+        loop.close()

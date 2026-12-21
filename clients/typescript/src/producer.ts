@@ -120,7 +120,7 @@ export class Producer {
   }
 
   /**
-   * Waits for every batch flushed to settle, oldest first. StillInFlightError at the oldest's
+   * Flushes what is buffered, then waits for every batch sent to settle, oldest first. StillInFlightError at the oldest's
    * deadline: it is kept, the oldest still, and the next flush or sync sends it again; no batch
    * after it is told acknowledged first. RefusedError (or OutcomeUnknownError, refused after an
    * attempt that may have stored it): that batch and every one after it in its epoch (they lie
@@ -129,6 +129,7 @@ export class Producer {
    */
   sync(): Promise<void> {
     return this.#serial(async () => {
+      await this.#flush();
       while (this.#fl.length) await this.#settleOldest();
     });
   }
