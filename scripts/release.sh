@@ -208,7 +208,7 @@ def lock(t):
         if re.search(r'^name = "leader0-[\w-]+"$', b, re.M) and not re.search(r'^source = ', b, re.M):
             blocks[i] = re.sub(r'^version = "' + q + '"$', 'version = "' + new + '"', b, count=1, flags=re.M)
     return "\n[[package]]\n".join(blocks)
-for l in ("Cargo.lock", "fuzz/Cargo.lock", "jepsen/sidecar/Cargo.lock"):
+for l in ("Cargo.lock", "fuzz/Cargo.lock"):
     edit(l, lock)
 edit("clients/typescript/package.json", once(r'"version": "' + q + '"', '"version": "' + new + '"'))
 # (the lockfile's own version and its root package's: its first two)
@@ -262,7 +262,7 @@ crates_to_publish() {
 }
 
 # The files a version lives in (`manifests`, `set_version`), as a scratch copy holds them.
-VERSIONED="Cargo.toml Cargo.lock fuzz/Cargo.lock jepsen/sidecar/Cargo.lock clients/rust/Cargo.toml
+VERSIONED="Cargo.toml Cargo.lock fuzz/Cargo.lock clients/rust/Cargo.toml
   clients/rust/src/testkit.rs clients/typescript/package.json clients/typescript/package-lock.json
   clients/python/pyproject.toml clients/python/src/leader0_client/__init__.py clients/c/CMakeLists.txt
   clients/c/include/leader0.h clients/cpp/CMakeLists.txt CHANGELOG.md README.md clients/go/README.md"
@@ -298,7 +298,7 @@ self_test() {
   ! grep -q "$old" "$t/README.md" || die "self-test: README.md still names $old"
   grep -q "ghcr.io/aperiodic-io/leader0:$new" "$t/README.md" \
     || die "self-test: README.md does not use the node image at $new"
-  for l in fuzz/Cargo.lock jepsen/sidecar/Cargo.lock; do
+  for l in fuzz/Cargo.lock; do
     ! grep -A1 -E '^name = "leader0-(client|wire|node|storage)"$' "$t/$l" | grep -q "^version = \"$old\"" \
       || die "self-test: $l still has a workspace crate at $old"
   done
