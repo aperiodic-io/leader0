@@ -779,3 +779,34 @@ async fn a_told_look_answers_once_the_copy_knows_what_is_acknowledged() {
     }
     node.shutdown().await;
 }
+
+/// Why (mutants): a read counts each batch's events as its length (`end - first`), not by
+/// where it starts: past a first batch of `MAX_EVENTS_PER_BATCH` events, a read from there
+/// takes the two small batches after it in one answer.
+#[tokio::test]
+async fn a_read_counts_a_batch_s_events_by_its_length() {
+    use leader0_wire::proto::MAX_EVENTS_PER_BATCH;
+    let d = tempfile::tempdir().unwrap();
+    let mut cfg = config(d.path());
+    cfg.segment_size = 64 << 20;
+    let node = LocalNode::start(cfg).await.unwrap();
+    let log = LogId {
+        stream: STREAM.into(),
+        writer: OWNER.into(),
+        epoch: 1,
+    };
+    let mut c = Local::claim(&node, STREAM, 1).await.unwrap();
+    let full = u64::from(MAX_EVENTS_PER_BATCH);
+    let events: Vec<(u64, &[u8])> = (0..full).map(|_| (1, &b"x"[..])).collect();
+    let first = Batch::encode(&log, 0, &events).unwrap();
+    c.append(&node, &first, full, (false, true)).await.unwrap();
+    for at in [full, full + 1] {
+        c.append(&node, &batch(1, at, b"y"), at + 1, (false, true))
+            .await
+            .unwrap();
+    }
+    let got = c.read(&node, full, u32::MAX).await.unwrap();
+    let seqs: Vec<u64> = got.iter().map(|e| e.0).collect();
+    assert_eq!(seqs, [full, full + 1]);
+    node.shutdown().await;
+}
