@@ -266,9 +266,10 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: acceptance }
       # (the one-node binary with its test hooks, as the cluster's is in its test build: the
-      # `@node` scenarios' faults, `LEADER0_PANIC_AT`; a release builds it without)
+      # `@node` scenarios' faults, `LEADER0_PANIC_AT`; a release builds it without. `enterprise`
+      # and `export` as the release's build has them, from leader0-cluster's)
       - run: |
-          cargo build --locked && cargo build --locked -p leader0-node --features test-util --bin leader0-node-single
+          cargo build --locked && cargo build --locked -p leader0-node --features enterprise,export,test-util --bin leader0-node-single
           cargo test --locked -p leader0-cluster --test acceptance --no-run
       - run: scripts/duckdb.sh
       - working-directory: crates/cluster
