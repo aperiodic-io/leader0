@@ -1,4 +1,4 @@
-"""The librdkafka smoke (darkfiber#954): a fresh listener on loopback (run.sh), confluent-kafka-python.
+"""The librdkafka smoke: a fresh listener on loopback (run.sh), confluent-kafka-python.
 SASL/PLAIN, explicit partition 0, acks all, zstd, idempotence off: ten deliveries at offsets 0-9;
 a fetch keeps the key, the value and duplicate headers; a standalone commit of 10 reads back as 10;
 admin calls the listener refuses are told 40 (topic settings), 73 (deletion) and 38 (three replicas)."""

@@ -6,7 +6,6 @@ Feature: Kafka clients read and write through the experimental Kafka listener
   is an owned stream under the config's prefix (`{prefix}kafka/{topic}/{partition}`), so the
   offsets are dense and a write is acknowledged once a majority of the stream's nodes holds it.
   The client here is rskafka, a Kafka client library, and raw Kafka frames for what it cannot send.
-  (From darkfiber#954, by almostintuitive: its gateway door's scenarios, against Core's binaries.)
 
   Scenario: Records come back byte for byte, keys and headers included, after the listener's restart
     Given a 3-node cluster with 1 MiB segments

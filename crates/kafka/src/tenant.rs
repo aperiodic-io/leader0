@@ -1,4 +1,4 @@
-//! A prefix's state (from darkfiber#954, almostintuitive): its topics, its committed offsets,
+//! A prefix's state: its topics, its committed offsets,
 //! its groups and producers, and the owners of its partitions' streams.
 //!
 //! The topic catalog (`{prefix}kafka/__metadata`), the committed offsets

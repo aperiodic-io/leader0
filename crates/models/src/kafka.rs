@@ -1,6 +1,5 @@
-//! The experimental Kafka listener's two protocols (crates/kafka; from darkfiber#954, by
-//! almostintuitive): an idempotent producer's retries on one partition (`KafkaProducer`), and a
-//! classic consumer group's commits (`KafkaGroup`). Each rule of the design is a switch, and a
+//! The experimental Kafka listener's two protocols (crates/kafka): an idempotent
+//! producer's retries on one partition (`KafkaProducer`), and a classic consumer group's commits (`KafkaGroup`). Each rule of the design is a switch, and a
 //! config turns each off and must fail (AGENTS.md, Formal verification 5). The listener's own
 //! model tests check the code against these rules: `producer::model_producer` and
 //! `group::model_group` in leader0-kafka.

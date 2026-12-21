@@ -1,4 +1,4 @@
-//! Idempotent producers (from darkfiber#954, almostintuitive). A nontransactional producer id
+//! Idempotent producers. A nontransactional producer id
 //! is a position in a tenant's append-only allocation log (`{prefix}kafka/__producer_ids`), at
 //! epoch zero alone. The first event of an idempotent batch carries its identity in the same
 //! owned append (`batch::mark`), so a retry is told apart from a new batch after a restart by

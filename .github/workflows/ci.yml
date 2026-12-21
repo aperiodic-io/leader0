@@ -73,7 +73,7 @@ jobs:
       # A public repository names no non-public repository, product or plan.
       - name: No stale internal references
         run: |
-          if git grep -inE 'darkfiber|precog|celesto|polyform'; then
+          if git grep -inE 'dark[f]iber|pre[c]og|cel[e]sto|poly[f]orm'; then
             echo "::error::stale internal reference (see above): rewrite it as plain prose"
             exit 1
           fi

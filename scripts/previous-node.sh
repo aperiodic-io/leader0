@@ -24,7 +24,7 @@ if ! [ -x "$bin" ]; then
   git worktree prune
   git worktree add -q --detach "$dir/src" "$sha" >&2
   # (the package that has the binary at that release, and the binary's name then: mesh before
-  # cluster, tenancy since the tenancy split; the monorepo's old name before scripts/rename-precog.sh)
+  # cluster, tenancy since the tenancy split)
   for c in tenancy cluster mesh; do
     b=$(ls "$dir/src/crates/$c/src/bin/"*-node.rs 2> /dev/null | head -1) && [ -n "$b" ] && break
   done

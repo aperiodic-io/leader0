@@ -148,7 +148,7 @@ export class Owner {
         throw e;
       }
       if (e instanceof OutcomeUnknownError) throw e;
-      // (taken and not answered: Rust's Error::outcome_unknown, darkfiber#965)
+      // (taken and not answered: Rust's Error::outcome_unknown)
       throw new OutcomeUnknownError(`leader0: an owner's append its node took and did not answer: ${(e as Error).message}`, { cause: e });
     }
     const seq = asU64(r.head.seq);

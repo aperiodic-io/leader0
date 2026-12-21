@@ -1,4 +1,4 @@
-//! Classic dynamic consumer groups on one listener (from darkfiber#954, almostintuitive).
+//! Classic dynamic consumer groups on one listener.
 //! Clients give opaque subscriptions and the leader assigns. Membership is volatile: after a
 //! restart every old member rejoins with a fresh random member id. Committed positions are
 //! durable apart from it (`Tenant::commit`).

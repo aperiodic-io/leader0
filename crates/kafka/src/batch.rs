@@ -2,7 +2,7 @@
 //! whole batch's records compressed with gzip, snappy, lz4 or zstd), and the envelope a record
 //! is stored in as an owned stream's event. A produced batch is untrusted bytes: it is read
 //! with checked reads, decompressed to a bound, and refused whole when anything is off
-//! (`props`, `#[cfg(kani)] mod proofs`). From darkfiber#954 (almostintuitive).
+//! (`props`, `#[cfg(kani)] mod proofs`).
 
 use super::codec::Rd;
 use super::codec::{Malformed, Result, check};

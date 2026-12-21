@@ -55,7 +55,7 @@ class Owner:
 
     An append refused (:class:`OwnerRefused`, :class:`OwnerAnswer`) stored nothing. An append its
     node took and did not answer, or answered unknown, is :class:`OutcomeUnknown`, as every append
-    of the owner after it: take over again, and read (darkfiber#965). One that reached no node
+    of the owner after it: take over again, and read. One that reached no node
     (:class:`NotSent`) did nothing."""
 
     def __init__(self, c: Mesh, node: int, stream: str, epoch: int, length: int, ckpt: int | None) -> None:

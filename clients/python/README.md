@@ -128,7 +128,7 @@ module, and the rules (R1 to R17) and errors are named the same as in the other 
   `deleted_below` tells you later. If no node could be dialled, it raises `NotSent`.
 - **Owners.** An owner's append that its node took and did not answer (or answered "unknown")
   is `OutcomeUnknown`, and so is every later append of that owner: take the stream over again,
-  and read (darkfiber#965). A refused append stored nothing. An append that reached no node
+  and read. A refused append stored nothing. An append that reached no node
   stored nothing either (`NotSent`), and the owner can go on. `own` claims at the clock; a claim no
   node answered is claimed again, newer than the lost one. Refused `fenced` at `f`, it claims
   again once, at `max(clock, f + 1)`, whoever the fence is of: the later claim takes the stream

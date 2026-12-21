@@ -1,4 +1,4 @@
-"""Serial flush latency and throughput (darkfiber#954): a fresh listener on loopback (run.sh),
+"""Serial flush latency and throughput: a fresh listener on loopback (run.sh),
 confluent-kafka-python, idempotence off and on in turn."""
 import sys
 import time
