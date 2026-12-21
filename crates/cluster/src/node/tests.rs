@@ -7936,6 +7936,63 @@ mod props_reask {
     use std::sync::atomic::AtomicUsize;
     use tokio::io::AsyncWriteExt;
 
+    /// Why: appends that come together to a node that has not looked wait for one look and go
+    /// by it. An append is not held by `config_agree` (a read is): one that waited behind
+    /// another's look and found it done asked every peer again while the node did not agree
+    /// with its config's list's nodes, each append a round of asks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn appends_that_wait_behind_a_look_go_by_it() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let mut c = NodeConfig::single(0, "a", d.path().join("n0"), "tok".into());
+        c.peers = vec![PeerConfig {
+            id: 1,
+            domain: "b".into(),
+            addr: format!("tcp://{at}").parse().unwrap(),
+        }];
+        let node = Node::open(c).await.unwrap();
+        // a peer on its config's list of itself alone (this node does not agree with it), that
+        // takes 300 ms to say so
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let count = count.clone();
+                tokio::spawn(async move {
+                    let mut buf = BytesMut::new();
+                    while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
+                        let (kind, body) = match f.kind {
+                            Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec().into()),
+                            _ => {
+                                count.fetch_add(1, Ordering::Relaxed);
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                                (Kind::ControlResp, super::list_answer())
+                            }
+                        };
+                        let mut out = BytesMut::new();
+                        Frame::new(kind, f.req_id, body).encode_into(&mut out);
+                        if s.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let (first, second) = tokio::join!(node.look(false), async {
+            tokio::time::sleep(Duration::from_millis(50)).await; // (behind the first's ask)
+            node.look(false).await
+        });
+        assert!(first && second, "{first} {second}");
+        assert!(!node.config_agrees());
+        assert_eq!(
+            asked.load(Ordering::Relaxed),
+            1,
+            "the peer was asked once an append"
+        );
+    }
+
     /// Why (OwnedWriter rule `restart_looks`; mesh.feature, "A reader with only a node that
     /// missed a batch ..."): a node that has not yet heard a peer answers no read with nothing
     /// more. Its peers marked down since they did not answer, a read's first look that kept to
