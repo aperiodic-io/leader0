@@ -323,8 +323,13 @@ impl Local {
                 };
                 Ok((OwnerResp::Events, tail))
             }
-            OwnerReq::Current { .. } => {
-                // (what it acknowledged is told the copy before it answers: `told` is so)
+            OwnerReq::Current { told, .. } => {
+                // (`told`: what the claim acknowledged is told the copy before the answer, a
+                // mark an append left to the background among it: a reader that asks next
+                // reads it, F1-1. What the telling comes to is not the look's)
+                if told {
+                    c.telling(node).await;
+                }
                 let (fence, floor) = Local::newest(node, &stream).await?;
                 let owns = !c.poisoned && decide::current(epoch, &[(0, fence, floor)]);
                 Ok((OwnerResp::Current { owns }, Bytes::new()))
@@ -344,6 +349,18 @@ impl Claim {
     /// claim's length: how far the copy then holds the log. A refusal is `Refused`.
     async fn own<A: Addon>(&self, node: &Arc<LocalNode<A>>, batch: Option<Vec<u8>>) -> Result<u64> {
         Ok(copy_of(node.owned_control(self.own_req(batch)).await?)?.held)
+    }
+
+    /// The copy told what the claim knows acknowledged (`Control::Own` with no batch): a
+    /// future that holds nothing of the claim, so it runs in the background or before an
+    /// answer. What it comes to is logged, not answered: no answer waits on it.
+    fn telling<A: Addon>(&self, node: &Arc<LocalNode<A>>) -> impl Future<Output = ()> + use<A> {
+        let (tell, node) = (self.own_req(None), node.clone());
+        async move {
+            if let Err(e) = node.owned_control(tell).await.and_then(copy_of) {
+                tracing::debug!("an owner's mark not told: {e:#}");
+            }
+        }
     }
 
     /// The claim's `Control::Own`, with `batch` if one.
@@ -400,13 +417,7 @@ impl Claim {
             self.ckpt = Some(seq);
         }
         between.await;
-        let tell = self.own_req(None);
-        let node = node.clone();
-        let telling = async move {
-            if let Err(e) = node.owned_control(tell).await.and_then(copy_of) {
-                tracing::debug!("an owner's mark not told: {e:#}");
-            }
-        };
+        let telling = self.telling(node);
         match told {
             true => telling.await,
             false => drop(tokio::spawn(telling)),

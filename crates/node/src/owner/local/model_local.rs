@@ -743,3 +743,39 @@ async fn a_read_is_cut_at_what_one_wire_batch_carries() {
     }
     node.shutdown().await;
 }
+
+/// Why (review): an owner's `told` look (`OwnerReq::Current { told: true }`, `Owner::told`)
+/// answered at once while an append's mark was still on its way in the background: a reader
+/// of the node that asked next read nothing of the batch (F1-1). It tells the copy first.
+#[tokio::test]
+async fn a_told_look_answers_once_the_copy_knows_what_is_acknowledged() {
+    let d = tempfile::tempdir().unwrap();
+    let node = LocalNode::start(config(d.path())).await.unwrap();
+    let mut c = Local::claim(&node, STREAM, 1).await.unwrap();
+    // (an append stored and answered, its mark not told yet: the background's)
+    c.own(&node, Some(batch(1, 0, b"x").to_vec()))
+        .await
+        .unwrap();
+    c.len = 1;
+    node.owner_local.claimed(c);
+    let current = OwnerReq::Current {
+        stream: STREAM.into(),
+        epoch: 1,
+        told: true,
+    };
+    assert_eq!(ask(&node, current, Bytes::new()).await, Said::Current(true));
+    let read = Control::Read {
+        stream: STREAM.into(),
+        from_time_us: 0,
+        limit: 10,
+    };
+    match node
+        .control(read, crate::node::Ident::Client)
+        .await
+        .unwrap()
+    {
+        ControlResp::Read { events, .. } => assert_eq!(events.len(), 1, "read once told"),
+        r => panic!("{r:?}"),
+    }
+    node.shutdown().await;
+}
