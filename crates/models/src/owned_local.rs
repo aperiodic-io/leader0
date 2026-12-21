@@ -49,6 +49,9 @@
 //!   fence is refused (`decide::promise`, `epoch <= fence`); off, only one below it.
 //! - `dense` (`MC_owned_local_gaps`, `Dense`): an append is stored at the copy's length alone
 //!   (`decide::expect_matches`, `owner_batch_matches`); off, where its client says.
+//! - `append_fence` (`MC_owned_local_append_unfenced`, `Superseded`): an append below the
+//!   fence is refused (`Copy::accept`, `decide::accept`: `epoch < fence`); off, the owner a
+//!   newer claim superseded goes on appending.
 //! - `delete_floor` (`MC_owned_local_no_floor`, `DeletedStays`): a claim or an append below
 //!   the floor is refused (`decide::promise`, `decide::accept`: `Refused::Deleted`); off, the
 //!   owner a delete superseded appends to the new generation.
@@ -102,6 +105,7 @@ struct State {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct Rules {
     fence_durable: bool,
+    append_fence: bool,
     refuse_at_fence: bool,
     dense: bool,
     delete_floor: bool,
@@ -109,6 +113,7 @@ struct Rules {
 
 const ALL: Rules = Rules {
     fence_durable: true,
+    append_fence: true,
     refuse_at_fence: true,
     dense: true,
     delete_floor: true,
@@ -175,7 +180,9 @@ impl Model for OwnedLocal {
                             let mut t = *s;
                             let expect = len + skip;
                             let held = OwnedLocal::held(s);
-                            if s.ram_fence > eb || (self.r.delete_floor && eb < s.floor) {
+                            if (self.r.append_fence && s.ram_fence > eb)
+                                || (self.r.delete_floor && eb < s.floor)
+                            {
                                 // (fenced or deleted: the owner steps down)
                                 t.claims[e][r] = Claim::Done;
                             } else if self.r.dense && expect != held {
@@ -283,6 +290,7 @@ config!(cfg_answer_first, fence_durable);
 config!(cfg_equal_fence, refuse_at_fence);
 config!(cfg_gaps, dense);
 config!(cfg_no_floor, delete_floor);
+config!(cfg_append_unfenced, append_fence);
 
 pub fn cases() -> Vec<Case> {
     let case = |name, expect, run: fn() -> CheckResult| Case {
@@ -307,6 +315,11 @@ pub fn cases() -> Vec<Case> {
         ),
         case("owned_local/MC_owned_local_gaps", Some("Dense"), cfg_gaps),
         case(
+            "owned_local/MC_owned_local_append_unfenced",
+            Some("Superseded"),
+            cfg_append_unfenced,
+        ),
+        case(
             "owned_local/MC_owned_local_no_floor",
             Some("DeletedStays"),
             cfg_no_floor,
@@ -326,6 +339,7 @@ mod tests {
             ("owned_local/MC_owned_local_answer_first", 8_694),
             ("owned_local/MC_owned_local_equal_fence", 1_532),
             ("owned_local/MC_owned_local_gaps", 1_545),
+            ("owned_local/MC_owned_local_append_unfenced", 4_715),
             ("owned_local/MC_owned_local_no_floor", 1_626),
         ];
         let all = cases();

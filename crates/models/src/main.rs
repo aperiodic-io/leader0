@@ -161,7 +161,7 @@ mod tests {
                 ("owned", owned::cases().len(), 68),
                 ("owned_coordinator", owned_coordinator::cases().len(), 4),
                 ("owned_group", owned_group::cases().len(), 4),
-                ("owned_local", owned_local::cases().len(), 5),
+                ("owned_local", owned_local::cases().len(), 6),
                 ("owned_replica", owned_replica::cases().len(), 9),
                 ("owned_skew", owned_skew::cases().len(), 10),
                 ("owned_writer", owned_writer::cases().len(), 37),
