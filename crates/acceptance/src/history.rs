@@ -614,9 +614,9 @@ mod props {
         // the fastest of three: a pause of the machine is not the checker's
         let fastest = |h: &[Event]| {
             let once = || {
-                let t = crate::clock::now();
+                let t = leader0_storage::clock::now();
                 assert_eq!(check(h), None);
-                crate::clock::elapsed(t)
+                leader0_storage::clock::elapsed(t)
             };
             once().min(once()).min(once())
         };

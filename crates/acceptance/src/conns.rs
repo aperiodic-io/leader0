@@ -62,7 +62,7 @@ pub async fn connect(w: &Mesh, i: usize) -> (bool, std::net::TcpStream) {
     Frame::new(Kind::Hello, 0, serde_json::to_vec(&hello).unwrap().into()).encode_into(&mut out);
     let _ = s.write_all(&out).await;
     let mut buf = bytes::BytesMut::new();
-    let ack = leader0_cluster::rpc::read_frame(&mut s, &mut buf);
+    let ack = leader0_wire::rpc::read_frame(&mut s, &mut buf);
     let ack = tokio::time::timeout(Duration::from_secs(5), ack).await;
     let served = matches!(ack, Ok(Ok(Some(f))) if f.kind == Kind::Ack);
     (served, s.into_std().unwrap())

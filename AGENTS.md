@@ -27,7 +27,10 @@ Every feature a client or an operator can observe has an acceptance scenario, in
 request: a request or an answer on the wire, a config field, what a node does across a crash, a
 restart or a peer's absence, what an operator reads in `/metrics` or the node's log. The scenarios
 are `crates/cluster/tests/acceptance/features/*.feature`, run against real `leader0-node` processes
-(`cargo test -p leader0-cluster --test acceptance`); their steps are in `tests/acceptance/lib.rs`.
+(`cargo test -p leader0-cluster --test acceptance`); their steps are in `crates/acceptance/src` (the one-node steps and the World) and
+`crates/cluster/tests/acceptance/mesh` (the steps that need the cluster's own code). A scenario is tagged
+`@node` (one node: it runs against `leader0-node-single`) or `@cluster` (more than one node, or a
+cluster-only setting: it runs against `leader0-node`).
 
 1. **Write the scenario with the feature's first test**, in the words of whoever uses it (what
    they configure, do and see), and watch it fail before the feature exists.
@@ -133,6 +136,7 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
 | `crates/storage` | `leader0-storage`: segment log, group commit, index files, manifest, recovery, retention |
 | `crates/wire` | `leader0-wire`: the wire protocol, RPC framing, transport, the control plane's commands |
 | `crates/node` | `leader0-node`: the local node (WAL, stream store, summaries, tiering, dedup) and the one-node binary `leader0-node-single` |
+| `crates/acceptance` | `leader0-acceptance`: the acceptance suite's World and one-node steps; no dependency on `leader0-cluster` |
 | `crates/cluster` | `leader0-cluster`: replication, repair, placement, moves, the Raft control plane, the archive, the clustered `leader0-node`, and the acceptance suite |
 | `crates/kafka` | `leader0-kafka`: the experimental Kafka listener, a binary beside the nodes (docs/KAFKA-COMPATIBILITY.md) |
 | `crates/bench`, `bench/perf-gate` | `leader0-bench`, the mesh driver of the wall-clock perf gate, and the gate that compares a pull request with its merge base |

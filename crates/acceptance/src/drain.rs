@@ -50,7 +50,7 @@ pub async fn hello(
     .await
     .unwrap();
     let mut buf = bytes::BytesMut::new();
-    let f = leader0_cluster::rpc::read_frame(&mut r, &mut buf).await;
+    let f = leader0_wire::rpc::read_frame(&mut r, &mut buf).await;
     assert_eq!(
         f.unwrap().map(|f| f.kind),
         Some(Kind::Ack),
@@ -117,7 +117,7 @@ pub async fn appends_through_sigterm(
     let mut go = Some(go);
     let (mut acked, mut other, mut termed) = (vec![], vec![], false);
     let ended = loop {
-        let f = match leader0_cluster::rpc::read_frame(&mut r, &mut buf).await {
+        let f = match leader0_wire::rpc::read_frame(&mut r, &mut buf).await {
             Ok(Some(f)) => f,
             Ok(None) => break "closed at the end of a frame".to_string(),
             Err(e) => break format!("cut: {e}"),

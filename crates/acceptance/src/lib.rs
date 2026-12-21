@@ -1,6 +1,7 @@
-//! The acceptance suite's World and steps (tests/acceptance/features) against real `leader0-node`
-//! processes: SIGKILLs, files damaged on disk, restarts, retention, replication and
-//! subscriptions. A library (the `acceptance` feature) so that another build's suite runs its own
+//! The acceptance suite's World and one-node steps (leader0-cluster's tests/acceptance/features)
+//! against real `leader0-node` processes: SIGKILLs, files damaged on disk, restarts, retention
+//! and subscriptions. It does not depend on leader0-cluster: that crate's mesh steps
+//! (tests/acceptance/mesh) are built on this World, and another build's suite runs its own
 //! scenarios with these steps and its own beside them (`run`, `Mesh::ext`).
 //!
 //! cargo test -p leader0-cluster --test acceptance -- --tags 'not @nightly'
@@ -9,18 +10,17 @@
 // (its items are public for another suite's steps, not an API)
 #![allow(clippy::new_without_default)]
 
-use bytes::Bytes;
-use cucumber::{World, given, then, when};
-use leader0_cluster::client::{MeshClient, Writer};
-use leader0_cluster::history;
-use leader0_cluster::proto::*;
-use leader0_cluster::transport::Addr;
-use leader0_storage::record;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+pub use bytes::Bytes;
+pub use cucumber::{World, given, then, when};
+pub use leader0_storage::record;
+pub use leader0_wire::client::{MeshClient, Writer};
+pub use leader0_wire::proto::*;
+pub use leader0_wire::transport::Addr;
+pub use std::path::{Path, PathBuf};
+pub use std::process::{Child, Command, Stdio};
+pub use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+pub use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+pub use std::time::{Duration, Instant};
 
 pub mod archive;
 pub mod churn;
@@ -28,11 +28,10 @@ pub mod conns;
 pub mod damage;
 pub mod drain;
 pub mod export;
-pub mod followed;
+pub mod history;
 pub mod kafka;
 pub mod lostwrites;
 pub mod memory;
-pub mod object_store;
 pub mod owned;
 pub mod panics;
 #[cfg(feature = "export")]
@@ -171,7 +170,7 @@ pub type SubLog = Arc<Mutex<Vec<(String, u64, u32)>>>;
 /// next sequence.
 pub type Follow = (
     Arc<MeshClient>,
-    leader0_cluster::client::Many,
+    leader0_wire::client::Many,
     Vec<(String, u64)>,
 );
 
@@ -190,7 +189,7 @@ pub struct Mesh {
     pub catching_up: Option<(Arc<AtomicBool>, tokio::task::JoinHandle<u64>)>,
     /// A client following a stream that does not read its feed yet (catch-up.feature): its
     /// client and its feed.
-    pub unread: Option<(Arc<MeshClient>, leader0_cluster::client::Many)>,
+    pub unread: Option<(Arc<MeshClient>, leader0_wire::client::Many)>,
     /// That client reading its feed slowly: what stops it, and the batches it read.
     pub slow: Option<(Arc<AtomicBool>, tokio::task::JoinHandle<u64>)>,
     /// How long the followed stream's batches took on average to reach the feed, as last
@@ -281,7 +280,7 @@ pub struct Mesh {
     /// asked for, each with the sequence of the next batch a step appends.
     pub follow: Option<Follow>,
     /// A reader's live tail, the stream it follows and the first sequences it received.
-    pub tail: Option<(leader0_cluster::client::Tail, String)>,
+    pub tail: Option<(leader0_wire::client::Tail, String)>,
     pub tailed: Vec<u64>,
     /// The previous release's node binary, if the cluster began on it, and the nodes that
     /// run this release's since (features/upgrade.feature).
@@ -298,7 +297,7 @@ pub struct Mesh {
     pub flush_delay_ms: u64,
     /// How long a node's feed of several streams waits after a wake before it reads.
     pub feed_wake_ms: u64,
-    /// What the clients did and saw, for `leader0_cluster::history::check`.
+    /// What the clients did and saw, for `crate::history::check`.
     pub history: Vec<history::Event>,
     /// The S3 stand-in of a scenario whose object store is one (tiered.rs).
     pub s3: tiered::S3,
@@ -664,7 +663,7 @@ pub async fn cluster(
             .for_each(secure);
         v["ca"] = dir.path().join("ca.pem").to_str().unwrap().into();
         std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
-        leader0_cluster::transport::trust(&dir.path().join("ca.pem")).unwrap();
+        leader0_wire::transport::trust(&dir.path().join("ca.pem")).unwrap();
         w.ca = Some(ca);
     }
     for i in 0..n {
@@ -1608,7 +1607,7 @@ pub async fn keyed_through(
         let (took, log) = (start.elapsed(), w.node_log(i));
         panic!("{e:#}: node {i} found in {found:?}, the append took {took:?}\n{log}")
     });
-    let ack = leader0_cluster::node::parse_frame_ack(&f).unwrap();
+    let ack = leader0_wire::proto::parse_frame_ack(&f).unwrap();
     assert_eq!(ack.status, AckStatus::Ok, "{ack:?}");
 }
 
@@ -1768,8 +1767,7 @@ pub async fn producer_unknown(w: &mut Mesh, from: u64, to: u64, stream: String) 
     }
     let e = p.sync().await.unwrap_err();
     assert!(
-        e.downcast_ref::<leader0_cluster::client::Refused>()
-            .is_none(),
+        e.downcast_ref::<leader0_wire::client::Refused>().is_none(),
         "{e:#}"
     );
     w.retrying = Some(p);
@@ -1890,7 +1888,7 @@ pub async fn appends_a_batch(w: &mut Mesh, stream: String, i: usize, copies: Str
         .call(i, Kind::Append, encode_append(copies, &b))
         .await
         .unwrap();
-    let ack = leader0_cluster::node::parse_frame_ack(&f).unwrap();
+    let ack = leader0_wire::proto::parse_frame_ack(&f).unwrap();
     assert!(ack.is_success(), "{ack:?}");
     w.appended = Some(b);
 }
@@ -1918,7 +1916,7 @@ pub async fn other_bytes_sent(w: &mut Mesh, i: usize) {
         .call(i, Kind::Append, encode_append(2, &other_bytes(w)))
         .await
         .unwrap();
-    let ack = leader0_cluster::node::parse_frame_ack(&f).unwrap();
+    let ack = leader0_wire::proto::parse_frame_ack(&f).unwrap();
     assert!(!ack.is_success(), "{ack:?}");
 }
 
@@ -1996,7 +1994,7 @@ pub async fn same_crc_conflicts(w: &mut Mesh, i: usize) {
         .call(i, Kind::Append, encode_append(1, &other.bytes))
         .await
         .unwrap();
-    let ack = leader0_cluster::node::parse_frame_ack(&f).unwrap();
+    let ack = leader0_wire::proto::parse_frame_ack(&f).unwrap();
     assert_eq!(ack.status, AckStatus::Conflict, "{ack:?}");
 }
 
@@ -2009,7 +2007,7 @@ pub async fn again_a_retry(w: &mut Mesh, i: usize) {
         .call(i, Kind::Append, encode_append(1, &b))
         .await
         .unwrap();
-    let ack = leader0_cluster::node::parse_frame_ack(&f).unwrap();
+    let ack = leader0_wire::proto::parse_frame_ack(&f).unwrap();
     assert!(
         ack.is_success() && ack.crc == ack_crc(batch_ident(&b)),
         "{ack:?}"
@@ -2604,7 +2602,7 @@ pub async fn newer_batch_refused(w: &mut Mesh, i: usize) {
     b[n..].copy_from_slice(&crc.to_le_bytes());
     let r = w.client().append(i, &Bytes::from(b), 1).await;
     let refused =
-        (r.as_ref().err()).and_then(|e| e.downcast_ref::<leader0_cluster::client::Refused>());
+        (r.as_ref().err()).and_then(|e| e.downcast_ref::<leader0_wire::client::Refused>());
     assert!(
         refused.is_some_and(|x| x.0.status == AckStatus::Rejected),
         "node {i} took a batch of a newer format, or not as a rejection: {r:?}"
@@ -4040,9 +4038,9 @@ pub async fn node_refuses_key(w: &mut Mesh, node: usize, key: String, stream: St
         "" => w.client(),
         _ => key_client(w, &key),
     };
-    let b = leader0_cluster::proto::encode_append(1, &tenant_batch(&stream, 100, 100));
+    let b = leader0_wire::proto::encode_append(1, &tenant_batch(&stream, 100, 100));
     let f = mc.call(node, Kind::Append, b).await;
-    let took = f.as_ref().ok().map(leader0_cluster::node::parse_frame_ack);
+    let took = f.as_ref().ok().map(leader0_wire::proto::parse_frame_ack);
     let took = took.is_some_and(|a| a.is_ok_and(|a| a.is_success()));
     assert!(!took, "node {node} took the append: {f:?}");
     let read = tenant_read(&mc, node, &stream).await;
@@ -4117,9 +4115,9 @@ pub async fn key_reads_audit(w: &mut Mesh, key: String, secs: u64, want: String)
 pub async fn key_refused_audit(w: &mut Mesh, key: String, stream: String) {
     let mc = key_client(w, &key);
     for i in 0..w.n {
-        let b = leader0_cluster::proto::encode_append(1, &tenant_batch(&stream, 100, 100));
+        let b = leader0_wire::proto::encode_append(1, &tenant_batch(&stream, 100, 100));
         let f = mc.call(i, Kind::Append, b).await.unwrap();
-        let ack = leader0_cluster::node::parse_frame_ack(&f).unwrap();
+        let ack = leader0_wire::proto::parse_frame_ack(&f).unwrap();
         assert!(!ack.is_success(), "node {i}: {ack:?}");
         let e = delete_through(&mc, i, &stream).await;
         let e = e.expect_err("refused").to_string();
@@ -4161,12 +4159,12 @@ pub async fn key_refused_stream(w: &mut Mesh, key: String, stream: String) {
             .call(
                 node,
                 Kind::Append,
-                leader0_cluster::proto::encode_append(1, &tenant_batch(&stream, 0, 100)),
+                leader0_wire::proto::encode_append(1, &tenant_batch(&stream, 0, 100)),
             )
             .await;
-        let refused = e.as_ref().is_ok_and(|f| {
-            leader0_cluster::node::parse_frame_ack(f).is_ok_and(|a| !a.is_success())
-        });
+        let refused = e
+            .as_ref()
+            .is_ok_and(|f| leader0_wire::proto::parse_frame_ack(f).is_ok_and(|a| !a.is_success()));
         assert!(refused || e.is_err(), "node {node} took it");
         assert!(
             tenant_read(&mc, node, &stream).await.is_err(),
@@ -4383,7 +4381,7 @@ pub async fn reads_slowly(w: &mut Mesh, n: u64) {
                 continue;
             };
             match f {
-                Some(Ok(leader0_cluster::client::Fed::Batch(_))) => read += 1,
+                Some(Ok(leader0_wire::client::Fed::Batch(_))) => read += 1,
                 Some(Ok(_)) => continue,
                 _ => break,
             }
@@ -4420,7 +4418,7 @@ pub async fn followed_within_p99(w: &mut Mesh, secs: u64, ms: u64, times: String
         loop {
             let f = tokio::time::timeout(Duration::from_secs(30), many.next()).await;
             let f = f.expect("the batch never came").expect("the feed is open");
-            if let leader0_cluster::client::Fed::Batch(b) = f.unwrap()
+            if let leader0_wire::client::Fed::Batch(b) = f.unwrap()
                 && b.id.first_seq == want
             {
                 break;
@@ -4650,7 +4648,7 @@ pub async fn no_client_peer(w: &mut Mesh, node: usize) {
     let mut tokens: Vec<(String, bool)> = vec![(shared, false), ("peers-only".into(), true)];
     tokens.extend(w.tenants.keys().map(|k| (format!("tok-{k}"), false)));
     for (token, ok) in tokens {
-        let conn = leader0_cluster::transport::connect(&addr, t).await.unwrap();
+        let conn = leader0_wire::transport::connect(&addr, t).await.unwrap();
         let hello = Hello {
             token: token.clone(),
             node_id: Some(((node + 1) % w.n) as u32),
@@ -4811,7 +4809,7 @@ pub async fn unreadable_compressed_refused(
             .call(i, Kind::Append, encode_append(2, &bad))
             .await
             .unwrap();
-        let ack = leader0_cluster::node::parse_frame_ack(&f).unwrap();
+        let ack = leader0_wire::proto::parse_frame_ack(&f).unwrap();
         assert_eq!(ack.status, AckStatus::Rejected, "node {i}");
     }
     for i in 0..w.n {
@@ -4849,7 +4847,7 @@ pub async fn identity_refused(w: &mut Mesh, stream: String, how: String) {
             .call(i, Kind::Append, encode_append(1, &b))
             .await
             .unwrap();
-        let ack = leader0_cluster::node::parse_frame_ack(&f).unwrap();
+        let ack = leader0_wire::proto::parse_frame_ack(&f).unwrap();
         assert_eq!(ack.status, AckStatus::Rejected, "node {i}");
     }
     for i in 0..w.n {
@@ -4870,7 +4868,7 @@ pub async fn new_writer_refused(w: &mut Mesh, stream: String, i: usize) {
     let f = (w.client().call(i, Kind::Append, encode_append(1, &b)))
         .await
         .unwrap();
-    let ack = leader0_cluster::node::parse_frame_ack(&f).unwrap();
+    let ack = leader0_wire::proto::parse_frame_ack(&f).unwrap();
     assert_eq!(ack.status, AckStatus::Rejected, "node {i}");
 }
 
@@ -4966,11 +4964,11 @@ pub async fn retry_refused(w: &mut Mesh, stream: String) {
 pub async fn forged_delete_refused(w: &mut Mesh, stream: String) {
     // as a node writes a delete (the floors' stream), with the highest floor there is
     let log = LogId {
-        stream: leader0_cluster::store::FLOORS.into(),
+        stream: leader0_node::store::FLOORS.into(),
         writer: "client".into(),
         epoch: 1,
     };
-    let e = leader0_cluster::store::encode_floor(&stream, u64::MAX);
+    let e = leader0_node::store::encode_floor(&stream, u64::MAX);
     let b = Batch::encode(&log, 0, &[(0, &e[..])]).unwrap();
     for i in 0..w.n {
         let r = w.client().append(i, &b, 1).await;
@@ -7370,8 +7368,8 @@ pub async fn follow_holds_all(w: &mut Mesh) {
             .expect("the feed's answers are late")
             .expect("the feed is open");
         match f.unwrap() {
-            leader0_cluster::client::Fed::Changed(c) => assert!(c.refused.is_empty(), "{c:?}"),
-            leader0_cluster::client::Fed::Batch(b) => panic!("a batch before it asked: {b:?}"),
+            leader0_wire::client::Fed::Changed(c) => assert!(c.refused.is_empty(), "{c:?}"),
+            leader0_wire::client::Fed::Batch(b) => panic!("a batch before it asked: {b:?}"),
         }
     }
 }
@@ -7394,7 +7392,7 @@ pub async fn follow_gets(w: &mut Mesh, k: usize) {
     while !want.is_empty() {
         let f = tokio::time::timeout_at(deadline, many.next()).await;
         let f = f.unwrap_or_else(|_| panic!("{} batches never came: {want:?}", want.len()));
-        if let leader0_cluster::client::Fed::Batch(b) = f.expect("the feed is open").unwrap() {
+        if let leader0_wire::client::Fed::Batch(b) = f.expect("the feed is open").unwrap() {
             want.remove(&(b.id.log.stream.clone(), b.id.first_seq));
         }
     }
@@ -7425,7 +7423,7 @@ pub async fn follow_lingers(w: &mut Mesh, ms: u64) {
             .expect("the batch never came")
             .expect("the feed is open")
             .unwrap();
-        if let leader0_cluster::client::Fed::Batch(b) = f
+        if let leader0_wire::client::Fed::Batch(b) = f
             && (b.id.log.stream.clone(), b.id.first_seq) == want
         {
             break;
@@ -8344,7 +8342,7 @@ pub async fn retry_other_bytes(w: &mut Mesh, seq: u64, stream: String, i: usize)
     let b = Batch::encode(&log, seq, &[(seq, &other[..])]).unwrap();
     let r = w.client().append(i, &b, ws.copies).await;
     let refused =
-        (r.as_ref().err()).and_then(|e| e.downcast_ref::<leader0_cluster::client::Refused>());
+        (r.as_ref().err()).and_then(|e| e.downcast_ref::<leader0_wire::client::Refused>());
     assert!(
         refused.is_some_and(|x| x.0.status == AckStatus::Conflict),
         "node {i} took other bytes as batch {seq}, or not as a conflict: {r:?}"
@@ -9011,7 +9009,7 @@ pub async fn oversize(w: &mut Mesh, size: usize, copies: u8, what: String, secs:
         let refused = r
             .as_ref()
             .err()
-            .and_then(|e| e.downcast_ref::<leader0_cluster::client::Refused>())
+            .and_then(|e| e.downcast_ref::<leader0_wire::client::Refused>())
             .map(|r| r.0.status);
         assert_eq!(refused, Some(AckStatus::Rejected), "{:?}", r.map(|x| x.ack));
     } else {
@@ -9238,7 +9236,7 @@ pub async fn exits_with(w: &mut Mesh, i: usize, code: i32, secs: u64) {
 }
 
 // ---------------------------------------------------------------------------
-// The clients' history (leader0_cluster::history)
+// The clients' history (crate::history)
 
 /// Every stream the history wrote, read from its start on every node once repair has run, and
 /// every node's list of the streams, then the history checked against the contract. A history

@@ -14,7 +14,7 @@ pub fn shim() -> PathBuf {
     SO.get_or_init(|| {
         // (one a run: a library's build has no CARGO_TARGET_TMPDIR)
         let so = std::env::temp_dir().join(format!("lostwrites-{}.so", std::process::id()));
-        let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/acceptance/lostwrites.c");
+        let src = concat!(env!("CARGO_MANIFEST_DIR"), "/src/lostwrites.c");
         let out = Command::new("cc")
             .args(["-shared", "-fPIC", "-O1", "-Wall", "-Werror", "-o"])
             .arg(&so)

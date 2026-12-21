@@ -1,13 +1,14 @@
 //! A Community node's object store (features/object_store.feature): the node puts its streams'
 //! batches in packs as it takes them, as an operator configures it, and the steps read the
-//! store's files as a restore would (`archive::chunks_in`).
+//! store's files as a restore would (`super::archive::chunks_in`).
 
-use super::*;
+use leader0_acceptance::*;
+use leader0_cluster as _;
 use leader0_cluster::archive::{Entry, decode_chunk, pack_index};
 
 /// The store's directory: a cluster's archive (archive.rs), or a node's own.
 pub fn store(w: &Mesh) -> PathBuf {
-    let archive = archive::store(w);
+    let archive = super::archive::store(w);
     match archive.exists() {
         true => archive,
         false => w.root().join("object-store"),
@@ -25,7 +26,7 @@ pub async fn object_store(w: &mut Mesh, i: usize, s3: String) {
         "interval_ms": 1000, "timeout_ms": 2000, "compact_grace_ms": 1000,
     });
     if !s3.is_empty() {
-        o = super::tiered::s3_store(w, &store(w), o).await;
+        o = leader0_acceptance::tiered::s3_store(w, &store(w), o).await;
     }
     w.kill(i);
     let p = w.root().join(format!("node-{i}.json"));
@@ -85,7 +86,7 @@ pub fn indexes(w: &Mesh) -> Vec<(PathBuf, Vec<(LogId, Entry)>)> {
     regex = r"^the object store's packs hold every acknowledged batch byte for byte, each once$"
 )]
 pub async fn every_batch(w: &mut Mesh) {
-    let live = archive::chunks_in(&store(w));
+    let live = super::archive::chunks_in(&store(w));
     for ws in &w.writers {
         // (a deleted stream's are in no live chunk)
         if w.floors.get(&ws.stream).is_some_and(|&f| ws.epoch < f) {
@@ -322,7 +323,7 @@ pub async fn begins_later(w: &mut Mesh, secs: u64, stream: String, i: usize) {
     let began = Instant::now();
     loop {
         // (each checked byte for byte, in order: `cursor_seqs`)
-        let seqs = super::cursor_seqs(w, i, &stream).await;
+        let seqs = leader0_acceptance::cursor_seqs(w, i, &stream).await;
         let first = seqs.first().copied().unwrap_or(0);
         if first > 0 {
             assert_eq!(seqs, (first..acked).collect::<Vec<_>>(), "node {i}");
