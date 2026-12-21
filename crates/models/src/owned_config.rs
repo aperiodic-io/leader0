@@ -788,6 +788,9 @@ const SHRINK_HALF: &[u8] = &[ABCD, AB];
 const SHRINK_MINORITY: &[u8] = &[ABCDE, AB];
 const SKIP_ONE: &[u8] = &[ABC, ABCD, ABC];
 const RAISE_ONE: &[u8] = &[ABC, ABCD];
+const SHRINK_THREE: &[u8] = &[ABC, AB];
+const RAISE_THREE: &[u8] = &[AB, ABC];
+const AB_C: &[u8] = &[AB, 0b00100];
 const GROW: &[u8] = &[0b00001, ABC];
 const A_BC: &[u8] = &[0b00001, 0b00110];
 
@@ -802,6 +805,10 @@ type Scenario = (&'static [u8], [u8; CLAIMS], u8, &'static [u8]);
 
 /// ABC -> ABCDE: claim 0 under ABC, claim 1 under ABCDE.
 const RAISE_S: Scenario = (RAISE, [0, 1], 0, ABC_DE);
+/// Three nodes, small enough for a test built without optimisation: AB -> ABC, and ABC -> AB
+/// with a plain writer and every claim from AB.
+const RAISE_THREE_S: Scenario = (RAISE_THREE, [0, 1], 0, AB_C);
+const SHRINK_THREE_NEW_S: Scenario = (SHRINK_THREE, [1, 1], 0, AB_C);
 /// A -> ABC: the nodes that join are a majority of the new list.
 const GROW_S: Scenario = (GROW, [0, 1], 0, A_BC);
 /// ABCD -> ABC, every claim by a node already on ABC: a plain writer's batch on D, the node
@@ -862,6 +869,14 @@ pub fn cases() -> Vec<Case> {
         holds("owned_config/MC_owned_config_grow", false, || {
             go(ALL, GROW_S, Claimed)
         }),
+        holds("owned_config/MC_owned_config_three_raise", false, || {
+            go(ALL, RAISE_THREE_S, Claimed)
+        }),
+        holds(
+            "owned_config/MC_owned_config_three_writer_shrink",
+            false,
+            || go(ALL, SHRINK_THREE_NEW_S, Writer),
+        ),
         holds("owned_config/MC_owned_config_raise_one", false, || {
             go(ALL, RAISE_ONE_S, Claimed)
         }),
@@ -1016,6 +1031,25 @@ pub fn cases() -> Vec<Case> {
 mod tests {
     use super::*;
 
+    fn model((lists, view, skippers, groups): Scenario, start: Start, r: Rules) -> OwnedConfig {
+        OwnedConfig {
+            r,
+            lists,
+            view,
+            skippers,
+            writer: start == Start::Writer,
+            groups,
+            start,
+            goal: false,
+        }
+    }
+
+    fn succ(m: &OwnedConfig, s: &State) -> Vec<State> {
+        let mut out = vec![];
+        m.next(s, &mut out);
+        out
+    }
+
     /// Why: a claim's phase 1 is the rule: a majority of every configuration heard and every list
     /// named, all of each while no owner's log was handed over.
     #[test]
@@ -1055,10 +1089,238 @@ mod tests {
         assert!(m.holds(&State::default(), 0) && !m.holds(&State::default(), 3));
     }
 
+    /// Why: a skipper goes from the first list straight to the third, and only from the first;
+    /// another node, and a scenario of two lists, take the next.
+    #[test]
+    fn a_skipper_skips_only_the_middle_list() {
+        let m = model(SKIP_ONE_S, Start::Claimed, ALL);
+        let mut s = State::default();
+        assert_eq!((m.next_list(&s, 0), m.next_list(&s, 2)), (Some(2), Some(1)));
+        s.list[2] = 1;
+        assert_eq!(m.next_list(&s, 2), Some(2));
+        s.list[2] = 2;
+        assert_eq!(m.next_list(&s, 2), None);
+        let two = OwnedConfig {
+            skippers: 0b00001,
+            ..model(RAISE_ONE_S, Start::Claimed, ALL)
+        };
+        assert_eq!(two.next_list(&State::default(), 0), Some(1));
+    }
+
+    /// Why (`serve_until_retired`, `release_after_retire`): a node its list left out serves
+    /// while any configuration naming it is not retired there, claim 0's before an owner's or
+    /// one a claim took, and releases only once all are; released, it serves nothing.
+    #[test]
+    fn a_node_left_out_serves_till_its_configurations_are_retired() {
+        let m = model(SHRINK_HALF_S, Start::Claimed, ALL);
+        let mut s = State::default();
+        (s.owns[0], s.list[2]) = (true, 1);
+        for (retired, serves, releases) in
+            [(0, true, false), (0b001, true, false), (0b011, false, true)]
+        {
+            s.retired[2] = retired;
+            assert_eq!(m.serves(&s, 2), serves, "retired {retired:b}");
+            assert_eq!(m.may_release(&s, 2), releases, "retired {retired:b}");
+        }
+        assert!(m.serves(&s, 0), "A, on AB, holds it");
+        s.released = 0b00001;
+        assert!(!m.serves(&s, 0), "released");
+        let off = model(
+            SHRINK_HALF_S,
+            Start::Claimed,
+            off(|r| r.serve_until_retired = false),
+        );
+        s.retired[2] = 0;
+        assert!(!off.serves(&s, 2));
+    }
+
+    /// Why: the established start is each least promise set of claim 0 and each adoption
+    /// majority of its configuration, all on nodes of the first list, with the owner's log
+    /// before it on every one of them.
+    #[test]
+    fn the_established_start_is_each_least_promise_and_adoption() {
+        for (sc, n) in [(RAISE_S, 9), (SHRINK_HALF_S, 16), (RAISE_BACK_S, 1)] {
+            let m = model(sc, Start::Claimed, ALL);
+            let init = m.init();
+            assert_eq!(init.len(), n);
+            let first = sc.0[0];
+            for s in &init {
+                let (p, a) = (s.promised[0], s.adopted[0]);
+                assert_eq!(s.olog, first, "{s:?}");
+                assert_eq!((p | a) & !first, 0);
+                assert_eq!(a.count_ones(), majority(m.config(1)));
+                for n in 0..N {
+                    let took = (p | a) & 1 << n != 0;
+                    assert_eq!(s.fence[n] == 1, took);
+                    assert_eq!(s.chain[n] & 0b10 != 0, took);
+                }
+            }
+        }
+    }
+
+    /// Why (`joint_ack`, `plain_write_refused`): a node not settled takes a plain write only
+    /// with one node of each list it went by since, a least such set, each without a promise.
+    #[test]
+    fn a_plain_write_at_a_node_not_settled_goes_to_the_old_list_too() {
+        let wev_of = |m: &OwnedConfig, s: &State| {
+            let mut v: Vec<u8> = (succ(m, s).into_iter())
+                .filter(|t| t.w_acked && t.wev & 0b1000 != 0)
+                .map(|t| t.wev)
+                .collect();
+            v.sort();
+            v
+        };
+        let m = model(RAISE_ONE_S, Start::Writer, ALL);
+        let mut s = State::default();
+        (s.list[3], s.since[3]) = (1, 0b01);
+        assert_eq!(wev_of(&m, &s), vec![0b1001, 0b1010, 0b1100]);
+        s.fence[0] = 1;
+        assert_eq!(wev_of(&m, &s), vec![0b1010, 0b1100]);
+        let single = model(RAISE_ONE_S, Start::Writer, off(|r| r.joint_ack = false));
+        assert_eq!(wev_of(&single, &s), vec![0b1000]);
+    }
+
+    /// Why: adopting names the list left in `since`, the middle one too; settling waits for
+    /// every node of them to go by a list as new, and takes what each of them holds.
+    #[test]
+    fn a_settle_waits_for_and_takes_every_node_of_the_lists_it_went_by() {
+        let m = model(SKIP_ONE_S, Start::Claimed, ALL);
+        let mut s = State::default();
+        (s.list[2], s.since[2]) = (1, 0b01);
+        let adopted = succ(&m, &s).into_iter().find(|t| t.list[2] == 2).unwrap();
+        assert_eq!(adopted.since[2], 0b11);
+        // (C went by ABC, ABCD and ABC, not settled; A, B and D go by the last list)
+        let mut s = State::default();
+        (s.list, s.since[2]) = ([2, 2, 2, 2, 0], 0b11);
+        let settled = |s: &State| succ(&m, s).into_iter().find(|t| t.since[2] == 0);
+        for (on, x) in [(0b01000, true), (0b00001, true), (0, false)] {
+            s.x = on;
+            let t = settled(&s).expect("settled");
+            assert_eq!(t.x & 0b100 != 0, x, "x on {on:b}");
+        }
+        s.list[0] = 1;
+        assert!(settled(&s).is_none(), "settled before A moved on");
+    }
+
+    /// Why: a release takes the node's own copies and nothing of another's.
+    #[test]
+    fn a_release_takes_only_its_own() {
+        let m = model(SHRINK_HALF_S, Start::Claimed, ALL);
+        let mut s = State::default();
+        (s.owns[0], s.list[2], s.retired[2]) = (true, 1, 0b011);
+        (s.wev, s.x, s.olog) = (0b0101, 0b0101, 0b0101);
+        let t = succ(&m, &s).into_iter().find(|t| t.released != 0).unwrap();
+        assert_eq!(
+            (t.released, t.wev, t.x, t.olog),
+            (0b100, 0b0001, 0b0001, 0b0001)
+        );
+    }
+
+    /// Why (`tail_after_seal` off): the early look is a step of its own, once, and a promise
+    /// waits for it.
+    #[test]
+    fn with_the_tail_read_first_a_promise_waits_for_its_look() {
+        let m = model(
+            RAISE_ONE_S,
+            Start::Claimed,
+            off(|r| r.tail_after_seal = false),
+        );
+        let s = m.init()[0];
+        let mut a = s;
+        a.peeked[1] |= 1;
+        let promised = |t: &State| t.promised[1] & 1 != 0;
+        let next = succ(&m, &s);
+        assert!(next.iter().any(|t| t.peeked[1] & 1 != 0));
+        assert!(!next.iter().any(promised), "a promise before its look");
+        assert!(succ(&m, &a).iter().any(promised));
+    }
+
+    /// Why (`register_at_promise`): a promise records the claim's configuration, id `c + 1`.
+    #[test]
+    fn a_promise_registers_its_claim_s_configuration() {
+        let m = model(RAISE_ONE_S, Start::OwnedBefore, ALL);
+        let s = m.init()[0];
+        let t = succ(&m, &s)
+            .into_iter()
+            .find(|t| t.promised[0] & 1 != 0)
+            .unwrap();
+        assert_eq!(t.chain[0] & 0b10, 0b10);
+    }
+
+    /// Why: an adoption takes the claim's chain and its own configuration, and the claim is
+    /// established once a majority of its configuration took it, not of another list's.
+    #[test]
+    fn an_adoption_takes_the_chain_and_counts_the_claim_s_own_configuration() {
+        let m = model(RAISE_BACK_S, Start::OwnedBefore, ALL);
+        let mut s = State::default();
+        (s.owns[0], s.heard[0], s.adopted[0]) = (true, 0b01, 0b00001);
+        let t = succ(&m, &s)
+            .into_iter()
+            .find(|t| t.adopted[0] == 0b00011)
+            .unwrap();
+        assert_eq!(t.chain[1], 0b11);
+        assert!(!t.established[0], "two of ABCDE");
+        // claim 1's, one step: its log on a majority of its configuration
+        let m = model(SHRINK_HALF_S, Start::Claimed, ALL);
+        let mut s = State::default();
+        (s.owns, s.established[0], s.heard[1], s.olog) = ([true; 2], true, 0b100, 0b0100);
+        let t = succ(&m, &s).into_iter().find(|t| t.established[1]).unwrap();
+        assert_eq!((t.adopted[1], t.olog), (0b0011, 0b0111));
+        assert_eq!((t.chain[0] & 0b100, t.chain[1] & 0b100), (0b100, 0b100));
+    }
+
+    /// Why: retirement is a released node's no more, and the first owner's append goes to the
+    /// nodes of its configuration that serve, one at a time, each keeping what it holds.
+    #[test]
+    fn retirement_and_the_append_take_only_the_nodes_they_are_for() {
+        let m = model(SHRINK_HALF_S, Start::Claimed, ALL);
+        let mut s = State::default();
+        (s.owns[0], s.established[0], s.released) = (true, true, 0b0100);
+        assert!(!succ(&m, &s).iter().any(|t| t.retired[2] != 0));
+        let m = model(RAISE_ONE_S, Start::Claimed, ALL);
+        let mut s = m.init()[0];
+        s.x = 0b0001;
+        let next = succ(&m, &s);
+        assert!(
+            !next.iter().any(|t| t.took_x & 0b1000 != 0),
+            "D is no node of C_0"
+        );
+        let a = next.iter().find(|t| t.took_x == 0b0001).unwrap();
+        assert_eq!(a.x, 0b0001);
+        let m = model(
+            RAISE_ONE_S,
+            Start::Claimed,
+            off(|r| r.append_before_seal_check = false),
+        );
+        let next = succ(&m, &s);
+        assert!(next.iter().any(|t| t.checked == 0b0001 && t.took_x == 0));
+        assert!(
+            !next.iter().any(|t| t.took_x != 0),
+            "stored before its check"
+        );
+    }
+
+    /// Why (`AckKept`): an acknowledged X off a majority of `C_0` is kept only by claim 1
+    /// established with it.
+    #[test]
+    fn an_ack_is_kept_by_c0_or_by_claim_1_established_with_it() {
+        let m = model(SHRINK_HALF_S, Start::Claimed, ALL);
+        let mut s = State::default();
+        (s.x_acked, s.x, s.logx[1]) = (true, 0b0011, true);
+        assert_eq!(m.check_inv(&s, true), Err("AckKept"));
+        s.established[1] = true;
+        assert_eq!(m.check_inv(&s, true), Ok(()));
+        s.x = 0b0111;
+        s.established[1] = false;
+        assert_eq!(m.check_inv(&s, true), Ok(()));
+    }
+
     /// The `pr` configs fast enough for a test built without optimisation (cargo-mutants'): the
     /// states each explores, or where it stops at the invariant it breaks.
-    const FAST: [(&str, usize); 10] = [
+    const FAST: [(&str, usize); 12] = [
         ("owned_config/MC_owned_config_grow", 48072),
+        ("owned_config/MC_owned_config_three_raise", 61776),
+        ("owned_config/MC_owned_config_three_writer_shrink", 30809),
         ("owned_config/MC_owned_config_writer", 5262),
         ("owned_config/MC_owned_config_settle_early", 5380),
         ("owned_config/MC_owned_config_single_ack", 511),

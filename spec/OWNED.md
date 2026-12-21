@@ -1078,6 +1078,8 @@ no step away.
 | Config | Scenario | Rule off | Verdict |
 |---|---|---|---|
 | `MC_owned_config_grow` | A → ABC | none | holds, 48,072 states |
+| `MC_owned_config_three_raise` | AB → ABC | none | holds, 61,776 |
+| `MC_owned_config_three_writer_shrink` | ABC → AB, a plain writer, claims from AB | none | holds, 30,809 |
 | `MC_owned_config_raise_one` | ABC → ABCD | none | holds, 1,354,276 |
 | `MC_owned_config_shrink_one` | ABCD → ABC | none | holds, 1,731,768 |
 | `MC_owned_config_shrink_half` | ABCD → AB | none | holds, 1,585,942 |
