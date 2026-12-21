@@ -193,7 +193,8 @@ Feature: A single node keeps the promises a cluster keeps
   Scenario: A certificate replaced on disk is served without a restart
     Given a 1-node cluster with 1 MiB segments, where the nodes serve TLS
     When a writer appends 10 batches of 1000 bytes to stream "session-1" with 1 copy
-    And the nodes' certificate is replaced on disk
+    Then a client that does not speak TLS gets no answer from any node
+    When the nodes' certificate is replaced on disk
     Then every node serves the new certificate to its next connection
     When a writer appends 10 batches of 1000 bytes to stream "session-2" with 1 copy
     Then a cursor reads every batch of stream "session-2" from every node

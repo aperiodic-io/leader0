@@ -24,7 +24,7 @@ or a coding assistant. In short:
 - **Test first.** Write the test that encodes why the behaviour matters, watch it fail, then change
   the code. Say in the pull request which test failed first.
 - **An acceptance scenario** for anything a client or an operator can observe
-  (`crates/cluster/tests/acceptance/features`).
+  (`crates/acceptance/features`).
 - **Formal verification** of a new feature or a protocol, format or invariant change: a property
   or model test reaches every changed line (the formal-coverage gate), and a protocol is modelled
   in `crates/models` before it is built.

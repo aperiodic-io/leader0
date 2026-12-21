@@ -308,8 +308,8 @@ sealed segment (a writer log's ranges, a stream's totals), thought to outlive th
 under the copies, and the allocator. This is what was measured here, at a small scale, and it
 does not explain the staging rate: see "What it explains" before reading it as the cause.
 
-**How.** `tests/capped_memory.rs` (the Enterprise edition's since clustering left this repository: it runs three nodes too): a node (and three of them over TCP, with a reader, its
-position and repair) with a counting allocator in the test binary, small segments and a cap of
+**How.** `crates/node/tests/capped_memory.rs`: a node (and, in the runs of three below, three of them
+over TCP, with a reader, its position and repair, which is the Enterprise edition's test now) with a counting allocator in the test binary, small segments and a cap of
 8 to 64 of them, fast streams the cap drops and slow ones the cleaner copies forward at every
 pass, and writers replaced by new epochs every few passes. It counts the live heap, resident
 memory and the index's entries (`Store::index_stats`) as it goes. The soaks below are its
@@ -405,7 +405,7 @@ need not be kept in RAM. *Built since* (`Retire` (`crates/models/src/store.rs`))
 holds nothing leaves RAM at the checkpoint for a record of its own in the summaries'
 transaction (`streams.redb`'s `retired` table, about 40 B), read back when a batch, a
 frontier, a cursor or a list of the stream's logs names it; the summary says it has retired
-logs (version 6). `tests/capped_memory.rs` now holds the logs in RAM to the last few starts'
+logs (version 6). `crates/node/tests/capped_memory.rs` now holds the logs in RAM to the last few starts'
 and the heap to 23 B per log begun (755 B before); before it, a node of N streams grew by
 about N KB for each start of a producer that writes them all.
 

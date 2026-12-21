@@ -12,12 +12,13 @@ that the tree lacks.
 
 **Clustering left this repository** (it is the Enterprise edition's). A row that names
 `crates/cluster`, its tests (`cluster.rs`, `owned.rs`, `sdk.rs`, `sdk_model.rs`, `sim.rs`,
-`capped_memory.rs`, `startup.rs`), the cluster's models (`mesh_a`, `mesh_b`, `owned*`,
+`startup.rs`), the cluster's models (`mesh_a`, `mesh_b`, `owned*` but `owned_local`,
 `owner_rpc`, `repairskip`, `replicate_many`, `sync`, `voters`, `control`, `peer_link`,
 `multirelay`, `archive`), the Jepsen suite or a `@cluster` scenario describes a check of that
 edition, which this repository does not run: not verified here. The one-node tests that lived in
 `crates/cluster/tests` (memory, dormant, warm and restart memory, storage, compacted, dormant,
-dedup, positions, metrics, copy-forward) run in `crates/node/tests`, less their write-caching
+dedup, positions, metrics, copy-forward, the capped log's, and `cluster.rs`'s of one node, in
+`one_node.rs`) run in `crates/node/tests`, less their write-caching
 cases (a node on its own refuses write caching). The rows are cut to one node by the next change.
 
 **What the public tree holds.** The protocol models (`crates/models`, `private:crates/models-private`) and the Enterprise node

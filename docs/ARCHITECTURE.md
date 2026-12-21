@@ -48,8 +48,8 @@ on arrival play no part in read order.
 | `transport.rs` | TCP, and TLS ("TLS"). |
 | `client.rs` | The writer owns the sequence numbers. On a timeout, a transport error or an `Unknown` ack it retries the **same bytes** on the next node until a deadline. Failover sticks to the node that answered. |
 
-Tests are in `crates/{storage,wire,node,cluster}/src` (unit) and `crates/cluster/tests/cluster.rs`
-(multi-node over real TCP sockets). Run them with `cargo test`.
+Tests are in `crates/{storage,wire,node}/src` (unit), `crates/node/tests` (a node over real TCP
+sockets, its memory budgets) and `crates/acceptance` (the node's binary). Run them with `cargo test`.
 
 ## What a node keeps in RAM
 

@@ -5,7 +5,7 @@
 //! under that load. Prints a line per pass and one of medians; `results/copy-forward.md` has
 //! the numbers.
 //!
-//!   cargo test --release -p leader0-cluster --test copy_forward -- --ignored --nocapture
+//!   cargo test --release -p leader0-node --test copy_forward -- --ignored --nocapture
 //!
 //! `SEG_MB` (64), `CAP_SEGS` (6), `SLOW_PCT` (25), `RATE` (batches/s, 4000), `FLUSH_MS` (0: an
 //! fsync per group; else write caching), `PASSES` (5, after a first that is not counted), `DIR` (the system's temporary directory).
