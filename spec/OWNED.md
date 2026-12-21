@@ -1258,6 +1258,12 @@ its plain batches, then says it settled), a settle that takes plain batches from
 alone, and `downs`, the nodes that may go down and come back (`Crash`, `Restart`). With the
 code's rules the shrink fails `ExclusiveMode` both ways: `MC_owned_config_settle_before_hand_off`
 (D up) and `MC_owned_config_forgot_dropped` (D down).
+The configs that hold with D down are minutes long (`BIG`, `nightly`), so
+`a_node_down_takes_no_step_and_a_settle_records_the_dropped_nodes_it_passed` (a unit test of
+the model, in the time cargo-mutants gives a mutant) walks their first 60,000 states, and the
+same with C, a node the shrink keeps, down: at every step a node that stays down keeps all it
+holds, a settle waits for a node of its own list that is down and records each dropped node it
+passes down, and no promise is given past a node recorded that has not handed off.
 
 **The rules that close it.**
 
