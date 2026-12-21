@@ -238,6 +238,21 @@ async fn direct_multicast_handles_gaps_folded_epochs_and_owner_logs() {
     let _ = feed.await;
 }
 
+/// Why: a cluster that supplies no owner of its own (`Ext::owner`'s default) leaves the node's,
+/// `owner::Local`.
+#[test]
+fn a_cluster_supplies_no_owner_unless_it_says() {
+    let x = Arc::new(ToggleExt {
+        held: AtomicBool::new(true),
+        allowed: AtomicBool::new(true),
+    });
+    let req = OwnerReq::Claim {
+        stream: "s".into(),
+        epoch: 1,
+    };
+    assert!(ext::Ext::owner(x, &req, &Bytes::new()).is_none());
+}
+
 /// Custom `Ext` whose `holds` and `scope` can be flipped dynamically while a feed is parked on
 /// the direct-multicast path.
 struct ToggleExt {

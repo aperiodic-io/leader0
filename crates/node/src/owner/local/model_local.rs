@@ -6,7 +6,8 @@
 
 use super::*;
 use crate::node::NodeConfig;
-use leader0_wire::proto::Frame;
+use leader0_wire::owned::ControlEvent;
+use leader0_wire::proto::{Frame, Kind};
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 
@@ -24,6 +25,14 @@ enum Step {
     Delete,
     Read(u64),
     Current(u64),
+    /// The claim of the epoch appends a checkpoint, and waits for its mark (`told`).
+    Checkpoint(u64),
+    /// The claim of the epoch appends a handoff, and waits for its mark.
+    Handoff(u64),
+    /// The claim's control look: its latest checkpoint, and the last event if a handoff.
+    Control(u64),
+    /// The claim of the epoch sends a batch of another epoch's log.
+    Malformed(u64),
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -36,6 +45,10 @@ fn step() -> impl Strategy<Value = Step> {
         1 => Just(Step::Delete),
         1 => (1u64..7).prop_map(Step::Read),
         1 => (1u64..7).prop_map(Step::Current),
+        1 => (1u64..7).prop_map(Step::Checkpoint),
+        1 => (1u64..7).prop_map(Step::Handoff),
+        1 => (1u64..7).prop_map(Step::Control),
+        1 => (1u64..7).prop_map(Step::Malformed),
     ]
 }
 
@@ -47,6 +60,14 @@ enum Said {
     Refused(OwnerCode, u64),
     Events(Vec<Vec<u8>>),
     Current(bool),
+    Control(Option<(u64, String)>, Option<(u64, u64, String, String)>),
+}
+
+/// A claim the reference holds: its length, and the latest checkpoint it knows.
+#[derive(Clone, Copy, Debug, Default)]
+struct Held {
+    len: u64,
+    ckpt: Option<u64>,
 }
 
 /// The model's state: the copy (fence, floor, log) and the claims in RAM by epoch.
@@ -55,7 +76,9 @@ struct Reference {
     fence: u64,
     floor: u64,
     log: Vec<Vec<u8>>,
-    claims: BTreeMap<u64, u64>,
+    /// The copy's latest checkpoint, as its owner told it.
+    ckpt: Option<u64>,
+    claims: BTreeMap<u64, Held>,
     /// How many claims at each epoch were answered (`OneOwnerPerEpoch`).
     answered: BTreeMap<u64, u32>,
 }
@@ -86,13 +109,14 @@ impl Reference {
             return r;
         }
         let len = self.log.len() as u64;
-        self.claims.insert(e, len);
+        let ckpt = self.ckpt;
+        self.claims.insert(e, Held { len, ckpt });
         *self.answered.entry(e).or_default() += 1;
         Said::Claimed(len)
     }
 
-    fn append(&mut self, e: u64, skip: u64, payload: Vec<u8>) -> Said {
-        let Some(&len) = self.claims.get(&e) else {
+    fn append(&mut self, e: u64, skip: u64, payload: Vec<u8>, ckpt: bool) -> Said {
+        let Some(&Held { len, .. }) = self.claims.get(&e) else {
             return self.missing(e);
         };
         if skip != 0 {
@@ -112,7 +136,11 @@ impl Reference {
             "the owner at the fence is the log's"
         );
         self.log.push(payload);
-        self.claims.insert(e, len + 1);
+        let held = self.claims.get_mut(&e).expect("held");
+        held.len = len + 1;
+        if ckpt {
+            (held.ckpt, self.ckpt) = (Some(len), Some(len));
+        }
         Said::Stored(len)
     }
 
@@ -121,8 +149,35 @@ impl Reference {
             None => self.missing(e),
             // (a claim a delete ended reads nothing of the stream named again)
             Some(_) if e < self.floor => Said::Refused(OwnerCode::Deleted, self.floor),
-            Some(&len) => Said::Events(self.log[..len as usize].to_vec()),
+            Some(h) => Said::Events(self.log[..h.len as usize].to_vec()),
         }
+    }
+
+    fn malformed(&self, e: u64) -> Said {
+        match self.claims.get(&e) {
+            None => self.missing(e),
+            Some(_) => Said::Refused(OwnerCode::Malformed, 0),
+        }
+    }
+
+    fn control(&self, e: u64) -> Said {
+        let h = match self.claims.get(&e) {
+            None => return self.missing(e),
+            Some(_) if e < self.floor => return Said::Refused(OwnerCode::Deleted, self.floor),
+            Some(h) => *h,
+        };
+        let ckpt = h
+            .ckpt
+            .map(|k| match ControlEvent::parse(&self.log[k as usize]) {
+                Some(ControlEvent::Checkpoint { state }) => (k, state.to_string()),
+                e => panic!("no checkpoint at {k}: {e:?}"),
+            });
+        let last = h.len.checked_sub(1);
+        let handoff = last.and_then(|l| match ControlEvent::parse(&self.log[l as usize]) {
+            Some(ControlEvent::Handoff { from, to, note }) => Some((l, from, to, note)),
+            _ => None,
+        });
+        Said::Control(ckpt, handoff)
     }
 
     fn current(&self, e: u64) -> Said {
@@ -140,6 +195,9 @@ fn said(body: &Bytes) -> Said {
         OwnerResp::Stored { seq } => Said::Stored(seq),
         OwnerResp::Refused { code, at, .. } => Said::Refused(code, at),
         OwnerResp::Current { owns } => Said::Current(owns),
+        OwnerResp::Control { ckpt, handoff } => {
+            Said::Control(ckpt.map(|(k, v)| (k, v.to_string())), handoff)
+        }
         OwnerResp::Events => Said::Events(match tail.is_empty() {
             true => vec![],
             false => (Batch::parse(tail).unwrap().events())
@@ -181,6 +239,26 @@ fn batch(e: u64, seq: u64, p: &[u8]) -> Bytes {
     Batch::encode(&log, seq, &[(1, p)]).unwrap()
 }
 
+/// Claim `e`'s append of `p` at its length plus `skip`, as the node and the reference answer it.
+async fn append(
+    node: &Arc<LocalNode>,
+    r: &mut Reference,
+    (e, skip): (u64, u64),
+    p: Vec<u8>,
+    (ckpt, told): (bool, bool),
+) -> (Said, Said) {
+    let len = r.claims.get(&e).map_or(0, |h| h.len);
+    let append = OwnerReq::Append {
+        stream: STREAM.into(),
+        epoch: e,
+        expect: Some(len + skip),
+        ckpt,
+        told,
+    };
+    let b = batch(e, len + skip, &p);
+    (ask(node, append, b).await, r.append(e, skip, p, ckpt))
+}
+
 async fn walk(steps: Vec<Step>) {
     let d = tempfile::tempdir().unwrap();
     let c = config(d.path());
@@ -211,17 +289,37 @@ async fn walk(steps: Vec<Step>) {
                 )
             }
             Step::Append(e, skip) => {
-                let len = r.claims.get(&e).copied().unwrap_or(0);
                 let p = format!("{i}").into_bytes();
+                append(&node, &mut r, (e, skip), p, (false, false)).await
+            }
+            Step::Checkpoint(e) => {
+                let state = serde_json::json!({ "step": i });
+                let p = ControlEvent::Checkpoint { state }.encode();
+                append(&node, &mut r, (e, 0), p, (true, true)).await
+            }
+            Step::Handoff(e) => {
+                let (to, note) = ("next".to_string(), format!("{i}"));
+                let p = ControlEvent::Handoff { from: e, to, note }.encode();
+                append(&node, &mut r, (e, 0), p, (false, true)).await
+            }
+            Step::Control(e) => {
+                let control = OwnerReq::Control {
+                    stream: STREAM.into(),
+                    epoch: e,
+                };
+                (ask(&node, control, Bytes::new()).await, r.control(e))
+            }
+            Step::Malformed(e) => {
+                let len = r.claims.get(&e).map_or(0, |h| h.len);
                 let append = OwnerReq::Append {
                     stream: STREAM.into(),
                     epoch: e,
-                    expect: Some(len + skip),
+                    expect: Some(len),
                     ckpt: false,
                     told: false,
                 };
-                let b = batch(e, len + skip, &p);
-                (ask(&node, append, b).await, r.append(e, skip, p))
+                let b = batch(e + 1, len, b"other");
+                (ask(&node, append, b).await, r.malformed(e))
             }
             Step::Crash => {
                 node = restart(node, &c).await;
@@ -237,7 +335,7 @@ async fn walk(steps: Vec<Step>) {
                         "a floor {floor} at or below the fence {}",
                         r.fence
                     );
-                    (r.floor, r.log) = (floor, vec![]);
+                    (r.floor, r.log, r.ckpt) = (floor, vec![], None);
                 }
                 continue;
             }
@@ -378,5 +476,55 @@ async fn an_append_stored_before_a_newer_claim_is_answered_stored() {
     };
     let got = (c.append_with(&node, &batch(5, 0, b"x"), 1, (false, true), newer)).await;
     assert_eq!(got.unwrap(), 0);
+    node.shutdown().await;
+}
+
+/// Why: what no request through the node's door reaches is still the owner's: past its bound
+/// it forgets the idle claims, never one a request holds; a claim whose append's outcome is
+/// unknown takes no other; a peer's request and a fork are not its own; and an answer of the
+/// copy that is not a copy is an error, not a copy read as empty.
+#[tokio::test]
+async fn the_owner_s_bounds_and_the_requests_not_its_own() {
+    let d = tempfile::tempdir().unwrap();
+    let node = LocalNode::start(config(d.path())).await.unwrap();
+    let local = Local {
+        most: 2,
+        ..Local::default()
+    };
+    for (k, s) in ["a", "b", "c"].into_iter().enumerate() {
+        local.claimed(Local::claim(&node, s, 1).await.unwrap());
+        if k == 0 {
+            // (a request holds "a")
+            std::mem::forget(local.get("a", 1).expect("a held"));
+        }
+    }
+    assert!(local.get("a", 1).is_some(), "a held by a request");
+    assert!(local.get("b", 1).is_none(), "b idle, forgotten");
+    assert!(local.get("c", 1).is_some());
+
+    let mut c = Local::claim(&node, STREAM, 3).await.unwrap();
+    c.poisoned = true;
+    let e = c.append(&node, &batch(3, 0, b"x"), 1, (false, false)).await;
+    assert!(format!("{:#}", e.unwrap_err()).contains("unknown"));
+
+    let own = Control::Owned {
+        stream: STREAM.into(),
+    };
+    let fork = OwnerReq::Fork {
+        from: "a".into(),
+        at: 0,
+        to: "b".into(),
+        epoch: 1,
+    };
+    for req in [OwnerReq::Peer { own }, fork] {
+        let r = node.owner_local.serve_(&node, req, Bytes::new()).await;
+        assert!(r.is_err(), "{r:?}");
+    }
+    let not_a_copy = || ControlResp::Repair {
+        fetched: 0,
+        errors: vec![],
+    };
+    assert!(copy_of(not_a_copy()).is_err());
+    assert!(fence_floor(not_a_copy()).is_err());
     node.shutdown().await;
 }

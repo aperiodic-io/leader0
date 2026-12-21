@@ -30,8 +30,7 @@ use anyhow::{Result, bail};
 use bytes::Bytes;
 use leader0_wire::owned::ControlEvent;
 use leader0_wire::proto::{
-    Batch, Control, ControlResp, Kind, LogId, OWNER, OwnerCode, OwnerReq, OwnerResp, Refused,
-    encode_owner,
+    Batch, Control, ControlResp, LogId, OWNER, OwnerCode, OwnerReq, OwnerResp, encode_owner,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -87,6 +86,14 @@ struct Answered {
     log: Vec<(u64, u64)>,
     ckpt: Option<u64>,
     floor: u64,
+}
+
+/// The fence and delete floor a copy's answer names (one that promises nothing).
+fn fence_floor(r: ControlResp) -> Result<(u64, u64)> {
+    match r {
+        ControlResp::Copy { fence, floor, .. } => Ok((fence, floor)),
+        r => bail!("unexpected {r:?}"),
+    }
 }
 
 /// The copy's answer to an owner's request, its refusal as an error (`Refused`).
@@ -167,10 +174,8 @@ impl Local {
             stream: stream.into(),
             epoch,
         };
+        // (a copy's runs are a log from 0: `Copy::decode`, `is_log`)
         let a = copy_of(node.owned_control(promise).await?)?;
-        if !decide::from_zero(&a.log) {
-            return Err(Refused::Malformed.into());
-        }
         let copy = Snapshot {
             node: 0,
             log: a.log,
@@ -217,10 +222,7 @@ impl Local {
         let owned = Control::Owned {
             stream: stream.into(),
         };
-        match node.owned_control(owned).await? {
-            ControlResp::Copy { fence, floor, .. } => Ok((fence, floor)),
-            r => bail!("unexpected {r:?}"),
-        }
+        fence_floor(node.owned_control(owned).await?)
     }
 
     async fn serve_<A: Addon>(
@@ -401,7 +403,7 @@ impl Claim {
         let tell = self.own_req(None);
         let node = node.clone();
         let telling = async move {
-            if let Err(e) = node.owned_control(tell).await {
+            if let Err(e) = node.owned_control(tell).await.and_then(copy_of) {
                 tracing::debug!("an owner's mark not told: {e:#}");
             }
         };
@@ -431,13 +433,8 @@ impl Claim {
             times: false,
             end: Some(end),
         };
-        let f = node.owner_call(node.cfg.id, c).await?;
-        anyhow::ensure!(
-            f.kind == Kind::Batches,
-            "{}",
-            String::from_utf8_lossy(&f.body)
-        );
-        let got = super::batches(&f)?;
+        // (`batches`: its refusal in its own words, if not batches)
+        let got = super::batches(&node.owner_call(node.cfg.id, c).await?)?;
         Ok(got
             .into_iter()
             .filter(|x| x.end_seq() > seq && x.end_seq() <= end)
