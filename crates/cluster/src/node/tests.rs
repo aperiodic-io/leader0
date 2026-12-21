@@ -8826,11 +8826,13 @@ mod model_settle_dropped {
     use tokio::io::AsyncWriteExt;
 
     /// What the fake node 1 does: goes by list 2 and says it has not settled (0), or has (1);
-    /// or answers nothing (2), as a node down; or answers with no Placement (3).
+    /// or answers nothing (2), as a node down; or answers with no Placement (3); or says it
+    /// settled under list 1 (4).
     const BEHIND: u8 = 0;
     const SETTLED: u8 = 1;
     const DOWN: u8 = 2;
     const OTHER: u8 = 3;
+    const OLD: u8 = 4;
 
     async fn fake(mode: Arc<AtomicU8>) -> std::net::SocketAddr {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -8844,7 +8846,7 @@ mod model_settle_dropped {
                         let mode = mode.load(Ordering::Acquire);
                         let said = match mode {
                             DOWN => return,
-                            m => m == SETTLED,
+                            m => m == SETTLED || m == OLD,
                         };
                         let (kind, body) = match f.kind {
                             Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec().into()),
@@ -8857,7 +8859,7 @@ mod model_settle_dropped {
                             }
                             Kind::Control => {
                                 let r = ControlResp::Placement {
-                                    version: 2,
+                                    version: if mode == OLD { 1 } else { 2 },
                                     nodes: vec![],
                                     rules: rules(),
                                     settled: said,
@@ -9058,6 +9060,28 @@ mod model_settle_dropped {
         mode.store(SETTLED, Ordering::Release);
         node.hand_off().await;
         assert!(promise(&node, "s").await.is_ok(), "never forgot it");
+        node.local.shutdown().await;
+    }
+
+    /// Why: a node passed down handed its batches to the nodes of the list that dropped it
+    /// only once it settled under that list (or a newer one). Back and going by the new list
+    /// but not settled, or settled under the list it was passed from, it may still hold a
+    /// plain batch on it alone: it is not forgotten.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_passed_down_is_forgotten_only_once_it_settled_under_a_newer_list() {
+        let mode = Arc::new(AtomicU8::new(DOWN));
+        let at = fake(mode.clone()).await;
+        let d = tempfile::tempdir().unwrap();
+        let node = dropped(d.path(), at).await;
+        assert!(settles(&node, 1).await);
+        for m in [BEHIND, OLD] {
+            mode.store(m, Ordering::Release);
+            node.hand_off().await;
+            assert!(promise(&node, "s").await.is_err(), "forgot it, mode {m}");
+        }
+        mode.store(SETTLED, Ordering::Release);
+        node.hand_off().await;
+        assert!(promise(&node, "s").await.is_ok());
         node.local.shutdown().await;
     }
 
