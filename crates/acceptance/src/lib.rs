@@ -212,6 +212,8 @@ pub struct Mesh {
     pub created: Vec<String>,
     /// How much of a node's log there was when a step started it again: what it says since.
     pub log_from: std::collections::HashMap<usize, usize>,
+    /// The export table's Delta log as its checkpoint was damaged (`parquet::checkpoint_damaged`).
+    pub delta_log_at_damage: Vec<String>,
     /// The live feeds a key holder opened, one a node: its client (the feed's connection)
     /// and the node's frames.
     pub key_feeds: Vec<(Arc<MeshClient>, tokio::sync::mpsc::Receiver<Frame>)>,

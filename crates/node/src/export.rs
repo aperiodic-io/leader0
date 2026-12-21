@@ -1580,28 +1580,21 @@ impl Table {
     /// The table a checkpoint of version `v` says (`checkpoint`), its actions applied as one
     /// commit (`apply`'s checks), next to commit `v + 1`; or why it is none.
     pub fn of_checkpoint(bytes: Bytes, v: u64) -> Result<Table> {
-        use parquet::file::reader::{FileReader, SerializedFileReader};
         let next = v
             .checked_add(1)
             .context("a Delta checkpoint at the last version")?;
-        std::panic::catch_unwind(move || -> Result<Table> {
-            let r = SerializedFileReader::new(bytes)?;
-            let mut actions = vec![];
-            for row in r.get_row_iter(None)? {
-                if let Some(a) = checkpoint_action(&row?.to_json_value())? {
-                    actions.push(a);
-                }
-            }
-            // Checkpoints are snapshots: rows may put adds before metaData/protocol (Kernel/delta-rs
-            // write them that way). Put the table's layout and protocol first, preserving the data
-            // actions' relative order.
-            actions.sort_by_key(|a| u8::from(a.protocol.is_none() && a.meta.is_none()));
-            let mut t = Table::default();
-            t.apply(&encode(&actions))?;
-            t.next = next;
-            Ok(t)
-        })
-        .map_err(|_| anyhow::anyhow!("a Delta checkpoint at version {v} panicked while read"))?
+        let mut actions = vec![];
+        for a in parquet_rows(bytes, |row| checkpoint_action(&row.to_json_value()))? {
+            actions.extend(a);
+        }
+        // Checkpoints are snapshots: rows may put adds before metaData/protocol (Kernel/delta-rs
+        // write them that way). Put the table's layout and protocol first, preserving the data
+        // actions' relative order.
+        actions.sort_by_key(|a| u8::from(a.protocol.is_none() && a.meta.is_none()));
+        let mut t = Table::default();
+        t.apply(&encode(&actions))?;
+        t.next = next;
+        Ok(t)
     }
 }
 
@@ -3227,6 +3220,43 @@ fn list_leaf(
     Ok(())
 }
 
+/// Each row of a Parquet file read from the store, as `each` takes it, or why it is none.
+///
+/// The `parquet` crate's reader panics on some damaged files (an assertion on a length one
+/// flipped byte changed: `props::every_bit_flip_of_a_data_file_is_refused_or_read`, and
+/// `a_damaged_checkpoint_panic_is_an_error`, the `delta_log` fuzz target's find). Its panic is
+/// this read's error, so the export's pass fails and the next one goes on, where its task
+/// ended for good. Sound: a release build unwinds (`crate::panics`), the reader holds nothing
+/// but `bytes` and no lock, and once it panicked it is dropped, never asked again. Only the
+/// reader's own steps are inside: `each` is this module's code, and its panic stays a panic
+/// (the fuzz targets find it). The panic hook still reports the reader's panic in the log.
+fn parquet_rows<T>(
+    bytes: Bytes,
+    mut each: impl FnMut(parquet::record::Row) -> Result<T>,
+) -> Result<Vec<T>> {
+    use parquet::file::reader::SerializedFileReader;
+    use parquet::record::reader::RowIter;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let contained = |p: Box<dyn std::any::Any + Send>| {
+        let why = (p.downcast_ref::<&str>().map(|s| s.to_string()))
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        anyhow::anyhow!("a damaged Parquet file: its reader failed ({why})")
+    };
+    let mut rows = catch_unwind(move || -> Result<RowIter<'static>> {
+        Ok(RowIter::from_file_into(Box::new(
+            SerializedFileReader::new(bytes)?,
+        )))
+    })
+    .map_err(contained)??;
+    let mut out = vec![];
+    // (on a panic the reader is dropped at once: nothing reads its half-made state)
+    while let Some(row) = catch_unwind(AssertUnwindSafe(|| rows.next())).map_err(contained)? {
+        out.push(each(row?)?);
+    }
+    Ok(out)
+}
+
 /// The rows of a Parquet file this module wrote (`write_rows`), or why it is none.
 pub fn rows_of(bytes: Bytes) -> Result<Vec<Row>> {
     rows_of_n(bytes, None)
@@ -3236,16 +3266,12 @@ pub fn rows_of(bytes: Bytes) -> Result<Vec<Row>> {
 /// partition columns after the promoted ones; a reader of the envelope keeps only the promoted
 /// columns).
 pub(crate) fn rows_of_n(bytes: Bytes, cols: Option<usize>) -> Result<Vec<Row>> {
-    use parquet::file::reader::{FileReader, SerializedFileReader};
     use parquet::record::{Field, RowAccessor};
-    let r = SerializedFileReader::new(bytes)?;
-    let mut out = vec![];
-    for row in r.get_row_iter(None)? {
-        let row = row?;
+    parquet_rows(bytes, |row| {
         let s = |i| -> Result<String> { Ok(row.get_string(i)?.clone()) };
         let b = |i| -> Result<Vec<u8>> { Ok(row.get_bytes(i)?.data().to_vec()) };
         let l = |i| -> Result<u64> { Ok(row.get_long(i)? as u64) };
-        out.push(Row {
+        Ok(Row {
             stream: s(0)?,
             writer: s(1)?,
             epoch: l(2)?,
@@ -3280,9 +3306,8 @@ pub(crate) fn rows_of_n(bytes: Bytes, cols: Option<usize>) -> Result<Vec<Row>> {
                 })
                 .collect(),
             messages: vec![],
-        });
-    }
-    Ok(out)
+        })
+    })
 }
 
 /// What a reader of the table at `url` reads: every live file's rows, each with the file's
@@ -3697,6 +3722,35 @@ mod props {
         assert_eq!(bytes[12], 0);
         bytes[12] = 8;
         assert!(Table::of_checkpoint(Bytes::from(bytes), 0).is_err());
+    }
+
+    /// Why (review of this change): a data file is read by the same Parquet reader as a
+    /// checkpoint (a compaction's merge, a start's rebuild of the window), and a panic there
+    /// ended the export's task for good, the node exporting nothing until it restarted. Every
+    /// one-bit flip of a file is refused or read; none panics.
+    #[test]
+    fn every_bit_flip_of_a_data_file_is_refused_or_read() {
+        let rows = [Row {
+            stream: "t".into(),
+            writer: "w".into(),
+            epoch: 1,
+            seq: 0,
+            event_time_us: 0,
+            accept_ms: 2,
+            key: b"k".to_vec(),
+            payload: b"{}".to_vec(),
+            cols: vec![],
+            messages: vec![],
+        }];
+        let file = write_rows(&rows, &[], 1).unwrap();
+        assert_eq!(rows_of(Bytes::from(file.clone())).unwrap(), rows);
+        for i in 0..file.len() {
+            for bit in 0..8 {
+                let mut damaged = file.clone();
+                damaged[i] ^= 1 << bit;
+                let _ = rows_of(Bytes::from(damaged));
+            }
+        }
     }
 
     #[test]

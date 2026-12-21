@@ -251,6 +251,61 @@ pub async fn log_cleaned(w: &mut Mesh, secs: u64) {
     assert!(!log.join(format!("{:020}.json", 0)).exists());
 }
 
+/// The names in the table's Delta log, sorted.
+fn delta_log_names(w: &Mesh) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(table(w).join("_delta_log"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Bit 3 of byte 12 of the newest checkpoint: inside its first page's header, where the
+/// `delta_log` fuzz target found the `parquet` crate's reader asserting on a length
+/// (`export::props::a_damaged_checkpoint_panic_is_an_error`). The log's names are kept for the
+/// step that says the table is as it was.
+#[when(
+    regex = r"^one byte of the export table's newest checkpoint is damaged where the Parquet reader panicked on it$"
+)]
+pub async fn checkpoint_damaged(w: &mut Mesh) {
+    let names = delta_log_names(w);
+    let newest = (names.iter().rev())
+        .find(|n| n.ends_with(".checkpoint.parquet"))
+        .expect("the table has a checkpoint");
+    let at = table(w).join("_delta_log").join(newest);
+    let mut b = std::fs::read(&at).unwrap();
+    b[12] ^= 8;
+    std::fs::write(&at, b).unwrap();
+    w.delta_log_at_damage = names;
+    w.log_from.insert(0, w.node_log(0).len());
+}
+
+#[then(
+    regex = r"^the export table's Delta log holds what it held when its checkpoint was damaged$"
+)]
+pub async fn delta_log_as_it_was(w: &mut Mesh) {
+    assert_eq!(delta_log_names(w), w.delta_log_at_damage);
+}
+
+/// `what` in node `i`'s log since its last start `n` times: a pass that fails says why, and
+/// the next pass goes on (a pass whose task ended would say it once).
+#[then(regex = r#"^node (\d+)'s log says "([^"]+)" at (\d+) passes within (\d+) seconds$"#)]
+pub async fn log_says_at_passes(w: &mut Mesh, i: usize, what: String, n: usize, secs: u64) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let from = w.log_from.get(&i).copied().unwrap_or(0);
+    loop {
+        let log = w.node_log(i);
+        let said = log.get(from..).map_or(0, |l| l.matches(&what).count());
+        if said >= n {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{said} times: {log}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 #[when(
     regex = r"^the export table's commits are rewritten as delta-rs writes them, with commitInfo and no final newline$"
 )]
