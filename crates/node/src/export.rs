@@ -1584,7 +1584,10 @@ impl Table {
             .checked_add(1)
             .context("a Delta checkpoint at the last version")?;
         let mut actions = vec![];
-        for a in parquet_rows(bytes, |row| checkpoint_action(&row.to_json_value()))? {
+        // (a row's rendering is the `parquet` crate's, and panics on a value out of chrono's
+        // range: inside the reader's boundary)
+        let json = |row: parquet::record::Row| parquet_step(|| row.to_json_value());
+        for a in parquet_rows(bytes, |row| checkpoint_action(&json(row)?))? {
             actions.extend(a);
         }
         // Checkpoints are snapshots: rows may put adds before metaData/protocol (Kernel/delta-rs
@@ -3236,25 +3239,27 @@ fn parquet_rows<T>(
 ) -> Result<Vec<T>> {
     use parquet::file::reader::SerializedFileReader;
     use parquet::record::reader::RowIter;
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-    let contained = |p: Box<dyn std::any::Any + Send>| {
+    let mut rows = parquet_step(move || -> Result<RowIter<'static>> {
+        Ok(RowIter::from_file_into(Box::new(
+            SerializedFileReader::new(bytes)?,
+        )))
+    })??;
+    let mut out = vec![];
+    // (on a panic the reader is dropped at once: nothing reads its half-made state)
+    while let Some(row) = parquet_step(|| rows.next())? {
+        out.push(each(row?)?);
+    }
+    Ok(out)
+}
+
+/// One step of the `parquet` crate's reader (`parquet_rows`), its panic an error.
+fn parquet_step<T>(step: impl FnOnce() -> T) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)).map_err(|p| {
         let why = (p.downcast_ref::<&str>().map(|s| s.to_string()))
             .or_else(|| p.downcast_ref::<String>().cloned())
             .unwrap_or_default();
         anyhow::anyhow!("a damaged Parquet file: its reader failed ({why})")
-    };
-    let mut rows = catch_unwind(move || -> Result<RowIter<'static>> {
-        Ok(RowIter::from_file_into(Box::new(
-            SerializedFileReader::new(bytes)?,
-        )))
     })
-    .map_err(contained)??;
-    let mut out = vec![];
-    // (on a panic the reader is dropped at once: nothing reads its half-made state)
-    while let Some(row) = catch_unwind(AssertUnwindSafe(|| rows.next())).map_err(contained)? {
-        out.push(each(row?)?);
-    }
-    Ok(out)
 }
 
 /// The rows of a Parquet file this module wrote (`write_rows`), or why it is none.
@@ -3282,29 +3287,37 @@ pub(crate) fn rows_of_n(bytes: Bytes, cols: Option<usize>) -> Result<Vec<Row>> {
             payload: b(7)?,
             cols: (row.get_column_iter().skip(8))
                 .take(cols.unwrap_or(usize::MAX))
-                .map(|(_, f)| match f {
-                    Field::Str(s) => Some(Val::Str(s.clone())),
-                    Field::Long(l) => Some(Val::Long(*l)),
-                    Field::Double(d) => Some(Val::Double(*d)),
-                    Field::ListInternal(l) => Some(Val::List(
-                        (l.elements().iter())
-                            .filter_map(|e| e.to_json_value().as_str().map(str::to_string))
-                            .collect(),
-                    )),
-                    Field::MapInternal(m) => Some(Val::Map(
-                        (m.entries().iter())
-                            .map(|(k, v)| {
-                                let text = |f: &Field| match f {
-                                    Field::Str(s) => Some(s.clone()),
-                                    _ => None,
-                                };
-                                (text(k).unwrap_or_default(), text(v))
-                            })
-                            .collect(),
-                    )),
-                    _ => None,
+                .map(|(_, f)| -> Result<Option<Val>> {
+                    Ok(match f {
+                        Field::Str(s) => Some(Val::Str(s.clone())),
+                        Field::Long(l) => Some(Val::Long(*l)),
+                        Field::Double(d) => Some(Val::Double(*d)),
+                        // (elements are strings in a file of this module's, `schema`: any
+                        // other is not one, and was rendered by the `parquet` crate, which panics
+                        // on a timestamp out of chrono's range)
+                        Field::ListInternal(l) => Some(Val::List(
+                            (l.elements().iter())
+                                .map(|e| match e {
+                                    Field::Str(s) => Ok(s.clone()),
+                                    other => bail!("a list element {other:?}, not a string"),
+                                })
+                                .collect::<Result<_>>()?,
+                        )),
+                        Field::MapInternal(m) => Some(Val::Map(
+                            (m.entries().iter())
+                                .map(|(k, v)| {
+                                    let text = |f: &Field| match f {
+                                        Field::Str(s) => Some(s.clone()),
+                                        _ => None,
+                                    };
+                                    (text(k).unwrap_or_default(), text(v))
+                                })
+                                .collect(),
+                        )),
+                        _ => None,
+                    })
                 })
-                .collect(),
+                .collect::<Result<_>>()?,
             messages: vec![],
         })
     })
@@ -3751,6 +3764,75 @@ mod props {
                 let _ = rows_of(Bytes::from(damaged));
             }
         }
+    }
+
+    /// A Parquet file of `schema`, one row group, each leaf column written by `leaf`.
+    fn parquet_of(
+        schema: &str,
+        mut leaf: impl FnMut(usize, &mut parquet::column::writer::ColumnWriter),
+    ) -> Vec<u8> {
+        let schema = Arc::new(parquet::schema::parser::parse_message_type(schema).unwrap());
+        let mut w =
+            parquet::file::writer::SerializedFileWriter::new(vec![], schema, Default::default())
+                .unwrap();
+        let mut g = w.next_row_group().unwrap();
+        let mut i = 0;
+        while let Some(mut col) = g.next_column().unwrap() {
+            leaf(i, col.untyped());
+            col.close().unwrap();
+            i += 1;
+        }
+        g.close().unwrap();
+        w.into_inner().unwrap()
+    }
+
+    /// Why (code review of this change): a row is rendered by the `parquet` crate
+    /// (`to_json_value`), which unwraps a timestamp out of chrono's range: a checkpoint of
+    /// another writer, or one whose footer's type was damaged, panicked past the reader's
+    /// boundary. It is refused.
+    #[test]
+    fn a_checkpoint_its_reader_cannot_render_is_refused() {
+        use parquet::column::writer::ColumnWriter;
+        let file = parquet_of(
+            "message m { REQUIRED INT64 t (TIMESTAMP_MILLIS); }",
+            |_, c| match c {
+                ColumnWriter::Int64ColumnWriter(c) => {
+                    c.write_batch(&[i64::MAX], None, None).unwrap();
+                }
+                _ => unreachable!(),
+            },
+        );
+        assert!(Table::of_checkpoint(Bytes::from(file), 0).is_err());
+    }
+
+    /// Why (code review of this change): a list column's elements were rendered by the
+    /// `parquet` crate (`to_json_value`, which panics on a timestamp out of chrono's range) and
+    /// kept where they rendered as text. This module writes a list's elements as strings
+    /// (`schema`); a file with any other is not one of its, and is refused.
+    #[test]
+    fn a_data_file_whose_list_holds_no_strings_is_refused() {
+        use parquet::column::writer::ColumnWriter;
+        use parquet::data_type::ByteArray;
+        let schema = "message m {
+            REQUIRED BYTE_ARRAY stream (UTF8); REQUIRED BYTE_ARRAY writer (UTF8);
+            REQUIRED INT64 epoch; REQUIRED INT64 seq; REQUIRED INT64 event_time_us;
+            REQUIRED INT64 accept_ms; REQUIRED BYTE_ARRAY key; REQUIRED BYTE_ARRAY payload;
+            OPTIONAL group l (LIST) { REPEATED group list {
+                REQUIRED INT64 element (TIMESTAMP_MILLIS); } }
+        }";
+        let file = parquet_of(schema, |i, c| match c {
+            ColumnWriter::ByteArrayColumnWriter(c) => {
+                c.write_batch(&[ByteArray::from("x")], None, None).unwrap();
+            }
+            ColumnWriter::Int64ColumnWriter(c) if i == 8 => {
+                c.write_batch(&[i64::MAX], Some(&[2]), Some(&[0])).unwrap();
+            }
+            ColumnWriter::Int64ColumnWriter(c) => {
+                c.write_batch(&[1], None, None).unwrap();
+            }
+            _ => unreachable!(),
+        });
+        assert!(rows_of(Bytes::from(file)).is_err());
     }
 
     #[test]
