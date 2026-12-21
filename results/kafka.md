@@ -35,7 +35,7 @@ callbacks included; p99 the 99th sorted sample. Six trials a run, idempotence of
 off, off, on.
 
 Both builds on this host, in turn, each on an empty directory on the same disk, two rounds,
-each run started with a one-minute load average under 0.4. The baseline's build is its own
+each run started with a one-minute load average under 0.4. The baseline's build is its
 own example listener (a Community node and the gateway in one process, one copy, 16 MiB
 segments); this one is the listener's process beside a Core node's.
 
