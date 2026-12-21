@@ -231,8 +231,12 @@ async fn ask(node: &Arc<LocalNode>, req: OwnerReq, tail: Bytes) -> Said {
 }
 
 fn batch(e: u64, seq: u64, p: &[u8]) -> Bytes {
+    batch_of(STREAM, e, seq, p)
+}
+
+fn batch_of(stream: &str, e: u64, seq: u64, p: &[u8]) -> Bytes {
     let log = LogId {
-        stream: STREAM.into(),
+        stream: stream.into(),
         writer: OWNER.into(),
         epoch: e,
     };
@@ -520,6 +524,15 @@ async fn the_owner_s_bounds_and_the_requests_not_its_own() {
         let r = node.owner_local.serve_(&node, req, Bytes::new()).await;
         assert!(r.is_err(), "{r:?}");
     }
+    // (a checkpoint number at an event that is not one: an error, not a state read as one)
+    let mut c = Local::claim(&node, "k", 1).await.unwrap();
+    c.append(&node, &batch_of("k", 1, 0, b"x"), 1, (false, true))
+        .await
+        .unwrap();
+    c.ckpt = Some(0);
+    let e = c.read_checkpoint(&node).await.unwrap_err();
+    assert!(format!("{e:#}").contains("no checkpoint at 0"), "{e:#}");
+
     let not_a_copy = || ControlResp::Repair {
         fetched: 0,
         errors: vec![],
