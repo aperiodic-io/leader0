@@ -1062,12 +1062,14 @@ established after an owner before it; an owner before it and claim 0's promise r
 lists changing meanwhile; and an unclaimed stream with a plain writer acknowledged on one copy.
 Claim 1 starts once claim 0 is established (rival rounds are `OwnedStreams`'s). Adopting and
 settling a list, each node's retirement, the old owner's append at each node, each plain write
-(refused by a node's own fence) and each release are steps of their own. It checks `NoLostAck`,
-`Agreement`, `AckKept` (an acknowledged X stays on a majority of `C_0`, or of `C_1` once claim 1
-took it: a claim that must meet the configuration finds it among the nodes that serve it) and
-`ExclusiveMode`, and one reachability check for progress (`ClaimEstablished`: claim 1
-established on a shrink below a majority of the old list after the leaving nodes went by the
-new one first).
+(refused by a node's own fence), each release, a dropped node's own hand-off, and (where a config
+says) a node going down and coming back are steps of their own. A settle takes a plain batch
+from the nodes of its own list, and one of a node its list drops only by that node's hand-off,
+as the code does (§11.6). It checks `NoLostAck`, `Agreement`, `AckKept` (an acknowledged X stays
+on a majority of `C_0`, or of `C_1` once claim 1 took it: a claim that must meet the
+configuration finds it among the nodes that serve it) and `ExclusiveMode`, and one reachability
+check for progress (`ClaimEstablished`: claim 1 established on a shrink below a majority of the
+old list after the leaving nodes went by the new one first).
 
 What no action or invariant reads any more is cleared (`OwnedConfig::forget_dead`): a claim's
 promise round once it owns the stream, the append's progress once acknowledged, a released
@@ -1079,21 +1081,24 @@ no step away.
 |---|---|---|---|
 | `MC_owned_config_grow` | A → ABC | none | holds, 48,072 states |
 | `MC_owned_config_three_raise` | AB → ABC | none | holds, 61,776 |
-| `MC_owned_config_three_writer_shrink` | ABC → AB, a plain writer, claims from AB | none | holds, 30,809 |
+| `MC_owned_config_three_writer_shrink` | ABC → AB, a plain writer, claims from AB | none | holds, 44,585 |
 | `MC_owned_config_raise_one` | ABC → ABCD | none | holds, 1,354,276 |
-| `MC_owned_config_shrink_one` | ABCD → ABC | none | holds, 1,731,768 |
-| `MC_owned_config_shrink_half` | ABCD → AB | none | holds, 1,585,942 |
-| `MC_owned_config_shrink_half_unclaimed` | ABCD → AB, claim 0's round to run | none | holds, 1,586,409 |
-| `MC_owned_config_skip_one` | ABC → ABCD → ABC, A and B skipping | none | holds, 10,579,976 |
+| `MC_owned_config_shrink_one` | ABCD → ABC | none | holds, 2,215,368 |
+| `MC_owned_config_shrink_half` | ABCD → AB | none | holds, 3,132,625 |
+| `MC_owned_config_shrink_half_unclaimed` | ABCD → AB, claim 0's round to run | none | holds, 3,133,529 |
+| `MC_owned_config_skip_one` | ABC → ABCD → ABC, A and B skipping | none | holds, 14,216,822 |
 | `MC_owned_config_raise_five` | ABC → ABCDE | none | holds, 5,675,276 |
 | `MC_owned_config_writer` | ABC, a plain writer | none | holds, 5,262 |
-| `MC_owned_config_writer_raise` | ABC → ABCD, a plain writer | none | holds, 1,245,356 |
-| `MC_owned_config_writer_shrink` | ABCD → ABC, a plain writer, claims from ABC | none | holds, 518,110 |
+| `MC_owned_config_writer_raise` | ABC → ABCD, a plain writer | none | holds, 1,245,377 |
+| `MC_owned_config_writer_shrink` | ABCD → ABC, a plain writer, claims from ABC | none | holds, 744,792 |
+| `MC_owned_config_writer_shrink_down` | the writer's shrink, D down and back | none | holds, 3,587,820 |
+| `MC_owned_config_writer_shrink_down_waits` | the writer's shrink, D down and back | `forget_dropped` and `heeds_forgotten` (the other fix, §11.6) | holds, 1,235,416 |
+| `MC_owned_config_shrink_one_down` (nightly) | ABCD → ABC, D down and back | none | holds, SHRINK_ONE_DOWN |
 | `MC_owned_config_shrink_five` (nightly) | ABCDE → ABC | none | holds, 31,285,002 (178 s) |
 | `MC_owned_config_shrink_minority` (nightly) | ABCDE → AB | none | holds, 65,478,118 (430 s) |
 | `MC_owned_config_raise_back` (nightly) | ABC → ABCDE, claim 0's round to run by a node on ABCDE, claim 1 by one on ABC | none | holds, 116,094,125 (833 s) |
 | `MC_owned_config_shrink_half_live` | ABCD → AB, the leaving nodes gone by AB first | none | claim 1 established (reached) |
-| `MC_owned_config_shrink_half_stuck` | the same | `serve_until_retired` | claim 1 never established, 1,320,704 states |
+| `MC_owned_config_shrink_half_stuck` | the same | `serve_until_retired` | claim 1 never established, 2,729,979 states |
 | `MC_owned_config_phase1_view` | A → ABC | `phase1_all` | `NoLostAck` |
 | `MC_owned_config_chain_unpulled` | A → ABC | `pull_chain` | `NoLostAck` |
 | `MC_owned_config_unregistered` | the raise of `raise_back` | `register_at_promise` | `NoLostAck` |
@@ -1102,6 +1107,8 @@ no step away.
 | `MC_owned_config_settle_early` | the writer's shrink | `settle_waits` | `ExclusiveMode` |
 | `MC_owned_config_settle_early_owned` (nightly) | ABCDE → ABC, claim 0's round to run | `settle_waits` | `NoLostAck` (647 s) |
 | `MC_owned_config_single_ack` | the writer's raise | `joint_ack` | `ExclusiveMode` |
+| `MC_owned_config_settle_before_hand_off` | the writer's shrink | `wait_hand_off` | `ExclusiveMode` |
+| `MC_owned_config_forgot_dropped` | the writer's shrink, D down and back | `heeds_forgotten` | `ExclusiveMode` |
 | `MC_owned_config_no_pull` | the writer's shrink | `settle_pulls` | `ExclusiveMode` |
 | `MC_owned_config_lists_unnamed` | the writer's shrink | `lists_in_replies` | `ExclusiveMode` |
 | `MC_owned_config_retire_early` | ABCD → AB | `retire_after_adopt` | `AckKept` |
@@ -1163,9 +1170,12 @@ The existing `OwnedSkew` and `OwnedChain` configs are unchanged and keep their v
 | `append_before_seal_check` | Yes: an `Own`'s fence check and its write are one look under the copies lock (`Copies::drive`) |
 | `tail_after_seal` | Yes: a promise answers what it holds after its fence is durable (`Observe(Held)` after `Persisted`) |
 | `lists_in_replies` | Yes: `Node::owner_lists` |
+| `settle_waits` | Yes: `Node::peers_go_by` waits for every node of the node's list to go by it, and for a node only an earlier list names as below |
+| `wait_hand_off` | Yes: `Node::peers_go_by` needs a dropped node that answers to say it settled (§11.6) |
+| `forget_dropped` | Yes: `Node::peers_go_by` passes a dropped node that does not answer |
+| `heeds_forgotten` | Yes: `Node::forgot_of`, refused in `Node::owned_control`; kept in the placement (format 5) till `Node::recheck_forgotten` hears the node settled (§11.6) |
 | `joint_ack` | Yes: `Node::joint`, `joint_met` |
-| `settle_waits` | Partly: `Node::peers_go_by` waits for every node of the node's list to go by it, but a node only an earlier list names holds the settle up only while it answers (`forget_dropped`) |
-| `settle_pulls` | Partly: `follow_peers` follows the peers of the node's list, not those only an earlier list names; their batches reach the new nodes by their own `hand_off`. Owned copies, fence included, are pulled only by a node new to the stream (`Node::pull_copies`, `gained`) |
+| `settle_pulls` | For plain batches from every peer of the node's own list (`follow_peers`), and a dropped node's by its own hand-off (`hand_off_stream`); owned copies, fence included, only by a node new to the stream (`Node::pull_copies`, `gained`) |
 | `pull_chain` | No chain to pull yet (§11.5) |
 | `phase1_all` | For lists, not for per-epoch configurations: `decide::enough` needs a majority of each list named |
 | `register_at_promise` | No: a promise records only the fence; nothing names the configuration a claim used |
@@ -1173,14 +1183,12 @@ The existing `OwnedSkew` and `OwnedChain` configs are unchanged and keep their v
 | `retire_after_adopt` | No: `since` is cleared when the node settles (`record_handed_off`), not when a claim is established under the new list |
 | `release_after_retire` | No: `hand_off` releases a stream once its new nodes hold it whole |
 
-**A gap in today's code** (the two partial rows): a plain writer's batch acknowledged on one copy,
-on a node the operator then removes from the list while it is down. The new list's nodes settle
+**A gap in today's code, closed** (§11.6): a plain writer's batch acknowledged on one copy, on
+a node the operator then removes from the list while it is down. The new list's nodes settled
 without waiting for it (`forget_dropped`) and without its batch (`follow_peers`), so a claim of
-the stream by them completes without meeting it, and the batch reaches them later by the node's
-own hand-off, beside the owner. With one copy acknowledged on a node removed while down, the
-batch is lost to a plain reader too; what the owned stream adds is the claim beside it. The
-model does not take a node down, so it does not check this; closing it is the settle waiting for
-such a node, or a claim refusing while its settle forgot one.
+the stream by them completed without meeting it. They now record it, and promise no first claim
+of such a stream till it is back and has handed off (`heeds_forgotten`); a dropped node that
+answers holds the settle up till it has (`wait_hand_off`).
 
 ### 11.5 Stopped: the durable evidence the current format lacks
 
@@ -1225,6 +1233,67 @@ versioned migration proposed:
 
 The control plane's state is unchanged: the chain is per stream, on that stream's nodes, and
 an owner's failover still takes no Raft step.
+
+### 11.6 A node the list dropped, down at the settle
+
+**The gap.** The model before this section pulled at a settle from every node of each list it
+went by since, and had no node down. The code differs on both:
+
+- `Node::peers_go_by` waited for every node of the node's own list to go by its list, and for a
+  node only a list since names (one the new list dropped) only when it answered `Some(false)`:
+  one that does not answer passes (Placement rule `forget_dropped`, so a node removed for good
+  holds no settle up), and one that answers going by the new list passes at once.
+- `Node::follow_peers` follows the peers of the node's own list alone. A dropped node's batches
+  reach the new nodes only by that node's own hand-off (`Node::hand_off`, `hand_off_stream`).
+
+The failure: a plain writer appends with `copies = 1`, acknowledged on D alone under ABCD. The
+operator gives the list ABC while D is down. A, B and C settle without D's batch; a claim of the
+stream (every node of ABC, and no promiser names ABCD after settling) completes without meeting
+it. Back, D hands the batch to a stream an owner now holds: `ExclusiveMode` (OwnedWriter's) is
+broken, and a plain reader of the new list misses an acknowledged batch till then. With D up
+the same happens in a race: D answers going by ABC before its hand-off has run.
+
+**The model.** `OwnedConfig` now has `HandOff(n)` (a dropped node gives the nodes of its list
+its plain batches, then says it settled), a settle that takes plain batches from its own list
+alone, and `downs`, the nodes that may go down and come back (`Crash`, `Restart`). With the
+code's rules the shrink fails `ExclusiveMode` both ways: `MC_owned_config_settle_before_hand_off`
+(D up) and `MC_owned_config_forgot_dropped` (D down).
+
+**The rules that close it.**
+
+- `wait_hand_off`: a dropped node that answers holds the settle up till it says it settled
+  (the Placement answer's `settled`, which it says once its hand-off is done). A node the list
+  dropped itself waits for no other dropped node: two the same list dropped would each wait for
+  the other.
+- `heeds_forgotten`: a dropped node that does not answer still passes (`forget_dropped`), but
+  the node records it, with the list it was passed from, durably in its placement
+  (`PlacementFile::forgotten`, format 5). It promises no claim of a stream that list placed on
+  that node while it holds no owner's log of it (`Node::forgot_of`, refused in
+  `Node::owned_control`), and forgets the node once it answers that it settled under a newer
+  list (`Node::recheck_forgotten`, each hand-off pass). A stream of an owned class took no plain
+  writer's batch, and one whose owner's log the node holds was claimed while that node was on
+  its list (every node's promise, and each refuses a plain writer since): both are claimed as
+  before. `leader0_settle_passed_down{node}` says which nodes it waits for.
+
+**The trade-off, and the other fix.** The settle could instead wait for a dropped node down
+(`forget_dropped` off): `MC_owned_config_writer_shrink_down_waits` holds too. But a node removed
+for good would then hold every settle up for ever, and with it the next list (`leader0-node
+place` refuses a list while two nodes have not settled) and the joint acknowledgement's fan-out
+to the old list. The rule built instead keeps settles live and scopes the cost to first claims:
+plain writes, reads and claims of streams already owned go on; a first claim of a stream the
+dropped node held waits for it to come back and hand off. If it never comes back, such a
+stream can be claimed by no one: what a writer had acknowledged on that node alone is lost with
+it, and a claim that skipped it would hand an owner a stream a plain writer's batch may still
+come back to. The placement is written in format 5 only while it names such a node, so a node
+of the release before reads it otherwise, and refuses it loudly by its format meanwhile.
+
+**Not verified.** The model's dropped node goes down and comes back but is never wiped; two
+dropped nodes waiting on each other is checked by a unit test, not the model (a dropped node has
+no `since` there). The model's promise is one step; the code's looks at what its settles passed
+down both before its durable step and after it reads the lists its reply names
+(`Node::no_node_forgotten`): a settle records the node before it clears the lists since, so a
+reply naming the new list alone sees it. No test stages that interleaving. `OwnedConfig` bounds: the shrink ABCD → ABC with D down, for a plain writer
+(`pr`) and an owned stream (`nightly`).
 
 ## 12. One node's owner
 

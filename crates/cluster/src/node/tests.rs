@@ -1874,40 +1874,51 @@ mod props_since {
         /// them as they were, with their versions; one of format 3 reads each as its config's
         /// (version 0, which places nothing: `config_unsettled`). One of format 2 (a release
         /// before the N-1 one) is refused naming its format and what to do, as is a format this
-        /// node does not know: never read short.
+        /// node does not know: never read short. The nodes its settles passed down are kept
+        /// with the list each was passed from, in format 5; with none, it is written in format 4,
+        /// which the release before reads (rule `heeds_forgotten`).
         #[test]
         fn a_placement_keeps_the_lists_since_the_node_last_settled(
             lists in prop::collection::vec((0u64..9, prop::collection::btree_set(0u32..6, 1..6)), 0..4),
             copies in 1u8..4,
+            passed in prop::collection::vec(any::<prop::sample::Index>(), 0..3),
         ) {
             let cfg = NodeConfig::single(0, "d0", "/nowhere".into(), "tok".into());
             let rules = Rules { target_copies: copies, ..cfg.rules() };
             let since: Vec<Listed> = (lists.iter())
                 .map(|(v, l)| Listed { version: *v, nodes: l.iter().copied().map(member).collect(), rules: rules.clone() })
                 .collect();
-            let f = PlacementFile {
-                format: PLACEMENT_FORMAT,
-                version: 7,
-                nodes: (0..3).map(member).collect(),
-                rules: rules.clone(),
-                handed_off: since.is_empty(),
-                since: since.clone(),
+            let forgotten: Vec<Forgotten> = match since.is_empty() {
+                true => vec![],
+                false => (passed.iter())
+                    .map(|i| i.get(&since).clone())
+                    .map(|list| Forgotten { id: list.nodes[0].id, list })
+                    .collect(),
             };
+            // (written as the node writes it)
+            let m = Members::new(&cfg, 7, (0..3).map(member).collect(), rules.clone(), &[]).unwrap();
+            let f = placement_file(&m, since.is_empty(), &since, forgotten.clone());
             let mut v = serde_json::to_value(&f).unwrap();
-            let (m, handed_off, got) = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).unwrap();
-            prop_assert_eq!((m.version, handed_off), (7, since.is_empty()));
-            prop_assert_eq!(&got, &since);
+            let want = if forgotten.is_empty() { 4 } else { 5 };
+            prop_assert_eq!(v["format"].as_u64(), Some(want));
+            let got = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).unwrap();
+            prop_assert_eq!((got.members.version, got.handed_off), (7, since.is_empty()));
+            prop_assert_eq!(&got.since, &since);
+            prop_assert_eq!(&got.forgotten, &forgotten);
+            v.as_object_mut().unwrap().remove("forgotten");
+            v["format"] = 4.into();
             v["format"] = 3.into();
             for l in v["since"].as_array_mut().unwrap() {
                 l.as_object_mut().unwrap().remove("version");
             }
-            let (_, _, got) = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).unwrap();
+            let got = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).unwrap();
             let config: Vec<Listed> = since.iter().map(|l| Listed { version: 0, ..l.clone() }).collect();
-            prop_assert_eq!(&got, &config);
+            prop_assert_eq!(&got.since, &config);
+            prop_assert!(got.forgotten.is_empty());
             v["format"] = 2.into();
             v.as_object_mut().unwrap().remove("since");
             let why = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).err().map(|e| format!("{e:#}")).unwrap_or_default();
-            prop_assert!(why.contains("format 2") && why.contains("reads 3 to 4") && why.contains("a release before"), "{}", why);
+            prop_assert!(why.contains("format 2") && why.contains("reads 3 to 5") && why.contains("a release before"), "{}", why);
             v["format"] = (PLACEMENT_FORMAT + 1).into();
             prop_assert!(decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).is_err());
         }
@@ -7661,6 +7672,7 @@ mod props_export {
             rules: c.rules(),
             handed_off: true,
             since: vec![],
+            forgotten: vec![],
         };
         std::fs::create_dir_all(d.path()).unwrap();
         std::fs::write(
@@ -8799,5 +8811,254 @@ pub(crate) async fn ready(nodes: &[Arc<Node>]) {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+}
+
+/// A settle and a node its list dropped (crates/models/src/owned_config.rs, rules
+/// `wait_hand_off` and `heeds_forgotten`; spec/OWNED.md §11.6): node 0 goes from the list
+/// {0, 1} to {0}, node 1 a fake that says what a dropped node says, or nothing.
+#[cfg(test)]
+mod model_settle_dropped {
+    use super::*;
+    use crate::rpc::read_frame;
+    use bytes::BytesMut;
+    use std::sync::atomic::AtomicU8;
+    use tokio::io::AsyncWriteExt;
+
+    /// What the fake node 1 does: goes by list 2 and says it has not settled (0), or has (1);
+    /// or answers nothing (2), as a node down.
+    const BEHIND: u8 = 0;
+    const SETTLED: u8 = 1;
+    const DOWN: u8 = 2;
+
+    async fn fake(mode: Arc<AtomicU8>) -> std::net::SocketAddr {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let mode = mode.clone();
+                tokio::spawn(async move {
+                    let mut buf = BytesMut::new();
+                    while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
+                        let said = match mode.load(Ordering::Acquire) {
+                            DOWN => return,
+                            m => m == SETTLED,
+                        };
+                        let (kind, body) = match f.kind {
+                            Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec().into()),
+                            Kind::Control => {
+                                let r = ControlResp::Placement {
+                                    version: 2,
+                                    nodes: vec![],
+                                    rules: rules(),
+                                    settled: said,
+                                    waits: vec![],
+                                };
+                                (Kind::ControlResp, serde_json::to_vec(&r).unwrap().into())
+                            }
+                            _ => return,
+                        };
+                        let mut out = BytesMut::new();
+                        Frame::new(kind, f.req_id, body).encode_into(&mut out);
+                        if s.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        at
+    }
+
+    /// Two copies of every stream, those of `o/*` owned.
+    fn rules() -> Rules {
+        Rules {
+            scheme: PLACEMENT_SCHEME_OWNED,
+            target_copies: 2,
+            copies: Default::default(),
+            owned: [("o/*".to_string(), true)].into(),
+        }
+    }
+
+    fn member(id: u32, addr: String) -> Member {
+        let domain = ["a", "b", "c"][id as usize].into();
+        Member { id, domain, addr }
+    }
+
+    /// Node 0, at `dir`, on the list {0, 1} (version 1) and then {0} (version 2), unsettled.
+    async fn dropped(dir: &std::path::Path, at: std::net::SocketAddr) -> Arc<Node> {
+        let mut c = NodeConfig::single(0, "a", dir.join("n0"), "tok".into());
+        c.peers = vec![PeerConfig {
+            id: 1,
+            domain: "b".into(),
+            addr: format!("tcp://{at}").parse().unwrap(),
+        }];
+        c.target_copies = 2;
+        let node = Node::open(c).await.unwrap();
+        let both = vec![
+            member(0, "tcp://127.0.0.1:1".into()),
+            member(1, format!("tcp://{at}")),
+        ];
+        assert!(node.adopt_list(1, both, rules()).await.unwrap());
+        node.record_handed_off(1, &[]).await.unwrap();
+        let alone = vec![member(0, "tcp://127.0.0.1:1".into())];
+        assert!(node.adopt_list(2, alone, rules()).await.unwrap());
+        node
+    }
+
+    /// Hands off till the node settles or `tries` passes go by; whether it settled.
+    async fn settles(node: &Node, tries: usize) -> bool {
+        for _ in 0..tries {
+            node.look.store(false, Ordering::Release);
+            node.followed.store(true, Ordering::Release);
+            node.hand_off().await;
+            if node.handed_off.load(Ordering::Acquire) {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn promise(node: &Arc<Node>, stream: &str) -> Result<ControlResp> {
+        let c = Control::Promise {
+            stream: stream.into(),
+            epoch: 1,
+        };
+        node.control_cluster(c, Ident::Client).await
+    }
+
+    /// Why (rule `wait_hand_off`, `MC_owned_config_settle_before_hand_off`): a settle follows
+    /// its own list's peers alone, so a node the list dropped brings its plain batches to the
+    /// new nodes by its own hand-off. Going by the new list is not enough: until it says it has
+    /// settled (handed off), a batch acknowledged on it alone is on no node of the new list,
+    /// and a claim by that list alone would not meet it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_settle_waits_for_a_dropped_node_to_hand_off() {
+        let mode = Arc::new(AtomicU8::new(BEHIND));
+        let at = fake(mode.clone()).await;
+        let d = tempfile::tempdir().unwrap();
+        let node = dropped(d.path(), at).await;
+        assert!(
+            !settles(&node, 3).await,
+            "settled while the dropped node had not handed off"
+        );
+        assert_eq!(*node.settle_waits.lock(), Some(1));
+        mode.store(SETTLED, Ordering::Release);
+        assert!(settles(&node, 3).await, "never settled");
+        assert!(node.forgotten.lock().is_empty());
+        assert!(matches!(
+            promise(&node, "s").await,
+            Ok(ControlResp::Copy { .. })
+        ));
+        node.local.shutdown().await;
+    }
+
+    /// Why (rule `heeds_forgotten`, `MC_owned_config_forgot_dropped`): a node the list dropped
+    /// that is down holds no settle up (`forget_dropped`: it may be gone for good), but it may
+    /// hold a plain batch acknowledged on it alone. The node that settled without it promises
+    /// no claim of a stream it was one of the nodes of, while it holds no owner's log of it,
+    /// across a restart too; once that node is back and says it has handed off, it promises.
+    /// A stream of an owned class took no plain batch: claimed as ever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_that_settled_without_a_dropped_node_down_promises_no_first_claim() {
+        let mode = Arc::new(AtomicU8::new(DOWN));
+        let at = fake(mode.clone()).await;
+        let d = tempfile::tempdir().unwrap();
+        let node = dropped(d.path(), at).await;
+        assert!(
+            settles(&node, 1).await,
+            "a dropped node down held the settle up"
+        );
+        let e = promise(&node, "s").await.err().map(|e| format!("{e:#}"));
+        let e = e.expect("promised with a dropped node's batches unknown");
+        assert!(e.contains("node 1") && e.contains("handed"), "{e}");
+        let mut metrics = String::new();
+        <Node as crate::node::ext::Ext>::metrics(&node, &mut metrics);
+        assert!(
+            metrics.contains("leader0_settle_passed_down{node=\"1\"} 1"),
+            "{metrics}"
+        );
+        assert!(
+            matches!(promise(&node, "o/x").await, Ok(ControlResp::Copy { .. })),
+            "a stream of an owned class refused"
+        );
+        // (a stream whose owner's log the node holds: claimed before, and every node of it
+        // refuses a plain writer since)
+        let first = Control::Promise {
+            stream: "t".into(),
+            epoch: 1,
+        };
+        node.local.owned_control(first).await.unwrap();
+        let own = Control::Own {
+            stream: "t".into(),
+            epoch: 1,
+            log: vec![(1, 0)],
+            batch: None,
+            gone: 0,
+            acked: 0,
+            ckpt: None,
+        };
+        node.local.owned_control(own).await.unwrap();
+        let again = Control::Promise {
+            stream: "t".into(),
+            epoch: 2,
+        };
+        let again = node.control_cluster(again, Ident::Client).await;
+        assert!(matches!(again, Ok(ControlResp::Copy { .. })), "{again:?}");
+        // (restarted: it still knows)
+        node.local.shutdown().await;
+        drop(node);
+        let mut c = NodeConfig::single(0, "a", d.path().join("n0"), "tok".into());
+        c.target_copies = 2;
+        let node = Node::open(c).await.unwrap();
+        assert!(
+            promise(&node, "s").await.is_err(),
+            "forgot across a restart"
+        );
+        // (back, and handed off: the next pass hears it)
+        mode.store(SETTLED, Ordering::Release);
+        node.hand_off().await;
+        assert!(node.forgotten.lock().is_empty());
+        assert!(matches!(
+            promise(&node, "s").await,
+            Ok(ControlResp::Copy { .. })
+        ));
+        node.local.shutdown().await;
+        drop(node);
+        let mut c = NodeConfig::single(0, "a", d.path().join("n0"), "tok".into());
+        c.target_copies = 2;
+        let node = Node::open(c).await.unwrap();
+        assert!(node.forgotten.lock().is_empty(), "the placement kept it");
+        node.local.shutdown().await;
+    }
+
+    /// Why: a node its own list drops serves no stream, and waits for no other dropped node's
+    /// hand-off: two nodes one list dropped would each wait for the other's settle for ever.
+    /// It records none down either: it promises nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_node_waits_for_no_other_dropped_nodes_hand_off() {
+        let kept = Arc::new(AtomicU8::new(SETTLED));
+        let other = Arc::new(AtomicU8::new(BEHIND));
+        let (k, o) = (fake(kept).await, fake(other.clone()).await);
+        let d = tempfile::tempdir().unwrap();
+        let mut c = NodeConfig::single(0, "a", d.path().join("n0"), "tok".into());
+        c.target_copies = 2;
+        let node = Node::open(c).await.unwrap();
+        let all = vec![
+            member(0, "tcp://127.0.0.1:1".into()),
+            member(1, format!("tcp://{k}")),
+            member(2, format!("tcp://{o}")),
+        ];
+        assert!(node.adopt_list(1, all.clone(), rules()).await.unwrap());
+        node.record_handed_off(1, &[]).await.unwrap();
+        assert!(
+            node.adopt_list(2, vec![all[1].clone()], rules())
+                .await
+                .unwrap()
+        );
+        assert_eq!(node.peers_go_by(2).await, Some(vec![]), "waited on node 2");
+        other.store(DOWN, Ordering::Release);
+        assert_eq!(node.peers_go_by(2).await, Some(vec![]), "recorded node 2");
+        node.local.shutdown().await;
     }
 }

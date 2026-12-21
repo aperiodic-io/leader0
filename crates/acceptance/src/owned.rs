@@ -19,6 +19,8 @@ pub struct Owned {
     ///.
     pub kept: Option<usize>,
     pub moved_to: Vec<usize>,
+    /// The two nodes of the stream the list left out.
+    pub left: Vec<usize>,
 }
 
 impl std::fmt::Debug for Owned {
@@ -541,6 +543,7 @@ pub async fn place_without_two_of(w: &mut Mesh, stream: String) {
         "{said}"
     );
     w.owned.kept = Some(on[0].id as usize);
+    w.owned.left = out.to_vec();
     let was: Vec<usize> = on.iter().map(|m| m.id as usize).collect();
     let now = match w.client().control(0, &ask).await.unwrap() {
         ControlResp::Nodes { nodes, .. } => nodes,
@@ -580,17 +583,27 @@ pub async fn takeover_unsettled(w: &mut Mesh, owner: String, stream: String) {
 
 #[when(regex = r#"^the two nodes the list moved stream "([\w/-]+)" to settle under it$"#)]
 pub async fn moved_to_settle(w: &mut Mesh, stream: String) {
-    // (a repair pass each, as the operator's `leader0-node repair` runs it, till every peer is
-    // followed: the nodes the list left out still hold the stream, and hand nothing off)
+    // (a repair pass each, as the operator's `leader0-node repair` runs it, till each says it
+    // settled: the nodes the list left out hand the stream off by their own passes, and a node
+    // new to it settles once they say they did, OwnedConfig `wait_hand_off`)
     let deadline = Instant::now() + Duration::from_secs(60);
-    for i in w.owned.moved_to.clone() {
-        loop {
-            match w.client().control(i, &Control::Repair).await {
-                Ok(ControlResp::Repair { errors, .. }) if errors.is_empty() => break,
-                r => assert!(Instant::now() < deadline, "node {i} of {stream}: {r:?}"),
-            }
-            tokio::time::sleep(Duration::from_millis(300)).await;
+    let (to, left) = (w.owned.moved_to.clone(), w.owned.left.clone());
+    for i in to.iter().chain(&left).copied().cycle() {
+        if Instant::now() > deadline {
+            panic!("nodes {to:?} of {stream} never settled");
         }
+        let _ = w.client().control(i, &Control::Repair).await;
+        let mut settled = true;
+        for &j in &to {
+            settled &= matches!(
+                w.client().control(j, &Control::Placement).await,
+                Ok(ControlResp::Placement { settled: true, .. })
+            );
+        }
+        if settled {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -787,4 +800,67 @@ pub async fn killed_mid_claims(
     eprintln!(
         "{owner}: {kept} of {times} promises outlived their answer, {answered} claims answered"
     );
+}
+
+/// Each of the nodes named says it settled under its list (`Control::Placement`).
+#[then(regex = r"^within (\d+) seconds nodes ([\d, and]+) say they have settled under the list$")]
+pub async fn settled_under(w: &mut Mesh, secs: u64, which: String) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    for i in ids(&which) {
+        while !matches!(
+            w.client().control(i, &Control::Placement).await,
+            Ok(ControlResp::Placement { settled: true, .. })
+        ) {
+            assert!(Instant::now() < deadline, "node {i} never settled");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+}
+
+/// Each of the nodes named says in its metrics that its settle passed node `down`
+/// (`leader0_settle_passed_down`), and waits for it to hand off.
+#[then(regex = r"^the metrics of nodes ([\d, and]+) say their settle passed node (\d+) down$")]
+pub async fn metrics_passed(w: &mut Mesh, which: String, down: usize) {
+    let line = format!("leader0_settle_passed_down{{node=\"{down}\"}} 1");
+    for i in ids(&which) {
+        let m = scrape(w, i).await;
+        assert!(m.contains(&line), "node {i}: no {line}");
+    }
+}
+
+/// A claim through `node` is refused, no node of the stream promising: the nodes of the list
+/// settled without node `down`, which may hold a writer's batch acknowledged on it alone, and
+/// promise no first claim till it is back and has handed off (rule `heeds_forgotten`).
+#[then(
+    regex = r#"^owner "(\w+)" taking stream "([\w/-]+)" over through node (\d+) is refused, no node that settled without node (\d+) promising it$"#
+)]
+pub async fn refused_passed_down(
+    w: &mut Mesh,
+    owner: String,
+    stream: String,
+    node: usize,
+    down: usize,
+) {
+    let (mc, epoch) = (sdk(w).mesh().clone(), leader0_client::epoch_nanos());
+    let e = Owner::takeover_on(mc, node, &stream, epoch).await.err();
+    let e = e.unwrap_or_else(|| panic!("{owner} took {stream} over, node {down} down"));
+    let said = format!("{e:#}");
+    assert!(said.contains("0 of the 3 nodes needed answered"), "{said}");
+}
+
+/// No node's metrics say a settle of it passed node `down` (`leader0_settle_passed_down`): back,
+/// it handed off what the list took from it, and the nodes that passed it heard so.
+#[then(regex = r"^within (\d+) seconds no node says it passed node (\d+) down$")]
+pub async fn none_passed(w: &mut Mesh, secs: u64, down: usize) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let line = format!("leader0_settle_passed_down{{node=\"{down}\"}}");
+    for i in (0..w.n).filter(|&i| w.is_up(i)) {
+        while scrape(w, i).await.contains(&line) {
+            assert!(
+                Instant::now() < deadline,
+                "node {i} still says it passed node {down}"
+            );
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
 }

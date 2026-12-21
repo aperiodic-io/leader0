@@ -8,6 +8,13 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 - A node with no cluster (`leader0-node-single`) runs an owned stream's owner on its own copy of the
   stream, with no multi-node coordinator: the answers an owner's client sees are the same.
+- A node taken out of the list while it was down no longer lets a claim of a stream it held miss a
+  writer's batch acknowledged on it alone. The nodes that settle without it record it (the
+  placement in `streams.redb`, format 5 while it names one; `leader0_settle_passed_down{node}`)
+  and promise no first claim of such a stream until it is back and has handed off; plain writes,
+  reads and takeovers of streams an owner holds go on. A node taken out while up now holds the
+  others' settle until it says it settled. A node of the release before refuses a placement of
+  format 5 by its format (docs/runbooks/replace-a-node.md).
 
 - A node whose copy record of an owned stream in `streams.redb` does not read refuses to start, naming
   the stream: it no longer starts without that stream's fence (which let a plain writer's batch in on

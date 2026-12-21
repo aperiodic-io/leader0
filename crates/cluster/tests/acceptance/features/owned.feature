@@ -273,6 +273,29 @@ Feature: An owned stream has one owner, who numbers its events densely
     Then owner "first" taking stream "plain-1" over through node 1 is refused, as a writer wrote it
 
   @cluster
+  Scenario: A node taken out of the list while it was down, holding a writer's batch, keeps a claim out till it is back
+    A writer's batch acknowledged on one node (1 copy) is on that node alone. The operator
+    takes that node out of the list while it is down. The other nodes settle without it, as a
+    node taken out for good must not hold them up, but none of them holds the batch: none
+    promises a claim of the stream until that node is back and has handed off what the list
+    took from it, and their metrics name the node they wait for. Back, it hands the batch to
+    the stream's nodes, which then refuse the claim as a writer's stream.
+    Given a 4-node cluster with 1 MiB segments
+    When the operator gives every node the list of all 4 nodes, with 4 copies of the streams "plain-*"
+    And the cluster has settled
+    And nodes 0, 1 and 2 are killed
+    And a writer appends a batch to stream "plain-3" through node 3 with 1 copies
+    And node 3 is stopped
+    And nodes 0, 1 and 2 are started
+    And the operator gives the list of nodes 0, 1 and 2, with 3 copies of the streams "plain-*", while nodes 3 are down
+    Then within 60 seconds nodes 0, 1 and 2 say they have settled under the list
+    And owner "first" taking stream "plain-3" over through node 0 is refused, no node that settled without node 3 promising it
+    And the metrics of nodes 0, 1 and 2 say their settle passed node 3 down
+    When node 3 is started
+    Then within 60 seconds no node says it passed node 3 down
+    And owner "first" taking stream "plain-3" over through node 0 is refused, as a writer wrote it
+
+  @cluster
   Scenario: A plain writer's batch acknowledged on a majority keeps a claim out, asked of the node that missed it
     Given a 3-node cluster with 1 MiB segments
     When node 2 is stopped

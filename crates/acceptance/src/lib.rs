@@ -8121,6 +8121,17 @@ pub async fn settled(w: &mut Mesh) {
             if leaving > 0 {
                 busy.push(format!("node {i} hands off {leaving} streams"));
             }
+            // (and one whose settle waits for a node that is up settles at that node's next
+            // pass: a node the list dropped says it settled once its own hand-off is done)
+            if let Ok(ControlResp::Placement {
+                settled: false,
+                waits,
+                ..
+            }) = w.client().control(i, &Control::Placement).await
+                && let Some(on) = waits.iter().find(|&&j| w.is_up(j as usize))
+            {
+                busy.push(format!("node {i}'s settle waits for node {on}"));
+            }
         }
         if busy.is_empty() {
             return;

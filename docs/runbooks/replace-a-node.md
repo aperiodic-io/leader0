@@ -53,6 +53,15 @@ list joins the control plane as a learner by itself; promote it if it is to vote
 `replace_after_ms` set the cluster gives this list itself, and the voter must still be
 replaced (step 2).
 
+A node taken out while it is down holds no other node's settle up: it may be gone for good. But
+it may hold a writer's batch acknowledged on it alone (`copies` 1), which no other node has. So
+until it is back and has handed its streams off, the nodes that settled without it promise no
+first claim of a stream it held (an owner's `own` of a stream no owner has held is refused,
+naming the node); plain writes, reads, and takeovers of streams an owner already holds go on.
+`leader0_settle_passed_down{node="ID"} 1` on a node's `/metrics` says which node it waits for.
+If the node never comes back, those streams cannot be claimed: what it alone held is lost, and
+a claim that skipped it could meet that batch later.
+
 ## 4. A node whose directory was emptied comes back as it was
 
 A node started on an empty data directory (a disk replaced) rejoins: a voter as a voter, a
