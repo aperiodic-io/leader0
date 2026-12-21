@@ -701,7 +701,7 @@ func TestAFollowOfSeveralStreamsGoesOnWhenItsNodeIsKilled(t *testing.T) {
 // binary that lost its edition, a failure. Its other refusals (write caching, an archive,
 // --tenant) are a failure on any run.
 func TestOnlyTheClusterRefusalSkipsAndOnlyOnTheCommunityRun(t *testing.T) {
-	nodes := "Error: --nodes 3: this binary runs one node; for a cluster run leader0-node (Core), see /editions/ in the docs\n"
+	nodes := "Error: --nodes 3: this binary runs one node; clustering is the Enterprise edition's, see /editions/ in the docs\n"
 	if err := communityRefusal(nodes, true); !errors.Is(err, errCommunity) {
 		t.Fatalf("the cluster refusal on the Community run: %v", err)
 	}

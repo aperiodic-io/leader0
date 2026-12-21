@@ -42,7 +42,7 @@ async fn a_node_on_its_own_serves_as_the_community_edition_whatever_the_build() 
     let f = Frame::new(Kind::Replicate, 1, Bytes::new());
     let e = node.handle(f, Ident::Client).await.unwrap_err().to_string();
     assert!(
-        e.contains("this binary runs one node; for a cluster run leader0-node (Core)"),
+        e.contains("this binary runs one node; clustering is the Enterprise edition's"),
         "{e}"
     );
 }
@@ -1539,7 +1539,7 @@ fn a_community_command_line_refuses_more_nodes_and_a_tenant_s_restore() {
             let said = format!("{:#} {:#}", more.unwrap_err(), tenant.unwrap_err());
             assert!(
                 said.contains(
-                    "--nodes 3: this binary runs one node; for a cluster run leader0-node (Core)"
+                    "--nodes 3: this binary runs one node; clustering is the Enterprise edition's"
                 ),
                 "{said}"
             );
@@ -1611,7 +1611,7 @@ fn a_community_build_refuses_each_enterprise_setting_by_name() {
         let e = edition(&c, false).expect_err(name).to_string();
         assert!(
             e.contains(name)
-                && e.contains("this binary runs one node; for a cluster run leader0-node (Core)"),
+                && e.contains("this binary runs one node; clustering is the Enterprise edition's"),
             "{e}"
         );
         assert!(edition(&c, true).is_ok(), "{name}: a cluster takes it");
@@ -1639,7 +1639,7 @@ fn a_community_build_refuses_a_directory_with_enterprise_state() {
         let e = edition(&c, false).unwrap_err().to_string();
         assert!(
             e.contains(f)
-                && e.contains("this binary runs one node; for a cluster run leader0-node (Core)"),
+                && e.contains("this binary runs one node; clustering is the Enterprise edition's"),
             "{e}"
         );
         assert!(edition(&c, true).is_ok());
@@ -1661,7 +1661,7 @@ async fn a_community_node_refuses_a_directory_whose_streams_database_holds_a_pla
     let e = format!("{:#}", opened.err().unwrap());
     assert!(
         e.contains("placement")
-            && e.contains("this binary runs one node; for a cluster run leader0-node (Core)"),
+            && e.contains("this binary runs one node; clustering is the Enterprise edition's"),
         "{e}"
     );
 }
@@ -1695,7 +1695,7 @@ fn a_community_node_answers_a_request_that_needs_the_enterprise_edition_by_sayin
         let say = if matches!(c, Control::Tenant { .. } | Control::Tenants) {
             "needs the Enterprise edition"
         } else {
-            "this binary runs one node; for a cluster run leader0-node (Core)"
+            "this binary runs one node; clustering is the Enterprise edition's"
         };
         assert!(e.to_string().contains(say), "{c:?}: {e}");
         assert!(edition_serves(Kind::Control, Some(&c), true).is_ok());
@@ -1715,7 +1715,7 @@ fn a_community_node_answers_a_request_that_needs_the_enterprise_edition_by_sayin
         let e = edition_serves(k, None, false).unwrap_err();
         assert!(
             e.to_string()
-                .contains("this binary runs one node; for a cluster run leader0-node (Core)"),
+                .contains("this binary runs one node; clustering is the Enterprise edition's"),
             "{k:?}: {e}"
         );
         assert!(edition_serves(k, None, true).is_ok());
@@ -1857,7 +1857,7 @@ fn every_control_command_and_frame_kind_names_the_edition_it_needs() {
             Cluster(what) => assert_eq!(
                 served.unwrap_err().to_string(),
                 format!(
-                    "{what}: this binary runs one node; for a cluster run leader0-node (Core), see /editions/ in the docs"
+                    "{what}: this binary runs one node; clustering is the Enterprise edition's, see /editions/ in the docs"
                 )
             ),
         }

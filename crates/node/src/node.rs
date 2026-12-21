@@ -80,7 +80,7 @@ pub enum Edition {
 
 /// What a binary that runs one node says of a cluster's setting or request.
 pub const ONE_NODE: &str =
-    "this binary runs one node; for a cluster run leader0-node (Core), see /editions/ in the docs";
+    "this binary runs one node; clustering is the Enterprise edition's, see /editions/ in the docs";
 
 /// Why a node on its own refuses `what` of a cluster (`config::edition`, `edition_serves`).
 pub fn one_node(what: impl std::fmt::Display) -> anyhow::Error {

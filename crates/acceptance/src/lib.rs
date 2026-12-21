@@ -3073,7 +3073,7 @@ pub async fn init_needs_a_cluster(w: &mut Mesh, n: u32) {
     assert!(
         !out.status.success()
             && said.contains(
-                "--nodes 3: this binary runs one node; for a cluster run leader0-node (Core)"
+                "--nodes 3: this binary runs one node; clustering is the Enterprise edition's"
             ),
         "{said}"
     );
