@@ -564,6 +564,17 @@ static void producer_sync_tells_its_flush_refusal(void) {
     CHECK(l0_producer_send(p, 1, NULL, 0, "n", 1) == L0_OK);
     CHECK(l0_producer_sync(p) == L0_OUTCOME_UNKNOWN && l0_producer_in_flight(p) == 0);
     CHECK(l0_producer_epoch(p) > old && l0_producer_next_seq(p) == 1);
+    /* the flush's wait for room kept the oldest at its deadline, its events still buffered: told
+     * at once, with no second deadline waited for */
+    f->state = 1;
+    for (int i = 0; i < 128; i++) {
+        CHECK(l0_producer_send(p, 1, NULL, 0, "x", 1) == L0_OK);
+        CHECK(l0_producer_flush(p) == L0_OK);
+    }
+    CHECK(l0_producer_send(p, 1, NULL, 0, "n", 1) == L0_OK);
+    uint64_t t0 = ms_now();
+    l0_status st = l0_producer_sync(p);
+    CHECK((st == L0_OUTCOME_UNKNOWN || st == L0_IO) && ms_now() - t0 < 1800 && l0_producer_in_flight(p) == 128);
     l0_producer_free(p);
     l0_close(c);
 }
