@@ -1,10 +1,11 @@
-@connections @enterprise
+@connections
 Feature: A client of the native port that takes nothing, or one too many, holds nothing the others need
   A node drops a connection whose client took none of its answers' bytes for
   `write_timeout_ms`, the socket's buffers full: what its answers held is given back, and a
   client that reads, however slowly, or waits with nothing to read, is kept. Past `max_conns`
   a new connection is closed at once; the metrics port has its own bound and still answers.
 
+  @cluster
   Scenario: A client that stops reading its answers is dropped after the timeout
     Given a 3-node cluster with 1 MiB segments
     And node 1's config gives a client 1000 ms to take an answer
@@ -13,6 +14,7 @@ Feature: A client of the native port that takes nothing, or one too many, holds 
     Then 5 seconds later node 1 has dropped that client
     And node 1 holds exactly the writer's 40 batches
 
+  @node
   Scenario: Past its cap a node refuses a new connection, and still answers its metrics and the clients it serves
     Given a 1-node cluster with 1 MiB segments
     And node 0's config serves at most 4 connections

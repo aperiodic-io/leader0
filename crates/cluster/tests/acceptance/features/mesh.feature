@@ -1,4 +1,4 @@
-@mesh @enterprise
+@mesh
 Feature: The mesh replicates every acknowledged batch and keeps serving through node faults
   Any node accepts any append and acknowledges once the requested number of failure domains
   hold a durable copy. A node that is down neither stops the others nor loses what it missed:
@@ -8,6 +8,7 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
   # Placement rule config_agree (crates/models/src/mesh_b.rs): a node on its config's list (a
   # cluster never given one by `place`) that once heard a majority of that list go by it is no
   # joiner, and answers as before with a node down (an earlier change's review).
+  @cluster
   Scenario: A two-node cluster that was never given a list serves a reader caught up with one node down
     Given a 2-node cluster with 4 MiB segments
     When a writer appends 2 batches of 2000 bytes to stream "s" with 2 copies
@@ -21,6 +22,7 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
   # acknowledged batch (any 2 of 3, as the stream's end is counted). One node that was down when
   # it was written, alone, cannot say: the reader is told, not handed an end with an
   # acknowledged batch before it (a fork took that empty answer for a stream with nothing on it).
+  @cluster
   Scenario: A reader with only a node that missed a batch is told too few nodes answered, and reads it once another does
     Given a 3-node cluster with 4 MiB segments
     When node 0 is stopped
@@ -37,6 +39,7 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
   # without it: the SDK merges as many of the stream's nodes as meet every 2, each key's newest
   # by its order (crates/models/src/latest.rs). It asked one node, the stream's preferred, and
   # missed an acknowledged put (CI run 47244843651). Each node in turn is the one that missed it.
+  @cluster
   Scenario Outline: The newest values hold a put that node <node> missed
     Given a 3-node cluster with 4 MiB segments, where stream "state" is compacted
     When the SDK puts key 0 = 10 to stream "state"
@@ -54,6 +57,7 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
 
   # A node down through a delete still holds the deleted values when it is back: the SDK drops
   # what is below the highest floor its nodes answer (crates/models/src/latest.rs, `floors`).
+  @cluster
   Scenario Outline: A value deleted while node <node> was down does not come back
     Given a 3-node cluster with 4 MiB segments, where stream "state" is compacted
     When the SDK puts key 0 = 10 to stream "state"
@@ -73,6 +77,7 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
   # not keep, a torn file) refuses to start: once retention has dropped segments, the snapshot is
   # its only copy of those values. The runbook (the design notes): move its data
   # directory aside, start it empty, and repair refills it from its peers.
+  @cluster
   Scenario: A node that refuses a damaged compacted snapshot is recovered from its peers, as the runbook says
     Given a 3-node cluster with 4 MiB segments, where stream "state" is compacted
     When the SDK puts key 0 = 10 to stream "state"
@@ -87,6 +92,7 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
     And repair has run on every node
     Then node 0 answers the newest values of stream "state" as 0 = 12, 1 = 11
 
+  @cluster
   Scenario: Durable-2 appends continue while a node crashes, and the node catches up
     Given a 3-node cluster with 4 MiB segments
     When a writer appends 2000 batches of 1000 bytes with 2 copies while node 1 is killed 2 times
@@ -97,6 +103,7 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
 
   # A copy past `copies` completes in the background (docs/ARCHITECTURE.md): a node killed
   # before it lands lacks that batch until repair, and owes only what it confirmed durable.
+  @cluster
   Scenario: A node killed before the copies past an ack reach it serves every batch it confirmed, and repair brings the rest
     Given a 3-node cluster with 1 MiB segments
     When a writer appends 50 batches of 1000 bytes with 2 copies
@@ -111,6 +118,7 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
   # Replicates waiting for a peer go to it in one frame, and its answer carries each batch's
   # ack (`ReplicateMany`): a node killed with a frame half stored, or its answer unsent, loses no
   # batch a writer was told is stored, and what it missed is repaired.
+  @cluster
   Scenario: Replicates sent to a peer together lose no acknowledged batch when the peer is killed mid-frame
     Given a 3-node cluster with 4 MiB segments
     When 32 writers each append 60 batches of 1000 bytes with 2 copies while node 1 is killed 3 times
@@ -123,6 +131,7 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
   # (`AppendMany`): a node killed with a frame half served, or its answer unsent, loses no append
   # a writer was told is stored, and an append sent again (alone, in another frame, or to the next
   # node) is stored once.
+  @cluster
   Scenario: Appends sent to a node together lose no acknowledged batch when the node is killed mid-frame
     Given a 3-node cluster with 4 MiB segments
     When 48 writers each append 40 batches of 1000 bytes with 2 copies while node 1 is killed 3 times
@@ -135,6 +144,7 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
   # flight (a writer log's throughput is its window over the round trip; 8 held the market-data
   # benchmark's unbatched profile to 41.6 s p99), and a reader still gets every event once, in
   # order, with a node killed while they are in flight.
+  @cluster
   Scenario: A producer of one event a batch keeps many in flight, and a reader gets every event once and in order across a node killed
     Given a 3-node cluster with 4 MiB segments
     When the SDK sends 20000 events to stream "md/quotes", one a batch, and node 1 is killed once 5000 are sent
@@ -144,6 +154,7 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
   # What the clients were told, and what every node then serves and lists: a batch whose
   # append was never answered is on every node or on none, and a deleted stream is on none,
   # the node that was down for both included.
+  @cluster
   Scenario: Unanswered appends and a delete while a node is down leave every node serving and listing the same
     Given a 3-node cluster with 4 MiB segments
     When a writer appends 20 batches of 1000 bytes to stream "kept" with 2 copies
@@ -158,6 +169,7 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
   # A reply lost to a peer frozen past the RPC timeout: the sender counts the batch
   # under-replicated until it learns the peer holds it, from a reply to the batch sent again
   # at its repair (a duplicate's) or from the peer's inventory, and the count goes back to 0.
+  @cluster
   Scenario: A batch whose peer's reply was lost stops counting as under-replicated
     Given a 3-node cluster with 4 MiB segments
     When a writer appends 1 batches of 1000 bytes to stream "warm" with 3 copies
@@ -170,6 +182,7 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
 
   # an earlier change: a client that tries a frozen node first for each batch (the gateway, a
   # producer pinned to a node) waited a timeout per append queued before it to dial that node.
+  @cluster
   Scenario: Appends from many producers keep being acknowledged within the failover timeout while the node they try first is frozen
     Given a 3-node cluster with 4 MiB segments
     When node 0 is frozen
@@ -184,6 +197,7 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
   # The appends in flight to a node when it freezes (and to one cut off) are sent to the next
   # node once the client's hedge delay passes (MeshClient::hedge_after: 25 ms, or four of the
   # node's round trips), not after its 1.5 s timeout each.
+  @cluster
   Scenario: Appends in flight to the node they tried first are acknowledged by another within a hedge delay when it freezes
     Given a 3-node cluster with 4 MiB segments
     When 8 producers append batches of 1000 bytes with 2 copies for 6 seconds, each trying node 0 first, and it is frozen 2 seconds in
@@ -202,6 +216,7 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
   # and after it healed (crates/models/src/mesh_a.rs, mesh/MC_contested). Repair runs only when
   # asked here, so that node 2 lacks the batch when the other bytes reach it (on its own
   # interval node 0's pass races the other bytes to node 2).
+  @cluster
   Scenario: A node that took other bytes under an acknowledged batch's id serves them to no reader, and the batch once the partition heals
     Given a 3-node cluster with 4 MiB segments
     When node 2 is stopped
@@ -223,6 +238,7 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
     And repair has run on every node
     Then a reader of node 2 reads the batch at the batch's id
 
+  @cluster
   Scenario: Live subscribers receive every acknowledged batch in writer order
     Given a 3-node cluster with 4 MiB segments
     And a subscriber on node 0
@@ -235,6 +251,7 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
   # whose reader stops reading for longer is not waited for: once it reads again it is past
   # them, and reads the rest from the stream, while the readers that kept up got each batch as
   # it came.
+  @cluster
   Scenario: With write caching, a subscriber that stops reading while 900 batches are written gets each of them once and in order when it reads again
     Given nodes that acknowledge a write up to 200 ms before its fsync
     And a 3-node cluster with 4 MiB segments

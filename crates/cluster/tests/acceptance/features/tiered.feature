@@ -1,4 +1,4 @@
-@object_store @enterprise @core
+@object_store @core
 Feature: A tiered class's streams leave the nodes' disks past their age limit, and read back from the object store
   An operator gives the nodes an object store (`object_store`) and marks a class to stay there
   past its age limit on the nodes (`tier: true`). One node of each stream puts its batches in the
@@ -7,6 +7,7 @@ Feature: A tiered class's streams leave the nodes' disks past their age limit, a
   leaves a node before the store holds it, and a deleted stream leaves the store.
   (These were packs.feature's promises, of the PCPK packs store it replaced: the design notes, U6.)
 
+  @cluster
   Scenario: A plain stream's writer goes on past the age limit, and every node reads it all back, one replaced by an empty one too
     Given a 3-node cluster with 1 MiB segments, archived every second to a directory
     And the nodes keep stream "logs/app" 3 seconds and tier it

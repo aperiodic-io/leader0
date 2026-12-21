@@ -1,4 +1,4 @@
-@replace @enterprise
+@replace
 Feature: A node that stays unreachable is replaced with no operator
   An operator sets `replace_after_ms` on every node of a cluster that keeps the control plane.
   When one node of the list has not answered the leader's probes for that long, three probes
@@ -8,6 +8,7 @@ Feature: A node that stays unreachable is replaced with no operator
   stream is on, and a node that comes back is not put back in the list: an operator does that.
   A grace shorter than three probes is refused.
 
+  @cluster
   Scenario: A node switched off is replaced, and its streams are back on three nodes with no operator
     Given a 4-node cluster with 1 MiB segments, where the nodes keep the control plane, where a node unreachable for 6 seconds is replaced
     When the operator gives every node the list of all 4 nodes
@@ -22,6 +23,7 @@ Feature: A node that stays unreachable is replaced with no operator
     And the cluster has settled
     Then the killed node stores none of the streams and goes by list 2
 
+  @cluster
   Scenario: A cluster of three nodes is not cut to two
     Given a 3-node cluster with 1 MiB segments, where the nodes keep the control plane, where a node unreachable for 6 seconds is replaced
     When the operator gives every node the list of all 3 nodes
@@ -31,6 +33,7 @@ Feature: A node that stays unreachable is replaced with no operator
     Then every node that is up goes by list 1
     And the metrics of the nodes count 0 nodes replaced
 
+  @cluster
   Scenario: A grace shorter than three probes is refused when the node starts
     Given a 3-node cluster with 1 MiB segments, where the nodes keep the control plane
     When node 2 is killed

@@ -1,4 +1,4 @@
-@drain @enterprise
+@drain
 Feature: A node sent SIGTERM drains before it exits
   A supervisor stops a node with SIGTERM (a restart, an upgrade, a node moved). The node
   takes no connection and no request more, answers each request it took before it closes
@@ -7,6 +7,7 @@ Feature: A node sent SIGTERM drains before it exits
   (`drain_timeout_ms`, 10 seconds by default): a client that holds it up is cut there, and a
   second SIGTERM ends it at once.
 
+  @cluster
   Scenario: A client's appends in flight when the node is sent SIGTERM are each answered, and none is lost
     Given a 3-node cluster with 1 MiB segments
     When a client sends node 1 3000 appends of 1000 bytes with 3 copies back to back, and node 1 is sent SIGTERM once 200 are acknowledged
@@ -14,6 +15,7 @@ Feature: A node sent SIGTERM drains before it exits
     And every answer the client read was an acknowledgement, and the node closed the connection after its last answer
     And nodes 0 and 2 together hold exactly the appends node 1 acknowledged
 
+  @cluster
   Scenario: The node that archives a stream is sent SIGTERM, and another takes over well within the takeover bound
     Given a 3-node cluster with 1 MiB segments, archived every second to a directory
     And the nodes take an archiving node for gone 60 seconds after its last heartbeat
@@ -23,6 +25,7 @@ Feature: A node sent SIGTERM drains before it exits
     And the writer appends 200 more batches
     Then within 20 seconds another node has taken over, and the archive holds every acknowledged batch
 
+  @cluster
   Scenario: A client that reads none of its answers holds the drain up until the deadline, and no longer
     Given a 3-node cluster with 1 MiB segments
     And node 1's config gives a drain at most 3000 ms
@@ -32,6 +35,7 @@ Feature: A node sent SIGTERM drains before it exits
     When node 1 is started
     Then node 1 holds exactly the writer's 40 batches
 
+  @cluster
   Scenario: A second SIGTERM ends a drain at once
     Given a 3-node cluster with 1 MiB segments
     When a writer appends 40 batches of 100000 bytes to stream "session-1" with 3 copies
@@ -39,6 +43,7 @@ Feature: A node sent SIGTERM drains before it exits
     Then node 1 sent SIGTERM still runs 2 seconds later
     And node 1 sent SIGTERM again exits with status 0 within 1 second
 
+  @cluster
   Scenario: A node whose fsync fails while a client holds its drain exits 70 at the deadline
     A storage fault during the drain is the fault it is at any other time: the node exits
     70, and recovers at its next start. Here it is the deferred fsync of a write it cached.

@@ -1,9 +1,10 @@
-@tls @enterprise
+@tls
 Feature: Nodes serve TLS, to clients and to each other
   With `tls` configured a node accepts only TLS and dials its peers with it, checked against the
   cluster's CA. A client that does not speak TLS gets nothing. A certificate replaced on disk is
   served without a restart.
 
+  @cluster
   Scenario: A cluster over TLS replicates, repairs and survives a restart
     Given a 3-node cluster with 1 MiB segments, where the nodes serve TLS
     When a writer appends 30 batches of 1000 bytes to stream "session-1" with 3 copies
@@ -15,6 +16,7 @@ Feature: Nodes serve TLS, to clients and to each other
     And repair has run on every node
     Then a cursor reads every batch of stream "session-2" from every node
 
+  @cluster
   Scenario: A certificate replaced on disk is served without a restart
     Given a 3-node cluster with 1 MiB segments, where the nodes serve TLS
     When a writer appends 10 batches of 1000 bytes to stream "session-1" with 3 copies

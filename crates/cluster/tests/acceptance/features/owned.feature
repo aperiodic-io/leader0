@@ -1,4 +1,4 @@
-@owned @enterprise
+@owned
 Feature: An owned stream has one owner, who numbers its events densely
   A writer takes its session's stream over as its owner (`Client::own`): from then on its
   events take the stream's next sequence numbers, 0, 1, 2 and on, each acknowledged once a
@@ -7,6 +7,7 @@ Feature: An owned stream has one owner, who numbers its events densely
   number, and the owner it superseded is refused at its next batch. A delete of the stream
   deletes it for every owner that took it over before.
 
+  @cluster
   Scenario: A superseded owner stops at its next batch
     Given a 3-node cluster with 1 MiB segments
     When owner "first" takes stream "session-1" over
@@ -22,6 +23,7 @@ Feature: An owned stream has one owner, who numbers its events densely
   # `Client::own` claims again, once, past the fence
   # (the OwnedClockAhead model, crates/models/src/owned.rs). It supersedes the first as any
   # takeover does, and holds every event acknowledged before.
+  @cluster
   Scenario: An owner whose clock is behind a superseded owner's takes the stream over past its fence
     Given a 3-node cluster with 1 MiB segments
     When owner "ahead" takes stream "session-ahead" over with a clock 1 hour ahead
@@ -32,6 +34,7 @@ Feature: An owned stream has one owner, who numbers its events densely
     When owner "second" appends 2 events to stream "session-ahead"
     Then owner "second" reads every acknowledged event of stream "session-ahead" at its number, 5 of them
 
+  @cluster
   Scenario: No sequence number is lost or given twice across takeovers with a node killed
     Given a 3-node cluster with 1 MiB segments
     When owner "first" takes stream "session-1" over
@@ -49,6 +52,7 @@ Feature: An owned stream has one owner, who numbers its events densely
     Then owner "third" reads every acknowledged event of stream "session-1" at its number, 35 of them
     And owner "second"'s next append to stream "session-1" is refused, as another owner took over
 
+  @cluster
   Scenario: A delete during a takeover deletes the stream for its owners, and its name starts again at 0
     Given a 3-node cluster with 1 MiB segments
     When owner "first" takes stream "session-1" over
@@ -65,6 +69,7 @@ Feature: An owned stream has one owner, who numbers its events densely
     And node 1 is killed and restarted
     Then owner "third" reads every acknowledged event of stream "session-1" at its number, 3 of them
 
+  @cluster
   Scenario: A delete of a stream its owner has written nothing to yet deletes it for that owner
     Given a 3-node cluster with 1 MiB segments
     When owner "first" takes stream "session-2" over
@@ -74,6 +79,7 @@ Feature: An owned stream has one owner, who numbers its events densely
     And owner "second" appends 2 events to stream "session-2"
     Then owner "second" reads every acknowledged event of stream "session-2" at its number, 2 of them
 
+  @cluster
   Scenario: Retention turns an owned stream's log over, and a takeover numbers on from where it was
     Given a 3-node cluster with 1 MiB segments, where stream "session-3" keeps 2 seconds
     When owner "first" takes stream "session-3" over
@@ -84,6 +90,7 @@ Feature: An owned stream has one owner, who numbers its events densely
     And owner "second" appends 3 events to stream "session-3"
     Then owner "first"'s next append to stream "session-3" is refused, as another owner took over
 
+  @cluster
   Scenario: A takeover after the stream's nodes moved keeps every event, with the node the move kept down
     The operator moves the stream: two of its three nodes hand it to two others and give it up.
     The one node the list kept is down before any owner writes again, so the next owner takes
@@ -103,6 +110,7 @@ Feature: An owned stream has one owner, who numbers its events densely
     When owner "second" appends 3 events to stream "session-7"
     Then owner "second" reads every acknowledged event of stream "session-7" at its number, 13 of them
 
+  @cluster
   Scenario: A takeover while the stream moves waits for its new nodes, and then keeps every event
     The operator moves the stream, and the one node the list kept goes down before the others
     hand it off. The two nodes the list put it on hold none of it yet: they promise nothing
@@ -123,6 +131,7 @@ Feature: An owned stream has one owner, who numbers its events densely
     And owner "second" takes stream "session-8" over
     Then owner "second" reads every acknowledged event of stream "session-8" at its number, 10 of them
 
+  @cluster
   Scenario: A node down while retention turned the log over is brought up by the next takeover
     A node that missed events while the others' retention took them can be sent them by no
     node: the owner tells it where retention left the log, and it holds what lies below as
@@ -138,6 +147,7 @@ Feature: An owned stream has one owner, who numbers its events densely
     And owner "second" appends 3 events to stream "session-6"
     Then owner "first"'s next append to stream "session-6" is refused, as another owner took over
 
+  @cluster
   Scenario: A checkpoint survives retention, and the next owner resumes from it with a node down
     An owner writes a checkpoint of its state into its stream. Retention takes what lies
     before it and nothing from it on, on every node, across a restart, and the next owner to
@@ -155,6 +165,7 @@ Feature: An owned stream has one owner, who numbers its events densely
     Then owner "second" is handed stream "session-7"'s checkpoint, and reads every acknowledged event from it on
     And after 4 more seconds every node up still holds stream "session-7" from its checkpoint on
 
+  @cluster
   Scenario: A handoff reaches every reader and the next owner, and fences no one
     An owner that hands its stream off writes a handoff naming who it hands to, with a note.
     Readers read it as the stream's last event, typed; whoever takes the stream over next is
@@ -169,6 +180,7 @@ Feature: An owned stream has one owner, who numbers its events densely
     Then owner "next" is told stream "session-8"'s last word is owner "first"'s handoff to "reviewer", noting "tests pass, over to you"
     And owner "first"'s next append to stream "session-8" is refused, as another owner took over
 
+  @cluster
   Scenario: A reader of any node never reads a superseded owner's event, across a node killed and restarted
     Given a 3-node cluster with 1 MiB segments
     When owner "first" takes stream "session-4" over
@@ -183,6 +195,7 @@ Feature: An owned stream has one owner, who numbers its events densely
     And owner "second" appends 1 events to stream "session-4"
     Then within 20 seconds a reader of every node reads exactly the acknowledged events of stream "session-4", 9 of them
 
+  @cluster
   Scenario: A node down for an owner's append reads it once it is back, with no append after
     Given a 3-node cluster with 1 MiB segments
     When owner "first" takes stream "session-idle" over
@@ -191,6 +204,7 @@ Feature: An owned stream has one owner, who numbers its events densely
     And node 2 is started
     Then within 20 seconds a reader of every node reads exactly the acknowledged events of stream "session-idle", 5 of them
 
+  @cluster
   Scenario: An operator reads who holds an owned stream's pen, with a node down
     `leader0-node owner <stream>` asks each node for its copy of the stream: the epoch it is
     fenced at (the owner that holds the pen), the runs of the log (each owner's epoch and
@@ -205,6 +219,7 @@ Feature: An owned stream has one owner, who numbers its events densely
     And stream "session-5" is deleted through node 0
     Then the operator's owner command shows stream "session-5" deleted on nodes 0 and 1, and that node 2 did not answer
 
+  @cluster
   Scenario: The node running an owner is killed mid-append: the owner claims again elsewhere, and no event is lost or stored twice
     An owner's owner runs on one node of the cluster. That node killed while the owner
     appends, the owner does not know whether its append in flight was stored. It claims the
@@ -217,6 +232,7 @@ Feature: An owned stream has one owner, who numbers its events densely
     And node 0 is killed while owner "first" appends 200 events to stream "session-10", and owner "first" claims it again and sends on
     Then owner "first" reads every acknowledged event of stream "session-10" at its number, 205 of them
 
+  @cluster
   Scenario: The node running a takeover is killed while it brings a node up: the next claim holds every event, and fences the first
     Given a 3-node cluster with 1 MiB segments
     When owner "first" takes stream "session-11" over through node 1
@@ -228,6 +244,7 @@ Feature: An owned stream has one owner, who numbers its events densely
     Then owner "second" reads every acknowledged event of stream "session-11" at its number, 300 of them
     And owner "first"'s next append to stream "session-11" is refused, as another owner took over
 
+  @cluster
   Scenario: A plain writer's batch is refused on a stream an owner took over
     A node that has promised ownership refuses an incompatible plain writer's batch, so a
     writer cannot acknowledge copies beside the owner.
@@ -237,6 +254,7 @@ Feature: An owned stream has one owner, who numbers its events densely
     Then a new writer of stream "session-1" is refused by node 0
     And owner "first" reads every acknowledged event of stream "session-1" at its number, 1 of them
 
+  @cluster
   Scenario: A plain writer's batch acknowledged on one node keeps every claim out, through the other nodes too
     A writer may have its batch acknowledged on one node alone (1 copy), and nothing on the
     other nodes says so. A claim of a stream no owner has held therefore needs every node's
@@ -254,6 +272,7 @@ Feature: An owned stream has one owner, who numbers its events densely
     When node 0 is started
     Then owner "first" taking stream "plain-1" over through node 1 is refused, as a writer wrote it
 
+  @cluster
   Scenario: A plain writer's batch acknowledged on a majority keeps a claim out, asked of the node that missed it
     Given a 3-node cluster with 1 MiB segments
     When node 2 is stopped
@@ -261,6 +280,7 @@ Feature: An owned stream has one owner, who numbers its events densely
     And node 2 is started
     Then owner "first" taking stream "plain-2" over through node 2 is refused, as a writer wrote it
 
+  @cluster
   Scenario: With a node down a new owned stream cannot be claimed, and once claimed a majority takes it over
     A stream no owner has held needs every node's promise; once an owner's log is on its nodes,
     every one of them refuses a plain writer, and the next claim needs a majority.
@@ -274,6 +294,7 @@ Feature: An owned stream has one owner, who numbers its events densely
     And owner "second" takes stream "session-13" over
     Then owner "second" reads every acknowledged event of stream "session-13" at its number, 2 of them
 
+  @cluster
   Scenario: A stream of an owned class takes no plain writer, and is claimed by a majority with a node down
     An operator's list makes a class of streams owned: no node takes a plain writer's batch of
     one, so no batch can be acknowledged on one node alone, and a stream of it no owner has held
@@ -287,6 +308,7 @@ Feature: An owned stream has one owner, who numbers its events densely
     And node 2 is started
     Then owner "first" reads every acknowledged event of stream "session/1" at its number, 2 of them
 
+  @cluster
   Scenario: A node wiped and started on a config that lacks an owned class refuses a plain writer of it, once it has heard a peer
     A node whose config names peers asks them for their list before it acknowledges anything,
     and goes by the newest: a node that lost its data takes no plain writer of a class its
@@ -299,6 +321,7 @@ Feature: An owned stream has one owner, who numbers its events densely
     Then node 2 says it has heard its peers since it started, within 10 seconds
     And a new writer of stream "session/2" is refused by node 2
 
+  @cluster
   Scenario: A new cluster's first appends are acknowledged
     Each node of a new cluster asks its peers for their list before its first acknowledgement:
     the first appends through each node, straight after the nodes start, are acknowledged.
@@ -307,6 +330,7 @@ Feature: An owned stream has one owner, who numbers its events densely
     And a writer appends a batch to stream "first-1" through node 1 with 2 copies
     And a writer appends a batch to stream "first-2" through node 2 with 2 copies
 
+  @cluster
   Scenario: An owner's event of 5 MiB, past what a batch in JSON held, is stored whole and read back
     Given a 3-node cluster with 8 MiB segments
     When owner "first" takes stream "session-12" over

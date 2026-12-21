@@ -1,4 +1,4 @@
-@import @enterprise
+@import
 Feature: A Community node's data is taken into a cluster, and back out to a Community node
   An operator outgrows one Community node: they stop it, start the Enterprise node on the same
   config and data directory, add nodes and give every node the list with three copies of every
@@ -11,6 +11,7 @@ Feature: A Community node's data is taken into a cluster, and back out to a Comm
   whole, or of a directory that holds no log, is refused.
   (the design notes, delivery step 2.)
 
+  @cluster
   Scenario: A Community node is taken into a cluster of three, and the cluster is exported back to a Community node
     Given nodes of the Community edition
     And a 1-node cluster with 1 MiB segments
@@ -48,6 +49,7 @@ Feature: A Community node's data is taken into a cluster, and back out to a Comm
   # The Community node restored from the file is then the data: an export of a node that holds
   # only some of the streams is refused unless the operator says so, and one of a directory
   # that holds no log (a wrong config) is refused rather than written empty.
+  @cluster
   Scenario: The export of a node that is not the cluster's whole is refused, unless the operator says so
     Given a 3-node cluster with 1 MiB segments
     When the operator gives every node the list of all 3 nodes, with 2 copies of the streams "*"

@@ -71,7 +71,7 @@ Feature: A node stays within its memory, whatever is asked of it
     And 3 seconds pass
     Then no node was killed or exited, every node answers, and no node's memory passed 256 MiB
 
-  @enterprise
+  @cluster
   Scenario: Readers that open feeds through a node that does not store the stream and stop reading
     Expected: a relayed feed (`relay_feed`) takes room on its reader's connection before it
     reads a frame from the stream's node, as a local feed does, so a connection that takes
@@ -240,7 +240,8 @@ Feature: A node stays within its memory, whatever is asked of it
     And node 0 is killed and restarted
     Then no node was killed or exited, every node answers, and no node's memory passed 1536 MiB
 
-  @stress @enterprise
+  @stress
+  @cluster
   Scenario: A replaced node pulls everything, under retention and the cleaner, then a restart
     Expected: repair follows the peer's log a page at a time, and the streams it wakes on the
     peer and stores on the new node leave RAM between passes; the node cap drops segments

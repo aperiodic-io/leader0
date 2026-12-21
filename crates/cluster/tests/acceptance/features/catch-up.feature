@@ -1,4 +1,4 @@
-@storage @enterprise
+@storage
 Feature: A reader catching up does not hold back the live feeds
   A reader far behind (a consumer started late, replaying a stream from its start) reads its
   backlog from the node's absorbed segments, a megabyte an answer, as fast as answers come. The
@@ -10,6 +10,7 @@ Feature: A reader catching up does not hold back the live feeds
   longer with the reads on the feeds' thread); with one core the two threads share it, and a
   live batch takes about 7 ms longer either way.
 
+  @node
   Scenario: A live feed keeps its latency while a reader replays a backlog from its start
     Given a 1-node cluster with 1 MiB segments
     When a writer appends 20000 batches of 4000 bytes to stream "history" with 1 copy
@@ -18,6 +19,7 @@ Feature: A reader catching up does not hold back the live feeds
     When a reader reads stream "history" from its start, over and over
     Then batches appended to the followed stream for 5 seconds reach the feed, 99 of every 100 within 250 milliseconds, and on average within 2 times as long as before the reader or 2000 microseconds longer, whichever is more
 
+  @node
   Scenario: A live feed keeps its latency while another follower reads a stream far behind its end
     Given a 1-node cluster with 64 MiB segments
     When another client follows stream "history" and does not read it
@@ -27,6 +29,7 @@ Feature: A reader catching up does not hold back the live feeds
     When that client reads its feed, 10 batches every millisecond
     Then batches appended to the followed stream for 5 seconds reach the feed, 99 of every 100 within 250 milliseconds, and on average within 2 times as long as before the reader or 2000 microseconds longer, whichever is more
 
+  @node
   Scenario: A live feed keeps its latency while another follower reads far behind in segments its stream fills
     Given a 1-node cluster with 16 MiB segments
     When another client follows stream "history" and does not read it

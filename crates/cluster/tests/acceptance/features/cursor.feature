@@ -1,4 +1,4 @@
-@cursor @enterprise
+@cursor
 Feature: A reader's cursor across writer starts
   Every start of a producer is a new writer log, and a reader's position names where it
   stands in each log it has read. A producer that crash-loops starts hundreds of times a day.
@@ -12,6 +12,7 @@ Feature: A reader's cursor across writer starts
   Background:
     Given a 3-node cluster with 1 MiB segments
 
+  @cluster
   Scenario: A reader reads on past more starts of a writer than a position names, across a node killed and restarted
     When writer "crash-looping" of stream "churn" starts 1500 times, an event each start, while a reader of group "g" reads along
     And node 2 is killed
@@ -29,6 +30,7 @@ Feature: A reader's cursor across writer starts
   # and keeps the newest by the order each node keeps its record by (the Resume model in
   # crates/models/src/consumers.rs: the one-node read Jepsen's cursor workload caught, a group
   # resumed at 15 after 18; a late commit is the ordering rule's, MC_resume_node_time).
+  @cluster
   Scenario: A group reopens at its last acknowledged commit through a node that missed it
     When a writer appends 10 batches of 100 bytes with 2 copies
     And reader group "g" commits a position in the writer's stream at batch 5 through node 0
@@ -39,6 +41,7 @@ Feature: A reader's cursor across writer starts
     And a reader of reader group "g" whose client asks node 2 first resumes at batch 9 of the writer's stream
     And node 2 does not hold reader group "g"'s position in the writer's stream at batch 9
 
+  @cluster
   Scenario: A late commit does not move a group back, across a node killed and restarted
     When a writer appends 10 batches of 100 bytes with 2 copies
     And reader group "g" commits a position in the writer's stream at batch 9 through node 0
@@ -47,6 +50,7 @@ Feature: A reader's cursor across writer starts
     Then a reader of reader group "g" whose client asks node 1 first resumes at batch 9 of the writer's stream
     And a reader of reader group "g" whose client asks node 0 first resumes at batch 9 of the writer's stream
 
+  @cluster
   Scenario: A rewound group resumes where it was taken back, though a reader from before the rewind commits after it
     When a writer appends 10 batches of 100 bytes with 2 copies
     And reader group "g" commits a position in the writer's stream at batch 9 through node 0

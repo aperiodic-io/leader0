@@ -1,4 +1,4 @@
-@upgrade @enterprise
+@upgrade
 Feature: A cluster is upgraded and rolled back node by node, with clients writing and reading
   An operator replaces the node binary on one machine at a time. Nodes of the previous
   release and of this one then serve one cluster together, for as long as the rollout takes,
@@ -12,6 +12,7 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
   placement 3). `scripts/previous-node.sh` builds it and holds the pin, to replace by tagging a
   release.)
 
+  @cluster
   Scenario: A node of this release serves beside nodes of the previous one, and a rollback of it is refused
     Given nodes of the previous release
     And a 3-node cluster with 1 MiB segments
@@ -26,6 +27,7 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
   # A batch's identity is (stream, writer, epoch, first sequence) on either release: a
   # producer's retry of a batch it sent before the rollout is a duplicate after it, and after a
   # refused rollback, and a reader group's saved position is where the group left it.
+  @cluster
   Scenario: A retried batch stays a duplicate and a saved position holds, through an upgrade and a refused rollback
     Given nodes of the previous release
     And a 3-node cluster with 1 MiB segments
@@ -46,6 +48,7 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
 
   # A stream's summary is written as the oldest version that says it all: a writer that
   # stopped, its newest batch older than the segment it ends in, needs nothing newer.
+  @cluster
   Scenario: A stream one of whose two writers stopped is read after a rollback of a node is refused
     Given nodes of the previous release
     And a 3-node cluster with 1 MiB segments
@@ -59,6 +62,7 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
   # Repair asks a peer for its inventory in the binary format, which both releases speak.
   # Each repairs from the other: a node of either release that was down catches up from the
   # rest.
+  @cluster
   Scenario: A node of this release and nodes of the previous one repair each other
     Given nodes of the previous release
     And a 3-node cluster with 1 MiB segments
@@ -73,6 +77,7 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
     Then every acknowledged batch is held by all 3 nodes
 
   @nightly
+  @cluster
   Scenario: Every node is rolled to this release under writes and reads, and a rollback of one is refused
     Given nodes of the previous release
     And a 3-node cluster with 1 MiB segments
@@ -88,6 +93,7 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
 
   # A feed's request is a stream and a cursor on either release: a reader (a client, a gateway,
   # a node carrying the feed) upgraded before the stream's nodes is still taken by them.
+  @cluster
   Scenario: A tail is read through nodes of either release while the cluster rolls
     Given nodes of the previous release
     And a 4-node cluster with 1 MiB segments
@@ -100,6 +106,7 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
   # an earlier change's review: an SDK of this release asks a read for the nodes' times, and a node of the
   # previous release that does not store the stream passes the request to the stream's holder
   # as it came, and the holder's answer back, with the times.
+  @cluster
   Scenario: A read that asks for the nodes' times is answered through a node of the previous release that does not store its stream
     Given nodes of the previous release
     And a 4-node cluster with 1 MiB segments
@@ -116,6 +123,7 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
   # release comes from, not the pinned previous release: a control plane of nodes of both needs
   # one version of its messages (the build of that commit is why it is nightly).
   @nightly
+  @cluster
   Scenario: An audit record left pending by a leader of the previous release is stored once by a leader of this one
     Given nodes of the commit this release comes from
     And a 3-node cluster with 1 MiB segments, where stream "acme/_audit" has 2 copies, where the nodes keep the control plane, where the nodes keep an audit log
@@ -137,6 +145,7 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
   # compact/<hex>.snap (PCS2). A node of this release carries each into streams.redb at its first
   # start, once, and removes the file: the newest value of every key outlives the upgrade and
   # every restart after it, and the log replayed past the snapshot is still newer than it.
+  @cluster
   Scenario: A compacted stream's newest values are read back after an upgrade and a restart
     Given nodes of the previous release
     And a 3-node cluster with 1 MiB segments, where stream "state" is compacted
@@ -160,6 +169,7 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
   # config list, which places nothing, so a node mid-move is new to its streams till it
   # settles), and a node restarted with what it held answers no read with nothing more till it
   # heard a peer. Reads stay whole through the upgrade, and the node is caught up again soon.
+  @cluster
   Scenario: A node upgraded in a cluster that adopted a list reads whole, and is caught up again within seconds
     Given nodes of the previous release
     And a 3-node cluster with 1 MiB segments
