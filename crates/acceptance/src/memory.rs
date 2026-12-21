@@ -11,7 +11,7 @@
 use super::*;
 use cucumber::gherkin::Step;
 use futures::StreamExt;
-use leader0_cluster::rpc::RpcClient;
+use leader0_wire::rpc::RpcClient;
 
 /// A memory cgroup of one node.
 pub struct Cgroup {
@@ -273,7 +273,7 @@ pub async fn answers(w: &Mesh, i: usize) -> bool {
     let body = Bytes::from(serde_json::to_vec(&req).unwrap());
     let ask = async {
         let t = Duration::from_secs(5);
-        let c = leader0_cluster::transport::connect(&w.addrs[i], t).await?;
+        let c = leader0_wire::transport::connect(&w.addrs[i], t).await?;
         let hello = Hello {
             token: w.token.clone(),
             node_id: None,
@@ -294,7 +294,7 @@ pub fn tail(log: &str) -> String {
 /// A connection to node `i` of its own, past the hello.
 pub async fn conn(w: &Mesh, i: usize) -> Arc<RpcClient> {
     let t = Duration::from_secs(30);
-    let c = leader0_cluster::transport::connect(&w.addrs[i], t)
+    let c = leader0_wire::transport::connect(&w.addrs[i], t)
         .await
         .unwrap();
     let hello = Hello {

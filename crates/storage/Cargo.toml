@@ -17,7 +17,7 @@ sim = ["dep:turmoil"]
 bytes = "1"
 crc32c = "0.6"
 # fallocate, safely. `use-libc`: through libc, where the acceptance tests' shim of a full disk
-# sees it (tests/acceptance/lostwrites.c)
+# sees it (crates/acceptance/src/lostwrites.c)
 rustix = { version = "1", features = ["fs", "use-libc"] }
 thiserror = "2"
 # the clock (`clock::tokio_now`, and `now` under `sim`)

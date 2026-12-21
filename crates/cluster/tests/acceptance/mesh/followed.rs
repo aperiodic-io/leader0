@@ -3,7 +3,8 @@
 //! stream is left in any file of a node that is up, or in the object store (the archive and the
 //! cold tier).
 
-use super::*;
+use leader0_acceptance::*;
+use leader0_cluster as _;
 
 #[given(
     regex = r#"^a 3-node cluster with 1 MiB segments, where tenant sessions under "([\w/*-]+)" keep (\d+) seconds and are tiered in the object store it is archived to every second, that follows deletes within (\d+) seconds$"#
@@ -11,7 +12,7 @@ use super::*;
 pub async fn followed_cluster(w: &mut Mesh, class: String, secs: u64, within: u64) {
     let none = String::new;
     let s = secs.to_string();
-    super::cluster(
+    leader0_acceptance::cluster(
         w,
         3,
         1,
@@ -62,7 +63,7 @@ pub fn stored(
 )]
 pub async fn session_tiered(w: &mut Mesh, secs: u64, stream: String) {
     let began = Instant::now();
-    let epoch = super::tiered::session_epoch(w, &stream).await;
+    let epoch = leader0_acceptance::tiered::session_epoch(w, &stream).await;
     let n = w.session.len() as u64;
     let ws = WriterState {
         stream: stream.clone(),

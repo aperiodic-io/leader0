@@ -1,4 +1,4 @@
-@storage @enterprise
+@storage
 Feature: A node whose disk fills up or fails an fsync stops, and comes back with everything
   A write or an fsync that fails is fatal (ack means durable): the log refuses every later
   write, and the node exits with status 70 so its supervisor restarts it. A full disk is such
@@ -12,6 +12,7 @@ Feature: A node whose disk fills up or fails an fsync stops, and comes back with
   here are the shim of `lostwrites.c`: a write that would grow a file, and a new file, fail
   with ENOSPC while the disk is full; a write into a segment's preallocated space does not.)
 
+  @cluster
   Scenario: A node whose disk fills up exits, does not stay up while full, and comes back whole
     Given a filesystem that can fill up
     And a 3-node cluster with 1 MiB segments
@@ -30,6 +31,7 @@ Feature: A node whose disk fills up or fails an fsync stops, and comes back with
   # The fsync error of fsyncgate: the kernel may have dropped the pages, so a retry that
   # succeeds proves nothing. The node acknowledges nothing after it, exits, and recovers
   # from what is on disk.
+  @cluster
   Scenario: A node whose fsync fails exits, does not start while it fails, and comes back whole
     Given a filesystem that can fail an fsync
     And a 3-node cluster with 1 MiB segments
@@ -48,6 +50,7 @@ Feature: A node whose disk fills up or fails an fsync stops, and comes back with
   # placement) is on that disk too. redb latches a failed fsync, and every later commit and read
   # of the file fails: a node that went on would acknowledge writes it can never checkpoint. It
   # exits as for its log, and recovers from its log, which holds every write it acknowledged.
+  @cluster
   Scenario: A node whose streams database's fsync fails exits, and starts again with every write
     Given a filesystem that can fail an fsync
     And a 3-node cluster with 1 MiB segments

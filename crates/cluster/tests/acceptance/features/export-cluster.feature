@@ -1,4 +1,4 @@
-@export @enterprise
+@export
 Feature: A cluster's export: each stream's archiver exports it, and another takes over when it dies
   An Enterprise cluster archives each stream from one of its nodes, the first of the stream's
   list whose heartbeat in the object store is fresh; the export follows it, to the table of the
@@ -13,6 +13,7 @@ Feature: A cluster's export: each stream's archiver exports it, and another take
   conversation's repeated history is stored once and rebuilt by a join. The examples of
   the design notes, the page that shows how to query them, run as printed against them.
 
+  @cluster
   Scenario: The node exporting a stream dies mid-export, and another node of the stream finishes the table, each event once
     Given a 3-node cluster with 1 MiB segments, archived every second to a directory
     And every node exports class "raw.*" to the export table every 200 ms

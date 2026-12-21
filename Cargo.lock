@@ -1635,6 +1635,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
+name = "leader0-acceptance"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "crc32c",
+ "cucumber",
+ "futures",
+ "leader0-client",
+ "leader0-kafka",
+ "leader0-node",
+ "leader0-storage",
+ "leader0-wire",
+ "libc",
+ "proptest",
+ "rand 0.9.5",
+ "rcgen",
+ "redb",
+ "ring",
+ "rskafka",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "xxhash-rust",
+ "zstd 0.14.4",
+]
+
+[[package]]
 name = "leader0-bench"
 version = "0.9.0"
 dependencies = [
@@ -1680,9 +1709,8 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "leader0-acceptance",
  "leader0-client",
- "leader0-cluster",
- "leader0-kafka",
  "leader0-node",
  "leader0-storage",
  "leader0-wire",
@@ -1698,7 +1726,6 @@ dependencies = [
  "rcgen",
  "redb",
  "ring",
- "rskafka",
  "rustls-pki-types",
  "serde",
  "serde_json",

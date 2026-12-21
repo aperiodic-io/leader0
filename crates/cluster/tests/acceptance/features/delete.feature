@@ -1,4 +1,4 @@
-@delete @enterprise
+@delete
 Feature: A deleted stream is gone from every node, for good
   Deleting a stream removes every writer log of it from every node. A node that was down during
   the delete comes back holding the stream: it hands nothing back to the nodes that deleted it,
@@ -7,6 +7,7 @@ Feature: A deleted stream is gone from every node, for good
   Its bytes follow: within the bound the operator sets (`delete_within_ms`) none of them is in
   any file of a node that is up, or in the object store (the archive, and the cold tier).
 
+  @cluster
   Scenario: A stream deleted while a node was down is deleted there too and never comes back
     Given a 3-node cluster with 1 MiB segments
     When a writer appends 40 batches of 1000 bytes to stream "session-1" with 3 copies
@@ -26,6 +27,7 @@ Feature: A deleted stream is gone from every node, for good
     Then stream "session-1" holds no batch on any node
     And a cursor reads every batch of stream "session-2" from every node
 
+  @cluster
   Scenario: A deleted stream's name works again for a writer that starts after the delete
     Given a 3-node cluster with 1 MiB segments
     When a writer appends 20 batches of 1000 bytes to stream "session-1" with 3 copies
@@ -36,6 +38,7 @@ Feature: A deleted stream is gone from every node, for good
     When node 1 is killed and restarted
     Then every node serves exactly the new writer's 10 batches of stream "session-1"
 
+  @cluster
   Scenario: A tenant deletes its own streams and no one else's
     Given a 3-node cluster with 1 MiB segments, where tenant "acme" holds a token for "acme/" and peers have their own token
     When the tenant "acme" appends 10 batches of 500 bytes to stream "acme/session-1" with 2 copies
@@ -45,6 +48,7 @@ Feature: A deleted stream is gone from every node, for good
     When the tenant "acme" deletes stream "acme/session-1" through node 2
     Then stream "acme/session-1" holds no batch on any node
 
+  @cluster
   Scenario: Only a delete request deletes: a client cannot write a node's delete records
     Given a 3-node cluster with 1 MiB segments
     When a writer appends 10 batches of 500 bytes to stream "session-1" with 3 copies

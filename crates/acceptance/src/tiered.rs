@@ -4,7 +4,7 @@
 
 use super::*;
 
-/// The S3 stand-in's process (tests/acceptance/s3-server), if a scenario's store is one.
+/// The S3 stand-in's process (s3-server), if a scenario's store is one.
 #[derive(Debug, Default)]
 pub struct S3(Option<Child>);
 
@@ -17,7 +17,7 @@ impl Drop for S3 {
     }
 }
 
-/// The S3 stand-in (tests/acceptance/s3-server), built once: its own workspace and lockfile,
+/// The S3 stand-in (s3-server), built once: its own workspace and lockfile,
 /// built into the workspace's target directory.
 pub fn s3_server() -> PathBuf {
     // (built beside the suite's other binaries, as CI's acceptance-build does:
@@ -26,7 +26,7 @@ pub fn s3_server() -> PathBuf {
     if built.exists() {
         return built;
     }
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/acceptance/s3-server");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("s3-server");
     let target = repo().join("target/s3-server");
     // (the cargo that built this binary, with its own rustc: a toolchain's cargo runs the
     // `rustc` on PATH, rustup's, which picks no toolchain for a build script outside the

@@ -1,4 +1,4 @@
-@cursor @enterprise
+@cursor
 Feature: A reader's cursor across writers that never come back
   A producer named after its pod is a new writer on every rollout, eviction and drain, and the
   writer before it never writes again. A reader of its stream reads on past any number of such
@@ -9,6 +9,7 @@ Feature: A reader's cursor across writers that never come back
   Background:
     Given a 3-node cluster with 1 MiB segments, where stream "pods" keeps 10 seconds
 
+  @cluster
   Scenario: A reader reads on past more writers than a position names, once retention took what they sent, across a node killed and restarted
     When 1500 writers "pod-N" of stream "pods" send an event each, a new name each, while a reader of group "g" reads along
     And node 2 is killed

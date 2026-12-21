@@ -6,7 +6,7 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
   dropping its oldest sealed segments, after copying forward what streams still retain in them
   under their own retention, and restarting scans only the active segment.
 
-  @enterprise
+  @cluster
   Scenario: A batch whose payload does not read on one node: a reader gets it from another, or an error, never the batch after it alone
     Given a 3-node cluster with 4 MiB segments
     When the operator sets "tail_cache_bytes" to 0 in node 0's config
@@ -16,14 +16,14 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
     Then a cursor read of stream "s" from node 0 gets both of its batches or an error
     And an SDK reader of stream "s" that asks node 0 first reads both of its events
 
-  @enterprise
+  @cluster
   Scenario: A compressed batch whose block does not decompress is refused, not acknowledged and then unreadable
     Given a 3-node cluster with 1 MiB segments
     When a writer appends 5 batches of 1000 bytes to stream "zipped-1" with 2 copies
     Then a client's compressed batch to stream "zipped-2" whose block does not decompress is refused by every node, and no node serves stream "zipped-2"
     And a cursor reads every batch of stream "zipped-1" from every node
 
-  @enterprise
+  @cluster
   Scenario: A producer that compresses its batches with zstd is read by every reader, across a node's restart
     Expected: a producer set to zstd (`Producer::set_batch_codec`) stores its batches as PCZ3, which every
     node takes, replicates and serves as it does lz4's; one whose zstd block does not decompress is refused.
@@ -244,7 +244,7 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
     Given a 1-node cluster with 1 MiB segments and 4 MiB retention, where stream "low" retains 2 MiB
     Then the log of node 0 has no warning of what its streams retain
 
-  @enterprise
+  @cluster
   Scenario: A low-volume stream keeps its own retention on every node while the node cap turns over
     Given a 3-node cluster with 1 MiB segments and 4 MiB retention, where stream "low" retains 2 MiB
     When a writer appends 300 batches of 2000 bytes to stream "low" with 3 copies
@@ -253,7 +253,7 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
     Then the oldest batch of stream "high" is gone from every node
     And a cursor reads every batch of stream "low" from every node
 
-  @enterprise
+  @cluster
   Scenario: A session stream keeps its class's retention on every node while the node cap turns over
     Given a 3-node cluster with 1 MiB segments and 4 MiB retention, where stream "acme/*" retains 2 MiB
     When a writer appends 300 batches of 2000 bytes to stream "acme/session-1" with 3 copies
@@ -286,7 +286,7 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
   # (the log was written with an fsync per group: the open decides a lost tail by how it was
   # written, as its manifest says, not by the config it starts with. Write caching with one
   # copy makes it an Enterprise scenario)
-  @enterprise
+  @cluster
   Scenario: Damage followed by later data stops the node, though its operator has turned write caching on
     Given a 1-node cluster with 4 MiB segments
     When a writer appends 200 batches of 2000 bytes with 1 copy
@@ -305,7 +305,8 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
   # writes the segment's index; results/copy-forward.md has the release binary's numbers. The
   # copies are not bounded, copy_ratio 1e300, or the default would cut "low" instead. Write
   # caching makes it an Enterprise scenario: a Community node refuses it with one copy)
-  @nightly @copy-forward @enterprise
+  @nightly @copy-forward
+  @cluster
   Scenario: Appends are answered within seconds while a capped log rolls and retention copies forward
     Given a 1-node cluster with 64 MiB segments and 192 MiB retention, where stream "low" retains 1024 MiB, where a batch is acknowledged once written, where its copies are not bounded
     When 64 writers each append 40000 batches of 1 bytes with 1 copy, one in 4 of them to stream "low"
@@ -318,7 +319,7 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
   # that found no spare write a whole segment of zeros on the WAL thread, on every node at
   # once (256 MiB: acks stalled 1.3-2.2 s); the zeros its preallocator wrote meanwhile landed
   # between the deferred fsyncs. (The bound is CI's: a debug node, a shared runner's disk.)
-  @enterprise
+  @cluster
   Scenario: A write-caching node whose config does not name the spare fill writes no spare of zeros and keeps acknowledging across rolls
     Given nodes that acknowledge a write up to 100 ms before its fsync
     And a 3-node cluster with 4 MiB segments

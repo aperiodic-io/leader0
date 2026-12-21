@@ -1,10 +1,11 @@
-@moves @enterprise
+@moves
 Feature: The list of a cluster's nodes changes while the cluster holds data
   An operator adds nodes to a cluster, or takes one out, by giving every node a new list of the
   nodes (`leader0-node place`). Streams then move: a node that is no longer one of a stream's
   nodes hands it to the stream's new nodes and gives it up once they hold all of it. Nothing
   acknowledged is lost or becomes unreadable on the way, and clients go on writing.
 
+  @cluster
   Scenario: Two nodes added to a cluster of three take streams from it, and the others give them up
     Given a 3-node cluster with 1 MiB segments
     When a writer appends 30 batches of 1000 bytes to stream "session-1" with 3 copies
@@ -23,6 +24,7 @@ Feature: The list of a cluster's nodes changes while the cluster holds data
     And a cursor reads every batch of stream "session-4" from every node
     And every node's metrics say it goes by list 1 and hands off no stream
 
+  @cluster
   Scenario: Clients write while streams move, and a node killed on the way finishes after it restarts
     Given a 3-node cluster with 1 MiB segments
     When a writer appends 30 batches of 1000 bytes to stream "session-1" with 2 copies
@@ -40,6 +42,7 @@ Feature: The list of a cluster's nodes changes while the cluster holds data
 
   # Placement rule config_agree (crates/models/src/mesh_b.rs, MC_move_join): a node added with a
   # config naming the cluster's nodes goes by a list they do not, till the operator gives one.
+  @cluster
   Scenario: A node added to the cluster says it is behind, not caught up, till the operator gives the list that adds it
     Given a 3-node cluster with 1 MiB segments
     When a writer appends 10 batches of 1000 bytes to stream "session-1" with 2 copies
@@ -53,6 +56,7 @@ Feature: The list of a cluster's nodes changes while the cluster holds data
     Then a cursor reads every batch of stream "session-1" from every node
     And a cursor reads every batch of stream "session-4" from every node
 
+  @cluster
   Scenario: A node added to the cluster that reaches none of the nodes its config names says so in its log
     Given a 3-node cluster with 1 MiB segments
     When node 0 is stopped
@@ -64,6 +68,7 @@ Feature: The list of a cluster's nodes changes while the cluster holds data
   # Placement EndCoversAckedMoved (crates/models/src/mesh_b.rs, MC_move_end): the Jepsen suite's
   # dedup found a consumer caught up without a batch acknowledged before a move, which the nodes
   # the stream left still held. A node new to a stream says "behind" till it settles.
+  @cluster
   Scenario: A consumer reading while its stream moves to added nodes is caught up only once it has every acknowledged batch
     Given a 3-node cluster with 1 MiB segments
     When node 2 is stopped
@@ -82,6 +87,7 @@ Feature: The list of a cluster's nodes changes while the cluster holds data
   # stream's old and new nodes share fewer than its copies, an append goes to both, so that a
   # reader going by either list finds it, and is acknowledged with no wait for a settle (the
   # nodes settle here only when the scenario says).
+  @cluster
   Scenario: A stream moved entirely to new nodes takes writes throughout the move, and keeps every acknowledged write
     Given a 5-node cluster with 1 MiB segments, where only a scenario's repair runs
     When the operator gives every node the list of nodes 0, 1 and 2
@@ -93,6 +99,7 @@ Feature: The list of a cluster's nodes changes while the cluster holds data
     Then stream "session-1" is stored on exactly 2 nodes
     And a consumer of stream "session-1" reading while the cluster settles is caught up only once it delivered every acknowledged batch
 
+  @cluster
   Scenario: A node taken out of the cluster hands off what it holds and keeps none of the streams
     Given a 5-node cluster with 1 MiB segments
     When a writer appends 20 batches of 1000 bytes to stream "session-1" with 3 copies
@@ -107,6 +114,7 @@ Feature: The list of a cluster's nodes changes while the cluster holds data
     And a cursor reads every batch of stream "session-1" from every node
     And a cursor reads every batch of stream "session-3" from every node
 
+  @cluster
   Scenario: A list that names two copies for a class of streams puts them on two nodes, whatever the nodes' configs say
     Given a 3-node cluster with 1 MiB segments
     When a writer appends 30 batches of 1000 bytes to stream "scratch/a" with 2 copies
@@ -119,6 +127,7 @@ Feature: The list of a cluster's nodes changes while the cluster holds data
     And a cursor reads every batch of stream "scratch/a" from every node
     And every node's metrics say it goes by list 1 and hands off no stream
 
+  @cluster
   Scenario: The operator is told which node did not take the list, and that node takes it from the others when it is back
     Given a 3-node cluster with 1 MiB segments
     When a writer appends 30 batches of 1000 bytes to stream "session-1" with 3 copies
@@ -132,6 +141,7 @@ Feature: The list of a cluster's nodes changes while the cluster holds data
     And stream "session-2" is stored on exactly 3 nodes
     And every node's metrics say it goes by list 1 and hands off no stream
 
+  @cluster
   Scenario: The operator is refused a new list while two nodes have not settled, and is told what forcing it can lose
     A list given while the cluster still moves streams under the one before can make a takeover
     of an owned stream number over acknowledged events: the command waits for every node but
@@ -148,6 +158,7 @@ Feature: The list of a cluster's nodes changes while the cluster holds data
 
   # (an earlier change) acme/session-1 is on nodes 1, 3 and 4 of the four nodes other than node 2, and
   # with 4 copies on nodes 1, 3, 4 and 2 of all five
+  @cluster
   Scenario: A tenant's stream is back on all its nodes after the operator changes the list twice while its nodes are down
     Given a 5-node cluster with 1 MiB segments
     When the operator gives every node the list of the nodes other than node 2

@@ -1,4 +1,4 @@
-@damage @storage @enterprise
+@damage @storage
 Feature: One node's damaged files are detected and repaired from the healthy majority, and two damaged nodes refuse loudly
   A disk can tear the end of a node's log, hand back a file shorter than it was, or flip bytes
   of its segments, indexes, manifest and streams database (the faults Jepsen's analysis of NATS
@@ -11,6 +11,7 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
   # (node 1 runs no retention pass, which would checkpoint past the record: its one checkpoint
   # is its start's, before the writer's batches, so the cut record is past it, as a crash's torn
   # write is)
+  @cluster
   Scenario Outline: A final record the disk kept to byte <kept> is cut, and repair fills it from the peers
     Given a 3-node cluster with 1 MiB segments
     When the operator sets "retention_interval_ms" to 3600000 in node 1's config
@@ -46,6 +47,7 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
   # A disk that loses records it synced leaves a log that reads as one that ends early. The
   # node's streams database says how far the log reached at its last checkpoint (at the end of
   # each start and each retention pass): a log that ends before it is refused.
+  @cluster
   Scenario: Acknowledged records the disk lost off the end of a node's log are refused, and a replaced copy is filled from its peers
     Given a 3-node cluster with 1 MiB segments
     When a writer appends 600 batches of 4000 bytes with 3 copies
@@ -62,6 +64,7 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
     When the writer appends 50 more batches
     Then every acknowledged batch is readable from node 1
 
+  @cluster
   Scenario: A node whose active segment is damaged before later records refuses to start, and a replaced copy is filled from its peers
     Given a 3-node cluster with 1 MiB segments
     When a writer appends 600 batches of 4000 bytes with 3 copies
@@ -79,6 +82,7 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
   # (the start reads a sealed segment's index, not the segment: a sealed segment cut short
   # is found by the reads it fails, each one, and by a scrub, which takes each batch back from
   # a peer, as for a record damaged in it: features/scrub.feature)
+  @cluster
   Scenario: A node whose oldest sealed segment is cut short fails the reads of what it lost, and a scrub restores them from its peers
     Given a 3-node cluster with 1 MiB segments
     When a writer appends 600 batches of 4000 bytes with 3 copies
@@ -90,6 +94,7 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
     And a scrub of node 1 finds no damaged batch
     And every acknowledged batch is readable from node 1
 
+  @cluster
   Scenario: A node whose sealed segment's index file is damaged rebuilds it from the segment
     Given a 3-node cluster with 1 MiB segments
     When a writer appends 600 batches of 4000 bytes with 3 copies
@@ -99,6 +104,7 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
     Then every acknowledged batch is readable from node 1
     And a scrub of node 1 finds no damaged batch
 
+  @cluster
   Scenario: A node whose manifest is damaged in both slots refuses to start, and one slot alone is survived
     Given a 3-node cluster with 1 MiB segments
     When a writer appends 600 batches of 4000 bytes with 3 copies
@@ -114,6 +120,7 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
     And repair has run on every node
     Then every acknowledged batch is readable from node 1
 
+  @cluster
   Scenario: Two nodes of three damaged: both refuse, the third serves what it holds, and a write is refused, not acknowledged short
     Given a 3-node cluster with 1 MiB segments
     When a writer appends 600 batches of 4000 bytes with 3 copies
@@ -136,6 +143,7 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
   # (a start reads each owned stream's fence and mark from its copy's record: one that does
   # not read is refused, never left out, which forgot the fence and took a plain writer's batch
   # on the stream)
+  @cluster
   Scenario: A node whose copy of an owned stream is damaged in its streams database refuses to start, and a replaced copy takes the owner's events
     Given a 3-node cluster with 1 MiB segments
     When owner "first" takes stream "session-1" over

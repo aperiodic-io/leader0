@@ -2,31 +2,13 @@
 //! archives it to its tenant's destination as an operator configures them, and an empty
 //! cluster is restored from the stores alone with the operator's commands.
 
-use super::*;
+pub use leader0_acceptance::archive::{gauge, reconfigure, series, start_all, up};
+use leader0_acceptance::*;
+use leader0_cluster as _;
 use std::collections::BTreeMap;
 
 pub fn store(w: &Mesh) -> PathBuf {
     w.root().join("archive")
-}
-
-/// Every node's config, edited as an operator would and the nodes restarted on it.
-pub async fn reconfigure(w: &Mesh, edit: impl Fn(&mut serde_json::Value)) {
-    for i in 0..w.n {
-        w.kill(i);
-        let p = w.root().join(format!("node-{i}.json"));
-        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-        edit(&mut v);
-        std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
-    }
-}
-
-pub async fn start_all(w: &Mesh) {
-    for i in 0..w.n {
-        w.start(i);
-    }
-    for i in 0..w.n {
-        w.wait_ready(i).await;
-    }
 }
 
 #[given(
@@ -44,7 +26,7 @@ pub async fn archived_cluster(
     two: String,
 ) {
     let none = String::new;
-    super::cluster(
+    leader0_acceptance::cluster(
         w,
         n,
         seg_mb,
@@ -71,7 +53,7 @@ pub async fn archived_cluster(
         "compact_grace_ms": 1000,
     });
     if to == "the S3 stand-in" {
-        archive = super::tiered::s3_store(w, &store(w), archive).await;
+        archive = leader0_acceptance::tiered::s3_store(w, &store(w), archive).await;
     }
     for name in [one, two].iter().filter(|n| !n.is_empty()) {
         std::fs::create_dir_all(dest(w, name)).unwrap();
@@ -156,30 +138,6 @@ pub async fn store_back(w: &mut Mesh, name: String) {
     let dir = dest(w, if name.is_empty() { "default" } else { &name });
     std::fs::remove_file(&dir).unwrap();
     std::fs::rename(dir.with_extension("away"), &dir).unwrap();
-}
-
-/// A series of node `i`, by destination: `name{destination="..."} value`.
-pub async fn series(w: &Mesh, i: usize, name: &str) -> BTreeMap<String, f64> {
-    let m = scrape(w, i).await;
-    let of = |l: &&str| l.split(['{', ' ']).next() == Some(name);
-    let sample = |l: &str| {
-        let dest = l.split('"').nth(1).unwrap_or_default().to_string();
-        (dest, l.rsplit(' ').next().unwrap().parse().unwrap())
-    };
-    let found: BTreeMap<_, _> = (series_of(&m).into_iter().filter(of).map(sample)).collect();
-    assert!(!found.is_empty(), "node {i} has no {name}:\n{m}");
-    found
-}
-
-/// The largest of a series of node `i` over its destinations.
-pub async fn gauge(w: &Mesh, i: usize, name: &str) -> f64 {
-    series(w, i, name).await.into_values().fold(0.0, f64::max)
-}
-
-/// The nodes that are up.
-pub fn up(w: &Mesh) -> Vec<usize> {
-    let procs = w.procs.lock().unwrap();
-    (0..w.n).filter(|i| procs[*i].is_some()).collect()
 }
 
 #[then(
@@ -481,7 +439,8 @@ pub async fn taken_over(w: &mut Mesh, secs: u64) {
 
 #[when(regex = r#"^the operator archives tenant "(\w+)" to destination "(\w+)"$"#)]
 pub async fn archive_to(w: &mut Mesh, tenant: String, name: String) {
-    let (ok, said) = super::operator(w, &["tenant", "--id", &tenant, "--archive", &name]).await;
+    let (ok, said) =
+        leader0_acceptance::operator(w, &["tenant", "--id", &tenant, "--archive", &name]).await;
     assert!(ok, "{said}");
 }
 
@@ -522,7 +481,7 @@ pub async fn holds_only(w: &mut Mesh, name: String, tenant: String) {
     let files: Vec<&Packed> = by_log.values().flatten().collect();
     let stored: u64 = files.iter().map(|c| c.len).sum();
     let named: u64 = files.iter().map(|c| c.to - c.from).sum();
-    let one = super::tenant_batch(&format!("{tenant}/session-1"), 0, 500).len() as u64;
+    let one = leader0_acceptance::tenant_batch(&format!("{tenant}/session-1"), 0, 500).len() as u64;
     println!(
         "      ({named} batches of {} bytes; {} chunks of {stored} bytes, {:.3} of one copy)",
         named * one,
@@ -614,14 +573,14 @@ pub async fn restore_cluster(
     restore_nodes(w, &more).await;
     if early {
         // (the operator has given the new cluster a tenant of its own meanwhile)
-        let (ok, said) = super::operator(w, &["tenant", "--id", "early"]).await;
+        let (ok, said) = leader0_acceptance::operator(w, &["tenant", "--id", "early"]).await;
         assert!(ok, "{said}");
     }
     let config = w.root().join("node-0.json");
     let mut args = vec!["restore-tenants", "--config", config.to_str().unwrap()];
     args.extend(more);
     args.extend(from.iter().flat_map(|f| ["--from", *f]));
-    let (ok, said) = super::operator(w, &args).await;
+    let (ok, said) = leader0_acceptance::operator(w, &args).await;
     // A run whose answer was lost after its commit is sent again (by `operator`, or by the
     // command itself to the next node), and the second time is refused what the first did:
     // the tenant exists, or was deleted. That is a restore done, which is what the nodes
@@ -643,12 +602,12 @@ pub async fn restore_cluster(
 /// The tenants as node `i` lists them (asked again while the call times out: that says
 /// nothing of them).
 pub async fn tenants_of(w: &Mesh, i: usize) -> Vec<(String, usize)> {
-    let q = leader0_cluster::proto::Control::Tenants;
+    let q = leader0_wire::proto::Control::Tenants;
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         match w.client().control(i, &q).await {
-            Err(e) if super::timed_out(&e) && Instant::now() < deadline => {}
-            Ok(leader0_cluster::proto::ControlResp::Tenants { tenants }) => return tenants,
+            Err(e) if leader0_acceptance::timed_out(&e) && Instant::now() < deadline => {}
+            Ok(leader0_wire::proto::ControlResp::Tenants { tenants }) => return tenants,
             other => panic!("node {i}: {other:?}"),
         }
     }
@@ -673,12 +632,12 @@ pub async fn append_known(
     i: usize,
     bytes: &Bytes,
     copies: u8,
-) -> anyhow::Result<leader0_cluster::client::Receipt> {
-    use leader0_cluster::proto::AckStatus;
+) -> anyhow::Result<leader0_wire::client::Receipt> {
+    use leader0_wire::proto::AckStatus;
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         match w.client().append(i, bytes, copies).await {
-            Err(e) if super::timed_out(&e) && Instant::now() < deadline => {}
+            Err(e) if leader0_acceptance::timed_out(&e) && Instant::now() < deadline => {}
             Ok(r) if r.ack.status == AckStatus::Unknown && Instant::now() < deadline => {}
             r => return r,
         }
@@ -794,7 +753,7 @@ pub async fn restore_took(w: &mut Mesh, secs: u64) {
     regex = r"^a producer's retry of a batch it was acknowledged before the loss stores nothing, and other bytes under its identity are refused$"
 )]
 pub async fn retry_is_a_duplicate(w: &mut Mesh) {
-    use leader0_cluster::proto::AckStatus;
+    use leader0_wire::proto::AckStatus;
     let ws = w.writers.last().unwrap();
     let held = w.fetch(0, ws, &[0, ws.acked - 1]).await;
     assert_eq!(held.len(), 2);
@@ -814,7 +773,7 @@ pub async fn retry_is_a_duplicate(w: &mut Mesh) {
         // (refused: a node's word, not a call that went unanswered)
         let refused = match &r {
             Ok(r) => !r.ack.is_success() && r.ack.status != AckStatus::Unknown,
-            Err(e) => !super::timed_out(e),
+            Err(e) => !leader0_acceptance::timed_out(e),
         };
         assert!(refused, "other bytes as {:?}: {r:?}", b.id);
     }
@@ -827,10 +786,10 @@ pub async fn retry_is_a_duplicate(w: &mut Mesh) {
 pub async fn key_reads(w: &mut Mesh, key: String, n: usize, stream: String) {
     // (a node takes a key once it has confirmed its copy of the control plane: seconds)
     let deadline = Instant::now() + Duration::from_secs(20);
-    let mc = super::key_client(w, &key);
+    let mc = leader0_acceptance::key_client(w, &key);
     for node in 0..w.n {
         loop {
-            let got = super::tenant_read(&mc, node, &stream).await;
+            let got = leader0_acceptance::tenant_read(&mc, node, &stream).await;
             if got.as_ref().is_ok_and(|g| g.len() == n) {
                 break;
             }

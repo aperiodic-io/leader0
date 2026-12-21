@@ -1,4 +1,4 @@
-@storage @enterprise
+@storage
 Feature: A compacted stream's newest values are bounded
   A compacted stream keeps every key's newest value in a node's RAM, and writes it whole to its
   snapshot. An operator caps the bytes of keys and values one compacted stream may hold
@@ -8,6 +8,7 @@ Feature: A compacted stream's newest values are bounded
   a stream too large for one answer are not sent: the node says to read the stream from a
   consumer.
 
+  @node
   Scenario: A compacted stream at its cap refuses a new key and takes an overwrite of no more bytes
     Given a 1-node cluster with 1 MiB segments, where stream "state" is compacted, where a compacted stream holds at most 4 bytes
     When the SDK puts key 0 = 10 to stream "state"
@@ -17,6 +18,7 @@ Feature: A compacted stream's newest values are bounded
     When the SDK puts key 0 = 20 to stream "state"
     Then the SDK reads the newest values of stream "state" as 0 = 20, 1 = 11
 
+  @node
   Scenario: A stream past a cap lowered across a restart still serves its values, and only growth is refused
     Given a 1-node cluster with 1 MiB segments, where stream "state" is compacted
     When the SDK puts key 0 = 10 to stream "state"
@@ -29,6 +31,7 @@ Feature: A compacted stream's newest values are bounded
     When the SDK puts key 0 = 20 to stream "state"
     Then the SDK reads the newest values of stream "state" as 0 = 20, 1 = 11, 2 = 12
 
+  @node
   Scenario: The newest values of a stream too large for one answer say to read it from a consumer
     Given a 1-node cluster with 16 MiB segments, where stream "state" is compacted
     When stream "state" gets 100 keys with values of 65536 bytes

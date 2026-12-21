@@ -10,7 +10,7 @@ Feature: An operator's scrub finds what a node's disk damaged and restores it fr
   batch's reads still fail until a scrub restores it. (Not a batch of a compacted stream, such
   as the readers' positions: its replay still refuses the start.)
 
-  @enterprise
+  @cluster
   Scenario: A batch damaged on one node's disk is found by a scrub and restored from a peer
     Given a 3-node cluster with 1 MiB segments
     When a writer appends 600 batches of 4000 bytes with 3 copies
@@ -26,7 +26,7 @@ Feature: An operator's scrub finds what a node's disk damaged and restores it fr
     Then every acknowledged batch is readable from node 1
     And a scrub of node 1 finds no damaged batch
 
-  @enterprise
+  @cluster
   Scenario: A node restarted with a damaged batch in its dedup window starts, and a scrub restores the batch
     Given a 3-node cluster with 1 MiB segments
     When a writer appends 600 batches of 4000 bytes with 3 copies
@@ -48,7 +48,7 @@ Feature: An operator's scrub finds what a node's disk damaged and restores it fr
     Then a scrub of node 0 finds 1 damaged batch and restores none
     And a scrub of node 0 finds 1 damaged batch and restores none
 
-  @enterprise
+  @cluster
   Scenario: A scrub with every peer down says the peers were not asked, not that none holds the batch
     Given a 3-node cluster with 1 MiB segments
     When a writer appends 600 batches of 4000 bytes with 3 copies

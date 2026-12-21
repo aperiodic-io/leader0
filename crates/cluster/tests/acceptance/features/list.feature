@@ -1,9 +1,10 @@
-@list @enterprise
+@list
 Feature: A tenant lists its streams
   A tenant has a stream per session and no other record of them. It asks any node for the
   streams under its prefix and gets every one that holds something, in order, wherever in the
   cluster each is stored: not another tenant's, and not one it deleted.
 
+  @cluster
   Scenario: A tenant lists its sessions through any node, with a node killed
     Given a 5-node cluster with 1 MiB segments, where tenant "acme" holds a token for "acme/" and peers have their own token
     When the tenant "acme" appends 3 batches of 500 bytes to stream "acme/session-1" with 2 copies
@@ -20,6 +21,7 @@ Feature: A tenant lists its streams
     And the operator's command lists streams "acme/session-1, acme/session-3, other/session-9"
 
   @list-down
+  @cluster
   Scenario: A list through a node that missed a session is whole or refused, never short
     Given a 3-node cluster with 1 MiB segments
     When node 2 is stopped

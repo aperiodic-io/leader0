@@ -1,4 +1,4 @@
-@storage @enterprise
+@storage
 Feature: A stream holds a bounded number of writer logs
   A stream in a node's RAM is there whole, with every writer log that holds something: one per
   producer start. An operator caps how many a client may open in one stream
@@ -6,6 +6,7 @@ Feature: A stream holds a bounded number of writer logs
   stored, and the node's log says why. The writers the stream holds go on, and their retries
   are taken, so nothing acknowledged is lost.
 
+  @cluster
   Scenario: A stream at its cap refuses a new writer and takes its writers' retries, across a restart
     Given a 3-node cluster with 1 MiB segments, where a stream holds at most 2 writer logs
     When a writer of stream "s" sends its batch 0 with 2 copies

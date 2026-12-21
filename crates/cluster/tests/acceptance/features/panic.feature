@@ -1,4 +1,4 @@
-@panic @enterprise
+@panic
 Feature: A node whose core thread panics stops and comes back whole; a request that panics fails alone
   A panic on the WAL's thread, which commits the log, would leave a node that answers reads and
   refuses every write. The node aborts instead, its supervisor restarts it, and its start
@@ -6,6 +6,7 @@ Feature: A node whose core thread panics stops and comes back whole; a request t
   request, and the node goes on serving. (The panics are the node's test faults, set in its
   environment: `LEADER0_PANIC_AT`.)
 
+  @cluster
   Scenario: A node whose WAL thread panics aborts, and comes back whole on restart
     Given a 3-node cluster with 1 MiB segments
     When a writer appends 20 batches of 4000 bytes with 2 copies
@@ -16,6 +17,7 @@ Feature: A node whose core thread panics stops and comes back whole; a request t
     And repair has run on every node
     Then every acknowledged batch is held by all 3 nodes
 
+  @cluster
   Scenario: A read that panics fails alone, and the node goes on serving
     Given a 3-node cluster with 1 MiB segments
     When node 0 is restarted to panic in a read of stream "boom"

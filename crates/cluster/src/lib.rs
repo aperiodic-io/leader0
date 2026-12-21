@@ -2,13 +2,6 @@
 //!
 //! See `docs/ARCHITECTURE.md` at the repository root.
 
-// (the acceptance suite's steps name this crate as their dependents do)
-#[cfg(feature = "acceptance")]
-extern crate self as leader0_cluster;
-
-#[cfg(feature = "acceptance")]
-#[path = "../tests/acceptance/lib.rs"]
-pub mod acceptance;
 pub mod archive;
 /// The `leader0-node` binary's commands, for each edition's binary.
 #[doc(hidden)]
@@ -20,10 +13,6 @@ pub use leader0_wire::client;
 pub mod consensus;
 pub mod control;
 pub use leader0_node::dedup;
-// (the clients' history checker: test drivers only, the acceptance suite, the simulation and the
-// harness; `history` opts an external one in)
-#[cfg(any(test, feature = "history"))]
-pub mod history;
 pub use leader0_node::metrics;
 pub mod node;
 use leader0_node::obj;

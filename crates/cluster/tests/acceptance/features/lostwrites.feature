@@ -48,7 +48,7 @@ Feature: Nothing acknowledged is lost when machines lose power
     And 64 writers each append 20 batches of 100 bytes with 1 copy
     Then node 0's metrics count no wait of the commit delay
 
-  @enterprise
+  @cluster
   Scenario: A cluster that loses power all at once keeps every acknowledged batch on the nodes that acknowledged it
     Given a filesystem that loses unsynced writes
     And a 3-node cluster with 1 MiB segments
@@ -63,7 +63,7 @@ Feature: Nothing acknowledged is lost when machines lose power
   # Write caching (`flush_delay_ms`): a batch is acknowledged once written on its copies'
   # nodes, and its durability rests on those replicas until the deferred fsync. One node's
   # power cut therefore loses acknowledged batches on that node, and no batch from the cluster.
-  @enterprise
+  @cluster
   Scenario: With write caching, what a node acknowledged and lost in a power cut is still on its peers
     Given a filesystem that loses unsynced writes
     And nodes that acknowledge a write up to 200 ms before its fsync
@@ -77,7 +77,7 @@ Feature: Nothing acknowledged is lost when machines lose power
   # Power fails for more than one machine at once (a rack, a shared feed). A batch is
   # acknowledged only once written on all of its copies' nodes, so while one of them keeps
   # power, what the others lost is still there for repair to bring back.
-  @enterprise
+  @cluster
   Scenario: With write caching, two nodes that lose power at the same moment lose nothing the third still holds
     Given a filesystem that loses unsynced writes
     And nodes that acknowledge a write up to 200 ms before its fsync
@@ -92,7 +92,7 @@ Feature: Nothing acknowledged is lost when machines lose power
   # to rest on, and a power cut takes back batches the node acknowledged. (This is also what
   # shows the filesystem above loses what a node did not sync.) Enterprise: a Community node
   # refuses write caching (features/community.feature).
-  @enterprise
+  @cluster
   Scenario: With write caching and one copy, a power cut loses batches the node acknowledged
     Given a filesystem that loses unsynced writes
     And nodes that acknowledge a write up to 2000 ms before its fsync
@@ -104,7 +104,7 @@ Feature: Nothing acknowledged is lost when machines lose power
   # (the open decides a lost tail by how the log was written, as its manifest says, not by the
   # config it starts with: a lost unsynced tail, part of it kept, is dropped though caching is
   # off now, where it was refused as damage)
-  @enterprise
+  @cluster
   Scenario: A node that lost power under write caching starts though its operator has turned write caching off
     Given a filesystem that loses unsynced writes, and keeps a part of them
     And nodes that acknowledge a write up to 2000 ms before its fsync

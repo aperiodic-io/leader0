@@ -37,7 +37,8 @@ Feature: Key-based dedup is the operator's choice
   # twice. The SDK's consumers deliver it once, whichever nodes they read, and one restarted
   # mid-window from its cursor too. The off-site archive holds it once: a restore gives it back
   # once.
-  @enterprise @archive
+  @archive
+  @cluster
   Scenario: Two writers of one dedup key stored twice by a failover: each consumer delivers it once, one restarted mid-window too, and the archive holds it once
     Given a 3-node cluster with 4 MiB segments, archived every second to a directory
     When the operator sets "dedup_window_ms" to 300000 in node 0's config
@@ -64,7 +65,7 @@ Feature: Key-based dedup is the operator's choice
   # an earlier change's review: a consumer's dedup window goes by when the nodes took each batch, not its own
   # clock. One restarted from a cursor that lags by more than the window reads back the window
   # before its cursor in the nodes' time, and skips the later copy.
-  @enterprise
+  @cluster
   Scenario: A consumer restarted long after its first event still delivers a dedup id stored twice once
     Given a 3-node cluster with 4 MiB segments
     When the operator sets "dedup_window_ms" to 15000 in node 0's config
@@ -87,7 +88,7 @@ Feature: Key-based dedup is the operator's choice
   # down while both copies were written takes them by repair, later than the window: it logs
   # each with when it was accepted, not when it took it. A consumer that moves to it skips the
   # other copy.
-  @enterprise
+  @cluster
   Scenario: A consumer that moves to a node that repaired both copies late still delivers a dedup id stored twice once
     Given a 3-node cluster with 4 MiB segments, where stream "raw" has 3 copies
     When the operator sets "dedup_window_ms" to 15000 in node 0's config
@@ -112,7 +113,7 @@ Feature: Key-based dedup is the operator's choice
   # And on one node: node 2 takes the first copy as it is written and the second by repair,
   # long after. By when each was accepted they are a second apart: a consumer that
   # reads that node alone skips the second.
-  @enterprise
+  @cluster
   Scenario: A consumer reading a node that took one copy as written and the other by repair long after delivers a dedup id stored twice once
     Given a 3-node cluster with 4 MiB segments, where stream "raw" has 3 copies
     When the operator sets "dedup_window_ms" to 15000 in node 0's config
@@ -170,7 +171,7 @@ Feature: Key-based dedup is the operator's choice
   # A replica records the ids of the batches it stores, and indexes them in slices between
   # appends, not when a stream is first checked: an operator reads the ids as indexed, none
   # pending, on a node no client ever appended to.
-  @enterprise
+  @cluster
   Scenario: A replica indexes the dedup ids it recorded on its own, with no client appending to it
     Given a 2-node cluster with 4 MiB segments
     When the operator sets "dedup_window_ms" to 300000 in node 0's config
@@ -184,7 +185,7 @@ Feature: Key-based dedup is the operator's choice
   # outcome, and the producer sends the same bytes again once the peer is back. A byte-identical
   # retry is a duplicate: each node holds each event once. (Kept from the A/B standby's scenario
   # of its fill, with a plain producer.)
-  @enterprise
+  @cluster
   Scenario: A producer's batch of unknown outcome, sent again once its peer is back, is stored once on each node
     Given a 2-node cluster with 4 MiB segments
     When node 1 is stopped
@@ -212,7 +213,7 @@ Feature: Key-based dedup is the operator's choice
   # failover, or after a restart, is stored again, never lost, and each consumer delivers the id
   # once. A batch the node accepted and acknowledged drops a later copy, by the node's own secret
   # (crates/models/src/seed.rs).
-  @enterprise
+  @cluster
   Scenario: A duplicate through a failover or after a restart is stored again, never dropped against a claim the node cannot know acknowledged
     Given a 3-node cluster with 1 MiB segments
     When the operator sets "dedup_window_ms" to 300000 in node 0's config
@@ -241,7 +242,7 @@ Feature: Key-based dedup is the operator's choice
   # Rule `known` (crates/models/src/dedup_read.rs; the Jepsen suite's `dedup` under a pause of
   # every node): a consumer that no node told its stream's window yet waits for one. Before, it
   # read without the window when no node answered where the stream is, and delivered both copies.
-  @enterprise
+  @cluster
   Scenario: A consumer opened while every node is frozen delivers a dedup id stored twice once
     Given a 3-node cluster with 4 MiB segments
     When the operator sets "dedup_window_ms" to 300000 in node 0's config

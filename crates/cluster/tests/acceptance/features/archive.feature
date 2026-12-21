@@ -1,4 +1,4 @@
-@archive @enterprise
+@archive
 Feature: Each stream is archived off-site once, to its tenant's destination, and an empty cluster is restored from the archive
   An operator gives the nodes an object store at another site, and may give a tenant one
   of its own. One of a stream's nodes archives it there within seconds of an
@@ -11,6 +11,7 @@ Feature: Each stream is archived off-site once, to its tenant's destination, and
   an object missing or damaged is refused, not restored short.
 
   @core
+  @cluster
   Scenario: Everything acknowledged reaches the archive once, through a node killed and a store that is away
     Given a 3-node cluster with 1 MiB segments, archived every second to a directory
     When a writer appends 300 batches of 4000 bytes with 3 copies
@@ -28,6 +29,7 @@ Feature: Each stream is archived off-site once, to its tenant's destination, and
     And every acknowledged batch is held by all 3 nodes
 
   @core
+  @cluster
   Scenario: The node that archives a stream is killed, and another takes over within the bound
     Given a 3-node cluster with 1 MiB segments, archived every second to a directory
     When a writer appends 200 batches of 4000 bytes with 2 copies
@@ -37,6 +39,7 @@ Feature: Each stream is archived off-site once, to its tenant's destination, and
     Then within 20 seconds another node has taken over, and the archive holds every acknowledged batch
 
   @core
+  @cluster
   Scenario: The node that archives a stream is killed as it archives new batches, its pack being put or just landed: another takes over, and the archive holds every acknowledged batch once
     Given a 3-node cluster with 1 MiB segments, archived every second to a directory
     When a writer appends 200 batches of 4000 bytes with 2 copies
@@ -46,6 +49,7 @@ Feature: Each stream is archived off-site once, to its tenant's destination, and
     And the archive holds every acknowledged batch once: its bytes are the batches', not one copy a node
 
   @core
+  @cluster
   Scenario: The node that archives a stream is frozen past the bound: another takes over, and the frozen one, run again, puts nothing twice
     Given a 3-node cluster with 1 MiB segments, archived every second to a directory
     When a writer appends 200 batches of 4000 bytes with 2 copies
@@ -58,6 +62,7 @@ Feature: Each stream is archived off-site once, to its tenant's destination, and
     Then the archive holds every acknowledged batch once: its bytes are the batches', not one copy a node
 
   @core
+  @cluster
   Scenario Outline: A restore refuses an archive with a chunk <how>, and says which sequences it cannot read
     Given a 3-node cluster with 1 MiB segments, archived every second to a directory
     When a writer appends 50 batches of 4000 bytes with 3 copies
@@ -75,6 +80,7 @@ Feature: Each stream is archived off-site once, to its tenant's destination, and
       | missing |
 
   @core
+  @cluster
   Scenario: What retention drops while the store is away is counted, and no append waits for the store
     Given a 3-node cluster with 1 MiB segments and 4 MiB retention, archived every second to a directory
     When a writer appends 50 batches of 4000 bytes with 3 copies
@@ -88,6 +94,7 @@ Feature: Each stream is archived off-site once, to its tenant's destination, and
     And the newest 100 batches are readable from node 0
 
   @object_store @core
+  @cluster
   Scenario: A tiered stream leaves every node's disk past its age limit, and every node reads it whole from the store, the one that does not put it too
     Given a 3-node cluster with 1 MiB segments, archived every second to a directory
     And the nodes keep stream "logs/app" 2 seconds and tier it
@@ -96,6 +103,7 @@ Feature: Each stream is archived off-site once, to its tenant's destination, and
     And a cursor reads every batch of stream "logs/app" from every node
 
   @object_store @core
+  @cluster
   Scenario: The node that puts a tiered stream is killed: another takes over, goes on putting it, and every node still reads it whole
     Given a 3-node cluster with 1 MiB segments, archived every second to a directory
     And the nodes keep stream "logs/app" 2 seconds and tier it
@@ -107,6 +115,7 @@ Feature: Each stream is archived off-site once, to its tenant's destination, and
     And a cursor reads every batch of stream "logs/app" from every node
 
   @core
+  @cluster
   Scenario: A node restarted behind its peers takes what they put, and puts no pack of its own
     Given a 3-node cluster with 1 MiB segments, archived every second to a directory
     When a writer appends 50 batches of 4000 bytes with 2 copies

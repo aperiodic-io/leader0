@@ -1,4 +1,4 @@
-@storage @enterprise
+@storage
 Feature: A node refuses new writes before its disk fills, and takes them again once there is room
   The write gate (docs/ARCHITECTURE.md, "The write gate"): while the data directory's volume has
   less free than `disk_reserve_bytes` (two segments unless the config says), the node refuses
@@ -9,6 +9,7 @@ Feature: A node refuses new writes before its disk fills, and takes them again o
   with a size: the volume is that many bytes, of which the data directory holds what its files
   take, and a write that would grow a file past it fails with ENOSPC.)
 
+  @node
   Scenario: Writes are refused near a full disk, taken again once a delete frees room, and nothing acknowledged is lost
     Given a filesystem that can fill up
     And a 1-node cluster with 1 MiB segments
@@ -24,6 +25,7 @@ Feature: A node refuses new writes before its disk fills, and takes them again o
     And every acknowledged batch of stream "after" is readable from node 0
     And the clients' history checks out against what every node serves
 
+  @node
   Scenario: A volume that says no size leaves the write gate open for its disk, and the node says so
     A filesystem with no statfs (some FUSE ones) reports a volume of 0 bytes. Taken as a full
     disk it closed the gate for good, and the node took no append again (found by the Jepsen
