@@ -717,5 +717,14 @@ pub(crate) fn owner_batch_matches(
     log.stream == stream && log.writer == OWNER && log.epoch == epoch && first_seq == len
 }
 
+/// Whether adding a batch (`cost` bytes, `n` events) to a read of `bytes` and `count` would
+/// pass what one wire batch carries; the first batch is always taken whole.
+pub(crate) fn overfull(bytes: u64, count: u64, cost: u64, n: u64) -> bool {
+    use leader0_wire::proto::{MAX_BATCH_BYTES, MAX_EVENTS_PER_BATCH};
+    count > 0
+        && (bytes + cost > MAX_BATCH_BYTES as u64 - 4096
+            || count + n > u64::from(MAX_EVENTS_PER_BATCH))
+}
+
 #[cfg(test)]
 pub(crate) mod model_decide;
