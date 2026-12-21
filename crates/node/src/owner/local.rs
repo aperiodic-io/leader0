@@ -272,6 +272,13 @@ impl Local {
             return Ok((refusal(code, at, why), Bytes::new()));
         };
         let mut c = pen.lock().await;
+        // (a claim a delete ended reads nothing of the stream named again: refused as its next
+        // append is, model rule `delete_floor`)
+        let floor = node.store.floor(&stream);
+        if floor > epoch && matches!(req, OwnerReq::Read { .. } | OwnerReq::Control { .. }) {
+            let why = "the stream is deleted above the claim";
+            return Ok((refusal(OwnerCode::Deleted, floor, why), Bytes::new()));
+        }
         match req {
             OwnerReq::Append { expect, ckpt, .. } => {
                 // (rule `dense`: at the claim's length, the number its client expects)

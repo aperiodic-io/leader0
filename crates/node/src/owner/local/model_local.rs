@@ -118,6 +118,8 @@ impl Reference {
     fn read(&self, e: u64) -> Said {
         match self.claims.get(&e) {
             None => self.missing(e),
+            // (a claim a delete ended reads nothing of the stream named again)
+            Some(_) if e < self.floor => Said::Refused(OwnerCode::Deleted, self.floor),
             Some(&len) => Said::Events(self.log[..len as usize].to_vec()),
         }
     }
@@ -288,6 +290,20 @@ async fn a_promise_cut_by_a_restart_keeps_its_fence() {
         Step::Append(1, 0),
         Step::Claim(3),
         Step::Read(3),
+    ])
+    .await;
+}
+
+/// Why (the walk proptest shrank to): a claim a delete ended was read from the log the delete
+/// took, and failed as an outcome unknown; it is refused `deleted`, as its next append is.
+#[tokio::test]
+async fn a_claim_a_delete_ended_is_refused_a_read() {
+    walk(vec![
+        Step::Claim(6),
+        Step::Append(6, 0),
+        Step::Delete,
+        Step::Read(6),
+        Step::Current(6),
     ])
     .await;
 }
