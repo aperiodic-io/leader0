@@ -1001,7 +1001,10 @@ the cluster's `NodeOf` answers with the coordinator of §10, `owner::serve`); th
 is `owner::Local`. A claim is the copy's promise (`Control::Promise`, `Copy::promise`, durable
 before it answers) and the copy taking the claim's log (`Control::Own`: its runs cut where it
 holds them, `decide::adopt`, then the claim's); an append is a `Control::Own` with the batch
-at the claim's length, then one telling the copy it is acknowledged, before it is answered.
+at the claim's length, answered once the copy holds it, then one telling the copy it is
+acknowledged (before the answer if the request is `told`, else in the background, as the
+coordinator tells its nodes; what it comes to is not the append's: the batch is durable, and on
+the log of any claim that came between).
 The claims are in RAM alone, as `Owners`' are: a restart answers a claim it held `reclaim`, or
 `fenced`/`deleted` by the copy's fence and floor (`decide::missing_owner`). A fork, and a claim
 a fork made, are still the coordinator's.
