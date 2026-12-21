@@ -280,7 +280,9 @@ impl Local {
             return Ok((refusal(OwnerCode::Deleted, floor, why), Bytes::new()));
         }
         match req {
-            OwnerReq::Append { expect, ckpt, .. } => {
+            OwnerReq::Append {
+                expect, ckpt, told, ..
+            } => {
                 // (rule `dense`: at the claim's length, the number its client expects)
                 if !decide::expect_matches(expect, c.len) {
                     let why = format!("the owner's next sequence number is {}", c.len);
@@ -292,7 +294,7 @@ impl Local {
                     let why = format!("not a batch of this owner's log at {}", c.len);
                     return Ok((refusal(OwnerCode::Malformed, 0, why), Bytes::new()));
                 }
-                match c.append(node, &tail, b.end_seq(), ckpt).await {
+                match c.append(node, &tail, b.end_seq(), (ckpt, told)).await {
                     Ok(seq) => Ok((OwnerResp::Stored { seq }, Bytes::new())),
                     Err(e) => {
                         drop(c);
@@ -339,7 +341,12 @@ impl Claim {
     /// The claim's log told the copy (`Control::Own`), with `batch` if one, its mark at the
     /// claim's length: how far the copy then holds the log. A refusal is `Refused`.
     async fn own<A: Addon>(&self, node: &Arc<LocalNode<A>>, batch: Option<Vec<u8>>) -> Result<u64> {
-        let own = Control::Own {
+        Ok(copy_of(node.owned_control(self.own_req(batch)).await?)?.held)
+    }
+
+    /// The claim's `Control::Own`, with `batch` if one.
+    fn own_req(&self, batch: Option<Vec<u8>>) -> Control {
+        Control::Own {
             stream: self.stream.clone(),
             epoch: self.epoch,
             log: self.log.clone(),
@@ -347,20 +354,37 @@ impl Claim {
             gone: 0,
             acked: self.len,
             ckpt: self.ckpt,
-        };
-        Ok(copy_of(node.owned_control(own).await?)?.held)
+        }
     }
 
     /// Appends `b`, a batch of this claim's log at its length through `end` (`serve_` checks
-    /// it is): stored once the copy holds the log through it, and told acknowledged before
-    /// it is answered. Refused (`Refused`) if the copy refused it: a newer claim, or a delete.
-    /// Any other failure is an outcome not known: the claim takes no other append.
+    /// it is): stored once the copy holds the log through it. Refused (`Refused`) if the copy
+    /// refused it: a newer claim, or a delete. Any other failure is an outcome not known: the
+    /// claim takes no other append. Then the copy is told the batch is acknowledged (its
+    /// readers read it, F1-1): before the answer if `told`, else in the background, as the
+    /// coordinator tells its nodes (one durable write before the answer, not two); the next
+    /// request carries the mark too. What the telling comes to is not the append's: the
+    /// batch is durable, and on the log of a claim that came between (OwnedLocal's `Ack` after
+    /// a newer `Answer`).
     pub(crate) async fn append<A: Addon>(
         &mut self,
         node: &Arc<LocalNode<A>>,
         b: &Bytes,
         end: u64,
-        ckpt: bool,
+        (ckpt, told): (bool, bool),
+    ) -> Result<u64> {
+        self.append_with(node, b, end, (ckpt, told), async {}).await
+    }
+
+    /// `append`, with `between` run once the batch is stored and before its mark is told (a
+    /// test's newer claim).
+    async fn append_with<A: Addon>(
+        &mut self,
+        node: &Arc<LocalNode<A>>,
+        b: &Bytes,
+        end: u64,
+        (ckpt, told): (bool, bool),
+        between: impl std::future::Future<Output = ()>,
     ) -> Result<u64> {
         if self.poisoned {
             bail!("an earlier append's outcome is unknown: take over again");
@@ -373,8 +397,18 @@ impl Claim {
         if ckpt {
             self.ckpt = Some(seq);
         }
-        // (the mark: a reader of the node reads the batch once it is told, F1-1)
-        self.own(node, None).await?;
+        between.await;
+        let tell = self.own_req(None);
+        let node = node.clone();
+        let telling = async move {
+            if let Err(e) = node.owned_control(tell).await {
+                tracing::debug!("an owner's mark not told: {e:#}");
+            }
+        };
+        match told {
+            true => telling.await,
+            false => drop(tokio::spawn(telling)),
+        }
         Ok(seq)
     }
 

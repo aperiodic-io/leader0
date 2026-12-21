@@ -362,3 +362,21 @@ async fn a_cluster_s_owner_answers_in_place_of_the_node_s() {
         node.shutdown().await;
     }
 }
+
+/// Why (review): an append whose batch the copy stored, and whose mark a newer claim refused
+/// (the claim landed between the two), was answered `fenced`: a refusal says nothing was
+/// stored, and the client sent the event again, which the newer claim's log already held at
+/// its number. Stored is stored: the answer is `Stored`, and the newer claim holds it.
+#[tokio::test]
+async fn an_append_stored_before_a_newer_claim_is_answered_stored() {
+    let d = tempfile::tempdir().unwrap();
+    let node = LocalNode::start(config(d.path())).await.unwrap();
+    let mut c = Local::claim(&node, STREAM, 5).await.unwrap();
+    let newer = async {
+        let n = Local::claim(&node, STREAM, 6).await.unwrap();
+        assert_eq!(n.len, 1, "the newer claim holds the stored batch");
+    };
+    let got = (c.append_with(&node, &batch(5, 0, b"x"), 1, (false, true), newer)).await;
+    assert_eq!(got.unwrap(), 0);
+    node.shutdown().await;
+}
