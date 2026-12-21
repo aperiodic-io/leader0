@@ -3365,6 +3365,15 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
         std::iter::once(self.local.cfg.id).chain(peers).collect()
     }
 
+    /// The cluster's owner: the multi-node coordinator, over the stream's nodes
+    /// (`owner::serve`; crates/models/src/owner_rpc.rs).
+    fn owner(self: Arc<Self>, req: &OwnerReq, tail: &Bytes) -> Option<BoxFuture<'static, Bytes>> {
+        let (req, tail) = (req.clone(), tail.clone());
+        Some(Box::pin(async move {
+            leader0_node::owner::serve(&self.local, req, tail).await
+        }))
+    }
+
     fn peer_owner(self: Arc<Self>, id: u32, c: Control) -> BoxFuture<'static, Result<Frame>> {
         Box::pin(async move {
             let m = self.members();

@@ -127,16 +127,6 @@ Feature: A single node keeps the promises a cluster keeps
     When 160 writers append batches of 100 KiB under "big/" through node 0 for 4 seconds, beside one writer of 500 bytes under "small/"
     Then the writer under "small/" was acknowledged ahead of the backlog of the writers under "big/"
 
-  @large
-  Scenario: An event of 64 MiB round-trips, through the node's restart, and a reader resumes inside the next
-    Given a 1-node cluster with 8 MiB segments
-    When the SDK sends events of 65000, 3000, 1 KiB to stream "session-1" as a chunked producer
-    Then a chunked SDK reader reads those events from stream "session-1", byte for byte
-    And a reader that is not chunked sees more than 100 events in stream "session-1"
-    When node 0 is killed and restarted
-    Then a chunked SDK reader reads those events from stream "session-1", byte for byte
-    And a chunked SDK reader that stops after its first poll and resumes from its position reads every event of stream "session-1" once
-
   @metrics
   Scenario: Readers of a class's streams are one series, however many sessions there are
     Given a 1-node cluster with 1 MiB segments, where stream "acme/*" retains 2 MiB

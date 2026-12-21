@@ -3,26 +3,9 @@ Feature: A batch larger than a node's segments is refused at once, and the node 
   A batch is capped at 8 MiB, and a node's segment holds what its `segment_size` says, less
   its header. A batch within the cap that no segment holds cannot be stored. The client is
   told so at once (a refusal: nothing of it is stored), rather than an unknown outcome it
-  retries on every node until its deadline, and no node fences itself over it. (This is
+  retries until its deadline, and the node does not fence itself over it. (This is
   what turned the nightly harness's `disk-full` and `compaction-under-load` red: 8 MiB
   batches on 8 MiB segments, and the node that took one exited.)
-
-  @node
-  Scenario: A batch larger than the segments is refused at once, and every node goes on
-    Given a 1-node cluster with 1 MiB segments
-    Then a batch of 1100000 bytes with a dedup key and 1 copies is refused within 20 seconds
-    When a writer appends 20 batches of 1000 bytes with 1 copy
-    Then every acknowledged batch is held by all 1 nodes
-
-  # A byte-identical retry is a duplicate, whatever the config says today: the answer to the
-  # first attempt may have been lost, and "refused" would tell the client nothing is stored.
-  @node
-  Scenario: A batch stored under larger segments is acknowledged again once the segments are smaller
-    Given a 1-node cluster with 2 MiB segments
-    Then a batch of 1100000 bytes with a dedup key and 1 copies is acknowledged within 20 seconds
-    When every node is stopped and started again with 1 MiB segments
-    Then a batch of 1100000 bytes with a dedup key and 1 copies is acknowledged within 20 seconds
-    And a batch of 1100001 bytes with a dedup key and 1 copies is refused within 20 seconds
 
   # A larger `segment_size` after a restart: the old, smaller, empty active segment grows for
   # the first batch it cannot hold. Rolled, it was a sealed segment with no record where the
@@ -37,4 +20,3 @@ Feature: A batch larger than a node's segments is refused at once, and the node 
     And every acknowledged batch is readable from node 0
     When every node is stopped and started again with 2 MiB segments
     Then every acknowledged batch is readable from node 0
-

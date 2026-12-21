@@ -713,3 +713,78 @@ pub async fn killed_mid_takeover(w: &mut Mesh, node: usize, owner: String, strea
         w.owned.owners.insert(owner, o);
     }
 }
+
+/// A batch of owner `owner` at number `at` of `stream`, as its client sends it again after an
+/// answer it lost (or one that skips a number): refused `seq_mismatch` at the stream's next
+/// number, and nothing stored (crates/models/src/owned_local.rs, rule `dense`).
+#[then(
+    regex = r#"^owner "(\w+)"'s batch sent (?:again )?at number (\d+) of stream "([\w/-]+)" is refused, as the stream's next number is (\d+)$"#
+)]
+pub async fn sent_at(w: &mut Mesh, owner: String, at: u64, stream: String, next: u64) {
+    use leader0_wire::proto::{Batch, LogId, OWNER, OwnerReq, OwnerResp, decode_owner};
+    let epoch = w.owned.owners[&owner].epoch();
+    let log = LogId {
+        stream: stream.clone(),
+        writer: OWNER.into(),
+        epoch,
+    };
+    let b = Batch::encode(&log, at, &[(clock(), b"again")]).unwrap();
+    let req = OwnerReq::Append {
+        stream,
+        epoch,
+        expect: Some(at),
+        ckpt: false,
+        told: false,
+    };
+    let body = leader0_wire::proto::encode_owner(&req, &b);
+    let f = w.client().call(0, Kind::Owner, body).await.unwrap();
+    let (head, _) = decode_owner(&f.body).unwrap();
+    match head {
+        OwnerResp::Refused { code, at, .. } => {
+            assert_eq!(
+                (code, at),
+                (OwnerCode::SeqMismatch, next),
+                "{owner}'s batch"
+            )
+        }
+        r => panic!("{owner}'s batch at a number not the stream's next: {r:?}"),
+    }
+}
+
+#[when(
+    regex = r#"^node (\d+) is killed (\d+) times while owner "(\w+)" takes stream "([\w/-]+)" over through it, each claim sent again at its epoch once the node is back$"#
+)]
+pub async fn killed_mid_claims(
+    w: &mut Mesh,
+    node: usize,
+    times: u64,
+    owner: String,
+    stream: String,
+) {
+    let (mut kept, mut answered) = (0, 0);
+    for k in 0..times {
+        let (mc, epoch) = (sdk(w).mesh().clone(), leader0_client::epoch_nanos());
+        // (the kill lands before the promise, between it and the answer, or after the answer)
+        let claim = Owner::takeover_on(mc.clone(), node, &stream, epoch);
+        let (first, _) = tokio::join!(claim, kill_soon(w, node, k));
+        w.start(node);
+        w.wait_ready(node).await;
+        let again = Owner::takeover_on(mc, node, &stream, epoch).await;
+        let fenced = |e: &leader0_client::Error| matches!(e.downcast_ref::<Refused>(), Some(Refused::Fenced(f)) if *f >= epoch);
+        match (&first, &again) {
+            (Ok(_), Ok(_)) => panic!("{owner}'s claim at {epoch} answered twice"),
+            (Ok(_), Err(e)) => assert!(fenced(e), "{owner}'s claim sent again: {e:#}"),
+            // (the promise outlived the kill, its answer did not)
+            (Err(_), Err(e)) if fenced(e) => kept += 1,
+            (Err(_), Err(e)) => panic!("{owner}'s claim sent again: {e:#}"),
+            (Err(_), Ok(_)) => {}
+        }
+        answered += first.is_ok() as u64 + again.is_ok() as u64;
+        if let Some(o) = first.ok().or(again.ok()) {
+            w.owned.owners.insert(owner.clone(), o);
+        }
+    }
+    eprintln!(
+        "{owner}: {kept} of {times} promises outlived their answer, {answered} claims answered"
+    );
+}

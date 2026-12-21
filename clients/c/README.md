@@ -60,7 +60,7 @@ whole programs. The header documents every call.
 
 | | |
 |---|---|
-| Appends | `l0_append` (a batch of an identity you choose: stream, writer, epoch, first sequence), `l0_append_many` (several, one AppendMany frame a node, an ack each), `l0_producer_*` (numbers its log; `flush` sends without waiting, up to 128 batches out at once on a connection of its own, and `sync` waits for each, oldest first; a batch unknown at its deadline is kept, the oldest still, and sent again, the same bytes) |
+| Appends | `l0_append` (a batch of an identity you choose: stream, writer, epoch, first sequence), `l0_append_many` (several, one AppendMany frame a node, an ack each), `l0_producer_*` (numbers its log; `flush` sends without waiting, up to 128 batches out at once on a connection of its own, and `sync` flushes what is buffered, then waits for each, oldest first; a batch unknown at its deadline is kept, the oldest still, and sent again, the same bytes) |
 | Reads | `l0_consumer_*` (from the beginning, the end, a time, a group's position; caught up only when enough of the stream's nodes say so), `l0_position`, `l0_rewind`, `l0_tail_*`, `l0_follow_*` (a live feed of a set of streams, a part on each stream's preferred node, changed while it runs) |
 | Streams | `l0_latest` (a compacted stream, merged from enough nodes), `l0_streams`, `l0_delete`, `l0_deleted_below` |
 | Owned streams | `l0_own`, `l0_takeover`, `l0_owner_*` (append with the number expected, checkpoint, handoff, read, told; a takeover fences the owner before) |

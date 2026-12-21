@@ -643,6 +643,7 @@ impl<A: Addon> LocalNode<A> {
             contested: Default::default(),
             hidden: AtomicUsize::new(0),
             owners: Default::default(),
+            owner_local: Default::default(),
             plain_gates: std::array::from_fn(|_| tokio::sync::RwLock::new(())),
             owned_fences: parking_lot::RwLock::new(owned_fences),
         });

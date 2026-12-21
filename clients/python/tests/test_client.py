@@ -1221,7 +1221,7 @@ def test_r7_r8_owner_refusals_and_outcomes() -> None:
             ns[0].state = None
             with pytest.raises(errors.OutcomeUnknown, match="take over again"):
                 await o.append([OwnedEvent(1, b"x")])
-            # taken and not answered): outcome unknown
+            # taken and not answered: outcome unknown
             o = await c.takeover("s", 6)
             ns[0].state = "hang"
             with pytest.raises(errors.OutcomeUnknown):
@@ -1478,3 +1478,31 @@ def test_blocking_sync_alone_sends_what_send_buffered() -> None:
         loop.call_soon_threadsafe(loop.stop)
         t.join()
         loop.close()
+
+
+def test_an_event_sent_while_a_flush_waits_is_kept_for_the_next() -> None:
+    """A flush encodes its events, then waits (the stream's nodes, room in the window): an event
+    sent meanwhile is not in that batch, so it must stay buffered, not be numbered and dropped."""
+
+    async def slow(n: FakeNode, k: int, body: bytes) -> Reply:
+        if k == codec.K_CONTROL:
+            await asyncio.sleep(0.2)  # (the stream's nodes, asked by the first flush)
+        return acks_ok(n, k, body)
+
+    async def go() -> None:
+        [n] = await nodes(1, slow)
+        async with client([n]) as c:
+            p = c.producer("s", "w")
+            p.codec = Codec.NONE
+            p.send(1, b"id-1", b"x")
+            t = asyncio.create_task(p.sync())
+            await asyncio.sleep(0.05)
+            p.send(2, b"id-2", b"y")  # (while sync's flush waits)
+            await t
+            assert p.next_seq == 1
+            await p.sync()
+            got = [codec.decode_batch(b[1:]) for b in n.of(codec.K_APPEND)]
+            assert [(b.first_seq, [e.payload for e in b.events]) for b in got] == [(0, [b"x"]), (1, [b"y"])]
+            assert p.next_seq == 2
+
+    run(go)

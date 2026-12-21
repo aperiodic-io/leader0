@@ -27,6 +27,8 @@ pub(crate) struct Fake {
     pub looks: std::sync::atomic::AtomicUsize,
     /// Every stream is claimed by a majority by its owned class (`classed`).
     pub classed: bool,
+    /// The cluster runs the owners (`owner`): each request answered with this, as encoded.
+    pub owner: Option<Bytes>,
 }
 
 impl Fake {
@@ -64,6 +66,10 @@ impl ext::Ext for Fake {
     }
     fn members(&self) -> Vec<u32> {
         vec![0]
+    }
+    fn owner(self: Arc<Self>, _: &OwnerReq, _: &Bytes) -> Option<BoxFuture<'static, Bytes>> {
+        let answer = self.owner.clone()?;
+        Some(Box::pin(async move { answer }))
     }
     fn peer_owner(self: Arc<Self>, _: u32, _: Control) -> BoxFuture<'static, Result<Frame>> {
         Box::pin(async { bail!("no peers") })
