@@ -3,8 +3,7 @@ Feature: A reader's cursor across writers that never come back
   A producer named after its pod is a new writer on every rollout, eviction and drain, and the
   writer before it never writes again. A reader of its stream reads on past any number of such
   writers, through a node killed and restarted, and so does a reader resumed from its group's
-  commit: a writer log retention took all of on every node takes no entry of its position,
-  one a node never held because it was down included.
+  commit: a writer log retention took all of takes no entry of its position.
 
   Background:
     Given a 1-node cluster with 1 MiB segments, where stream "pods" keeps 10 seconds

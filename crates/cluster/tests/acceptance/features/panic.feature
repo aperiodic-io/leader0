@@ -2,7 +2,7 @@
 Feature: A node whose core thread panics stops and comes back whole; a request that panics fails alone
   A panic on the WAL's thread, which commits the log, would leave a node that answers reads and
   refuses every write. The node aborts instead, its supervisor restarts it, and its start
-  recovers the log; repair brings it what it missed. A panic in a request's task fails that
+  recovers the log. A panic in a request's task fails that
   request, and the node goes on serving. (The panics are the node's test faults, set in its
   environment: `LEADER0_PANIC_AT`.)
 

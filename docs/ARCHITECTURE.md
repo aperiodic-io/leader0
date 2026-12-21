@@ -1166,8 +1166,9 @@ send the largest batches (the default is 1 GiB). Before this the node queued suc
 the log refused it: the client was told `Unknown` and retried every node until its deadline,
 the node that had claimed its dedup ids fenced itself and exited, and a peer that had
 recorded those ids dropped the event from the client's retry as a duplicate and acknowledged
-an empty batch (`features/oversize.feature`, which failed on the release before: the 1.1 MB
-event was acknowledged on two nodes that held 54 bytes of it).
+an empty batch (on three nodes, the release before: the 1.1 MB event was acknowledged on two
+nodes that held 54 bytes of it; `features/single-node.feature` now checks the refusal on one
+node).
 
 - **On the wire and on disk, a large event is several events** of its writer log, in sequence,
   each at most 512 KiB (`CHUNK_BYTES`) with a one-byte tag in front: whole, first, middle or
