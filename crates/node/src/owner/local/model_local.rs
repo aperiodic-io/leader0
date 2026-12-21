@@ -416,7 +416,8 @@ async fn a_claim_a_delete_ended_is_refused_a_read() {
 }
 
 /// Why: the model's `MC_owned_local_gaps` and `MC_owned_local_no_floor` paths: an append one
-/// past the claim's length is refused `seq_mismatch` and stores nothing; after a delete, the
+/// past the claim's length is refused `seq_mismatch`, and a batch of another epoch's log
+/// `malformed`, each storing nothing; after a delete, the
 /// owner from before it is refused, across a restart too, and a claim above the floor numbers
 /// from 0.
 #[tokio::test]
@@ -424,6 +425,7 @@ async fn an_append_past_the_length_or_below_the_floor_is_refused() {
     walk(vec![
         Step::Claim(1),
         Step::Append(1, 1),
+        Step::Malformed(1),
         Step::Append(1, 0),
         Step::Delete,
         Step::Append(1, 0),
@@ -520,6 +522,10 @@ async fn the_owner_s_bounds_and_the_requests_not_its_own() {
         to: "b".into(),
         epoch: 1,
     };
+    // (through the door, a fork is the coordinator's, which this build refuses by name)
+    let Said::Refused(OwnerCode::Unknown, 0) = ask(&node, fork.clone(), Bytes::new()).await else {
+        panic!("a fork answered as Local's");
+    };
     for req in [OwnerReq::Peer { own }, fork] {
         let r = node.owner_local.serve_(&node, req, Bytes::new()).await;
         assert!(r.is_err(), "{r:?}");
@@ -579,6 +585,9 @@ async fn a_refused_claim_is_forgotten_and_one_at_the_floor_reads() {
         Step::Append(1, 0),
         Step::Read(1),
         Step::Control(1),
+        // (the newest claim, forgotten by a restart: claim again)
+        Step::Crash,
+        Step::Read(2),
     ])
     .await;
     let d = tempfile::tempdir().unwrap();
