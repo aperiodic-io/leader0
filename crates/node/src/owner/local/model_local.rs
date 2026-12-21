@@ -567,3 +567,179 @@ async fn a_claim_looks_up_its_checkpoint_and_a_last_handoff() {
     ])
     .await;
 }
+
+/// Why (mutants): a claim whose append the copy refused is forgotten (its client claims
+/// again): a read of it is then refused `fenced`, not served from a claim that lost the
+/// stream; and a claim at the delete floor is the stream's new owner, which reads its log.
+#[tokio::test]
+async fn a_refused_claim_is_forgotten_and_one_at_the_floor_reads() {
+    walk(vec![
+        Step::Claim(1),
+        Step::Claim(2),
+        Step::Append(1, 0),
+        Step::Read(1),
+        Step::Control(1),
+    ])
+    .await;
+    let d = tempfile::tempdir().unwrap();
+    let node = LocalNode::start(config(d.path())).await.unwrap();
+    let floor = |node: &Arc<LocalNode>| node.store.floor(STREAM);
+    let c = Local::claim(&node, STREAM, 1).await.unwrap();
+    drop(c);
+    let claim = |e| OwnerReq::Claim {
+        stream: STREAM.into(),
+        epoch: e,
+    };
+    assert_eq!(
+        ask(&node, claim(1), Bytes::new()).await,
+        Said::Refused(OwnerCode::Fenced, 1)
+    );
+    let f = node.delete_stream(STREAM).await.unwrap();
+    assert_eq!((f, floor(&node)), (2, 2), "the floor just above the fence");
+    assert_eq!(ask(&node, claim(2), Bytes::new()).await, Said::Claimed(0));
+    let read = OwnerReq::Read {
+        stream: STREAM.into(),
+        epoch: 2,
+        from: 0,
+        max_bytes: u32::MAX,
+    };
+    assert_eq!(ask(&node, read, Bytes::new()).await, Said::Events(vec![]));
+    node.shutdown().await;
+}
+
+/// Why (mutants): a claim takes the copy's log as its own, all of it acknowledged
+/// (`Local::adopt`): a batch an append stored and never answered (its node killed after the
+/// store) is the claim's, and a reader of the node reads it once claimed, as an owner does.
+#[tokio::test]
+async fn a_claim_makes_what_it_took_over_readable() {
+    let d = tempfile::tempdir().unwrap();
+    let node = LocalNode::start(config(d.path())).await.unwrap();
+    let plain = |node: Arc<LocalNode>| async move {
+        let read = Control::Read {
+            stream: STREAM.into(),
+            from_time_us: 0,
+            limit: 10,
+        };
+        match node
+            .control(read, crate::node::Ident::Client)
+            .await
+            .unwrap()
+        {
+            ControlResp::Read { events, .. } => events.len(),
+            r => panic!("{r:?}"),
+        }
+    };
+    let c = Local::claim(&node, STREAM, 1).await.unwrap();
+    // (stored, its mark never told: the answer lost)
+    c.own(&node, Some(batch(1, 0, b"x").to_vec()))
+        .await
+        .unwrap();
+    assert_eq!(plain(node.clone()).await, 0, "not acknowledged yet");
+    let n = Local::claim(&node, STREAM, 2).await.unwrap();
+    assert_eq!(n.len, 1);
+    assert_eq!(plain(node.clone()).await, 1, "the claim's, acknowledged");
+    node.shutdown().await;
+}
+
+/// Why (mutants): a claim a fork made on this node is the coordinator's (`Owners`): its
+/// requests go to it, not to `Local`, which holds no such claim and would answer `reclaim`.
+#[tokio::test]
+async fn a_fork_s_claim_is_served_by_the_coordinator() {
+    let d = tempfile::tempdir().unwrap();
+    let node = LocalNode::start(config(d.path())).await.unwrap();
+    let o = crate::owner::Owner::takeover(crate::owner::Mesh::of(&node), STREAM, 1)
+        .await
+        .unwrap();
+    node.owners.claimed(STREAM, 1, o);
+    let read = OwnerReq::Read {
+        stream: STREAM.into(),
+        epoch: 1,
+        from: 0,
+        max_bytes: u32::MAX,
+    };
+    assert_eq!(ask(&node, read, Bytes::new()).await, Said::Events(vec![]));
+    node.shutdown().await;
+}
+
+/// Why (mutants): a read gives the claim's log from `from` at the numbers it holds, a batch
+/// cut by `from` included, no further than the claim's length (a batch a failed append left
+/// past it is not the log's), and stops at the first batch past `max_bytes` (each event
+/// counted as its payload and 14 bytes, as the answer carries it).
+#[tokio::test]
+async fn a_read_is_the_claim_s_log_from_its_number_within_its_budget() {
+    let d = tempfile::tempdir().unwrap();
+    let node = LocalNode::start(config(d.path())).await.unwrap();
+    let log = LogId {
+        stream: STREAM.into(),
+        writer: OWNER.into(),
+        epoch: 1,
+    };
+    let mut c = Local::claim(&node, STREAM, 1).await.unwrap();
+    let two = Batch::encode(&log, 0, &[(1, b"a"), (1, b"b")]).unwrap();
+    c.append(&node, &two, 2, (false, true)).await.unwrap();
+    c.append(&node, &batch(1, 2, b"c"), 3, (false, true))
+        .await
+        .unwrap();
+    // (a batch past the claim's length, as an append whose outcome is unknown leaves one)
+    c.own(&node, Some(batch(1, 3, b"d").to_vec()))
+        .await
+        .unwrap();
+    let got = |v: Vec<(u64, Bytes)>| -> Vec<(u64, Vec<u8>)> {
+        v.into_iter().map(|(s, p)| (s, p.to_vec())).collect()
+    };
+    let all = vec![(0, b"a".to_vec()), (1, b"b".to_vec()), (2, b"c".to_vec())];
+    assert_eq!(got(c.read(&node, 0, u32::MAX).await.unwrap()), all);
+    assert_eq!(got(c.read(&node, 1, u32::MAX).await.unwrap()), all[1..]);
+    // (the first batch costs 2 × (1 + 14) = 30: a budget of 29 is spent by it, of 31 not)
+    assert_eq!(got(c.read(&node, 0, 29).await.unwrap()), all[..2]);
+    assert_eq!(got(c.read(&node, 0, 31).await.unwrap()), all);
+    node.shutdown().await;
+}
+
+/// Why: a read carries what one wire batch carries, a stored batch whole and at least one
+/// (`decide::overfull`), as the coordinator's does (`owner::props_serve`): 4 events of 3 MiB
+/// are read 1 or 2 at a time, whatever the reader's `max_bytes`.
+#[tokio::test]
+async fn a_read_is_cut_at_what_one_wire_batch_carries() {
+    use leader0_wire::proto::MAX_BATCH_BYTES;
+    let d = tempfile::tempdir().unwrap();
+    let mut c = config(d.path());
+    // (segments that hold a batch of 3 MiB)
+    c.segment_size = 64 << 20;
+    let node = LocalNode::start(c).await.unwrap();
+    let claim = OwnerReq::Claim {
+        stream: STREAM.into(),
+        epoch: 1,
+    };
+    assert_eq!(ask(&node, claim, Bytes::new()).await, Said::Claimed(0));
+    let payload = vec![7u8; 3 << 20];
+    for seq in 0..4u64 {
+        let append = OwnerReq::Append {
+            stream: STREAM.into(),
+            epoch: 1,
+            expect: Some(seq),
+            ckpt: false,
+            told: true,
+        };
+        let r = ask(&node, append, batch(1, seq, &payload)).await;
+        assert_eq!(r, Said::Stored(seq));
+    }
+    for max_bytes in [MAX_BATCH_BYTES as u32, u32::MAX] {
+        let mut from = 0u64;
+        while from < 4 {
+            let read = OwnerReq::Read {
+                stream: STREAM.into(),
+                epoch: 1,
+                from,
+                max_bytes,
+            };
+            let Said::Events(got) = ask(&node, read, Bytes::new()).await else {
+                panic!("not events at {from}");
+            };
+            let n = got.len() as u64;
+            assert!((1..=2).contains(&n), "{n} events of 3 MiB in one batch");
+            from += n;
+        }
+    }
+    node.shutdown().await;
+}
