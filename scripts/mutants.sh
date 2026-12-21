@@ -121,6 +121,8 @@ EOF
   ! grep -- 'drops CARGO_BIN_EXE_x-y' "$t/args" || fail "the coverage run's wrapper or runner drops an env var with a -"
   grep -q -- '-p leader0-node --features enterprise,export' "$t/args" || fail "node's run without export"
   grep -qF -- "-e crates/node/src/**" "$t/args" || fail "the rest's run took node's mutants too"
+  # (the acceptance suite's World and steps: test support the scenarios run, which no unit test kills)
+  grep -qF -- "-e crates/acceptance/**" "$t/args" || fail "the rest's run took the acceptance suite's mutants"
   [ -s "$t/out/mutants.out/node/missed.txt" ] && [ -s "$t/out/mutants.out/rest/missed.txt" ] \
     || fail "each run's result not kept"
   # each mutant against the tests that ran its lines (scripts/mutants-select.py): a coverage
@@ -437,7 +439,7 @@ print("\n".join(s["binary-path"] for s in json.load(sys.stdin)["rust-suites"].va
   [ "$x" -le "$c" ] || c=$x
 }
 mutate node enterprise,export -p leader0-node --features enterprise,export "$@"
-mutate rest '' -e 'crates/node/src/**' "$@"
+mutate rest '' -e 'crates/node/src/**' -e 'crates/acceptance/**' "$@"
 # mutants.out: each group's (mutants.out/<run>/<group>), and their lists together, a run's and
 # all; of a narrowed group's missed, those not run again against every test (a run that died
 # before its result keeps the last one)

@@ -4959,8 +4959,8 @@ needs Docker and was not run locally: its first CI run is its record. No SDK tes
 Community node for want of something the edition boundary promises.
 
 `ci-changes.sh`'s `community` output skips the `@community` scenarios for a change to the
-Enterprise crates alone (`crates/cluster` but its scenarios, its `Cargo.toml` and
-`src/history.rs`, which the steps use); the Community
+Enterprise crates alone (`crates/cluster` but its scenarios and its `Cargo.toml`; and
+`crates/acceptance/src/history.rs`, which the steps use); the Community
 build's unit tests still run, as a change there can break them (`community` in its self-check).
 
 ## A node's drain on SIGTERM: `node::model_drain`, the cluster's `node::model_drain`, `Archive`'s Leave
