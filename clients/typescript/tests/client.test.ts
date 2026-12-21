@@ -320,6 +320,30 @@ describe("producer", () => {
     assert.deepEqual(all.map((b) => b.count), [2]);
   });
 
+  test("an event sent while a flush waits is kept for the next, not numbered and dropped", async () => {
+    const ns = await cluster(1, (r) => {
+      if (r.kind === K.Append) return { kind: K.Ack, body: ack(0) };
+      const j = json({ op: "nodes", nodes: [] }); // (the stream's nodes, answered late)
+      setTimeout(() => reply(r.sock, j.kind, r.id, j.body), 100);
+    });
+    const p = client(ns).producer("s", "w", { codec: Codec.None });
+    p.send(1n, "id-1", "x");
+    const synced = p.sync();
+    await new Promise((r) => setTimeout(r, 20));
+    p.send(2n, "id-2", "y"); // (while sync's flush waits)
+    await synced;
+    await p.sync();
+    const all = ns[0].of(K.Append).map(batchOf);
+    assert.deepEqual(
+      all.map((b) => [b.firstSeq, b.events.map((e) => dec.decode(e.payload))]),
+      [
+        [0n, ["x"]],
+        [1n, ["y"]],
+      ],
+    );
+    assert.equal(p.nextSeq, 2n);
+  });
+
   test("a full window waits for its oldest before the next flush goes", async () => {
     const ns = await cluster(1, (r) => (r.kind === K.Append ? { kind: K.Ack, body: ack(0) } : json({ op: "nodes", nodes: [] })));
     const p = client(ns).producer("s", "w", { codec: Codec.None });

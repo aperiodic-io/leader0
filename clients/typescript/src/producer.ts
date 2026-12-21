@@ -142,6 +142,7 @@ export class Producer {
 
   async #flush(): Promise<void> {
     if (this.#events.length === 0) return;
+    const n = this.#events.length;
     const b = encodeBatch(this.stream, this.writer, this.#epoch, this.#next, this.#events as EventIn[], this.codec);
     await this.#homeOf();
     // (room in the window: the oldest settled first, as many as it takes)
@@ -153,9 +154,10 @@ export class Producer {
     const behind = this.#fl.some((x) => x.first === null);
     this.#fl.push(f);
     this.#flBytes += f.body.length;
-    this.#next += BigInt(this.#events.length);
-    this.#events = [];
-    this.#bytes = 0;
+    // (only the events in this batch: one sent while it waited stays for the next flush)
+    const sent = this.#events.splice(0, n);
+    this.#next += BigInt(n);
+    for (const e of sent) this.#bytes -= e.key.length + e.payload.length;
     if (!behind) {
       f.first = this.#c.call(this.#home, K.Append, f.body).then(
         (fr) => ({ f: fr }),

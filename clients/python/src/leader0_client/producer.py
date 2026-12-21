@@ -107,6 +107,7 @@ class Producer:
         for raised (as :meth:`sync`)."""
         if not self._pending:
             return
+        n = len(self._pending)
         b = codec.encode_batch(self.stream, self.writer, self._epoch, self._next, self._pending, self.codec)
         await self._home_once()
         # (room in the window: the oldest settled first, as many as it takes)
@@ -117,8 +118,10 @@ class Producer:
         f = _Flight(bytes([self._copies]) + b, asyncio.get_running_loop().time() + self._c.append_deadline)
         self._flights.append(f)
         self._fl_bytes += len(f.body)
-        self._next += len(self._pending)
-        self._pending, self._bytes = [], 0
+        # (only the events in this batch: one sent while it waited stays for the next flush)
+        sent, self._pending = self._pending[:n], self._pending[n:]
+        self._next += len(sent)
+        self._bytes -= sum(len(e.key) + len(e.payload) for e in sent)
         # (behind a batch waiting for a send, none goes ahead of it on the window)
         if all(x.fut is not None for x in self._flights[:-1]):
             await self._launch(f)
