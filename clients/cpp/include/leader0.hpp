@@ -134,8 +134,9 @@ class Producer {
     bool full() const noexcept { return l0_producer_full(p_.get()) != 0; }
     // sends what is buffered as one batch, without waiting for its ack (up to 128 wait at once)
     void flush();
-    // waits for every batch flushed to be acknowledged: durable once it returns; an outcome
-    // unknown at the oldest's deadline throws, the batch kept and sent again by the next
+    // flushes what is buffered, then waits for every batch flushed to be acknowledged: durable
+    // once it returns; an outcome unknown at the oldest's deadline throws, the batch kept and
+    // sent again by the next
     void sync();
     std::size_t in_flight() const noexcept { return l0_producer_in_flight(p_.get()); }
     void set_codec(Codec c) noexcept { l0_producer_set_codec(p_.get(), static_cast<l0_codec>(c)); }

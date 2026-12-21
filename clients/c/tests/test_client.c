@@ -462,6 +462,10 @@ static void producers(void) {
     CHECK(l0_producer_sync(p) == L0_OK); /* (told once) */
     CHECK(l0_producer_send(p, 1, NULL, 0, "y", 1) == L0_OK);
     CHECK(l0_producer_flush(p) == L0_OK && l0_producer_sync(p) == L0_OK && l0_producer_next_seq(p) == 1);
+    /* a sync alone sends what send buffered, as every client's sync does */
+    int was = f->appends;
+    CHECK(l0_producer_send(p, 1, NULL, 0, "z", 1) == L0_OK);
+    CHECK(l0_producer_sync(p) == L0_OK && l0_producer_next_seq(p) == 2 && f->appends == was + 1);
     uint8_t big[1025];
     CHECK(l0_producer_put(p, 1, big, sizeof big, NULL, 0) == L0_INVALID);
     l0_producer_free(p);
@@ -504,6 +508,17 @@ static void producer_refused_in_a_flush(void) {
     CHECK(l0_producer_flush(p) == L0_REFUSED);
     CHECK(l0_producer_in_flight(p) <= 1 && l0_producer_epoch(p) > old && l0_producer_next_seq(p) == 1);
     CHECK(l0_producer_sync(p) == L0_OK && l0_producer_in_flight(p) == 0);
+    /* the same in a sync's own flush: refused is told, and its events, in the new epoch, waited for */
+    old = l0_producer_epoch(p);
+    fence_at = old;
+    for (int i = 0; i < 128; i++) {
+        CHECK(l0_producer_send(p, 1, NULL, 0, "x", 1) == L0_OK);
+        CHECK(l0_producer_flush(p) == L0_OK);
+    }
+    CHECK(l0_producer_send(p, 1, NULL, 0, "n", 1) == L0_OK);
+    CHECK(l0_producer_sync(p) == L0_REFUSED && l0_producer_in_flight(p) == 0);
+    CHECK(l0_producer_epoch(p) > old && l0_producer_next_seq(p) == 1);
+    CHECK(l0_producer_sync(p) == L0_OK); /* (told once) */
     l0_producer_free(p);
     l0_close(c);
 }

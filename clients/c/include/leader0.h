@@ -153,7 +153,8 @@ int l0_producer_full(const l0_producer *p);
  * if none); one of them refused (L0_REFUSED, as l0_producer_sync says), the flush's own events go
  * in the new epoch, sent. l0_producer_sync waits for every one. */
 l0_status l0_producer_flush(l0_producer *p);
-/* Waits for every batch flushed to settle, oldest first, each retried with its very bytes on the
+/* Flushes what is buffered (as l0_producer_flush), then waits for every batch flushed to settle,
+ * oldest first, each retried with its very bytes on the
  * next node as l0_append retries. L0_OUTCOME_UNKNOWN (or L0_IO if never sent) at the oldest's
  * deadline: it is kept, the oldest still, and the next flush or sync sends it again in its place;
  * no batch after it is told acknowledged first. L0_REFUSED: a batch was refused, and every batch

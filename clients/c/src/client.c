@@ -941,11 +941,14 @@ static void launch(l0_producer *p, struct flight *f) {
 
 l0_status l0_producer_sync(l0_producer *p) {
     p->c->err[0] = 0;
+    /* (what is buffered first; refused, its events went in the new epoch, and are waited for) */
+    l0_status told = l0_producer_flush(p);
+    if (told && told != L0_REFUSED) return told;
     while (p->nfl) {
         l0_status st = settle_oldest(p);
         if (st) return st;
     }
-    return L0_OK;
+    return told;
 }
 
 l0_status l0_producer_flush(l0_producer *p) {
