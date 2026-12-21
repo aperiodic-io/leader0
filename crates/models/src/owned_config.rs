@@ -1095,7 +1095,8 @@ mod tests {
     fn a_skipper_skips_only_the_middle_list() {
         let m = model(SKIP_ONE_S, Start::Claimed, ALL);
         let mut s = State::default();
-        assert_eq!((m.next_list(&s, 0), m.next_list(&s, 2)), (Some(2), Some(1)));
+        assert_eq!((m.next_list(&s, 0), m.next_list(&s, 1)), (Some(2), Some(2)));
+        assert_eq!(m.next_list(&s, 2), Some(1));
         s.list[2] = 1;
         assert_eq!(m.next_list(&s, 2), Some(2));
         s.list[2] = 2;
@@ -1139,7 +1140,12 @@ mod tests {
     /// before it on every one of them.
     #[test]
     fn the_established_start_is_each_least_promise_and_adoption() {
-        for (sc, n) in [(RAISE_S, 9), (SHRINK_HALF_S, 16), (RAISE_BACK_S, 1)] {
+        for (sc, n) in [
+            (RAISE_S, 9),
+            (SHRINK_HALF_S, 16),
+            (RAISE_BACK_S, 1),
+            (SHRINK_S, 100),
+        ] {
             let m = model(sc, Start::Claimed, ALL);
             let init = m.init();
             assert_eq!(init.len(), n);
@@ -1200,6 +1206,11 @@ mod tests {
         }
         s.list[0] = 1;
         assert!(settled(&s).is_none(), "settled before A moved on");
+        (s.list[0], s.list[3]) = (2, 1);
+        assert!(
+            settled(&s).is_none(),
+            "settled before D, of the middle list, moved on"
+        );
     }
 
     /// Why: a release takes the node's own copies and nothing of another's.
@@ -1235,6 +1246,41 @@ mod tests {
         assert!(succ(&m, &a).iter().any(promised));
     }
 
+    /// Why (the erratum, `tail_after_seal` off): the early look sees what the node holds at the
+    /// look, and the promise hands over that, not what the node holds when it records: an X
+    /// stored between the two is the acknowledged append a claim misses.
+    #[test]
+    fn with_the_tail_read_first_a_promise_hands_over_what_its_look_saw() {
+        let m = model(
+            RAISE_ONE_S,
+            Start::Claimed,
+            off(|r| r.tail_after_seal = false),
+        );
+        let mut s = m.init()[0];
+        s.x = 0b0001;
+        let looked = |n: u8| {
+            succ(&m, &s)
+                .into_iter()
+                .find(|t| t.peeked[1] & !s.peeked[1] == n)
+        };
+        assert_eq!(looked(0b0001).unwrap().peek_x[1], 0b0001, "saw A's X");
+        assert_eq!(looked(0b0010).unwrap().peek_x[1], 0, "B holds no X");
+        let mut early = s;
+        early.peeked[1] = 0b0001;
+        let t = succ(&m, &early)
+            .into_iter()
+            .find(|t| t.promised[1] & 1 != 0)
+            .unwrap();
+        assert!(!t.logx[1], "handed over X its look did not see");
+        let mut seen = early;
+        seen.peek_x[1] = 0b0001;
+        let t = succ(&m, &seen)
+            .into_iter()
+            .find(|t| t.promised[1] & 1 != 0)
+            .unwrap();
+        assert!(t.logx[1]);
+    }
+
     /// Why (`register_at_promise`): a promise records the claim's configuration, id `c + 1`.
     #[test]
     fn a_promise_registers_its_claim_s_configuration() {
@@ -1253,20 +1299,23 @@ mod tests {
     fn an_adoption_takes_the_chain_and_counts_the_claim_s_own_configuration() {
         let m = model(RAISE_BACK_S, Start::OwnedBefore, ALL);
         let mut s = State::default();
-        (s.owns[0], s.heard[0], s.adopted[0]) = (true, 0b01, 0b00001);
-        let t = succ(&m, &s)
-            .into_iter()
-            .find(|t| t.adopted[0] == 0b00011)
-            .unwrap();
-        assert_eq!(t.chain[1], 0b11);
+        (s.owns[0], s.heard[0], s.adopted[0]) = (true, 0b11, 0b00001);
+        (s.logx[0], s.x) = (true, 0b10000);
+        let adopt = |s: &State, a: u8| succ(&m, s).into_iter().find(|t| t.adopted[0] == a);
+        let t = adopt(&s, 0b00011).unwrap();
+        assert_eq!((t.chain[1], t.x), (0b11, 0b10010));
         assert!(!t.established[0], "two of ABCDE");
-        // claim 1's, one step: its log on a majority of its configuration
+        // (three of ABCDE, one of them of ABC: established by its own configuration's count)
+        s.adopted[0] = 0b01001;
+        assert!(adopt(&s, 0b11001).unwrap().established[0], "three of ABCDE");
+        // claim 1's, one step: its log and chain on a majority of its configuration
         let m = model(SHRINK_HALF_S, Start::Claimed, ALL);
         let mut s = State::default();
-        (s.owns, s.established[0], s.heard[1], s.olog) = ([true; 2], true, 0b100, 0b0100);
+        (s.owns, s.established[0], s.heard[1], s.olog) = ([true; 2], true, 0b101, 0b0100);
+        s.retired[0] = 0b001;
         let t = succ(&m, &s).into_iter().find(|t| t.established[1]).unwrap();
         assert_eq!((t.adopted[1], t.olog), (0b0011, 0b0111));
-        assert_eq!((t.chain[0] & 0b100, t.chain[1] & 0b100), (0b100, 0b100));
+        assert_eq!((t.chain[0], t.chain[1]), (0b100, 0b101));
     }
 
     /// Why: retirement is a released node's no more, and the first owner's append goes to the
@@ -1297,6 +1346,21 @@ mod tests {
         assert!(
             !next.iter().any(|t| t.took_x != 0),
             "stored before its check"
+        );
+        // (checked, it stores, keeping what it and the others hold, fenced since or not; one
+        // fenced before its check checks nothing)
+        let mut c = s;
+        (c.checked, c.x, c.took_x, c.fence[0]) = (0b0001, 0b0011, 0b0010, 2);
+        let stored = succ(&m, &c)
+            .into_iter()
+            .find(|t| t.took_x & 1 != 0)
+            .unwrap();
+        assert_eq!((stored.x, stored.took_x), (0b0011, 0b0011));
+        let mut f = s;
+        f.fence[1] = 2;
+        assert!(
+            !succ(&m, &f).iter().any(|t| t.checked & 0b0010 != 0),
+            "checked, fenced"
         );
     }
 
