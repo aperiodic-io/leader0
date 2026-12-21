@@ -12,9 +12,6 @@ file that its parent declares so (`#[cfg(test)] mod tests;`); the code after eac
 A line of a new file that git finds moved byte for byte from elsewhere in the diff (`--color-moved`,
 whitespace included) is not a changed line: a file split is gated on what it changes, not on what
 it moves. A line moved and edited in any way, re-indented included, is gated.
-A hunk the monorepo's rename made (scripts/rename-precog.sh --filter of its removed lines is its
-added lines but for whitespace and the trailing comma of a list laid out vertically: rustfmt's
-reflow) is no change either.
 A changed file with lines to gate and no record in the lcov fails the gate (no coverage data, or
 paths that do not match, would otherwise pass every line), unless it holds only declarations
 (DECLARATIONS, or any file whose changed code is `mod` and `use` items only), or the lcov is of a build `--without` a feature the file is gated on whole
@@ -28,7 +25,6 @@ import subprocess
 import sys
 import tempfile
 
-RENAME = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rename-precog.sh")
 # Every crate's src/ in crates/ and clients/ (whatever an export holds of them), but the protocol
 # models' (crates/models, crates/models-private: their tests are the formal checks), the benches'
 # and the acceptance suite's (test support, never in a build that ships), and the harness's
@@ -107,19 +103,8 @@ def added(base):
         elif ln.startswith("+") and hunk:
             hunk[2].append((at, ln[1:], new and raw.startswith("\x1b[34m+")))
             at += 1
-    # A hunk the monorepo's rename made (scripts/rename-precog.sh), rustfmt's reflow of it
-    # included, is no change: its removed lines renamed are its added ones but for whitespace.
-    removed = [l for h in hunks for l in h[1]]
-    # (a tree without the rename's script, a public export, had no rename: nothing is one)
-    renamed = subprocess.run([RENAME, "--filter"], input="".join(l + "\n" for l in removed), check=True,
-                             capture_output=True, text=True).stdout.splitlines() if removed and os.path.exists(RENAME) else removed
-    # (rustfmt's vertical layout ends a list with a comma, at a line's end before its closing bracket)
-    bare = lambda ls: re.sub(r"\s", "", re.sub(r",[ \t]*\n(?=\s*[)\]}])", "\n", "\n".join(ls)))
-    out, i = {}, 0
-    for path, minus, plus in hunks:
-        was, i = renamed[i:i + len(minus)], i + len(minus)
-        if minus and was != minus and bare(was) == bare(t for _, t, _ in plus):
-            continue
+    out = {}
+    for path, _, plus in hunks:
         for n, _, moved in plus:
             if not moved:
                 out.setdefault(path, []).append(n)
@@ -310,25 +295,6 @@ def test():
          {"crates/gateway/src/x.rs": code}, "", True, ["--without", "demo"]),
         ("a crate the build without a feature does not hold, no record, from the main build",
          {"crates/gateway/src/x.rs": code}, "", False),
-        # a line the monorepo's rename changed only (scripts/rename-precog.sh, and rustfmt's reflow
-        # of it) is not a changed line; one changed besides is
-        ("a line the rename changed only, not run",
-         {"crates/node/src/a.rs": ("pub fn f() -> u64 {\n    precog_x::y()\n}\n", "pub fn f() -> u64 {\n    leader0_x::y()\n}\n")},
-         "SF:{root}/crates/node/src/a.rs\nDA:1,0\nDA:2,0\nend_of_record\n", True),
-        ("a line the rename changed and rustfmt reflowed, not run",
-         {"crates/node/src/a.rs": ("fn f() {\n    let a = precog_x::y(aaa, bbb);\n}\n",
-                                   "fn f() {\n    let a =\n        leader0_x::y(aaa, bbb);\n}\n")},
-         "SF:{root}/crates/node/src/a.rs\nDA:1,0\nDA:2,0\nDA:3,0\nend_of_record\n", True),
-        ("a line the rename changed and rustfmt laid out vertically, a trailing comma added, not run",
-         {"crates/node/src/a.rs": ("fn f() {\n    let v = vec![\"precog-node\", \"class\"];\n}\n",
-                                   "fn f() {\n    let v = vec![\n        \"leader0-node\",\n        \"class\",\n    ];\n}\n")},
-         "SF:{root}/crates/node/src/a.rs\nDA:1,0\nDA:2,0\nDA:3,0\nDA:4,0\nDA:5,0\nend_of_record\n", True),
-        ("a comma added besides the rename, not run",
-         {"crates/node/src/a.rs": ("fn f() {\n    let v = (precog_x::y());\n}\n", "fn f() {\n    let v = (leader0_x::y(),);\n}\n")},
-         "SF:{root}/crates/node/src/a.rs\nDA:1,0\nDA:2,0\nend_of_record\n", False),
-        ("a line the rename changed and an edit too, not run",
-         {"crates/node/src/a.rs": ("pub fn f() -> u64 {\n    precog_x::y()\n}\n", "pub fn f() -> u64 {\n    leader0_x::z()\n}\n")},
-         "SF:{root}/crates/node/src/a.rs\nDA:1,0\nDA:2,0\nend_of_record\n", False),
         ("a line whose whitespace alone changed, not run",
          {"crates/node/src/a.rs": ("fn f() {\n    let a = y(aaa, bbb);\n}\n", "fn f() {\n    let a =\n        y(aaa, bbb);\n}\n")},
          "SF:{root}/crates/node/src/a.rs\nDA:1,0\nDA:2,0\nDA:3,0\nend_of_record\n", False),
@@ -339,9 +305,6 @@ def test():
          lcov_a.replace("{n}", "0") + "SF:{root}/crates/cluster/src/b.rs\nDA:1,1\nend_of_record"
          + lcov_a.replace("{n}", "1").rstrip("\n"), True),
     ]
-    if not os.path.exists(RENAME):
-        # (a tree without the rename's script: a line the rename changed is a changed line there)
-        cases = [c for c in cases if not ("rename changed" in c[0] and c[3])]
     failed = 0
     for what, files, lcov, passes, *args in cases:
         with tempfile.TemporaryDirectory() as root:

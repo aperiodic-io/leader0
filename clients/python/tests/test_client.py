@@ -1221,7 +1221,7 @@ def test_r7_r8_owner_refusals_and_outcomes() -> None:
             ns[0].state = None
             with pytest.raises(errors.OutcomeUnknown, match="take over again"):
                 await o.append([OwnedEvent(1, b"x")])
-            # taken and not answered (darkfiber#965): outcome unknown
+            # taken and not answered): outcome unknown
             o = await c.takeover("s", 6)
             ns[0].state = "hang"
             with pytest.raises(errors.OutcomeUnknown):

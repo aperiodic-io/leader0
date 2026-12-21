@@ -2,7 +2,7 @@
 //! lengths) and the flexible one of KIP-482 (unsigned-varint lengths plus one, tagged fields
 //! after each structure), and the request and response headers. Every read is checked: a
 //! request is untrusted bytes from the network, and nothing here panics or allocates by a count
-//! it was told (`#[cfg(kani)] mod proofs`, `props`). From darkfiber#954 (almostintuitive).
+//! it was told (`#[cfg(kani)] mod proofs`, `props`).
 
 use bytes::{BufMut, BytesMut};
 

@@ -5289,9 +5289,9 @@ pub async fn scrape(w: &Mesh, node: usize) -> String {
     current_names(body)
 }
 
-/// A scrape with its series under this release's names: a node of a release from before the
-/// monorepo's rename (scripts/rename-precog.sh; the upgrade scenarios' previous release) names
-/// each series by its old prefix, which its `_build_info` series gives.
+/// A scrape with its series under this release's names: a node of an earlier release (the
+/// upgrade scenarios' previous release) may name each
+/// series by an older prefix, which its `_build_info` series gives.
 pub fn current_names(body: String) -> String {
     let prefix = body.lines().find_map(|l| {
         let name = l.strip_prefix("# TYPE ").unwrap_or(l);

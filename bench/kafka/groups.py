@@ -1,4 +1,4 @@
-"""The three-consumer group smoke (darkfiber#954): a fresh listener on loopback (run.sh),
+"""The three-consumer group smoke: a fresh listener on loopback (run.sh),
 confluent-kafka-python. Writes three partitions with idempotence, commits, and changes the range
 assignment from one member to three and then two."""
 import sys

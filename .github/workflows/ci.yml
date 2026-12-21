@@ -70,6 +70,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      # A public repository names no non-public repository, product or plan.
+      - name: No stale internal references
+        run: |
+          if git grep -inE 'dark[f]iber|pre[c]og|cel[e]sto|poly[f]orm'; then
+            echo "::error::stale internal reference (see above): rewrite it as plain prose"
+            exit 1
+          fi
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}" }
       - run: cargo fmt --all --check

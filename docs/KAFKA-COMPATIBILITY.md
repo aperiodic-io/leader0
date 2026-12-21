@@ -3,9 +3,7 @@
 `leader0-kafka` speaks enough of the Kafka wire protocol for a Kafka client to create topics,
 produce, fetch, commit offsets and run a classic consumer group against Leader0's owned
 streams. It is **experimental** and **off by default**: it is a binary of its own, which runs
-only if an operator starts it, and nothing in the nodes changes when it does. It came from
-[darkfiber#954](https://github.com/aperiodic-io/darkfiber/pull/954), by
-[@almostintuitive](https://github.com/almostintuitive), where it was the gateway's Kafka door.
+only if an operator starts it, and nothing in the nodes changes when it does.
 
 It is not a production path. Its scope is **a single externally fenced listener per prefix,
 with untrimmed streams** (see "Operating limits"). The production blockers and the Kafka

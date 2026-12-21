@@ -1,5 +1,5 @@
-//! An experimental Kafka wire-protocol listener over Leader0's owned streams (from
-//! darkfiber#954, by almostintuitive), off unless an operator runs `leader0-kafka`.
+//! An experimental Kafka wire-protocol listener over Leader0's owned streams, off unless
+//! an operator runs `leader0-kafka`.
 //!
 //! Each `(topic, partition)` of a prefix is the owned stream `{prefix}kafka/{topic}/{partition}`
 //! (`leader0_client::owned::Owner`): its sequence numbers are the partition's offsets, dense from

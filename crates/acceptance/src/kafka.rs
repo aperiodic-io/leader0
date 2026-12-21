@@ -2,8 +2,7 @@
 //! process of its own beside the nodes, as a Kafka client library (rskafka) uses it over TCP.
 //! What rskafka cannot send (a damaged batch, a transactional or an idempotent producer's
 //! request, a request over the limit) goes as raw Kafka frames, built with the listener's own
-//! encoder where a batch is needed. From darkfiber#954 (almostintuitive), its gateway door's
-//! steps, against Core's binaries.
+//! encoder where a batch is needed.
 use super::*;
 use bytes::{Buf, BufMut, BytesMut};
 use rskafka::chrono::{TimeZone, Utc};
