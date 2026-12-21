@@ -8826,10 +8826,11 @@ mod model_settle_dropped {
     use tokio::io::AsyncWriteExt;
 
     /// What the fake node 1 does: goes by list 2 and says it has not settled (0), or has (1);
-    /// or answers nothing (2), as a node down.
+    /// or answers nothing (2), as a node down; or answers with no Placement (3).
     const BEHIND: u8 = 0;
     const SETTLED: u8 = 1;
     const DOWN: u8 = 2;
+    const OTHER: u8 = 3;
 
     async fn fake(mode: Arc<AtomicU8>) -> std::net::SocketAddr {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -8840,12 +8841,20 @@ mod model_settle_dropped {
                 tokio::spawn(async move {
                     let mut buf = BytesMut::new();
                     while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
-                        let said = match mode.load(Ordering::Acquire) {
+                        let mode = mode.load(Ordering::Acquire);
+                        let said = match mode {
                             DOWN => return,
                             m => m == SETTLED,
                         };
                         let (kind, body) = match f.kind {
                             Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec().into()),
+                            Kind::Control if mode == OTHER => {
+                                let r = ControlResp::Repair {
+                                    fetched: 0,
+                                    errors: vec![],
+                                };
+                                (Kind::ControlResp, serde_json::to_vec(&r).unwrap().into())
+                            }
                             Kind::Control => {
                                 let r = ControlResp::Placement {
                                     version: 2,
@@ -9029,6 +9038,59 @@ mod model_settle_dropped {
         c.target_copies = 2;
         let node = Node::open(c).await.unwrap();
         assert!(node.forgotten.lock().is_empty(), "the placement kept it");
+        node.local.shutdown().await;
+    }
+
+    /// Why: an answer that is no Placement says nothing of the list the node goes by nor of
+    /// its hand-off: taken as settled, the settle would skip a node that may hold a plain
+    /// batch acknowledged on it alone. It is a node not heard (`forget_dropped`): passed down,
+    /// and heeded (`heeds_forgotten`) till it answers that it settled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_node_that_answers_no_placement_is_passed_down() {
+        let mode = Arc::new(AtomicU8::new(OTHER));
+        let at = fake(mode.clone()).await;
+        let d = tempfile::tempdir().unwrap();
+        let node = dropped(d.path(), at).await;
+        assert!(settles(&node, 1).await, "held the settle up");
+        assert!(promise(&node, "s").await.is_err(), "promised past it");
+        node.hand_off().await;
+        assert!(promise(&node, "s").await.is_err(), "forgot it, unheard");
+        mode.store(SETTLED, Ordering::Release);
+        node.hand_off().await;
+        assert!(promise(&node, "s").await.is_ok(), "never forgot it");
+        node.local.shutdown().await;
+    }
+
+    /// Why: a node passed down is forgotten in memory once it says it settled, and on disk
+    /// only by the placement's next write. That write failing is said by the hand-off pass,
+    /// and the node restarted still heeds the node (its placement names it): it forgets it
+    /// only once it has heard it again, and has written it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_passed_down_whose_forgetting_was_not_written_is_heeded_after_a_restart() {
+        let mode = Arc::new(AtomicU8::new(DOWN));
+        let at = fake(mode.clone()).await;
+        let d = tempfile::tempdir().unwrap();
+        let node = dropped(d.path(), at).await;
+        assert!(settles(&node, 1).await);
+        mode.store(SETTLED, Ordering::Release);
+        node.local.store.db().set_failpoint(Some("placement:write"));
+        let (_, errors) = node.hand_off().await;
+        assert!(
+            errors.iter().any(|e| e.contains("the nodes passed down")),
+            "{errors:?}"
+        );
+        node.local.store.db().set_failpoint(None);
+        node.local.shutdown().await;
+        drop(node);
+        let mut c = NodeConfig::single(0, "a", d.path().join("n0"), "tok".into());
+        c.target_copies = 2;
+        let node = Node::open(c).await.unwrap();
+        assert!(
+            promise(&node, "s").await.is_err(),
+            "forgot an unwritten forgetting"
+        );
+        node.hand_off().await;
+        assert!(promise(&node, "s").await.is_ok());
         node.local.shutdown().await;
     }
 
