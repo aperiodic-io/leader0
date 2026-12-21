@@ -42,3 +42,8 @@ proptest = "1"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "acceptance"
+path = "tests/acceptance/main.rs"
+harness = false

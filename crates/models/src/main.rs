@@ -8,11 +8,9 @@
 #![forbid(unsafe_code)]
 
 mod append_many;
-mod archive;
 mod archive_pack;
 mod client;
 mod consumers;
-mod control;
 mod cursor;
 mod dedup_gap;
 mod dedup_read;
@@ -27,29 +25,14 @@ mod kafka;
 mod latest;
 mod livefeed;
 mod manifest_chain;
-mod mesh_a;
-mod mesh_b;
 mod multifeed;
-mod multirelay;
-mod owned;
-mod owned_coordinator;
-mod owned_group;
 mod owned_local;
-mod owned_replica;
-mod owned_skew;
-mod owned_writer;
-mod owner_rpc;
-mod peer_link;
-mod repairskip;
-mod replicate_many;
 mod restore;
 mod scrub;
 mod seed;
 mod storage;
 mod store;
-mod sync;
 mod tiered;
-mod voters;
 mod wal;
 
 // (the models' `crate::checker`)
@@ -60,7 +43,6 @@ fn all_cases() -> Vec<Case> {
     let mut out = Vec::new();
     out.extend(append_many::cases());
     out.extend(latest::cases());
-    out.extend(archive::cases());
     out.extend(archive_pack::cases());
     out.extend(dedup_gap::cases());
     out.extend(dedup_read::cases());
@@ -69,8 +51,6 @@ fn all_cases() -> Vec<Case> {
     out.extend(seed::cases());
     out.extend(client::cases());
     out.extend(consumers::cases());
-    out.extend(control::cases());
-    out.extend(voters::cases());
     out.extend(editions::cases());
     out.extend(cursor::cases());
     out.extend(deletes::cases());
@@ -85,28 +65,14 @@ fn all_cases() -> Vec<Case> {
     out.extend(livefeed::cases());
     out.extend(livefeed::news_cases());
     out.extend(livefeed::push_cases());
-    out.extend(mesh_a::cases());
-    out.extend(mesh_b::cases());
     out.extend(multifeed::cases());
-    out.extend(multirelay::cases());
     out.extend(manifest_chain::cases());
-    out.extend(owned::cases());
-    out.extend(owned_coordinator::cases());
-    out.extend(owned_group::cases());
     out.extend(owned_local::cases());
-    out.extend(owned_replica::cases());
-    out.extend(owned_skew::cases());
-    out.extend(owned_writer::cases());
-    out.extend(owner_rpc::cases());
-    out.extend(peer_link::cases());
-    out.extend(repairskip::cases());
-    out.extend(replicate_many::cases());
     out.extend(restore::cases());
     out.extend(scrub::cases());
     out.extend(storage::cases());
     out.extend(store::cases());
     out.extend(emptiest::cases());
-    out.extend(sync::cases());
     out.extend(tiered::cases());
     out.extend(wal::cases());
     out
@@ -127,14 +93,11 @@ mod tests {
             &all_cases(),
             &[
                 ("append_many", append_many::cases().len(), 7),
-                ("archive", archive::cases().len(), 21),
                 ("archive_pack", archive_pack::cases().len(), 21),
                 ("dedup_gap", dedup_gap::cases().len(), 9),
                 ("dedup_read", dedup_read::cases().len(), 14),
                 ("client", client::cases().len(), 24),
                 ("consumers", consumers::cases().len(), 24),
-                ("control", control::cases().len(), 13),
-                ("voters", voters::cases().len(), 6),
                 ("cursor", cursor::cases().len(), 25),
                 ("deletes", deletes::cases().len(), 19),
                 ("editions", editions::cases().len(), 4),
@@ -152,29 +115,15 @@ mod tests {
                 ("livefeed", livefeed::cases().len(), 15),
                 ("livefeed news", livefeed::news_cases().len(), 3),
                 ("livefeed push", livefeed::push_cases().len(), 9),
-                ("mesh_a", mesh_a::cases().len(), 59),
-                ("mesh_b", mesh_b::cases().len(), 49),
                 ("multifeed", multifeed::cases().len(), 9),
-                ("multirelay", multirelay::cases().len(), 5),
                 ("latest", latest::cases().len(), 4),
                 ("manifest_chain", manifest_chain::cases().len(), 8),
-                ("owned", owned::cases().len(), 68),
-                ("owned_coordinator", owned_coordinator::cases().len(), 4),
-                ("owned_group", owned_group::cases().len(), 4),
                 ("owned_local", owned_local::cases().len(), 6),
-                ("owned_replica", owned_replica::cases().len(), 9),
-                ("owned_skew", owned_skew::cases().len(), 10),
-                ("owned_writer", owned_writer::cases().len(), 37),
-                ("owner_rpc", owner_rpc::cases().len(), 8),
-                ("peer_link", peer_link::cases().len(), 5),
-                ("repairskip", repairskip::cases().len(), 39),
-                ("replicate_many", replicate_many::cases().len(), 9),
                 ("restore", restore::cases().len(), 9),
                 ("scrub", scrub::cases().len(), 9),
                 ("seed", seed::cases().len(), 4),
                 ("storage", storage::cases().len(), 23),
                 ("store", store::cases().len(), 38),
-                ("sync", sync::cases().len(), 12),
                 ("tiered", tiered::cases().len(), 11),
                 ("wal", wal::cases().len(), 9),
             ],

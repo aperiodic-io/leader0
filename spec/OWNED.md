@@ -298,7 +298,7 @@ newer list counted as going by the class whether that list owned the stream or n
 if it does); the look listed what `Store::frontiers` could read and left out a log with no
 batch durable yet, and repair's plain batches took no gate, so one could land between the look
 and the list (now `Store::held_logs`, whose error refuses the list, and repair waits on the
-gate in read mode, never refused); a node on its own (leader0-node-single) took a plain writer
+gate in read mode, never refused); a node on its own (leader0-node) took a plain writer
 of its config's owned class (it now goes by its config, its only list); and a claim adopted
 from floor 0, though its promises named a higher floor, and checked the claim at its promises
 only, so a delete that landed before its syncs left a majority claim standing on a deleted

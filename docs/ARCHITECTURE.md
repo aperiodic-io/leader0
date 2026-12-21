@@ -1531,7 +1531,7 @@ the nodes the list adds, and off the nodes it leaves out.
   that names one `false`. A config's own list (version 0) refuses plain writes of its owned
   classes but claims no stream by them, and owns nothing at adoption: a node restarted with
   another config could drop one, and the operator's list is checked against what the node
-  holds all the same. A node on its own (leader0-node-single) goes by its config's classes; it opens on a config
+  holds all the same. A node on its own (leader0-node) goes by its config's classes; it opens on a config
   that makes owned a stream a plain writer wrote, whose writers it then refuses and whose
   claim the writer's batch refuses too, so delete such a stream before naming its class. A
   node replaced empty, or new, asks its peers' lists before its first acknowledgement (above,
@@ -1943,7 +1943,7 @@ destination, and `destinations` those a tenant can name, by `object_store`'s url
 (anything `object_store::parse_url_opts` takes; `file:///dir` for a mounted filesystem, which
 the node has sync each object and its directories before a PUT is answered), credentials in the
 options or the `AWS_*` variables. Every node of a cluster has the same. With no
-`object_store` nothing changes on any path. The one-node binary (`leader0-node-single`) takes `object_store` and refuses
+`object_store` nothing changes on any path. The one-node binary (`leader0-node`) takes `object_store` and refuses
 `takeover_ms` and `destinations` by name: they are a cluster's, and a cluster is `leader0-node`'s (Core).
 
 **Packs** (private:results/archive-packing.md, `crates/models/src/archive_pack.rs` is the model,

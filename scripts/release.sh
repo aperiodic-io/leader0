@@ -66,17 +66,16 @@ binaries() {
   local v=$1 target=$2 out=$3 name="leader0-$1-$2"
   local dir; dir=$(mktemp -d)
   mkdir -p "$dir/$name" "$out"
-  for b in leader0-node leader0-node-single; do
+  for b in leader0-node; do
     install -m 755 "$root/target/$target/release/$b" "$dir/$name/$b"
   done
   cp "$root/LICENSE" "$root/NOTICE" "$dir/$name/"
   cat > "$dir/$name/README.md" <<EOF
 # Leader0 $v ($target)
 
-- \`leader0-node\`: Core, the clustered node and its admin CLI
-- \`leader0-node-single\`: one node and its admin CLI
+- \`leader0-node\`: the node and its admin CLI
 
-Linux only, linked against glibc. Getting started: https://github.com/aperiodic-io/leader0#quickstart-a-three-node-docker-cluster
+Linux only, linked against glibc. Getting started: https://github.com/aperiodic-io/leader0#quickstart
 EOF
   tar -C "$dir" --owner=0 --group=0 --numeric-owner --sort=name -czf "$out/$name.tar.gz" "$name"
   rm -rf "$dir"

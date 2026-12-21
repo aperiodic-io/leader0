@@ -158,7 +158,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: ["leader0-storage -Z stubbing", leader0-wire, "leader0-kafka -Z stubbing", leader0-cluster --lib, leader0-node --lib --features export]
+        crate: ["leader0-storage -Z stubbing", leader0-wire, "leader0-kafka -Z stubbing", leader0-node --lib --features export]
     name: kani (${{ matrix.crate }})
     env: { KANI: 0.68.0 }
     steps:
@@ -280,12 +280,12 @@ jobs:
           LEADER0_NODE_BIN=$PWD/../../target/debug/leader0-node "$suite" --tags "(@core or @cluster) and not @node and $SKIP"
 
   # Wall-clock throughput, the pull request against its merge base on this one runner, runs
-  # alternating (bench/perf-gate/gate.py): storage group commit, a 3-node mesh durable and with
-  # write caching, one record a batch through the SDK's window from one producer and from 16,
-  # follows and a catch-up reader, owned healthy appends and cold takeovers, one owned stream
-  # against one plain stream (one producer, batches of 100, durable: msg/s and ack p99), and the
-  # Go SDK's batch path. Catches what instruction counts
-  # (crates/cluster/benches/gate.rs) cannot see: fsync, syscalls, threads, the network. The base's
+  # alternating (bench/perf-gate/gate.py): storage group commit, one node's durable appends, one
+  # record a batch through the SDK's window from one producer and from 16, follows and a catch-up
+  # reader, owned healthy appends and cold takeovers, one owned stream against one plain stream
+  # (one producer, batches of 100, durable: msg/s and ack p99), and the Go SDK's batch path.
+  # Catches what instruction counts (crates/storage/benches/gate.rs) cannot see: fsync, syscalls,
+  # threads, the network. The base's
   # binaries are kept per merge base and workflow: the next push with the same base builds only the
   # head's.
   # ponytail: per PR (a PR's caches are its own); main saving each commit's would serve every PR
@@ -313,7 +313,14 @@ jobs:
         run: |
           build() { # <dir>
             mkdir -p "$1"
-            cargo build --release --locked -p leader0-cluster --bin leader0-node
+            # (a merge base from before the split has the one-node binary as leader0-node-single:
+            # both sides then run one node)
+            if [ -d crates/cluster ]; then
+              cargo build --release --locked -p leader0-node --bin leader0-node-single
+              cp target/release/leader0-node-single target/release/leader0-node
+            else
+              cargo build --release --locked -p leader0-node --bin leader0-node
+            fi
             cargo build --release --locked -p leader0-storage --example throughput
             # (a merge base from before the bench has none: the gate runs it with the head's)
             if [ -d crates/bench ]; then cargo build --release --locked -p leader0-bench; cp target/release/leader0-bench "$1"/; fi
