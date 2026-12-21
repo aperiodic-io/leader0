@@ -22,6 +22,9 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   cluster's config by name (`peers`, `target_copies > 1`, `control`, write caching), as 0.9.0's
   one-node binary did, now saying that clustering is the Enterprise edition's. `leader0-node
   demo`, a command of the clustered binary, is gone: write with an SDK (README's quickstart).
+  `serve --runtime multi-thread` is `serve --threads N`. The clustered binary's mimalloc went with
+  it: the node allocates with glibc's malloc, as the one-node binary always has, and holds more
+  memory at many thousands of streams (docs/MEMORY.md, finding 18).
 
 - The Community image `ghcr.io/aperiodic-io/leader0-community` is no longer published (the 0.9.0 tags stay).
   Run one node from `ghcr.io/aperiodic-io/leader0` with a one-node config (`leader0-node init --nodes 1`).

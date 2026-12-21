@@ -217,8 +217,9 @@ Each was reproduced by a scenario before it was fixed; "The suite" has the numbe
 
 18. **The allocator.** glibc keeps what it frees in step: at 50,000 streams the per-stream vectors
     a retention pass grows together (`Inner::absorb`) double at once, and each step frees blocks
-    it does not give back (finding 15). `leader0-node` uses mimalloc (the `mimalloc` feature of
-    `leader0-cluster`, on by default). On the many-streams benchmark at
+    it does not give back (finding 15). The clustered node, the Enterprise edition's, uses
+    mimalloc, and what follows was measured on it; the node here uses glibc's malloc, tuned
+    (`community::large_blocks_back_at_once`). On the many-streams benchmark at
     50,000 streams (three nodes on one 4-vCPU VM, 60 rounds), a node's anonymous memory peaked at
     823-838 MiB against 956-1,034 with glibc, and ended at 774-787 against 971-1,017. Its cost:
     a small node starts higher (the suite's small scenarios peak 8-33 MiB above glibc's, within

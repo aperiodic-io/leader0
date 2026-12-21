@@ -121,6 +121,11 @@ jobs:
         run: scripts/formal-gate.py formal.lcov "origin/${{ github.base_ref }}"
       - run: $RUN -E "not ($FORMAL)" && cargo llvm-cov report --lcov --output-path lcov.info
       - run: scripts/coverage-gate.sh lcov.info
+      # (leader0-node's `enterprise` feature, which no crate here turns on: the tests only a build
+      # with it holds, or that take its branch. They go when the feature does)
+      - run: >-
+          cargo nextest run --locked -p leader0-node --features enterprise -E
+          'test(/node::(model_append_many|props_(cleaner|cluster_hooks|delete|edition|ident|metrics|recovery|tokens))::/)'
 
   # The protocol models (crates/models), their configs at the pull request's bounds
   models:
