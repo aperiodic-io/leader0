@@ -178,7 +178,7 @@ jobs:
     if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env: { FUZZ_SECONDS: 20 }
+    env: { FUZZ_SECONDS: 20, CARGO_BUILD_JOBS: 2 }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
@@ -190,7 +190,9 @@ jobs:
         run: |
           for t in $(cargo fuzz list); do
             mkdir -p "corpus/$t"
-            env -u RUSTFLAGS cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$t" "corpus/$t" $(ls -d "seeds/$t" 2>/dev/null) -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048 -max_len=4096
+            max_len=4096
+            case "$t" in delta_log|iceberg_manifest|iceberg_metadata) max_len=16384 ;; esac
+            env -u RUSTFLAGS cargo +nightly fuzz run --codegen-units 16 --target x86_64-unknown-linux-gnu "$t" "corpus/$t" $(ls -d "seeds/$t" 2>/dev/null) -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048 -max_len="$max_len"
           done
 
   # The C and C++ SDKs (clients/c, clients/cpp) against real leader0-node processes on loopback:

@@ -85,10 +85,19 @@ pub(crate) enum LogFile {
 
 /// The 20-digit decimal version at the start of a Delta log file name.
 fn version20(s: &str) -> Option<u64> {
-    if s.len() != 20 || !s.bytes().all(|b| b.is_ascii_digit()) {
+    version20_bytes(s.as_bytes())
+}
+
+fn version20_bytes(s: &[u8]) -> Option<u64> {
+    if s.len() != 20 {
         return None;
     }
-    s.parse().ok()
+    s.iter().try_fold(0u64, |n, &b| {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n.checked_mul(10)?.checked_add(u64::from(b - b'0'))
+    })
 }
 
 fn uuid(s: &str) -> bool {
@@ -227,6 +236,11 @@ mod props {
         let id = "3a0d65cd-4056-49b8-937b-95f9e3ee90e5";
         let cases = [
             ("00000000000000000010.json".to_string(), Some(Commit(10))),
+            (
+                "18446744073709551615.json".to_string(),
+                Some(Commit(u64::MAX)),
+            ),
+            ("18446744073709551616.json".to_string(), None),
             ("00000000000000000010.crc".to_string(), Some(Crc(10))),
             (
                 "00000000000000000010.checkpoint.parquet".to_string(),
@@ -302,5 +316,25 @@ mod props {
         for (name, want) in cases {
             assert_eq!(parse_log_path(&name), want, "{name}");
         }
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(21)]
+    fn version20_bytes_never_panics_and_reads_the_exact_version() {
+        let b: [u8; 20] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= b.len());
+        let want = if n == b.len() && b.iter().all(|b| b.is_ascii_digit()) {
+            let v = b.iter().fold(0u128, |n, &b| n * 10 + u128::from(b - b'0'));
+            (v <= u128::from(u64::MAX)).then_some(v as u64)
+        } else {
+            None
+        };
+        assert!(version20_bytes(&b[..n]) == want);
     }
 }

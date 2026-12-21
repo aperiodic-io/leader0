@@ -1,0 +1,1 @@
+{"add":{"path":"topic=t/dt=2020-01-01/0-1-0-0_0.parquet","partitionValues":{"dt":"2020-01-01","topic":"t"},"size":10,"modificationTime":1,"dataChange":true,"tags":{"maxAcceptMs":"2","maxEpoch":"1"}}}

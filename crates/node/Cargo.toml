@@ -16,6 +16,7 @@ test-util = []
 # binary that ships (scripts/shipped-features.sh); a crate built on this one leaves it out
 # (`default-features = false`) for its build time and size.
 export = ["dep:parquet", "dep:apache-avro"]
+fuzz = ["export"]
 # The Enterprise edition's defaults (three copies of a stream: `node::copies`); leader0-cluster's
 # `enterprise` turns it on.
 enterprise = []

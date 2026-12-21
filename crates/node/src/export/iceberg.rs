@@ -357,6 +357,18 @@ fn checkpoint_metadata(cfg: &ExportConfig, m: &Metadata) -> Result<()> {
     Ok(())
 }
 
+fn read_metadata_bytes(bytes: &[u8], cfg: &ExportConfig, location: &str) -> Result<Metadata> {
+    let metadata: Metadata = serde_json::from_slice(bytes)?;
+    checkpoint_metadata(cfg, &metadata)?;
+    ensure!(
+        metadata.location.trim_end_matches('/') == location.trim_end_matches('/'),
+        "Iceberg table at {} has location {}, not {location}",
+        cfg.url,
+        metadata.location
+    );
+    Ok(metadata)
+}
+
 // ---- Avro encoding ----
 
 fn record(pairs: Vec<(&str, Avro)>) -> Avro {
@@ -594,14 +606,17 @@ fn read_manifest_entries(bytes: &[u8], parts: &[PartitionFieldJson]) -> Result<V
     let mut out = vec![];
     for v in reader {
         let v = v?;
-        let status = avro_i64(avro_field(&v, "status")?)? as i32;
+        let status = i32::try_from(avro_i64(avro_field(&v, "status")?)?)
+            .context("an Avro manifest status outside an int")?;
         let snapshot_id = avro_opt_i64(avro_field(&v, "snapshot_id")?)?;
         let seq = avro_opt_i64(avro_field(&v, "sequence_number")?)?;
         let file_seq = avro_opt_i64(avro_field(&v, "file_sequence_number")?)?;
         let df = un_union(avro_field(&v, "data_file")?);
         let uri = avro_str(avro_field(df, "file_path")?)?;
-        let rows = avro_i64(avro_field(df, "record_count")?)? as u64;
-        let size = avro_i64(avro_field(df, "file_size_in_bytes")?)? as u64;
+        let rows = u64::try_from(avro_i64(avro_field(df, "record_count")?)?)
+            .context("an Avro manifest record count outside a u64")?;
+        let size = u64::try_from(avro_i64(avro_field(df, "file_size_in_bytes")?)?)
+            .context("an Avro manifest file size outside a u64")?;
         let p = un_union(avro_field(df, "partition")?);
         let mut partition = vec![];
         for pf in parts {
@@ -628,7 +643,7 @@ fn read_manifest_entries(bytes: &[u8], parts: &[PartitionFieldJson]) -> Result<V
 
 // ---- Live table state ----
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct IceFile {
     /// Path under the table root (`data/...`).
     pub rel: String,
@@ -812,15 +827,8 @@ impl<X: Ext> Exporter<X> {
         let (version, path) = versions.pop().unwrap();
         let (_, bytes) = (self.get_object(&path, 1 << 30).await?)
             .with_context(|| format!("{path}: gone while read"))?;
-        let metadata: Metadata =
-            serde_json::from_slice(&bytes).with_context(|| format!("{path}: metadata"))?;
-        checkpoint_metadata(cfg, &metadata)?;
-        ensure!(
-            metadata.location.trim_end_matches('/') == location.trim_end_matches('/'),
-            "Iceberg table at {} has location {}, not {location}",
-            cfg.url,
-            metadata.location
-        );
+        let metadata = read_metadata_bytes(&bytes, cfg, location)
+            .with_context(|| format!("{path}: metadata"))?;
         let (_, parts, _) = schema_json(cfg)?;
         // (the current snapshot holds every log's watermark: an engine may expire the others)
         let mut watermarks = BTreeMap::new();
@@ -1830,6 +1838,87 @@ pub async fn live_files_iceberg(url: &str) -> Result<Vec<String>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(feature = "fuzz")]
+#[doc(hidden)]
+pub mod fuzz {
+    use super::*;
+
+    fn config() -> ExportConfig {
+        serde_json::from_value(serde_json::json!({
+            "url": "file:///x", "format": "iceberg", "hour": true,
+            "key": {"name": "sym", "from": {"json": "/sym"}},
+            "columns": [{"name": "n", "from": {"json": "/n"}, "type": "long"}],
+        }))
+        .expect("the fuzz export config is valid")
+    }
+
+    pub fn metadata(bytes: &[u8]) -> Result<Vec<u8>> {
+        let cfg = config();
+        let metadata = read_metadata_bytes(bytes, &cfg, "file:///x")?;
+        let encoded = serde_json::to_vec(&metadata)?;
+        let back = read_metadata_bytes(&encoded, &cfg, "file:///x")?;
+        ensure!(
+            serde_json::to_value(&back)? == serde_json::to_value(&metadata)?,
+            "Iceberg metadata does not round-trip"
+        );
+        Ok(encoded)
+    }
+
+    pub fn manifest_list(bytes: &[u8]) -> Result<Vec<u8>> {
+        let manifests = read_manifest_list_bytes(bytes)?;
+        let encoded = write_manifest_list_bytes(0, None, 0, &manifests)?;
+        let back = read_manifest_list_bytes(&encoded)?;
+        ensure!(
+            serde_json::to_value(&back)? == serde_json::to_value(&manifests)?,
+            "an Iceberg manifest list does not round-trip"
+        );
+        Ok(encoded)
+    }
+
+    pub fn manifest(bytes: &[u8]) -> Result<Vec<u8>> {
+        let cfg = config();
+        let (schema, parts, _) = schema_json(&cfg)?;
+        let entries = read_manifest_entries(bytes, &parts)?;
+        let files = entries
+            .iter()
+            .map(|raw| ice_file("file:///x", &cfg, raw))
+            .collect::<Result<Vec<_>>>()?;
+        let layout = cfg.layout();
+        let values = entries
+            .iter()
+            .zip(&files)
+            .map(|(raw, file)| {
+                entry_value(
+                    raw.status,
+                    raw.snapshot_id,
+                    raw.seq,
+                    raw.file_seq,
+                    file,
+                    &layout,
+                )
+            })
+            .collect::<Vec<_>>();
+        let encoded = write_manifest_bytes(&manifest_schema(&parts)?, &schema, &parts, &values)?;
+        let back = read_manifest_entries(&encoded, &parts)?;
+        let back_files = back
+            .iter()
+            .map(|raw| ice_file("file:///x", &cfg, raw))
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(files == back_files, "an Iceberg manifest's files changed");
+        ensure!(
+            entries.len() == back.len()
+                && entries.iter().zip(&back).all(|(a, b)| {
+                    a.status == b.status
+                        && a.snapshot_id == b.snapshot_id
+                        && a.seq == b.seq
+                        && a.file_seq == b.file_seq
+                }),
+            "an Iceberg manifest's entries changed"
+        );
+        Ok(encoded)
+    }
 }
 
 #[cfg(test)]
@@ -3597,9 +3686,10 @@ mod props_iceberg {
                 "columns": [{"name": "n", "from": {"json": "/n"}, "type": "long"}],
             })).unwrap();
             let m = new_metadata(&cfg, "file:///x", now).unwrap();
-            let back: Metadata = serde_json::from_slice(&serde_json::to_vec(&m).unwrap()).unwrap();
+            let bytes = serde_json::to_vec(&m).unwrap();
+            let back = read_metadata_bytes(&bytes, &cfg, "file:///x").unwrap();
             prop_assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&m).unwrap());
-            checkpoint_metadata(&cfg, &back).unwrap();
+            prop_assert!(read_metadata_bytes(&bytes, &cfg, "file:///y").is_err());
             let mut bad = back.clone();
             let n = bad.schemas[0].fields.len();
             bad.schemas[0].fields[which % n].id = id;
@@ -3607,6 +3697,86 @@ mod props_iceberg {
             let mut bad = back.clone();
             bad.format_version = 3;
             prop_assert!(checkpoint_metadata(&cfg, &bad).is_err());
+        }
+
+        #[test]
+        fn arbitrary_metadata_bytes_are_refused_or_round_trip(
+            bytes in proptest::collection::vec(any::<u8>(), 0..256),
+        ) {
+            let cfg: ExportConfig = serde_json::from_value(serde_json::json!({
+                "url": "file:///x", "format": "iceberg", "hour": true,
+                "columns": [{"name": "n", "from": {"json": "/n"}, "type": "long"}],
+            })).unwrap();
+            if let Ok(m) = read_metadata_bytes(&bytes, &cfg, "file:///x") {
+                let encoded = serde_json::to_vec(&m).unwrap();
+                let back = read_metadata_bytes(&encoded, &cfg, "file:///x").unwrap();
+                prop_assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&m).unwrap());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod props_iceberg_numbers {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn field_mut<'a>(v: &'a mut Avro, name: &str) -> &'a mut Avro {
+        let Avro::Record(fields) = v else {
+            panic!("an Avro record")
+        };
+        &mut fields.iter_mut().find(|(k, _)| k == name).unwrap().1
+    }
+
+    proptest! {
+        #[test]
+        fn manifest_numbers_are_refused_or_read_exactly(
+            status in any::<i64>(),
+            rows in any::<i64>(),
+            size in any::<i64>(),
+        ) {
+            let cfg: ExportConfig = serde_json::from_value(serde_json::json!({
+                "url": "file:///x", "format": "iceberg", "hour": true,
+                "key": {"name": "sym", "from": {"json": "/sym"}},
+                "columns": [{"name": "n", "from": {"json": "/n"}, "type": "long"}],
+            })).unwrap();
+            let (schema, parts, _) = schema_json(&cfg).unwrap();
+            let mut avro_schema = manifest_schema(&parts).unwrap();
+            let AvroSchema::Record(record) = &mut avro_schema else {
+                panic!("a record schema")
+            };
+            record.fields.iter_mut().find(|f| f.name == "status").unwrap().schema = AvroSchema::Long;
+            let file = IceFile {
+                rel: "data/0123456789abcdef0123456789abcdef-1-2-3.parquet".into(),
+                uri: "file:///x/data/0123456789abcdef0123456789abcdef-1-2-3.parquet".into(),
+                part: Part {
+                    topic: "t".into(),
+                    key: Some(("sym".into(), None)),
+                    dt: "2020-01-01".into(),
+                    hr: Some(3),
+                },
+                size: 10,
+                rows: 3,
+                max_accept_ms: 2,
+                max_epoch: 1,
+            };
+            let mut entry = entry_value(1, None, None, None, &file, &cfg.layout());
+            *field_mut(&mut entry, "status") = Avro::Long(status);
+            let data_file = field_mut(&mut entry, "data_file");
+            *field_mut(data_file, "record_count") = Avro::Long(rows);
+            *field_mut(data_file, "file_size_in_bytes") = Avro::Long(size);
+            let bytes = write_manifest_bytes(&avro_schema, &schema, &parts, &[entry]).unwrap();
+            let decoded = read_manifest_entries(&bytes, &parts);
+            match (i32::try_from(status), u64::try_from(rows), u64::try_from(size)) {
+                (Ok(status), Ok(rows), Ok(size)) => {
+                    let got = decoded.unwrap();
+                    prop_assert_eq!(got.len(), 1);
+                    prop_assert_eq!(got[0].status, status);
+                    prop_assert_eq!(got[0].rows, rows);
+                    prop_assert_eq!(got[0].size, size);
+                }
+                _ => prop_assert!(decoded.is_err(), "status {status}, rows {rows}, size {size} accepted as {:?}", decoded.map(|v| v.into_iter().map(|e| (e.status, e.rows, e.size)).collect::<Vec<_>>())),
+            }
         }
     }
 }

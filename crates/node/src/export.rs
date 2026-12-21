@@ -35,6 +35,14 @@
 
 mod delta;
 mod iceberg;
+#[cfg(feature = "fuzz")]
+#[doc(hidden)]
+pub mod fuzz {
+    pub use super::iceberg::fuzz::{
+        manifest as iceberg_manifest, manifest_list as iceberg_manifest_list,
+        metadata as iceberg_metadata,
+    };
+}
 pub use iceberg::{live_files_iceberg, scan_iceberg};
 
 use crate::addon::Addon;
@@ -1343,7 +1351,10 @@ impl Table {
             "a commit cut short (no final newline and no commitInfo: not a Delta Kernel or \
              delta-rs commit)"
         );
-        next.next += 1;
+        next.next = next
+            .next
+            .checked_add(1)
+            .context("a Delta commit at the last version")?;
         *self = next;
         Ok(())
     }
@@ -1570,21 +1581,27 @@ impl Table {
     /// commit (`apply`'s checks), next to commit `v + 1`; or why it is none.
     pub fn of_checkpoint(bytes: Bytes, v: u64) -> Result<Table> {
         use parquet::file::reader::{FileReader, SerializedFileReader};
-        let r = SerializedFileReader::new(bytes)?;
-        let mut actions = vec![];
-        for row in r.get_row_iter(None)? {
-            if let Some(a) = checkpoint_action(&row?.to_json_value())? {
-                actions.push(a);
+        let next = v
+            .checked_add(1)
+            .context("a Delta checkpoint at the last version")?;
+        std::panic::catch_unwind(move || -> Result<Table> {
+            let r = SerializedFileReader::new(bytes)?;
+            let mut actions = vec![];
+            for row in r.get_row_iter(None)? {
+                if let Some(a) = checkpoint_action(&row?.to_json_value())? {
+                    actions.push(a);
+                }
             }
-        }
-        // Checkpoints are snapshots: rows may put adds before metaData/protocol (Kernel/delta-rs
-        // write them that way). Put the table's layout and protocol first, preserving the data
-        // actions' relative order.
-        actions.sort_by_key(|a| u8::from(a.protocol.is_none() && a.meta.is_none()));
-        let mut t = Table::default();
-        t.apply(&encode(&actions))?;
-        t.next = v + 1;
-        Ok(t)
+            // Checkpoints are snapshots: rows may put adds before metaData/protocol (Kernel/delta-rs
+            // write them that way). Put the table's layout and protocol first, preserving the data
+            // actions' relative order.
+            actions.sort_by_key(|a| u8::from(a.protocol.is_none() && a.meta.is_none()));
+            let mut t = Table::default();
+            t.apply(&encode(&actions))?;
+            t.next = next;
+            Ok(t)
+        })
+        .map_err(|_| anyhow::anyhow!("a Delta checkpoint at version {v} panicked while read"))?
     }
 }
 
@@ -3661,12 +3678,67 @@ mod props {
         }
     }
 
+    #[test]
+    fn a_damaged_checkpoint_panic_is_an_error() {
+        let l = Layout {
+            key: None,
+            hour: false,
+        };
+        let mut t = Table::default();
+        t.apply(&encode(&first(&l))).unwrap();
+        let part = Part {
+            topic: "t".into(),
+            key: None,
+            dt: "2020-01-01".into(),
+            hr: None,
+        };
+        t.apply(&encode(&[add_of(&part, 0, 10, 2, 1)])).unwrap();
+        let mut bytes = checkpoint(&t).unwrap();
+        assert_eq!(bytes[12], 0);
+        bytes[12] = 8;
+        assert!(Table::of_checkpoint(Bytes::from(bytes), 0).is_err());
+    }
+
+    #[test]
+    fn a_checkpoint_at_the_last_version_is_refused() {
+        let l = Layout {
+            key: None,
+            hour: false,
+        };
+        let mut t = Table::default();
+        t.apply(&encode(&first(&l))).unwrap();
+        let bytes = checkpoint(&t).unwrap();
+        assert!(Table::of_checkpoint(Bytes::from(bytes), u64::MAX).is_err());
+    }
+
+    #[test]
+    fn a_commit_at_the_last_version_is_refused_without_changing_the_table() {
+        let l = Layout {
+            key: None,
+            hour: false,
+        };
+        let mut t = Table::default();
+        t.apply(&encode(&first(&l))).unwrap();
+        t.next = u64::MAX;
+        let before = t.clone();
+        let action = Action {
+            txn: Some(Txn {
+                app_id: "leader0:1:s:w:1".into(),
+                version: 1,
+                last_updated: None,
+            }),
+            ..Default::default()
+        };
+        assert!(t.apply(&encode(&[action])).is_err());
+        assert_eq!(t, before);
+    }
+
     proptest! {
         /// Why (E5): a checkpoint holds the table it was made of: a reader that starts from it
         /// finds the files, the removed ones, the watermarks, the partitions and the schema one
         /// that read every commit finds; one cut short is refused.
         #[test]
-        fn a_checkpoint_reads_back_as_the_table_it_was_made_of(p in part(), adds in prop::collection::vec((0..i64::MAX as u64, any::<u64>(), any::<u64>()), 0..6), gone in prop::collection::vec(any::<bool>(), 6), txns in prop::collection::vec(("[a-z:]{1,6}", 0..i64::MAX as u64), 0..4), cut in any::<prop::sample::Index>()) {
+        fn a_checkpoint_reads_back_as_the_table_it_was_made_of(p in part(), adds in prop::collection::vec((0..i64::MAX as u64, any::<u64>(), any::<u64>()), 0..6), gone in prop::collection::vec(any::<bool>(), 6), txns in prop::collection::vec(("[a-z:]{1,6}", 0..i64::MAX as u64), 0..4), cut in any::<prop::sample::Index>(), flip in any::<prop::sample::Index>(), bit in 0u8..8) {
             let l = layout(&p);
             let mut t = Table::default();
             t.apply(&encode(&first(&l))).unwrap();
@@ -3687,6 +3759,14 @@ mod props {
             prop_assert_eq!(&back, &t);
             let i = cut.index(bytes.len());
             prop_assert!(Table::of_checkpoint(Bytes::from(bytes[..i].to_vec()), t.next - 1).is_err());
+            let mut damaged = bytes.clone();
+            let i = flip.index(damaged.len());
+            damaged[i] ^= 1 << bit;
+            if let Ok(back) = Table::of_checkpoint(Bytes::from(damaged), t.next - 1) {
+                let encoded = checkpoint(&back).unwrap();
+                let again = Table::of_checkpoint(Bytes::from(encoded), t.next - 1).unwrap();
+                prop_assert_eq!(again, back);
+            }
         }
     }
 
