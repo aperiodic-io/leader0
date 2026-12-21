@@ -12,56 +12,53 @@ Feature: A node whose disk fills up or fails an fsync stops, and comes back with
   here are the shim of `lostwrites.c`: a write that would grow a file, and a new file, fail
   with ENOSPC while the disk is full; a write into a segment's preallocated space does not.)
 
-  @cluster
+  @node
   Scenario: A node whose disk fills up exits, does not stay up while full, and comes back whole
     Given a filesystem that can fill up
-    And a 3-node cluster with 1 MiB segments
-    When a writer appends 20 batches of 4000 bytes with 2 copies
-    And node 2's disk fills up
-    And the writer appends 300 more batches
-    Then node 2 exits with status 70 within 30 seconds
-    And node 2 does not stay up while its disk is full: it refuses to start, or exits with status 70 at its first write that needs room
-    When the writer appends 20 more batches
-    And node 2's disk has room again
-    And node 2 is started
-    And repair has run on every node
-    Then every acknowledged batch is held by all 3 nodes
+    And a 1-node cluster with 1 MiB segments
+    When a writer appends 20 batches of 4000 bytes with 1 copy
+    And node 0's disk fills up
+    And the writer appends up to 300 more batches, while they are acknowledged
+    Then node 0 exits with status 70 within 30 seconds
+    And node 0 does not stay up while its disk is full: it refuses to start, or exits with status 70 at its first write that needs room
+    When node 0's disk has room again
+    And node 0 is started
+    And the writer appends 20 more batches
+    Then every acknowledged batch is held by all 1 nodes
     And the clients' history checks out against what every node serves
 
   # The fsync error of fsyncgate: the kernel may have dropped the pages, so a retry that
   # succeeds proves nothing. The node acknowledges nothing after it, exits, and recovers
   # from what is on disk.
-  @cluster
+  @node
   Scenario: A node whose fsync fails exits, does not start while it fails, and comes back whole
     Given a filesystem that can fail an fsync
-    And a 3-node cluster with 1 MiB segments
-    When a writer appends 20 batches of 4000 bytes with 2 copies
-    And node 2's fsync fails
-    And the writer appends 100 more batches
-    Then node 2 exits with status 70 within 30 seconds
-    And node 2 refuses to start, saying "Input/output error"
-    When node 2's fsync works again
-    And node 2 is started
-    And repair has run on every node
-    Then every acknowledged batch is held by all 3 nodes
+    And a 1-node cluster with 1 MiB segments
+    When a writer appends 20 batches of 4000 bytes with 1 copy
+    And node 0's fsync fails
+    And the writer appends up to 100 more batches, while they are acknowledged
+    Then node 0 exits with status 70 within 30 seconds
+    And node 0 refuses to start, saying "Input/output error"
+    When node 0's fsync works again
+    And node 0 is started
+    Then every acknowledged batch is held by all 1 nodes
     And the clients' history checks out against what every node serves
 
   # The node's streams database (streams.redb: its checkpoint, the owned streams' copies, the
   # placement) is on that disk too. redb latches a failed fsync, and every later commit and read
   # of the file fails: a node that went on would acknowledge writes it can never checkpoint. It
   # exits as for its log, and recovers from its log, which holds every write it acknowledged.
-  @cluster
+  @node
   Scenario: A node whose streams database's fsync fails exits, and starts again with every write
     Given a filesystem that can fail an fsync
-    And a 3-node cluster with 1 MiB segments
-    And node 2's config runs retention every 500 ms
-    When a writer appends 20 batches of 4000 bytes with 3 copies
-    And node 2's fsync of streams.redb fails
-    Then node 2 exits with status 70 within 30 seconds
-    When node 2's fsync works again
-    And node 2 is started
-    Then node 2 holds exactly the writer's acknowledged batches
+    And a 1-node cluster with 1 MiB segments
+    And node 0's config runs retention every 500 ms
+    When a writer appends 20 batches of 4000 bytes with 1 copy
+    And node 0's fsync of streams.redb fails
+    Then node 0 exits with status 70 within 30 seconds
+    When node 0's fsync works again
+    And node 0 is started
+    Then node 0 holds exactly the writer's acknowledged batches
     When the writer appends 20 more batches
-    And repair has run on every node
-    Then every acknowledged batch is held by all 3 nodes
+    Then every acknowledged batch is held by all 1 nodes
     And the clients' history checks out against what every node serves

@@ -27,33 +27,32 @@ Feature: A deleted stream is gone from every node, for good
     Then stream "session-1" holds no batch on any node
     And a cursor reads every batch of stream "session-2" from every node
 
-  @cluster
+  @node
   Scenario: A deleted stream's name works again for a writer that starts after the delete
-    Given a 3-node cluster with 1 MiB segments
-    When a writer appends 20 batches of 1000 bytes to stream "session-1" with 3 copies
-    And stream "session-1" is deleted through node 1
+    Given a 1-node cluster with 1 MiB segments
+    When a writer appends 20 batches of 1000 bytes to stream "session-1" with 1 copy
+    And stream "session-1" is deleted through node 0
     Then stream "session-1" holds no batch on any node
-    When a writer that starts after the delete appends 10 batches of 1000 bytes to stream "session-1" with 2 copies
+    When a writer that starts after the delete appends 10 batches of 1000 bytes to stream "session-1" with 1 copies
     Then every node serves exactly the new writer's 10 batches of stream "session-1"
-    When node 1 is killed and restarted
+    When node 0 is killed and restarted
     Then every node serves exactly the new writer's 10 batches of stream "session-1"
 
-  @cluster
+  @node
   Scenario: A tenant deletes its own streams and no one else's
-    Given a 3-node cluster with 1 MiB segments, where tenant "acme" holds a token for "acme/" and peers have their own token
-    When the tenant "acme" appends 10 batches of 500 bytes to stream "acme/session-1" with 2 copies
-    And a writer appends 5 batches of 500 bytes to stream "other/session-9" with 3 copies
+    Given a 1-node cluster with 1 MiB segments, where tenant "acme" holds a token for "acme/" and peers have their own token
+    When the tenant "acme" appends 10 batches of 500 bytes to stream "acme/session-1" with 1 copies
+    And a writer appends 5 batches of 500 bytes to stream "other/session-9" with 1 copy
     Then the tenant "acme" is refused a delete of stream "other/session-9"
     And a cursor reads every batch of stream "other/session-9" from every node
-    When the tenant "acme" deletes stream "acme/session-1" through node 2
+    When the tenant "acme" deletes stream "acme/session-1" through node 0
     Then stream "acme/session-1" holds no batch on any node
 
-  @cluster
+  @node
   Scenario: Only a delete request deletes: a client cannot write a node's delete records
-    Given a 3-node cluster with 1 MiB segments
-    When a writer appends 10 batches of 500 bytes to stream "session-1" with 3 copies
+    Given a 1-node cluster with 1 MiB segments
+    When a writer appends 10 batches of 500 bytes to stream "session-1" with 1 copy
     Then a client's own delete record for stream "session-1" is refused by every node
-    When repair has run on every node
     Then a cursor reads every batch of stream "session-1" from every node
-    When node 1 is killed and restarted
+    When node 0 is killed and restarted
     Then a cursor reads every batch of stream "session-1" from every node

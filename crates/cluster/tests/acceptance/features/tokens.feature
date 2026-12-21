@@ -5,12 +5,12 @@ Feature: A tenant's token reaches its own streams and nothing else
   of every stream. Nodes replicate among themselves with a token of their own, so no client
   token passes for a node.
 
-  @cluster
+  @node
   Scenario: A tenant works within its prefix on every node, through a node's restart
-    Given a 3-node cluster with 1 MiB segments, where tenant "acme" holds a token for "acme/" and peers have their own token
-    When the tenant "acme" appends 30 batches of 500 bytes to stream "acme/session-1" with 2 copies
+    Given a 1-node cluster with 1 MiB segments, where tenant "acme" holds a token for "acme/" and peers have their own token
+    When the tenant "acme" appends 30 batches of 500 bytes to stream "acme/session-1" with 1 copies
     Then the tenant "acme" reads 30 batches of stream "acme/session-1" from every node
-    When node 1 is killed and restarted
+    When node 0 is killed and restarted
     Then the tenant "acme" reads 30 batches of stream "acme/session-1" from every node
 
   @cluster

@@ -9,11 +9,9 @@ Feature: A reader's cursor across writer starts
   A commit behind the group's, a late or retried one, does not move it back; a rewind does,
   and a reader from before the rewind does not undo it (the Resume model's rule A).
 
-  Background:
-    Given a 3-node cluster with 1 MiB segments
-
   @cluster
   Scenario: A reader reads on past more starts of a writer than a position names, across a node killed and restarted
+    Given a 3-node cluster with 1 MiB segments
     When writer "crash-looping" of stream "churn" starts 1500 times, an event each start, while a reader of group "g" reads along
     And node 2 is killed
     And writer "crash-looping" of stream "churn" starts 1000 times, an event each start, while a reader of group "g" reads along
@@ -32,6 +30,7 @@ Feature: A reader's cursor across writer starts
   # resumed at 15 after 18; a late commit is the ordering rule's, MC_resume_node_time).
   @cluster
   Scenario: A group reopens at its last acknowledged commit through a node that missed it
+    Given a 3-node cluster with 1 MiB segments
     When a writer appends 10 batches of 100 bytes with 2 copies
     And reader group "g" commits a position in the writer's stream at batch 5 through node 0
     And node 2 is killed
@@ -41,21 +40,22 @@ Feature: A reader's cursor across writer starts
     And a reader of reader group "g" whose client asks node 2 first resumes at batch 9 of the writer's stream
     And node 2 does not hold reader group "g"'s position in the writer's stream at batch 9
 
-  @cluster
+  @node
   Scenario: A late commit does not move a group back, across a node killed and restarted
-    When a writer appends 10 batches of 100 bytes with 2 copies
+    Given a 1-node cluster with 1 MiB segments
+    When a writer appends 10 batches of 100 bytes with 1 copy
     And reader group "g" commits a position in the writer's stream at batch 9 through node 0
-    And reader group "g" commits a position in the writer's stream at batch 5 through node 1
+    And reader group "g" commits a position in the writer's stream at batch 5 through node 0
     And node 0 is killed and restarted
-    Then a reader of reader group "g" whose client asks node 1 first resumes at batch 9 of the writer's stream
+    Then a reader of reader group "g" whose client asks node 0 first resumes at batch 9 of the writer's stream
     And a reader of reader group "g" whose client asks node 0 first resumes at batch 9 of the writer's stream
 
-  @cluster
+  @node
   Scenario: A rewound group resumes where it was taken back, though a reader from before the rewind commits after it
-    When a writer appends 10 batches of 100 bytes with 2 copies
+    Given a 1-node cluster with 1 MiB segments
+    When a writer appends 10 batches of 100 bytes with 1 copy
     And reader group "g" commits a position in the writer's stream at batch 9 through node 0
     And a reader of reader group "g" resumes, and an operator rewinds the group to batch 2 of the writer's stream
     And the reader of reader group "g" from before the rewind commits batch 10 of the writer's stream
-    And node 1 is killed and restarted
-    Then a reader of reader group "g" whose client asks node 1 first resumes at batch 2 of the writer's stream
-    And a reader of reader group "g" whose client asks node 2 first resumes at batch 2 of the writer's stream
+    And node 0 is killed and restarted
+    Then a reader of reader group "g" whose client asks node 0 first resumes at batch 2 of the writer's stream

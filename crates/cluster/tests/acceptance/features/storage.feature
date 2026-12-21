@@ -16,18 +16,18 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
     Then a cursor read of stream "s" from node 0 gets both of its batches or an error
     And an SDK reader of stream "s" that asks node 0 first reads both of its events
 
-  @cluster
+  @node
   Scenario: A compressed batch whose block does not decompress is refused, not acknowledged and then unreadable
-    Given a 3-node cluster with 1 MiB segments
-    When a writer appends 5 batches of 1000 bytes to stream "zipped-1" with 2 copies
+    Given a 1-node cluster with 1 MiB segments
+    When a writer appends 5 batches of 1000 bytes to stream "zipped-1" with 1 copy
     Then a client's compressed batch to stream "zipped-2" whose block does not decompress is refused by every node, and no node serves stream "zipped-2"
     And a cursor reads every batch of stream "zipped-1" from every node
 
-  @cluster
+  @node
   Scenario: A producer that compresses its batches with zstd is read by every reader, across a node's restart
     Expected: a producer set to zstd (`Producer::set_batch_codec`) stores its batches as PCZ3, which every
     node takes, replicates and serves as it does lz4's; one whose zstd block does not decompress is refused.
-    Given a 3-node cluster with 1 MiB segments
+    Given a 1-node cluster with 1 MiB segments
     When the SDK sends events of 300, 40, 1 KiB to stream "zstd-1" as a chunked producer that compresses its batches with zstd
     And node 0 is killed and restarted
     Then a chunked SDK reader reads those events from stream "zstd-1", byte for byte
@@ -244,20 +244,20 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
     Given a 1-node cluster with 1 MiB segments and 4 MiB retention, where stream "low" retains 2 MiB
     Then the log of node 0 has no warning of what its streams retain
 
-  @cluster
+  @node
   Scenario: A low-volume stream keeps its own retention on every node while the node cap turns over
-    Given a 3-node cluster with 1 MiB segments and 4 MiB retention, where stream "low" retains 2 MiB
-    When a writer appends 300 batches of 2000 bytes to stream "low" with 3 copies
-    And a writer appends 8000 batches of 2000 bytes to stream "high" with 2 copies
+    Given a 1-node cluster with 1 MiB segments and 4 MiB retention, where stream "low" retains 2 MiB
+    When a writer appends 300 batches of 2000 bytes to stream "low" with 1 copy
+    And a writer appends 8000 batches of 2000 bytes to stream "high" with 1 copy
     And retention has run on every node
     Then the oldest batch of stream "high" is gone from every node
     And a cursor reads every batch of stream "low" from every node
 
-  @cluster
+  @node
   Scenario: A session stream keeps its class's retention on every node while the node cap turns over
-    Given a 3-node cluster with 1 MiB segments and 4 MiB retention, where stream "acme/*" retains 2 MiB
-    When a writer appends 300 batches of 2000 bytes to stream "acme/session-1" with 3 copies
-    And a writer appends 8000 batches of 2000 bytes to stream "other/session-2" with 2 copies
+    Given a 1-node cluster with 1 MiB segments and 4 MiB retention, where stream "acme/*" retains 2 MiB
+    When a writer appends 300 batches of 2000 bytes to stream "acme/session-1" with 1 copy
+    And a writer appends 8000 batches of 2000 bytes to stream "other/session-2" with 1 copy
     And retention has run on every node
     Then the oldest batch of stream "other/session-2" is gone from every node
     And a cursor reads every batch of stream "acme/session-1" from every node

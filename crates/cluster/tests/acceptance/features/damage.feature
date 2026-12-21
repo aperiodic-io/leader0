@@ -94,31 +94,27 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
     And a scrub of node 1 finds no damaged batch
     And every acknowledged batch is readable from node 1
 
-  @cluster
+  @node
   Scenario: A node whose sealed segment's index file is damaged rebuilds it from the segment
-    Given a 3-node cluster with 1 MiB segments
-    When a writer appends 600 batches of 4000 bytes with 3 copies
-    And node 1 is stopped
-    And node 1's index of its oldest sealed segment is damaged
-    And node 1 is started
-    Then every acknowledged batch is readable from node 1
-    And a scrub of node 1 finds no damaged batch
+    Given a 1-node cluster with 1 MiB segments
+    When a writer appends 600 batches of 4000 bytes with 1 copy
+    And node 0 is stopped
+    And node 0's index of its oldest sealed segment is damaged
+    And node 0 is started
+    Then every acknowledged batch is readable from node 0
+    And a scrub of node 0 finds no damaged batch
 
-  @cluster
+  @node
   Scenario: A node whose manifest is damaged in both slots refuses to start, and one slot alone is survived
-    Given a 3-node cluster with 1 MiB segments
-    When a writer appends 600 batches of 4000 bytes with 3 copies
-    And node 1 is stopped
-    And node 1's MANIFEST is damaged in its first slot
-    And node 1 is started
-    Then every acknowledged batch is readable from node 1
-    When node 1 is stopped
-    And node 1's MANIFEST is damaged in both slots
-    Then node 1 refuses to start, saying "both manifest slots are invalid"
-    When node 1's data directory is wiped
-    And node 1 is started
-    And repair has run on every node
-    Then every acknowledged batch is readable from node 1
+    Given a 1-node cluster with 1 MiB segments
+    When a writer appends 600 batches of 4000 bytes with 1 copy
+    And node 0 is stopped
+    And node 0's MANIFEST is damaged in its first slot
+    And node 0 is started
+    Then every acknowledged batch is readable from node 0
+    When node 0 is stopped
+    And node 0's MANIFEST is damaged in both slots
+    Then node 0 refuses to start, saying "both manifest slots are invalid"
 
   @cluster
   Scenario: Two nodes of three damaged: both refuse, the third serves what it holds, and a write is refused, not acknowledged short

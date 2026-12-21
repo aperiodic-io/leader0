@@ -1,4 +1,4 @@
-@control-voters
+@control-voters @cluster
 Feature: The control plane has a fixed set of voters, and every other node is a learner
   A cluster that keeps the control plane names its voters at its first start: three by
   default (`control_voters`: 3 or 5), one of each failure domain in turn. Every other node of
