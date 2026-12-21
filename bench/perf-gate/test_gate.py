@@ -95,3 +95,50 @@ finally:
     _gate.owned = real_owned
 assert seen == [("base-dir", "/tmp", 18030, "head-dir")], seen
 print("perf-gate owned base node separate from driver: ok")
+
+# The single-stream rows: one owned stream against one plain stream at the same shape (one
+# producer, batches of 100, one append in flight, 3 nodes, 2 copies, fsync before the ack). Each
+# runs unthrottled: a fixed offered rate below capacity made msg/s the offered rate (10,016.7 on
+# every run), a row that cannot fail. With one append in flight, nothing queues behind it, so the
+# same run's ack p99 is the path's latency, not a queue's. The p99 is in microseconds: the
+# verdict reads a lower-is-better value below 1 as 1, and ~0.6 ms rows judged 1.000 on any head.
+import json as _json  # noqa: E402
+cmds, configs = [], []
+class FakeNode:
+    pid = 0
+    def send_signal(self, _): pass
+    def wait(self): pass
+def fake_subprocess_run(cmd, **kw):  # `leader0-node init`: the nodes' configs as it writes them
+    d = cmd[cmd.index("--dir") + 1]
+    for i in range(3):
+        _json.dump({"flush_delay_ms": 0}, open(f"{d}/node-{i}.json", "w"))
+def fake_run(cmd, timeout, d):  # the bench: what it was asked, and its report
+    cmds.append(cmd)
+    configs.extend(_json.load(open(f"{d}/node-{i}.json")) for i in range(3))
+    owned = cmd[1] == "owned"
+    open(cmd[cmd.index("--json") + 1], "w").write(_json.dumps(
+        {"msgs_per_sec": 160e3 if owned else 170e3, "ack_p99_us": 900 if owned else 800}) + "\n")
+saved = (_gate.subprocess.run, _gate.subprocess.Popen, _gate.wait_port, _gate.cpu_secs, _gate.run)
+_gate.subprocess.run, _gate.subprocess.Popen = fake_subprocess_run, lambda *a, **kw: FakeNode()
+_gate.wait_port, _gate.cpu_secs, _gate.run = (lambda port: None), (lambda pid: 0.0), fake_run
+_gate.HEAD = "head-dir"  # (main sets it: the mesh's driver when a directory has no leader0-bench)
+try:
+    with tempfile.TemporaryDirectory() as w:
+        got = _gate.single_stream("base-dir", w, 18030, "head-dir")
+finally:
+    (_gate.subprocess.run, _gate.subprocess.Popen, _gate.wait_port, _gate.cpu_secs, _gate.run) = saved
+assert got == (160e3, 900, 170e3, 800), got
+assert [c[:2] for c in cmds] == [["head-dir/leader0-bench", "owned"], ["head-dir/leader0-bench", "mesh"]], cmds
+arg = lambda c, f: c[c.index(f) + 1] if f in c else None
+for c in cmds:
+    assert (arg(c, "--producers"), arg(c, "--batch")) == ("1", "100"), c
+    assert arg(c, "--rate") in (None, "0"), f"a single-stream run must be unthrottled: {c}"
+    assert "--pipelined" not in c, f"one append in flight, as an owner has: {c}"
+assert arg(cmds[1], "--copies") == "2" and "--latency" in cmds[1], cmds[1]
+assert all(c["flush_delay_ms"] == 0 for c in configs), configs
+# a head whose ack is 3x slower fails its row; the same code's spread passes
+P99_BASE = [880.0, 910.0, 1250.0, 870.0, 905.0]
+P99_SAME = [900.0, 1400.0, 890.0, 915.0, 880.0]
+assert not verdict(P99_BASE, [3 * x for x in P99_BASE], 0.5, lower=True)[0], "a 3x slower ack p99 must fail"
+assert verdict(P99_BASE, P99_SAME, 0.5, lower=True)[0], "the same code's p99 spread must pass"
+print("perf-gate single-stream rows: ok")
