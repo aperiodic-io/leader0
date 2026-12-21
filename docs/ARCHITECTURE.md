@@ -1551,6 +1551,10 @@ the nodes the list adds, and off the nodes it leaves out.
   sealed by the promise's fence (Delos), is modelled (`OwnedConfig`, spec/OWNED.md §11) and
   waits on a version 5 of the owned copy's record, which must hold each stream's configuration
   chain. Until then the rules below (lists named in replies, `since`, the fresh follow) hold.
+  The model also shows two of today's rules are needed: a node settles only once the old
+  list's nodes went by the new one (`peers_go_by`), and a node not settled acknowledges a plain
+  batch only once the old list's nodes hold it too (`Node::joint`). What it adds: a node the
+  list leaves out releases a stream only once its configurations are retired.
 - **An owner's majority is of every list its nodes name**: each node's answer to an owner
   (`ControlResp::Copy`'s `lists`) names the stream's nodes by the list it goes by and by each
   list since it last settled (`Node::owner_lists`), and an owner's takeover (its promises and

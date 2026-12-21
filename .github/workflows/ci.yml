@@ -133,7 +133,7 @@ jobs:
       - run: cargo build --release --locked -p leader0-models
       - run: target/release/leader0-models test
       - run: target/release/leader0-models pr
-      - run: cargo test --release --locked -p leader0-models
+      - run: cargo test --release --locked -p leader0-models -- --include-ignored
 
   # The WAL's and the segment log's real threads under shuttle's scheduler
   shuttle:
