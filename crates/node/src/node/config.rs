@@ -209,6 +209,13 @@ pub struct NodeConfig {
     /// `place`; every node of the cluster runs a version that knows `Command::Replace`.
     #[serde(default)]
     pub replace_after_ms: Option<u64>,
+    /// The control plane's voters at the cluster's first start: 3 (the default, or every node
+    /// of a cluster of fewer) or 5, spread across the failure domains; every other node is a
+    /// learner. The same on every node. Once the cluster has a log the log says who votes:
+    /// changed here it changes nothing, and an operator changes the voters with
+    /// `leader0-node voters` (docs/ARCHITECTURE.md, "The control plane's voters").
+    #[serde(default)]
+    pub control_voters: Option<usize>,
     /// How often the control plane's leader tells the others it leads. Needs `control`.
     #[serde(default = "control_heartbeat_ms")]
     pub control_heartbeat_ms: u64,
@@ -476,6 +483,7 @@ impl NodeConfig {
             control: false,
             audit: false,
             replace_after_ms: None,
+            control_voters: None,
             control_heartbeat_ms: control_heartbeat_ms(),
             control_election_ms: control_election_ms(),
             require_encrypted_volume: false,

@@ -48,6 +48,7 @@ mod storage;
 mod store;
 mod sync;
 mod tiered;
+mod voters;
 mod wal;
 
 // (the models' `crate::checker`)
@@ -68,6 +69,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(client::cases());
     out.extend(consumers::cases());
     out.extend(control::cases());
+    out.extend(voters::cases());
     out.extend(editions::cases());
     out.extend(cursor::cases());
     out.extend(deletes::cases());
@@ -130,6 +132,7 @@ mod tests {
                 ("client", client::cases().len(), 24),
                 ("consumers", consumers::cases().len(), 24),
                 ("control", control::cases().len(), 13),
+                ("voters", voters::cases().len(), 6),
                 ("cursor", cursor::cases().len(), 25),
                 ("deletes", deletes::cases().len(), 19),
                 ("editions", editions::cases().len(), 4),

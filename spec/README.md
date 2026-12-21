@@ -3293,6 +3293,7 @@ asks: commit this, and is my copy current (`KeyLease`'s Ask, Answer and Apply).
 | A node whose directory was replaced by an empty one helps elect no leader that lacks what it answered for, comes back as a voter through a leader stopped while it is a learner, and then votes and counts (`WipedVoter`'s steps, below) | `consensus::model` (`a_wiped_node_helps_elect_no_leader_that_lacks_what_it_answered_for`: fails on the code before the learner rule, node 1 answering without the committed key) | one run |
 | The histories above with a node's directory wiped (`Op::Wipe`, one at a time), each node a voter again at the end | `consensus::model` | as above (100 each passed once) |
 | A store of format 2 is read and marked 3; a store of another format is refused | `consensus::props` (by example) | one run |
+| Of five nodes three vote and two are learners: commits with a voter and both learners down, none with two voters down; an operator's promotion, demotion and replacement, one voter at a time, and the refusals that keep three voters; a store whose log made a learner is format 4 (`Voters`, below) | `consensus::model`, `consensus::props` | one run each; `voter_set` 256 cases |
 | A proposal whose entry the library discarded (`LogEntryDiscarded`: another leader's log took its place here) is asked again, and a refusal then is an outcome unknown, not the command's answer: with the entry on one other node of five, elected and committing it after the asker's was discarded, the asker is told no "the tenant exists" for its own create (`an_entry_discarded_and_committed_elsewhere_is_no_refusal`; failed first, 24 of 24 runs, before `write_local`'s rule); one asked again and applied is done (`props_control::a_command_through_a_follower_waits_for_a_slow_commit`, which a first version, answering every discard as unknown, failed 3 of 3, and, without the timing that test needs, `an_entry_discarded_and_never_committed_is_asked_again_and_done`: the entry on a deposed leader alone); only a discard is asked again: a proposal no majority takes is unknown after `PATIENCE`, not twice that (`a_proposal_no_majority_takes_is_unknown_after_patience_and_no_more`, the mutant asking again on any error caught) | `consensus::model` (by example, against `Propose`'s Discard and Apply), `props_control`, and `Propose` below | one run |
 
 The model test runs under tokio's paused clock: elections and timeouts take no real time and
@@ -3360,6 +3361,96 @@ Not verified:
 - **A state past `control::MAX_STATE_BYTES`** (12 MiB): there is none, a command that would
   grow it so far is refused, since a snapshot travels as one message. Sending it in parts is
   not built.
+
+## The control plane's voters: `Voters` (`crates/models/src/voters.rs`)
+
+**Models.** Raft's log with a voter set in its entries, as openraft 0.10.1 runs it for
+`consensus.rs`: five nodes, the first three the voters of the first entry (`voter_set`'s
+default) and two learners; a node goes by the newest set in its log, committed or not. Steps
+are atomic where the library's are messages, so a message lost is a step not taken: `Elect(c,
+Q)` (a candidate in its own set takes the votes of any `Q` whose logs are no newer than its own,
+each of a lower term, and, won by a majority of its set, appends a blank entry of its term, as
+the library's leader does), `Replicate(l, f, k)` (the first `k` entries of the leader's log to
+any node, a learner too, truncating a conflict), `Commit(l, i)` (an entry of the leader's term
+held by a majority of its set), `Change(l, x)` (a leader adds or removes voter `x`:
+`Consensus::change_local` and `rejoin_at`, the library's `change_membership_if` of one voter),
+and `Crash(n)` (a leader's role is lost; its term and log are on disk). A leader change in the
+middle of a change is any `Elect` while a change is uncommitted. States one under which node of
+each group is which (`canonicalize`).
+
+**Invariants.** `OneLeaderPerTerm`; `NoCommittedLost` (an elected leader's log holds every
+committed entry); `CommittedAgree` (a commit agrees with every one before it);
+`LearnerCounted` (no vote or commit carried only by a learner's answer).
+
+**Rules, each a switch with a config that turns it off and fails** (`cargo run --release
+--locked -p leader0-models -- pr voters`; `voters::tests::each_rule_off_fails` runs the failing
+ones under `cargo test`):
+
+| Rule | Code | Off |
+|---|---|---|
+| `learners_uncounted`: a learner's answer is no part of a quorum | only the membership's voters are asked and counted by the library; `Consensus::open` names learners in no first entry, `reconcile` adds them with `add_learner` | `MC_voters_learner_counted`: `LearnerCounted` |
+| `one_at_a_time`: a change only once the newest is committed | `change_local` waits for each step's commit before the next (`--replace` is a promotion, then a demotion); the library refuses a change while one is under way | `MC_voters_two_at_once`: `OneLeaderPerTerm` (two learners added at once: majorities of three and of five that do not meet) |
+| `own_term`: a change only once an entry of the leader's own term is committed | `change_local` asks `ensure_linearizable` first; the library refuses a change before (`UncommittedLeaderLog`) | `MC_voters_no_own_term`, from four voters (from three the majorities of any two sets one step apart meet, and the bug is out of reach: `MC_voters_no_own_term_three` passes): `OneLeaderPerTerm`, the single-server bug (Ongaro, raft-dev, 2015) |
+
+With every rule: `MC_voters` (from three voters), 6,954,379 states, 74 s; `MC_voters_four`
+(from four), 5,218,213 states, 78 s, both in `pr`; `MC_voters_no_own_term_three` 13,844,585, 137
+s. Bounds: terms up to 3, four entries a log (a change, a leader change and a second change by
+the new leader: a `--replace` split across a leader change), two changes in all. `cargo test`
+(`voters::tests`) runs smaller bounds and pins their state counts, for the mutants (two terms
+and one change: 40,071 and 30,583; two changes from four voters: 278,257), and the counts to each
+quick counterexample (37 to `LearnerCounted`, 144,605 to `OneLeaderPerTerm`).
+
+**The code against it** (`consensus::model`, real `state.redb` stores under tokio's paused
+clock, `consensus::props`): five nodes of which three vote commit with a voter and both learners
+down, and do not with two voters down and the learners up, which never lead
+(`of_five_nodes_three_vote_and_the_learners_count_toward_no_commit`, failed first: no learner,
+every node a voter); a dead voter replaced and then removed with the list
+(`a_dead_voter_is_replaced_by_a_learner_and_then_leaves_with_the_list`); refusals of changes
+that would weaken the voters (`a_change_that_would_weaken_the_voters_is_refused`, failed first:
+a learner down that had held the log was promoted, which `heard` now refuses); a cluster where
+every node votes keeps them with configs naming three
+(`a_cluster_where_every_node_votes_keeps_them_until_an_operator_demotes`); a wiped learner
+rejoins a learner and a wiped voter a voter
+(`a_wiped_learner_rejoins_a_learner_and_a_wiped_voter_a_voter`); a rejoin's half of the voters
+the answers name, and a first start that waits while two configs name other voters
+(`a_learner_s_answer_counts_toward_no_half`); the leader's changes of the membership one at a
+time (`Consensus::changing`, a rejoin, an operator's change and `reconcile`:
+`a_demotion_during_a_rejoin_is_not_undone_by_it`, failed without it; and
+`two_demotions_asked_at_once_leave_no_fewer_than_three_voters`, which the library's
+`InProgress` refusal with the re-read already passed: the window the lock closes, a check before
+another's commit and a submit after it, is one a test of the paused clock does not schedule);
+`voter_set` is the nodes' alone, whatever order,
+of the count asked and as many domains as it can
+(`the_voters_are_the_nodes_alone_spread_across_their_domains`, proptest); format 4 once a log
+made a learner, format 2 where every node votes, and the N-1 formats 2 and 3 read, 1 and 5
+refused (`a_store_whose_log_made_a_learner_is_format_4_and_one_where_every_node_votes_is_not`).
+A rejoin's demotion marks the node in the membership (`Rejoins`), so that a leader after one
+whose answer was lost promotes it too:
+`a_wiped_node_helps_elect_no_leader_that_lacks_what_it_answered_for` failed on the first
+version without the mark (the node, demoted by an attempt whose answer was lost, came back a
+learner). The review of this change found, each test first: a change asked again after leadership went
+between its steps was refused though the log held it
+(`a_change_asked_again_or_of_the_leader_is_answered_done`); `reconcile` removed a voter its
+rejoin had demoted, and could wait for good on a leader cut off
+(`reconcile_keeps_a_rejoining_voter_and_waits_no_longer_than_its_patience`); a node a newer list
+added was refused its rejoin (`a_learner_no_older_config_names_rejoins`); a rejoin's mark with no
+learner was format 2 (`a_membership_with_a_mark_and_no_learner_is_format_4`); `voter_set` looped
+for good on an id named twice (`a_node_named_twice_is_one_voter_and_the_set_ends`, which hung).
+On real nodes: `features/control-voters.feature`.
+
+**Not verified, and why.**
+- The library's own membership code (joint configs, which a change of one voter never needs,
+  and its refusals) is openraft's, tested there; the model takes the refusals as its rules.
+- A wiped voter's floor across a change of the voters: `WipedVoter` models a fixed set, and
+  `told` counts the half of the union of the voters the answers name, which is argued, not
+  checked (a rejoin while a change is under way, or after the set changed twice, is out of the
+  model). The same follow-up as WipedVoter's floor.
+- Liveness: a promotion needs the learner up and caught up (`heard` within the election range's
+  end, a lease); a learner killed within a lease of the promotion is promoted and is a dead voter
+  until replaced. A first start waits for every node of the list, learners too, as before.
+- A rollback to the release before across format 4 is refused by that release's format check;
+  `features/upgrade.feature`'s previous-release scenarios do not run the control plane with
+  learners (nightly, a build of the pinned release).
 
 ## A node that lost its control-plane directory: `WipedVoter` (`crates/models/src/control.rs`)
 

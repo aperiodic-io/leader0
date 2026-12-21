@@ -739,7 +739,7 @@ file edited and no node restarted.
 
 - **A log of commands**, replicated by Raft (`openraft`, chosen in `private:results/control.md`) over
   the peers' own connections (`Kind::Raft`, a peer's alone). A command is answered once a
-  majority holds it on disk and the leader has applied it; a command the state refuses is
+  majority of the voters (below) holds it on disk and the leader has applied it; a command the state refuses is
   committed too and changes nothing. The log and the votes are files of checked records under
   `<data_dir>/control`, synced before a node answers for them.
 - **Its timing is the config's:** `control_heartbeat_ms` (250 ms by default) and
@@ -825,8 +825,63 @@ file edited and no node restarted.
   its hello, `Rejected`). An HTTP tail of a quiet stream may stay open, sending nothing but its keep-alive, a
   keep-alive (15 s) longer.
 
-Limits: the voters are the config's peers, for good (a node added needs a membership change,
-not built).
+### The control plane's voters
+
+A fixed set of nodes votes (`consensus::voter_set`; the Voters model,
+`crates/models/src/voters.rs`); every other node of the list is a **learner**: it holds and
+applies the committed log and answers reads from its copy as a voter does, and it never votes,
+stands for election or counts toward a commit. A command waits on a majority of the voters
+alone, so a cluster grows without every node joining every vote, and a learner down changes
+nothing.
+
+- **The first start names them**: `control_voters` in every node's config, 3 (the default)
+  or 5; a cluster of fewer nodes has every node vote, and an even count above two is one
+  less. One node of each failure domain in turn (the domains by name, their nodes by id), so
+  a domain lost takes as few voters as it can; the same set whatever order a config lists the
+  nodes in. The set is the log's first entry, which must be the same on every node: a node's
+  probe answer names its voters, and a first start waits, logging "a peer's config names
+  other voters", while two configs disagree. Any other count is refused at the start.
+- **Then the log says who votes, not the config.** Changing `control_voters` later changes
+  nothing. The leader adds every node of the list that the log lacks as a learner, and removes
+  a learner the list leaves out (`Consensus::reconcile`, after each confirmation that succeeded, in a task of its own so that
+  a change waiting on the voters holds up no confirmation); a voter
+  the list leaves out stays a voter until an operator changes it.
+- **An operator changes the voters one at a time**, through any node (`leader0-node voters
+  --cluster cluster.json [--promote ID | --demote ID | --replace DEAD --with ID]`,
+  `Control::Voters`, the cluster's token; it prints the leader's voters, learners and leader once the log holds the
+  change). A promoted learner must answer the leader and hold its log; a demotion that would
+  leave fewer than three voters in a cluster of three nodes or more is refused (promote a
+  learner first, or replace). `--replace` promotes, then demotes, each committed before the
+  next, and the leader makes one change of the membership at a time (a rejoin, an operator's
+  change, `reconcile`: `Consensus::changing`); the dead node is then a learner, and goes once the list leaves it out (`leader0-node
+  place`, or `replace_after_ms`). A leader changes the voters only once it has committed an
+  entry of its own term, and one change at a time (the library refuses another under way):
+  each rule's absence is a failing config of the model. A refusal says "refused:". A change
+  is what the log ends up holding: a step the log already holds is skipped, so a change asked
+  again after an error, or the leader's own demotion (it steps down once the log holds it), is
+  answered done; a leader deposed between two steps, or one with another change under way
+  (the leader's own `reconcile`), leaves the rest to whoever leads next. A learner marked as a
+  rejoining voter is not removed with the list: `voters` names it (`"rejoining"`), and a
+  `--demote` gives the rejoin up. A replacement names a voter as `DEAD`, or is refused; the
+  fewest voters a demotion may leave are counted of the membership's nodes. A wiped voter
+  probes the voters the answers name as well as its config's nodes (a voter a newer list
+  added).
+- **A cluster upgraded from a release where every node voted keeps every node a voter**: its
+  log says so. The operator shrinks it with `--demote`, one voter at a time, when it suits;
+  nothing changes the voters by itself during a rolling upgrade. (The alternative, a shrink at
+  the first start of the new release, would be a membership change made by whichever node
+  leads in the middle of the rollout.)
+- **Formats.** Control-plane messages are version 5 (`consensus::WIRE`: `Change`, and a
+  probe's answer names the answerer's voters). The streams' data path serves nodes of two
+  releases together during a rollout; the control plane does not: a node of version 5 refuses a
+  message of version 4 and the other way round, as at every `WIRE` bump before, so the control
+  plane commits nothing while a majority of its voters is not on one version, and goes on once
+  the rollout is past half of them. Roll the voters last and in quick succession. A store whose log made a learner is format 4 (`consensus::FORMAT`), which a node of
+  the release before refuses loudly rather than take every node of its config for a voter; a
+  cluster where every node votes stays format 2, and can be rolled back. A rejoin's demotion
+  makes a learner too: a node that has rejoined is format 4.
+- `/metrics`: `leader0_control_voter` (1 on a voter), `leader0_control_voters`,
+  `leader0_control_learners`, as the node's copy of the log has them.
 
 **A node that lost its `control/` directory rejoins as a learner** (a disk replaced, a data
 directory emptied; `WipedVoter` (`crates/models/src/control.rs`)). A node that opens an empty `control/` is
@@ -834,12 +889,15 @@ gated before it takes anything in: it neither votes nor stands, and asks every o
 its vote and how far its log goes (`Consensus::settle`). If none of them ever heard from a
 leader (no entry past its log's first, no committed vote), the cluster starts
 for the first time and the node initializes the log; this needs every node up once. If one
-did, and half the cluster (itself not counted) answered, its directory was lost: it takes entries only
+did, and half the voters (itself not counted; the voters the answers name, a learner's
+answer counting for none) answered, its directory was lost: it takes entries only
 from a leader no older than the newest vote among the answers (it forgot its own), logs "the
 control plane's directory is empty and the cluster has a log: rejoining as a learner", and
-asks the leader to rejoin it. The leader makes it a learner (`change_membership`,
-`add_learner`), waits until it holds the log, promotes it, and answers; the node logs
-"rejoined the control plane as a voter" and votes again. A leader that changes on the way does
+asks the leader to rejoin it. The leader marks it, makes it a learner (`change_membership`,
+`add_learner`), waits until it holds the log, promotes it, and answers (a node that was a
+learner is answered once it holds the log, and stays one; the mark in the membership is what
+a leader after a lost answer promotes by); the node logs
+"rejoined the control plane as a voter" (or "as a learner", a learner's rejoin) and votes again. A leader that changes on the way does
 it all again, and so does a node stopped on the way (`meta["rejoin"]` in `state.redb`).
 While it is a learner, the other voters must all be up to commit (two of a cluster of three).
 
@@ -852,8 +910,9 @@ elected until it comes back or an operator steps in.
 
 Two directories lost at once, before the first is back: a node that is itself rejoining
 answers with a vote it does not remember, so its answer gives no floor and counts for no half
-(`consensus::told`). Of five, each finds half the cluster among the three others and
-rejoins. Of three, each has one such answer, the other's, and waits for good: safe, but the
+(`consensus::told`). Of five voters, each finds half of them among the three others and
+rejoins. Of three voters, each has one such answer, the other's, and waits for good (learners'
+answers count for none): safe, but the
 control plane is down until an operator restores one of the two directories (or the third
 node's, copied while it is stopped).
 

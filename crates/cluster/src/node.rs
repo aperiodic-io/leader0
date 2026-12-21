@@ -1195,11 +1195,20 @@ impl<T: Tenancy> NodeOf<T> {
     /// Opens the control plane's log and keeps this node's copy of its state confirmed
     /// (the KeyLease model in crates/models/src/control.rs: a question to the leader every quarter of a lease).
     async fn open_control(self: &Arc<Self>) -> Result<()> {
-        let voters = self.local.cfg.peers.iter().map(|p| p.id as u64);
+        // (the config's list and this node: a cluster's first start, which names the voters, is
+        // of the nodes every config names)
+        let cfg = &self.local.cfg;
+        let me = (cfg.id, &*cfg.domain);
+        let nodes: Vec<(u64, &str)> = (cfg.peers.iter().map(|p| (p.id, &*p.domain)))
+            .chain([me])
+            .map(|(id, d)| (id as u64, d))
+            .collect();
+        let voters = crate::consensus::voter_set(&nodes, cfg.control_voters);
         let cfg = crate::consensus::Config {
             id: self.local.cfg.id as u64,
             dir: self.local.cfg.data_dir.join("control"),
-            voters: voters.chain([self.local.cfg.id as u64]).collect(),
+            voters,
+            nodes: nodes.iter().map(|n| n.0).collect(),
             heartbeat_ms: self.local.cfg.control_heartbeat_ms,
             election_ms: self.local.cfg.control_election_ms,
             hold_commit: self.local.cfg.hold_control_commit.clone(),
@@ -1255,6 +1264,7 @@ impl<T: Tenancy> NodeOf<T> {
         tokio::spawn(async move {
             // (said when it changes, not every quarter of a lease: `/metrics` has how long)
             let mut answered = true;
+            let mut reconciling: Option<tokio::task::JoinHandle<()>> = None;
             while node.strong_count() > 0 {
                 let confirmed = c.confirm().await;
                 match (&confirmed, answered) {
@@ -1267,6 +1277,23 @@ impl<T: Tenancy> NodeOf<T> {
                     _ => {}
                 }
                 answered = confirmed.is_ok();
+                // (the leader adds the list's nodes the log lacks as learners, and removes
+                // the learners the list leaves out: `Consensus::reconcile`. Only once confirmed,
+                // and in a task of its own, one at a time: a change that waits on the voters
+                // holds up no confirmation. One refused, or given up, is made by a later pass)
+                let listed = node.upgrade().map(|n| {
+                    let m = n.members();
+                    (m.nodes.iter())
+                        .map(|m| m.id as u64)
+                        .collect::<BTreeSet<u64>>()
+                });
+                let idle = reconciling.as_ref().is_none_or(|r| r.is_finished());
+                if let Some(listed) = listed.filter(|_| answered && idle) {
+                    let c = c.clone();
+                    reconciling = Some(tokio::spawn(async move {
+                        let _ = c.reconcile(&listed).await;
+                    }));
+                }
                 tokio::time::sleep(Duration::from_millis(crate::control::CONFIRM_MS)).await;
             }
             c.shutdown().await;
@@ -1634,6 +1661,23 @@ impl<T: Tenancy> NodeOf<T> {
                     rules: m.rules.clone(),
                     settled: self.handed_off.load(Ordering::Acquire),
                     waits: ids(self.waits()),
+                }
+            }
+            Control::Voters { change } => {
+                let c = (self.consensus.get()).context("this node keeps no control plane")?;
+                // (after a change, the leader's members once the log holds it: this node may
+                // not have applied it yet. An answer lost to a stop of the leader: the operator
+                // asks again, and a step done is answered done)
+                let m = match change {
+                    Some(change) => (c.change(change).await?)
+                        .map_err(|why| anyhow::anyhow!("refused: {why}"))?,
+                    None => c.members(),
+                };
+                ControlResp::Voters {
+                    voters: m.voters,
+                    learners: m.learners,
+                    leader: m.leader,
+                    rejoining: m.rejoining,
                 }
             }
             Control::Place {
@@ -3588,6 +3632,19 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
             let dropped = self.audit_dropped.load(Ordering::Relaxed);
             let wait = (self.consensus.get().and_then(|c| c.commit_wait()))
                 .map_or(0.0, |w| w.as_secs_f64());
+            // (who votes, as this node's copy of the log says: `Consensus::members`)
+            let members = self
+                .consensus
+                .get()
+                .map(|c| c.members())
+                .unwrap_or_default();
+            let voter = members.voters.contains(&(self.local.cfg.id as u64)) as u8;
+            let (voters, learners) = (members.voters.len(), members.learners.len());
+            out.push_str(&format!(
+                "# TYPE leader0_control_voter gauge\nleader0_control_voter {voter}\n\
+                 # TYPE leader0_control_voters gauge\nleader0_control_voters {voters}\n\
+                 # TYPE leader0_control_learners gauge\nleader0_control_learners {learners}\n"
+            ));
             out.push_str(&format!(
                 "# TYPE leader0_control_commit_wait_seconds gauge\n\
                  leader0_control_commit_wait_seconds {wait:.3}\n\
@@ -3703,6 +3760,56 @@ fn ack_unknown(f: &Frame) -> bool {
 // route them through `crate::clock` (as the src/ reads are) once a simulated clock drives them
 #[allow(clippy::disallowed_methods)]
 mod tests;
+
+/// `Control::Voters` on a node that keeps the control plane (`Consensus::members`, `change`):
+/// the Voters model's operator steps, through the request an operator's command sends.
+#[cfg(test)]
+mod model_voters {
+    use super::*;
+
+    async fn ask(
+        node: &Arc<Node>,
+        change: Option<crate::proto::VoterChange>,
+    ) -> Result<ControlResp> {
+        let body = Bytes::from(serde_json::to_vec(&Control::Voters { change }).unwrap());
+        let f = node
+            .local
+            .handle(Frame::new(Kind::Control, 1, body), Ident::Client)
+            .await?;
+        ControlResp::decode(&f.body)
+    }
+
+    /// Why: an operator reads and changes the voters through any node: it answers what its
+    /// copy of the log holds, a change once committed, and a refusal saying "refused:" (the
+    /// command line asks again on anything else); a node without the control plane says so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_voters_are_read_and_a_change_refused_through_the_request() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = leader0_node::test_util::single(0, "a", d.path().join("n"), "t".into());
+        c.control = true;
+        let node = Node::open(c).await.unwrap();
+        node.spawn_listeners().await.unwrap();
+        let want = serde_json::json!({"op": "voters", "voters": [0], "learners": [], "leader": 0});
+        let mut said = None;
+        for _ in 0..100 {
+            let r = ask(&node, None).await;
+            said = r.ok().map(|r| serde_json::to_value(r).unwrap());
+            if said.as_ref() == Some(&want) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(said, Some(want));
+        let promote = Some(crate::proto::VoterChange::Promote(5));
+        let e = ask(&node, promote).await.unwrap_err().to_string();
+        assert!(e.contains("refused: node 5 is no learner"), "{e}");
+        let mut c = leader0_node::test_util::single(1, "a", d.path().join("m"), "t".into());
+        c.control = false;
+        let alone = Node::open(c).await.unwrap();
+        let e = ask(&alone, None).await.unwrap_err().to_string();
+        assert!(e.contains("keeps no control plane"), "{e}");
+    }
+}
 
 /// `Node::run` against SIGTERM's rule (leader0-node's `sigterm`): once the node serves, `stop`
 /// drains it (`Node::drain`) and `run` says so, true, where a storage fault says false

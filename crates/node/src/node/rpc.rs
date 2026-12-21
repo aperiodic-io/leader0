@@ -807,6 +807,7 @@ impl<A: Addon> LocalNode<A> {
             | Control::Admit { .. }
             | Control::Placement
             | Control::Place { .. }
+            | Control::Voters { .. }
             | Control::Lacks { .. }
             | Control::Inventory { .. }) => {
                 let x = self

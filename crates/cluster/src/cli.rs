@@ -175,6 +175,25 @@ pub enum Cmd {
         #[arg(long, default_value_t = 100)]
         limit: u32,
     },
+    /// The control plane's voters and learners, and its leader, as one node has them. With
+    /// `--promote ID`, `--demote ID` or `--replace DEAD --with ID`, after the leader made that
+    /// change, one voter at a time: a learner promoted must answer and hold the log, and no
+    /// demotion leaves fewer than three voters of three nodes or more (replace a dead voter
+    /// instead). Asked again after an error, it does nothing done twice.
+    Voters {
+        #[arg(long)]
+        cluster: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        node: usize,
+        #[arg(long, conflicts_with_all = ["demote", "replace"])]
+        promote: Option<u64>,
+        #[arg(long, conflicts_with = "replace")]
+        demote: Option<u64>,
+        #[arg(long, requires = "with")]
+        replace: Option<u64>,
+        #[arg(long, requires = "replace")]
+        with: Option<u64>,
+    },
     /// Trigger an anti-entropy pass on one node.
     Repair {
         #[arg(long)]
@@ -213,6 +232,18 @@ pub enum Cmd {
 pub enum Runtime {
     MultiThread,
     CurrentThread,
+}
+
+/// The change `voters` asks for, if any (clap keeps the flags apart).
+fn voter_change(
+    promote: Option<u64>,
+    demote: Option<u64>,
+    replace: Option<(u64, u64)>,
+) -> Option<crate::proto::VoterChange> {
+    use crate::proto::VoterChange;
+    (promote.map(VoterChange::Promote))
+        .or(demote.map(VoterChange::Demote))
+        .or(replace.map(|(dead, with)| VoterChange::Replace { dead, with }))
 }
 
 /// `place --nodes`: the list of nodes alone (streams are placed as they are now), or with
@@ -603,6 +634,23 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             );
             Ok(())
         }
+        Cmd::Voters {
+            cluster,
+            node,
+            promote,
+            demote,
+            replace,
+            with,
+        } => {
+            let change = voter_change(promote, demote, replace.zip(with));
+            let c = client_from(&cluster)?;
+            let asked = Control::Voters { change };
+            println!(
+                "{}",
+                serde_json::to_string(&c.control(node, &asked).await?)?
+            );
+            Ok(())
+        }
         Cmd::Streams { cluster, prefix } => {
             for name in client_from(&cluster)?.streams(&prefix, 0).await? {
                 println!("{name}");
@@ -961,6 +1009,46 @@ fn demo_time(i: u64, count: u64) -> u64 {
 mod props {
     use super::*;
     use proptest::prelude::*;
+
+    /// Why: `leader0-node voters` asks for the change its flags name, and for none without
+    /// them (it then only reads the voters): a flag dropped would print the voters and change
+    /// nothing, which the operator would take for the change made.
+    #[test]
+    fn the_voters_command_asks_for_the_change_its_flags_name() {
+        use crate::proto::VoterChange;
+        let parsed = |args: &[&str]| {
+            let all = [&["leader0-node", "voters", "--cluster", "c.json"][..], args].concat();
+            match Cli::<NoCommands>::try_parse_from(all).unwrap().cmd {
+                Of::Core(Cmd::Voters {
+                    promote,
+                    demote,
+                    replace,
+                    with,
+                    ..
+                }) => voter_change(promote, demote, replace.zip(with)),
+                _ => panic!("not voters"),
+            }
+        };
+        assert_eq!(parsed(&[]), None);
+        assert_eq!(parsed(&["--promote", "4"]), Some(VoterChange::Promote(4)));
+        assert_eq!(parsed(&["--demote", "2"]), Some(VoterChange::Demote(2)));
+        let replace = Some(VoterChange::Replace { dead: 2, with: 4 });
+        assert_eq!(parsed(&["--replace", "2", "--with", "4"]), replace);
+        let both = [
+            "leader0-node",
+            "voters",
+            "--cluster",
+            "c",
+            "--promote",
+            "1",
+            "--demote",
+            "2",
+        ];
+        assert!(
+            Cli::<NoCommands>::try_parse_from(both).is_err(),
+            "two changes at once"
+        );
+    }
 
     /// Why: the release's check of its images and archives (release.yml), and an operator, ask
     /// the binary which release it is; it answered `--version` with an unknown argument.
