@@ -285,6 +285,8 @@ enum Req {
     Promise {
         epoch: u64,
         floor: u64,
+        /// The node holds a writer's log of the stream (the host's `Store::ends` look).
+        written: bool,
     },
     Own {
         epoch: u64,
@@ -304,6 +306,8 @@ enum Req {
 impl Req {
     fn fence_epoch(&self) -> Option<u64> {
         match self {
+            // (a writer's stream's promise raises nothing in RAM: the host looks first)
+            Req::Promise { written: true, .. } => None,
             Req::Promise { epoch, .. } | Req::Own { epoch, .. } => Some(*epoch),
             Req::Owned | Req::Release => None,
         }
@@ -356,7 +360,13 @@ fn op() -> impl Strategy<Value = (Req, Fault)> {
         (0u64..4).prop_map(Refused::Deleted),
     ]);
     let req = prop_oneof![
-        (0u64..4, 0u64..4).prop_map(|(epoch, floor)| Req::Promise { epoch, floor }),
+        (0u64..4, 0u64..4, prop::bool::weighted(0.3)).prop_map(|(epoch, floor, written)| {
+            Req::Promise {
+                epoch,
+                floor,
+                written,
+            }
+        }),
         (
             any::<u64>(),
             log,
@@ -448,7 +458,11 @@ impl OldHost {
             }
         }
         match req {
-            Req::Promise { epoch, floor } => self.promise(epoch, floor, fault),
+            Req::Promise {
+                epoch,
+                floor,
+                written,
+            } => self.promise(epoch, floor, written, fault),
             Req::Own {
                 epoch,
                 log,
@@ -518,8 +532,13 @@ impl OldHost {
         }
     }
 
-    fn promise(&mut self, epoch: u64, floor: u64, fault: Fault) -> Option<Answer> {
-        let decision = old_promise(&self.disk, epoch, floor);
+    fn promise(&mut self, epoch: u64, floor: u64, written: bool, fault: Fault) -> Option<Answer> {
+        // (a writer's stream, OwnedWriter `refuse_written`/`by_log`: a node holding a writer's
+        // log and no live owner's log refuses, storing nothing)
+        let decision = match old_promise(&self.disk, epoch, floor) {
+            Ok((_, handed)) if written && handed.log.is_empty() => Err(Refused::Written),
+            d => d,
+        };
         let writes = decision.is_ok();
         if writes && matches!(fault, Fault::CancelDecision | Fault::CrashDecision) {
             if fault.crash() {
@@ -747,7 +766,11 @@ impl NewHost {
         let pin_ok = req.pin_ok();
         let batch_refused = req.batch_refused();
         let event = match &req {
-            Req::Promise { epoch, .. } => Event::Promise { id, epoch: *epoch },
+            Req::Promise { epoch, written, .. } => Event::Promise {
+                id,
+                epoch: *epoch,
+                written: *written,
+            },
             Req::Own {
                 epoch,
                 log,
@@ -908,14 +931,22 @@ fn awaiting_phase_and_answer_shapes_are_covered() {
     };
     let id = Id::new(3, 0);
     let mut r = Replica::new(3, copy.clone());
-    assert!(!r.step(Event::Promise { id, epoch: 2 }).is_empty());
+    assert!(
+        !r.step(Event::Promise {
+            id,
+            epoch: 2,
+            written: false
+        })
+        .is_empty()
+    );
     assert!(r.awaiting_copy(id).is_none(), "not a held observation yet");
     assert!(r.awaiting_copy(Id::new(3, 1)).is_none(), "not this request");
     // a promise while one is pending is ignored by receive
     assert!(
         r.step(Event::Promise {
             id: Id::new(3, 1),
-            epoch: 3
+            epoch: 3,
+            written: false
         })
         .is_empty()
     );
@@ -981,7 +1012,11 @@ fn stale_events_fence_and_restart_cover_every_shape() {
 
     // Every request shape can be restarted from a pending engine.
     for event in [
-        Event::Promise { id, epoch: 2 },
+        Event::Promise {
+            id,
+            epoch: 2,
+            written: false,
+        },
         Event::Own {
             id,
             epoch: 1,
@@ -1004,7 +1039,14 @@ fn stale_events_fence_and_restart_cover_every_shape() {
     // Mismatched/stale observations and completions, and a second request while one is
     // pending, change nothing and emit no action.
     let mut r = Replica::new(2, copy.clone());
-    assert!(!r.step(Event::Promise { id, epoch: 2 }).is_empty());
+    assert!(
+        !r.step(Event::Promise {
+            id,
+            epoch: 2,
+            written: false
+        })
+        .is_empty()
+    );
     assert!(
         r.step(Event::Own {
             id: other,
@@ -1085,7 +1127,14 @@ fn stale_events_fence_and_restart_cover_every_shape() {
     // A failed persistence fences the node and ignores every later event.
     let mut r = Replica::new(2, Copy::default());
     let id = Id::new(2, 1);
-    assert!(!r.step(Event::Promise { id, epoch: 1 }).is_empty());
+    assert!(
+        !r.step(Event::Promise {
+            id,
+            epoch: 1,
+            written: false
+        })
+        .is_empty()
+    );
     assert!(matches!(
         r.step(Event::Floor { id, floor: 0 }).as_slice(),
         [Action::Persist { .. }]
@@ -1104,7 +1153,8 @@ fn stale_events_fence_and_restart_cover_every_shape() {
     assert!(
         r.step(Event::Promise {
             id: Id::new(2, 2),
-            epoch: 2
+            epoch: 2,
+            written: false
         })
         .is_empty()
     );
@@ -1157,7 +1207,14 @@ fn completions_only_match_a_waiting_persist() {
     let empty = Copy::default();
     // WaitFloor
     let mut r = Replica::new(1, empty.clone());
-    assert!(!r.step(Event::Promise { id, epoch: 1 }).is_empty());
+    assert!(
+        !r.step(Event::Promise {
+            id,
+            epoch: 1,
+            written: false
+        })
+        .is_empty()
+    );
     assert!(r.step(Event::Persisted { id }).is_empty());
     assert!(r.step(Event::PersistFailed { id }).is_empty());
     assert_eq!(r.copy, empty);
@@ -1240,7 +1297,14 @@ fn completions_only_match_a_waiting_persist() {
     // duplicate Persisted after a Promise reply
     let mut r = Replica::new(1, empty);
     let p = Id::new(1, 5);
-    assert!(!r.step(Event::Promise { id: p, epoch: 1 }).is_empty());
+    assert!(
+        !r.step(Event::Promise {
+            id: p,
+            epoch: 1,
+            written: false
+        })
+        .is_empty()
+    );
     assert!(!r.step(Event::Floor { id: p, floor: 0 }).is_empty());
     assert!(!r.step(Event::Persisted { id: p }).is_empty());
     assert!(
@@ -1309,7 +1373,14 @@ fn a_promise_after_a_delete_hands_and_replies_the_live_blank_copy() {
     };
     let id = Id::new(1, 0);
     let mut r = Replica::new(1, copy.clone());
-    assert!(!r.step(Event::Promise { id, epoch: 2 }).is_empty());
+    assert!(
+        !r.step(Event::Promise {
+            id,
+            epoch: 2,
+            written: false
+        })
+        .is_empty()
+    );
     let persist = r.step(Event::Floor { id, floor: 2 });
     match persist.as_slice() {
         [Action::Persist { record, .. }] => {

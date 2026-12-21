@@ -724,8 +724,16 @@ impl Copies {
     pub fn promise(&self, stream: &str, epoch: u64, floor: u64) -> Result<Result<Copy, Refused>> {
         let id = self.next_id();
         let inc = self.incarnation;
-        let mut start =
-            Some(move |old: Copy| (Replica::new(inc, old), Event::Promise { id, epoch }));
+        let mut start = Some(move |old: Copy| {
+            (
+                Replica::new(inc, old),
+                Event::Promise {
+                    id,
+                    epoch,
+                    written: false,
+                },
+            )
+        });
         let (engine, actions) =
             wait_for(self.drive(stream, true, floor, None, &mut start, |_, _| false, |_| ())?)?;
         let answer = finish_actions(engine, actions, |_| Ok(()))?.expect("a promise answers");

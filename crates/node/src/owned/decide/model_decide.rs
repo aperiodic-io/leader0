@@ -79,6 +79,7 @@ fn snapshots() -> impl Strategy<Value = Vec<Snapshot>> {
 fn refusal() -> impl Strategy<Value = Refused> {
     prop_oneof![
         Just(Refused::Malformed),
+        Just(Refused::Written),
         (0u64..10).prop_map(Refused::Fenced),
         (0u64..10).prop_map(Refused::Deleted),
     ]
@@ -318,6 +319,7 @@ pub(crate) fn old_refused(why: &[Refused], got: usize, need: usize) -> anyhow::E
     let worst = why.iter().max_by_key(|r| match r {
         Refused::Deleted(e) => (2, *e),
         Refused::Fenced(e) => (1, *e),
+        Refused::Written => (0, 1),
         Refused::Malformed => (0, 0),
     });
     match worst {
@@ -720,6 +722,45 @@ proptest! {
 
 fn valid_log_value(epoch: u64) -> Vec<(u64, u64)> {
     vec![(epoch, 0)]
+}
+
+/// Why: a node a claim's answers name twice is one node: it covers its list once, and two of
+/// its answers are not two nodes of it (cargo-mutants: `^` for `|` in `claimed`'s mask).
+#[test]
+fn a_node_named_twice_covers_its_list_once() {
+    assert!(decide::claimed(&[1], &[0, 0], 1, &[0b10], false));
+    assert!(!decide::claimed(&[1, 2], &[0, 0], 2, &[0b110], false));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(500))]
+    /// Why (crates/models/src/owned_writer.rs, rules `fence_set`, `owned_log`): a claim's
+    /// quorum is what keeps a plain writer's acknowledged batch and an owner apart. Against
+    /// a reference written from the rule, not from `decide`: with no owner's log handed over,
+    /// every node of the stream and of each list named (`n - k + 1` with `k = 1`); with one, a
+    /// majority of each (the old `enough`). Its reason is told only when it needed more than a
+    /// majority.
+    #[test]
+    fn a_claim_needs_every_node_until_an_owner_s_log_is_handed_over(
+        ids in prop::collection::vec(0u32..40, 0..6),
+        took in prop::collection::vec(0usize..6, 0..6),
+        nodes in 0usize..7,
+        lists in prop::collection::vec(prop_oneof![Just(0u32), any::<u32>(), 0u32..64], 0..4),
+        owned in any::<bool>(),
+    ) {
+        let majority = nodes / 2 + 1;
+        let mask = (took.iter())
+            .filter_map(|&i| ids.get(i))
+            .fold(0u32, |m, &id| m | 1u32.checked_shl(id).unwrap_or(0));
+        let want = match owned {
+            true => old_enough(&ids, &took, majority, &lists),
+            false => took.len() >= nodes.max(majority) && lists.iter().all(|&l| l & !mask == 0),
+        };
+        prop_assert_eq!(decide::claimed(&ids, &took, nodes, &lists, owned), want);
+        prop_assert_eq!(decide::claim_need(nodes, owned), if owned { majority } else { nodes.max(1) });
+        let said = format!("{:#}", decide::unclaimed(anyhow::anyhow!("x"), owned, nodes));
+        prop_assert_eq!(said.contains("no owner has held"), !owned && nodes > 2, "{}", said);
+    }
 }
 
 proptest! {

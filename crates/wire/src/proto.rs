@@ -1759,6 +1759,11 @@ pub enum Refused {
     Deleted(u64),
     /// The owner's runs are not a log, or its batch is not of the log they name.
     Malformed,
+    /// A claim (`Control::Promise`) of a stream the node holds a writer's log of and no
+    /// owner's log: a plain writer's stream, not an owner's to take (crates/models/src/
+    /// owned_writer.rs, rules `refuse_written`, `by_log`). A node of a release before it
+    /// promises such a claim; an owner of a release before reads this answer as none.
+    Written,
 }
 
 impl std::fmt::Display for Refused {
@@ -1767,6 +1772,7 @@ impl std::fmt::Display for Refused {
             Refused::Fenced(e) => write!(f, "fenced: an owner of epoch {e} took over"),
             Refused::Deleted(e) => write!(f, "the stream is deleted below epoch {e}"),
             Refused::Malformed => write!(f, "not a log of the owner's"),
+            Refused::Written => write!(f, "a writer's stream: the node holds a writer's batches"),
         }
     }
 }
@@ -1914,7 +1920,8 @@ pub enum OwnerCode {
     /// A malformed request (a batch not of the owner's log), or a copy that is not a log.
     Malformed,
     /// A fork's refusals (`ForkRefused`): `from` is not owned; `at` is past its `at` events;
-    /// `to` is a fork of `from` at another point; `to` is no fork of `from`.
+    /// `to` is a fork of `from` at another point; `to` is no fork of `from`. `Exists` is a
+    /// claim's too: the stream is a plain writer's (`Refused::Written`). Nothing was stored.
     NotOwned,
     BeyondEnd,
     Conflict,
@@ -2106,12 +2113,24 @@ pub enum ControlResp {
         /// release before it: an owner then needs the majority it read at its takeover.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         lists: Vec<u32>,
+        /// The stream's delete floor at the node (`Store::floor`): a claim counts an owner's log
+        /// as a sign the stream was claimed only if it is above the highest floor its promises
+        /// name (crates/models/src/owned_writer.rs, rule `live_log`: a node that missed a
+        /// delete hands over the deleted generation's log). 0 from a node of a release before
+        /// it, and of a stream never deleted.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        floor: u64,
     },
 }
 
 /// The placement scheme this version computes (`placement::nodes_of`): rendezvous hashing by
 /// xxh3-64 of the stream's name seeded with the node's id, one node per failure domain.
 pub const PLACEMENT_SCHEME: u8 = 1;
+
+/// Scheme 1's placement with owned classes (`Rules::owned`): a list that names any is of
+/// scheme 2, which a node of a release before refuses (`Node::adopt_list`), so no node takes
+/// a plain writer's batch of an owned class while going by such a list.
+pub const PLACEMENT_SCHEME_OWNED: u8 = 2;
 
 /// How a list of nodes places streams: part of the list, so every node that goes by the list
 /// places a stream alike whatever its own config says, and a node that does not know the
@@ -2124,6 +2143,14 @@ pub struct Rules {
     /// The nodes a stream, or a class of streams (`"acme/*"`), is on.
     #[serde(default)]
     pub copies: std::collections::BTreeMap<String, u8>,
+    /// The streams, or classes of streams, that are owned (`StreamConfig::owned`): every node
+    /// going by the list refuses a plain writer's batch of them (a client's or a peer's), so a
+    /// claim of one needs a majority once every node of it goes by the list
+    /// (crates/models/src/owned_writer.rs, rules `class_refuses`, `class_settled`). A node takes
+    /// a list that adds one only while it holds no plain writer's batch of it, and refuses a
+    /// list that drops one (`adopt_clean`). Empty, and left out, in a list of scheme 1.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub owned: std::collections::BTreeMap<String, bool>,
 }
 
 /// A node of the cluster: its id, its failure domain and where its peers reach it.
@@ -2994,11 +3021,49 @@ mod props {
         /// reads back as sent, is left out when 0, and an answer of a node before it reads as 0.
         #[test]
         fn a_copy_says_what_was_acknowledged_only_when_it_is_not_0(acked in prop_oneof![Just(0u64), any::<u64>()]) {
-            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked, lists: vec![] };
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked, lists: vec![], floor: 0 };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("acked"), acked != 0);
             match serde_json::from_str::<ControlResp>(&json).unwrap() {
                 ControlResp::Copy { acked: back, .. } => prop_assert_eq!(back, acked),
+                r => prop_assert!(false, "{r:?}"),
+            }
+        }
+
+        /// Why (OwnedWriter rule `class_refuses`): a list's owned classes read back as sent, are
+        /// left out when there are none (a list of scheme 1 is the bytes it always was), and a
+        /// list of a release before reads with none.
+        #[test]
+        fn a_list_s_owned_classes_read_back_and_a_list_before_reads_with_none(owned in prop::collection::btree_map("[a-z]{1,3}/\\*", any::<bool>(), 0..3)) {
+            let r = Rules { scheme: PLACEMENT_SCHEME_OWNED, target_copies: 3, copies: Default::default(), owned: owned.clone() };
+            let json = serde_json::to_string(&r).unwrap();
+            prop_assert_eq!(json.contains("owned"), !owned.is_empty());
+            prop_assert_eq!(serde_json::from_str::<Rules>(&json).unwrap(), r);
+            let before: Rules = serde_json::from_str(r#"{"scheme":1,"target_copies":3,"copies":{}}"#).unwrap();
+            prop_assert!(before.owned.is_empty());
+            prop_assert!(PLACEMENT_SCHEME_OWNED > PLACEMENT_SCHEME);
+        }
+
+        /// Why: a refusal's words are what an SDK's error and the node's log say: each names
+        /// what refused, the epoch where it has one.
+        #[test]
+        fn a_refusal_says_why(e in any::<u64>()) {
+            prop_assert_eq!(Refused::Fenced(e).to_string(), format!("fenced: an owner of epoch {e} took over"));
+            prop_assert_eq!(Refused::Deleted(e).to_string(), format!("the stream is deleted below epoch {e}"));
+            prop_assert_eq!(Refused::Malformed.to_string(), "not a log of the owner's");
+            prop_assert_eq!(Refused::Written.to_string(), "a writer's stream: the node holds a writer's batches");
+        }
+
+        /// Why (OwnedWriter rule `live_log`): a claim counts an owner's log only above the
+        /// highest delete floor its promises name: the floor reads back as sent, is left out
+        /// when 0, and an answer of a node before it reads as 0.
+        #[test]
+        fn a_copy_s_floor_reads_back_and_is_left_out_when_0(floor in prop_oneof![Just(0u64), any::<u64>()]) {
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked: 0, lists: vec![], floor };
+            let json = serde_json::to_string(&r).unwrap();
+            prop_assert_eq!(json.contains("floor"), floor != 0);
+            match serde_json::from_str::<ControlResp>(&json).unwrap() {
+                ControlResp::Copy { floor: back, .. } => prop_assert_eq!(back, floor),
                 r => prop_assert!(false, "{r:?}"),
             }
         }
@@ -3008,7 +3073,7 @@ mod props {
         /// it reads what it always read), and an answer of a node before it reads as none.
         #[test]
         fn a_copy_s_lists_read_back_and_their_absence_is_none(lists in prop::collection::vec(any::<u32>(), 0..4)) {
-            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked: 0, lists: lists.clone() };
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked: 0, lists: lists.clone(), floor: 0 };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("lists"), !lists.is_empty());
             match serde_json::from_str::<ControlResp>(&json).unwrap() {
@@ -3058,7 +3123,7 @@ mod props {
                 Control::Own { ckpt: back, .. } => prop_assert_eq!(back, ckpt),
                 c => prop_assert!(false, "{c:?}"),
             }
-            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt, acked: 0, lists: vec![] };
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt, acked: 0, lists: vec![], floor: 0 };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("ckpt"), ckpt.is_some());
             match serde_json::from_str::<ControlResp>(&json).unwrap() {

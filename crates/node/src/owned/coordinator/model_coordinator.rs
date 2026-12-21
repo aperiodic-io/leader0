@@ -54,6 +54,9 @@ struct SimNode {
     down: bool,
     /// Not one of the stream's nodes: it refuses an owner's request.
     stranger: bool,
+    /// It holds a plain writer's batch of the stream: with no owner's log it refuses a
+    /// claim, storing nothing (`decide::written`).
+    written: bool,
 }
 
 fn epoch_at(log: &[(u64, u64)], seq: u64) -> Option<u64> {
@@ -90,6 +93,7 @@ impl SimNode {
             ckpt: self.ckpt,
             acked: self.acked,
             lists: self.lists.clone(),
+            floor: self.floor,
         }
     }
 
@@ -118,16 +122,19 @@ impl SimNode {
                 dedup: None,
             },
             Control::Promise { epoch, .. } => {
+                // (`decide::live`: a copy whose log names a deleted owner hands nothing)
+                let names_deleted = self.log.iter().any(|r| r.0 < self.floor);
                 let refused = if *epoch < self.floor {
                     Some(Refused::Deleted(self.floor))
                 } else if *epoch <= self.fence {
                     Some(Refused::Fenced(self.fence))
+                } else if self.written && (self.log.is_empty() || names_deleted) {
+                    Some(Refused::Written)
                 } else {
                     self.fence = *epoch;
                     None
                 };
-                // (`decide::live`: a copy whose log names a deleted owner hands nothing)
-                let deleted = refused.is_none() && self.log.iter().any(|r| r.0 < self.floor);
+                let deleted = refused.is_none() && names_deleted;
                 match deleted {
                     true => {
                         let blank = SimNode {
@@ -476,6 +483,8 @@ enum Step {
     /// Node `n` takes the stream afresh from the next node's copy (`Node::pull_copies`): its
     /// runs, and the log gone as far as that copy was told acknowledged.
     Fresh(usize),
+    /// A plain writer's batch lands on node `n` (before a claim it holds back, or by repair).
+    Written(usize),
     /// Time passes: the background tells run.
     Wait(u64),
 }
@@ -503,6 +512,7 @@ fn steps() -> impl Strategy<Value = Step> {
         2 => (1u64..3000).prop_map(Step::Wait),
         1 => (0usize..3).prop_map(Step::Trim),
         1 => (0usize..3).prop_map(Step::Fresh),
+        1 => (0usize..3).prop_map(Step::Written),
     ]
 }
 
@@ -662,6 +672,10 @@ fn replay(schedule: &[Step], seed: u64, flaky: u64, new: bool) -> (Vec<String>, 
                     (node.log, node.gone, node.acked) = (from.log, from.acked, from.acked);
                     node.ckpt = from.ckpt.filter(|&k| k < from.acked);
                     node.batches.clear();
+                    format!("{step:?}")
+                }
+                Step::Written(n) => {
+                    sim.nodes.lock().unwrap()[*n].written = true;
                     format!("{step:?}")
                 }
                 Step::Wait(ms) => {
@@ -1053,6 +1067,108 @@ mod engine {
         assert_eq!(Done::Newer(Some((1, 2))).newer(), Some((1, 2)));
     }
 
+    /// Why (OwnedWriter rule `class_settled`): a stream of an owned class every one of its nodes
+    /// goes by takes no plain writer's batch anywhere, so its first claim needs a majority, not
+    /// every node: with one down it is claimed. Not of one, the same claim needs every node.
+    #[test]
+    fn a_stream_of_an_owned_class_is_claimed_by_a_majority_with_a_node_down() {
+        for classed in [true, false] {
+            let sim = Sim::new(0, 0, 3);
+            sim.nodes.lock().unwrap()[2].down = true;
+            let (mut co, acts) = Coordinator::takeover(STREAM, 1, vec![0, 1, 2]);
+            co.set_classed(classed);
+            let mut first = |_: usize| 0;
+            let (said, _) = run(&sim, &mut co, acts, &mut first, false, &[], 0);
+            assert_eq!(said.contains("Claimed"), classed, "{said}");
+            // (a tell copy keeps what the owner knows)
+            assert_eq!(co.tell_copy().classed, classed);
+        }
+    }
+
+    /// Why (review of the fence-set rule; OwnedWriter rule `live_log`): a node that missed a
+    /// stream's delete still hands over the deleted generation's owner's log. Taken for a sign
+    /// the recreated stream was claimed, it let a majority claim a stream a plain writer wrote
+    /// on one node. Each promise names the node's delete floor, and a log below the highest one
+    /// is no such sign: the claim needs every node, and the writer's node refuses it.
+    #[test]
+    fn an_owner_s_log_from_before_a_delete_does_not_let_a_majority_claim() {
+        let sim = Sim::new(0, 0, 3);
+        {
+            let mut nodes = sim.nodes.lock().unwrap();
+            // (node 0 took a plain writer's batch of the recreated stream; node 1 is blank above
+            // the floor; node 2 missed the delete and still holds the old owner's log)
+            (nodes[0].floor, nodes[0].fence, nodes[0].written) = (10, 0, true);
+            (nodes[1].floor, nodes[1].fence) = (10, 0);
+            (nodes[2].fence, nodes[2].log) = (1, vec![(1, 0)]);
+        }
+        let (mut co, acts) = Coordinator::takeover(STREAM, 11, vec![0, 1, 2]);
+        let mut first = |_: usize| 0;
+        let (said, _) = run(&sim, &mut co, acts, &mut first, false, &[], 0);
+        assert!(said.contains("no owner has held the stream"), "{said}");
+        assert!(
+            sim.nodes.lock().unwrap()[0].log.is_empty(),
+            "the writer's node took a log"
+        );
+    }
+
+    /// Why (review of the fence-set rule; rule `live_log`): the log a claim adopts is the best
+    /// above the highest delete floor its promises named, from the first adopt: a node that
+    /// missed the delete hands the deleted generation's owner's log, and a claim by the class
+    /// (a majority, the node with the floor among it) sent it on as the stream's.
+    #[test]
+    fn a_claim_adopts_no_log_below_a_floor_a_promise_named() {
+        let sim = Sim::new(0, 0, 3);
+        {
+            let mut nodes = sim.nodes.lock().unwrap();
+            nodes[0].down = true;
+            nodes[1].floor = 10;
+            // (two events of the deleted generation)
+            (nodes[2].fence, nodes[2].log) = (1, vec![(1, 0)]);
+            let b = owner_batch(1, 0, &[b"a".to_vec(), b"b".to_vec()]);
+            nodes[2].batches.insert(0, (1, 2, b));
+        }
+        let (mut co, acts) = Coordinator::takeover(STREAM, 11, vec![0, 1, 2]);
+        co.set_classed(true);
+        let mut first = |_: usize| 0;
+        let (said, _) = run(&sim, &mut co, acts, &mut first, false, &[], 0);
+        assert!(said.contains("Claimed"), "{said}");
+        let sent = sim.sent.lock().unwrap().concat();
+        let stale = sent.iter().filter(|r| r.contains("\"log\":[[1,"));
+        assert_eq!(stale.count(), 0, "{sent:#?}");
+    }
+
+    /// Why (review of the fence-set rule; rules `owned_log`, `live_log`): a claim by an owner's
+    /// log handed over needs a majority only while that log is the stream's. A delete that lands
+    /// during the claim (a sync answered with a floor above the log) makes it a deleted
+    /// generation's: the claim adopted again above the floor needs every node, as one no owner
+    /// has held, and with a node down fails.
+    #[test]
+    fn a_delete_during_a_claim_takes_the_owner_s_log_s_majority_away() {
+        let sim = Sim::new(0, 0, 3);
+        {
+            let mut nodes = sim.nodes.lock().unwrap();
+            nodes[0].down = true;
+            for n in &mut nodes[1..] {
+                (n.fence, n.log) = (5, vec![(5, 0)]);
+            }
+        }
+        // (once both promised, the stream is deleted on them: floor 8)
+        let mut pick = |_: usize| {
+            let promised = sim.sent.lock().unwrap()[1..]
+                .iter()
+                .all(|s| s.iter().any(|r| r.contains("\"op\":\"promise\"")));
+            if promised {
+                for n in &mut sim.nodes.lock().unwrap()[1..] {
+                    n.floor = n.floor.max(8);
+                }
+            }
+            0
+        };
+        let (mut co, acts) = Coordinator::takeover(STREAM, 11, vec![0, 1, 2]);
+        let (said, _) = run(&sim, &mut co, acts, &mut pick, false, &[], 0);
+        assert!(!said.contains("Claimed"), "{said}");
+    }
+
     /// Why: `Owner::append` is public (an addon's fork appends through it): bytes that are no
     /// batch fail the append before anything is sent, and a telling of no nodes ends at once.
     #[test]
@@ -1099,6 +1215,7 @@ mod engine {
             ckpt: None,
             acked: 0,
             lists: vec![],
+            floor: 0,
         };
         let reply = Ok(Answer::Resp(copy));
         let acts = co.step(Event::Answered { call: *call, reply });
@@ -1124,6 +1241,7 @@ mod engine {
                 ckpt: None,
                 acked: 0,
                 lists: vec![],
+                floor: 0,
             }))
         };
         let call = |acts: &[Action]| match acts {
@@ -1167,6 +1285,7 @@ mod engine {
                 ckpt: None,
                 acked: 0,
                 lists: vec![],
+                floor: 0,
             }))
         };
         let call = |acts: &[Action]| match acts {
@@ -1367,6 +1486,7 @@ mod engine {
                 ckpt: None,
                 acked: 0,
                 lists: vec![],
+                floor: 0,
             }))
         };
         let call = |acts: &[Action]| match acts {

@@ -181,6 +181,24 @@ impl Tenant {
         }
     }
 
+    /// Claims each partition of a topic just created. A stream no owner has held needs every one
+    /// of its nodes' promises (crates/models/src/owned_writer.rs, rule `fence_set`: nothing says
+    /// no plain writer's batch is on one node alone); claimed now, while the topic's creator
+    /// reaches every node, a produce later needs a majority. A partition not claimed now (a
+    /// node down) is claimed at its first produce, which then needs every node.
+    /// The first that fails ends the claims: a new topic's streams hold nothing, so a failure
+    /// is almost always one the next would share (a node down), each waiting out its peers'
+    /// timeouts under the owners' lock. One of a partition alone (a plain writer's batch put
+    /// under the listener's prefix) leaves the partitions after it to their first request too.
+    async fn claim_partitions(&self, topic: &str, partitions: i32) {
+        for p in 0..partitions {
+            // (one not claimed now is claimed at its first request, which says why it fails)
+            if self.owner_for(&self.part_stream(topic, p)).await.is_err() {
+                return;
+            }
+        }
+    }
+
     /// A live (not poisoned) owner of `stream`, taken over if this listener holds none.
     pub(crate) async fn owner_for(&self, stream: &str) -> Result<Arc<Mutex<Owner>>> {
         // Limitation: one lock over the prefix's owners while one is taken over (a partition's
@@ -339,6 +357,8 @@ impl Tenant {
             match o.append(&[(now_us(), &entry)]).await {
                 Ok(_) => {
                     self.topics.write().insert(topic.to_string(), partitions);
+                    drop(o);
+                    self.claim_partitions(topic, partitions).await;
                     return Ok(0);
                 }
                 Err(e) => {

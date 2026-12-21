@@ -314,6 +314,17 @@ pub mod ext {
         /// The class a stream the config does not name is kept by: its tenant's (under the
         /// key `<tenant>/*`, which `LocalNode::class` makes: an append reads no key).
         fn class(&self, stream: &str) -> Option<StreamConfig>;
+        /// Whether the list the node goes by places the stream in an owned class
+        /// (`Rules::owned`): it refuses a plain writer's batch of it.
+        fn owned_class(&self, _stream: &str) -> bool {
+            false
+        }
+        /// Whether a claim of the stream needs only a majority by its owned class: the node's
+        /// list owns it and every node of that list goes by it, or by a newer one that owns
+        /// it (crates/models/src/owned_writer.rs, rule `class_settled`).
+        fn classed(&self, _stream: &str) -> bool {
+            false
+        }
         /// Whether the stream's requests wait for the node's first copy of the tenants' classes.
         fn class_unknown(&self, stream: &str) -> bool;
         /// Whether a request of `ident` for the stream goes to one of the stream's nodes.
@@ -659,6 +670,18 @@ fn owned_fence_key(stream: &str) -> u64 {
 }
 
 impl<A: Addon> LocalNode<A> {
+    /// Every stream's plain-write gate held: each plain writer's batch admitted before is
+    /// durable, and none is admitted till the guards go (`Node::adopt_list` making a class
+    /// owned: its look at what the node holds, then the list, with no plain batch between;
+    /// OwnedWriter rule `adopt_clean`).
+    pub async fn hold_plain_writes(&self) -> Vec<tokio::sync::RwLockWriteGuard<'_, ()>> {
+        let mut held = Vec::with_capacity(PLAIN_GATE_STRIPES);
+        for g in &self.plain_gates {
+            held.push(g.write().await);
+        }
+        held
+    }
+
     /// The stripe of `plain_gates` a stream's plain writes and fence changes serialize on.
     fn plain_gate_for(&self, stream: &str) -> &tokio::sync::RwLock<()> {
         &self.plain_gates[(owned_fence_key(stream) as usize) % PLAIN_GATE_STRIPES]
@@ -681,8 +704,14 @@ impl<A: Addon> LocalNode<A> {
             .copied()
             .unwrap_or(0);
         // (a promise at the floor's own epoch is the new stream's owner, `Copy::promise`; a
-        // delete's floor is above every fence it saw)
-        fence > 0 && fence >= self.store.floor(stream)
+        // delete's floor is above every fence it saw; a stream of an owned class takes no
+        // plain writer's batch at all, OwnedWriter rule `class_refuses`: a cluster's node by
+        // the list it goes by, a node on its own by its config, its only list)
+        let class = match self.ext() {
+            Some(x) => x.owned_class(stream),
+            None => self.cfg.stream(stream).is_some_and(|(_, c)| c.owned),
+        };
+        fence > 0 && fence >= self.store.floor(stream) || class
     }
 
     /// The gate a plain writer batch holds across its local admission and durable storage
@@ -726,6 +755,11 @@ impl<A: Addon> LocalNode<A> {
     /// The cluster this node is part of, if any.
     fn ext(&self) -> Option<Arc<dyn ext::Ext>> {
         self.ext.get().and_then(std::sync::Weak::upgrade)
+    }
+
+    /// Whether a claim of `stream` needs only a majority by its owned class (`Ext::classed`).
+    pub(crate) fn owned_classed(&self, stream: &str) -> bool {
+        self.ext().is_some_and(|x| x.classed(stream))
     }
 
     /// This node's failure domain.

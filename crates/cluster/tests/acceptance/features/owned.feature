@@ -237,6 +237,76 @@ Feature: An owned stream has one owner, who numbers its events densely
     Then a new writer of stream "session-1" is refused by node 0
     And owner "first" reads every acknowledged event of stream "session-1" at its number, 1 of them
 
+  Scenario: A plain writer's batch acknowledged on one node keeps every claim out, through the other nodes too
+    A writer may have its batch acknowledged on one node alone (1 copy), and nothing on the
+    other nodes says so. A claim of a stream no owner has held therefore needs every node's
+    promise: with the writer's node down it cannot complete, and says why; with it up, that
+    node refuses, as the stream is a writer's.
+    Given a 3-node cluster with 1 MiB segments
+    And node 0 says it has heard its peers since it started, within 10 seconds
+    When node 1 is stopped
+    And node 2 is stopped
+    And a writer appends a batch to stream "plain-1" through node 0 with 1 copies
+    And node 1 is started
+    And node 2 is started
+    And node 0 is stopped
+    Then owner "first" taking stream "plain-1" over through node 1 cannot complete, as it needs all 3 nodes' promises
+    When node 0 is started
+    Then owner "first" taking stream "plain-1" over through node 1 is refused, as a writer wrote it
+
+  Scenario: A plain writer's batch acknowledged on a majority keeps a claim out, asked of the node that missed it
+    Given a 3-node cluster with 1 MiB segments
+    When node 2 is stopped
+    And a writer appends a batch to stream "plain-2" through node 0 with 2 copies
+    And node 2 is started
+    Then owner "first" taking stream "plain-2" over through node 2 is refused, as a writer wrote it
+
+  Scenario: With a node down a new owned stream cannot be claimed, and once claimed a majority takes it over
+    A stream no owner has held needs every node's promise; once an owner's log is on its nodes,
+    every one of them refuses a plain writer, and the next claim needs a majority.
+    Given a 3-node cluster with 1 MiB segments
+    When node 2 is stopped
+    Then owner "first" taking stream "session-13" over through node 0 cannot complete, as it needs all 3 nodes' promises
+    When node 2 is started
+    And owner "first" takes stream "session-13" over
+    And owner "first" appends 2 events to stream "session-13"
+    And node 2 is stopped
+    And owner "second" takes stream "session-13" over
+    Then owner "second" reads every acknowledged event of stream "session-13" at its number, 2 of them
+
+  Scenario: A stream of an owned class takes no plain writer, and is claimed by a majority with a node down
+    An operator's list makes a class of streams owned: no node takes a plain writer's batch of
+    one, so no batch can be acknowledged on one node alone, and a stream of it no owner has held
+    is claimed by a majority, not every node.
+    Given a 3-node cluster with 1 MiB segments
+    When the operator gives every node the list of all 3 nodes, where the streams "session/*" are owned
+    And node 2 is stopped
+    Then a new writer of stream "session/1" is refused by node 0
+    When owner "first" takes stream "session/1" over
+    And owner "first" appends 2 events to stream "session/1"
+    And node 2 is started
+    Then owner "first" reads every acknowledged event of stream "session/1" at its number, 2 of them
+
+  Scenario: A node wiped and started on a config that lacks an owned class refuses a plain writer of it, once it has heard a peer
+    A node whose config names peers asks them for their list before it acknowledges anything,
+    and goes by the newest: a node that lost its data takes no plain writer of a class its
+    peers' list made owned, though its own config says nothing of the class.
+    Given a 3-node cluster with 1 MiB segments
+    When the operator gives every node the list of all 3 nodes, where the streams "session/*" are owned
+    And node 2 is stopped
+    And node 2's data directory is wiped
+    And node 2 is started
+    Then node 2 says it has heard its peers since it started, within 10 seconds
+    And a new writer of stream "session/2" is refused by node 2
+
+  Scenario: A new cluster's first appends are acknowledged
+    Each node of a new cluster asks its peers for their list before its first acknowledgement:
+    the first appends through each node, straight after the nodes start, are acknowledged.
+    Given a 3-node cluster with 1 MiB segments
+    When a writer appends a batch to stream "first-0" through node 0 with 2 copies
+    And a writer appends a batch to stream "first-1" through node 1 with 2 copies
+    And a writer appends a batch to stream "first-2" through node 2 with 2 copies
+
   Scenario: An owner's event of 5 MiB, past what a batch in JSON held, is stored whole and read back
     Given a 3-node cluster with 8 MiB segments
     When owner "first" takes stream "session-12" over

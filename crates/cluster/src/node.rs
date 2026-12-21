@@ -102,6 +102,9 @@ fn ids(mask: u32) -> Vec<u32> {
     (0..32).filter(|id| mask & (1 << id) != 0).collect()
 }
 
+/// A peer's last list: its `list_key`, and its rules (`Node::peers_newest`).
+type LastList = ((u64, u64), Arc<Rules>);
+
 fn mask(ids: &[u32]) -> u32 {
     ids.iter()
         .filter(|&&id| id < 32)
@@ -436,13 +439,25 @@ impl Members {
         rules: Rules,
         have: &[Arc<Peer>],
     ) -> Result<Members> {
+        // (scheme 2 is scheme 1 with owned classes, which a list of scheme 1 names none of)
+        let scheme = match rules.owned.is_empty() {
+            true => PLACEMENT_SCHEME,
+            false => PLACEMENT_SCHEME_OWNED,
+        };
         anyhow::ensure!(
-            rules.scheme == PLACEMENT_SCHEME,
-            "placement scheme {}: this node knows scheme {PLACEMENT_SCHEME}",
+            rules.scheme == scheme,
+            "placement scheme {}: this node knows scheme {PLACEMENT_SCHEME}, and \
+             {PLACEMENT_SCHEME_OWNED} with owned classes",
             rules.scheme
         );
         let none = rules.target_copies == 0 || rules.copies.values().any(|&c| c == 0);
         anyhow::ensure!(!none, "a stream on no node: 0 copies");
+        // (a class is owned, or not named: a `false` under an owned class would let its
+        // streams take plain writes, and lists never drop an owned class)
+        anyhow::ensure!(
+            rules.owned.values().all(|&o| o),
+            "an owned class is named `true`, or not at all"
+        );
         let me = nodes.iter().find(|n| n.id == cfg.id);
         let all_hold = all_hold(me.is_some(), &nodes, &rules);
         Ok(Members {
@@ -595,6 +610,11 @@ pub struct NodeOf<T: Tenancy> {
     /// The list each peer said it goes by at this node's last ask (`Node::repair_peer`), by
     /// `list_key`; a peer that did not answer is not here (`Node::config_agrees`).
     peer_lists: parking_lot::Mutex<HashMap<u32, (u64, u64)>>,
+    /// The last list each peer answered with, kept while it does not answer: a node that starts
+    /// takes no plain write before it goes by the newest list its peers do (Placement rule
+    /// `restart_looks`), so a peer down since goes by that one or a newer (`classed`); with
+    /// that list's owned classes, which a newer list need not keep.
+    peers_newest: parking_lot::Mutex<HashMap<u32, LastList>>,
     /// The peers of the lists since the node settled that its own list leaves out
     /// (`Node::fan_also`), kept so each append does not dial them anew.
     old_peers: parking_lot::Mutex<Vec<Arc<Peer>>>,
@@ -797,8 +817,14 @@ impl<T: Tenancy> NodeOf<T> {
         // answer by: it looked; one that restarts with what it held asks its peers first,
         // `restart_looks`. Its config's list naming streams it lacks is a joiner's window,
         // MC_move_join, closed by a read that says its list's version)
-        let fresh =
-            local.store.db().placement()?.is_none() && local.store.frontiers(None).is_empty();
+        // A node whose config names peers asks them all the same, before its first
+        // acknowledgement: an operator's list may make a class owned that its config does not,
+        // and one wiped and back would take a plain write of it by its config's list (OwnedWriter
+        // rule `restart_looks`, `MC_owned_writer_class_wiped_fresh`). No peer answering, it
+        // acknowledges nothing yet.
+        let fresh = local.store.db().placement()?.is_none()
+            && local.store.frontiers(None).is_empty()
+            && local.cfg.peers.is_empty();
         let (members, handed_off, since) = members_of(&local)?;
         // the deletes the log still holds: their chunks in the archive, by the pass that looks
         // at everything first
@@ -826,6 +852,7 @@ impl<T: Tenancy> NodeOf<T> {
             followed: std::sync::atomic::AtomicBool::new(handed_off),
             looked: std::sync::atomic::AtomicBool::new(fresh),
             peer_lists: Default::default(),
+            peers_newest: Default::default(),
             old_peers: Default::default(),
             said_alone: Default::default(),
             agreed: Default::default(),
@@ -2071,6 +2098,24 @@ impl<T: Tenancy> NodeOf<T> {
         }
         let new = Members::new(&self.local.cfg, version, nodes, rules, &old.peers);
         let new = new.inspect_err(|e| tracing::error!("a list of nodes it cannot go by: {e:#}"))?;
+        // (a list that makes a class owned: no plain batch admitted between the look at what
+        // the node holds and the list going live, rule `adopt_clean`. The config's list, version
+        // 0, owns nothing the cluster went by: a node may have taken a plain batch of a class
+        // before its config named it)
+        let was = match old.version {
+            0 => Rules {
+                owned: Default::default(),
+                ..old.rules.clone()
+            },
+            _ => old.rules.clone(),
+        };
+        let adds = new.rules.owned.keys().any(|k| !was.owned.contains_key(k));
+        let _held = match adds {
+            true => Some(self.local.hold_plain_writes().await),
+            false => None,
+        };
+        let clean = self.owned_classes_clean(&was, &new.rules);
+        clean.inspect_err(|e| tracing::error!("a list of nodes it cannot go by: {e:#}"))?;
         // (the list it went by, kept till it settles under this one: OwnedLists `List`)
         let mut since = self.since.lock().clone();
         since.push(Listed {
@@ -2113,6 +2158,78 @@ impl<T: Tenancy> NodeOf<T> {
         // a feed of a stream that is no longer this node's ends (`cursor_feed`): each looks
         self.local.store.wake_watchers();
         Ok(true)
+    }
+
+    /// Whether the node may go from a list placing streams by `old` to one by `new` (the
+    /// OwnedWriter rule `adopt_clean`): `new` drops no owned class of `old` (its streams' nodes
+    /// would take plain writes again, and a claim of them by a majority would miss one), and
+    /// no owned class it adds names a stream this node holds a plain writer's batch of (a
+    /// batch acknowledged on this node alone, which a majority's claim need not meet).
+    fn owned_classes_clean(&self, old: &Rules, new: &Rules) -> Result<()> {
+        if let Some(k) = old.owned.keys().find(|k| !new.owned.contains_key(*k)) {
+            bail!("the list drops the owned class {k:?}: an owned class stays owned");
+        }
+        if new.owned.keys().all(|k| old.owned.contains_key(k)) {
+            return Ok(());
+        }
+        let store = &self.local.store;
+        let newly = |s: &str| owned_by(new, s) && !owned_by(old, s);
+        // (every log it holds or keeps a record of, one with no batch durable yet too; one it
+        // cannot read refuses the list)
+        for l in &store.held_logs()? {
+            if l.writer != OWNER && newly(&l.stream) && l.epoch >= store.floor(&l.stream) {
+                bail!(
+                    "the list makes {:?} owned, and this node holds a plain writer's batch of \
+                     it: delete the stream first",
+                    l.stream
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Peer `id`'s list as last heard (`peer_lists`; None: it did not answer with one), and the
+    /// last it answered with (`peers_newest`, kept while it does not answer).
+    fn heard_list(&self, id: u32, list: Option<((u64, u64), &Rules)>) {
+        let Some((key, rules)) = list else {
+            self.peer_lists.lock().remove(&id);
+            return;
+        };
+        self.peer_lists.lock().insert(id, key);
+        // (what it answers now, an older list included: a peer wiped and back on its config)
+        self.peers_newest
+            .lock()
+            .insert(id, (key, Arc::new(rules.clone())));
+    }
+
+    /// Whether a claim of `stream` needs only a majority by its owned class (`Ext::classed`):
+    /// the operator's list the node goes by owns it, the node settled under it, and each other
+    /// node of the list last answered going by this very list or a newer one, down since or
+    /// not (lists never drop an owned class: `owned_classes_clean`; one back takes none before
+    /// it goes by the newest, `restart_looks`).
+    pub(crate) fn classed(&self, stream: &str) -> bool {
+        let m = self.members();
+        // (an operator's list alone, version 1 and on: adopted lists persist and never drop an
+        // owned class, where a node restarted with another config could go by one that does)
+        if m.version == 0 || !owned_by(&m.rules, stream) {
+            return false;
+        }
+        // (settled under it: every node of the stream by each list before, which may hold a
+        // plain batch of it and refuse this list, goes by this one, `peers_go_by`)
+        if !self.since.lock().is_empty() {
+            return false;
+        }
+        let heard = self.peers_newest.lock();
+        // (every node of the list, not the stream's alone: one the list moved the stream from
+        // and that refused it, holding a plain batch, is down at the settle, `forget_dropped`,
+        // and is heard on the list before)
+        m.peers.iter().all(|p| {
+            heard.get(&p.cfg.id).is_some_and(|((v, k), r)| {
+                // (a newer list goes by its own classes: one that never took this one, a
+                // peer gone from its config's list straight to it, does not own the stream)
+                (*v > m.version && owned_by(r, stream)) || (*v, *k) == m.key
+            })
+        })
     }
 
     /// Whether every peer that may serve a reader goes by the list of `version` or a newer
@@ -2208,32 +2325,32 @@ impl<T: Tenancy> NodeOf<T> {
         if was && (!read || self.config_agrees()) {
             return true;
         }
-        // (one at a time: a read that comes while another asks waits for its answer, and goes by
-        // it, rather than being refused before it is in)
-        let mut at = match was {
-            true => Some(self.reasked.lock().await),
-            false => None,
-        };
-        if let Some(at) = at.as_mut() {
-            if self.config_agrees() {
-                return true;
-            }
+        // (one at a time, the first look too: a read or an append that comes while another asks
+        // waits for its answer, and goes by it, rather than being refused before it is in or
+        // asking every peer again)
+        let mut at = self.reasked.lock().await;
+        let was = self.looked.load(Ordering::Acquire);
+        if was && (!read || self.config_agrees()) {
+            return true;
+        }
+        // (a read's look, the first too, dials a peer marked down: one back within the mark
+        // may be the one the read needs, and the read is refused without it)
+        let dial_down = was || read;
+        if dial_down {
             // (at most once a down mark's time, 250 ms: a read that comes sooner waits out the
             // rest and asks then, not refused for the wait: a peer may just have come back)
             let gap = Duration::from_millis(250);
-            if let Some(t) = **at {
+            if let Some(t) = *at {
                 let since = crate::clock::now() - t;
                 if since < gap {
                     tokio::time::sleep(gap - since).await;
                 }
             }
-            **at = Some(crate::clock::now());
+            *at = Some(crate::clock::now());
         }
         let m = self.members();
         let asks = m.peers.iter().map(|p| async move {
-            // (a read's re-ask dials a peer marked down too: one back within the mark may be
-            // the majority the read needs, and the read is refused without it)
-            if was {
+            if dial_down {
                 *p.down_until.lock() = None;
             }
             let f = self.peer_control(p, &Control::Placement).await.ok();
@@ -2241,12 +2358,10 @@ impl<T: Tenancy> NodeOf<T> {
             // (one statement: an answer that is not a list is none, as a peer that did not answer)
             #[rustfmt::skip]
             let Some(ControlResp::Placement { version, nodes, rules, .. }) = r else {
-                self.peer_lists.lock().remove(&p.cfg.id);
+                self.heard_list(p.cfg.id, None);
                 return None;
             };
-            self.peer_lists
-                .lock()
-                .insert(p.cfg.id, list_key(version, &nodes, &rules));
+            self.heard_list(p.cfg.id, Some((list_key(version, &nodes, &rules), &rules)));
             Some((version, nodes, rules))
         });
         // (a read's re-ask ends once the list agrees: a peer that hangs holds up no read whose
@@ -2262,9 +2377,21 @@ impl<T: Tenancy> NodeOf<T> {
         // (one peer heard, or none to hear. Limitation: one peer, not a majority of the stream's
         // nodes: the same at the model's bound, a stream's list of three; none at all fails,
         // `MC_move_end_no_look`; a majority if a bound of five shows one stale peer is short)
-        let looked = was || !heard.is_empty() || m.peers.is_empty();
+        let mut looked = was || !heard.is_empty() || m.peers.is_empty();
+        // (a peer's config's list, version 0, is never adopted: no newer list to take)
+        let newest = (heard.iter())
+            .filter(|(v, _, _)| *v != 0)
+            .map(|(v, n, r)| rank(*v, n, r))
+            .max();
         for (version, nodes, rules) in heard {
             let _ = self.adopt_list(version, nodes, rules).await;
+        }
+        // (and it goes by the newest list it heard: one it could not take, a list over a plain
+        // batch of a class it makes owned among them, leaves it on its own, by which it
+        // acknowledges nothing, rule `restart_looks`; the refusal says why in its log)
+        let now = self.members();
+        if !was && newest.is_some_and(|r| r > rank(now.version, &now.nodes, &now.rules)) {
+            looked = false;
         }
         if looked {
             self.looked.store(true, Ordering::Release);
@@ -2960,13 +3087,10 @@ impl<T: Tenancy> NodeOf<T> {
                 nodes,
                 rules,
                 ..
-            }) => Some(list_key(*version, nodes, rules)),
+            }) => Some((list_key(*version, nodes, rules), rules)),
             _ => None,
         };
-        match key {
-            Some(k) => self.peer_lists.lock().insert(p.cfg.id, k),
-            None => self.peer_lists.lock().remove(&p.cfg.id),
-        };
+        self.heard_list(p.cfg.id, key);
         if let Some(ControlResp::Placement {
             version,
             nodes,
@@ -3296,6 +3420,14 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
 
     fn class_unknown(&self, stream: &str) -> bool {
         Self::class_unknown(self, stream)
+    }
+
+    fn owned_class(&self, stream: &str) -> bool {
+        owned_by(&self.members().rules, stream)
+    }
+
+    fn classed(&self, stream: &str) -> bool {
+        Self::classed(self, stream)
     }
 
     fn passes_on(&self, ident: Ident, stream: &str) -> bool {

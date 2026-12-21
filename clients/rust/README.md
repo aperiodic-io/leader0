@@ -88,7 +88,7 @@ code keeps working.
 | Read from a cursor you saved yourself | `client.consumer_at(stream, cursor)` |
 | Keep the newest value of each key | `producer.put(time, key, value)` on a compacted stream, read with `client.latest(stream)` |
 | List or delete streams | `client.streams(prefix)`, `client.delete(stream)` |
-| Own a stream: one writer, fenced by a newer one | `client.own(stream)`, then `append`; `told()` waits (best effort, `TOLD_WAIT`) until readers read the last append |
+| Own a stream: one writer, fenced by a newer one | `client.own(stream)`, then `append`; `told()` waits (best effort, `TOLD_WAIT`) until readers read the last append. A stream of an owned class (the cluster's list, `"owned"`) is claimed by a majority; any other stream's first claim needs every one of its nodes up, and later claims a majority. A stream a plain writer wrote is refused (`OwnerCode::Exists`) |
 
 The types worth keeping around are `leader0_client::{LogId, Cursor, Error}`: a writer log's id, a
 reader's position and what a call failed with (`Error::refused` says an owner was refused; a

@@ -45,6 +45,7 @@ mod props_lists {
                 .map(|c| ("scratch/*".to_string(), c))
                 .into_iter()
                 .collect(),
+            owned: Default::default(),
         })
     }
 
@@ -162,6 +163,7 @@ mod props_lists {
                 scheme: PLACEMENT_SCHEME,
                 target_copies: 3,
                 copies: [("scratch/*".to_string(), copies)].into_iter().collect(),
+                owned: Default::default(),
             };
             assert_eq!(all_hold(true, &nodes, &r), want, "class copies={copies}");
         }
@@ -5177,6 +5179,7 @@ mod props_audit {
                 scheme: 1,
                 target_copies: 3,
                 copies: Default::default(),
+                owned: Default::default(),
             },
         };
         assert!(
@@ -5299,6 +5302,7 @@ mod model_replace {
             scheme: PLACEMENT_SCHEME,
             target_copies: 3,
             copies: Default::default(),
+            owned: Default::default(),
         }
     }
 
@@ -6421,6 +6425,7 @@ mod model_acked {
             node.spawn_listeners().await.unwrap();
             nodes.push(node);
         }
+        super::ready(&nodes).await;
         nodes
     }
 
@@ -6524,6 +6529,13 @@ mod model_acked {
         // repair under the floor fetches nothing, and says why
         let (ack, _) = nodes[0].append_timed(1, b(1), vec![]).await;
         assert_eq!(ack.status, AckStatus::Ok);
+        // (lists asked before the passes: the node's looks at its start)
+        let lists = |m: &str| -> u64 {
+            m.lines()
+                .find_map(|l| l.strip_prefix("leader0_peer_requests_total{kind=\"Placement\"} "))
+                .map_or(0, |n| n.parse().unwrap())
+        };
+        let looked = lists(&nodes[1].local.metrics());
         let (fetched, errors) = nodes[1].repair_pass().await;
         assert_eq!(fetched, 0);
         assert!(errors.iter().any(|e| e.contains("floor")), "{errors:?}");
@@ -6552,9 +6564,9 @@ mod model_acked {
         assert_eq!(fetched, 2);
         assert!(held(1));
         let m = nodes[1].local.metrics();
+        assert_eq!(lists(&m) - looked, 3, "a list asked each pass");
         for line in [
             "leader0_repair_pass_seconds_count 3",
-            "leader0_peer_requests_total{kind=\"Placement\"} 3",
             "leader0_peer_requests_total{kind=\"Inventory\"} 3",
             "leader0_peer_requests_total{kind=\"FetchLog\"} 3",
             "leader0_inventory_frontiers_total 3",
@@ -6912,6 +6924,19 @@ mod model_acked {
                 tokio::spawn(async move {
                     let mut buf = BytesMut::new();
                     while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
+                        // (a list, as a peer answers a node that looks before its first
+                        // acknowledgement, rule `restart_looks`)
+                        let placement = || {
+                            serde_json::from_slice::<Control>(&f.body)
+                                .is_ok_and(|c| matches!(c, Control::Placement))
+                        };
+                        if f.kind == Kind::Control && placement() {
+                            let mut out = BytesMut::new();
+                            let r = Frame::new(Kind::ControlResp, f.req_id, super::list_answer());
+                            r.encode_into(&mut out);
+                            s.write_all(&out).await.unwrap();
+                            continue;
+                        }
                         let body = match f.kind {
                             Kind::Hello => PEER_PROTOCOL.to_le_bytes().to_vec().into(),
                             Kind::Replicate | Kind::ReplicateTimed => {
@@ -7030,14 +7055,26 @@ mod model_acked {
             .unwrap();
         let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
         c.segment_size = 1 << 20;
-        c.peers = vec![PeerConfig {
-            id: 1,
-            domain: "b".into(),
-            addr: format!("tcp://{gone}").parse().unwrap(),
-        }];
+        // (and one that answers its list: a node with peers acknowledges nothing till one
+        // did, OwnedWriter rule `restart_looks`)
+        let (lists, _) = answering_peer(2, AckStatus::Ok).await;
+        c.peers = vec![
+            PeerConfig {
+                id: 1,
+                domain: "b".into(),
+                addr: format!("tcp://{gone}").parse().unwrap(),
+            },
+            PeerConfig {
+                id: 2,
+                domain: "c".into(),
+                addr: format!("tcp://{lists}").parse().unwrap(),
+            },
+        ];
         c.rpc_timeout_ms = 500;
         let node = Node::open(c).await.unwrap();
+        super::ready(std::slice::from_ref(&node)).await;
         let peer = node.members().peers[0].clone();
+        assert_eq!(peer.cfg.id, 1);
         let counted = |s: &str, held: bool| {
             let log = LogId {
                 stream: s.into(),
@@ -7468,6 +7505,19 @@ mod model_replicate_many {
                 tokio::spawn(async move {
                     let mut buf = BytesMut::new();
                     while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
+                        // (a list, as a peer answers a node that looks before its first
+                        // acknowledgement)
+                        let placement = || {
+                            serde_json::from_slice::<Control>(&f.body)
+                                .is_ok_and(|c| matches!(c, Control::Placement))
+                        };
+                        if f.kind == Kind::Control && placement() {
+                            let mut out = BytesMut::new();
+                            let r = crate::node::tests::list_answer();
+                            Frame::new(Kind::ControlResp, f.req_id, r).encode_into(&mut out);
+                            s.write_all(&out).await.unwrap();
+                            continue;
+                        }
                         let (k, body) = match f.kind {
                             Kind::Hello => (
                                 Kind::Ack,
@@ -7570,9 +7620,12 @@ mod props_export {
             let said = rt.block_on(async {
                 let node = Node::open(c).await.unwrap();
                 let log = LogId { stream: "s".into(), writer: "w".into(), epoch: 1 };
+                // (held as a copy: its peers never answer, and a node with peers
+                // acknowledges no append of its own till one did, rule `restart_looks`)
                 for seq in [0, if gap { 2 } else { 1 }] {
                     let b = Batch::encode(&log, seq, &[(seq, &b"x"[..])]).unwrap();
-                    node.local.append(1, b).await;
+                    let ack = node.replicate(b, false, (0, 0), None).await;
+                    assert_eq!(ack.status, AckStatus::Ok);
                 }
                 short_export(&node.local).unwrap()
             });
@@ -7883,6 +7936,110 @@ mod props_reask {
     use std::sync::atomic::AtomicUsize;
     use tokio::io::AsyncWriteExt;
 
+    /// Why: appends that come together to a node that has not looked wait for one look and go
+    /// by it. An append is not held by `config_agree` (a read is): one that waited behind
+    /// another's look and found it done asked every peer again while the node did not agree
+    /// with its config's list's nodes, each append a round of asks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn appends_that_wait_behind_a_look_go_by_it() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let mut c = NodeConfig::single(0, "a", d.path().join("n0"), "tok".into());
+        c.peers = vec![PeerConfig {
+            id: 1,
+            domain: "b".into(),
+            addr: format!("tcp://{at}").parse().unwrap(),
+        }];
+        let node = Node::open(c).await.unwrap();
+        // a peer on its config's list of itself alone (this node does not agree with it), that
+        // takes 300 ms to say so
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let count = count.clone();
+                tokio::spawn(async move {
+                    let mut buf = BytesMut::new();
+                    while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
+                        let (kind, body) = match f.kind {
+                            Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec().into()),
+                            _ => {
+                                count.fetch_add(1, Ordering::Relaxed);
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                                (Kind::ControlResp, super::list_answer())
+                            }
+                        };
+                        let mut out = BytesMut::new();
+                        Frame::new(kind, f.req_id, body).encode_into(&mut out);
+                        if s.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let (first, second) = tokio::join!(node.look(false), async {
+            tokio::time::sleep(Duration::from_millis(50)).await; // (behind the first's ask)
+            node.look(false).await
+        });
+        assert!(first && second, "{first} {second}");
+        assert!(!node.config_agrees());
+        assert_eq!(
+            asked.load(Ordering::Relaxed),
+            1,
+            "the peer was asked once an append"
+        );
+    }
+
+    /// Why (OwnedWriter rule `restart_looks`; mesh.feature, "A reader with only a node that
+    /// missed a batch ..."): a node that has not yet heard a peer answers no read with nothing
+    /// more. Its peers marked down since they did not answer, a read's first look that kept to
+    /// the marks dialled none of them, the one back too, and the read was refused for as long
+    /// as the marks lasted. A read's look dials a peer marked down, as its re-ask does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_read_s_first_look_dials_a_peer_marked_down() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let mut c = NodeConfig::single(0, "a", d.path().join("n0"), "tok".into());
+        c.peers = vec![PeerConfig {
+            id: 1,
+            domain: "b".into(),
+            addr: format!("tcp://{at}").parse().unwrap(),
+        }];
+        let node = Node::open(c).await.unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = BytesMut::new();
+                    while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
+                        let (kind, body) = match f.kind {
+                            Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec().into()),
+                            _ => (Kind::ControlResp, super::list_answer()),
+                        };
+                        let mut out = BytesMut::new();
+                        Frame::new(kind, f.req_id, body).encode_into(&mut out);
+                        if s.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        // (down a while yet, as a peer that did not answer is)
+        let p = node.members().peers[0].clone();
+        *p.down_until.lock() = Some(tokio::time::Instant::now() + Duration::from_secs(60));
+        assert!(
+            node.look(true).await,
+            "a read's first look kept to the down mark"
+        );
+    }
+
     /// Why (Placement rule `joint_fanout`, `Node::fan_also`): a node that has not settled sends
     /// an append to the stream's nodes by each list since too, past its targets by its list:
     /// never to a target again (the peer would be sent the batch twice), nor to itself, nor
@@ -7942,9 +8099,11 @@ mod props_reask {
             addr: format!("tcp://{at}").parse().unwrap(),
         }];
         let node = Node::open(c).await.unwrap();
+        // (a fresh node with peers has not looked: it asks them before its first
+        // acknowledgement, OwnedWriter rule `restart_looks`)
         assert!(
-            node.looked.load(Ordering::Acquire),
-            "a fresh node has looked"
+            !node.looked.load(Ordering::Acquire),
+            "a fresh node with peers took itself as looked"
         );
         // a peer that goes by the same list, and takes 300 ms to say so
         let m = node.members();
@@ -8043,10 +8202,6 @@ mod model_owned_gate {
             let (node, b) = (node.clone(), bytes(1));
             tokio::spawn(async move { node.replicate(b, true, (0, 0), None).await })
         };
-        let repair = {
-            let (node, b) = (node.clone(), Batch::parse(bytes(2)).unwrap());
-            tokio::spawn(async move { node.local.store_local(&b, false).await })
-        };
         tokio::time::sleep(Duration::from_millis(20)).await;
         drop(gate);
         let promise = tokio::time::timeout(Duration::from_secs(5), promise)
@@ -8054,7 +8209,13 @@ mod model_owned_gate {
             .expect("the promise did not finish")
             .unwrap()
             .unwrap();
-        assert!(matches!(promise, ControlResp::Copy { .. }));
+        assert!(matches!(promise, ControlResp::Copy { refused: None, .. }));
+        // (a repair before the promise would put a writer's batch here, and the promise would
+        // refuse the stream as a writer's, OwnedWriter `refuse_written`: it runs after it)
+        let repair = {
+            let (node, b) = (node.clone(), Batch::parse(bytes(2)).unwrap());
+            tokio::spawn(async move { node.local.store_local(&b, false).await })
+        };
         let ack = tokio::time::timeout(Duration::from_secs(5), append)
             .await
             .expect("the append path did not finish")
@@ -8154,6 +8315,7 @@ mod model_settle_follow {
             scheme: PLACEMENT_SCHEME,
             target_copies: 2,
             copies: Default::default(),
+            owned: Default::default(),
         };
         assert!(
             node.adopt_list(1, nodes.clone(), rules.clone())
@@ -8201,6 +8363,7 @@ mod model_settle_follow {
                 });
             }
         });
+        super::ready(std::slice::from_ref(&node)).await;
         node.look.store(false, Ordering::Release);
         node.followed.store(true, Ordering::Release);
         let (gave, errors) = node.hand_off().await;
@@ -8214,5 +8377,427 @@ mod model_settle_follow {
             metrics.contains("leader0_settle_waits_for{node=\"1\"} 1"),
             "{metrics}"
         );
+    }
+}
+
+#[cfg(test)]
+mod model_owned_class {
+    use super::*;
+
+    fn plain(stream: &str, seq: u64) -> Bytes {
+        let log = LogId {
+            stream: stream.into(),
+            writer: "w".into(),
+            epoch: 0,
+        };
+        Batch::encode(&log, seq, &[(seq, &b"plain"[..])]).unwrap()
+    }
+
+    async fn node_with(dir: &std::path::Path, owned: &[&str]) -> Arc<Node> {
+        let mut c = leader0_node::test_util::single(0, "a", dir.join("n"), "tok".into());
+        c.segment_size = 1 << 20;
+        for k in owned {
+            let class = StreamConfig {
+                owned: true,
+                ..Default::default()
+            };
+            c.streams.insert(k.to_string(), class);
+        }
+        Node::open(c).await.unwrap()
+    }
+
+    /// Why (crates/models/src/owned_writer.rs, rule `class_refuses`): a stream of an owned
+    /// class takes no plain writer's batch, from a client or a peer, so none is acknowledged
+    /// on one node alone and a claim of it needs only a majority (`classed`); repair copies
+    /// what a peer holds, and is not refused. A stream of no owned class takes plain writes.
+    #[tokio::test]
+    async fn an_owned_class_takes_no_plain_write_and_is_claimed_by_a_majority() {
+        let d = tempfile::tempdir().unwrap();
+        let node = node_with(d.path(), &["o/*"]).await;
+        assert_eq!(node.members().rules.scheme, PLACEMENT_SCHEME_OWNED);
+        assert_eq!(
+            node.append(1, plain("o/x", 0)).await.status,
+            AckStatus::Rejected
+        );
+        let peer = node.replicate(plain("o/x", 1), true, (0, 0), None).await;
+        assert_eq!(
+            peer.status,
+            AckStatus::Rejected,
+            "a peer's plain batch taken"
+        );
+        assert_eq!(node.append(1, plain("p/x", 0)).await.status, AckStatus::Ok);
+        // (its config's own list: no claim by the class, `classed`, as a node restarted with
+        // another config could go by one that drops it; an operator's list, every node of it
+        // heard going by it, here one node alone)
+        assert!(!node.classed("o/x"));
+        let m = node.members();
+        assert!(
+            node.adopt_list(1, m.nodes.clone(), m.rules.clone())
+                .await
+                .unwrap()
+        );
+        // (and settled under it: the nodes of the list before may hold a plain batch of it)
+        assert!(
+            !node.classed("o/x"),
+            "claimed by the class before it settled"
+        );
+        let (_, errors) = node.hand_off().await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(node.classed("o/x") && !node.classed("p/x"));
+        // (repair copies a peer's batch all the same: it holds what a peer took)
+        let b = Batch::parse(plain("o/x", 2)).unwrap();
+        let repaired = node.local.store_local(&b, false).await.unwrap();
+        assert!(matches!(repaired, Local::Stored), "repair refused");
+        // (a peer is taken as going by the list it last answered with, kept while it is down: a
+        // node back takes no plain write before it goes by the newest, `restart_looks`)
+        let r = node.members().rules.clone();
+        node.heard_list(7, Some(((1, 1), &r)));
+        node.heard_list(7, Some(((0, 0), &r)));
+        let newest = || node.peers_newest.lock().get(&7).map(|x| x.0);
+        assert_eq!(newest(), Some((0, 0)));
+        node.heard_list(7, None);
+        assert_eq!(newest(), Some((0, 0)), "forgot one down");
+    }
+
+    /// Why (rule `adopt_clean`): a node that took a plain batch of a stream before its list
+    /// owned it holds a batch a majority's claim need not meet; it refuses the list, and its
+    /// config's, until the stream is deleted. A list that drops an owned class would let its
+    /// nodes take plain writes again: refused too. A clean list is taken.
+    #[tokio::test]
+    async fn a_list_owning_a_stream_a_node_holds_a_plain_batch_of_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let node = node_with(d.path(), &[]).await;
+        assert_eq!(node.append(1, plain("o/x", 0)).await.status, AckStatus::Ok);
+        let m = node.members();
+        let owned = |k: &str| Rules {
+            scheme: PLACEMENT_SCHEME_OWNED,
+            owned: [(k.to_string(), true)].into(),
+            ..m.rules.clone()
+        };
+        let said = node.adopt_list(1, m.nodes.clone(), owned("o/*")).await;
+        let said = format!("{:#}", said.unwrap_err());
+        assert!(said.contains("holds a plain writer's batch"), "{said}");
+        assert!(
+            node.adopt_list(1, m.nodes.clone(), owned("q/*"))
+                .await
+                .unwrap()
+        );
+        let dropped = node.adopt_list(2, m.nodes.clone(), m.rules.clone()).await;
+        let said = format!("{:#}", dropped.unwrap_err());
+        assert!(said.contains("drops the owned class"), "{said}");
+        // (a list of scheme 1 naming an owned class is no list this node goes by)
+        let wrong = Rules {
+            scheme: PLACEMENT_SCHEME,
+            ..owned("q/*")
+        };
+        assert!(node.adopt_list(3, m.nodes.clone(), wrong).await.is_err());
+        // (a `false` under an owned class would let its streams take plain writes)
+        let mut off = owned("q/*");
+        off.owned.insert("q/x/*".into(), false);
+        let said = format!(
+            "{:#}",
+            node.adopt_list(4, m.nodes.clone(), off).await.unwrap_err()
+        );
+        assert!(said.contains("named `true`"), "{said}");
+    }
+
+    /// Why (review of the owned class, rule `adopt_clean`): a node's config's list is no
+    /// list the cluster went by, and a node that took a plain batch of a stream before its config
+    /// named the stream's class holds one a majority's claim need not meet. The operator's list
+    /// that owns the class is checked against what the node holds all the same, as one that
+    /// adds the class: refused.
+    #[tokio::test]
+    async fn a_config_naming_an_owned_class_does_not_excuse_the_list_s_check() {
+        let d = tempfile::tempdir().unwrap();
+        let node = node_with(d.path(), &[]).await;
+        assert_eq!(node.append(1, plain("o/x", 0)).await.status, AckStatus::Ok);
+        node.shutdown().await;
+        drop(node);
+        let node = node_with(d.path(), &["o/*"]).await;
+        let m = node.members();
+        assert_eq!(m.version, 0);
+        assert!(m.rules.owned.contains_key("o/*"));
+        let said = node.adopt_list(1, m.nodes.clone(), m.rules.clone()).await;
+        let said = format!("{:#}", said.unwrap_err());
+        assert!(said.contains("holds a plain writer's batch"), "{said}");
+        // (and the config's class is no class the operator's list must keep)
+        let none = Rules {
+            scheme: PLACEMENT_SCHEME,
+            owned: Default::default(),
+            ..m.rules.clone()
+        };
+        assert!(node.adopt_list(1, m.nodes.clone(), none).await.unwrap());
+    }
+
+    /// Why (review of the owned class, rule `class_settled`): a peer that answers a newer list
+    /// goes by that list, which need not own the stream: one that went from its config's list
+    /// straight to it never took the class. A claim takes the majority by the class only from a
+    /// peer whose list owns the stream.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_on_a_newer_list_counts_for_the_class_only_if_its_list_owns_the_stream() {
+        use crate::rpc::read_frame;
+        use bytes::BytesMut;
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let mut c = leader0_node::test_util::single(0, "a", d.path().join("n"), "tok".into());
+        c.peers = vec![PeerConfig {
+            id: 1,
+            domain: "b".into(),
+            addr: format!("tcp://{at}").parse().unwrap(),
+        }];
+        let node = Node::open(c).await.unwrap();
+        let m = node.members();
+        let rules = |owned: &[&str]| Rules {
+            scheme: match owned.is_empty() {
+                true => PLACEMENT_SCHEME,
+                false => PLACEMENT_SCHEME_OWNED,
+            },
+            owned: owned.iter().map(|k| (k.to_string(), true)).collect(),
+            ..m.rules.clone()
+        };
+        assert!(
+            node.adopt_list(1, m.nodes.clone(), rules(&["o/*"]))
+                .await
+                .unwrap()
+        );
+        // (settled under it, as `hand_off` records once its peers go by it)
+        node.since.lock().clear();
+        // the peer answers a newer list, version 2: with the class, then without it
+        let said = Arc::new(parking_lot::Mutex::new(Bytes::new()));
+        let answer = said.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else {
+                    return;
+                };
+                let answer = answer.clone();
+                tokio::spawn(async move {
+                    let mut buf = BytesMut::new();
+                    while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
+                        let (kind, body) = match f.kind {
+                            Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec().into()),
+                            _ => (Kind::ControlResp, answer.lock().clone()),
+                        };
+                        let mut out = BytesMut::new();
+                        Frame::new(kind, f.req_id, body).encode_into(&mut out);
+                        if s.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let list = |version: u64, owned: &[&str]| {
+            let r = ControlResp::Placement {
+                version,
+                nodes: m.nodes.clone(),
+                rules: rules(owned),
+                settled: true,
+                waits: vec![],
+            };
+            Bytes::from(serde_json::to_vec(&r).unwrap())
+        };
+        assert!(!node.classed("o/x"), "the peer never answered");
+        // its own list, then a newer one that drops the class (which this node refuses)
+        for (version, owned, classed) in [(1, &["o/*"][..], true), (2, &[][..], false)] {
+            *said.lock() = list(version, owned);
+            let p = node.members().peers[0].clone();
+            *p.down_until.lock() = None;
+            let _ = node.repair_peer(&p).await;
+            assert_eq!(node.members().version, 1);
+            assert_eq!(
+                node.classed("o/x"),
+                classed,
+                "the peer's list {version} owns {owned:?}"
+            );
+        }
+        // (a newer list that owns it counts; one of this version that is not this one does
+        // not; and the cluster's hooks answer as `classed` does)
+        let owning = rules(&["o/*"]);
+        for (key, classed) in [((2, 7), true), ((1, 7), false)] {
+            node.heard_list(1, Some((key, &owning)));
+            assert_eq!(node.classed("o/x"), classed, "{key:?}");
+            assert_eq!(<Node as ext::Ext>::classed(&node, "o/x"), classed);
+        }
+    }
+
+    /// Why (review of the owned class, rule `adopt_clean`): repair is never refused, but a
+    /// plain batch it stores between the look at what the node holds and the list going live
+    /// is one that look missed. While a list that makes a class owned holds the plain-write
+    /// gates, a repair's plain batch waits; an owner's batch does not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repair_s_plain_batch_waits_while_a_list_makes_a_class_owned() {
+        let d = tempfile::tempdir().unwrap();
+        let node = node_with(d.path(), &[]).await;
+        let held = node.local.hold_plain_writes().await;
+        let repair = {
+            let node = node.clone();
+            tokio::spawn(async move {
+                let b = Batch::parse(plain("o/x", 0)).unwrap();
+                node.local.store_local(&b, false).await.unwrap()
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!repair.is_finished(), "a repair stored under the hold");
+        drop(held);
+        assert!(matches!(repair.await.unwrap(), Local::Stored));
+    }
+
+    /// Why (review of the owned class, rule `adopt_clean`): the look at what the node holds
+    /// reads its streams' summaries; one that does not read is no look, and the list that makes
+    /// a class owned is refused, not taken as clean.
+    #[tokio::test]
+    async fn a_list_owning_a_class_is_refused_when_the_node_cannot_read_what_it_holds() {
+        let d = tempfile::tempdir().unwrap();
+        let node = node_with(d.path(), &[]).await;
+        let m = node.members();
+        let rules = Rules {
+            scheme: PLACEMENT_SCHEME_OWNED,
+            owned: [("o/*".to_string(), true)].into(),
+            ..m.rules.clone()
+        };
+        node.local.store.set_failpoint(Some("summary:read"));
+        let said = node.adopt_list(1, m.nodes.clone(), rules.clone()).await;
+        node.local.store.set_failpoint(None);
+        let said = format!("{:#}", said.unwrap_err());
+        assert!(said.contains("failpoint"), "{said}");
+        assert_eq!(node.members().version, 0);
+        assert!(node.adopt_list(1, m.nodes.clone(), rules).await.unwrap());
+    }
+
+    /// Why (review of the first look, rule `restart_looks`): a node looks before its first
+    /// acknowledgement so that it goes by the newest list its peers do. One that heard a newer
+    /// list and could not take it (here it makes a class owned that the node holds a plain
+    /// batch of) still goes by its config's, and acknowledges nothing: it has not looked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_that_cannot_take_the_newer_list_it_heard_has_not_looked() {
+        use crate::rpc::read_frame;
+        use bytes::BytesMut;
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let mut c = leader0_node::test_util::single(0, "a", d.path().join("n"), "tok".into());
+        c.peers = vec![PeerConfig {
+            id: 1,
+            domain: "b".into(),
+            addr: format!("tcp://{at}").parse().unwrap(),
+        }];
+        let node = Node::open(c).await.unwrap();
+        // (a plain batch it holds, as repair copied it)
+        let b = Batch::parse(plain("o/x", 0)).unwrap();
+        node.local.store_local(&b, false).await.unwrap();
+        let m = node.members();
+        let r = ControlResp::Placement {
+            version: 1,
+            nodes: m.nodes.clone(),
+            rules: Rules {
+                scheme: PLACEMENT_SCHEME_OWNED,
+                owned: [("o/*".to_string(), true)].into(),
+                ..m.rules.clone()
+            },
+            settled: true,
+            waits: vec![],
+        };
+        let said = Bytes::from(serde_json::to_vec(&r).unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else {
+                    return;
+                };
+                let said = said.clone();
+                tokio::spawn(async move {
+                    let mut buf = BytesMut::new();
+                    while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
+                        let (kind, body) = match f.kind {
+                            Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec().into()),
+                            _ => (Kind::ControlResp, said.clone()),
+                        };
+                        let mut out = BytesMut::new();
+                        Frame::new(kind, f.req_id, body).encode_into(&mut out);
+                        if s.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        assert!(
+            !node.look(false).await,
+            "looked on a list it could not take"
+        );
+        assert_eq!(node.members().version, 0);
+        assert_eq!(
+            node.append(1, plain("p/x", 0)).await.status,
+            AckStatus::Unknown
+        );
+    }
+
+    /// Why (review: rule `adopt_clean` covers a batch on its way): a plain batch admitted under
+    /// the list before, not yet stored, is one the look at what the node holds would miss; the
+    /// list that makes its stream owned waits for it, then refuses.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_list_owning_a_stream_waits_for_its_plain_batch_on_its_way() {
+        let d = tempfile::tempdir().unwrap();
+        let node = node_with(d.path(), &[]).await;
+        let gate = node.local.plain_write_gate("o/x", || false).await.unwrap();
+        let m = node.members();
+        let rules = Rules {
+            scheme: PLACEMENT_SCHEME_OWNED,
+            owned: [("o/*".to_string(), true)].into(),
+            ..m.rules.clone()
+        };
+        let adopt = {
+            let (node, nodes) = (node.clone(), m.nodes.clone());
+            tokio::spawn(async move { node.adopt_list(1, nodes, rules).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !adopt.is_finished(),
+            "the list did not wait for the batch on its way"
+        );
+        let b = Batch::parse(plain("o/x", 0)).unwrap();
+        let stored = node.local.store_local_gated(&b, true).await.unwrap();
+        assert!(matches!(stored, Local::Stored));
+        drop(gate);
+        let said = format!("{:#}", adopt.await.unwrap().unwrap_err());
+        assert!(said.contains("holds a plain writer's batch"), "{said}");
+    }
+}
+
+/// A peer's answer to `Control::Placement`: its config's list, of itself alone. A test's fake
+/// peer gives it, as a real peer does to a node that looks before its first acknowledgement
+/// (OwnedWriter rule `restart_looks`).
+pub(crate) fn list_answer() -> Bytes {
+    let r = ControlResp::Placement {
+        version: 0,
+        nodes: vec![],
+        rules: Rules {
+            scheme: PLACEMENT_SCHEME,
+            target_copies: 1,
+            copies: Default::default(),
+            owned: Default::default(),
+        },
+        settled: true,
+        waits: vec![],
+    };
+    Bytes::from(serde_json::to_vec(&r).unwrap())
+}
+
+/// Each node has asked its peers' lists, as a node with peers does before its first
+/// acknowledgement (OwnedWriter rule `restart_looks`).
+pub(crate) async fn ready(nodes: &[Arc<Node>]) {
+    for n in nodes {
+        let t = Instant::now();
+        while !n.look(false).await {
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "node {} never looked",
+                n.local.cfg.id
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }

@@ -3,7 +3,7 @@
 
 use super::*;
 use leader0_client::owned::Owner;
-use leader0_wire::proto::Refused;
+use leader0_wire::proto::{OwnerCode, Refused};
 use std::collections::{BTreeMap, HashMap};
 
 /// The owners a scenario holds, by name, and the events acknowledged of each stream
@@ -604,6 +604,33 @@ pub async fn done_with(w: &mut Mesh, owner: String, stream: String) {
         .expect("an owner that took it over");
     o.told().await;
     drop((o, stream));
+}
+
+#[then(
+    regex = r#"^owner "(\w+)" taking stream "([\w/-]+)" over through node (\d+) is refused, as a writer wrote it$"#
+)]
+pub async fn refused_written(w: &mut Mesh, owner: String, stream: String, node: usize) {
+    let (mc, epoch) = (sdk(w).mesh().clone(), leader0_client::epoch_nanos());
+    let e = Owner::takeover_on(mc, node, &stream, epoch).await.err();
+    let e = e.unwrap_or_else(|| panic!("{owner} took the writer's {stream} over"));
+    let said = format!("{e:#}");
+    let code = e
+        .downcast_ref::<leader0_client::owned::OwnerAnswer>()
+        .map(|a| a.0);
+    assert_eq!(code, Some(OwnerCode::Exists), "{said}");
+    assert!(said.contains("a writer's stream"), "{said}");
+}
+
+#[then(
+    regex = r#"^owner "(\w+)" taking stream "([\w/-]+)" over through node (\d+) cannot complete, as it needs all (\d+) nodes' promises$"#
+)]
+pub async fn needs_every_node(w: &mut Mesh, owner: String, stream: String, node: usize, n: usize) {
+    let (mc, epoch) = (sdk(w).mesh().clone(), leader0_client::epoch_nanos());
+    let e = Owner::takeover_on(mc, node, &stream, epoch).await.err();
+    let e = e.unwrap_or_else(|| panic!("{owner} took {stream} over with a node down"));
+    let said = format!("{e:#}");
+    let why = format!("a claim needs all {n} of its nodes' promises");
+    assert!(said.contains(&why), "{said}");
 }
 
 #[when(regex = r#"^owner "(\w+)" takes stream "([\w/-]+)" over through node (\d+)$"#)]

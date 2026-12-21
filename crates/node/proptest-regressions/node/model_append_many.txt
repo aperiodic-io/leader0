@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 8b384f630c0c0d2f9cda0b06aed9dc9e8dc78db9afa5db846f3727e15edc95ae # shrinks to scoped = false, frames = [[(0, 0, false, true)]]
+cc 113f4f53c571cd4d33a2734617fc8634dd665f59afc57f09eddd39bf9a8063fd # shrinks to scoped = false, frames = [[(3, 2, false, false), (0, 2, false, false)], [(2, 1, false, true), (1, 1, false, false)], [(0, 0, false, false), (3, 1, false, false), (3, 1, false, true), (1, 0, false, true), (2, 0, false, false)], [(1, 0, false, false), (3, 1, false, false), (0, 0, false, true), (3, 0, false, false)]]

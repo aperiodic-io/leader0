@@ -61,7 +61,11 @@ fn a_crash_after_receive_persists_nothing() {
         let c = open(d.path());
         let id = c.next_id();
         let mut engine = Replica::new(c.incarnation(), c.get("s").unwrap());
-        let actions = engine.step(Event::Promise { id, epoch: 2 });
+        let actions = engine.step(Event::Promise {
+            id,
+            epoch: 2,
+            written: false,
+        });
         assert!(matches!(
             actions.as_slice(),
             [Action::Observe(Observe::Floor { .. })]
@@ -80,7 +84,16 @@ fn a_crash_after_decision_and_before_write_keeps_the_old_record() {
     {
         let c = open(d.path());
         let id = c.next_id();
-        let (engine, actions) = wait(&c, "s", Event::Promise { id, epoch: 1 }).unwrap();
+        let (engine, actions) = wait(
+            &c,
+            "s",
+            Event::Promise {
+                id,
+                epoch: 1,
+                written: false,
+            },
+        )
+        .unwrap();
         assert_eq!(
             answer(engine, actions),
             Answer::Copy {
@@ -94,7 +107,15 @@ fn a_crash_after_decision_and_before_write_keeps_the_old_record() {
             }
         );
         let id = c.next_id();
-        match probe(&c, "s", Event::Promise { id, epoch: 2 }) {
+        match probe(
+            &c,
+            "s",
+            Event::Promise {
+                id,
+                epoch: 2,
+                written: false,
+            },
+        ) {
             Drive::Wait { engine } => assert_eq!(
                 engine
                     .pending
@@ -121,7 +142,16 @@ fn a_crash_after_durable_and_before_reply_keeps_the_fence() {
     {
         let c = open(d.path());
         let id = c.next_id();
-        let (engine, actions) = wait(&c, "s", Event::Promise { id, epoch: 3 }).unwrap();
+        let (engine, actions) = wait(
+            &c,
+            "s",
+            Event::Promise {
+                id,
+                epoch: 3,
+                written: false,
+            },
+        )
+        .unwrap();
         // (the durable write completed; the host task dies before releasing the reply)
         drop(engine);
         drop(actions);
@@ -129,7 +159,16 @@ fn a_crash_after_durable_and_before_reply_keeps_the_fence() {
     let c = open(d.path());
     assert_eq!(c.get("s").unwrap().fence, 3);
     let id = c.next_id();
-    let (engine, actions) = wait(&c, "s", Event::Promise { id, epoch: 2 }).unwrap();
+    let (engine, actions) = wait(
+        &c,
+        "s",
+        Event::Promise {
+            id,
+            epoch: 2,
+            written: false,
+        },
+    )
+    .unwrap();
     assert!(matches!(
         answer(engine, actions),
         Answer::Copy {
@@ -148,7 +187,16 @@ fn a_reply_sent_survives_a_restart() {
     {
         let c = open(d.path());
         let id = c.next_id();
-        let (engine, actions) = wait(&c, "s", Event::Promise { id, epoch: 4 }).unwrap();
+        let (engine, actions) = wait(
+            &c,
+            "s",
+            Event::Promise {
+                id,
+                epoch: 4,
+                written: false,
+            },
+        )
+        .unwrap();
         assert_eq!(
             answer(engine, actions),
             Answer::Copy {
@@ -197,7 +245,15 @@ fn a_delayed_completion_after_restart_releases_no_reply() {
     let old = {
         let c = open(d.path());
         let id = c.next_id();
-        match probe(&c, "s", Event::Promise { id, epoch: 5 }) {
+        match probe(
+            &c,
+            "s",
+            Event::Promise {
+                id,
+                epoch: 5,
+                written: false,
+            },
+        ) {
             Drive::Wait { engine } => {
                 let inc = c.incarnation();
                 let copy = c.get("s").unwrap();
@@ -214,7 +270,13 @@ fn a_delayed_completion_after_restart_releases_no_reply() {
     assert_eq!(id.seq, old_id.seq, "the new boot's counters start again");
     let mut engine = Replica::new(c.incarnation(), copy);
     assert!(matches!(
-        engine.step(Event::Promise { id, epoch: 5 }).as_slice(),
+        engine
+            .step(Event::Promise {
+                id,
+                epoch: 5,
+                written: false
+            })
+            .as_slice(),
         [Action::Observe(Observe::Floor { .. })]
     ));
     assert!(engine.step(Event::Persisted { id: old_id }).is_empty());
@@ -265,8 +327,16 @@ fn a_failed_durable_fences_the_node() {
     let c = Copies::open(&db, d.path()).unwrap();
     let id = c.next_id();
     let inc = c.incarnation();
-    let mut start =
-        Some(move |old: Copy| (Replica::new(inc, old), Event::Promise { id, epoch: 1 }));
+    let mut start = Some(move |old: Copy| {
+        (
+            Replica::new(inc, old),
+            Event::Promise {
+                id,
+                epoch: 1,
+                written: false,
+            },
+        )
+    });
     fail.store(true, Ordering::Release);
     let r = c.drive("s", true, 0, None, &mut start, |_, _| false, |_| ());
     assert!(r.is_err(), "the failed durable write is an error");

@@ -637,6 +637,19 @@ mod model_owner {
                         epoch += 1;
                         o = Owner::takeover(c.mc.clone(), &stream, epoch).await;
                     }
+                    // (a stream no owner has held since its delete, or ever, needs every node's
+                    // promise, crates/models/src/owned_writer.rs rule `fence_set`: with one down
+                    // the claim says so; the node down is started again and the claim made
+                    // again, so the walk still checks what the next owner holds)
+                    if let (Err(e), Some(d)) = (&o, down)
+                        && format!("{e:#}").contains("no owner has held the stream")
+                    {
+                        c.nodes[d] = Node::open(c.cfgs[d].clone()).await.unwrap();
+                        c.nodes[d].spawn_listeners().await.unwrap();
+                        down = None;
+                        epoch += 1;
+                        o = Owner::takeover(c.mc.clone(), &stream, epoch).await;
+                    }
                     let o =
                         o.map_err(|e| TestCaseError::fail(format!("{st:?} at {epoch}: {e:#}")))?;
                     // NoLostAck: it holds every event acknowledged before it, at its number
@@ -1522,7 +1535,19 @@ mod model_owner_rpc {
             match st {
                 Step::Claim(i) | Step::Rival(i) if up(down, i) => {
                     epoch += 1;
-                    let o = Owner::takeover_on(c.mc.clone(), i, &stream, epoch).await;
+                    let mut o = Owner::takeover_on(c.mc.clone(), i, &stream, epoch).await;
+                    // (a stream no owner has held needs every node's promise, rule `fence_set`
+                    // of crates/models/src/owned_writer.rs: the node down is started again and
+                    // the claim made again)
+                    if let (Err(e), Some(d)) = (&o, down)
+                        && format!("{e:#}").contains("no owner has held the stream")
+                    {
+                        c.nodes[d] = Node::open(c.cfgs[d].clone()).await.unwrap();
+                        c.nodes[d].spawn_listeners().await.unwrap();
+                        down = None;
+                        epoch += 1;
+                        o = Owner::takeover_on(c.mc.clone(), i, &stream, epoch).await;
+                    }
                     let o = o.map_err(fail)?;
                     // NoLostAck, OkIsAcked: the claim holds each acknowledged event at its number
                     let log: BTreeMap<u64, Bytes> = o
@@ -1748,6 +1773,7 @@ mod model_owner_copies {
                 scheme: PLACEMENT_SCHEME,
                 target_copies: 5,
                 copies: Default::default(),
+                owned: Default::default(),
             };
             // old owner on the three-node list, no event yet
             let old_owner = Owner::takeover_on(c.mc.clone(), on[0], stream, 1)
@@ -1884,6 +1910,7 @@ mod model_owner_copies {
                 scheme: PLACEMENT_SCHEME,
                 target_copies: 3,
                 copies: Default::default(),
+                owned: Default::default(),
             };
             assert!(c.nodes[0].adopt_list(1, members, rules).await.unwrap());
             c.nodes[2].shutdown().await;
@@ -1936,6 +1963,7 @@ mod model_owner_copies {
                 scheme: PLACEMENT_SCHEME,
                 target_copies: 5,
                 copies: Default::default(),
+                owned: Default::default(),
             };
             for n in &c.nodes {
                 assert!(

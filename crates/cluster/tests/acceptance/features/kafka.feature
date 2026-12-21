@@ -41,6 +41,18 @@ Feature: Kafka clients read and write through the experimental Kafka listener
     And node 2 is started
     Then the Kafka client for tenant "acme" reads the sample records back from "orders" partition 0 byte for byte
 
+  Scenario: With its topics' class owned, a topic is created and produced to while a node is down
+    A partition is an owned stream. Of an owned class, a stream no owner has held is claimed by
+    a majority, so a topic is created, and taken records, with one of three nodes down.
+    Given a 3-node cluster with 1 MiB segments
+    And a Kafka listener where tenant "acme" holds a token for "acme/"
+    When the operator gives every node the list of all 3 nodes, where the streams "acme/kafka/*" are owned
+    And node 2 is stopped
+    And a Kafka client for tenant "acme" creates topic "orders" with 1 partitions
+    And the Kafka client for tenant "acme" produces the sample records to "orders" partition 0 with no compression
+    And node 2 is started
+    Then the Kafka client for tenant "acme" reads the sample records back from "orders" partition 0 byte for byte
+
   Scenario: Records and committed offsets survive a node's stop and the listener's restart
     Given a 3-node cluster with 1 MiB segments
     And a Kafka listener where tenant "acme" holds a token for "acme/"

@@ -4051,7 +4051,14 @@ mod model_fence {
                         }
                     }
                 }
-                let (_, fences) = t.s.ends("s").unwrap();
+                // (the owned class's look at what the node holds, `held_logs`, names the logs a
+                // promise looks at, `ends`, in RAM, dormant or retired: OwnedWriter rule
+                // `adopt_clean`; asked first, as `ends` wakes the stream)
+                let held: BTreeSet<LogId> = (t.s.held_logs().unwrap().into_iter())
+                    .filter(|l| l.stream == "s")
+                    .collect();
+                let (ends, fences) = t.s.ends("s").unwrap();
+                prop_assert_eq!(held, ends.into_keys().collect::<BTreeSet<_>>());
                 prop_assert_eq!(fences.get("w").copied().unwrap_or(0), newest);
                 for (w, (_, epochs)) in &other {
                     let top = epochs.last().copied().unwrap_or(0);

@@ -7,8 +7,8 @@
 //! acknowledged) or `Owned(epoch)` (a claim has a majority's promises). A partial promise is
 //! only `promised`, never `Owned`.
 //!
-//! Three nodes, one writer's batch and two claims (epochs 1 and 2; a recreated generation's are
-//! 3 and 4):
+//! Three nodes, one writer's batch and two claims (epochs 1 and 2; a delete's floor is 3, and a
+//! recreated generation's claims are 4 and 5):
 //! - `AdmitLocal(n)`, `AdmitPeer(n, m)`, `AdmitRepair(n, m)` (`Node::append`'s local
 //!   admission, peer replication and repair): node `n` admits a writer's batch, pending until
 //!   `Deliver(n)` stores it durably. Peer and repair admission require a held copy at the
@@ -50,6 +50,21 @@
 //! - `trim_keeps_end`: `MC_owned_writer_trim_no_end` (`WriterStreamUnclaimed`).
 //! - `new_generation`: `MC_owned_writer_recreate_carries_ack` (`WriterStreamUnclaimed`).
 //!
+//! The fence-set rule (`fence_set`, `decide::claim_need`): a plain writer's batch is
+//! acknowledged on `k` of the `n` nodes (`k` from 1 to `n`, the producer's `copies`), and a
+//! claim needs `n - k + 1` promises, never fewer than a majority. Every claim set then meets
+//! every writer acknowledgement set at a node that holds the writer's data, and with
+//! `refuse_written`, `look_after` and `by_log` that node refuses. The code does not know `k`,
+//! so it takes `k = 1` (a claim needs every node), except that a claim one of whose promises
+//! handed over an owner's log needs a majority (`owned_log`): that log was adopted after a
+//! claim every node promised, and each of them has refused plain writes since. The
+//! `MC_owned_writer_k*` configs run with that shortcut on and `ExclusiveMode` reported first:
+//! - `k = 1, 2, 3` hold (`MC_owned_writer_k1`, `_k2`, `_k3`).
+//! - `claim_short` (a claim at `n - k`): `MC_owned_writer_k1_short`, `_k2_short`
+//!   (`ExclusiveMode`); `MC_owned_writer_minority` is the same claim with the rule off.
+//! - the rule without the refusal rules: `_k1_claimed`, `_k1_look_first`, `_k1_by_fence`.
+//! - `owned_log` off (a raised fence taken for an owner's log): `_k1_fence_as_log`.
+//!
 //! `WriterCopies`: five nodes, the stream on ABC, then on ABCDE after the list is raised and
 //! the stream settled. The writer's batch is acknowledged on a majority of ABC (`stored`, two
 //! of three; a one-copy writer with `writer_majority` off). New nodes follow every peer's log
@@ -62,12 +77,21 @@
 //! follow after every peer goes by the new list (`fresh_follow`) sees it and
 //! `MC_owned_writer_copies` holds. With every peer followed, even a one-copy writer
 //! acknowledgement is learned (`MC_owned_writer_copies_minority` holds).
+//! With the fence-set rule on the new list (`MC_owned_writer_copies_k1*`, `_shrink_*`): on a
+//! raise every old node is on the new list, so a claim of all of it meets the writer's node
+//! even with the stale follow (`_copies_k1_stale` holds; one too few, `_copies_k1_short`,
+//! fails). On a shrink the writer's node may leave the list, and the rule alone does not
+//! reach it: only the fresh follow carries its evidence (`_copies_shrink_k1` holds,
+//! `_copies_shrink_stale` fails `ExclusiveMode`).
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
 
 const NODES: usize = 3;
 const MAJORITY: u32 = 2;
 const CLAIMS: usize = 2;
+/// A delete's floor: above every claim's epoch of the generation it deletes (1 and 2), so the
+/// next generation's claims are 4 and 5.
+const FLOOR: u8 = CLAIMS as u8 + 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 struct State {
@@ -104,7 +128,16 @@ struct State {
     saw: [u8; CLAIMS],
     looked: [u8; CLAIMS],
     promised: [u8; CLAIMS],
+    /// Per claim: nodes whose granted promise handed over an owner's log (with `owned_log`) or,
+    /// with it off, a fence some earlier promise had raised: the claim's evidence that the
+    /// stream was claimed before (`decide::claim_need`).
+    logged: [u8; CLAIMS],
     owns: [bool; CLAIMS],
+    /// Nodes that go by a list naming the stream's owned class (`Rules::owned`), each taken
+    /// at its own time, and those the claim's node heard going by it (`peers_newest`).
+    cls: u8,
+    seen: u8,
+    wiped: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -117,6 +150,41 @@ struct Rules {
     commit_check: bool,
     trim_keeps_end: bool,
     new_generation: bool,
+    /// The fence-set rule: a claim needs `n - k + 1` promises (and never fewer than a
+    /// majority), where `k` is the number of nodes a plain writer's batch may be acknowledged
+    /// on (`decide::claim_need`). Off: a majority, as main before it.
+    fence_set: bool,
+    /// One too few: a claim at `n - k` (with `fence_set`), which must fail `ExclusiveMode`.
+    claim_short: bool,
+    /// A claim one of whose promises handed over an owner's log needs only a majority: that
+    /// log was taken after a claim every node promised, and each of them refuses a plain write
+    /// since (`owner_refuses_write`). Off, the claim takes the stream as claimed before on a
+    /// raised fence alone, which a claim refused by a writer's node leaves behind.
+    owned_log: bool,
+    /// The shortcut counts only an owner's log of the stream's current generation. A node
+    /// that missed a delete still hands over the deleted generation's; each promise names the
+    /// node's delete floor, and a claim's promises meet the delete's majority, so the claim
+    /// counts only logs above the highest floor named (`decide::claimed` over
+    /// `decide::adoptable`). Off, a stale log lets a majority claim a recreated stream a
+    /// writer wrote.
+    live_log: bool,
+    /// A node going by the owned class refuses a plain write (a client's or a peer's; repair
+    /// as before). Off, it takes one.
+    class_refuses: bool,
+    /// A node takes the class only while it holds nothing of a plain writer's (no batch, none
+    /// on its way): one that does refuses the list. Off, it takes it, its batch kept.
+    adopt_clean: bool,
+    /// A claim needs only a majority by the class once every node of the list goes by it
+    /// (the claim's node knows the lists its peers go by; `Node::classed`, a peer's newer
+    /// list counting only if it owns the stream). Off, once its promisers do.
+    class_settled: bool,
+    /// A node that starts acknowledges nothing before it has asked its peers' lists and goes by
+    /// the newest (Placement rule `restart_looks`, `Node::look` in `append_timed`): a node wiped
+    /// and back on a config without the class takes the class again, its store empty, before it
+    /// takes a plain write. Off, it takes plain writes by its config's list: the code today for
+    /// a node that starts empty (`fresh`, which counts as looked), an open finding
+    /// (`MC_owned_writer_class_wiped_fresh`, spec/OWNED.md §4.1).
+    restart_looks: bool,
 }
 
 const ALL: Rules = Rules {
@@ -128,6 +196,20 @@ const ALL: Rules = Rules {
     commit_check: true,
     trim_keeps_end: true,
     new_generation: true,
+    fence_set: false,
+    claim_short: false,
+    owned_log: true,
+    live_log: true,
+    class_refuses: true,
+    adopt_clean: true,
+    class_settled: true,
+    restart_looks: true,
+};
+
+/// `ALL` with the fence-set rule on.
+const FENCE_SET: Rules = Rules {
+    fence_set: true,
+    ..ALL
 };
 
 struct OwnedWriter {
@@ -137,11 +219,27 @@ struct OwnedWriter {
     lifecycle: bool,
     /// Admission, pending delivery, replication and repair (the extended writer model).
     extended: bool,
+    /// The nodes a plain writer's batch is acknowledged on (`Node::append_timed`'s `copies`,
+    /// from 1 to the stream's `NODES`).
+    k: u32,
+    /// A claim that found an owner's log needs a majority (`owned_log`): off, every claim needs
+    /// what the fence-set rule says.
+    shortcut: bool,
+    /// Report `ExclusiveMode` before its writer-first case `WriterStreamUnclaimed`.
+    exclusive_first: bool,
+    /// A recreation leaves the nodes that missed the delete with their copy as it was: its
+    /// fence and its owner's log, of the deleted generation (a liveness delay until they learn
+    /// the floor, spec/OWNED.md §1.4).
+    stale: bool,
+    /// The stream's owned class, taken by each node at its own time (the list's skew).
+    class: bool,
+    /// A node may be wiped once (`Wipe`).
+    wipe: bool,
 }
 
 impl OwnedWriter {
     fn epoch(&self, c: usize, s: &State) -> u8 {
-        c as u8 + 1 + 2 * s.generation
+        c as u8 + 1 + FLOOR * s.generation
     }
 
     /// Whether node `n` has granted ownership to any claim, or taken an owner's log.
@@ -161,11 +259,41 @@ impl OwnedWriter {
     }
 
     fn ack(&self, s: &State) -> bool {
-        let need = match self.r.writer_majority {
-            true => MAJORITY,
-            false => 1,
-        };
-        s.admitted.count_ones() >= need
+        s.admitted.count_ones() >= self.k
+    }
+
+    /// The promises claim `c` needs to own (`decide::claim_need`): a majority, or with the
+    /// fence-set rule `n - k + 1`, unless a promise handed over an owner's log.
+    fn need(&self, s: &State, c: usize) -> u32 {
+        if !self.r.fence_set || (self.shortcut && s.logged[c] != 0) || self.classed(s, c) {
+            return MAJORITY;
+        }
+        let need = MAJORITY.max(NODES as u32 - self.k + 1);
+        need - u32::from(self.r.claim_short)
+    }
+
+    /// Whether claim `c` may take the stream by its owned class with a majority.
+    fn classed(&self, s: &State, c: usize) -> bool {
+        let all = (1u8 << NODES) - 1;
+        match (self.class, self.r.class_settled) {
+            (false, _) => false,
+            (true, true) => s.seen == all,
+            (true, false) => s.promised[c] != 0 && s.promised[c] & !s.cls == 0,
+        }
+    }
+
+    /// Whether node `n`'s granted promise tells the claim the stream was claimed before: an
+    /// owner's log (`owned_log`), or else any fence an earlier promise raised (`fence0`
+    /// false).
+    fn logs(&self, s: &State, n: usize, fence0: bool) -> bool {
+        if !self.shortcut {
+            return false;
+        }
+        match self.r.owned_log {
+            true if self.r.live_log => s.owner_log[n] > FLOOR * s.generation,
+            true => s.owner_log[n] != 0,
+            false => !fence0,
+        }
     }
 
     /// Whether a claim owns in any generation (`owns` is reset when a generation is recreated).
@@ -197,11 +325,11 @@ impl Model for OwnedWriter {
                 s.pending & bit != 0,
                 s.repairing & bit != 0,
                 s.admitted & bit != 0,
-                s.deleted & bit != 0,
+                (s.deleted & bit != 0, s.cls & bit != 0, s.seen & bit != 0),
                 flags(s.saw),
                 flags(s.recorded),
                 flags(s.looked),
-                flags(s.promised),
+                (flags(s.promised), flags(s.logged)),
             )
         };
         let mut order: Vec<usize> = (0..NODES).collect();
@@ -219,6 +347,8 @@ impl Model for OwnedWriter {
         t.repairing = rename(old.repairing);
         t.admitted = rename(old.admitted);
         t.deleted = rename(old.deleted);
+        t.cls = rename(old.cls);
+        t.seen = rename(old.seen);
         for (j, &i) in order.iter().enumerate() {
             t.fence[j] = old.fence[i];
             t.owner_log[j] = old.owner_log[i];
@@ -228,6 +358,7 @@ impl Model for OwnedWriter {
             t.recorded[c] = rename(old.recorded[c]);
             t.looked[c] = rename(old.looked[c]);
             t.promised[c] = rename(old.promised[c]);
+            t.logged[c] = rename(old.logged[c]);
         }
         t
     }
@@ -235,11 +366,16 @@ impl Model for OwnedWriter {
     fn next(&self, s: &State, out: &mut Vec<State>) {
         if s.closed {
             if self.lifecycle && s.generation == 0 {
+                // (a node that applied the delete holds no owner's log, and a fence below every
+                // epoch of the new generation: the floor, here 0, which acts alike, the epochs
+                // starting above `FLOOR`)
                 let mut t = State {
                     generation: 1,
-                    fence: [2; NODES],
                     ..Default::default()
                 };
+                if self.stale {
+                    (t.fence, t.owner_log) = (s.fence, s.owner_log);
+                }
                 if !self.r.new_generation {
                     t.writer_acked = s.writer_acked;
                     t.written_first = s.written_first;
@@ -274,7 +410,10 @@ impl Model for OwnedWriter {
                 if s.pending & bit != 0 || s.repairing & bit != 0 || s.stored & bit != 0 {
                     continue;
                 }
-                if s.evidence & bit == 0 && !(self.r.owner_refuses_write && self.has_promised(s, n))
+                let classed = self.class && self.r.class_refuses && s.cls & bit != 0;
+                if s.evidence & bit == 0
+                    && !classed
+                    && !(self.r.owner_refuses_write && self.has_promised(s, n))
                 {
                     // local admission, or a peer's replication from an origin holding it
                     let mut t = *s;
@@ -325,6 +464,42 @@ impl Model for OwnedWriter {
                 out.push(t);
             }
         }
+        // AdoptClass(n): node `n` goes by the list naming the owned class (`Node::adopt_list`);
+        // with `adopt_clean`, refused while it holds a plain writer's batch or one on its way.
+        if self.class {
+            for n in 0..NODES {
+                let bit = 1 << n;
+                let held = (s.evidence | s.pending | s.repairing) & bit != 0;
+                if s.cls & bit == 0 && !(self.r.adopt_clean && held) {
+                    let mut t = *s;
+                    t.cls |= bit;
+                    out.push(t);
+                }
+                // Heard(n): the claim's node hears node `n`'s list (a repair pass)
+                let heard = match s.cls & bit != 0 {
+                    true => s.seen | bit,
+                    false => s.seen & !bit,
+                };
+                if heard != s.seen {
+                    let mut t = *s;
+                    t.seen = heard;
+                    out.push(t);
+                }
+                // Wipe(n): node `n` comes back empty on a config without the class (once, and
+                // only a node that holds no promise: its fences are its own matter)
+                if self.wipe && !s.wiped && s.cls & bit != 0 && s.fence[n] == 0 {
+                    let mut t = *s;
+                    if !self.r.restart_looks {
+                        t.cls &= !bit;
+                    }
+                    (t.stored, t.evidence) = (s.stored & !bit, s.evidence & !bit);
+                    (t.admitted, t.pending) = (s.admitted & !bit, s.pending & !bit);
+                    t.repairing &= !bit;
+                    t.wiped = true;
+                    out.push(t);
+                }
+            }
+        }
         // Trim: retention takes the batch; the writer log's end stays as evidence.
         if self.retention {
             for n in 0..NODES {
@@ -355,7 +530,7 @@ impl Model for OwnedWriter {
                 t.repairing &= !bit;
                 t.admitted &= !bit;
                 t.owner_log[n] = 0;
-                t.fence[n] = 2;
+                t.fence[n] = FLOOR;
                 if t.deleted.count_ones() >= MAJORITY {
                     t.closed = true;
                 }
@@ -391,6 +566,9 @@ impl Model for OwnedWriter {
                         let written = s.saw[c] & bit != 0;
                         if !self.refuses(written, s, n, fence0) {
                             t.promised[c] |= bit;
+                            if self.logs(s, n, fence0) {
+                                t.logged[c] |= bit;
+                            }
                         }
                     }
                     out.push(t);
@@ -403,6 +581,9 @@ impl Model for OwnedWriter {
                     let fence0 = s.saw[c] & bit != 0;
                     if s.fence[n] <= epoch && !self.refuses(written, s, n, fence0) {
                         t.promised[c] |= bit;
+                        if self.logs(s, n, fence0) {
+                            t.logged[c] |= bit;
+                        }
                     }
                     out.push(t);
                 }
@@ -413,8 +594,8 @@ impl Model for OwnedWriter {
                     out.push(t);
                 }
             }
-            // Own(c): a majority promised, not a partial promise.
-            if !s.owns[c] && s.promised[c].count_ones() >= MAJORITY {
+            // Own(c): the promises the claim needs, not a partial promise.
+            if !s.owns[c] && s.promised[c].count_ones() >= self.need(s, c) {
                 let mut t = *s;
                 t.owns[c] = true;
                 out.push(t);
@@ -423,10 +604,14 @@ impl Model for OwnedWriter {
     }
 
     fn check_inv(&self, s: &State, _has_next: bool) -> Result<(), &'static str> {
+        let mixed = self.extended && s.writer_acked && self.any_owns(s);
+        if self.exclusive_first && mixed {
+            return Err("ExclusiveMode");
+        }
         if s.written_first && self.any_owns(s) {
             return Err("WriterStreamUnclaimed");
         }
-        if self.extended && s.writer_acked && self.any_owns(s) {
+        if mixed {
             return Err("ExclusiveMode");
         }
         Ok(())
@@ -440,13 +625,99 @@ fn run_writer(
     lifecycle: bool,
     extended: bool,
 ) -> CheckResult {
+    let k = match r.writer_majority {
+        true => MAJORITY,
+        false => 1,
+    };
     check_safety(&OwnedWriter {
         r,
         claims,
         retention,
         lifecycle,
         extended,
+        k,
+        shortcut: false,
+        exclusive_first: false,
+        stale: false,
+        class: false,
+        wipe: false,
     })
+}
+
+/// The fence-set rule's configs: a writer acknowledged on `k` nodes, two claims, the shortcut
+/// of a claim that found an owner's log on; `ExclusiveMode` reported first.
+fn run_k(r: Rules, k: u32) -> CheckResult {
+    check_safety(&OwnedWriter {
+        r,
+        claims: 2,
+        retention: false,
+        lifecycle: false,
+        extended: true,
+        k,
+        shortcut: true,
+        exclusive_first: true,
+        stale: false,
+        class: false,
+        wipe: false,
+    })
+}
+
+/// `run_k` with the stream's owned class, taken by each node at its own time.
+fn run_classed(r: Rules) -> CheckResult {
+    check_safety(&OwnedWriter {
+        r,
+        claims: 2,
+        retention: false,
+        lifecycle: false,
+        extended: true,
+        k: 1,
+        shortcut: true,
+        exclusive_first: true,
+        stale: false,
+        class: true,
+        wipe: false,
+    })
+}
+
+/// `run_classed` with a node wiped once, back on a config without the class.
+fn run_classed_wiped(r: Rules) -> CheckResult {
+    check_safety(&OwnedWriter {
+        r,
+        claims: 2,
+        retention: false,
+        lifecycle: false,
+        extended: true,
+        k: 1,
+        shortcut: true,
+        exclusive_first: true,
+        stale: false,
+        class: true,
+        wipe: true,
+    })
+}
+
+/// `run_k` across a delete and a recreation, the nodes that missed the delete left stale.
+fn run_k_recreated(r: Rules) -> CheckResult {
+    check_safety(&OwnedWriter {
+        r,
+        claims: 2,
+        retention: false,
+        lifecycle: true,
+        extended: true,
+        k: 1,
+        shortcut: true,
+        exclusive_first: true,
+        stale: true,
+        class: false,
+        wipe: false,
+    })
+}
+
+/// `FENCE_SET` with the rules `f` changes.
+fn fs(f: fn(&mut Rules)) -> Rules {
+    let mut r = FENCE_SET;
+    f(&mut r);
+    r
 }
 
 /// `ALL` with the rules `f` turns off.
@@ -460,16 +731,15 @@ fn off(f: fn(&mut Rules)) -> Rules {
 // WriterCopies: a writer's stream while its copies grow
 // ---------------------------------------------------------------------------
 const WC_NODES: usize = 5;
-const WC_OLD: u8 = 0b00111;
-const WC_OLD_NEED: u32 = 2;
-const WC_NEW_NEED: u32 = 3;
+const WC_ABC: u8 = 0b00111;
+const WC_ABCDE: u8 = 0b11111;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 struct WCState {
     /// The writer's batch copies on the old list, and the writer-log evidence on any node.
     stored: u8,
     evidence: u8,
-    /// Nodes that adopted, followed every peer under, and settled under the raised list.
+    /// Nodes that adopted, followed every peer under, and settled under the new list.
     adopted: u8,
     followed: u8,
     settled: u8,
@@ -478,7 +748,8 @@ struct WCState {
 }
 
 struct WriterCopies {
-    writer_majority: bool,
+    /// The nodes the writer's batch is acknowledged on, of the old list.
+    k: u32,
     /// A peer log growing after a node followed it invalidates that node's follow, as the
     /// fresh follow in `hand_off` after `peers_go_by` does; off, current code's stale
     /// `followed` lets new nodes settle without seeing a writer batch stored after the pass.
@@ -487,15 +758,29 @@ struct WriterCopies {
     /// plainly written stream. This model keeps that rule a switch so the gap on main is a
     /// reproducible counterexample (`MC_owned_writer_copies_main`).
     refuse_written: bool,
+    /// The fence-set rule on the new list: a claim needs `n - k + 1` of its `n` nodes (never
+    /// fewer than a majority); off, a majority. `claim_short` takes one fewer.
+    fence_set: bool,
+    claim_short: bool,
+    /// The list the writer's batch was acknowledged under, and the list the stream is raised
+    /// or shrunk to.
+    old: u8,
+    new: u8,
 }
 
 impl WriterCopies {
     fn writer_acked(&self, s: &WCState) -> bool {
-        let need = match self.writer_majority {
-            true => WC_OLD_NEED,
-            false => 1,
-        };
-        (s.stored & WC_OLD).count_ones() >= need
+        (s.stored & self.old).count_ones() >= self.k
+    }
+
+    /// The promises of the new list's nodes a claim needs (`decide::claim_need`).
+    fn need(&self) -> u32 {
+        let n = self.new.count_ones();
+        let majority = n / 2 + 1;
+        if !self.fence_set {
+            return majority;
+        }
+        majority.max(n + 1 - self.k) - u32::from(self.claim_short)
     }
 }
 
@@ -508,9 +793,9 @@ impl Model for WriterCopies {
 
     fn next(&self, s: &WCState, out: &mut Vec<WCState>) {
         // The writer's copies on the old list.
-        for n in 0..3 {
+        for n in 0..WC_NODES {
             let bit = 1 << n;
-            if s.stored & bit == 0 && s.adopted & bit == 0 {
+            if self.old & bit != 0 && s.stored & bit == 0 && s.adopted & bit == 0 {
                 let mut t = *s;
                 t.stored |= bit;
                 t.evidence |= bit;
@@ -521,7 +806,7 @@ impl Model for WriterCopies {
                 out.push(t);
             }
         }
-        // A node adopts the raised list.
+        // A node adopts the new list.
         for n in 0..WC_NODES {
             let bit = 1 << n;
             if s.adopted & bit == 0 {
@@ -532,7 +817,7 @@ impl Model for WriterCopies {
                 out.push(t);
             }
         }
-        // Follow every peer's log under the raised list (`Node::repair_pass`); a node follows
+        // Follow every peer's log under the new list (`Node::repair_pass`); a node follows
         // the writer-log evidence its peers hold.
         for n in 0..WC_NODES {
             let bit = 1 << n;
@@ -546,8 +831,8 @@ impl Model for WriterCopies {
             }
             out.push(t);
         }
-        // Settle under the raised list: `followed` and `peers_go_by` (every node goes by the
-        // raised list; in this two-list model all adopted it).
+        // Settle under the new list: `followed` and `peers_go_by` (every node goes by the
+        // new list; in this two-list model all adopted it).
         let all_adopted = s.adopted == (1 << WC_NODES) - 1;
         for n in 0..WC_NODES {
             let bit = 1 << n;
@@ -558,11 +843,11 @@ impl Model for WriterCopies {
             t.settled |= bit;
             out.push(t);
         }
-        // A claim's promise, refused by a node holding writer-log evidence when the draft
-        // rule is on; a new member promises after settling.
+        // A claim's promise from a node of the new list, refused by a node holding writer-log
+        // evidence when the draft rule is on; a new member promises after settling.
         for n in 0..WC_NODES {
             let bit = 1 << n;
-            if s.promised & bit != 0 || s.owns || s.settled & bit == 0 {
+            if self.new & bit == 0 || s.owns || s.settled & bit == 0 {
                 continue;
             }
             if self.refuse_written && s.evidence & bit != 0 {
@@ -572,7 +857,7 @@ impl Model for WriterCopies {
             t.promised |= bit;
             out.push(t);
         }
-        if !s.owns && s.promised.count_ones() >= WC_NEW_NEED {
+        if !s.owns && s.promised.count_ones() >= self.need() {
             let mut t = *s;
             t.owns = true;
             out.push(t);
@@ -587,11 +872,31 @@ impl Model for WriterCopies {
     }
 }
 
+/// The stream raised from ABC to ABCDE, a majority's claim, the writer acknowledged on a
+/// majority (`writer_majority`) or one node.
 fn run_copies(writer_majority: bool, fresh_follow: bool, refuse_written: bool) -> CheckResult {
     check_safety(&WriterCopies {
-        writer_majority,
+        k: if writer_majority { 2 } else { 1 },
         fresh_follow,
         refuse_written,
+        fence_set: false,
+        claim_short: false,
+        old: WC_ABC,
+        new: WC_ABCDE,
+    })
+}
+
+/// The fence-set rule's copy changes: the writer acknowledged on `k` nodes of `old`, the claim
+/// on `new`.
+fn run_copies_k(k: u32, fresh_follow: bool, claim_short: bool, old: u8, new: u8) -> CheckResult {
+    check_safety(&WriterCopies {
+        k,
+        fresh_follow,
+        refuse_written: true,
+        fence_set: true,
+        claim_short,
+        old,
+        new,
     })
 }
 
@@ -696,6 +1001,114 @@ pub fn cases() -> Vec<Case> {
         c("owned_writer/MC_owned_writer_copies_minority", None, || {
             run_copies(false, true, true)
         }),
+        // The fence-set rule (`decide::claim_need`): a writer acknowledged on `k` of the three
+        // nodes, two claims, each needing `n - k + 1` promises unless one handed over an owner's
+        // log. The code assumes `k = 1` (a claim needs every node); k = 2 and 3 are the rule
+        // for any count. One too few, or the rule without the fixed-list refusal, or a raised
+        // fence taken for an owner's log, each lets a claim take a writer's stream.
+        w("owned_writer/MC_owned_writer_k1", None, || {
+            run_k(FENCE_SET, 1)
+        }),
+        w("owned_writer/MC_owned_writer_k2", None, || {
+            run_k(FENCE_SET, 2)
+        }),
+        w("owned_writer/MC_owned_writer_k3", None, || {
+            run_k(FENCE_SET, 3)
+        }),
+        w(
+            "owned_writer/MC_owned_writer_k1_short",
+            Some("ExclusiveMode"),
+            || run_k(fs(|r| r.claim_short = true), 1),
+        ),
+        w(
+            "owned_writer/MC_owned_writer_k2_short",
+            Some("ExclusiveMode"),
+            || run_k(fs(|r| r.claim_short = true), 2),
+        ),
+        w(
+            "owned_writer/MC_owned_writer_k1_claimed",
+            Some("ExclusiveMode"),
+            || run_k(fs(|r| r.refuse_written = false), 1),
+        ),
+        w(
+            "owned_writer/MC_owned_writer_k1_look_first",
+            Some("ExclusiveMode"),
+            || run_k(fs(|r| r.look_after = false), 1),
+        ),
+        w(
+            "owned_writer/MC_owned_writer_k1_by_fence",
+            Some("ExclusiveMode"),
+            || run_k(fs(|r| r.by_log = false), 1),
+        ),
+        w(
+            "owned_writer/MC_owned_writer_k1_fence_as_log",
+            Some("ExclusiveMode"),
+            || run_k(fs(|r| r.owned_log = false), 1),
+        ),
+        // Across a delete and a recreation with a node that missed the delete: its owner's log
+        // of the deleted generation is no sign the new one was claimed (`live_log`).
+        w("owned_writer/MC_owned_writer_k1_recreate", None, || {
+            run_k_recreated(FENCE_SET)
+        }),
+        w(
+            "owned_writer/MC_owned_writer_k1_stale_log",
+            Some("ExclusiveMode"),
+            || run_k_recreated(fs(|r| r.live_log = false)),
+        ),
+        // The owned class (`Rules::owned`): a node going by it refuses plain writes, takes it
+        // only while it holds no plain batch, and a claim needs a majority by it once every
+        // node goes by it. Each rule off lets a claim take a stream a writer acknowledged on
+        // one node.
+        w("owned_writer/MC_owned_writer_class", None, || {
+            run_classed(FENCE_SET)
+        }),
+        w(
+            "owned_writer/MC_owned_writer_class_takes_writes",
+            Some("ExclusiveMode"),
+            || run_classed(fs(|r| r.class_refuses = false)),
+        ),
+        w(
+            "owned_writer/MC_owned_writer_class_over_a_batch",
+            Some("ExclusiveMode"),
+            || run_classed(fs(|r| r.adopt_clean = false)),
+        ),
+        w(
+            "owned_writer/MC_owned_writer_class_by_promisers",
+            Some("ExclusiveMode"),
+            || run_classed(fs(|r| r.class_settled = false)),
+        ),
+        w("owned_writer/MC_owned_writer_class_wiped", None, || {
+            run_classed_wiped(FENCE_SET)
+        }),
+        w(
+            "owned_writer/MC_owned_writer_class_wiped_fresh",
+            Some("ExclusiveMode"),
+            || run_classed_wiped(fs(|r| r.restart_looks = false)),
+        ),
+        // The same rule while the copies change: on a raise every old node is in the new list,
+        // so a claim of all of it meets the writer's node even with the stale follow; on a
+        // shrink the writer's node may leave, and only the fresh follow carries its evidence.
+        c("owned_writer/MC_owned_writer_copies_k1", None, || {
+            run_copies_k(1, true, false, WC_ABC, WC_ABCDE)
+        }),
+        c("owned_writer/MC_owned_writer_copies_k1_stale", None, || {
+            run_copies_k(1, false, false, WC_ABC, WC_ABCDE)
+        }),
+        c(
+            "owned_writer/MC_owned_writer_copies_k1_short",
+            Some("ExclusiveMode"),
+            || run_copies_k(1, false, true, WC_ABC, WC_ABCDE),
+        ),
+        c(
+            "owned_writer/MC_owned_writer_copies_shrink_k1",
+            None,
+            || run_copies_k(1, true, false, WC_ABCDE, WC_ABC),
+        ),
+        c(
+            "owned_writer/MC_owned_writer_copies_shrink_stale",
+            Some("ExclusiveMode"),
+            || run_copies_k(1, false, false, WC_ABCDE, WC_ABC),
+        ),
     ]
 }
 
@@ -711,6 +1124,12 @@ mod tests {
             retention: false,
             lifecycle: false,
             extended: true,
+            k: 2,
+            shortcut: false,
+            exclusive_first: false,
+            stale: false,
+            class: false,
+            wipe: false,
         };
         let s = State::default();
         assert!(m.refuses(true, &s, 0, true));
@@ -734,6 +1153,12 @@ mod tests {
             retention: false,
             lifecycle: false,
             extended: true,
+            k: 2,
+            shortcut: false,
+            exclusive_first: false,
+            stale: false,
+            class: false,
+            wipe: false,
         };
 
         let mut s = State {
@@ -742,10 +1167,7 @@ mod tests {
             ..Default::default()
         };
         assert!(!majority.ack(&s));
-        let one = OwnedWriter {
-            r: off(|r| r.writer_majority = false),
-            ..majority
-        };
+        let one = OwnedWriter { k: 1, ..majority };
         assert!(one.ack(&s));
         // (a repaired copy is stored, never an acknowledgement: `Repaired`)
         s.stored = 0b011;
@@ -762,6 +1184,12 @@ mod tests {
             retention: false,
             lifecycle: false,
             extended: true,
+            k: 2,
+            shortcut: false,
+            exclusive_first: false,
+            stale: false,
+            class: false,
+            wipe: false,
         };
         let with = |n: usize| State {
             stored: 1 << n,
@@ -790,9 +1218,13 @@ mod tests {
     #[test]
     fn writer_copies_ack_requires_the_old_list_majority_with_the_rule() {
         let m = WriterCopies {
-            writer_majority: true,
+            k: 2,
             fresh_follow: true,
             refuse_written: true,
+            fence_set: false,
+            claim_short: false,
+            old: WC_ABC,
+            new: WC_ABCDE,
         };
         let mut s = WCState {
             stored: 0b001,
@@ -801,18 +1233,84 @@ mod tests {
         assert!(!m.writer_acked(&s));
         s.stored = 0b011;
         assert!(m.writer_acked(&s));
-        let one = WriterCopies {
-            writer_majority: false,
-            ..m
-        };
+        let one = WriterCopies { k: 1, ..m };
         s.stored = 0b001;
         assert!(one.writer_acked(&s));
+    }
+
+    /// Why: the fence-set rule's arithmetic is the rule (`decide::claim_need`): `n - k + 1`,
+    /// never below a majority, one fewer with `claim_short`, a majority once a promise handed
+    /// over an owner's log, and on a list change the new list's count.
+    #[test]
+    fn a_claim_needs_n_minus_k_plus_one_and_a_majority_once_owned() {
+        let m = |k, r| OwnedWriter {
+            r,
+            claims: 2,
+            retention: false,
+            lifecycle: false,
+            extended: true,
+            k,
+            shortcut: true,
+            exclusive_first: true,
+            stale: false,
+            class: false,
+            wipe: false,
+        };
+        let s = State::default();
+        let needs = |r: Rules| [1, 2, 3].map(|k| m(k, r).need(&s, 0));
+        assert_eq!(needs(FENCE_SET), [3, 2, 2]);
+        assert_eq!(needs(fs(|r| r.claim_short = true)), [2, 1, 1]);
+        assert_eq!(needs(ALL), [2, 2, 2]);
+        let logged = State {
+            logged: [0, 0b100],
+            ..s
+        };
+        assert_eq!(m(1, FENCE_SET).need(&logged, 0), 3);
+        assert_eq!(m(1, FENCE_SET).need(&logged, 1), 2);
+        let no_shortcut = OwnedWriter {
+            shortcut: false,
+            ..m(1, FENCE_SET)
+        };
+        assert_eq!(no_shortcut.need(&logged, 1), 3);
+        // a granted promise tells the claim of an owner's log, or with `owned_log` off of any
+        // fence raised before
+        let with_log = State {
+            owner_log: [0, 1, 0],
+            ..s
+        };
+        assert!(m(1, FENCE_SET).logs(&with_log, 1, false));
+        assert!(!m(1, FENCE_SET).logs(&with_log, 0, false));
+        let by_fence = m(1, fs(|r| r.owned_log = false));
+        assert!(by_fence.logs(&s, 0, false));
+        assert!(!by_fence.logs(&with_log, 1, true));
+        let wc = |k, claim_short, new| WriterCopies {
+            k,
+            fresh_follow: true,
+            refuse_written: true,
+            fence_set: true,
+            claim_short,
+            old: WC_ABC,
+            new,
+        };
+        assert_eq!(wc(1, false, WC_ABCDE).need(), 5);
+        assert_eq!(wc(2, false, WC_ABCDE).need(), 4);
+        assert_eq!(wc(3, false, WC_ABCDE).need(), 3);
+        assert_eq!(wc(1, true, WC_ABCDE).need(), 4);
+        assert_eq!(wc(1, false, WC_ABC).need(), 3);
+        assert_eq!(
+            WriterCopies {
+                fence_set: false,
+                ..wc(1, false, WC_ABCDE)
+            }
+            .need(),
+            3
+        );
     }
 
     /// Each `pr` case's states, pinned (the checker is a serial BFS, so a failing case's count to
     /// its counterexample is fixed too): a step, a rule or the symmetry reduction changed changes
     /// them, as a mutant of `next` or `canonicalize` does without changing a verdict.
-    const DISTINCT: [(&str, usize); 15] = [
+    const DISTINCT: [(&str, usize); 37] = [
         ("owned_writer/MC_owned_writer", 53257),
         ("owned_writer/MC_owned_writer_claimed", 1115),
         ("owned_writer/MC_owned_writer_look_first", 2683),
@@ -828,6 +1326,28 @@ mod tests {
         ("owned_writer/MC_owned_writer_copies_stale_follow", 23248),
         ("owned_writer/MC_owned_writer_copies_main", 13664),
         ("owned_writer/MC_owned_writer_copies_minority", 6627),
+        ("owned_writer/MC_owned_writer_k1", 30411),
+        ("owned_writer/MC_owned_writer_k2", 61841),
+        ("owned_writer/MC_owned_writer_k3", 59640),
+        ("owned_writer/MC_owned_writer_k1_short", 4351),
+        ("owned_writer/MC_owned_writer_k2_short", 3445),
+        ("owned_writer/MC_owned_writer_k1_claimed", 11845),
+        ("owned_writer/MC_owned_writer_k1_look_first", 20509),
+        ("owned_writer/MC_owned_writer_k1_by_fence", 15806),
+        ("owned_writer/MC_owned_writer_k1_fence_as_log", 7609),
+        ("owned_writer/MC_owned_writer_k1_recreate", 505585),
+        ("owned_writer/MC_owned_writer_k1_stale_log", 434758),
+        ("owned_writer/MC_owned_writer_class", 182119),
+        ("owned_writer/MC_owned_writer_class_takes_writes", 418067),
+        ("owned_writer/MC_owned_writer_class_over_a_batch", 421058),
+        ("owned_writer/MC_owned_writer_class_by_promisers", 33059),
+        ("owned_writer/MC_owned_writer_class_wiped", 333827),
+        ("owned_writer/MC_owned_writer_class_wiped_fresh", 406235),
+        ("owned_writer/MC_owned_writer_copies_k1", 6522),
+        ("owned_writer/MC_owned_writer_copies_k1_stale", 23286),
+        ("owned_writer/MC_owned_writer_copies_k1_short", 23298),
+        ("owned_writer/MC_owned_writer_copies_shrink_k1", 24880),
+        ("owned_writer/MC_owned_writer_copies_shrink_stale", 53270),
     ];
 
     /// Every config the checker's `pr` run takes (`cases()`), as the other models' tests do: the

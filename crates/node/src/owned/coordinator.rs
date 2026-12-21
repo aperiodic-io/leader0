@@ -231,6 +231,12 @@ pub struct Coordinator {
     /// majority of the stream's.
     held: Vec<(usize, u64)>,
     need: usize,
+    /// The stream is of an owned class every one of its nodes goes by (`Ext::classed`): no
+    /// plain writer's batch can be acknowledged on it, and a claim needs a majority.
+    classed: bool,
+    /// The highest delete floor the nodes' copies named since the takeover's promises
+    /// (`ControlResp::Copy::floor`): a claim by an owner's log holds only above it.
+    floor_seen: u64,
     /// The lists the nodes that answered this operation named (`ControlResp::Copy`'s
     /// `lists`): an operation is taken by a majority of each (`enough`).
     heard: Vec<u32>,
@@ -338,6 +344,8 @@ struct Takeover {
     copies: Vec<Snapshot>,
     promised: Vec<usize>,
     floor: u64,
+    /// The highest delete floor the promises' answers named (`ControlResp::Copy::floor`).
+    floor_heard: u64,
     source: usize,
     synced: Vec<usize>,
     deleted: u64,
@@ -441,6 +449,7 @@ impl Coordinator {
             copies: vec![],
             promised: vec![],
             floor: 0,
+            floor_heard: 0,
             source: 0,
             synced: vec![],
             deleted: 0,
@@ -473,6 +482,8 @@ impl Coordinator {
             len: 0,
             held: vec![],
             need: 0,
+            classed: false,
+            floor_seen: 0,
             heard: vec![],
             poisoned: false,
             acked: 0,
@@ -494,6 +505,13 @@ impl Coordinator {
     /// The latest checkpoint the owner knows acknowledged.
     pub fn ckpt(&self) -> Option<u64> {
         self.ckpt
+    }
+
+    /// Tells the takeover in flight that the stream is of an owned class every one of its
+    /// nodes goes by (crates/models/src/owned_writer.rs, rule `class_settled`): its claim
+    /// needs a majority of promises, not every node's.
+    pub fn set_classed(&mut self, yes: bool) {
+        self.classed = yes;
     }
 
     pub fn epoch(&self) -> u64 {
@@ -630,9 +648,11 @@ impl Coordinator {
                 held,
                 refused,
                 lists,
+                floor,
                 ..
             })) => {
                 self.heard.extend(lists);
+                self.floor_seen = self.floor_seen.max(floor);
                 Ok((log, held, refused))
             }
             Ok(Answer::Resp(r)) => Err(anyhow!("unexpected {r:?}")),
@@ -680,6 +700,8 @@ impl Coordinator {
             len: self.len,
             held: self.held.clone(),
             need: self.need,
+            classed: self.classed,
+            floor_seen: self.floor_seen,
             heard: vec![],
             poisoned: self.poisoned,
             acked: self.acked,
@@ -949,8 +971,12 @@ impl Coordinator {
                     refused,
                     ckpt,
                     lists,
+                    floor,
                     ..
-                })) => answers.push((n, Some((log, held, refused, ckpt, lists)))),
+                })) => {
+                    t.floor_heard = t.floor_heard.max(floor);
+                    answers.push((n, Some((log, held, refused, ckpt, lists))))
+                }
                 // the request itself refused (a door's, a token's: the gateway serves no
                 // owner), said as it is, not as a node that did not answer
                 Err(e) if format!("{e:#}").contains("forbidden") => {
@@ -973,11 +999,21 @@ impl Coordinator {
             }
         }
         t.promised = t.copies.iter().map(|c| c.node).collect();
-        if !decide::enough(&self.ids, &t.promised, need, &heard) {
-            let e = decide::not_promised(why, &self.ids, &heard, t.promised.len(), need);
+        // (a claim needs every node unless a promise handed over an owner's log:
+        // crates/models/src/owned_writer.rs, rules `fence_set`, `owned_log`; its appends need
+        // a majority)
+        let owned = decide::owned_above(&t.copies, t.floor_heard) || self.classed;
+        if !decide::claimed(&self.ids, &t.promised, t.nodes, &heard, owned) {
+            let claim = decide::claim_need(t.nodes, owned);
+            let e = decide::not_promised(why, &self.ids, &heard, t.promised.len(), claim);
+            let e = decide::unclaimed(e, owned, t.nodes);
             return smallvec![Action::Done(Done::Failed(e))];
         }
         (self.need, self.heard) = (need, heard);
+        // (the best log above the highest floor named, from the first adopt: a node that
+        // missed a delete hands the deleted generation's, rule `live_log`)
+        t.floor = t.floor.max(t.floor_heard);
+        self.floor_seen = t.floor_heard;
         self.adopt(t)
     }
 
@@ -998,9 +1034,21 @@ impl Coordinator {
             t.at = TakeoverAt::Sync(s);
             return smallvec![a];
         }
-        // (a majority of each list the syncs' answers named too, OwnedCopies `MC_owned_copies`)
+        // (a majority of each list the syncs' answers named too, OwnedCopies `MC_owned_copies`;
+        // and the claim still claimed at the floor the log is adopted at: a delete that landed
+        // since makes the owner's log handed over a deleted generation's, and the claim needs
+        // every node again, rules `owned_log`, `live_log`)
         let took = t.synced.len();
-        if self.enough(&t.synced) && self.enough(&t.promised) {
+        let floor = t.floor.max(self.floor_seen);
+        let owned = decide::owned_above(&t.copies, floor) || self.classed;
+        let claimed = decide::claimed(&self.ids, &t.promised, t.nodes, &self.heard, owned);
+        if !claimed {
+            let claim = decide::claim_need(t.nodes, owned);
+            let e = decide::not_promised(vec![], &self.ids, &self.heard, t.promised.len(), claim);
+            let e = decide::unclaimed(e, owned, t.nodes);
+            return smallvec![Action::Done(Done::Failed(e))];
+        }
+        if self.enough(&t.synced) {
             self.acked = self.len;
             return smallvec![Action::Tell, Action::Done(Done::Claimed)];
         }

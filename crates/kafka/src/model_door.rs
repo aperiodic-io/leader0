@@ -2264,12 +2264,12 @@ async fn with_the_node_gone_requests_are_refused_not_acknowledged() {
         produce_one(&mut c, "t", 1, &raw).await,
         (REQUEST_TIMED_OUT, -1)
     );
+    // (each partition was claimed when its topic was created, `Tenant::claim_partitions`: a
+    // stream no owner has held needs every node's promise, so a produce later needs a majority;
+    // with the node gone its appends time out)
     let raw = idempotent(&records(1, 0), pid, 0, 0);
-    assert_eq!(
-        produce_one(&mut c, "t", 2, &raw).await.0,
-        KAFKA_STORAGE_ERROR
-    );
-    // (no claim: no high watermark; a claim held: its own)
+    assert_eq!(produce_one(&mut c, "t", 2, &raw).await.0, REQUEST_TIMED_OUT);
+    // (a claim its failed append dropped: no high watermark; a claim held: its own)
     for (p, hwm) in [(2, -1), (3, 1)] {
         let b = fetch_body(4, 0, 1, 1 << 20, "t", &[(p, 0)]);
         let got = fetch(&mut c, 4, &b).await.remove(0);
@@ -2417,4 +2417,32 @@ async fn a_client_that_signed_in_is_not_held_to_an_unsigned_peers_limits() {
         0,
         "answered after idling"
     );
+}
+
+/// Why (review of `Tenant::claim_partitions`): a topic's partitions are claimed as it is
+/// created, one at a time under the owners' lock. One that cannot be claimed (in a cluster
+/// a node down, which the next shares; here, standing in for it, a plain writer's batch on
+/// the stream) would have each wait out its peers' timeouts with every partition's request
+/// behind it. The first failure, of any kind, ends the claims: those left are claimed at
+/// their first request.
+#[tokio::test]
+async fn a_topic_s_claims_stop_at_the_first_that_fails() {
+    let n = node().await;
+    let (d, _, _) = door(n.at, |_| {}).await;
+    let st = d.tenant("acme/").await.unwrap();
+    let log = leader0_wire::proto::LogId {
+        stream: st.part_stream("t", 0),
+        writer: "w".into(),
+        epoch: 1,
+    };
+    let b = leader0_wire::proto::Batch::encode(&log, 0, &[(0, &b"plain"[..])]).unwrap();
+    assert!(n.node.append(1, b).await.is_success());
+    assert_eq!(st.set_topic("t", 3).await.unwrap(), 0);
+    let map = &st.owners.lock().await.map;
+    for p in 1..3 {
+        assert!(
+            !map.contains_key(&st.part_stream("t", p)),
+            "{p} claimed past a failure"
+        );
+    }
 }

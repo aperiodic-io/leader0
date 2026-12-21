@@ -305,6 +305,38 @@ impl Store {
         v
     }
 
+    /// Every log the node holds or keeps a record of: in RAM, in a dormant stream's summary, or
+    /// retired, whether or not a batch of it is durable yet (`frontiers` leaves those out). A
+    /// summary that does not read is an error, not a log fewer (`Node::owned_classes_clean`,
+    /// OwnedWriter rule `adopt_clean`: what it misses, a list is taken over).
+    pub fn held_logs(&self) -> Res<Vec<LogId>> {
+        let g = self.inner.lock();
+        let mut v: Vec<LogId> = g.logs.values().map(|l| l.id.clone()).collect();
+        let mut since = HashMap::new();
+        let read = self.db.each(|name, s| {
+            if g.streams.contains_key(name) {
+                return;
+            }
+            if s.retired {
+                since.insert(name.to_string(), s.since);
+            }
+            v.extend(s.logs.into_iter().map(|l| log_of(name, l).id));
+        });
+        read.map_err(corrupt)?;
+        let since = |name: &str| match g.streams.get(name) {
+            Some(s) => s.retired.then_some(s.since),
+            None => since.get(name).copied(),
+        };
+        for (name, l, at) in self.db.retired_from(&[]).map_err(corrupt)? {
+            if since(&name) == Some(at) {
+                v.push(log_of(&name, l).id);
+            }
+        }
+        v.sort();
+        v.dedup();
+        Ok(v)
+    }
+
     /// Repair's view of this node's log from LSN `from`: the next LSN to ask for, the end of what
     /// is durable here now, and the frontier of every log with a batch logged in between (at most
     /// `max` records of it, naming at most `max_logs` logs). A peer that follows it compares

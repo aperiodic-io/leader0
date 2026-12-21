@@ -60,6 +60,9 @@ pub struct Owner<A: Addon = NoAddon> {
     /// A tell's copy of the owner: which of `tells` it is (0: the owner itself), and stops
     /// once a newer one, or the owner's drop, supersedes it (`superseded`).
     this: u64,
+    /// The highest delete floor the nodes' copies named since the promises: a claim by an
+    /// owner's log holds only above it (the engine's `floor_seen`).
+    floor_seen: std::sync::Mutex<u64>,
 }
 
 impl<A: Addon> Drop for Owner<A> {
@@ -158,11 +161,13 @@ impl<A: Addon> Owner<A> {
         let mut copies = vec![];
         let mut why = vec![];
         let mut heard = vec![];
+        let mut top = 0;
         for (node, a) in answers {
             if let Some(a) = &a {
                 heard.extend(&a.4);
+                top = top.max(a.5);
             }
-            let answer = a.map(|(log, held, refused, ckpt, _)| (log, held, refused, ckpt));
+            let answer = a.map(|(log, held, refused, ckpt, _, _)| (log, held, refused, ckpt));
             match old_promise_answer(node, answer) {
                 OldAnswer::Copy(copy) => copies.push(copy),
                 OldAnswer::Refused(r) => why.push(r),
@@ -170,8 +175,28 @@ impl<A: Addon> Owner<A> {
             }
         }
         let promised: Vec<usize> = copies.iter().map(|c| c.node).collect();
-        if !enough(&mc.ids, &promised, need, &heard) {
-            return Err(not_promised(why, &mc.ids, &heard, promised.len(), need));
+        // (the fence-set rule, OwnedWriter `fence_set`/`owned_log`: with no owner's log handed
+        // over, every node of the stream and of each list named; else a majority)
+        // (an owner's log of this generation: every run at or above the highest floor named)
+        let owner_held =
+            (copies.iter()).any(|c| !c.log.is_empty() && c.log.iter().all(|r| r.0 >= top));
+        let of = (promised.iter())
+            .filter_map(|&i| mc.ids.get(i))
+            .fold(0u32, |m, &id| m | 1u32.checked_shl(id).unwrap_or(0));
+        let claimed = match owner_held {
+            true => enough(&mc.ids, &promised, need, &heard),
+            false => promised.len() >= nodes && heard.iter().all(|&l| l & !of == 0),
+        };
+        if !claimed {
+            let want = if owner_held { need } else { nodes.max(need) };
+            let e = not_promised(why, &mc.ids, &heard, promised.len(), want);
+            return Err(match owner_held || nodes <= 2 {
+                true => e,
+                false => e.context(format!(
+                    "no owner has held the stream: a claim needs all {nodes} of its nodes' \
+                     promises, as a plain writer's batch may be on one node alone"
+                )),
+            });
         }
         let (mc_nodes, live) = (mc.node_count(), mc.live());
         let mut o = Owner {
@@ -191,12 +216,14 @@ impl<A: Addon> Owner<A> {
             tells: Default::default(),
             live,
             this: 0,
+            floor_seen: std::sync::Mutex::new(top),
         };
         // the copy taken is now the owner's log: a majority takes it, with what it lacks of
         // it. A node that missed a delete hands over what the delete forgot, which the nodes
         // that have it refuse: the copies that name a log below the floor they refuse by are
         // passed over, and the best of the others taken (model rule `delete_refuses`)
-        let mut floor = 0;
+        // (from the highest floor a promise named: rule `live_log`)
+        let mut floor = top;
         loop {
             // the best copy past `floor`, its runs cut where it holds them, and the latest
             // checkpoint a copy handed over with its node (the model's `Promise`: a node's is
@@ -221,7 +248,28 @@ impl<A: Addon> Owner<A> {
             // since the promises names nodes that promised nothing, and an older owner that
             // never heard of it may take them, OwnedCopies `MC_owned_copies` before the rule)
             let took = synced.len();
-            if o.enough(&synced) && o.enough(&promised) {
+            // (and still claimed at that floor: a delete since makes the owner's log handed
+            // over a deleted generation's, rules `owned_log`, `live_log`)
+            let at = floor.max(*o.floor_seen.lock().expect("unpoisoned"));
+            let owner_held =
+                (copies.iter()).any(|c| !c.log.is_empty() && c.log.iter().all(|r| r.0 >= at));
+            let heard = o.heard.lock().expect("unpoisoned").clone();
+            let claimed = match owner_held {
+                true => enough(&o.mc.ids, &promised, need, &heard),
+                false => promised.len() >= nodes && heard.iter().all(|&l| l & !of == 0),
+            };
+            if !claimed {
+                let want = if owner_held { need } else { nodes.max(need) };
+                let e = not_promised(vec![], &o.mc.ids, &heard, promised.len(), want);
+                return Err(match owner_held || nodes <= 2 {
+                    true => e,
+                    false => e.context(format!(
+                        "no owner has held the stream: a claim needs all {nodes} of its nodes' \
+                         promises, as a plain writer's batch may be on one node alone"
+                    )),
+                });
+            }
+            if o.enough(&synced) {
                 o.acked = o.len;
                 o.tell();
                 return Ok(o);
@@ -464,6 +512,7 @@ impl<A: Addon> Owner<A> {
             live: self.live.clone(),
             ckpt_node: self.ckpt_node,
             heard: Default::default(),
+            floor_seen: std::sync::Mutex::new(*self.floor_seen.lock().expect("unpoisoned")),
             ..*self
         };
         o.live.fetch_add(1, SeqCst);
@@ -538,9 +587,12 @@ impl<A: Addon> Owner<A> {
                 held,
                 refused,
                 lists,
+                floor,
                 ..
             } => {
                 self.heard.lock().expect("unpoisoned").extend(lists);
+                let mut seen = self.floor_seen.lock().expect("unpoisoned");
+                *seen = (*seen).max(floor);
                 Ok((log, held, refused))
             }
             r => bail!("unexpected {r:?}"),
@@ -726,7 +778,14 @@ pub async fn ask_all<A: Addon>(
     usize,
     Vec<(
         usize,
-        Option<(Vec<(u64, u64)>, u64, Option<Refused>, Option<u64>, Vec<u32>)>,
+        Option<(
+            Vec<(u64, u64)>,
+            u64,
+            Option<Refused>,
+            Option<u64>,
+            Vec<u32>,
+            u64,
+        )>,
     )>,
 )> {
     let ask_nodes = Control::Nodes {
@@ -748,8 +807,9 @@ pub async fn ask_all<A: Addon>(
                 refused,
                 ckpt,
                 lists,
+                floor,
                 ..
-            }) => Ok((n, Some((log, held, refused, ckpt, lists)))),
+            }) => Ok((n, Some((log, held, refused, ckpt, lists, floor)))),
             // the request itself refused (a door's, a token's: the gateway serves no owner),
             // said as it is, not as a node that did not answer
             Err(e) if format!("{e:#}").contains("forbidden") => Err(e),
@@ -898,6 +958,7 @@ fn answer_of<A: Addon>(e: &anyhow::Error) -> OwnerResp {
         Some(Refused::Fenced(f)) => refusal(OwnerCode::Fenced, *f, why),
         Some(Refused::Deleted(f)) => refusal(OwnerCode::Deleted, *f, why),
         Some(Refused::Malformed) => refusal(OwnerCode::Malformed, 0, why),
+        Some(Refused::Written) => refusal(OwnerCode::Exists, 0, why),
         None => refusal(OwnerCode::Unknown, 0, why),
     }
 }

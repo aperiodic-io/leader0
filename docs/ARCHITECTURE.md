@@ -243,6 +243,14 @@ node).
 
 ## Recovery: what a start does, what it costs, what it says
 
+Once open, a node whose config names peers acknowledges no append until a peer has answered its
+list, and goes by the newest list it hears (`Node::look`; `leader0_looked` is 1 once it has).
+That holds for every start, a new or wiped node's first included: such a node may be on a
+config older than its cluster's list, which can make a class of streams owned. With no peer
+answering it acknowledges nothing (`Unknown`, which a client sends again) and keeps asking
+under the peer timeouts; it does not fall back to its config's list. A new cluster's first
+appends wait one list round trip for this. A node with no peers is not held.
+
 A node serves once `Node::open` is done. Its phases, in order, each single-threaded:
 
 | Phase (as logged) | What it does | What it reads |
@@ -1372,9 +1380,11 @@ the nodes the list adds, and off the nodes it leaves out.
   each class, and the number of its placement scheme (1: `placement::nodes_of`). They no
   longer come from each node's config once a list is given. `place` takes the nodes alone
   (a JSON array: streams are placed as the newest list says) or
-  `{"nodes": [...], "target_copies": 3, "copies": {"scratch/*": 2}}`. A node refuses a list
-  of a scheme it does not know, or of 0 copies: it stays on its own list and takes nothing
-  that list does not give it. A node's config still names its classes' retention.
+  `{"nodes": [...], "target_copies": 3, "copies": {"scratch/*": 2}}`, with
+  `"owned": {"sessions/*": true}` for the owned classes (below; a list naming any is of
+  scheme 2, which a node of a release before refuses). A node refuses a list of a scheme it
+  does not know, or of 0 copies: it stays on its own list and takes nothing that list does not
+  give it. A node's config still names its classes' retention.
 - **The command says which nodes did not take the list**: one that did not answer (it takes
   the list from a peer), and one that goes by another list as new, for which the command
   fails: of two lists given one version the cluster ends on one.
@@ -1415,14 +1425,68 @@ the nodes the list adds, and off the nodes it leaves out.
   becomes durable before the promise commits; an `Own` at an already live fence takes no gate
   and waits on no plain write. Once a fence is live, plain batches on the stream are refused
   before the gate. `owned_fences` holds `xxh3_64(stream)` and its fence (16 bytes a stream in
-  RAM; a collision can only refuse a plain write on another stream). A failed promise or a
-  claim that later fails still leaves the node's fence raised, so plain writers are refused on
-  that node for that stream until it is deleted and recreated above the floor; they see a bare
+  RAM; a collision can only refuse a plain write on another stream). A promise granted for a
+  claim that later fails still leaves the node's fence raised (a promise refused as a writer's
+  stream, below, raises nothing), so plain writers are refused on that node for that stream
+  until it is deleted and recreated above the floor; they see a bare
   `Rejected` ack (the node logs the reason; no distinct wire reason). A stream deleted and
   recreated above the floor takes writers again. Repair and a hand-off's copies are not
   admission: they copy a batch a peer already holds, are never refused by a fence and never
   count toward an acknowledgement, so a batch acknowledged before a promise still reaches a
   fenced node that missed it (OwnedWriter `Repaired`).
+- **A writer's stream is no owner's to claim, and a claim of a stream no owner has held
+  needs every node**: a node that holds a plain writer's log of a stream (`Store::ends`, which
+  keeps a log retention took all of) and no owner's log refuses a promise
+  (`Refused::Written`, answered to an SDK as `OwnerCode::Exists`), storing nothing and raising
+  no fence (`decide::written`). It looks under the stream's plain-write gate, so no plain
+  batch lands between the look and the promise (`Node::owned_control`; OwnedWriter rules
+  `refuse_written`, `look_after`, `by_log`). A local refusal alone is not enough: a producer's
+  batch may be acknowledged on `copies` = 1 node, and a claim of a majority need never ask
+  it. A claim therefore needs `n - k + 1` promises (the fence-set rule, `decide::claim_need`,
+  `n` the stream's nodes and those of each list named, `k` the fewest copies a plain batch is
+  acknowledged on), so it meets every node set a writer's batch was acknowledged on. Nothing
+  on the nodes records the `copies` a writer used, so `k` is taken as 1: a claim needs every
+  node's promise, unless a promise hands over an owner's log. That log was adopted after a
+  claim every node promised, and each of them refuses plain writes since, so a majority then
+  suffices (rule `owned_log`; a fence alone is no such sign: a refused or partial claim leaves
+  one). Only a log of the stream's current generation counts: each promise names the node's
+  delete floor (`ControlResp::Copy`'s `floor`), and a log with a run below the highest floor
+  named is the deleted stream's, handed over by a node that missed the delete (rule
+  `live_log`; a claim's promises meet the delete's majority, `decide::owned_above`). The Kafka
+  listener claims a topic's partitions when it creates the topic (docs/KAFKA-COMPATIBILITY.md). The alternatives were the stream's class config (a minimum writer copies, a config
+  field every operator sets and a list format change) and the copies count recorded with the
+  writer's log (a disk-format change, and it would be read only from the nodes that hold the
+  batch, which already refuse). **Owned classes** close the gap for the streams an operator
+  names: a class the list makes owned (`Rules::owned`, `StreamConfig::owned`) takes no plain
+  writer's batch on any node going by the list (a client's or a peer's; repair as before,
+  `plain_write_refused`), so no batch of it can be acknowledged anywhere, and a claim of it
+  needs a majority, its first included, once the claim's node settled under that list and
+  each node of the list last answered going by it or a newer one that owns the stream
+  (`Node::classed`;
+  OwnedWriter rule `class_settled`). Lists come to nodes at their own times, so a node refuses
+  a list that makes a stream owned while it holds a plain writer's batch of it, looking with
+  every plain-write gate held, repair's batches waiting too, at every log it holds or keeps a
+  record of (`Node::owned_classes_clean`, `Store::held_logs`, rule `adopt_clean`: delete the
+  stream first; a summary that does not read refuses the list), that drops an owned class, or
+  that names one `false`. A config's own list (version 0) refuses plain writes of its owned
+  classes but claims no stream by them, and owns nothing at adoption: a node restarted with
+  another config could drop one, and the operator's list is checked against what the node
+  holds all the same. A node on its own (leader0-node-single) goes by its config's classes; it opens on a config
+  that makes owned a stream a plain writer wrote, whose writers it then refuses and whose
+  claim the writer's batch refuses too, so delete such a stream before naming its class. A
+  node replaced empty, or new, asks its peers' lists before its first acknowledgement (above,
+  Recovery), so it goes by the cluster's classes before it takes a write. Kafka
+  partitions are owned streams: give the list an owned class for the listener's prefix
+  (`<tenant>/kafka/*`, docs/KAFKA-COMPATIBILITY.md). **Limitation (availability):** a stream
+  of no owned class needs every one of its nodes up for its first claim, and the first after
+  a delete; with one down it fails, saying so (`decide::unclaimed`), and the client claims
+  again once the node is back. Later claims, and every claim of an owned class, need a
+  majority. A stream claimed by a release before this one, by a majority,
+  keeps a majority's claims; while a cluster rolls, a node of the release before promises a
+  writer's stream and names no floor, and an owner of the release before reads `Written` as no
+  answer (a claim it runs fails, its outcome not known). Not covered: a plain writer's batch of
+  a recreated stream acknowledged before the delete reached a majority of its nodes (no
+  promise then names the floor).
 - **An owner's majority is of every list its nodes name**: each node's answer to an owner
   (`ControlResp::Copy`'s `lists`) names the stream's nodes by the list it goes by and by each
   list since it last settled (`Node::owner_lists`), and an owner's takeover (its promises and
