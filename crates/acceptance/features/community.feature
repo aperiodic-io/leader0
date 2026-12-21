@@ -1,12 +1,10 @@
-# Run against a node built without the `enterprise` feature (ci.yml, acceptance-community):
-# `@community_build` keeps them out of the shards, whose node is the Enterprise one.
-@community @community_build
+@community
 Feature: The Community edition is one node that keeps one copy
-  A Community node (`cargo build -p leader0-node --bin leader0-node-single`) runs alone: a
+  A node (`cargo build -p leader0-node --bin leader0-node`) runs alone: a
   config that asks for more copies, peers, the control plane, write caching or what an object
   store adds in a cluster (a tenant's own destination, the bound after which another node takes
-  over its puts) is refused when the node starts, by the setting's name, saying that the cluster
-  binary is `leader0-node` (Core), before the node writes anything, so the same directory still
+  over its puts) is refused when the node starts, by the setting's name, saying that clustering
+  is the Enterprise edition's, before the node writes anything, so the same directory still
   opens under it. A scoped token is Core's, one node's too. The operator backs a stopped node up to one file and restores it into an empty
   data directory (the design notes).
 
@@ -14,7 +12,7 @@ Feature: The Community edition is one node that keeps one copy
     Given a 1-node cluster with 1 MiB segments
     When node 0 is stopped
     And node 0's config asks for <what>, with a data directory that does not exist yet
-    Then node 0 refuses to start, saying "<setting>: this binary runs one node; for a cluster run leader0-node (Core)"
+    Then node 0 refuses to start, saying "<setting>: this binary runs one node; clustering is the Enterprise edition's"
     And node 0's data directory does not exist
 
     Examples:

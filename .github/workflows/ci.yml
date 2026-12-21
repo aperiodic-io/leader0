@@ -272,7 +272,7 @@ jobs:
           cargo test --locked -p leader0-acceptance --test acceptance --no-run
       - run: scripts/duckdb.sh
       - env: { SKIP: "not @nightly and not @stress and not @memory and not @lostwrites and not @disk and not @upgrade" }
-        run: cargo test --locked -p leader0-acceptance --test acceptance -- --tags "$SKIP and not @community_build"
+        run: cargo test --locked -p leader0-acceptance --test acceptance -- --tags "$SKIP"
 
   # Wall-clock throughput, the pull request against its merge base on this one runner, runs
   # alternating (bench/perf-gate/gate.py): storage group commit, one node's durable appends, one
