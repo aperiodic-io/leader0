@@ -528,3 +528,29 @@ async fn the_owner_s_bounds_and_the_requests_not_its_own() {
     assert!(fence_floor(not_a_copy()).is_err());
     node.shutdown().await;
 }
+
+/// Why: a claim's control look names the stream's latest checkpoint and a last event that is
+/// a handoff, across a newer claim and a restart (the claim is handed the copy's checkpoint),
+/// and a read of a claim with nothing yet is empty; the random walks reach these only by
+/// chance.
+#[tokio::test]
+async fn a_claim_looks_up_its_checkpoint_and_a_last_handoff() {
+    walk(vec![
+        Step::Claim(1),
+        Step::Read(1),
+        Step::Control(1),
+        Step::Append(1, 0),
+        Step::Checkpoint(1),
+        Step::Control(1),
+        Step::Append(1, 0),
+        Step::Handoff(1),
+        Step::Control(1),
+        Step::Crash,
+        Step::Claim(2),
+        Step::Control(2),
+        Step::Append(2, 0),
+        Step::Control(2),
+        Step::Read(2),
+    ])
+    .await;
+}
