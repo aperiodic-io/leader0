@@ -25,6 +25,8 @@ pub(crate) struct Fake {
     pub stores_on: parking_lot::Mutex<Option<std::sync::Weak<LocalNode>>>,
     /// How often the node asked its peers' lists (`look`).
     pub looks: std::sync::atomic::AtomicUsize,
+    /// Every stream is claimed by a majority by its owned class (`classed`).
+    pub classed: bool,
 }
 
 impl Fake {
@@ -50,6 +52,9 @@ impl ext::Ext for Fake {
     fn look(self: Arc<Self>) -> BoxFuture<'static, bool> {
         self.looks.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { true })
+    }
+    fn classed(&self, _: &str) -> bool {
+        self.classed
     }
     fn domain(&self) -> String {
         "a".into()

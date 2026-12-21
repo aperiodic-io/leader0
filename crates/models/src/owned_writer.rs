@@ -366,13 +366,13 @@ impl Model for OwnedWriter {
     fn next(&self, s: &State, out: &mut Vec<State>) {
         if s.closed {
             if self.lifecycle && s.generation == 0 {
+                // (a node that applied the delete holds no owner's log, and a fence below every
+                // epoch of the new generation: the floor, here 0, which acts alike, the epochs
+                // starting above `FLOOR`)
                 let mut t = State {
                     generation: 1,
-                    fence: [FLOOR; NODES],
                     ..Default::default()
                 };
-                // (a node that applied the delete holds the floor and no owner's log already:
-                // what the recreated generation starts from)
                 if self.stale {
                     (t.fence, t.owner_log) = (s.fence, s.owner_log);
                 }

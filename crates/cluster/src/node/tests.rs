@@ -8556,6 +8556,14 @@ mod model_owned_class {
                 "the peer's list {version} owns {owned:?}"
             );
         }
+        // (a newer list that owns it counts; one of this version that is not this one does
+        // not; and the cluster's hooks answer as `classed` does)
+        let owning = rules(&["o/*"]);
+        for (key, classed) in [((2, 7), true), ((1, 7), false)] {
+            node.heard_list(1, Some((key, &owning)));
+            assert_eq!(node.classed("o/x"), classed, "{key:?}");
+            assert_eq!(<Node as ext::Ext>::classed(&node, "o/x"), classed);
+        }
     }
 
     /// Why (review of the owned class, rule `adopt_clean`): repair is never refused, but a
