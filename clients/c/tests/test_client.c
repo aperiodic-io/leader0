@@ -389,6 +389,15 @@ static action producer_node(fake *f, uint8_t kind, const uint8_t *b, size_t n, u
         ack(out, below ? 4 : 0);
         break;
     }
+    case 5: { /* (the fence of 3, and a batch above it never answered) */
+        l0_batch bt = {0};
+        bool below = kind == K_APPEND && l0_batch_decode(b + 1, n - 1, &bt) == L0_OK && bt.epoch <= fence_at;
+        l0_batch_free(&bt);
+        if (!below) return HANG;
+        ack(out, 4);
+        break;
+    }
+    case 6: f->state = 3; return CLOSE; /* (the first append's connection lost, then the fence of 3) */
     case 2: ack(out, 2); break;
     default: ack(out, 0);
     }
@@ -519,6 +528,42 @@ static void producer_refused_in_a_flush(void) {
     CHECK(l0_producer_sync(p) == L0_REFUSED && l0_producer_in_flight(p) == 0);
     CHECK(l0_producer_epoch(p) > old && l0_producer_next_seq(p) == 1);
     CHECK(l0_producer_sync(p) == L0_OK); /* (told once) */
+    l0_producer_free(p);
+    l0_close(c);
+}
+
+/* A refusal in a sync's own flush is told by that sync, whatever its own batch's outcome, and
+ * its own batch is waited for, whichever refusal it was. */
+static void producer_sync_tells_its_flush_refusal(void) {
+    fake *f = fake_new(producer_node);
+    l0_client *c = client_of(&f, 1, 300, 1000);
+    l0_producer *p;
+    REQUIRE(l0_producer_new(c, "s", "w", &p) == L0_OK);
+    l0_producer_set_codec(p, L0_CODEC_NONE);
+    /* refused, and the flush's batch in the new epoch unanswered at its deadline: still refused */
+    uint64_t old = l0_producer_epoch(p);
+    fence_at = old;
+    f->state = 5;
+    for (int i = 0; i < 128; i++) {
+        CHECK(l0_producer_send(p, 1, NULL, 0, "x", 1) == L0_OK);
+        CHECK(l0_producer_flush(p) == L0_OK);
+    }
+    CHECK(l0_producer_send(p, 1, NULL, 0, "n", 1) == L0_OK);
+    CHECK(l0_producer_sync(p) == L0_REFUSED && l0_producer_in_flight(p) == 1);
+    CHECK(l0_producer_epoch(p) > old);
+    f->state = 0;
+    CHECK(l0_producer_sync(p) == L0_OK && l0_producer_in_flight(p) == 0); /* (the kept one, sent again) */
+    /* refused after an attempt whose outcome was unknown: the flush's own batch is waited for too */
+    old = l0_producer_epoch(p);
+    fence_at = old;
+    f->state = 6;
+    for (int i = 0; i < 128; i++) {
+        CHECK(l0_producer_send(p, 1, NULL, 0, "x", 1) == L0_OK);
+        CHECK(l0_producer_flush(p) == L0_OK);
+    }
+    CHECK(l0_producer_send(p, 1, NULL, 0, "n", 1) == L0_OK);
+    CHECK(l0_producer_sync(p) == L0_OUTCOME_UNKNOWN && l0_producer_in_flight(p) == 0);
+    CHECK(l0_producer_epoch(p) > old && l0_producer_next_seq(p) == 1);
     l0_producer_free(p);
     l0_close(c);
 }
@@ -1102,6 +1147,7 @@ int main(void) {
     producers();
     producer_fenced();
     producer_refused_in_a_flush();
+    producer_sync_tells_its_flush_refusal();
     consumers();
     tails();
     streams();
