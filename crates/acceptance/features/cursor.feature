@@ -17,7 +17,6 @@ Feature: A reader's cursor across writer starts
     And reader group "g" commits a position in the writer's stream at batch 5 through node 0
     And node 0 is killed and restarted
     Then a reader of reader group "g" whose client asks node 0 first resumes at batch 9 of the writer's stream
-    And a reader of reader group "g" whose client asks node 0 first resumes at batch 9 of the writer's stream
 
   @node
   Scenario: A rewound group resumes where it was taken back, though a reader from before the rewind commits after it

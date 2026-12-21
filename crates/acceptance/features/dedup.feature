@@ -31,13 +31,6 @@ Feature: Key-based dedup is the operator's choice
     When writers "c" and "d" each append an event with dedup key "t1" to stream "raw"
     Then stream "raw" holds 1 event on node 0
 
-  # an earlier change (crates/models/src/dedup_read.rs): dedup at the write path is each node's, and best
-  # effort. A producer whose append timed out at the stream's first node (here frozen) sends it to
-  # the next, which may not hold the other writer's copy yet (it was away): the log holds the id
-  # twice. The SDK's consumers deliver it once, whichever nodes they read, and one restarted
-  # mid-window from its cursor too. The off-site archive holds it once: a restore gives it back
-  # once.
-  @archive
   # And an id sent again after the window is new to the write path: a consumer that reads both
   # at once, as one catching up does, delivers both.
   @community

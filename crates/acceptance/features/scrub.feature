@@ -10,14 +10,6 @@ Feature: An operator's scrub finds what a node's disk damaged and restores it fr
   batch's reads still fail until a scrub restores it. (Not a batch of a compacted stream, such
   as the readers' positions: its replay still refuses the start.)
 
-    # (the copy that did not read is still on disk, in the dedup window: the restore is
-    # what a restart reads and keeps)
-    When node 1 is stopped
-    And the operator sets "dedup_window_ms" to 300000 in node 1's config
-    And node 1 is started
-    Then every acknowledged batch is readable from node 1
-    And a scrub of node 1 finds no damaged batch
-
   @community
   Scenario: A scrub of a node alone says what is damaged, and that no peer holds it
     Given a 1-node cluster with 1 MiB segments

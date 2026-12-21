@@ -5,15 +5,6 @@ Feature: Streams nobody uses leave RAM and come back from disk unchanged
   batch is still served, and repair refills a replaced node without every peer holding every
   stream in RAM.
 
-    # (at once, node 1 owes what it confirmed durable: a copy past `copies` still on its way when
-    # it died comes by repair, and every batch is held by all 3 nodes below)
-    Then node 1 serves every acknowledged batch it confirmed durable
-    And node 1 holds at least 1500 streams only on disk
-    When node 2 is replaced by an empty one
-    And repair has run on every node
-    Then every acknowledged batch is held by all 3 nodes
-    And every acknowledged batch is readable from node 2
-
   @node
   Scenario: A node of more writer logs than a status names says how many there are, across a restart
     A status names at most 4096 logs, the first in order, so it fits a frame however many the

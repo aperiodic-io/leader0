@@ -18,5 +18,3 @@ Feature: A tenant lists its streams
     When the tenant "acme" deletes stream "acme/session-2" through node 0
     Then the tenant "acme" lists streams "acme/session-1, acme/session-3" under "acme/" through every node
     And the operator's command lists streams "acme/session-1, acme/session-3, other/session-9"
-
-  @list-down

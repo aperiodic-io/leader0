@@ -8,22 +8,6 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
   fills it from its peers. No acknowledged batch is lost or changed on the way, and with two of
   three copies damaged the stream's writes are refused, never acknowledged short.
 
-    # (a cut that keeps less than a record's first 24 bytes, its magic to its segment's
-    # generation, leaves what reads as never written: there is nothing to cut, and the next
-    # append writes over it)
-    # ponytail: the first and last byte that make a torn record per pull request (a scenario's
-    # minute each); the cuts between them nightly, and at every byte in props_torn_bytes
-    Examples:
-      | kept |
-      | 24   |
-      | 4067 |
-
-    @nightly
-    Examples:
-      | kept |
-      | 37   |
-      | 2000 |
-
   @node
   Scenario: A node whose sealed segment's index file is damaged rebuilds it from the segment
     Given a 1-node cluster with 1 MiB segments

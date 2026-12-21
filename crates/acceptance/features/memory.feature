@@ -225,7 +225,6 @@ Feature: A node stays within its memory, whatever is asked of it
     And node 0 is killed and restarted
     Then no node was killed or exited, every node answers, and no node's memory passed 1536 MiB
 
-  @stress
   @stress @community
   Scenario: Frames that claim what they do not send, from many connections
     Expected: nothing is reserved for a frame over the limit, and a connection that has not

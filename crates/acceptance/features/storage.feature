@@ -261,11 +261,6 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
     When a writer appends 30000 batches of 4000 bytes with 1 copy while node 0 is killed 20 times
     Then every acknowledged batch is readable from node 0
 
-  # (the bound is the debug binary's, at 680k records a segment: what sets it is a roll, which
-  # writes the segment's index; results/copy-forward.md has the release binary's numbers. The
-  # copies are not bounded, copy_ratio 1e300, or the default would cut "low" instead. Write
-  # caching makes it an Enterprise scenario: a Community node refuses it with one copy)
-  @nightly @copy-forward
   # Fsync per group (the default), the acks wait for each group's fsync, and a group over
   # zeros syncs cheaper than one over a fallocated extent, which it converts (-20% on
   # NVMe): a node whose config does not name the fill zero-fills its spares.

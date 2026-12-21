@@ -32,6 +32,7 @@ pub mod history;
 pub mod kafka;
 pub mod lostwrites;
 pub mod memory;
+pub mod object_store;
 pub mod owned;
 pub mod panics;
 #[cfg(feature = "export")]

@@ -18,7 +18,6 @@ Feature: A reader follows a session live and resumes where it stopped
     When the writer appends 1 more batches
     Then the reader receives the writer's first 2 batches within 500 ms
 
-  @tail-moves
   # A feed with no position (of every stream on the node, or one stream from its start or
   # from now by the node's log, as an older client asks) has nothing to resume from, and of
   # every stream it is every tenant's: each node refuses it, saying what a feed needs.
