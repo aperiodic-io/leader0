@@ -51,6 +51,8 @@ gateway the runs use. The run that is refused stores no checkpoint after the one
 - **Say `durability="sync"`.** The refused run then stops before its next step. LangGraph's default
   stores checkpoints while the steps run on, and `"exit"` only at the end: such a run is refused too,
   but may have run every step before it is told.
+  A replay through a subgraph that keeps a state of its own (`checkpointer=True`) needs `"sync"` too:
+  else the subgraph's checkpoint may come before the replay's, and is refused.
 - **It refuses a checkpoint, not the work before it.** Two processes that resume one interrupt both
   run its node, until one is refused. Do what must happen once behind a check of your own (a
   [journal](QUICKSTART.md#an-agents-tool-calls-each-recorded-once) records a tool call once).
