@@ -1719,6 +1719,8 @@ pub struct Stats {
     pub files: AtomicU64,
     pub commits: AtomicU64,
     /// Sequences of a `tier: false` class that retention trimmed before the export read them.
+    /// Limitation: a Delta log is held at `i64::MAX`, and what is trimmed at or past it is in
+    /// the warning alone (`read_log`).
     pub skipped: AtomicU64,
     /// Keyed events skipped as a copy of an id exported within the window.
     pub late_copies: AtomicU64,

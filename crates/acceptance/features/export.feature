@@ -106,6 +106,7 @@ Feature: An export class's streams are a Delta or Iceberg table of Parquet files
     And the writer of stream "edge" sends its batches 9223372036854775812 to 9223372036854775812 late
     And a writer appends 20 batches of 100 bytes to stream "raw.trades.binance" with 1 copy
     Then within 30 seconds the export table holds the writer's 20 events of stream "raw.trades.binance", each once
+    And node 0 serves no batch 9223372036854775808 of stream "edge"
 
   Scenario: DuckDB reads the exported topic as an Apache Iceberg table
     Given a 1-node cluster with 1 MiB segments
