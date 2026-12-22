@@ -2161,7 +2161,7 @@ mod model_owner_dropped {
 
     /// Why (OwnedConfig rule `forget_refuses`): a node struck off in memory alone would be
     /// forgotten again by a restart. One whose placement does not write strikes none: it says
-    /// so, still refuses, and after its restart meets the node that is back and writes it.
+    /// so, still names it, and after its restart meets the node that is back and writes it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_node_met_is_struck_off_only_once_that_is_written() {
         let (mut c, _, d, rest) = batch_on_one().await;
