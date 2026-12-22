@@ -118,7 +118,12 @@ jobs:
       - run: cargo llvm-cov clean --workspace
       - run: $RUN -E "$FORMAL" && cargo llvm-cov report --lcov --output-path formal.lcov
       - if: github.event_name == 'pull_request'
-        run: scripts/formal-gate.py formal.lcov "origin/${{ github.base_ref }}"
+        # (against a main from while clustering was out of this repository, the cluster's code of
+        # before is no change: compared with the last commit of main that had it)
+        run: |
+          base=origin/${{ github.base_ref }}
+          git cat-file -e "$base:crates/cluster/Cargo.toml" 2>/dev/null || base=243f546f6a2ac5632b3f148de2828642105970ce
+          scripts/formal-gate.py formal.lcov "$base"
       - run: $RUN -E "not ($FORMAL)" && cargo llvm-cov report --lcov --output-path lcov.info
       - run: scripts/coverage-gate.sh lcov.info
       # (the tests of a node built without `enterprise`, which leader0-cluster turns on for every

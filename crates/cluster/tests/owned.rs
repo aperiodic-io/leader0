@@ -2159,6 +2159,39 @@ mod model_owner_dropped {
         assert!(!c.nodes[rest[0]].local.metrics().contains(&without));
     }
 
+    /// Why (OwnedConfig rule `forget_refuses`): a node struck off in memory alone would be
+    /// forgotten again by a restart. One whose placement does not write strikes none: it says
+    /// so, still refuses, and after its restart meets the node that is back and writes it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_met_is_struck_off_only_once_that_is_written() {
+        let (mut c, _, d, rest) = batch_on_one().await;
+        c.nodes[d].shutdown().await;
+        for &i in &rest {
+            adopt(&c, i, 1, &rest).await;
+        }
+        settle(&c, &rest).await;
+        reopen(&mut c, d).await;
+        settle(&c, &[d]).await;
+        let n = rest[0];
+        let without = format!("leader0_settled_without{{node=\"{d}\"}} 1\n");
+        let without_d = |c: &Cluster| c.nodes[n].local.metrics().contains(&without);
+        assert!(without_d(&c), "met before it looked");
+        c.nodes[n]
+            .local
+            .store
+            .set_failpoint(Some("placement:write"));
+        let (_, errors) = c.nodes[n].repair_pass().await;
+        let said = |e: &String| e.contains("a node it settled without");
+        assert!(errors.iter().any(said), "{errors:?}");
+        assert!(without_d(&c), "struck off, not written");
+        c.nodes[n].shutdown().await;
+        reopen(&mut c, n).await;
+        assert!(without_d(&c), "forgotten by the restart");
+        c.nodes[d].repair_pass().await; // (it asks the node, which then asks it)
+        settle(&c, &[n]).await;
+        assert!(!without_d(&c), "not met once it writes");
+    }
+
     /// Why (OwnedWriter rule `owned_log`): an owner's log on any one of the stream's nodes says
     /// every node promised its claim, the one forgotten too, so no writer's batch is on it. The
     /// log may be on a majority alone, and the node forgotten one of them: a takeover that

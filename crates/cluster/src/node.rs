@@ -2463,15 +2463,15 @@ impl<T: Tenancy> NodeOf<T> {
         let asked = self.asked_by.load(Ordering::Relaxed);
         let m = self.members();
         let mut met = vec![];
-        for &id in forgot.nodes.iter().filter(|&&id| asked & mask(&[id]) != 0) {
-            // (by the list it is back on, else by the last it was on)
-            let known = m
-                .nodes
-                .iter()
-                .chain(forgot.lists.iter().rev().flat_map(|l| &l.nodes));
-            let Some(n) = known.into_iter().find(|n| n.id == id) else {
-                continue;
-            };
+        // (by the list it is back on, else by the last it was on)
+        let last = |id: u32| {
+            let mut known =
+                (m.nodes.iter()).chain(forgot.lists.iter().rev().flat_map(|l| &l.nodes));
+            known.find(|n| n.id == id)
+        };
+        let back = forgot.nodes.iter().filter(|&&id| asked & mask(&[id]) != 0);
+        for n in back.filter_map(|&id| last(id)) {
+            let id = n.id;
             // (one whose log does not read keeps no other from being met)
             match self.meet(n, &m).await {
                 Ok(true) => met.push(id),
