@@ -23,6 +23,8 @@
 //!   time: never because one gateway's clock runs ahead of the writing gateway's, nor
 //!   because that gateway loaded the stream again and forgot the reads. (Reads through
 //!   another gateway do not count: the limitation noted in `Ds::expired`.)
+//! - `FreshTail`: a read marked up to date (`Stream-Up-To-Date`) holds every write
+//!   acknowledged before the read began, through whichever gateway.
 //!
 //! Its rules, a switch each (each off must fail):
 //! - `rescan`: a gateway that takes the stream over builds its table from the whole log
@@ -60,6 +62,11 @@
 //!   check); off, it always carries it, and another gateway's appends, or a stream created
 //!   again, are judged by the timer of what this gateway saw before:
 //!   `MC_durable_carried_timer`.
+//! - `prove_tail`: a read marks its answer up to date only if the nodes say, asked after the
+//!   read began, that this gateway's owner still holds the stream (`read_from`'s
+//!   `Owner::current`); off, from the log's length as the gateway last knew it, which another
+//!   gateway's takeover left behind: `MC_durable_cached_tail`. (One not so marked takes the
+//!   stream over again, `found`'s `lost`: here, an `expire` and another read.)
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
 
@@ -110,6 +117,9 @@ struct Gateway {
     pending: Option<Batch>,
     /// It took the stream over, read it again, found it expired, and has yet to delete it.
     expiring: bool,
+    /// A read under way (with `tails`), under the stream's lock: the log's generation and
+    /// length when it began, every entry of which was acknowledged.
+    reading: Option<(u8, u8)>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -136,6 +146,9 @@ struct State {
     acked: Vec<Batch>,
     /// A delete before the TTL passed (`NoLiveDelete`).
     live_deleted: bool,
+    /// A read was marked up to date without a write acknowledged before it began
+    /// (`FreshTail`).
+    stale_tail: bool,
 }
 
 struct Durable {
@@ -149,6 +162,10 @@ struct Durable {
     own_clock: bool,
     timer_at_load: bool,
     same_end: bool,
+    prove_tail: bool,
+    /// Whether to explore a read's beginning and its answer as two steps, which other
+    /// gateways' come between (`FreshTail`).
+    tails: bool,
     /// Whether to explore skewed gateway clocks (the `skew` dimension).
     skewed: bool,
 }
@@ -327,6 +344,23 @@ impl Durable {
         let mut st = st.clone();
         st.gw[g].idle_since = gw_clock(&st, g);
         st.read_real[g] = Some(st.clock);
+        if self.tails {
+            st.gw[g].reading = Some((st.generation, st.log.len() as u8));
+        }
+        out.push(st);
+    }
+
+    /// Gateway `g` answers the read it began (`read_from`): up to date if the nodes say it
+    /// holds the stream still (`prove_tail`), with the log as it knows it.
+    fn answer(&self, st: &State, g: usize, began: (u8, u8), out: &mut Vec<State>) {
+        let mut st = st.clone();
+        let gw = &mut st.gw[g];
+        gw.reading = None;
+        let marked = gw.holds || !self.prove_tail;
+        // (of the generation the read began in, or a later one: a delete that came since
+        // leaves nothing of the old one to miss)
+        let (generation, len) = (gw.generation, gw.log_len);
+        st.stale_tail |= marked && (generation, len) < began;
         out.push(st);
     }
 
@@ -389,6 +423,7 @@ impl Model for Durable {
                 gw: Default::default(),
                 acked: vec![],
                 live_deleted: false,
+                stale_tail: false,
             })
             .collect()
     }
@@ -418,6 +453,11 @@ impl Model for Durable {
                 out.push(s);
                 continue;
             }
+            // (a read is under the stream's lock too)
+            if let Some(began) = st.gw[g].reading {
+                self.answer(st, g, began, out);
+                continue;
+            }
             // (a gateway's expiry and its delete are one request's, under the stream's lock:
             // only other gateways, and a crash, come between them)
             if st.gw[g].expiring {
@@ -431,9 +471,14 @@ impl Model for Durable {
             if st.log.len() >= MAX_LOG {
                 continue;
             }
-            for e in 0..EPOCHS {
+            // (what a read misses does not depend on what a batch holds: `tails` sends one kind)
+            let (epochs, bytes) = match self.tails {
+                true => (1, 1),
+                false => (EPOCHS, BYTES),
+            };
+            for e in 0..epochs {
                 for s in 0..SEQS {
-                    for b in 0..BYTES {
+                    for b in 0..bytes {
                         self.request(st, g, (e, s, b), out);
                     }
                 }
@@ -444,6 +489,9 @@ impl Model for Durable {
     fn check_inv(&self, st: &State, _has_next: bool) -> Result<(), &'static str> {
         if st.live_deleted {
             return Err("NoLiveDelete");
+        }
+        if st.stale_tail {
+            return Err("FreshTail");
         }
         // the batches' events in the log, in order
         let events: Vec<Batch> = (st.log.iter())
@@ -487,6 +535,8 @@ const BASE: Durable = Durable {
     own_clock: true,
     timer_at_load: true,
     same_end: true,
+    prove_tail: true,
+    tails: false,
     skewed: false,
 };
 
@@ -610,6 +660,21 @@ pub fn cases() -> Vec<Case> {
                 })
             },
         ),
+        case("durable/MC_durable_tails", None, || {
+            run(Durable {
+                tails: true,
+                ..BASE
+            })
+        }),
+        // (the code before: a gateway another one took the stream over from answers a read
+        // from its old tail and says it is up to date)
+        case("durable/MC_durable_cached_tail", Some("FreshTail"), || {
+            run(Durable {
+                tails: true,
+                prove_tail: false,
+                ..BASE
+            })
+        }),
     ]
 }
 
@@ -683,6 +748,13 @@ mod tests {
                 Some("NoLiveDelete"),
                 66739,
             ),
+            ("durable/MC_durable_tails", true, None, 147106),
+            (
+                "durable/MC_durable_cached_tail",
+                true,
+                Some("FreshTail"),
+                939,
+            ),
         ];
         assert_eq!(got, want);
     }
@@ -703,6 +775,7 @@ mod tests {
                 gw: Default::default(),
                 acked: vec![],
                 live_deleted: false,
+                stale_tail: false,
             };
             BASE.check_inv(&st, true)
         };
@@ -775,6 +848,7 @@ mod tests {
             gw: Default::default(),
             acked: vec![(0, 0, 0)],
             live_deleted: false,
+            stale_tail: false,
         };
         let mut out = vec![];
         rule_off.expire(&st, 1, &mut out);
@@ -812,6 +886,7 @@ mod tests {
             gw: Default::default(),
             acked: vec![(0, 0, 0)],
             live_deleted: false,
+            stale_tail: false,
         };
         let mut out = vec![];
         rule_off.expire(&st, 0, &mut out);
@@ -849,6 +924,7 @@ mod tests {
             gw: Default::default(),
             acked: vec![(0, 0, 0)],
             live_deleted: false,
+            stale_tail: false,
         };
         let restarted = |m: &Durable| {
             let mut st = written.clone();
@@ -896,6 +972,7 @@ mod tests {
                 gw: Default::default(),
                 acked: vec![(0, 0, 0)],
                 live_deleted: false,
+                stale_tail: false,
             };
             BASE.take_over(&mut st, 0);
             let mut out = vec![];

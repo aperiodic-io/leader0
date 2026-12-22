@@ -31,3 +31,17 @@ Feature: A client of the Durable Streams protocol reads and writes through the g
     And tenant "acme" deletes durable stream "draft"
     And node 0 is killed and restarted
     Then tenant "acme" reads "v1 in the fork" from durable stream "branch"
+
+  Scenario: A stream written through a second gateway is not read stale through the first
+    Given a 3-node cluster with 1 MiB segments
+    And the service's gateway where tenant "acme" holds a token for "acme/"
+    And a second gateway of the same config
+    When tenant "acme" creates durable stream "shared" with content type "text/plain"
+    And tenant "acme" appends "a" to durable stream "shared"
+    Then tenant "acme" reads "a" from durable stream "shared", up to date
+    And node 1 is stopped
+    When tenant "acme" appends "b" to durable stream "shared" through the second gateway
+    Then tenant "acme" reads "ab" from durable stream "shared", up to date
+    When tenant "acme" appends "c" to durable stream "shared" through the second gateway
+    Then tenant "acme" reads "abc" from durable stream "shared", up to date
+    And tenant "acme" reads "abc" from durable stream "shared", up to date through the second gateway
