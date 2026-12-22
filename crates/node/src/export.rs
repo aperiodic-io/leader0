@@ -1771,10 +1771,8 @@ pub struct State<X: Ext = NoExt> {
     seen: Seen,
     /// The table's scope (`Exporter::route`), which the node keeps its ids under (`ids`).
     scope: String,
-    /// How far the ids of each log (`app_id`) are held (`ids::Exporter::fill`), and the logs
-    /// whose ids are given up.
+    /// How far the ids of each log (`app_id`) are held (`ids::Exporter::fill`).
     known: HashMap<String, u64>,
-    lost: std::collections::HashSet<String>,
     /// The streams this pass does not read: they wait for the ids of their logs.
     waits: std::collections::BTreeSet<String>,
     /// The bound of the last sweep (`Seen::sweep`), and of the last whose pass is in the table.
@@ -1816,7 +1814,9 @@ pub struct Exporter<X: Ext = NoExt> {
     /// then a log shorter than the table's watermark may be one still to come (`fill`).
     pub filled: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
     /// Since when each stream waits for the ids of its logs (`fill`).
-    waiting: parking_lot::Mutex<HashMap<String, Option<(std::time::Instant, std::time::Instant)>>>,
+    waiting: parking_lot::Mutex<HashMap<String, std::time::Instant>>,
+    /// The logs (`app_id`) whose ids are waited for no more, whatever pass fails after.
+    lost: parking_lot::Mutex<std::collections::BTreeSet<String>>,
     /// The streams with something to export that another node exports (`fill`).
     away: parking_lot::Mutex<std::collections::BTreeSet<String>>,
     /// A stream was deleted since the last pass, or none ran yet (`forget`).
@@ -1874,6 +1874,7 @@ impl<X: Ext> Exporter<X> {
             filled: Default::default(),
             waiting: Default::default(),
             away: Default::default(),
+            lost: Default::default(),
             purge: std::sync::atomic::AtomicBool::new(true),
             dirty: Default::default(),
             stats: Default::default(),
