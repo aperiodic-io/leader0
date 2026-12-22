@@ -512,7 +512,6 @@ impl Ds {
             for (seq, b) in got {
                 self.grown += b.len() as u64;
                 if self.config.is_none()
-                    && seq > 0
                     && let Some(s) = Snapshot::decode(&b)
                 {
                     self.restore(s);
