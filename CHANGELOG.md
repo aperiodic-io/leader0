@@ -6,6 +6,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- A control-plane voter started on an empty directory says in its log whom it waits for each
+  minute while it waits, all the nodes silent then named, where it said so once and again for a
+  node not named before.
+
 - The node's release tarballs and images hold `THIRD-PARTY.txt`, the licence and notice files of
   the crates built into `leader0-node` and `leader0-node-single`
   (in the images, under `/usr/share/doc/leader0/`).
