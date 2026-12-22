@@ -1029,9 +1029,19 @@ impl crate::AgentDoor {
     ) -> Result<Value, Fail> {
         let mut f = self.a2a_follow(tenant, stream, id, None).await?;
         let _ = tokio::time::timeout(MAX_WAIT, async { while f.next().await.is_some() {} }).await;
-        // (read again: none of it was held)
+        // (read again: none of it was held. A node that does not give it back leaves the error
+        // naming the task, stored as it is: its client asks for it, and does not send the work
+        // again as another)
         let read = self.a2a_read(tenant, &f.stream).await;
-        let (task, _) = read.map_err(|r| door_fail(id, r))?;
+        let (task, _) = read.map_err(|r| {
+            let its = r.0.is_server_error();
+            let mut fail = door_fail(id, r);
+            if its {
+                let named = f.stream.rsplit('/').next();
+                fail.data["task"] = json!({ "id": named, "status": { "state": f.state } });
+            }
+            fail
+        })?;
         task.ok_or_else(|| not_found(id))
     }
 }
@@ -2314,7 +2324,16 @@ mod model {
         ok(at, "SendMessage", send(msg("n1", "go"))).await;
         let subscribed = tokio::spawn(sse(at, "SubscribeToTask", json!({"id": id})));
         tokio::time::sleep(Duration::from_millis(300)).await;
+        // (and a send that waits, its message stored: the error says of which task, or its
+        // client would send the work again as another)
+        let waits = json!({ "message": msg("n2", "go") });
+        let waited = tokio::spawn(async move { rpc(at, "acme", "SendMessage", waits).await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
         relay.abort();
+        let waited = tokio::time::timeout(Duration::from_secs(60), waited).await;
+        let (_, said) = waited.expect("the wait went on").unwrap();
+        let task = json!({ "id": task_id("n2"), "status": { "state": SUBMITTED } });
+        assert_eq!(said["error"]["data"]["task"], task, "{said}");
         let (frames, _) = tokio::time::timeout(Duration::from_secs(30), subscribed)
             .await
             .expect("the stream went on")
