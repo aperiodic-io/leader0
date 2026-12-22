@@ -2240,6 +2240,30 @@ pub async fn repair_on(w: &mut Mesh, i: usize) {
     assert!(matches!(ok, Ok(ControlResp::Repair { .. })), "{ok:?}");
 }
 
+/// Node `i` holds what the last writer had acknowledged, within `secs` seconds; `pass`: from the
+/// start of a repair pass it is asked for, which need not have ended by then.
+#[then(
+    regex = r"^within (\d+) seconds( of a repair pass)? node (\d+) holds every acknowledged batch$"
+)]
+pub async fn holds_acked_within(w: &mut Mesh, secs: u64, pass: String, i: usize) {
+    if !pass.is_empty() {
+        let mc = w.client();
+        tokio::spawn(async move { mc.control(i, &Control::Repair).await });
+    }
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let ws = w.writers.last().unwrap();
+    let seqs: Vec<u64> = (0..ws.acked).collect();
+    loop {
+        let held = w.fetch(i, ws, &seqs).await.len() as u64;
+        if held == ws.acked {
+            return;
+        }
+        let of = ws.acked;
+        assert!(Instant::now() < deadline, "node {i} holds {held} of {of}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[when(regex = r"^repair has run on every node$")]
 pub async fn repair(w: &mut Mesh) {
     // A peer that was just restarted stays marked down for its backoff, and a repair meanwhile

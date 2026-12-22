@@ -7287,16 +7287,12 @@ mod model_metrics {
         let n2 = start(&c, 2).await;
         assert!(pass(&n2).await.1.is_empty());
         let m2 = n2.local.metrics();
-        assert_eq!(
-            one(&m2, "leader0_repair_fetched_bytes_total", "peer=\"0\""),
-            bytes,
-            "{m2}"
-        );
-        assert_eq!(
-            one(&m2, "leader0_repair_fetched_bytes_total", "peer=\"1\""),
-            0.0,
-            "{m2}"
-        );
+        // (both hold them, and are followed at once: from either, and each batch from one)
+        let from = |peer| {
+            let peer = format!("peer=\"{peer}\"");
+            one(&m2, "leader0_repair_fetched_bytes_total", &peer)
+        };
+        assert_eq!(from(0) + from(1), bytes, "{m2}");
         assert_eq!(
             one(&m2, "leader0_replicated_events_total", "stream=\"*\""),
             10.0,

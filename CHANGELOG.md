@@ -62,6 +62,9 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   task it carries is stored, not until it is parsed, and its write takes no more beside it.
   An A2A send that waits, and a stream, no longer hold their message and task as parsed values
   while they last (8 waits of 420 KB held 1 GB of memory and 3 MB of room).
+- A repair pass follows up to 8 peers at once, so a peer that takes requests and answers none no
+  longer holds up what the others have. An empty node takes its logs from its peers side by side,
+  each log from one of them.
 - A node asks its peers which list of nodes they go by naming its own, and a peer that goes by the
   same answers so in place of sending it (`leader0_lists_pulled_total` counts the lists sent). Before,
   every node was sent every peer's whole list each repair pass. A node of the release before answers
