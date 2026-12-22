@@ -95,6 +95,18 @@ Feature: An export class's streams are a Delta or Iceberg table of Parquet files
     Then node 0's log says "a damaged Parquet file" at 3 passes within 30 seconds
     And the export table's Delta log holds what it held when its checkpoint was damaged
 
+  Scenario: A node whose export table holds a file that says it inflates to gigabytes refuses it by name, and goes on serving
+    Given a 1-node cluster with 1 MiB segments
+    And the operator exports class "raw.*" of node 0 to a directory every 200 ms, with a checkpoint every commit
+    When a writer appends 20 batches of 100 bytes to stream "raw.trades.binance" with 1 copy
+    And within 30 seconds the export table holds 20 events of stream "raw.trades.binance"
+    And node 0 is stopped
+    And the export table's newest checkpoint is replaced by one whose page says it holds 2 GiB
+    And node 0 is started
+    And the writer appends 20 more batches within 30 seconds
+    Then node 0's log says ".checkpoint.parquet: column c: a page that says it inflates to 2147483647 bytes" at 3 passes within 30 seconds
+    And the export table's Delta log holds what it held when its checkpoint was damaged
+
   Scenario: A stream numbered past a Delta long, trimmed by retention, does not stop the other streams' export
     Given a 1-node cluster with 1 MiB segments
     And the operator exports class "edge" of node 0 to a directory every 200 ms
