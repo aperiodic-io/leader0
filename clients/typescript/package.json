@@ -23,6 +23,14 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./gateway": {
+      "types": "./gateway/index.d.ts",
+      "import": "./gateway/index.js"
+    },
+    "./resumable-stream": {
+      "types": "./gateway/resumable-stream.d.ts",
+      "import": "./gateway/resumable-stream.js"
     }
   },
   "main": "./dist/index.js",
@@ -30,6 +38,7 @@
   "files": [
     "dist",
     "src",
+    "gateway",
     "README.md",
     "LICENSE",
     "NOTICE"
@@ -38,10 +47,10 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test --test-reporter=spec 'tests/*.test.ts'",
-    "test:unit": "node --test --test-reporter=spec tests/fixtures.test.ts tests/props.test.ts tests/fuzz.test.ts tests/client.test.ts",
+    "test": "node --test --test-reporter=spec 'tests/*.test.ts' 'tests/gateway/*.test.js'",
+    "test:unit": "node --test --test-reporter=spec tests/fixtures.test.ts tests/props.test.ts tests/fuzz.test.ts tests/client.test.ts 'tests/gateway/*.test.js'",
     "test:acceptance": "node --test --test-reporter=spec --test-concurrency=1 tests/acceptance.test.ts",
-    "coverage": "node --test --experimental-test-coverage --test-coverage-include='src/**' --test-coverage-lines=90 --test-coverage-functions=90 --test-coverage-branches=85 --test-reporter=spec 'tests/*.test.ts'",
+    "coverage": "node --test --experimental-test-coverage --test-coverage-include='src/**' --test-coverage-lines=90 --test-coverage-functions=90 --test-coverage-branches=85 --test-reporter=spec 'tests/*.test.ts' 'tests/gateway/*.test.js'",
     "prepack": "npm run build"
   },
   "devDependencies": {
