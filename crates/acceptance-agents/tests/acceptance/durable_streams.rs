@@ -492,6 +492,14 @@ async fn sends_again(w: &mut Mesh, client: String, stream: String) {
 }
 
 #[then(
+    regex = r#"^tenant "(\w+)" reading message (\d+) of durable stream "([\w-]+)" is answered (\d+)$"#
+)]
+async fn reading_message_answered(w: &mut Mesh, tenant: String, n: u64, stream: String, want: u16) {
+    let (status, _, said) = asked(w, &tenant, &[], &format!("{}?message={n}", path(&stream)));
+    assert_eq!(status, want, "{said}");
+}
+
+#[then(
     regex = r#"^tenant "(\w+)" reads "([^"]*)" from message (\d+) of durable stream "([\w-]+)"$"#
 )]
 async fn reads_message(w: &mut Mesh, tenant: String, want: String, n: u64, stream: String) {

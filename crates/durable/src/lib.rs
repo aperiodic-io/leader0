@@ -205,7 +205,7 @@ pub enum Decision {
     /// 400: a new epoch starts at seq 0.
     NewEpochNotAtZero,
     /// Stored, before the checkpoint this table came from says with which bytes: the whole log
-    /// does (`Ds::whole`).
+    /// does (`whole`).
     Older,
 }
 
@@ -295,7 +295,7 @@ impl Numbers {
     }
 
     /// The sequence number of message `n`, or of the first event past the last message if there
-    /// are `n` in all. None: from before the checkpoint this came from (`Ds::whole` knows).
+    /// are `n` in all. None: from before the checkpoint this came from (`whole` knows).
     pub fn seq(&self, n: u64) -> Option<u64> {
         let others = self.others.partition_point(|&m| m <= n) as u64;
         (n >= self.from).then_some(n + self.before + others)
@@ -333,6 +333,22 @@ struct Snapshot {
     numbers: Numbers,
 }
 
+impl Snapshot {
+    /// A checkpoint's state, if it is one of the door's that it knows.
+    fn of(state: serde_json::Value) -> Option<Snapshot> {
+        let s: Snapshot = serde_json::from_value(state).ok()?;
+        (s.durable_streams == SNAPSHOT).then_some(s)
+    }
+
+    /// The same of an event's bytes.
+    fn decode(b: &[u8]) -> Option<Snapshot> {
+        let ControlEvent::Checkpoint { state } = ControlEvent::parse(b)? else {
+            return None;
+        };
+        Snapshot::of(state)
+    }
+}
+
 // The door: the requests, served by an owner this gateway holds.
 
 use base64::Engine;
@@ -346,7 +362,7 @@ use leader0_gateway::admit::Use;
 use leader0_gateway::http::{
     Body, Http, Refusal, Tenant, named, params, percent_decode, refusal_body,
 };
-use leader0_wire::proto::{OwnerCode, Refused as OwnerRefused};
+use leader0_wire::proto::{MAX_EVENTS_PER_BATCH, OwnerCode, Refused as OwnerRefused};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -435,6 +451,8 @@ struct Ds {
     producers: Producers,
     stream_seq: Option<String>,
     numbers: Numbers,
+    /// It is from the whole log, or what retention left of it: there is no more to know.
+    whole: bool,
     /// The bytes stored since the last checkpoint, and at how many the next one is due.
     grown: u64,
     due: u64,
@@ -460,6 +478,8 @@ impl Ds {
             }
             Some(Item::Fork(_)) => {}
             _ if seq == 0 => self.foreign = true,
+            // (retention took its config, and no checkpoint says it: `restore` if one does)
+            Some(Item::Control(_)) if self.config.is_none() => self.foreign = true,
             Some(Item::Control(Control::Batch {
                 producer,
                 stream_seq,
@@ -491,11 +511,24 @@ impl Ds {
             anyhow::ensure!(!got.is_empty(), "the stream's log read short at {from}");
             for (seq, b) in got {
                 self.grown += b.len() as u64;
+                if self.config.is_none()
+                    && seq > 0
+                    && let Some(s) = Snapshot::decode(&b)
+                {
+                    self.restore(s);
+                }
                 self.apply(seq, Item::decode(&b));
                 from = seq + 1;
             }
         }
         Ok(())
+    }
+
+    /// The state a checkpoint holds: the log's before it.
+    fn restore(&mut self, s: Snapshot) {
+        (self.config, self.foreign) = (Some(s.config), false);
+        self.closed = s.closed.then_some(s.closed_by);
+        (self.producers, self.stream_seq, self.numbers) = (s.producers, s.stream_seq, s.numbers);
     }
 
     /// The state from the log's latest checkpoint, if it is one of the door's, and the events
@@ -505,42 +538,21 @@ impl Ds {
             Some(_) => self.owner.read_checkpoint().await?,
             None => None,
         };
-        let known = last.and_then(|(k, state)| {
-            let s: Snapshot = serde_json::from_value(state).ok()?;
-            (s.durable_streams == SNAPSHOT).then_some((k, s))
-        });
-        let Some((k, s)) = known else {
-            return self.whole().await;
+        let Some((k, s)) = last.and_then(|(k, state)| Some((k, Snapshot::of(state)?))) else {
+            self.whole = true;
+            return self.read_on(0).await;
         };
-        self.config = Some(s.config);
-        self.closed = s.closed.then_some(s.closed_by);
-        (self.producers, self.stream_seq, self.numbers) = (s.producers, s.stream_seq, s.numbers);
+        self.restore(s);
         // (the checkpoint itself: an event that says nothing more)
         self.apply(k, None);
         self.read_on(k + 1).await
     }
 
-    /// The state from the whole log, for what a checkpoint does not hold (model rule
-    /// `older_from_log`). Failed, the state says there is no stream, which is looked at again
-    /// before it is told (`known`): it is a part of the log's.
-    /// Limitation: a producer that retries a batch older than its last `RECENT`, or a reader of
-    /// messages from before the last `RECENT` batches, has the whole log read once a takeover; a
-    /// chain of checkpoints if long streams are read by number from their middle.
-    async fn whole(&mut self) -> anyhow::Result<()> {
-        (self.config, self.closed, self.stream_seq) = (None, None, None);
-        (self.producers, self.numbers) = Default::default();
-        self.grown = 0;
-        let read = self.read_on(0).await;
-        if read.is_err() {
-            self.config = None;
-        }
-        read
-    }
-
     /// The checkpoint's bytes to put in front of a batch of `batch` bytes, if one is due and
     /// both fit an append of `most`: the state as it is, which is the log before it.
-    /// Limitation: a stream of so many producers that their table does not fit holds no newer
-    /// checkpoint, and a takeover reads from its last; producers let go by age if that is met.
+    /// Limitation: a stream of so many producers that their table does not fit, or of batches
+    /// that leave no room for it, holds no newer checkpoint, and a takeover reads from its last;
+    /// producers let go by age if that is met.
     fn checkpoint(&mut self, batch: usize, most: usize, recent: usize) -> Option<Vec<u8>> {
         let config = self.config.as_ref().filter(|_| self.grown >= self.due)?;
         let state = Snapshot {
@@ -554,9 +566,14 @@ impl Ds {
         };
         let state = serde_json::to_value(state).expect("JSON");
         let bytes = ControlEvent::Checkpoint { state }.encode();
+        let len = bytes.len() as u64;
+        let due = self.due.max(CHECKPOINT_RATIO * len);
+        if self.grown >= due && batch + bytes.len() <= most {
+            return Some(bytes);
+        }
         // (not made again for each append until then)
-        self.due = self.due.max(CHECKPOINT_RATIO * bytes.len() as u64);
-        (self.grown >= self.due && batch + bytes.len() <= most).then_some(bytes)
+        self.due = due.max(self.grown + len);
+        None
     }
 
     /// The sequence number a read at `at` starts at, past the end if there is no such message.
@@ -610,13 +627,15 @@ impl Ds {
     }
 
     /// The messages from sequence number `from`, up to about `READ_BYTES` of them, and the
-    /// sequence number after the last event read.
-    async fn read(&self, from: u64) -> anyhow::Result<(Vec<Bytes>, u64)> {
-        let (mut out, mut at, mut bytes) = (vec![], from, 0);
+    /// sequence numbers of the first event read (past `from` where retention let it go) and
+    /// after the last.
+    async fn read(&self, from: u64) -> anyhow::Result<(Vec<Bytes>, u64, u64)> {
+        let (mut out, mut first, mut at, mut bytes) = (vec![], None, from, 0);
         while at < self.owner.len() && bytes < READ_BYTES as usize {
             let got = self.owner.read(at, READ_BYTES).await?;
             anyhow::ensure!(!got.is_empty(), "the stream's log read short at {at}");
             for (seq, b) in got {
+                first.get_or_insert(seq);
                 if let Some(Item::Data(d)) = Item::decode(&b) {
                     bytes += d.len();
                     out.push(d);
@@ -624,8 +643,25 @@ impl Ds {
                 at = seq + 1;
             }
         }
-        Ok((out, at))
+        Ok((out, first.unwrap_or(from), at))
     }
+}
+
+/// The state from the whole log, for what a checkpoint does not hold (model rule
+/// `older_from_log`). It is out of `g` while it is read (rule `whole_or_none`): cut short (the client went away) or
+/// failed, there is no state, and the stream is taken over again.
+/// Limitation: a producer that retries a batch older than its last `RECENT`, or a reader of
+/// messages from before the last `RECENT` batches, has the whole log read once a takeover, and
+/// the stream's other requests wait for it; a chain of checkpoints if long streams are read by
+/// number from their middle.
+async fn whole(g: &mut Option<Ds>) -> anyhow::Result<()> {
+    let mut ds = g.take().expect("a stream's state");
+    (ds.config, ds.closed, ds.stream_seq) = (None, None, None);
+    (ds.producers, ds.numbers) = Default::default();
+    (ds.grown, ds.whole) = (0, true);
+    ds.read_on(0).await?;
+    *g = Some(ds);
+    Ok(())
 }
 
 /// JSON mode: the media type is `application/json`.
@@ -651,6 +687,7 @@ async fn load(http: &Http, stream: &str) -> anyhow::Result<Ds> {
         producers: Producers::default(),
         stream_seq: None,
         numbers: Numbers::default(),
+        whole: false,
         grown: 0,
         due: http.part::<Durable>().checkpoint_every,
         // (model rule `timer_at_load`: a fresh load starts the idle timer at load time, by
@@ -662,7 +699,7 @@ async fn load(http: &Http, stream: &str) -> anyhow::Result<Ds> {
 }
 
 /// Whether `stream`'s log is one of this door's streams, or a fork of one: its first event but a
-/// fork's own is a config. None: there is no stream, or a fork's own event is all of it. Read as
+/// fork's own is a config, or, where retention took that, a batch's or a checkpoint of the door's. None: there is no stream, or a fork's own event is all of it. Read as
 /// any reader reads, with no claim, which would fence the owner of a stream that is another
 /// door's or an agent's.
 async fn ours(http: &Http, stream: &str) -> anyhow::Result<Option<bool>> {
@@ -687,8 +724,8 @@ async fn ours(http: &Http, stream: &str) -> anyhow::Result<Option<bool>> {
             match Item::decode(&e.payload) {
                 Some(Item::Fork(_)) => given = true,
                 first => {
-                    let config = matches!(first, Some(Item::Control(Control::Config(_))));
-                    return Ok(Some(config));
+                    let mine = matches!(first, Some(Item::Control(_)));
+                    return Ok(Some(mine || Snapshot::decode(&e.payload).is_some()));
                 }
             }
         }
@@ -869,6 +906,12 @@ fn failed(e: &dyn std::fmt::Display) -> Response<Body> {
 
 fn not_found() -> Response<Body> {
     refused(StatusCode::NOT_FOUND, "no such stream", &[])
+}
+
+/// 410: what was asked for is from before what retention kept of the stream.
+fn gone() -> Response<Body> {
+    let why = "that part of the stream is gone: its retention let it go";
+    refused(StatusCode::GONE, why, &[])
 }
 
 fn bad(why: &str) -> Response<Body> {
@@ -1070,7 +1113,7 @@ async fn body(
 enum Plan {
     Answer(Response<Body>),
     Store(Vec<Item>),
-    /// The state does not say: from the whole log it does (`Ds::whole`), and plans again.
+    /// The state does not say: from the whole log it does (`whole`), and plans again.
     Whole,
 }
 
@@ -1089,7 +1132,7 @@ async fn store(
     create: bool,
     mut plan: impl FnMut(&Ds) -> Plan,
 ) -> Result<u64, Response<Body>> {
-    let (mut again, t) = (false, request_time());
+    let (mut again, mut plain, t) = (false, false, request_time());
     loop {
         match create {
             true => creatable(http, stream, g).await?,
@@ -1097,12 +1140,13 @@ async fn store(
         }
         let (ds, fresh) = ready(http, held, stream, g, t).await?;
         let items = match plan(ds) {
+            Plan::Whole if ds.whole => return Err(gone()),
             Plan::Whole => {
-                if let Err(e) = ds.whole().await {
+                if let Err(e) = whole(g).await {
                     if !reclaims(&e) || again {
                         return Err(failed(&e));
                     }
-                    (*g, again) = (None, true);
+                    again = true;
                 }
                 continue;
             }
@@ -1125,7 +1169,8 @@ async fn store(
             return Err(refused(StatusCode::PAYLOAD_TOO_LARGE, &why, &[]));
         }
         let door = http.part::<Durable>();
-        let ckpt = ds.checkpoint(size, most, door.recent);
+        let room = !plain && bytes.len() < MAX_EVENTS_PER_BATCH as usize;
+        let ckpt = (room.then(|| ds.checkpoint(size, most, door.recent))).flatten();
         let events: Vec<(u64, &[u8])> = (ckpt.iter().chain(&bytes))
             .map(|b| (now_us, &b[..]))
             .collect();
@@ -1150,6 +1195,12 @@ async fn store(
             }
             Err(e) => {
                 *g = None;
+                // (a node's segment is too small for both, and nothing was stored: the batch is
+                // no more than it was without the checkpoint)
+                if ckpt.is_some() && matches!(e.downcast_ref(), Some(OwnerRefused::Malformed)) {
+                    plain = true;
+                    continue;
+                }
                 // (refused for another gateway's takeover or delete, or the owner's node
                 // restarted or is down: nothing was stored, and the stream is claimed again
                 // from its log)
@@ -1611,7 +1662,8 @@ async fn post(
         };
         if let Some(by) = &ds.closed {
             let again = producer.is_some() && by.as_ref() == producer.as_ref();
-            if again || (close && body.is_empty()) {
+            let there = expected.is_none_or(|n| n == ds.owner.len());
+            if again || (close && body.is_empty() && there) {
                 let mut h = vec![tail(), closed()];
                 h.extend(producer.iter().flat_map(mine));
                 return Plan::Answer(reply(StatusCode::NO_CONTENT, Bytes::new(), &h));
@@ -1769,6 +1821,8 @@ fn joined(json: bool, msgs: &[Bytes]) -> Bytes {
 /// and closure then, as this gateway knew them.
 struct Found {
     msgs: Vec<Bytes>,
+    /// It was asked for events that retention let go.
+    trimmed: bool,
     /// Where it started, and its first message's number if it was asked by number.
     start: u64,
     number: Option<u64>,
@@ -1859,6 +1913,9 @@ async fn found(
                 Err(e) if reclaims(&e) => break None,
                 r => {
                     let f = r.map_err(|e| failed(&e))?;
+                    if f.trimmed {
+                        return Err(gone());
+                    }
                     (f, (ds.owner.epoch(), ds.since), ds.owner.looking())
                 }
             }
@@ -1904,20 +1961,28 @@ async fn found(
         if past(ds) {
             return Err(bad("past the stream's tail"));
         }
-        let read = match from(ds) {
-            Some(from) => read_from(ds, at, from).await,
+        let Some(first) = from(ds) else {
             // (a message from before the checkpoint the state came from)
-            None => match ds.whole().await {
-                Ok(()) => continue,
-                Err(e) => Err(e),
-            },
+            if ds.whole {
+                return Err(gone());
+            }
+            match whole(&mut g).await {
+                Ok(()) => {}
+                Err(e) if reclaims(&e) && !again => {
+                    again = true;
+                    known(http, stream, &mut g).await?;
+                }
+                Err(e) => return Err(failed(&e)),
+            }
+            continue;
         };
-        match read {
+        match read_from(ds, at, first).await {
             Err(e) if reclaims(&e) && !again => {
                 (*g, again) = (None, true);
                 known(http, stream, &mut g).await?;
             }
             Err(e) => return Err(failed(&e)),
+            Ok(f) if f.trimmed => return Err(gone()),
             Ok(mut f) => {
                 let claim = (ds.owner.epoch(), ds.since);
                 f.up = f.next >= f.len
@@ -1943,10 +2008,11 @@ fn reclaims(e: &anyhow::Error) -> bool {
 async fn read_from(ds: &Ds, at: At, from: u64) -> anyhow::Result<Found> {
     ds.touch();
     let len = ds.owner.len();
-    let (msgs, next) = ds.read(from).await?;
+    let (msgs, first, next) = ds.read(from).await?;
     let c = ds.config.as_ref().expect("a stream");
     Ok(Found {
         msgs,
+        trimmed: from > 0 && first > from,
         start: from,
         number: match at {
             At::Message(n) => Some(n),
@@ -2007,6 +2073,8 @@ async fn get(
             _ => return refused(StatusCode::SERVICE_UNAVAILABLE, "too many tails open", &[]),
         },
     };
+    // (the same request is another read later: no cache keeps its answer)
+    let moves = matches!(at, At::Now | At::Last(_));
     let rx = held.tail.subscribe();
     let writer = tenant.cfg.writes(stream);
     let f = match found(http, &held, stream, at, writer).await {
@@ -2031,7 +2099,6 @@ async fn get(
                 h.push(("stream-closed", "true".into()));
             }
             h.extend(f.numbered());
-            let moves = matches!(at, At::Now | At::Last(_));
             // (not known to be up to date, it is not kept: a client asks on from it at once)
             if moves || (f.next >= f.len && !up) {
                 h.push(("cache-control", "no-store".into()));
@@ -2064,7 +2131,12 @@ async fn get(
         }
         Some("long-poll") => {
             let _places = places;
-            long_poll(http, tenant, &held, stream, f, rx, cursor).await
+            let mut r = long_poll(http, tenant, &held, stream, f, rx, cursor).await;
+            if moves {
+                let kept = "no-store".parse().expect("a header");
+                r.headers_mut().insert("cache-control", kept);
+            }
+            r
         }
         Some("sse") => {
             let numbered = f.numbered();
@@ -3604,6 +3676,13 @@ mod model {
             (409, Some("true"))
         );
         let tail = refused.h("stream-next-offset").unwrap().to_string();
+        // (one that closes it only where it read the end: another closed it further on)
+        for (end, status) in [(&offset(1), 409), (&tail, 204)] {
+            let close = format!("stream-closed: true\r\nstream-expected-offset: {end}\r\n");
+            let got = ask(at, "POST", s, &close, "").await;
+            assert_eq!((got.status, got.h("stream-closed")), (status, Some("true")));
+            assert_eq!(got.h("stream-next-offset"), Some(&tail[..]));
+        }
         let got = ask(at, "GET", s, "", "").await;
         assert_eq!(
             (got.body.as_str(), got.h("stream-closed")),
@@ -4328,10 +4407,15 @@ mod model {
         // one claimed and not written yet)
         // (one forked at its start and not written since: the fork event is all it holds)
         let fork = || leader0_client_agents::fork_event("acme/agent", 0);
+        let (from, to, note) = (1, "b".into(), String::new());
+        let handoff = ControlEvent::Handoff { from, to, note }.encode();
+        let state = serde_json::json!({"step": 1});
         for (name, events) in [
             ("agent", vec![b"step 1".to_vec(), b"step 2".to_vec()]),
             ("forked", vec![fork(), b"step 2".to_vec()]),
             ("begun", vec![fork()]),
+            ("handed", vec![handoff]),
+            ("saved", vec![ControlEvent::Checkpoint { state }.encode()]),
             ("claimed", vec![]),
         ] {
             let stream = format!("acme/{name}");
@@ -5080,6 +5164,16 @@ mod model {
         // (the last ones are others once another is appended: no cache keeps them)
         let last = ask(at, "GET", &format!("{s}?last=1"), "", "").await;
         assert_eq!(last.h("cache-control"), Some("no-store"));
+        let polled = "/v1/stream/polled";
+        assert_eq!(ask(at, "PUT", polled, json, "0").await.status, 201);
+        for q in ["last=1", "offset=now"] {
+            let q = format!("{polled}?{q}&live=long-poll");
+            let (got, _) = tokio::join!(ask(at, "GET", &q, "", ""), async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                ask(at, "POST", polled, json, "7").await
+            });
+            assert_eq!(got.h("cache-control"), Some("no-store"), "{q} {got:?}");
+        }
         let mut c = TcpStream::connect(at).await.unwrap();
         let req = format!("GET {s}?last=2&live=sse HTTP/1.1\r\nauthorization: Bearer acme\r\n\r\n");
         c.write_all(req.as_bytes()).await.unwrap();
@@ -5195,6 +5289,167 @@ mod model {
         drop(n);
         assert_eq!(ask(a, "GET", &first, "", "").await.status, 503);
         assert_eq!(ask(b, "POST", s, &retry, &body).await.status, 503);
+    }
+
+    /// Why: a client may go away while its request reads the whole log, and the request ends
+    /// there, wherever it is. What it had read by then is not the stream's state: served as it,
+    /// a closed stream took an append and a producer's batch was stored twice.
+    #[tokio::test]
+    async fn a_read_of_the_whole_log_cut_short_leaves_no_half_of_the_state() {
+        let (node, _n, _d) = node_of(8 << 20).await;
+        let small = |h: &mut Http| {
+            let d = h.part_mut::<Durable>();
+            (d.checkpoint_every, d.recent) = (1, 0);
+        };
+        let (_w, at) = door(node, small).await;
+        let s = "/v1/stream/cut";
+        assert_eq!(ask(at, "PUT", s, TEXT, "").await.status, 201);
+        let body = "x".repeat(READ_BYTES as usize * 2 / 5);
+        for seq in 0..4 {
+            let got = ask(at, "POST", s, &producing("p", 0, seq), &body).await;
+            assert_eq!(got.status, 200, "{got:?}");
+        }
+        let close = ask(at, "POST", s, "stream-closed: true\r\n", "").await;
+        assert_eq!(close.status, 204, "{close:?}");
+        let (h, at) = door(node, small).await;
+        let (mut most, mut cut) = (0, 0);
+        loop {
+            // (from the stream's checkpoint again, as a gateway that takes it over)
+            let held = h.part::<Durable>().streams.held("acme/cut", 1);
+            *held.ds.write().await = None;
+            assert_eq!(ask(at, "HEAD", s, "", "").await.status, 200);
+            let mut left = most;
+            let mut read = Box::pin(found(&h, &held, "acme/cut", At::Message(0), true));
+            let ended = std::future::poll_fn(|cx| match read.as_mut().poll(cx) {
+                std::task::Poll::Ready(r) => std::task::Poll::Ready(Some(r)),
+                std::task::Poll::Pending if left == 0 => std::task::Poll::Ready(None),
+                std::task::Poll::Pending => {
+                    left -= 1;
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+            drop(read);
+            let head = ask(at, "HEAD", s, "", "").await;
+            assert_eq!(head.h("stream-messages"), Some("4"), "cut at {most}");
+            assert_eq!(head.h("stream-closed"), Some("true"), "cut at {most}");
+            assert_eq!(ask(at, "POST", s, TEXT, "late").await.status, 409);
+            if let Some(got) = ended {
+                assert_eq!(got.ok().unwrap().start, 2);
+                break;
+            }
+            (most, cut) = (most + 1, cut + 1);
+        }
+        assert!(cut > 2, "cut {cut} times");
+    }
+
+    /// Why: retention keeps a stream from its last checkpoint on. What it kept is still the
+    /// door's stream, read, appended to and deleted; what it took is said to be gone, not
+    /// skipped in silence nor given another message's number.
+    #[tokio::test]
+    async fn a_stream_that_retention_trimmed_is_served_from_what_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_held, node) = leader0_node::test_util::reserve();
+        let mut cfg = NodeConfig::single(0, "d0", dir.path().into(), "tok".into());
+        (cfg.segment_size, cfg.listen_tcp) = (1 << 20, Some(node));
+        cfg.retention_bytes = Some(1 << 20);
+        let n = Node::open_as(cfg).await.unwrap();
+        n.spawn_listeners().await.unwrap();
+        let every = |bytes, recent| {
+            move |h: &mut Http| {
+                let d = h.part_mut::<Durable>();
+                (d.checkpoint_every, d.recent) = (bytes, recent);
+            }
+        };
+        let json = "content-type: application/json\r\n";
+        let fill = "x".repeat(300 << 10);
+        let (s, plain) = ("/v1/stream/kept", "/v1/stream/unmarked");
+        let (_h, at) = door(node, every(1, 1)).await;
+        let (_g, no) = door(node, every(u64::MAX, 1)).await;
+        assert_eq!(ask(no, "PUT", plain, json, "[0]").await.status, 201);
+        assert_eq!(ask(no, "POST", plain, json, "[1]").await.status, 204);
+        assert_eq!(ask(at, "PUT", s, json, "[0]").await.status, 201);
+        let by = |seq| format!("{json}{}", &producing("p", 0, seq)[TEXT.len()..]);
+        for seq in 0..8 {
+            let body = format!("[{}, \"{fill}\"]", seq + 1);
+            assert_eq!(ask(at, "POST", s, &by(seq), &body).await.status, 200);
+        }
+        assert_eq!(ask(no, "POST", plain, json, "[2]").await.status, 204);
+        for _ in 0..3 {
+            n.apply_retention().await.unwrap();
+        }
+        let (h, at) = door(node, every(1, 1)).await;
+        let head = ask(at, "HEAD", s, "", "").await;
+        let said = (head.status, head.h("stream-messages"));
+        assert_eq!(said, (200, Some("17")), "{head:?}");
+        let got = ask(at, "GET", &format!("{s}?last=1"), "", "").await;
+        assert_eq!((got.status, got.h("stream-message")), (200, Some("16")));
+        // (from the start is from what is kept)
+        let got = ask(at, "GET", s, "", "").await;
+        assert_eq!(got.status, 200);
+        assert!(!got.body.starts_with("[0"), "nothing was trimmed");
+        for q in ["message=0", "last=17", &format!("offset={}", offset(1))] {
+            // (of a gateway that holds the stream, and of one that takes it over)
+            let (_h, new) = door(node, every(1, 1)).await;
+            for at in [new, at] {
+                let got = ask(at, "GET", &format!("{s}?{q}"), "", "").await;
+                assert_eq!(got.status, 410, "{q} {got:?}");
+            }
+        }
+        // (a batch from before: whether it was stored is not known any more)
+        let body = format!("[1, \"{fill}\"]");
+        assert_eq!(ask(at, "POST", s, &by(0), &body).await.status, 410);
+        assert_eq!(ask(at, "POST", s, &by(8), "[17]").await.status, 200);
+        assert_eq!(ask(at, "PUT", s, json, "").await.status, 200);
+        assert_eq!(ask(at, "DELETE", s, "", "").await.status, 204);
+        assert_eq!(ask(at, "PUT", s, json, "").await.status, 201);
+        // (one with no checkpoint lost what says what it is)
+        let mut log = h.client.consumer_at("acme/unmarked", Default::default());
+        if let Some(e) = log.poll(1).await.unwrap().first() {
+            assert!(!e.payload.starts_with(b"c{\"Config"), "nothing was trimmed");
+            assert_eq!(ask(at, "GET", plain, "", "").await.status, 404);
+            assert_eq!(ask(at, "PUT", plain, json, "").await.status, 409);
+        }
+    }
+
+    /// Why: a checkpoint is the door's own, and an append that is stored without it is not
+    /// refused for it: neither one of as many messages as an append has events, nor one that
+    /// fills the node's segment.
+    #[tokio::test]
+    async fn an_append_a_checkpoint_does_not_fit_is_stored_without_it() {
+        let json = "content-type: application/json\r\n";
+        let most = leader0_wire::proto::MAX_EVENTS_PER_BATCH - 1;
+        let many = format!("[{}1]", "1,".repeat(most as usize - 1));
+        // (its producers' table: 60 KB in a checkpoint)
+        let full = format!("[\"{}\"]", "x".repeat((1 << 20) - (20 << 10)));
+        for (i, (segment, body)) in [(4 << 20, many), (1 << 20, full)].iter().enumerate() {
+            let (node, _n, _d) = node_of(*segment).await;
+            let (h, at) = door(node, |h| h.part_mut::<Durable>().checkpoint_every = 1).await;
+            let s = &format!("/v1/stream/full-{i}");
+            assert_eq!(ask(at, "PUT", s, json, "").await.status, 201);
+            for p in 0..60 {
+                let by = producing(&format!("{p}{}", "p".repeat(1000)), 0, 0);
+                let by = format!("{json}{}", &by[TEXT.len()..]);
+                assert_eq!(ask(at, "POST", s, &by, "[0]").await.status, 200);
+            }
+            // (as many bytes stored as make a checkpoint of that table due with the next)
+            let fill = format!("[\"{}\"]", "x".repeat(230 << 10));
+            assert_eq!(ask(at, "POST", s, json, &fill).await.status, 204);
+            let due = async || {
+                let held = h
+                    .part::<Durable>()
+                    .streams
+                    .held(&format!("acme/full-{i}"), 1);
+                let g = held.ds.read().await;
+                let ds = g.as_ref().unwrap();
+                (ds.grown >= ds.due, ds.owner.checkpoint_seq())
+            };
+            let (is_due, last) = due().await;
+            assert!(is_due, "no checkpoint is due");
+            let got = ask(at, "POST", s, json, body).await;
+            assert_eq!(got.status, 204, "{i} {got:?}");
+            assert_eq!(due().await.1, last, "stored with a checkpoint");
+        }
     }
 
     /// A step of `a_stream_s_state_is_the_reference_s_whatever_was_checkpointed`.

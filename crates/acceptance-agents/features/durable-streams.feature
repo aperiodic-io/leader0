@@ -139,3 +139,15 @@ Feature: A client of the Durable Streams protocol reads and writes through the g
     And producer "p" of tenant "acme" sending its 64 KiB batch 23 to durable stream "long" is answered 204
     And producer "p" of tenant "acme" sending its 64 KiB batch 24 to durable stream "long" is answered 200
     And tenant "acme" reads batches 3 on from message 3 of durable stream "long"
+
+  Scenario: A stream trimmed by retention is served from what is kept, and says that the rest is gone
+    Given a 1-node cluster with 1 MiB segments and 4 MiB retention
+    And the service's gateway where tenant "acme" holds a token for "acme/"
+    When tenant "acme" creates durable stream "old" with content type "text/plain"
+    And producer "p" of tenant "acme" appends 120 batches of 64 KiB to durable stream "old"
+    And retention has run on node 0
+    And the gateway is killed and restarted
+    Then durable stream "old" of tenant "acme" holds 120 messages
+    And tenant "acme" reading message 0 of durable stream "old" is answered 410
+    And tenant "acme" reads batches 119 on from message 119 of durable stream "old"
+    And producer "p" of tenant "acme" sending its 64 KiB batch 120 to durable stream "old" is answered 200

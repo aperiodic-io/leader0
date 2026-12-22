@@ -223,7 +223,7 @@ mod tests {
                 ("otlp", otlp::cases().len(), 7),
                 ("router", router::cases().len(), 13),
                 ("session", session::cases().len(), 8),
-                ("stream_state", stream_state::cases().len(), 8),
+                ("stream_state", stream_state::cases().len(), 9),
                 ("tasks", tasks::cases().len(), 7),
             ],
         );

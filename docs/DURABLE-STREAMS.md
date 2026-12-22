@@ -62,6 +62,8 @@ reads what it missed, then decides again.
 - A `409` with `Stream-Closed` is a closed stream's, and one with `Producer-Expected-Seq` a gap in a
   producer's batches.
 - A writer that leaves the header out is accepted, as the protocol says.
+- **Upgrade every gateway first.** One of a release before 0.10 does not know the header, and stores
+  the append wherever the stream ends.
 - A stream deleted and created again starts its offsets again: an append that expects one of the
   old stream's is stored if the new one ends there.
 
@@ -86,13 +88,22 @@ Both take `live=long-poll` and `live=sse`, as `offset` does. An answer holds abo
 read on from its `Stream-Next-Offset` until it says `Stream-Up-To-Date`. A number past the end is
 refused with `400`; the number of the next message is the end, and reads nothing.
 
+A `HEAD`, and a number past the end, are answered from what the gateway asked knows of the stream,
+which may be behind for a moment what another gateway stored.
+
 ## What it costs
 
 - One request, and so one batch, is at most about 3.75 MiB.
 - A gateway holds the streams it serves. The first request for one, after a restart or when
   another gateway served it, takes it over: the gateway reads the stream from its last
-  checkpoint, which it writes with an append about every MiB, not from its start. A producer
-  that retries a batch older than its last 1,024, or a read by number from before the
-  stream's last 1,024 batches, reads the whole stream once.
+  checkpoint, which it writes with an append about every MiB, not from its start. (A
+  checkpoint needs room beside an append: a stream whose appends are all near the most a request
+  holds has none.) A producer that retries a batch older than its last 1,024, or a read by
+  number from before the stream's last 1,024 batches, reads the whole stream once a takeover, and
+  the stream's other requests wait for it.
+- **Retention keeps a stream from its last checkpoint on**, however old: a stream that is written
+  no more keeps its end, a MiB or a few. Delete it, or give it a `Stream-TTL`. What was before is
+  answered `410`, by offset or by number, and so is the retry of a batch from then. Offset `-1`
+  reads from what is kept. A stream trimmed before it had a checkpoint is `404`.
 - Two gateways that write one stream take it over from each other at every append. Each answer is
   right, but slower: send a stream's requests to one gateway where you can.

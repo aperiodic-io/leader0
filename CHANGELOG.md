@@ -45,7 +45,9 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   (docs/DURABLE-STREAMS.md): `Stream-Expected-Offset` on an append stores it only if the stream still
   ends there (409 with `Stream-Next-Offset` if not), `?message=` and `?last=` read by message number,
   and HEAD says how many messages there are. A gateway that takes a long stream over reads it from
-  a checkpoint, which it writes in the stream's log, and no longer from its start.
+  a checkpoint, which it writes in the stream's log, and no longer from its start. Retention
+  keeps a stream from its last checkpoint on, and the door serves what is kept (410 for what is
+  not); before, a stream that retention had trimmed was 404.
 
 - The SDKs' packages carry the trace codec, for the encoders of their gateway clients: the npm
   package, and the Python wheel for Linux x86_64 with glibc 2.34 or newer. Elsewhere

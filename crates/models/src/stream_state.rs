@@ -40,7 +40,9 @@
 //! - `ckpt_tail`: a takeover reads the events after the checkpoint (`load`); off, the
 //!   checkpoint alone is its table.
 //! - `older_from_log`: a batch older than what the checkpoint holds of its producer is looked
-//!   for in the whole log (`Ds::whole`); off, it is taken for one not stored.
+//!   for in the whole log (`whole`); off, it is taken for one not stored.
+//! - `whole_or_none`: a read of the whole log that ends short (its client went away) leaves the
+//!   gateway no table (`whole`); off, what it had read by then is its table.
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
 
@@ -111,6 +113,7 @@ struct StreamState {
     fresh_reads: bool,
     ckpt_tail: bool,
     older_from_log: bool,
+    whole_or_none: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -131,7 +134,7 @@ fn stored(t: &mut Table, writer: u8, seq: u8) {
     }
 }
 
-/// The table of the whole log (`Ds::whole`).
+/// The table of the whole log (`whole`).
 fn whole(log: &[Entry]) -> Table {
     let mut t = Table::default();
     for e in log {
@@ -289,6 +292,16 @@ impl Model for StreamState {
                 s.gw[g] = Gateway::default();
                 out.push(s);
             }
+            // (a read of the whole log, for what a checkpoint left out, ends short: that it
+            // leaves no table is the step above)
+            let left_out = |t: &Table| t.iter().any(|k| k.base > 0);
+            if !self.whole_or_none && st.gw[g].table.as_ref().is_some_and(left_out) {
+                for read in 0..st.gw[g].len as usize {
+                    let mut s = st.clone();
+                    s.gw[g].table = Some(whole(&st.log[..read]));
+                    out.push(s);
+                }
+            }
             for w in 0..WRITERS {
                 let writer = &st.writers[w];
                 if !writer.waits && writer.seq < SEQS {
@@ -358,6 +371,7 @@ const BASE: StreamState = StreamState {
     fresh_reads: true,
     ckpt_tail: true,
     older_from_log: true,
+    whole_or_none: true,
 };
 
 fn run(m: StreamState) -> CheckResult {
@@ -445,6 +459,16 @@ pub fn cases() -> Vec<Case> {
                 })
             },
         ),
+        case(
+            "stream_state/MC_stream_state_half_a_log",
+            Some("StoredNotRefused"),
+            || {
+                run(StreamState {
+                    whole_or_none: false,
+                    ..BASE
+                })
+            },
+        ),
     ]
 }
 
@@ -496,6 +520,11 @@ mod tests {
                 "stream_state/MC_stream_state_older_forgotten",
                 Some("NoDuplicate"),
                 18613,
+            ),
+            (
+                "stream_state/MC_stream_state_half_a_log",
+                Some("StoredNotRefused"),
+                60712,
             ),
         ];
         assert_eq!(got, want);
