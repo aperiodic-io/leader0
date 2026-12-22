@@ -303,6 +303,9 @@ jobs:
       - id: base
         run: |
           base=$(git merge-base HEAD origin/"${{ github.base_ref }}")
+          # (a base from while clustering was out of this repository runs no 3-node mesh: compared
+          # with the last commit of main that had it)
+          git cat-file -e "$base:crates/cluster/Cargo.toml" 2>/dev/null || base=243f546f6a2ac5632b3f148de2828642105970ce
           { echo "sha=$base"; echo "key=perf-base-v1-$base-${{ hashFiles('.github/workflows/ci.yml') }}"; } >> "$GITHUB_OUTPUT"
       - id: kept
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
