@@ -360,3 +360,49 @@ async fn new_streams_are_taken_again_once_the_node_is_under_its_budget() {
         .await;
     assert_eq!(parse_frame_ack(&r.unwrap()).unwrap().status, AckStatus::Ok);
 }
+
+/// Why: a reader far behind asks for its backlog a megabyte an answer, as fast as answers
+/// come; read and encoded on the thread that serves, that holds back the live feeds and the
+/// appends (catch-up.feature, whose latencies do not tell it apart on a busy runner). With
+/// the runtime's one blocking thread taken, a cursor read is answered once it is free: this
+/// fails on a read and encode both made on the serving thread, not on one of the two.
+#[cfg(not(any(feature = "sim", shuttle)))]
+#[test]
+fn a_cursor_read_is_read_off_the_thread_that_serves() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let d = tempfile::tempdir().unwrap();
+        let c = NodeConfig::single(0, "a", d.path().into(), "tok".into());
+        let node = Node::open(c).await.unwrap();
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let b = Batch::encode(&log, 0, &[(0, &b"x"[..])]).unwrap();
+        let ack = node.append(1, b).await;
+        assert!(ack.is_success(), "{ack:?}");
+        let read = Control::ReadCursor {
+            stream: "s".into(),
+            cursor: vec![],
+            max_bytes: 1 << 20,
+            times: false,
+        };
+        let read = Frame::new(Kind::Control, 2, serde_json::to_vec(&read).unwrap().into());
+        let (free, held) = std::sync::mpsc::channel::<()>();
+        let holder = tokio::task::spawn_blocking(move || held.recv());
+        let answer = node.handle(read, Ident::Client);
+        tokio::pin!(answer);
+        let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut answer).await;
+        assert!(early.is_err(), "read on the serving thread: {early:?}");
+        free.send(()).unwrap();
+        holder.await.unwrap().unwrap();
+        let answer = answer.await.unwrap();
+        assert_eq!(answer.kind, Kind::Batches);
+        assert!(!answer.body.is_empty());
+    });
+}

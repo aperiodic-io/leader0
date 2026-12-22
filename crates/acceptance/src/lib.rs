@@ -193,9 +193,9 @@ pub struct Mesh {
     pub unread: Option<(Arc<MeshClient>, leader0_wire::client::Many)>,
     /// That client reading its feed slowly: what stops it, and the batches it read.
     pub slow: Option<(Arc<AtomicBool>, tokio::task::JoinHandle<u64>)>,
-    /// How long the followed stream's batches took on average to reach the feed, as last
+    /// How long half of the followed stream's batches took to reach the feed, as last
     /// measured (catch-up.feature).
-    pub followed_mean: Option<Duration>,
+    pub followed_median: Option<Duration>,
     /// Set while the subscribers told to wait do not read (`a subscriber on node N that does
     /// not read until told to`).
     pub subs_wait: Arc<AtomicBool>,
@@ -4399,12 +4399,17 @@ pub async fn reads_slowly(w: &mut Mesh, n: u64) {
 
 /// The followed stream's batches, appended one at a time, each timed from its append to its
 /// arrival on the feed; and with a reader catching up, it stopped, how much it read, and the
-/// batches' average against the one measured before it began. The bound is the larger of a
-/// ratio and a margin: on two cores a baseline under a millisecond more than doubles while the
-/// reader runs (1.86 ms against 0.80 ms), while a reader served on the runtime thread takes it
-/// 2.5 to 3.3 ms higher (before an earlier change).
+/// batches' median against the one measured before it began. A reader on a good node raises
+/// it by 1.6 ms at most here (2 to 4 cores); an average also moves with a few batches a busy
+/// runner stalls, and crossed the bound with nothing wrong. The bound is the larger of a ratio
+/// and a margin: on two cores a baseline under a millisecond more than doubles while the reader
+/// runs (1.86 ms against 0.80 ms). A reader's answer read and encoded on the runtime thread
+/// raises this latency by 2 to 3.9 ms, too near a busy runner to fail here every time:
+/// `leader0-node`'s `a_cursor_read_is_read_off_the_thread_that_serves` fails on it. A median
+/// does not see stalls of under half the batches; the 99th percentile sees those of over 1 in
+/// 100 that are longer than the step's bound.
 #[then(
-    regex = r"^batches appended to the followed stream for (\d+) seconds reach the feed, 99 of every 100 within (\d+) milliseconds(?:, and on average within (\d+) times as long as before the reader or (\d+) microseconds longer, whichever is more)?$"
+    regex = r"^batches appended to the followed stream for (\d+) seconds reach the feed, 99 of every 100 within (\d+) milliseconds(?:, and half of them within (\d+) times as long as before the reader or (\d+) microseconds longer, whichever is more)?$"
 )]
 pub async fn followed_within_p99(w: &mut Mesh, secs: u64, ms: u64, times: String, us: String) {
     let writer = w.client();
@@ -4445,18 +4450,18 @@ pub async fn followed_within_p99(w: &mut Mesh, secs: u64, ms: u64, times: String
             "the slow client read {read} batches: it was not reading"
         );
     }
-    let mean = took.iter().sum::<Duration>() / took.len() as u32;
+    took.sort();
+    let median = took[took.len() / 2];
     // (none: the feed alone, measured as what the next is held to)
     if let (Ok(times), Ok(us)) = (times.parse::<u32>(), us.parse::<u64>()) {
-        let before = w.followed_mean.expect("measured before the reader");
+        let before = w.followed_median.expect("measured before the reader");
         let bound = (before * times).max(before + Duration::from_micros(us));
         assert!(
-            mean <= bound,
-            "on average {mean:?}, against {before:?} before (at most {bound:?})"
+            median <= bound,
+            "half of them within {median:?}, against {before:?} before (at most {bound:?})"
         );
     }
-    w.followed_mean = Some(mean);
-    took.sort();
+    w.followed_median = Some(median);
     let p99 = took[took.len() * 99 / 100];
     assert!(
         p99 <= Duration::from_millis(ms),
