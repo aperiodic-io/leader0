@@ -1551,8 +1551,8 @@ mod props {
             int(&mut f, 1, 5, 0); // nulls
             int(&mut f, 1, 5, 1); // rows
             int(&mut f, 1, 5, 8); // RLE_DICTIONARY
-            int(&mut f, 1, 5, levels);
-            int(&mut f, 1, 5, 0);
+            int(&mut f, 1, 5, levels - 1);
+            int(&mut f, 1, 5, 1);
             f.push(if stored { 0x12 } else { 0x11 }); // is_compressed
             f.extend([0, 0]);
             let pages = [dictionary.clone(), with(f, &body)].concat();
@@ -1600,6 +1600,242 @@ mod props {
         }
         let uuid = Schema::parse_str(r#"{"type":"string","logicalType":"uuid"}"#).unwrap();
         assert!(avro_block(&uuid, 1, b"\x02x").is_err());
+    }
+
+    /// Why: what a compaction counts and what the walk charges are what keeps a file readable:
+    /// each term, to the byte.
+    #[test]
+    fn what_events_and_pages_are_charged_is_exact() {
+        assert_eq!(INFLATED_BYTES, 128 << 20);
+        assert_eq!(MERGE_BYTES, 1 << 29);
+        let cols = vec![
+            Some(Val::Str("abc".into())),
+            None,
+            Some(Val::List(vec![])),
+            Some(Val::List(vec!["ab".into(), "".into()])),
+            Some(Val::Map(vec![])),
+            Some(Val::Map(vec![
+                ("k".into(), Some("v".into())),
+                ("n".into(), None),
+            ])),
+        ];
+        let r = row(b"payload".to_vec(), cols);
+        let text = |n: usize| 32 + n as u64;
+        let fixed = 128 + text(r.stream.len()) + text(r.writer.len()) + 4 * 8;
+        let body = text(r.key.len()) + text(7);
+        let values = text(3) + 64 + 64 + 66 + 64 + 131;
+        assert_eq!(events_bytes(&[r]), fixed + body + values);
+
+        // (a list's chunk: its dictionary of one value, then a plain page of one)
+        let body = zstd_frame(b"\x01\0\0\0x");
+        let n = body.len() as i64;
+        let pages = [with(page(2, 5, n, 1), &body), with(page(0, 5, n, 1), &body)].concat();
+        let c = Chunk {
+            repetition: 2,
+            ..Default::default()
+        };
+        let file = chunked(&pages, 1, true, c);
+        let r = SerializedFileReader::new(file.clone()).unwrap();
+        let mut budget = Budget::new(1000);
+        check_pages(&file, r.metadata(), 1 << 20, &mut budget).unwrap();
+        assert_eq!(1000 - budget.left, (64 + 5 + 32) + (64 + 5 + 32));
+        // (a dictionary of numbers is no string's: its lengths are not read)
+        let numbers = zstd_frame(&[9, 0, 0, 0, 9, 0, 0, 0]);
+        let int32 = Chunk { physical: 1, ..c };
+        let pages = with(page(2, 8, numbers.len() as i64, 2), &numbers);
+        check(&chunked(&pages, 1, true, int32)).unwrap();
+    }
+
+    /// Why: a page's values may inflate to what its levels leave of its declared size, no more.
+    #[test]
+    fn a_v2_page_s_values_inflate_to_no_more_than_its_levels_leave() {
+        let values = zstd_frame(&[1, 2, 0]);
+        let body = [&[9u8, 9][..], &values].concat();
+        for (uncompressed, ok) in [(5, true), (4, false)] {
+            let mut f = vec![];
+            int(&mut f, 1, 5, 3);
+            int(&mut f, 1, 5, uncompressed);
+            int(&mut f, 1, 5, body.len() as i64);
+            f.push(0x5c);
+            for v in [1, 0, 1, 8, 1, 1] {
+                int(&mut f, 1, 5, v);
+            }
+            f.extend([0, 0]);
+            let dictionary = zstd_frame(b"\x01\0\0\0x");
+            let pages = [
+                with(page(2, 5, dictionary.len() as i64, 1), &dictionary),
+                with(f, &body),
+            ]
+            .concat();
+            let c = Chunk {
+                repetition: 2,
+                ..Default::default()
+            };
+            assert_eq!(check(&chunked(&pages, 1, true, c)).is_ok(), ok);
+        }
+    }
+
+    /// Why: a row's charge is its values' bytes, however they nest.
+    #[test]
+    fn each_kind_of_value_read_is_charged_its_bytes() {
+        let list = Some(Val::List(vec!["ab".into(), "".into()]));
+        let map = Some(Val::Map(vec![
+            ("k".into(), Some("vv".into())),
+            ("n".into(), None),
+        ]));
+        let text = Some(Val::Str("abc".into()));
+        let rows = vec![row(vec![], vec![list, map, text, None])];
+        let file = Bytes::from(write_rows(&rows, &columns(), 1).unwrap());
+        let r = SerializedFileReader::new(file).unwrap();
+        let read = r.get_row_iter(None).unwrap().next().unwrap().unwrap();
+        let cols = columns();
+        let of = |name: &str| {
+            let (_, f) = read.get_column_iter().find(|(n, _)| *n == name).unwrap();
+            field_bytes(f)
+        };
+        assert_eq!(of(&cols[0].name), 8 + (8 + 2) + 8);
+        assert_eq!(of(&cols[1].name), 8 + (9 + 10) + (9 + 8));
+        assert_eq!(of(&cols[2].name), 8 + 3);
+
+        // (a struct: none this node writes, one another writer may)
+        use parquet::data_type::{ByteArray, ByteArrayType};
+        let schema = parquet::schema::parser::parse_message_type(
+            "message m { required group g { required binary s (UTF8); } }",
+        )
+        .unwrap();
+        let mut file = vec![];
+        let mut w = parquet::file::writer::SerializedFileWriter::new(
+            &mut file,
+            std::sync::Arc::new(schema),
+            Default::default(),
+        )
+        .unwrap();
+        let mut group = w.next_row_group().unwrap();
+        let mut column = group.next_column().unwrap().unwrap();
+        column
+            .typed::<ByteArrayType>()
+            .write_batch(&[ByteArray::from("abcd")], None, None)
+            .unwrap();
+        column.close().unwrap();
+        group.close().unwrap();
+        w.close().unwrap();
+        let r = SerializedFileReader::new(Bytes::from(file)).unwrap();
+        let read = r.get_row_iter(None).unwrap().next().unwrap().unwrap();
+        let (_, f) = read.get_column_iter().next().unwrap();
+        assert_eq!(field_bytes(f), 8 + (8 + 4));
+    }
+
+    /// Why: what the walk reads of a header is what it checks: each field in its place, none
+    /// left out, given twice or of another page's kind.
+    #[test]
+    fn a_page_header_s_fields_are_read_into_their_places() {
+        // (a v1 data page's level encodings: two, not one twice)
+        let v1 = [
+            0x15, 0, 0x15, 2, 0x15, 2, 0x2c, 0x15, 2, 0x15, 0, 0x15, 6, 0x15, 8, 0, 0,
+        ];
+        assert_eq!(page_header(&v1).unwrap().0.levels, [3, 4]);
+        for (is_compressed, stored) in [(0x11, false), (0x12, true)] {
+            let v2 = [
+                0x15,
+                6,
+                0x15,
+                2,
+                0x15,
+                2,
+                0x5c,
+                0x15,
+                2,
+                0x35,
+                0,
+                0x15,
+                2,
+                0x15,
+                4,
+                is_compressed,
+                0,
+                0,
+            ];
+            let h = page_header(&v2).unwrap().0;
+            assert_eq!((h.level_bytes, h.stored), ([1, 2], stored));
+        }
+        for bad in [
+            // (a field's id in the long form: a field given twice)
+            &[
+                0x15, 0, 0x15, 2, 0x15, 2, 0x05, 2, 0x2c, 0x15, 2, 0x15, 0, 0, 0,
+            ][..],
+            // (a data page with a dictionary's header too, or a v2 page's)
+            &[
+                0x15, 0, 0x15, 2, 0x15, 2, 0x2c, 0x15, 2, 0x15, 0, 0, 0x2c, 0x15, 2, 0x15, 0, 0, 0,
+            ],
+            &[
+                0x15, 0, 0x15, 2, 0x15, 2, 0x2c, 0x15, 2, 0x15, 0, 0, 0x3c, 0x15, 2, 0x35, 0, 0, 0,
+            ],
+            // (a dictionary page with a data page's header too)
+            &[
+                0x15, 4, 0x15, 2, 0x15, 2, 0x2c, 0x15, 2, 0x15, 0, 0, 0x2c, 0x15, 2, 0x15, 0, 0, 0,
+            ],
+            // (no kind, no uncompressed size, no compressed size)
+            &[0x25, 2, 0x15, 2, 0x2c, 0x15, 2, 0x15, 0, 0, 0],
+            &[0x15, 0, 0x25, 2, 0x2c, 0x15, 2, 0x15, 0, 0, 0],
+            &[0x15, 0, 0x15, 2, 0x3c, 0x15, 2, 0x15, 0, 0, 0],
+        ] {
+            assert!(page_header(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    /// Why: the indices' expansion is charged, so each run counts, at any width.
+    #[test]
+    fn dictionary_indices_expand_to_their_entries_lengths() {
+        for (page, lengths, values, total) in [
+            (&[1u8, 2, 0, 0][..], &[3u32][..], 1, Some(3)), // bytes past the last value
+            (&[1, 0, 0, 2, 0], &[3], 1, None),              // a run of none
+            (&[16, 2, 0, 1], &[3], 1, None),                // an index past the dictionary
+            (&[1, 4, 0, 4, 1], &[3, 5], 4, Some(16)),       // two repeated runs
+            (&[1, 3, 0xff, 3, 0], &[3, 5], 16, Some(64)),   // two packed runs
+            (&[1, 3, 0xaa], &[3, 5], 8, Some(32)),
+            (&[2, 3, 0xe4, 0x1b], &[1, 10, 100, 1000], 8, Some(2222)),
+        ] {
+            assert_eq!(expanded(page, lengths, values), total, "{page:?}");
+        }
+    }
+
+    /// Why: a count with its block's length, a fixed and an item of no bytes, each as the
+    /// format has them.
+    #[test]
+    fn avro_items_are_counted_apart_from_their_bytes() {
+        let strings = Schema::parse_str(r#"{"type":"array","items":"string"}"#).unwrap();
+        // (-2 items, of 4 bytes)
+        avro_block(&strings, 1, &[3, 8, 2, b'a', 2, b'b', 0]).unwrap();
+        let fixed = Schema::parse_str(r#"{"type":"fixed","name":"f","size":3}"#).unwrap();
+        avro_block(&fixed, 1, b"abc").unwrap();
+        let nulls = Schema::parse_str(r#"{"type":"array","items":"null"}"#).unwrap();
+        assert!(avro_block(&nulls, 1, &[4, 0]).is_err());
+    }
+
+    /// Why: files merge up to exactly what a compaction takes, and any number of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_compaction_merges_up_to_its_bound_exactly() {
+        for format in ["delta", "iceberg"] {
+            let (node, _data, table, url) = node(format, 3).await;
+            let x = node.exporter.as_ref().unwrap();
+            append(&node, 0).await;
+            let first = match format {
+                "delta" => un_uri(&live_files(&url).await.unwrap()[0]).unwrap(),
+                _ => live_files_iceberg(&url).await.unwrap()[0].clone(),
+            };
+            let bytes = std::fs::read(table.path().join(first)).unwrap();
+            let one = events_bytes(&rows_of(bytes.into()).unwrap());
+            // (three files of one event each: the bound holds exactly all three)
+            x.merge_bytes.store(3 * one, Relaxed);
+            append(&node, 1).await;
+            append(&node, 2).await;
+            let files = match format {
+                "delta" => live_files(&url).await.unwrap().len(),
+                _ => live_files_iceberg(&url).await.unwrap().len(),
+            };
+            assert_eq!(files, 1, "{format}");
+            assert_eq!(rows(format, &url).await, 3, "{format}");
+        }
     }
 }
 
