@@ -96,27 +96,6 @@ pub async fn all_packed(w: &mut Mesh) {
     );
 }
 
-#[then(
-    regex = r"^within (\d+) seconds every node's metrics say no delete is left to follow in the archive$"
-)]
-pub async fn deletes_followed(w: &mut Mesh, secs: u64) {
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    loop {
-        let mut left = vec![];
-        for i in up(w) {
-            let late = series(w, i, "leader0_deleted_oldest_seconds").await;
-            if late.get("archive").is_none_or(|v| *v > 0.0) {
-                left.push((i, late));
-            }
-        }
-        if left.is_empty() {
-            return;
-        }
-        assert!(Instant::now() < deadline, "still: {left:?}");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
 /// A named destination's directory.
 pub fn dest(w: &Mesh, name: &str) -> PathBuf {
     match name {

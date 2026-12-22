@@ -1,14 +1,15 @@
 //! A Community node's object store (features/object_store.feature): the node puts its streams'
 //! batches in packs as it takes them, as an operator configures it, and the steps read the
-//! store's files as a restore would (`super::archive::chunks_in`).
+//! store's files as a restore would (`chunks_in`).
 
-use leader0_acceptance::*;
-use leader0_cluster as _;
-use leader0_cluster::archive::{Entry, decode_chunk, pack_index};
+use crate::archive::{series, up};
+use crate::*;
+use leader0_node::archive::{Entry, decode_chunk, pack_index};
+use std::collections::BTreeMap;
 
 /// The store's directory: a cluster's archive (archive.rs), or a node's own.
 pub fn store(w: &Mesh) -> PathBuf {
-    let archive = super::archive::store(w);
+    let archive = archive_dir(w);
     match archive.exists() {
         true => archive,
         false => w.root().join("object-store"),
@@ -26,7 +27,7 @@ pub async fn object_store(w: &mut Mesh, i: usize, s3: String) {
         "interval_ms": 1000, "timeout_ms": 2000, "compact_grace_ms": 1000,
     });
     if !s3.is_empty() {
-        o = leader0_acceptance::tiered::s3_store(w, &store(w), o).await;
+        o = crate::tiered::s3_store(w, &store(w), o).await;
     }
     w.kill(i);
     let p = w.root().join(format!("node-{i}.json"));
@@ -86,7 +87,7 @@ pub fn indexes(w: &Mesh) -> Vec<(PathBuf, Vec<(LogId, Entry)>)> {
     regex = r"^the object store's packs hold every acknowledged batch byte for byte, each once$"
 )]
 pub async fn every_batch(w: &mut Mesh) {
-    let live = super::archive::chunks_in(&store(w));
+    let live = chunks_in(&store(w));
     for ws in &w.writers {
         // (a deleted stream's are in no live chunk)
         if w.floors.get(&ws.stream).is_some_and(|&f| ws.epoch < f) {
@@ -323,7 +324,7 @@ pub async fn begins_later(w: &mut Mesh, secs: u64, stream: String, i: usize) {
     let began = Instant::now();
     loop {
         // (each checked byte for byte, in order: `cursor_seqs`)
-        let seqs = leader0_acceptance::cursor_seqs(w, i, &stream).await;
+        let seqs = crate::cursor_seqs(w, i, &stream).await;
         let first = seqs.first().copied().unwrap_or(0);
         if first > 0 {
             assert_eq!(seqs, (first..acked).collect::<Vec<_>>(), "node {i}");
@@ -419,6 +420,111 @@ pub async fn shared_kept(w: &mut Mesh) {
 
 #[then(regex = r"^node (\d+)'s metrics say its uploads waited for their rate$")]
 pub async fn uploads_waited(w: &mut Mesh, i: usize) {
-    let waited = super::archive::gauge(w, i, "leader0_upload_waited_seconds_total").await;
+    let waited = crate::archive::gauge(w, i, "leader0_upload_waited_seconds_total").await;
     assert!(waited > 0.0, "{waited} s");
+}
+
+/// A cluster's archive directory, where a node's own store is beside it.
+pub fn archive_dir(w: &Mesh) -> PathBuf {
+    w.root().join("archive")
+}
+
+/// A live chunk in the archive: its pack, and its range and place in it.
+pub struct Packed {
+    pub pack: PathBuf,
+    pub from: u64,
+    pub to: u64,
+    pub off: u64,
+    pub len: u64,
+}
+
+/// The live chunks of each writer log under a destination's directory (or a scope of it), in
+/// order, by the packs' indexes and marks as a restore judges them (`Stored::dead`).
+pub fn chunks_in(dir: &Path) -> BTreeMap<LogId, Vec<Packed>> {
+    use leader0_node::archive::{Held, Stored};
+    let (mut packs, mut dirs) = (vec![], vec![dir.to_path_buf()]);
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            match e.file_type().unwrap().is_dir() {
+                true => dirs.push(e.path()),
+                false => packs.push(e.path()),
+            }
+        }
+    }
+    // (a pack's staging file, `<name>#<n>`, is no object: the store's listing leaves it out,
+    // as a PUT cut short by a kill leaves it)
+    packs.retain(|p| p.components().any(|c| c.as_os_str() == "pack"));
+    packs.retain(|p| {
+        !p.file_name()
+            .is_some_and(|n| n.to_string_lossy().contains('#'))
+    });
+    packs.sort();
+    let mut view: BTreeMap<LogId, (Stored, Vec<Packed>)> = BTreeMap::new();
+    for (at, pack) in packs.iter().enumerate() {
+        let b = std::fs::read(pack).unwrap_or_default();
+        for (log, entry) in pack_index(&b, b.len() as u64).into_iter().flatten() {
+            let (s, chunks) = view.entry(log).or_default();
+            match entry {
+                Entry::Chunk {
+                    from,
+                    to,
+                    begin,
+                    era,
+                    off,
+                    len,
+                } => {
+                    s.chunks.push(Held {
+                        from,
+                        to,
+                        begin,
+                        era,
+                        at,
+                    });
+                    let pack = pack.clone();
+                    chunks.push(Packed {
+                        pack,
+                        from,
+                        to,
+                        off,
+                        len,
+                    });
+                }
+                Entry::Floor(f) => s.floors.push((f, at)),
+                Entry::Tomb => s.tombs.push(at),
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (log, (s, chunks)) in view {
+        let mut live: Vec<Packed> = (s.chunks.iter().zip(chunks))
+            .filter(|(h, _)| !s.dead(h))
+            .map(|c| c.1)
+            .collect();
+        live.sort_by_key(|c| (c.from, c.to));
+        if !live.is_empty() {
+            out.insert(log, live);
+        }
+    }
+    out
+}
+
+#[then(
+    regex = r"^within (\d+) seconds every node's metrics say no delete is left to follow in the archive$"
+)]
+pub async fn deletes_followed(w: &mut Mesh, secs: u64) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let mut left = vec![];
+        for i in up(w) {
+            let late = series(w, i, "leader0_deleted_oldest_seconds").await;
+            if late.get("archive").is_none_or(|v| *v > 0.0) {
+                left.push((i, late));
+            }
+        }
+        if left.is_empty() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "still: {left:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
