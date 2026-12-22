@@ -911,6 +911,8 @@ pub struct ConsensusOf<T: Tenancy> {
     changing: tokio::sync::Mutex<()>,
     raft: Raft<Types, Machine<T>>,
     gate: Mutex<Gate>,
+    /// Its rejoin answered and not yet said as what (`settle`).
+    unsaid: std::sync::atomic::AtomicBool,
     /// `settle`, while it runs.
     settling: Mutex<Option<tokio::task::JoinHandle<()>>>,
     applied: Arc<Mutex<Applied<T>>>,
@@ -1268,6 +1270,7 @@ impl<T: Tenancy> ConsensusOf<T> {
             changing: tokio::sync::Mutex::new(()),
             raft,
             gate: Mutex::new(if gated { Gate::Shut } else { Gate::Open }),
+            unsaid: Default::default(),
             settling: Mutex::new(None),
             clears: AtomicU64::new(0),
             unclear: AtomicU64::new(0),
@@ -1452,11 +1455,28 @@ impl<T: Tenancy> ConsensusOf<T> {
             .inspect_err(|e| tracing::error!("the control plane: {e:#}"))
             .is_ok()
         {
+            // (reported rejoining till it says as what, though it votes from here on)
+            self.unsaid.store(rejoin.is_some(), Ordering::Release);
             *self.gate.lock() = Gate::Open;
             self.raft.runtime_config().elect(true);
             if rejoin.is_some() {
-                let role = if self.votes() { "a voter" } else { "a learner" };
-                tracing::warn!("rejoined the control plane as {role}");
+                // (the answer comes once the promotion is committed, which the other voters
+                // may do alone: said once this node's own log has it a voter, or a learner
+                // no rejoin marked)
+                let me = self.id;
+                let has_its_role = move |m: &openraft::RaftMetrics<Types>| {
+                    let m = m.membership_config.membership();
+                    m.voter_ids().any(|v| v == me) || m.get_node(&me) == Some(&None)
+                };
+                let wait = self.raft.wait(None);
+                // (an error is a raft that stopped: not said, and counted as rejoining)
+                let named = wait.metrics(has_its_role, "its role after the rejoin");
+                if named.await.is_ok() {
+                    let role = if self.votes() { "a voter" } else { "a learner" };
+                    // (cleared before it is said: whoever read the line reads 0)
+                    self.unsaid.store(false, Ordering::Release);
+                    tracing::warn!("rejoined the control plane as {role}");
+                }
             }
         }
     }
@@ -2018,10 +2038,12 @@ impl<T: Tenancy> ConsensusOf<T> {
         Ok(())
     }
 
-    /// Whether this node found its directory empty and is no voter yet (`Gate`, WipedVoter):
-    /// it neither votes nor stands until a leader promotes it.
+    /// Whether this node found its directory empty and has not said it rejoined (`Gate`,
+    /// WipedVoter): it neither votes nor stands until a leader answers its rejoin, and says
+    /// rejoined once its own log names it.
     pub fn rejoining(&self) -> bool {
-        *self.gate.lock() != Gate::Open
+        // (the gate first: `settle` sets `unsaid` before it opens it)
+        *self.gate.lock() != Gate::Open || self.unsaid.load(Ordering::Acquire)
     }
 
     /// The state as this node has applied it.
@@ -2761,6 +2783,9 @@ mod model {
         /// (a node, an instant): what that node asks before then arrives then (and is
         /// answered then).
         slow: Mutex<Option<(u64, tokio::time::Instant)>>,
+        /// (a node, ms): what is sent to that node arrives this much later (and what it asks
+        /// does not).
+        behind: Mutex<(u64, u64)>,
         /// The peers' own timeout (`Wire::send`'s `within` None), 0 none: the nodes'
         /// `rpc_timeout_ms`.
         peer_timeout_ms: AtomicU64,
@@ -2797,6 +2822,10 @@ mod model {
                 let slow = *net.slow.lock();
                 if let Some((_, until)) = slow.filter(|s| s.0 == from) {
                     tokio::time::sleep_until(until).await;
+                }
+                let (node, ms) = *net.behind.lock();
+                if node == to {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
                 }
                 let answer = net.reach(from, to)?.receive(from, msg).await?;
                 let (asker, ms) = *net.late.lock();
@@ -2894,7 +2923,7 @@ mod model {
         async fn settled(&self) {
             for _ in 0..600 {
                 let nodes: Vec<_> = self.net.nodes.lock().values().cloned().collect();
-                if nodes.iter().all(|n| *n.gate.lock() == Gate::Open) {
+                if nodes.iter().all(|n| !n.rejoining()) {
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -4253,6 +4282,101 @@ mod model {
             );
             for id in [1, 2, 3] {
                 assert_eq!(*c.confirmed(id).await, both, "node {id}");
+            }
+        });
+    }
+
+    /// Why: the leader answers a rejoin once the promotion is committed, which the other
+    /// voter is enough for: the node could say it rejoined "as a learner", and that it rejoins
+    /// no more, while the entry that makes it a voter again was still on its way to it
+    /// (`control.feature`, "rejoins as a learner", 4 of 89 runs). It has rejoined once its own
+    /// log says what it is.
+    #[test]
+    fn a_wiped_voter_has_rejoined_once_its_own_log_makes_it_a_voter() {
+        paused(async {
+            let c = Cluster::start(3).await;
+            for cmd in acme() {
+                c.commit(1, &cmd).await.unwrap();
+            }
+            let l = c.node(1).unwrap().leader().unwrap();
+            let w = [1, 2, 3].into_iter().find(|&i| i != l).unwrap();
+            c.confirmed(w).await;
+            // (under the leader's wait for an append's answer: late, not lost)
+            *c.net.behind.lock() = (w, 100);
+            c.wipe(w).await;
+            for _ in 0..60_000 {
+                if !c.node(w).unwrap().rejoining() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let node = c.node(w).unwrap();
+            assert!(!node.rejoining(), "node {w} never rejoined");
+            assert!(node.votes(), "rejoined as a learner: {:?}", node.members());
+        });
+    }
+
+    /// Why: the cluster counts a rejoined voter once its promotion commits, before the node
+    /// holds that entry. Gated till it did, the node voted for no one: with the leader lost
+    /// in that window, the other voter had no majority (review of the fix above).
+    #[test]
+    fn a_rejoined_voter_votes_before_the_promotion_reaches_it() {
+        paused(async {
+            let c = Cluster::start(3).await;
+            for cmd in acme() {
+                c.commit(1, &cmd).await.unwrap();
+            }
+            let leader = c.node(1).unwrap().leader().unwrap();
+            let w = [1, 2, 3].into_iter().find(|&i| i != leader).unwrap();
+            c.confirmed(w).await;
+            *c.net.behind.lock() = (w, 100);
+            c.wipe(w).await;
+            let wiped = c.node(w).unwrap();
+            // (the node answered, so open, and not yet holding the promotion: the
+            // wipe may have handed the leadership on, so whoever leads now)
+            let t = crate::clock::tokio_now();
+            let mut demoted = false;
+            let l = loop {
+                let led = [1, 2, 3]
+                    .into_iter()
+                    .filter(|&i| i != w)
+                    .find(|&i| c.node(i).unwrap().led_at().is_some());
+                if let Some(l) = led {
+                    let voter = c.node(l).unwrap().members().voters.contains(&w);
+                    demoted |= !voter;
+                    let open = *wiped.gate.lock() == Gate::Open;
+                    if demoted && voter && open && !wiped.votes() {
+                        break l;
+                    }
+                }
+                assert!(
+                    crate::clock::tokio_now() - t < Duration::from_secs(60),
+                    "no such window"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            };
+            let o = 6 - w - l;
+            let other = c.node(o).unwrap();
+            while !other.members().voters.contains(&w) {
+                assert!(
+                    crate::clock::tokio_now() - t < Duration::from_secs(60),
+                    "{o} never heard"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert!(!wiped.votes(), "the window closed");
+            // (what was on its way to the node is lost with the leader)
+            c.cut(l, w);
+            c.stop(l).await;
+            c.net.behind.lock().1 = 0;
+            let t = crate::clock::tokio_now();
+            while other.leader().is_none_or(|x| x == l) {
+                assert!(
+                    crate::clock::tokio_now() - t < Duration::from_secs(4),
+                    "no leader without {l}: {:?}",
+                    wiped.members()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         });
     }
