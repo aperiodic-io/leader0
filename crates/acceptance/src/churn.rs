@@ -145,6 +145,9 @@ pub async fn churn_until_unnamed(
         let writer = format!("{prefix}-{}", ch.sent.len());
         ch.start_reading(w, &stream, &writer).await;
         ch.drain().await;
+        // (100 a second at most: more than 4,096 within the stream's retention, as a fast disk
+        // takes them, is a position past what a node reads from, however it folds)
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     w.churn = ch;
 }
@@ -164,12 +167,15 @@ pub async fn churn_commit(w: &mut Mesh) {
     // (on a fast disk more writers send within the stream's retention than a position names: a
     // node refuses the commit till a poll folds those retention took since, as a reader that goes
     // on polling does)
+    let read = w.churn.read.len();
     let deadline = Instant::now() + Duration::from_secs(30);
     while let Err(e) = w.churn.reader.as_ref().unwrap().commit().await {
         assert!(Instant::now() < deadline, "{e:#}");
         tokio::time::sleep(Duration::from_millis(100)).await;
         w.churn.drain().await;
     }
+    // (nothing was sent meanwhile: a fold that forgot a live log would bring its events again)
+    assert_eq!(w.churn.read.len(), read, "read again as it folded");
 }
 
 #[then(
