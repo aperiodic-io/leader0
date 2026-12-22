@@ -17,7 +17,7 @@
 //!
 //!   durable       `Exporter::read_log`: only below `Wal::sync`'s LSN
 //!   window        `Seen::admit`: an id exported within the window, by accept time, is skipped
-//!   rebuild       `Exporter::rebuild` (`ids`): a restarted exporter holds the ids it exported
+//!   rebuild       `Exporter::rebuild`, `fill` (`ids`): a restarted exporter holds the ids it exported
 //!                 first, from the node's own disk: no file of the table is read for them
 //!   deletes       `Exporter::follow`: a file of a deleted stream's logs is removed
 //!   drop_deleted  `Exporter::flush`: no row of a log its stream is deleted below is written
@@ -1771,6 +1771,10 @@ pub struct State<X: Ext = NoExt> {
     seen: Seen,
     /// The table's scope (`Exporter::route`), which the node keeps its ids under (`ids`).
     scope: String,
+    /// How far the ids of each log (`app_id`) are held (`ids::Exporter::fill`), and the logs
+    /// whose ids are given up.
+    known: HashMap<String, u64>,
+    lost: std::collections::HashSet<String>,
     /// The bound of the last sweep (`Seen::sweep`), and of the last whose pass is in the table.
     swept: u64,
     landed: u64,
@@ -1807,9 +1811,12 @@ pub struct Exporter<X: Ext = NoExt> {
     /// model's `lease`); unset (a node alone), every stream to the root table.
     pub route: std::sync::OnceLock<Route>,
     /// Whether the node's peers have filled its logs (a cluster's; unset, a node alone): until
-    /// then a log shorter than the table's watermark may be one still to come (`rebuild`).
+    /// then a log shorter than the table's watermark may be one still to come (`fill`).
     pub filled: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
-    opened: std::time::Instant,
+    /// Since when each stream waits for the ids of its logs (`fill`).
+    waiting: parking_lot::Mutex<HashMap<String, std::time::Instant>>,
+    /// A stream was deleted since the last pass, or none ran yet (`forget`).
+    pub(crate) purge: std::sync::atomic::AtomicBool,
     /// Logs appended to since a pass read them.
     pub dirty: crate::tier::Dirty,
     pub stats: Stats,
@@ -1861,7 +1868,8 @@ impl<X: Ext> Exporter<X> {
             uploads: None,
             route: Default::default(),
             filled: Default::default(),
-            opened: crate::clock::now(),
+            waiting: Default::default(),
+            purge: std::sync::atomic::AtomicBool::new(true),
             dirty: Default::default(),
             stats: Default::default(),
             faults: Default::default(),
@@ -1893,6 +1901,7 @@ impl<X: Ext> Exporter<X> {
 
     async fn pass_all<A: Addon>(&self, node: &LocalNode<A>, now: u64) -> Result<()> {
         let mut states = self.state.lock().await;
+        self.forget(node).await?;
         // (a table not loaded (the node's start, a failed pass): every export log the node
         // holds is noted, so what was read and lost, and the tail of a stream it takes over
         // later, is read from the table's watermark: the ExportShared model's `note_held`)
@@ -2028,13 +2037,12 @@ impl<X: Ext> Exporter<X> {
             let table = self.replay(&st.prefix, schema, layout).await?;
             X::fits(&self.cfg, &table)?;
             self.cfg.fits(&table)?;
-            let newest = table.files.values().map(|f| f.max_accept_ms).max();
-            self.rebuild(node, &table.txns, newest.unwrap_or(0), st)
-                .await?;
             st.table = Some(table);
+            self.rebuild(node, st).await?;
             st.loaded = true;
         }
         logs.extend(st.read.keys().cloned());
+        self.fill(node, logs, st).await?;
         for log in logs.iter() {
             tokio::task::yield_now().await;
             // (what is read reached `target_file_bytes`: committed before the log is read

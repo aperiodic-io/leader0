@@ -6,6 +6,12 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- The export's dedup window is rebuilt after a restart from the node's own disk, and no longer by
+  reading the table's Parquet files back: the ids exported are listed in `streams.redb`, and read
+  from the node's log where the list is short of the table (a disk lost, an export that moved to
+  another node, the first start of this release). A node says at its start which exported streams
+  keep their log for less than the window: a copy of an event may be in their tables twice then.
+
 - The node's release tarballs and images hold `THIRD-PARTY.txt`, the licence and notice files of
   the crates built into `leader0-node` and `leader0-node-single`
   (in the images, under `/usr/share/doc/leader0/`).

@@ -613,15 +613,24 @@ pub async fn copies_skipped(w: &mut Mesh, secs: u64, i: usize, want: u64) {
 // ---- a cluster's export (features/export-cluster.feature) ----
 
 #[given(
-    regex = r#"^every node exports (the gateway's spans as otel_traces, )?class "([\w./*-]+)" to the export table every (\d+) ms$"#
+    regex = r#"^every node exports (the gateway's spans as otel_traces, )?class "([\w./*-]+)" to the export table every (\d+) ms(?:, with a dedup window of (\d+) seconds)?$"#
 )]
-pub async fn every_node_exports(w: &mut Mesh, spans: String, class: String, ms: u64) {
+pub async fn every_node_exports(
+    w: &mut Mesh,
+    spans: String,
+    class: String,
+    ms: u64,
+    window: String,
+) {
     let url = format!("file://{}", table(w).display());
     super::archive::reconfigure(w, |v| {
         v["export"] = serde_json::json!({
             "url": url, "interval_ms": ms, "max_delay_ms": 0, "compact_grace_ms": 0,
         });
         v["streams"][&class] = serde_json::json!({ "export": true });
+        if let Ok(secs) = window.parse::<u64>() {
+            v["export"]["dedup_window_ms"] = (secs * 1000).into();
+        }
         if !spans.is_empty() {
             // (the gateway stores the spans encoded, as every event it writes)
             v["export"]["kind"] = "otel_traces".into();
@@ -654,6 +663,19 @@ pub async fn exporter_killed(w: &mut Mesh, stream: String) {
     assert_eq!(exporters.len(), 1, "one node exports it: {exporters:?}");
     w.kill(exporters[0]);
     w.killed = Some(exporters[0]);
+}
+
+#[when(regex = r#"^the node that exports stream "([\w./-]+)" is replaced by an empty one$"#)]
+pub async fn exporter_replaced(w: &mut Mesh, stream: String) {
+    within(w, 60, &stream, |r| !r.is_empty()).await;
+    let mut exporters = vec![];
+    for i in 0..w.n {
+        if exported_rows(w, i).await > 0 {
+            exporters.push(i);
+        }
+    }
+    assert_eq!(exporters.len(), 1, "one node exports it: {exporters:?}");
+    super::replace_node(w, exporters[0]).await;
 }
 
 fn duckdb_ext(ext: &str, sql: &str) -> Vec<serde_json::Value> {

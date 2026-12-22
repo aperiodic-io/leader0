@@ -1709,13 +1709,12 @@ impl<X: Ext> Exporter<X> {
             let table = self.iceberg_ensure_table(&st.prefix, &st.url, now).await?;
             // (a crash between a version and its hint left the hint behind: readers follow it)
             self.iceberg_version_hint(&st.prefix, table.version).await?;
-            let newest = table.files.values().map(|f| f.max_accept_ms).max();
-            let marks = table.watermarks.clone().into_iter().collect();
-            self.rebuild(node, &marks, newest.unwrap_or(0), st).await?;
             st.ice = Some(table);
+            self.rebuild(node, st).await?;
             st.loaded = true;
         }
         logs.extend(st.read.keys().cloned());
+        self.fill(node, logs, st).await?;
         for log in logs.iter() {
             tokio::task::yield_now().await;
             while !self.read_log(node, log, synced, now, st).await? {

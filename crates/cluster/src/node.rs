@@ -669,6 +669,9 @@ pub struct NodeOf<T: Tenancy> {
     /// A repair pass has followed every peer's log under this list with no error: what the
     /// list gave the node is fetched (as far as its peers held it then).
     followed: std::sync::atomic::AtomicBool,
+    /// The same, since this start: a node on an empty disk says `followed` before any pass
+    /// (it has no list to hand off), and its logs are yet to be filled (`Exporter::filled`).
+    pub(crate) filled: std::sync::atomic::AtomicBool,
     /// The lists the node went by since it last settled, before the one it goes by
     /// (`PlacementFile::since`).
     since: parking_lot::Mutex<Vec<Listed>>,
@@ -925,6 +928,7 @@ impl<T: Tenancy> NodeOf<T> {
             look: std::sync::atomic::AtomicBool::new(!handed_off),
             handed_off: std::sync::atomic::AtomicBool::new(handed_off),
             followed: std::sync::atomic::AtomicBool::new(handed_off),
+            filled: Default::default(),
             looked: std::sync::atomic::AtomicBool::new(fresh),
             peer_lists: Default::default(),
             peers_newest: Default::default(),
@@ -983,8 +987,10 @@ impl<T: Tenancy> NodeOf<T> {
             let route = move |s: &str| weak.upgrade()?.export_route(s);
             _ = x.route.set(Box::new(route));
             let weak = Arc::downgrade(&node);
-            let filled =
-                move || (weak.upgrade()).is_some_and(|n| n.followed.load(Ordering::Acquire));
+            let filled = move || {
+                weak.upgrade()
+                    .is_some_and(|n| n.filled.load(Ordering::Acquire))
+            };
             _ = x.filled.set(Box::new(filled));
         }
         Ok(node)
@@ -2314,6 +2320,7 @@ impl<T: Tenancy> NodeOf<T> {
         if !none {
             self.local.store.forget_peers();
             self.followed.store(false, Ordering::Release);
+            self.filled.store(false, Ordering::Release);
         }
         tracing::info!(version, nodes = new.nodes.len(), "adopted a list of nodes");
         *self.members.write() = Arc::new(new);
@@ -3332,7 +3339,10 @@ impl<T: Tenancy> NodeOf<T> {
         // store's checkpoint has the positions), and the copies of the owned streams new here
         if errors.is_empty() && self.members().version == m.version {
             match self.pull_copies().await {
-                Ok(()) => self.followed.store(true, Ordering::Release),
+                Ok(()) => {
+                    self.followed.store(true, Ordering::Release);
+                    self.filled.store(true, Ordering::Release);
+                }
                 Err(e) => {
                     waits |= mask(&[self.local.cfg.id]);
                     errors.push(format!("{e:#}"));

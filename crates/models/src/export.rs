@@ -32,8 +32,12 @@
 //!   without the ids the log gave, and the next replay does not read them there.
 //! - `log_window`: local retention keeps the log at least a window long. Off, and the list lost
 //!   (`lose`, a wiped disk): the log no longer holds the first copy, and the second is exported.
-//! - `wait_fill`: a node whose disk was wiped exports once its peers filled its log again. Off:
-//!   the ids are read from a log that does not hold them yet.
+//! - `gap_first`: a log is read on only once the ids up to the table's watermark are held
+//!   (`Exporter::fill`, each pass: another node's commits move the watermark of a table already
+//!   loaded too), the watermark past the list read from the log a step at a time, a crash or a
+//!   read that fails between two. Off: a log is read past ids not held yet.
+//! - `wait_fill`: what the log does not hold yet (a wiped disk, its peers filling it again) is
+//!   waited for. Off: it is given up.
 //! - `deletes`: a pass removes the files of a stream's logs below its delete floor, and those of
 //!   a deleted tenant's streams, a tenant delete being its every stream's floor
 //!   (`Exporter::follow`). Off: a deleted stream stays in the table.
@@ -139,6 +143,10 @@ struct St {
     ids: u8,
     idw: u8,
     idq: u8,
+    /// How far the ids up to the table's watermark are held.
+    kn: u8,
+    /// How far the peers have filled a wiped node's log again (`NONE`: it is whole).
+    fill: u8,
     staged: bool,
     txn_due: u8,
     skipped: u8,
@@ -167,6 +175,7 @@ struct Export {
     ids_below: bool,
     ids_whole: bool,
     log_window: bool,
+    gap_first: bool,
     wait_fill: bool,
     deletes: bool,
     drop_deleted: bool,
@@ -192,6 +201,7 @@ impl Export {
         ids_below: true,
         ids_whole: true,
         log_window: false,
+        gap_first: true,
         wait_fill: true,
         deletes: true,
         drop_deleted: true,
@@ -241,12 +251,10 @@ impl Export {
         } else {
             s.ids
         };
-        // (what the watermark is past the list, from the log: what retention left of it)
-        let gap = match self.ids_first && self.wait_fill {
-            true => below(s.wm) & !below(s.idw) & !below(s.low),
-            false => 0,
+        (s.seen, s.kn) = match self.rebuild {
+            true => (list, s.idw.min(s.wm)),
+            false => (0, s.wm),
         };
-        s.seen = if self.rebuild { list | gap } else { 0 };
     }
 
     /// Of the events `mask`, those not deleted: an id held from a deleted log is no copy's (a
@@ -311,6 +319,11 @@ impl Export {
                     ns.txn_due = s.rd;
                 }
                 ns.followed = f.fresh;
+            } else if s.rd == s.wm && s.buf == 0 {
+                // (refused, with nothing read of the log: the version missed is applied and the
+                // table stays loaded, `Exporter::catch_up`)
+                (ns.ver, ns.wm, ns.rd) = (s.nv, Self::tw(s), Self::tw(s));
+                ns.staged = false;
             } else {
                 // (refused: another took the version; the exporter reads the table again)
                 self.replay(&mut ns);
@@ -345,6 +358,8 @@ impl Model for Export {
             ids: 0,
             idw: 0,
             idq: 0,
+            kn: 0,
+            fill: NONE,
             staged: false,
             txn_due: NONE,
             skipped: 0,
@@ -367,6 +382,16 @@ impl Model for Export {
         if s.dur < s.end {
             let mut ns = *s;
             ns.dur += 1;
+            out.push(ns);
+        }
+        // Repair: the peers fill a wiped node's log
+        if s.fill != NONE {
+            let mut ns = *s;
+            ns.fill = if s.fill + 1 >= s.dur {
+                NONE
+            } else {
+                s.fill + 1
+            };
             out.push(ns);
         }
         if self.tier && s.up < s.dur {
@@ -414,7 +439,7 @@ impl Model for Export {
             ns.idq = 0;
             if self.lose {
                 let mut wiped = ns;
-                (wiped.ids, wiped.idw) = (0, 0);
+                (wiped.ids, wiped.idw, wiped.fill) = (0, 0, 0);
                 self.replay(&mut wiped);
                 out.push(wiped);
             }
@@ -453,9 +478,21 @@ impl Model for Export {
             }
             return;
         }
+        // Fill: the next id the watermark is past the list, from the log; gone with retention,
+        // or not there yet
+        let here = |k: u8| s.fill == NONE || k < s.fill;
+        if s.kn < s.wm && (s.kn < s.low || here(s.kn) || !self.wait_fill) {
+            let mut ns = *s;
+            if s.kn >= s.low && here(s.kn) {
+                ns.seen |= bit(s.kn);
+            }
+            ns.kn += 1;
+            out.push(ns);
+        }
         // Read: the next event, from the node's disk, or `PCAP`, or skipped
         let limit = if self.durable { s.dur } else { s.end };
-        if !s.staged && s.rd < limit {
+        let held = s.kn >= s.wm || !self.gap_first;
+        if held && !s.staged && s.rd < limit && (here(s.rd) || s.rd < s.low) {
             let k = s.rd;
             let mut ns = *s;
             ns.rd += 1;
@@ -637,6 +674,10 @@ pub fn cases() -> Vec<Case> {
         // the tolerance: a log kept for less than the window
         case!("MC_export_ids_lost_short_log", Some("DedupOnce"), |m| {
             (m.tier, m.lose) = (false, true);
+        }),
+        // (review of this change: a node that says its log is whole before it is)
+        case!("MC_export_ids_gap_not_read", Some("DedupOnce"), |m| {
+            (m.lose, m.log_window, m.gap_first) = (true, true, false);
         }),
         case!("MC_export_ids_lost_not_filled", Some("DedupOnce"), |m| {
             (m.lose, m.log_window, m.wait_fill) = (true, true, false);
