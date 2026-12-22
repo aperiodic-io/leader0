@@ -20,27 +20,29 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any
 
 import anyio.to_thread
 
 from .durable import DurableStream
-from .gateway import Leader0, Leader0Error, _Expired
+from .gateway import Leader0, Leader0Error
 
 if TYPE_CHECKING:
     from claude_agent_sdk import SessionStore as _SessionStore
 else:
     _SessionStore = object
 
-_T = TypeVar("_T")
-
 # The door takes about 3.75 MiB a request: an entry over `_PART` characters goes in parts, each at
 # most twice that once escaped, and a request ends before `_BODY` bytes or at `_MESSAGES`.
 _PART, _BODY, _MESSAGES = 1 << 20, 3 << 20, 1000
-# An append gives up after this many seconds: the SDK's own limit is 60, and a thread is not cancelled.
+# An append gives up after this many seconds, and so does any one request: the SDK's own limit is
+# 60, and a thread is not cancelled. Limitation: an answer that trickles in is read to its end
+# (`Leader0._ask`'s time is for each read of the socket).
 _APPEND_S = 45.0
+# What the door says (400) to a producer that a stream does not know, past its first batch.
+_UNKNOWN = "Producer-Seq 0"
 
 
 def _part(name: str) -> str:
@@ -131,6 +133,10 @@ class _Producer:
 
     def __init__(self, stream: DurableStream) -> None:
         self._stream = stream
+        self.renew()
+
+    def renew(self) -> None:
+        """A new producer from here on."""
         self._id, self._seq = uuid.uuid4().hex, 0
 
     def send(self, body: bytes, deadline: float | None = None) -> None:
@@ -141,10 +147,11 @@ class _Producer:
                 self._seq += 1
                 return
             except Leader0Error as e:
-                if e.status != 404 or created:
+                # (no such stream, or deleted since, and its producers with it; or there again,
+                # written by another process: model rule `renew_unknown`)
+                if created or not (e.status == 404 or (e.status == 400 and _UNKNOWN in str(e))):
                     raise
-            # (no such stream, or deleted since, and its producers with it)
-            self._id, self._seq = uuid.uuid4().hex, 0
+            self.renew()
             self._stream.create(deadline=deadline)
 
 
@@ -162,14 +169,22 @@ class _Log:
     def flush(self, deadline: float) -> None:
         while self.pending:
             producer, body = self.pending[0]
-            try:
-                producer.send(body, deadline)
-            except Leader0Error as e:
-                # (refused for good: sent again before each batch after it, it would refuse them too)
-                if e.status < 500 and e.status not in (404, 429):
-                    self.pending.clear()
-                raise
+            producer.send(body, deadline)
             self.pending.pop(0)
+        self.text = ""
+
+    def settle(self, deadline: float) -> None:
+        """Sends what is left of a batch the SDK dropped. Refused for good, it is dropped here
+        too: it would refuse each batch after it."""
+        try:
+            self.flush(deadline)
+        except Leader0Error as e:
+            if e.status not in (400, 409, 413):
+                raise
+            # (its numbers may be stored: model rule `renew_dropped`)
+            for producer, _ in self.pending:
+                producer.renew()
+            self.pending = []
 
 
 class Leader0SessionStore(_SessionStore):
@@ -181,8 +196,10 @@ class Leader0SessionStore(_SessionStore):
     before the next, and one never sent is lost to the store.
 
     Run one gateway for a store's readers and writers: through a second one a transcript may read
-    short, with no error, until that gateway writes to it. Nothing expires here: `delete` a
-    session, and not while an agent writes to it, which may leave entries that no listing names.
+    short, with no error, until that gateway writes to it. Its streams are of a class with no
+    retention, which would cut a transcript's start and then the whole index
+    (docs/CLAUDE-AGENT-SDK.md): `delete` a session instead, and not while an agent writes to it,
+    which may leave entries that no listing names.
 
     Limitation: a listing reads the project's whole index, a record a batch, and the SDK's
     `list_sessions_from_store` then loads each session: a checkpoint of the index, and
@@ -197,7 +214,7 @@ class Leader0SessionStore(_SessionStore):
         return "/".join([self._prefix, *(_part(p) for p in (project, session, sub) if p is not None)])
 
     def _at(self, name: str) -> DurableStream:
-        return DurableStream(self._leader0, name)
+        return DurableStream(self._leader0, name, _APPEND_S)
 
     def _read(self, name: str) -> list[Any]:
         """The stream's messages (none: there is no such stream)."""
@@ -212,52 +229,60 @@ class Leader0SessionStore(_SessionStore):
         stream, index = self._stream(project, session, sub), self._stream(project)
         log = self._logs.setdefault(stream, _Log(_Producer(self._at(index)), _Producer(self._at(stream))))
         text = _json(entries)
-        with log.lock:
-            deadline = time.monotonic() + _APPEND_S
-            try:
-                # (a batch given again while it is pending is the pending one, model rule
-                # `same_batch`; any other goes after what is pending, rule `settle`)
-                if not log.pending or log.text != text:
-                    log.flush(deadline)
-                    record = {"session": session, "ms": time.time_ns() // 1_000_000}
-                    record |= {} if sub is None else {"sub": sub}
-                    # (the index first, model rule `index_first`: it names whatever is stored)
-                    log.pending = [(log.index, _json([record]).encode())]
-                    log.pending += [(log.entries, b) for b in _bodies(entries)]
-                    log.text = text
-                log.flush(deadline)
-            except _Expired as e:
-                raise TimeoutError(f"no answer to an append to {stream} in {_APPEND_S} s") from e
+        deadline = time.monotonic() + _APPEND_S
+        if not log.lock.acquire(timeout=_APPEND_S):
+            raise TimeoutError(f"the append to {stream} before this one is still at it after {_APPEND_S} s")
+        try:
+            # (a batch given again while it is pending is the pending one, model rule
+            # `same_batch`; any other goes after what is pending, rule `settle`)
+            if not log.pending or log.text != text:
+                log.settle(deadline)
+                record = {"session": session, "ms": time.time_ns() // 1_000_000}
+                record |= {} if sub is None else {"sub": sub}
+                # (the index first, model rule `index_first`: it names whatever is stored)
+                log.pending = [(log.index, _json([record]).encode())]
+                log.pending += [(log.entries, b) for b in _bodies(entries)]
+                log.text = text
+            log.flush(deadline)
+        finally:
+            log.lock.release()
 
     def _delete(self, project: str, session: str, sub: str | None) -> None:
         known = _fold(self._read(self._stream(project))).get(session)
         for each in [sub] if sub is not None else [*(known.subs if known else ()), None]:
             stream = self._stream(project, session, each)
-            self._logs.pop(stream, None)
+            # (with what is pending, of a transcript the index may not name yet: model rule
+            # `delete_drops`)
+            for name in list(self._logs):
+                if name == stream or (sub is None and name.startswith(f"{self._stream(project, session)}/")):
+                    self._logs.pop(name, None)
             self._at(stream).delete()
         # (last, model rule `gone_last`: a delete cut before this is asked again)
         if known and (sub is None or sub in known.subs):
             gone = {"session": session, "gone": True} | ({} if sub is None else {"sub": sub})
             _Producer(self._at(self._stream(project))).send(_json([gone]).encode())
 
-    async def _run(self, op: Callable[..., _T], *args: Any) -> _T:
-        return await anyio.to_thread.run_sync(op, *args)
+    async def _get(self, stream: str) -> list[Any]:
+        # (a read given up is left behind: it changes nothing)
+        return await anyio.to_thread.run_sync(self._read, stream, abandon_on_cancel=True)
 
     async def append(self, key: Any, entries: list[Any]) -> None:
         if entries:
-            await self._run(self._append, key["project_key"], key["session_id"], key.get("subpath") or None, entries)
+            sub = key.get("subpath") or None
+            await anyio.to_thread.run_sync(self._append, key["project_key"], key["session_id"], sub, entries)
 
     async def load(self, key: Any) -> list[Any] | None:
         stream = self._stream(key["project_key"], key["session_id"], key.get("subpath") or None)
-        return _entries(await self._run(self._read, stream)) or None
+        return _entries(await self._get(stream)) or None
 
     async def list_sessions(self, project_key: str) -> list[Any]:
-        sessions = _fold(await self._run(self._read, self._stream(project_key)))
+        sessions = _fold(await self._get(self._stream(project_key)))
         return [{"session_id": sid, "mtime": s.mtime} for sid, s in sessions.items() if s.mtime is not None]
 
     async def list_subkeys(self, key: Any) -> list[str]:
-        sessions = _fold(await self._run(self._read, self._stream(key["project_key"])))
+        sessions = _fold(await self._get(self._stream(key["project_key"])))
         return list(sessions.get(key["session_id"], _Session()).subs)
 
     async def delete(self, key: Any) -> None:
-        await self._run(self._delete, key["project_key"], key["session_id"], key.get("subpath") or None)
+        sub = key.get("subpath") or None
+        await anyio.to_thread.run_sync(self._delete, key["project_key"], key["session_id"], sub)

@@ -5,12 +5,13 @@ the stream to end (`expected`), and is refused (`Moved`) if another appended sin
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
 
-from .gateway import Leader0, Leader0Error
+from .gateway import Leader0, Leader0Error, _Expired
 
 
 class Moved(Leader0Error):
@@ -38,10 +39,10 @@ def _read(res: Any) -> dict[str, Any]:
 
 class DurableStream:
     """The stream `name`, under the key's first prefix. Each request is sent again after no
-    answer, 429, 502 and 503."""
+    answer, 429, 502 and 503, for `wait_s` seconds at most: `TimeoutError` then."""
 
-    def __init__(self, leader0: Leader0, name: str) -> None:
-        self._leader0, self.name = leader0, name
+    def __init__(self, leader0: Leader0, name: str, wait_s: float = 45.0) -> None:
+        self._leader0, self.name, self._wait_s = leader0, name, wait_s
 
     def _ask(
         self,
@@ -51,15 +52,18 @@ class DurableStream:
         headers: Mapping[str, str] | None = None,
         deadline: float | None = None,
     ) -> Read:
-        got: Read = self._leader0._ask(
-            method,
-            f"/v1/stream/{quote(self.name)}{query}",
-            body,
-            lambda status: status in (0, 429, 502, 503),
-            {"Content-Type": "application/json", **(headers or {})},
-            deadline=deadline,
-            take=_read,
-        )["read"]
+        try:
+            got: Read = self._leader0._ask(
+                method,
+                f"/v1/stream/{quote(self.name)}{query}",
+                body,
+                lambda status: status in (0, 429, 502, 503),
+                {"Content-Type": "application/json", **(headers or {})},
+                deadline=deadline or time.monotonic() + self._wait_s,
+                take=_read,
+            )["read"]
+        except _Expired as e:
+            raise TimeoutError(f"no answer to a {method} of {self.name} in {self._wait_s} s") from e
         return got
 
     def create(self, forked_from: str | None = None, deadline: float | None = None) -> None:

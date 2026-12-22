@@ -54,7 +54,7 @@ class Fake:
     whether this door holds its owner, the delete's floor), `restart()` (the door holds no
     owner), `owned` (each owned append's headers, as sent). Durable Streams (`/v1/stream/<name>`):
     `durable` (name -> its messages and each producer's bodies), `faults` one a POST or DELETE,
-    "503" and "400" refuse it unstored. Agents: `dedup_ids` (each raw
+    "503", "401" and "400" refuse it unstored. Agents: `dedup_ids` (each raw
     event's `Leader0-Dedup-Id`), `groups` ((stream, group) -> its committed position)."""
 
     def __init__(self, page_size: int = 3, tls: tuple[str, str] | None = None):
@@ -148,6 +148,7 @@ class Fake:
             h.end_headers()
             h.wfile.write(v)
 
+        time.sleep(self.slow)
         with self.changed:
             s = self.durable.get(name)
             if h.command == "PUT":
@@ -155,7 +156,7 @@ class Fake:
                 self.durable.setdefault(name, {"messages": [*source.get("messages", ())], "producers": {}})
                 return say(200 if s else 201)
             fault = self.faults.pop(0) if self.faults and h.command in ("POST", "DELETE") else None
-            if fault in ("429", "503", "400"):
+            if fault in ("429", "503", "400", "401", "409", "413"):
                 return h.say(int(fault), {"code": "refused", "error": f"refused: {fault}"})
             if s is None:
                 return h.say(404, {"code": "not_found", "error": "no such stream"})
@@ -177,9 +178,13 @@ class Fake:
                 end, id = f"{len(s['messages']):020}", h.headers["Producer-Id"]
                 if h.headers["Stream-Expected-Offset"] not in (None, end):
                     return h.say(409, {"code": "conflict", "error": "the stream does not end there"})
+                seq = int(h.headers["Producer-Seq"] or 0)
+                if seq and id not in s["producers"]:
+                    return h.say(
+                        400, {"code": "bad_request", "error": "a producer's new epoch starts at Producer-Seq 0"}
+                    )
                 # (one with no identity is stored each time it is sent)
-                had, seq = s["producers"].setdefault(id, []), int(h.headers["Producer-Seq"] or 0)
-                had = had if id else []
+                had = s["producers"].setdefault(id, []) if id else []
                 if seq < len(had):
                     if had[seq] != body:
                         return h.say(409, {"code": "conflict", "error": "stored with other bytes"})

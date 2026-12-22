@@ -427,3 +427,29 @@ pub fn cases() -> Vec<Case> {
         ),
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_design_holds_and_each_rule_is_needed() {
+        // (each with the states it explored: a change to a step or an invariant that leaves
+        // the verdicts as they were still moves these)
+        let want = [
+            ("checkpoint_saver/MC_saver", 780496),
+            ("checkpoint_saver/MC_saver_shared", 1652715),
+            ("checkpoint_saver/MC_saver_no_expect", 689),
+            ("checkpoint_saver/MC_saver_judged_once", 105337),
+            ("checkpoint_saver/MC_saver_rest_not_judged", 290375),
+            ("checkpoint_saver/MC_saver_no_id", 845),
+            ("checkpoint_saver/MC_saver_early_writes_lost", 3086),
+            ("checkpoint_saver/MC_saver_parts_lost", 948),
+            ("checkpoint_saver/MC_saver_no_floor", 98066),
+        ];
+        for (c, (name, distinct)) in cases().iter().zip(want) {
+            let r = (c.run)();
+            assert_eq!((c.name, r.violated, r.distinct), (name, c.expect, distinct));
+        }
+    }
+}

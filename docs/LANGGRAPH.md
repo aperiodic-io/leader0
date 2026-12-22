@@ -1,0 +1,89 @@
+# A LangGraph checkpointer
+
+A [LangGraph](https://docs.langchain.com/oss/python/langgraph/persistence) graph compiled with a
+checkpointer stores a checkpoint of its thread at each step, and goes on from the last one: after
+an interrupt that waits for a person, after a crash, in another process. `Leader0Saver` is that
+checkpointer on a [Leader0 gateway](QUICKSTART.md): what it stored is on the disks of a majority of
+the stream's nodes. It is in the Python SDK, for Python 3.11 and newer, and is tested with
+`langgraph` 1.3.6 and `langgraph-checkpoint` 4.4.2, whose own conformance suite runs in CI against a
+real gateway.
+
+## Use
+
+```sh
+pip install langgraph 'leader0-client[langgraph]'
+```
+
+```python
+import os
+
+from leader0_client.gateway import Leader0
+from leader0_client.langgraph import Leader0Saver
+
+saver = Leader0Saver(Leader0(os.environ["LEADER0_URL"], os.environ["LEADER0_KEY"]))
+graph = builder.compile(checkpointer=saver)
+graph.invoke(inputs, {"configurable": {"thread_id": "thread-1"}})
+```
+
+The [quickstart](QUICKSTART.md#a-langgraph-checkpointer) has an example that runs as it is: a graph
+that waits for an approval, and another process that gives it. The async methods are there too
+(`graph.ainvoke`): each waits for its answer in a thread of asyncio's.
+
+## One run at a time
+
+Two processes may go on from the same checkpoint: a request sent again, a worker taken for dead.
+By default both runs are stored, as with LangGraph's own checkpointers, and the thread's latest is
+whichever checkpoint has the greatest id. With `exclusive=True` one of them wins:
+
+```python
+from leader0_client.langgraph import CheckpointConflict
+
+graph = builder.compile(checkpointer=Leader0Saver(leader0, exclusive=True))
+try:
+    graph.invoke(inputs, config, durability="sync")
+except CheckpointConflict:
+    ...  # another run went on with the thread: read it again before going on
+```
+
+A checkpoint is then stored only on the latest one of its thread and namespace, whichever process or
+gateway the runs use. The run that is refused stores no checkpoint after the one they shared.
+
+- **Say `durability="sync"`.** The refused run then stops before its next step. LangGraph's default
+  stores checkpoints while the steps run on, and `"exit"` only at the end: such a run is refused too,
+  but may have run every step before it is told.
+- **It refuses a checkpoint, not the work before it.** Two processes that resume one interrupt both
+  run its node, until one is refused. Do what must happen once behind a check of your own (a
+  [journal](QUICKSTART.md#an-agents-tool-calls-each-recorded-once) records a tool call once).
+- A replay from an older checkpoint forks the thread, and is stored. `update_state` on an older
+  checkpoint is refused.
+
+## What it keeps
+
+A JSON stream of the gateway's [Durable Streams door](DURABLE-STREAMS.md) for each thread, under the
+key's first prefix: `langgraph/<thread_id>` (`langgraph` is the constructor's `prefix`; an id that is
+long, or has other characters than letters, digits, `.`, `_` and `-`, is there as its SHA-256).
+
+- Its messages are the thread's records in order: checkpoints of every namespace with the values of
+  the channels that changed, tasks' writes, and what was dropped. Values are as LangGraph's
+  serializer writes them (`serde`). A record over 1 MiB is in parts.
+- About every MiB, or four times its own size if that is more, there is a record of the thread's
+  state: its latest checkpoints and what they need. A process that opens the thread reads from
+  there, not from its start.
+- Every append names the end this process read, so what it holds of a thread is what the stream
+  says. An append whose answer was lost is looked for before it is sent again.
+
+## What it does not
+
+- **Retention must leave the threads alone.** It cuts a stream by age or size, and knows nothing of
+  checkpoints: put them in a class with no retention, and call `delete_thread`. The class takes
+  owned streams, so it cannot have `"extents": true`. `leader0-gateway-community dev` needs none of
+  this.
+- An older checkpoint, a listing (`get_state_history`), `prune` and `delete_for_runs` read the thread
+  from its start. A listing of every thread (`list(None)`) reads each.
+- What `prune` and `delete_for_runs` drop is no longer answered, but its bytes stay until the thread
+  is deleted.
+- A process keeps the threads it used last in memory (`threads`, 64), each as far as it has read it.
+- A process that dies between the parts of a record over 1 MiB leaves them in the thread. They are
+  never answered, and each later state record carries them.
+- One gateway serves a thread at a time. Two take it over from each other at every append: right,
+  but slower.
