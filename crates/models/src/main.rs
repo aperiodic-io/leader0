@@ -66,6 +66,7 @@ mod journal;
 mod mailbox;
 mod otlp;
 mod router;
+mod router_lease;
 mod session;
 mod tasks;
 
@@ -138,6 +139,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(mailbox::cases());
     out.extend(otlp::cases());
     out.extend(router::cases());
+    out.extend(router_lease::cases());
     out.extend(session::cases());
     out.extend(tasks::cases());
     out
@@ -212,7 +214,7 @@ mod tests {
                 ("a2a", a2a::cases().len(), 6),
                 ("agui", agui::cases().len(), 6),
                 ("client_agents", client_agents::cases().len(), 7),
-                ("door_room", door_room::cases().len(), 8),
+                ("door_room", door_room::cases().len(), 10),
                 ("durable", durable::cases().len(), 12),
                 ("extents", extents::cases().len(), 9),
                 ("fork", fork::cases().len(), 7),
@@ -220,6 +222,7 @@ mod tests {
                 ("mailbox", mailbox::cases().len(), 5),
                 ("otlp", otlp::cases().len(), 7),
                 ("router", router::cases().len(), 13),
+                ("router_lease", router_lease::cases().len(), 3),
                 ("session", session::cases().len(), 8),
                 ("tasks", tasks::cases().len(), 7),
             ],
