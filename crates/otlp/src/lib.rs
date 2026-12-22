@@ -59,6 +59,9 @@ const PAST_ROOM: Bad = "a request that decodes to more than the door holds in fl
 /// span's attribute is ~35 bytes and 56 decoded): let in with its body, as room taken without
 /// waiting there is none of while another waits for some.
 const ORDINARY: usize = 8;
+/// The most of it let in with a body: an exporter's batch is ~1 MiB, and a body of no length
+/// said counts as the largest there is.
+const ORDINARY_MOST: usize = 8 << 20;
 /// What a request's room grows by, at least, as it decodes.
 const ROOM_STEP: usize = 64 << 10;
 
@@ -1814,7 +1817,7 @@ async fn ingest<R: Record>(
     // (and a protobuf body for the strings copied out of it and what an ordinary one decodes
     // to; what is past that is taken as it decodes, `decode_held`)
     let inflating = match (protobuf, gzip) {
-        (true, false) => len * (1 + ORDINARY) + ROOM_STEP,
+        (true, false) => len + (len * ORDINARY).min(ORDINARY_MOST) + ROOM_STEP,
         (true, true) => MAX_REQUEST,
         (false, false) => len * (JSON_FACTOR - 1),
         (false, true) => gz_most * JSON_FACTOR,
@@ -1894,11 +1897,11 @@ fn decode_held<R: Record>(
         let held = room.as_ref().map_or(0, |r| r.num_permits());
         let want = (copies + decoded).min(limit).saturating_sub(held);
         if want > 0 {
-            let got = door.admitted.try_admit(want).ok_or(NO_ROOM)?;
-            match &mut *room {
-                Some(room) => room.merge(got),
-                none => *none = Some(got),
+            let mut got = door.admitted.try_admit(want).ok_or(NO_ROOM)?;
+            if let Some(had) = room.take() {
+                got.merge(had);
             }
+            *room = Some(got);
         }
         Ok(n)
     };
@@ -4848,6 +4851,26 @@ mod model {
         assert!(!queued.is_finished(), "it still waits");
         drop(others);
         assert!(queued.await.unwrap());
+        // a body of no length said, its first part sent: held as the most it may be, not as
+        // many times that, or two that stall hold the door
+        let (door, slow): (Arc<Http>, _) = door_to(node_at, |_| {}).await;
+        let mut conn = tokio::net::TcpStream::connect(slow).await.unwrap();
+        let begun = format!(
+            "POST /v1/traces HTTP/1.1\r\nauthorization: Bearer acme{PB}\r\ntransfer-encoding: chunked\r\n\r\n1\r\n\n\r\n"
+        );
+        conn.write_all(begun.as_bytes()).await.unwrap();
+        let begun = async {
+            while door.admitted.held() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        (tokio::time::timeout(Duration::from_secs(20), begun).await).expect("its room");
+        assert!(
+            door.admitted.held() < 3 * MAX_REQUEST,
+            "{}",
+            door.admitted.held()
+        );
+        drop(conn);
         // more than all of the room
         let (door, at): (Arc<Http>, _) = door_to(node_at, |h| {
             h.admitted = leader0_wire::rpc::Meter::new(1 << 20);

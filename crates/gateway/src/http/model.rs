@@ -2024,6 +2024,7 @@ proptest::proptest! {
         listed in proptest::bool::ANY,
         steps in proptest::collection::vec((0u8..3, 0usize..6, 0usize..6), 0..8),
         (asked, first) in (0usize..6, 0usize..6),
+        moved in proptest::option::of(0usize..6),
     ) {
         use super::owned::{CopySaid, owned_by};
         // (each node: its owner's log and its floor; a promise's fence is not asked for)
@@ -2047,15 +2048,21 @@ proptest::proptest! {
         }
         let said: Vec<_> = some(asked, first)
             .map(|i| CopySaid {
+                node: i as u32,
                 log: copies[i].0.clone(),
                 floor: copies[i].1,
-                lists: if listed { vec![(1 << n) - 1] } else { vec![] },
+                // (one node may go by a list of nodes the others do not know, a stream that
+                // moves: a majority of that one, too, must have answered)
+                lists: match (listed, moved) {
+                    (true, Some(m)) if m == i => vec![(1 << n) - 1, 0b111 << n | 1 << i],
+                    (true, _) => vec![(1 << n) - 1],
+                    _ => vec![],
+                },
             })
             .collect();
-        // (listed, the stream's nodes are the list's, whatever the cluster's)
-        let nodes = if listed { 32 } else { n };
-        let enough = said.len() > n / 2;
-        proptest::prop_assert_eq!(owned_by(&said, nodes), enough && owned);
+        let other = listed && said.iter().any(|c| c.lists.len() > 1);
+        let enough = said.len() > n / 2 && !other;
+        proptest::prop_assert_eq!(owned_by(&said, n), enough && owned);
     }
 }
 

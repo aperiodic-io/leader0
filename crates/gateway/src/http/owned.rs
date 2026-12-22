@@ -6,27 +6,27 @@ use super::*;
 /// holds at the door while it runs.
 const FORK_BATCH_BYTES: usize = 256 << 10;
 
-/// What a node says of its copy of a stream (`ControlResp::Copy`): its owner's log, the
-/// stream's delete floor, and the lists of the stream's nodes it goes by.
+/// What a node of a stream says of its copy of it (`ControlResp::Copy`): its owner's log, the
+/// stream's delete floor, and the lists of the stream's nodes it goes by, masks of node ids.
 pub(super) struct CopySaid {
+    pub node: u32,
     pub log: Vec<(u64, u64)>,
     pub floor: u64,
     pub lists: Vec<u32>,
 }
 
-/// Whether the stream whose copies `said` this has an owner: a majority of its nodes answered
-/// (of each list they name, else of the cluster's `nodes`), so one that a delete reached is
-/// among them, and one holds an owner's log above the highest floor. A raised fence is no such
-/// sign: a claim that failed leaves one on the nodes that promised it, and the others take
-/// writers' batches (OwnedWriter rules `owned_log` and `live_log`, as a claim reads its
-/// promises: `owned_above`).
+/// Whether the stream whose copies `said` this has an owner: a majority of its `nodes`
+/// answered, and of each list they name (a stream that moves has two), so one that a delete
+/// reached is among them; and one holds an owner's log above the highest floor. A raised fence
+/// is no such sign: a claim that failed leaves one on the nodes that promised it, and the others
+/// take writers' batches (OwnedWriter rules `owned_log` and `live_log`, OwnedCopies rule
+/// `joint`, as a claim reads its promises: `owned_above`, `enough`).
 pub(super) fn owned_by(said: &[CopySaid], nodes: usize) -> bool {
-    let most = |of: usize| said.len() * 2 > of;
-    let lists = said.iter().flat_map(|c| &c.lists);
-    let enough = match lists.clone().next() {
-        None => most(nodes),
-        Some(_) => lists.clone().all(|l| most(l.count_ones() as usize)),
-    };
+    let id = |c: &CopySaid| 1u32.checked_shl(c.node).unwrap_or(0);
+    let from = said.iter().fold(0, |m, c| m | id(c));
+    let mut lists = said.iter().flat_map(|c| &c.lists);
+    let enough =
+        said.len() * 2 > nodes && lists.all(|&l| (from & l).count_ones() * 2 > l.count_ones());
     let floor = said.iter().map(|c| c.floor).max().unwrap_or(0);
     enough && (said.iter()).any(|c| !c.log.is_empty() && c.log.iter().all(|r| r.0 >= floor))
 }
@@ -548,17 +548,29 @@ impl Http {
             stream: stream.into(),
         };
         let mesh = self.client.mesh();
-        let nodes = mesh.node_count();
-        let mut asks: FuturesUnordered<_> = (0..nodes).map(|n| mesh.control(n, &c)).collect();
-        let mut said = vec![];
         let asked = async {
-            while let Some(answer) = asks.next().await {
+            // (its nodes by their ids: one reached by two addresses is asked once)
+            let Ok(its) = mesh.nodes_of(stream, 0).await else {
+                return false;
+            };
+            let ask = |&(at, node)| {
+                let answer = mesh.control(at, &c);
+                async move { (node, answer.await) }
+            };
+            let mut asks: FuturesUnordered<_> = its.iter().map(ask).collect();
+            let mut said = vec![];
+            while let Some((node, answer)) = asks.next().await {
                 if let Ok(ControlResp::Copy {
                     log, floor, lists, ..
                 }) = answer
                 {
-                    said.push(CopySaid { log, floor, lists });
-                    if owned_by(&said, nodes) {
+                    said.push(CopySaid {
+                        node,
+                        log,
+                        floor,
+                        lists,
+                    });
+                    if owned_by(&said, its.len()) {
                         return true;
                     }
                 }
