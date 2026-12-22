@@ -541,8 +541,34 @@ fn write_manifest_list_bytes(
     Ok(w.into_inner()?)
 }
 
-fn read_manifest_list_bytes(bytes: &[u8]) -> Result<Vec<ManifestFileAvro>> {
+/// A reader of an Avro file from the store, its writer schema read (the header) and checked.
+///
+/// `apache-avro` decodes a value by the writer schema in the file's own header, by a recursion
+/// a level of the value: a schema that names a type and refers to it again (a record holding
+/// itself) nests a value as deep as its bytes go, and the stack overflowed, which aborts the
+/// process (code review of this change:
+/// `a_manifest_whose_schema_refers_to_itself_is_refused_before_it_is_decoded`). Neither this
+/// node's manifests nor Iceberg's refer to a named type, so one that does is refused; without a
+/// reference a value nests no deeper than its schema, whose JSON `serde_json` reads to 128
+/// levels at most.
+fn avro_reader(bytes: &[u8]) -> Result<AvroReader<'_, &[u8]>> {
     let reader = AvroReader::new(bytes)?;
+    let mut todo = vec![reader.writer_schema()];
+    while let Some(s) = todo.pop() {
+        match s {
+            AvroSchema::Ref { name } => bail!("an Avro schema that refers to {name}"),
+            AvroSchema::Record(r) => todo.extend(r.fields.iter().map(|f| &f.schema)),
+            AvroSchema::Array(a) => todo.push(&a.items),
+            AvroSchema::Map(m) => todo.push(&m.types),
+            AvroSchema::Union(u) => todo.extend(u.variants()),
+            _ => {}
+        }
+    }
+    Ok(reader)
+}
+
+fn read_manifest_list_bytes(bytes: &[u8]) -> Result<Vec<ManifestFileAvro>> {
+    let reader = avro_reader(bytes)?;
     let mut out = vec![];
     for v in reader {
         let m = apache_avro::from_value::<ManifestFileAvro>(&v?)?;
@@ -610,7 +636,7 @@ struct RawEntry {
 }
 
 fn read_manifest_entries(bytes: &[u8], parts: &[PartitionFieldJson]) -> Result<Vec<RawEntry>> {
-    let reader = AvroReader::new(bytes)?;
+    let reader = avro_reader(bytes)?;
     let mut out = vec![];
     for v in reader {
         let v = v?;
@@ -3832,6 +3858,57 @@ mod props_iceberg_numbers {
             panic!("an Avro record")
         };
         &mut fields.iter_mut().find(|(k, _)| k == name).unwrap().1
+    }
+
+    /// An Avro container file whose writer schema is `schema` and whose one block holds
+    /// `data`, written by hand (`apache-avro`'s writer encodes a value by recursion too).
+    fn container(schema: &str, data: &[u8]) -> Vec<u8> {
+        fn long(out: &mut Vec<u8>, v: i64) {
+            let mut z = ((v << 1) ^ (v >> 63)) as u64;
+            while z >= 0x80 {
+                out.push(z as u8 | 0x80);
+                z >>= 7;
+            }
+            out.push(z as u8);
+        }
+        let mut f = b"Obj\x01".to_vec();
+        long(&mut f, 1);
+        long(&mut f, "avro.schema".len() as i64);
+        f.extend(b"avro.schema");
+        long(&mut f, schema.len() as i64);
+        f.extend(schema.as_bytes());
+        long(&mut f, 0);
+        let sync = [7u8; 16];
+        f.extend(sync);
+        long(&mut f, 1);
+        long(&mut f, data.len() as i64);
+        f.extend(data);
+        f.extend(sync);
+        f
+    }
+
+    /// Why (code review of this change): `apache-avro` decodes a value by the writer schema
+    /// in the file's own header, a recursion a level of the value, unbounded where the schema
+    /// names itself: a 100 KB manifest of one record nested 100000 deep overflowed the stack,
+    /// which aborts the process (no panic to contain). A writer schema that refers to a named
+    /// type is refused before a value is decoded; the same schema written out once reads.
+    #[test]
+    fn a_manifest_whose_schema_refers_to_itself_is_refused_before_it_is_decoded() {
+        let recursive =
+            r#"{"type":"record","name":"r","fields":[{"name":"n","type":["null","r"]}]}"#;
+        let mut deep = vec![0x02; 100_000];
+        deep.push(0x00);
+        let file = container(recursive, &deep);
+        assert!(read_manifest_list_bytes(&file).is_err());
+        assert!(read_manifest_entries(&file, &[]).is_err());
+        assert!(avro_reader(&container(recursive, &[0x00])).is_err());
+        let flat = r#"{"type":"record","name":"r","fields":[{"name":"n","type":["null","long"]}]}"#;
+        assert_eq!(
+            avro_reader(&container(flat, &[0x02, 0x04]))
+                .unwrap()
+                .count(),
+            1
+        );
     }
 
     proptest! {
