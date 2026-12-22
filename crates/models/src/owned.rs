@@ -1174,8 +1174,8 @@ fn off(f: fn(&mut Rules)) -> Rules {
 // - `List(on)` (`Node::adopt_list`, at every node at once): the stream on three others. Each
 //   node keeps the lists it went by since it last settled (`PlacementFile::since`), and is
 //   unsettled. Given only while `gate` holds (`leader0-node place`, the controller's Settle).
-// - `Settle(n)` (`Node::repair_pass` with every peer followed and no error, then
-//   `Node::record_handed_off`): `n` takes every batch any node holds that it lacks; of a stream
+// - `Settle(n)` (`Node::hand_off`, after a `Node::repair_pass` with every peer followed and no
+//   error: `Node::pull_copies`, then `Node::record_handed_off`): `n` takes every batch any node holds that it lacks; of a stream
 //   it holds some of and is new to since it last settled, it takes the copies of a majority of
 //   the stream's nodes by each of those lists (any two: the third may be down; `Node::
 //   pull_copies`), and goes by the list it goes by alone.
@@ -1220,8 +1220,10 @@ fn off(f: fn(&mut Rules)) -> Rules {
 //   with no copy, and a takeover of them with the one node the list kept down starts at 0.
 // - `settle_pulls`: a settle takes the copies of the stream's earlier nodes (above). Off: a
 //   node new to the stream that settled says 0 of the batches repair brought it.
-// - `walk` (`Node::pull_copies`'s guard): a settle looks through its streams for those it is
-//   new to only while it went by a list other than the one it goes by since it last settled
+//   (A node that stays takes them too: owned_settle.rs. With three
+//   copies before and after, as here, a claim meets a node that has the log without that.)
+// - `walk` (`Node::pull_copies`'s guard): a settle looks through its streams for those whose
+//   nodes changed only while it went by a list other than the one it goes by since it last settled
 //   (`since` not empty); with none, no stream is new to it, and the walk of every stream's
 //   frontier (~1.3 s under the store's lock at 1M streams) is skipped. `Walk::Never`, the
 //   guard's condition off (no walk at all): as `settle_pulls` off.
