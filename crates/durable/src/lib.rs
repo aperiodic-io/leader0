@@ -4277,16 +4277,22 @@ mod model {
     /// stream holds the event once.
     #[tokio::test]
     async fn an_append_whose_outcome_is_lost_is_not_sent_again() {
-        let (node, _n, _d) = node().await;
-        let drop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let via = lossy(node, drop.clone()).await;
-        let (_h, at) = door(via, |_| {}).await;
-        let s = "/v1/stream/lost";
-        assert_eq!(ask(at, "PUT", s, TEXT, "a").await.status, 201);
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        drop.store(true, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(ask(at, "POST", s, TEXT, "b").await.status, 503);
-        assert_eq!(ask(at, "GET", s, "", "").await.body, "ab");
+        // (a checkpoint goes with the second: it is no more sent again without it)
+        for every in [CHECKPOINT_EVERY, 1] {
+            let (node, _n, _d) = node().await;
+            let drop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let via = lossy(node, drop.clone()).await;
+            let (h, at) = door(via, |h| h.part_mut::<Durable>().checkpoint_every = every).await;
+            let s = "/v1/stream/lost";
+            let first = "a".repeat(4000);
+            assert_eq!(ask(at, "PUT", s, TEXT, &first).await.status, 201);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(ask(at, "POST", s, TEXT, "b").await.status, 503);
+            assert_eq!(ask(at, "GET", s, "", "").await.body, first + "b");
+            let owner = h.client.own("acme/lost").await.unwrap();
+            assert_eq!(owner.checkpoint_seq().is_some(), every == 1);
+        }
     }
 
     /// Why: a close with no body closes an open stream; a read past the tail is refused; a
