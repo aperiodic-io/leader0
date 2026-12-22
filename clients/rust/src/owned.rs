@@ -500,6 +500,14 @@ mod props {
         let e = own(mc, 0, "t").await.err().expect("refused");
         assert_eq!(e.downcast_ref::<Refused>(), Some(&Refused::Fenced(9)));
         assert_eq!(claims.load(SeqCst), 3, "a refusal is not claimed past");
+        // (asked whether it is current, a refusal says it is not; no answer says nothing)
+        assert!(!o.current().await.unwrap());
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gone = format!("tcp://{}", l.local_addr().unwrap());
+        drop(l);
+        let mc = MeshClient::new(vec![gone.parse().unwrap()], "t".into()).unwrap();
+        let o = Owner::held(mc, 0, "s", 1, 0, None);
+        assert!(o.current().await.is_err());
     }
 
     /// Why: the claim past the fence is taken by the nodes and its answer is lost (a node dies

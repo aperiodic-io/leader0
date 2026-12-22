@@ -1,0 +1,6 @@
+mlflow-tracing==3.19.0
+openai==3.74.1
+opentelemetry-sdk==1.46.2
+opentelemetry-exporter-otlp-proto-http==1.46.2
+sqlparse==0.5.5
+pyyaml==6.0.3

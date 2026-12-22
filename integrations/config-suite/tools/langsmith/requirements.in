@@ -1,0 +1,4 @@
+langsmith[otel]==0.18.2
+openai==3.74.1
+opentelemetry-sdk==1.46.2
+opentelemetry-exporter-otlp-proto-http==1.46.2
