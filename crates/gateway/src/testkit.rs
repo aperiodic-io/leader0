@@ -142,3 +142,39 @@ pub async fn relay(node: SocketAddr) -> (SocketAddr, tokio::task::JoinHandle<()>
     });
     (via, task)
 }
+
+/// A relay to `node` that keeps what it answers while `true` is sent on the channel: a node
+/// that is slow to answer, for as long as a test looks at what waits for it.
+pub async fn stalling(node: SocketAddr) -> (SocketAddr, tokio::sync::watch::Sender<bool>) {
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let via = relay.local_addr().unwrap();
+    let (stall, stalled) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        while let Ok((from, _)) = relay.accept().await {
+            let (mut asks, mut answers) = from.into_split();
+            let (mut said, mut to) = TcpStream::connect(node).await.unwrap().into_split();
+            tokio::spawn(async move { tokio::io::copy(&mut asks, &mut to).await });
+            let mut stalled = stalled.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0; 64 << 10];
+                while let Ok(n @ 1..) = said.read(&mut buf).await {
+                    if stalled.wait_for(|s| !s).await.is_err()
+                        || answers.write_all(&buf[..n]).await.is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (via, stall)
+}
+
+/// The bytes `meter` holds once they are `want`, or what it holds after 5 s.
+pub async fn holds(meter: &leader0_wire::rpc::Meter, want: usize) -> usize {
+    let end = crate::clock::now() + std::time::Duration::from_secs(5);
+    while meter.held() != want && crate::clock::now() < end {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    meter.held()
+}

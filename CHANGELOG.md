@@ -6,6 +6,12 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- A Durable Streams `PUT` counts against its tenant's rate as every other claim of a stream does
+  (64 KiB, a fork's too), and one with no body and no `Content-Length` for no more than that.
+
+- The MCP and A2A doors hold a request's room (`inflight_bytes`) until the message, update or
+  task it carries is stored, not until it is parsed, and its write takes no more beside it.
+
 - The node's release tarballs and images hold `THIRD-PARTY.txt`, the licence and notice files of
   the crates built into `leader0-node` and `leader0-node-single`
   (in the images, under `/usr/share/doc/leader0/`).

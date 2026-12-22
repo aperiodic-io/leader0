@@ -722,8 +722,16 @@ impl crate::AgentDoor {
             return Ok(answer(&fail(200, &id, err::VERSION, why)));
         }
         let stepped = step(&call);
-        // (parsed: what is held now is the body's own)
-        Http::shrink(&mut room, body.len());
+        // (a message and an update are `Value`s until they are stored, and hold the room their
+        // body was parsed in until then: `MC_door_room_release_at_body`. Of any other request
+        // what is held now is its body's own)
+        // Limitation: a write builds copies of the message, and reads the task, uncounted;
+        // charge them if large messages of many small parts crowd the door
+        let len = body.len();
+        drop((call, body));
+        if !matches!(stepped, Step::Send { .. } | Step::Update { .. }) {
+            Http::shrink(&mut room, len);
+        }
         let served = match stepped {
             Step::Fail(f) => Err(f),
             Step::Get { id: task, history } => {
@@ -783,17 +791,20 @@ impl crate::AgentDoor {
                 history,
             } => match self.a2a_message(&tenant, &agent, &message, &id).await {
                 Err(f) => Err(f),
+                Ok(t) if !stream && (now || ends(&json!({ "task": t }))) => {
+                    Ok(json!({ "task": trimmed(&t, history) }))
+                }
                 Ok(t) => {
                     let at = task_stream(&agent, t["id"].as_str().unwrap_or_default());
+                    // (stored: a wait or a stream reads the task again, and holds a place among
+                    // the tails for it)
+                    drop((t, message));
+                    Http::shrink(&mut room, len);
                     if stream {
                         let f = self.a2a_follow(&tenant, at, &id, history).await;
                         return Ok(f.map_or_else(|f| answer(&f), sse));
                     }
-                    let done = now || ends(&json!({ "task": t }));
-                    let t = match done {
-                        true => Ok(t),
-                        false => self.a2a_wait(&tenant, at, &id).await,
-                    };
+                    let t = self.a2a_wait(&tenant, at, &id).await;
                     t.map(|t| json!({ "task": trimmed(&t, history) }))
                 }
             },
@@ -855,7 +866,8 @@ impl crate::AgentDoor {
     /// refused), as the stream's owner, at the sequence number the read ended at (model rule
     /// `cas`): lost to a write between, it reads and decides again; to another claim, it
     /// claims again. What the task takes is `apply`'s (rule `checked`). `exists`: a task that
-    /// must be there, whose stream is not claimed if it is not. The task after.
+    /// must be there, whose stream is not claimed if it is not. The task after. In the room
+    /// its request holds, taking none beside it (`MC_door_room_extra_after`).
     async fn a2a_write(
         &self,
         tenant: &Tenant,
@@ -908,7 +920,7 @@ impl crate::AgentDoor {
                 let body = event.to_string();
                 // (answered once readers read it, `owner_answer`: a `GetTask` after the answer,
                 // or a stream from any gateway, has it)
-                (self.owned_as(tenant, stream, epoch, Some(next), body.as_bytes(), false)).await?;
+                (self.owned_as(tenant, stream, epoch, Some(next), body.as_bytes(), true)).await?;
                 Ok(Ok(after))
             };
             match tried.await {
@@ -924,7 +936,7 @@ impl crate::AgentDoor {
     /// `SendMessage`'s write: the task `message` makes (its id is the message's, model rule
     /// `derived`), or the one it names, takes it, unless it holds it already (sent again);
     /// then it is queued for the worker: after the task's stream (rule `stored_first`), and
-    /// again when sent again (rule `requeue`). The task.
+    /// again when sent again (rule `requeue`). The task. In the request's room (`a2a_write`).
     async fn a2a_message(
         &self,
         tenant: &Tenant,
@@ -970,7 +982,7 @@ impl crate::AgentDoor {
         let dedup = format!("{task}:{}", mid.as_str().unwrap_or_default());
         let queued = json!({ "id": dedup, "message": stored }).to_string();
         let inbox = inbox(agent);
-        (self.append_for(tenant, &inbox, queued.into(), false).await)
+        (self.append_for(tenant, &inbox, queued.into(), true).await)
             .map_err(|r| door_fail(id, r))?;
         Ok(t)
     }
@@ -2539,5 +2551,54 @@ mod model {
             (200, json!([])),
             "{list}"
         );
+    }
+
+    /// Why: a message's room (`JSON_FACTOR` times its body, what its `Value` may come to) went
+    /// back as soon as it was parsed, though its `Value` was held until its task was stored:
+    /// clients of a slow node had any number of them in memory at once. It is held as long as
+    /// the message is, through the writes, which take no room of their own beside it
+    /// (`MC_door_room_extra_after`); then a wait holds its body's own, and its answer nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_message_holds_its_room_until_its_task_is_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_held, node_at) = leader0_node::test_util::reserve();
+        let mut node = one_node(dir.path());
+        node.listen_tcp = Some(node_at);
+        let node = leader0_gateway::testkit::Node::open_as(node).await.unwrap();
+        node.spawn_listeners().await.unwrap();
+        let (via, stall) = leader0_gateway::testkit::stalling(node_at).await;
+        let meter = leader0_wire::rpc::Meter::new(1 << 20);
+        let own = meter.clone();
+        let (_door, at) = door_to(via, |d| (d.admitted, d.budget) = (own, 1 << 20)).await;
+        ok(at, "SendMessage", send(msg("before", "hi"))).await;
+
+        // (nearly all of the room: a write that waited for more beside it would never have it)
+        let waits = json!({"message": msg("m", &"x".repeat(7800))});
+        let update = json!({"taskId": task_id("m"), "status": {"state": "TASK_STATE_COMPLETED",
+            "message": {"messageId": "w", "role": "ROLE_AGENT", "parts": [{"text": "y".repeat(7800)}]}}});
+        let ends = json!({ "statusUpdate": update });
+        let mut asked = vec![];
+        for (method, params, then) in [("SendMessage", waits, true), (UPDATE, ends, false)] {
+            let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+            let body = body.to_string().into_bytes();
+            let len = body.len();
+            let before = meter.held();
+            stall.send_replace(true);
+            asked.push(tokio::spawn(async move {
+                ask_with(at, "POST", AT, "acme", "a2a-version: 1.0\r\n", &body).await
+            }));
+            // (parsed long before this: the node answers nothing)
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let held = meter.held() - before;
+            assert_eq!(held, len * JSON_FACTOR, "{method}: its message's");
+            stall.send_replace(false);
+            let after = if then { len } else { 0 };
+            let held = leader0_gateway::testkit::holds(&meter, after).await;
+            assert_eq!(held, after, "{method}: once stored");
+        }
+        for asked in asked {
+            let (status, said) = asked.await.unwrap();
+            assert!(status == 200 && said.get("error").is_none(), "{said}");
+        }
     }
 }
