@@ -82,8 +82,9 @@ impl leader0_node::export::Ext for Traces {
         b: &Batch,
         at: u64,
         class: &StreamConfig,
-    ) -> Option<Result<Vec<Event>, u64>> {
-        decode(side, b, at, class.extents)
+        room: usize,
+    ) -> Option<(Vec<Event>, Option<u64>)> {
+        decode(side, b, at, class.extents, room)
     }
     #[inline]
     fn resume(side: &Scope, log: &LogId) -> Option<u64> {
@@ -116,7 +117,7 @@ impl leader0_node::export::Ext for Traces {
 }
 
 /// The GenAI attributes a span the OTLP door stored as version 3 holds as fields of their own,
-/// by its attribute's key (the gateway's `otlp::TYPED`, and the messages, `otlp::Content`): a
+/// by its attribute's key: a
 /// named source takes them by the key, as of a span of version 1 or 2.
 const OTLP_FIELDS: [(&str, &str); 9] = [
     ("gen_ai.conversation.id", "conversationId"),
@@ -151,7 +152,8 @@ pub fn encoded(p: &[u8]) -> bool {
 }
 
 /// A trace-codec log's events decoded: its reader goes back to its chain's root for one it
-/// starts inside (`Err`), and resumes there (`Readers::resume`). A log is one when its class
+/// starts inside, and resumes there (`Readers::resume`); it stops once it decoded `room` bytes,
+/// and is read again after them (an event of a few KB stored may be `MAX_EVENT_BYTES`). A log is one when its class
 /// says so, or its events do: the gateway stores every event it writes encoded, whatever the
 /// class says.
 pub fn decode(
@@ -159,7 +161,8 @@ pub fn decode(
     b: &Batch,
     at: u64,
     flagged: bool,
-) -> Option<Result<Vec<Event>, u64>> {
+    mut room: usize,
+) -> Option<(Vec<Event>, Option<u64>)> {
     let log = &b.id.log;
     let ours = flagged
         || (side.readers.get(&log.stream)).is_some_and(|r| r.resume(log).is_some())
@@ -170,15 +173,13 @@ pub fn decode(
         return None;
     }
     let r = side.readers.entry(log.stream.clone()).or_default();
-    let (mut out, mut room) = (vec![], usize::MAX);
+    let mut out = vec![];
     let events = b.events().filter(|e| e.seq >= at);
-    if let Some(back) = r.batch(log, events, &mut out, &mut room) {
-        return Some(Err(back));
-    }
+    let back = r.batch(log, events, &mut out, &mut room);
     if let Some(e) = r.take_error() {
         tracing::warn!("export: {e:#}");
     }
-    Some(Ok(out))
+    Some((out, back))
 }
 
 /// A message's hash: BLAKE3 of its role (whether it has one, then its length, so no role cut

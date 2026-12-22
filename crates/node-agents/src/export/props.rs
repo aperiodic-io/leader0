@@ -376,8 +376,6 @@ async fn a_tier_session_left_the_disk_exports_from_the_store_from_its_reset() {
     );
 }
 
-/// Why: a trace-codec event that does not decode is passed over to its log's next reset,
-/// and said; the events from there on are exported as sent.
 /// Why: the gateway stores every event it writes encoded, whatever
 /// its stream's class says; a class without `extents` exported their bytes. A log whose
 /// events say they are encoded (`encoded`) is decoded, and a raw log's event that merely
@@ -431,6 +429,72 @@ async fn a_class_without_extents_exports_the_events_the_gateway_stored_encoded()
     assert!(got == want, "{got:?}");
 }
 
+/// Why: an encoded event is small on disk and may be 256 MiB decoded, so a batch of them
+/// decoded whole takes a node's memory however little a pass is to hold. A pass decodes up to
+/// `target_file_bytes`, commits it, and goes on inside the batch: each event is exported once,
+/// as sent, a file about that size at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_that_decodes_past_a_file_s_bytes_is_exported_a_file_at_a_time() {
+    const EVENT: usize = 100_000;
+    let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let class = StreamConfig {
+        export: true,
+        ..Default::default()
+    };
+    let node = open_with(
+        data.path(),
+        table.path(),
+        None,
+        &[("acme/*", class)],
+        serde_json::json!({ "target_file_bytes": 2 * EVENT, "compact_files": 0 }),
+    )
+    .await;
+    let log = LogId {
+        stream: "acme/s".into(),
+        writer: "w".into(),
+        epoch: 1,
+    };
+    // (chains of four: the pass goes on inside one)
+    let mut enc = Encoder::new(Extents {
+        reset_events: 4,
+        ..Default::default()
+    });
+    let sent: Vec<Vec<u8>> = (0..12u8).map(|i| vec![b'a' + i; EVENT]).collect();
+    let stored: Vec<Vec<u8>> = (sent.iter().enumerate())
+        .map(|(i, e)| {
+            let e = enc.encode(i as u64, e).unwrap();
+            let mut chunks = leader0_node::chunks::chunks(&e, leader0_node::chunks::CHUNK_BYTES);
+            chunks.next().unwrap().to_vec()
+        })
+        .collect();
+    let events: Vec<(u64, &[u8])> = stored.iter().map(|e| (1, &e[..])).collect();
+    let b = Batch::encode(&log, 0, &events).unwrap();
+    assert!(b.len() < EVENT, "small as stored: {}", b.len());
+    assert!(node.append(1, b).await.is_success());
+    node.export_pass_at(now_ms()).await.unwrap();
+    let rows = scan(&format!("file://{}", table.path().display()))
+        .await
+        .unwrap();
+    let mut got: Vec<(u64, Vec<u8>)> = rows.into_iter().map(|r| (r.1.seq, r.1.payload)).collect();
+    got.sort();
+    assert!(got.iter().map(|g| g.0).eq(0..12), "each event once");
+    assert!(got.iter().map(|g| &g.1).eq(&sent), "as sent");
+    let mut dirs = vec![table.path().to_path_buf()];
+    let mut files = 0;
+    while let Some(d) = dirs.pop() {
+        for f in std::fs::read_dir(d).unwrap().map(|f| f.unwrap().path()) {
+            match f.is_dir() {
+                true if !f.ends_with("_delta_log") => dirs.push(f),
+                true => {}
+                false => files += usize::from(f.extension().is_some_and(|x| x == "parquet")),
+            }
+        }
+    }
+    assert_eq!(files, 6, "two events a file");
+}
+
+/// Why: a trace-codec event that does not decode is passed over to its log's next reset,
+/// and said; the events from there on are exported as sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_trace_codec_event_that_does_not_decode_is_passed_over() {
     let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
