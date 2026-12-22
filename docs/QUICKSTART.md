@@ -328,6 +328,13 @@ The door stores long context a session re-sends once, where the stream's class o
 take plain appends, proxy recordings or OTLP: a stream of such a class takes no owner, so
 claims, forks, journals and `Leader0Session` fail there (503). Give those another class. `tls` (a certificate and key) serves the door over HTTPS.
 
+## Other tools
+
+Many tools need only configuration to send to the gateway. Each page prints it, and CI runs it
+as printed: [OTLP exporters and SDKs](integrations/OTLP.md),
+[collectors, AI gateways and voice frameworks](integrations/OTLP-GATEWAYS.md) and
+[agent apps](integrations/OTLP-APPS.md).
+
 ## What the SDKs do for you
 
 - **A tail goes on.** When its connection drops, or says nothing for 45 seconds (the door says

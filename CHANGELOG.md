@@ -6,7 +6,7 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
-- A node with peers holds dedup ids of the batches it accepted alone: not of its peers' copies,
+- A node with peers holds dedup ids of the batches it accepted itself: not of its peers' copies,
   of what repair brought, or of its log at a restart, none of which could drop an event. Its
   restart reads no dedup window back (1.4 s of CPU per GiB of it) and
   `leader0_dedup_entries{state="pending"}` is gone; on a node that mostly replicates, the other
@@ -16,6 +16,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 - The Iceberg export reads the live files an Avro manifest names after a block of no values (no
   writer we know makes one). Before, it left them out of the table without a word.
+
+- The model proxy records a call's path without the keys in its query (`?key=`): their values are
+  `REDACTED` in the session's stream (docs/PROXY.md). A recording made before still holds them:
+  delete the streams of sessions whose calls carried a key so, or replace the key.
 
 - The node's release tarballs and images hold `THIRD-PARTY.txt`, the licence and notice files of
   the crates built into `leader0-node` and `leader0-node-single`

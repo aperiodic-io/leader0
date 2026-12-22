@@ -78,3 +78,14 @@ Feature: The gateway records an agent's model calls, and replays them
     And tenant "acme"'s agent calling "anthropic" through the proxy in session "acme/up" at "/%2e%2e/%2E%2e" is answered 400, and the provider is called no time
     When tenant "acme"'s agent calls "anthropic" through the proxy in session "acme/session-9", reading each event before the provider sends the next
     Then the provider was sent the call under "/scoped/v1", and the agent got none of its cookies and CORS headers
+
+  Scenario: A key given in a call's query reaches the provider and is in no recording
+    Some providers take the caller's key in the URL (`?key=`). Whoever reads the session's
+    stream must not read it there.
+    Given a 1-node cluster with 1 MiB segments
+    And a model provider "anthropic" that streams 5 events
+    And the service's gateway where tenant "acme" holds a token for "acme/"
+    When tenant "acme"'s agent calls "anthropic" through the proxy in session "acme/keyed" with query "alt=sse&key=sk-in-query"
+    Then the provider was sent query "alt=sse&key=sk-in-query"
+    And stream "acme/keyed" holds the call with query "alt=sse&key=REDACTED", and nowhere "sk-in-query"
+    And the call replayed from session "acme/keyed" with query "alt=sse&key=sk-another" is answered from the recording
