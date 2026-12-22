@@ -41,6 +41,12 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   refuses a config with a `router` section. A stream's digest is of version 1, which its separators
   name (`leader0-chain-v1`, `leader0-digest-v1`): one made with others is refused.
 
+- The gateway's Durable Streams door answers a program that keeps its state in a stream
+  (docs/DURABLE-STREAMS.md): `Stream-Expected-Offset` on an append stores it only if the stream still
+  ends there (409 with `Stream-Next-Offset` if not), `?message=` and `?last=` read by message number,
+  and HEAD says how many messages there are. A gateway that takes a long stream over reads it from
+  a checkpoint, which it writes in the stream's log, and no longer from its start.
+
 - The SDKs' packages carry the trace codec, for the encoders of their gateway clients: the npm
   package, and the Python wheel for Linux x86_64 with glibc 2.34 or newer. Elsewhere
   the Python package has everything else, and encodes where `LEADER0_CODEC` names the library.

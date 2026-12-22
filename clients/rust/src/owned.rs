@@ -257,6 +257,13 @@ impl Owner {
             .await
     }
 
+    /// Appends `events` as `append` does, the first of them a checkpoint's bytes
+    /// (`ControlEvent::Checkpoint`), stored or not with those after it: once acknowledged it is
+    /// the stream's latest, as `checkpoint`'s.
+    pub async fn append_from_checkpoint(&mut self, events: &[(u64, &[u8])]) -> crate::Result<u64> {
+        self.append_as(events, true, false).await.map_err(Error)
+    }
+
     /// Appends a handoff (`ControlEvent::Handoff`) from this owner to `to`, with `note`, at
     /// time `time` (µs), as `append` does: advisory (decision 6), fencing no one; the next
     /// claim reads it (`last_handoff`) while it is the stream's last event. Its sequence

@@ -13,7 +13,7 @@
 //!   starts with a control event in the same owner append, so it is stored or not with them
 //!   (model rule `stamp_in_batch`, crates/models/src/durable.rs).
 //! - **Producers** (`Producer-Id`, `-Epoch`, `-Seq`) are batch identity (writer, epoch,
-//!   first seq): the table (`Producers`) is built from the whole log when the gateway takes
+//!   first seq): the table (`Producers`) is built from the log when the gateway takes
 //!   the stream over (model rule `rescan`), and an append refused because another gateway took
 //!   over takes it over again and decides again (rule `redecide`). A retry of a stored batch
 //!   with other bytes is a conflict, not a duplicate (rule `compare_bytes`).
@@ -23,12 +23,23 @@
 //!   takes the stream over again to answer, once a `REFRESH` a gateway, whoever reads: the read
 //!   waits for that. Where the nodes do not say, a read gives what it has, not marked, or 503.
 //!   Limitation: gateways that serve one stream take it over from each other, a read of its
-//!   whole log each time (a writer's append is refused, 503, if other gateways' readers take
+//!   log each time (a writer's append is refused, 503, if other gateways' readers take
 //!   the stream again while its own loads: the more gateways and the longer the log, the
 //!   likelier), and HEAD, and a read-only token's offset past the tail, are
 //!   answered by what the gateway last knew: route a stream's requests to one gateway (by
 //!   name) where it can be done; a read of the nodes that proves the tail with no claim if
 //!   several must serve one stream's readers often.
+//! - **A takeover starts from a checkpoint** (`Snapshot`), which the door puts in a stream's
+//!   log every so many bytes, so a long stream is not read whole (`load`; its rules are in
+//!   crates/models/src/stream_state.rs).
+//!
+//! Beyond the protocol, for a client that asks (one that does not sees no change):
+//! - `Stream-Expected-Offset: <offset>` on POST: stored only if the stream ends there, else 409
+//!   with where it ends (`Stream-Next-Offset`), which is not a closed stream's 409
+//!   (`Stream-Closed`).
+//! - `?message=<n>` and `?last=<n>` on GET, in place of `offset`: from the `n`th message (the
+//!   first is 0), or the last `n`. The answer says its first message's number
+//!   (`Stream-Message`), and HEAD how many there are (`Stream-Messages`).
 //! - **Forks** (`Stream-Forked-From`) are by copy (`fork`, over `leader0_client_agents::fork`): a source
 //!   deleted is gone, not kept for its forks. The subscription APIs (`__ds`) are not served
 //!   (spec/README.md).
@@ -50,6 +61,10 @@ pub enum At {
     /// `now`: its tail.
     Now,
     Seq(u64),
+    /// The message of this number, from 0.
+    Message(u64),
+    /// The last so many messages.
+    Last(u64),
 }
 
 /// An offset a client sent: `-1`, `now`, or one `offset` gave. None: not an offset.
@@ -189,17 +204,22 @@ pub enum Decision {
     Gap(u64),
     /// 400: a new epoch starts at seq 0.
     NewEpochNotAtZero,
+    /// Stored, before the checkpoint this table came from says with which bytes: the whole log
+    /// does (`Ds::whole`).
+    Older,
 }
 
-/// A producer's epoch, and the hash of each of its batches of that epoch (by seq).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// A producer's epoch, and the hash of each of its batches of that epoch, by seq from `base`
+/// (a checkpoint holds its last ones alone).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Producer {
     pub epoch: u64,
+    pub base: u64,
     pub hashes: Vec<u64>,
 }
 
 /// Every producer's state, as the log says it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Producers(pub HashMap<String, Producer>);
 
 impl Producers {
@@ -211,10 +231,12 @@ impl Producers {
         let Some(p) = self.0.get(id) else {
             return fresh();
         };
-        let next = p.hashes.len() as u64;
-        match (epoch.cmp(&p.epoch), p.hashes.get(seq as usize)) {
+        let next = p.base + p.hashes.len() as u64;
+        let held = seq.checked_sub(p.base).map(|i| p.hashes.get(i as usize));
+        match (epoch.cmp(&p.epoch), held.flatten()) {
             (std::cmp::Ordering::Less, _) => Decision::Stale(p.epoch),
             (std::cmp::Ordering::Greater, _) => fresh(),
+            _ if held.is_none() => Decision::Older,
             (_, Some(&h)) if h == hash => Decision::Duplicate(next - 1),
             (_, Some(_)) => Decision::Conflict,
             _ if seq == next => Decision::Append,
@@ -228,13 +250,87 @@ impl Producers {
         if epoch != p.epoch {
             *p = Producer {
                 epoch,
-                hashes: vec![],
+                ..Producer::default()
             };
         }
-        if seq == p.hashes.len() as u64 {
+        if seq == p.base + p.hashes.len() as u64 {
             p.hashes.push(hash);
         }
     }
+
+    /// The same with each producer's last `most` batches alone: what a checkpoint holds.
+    pub fn recent(&self, most: usize) -> Producers {
+        let last = |p: &Producer| {
+            let cut = p.hashes.len().saturating_sub(most);
+            Producer {
+                epoch: p.epoch,
+                base: p.base + cut as u64,
+                hashes: p.hashes[cut..].to_vec(),
+            }
+        };
+        Producers(self.0.iter().map(|(id, p)| (id.clone(), last(p))).collect())
+    }
+}
+
+/// Where a stream's messages are among its events, some of which are the door's own.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Numbers {
+    /// How many messages the stream holds.
+    pub messages: u64,
+    /// For each event that is no message, in order, how many messages are before it.
+    others: Vec<u64>,
+    /// How many such events are before those of `others`, and the first message past them
+    /// (0 of either: `others` has them all; a checkpoint holds the last ones alone).
+    before: u64,
+    from: u64,
+}
+
+impl Numbers {
+    /// The log's next event: a message or not.
+    pub fn next(&mut self, message: bool) {
+        match message {
+            true => self.messages += 1,
+            false => self.others.push(self.messages),
+        }
+    }
+
+    /// The sequence number of message `n`, or of the first event past the last message if there
+    /// are `n` in all. None: from before the checkpoint this came from (`Ds::whole` knows).
+    pub fn seq(&self, n: u64) -> Option<u64> {
+        let others = self.others.partition_point(|&m| m <= n) as u64;
+        (n >= self.from).then_some(n + self.before + others)
+    }
+
+    /// The same with the last `most` of `others` alone: what a checkpoint holds.
+    pub fn recent(&self, most: usize) -> Numbers {
+        let cut = self.others.len().saturating_sub(most);
+        Numbers {
+            messages: self.messages,
+            others: self.others[cut..].to_vec(),
+            before: self.before + cut as u64,
+            from: self.others[..cut].last().map_or(self.from, |&m| m),
+        }
+    }
+}
+
+/// The format `Snapshot::durable_streams` says. A takeover reads the whole log past one it does
+/// not know.
+const SNAPSHOT: u32 = 1;
+/// Of each producer's batches, and of the events that are no messages, a checkpoint holds the
+/// last so many: a retry, or a read by number, from before them reads the whole log.
+const RECENT: usize = 1024;
+
+/// What the log says before a checkpoint, which is this (`ControlEvent::Checkpoint`'s state).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Snapshot {
+    /// `SNAPSHOT`.
+    durable_streams: u32,
+    config: Config,
+    closed: bool,
+    closed_by: Option<(String, u64, u64)>,
+    producers: Producers,
+    stream_seq: Option<String>,
+    numbers: Numbers,
 }
 
 // The door: the requests, served by an owner this gateway holds.
@@ -244,7 +340,7 @@ use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_NONE_MATCH, LOCATION};
 use hyper::{Method, Request, Response, StatusCode};
-use leader0_client::owned::Owner;
+use leader0_client::owned::{ControlEvent, Owner};
 use leader0_client_agents::ForkRefused;
 use leader0_gateway::admit::Use;
 use leader0_gateway::http::{
@@ -269,6 +365,10 @@ const READ_BYTES: u32 = 1 << 20;
 const REFRESH: Duration = Duration::from_secs(1);
 /// The most bytes of a body over the limit read before it is refused (`body`).
 const DRAIN: usize = 16 << 20;
+/// The door checkpoints a stream once it stored this many bytes since the last, and
+/// `CHECKPOINT_RATIO` times the last one's own: about what a takeover reads at most.
+const CHECKPOINT_EVERY: u64 = 1 << 20;
+const CHECKPOINT_RATIO: u64 = 4;
 /// Producer-Epoch and Producer-Seq are at most this (JavaScript's safe integers).
 const MAX_SAFE: u64 = (1 << 53) - 1;
 
@@ -334,6 +434,10 @@ struct Ds {
     closed: Option<Option<(String, u64, u64)>>,
     producers: Producers,
     stream_seq: Option<String>,
+    numbers: Numbers,
+    /// The bytes stored since the last checkpoint, and at how many the next one is due.
+    grown: u64,
+    due: u64,
     /// When this gateway last saw the log's end stand still, by its own monotonic clock
     /// (model rule `own_clock`): set at `load` and at each append and read (`touch`), and
     /// read by `expired`. Never compared with a timestamp another gateway stamped (`at_ms`),
@@ -345,6 +449,7 @@ struct Ds {
 impl Ds {
     /// The log's event `seq` (`load`, and each append): the stream's state as it says.
     fn apply(&mut self, seq: u64, item: Option<Item>) {
+        self.numbers.next(matches!(item, Some(Item::Data(_))));
         match item {
             // (a config begins the stream: a fork's, past what it copied, begins it open, with
             // none of its source's producers)
@@ -377,6 +482,94 @@ impl Ds {
 
     fn exists(&self) -> bool {
         self.config.is_some() && !self.foreign
+    }
+
+    /// Reads the log from `from` on, which the state says up to there.
+    async fn read_on(&mut self, mut from: u64) -> anyhow::Result<()> {
+        while from < self.owner.len() {
+            let got = self.owner.read(from, READ_BYTES).await?;
+            anyhow::ensure!(!got.is_empty(), "the stream's log read short at {from}");
+            for (seq, b) in got {
+                self.grown += b.len() as u64;
+                self.apply(seq, Item::decode(&b));
+                from = seq + 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// The state from the log's latest checkpoint, if it is one of the door's, and the events
+    /// after it (model rule `ckpt_tail`); else from the whole log.
+    async fn load(&mut self) -> anyhow::Result<()> {
+        let last = match self.owner.checkpoint_seq() {
+            Some(_) => self.owner.read_checkpoint().await?,
+            None => None,
+        };
+        let known = last.and_then(|(k, state)| {
+            let s: Snapshot = serde_json::from_value(state).ok()?;
+            (s.durable_streams == SNAPSHOT).then_some((k, s))
+        });
+        let Some((k, s)) = known else {
+            return self.whole().await;
+        };
+        self.config = Some(s.config);
+        self.closed = s.closed.then_some(s.closed_by);
+        (self.producers, self.stream_seq, self.numbers) = (s.producers, s.stream_seq, s.numbers);
+        // (the checkpoint itself: an event that says nothing more)
+        self.apply(k, None);
+        self.read_on(k + 1).await
+    }
+
+    /// The state from the whole log, for what a checkpoint does not hold (model rule
+    /// `older_from_log`). Failed, the state says there is no stream, which is looked at again
+    /// before it is told (`known`): it is a part of the log's.
+    /// Limitation: a producer that retries a batch older than its last `RECENT`, or a reader of
+    /// messages from before the last `RECENT` batches, has the whole log read once a takeover; a
+    /// chain of checkpoints if long streams are read by number from their middle.
+    async fn whole(&mut self) -> anyhow::Result<()> {
+        (self.config, self.closed, self.stream_seq) = (None, None, None);
+        (self.producers, self.numbers) = Default::default();
+        self.grown = 0;
+        let read = self.read_on(0).await;
+        if read.is_err() {
+            self.config = None;
+        }
+        read
+    }
+
+    /// The checkpoint's bytes to put in front of a batch of `batch` bytes, if one is due and
+    /// both fit an append of `most`: the state as it is, which is the log before it.
+    /// Limitation: a stream of so many producers that their table does not fit holds no newer
+    /// checkpoint, and a takeover reads from its last; producers let go by age if that is met.
+    fn checkpoint(&mut self, batch: usize, most: usize, recent: usize) -> Option<Vec<u8>> {
+        let config = self.config.as_ref().filter(|_| self.grown >= self.due)?;
+        let state = Snapshot {
+            durable_streams: SNAPSHOT,
+            config: config.clone(),
+            closed: self.closed.is_some(),
+            closed_by: self.closed.clone().flatten(),
+            producers: self.producers.recent(recent),
+            stream_seq: self.stream_seq.clone(),
+            numbers: self.numbers.recent(recent),
+        };
+        let state = serde_json::to_value(state).expect("JSON");
+        let bytes = ControlEvent::Checkpoint { state }.encode();
+        // (not made again for each append until then)
+        self.due = self.due.max(CHECKPOINT_RATIO * bytes.len() as u64);
+        (self.grown >= self.due && batch + bytes.len() <= most).then_some(bytes)
+    }
+
+    /// The sequence number a read at `at` starts at, past the end if there is no such message.
+    /// None: `whole` knows.
+    fn at(&self, at: At) -> Option<u64> {
+        match at {
+            At::Start => Some(0),
+            At::Now => Some(self.owner.len()),
+            At::Seq(seq) => Some(seq),
+            At::Message(n) if n > self.numbers.messages => Some(u64::MAX),
+            At::Message(n) => self.numbers.seq(n),
+            At::Last(n) => self.numbers.seq(self.numbers.messages.saturating_sub(n)),
+        }
     }
 
     fn json(&self) -> bool {
@@ -445,9 +638,7 @@ fn normal(ct: &str) -> String {
     ct.to_ascii_lowercase().replace(' ', "")
 }
 
-/// Takes the stream over and builds its state from its whole log (model rule `rescan`).
-/// Limitation: reads the whole log at each takeover; a checkpoint of the producers' table in
-/// the log (docs/FORKS.md) if long streams are taken over often.
+/// Takes the stream over and builds its state from its log (model rule `rescan`).
 async fn load(http: &Http, stream: &str) -> anyhow::Result<Ds> {
     let since = leader0_gateway::clock::now();
     let owner = http.client.own(stream).await?;
@@ -459,19 +650,14 @@ async fn load(http: &Http, stream: &str) -> anyhow::Result<Ds> {
         closed: None,
         producers: Producers::default(),
         stream_seq: None,
+        numbers: Numbers::default(),
+        grown: 0,
+        due: http.part::<Durable>().checkpoint_every,
         // (model rule `timer_at_load`: a fresh load starts the idle timer at load time, by
         // this gateway's own monotonic clock, so a load never shortens a stream's life)
         idle_since: parking_lot::Mutex::new(leader0_gateway::clock::now()),
     };
-    let mut from = 0;
-    while from < ds.owner.len() {
-        let got = ds.owner.read(from, READ_BYTES).await?;
-        anyhow::ensure!(!got.is_empty(), "the stream's log read short at {from}");
-        for (seq, b) in got {
-            ds.apply(seq, Item::decode(&b));
-            from = seq + 1;
-        }
-    }
+    ds.load().await?;
     Ok(ds)
 }
 
@@ -718,6 +904,10 @@ pub struct Durable {
     pub(crate) streams: Streams,
     pub long_poll: Duration,
     pub sse_for: Duration,
+    /// Bytes stored between two of a stream's checkpoints, at least.
+    pub checkpoint_every: u64,
+    /// How much of the stream's past a checkpoint holds (`RECENT`).
+    pub recent: usize,
 }
 
 impl Default for Durable {
@@ -728,6 +918,8 @@ impl Default for Durable {
             streams,
             long_poll,
             sse_for,
+            checkpoint_every: CHECKPOINT_EVERY,
+            recent: RECENT,
         }
     }
 }
@@ -771,7 +963,8 @@ pub(crate) async fn serve(
 /// The headers a browser's page may read of the protocol's answers.
 const EXPOSED: &str = "content-type, etag, location, stream-next-offset, stream-cursor, \
     stream-up-to-date, stream-closed, stream-ttl, stream-expires-at, stream-sse-data-encoding, \
-    producer-epoch, producer-seq, producer-expected-seq, producer-received-seq";
+    producer-epoch, producer-seq, producer-expected-seq, producer-received-seq, stream-message, \
+    stream-messages";
 
 async fn answer(
     http: &Arc<Http>,
@@ -877,24 +1070,42 @@ async fn body(
 enum Plan {
     Answer(Response<Body>),
     Store(Vec<Item>),
+    /// The state does not say: from the whole log it does (`Ds::whole`), and plans again.
+    Whole,
 }
 
 /// Stores the batch `plan` makes against the stream's state, as one owner append (model rule
 /// `stamp_in_batch`): refused because another gateway took the stream over, it takes it over
 /// again and plans again from what the log then says (rule `redecide`); any other failure
 /// lets the state go (an outcome not known: the next request takes the stream over again).
+/// A stream it holds no state of is looked at before it is claimed: one that is not there, or
+/// another's, is refused, unless `create` (then another's alone).
 /// The stream's length after the batch.
 async fn store(
     http: &Http,
     held: &Held,
     stream: &str,
     g: &mut Option<Ds>,
+    create: bool,
     mut plan: impl FnMut(&Ds) -> Plan,
 ) -> Result<u64, Response<Body>> {
     let (mut again, t) = (false, request_time());
     loop {
+        match create {
+            true => creatable(http, stream, g).await?,
+            false => known(http, stream, g).await?,
+        }
         let (ds, fresh) = ready(http, held, stream, g, t).await?;
         let items = match plan(ds) {
+            Plan::Whole => {
+                if let Err(e) = ds.whole().await {
+                    if !reclaims(&e) || again {
+                        return Err(failed(&e));
+                    }
+                    (*g, again) = (None, true);
+                }
+                continue;
+            }
             // (model rule `fresh_answers`: a cached state's answer is made again from the log)
             Plan::Answer(_) if !fresh && !ds.owner.current().await.unwrap_or(false) => {
                 *g = None;
@@ -907,16 +1118,30 @@ async fn store(
         let bytes: Vec<Vec<u8>> = items.iter().map(Item::encode).collect();
         // (a batch is one owner append: a body at the most and its control event are not)
         let most = leader0_gateway::http::most_owned(stream);
-        if bytes.iter().map(Vec::len).sum::<usize>() > most {
+        let size = bytes.iter().map(Vec::len).sum::<usize>();
+        if size > most {
             let why =
                 format!("a batch is at most {most} bytes with what it says beside its messages");
             return Err(refused(StatusCode::PAYLOAD_TOO_LARGE, &why, &[]));
         }
-        let events: Vec<(u64, &[u8])> = bytes.iter().map(|b| (now_us, &b[..])).collect();
-        match ds.owner.append(&events).await {
+        let door = http.part::<Durable>();
+        let ckpt = ds.checkpoint(size, most, door.recent);
+        let events: Vec<(u64, &[u8])> = (ckpt.iter().chain(&bytes))
+            .map(|b| (now_us, &b[..]))
+            .collect();
+        let stored = match ckpt {
+            Some(_) => ds.owner.append_from_checkpoint(&events).await,
+            None => ds.owner.append(&events).await,
+        };
+        match stored {
             Ok(first) => {
-                for (i, item) in items.into_iter().enumerate() {
-                    ds.apply(first + i as u64, Some(item));
+                if ckpt.is_some() {
+                    (ds.grown, ds.due) = (0, door.checkpoint_every);
+                }
+                ds.grown += size as u64;
+                let items = (ckpt.iter().map(|_| None)).chain(items.into_iter().map(Some));
+                for (i, item) in items.enumerate() {
+                    ds.apply(first + i as u64, item);
                 }
                 ds.touch();
                 let len = ds.owner.len();
@@ -925,10 +1150,14 @@ async fn store(
             }
             Err(e) => {
                 *g = None;
-                // (fenced by another gateway's takeover, or the owner's node restarted or is
-                // down: nothing was stored, and the stream is claimed again from its log)
-                let fenced = matches!(e.downcast_ref(), Some(OwnerRefused::Fenced(_)));
-                if !(fenced || e.reclaim()) || again {
+                // (refused for another gateway's takeover or delete, or the owner's node
+                // restarted or is down: nothing was stored, and the stream is claimed again
+                // from its log)
+                let over = matches!(
+                    e.downcast_ref(),
+                    Some(OwnerRefused::Fenced(_) | OwnerRefused::Deleted(_))
+                );
+                if !(over || e.reclaim()) || again {
                     return Err(failed(&e));
                 }
                 again = true;
@@ -1025,10 +1254,7 @@ async fn put(
             }
         }
     };
-    if let Err(r) = creatable(http, stream, &mut g).await {
-        return r;
-    }
-    match store(http, held, stream, &mut g, plan).await {
+    match store(http, held, stream, &mut g, true, plan).await {
         Err(r) => r,
         Ok(_) => {
             let ds = g.as_ref().expect("stored");
@@ -1153,11 +1379,7 @@ async fn fork(
                 return Err(not_found());
             }
             let len = ds.owner.len();
-            let at = match off {
-                None | Some(At::Now) => len,
-                Some(At::Start) => 0,
-                Some(At::Seq(s)) => s,
-            };
+            let at = off.and_then(|at| ds.at(at)).unwrap_or(len);
             if at > len {
                 return Err(bad("Stream-Fork-Offset is past the stream's end"));
             }
@@ -1255,7 +1477,10 @@ async fn fork(
     // Limitation: two PUTs of one fork at once, through two gateways, both store their config
     // after the copy, and the later one's is the fork's; compare in `store`'s plan if forks
     // are created that way with other lifetimes
-    store(http, held, stream, &mut g, |_| Plan::Store(items.clone())).await?;
+    store(http, held, stream, &mut g, true, |_| {
+        Plan::Store(items.clone())
+    })
+    .await?;
     let ds = g.as_ref().expect("stored");
     metered(tenant, &msgs);
     let mut h = meta(ds);
@@ -1353,6 +1578,13 @@ async fn post(
     let ct = header(&req, "content-type").map(normal);
     let close = says_true(header(&req, "stream-closed"));
     let stream_seq = header(&req, "stream-seq").map(String::from);
+    let expected = match req.headers().get("stream-expected-offset") {
+        None => None,
+        Some(v) => match v.to_str().ok().and_then(parse_offset) {
+            Some(At::Seq(n)) => Some(n),
+            _ => return bad("Stream-Expected-Offset is an offset this stream gave"),
+        },
+    };
     let producer = match producer(&req) {
         Ok(p) => p,
         Err(why) => return bad(why),
@@ -1412,6 +1644,7 @@ async fn post(
                 |status, why: &str, h: Vec<(&str, String)>| Plan::Answer(refused(status, why, &h));
             match ds.producers.decide(id, *e, *s, hash) {
                 Decision::Append => {}
+                Decision::Older => return Plan::Whole,
                 Decision::Duplicate(last) => {
                     let mut h = vec![tail(), ("producer-epoch", e.to_string())];
                     h.push(("producer-seq", last.to_string()));
@@ -1437,7 +1670,12 @@ async fn post(
                 }
             }
         }
-        // (a producer's retry is judged by its identity first: its Stream-Seq is its own)
+        // (a producer's retry is judged by its identity first: its own first copy moved the
+        // stream's end, and its Stream-Seq is its own; model rules `compare`, `producer_first`)
+        if let Some(n) = expected.filter(|&n| n != ds.owner.len()) {
+            let why = format!("the stream does not end at {}", offset(n));
+            return Plan::Answer(refused(StatusCode::CONFLICT, &why, &[tail()]));
+        }
         if let (Some(s), Some(last)) = (&stream_seq, &ds.stream_seq)
             && s.as_bytes() <= last.as_bytes()
         {
@@ -1454,10 +1692,7 @@ async fn post(
         items.extend(msgs.into_iter().map(Item::Data));
         Plan::Store(items)
     };
-    if let Err(r) = known(http, stream, &mut g).await {
-        return r;
-    }
-    match store(http, held, stream, &mut g, |ds| {
+    match store(http, held, stream, &mut g, false, |ds| {
         let p = plan(ds);
         if let Plan::Store(items) = &p {
             stored = (items.iter())
@@ -1507,6 +1742,7 @@ async fn head(http: &Http, held: &Held, stream: &str) -> Response<Body> {
         Ok((ds, _)) => {
             let mut h = meta(ds);
             h.push(("cache-control", "no-store".into()));
+            h.push(("stream-messages", ds.numbers.messages.to_string()));
             reply(StatusCode::OK, Bytes::new(), &h)
         }
     }
@@ -1533,6 +1769,9 @@ fn joined(json: bool, msgs: &[Bytes]) -> Bytes {
 /// and closure then, as this gateway knew them.
 struct Found {
     msgs: Vec<Bytes>,
+    /// Where it started, and its first message's number if it was asked by number.
+    start: u64,
+    number: Option<u64>,
     next: u64,
     len: u64,
     /// It read to `len`, and that was the stream's length: every write acknowledged before the
@@ -1550,6 +1789,11 @@ impl Found {
     fn untold(&self) -> Option<Response<Body>> {
         (self.msgs.is_empty() && self.next >= self.len && !self.up)
             .then(|| failed(&"the nodes did not say whether the stream goes on"))
+    }
+
+    /// The header that says its first message's number, if it was asked by number.
+    fn numbered(&self) -> Option<(&'static str, String)> {
+        self.number.map(|n| ("stream-message", n.to_string()))
     }
 }
 
@@ -1584,8 +1828,8 @@ async fn proven(
     said
 }
 
-/// Reads from `from` (None: the tail), touching the stream. A stream loaded, not expired and
-/// holding `from` is read under a shared lock (readers do not hold appends up); any other is
+/// Reads from `at`, touching the stream. A stream loaded, not expired and
+/// holding `at` is read under a shared lock (readers do not hold appends up); any other is
 /// loaded, again if a cached state says no such stream or an offset past its tail (model rule
 /// `fresh_answers`), or if a read reached the end of what an owner knew that lost the stream
 /// (`proven`), once a `REFRESH` at most.
@@ -1593,22 +1837,25 @@ async fn found(
     http: &Http,
     held: &Held,
     stream: &str,
-    from: Option<u64>,
+    at: At,
     writer: bool,
 ) -> Result<Found, Response<Body>> {
     let t = request_time();
-    let holds = |ds: &Ds| {
-        ds.exists() && !ds.expired(t.at, t.now_ms) && from.is_none_or(|f| f <= ds.owner.len())
-    };
+    let from = |ds: &Ds| ds.at(at).filter(|&f| f <= ds.owner.len());
+    let holds = |ds: &Ds| ds.exists() && !ds.expired(t.at, t.now_ms);
     // (the epoch of the owner that lost the stream)
     let lost = loop {
         let mut tail = held.tail.subscribe();
         let (mut f, claim, owns) = {
             let g = held.ds.read().await;
-            let Some(ds) = g.as_ref().filter(|ds| holds(ds)) else {
+            let Some((ds, from)) = g
+                .as_ref()
+                .filter(|ds| holds(ds))
+                .and_then(|ds| Some((ds, from(ds)?)))
+            else {
                 break None;
             };
-            match read_from(ds, from).await {
+            match read_from(ds, at, from).await {
                 Err(e) if reclaims(&e) => break None,
                 r => {
                     let f = r.map_err(|e| failed(&e))?;
@@ -1640,11 +1887,11 @@ async fn found(
         *g = None;
     }
     known(http, stream, &mut g).await?;
-    let stale = |ds: &Ds| from.is_some_and(|f| f > ds.owner.len());
+    let past = |ds: &Ds| ds.at(at).is_some_and(|f| f > ds.owner.len());
     let take_over = || writer && held.may_refresh();
     let mut again = false;
     loop {
-        let ds = ready_unless(http, held, stream, &mut g, stale, take_over, t).await?;
+        let ds = ready_unless(http, held, stream, &mut g, past, take_over, t).await?;
         if !ds.exists() {
             return Err(not_found());
         }
@@ -1654,10 +1901,18 @@ async fn found(
             let was = std::mem::replace(was, len);
             lost.is_some() || was != len
         });
-        if from.is_some_and(|f| f > ds.owner.len()) {
-            return Err(bad("an offset past the stream's tail"));
+        if past(ds) {
+            return Err(bad("past the stream's tail"));
         }
-        match read_from(ds, from).await {
+        let read = match from(ds) {
+            Some(from) => read_from(ds, at, from).await,
+            // (a message from before the checkpoint the state came from)
+            None => match ds.whole().await {
+                Ok(()) => continue,
+                Err(e) => Err(e),
+            },
+        };
+        match read {
             Err(e) if reclaims(&e) && !again => {
                 (*g, again) = (None, true);
                 known(http, stream, &mut g).await?;
@@ -1683,14 +1938,21 @@ fn reclaims(e: &anyhow::Error) -> bool {
         .is_some_and(|e| e.reclaim() || e.refused().is_some())
 }
 
-/// `found`'s read, of a stream that holds `from`; `found` says whether it is `up`.
-async fn read_from(ds: &Ds, from: Option<u64>) -> anyhow::Result<Found> {
+/// `found`'s read, of a stream that holds `from`, which is where `at` is; `found` says whether
+/// it is `up`.
+async fn read_from(ds: &Ds, at: At, from: u64) -> anyhow::Result<Found> {
     ds.touch();
     let len = ds.owner.len();
-    let (msgs, next) = ds.read(from.unwrap_or(len)).await?;
+    let (msgs, next) = ds.read(from).await?;
     let c = ds.config.as_ref().expect("a stream");
     Ok(Found {
         msgs,
+        start: from,
+        number: match at {
+            At::Message(n) => Some(n),
+            At::Last(n) => Some(ds.numbers.messages.saturating_sub(n)),
+            At::Start | At::Now | At::Seq(_) => None,
+        },
         next,
         len,
         up: false,
@@ -1712,16 +1974,18 @@ async fn get(
         return bad("the query does not decode");
     };
     let live = q.get("live").map(String::as_str);
-    let at = match q.get("offset").map(|o| parse_offset(o)) {
-        None if live.is_some() => return bad("a live read says its offset"),
-        None => At::Start,
-        Some(None) => return bad("not an offset this stream gave"),
-        Some(Some(at)) => at,
+    let number = |name| q.get(name).map(|v| v.parse::<u64>()).transpose();
+    let (Ok(message), Ok(last)) = (number("message"), number("last")) else {
+        return bad("message and last are whole numbers");
     };
-    let from = match at {
-        At::Start => Some(0),
-        At::Now => None,
-        At::Seq(n) => Some(n),
+    let at = match (q.get("offset").map(|o| parse_offset(o)), message, last) {
+        (None, None, None) if live.is_some() => return bad("a live read says its offset"),
+        (None, None, None) => At::Start,
+        (Some(None), ..) => return bad("not an offset this stream gave"),
+        (Some(Some(at)), None, None) => at,
+        (None, Some(n), None) => At::Message(n),
+        (None, None, Some(n)) => At::Last(n),
+        _ => return bad("a read says one of offset, message and last"),
     };
     let given = q.get("cursor").and_then(|c| c.parse().ok());
     let cursor = || {
@@ -1745,7 +2009,7 @@ async fn get(
     };
     let rx = held.tail.subscribe();
     let writer = tenant.cfg.writes(stream);
-    let f = match found(http, &held, stream, from, writer).await {
+    let f = match found(http, &held, stream, at, writer).await {
         Ok(f) => f,
         Err(r) => return r,
     };
@@ -1766,8 +2030,10 @@ async fn get(
             if up && f.closed {
                 h.push(("stream-closed", "true".into()));
             }
+            h.extend(f.numbered());
+            let moves = matches!(at, At::Now | At::Last(_));
             // (not known to be up to date, it is not kept: a client asks on from it at once)
-            if at == At::Now || (f.next >= f.len && !up) {
+            if moves || (f.next >= f.len && !up) {
                 h.push(("cache-control", "no-store".into()));
             } else {
                 h.push((
@@ -1775,8 +2041,8 @@ async fn get(
                     "private, max-age=60, stale-while-revalidate=300".into(),
                 ));
             }
-            if at != At::Now {
-                let start = from.expect("an offset");
+            if !moves {
+                let start = f.start;
                 // (what the answer says of the tail is the tag's too: a kept answer that said
                 // it is up to date is modified once that is not so, or not known)
                 let said = match (up, f.closed) {
@@ -1797,10 +2063,11 @@ async fn get(
             reply(StatusCode::OK, joined(f.json, &f.msgs), &h)
         }
         Some("long-poll") => {
-            let (start, _places) = (from.unwrap_or(f.len), places);
-            long_poll(http, tenant, &held, stream, (start, f), rx, cursor).await
+            let _places = places;
+            long_poll(http, tenant, &held, stream, f, rx, cursor).await
         }
         Some("sse") => {
+            let numbered = f.numbered();
             let base64 = !(f.content_type.starts_with("text/") || f.json);
             let sse = Sse {
                 http: http.clone(),
@@ -1834,6 +2101,9 @@ async fn get(
                 "cross-origin-resource-policy",
                 "cross-origin".parse().expect("a header"),
             );
+            if let Some((name, n)) = numbered {
+                h.insert(name, n.parse().expect("a header"));
+            }
             if base64 {
                 h.insert(
                     "stream-sse-data-encoding",
@@ -1852,11 +2122,12 @@ async fn long_poll(
     tenant: &Tenant,
     held: &Held,
     stream: &str,
-    (start, mut f): (u64, Found),
+    mut f: Found,
     mut rx: tokio::sync::watch::Receiver<u64>,
     cursor: impl Fn() -> String,
 ) -> Response<Body> {
     let deadline = leader0_gateway::clock::tokio_now() + http.part::<Durable>().long_poll;
+    let (start, numbered) = (f.start, f.numbered());
     while f.msgs.is_empty() && f.up && !f.closed {
         if tokio::time::timeout_at(deadline, rx.changed())
             .await
@@ -1867,7 +2138,15 @@ async fn long_poll(
         if let Err(r) = http.still(tenant).await {
             return from_refusal(r);
         }
-        f = match found(http, held, stream, Some(f.next), tenant.cfg.writes(stream)).await {
+        f = match found(
+            http,
+            held,
+            stream,
+            At::Seq(f.next),
+            tenant.cfg.writes(stream),
+        )
+        .await
+        {
             Ok(got) if got.id == f.id => got,
             // (the stream it read is gone, and another created under its name)
             Ok(_) => return not_found(),
@@ -1880,6 +2159,7 @@ async fn long_poll(
     }
     let up = f.up;
     let mut h = vec![("stream-next-offset", offset(f.next))];
+    h.extend(numbered);
     if up {
         h.push(("stream-up-to-date", "true".into()));
     }
@@ -1955,9 +2235,15 @@ impl Sse {
                 Some(f) => f,
                 None => {
                     self.http.still(&self.tenant).await.ok()?;
-                    found(&self.http, &self.held, &self.stream, Some(self.from), false)
-                        .await
-                        .ok()?
+                    found(
+                        &self.http,
+                        &self.held,
+                        &self.stream,
+                        At::Seq(self.from),
+                        false,
+                    )
+                    .await
+                    .ok()?
                 }
             };
             // (created again under its name: another stream, which its reader begins)
@@ -2204,6 +2490,67 @@ mod props {
     }
 
     proptest! {
+        /// Why: a checkpoint holds the last of a stream's state alone, and what it leaves out
+        /// must be said not known (then the whole log is read), never answered wrongly: a
+        /// message's place, and what a producer's request is answered, are those of the whole
+        /// log or none, and the last ones, and every one after the checkpoint, are known.
+        #[test]
+        fn a_checkpoint_s_state_says_what_the_whole_log_says_or_that_it_does_not_know(
+            events in proptest::collection::vec((any::<bool>(), 0u64..3), 0..40),
+            cut in any::<prop::sample::Index>(),
+            most in 0usize..6,
+        ) {
+            let cut = cut.index(events.len() + 1);
+            let (mut all, mut some) = (Numbers::default(), Numbers::default());
+            let (mut table, mut last) = (Producers::default(), Producers::default());
+            let mut places = vec![];
+            for (seq, &(message, epoch)) in events.iter().enumerate() {
+                if seq == cut {
+                    (some, last) = (all.recent(most), table.recent(most));
+                    let json = serde_json::to_string(&(&some, &last)).unwrap();
+                    let back: (Numbers, Producers) = serde_json::from_str(&json).unwrap();
+                    prop_assert_eq!(&back, &(some.clone(), last.clone()));
+                }
+                if message {
+                    places.push(seq as u64);
+                }
+                let next = table.0.get("p").filter(|p| p.epoch == epoch).map_or(0, |p| p.hashes.len() as u64);
+                for (n, t) in [(&mut all, &mut table), (&mut some, &mut last)] {
+                    n.next(message);
+                    if t.decide("p", epoch, next, seq as u64) == Decision::Append {
+                        t.stored("p", epoch, next, seq as u64);
+                    }
+                }
+            }
+            if cut == events.len() {
+                (some, last) = (all.recent(most), table.recent(most));
+            }
+            prop_assert_eq!((all.messages, some.messages), (places.len() as u64, places.len() as u64));
+            for (n, &seq) in places.iter().enumerate() {
+                prop_assert_eq!(all.seq(n as u64), Some(seq));
+                let got = some.seq(n as u64);
+                prop_assert!(got == Some(seq) || (got.is_none() && (seq as usize) < cut), "{n} {got:?}");
+            }
+            prop_assert_eq!(all.seq(all.messages), some.seq(all.messages));
+            let held = table.0.get("p").map_or(0, |p| p.hashes.len() as u64);
+            for epoch in 0..3 {
+                for seq in 0..held + 2 {
+                    for hash in 0..events.len() as u64 + 1 {
+                        let want = table.decide("p", epoch, seq, hash);
+                        let got = last.decide("p", epoch, seq, hash);
+                        let stored = matches!(want, Decision::Duplicate(_) | Decision::Conflict);
+                        prop_assert!(got == want || (stored && got == Decision::Older), "{got:?} {want:?}");
+                    }
+                    prop_assert!(table.decide("p", epoch, seq, 0) != Decision::Older);
+                }
+            }
+            if most > 0 && held > 0 {
+                let p = &table.0["p"];
+                let of = last.decide("p", p.epoch, held - 1, p.hashes[held as usize - 1]);
+                prop_assert_eq!(of, Decision::Duplicate(held - 1));
+            }
+        }
+
         #[test]
         fn an_offset_sorts_as_its_sequence_number_and_comes_back_as_it(a: u64, b: u64) {
             prop_assert_eq!(parse_offset(&offset(a)), Some(At::Seq(a)));
@@ -4633,6 +4980,335 @@ mod model {
         );
     }
 
+    /// Why: two writers that read the same end must not both append there (model
+    /// `StreamState`, rule `compare`), whichever gateway each asks: the second is told where
+    /// the stream ends now. A producer's retry is judged by its identity first (rule
+    /// `producer_first`): its own first copy moved the end it expected.
+    #[tokio::test]
+    async fn an_append_that_expects_an_end_is_stored_only_there() {
+        let (node, _n, _d) = node().await;
+        let ((_a, a), (_b, b)) = (door(node, |_| {}).await, door(node, |_| {}).await);
+        let s = "/v1/stream/expected";
+        let end = |g: &Got| g.h("stream-next-offset").unwrap().to_string();
+        let expecting = |more: &str, end: &str| format!("{more}stream-expected-offset: {end}\r\n");
+        let start = end(&ask(a, "PUT", s, TEXT, "").await);
+        // (both gateways hold the stream's state as it is now)
+        assert_eq!(ask(b, "GET", s, "", "").await.status, 200);
+        let first = expecting(&producing("p", 0, 0), &start);
+        let got = ask(a, "POST", s, &first, "a").await;
+        assert_eq!(got.status, 200, "{got:?}");
+        let after = end(&got);
+        for at in [a, b] {
+            let got = ask(at, "POST", s, &expecting(TEXT, &start), "b").await;
+            assert_eq!((got.status, end(&got)), (409, after.clone()), "{got:?}");
+            assert_eq!(got.h("stream-closed"), None);
+            let again = ask(at, "POST", s, &first, "a").await;
+            assert_eq!((again.status, end(&again)), (204, after.clone()));
+        }
+        let got = ask(b, "POST", s, &expecting(TEXT, &after), "b").await;
+        assert_eq!(got.status, 204, "{got:?}");
+        for junk in ["now", "-1", "1", "", "x"] {
+            let got = ask(a, "POST", s, &expecting(TEXT, junk), "c").await;
+            assert_eq!(got.status, 400, "{junk:?} {got:?}");
+        }
+        assert_eq!(ask(b, "GET", s, "", "").await.body, "ab");
+    }
+
+    /// Why: a gateway that holds a stream another one deleted (and made again) was refused its
+    /// append as `Deleted`, which stored nothing, and said 503: the append is decided again
+    /// from the log, as one refused by a takeover is.
+    #[tokio::test]
+    async fn an_append_after_another_gateway_s_delete_is_decided_from_the_log() {
+        let (node, _n, _d) = node().await;
+        let ((_a, a), (_b, b)) = (door(node, |_| {}).await, door(node, |_| {}).await);
+        for (s, again, want) in [
+            ("/v1/stream/made", true, 204),
+            ("/v1/stream/gone", false, 404),
+        ] {
+            assert_eq!(ask(a, "PUT", s, TEXT, "old").await.status, 201);
+            assert_eq!(ask(b, "DELETE", s, "", "").await.status, 204);
+            if again {
+                assert_eq!(ask(b, "PUT", s, TEXT, "new").await.status, 201);
+            }
+            let got = ask(a, "POST", s, TEXT, "!").await;
+            assert_eq!(got.status, want, "{s} {got:?}");
+        }
+        assert_eq!(ask(a, "GET", "/v1/stream/made", "", "").await.body, "new!");
+        // (a name taken by an agent's stream since is not claimed for it)
+        let s = "/v1/stream/theirs";
+        assert_eq!(ask(a, "PUT", s, TEXT, "old").await.status, 201);
+        assert_eq!(ask(b, "DELETE", s, "", "").await.status, 204);
+        let mut agent = _b.client.own("acme/theirs").await.unwrap();
+        agent.append(&[(1, b"step 1")]).await.unwrap();
+        agent.told().await;
+        let got = ask(a, "POST", s, TEXT, "!").await;
+        assert_eq!(got.status, 404, "{got:?}");
+        agent.append(&[(2, b"step 2")]).await.unwrap();
+    }
+
+    /// Why: a client of numbered chunks resumes from a message's number, or wants the last
+    /// few, and offsets also count the door's own events: both are answered as the messages
+    /// count, with the first one's number, live reads too, and a HEAD says how many there are.
+    #[tokio::test]
+    async fn messages_are_read_by_number_and_the_last_n() {
+        let (node, _n, _d) = node().await;
+        let (_h, at) = door(node, |_| {}).await;
+        let (s, json) = ("/v1/stream/numbered", "content-type: application/json\r\n");
+        assert_eq!(ask(at, "PUT", s, json, "[0]").await.status, 201);
+        for body in ["[1,2]", "3", "[4,5,6]"] {
+            assert_eq!(ask(at, "POST", s, json, body).await.status, 204);
+        }
+        let head = ask(at, "HEAD", s, "", "").await;
+        assert_eq!(head.h("stream-messages"), Some("7"), "{head:?}");
+        for (q, first, body) in [
+            ("message=0", "0", "[0,1,2,3,4,5,6]"),
+            ("message=2", "2", "[2,3,4,5,6]"),
+            ("message=5", "5", "[5,6]"),
+            ("message=7", "7", "[]"),
+            ("last=0", "7", "[]"),
+            ("last=1", "6", "[6]"),
+            ("last=4", "3", "[3,4,5,6]"),
+            ("last=99", "0", "[0,1,2,3,4,5,6]"),
+            ("message=6&live=long-poll", "6", "[6]"),
+        ] {
+            let got = ask(at, "GET", &format!("{s}?{q}"), "", "").await;
+            let said = (got.status, got.h("stream-message"), &got.body[..]);
+            assert_eq!(said, (200, Some(first), body), "{q}");
+            assert_eq!(got.h("stream-next-offset"), head.h("stream-next-offset"));
+            assert_eq!(got.h("stream-up-to-date"), Some("true"));
+        }
+        // (the last ones are others once another is appended: no cache keeps them)
+        let last = ask(at, "GET", &format!("{s}?last=1"), "", "").await;
+        assert_eq!(last.h("cache-control"), Some("no-store"));
+        let mut c = TcpStream::connect(at).await.unwrap();
+        let req = format!("GET {s}?last=2&live=sse HTTP/1.1\r\nauthorization: Bearer acme\r\n\r\n");
+        c.write_all(req.as_bytes()).await.unwrap();
+        let mut seen = String::new();
+        until(&mut c, &mut seen, "data:[5,6]").await;
+        assert!(seen.contains("stream-message: 5\r\n"), "{seen}");
+        for q in [
+            "message=8",
+            "message=-1",
+            "message=x",
+            "last=-1",
+            "last=",
+            "message=1&last=1",
+            "message=1&offset=-1",
+            "last=1&offset=now",
+        ] {
+            let got = ask(at, "GET", &format!("{s}?{q}"), "", "").await;
+            assert_eq!(got.status, 400, "{q} {got:?}");
+        }
+    }
+
+    /// Why: a gateway that takes a long stream over must not read all of it. A stream past
+    /// `checkpoint_every` holds a checkpoint of the door's, which no reader sees.
+    #[tokio::test]
+    async fn a_long_stream_holds_a_checkpoint_its_readers_do_not_see() {
+        let (node, _n, _d) = node_of(8 << 20).await;
+        let (h, at) = door(node, |_| {}).await;
+        let s = "/v1/stream/long";
+        assert_eq!(ask(at, "PUT", s, TEXT, "").await.status, 201);
+        let body = "x".repeat(400 << 10);
+        for seq in 0..4 {
+            let got = ask(at, "POST", s, &producing("p", 0, seq), &body).await;
+            assert_eq!(got.status, 200, "{got:?}");
+        }
+        let mut owner = h.client.own("acme/long").await.unwrap();
+        assert!(owner.checkpoint_seq().is_some(), "no checkpoint");
+        // (what a gateway that takes the stream over reads of it, and says of it)
+        let looked = || async {
+            let (h, at) = door(node, |_| {}).await;
+            let got = ask(at, "HEAD", s, "", "").await;
+            assert_eq!(got.h("stream-messages"), Some("4"));
+            let held = h.part::<Durable>().streams.held("acme/long", 1);
+            let read = held.ds.read().await.as_ref().unwrap().grown;
+            (at, read)
+        };
+        let (at, read) = looked().await;
+        assert!(read < 2 * body.len() as u64, "{read}");
+        let last = ask(at, "GET", &format!("{s}?message=3"), "", "").await;
+        assert_eq!(last.body.len(), body.len());
+        // (a checkpoint of another's, or of a format this door does not know, says nothing)
+        for state in [
+            serde_json::json!({"durable_streams": 2}),
+            serde_json::json!(7),
+        ] {
+            owner = h.client.own("acme/long").await.unwrap();
+            owner.checkpoint(1, state).await.unwrap();
+            let (at, read) = looked().await;
+            assert!(read > 4 * body.len() as u64, "{read}");
+            let got = ask(at, "POST", s, &producing("p", 0, 0), &body).await;
+            assert_eq!(got.status, 204, "{got:?}");
+        }
+    }
+
+    /// Why: what a checkpoint left out is read from the whole log, by an owner that may be one
+    /// no more: the node restarted, so the stream is claimed again and read again, once, for a
+    /// read and for a retry. With no node to ask, both are 503, and neither says that the
+    /// stream is gone or stores the batch a second time.
+    #[tokio::test]
+    async fn what_a_checkpoint_left_out_is_read_after_the_owner_s_node_restarted() {
+        let (node, mut n, d) = node().await;
+        let small = |h: &mut Http| {
+            let d = h.part_mut::<Durable>();
+            (d.checkpoint_every, d.recent) = (1, 0);
+        };
+        let (_w, at) = door(node, small).await;
+        let s = "/v1/stream/left-out";
+        assert_eq!(ask(at, "PUT", s, TEXT, "").await.status, 201);
+        let body = "x".repeat(4 << 10);
+        for seq in 0..4 {
+            let got = ask(at, "POST", s, &producing("p", 0, seq), &body).await;
+            assert_eq!(got.status, 200, "{got:?}");
+        }
+        let (first, retry) = (format!("{s}?message=0"), producing("p", 0, 0));
+        // (a gateway that took the stream over from its checkpoint, whose node then went)
+        let taken = async |via| {
+            let (h, at) = door(via, small).await;
+            assert_eq!(
+                ask(at, "HEAD", s, "", "").await.h("stream-messages"),
+                Some("4")
+            );
+            (h, at)
+        };
+        let (_a, a) = taken(node).await;
+        n = restarted(node, n, d.path()).await;
+        let got = ask(a, "GET", &first, "", "").await;
+        assert_eq!((got.status, got.body.len()), (200, 4 * body.len()));
+        let (_b, b) = taken(node).await;
+        n = restarted(node, n, d.path()).await;
+        assert_eq!(ask(b, "POST", s, &retry, &body).await.status, 204);
+        // (an answer lost says nothing of the owner: 503, and asked again it is read)
+        let drop_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let via = lossy(node, drop_next.clone()).await;
+        let (_a, a) = taken(via).await;
+        drop_next.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(ask(a, "GET", &first, "", "").await.status, 503);
+        assert_eq!(ask(a, "GET", &first, "", "").await.status, 200);
+        let (_b, b) = taken(via).await;
+        drop_next.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(ask(b, "POST", s, &retry, &body).await.status, 503);
+        assert_eq!(ask(b, "POST", s, &retry, &body).await.status, 204);
+        let ((_a, a), (_b, b)) = (taken(node).await, taken(node).await);
+        n.shutdown().await;
+        drop(n);
+        assert_eq!(ask(a, "GET", &first, "", "").await.status, 503);
+        assert_eq!(ask(b, "POST", s, &retry, &body).await.status, 503);
+    }
+
+    /// A step of `a_stream_s_state_is_the_reference_s_whatever_was_checkpointed`.
+    #[derive(Clone, Debug)]
+    enum Step {
+        /// Producer `p`'s next batch of so many messages, expecting the end or one before it.
+        Append(usize, u8, bool),
+        /// Its batch of so many back, sent again as it was or with other bytes.
+        Again(usize, usize, bool),
+        Message(prop::sample::Index),
+        Last(u64),
+        /// The other gateway serves the next steps; restarted first or not.
+        Other(bool),
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            5 => (0usize..2, 1u8..4, prop::bool::weighted(0.8)).prop_map(|(p, n, end)| Step::Append(p, n, end)),
+            2 => (0usize..2, 0usize..8, any::<bool>()).prop_map(|(p, back, same)| Step::Again(p, back, same)),
+            2 => any::<prop::sample::Index>().prop_map(Step::Message),
+            1 => (0u64..12).prop_map(Step::Last),
+            2 => any::<bool>().prop_map(Step::Other),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 24, ..ProptestConfig::default() })]
+
+        /// Why (model `StreamState`): whatever a checkpoint left out of a stream's state, and
+        /// whichever gateway took the stream over from it, an append is stored where it
+        /// expected the end or refused with where that is, a retry of any batch is answered as
+        /// the whole log says, and a message's number is its place among all of them.
+        #[test]
+        fn a_stream_s_state_is_the_reference_s_whatever_was_checkpointed(
+            steps in proptest::collection::vec(step(), 1..24),
+            recent in 0usize..3,
+        ) {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                let (node, _n, _d) = node().await;
+                let open = || door(node, |h| {
+                    let d = h.part_mut::<Durable>();
+                    (d.checkpoint_every, d.recent) = (200, recent);
+                });
+                let mut gw = [open().await, open().await];
+                let (s, json) = ("/v1/stream/state", "content-type: application/json\r\n");
+                let made = ask(gw[0].1, "PUT", s, json, "").await;
+                let mut ends = vec![made.h("stream-next-offset").unwrap().to_string()];
+                // (long enough that a checkpoint is due every few appends)
+                let mut msgs: Vec<String> = vec![];
+                let mut batches: [Vec<(String, String)>; 2] = Default::default();
+                let head = |p: usize, seq: usize| format!(
+                    "{json}producer-id: p{p}\r\nproducer-epoch: 0\r\nproducer-seq: {seq}\r\n"
+                );
+                for step in steps {
+                    let at = gw[0].1;
+                    match step {
+                        Step::Append(p, n, last) => {
+                            let first = msgs.len();
+                            let new: Vec<_> = (first..first + n as usize).map(|m| format!("{m:0900}")).collect();
+                            let body = serde_json::to_string(&new).unwrap();
+                            let end = ends.last().unwrap().clone();
+                            let old = ends[ends.len().saturating_sub(2)].clone();
+                            let expected = if last { &end } else { &old };
+                            let head = format!("{}stream-expected-offset: {expected}\r\n", head(p, batches[p].len()));
+                            let got = ask(at, "POST", s, &head, &body).await;
+                            let next = got.h("stream-next-offset").unwrap().to_string();
+                            if *expected == end {
+                                assert_eq!(got.status, 200, "{got:?}");
+                                msgs.extend(new);
+                                ends.push(next);
+                                batches[p].push((head, body));
+                            } else {
+                                assert_eq!((got.status, next), (409, end), "{got:?}");
+                            }
+                        }
+                        Step::Again(p, back, same) => {
+                            let Some(i) = batches[p].len().checked_sub(back + 1) else { continue };
+                            let (head, body) = &batches[p][i];
+                            let (body, want) = match same {
+                                true => (body.clone(), 204),
+                                false => ("[\"other\"]".into(), 409),
+                            };
+                            let got = ask(at, "POST", s, head, &body).await;
+                            assert_eq!(got.status, want, "{got:?}");
+                        }
+                        Step::Message(i) => {
+                            let i = i.index(msgs.len() + 1);
+                            let got = ask(at, "GET", &format!("{s}?message={i}"), "", "").await;
+                            assert_eq!(got.body, serde_json::to_string(&msgs[i..]).unwrap());
+                        }
+                        Step::Last(n) => {
+                            let i = msgs.len().saturating_sub(n as usize);
+                            let got = ask(at, "GET", &format!("{s}?last={n}"), "", "").await;
+                            assert_eq!(got.h("stream-message"), Some(&i.to_string()[..]), "{got:?}");
+                            assert_eq!(got.body, serde_json::to_string(&msgs[i..]).unwrap());
+                        }
+                        // (its append is refused, and takes the stream over here)
+                        Step::Other(restart) => {
+                            gw.swap(0, 1);
+                            if restart {
+                                gw[0] = open().await;
+                            }
+                            let at = ask(gw[0].1, "POST", s, &format!("{json}stream-expected-offset: {}\r\n", offset(0)), "[0]").await;
+                            assert_eq!(at.h("stream-next-offset"), Some(&ends.last().unwrap()[..]), "{at:?}");
+                        }
+                    }
+                }
+                let got = ask(gw[0].1, "GET", s, "", "").await;
+                assert_eq!(got.body, serde_json::to_string(&msgs).unwrap());
+            });
+        }
+    }
+
     /// The reference of a producer's batches under the batch-identity rule: what the stream
     /// holds (identity and bytes, in order), and what each request must be answered.
     #[derive(Default)]
@@ -4722,11 +5398,7 @@ mod model {
                     match step {
                         0..=2 => {
                             let m = (b'a' + i as u8) as char;
-                            let mut got = ask(gws[g], "POST", s, TEXT, &m.to_string()).await;
-                            if got.status == 503 && got.body.contains("deleted below") {
-                                // (deleted through the other: nothing stored, and asked again)
-                                got = ask(gws[g], "POST", s, TEXT, &m.to_string()).await;
-                            }
+                            let got = ask(gws[g], "POST", s, TEXT, &m.to_string()).await;
                             assert_eq!(got.status, 204, "{got:?}");
                             end = tail(&got);
                             all.push(m);

@@ -5550,7 +5550,7 @@ of a stream deleted and created again, which the new one may end at too (docs/DU
 
 Not built: a proof of a Durable Streams stream's end with no claim. A gateway that lost a stream
 takes it over again to answer a read at its end, a read-only token's too, once a second at most
-(`Held::retake_in`): each reads the whole log, and a writer can get 503 while its gateway reloads.
+(`Held::retake_in`): each reads the log from its last checkpoint, and a writer can get 503 while its gateway reloads.
 A read answered from the nodes, with what proves that no acknowledged write is past it, would be
 needed where several gateways must serve one stream's readers while it is written. It is a new
 step of the owners' protocol: modelled first, beside `FreshTail`.
