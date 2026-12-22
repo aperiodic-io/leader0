@@ -6,6 +6,14 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- The agents' features are here, built from source: `leader0-node-single-agents`
+  (`crates/node-agents`), a node with a stream class for agent sessions (`extents`: each request
+  of a session stored as what it adds to the one before it), a read of one such event rebuilt,
+  forks of owned streams (`fork(A, at, B)`), and the export of sessions as their requests and of
+  OpenTelemetry spans as a table; the Rust SDK's agent features (`clients/rust-agents`:
+  mailboxes, request and reply, sessions, checkpoints, appendable messages, forks); and the trace
+  codec (`clients/codec`). `leader0-node` is unchanged: it refuses each by name.
+
 - A Delta export goes on when local retention trims a writer's log past sequence `i64::MAX` (a Delta
   long): that log is held there with a warning. Before, every export pass failed after it had written
   its Parquet files, and no stream of the table was exported.

@@ -26,7 +26,9 @@ cases (a node on its own refuses write caching). The rows are cut to one node by
 private. The public export names each path it does not hold `private:` (`private:scripts/brand-export.sh`):
 those rows record what is checked, and the public tree cannot run them. What it runs: the property
 and model tests (`props`, `model` modules) of `crates/storage`, `crates/node`, `crates/wire` and
-the clients, the Kani proofs in `crates/storage`, `crates/wire` and `crates/node`, and the fuzz targets in `fuzz/`.
+the clients, the Kani proofs in `crates/storage`, `crates/wire`, `crates/node`, `crates/kafka` and `clients/codec`, and the
+fuzz targets in `fuzz/`. The agents' (context extents, forks, the traces export, the SDK's agent features) are in
+[a section of their own](#the-agents-context-extents-forks-and-their-protocols).
 
 | Part | Tool | Why this tool | Where |
 |---|---|---|---|
@@ -5431,3 +5433,92 @@ and librdkafka (`bench/kafka`).
   `MAX_RECORD`, `offset + len` without overflow) and refused as `Error::Corrupt` before
   allocating (`log::props_bounds::corrupted_index_length_is_refused_before_alloc`). Not proved
   under Kani (the read needs a `File`).
+
+## The agents: context extents, forks and their protocols
+
+The agents' crates (`crates/wire-agents`, `crates/node-agents`, `clients/codec`,
+`clients/rust-agents`) implement hooks the node and the SDK define (`leader0_node::addon::Addon`,
+`export::Ext`, the SDK's `Transform` and `Rebuild`). `leader0-node` holds none of them, and
+refuses what needs them by name (`crates/acceptance-agents/features/no-agents.feature`).
+
+| Part | Tool | What it checks | Where |
+|---|---|---|---|
+| The trace codec (zstd with the previous event as its prefix), its decoder of a writer's bytes | proptest, Kani, libFuzzer | below | `props`, `proofs` in `clients/codec/src/lib.rs`; `decode`, `round_trip` in `fuzz` |
+| The codec's C ABI, for SDKs in other languages | proptest, a fixture | its bytes are the encoder's for any session; what C allows (a NULL handle, NULL bytes with a length, a length over the bound) is refused or a no-op; `clients/fixtures/codec.json` decodes back | `props` in `clients/codec/src/abi.rs` |
+| The reader that starts anywhere | proptest model-based, libFuzzer | below | `extents::model` in `crates/wire-agents`; `reader` in `fuzz` |
+| One event of an extents stream rebuilt by a node, against retention at any time and a node that holds part of the log | `leader0-models` (`ExtentsRead`), proptest | a read is several reads of the store, and a trim runs between any two; what one rebuild decodes is bounded before it is decoded | `crates/models/src/extents.rs`; `props_event`, `props_damage` in `crates/node-agents/src/extents.rs` |
+| Retention on an extents class: a log is trimmed at a chain's root alone, an idle log is closed, and an event whose root is trimmed is not taken | `leader0-models` (`ExtentsTrim`), proptest model-based | the model's steps on a real store (appends, trims at any age, absorbed segments, evictions, restarts) against a reference after each | `crates/models/src/extents.rs`; `model_arenas`, `props_class_refuses`, `props_bound`, `model_tier_events` in `crates/node-agents/src/extents.rs`; `crates/node-agents/tests/agents/extents.rs` |
+| An extents producer after a failed append, with batches in flight | `leader0-models` (`Extents`) | acks, failures and stores in any order against what a reader can rebuild | `crates/models/src/client_agents.rs` |
+| `fork(A, at, B)` by copy: cut short and asked again, A's owner writing meanwhile, another client claiming B | `leader0-models` (`Forks`), proptest model-based | `CommittedOnly`, `NoSuperseded`, `PrefixIntact`, `Provenance`, `Fenced` | `crates/models/src/fork.rs`; `props_fork` in `crates/node-agents/src/fork.rs`; `model_fork` in `crates/node-agents/tests/agents/fork.rs`; `props` in `crates/wire-agents/src/fork.rs` |
+| The export of sessions as their requests, and of OpenTelemetry spans as a table | proptest | each event once and whole, whatever a class's config says of extents; damaged events held to their bounds | `props` in `crates/node-agents/src/export` |
+| The SDK's agent features over a node: mailboxes, request and reply, checkpoints, extents, messages | proptest, model-based | each request of any session comes back whole, from the start, from a position committed anywhere and from the end; a message's codec round-trips and refuses damage | `crates/node-agents/tests/agents/sdk_model.rs`; `props*` in `clients/rust-agents/src` |
+
+These protocols' code (the HTTP door, its products and the SDKs that speak to it) is not in
+this repository yet: their models were written before the code, and are here for it.
+
+| Model | Protocol | Where |
+|---|---|---|
+| `Door` | a client that encodes its own events and retries them over HTTP with an idempotency key | `crates/models/src/client_agents.rs` |
+| `door_room` | the door's room for requests in flight, against clients that send a head and no body | `crates/models/src/door_room.rs` |
+| `mailbox` | request and reply by correlation id | `crates/models/src/mailbox.rs` |
+| `Journal` | a journal of tool calls over an owned stream | `crates/models/src/journal.rs` |
+| `session` | an agent framework's session over an owned stream | `crates/models/src/session.rs` |
+| `durable` | Durable Streams' idempotent producers and expiry | `crates/models/src/durable.rs` |
+| `A2aTasks` | A2A tasks over streams | `crates/models/src/a2a.rs` |
+| `AguiThread` | an AG-UI thread, posted to and followed | `crates/models/src/agui.rs` |
+| `Tasks` | MCP tasks in owned streams | `crates/models/src/tasks.rs` |
+| `OtlpRetry` | an exporter's retries of a span | `crates/models/src/otlp.rs` |
+
+### The codec and the decoder: `props` and `proofs` in `clients/codec` (`leader0-codec`, re-exported as `leader0_wire_agents::extents`)
+
+Format version 2: one zstd frame (level 3) with the writer log's previous event as its prefix,
+behind a version byte and the distance back to the chain's root. A version-1
+event (its arena recipes) is refused by its number.
+
+- Any session (it grows, changes near the top, drops old messages, interleaves two
+  conversations, repeats, sends something unrelated, parks) with any limits round-trips byte for
+  byte, each event's distance back is under `reset_events`, a chain goes on only while it
+  holds under `arena_bytes`, and `check` takes each event at its sequence with its length.
+- Any bytes handed to a decoder in the middle of a real chain, or to a new one, are decoded or
+  refused, and where they are decoded `frame` takes them with the decoded length.
+- An event with any one byte changed is refused, or is the same event; cut anywhere, it is
+  refused.
+- `check` takes what an encoder makes and, of damaged (changed, cut, grown) or any bytes,
+  everything a decoder of the log takes; a root before the log is refused.
+- A varint round-trips; one cut short or over 64 bits is refused.
+- Examples: what libzstd decodes and the format does not take is refused (a frame without its
+  checksum or its length, a skippable frame before or after, two frames), and so is a
+  version-1 event, by its version; the conversation that grows is stored about once; a chain
+  is cut at `arena_bytes`; a sequence that goes back starts a new chain.
+- Kani (`proofs::check_is_total_and_takes_only_a_whole_event`): `check` over every byte
+  pattern of up to 16 bytes and any sequence never panics, ends, and takes only an event of
+  this version of at least its smallest form (15 bytes), at most `MAX_EVENT_BYTES` long;
+  `proofs::frame_is_total_and_takes_only_a_whole_frame`: `frame` alone over every 16 bytes takes
+  only a zstd frame (its magic) of at least 13 bytes. The frame's decompression is libzstd's (C): no proof reaches it; the props and the fuzz targets
+  do.
+
+### The reader from anywhere: `extents::model`
+
+Two writer logs of sessions, stored as chunks of 3 to 40 bytes or whole, read through
+`Readers` (the code `Consumer::take` calls) by a loop that does what `take` does: batches of 1
+to 8 events, a log read again from where the reader says. Each log is trimmed at any point, the
+reader starts at any position of each, holds everything or nothing between logs (a budget of 0:
+every switch between the logs drops an arena), and stops after any number of rounds, after
+which another reader starts from the position the first would commit. The reference is the
+rule: a reader yields exactly the events that start at or after its position and whose arena
+starts at or after the trim, each once, whole, in order; the two readers together yield the
+same. 192 cases on a PR. A second property removes any events from what is served (the broker
+does not, in this mode): the reader still yields only events that were sent, in order, and
+comes to an end.
+
+**Two rules the model holds in place** (each was reasoned out before the code, and removing
+either makes the model fail; see the pull request for the runs). A log on its way back to
+where it stood keeps its arena until it is there, whatever the budget: with a small budget two
+logs read in turn would each drop the other's arena, and neither would get back. And a reader
+goes back only for an arena it does not hold: where events are missing between two it was
+served, going back cannot bring them, so it passes over to the next reset.
+
+Not verified, and why: libzstd itself (C: the props and the fuzz targets reach it, no proof
+does); a fork's and an extents class's behaviour over more than one node (this repository runs
+one); a model test of the rule that refuses an event whose root is trimmed over random steps
+(`tests/agents/extents.rs` holds the model's counterexamples as examples).

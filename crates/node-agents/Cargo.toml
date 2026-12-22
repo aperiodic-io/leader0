@@ -1,0 +1,47 @@
+[package]
+name = "leader0-node-agents"
+description = "The agents' addon to the node: the extents class, the event read, and forks"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]
+leader0-node = { path = "../node", default-features = false, features = ["export"] }
+leader0-wire = { path = "../wire", default-features = false }
+leader0-wire-agents = { path = "../wire-agents" }
+anyhow = "1"
+bytes = "1"
+futures = "0.3"
+tracing = "0.1"
+blake3 = { version = "1.8.7", default-features = false, features = ["std"] }
+object_store = { version = "0.14.2", default-features = false }
+parquet = { version = "60.2.0", default-features = false, features = ["zstd", "json"] }
+rand = "0.9"
+serde_json = "1"
+
+[dev-dependencies]
+# (go_fixtures: the Go client's golden bytes)
+crc32c = "0.6"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+zstd = { version = "0.14.4", default-features = false }
+# (tests/: a node of this build in process, and the agents' SDK)
+leader0-client = { path = "../../clients/rust", default-features = false, features = ["wire"] }
+leader0-client-agents = { path = "../../clients/rust-agents" }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+leader0-node = { path = "../node", default-features = false, features = ["test-util", "export"] }
+leader0-codec = { path = "../../clients/codec", features = ["sessions"] }
+leader0-storage = { path = "../storage" }
+proptest = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+
+# (no tests of their own: a test target of each would link the whole node again)
+[[bin]]
+name = "leader0-node-single-agents"
+test = false
+
+[lints]
+workspace = true

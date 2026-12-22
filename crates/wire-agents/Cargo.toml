@@ -1,0 +1,23 @@
+[package]
+name = "leader0-wire-agents"
+description = "What the agents add to the wire: context extents and forks of owned streams"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+leader0-wire = { path = "../wire", default-features = false }
+leader0-codec = { path = "../../clients/codec" }
+anyhow = "1"
+bytes = "1"
+
+[dev-dependencies]
+leader0-codec = { path = "../../clients/codec", features = ["sessions"] }
+proptest = "1"
+serde_json = "1"
+
+[lints]
+workspace = true
