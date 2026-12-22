@@ -1667,13 +1667,23 @@ dependencies = [
 name = "leader0-acceptance-agents"
 version = "0.9.0"
 dependencies = [
+ "anyhow",
+ "base64 0.22.1",
  "bytes",
  "cucumber",
+ "futures",
  "leader0-acceptance",
  "leader0-client",
  "leader0-client-agents",
+ "leader0-gateway",
+ "leader0-kafka",
+ "leader0-node",
+ "leader0-otlp",
  "leader0-wire",
+ "leader0-wire-agents",
+ "rskafka",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

@@ -2816,7 +2816,7 @@ pub async fn tenant_read(mc: &MeshClient, i: usize, stream: &str) -> anyhow::Res
 }
 
 #[when(
-    regex = r#"^the tenant "(\w+)" appends (\d+) batches of (\d+) bytes to stream "([\w/-]+)" with (\d+) copies$"#
+    regex = r#"^the tenant "(\w+)" appends (\d+) batches of (\d+) bytes to stream "([\w/-]+)" with (\d+) cop(?:y|ies)$"#
 )]
 pub async fn tenant_appends(
     w: &mut Mesh,
@@ -7379,13 +7379,13 @@ pub async fn follow_holds_all(w: &mut Mesh) {
 
 #[then(regex = r"^a batch appended to each of (\d+) of those streams reaches the tenant's feed$")]
 pub async fn follow_gets(w: &mut Mesh, k: usize) {
-    let writer = w.client();
+    let (writer, copies) = (w.client(), w.n.min(2) as u8);
     let (_, many, streams) = w.follow.as_mut().unwrap();
     let step = streams.len() / k;
     let mut want = std::collections::BTreeSet::new();
     for (stream, seq) in streams.iter_mut().step_by(step).take(k) {
         writer
-            .append(0, &tenant_batch(stream, *seq, 100), 2)
+            .append(0, &tenant_batch(stream, *seq, 100), copies)
             .await
             .unwrap();
         want.insert((stream.clone(), *seq));
@@ -7409,13 +7409,13 @@ pub async fn follow_gets(w: &mut Mesh, k: usize) {
     regex = r"^a batch appended to one of those streams reaches the tenant's feed no sooner than (\d+) ms after its append began$"
 )]
 pub async fn follow_lingers(w: &mut Mesh, ms: u64) {
-    let writer = w.client();
+    let (writer, copies) = (w.client(), w.n.min(2) as u8);
     let (_, many, streams) = w.follow.as_mut().unwrap();
     let (stream, seq) = streams.first_mut().unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
     let t = Instant::now();
     writer
-        .append(0, &tenant_batch(stream, *seq, 100), 2)
+        .append(0, &tenant_batch(stream, *seq, 100), copies)
         .await
         .unwrap();
     let want = (stream.clone(), *seq);
