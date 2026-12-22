@@ -228,16 +228,25 @@ Each was reproduced by a scenario before it was fixed; "The suite" has the numbe
     build) before it gives them back. Under a memory cgroup the kernel takes them sooner, but a
     node without one keeps them, and its peak climbs: after an earlier change, CI (no cgroup, debug build)
     peaked at 120-133 MiB in "Many streams of one batch" against 82-84 with glibc, and failed
-    its 128 MiB bound (an earlier change reverted it). `leader0-node` sets the delay to 0 at its start
-    (`purge_at_once`); without a cgroup its peaks are then below glibc's in every non-stress
-    scenario (60-62, 50-52, 88-91, 161, 98-99, 47 MiB against 70-73, 63-66, 100, 164, 110-131,
-    49 on a 4-vCPU VM).
+    its 128 MiB bound (an earlier change reverted it). With the delay at 0, without a cgroup, its
+    peaks were below glibc's in every non-stress scenario (60-62, 50-52, 88-91, 161, 98-99, 47 MiB
+    against 70-73, 63-66, 100, 164, 110-131, 49 on a 4-vCPU VM). `leader0-node` now sets 250 ms at
+    its start (`set_purge_delay` in `crates/cluster/src/cli.rs`, which says why: at 0 the page
+    faults cost CPU and write-caching throughput).
     **Transparent huge pages, an open option.** mimalloc is built without them (`no_thp`): on a
     kernel with THP `always`, with them it took "Many streams of one batch" to 130 MiB, over its
     128 MiB bound (glibc: 64), and every scenario 16-42 MiB higher. With them it also gave
     10-24% more appends/s at 50,000 streams (8.6-9.5k against 7.7-7.9k), which without them
     is within noise. THP for throughput at the cost of the memory bounds is a choice left
     open; it would need the bounds, or the scenarios' limits, raised.
+    **`leader0-node-single` stays on glibc.** Measured on the one-node binary before clustering came
+    back into this repository (4-core VM, the perf gate's rows of one node and the memory
+    scenarios, peak RSS as `VmHWM`). At mimalloc's default purge delay (1 s), peak RSS was 15-33% higher on five of the
+    twelve rows (24-32% lower on three), every memory scenario peaked higher, and the worst ack
+    stall was 111 ms against 73. At a delay of 0, peak RSS was lower on most rows (up to 45%) and
+    the stall was gone, but only one row was faster outside the noise (one record a batch, +5%),
+    and the owned-stream rows peaked higher (12 owners: 227 MiB against 194, +17%; one owner: 206
+    against 182, +14%). The 250 ms of the node that ships was not measured there.
 
 Finding 15, and finding 7's `frontiers(None)` callers, are not fixed: each is measured by the
 suite at a size the node survives. 6 and 7 (`Status`) and 12 are fixed; 8,

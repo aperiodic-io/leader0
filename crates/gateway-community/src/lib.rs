@@ -1,5 +1,5 @@
-//! The Community gateway's process (`leader0-gateway-community`, and the Enterprise
-//! edition's `leader0-gateway`): leader0-gateway's doors with the products they serve
+//! The Community gateway's process (`leader0-gateway-community`, and another
+//! gateway's over its own `Admit`): leader0-gateway's doors with the products they serve
 //! (`PRODUCTS`), its arguments (`serve`), and `dev`, a node and its door in one process.
 #![forbid(unsafe_code)]
 

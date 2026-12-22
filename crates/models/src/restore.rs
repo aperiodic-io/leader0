@@ -26,7 +26,7 @@
 //! - `verify`: every chunk is checked before the node is written.
 //! - `mark`: the marker is durable before the first chunk is taken.
 //! - `unmark_last`: the marker goes only once every chunk is taken.
-//! - `refuse`: a marked node does not serve; `refuse_enterprise`: nor does the Enterprise node
+//! - `refuse`: a marked node does not serve; `refuse_enterprise`: nor does the clustered node
 //!   of the same directory.
 //! - `resume`: a restore runs again into a marked node (it holds part of the backup: a chunk
 //!   taken again is a byte-identical duplicate).
@@ -83,7 +83,7 @@ struct Restore {
     mark: bool,
     unmark_last: bool,
     refuse: bool,
-    /// The Enterprise node refuses a marked directory too (`LocalNode::open_with`).
+    /// The clustered node refuses a marked directory too (`LocalNode::open_with`).
     refuse_enterprise: bool,
     resume: bool,
     /// The marker names its file, and a restore of another is refused.
@@ -270,7 +270,7 @@ pub fn cases() -> Vec<Case> {
             Some("NoPartialServe"),
             || run(&["refuse"]),
         ),
-        // killed in the middle, then the same directory started by the Enterprise node
+        // killed in the middle, then the same directory started by the clustered node
         case(
             "restore/MC_restore_no_refuse_enterprise",
             Some("NoPartialServe"),

@@ -35,7 +35,6 @@ NOT_GATED = (":(exclude)crates/models/", ":(exclude)crates/models-private/", ":(
 EXEMPT = {
     "crates/cluster/src/bin/": "the leader0-node binary: its main",
     "crates/cluster/src/cli.rs": "the leader0-node CLI: argument parsing and process setup",
-    "crates/tenancy/src/bin/": "the Enterprise leader0-node CLI: the tenants' commands' argument parsing",
     "crates/node/src/bin/": "the leader0-node-single CLI: argument parsing and process setup",
     "crates/node/src/community.rs": "the leader0-node-single CLI's body, which a build with an addon's binary runs too",
     "crates/node/src/sigterm.rs": "process setup: SIGTERM's thread (the drain it starts is gated)",
@@ -44,7 +43,6 @@ EXEMPT = {
     "clients/rust/src/testkit.rs": "Docker testkit harness for standalone Rust SDK tests",
     "crates/gateway-community/src/main.rs": "the leader0-gateway-community binary: its tenancy, and serve.rs",
     "crates/gateway-community/src/serve.rs": "the gateways' CLI: argument parsing and process setup",
-    "crates/tenancy/src/main.rs": "the leader0-gateway binary: its tenancy, and the gateway's serve.rs",
     "crates/cli/src/main.rs": "the leader0 CLI's main: the environment and the exit status",
     "crates/kafka/src/main.rs": "the leader0-kafka binary: its config file and process setup",
     "crates/node/src/test_util.rs": "test code: the log capture the node's dependents' tests share (`test-util`)",
@@ -52,7 +50,7 @@ EXEMPT = {
 # Files of declarations only (`mod`, `pub use`): llvm-cov gives them no record at all.
 # What a build `--without` a feature holds (ci.yml's test-leader0, the design notes §6.5): the
 # formal-coverage job judges every other crate's lines
-WITHOUT = ("crates/wire/src/", "crates/node/src/", "crates/cluster/src/", "crates/tenancy/src/", "clients/rust/src/")
+WITHOUT = ("crates/wire/src/", "crates/node/src/", "crates/cluster/src/", "clients/rust/src/")
 DECLARATIONS = {"crates/cluster/src/lib.rs", "crates/node/src/lib.rs", "crates/storage/src/lib.rs", "crates/wire/src/lib.rs"}
 
 

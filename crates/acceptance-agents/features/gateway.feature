@@ -74,16 +74,16 @@ Feature: Tenants reach the node through the gateway and nothing else
     Then the tenant "acme" taking stream "acme/session-1" over is refused, as the gateway serves no owned stream, and no node took a promise
 
   # This gateway serves the tokens the operator writes in its config, each with its prefixes; a
-  # tenant's rate, quotas and usage ledger, and the trace router, are the Enterprise gateway's.
-  Scenario: The Community gateway refuses a tenant's rate, its usage and a router section, saying they are the Enterprise gateway's
+  # tenant's rate, quotas and usage ledger, and the trace router, are for a gateway with its own admission.
+  Scenario: The Community gateway refuses a tenant's rate, its usage and a router section, saying they need a gateway with its own admission
     Given a 1-node cluster with 1 MiB segments
     When the operator starts the Community gateway with tenant "acme"'s token at 64 KiB a second
     Then the gateway refuses to start, saying "append_bytes_per_s", and nothing listens on its HTTP port
     When the operator starts the service's gateway with a router section for tenant "acme"
-    Then the gateway refuses to start, saying "the agent trace router runs in the Enterprise gateway", and nothing listens on its HTTP port
+    Then the gateway refuses to start, saying "the agent trace router runs in a gateway with its own admission", and nothing listens on its HTTP port
     Given the service's gateway where tenant "acme" holds a token for "acme/"
     Then the HTTP door answers 200 to a append of stream "acme/session-1" as tenant "acme"
-    And a usage request as tenant "acme" is answered 404, saying "Enterprise"
+    And a usage request as tenant "acme" is answered 404, saying "own admission"
 
   Scenario: A node and the gateway sent SIGTERM exit with status 0 within seconds
     Given a 1-node cluster with 1 MiB segments

@@ -1906,8 +1906,8 @@ mod model_admit {
     }
 
     /// Why: the frames door this crate opens is the Community gateway's (`admit::Operator`):
-    /// its operator's tokens open it, and a token's rate refuses it, naming the Enterprise
-    /// gateway.
+    /// its operator's tokens open it, and a token's rate refuses it, naming a gateway
+    /// with its own admission.
     #[test]
     fn the_frames_door_this_crate_opens_serves_the_operator_s_tokens_alone() {
         let cfg = |rate: Option<u64>| {
@@ -1919,6 +1919,6 @@ mod model_admit {
         };
         assert!(Gateway::open(cfg(None)).is_ok());
         let e = Gateway::open(cfg(Some(1000))).map(|_| ()).unwrap_err();
-        assert!(format!("{e:#}").contains("Enterprise"), "{e:#}");
+        assert!(format!("{e:#}").contains("own admission"), "{e:#}");
     }
 }

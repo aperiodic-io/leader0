@@ -6,16 +6,15 @@
 # cut-release.yml with that tag (`workflow_call`, input `tag`: a tag GITHUB_TOKEN pushed starts no
 # workflow, so cut-release calls this one), it publishes that tag's commit,
 # in two phases, so a failure before anything irreversible publishes nothing:
-#   1. check, build, crates, npm, python, go: the dry run, and the GitHub release as a draft with
-#      the binaries' and the C/C++ clients' tarballs and SHA256SUMS;
+#   1. check, build, crates, npm, python, go: the dry run; then, once all are green, draft: the
+#      GitHub release as a draft with the binaries' and the C/C++ clients' tarballs and SHA256SUMS;
 #   2. images, crates-publish, npm-publish (only with the repository variable NPM_PUBLISH set to
 #      `true`: off by default, and off for v0.9.0), pypi-publish (each only once every job of phase 1 is
 #      green), then the draft made the latest release. A publish that fails leaves the release a
 #      draft: re-run that job only, never the others (crates.io and PyPI refuse a version twice).
-# No job that holds the crates.io, npm or PyPI credential (`id-token: write` is one) builds anything
-# (`scripts/release.sh test` looks): npm and PyPI get the files phase 1 built and checked, and
-# crates.io the crates it compiled. `build` does compile in a job that may write the release: only
-# its last step is given that token.
+# No job that can publish (a registry's credential, or a token that may write) compiles anything
+# (`scripts/release.sh test` looks): each gets the files phase 1 built and checked, and crates.io
+# the crates it compiled.
 #
 # Secrets: CRATES_IO_TOKEN (crates.io, publish-new and publish-update of leader0-wire and
 # leader0-client), NPM_TOKEN (npm, publish of @aperiodic-io/leader0-client, needed only with
@@ -145,20 +144,19 @@ jobs:
           if [ $missing = 1 ] && [ "$PUBLISH" = true ]; then echo "::error::a secret the release needs is not set"; exit 1; fi
           if [ $missing = 1 ]; then echo "::warning::a secret a release needs is not set (a pull request from a fork has none)"; fi
 
-  # The binaries (x86_64, and aarch64 cross-compiled), their tarballs, the C and C++ clients'
-  # tarballs (each built and installed alone), SHA256SUMS, and both images for both platforms,
-  # each run (`--version`). On a tag: the draft release with every tarball.
+  # The binaries (x86_64, and aarch64 cross-compiled), the third-party licences of their crates
+  # (THIRD-PARTY.txt), their tarballs, the C and C++ clients' tarballs (each built and installed
+  # alone), SHA256SUMS, and both images for both platforms, each run (`--version`) and holding
+  # THIRD-PARTY.txt.
   build:
     needs: check
     if: needs.check.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    permissions: { contents: write }
     env: { V: "${{ needs.check.outputs.version }}" }
     steps:
-      # (no token left in .git/config, where a dependency's build script could read it)
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with: { ref: "${{ env.RELEASE_REF }}", persist-credentials: false }
+        with: { ref: "${{ env.RELEASE_REF }}" }
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: release }
       - run: |
@@ -172,6 +170,7 @@ jobs:
           CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
         run: cargo build --release --locked --target aarch64-unknown-linux-gnu --bin leader0-node --bin leader0-node-single
       - run: |
+          scripts/release.sh third-party target/THIRD-PARTY.txt
           for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do scripts/release.sh binaries "$V" "$t" dist; done
           scripts/release.sh c-tarballs "$V" dist
           scripts/release.sh c-check "$V" dist
@@ -180,7 +179,7 @@ jobs:
       # the images from the same binaries; nothing runs on the target platform but the check
       - run: |
           mkdir -p image/bin/amd64 image/bin/arm64
-          cp Dockerfile LICENSE NOTICE image/
+          cp Dockerfile LICENSE NOTICE target/THIRD-PARTY.txt image/
           cp target/x86_64-unknown-linux-gnu/release/leader0-node image/bin/amd64/
           cp target/aarch64-unknown-linux-gnu/release/leader0-node image/bin/arm64/
           docker run --privileged --rm tonistiigi/binfmt --install arm64
@@ -190,29 +189,22 @@ jobs:
             docker buildx build -q --platform "linux/$arch" --target core --load -t "check/core:$arch" image
             said=$(docker run --rm --platform "linux/$arch" "check/core:$arch" --version)
             [ "$said" = "leader0-node $V" ] || { echo "::error::core ($arch) --version said '$said', not 'leader0-node $V'"; exit 1; }
+            docker run --rm --platform "linux/$arch" --entrypoint cat "check/core:$arch" /usr/share/doc/leader0/THIRD-PARTY.txt \
+              | cmp - target/THIRD-PARTY.txt || { echo "::error::core ($arch) does not hold THIRD-PARTY.txt"; exit 1; }
             echo "image core ($arch): $said"
           done
       - run: |
           { echo "## v$V: what the release holds"; echo '```'; cat dist/SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           scripts/release.sh notes "$V" > notes.md
-      - if: needs.check.outputs.publish == 'true'
-        env: { GH_TOKEN: "${{ github.token }}" }
-        run: |
-          if gh release view "v$V" > /dev/null 2>&1; then
-            # (a run again: a draft with every asset is kept as it is, the tarballs its
-            # SHA256SUMS names and the images were built from; one missing any gets this run's
-            # whole set, SHA256SUMS included, never a new tarball beside old sums)
-            have=$(gh release view "v$V" --json assets --jq '.assets[].name')
-            missing=0
-            for f in dist/*; do grep -qxF "$(basename "$f")" <<< "$have" || missing=1; done
-            if [ $missing = 0 ]; then
-              echo "the draft has every asset already: kept"
-            else
-              gh release upload "v$V" dist/* --clobber
-            fi
-          else
-            gh release create "v$V" --draft --verify-tag --title "Leader0 $V" --notes-file notes.md dist/*
-          fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release
+          path: |
+            dist/*
+            notes.md
+          if-no-files-found: error
+          overwrite: true
+          retention-days: "${{ needs.check.outputs.publish == 'true' && 90 || 1 }}"
 
   crates:
     needs: check
@@ -284,9 +276,38 @@ jobs:
           [ "$(go list -m)" = github.com/aperiodic-io/leader0/clients/go ]
           go build ./... && go vet ./...
 
+  # The draft release, from what `build` built: the token that may write it is not in `build`
+  draft:
+    needs: [check, build, crates, npm, python, go]
+    if: needs.check.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: { contents: write }
+    env: { V: "${{ needs.check.outputs.version }}" }
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with: { name: release }
+      - env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
+        run: |
+          if gh release view "v$V" > /dev/null 2>&1; then
+            # (a run again: a draft with every asset is kept as it is, the tarballs its
+            # SHA256SUMS names and the images were built from; one missing any gets this run's
+            # whole set, SHA256SUMS included, never a new tarball beside old sums)
+            have=$(gh release view "v$V" --json assets --jq '.assets[].name')
+            missing=0
+            for f in dist/*; do grep -qxF "$(basename "$f")" <<< "$have" || missing=1; done
+            if [ $missing = 0 ]; then
+              echo "the draft has every asset already: kept"
+            else
+              gh release upload "v$V" dist/* --clobber
+            fi
+          else
+            gh release create "v$V" --draft --verify-tag --title "Leader0 $V" --notes-file notes.md dist/*
+          fi
+
   # Phase 2, on a tag only: each once every check above is green.
   images:
-    needs: [check, build, crates, npm, python, go]
+    needs: [check, draft]
     if: needs.check.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -302,6 +323,7 @@ jobs:
           (cd dist && sha256sum -c --ignore-missing SHA256SUMS)
           mkdir -p image/bin/amd64 image/bin/arm64
           cp Dockerfile LICENSE NOTICE image/
+          tar -xzf "dist/leader0-$V-x86_64-unknown-linux-gnu.tar.gz" -C image --strip-components=1 --wildcards '*/THIRD-PARTY.txt'
           tar -xzf "dist/leader0-$V-x86_64-unknown-linux-gnu.tar.gz" -C image/bin/amd64 --strip-components=1 --wildcards '*/leader0-node'
           tar -xzf "dist/leader0-$V-aarch64-unknown-linux-gnu.tar.gz" -C image/bin/arm64 --strip-components=1 --wildcards '*/leader0-node'
           docker run --privileged --rm tonistiigi/binfmt --install arm64
@@ -331,7 +353,7 @@ jobs:
           done
 
   crates-publish:
-    needs: [check, build, crates, npm, python, go]
+    needs: [check, draft]
     if: needs.check.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -349,7 +371,7 @@ jobs:
 
   # Off unless the repository variable NPM_PUBLISH is `true` (v0.9.0 does not publish to npm)
   npm-publish:
-    needs: [check, build, crates, npm, python, go]
+    needs: [check, draft]
     if: needs.check.outputs.publish == 'true' && needs.check.outputs.npm == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -371,7 +393,7 @@ jobs:
   # PyPI's trusted publishing, by hand (PyPI's documented exchange): the job's OIDC token for
   # PyPI's audience, traded for a token of this upload alone.
   pypi-publish:
-    needs: [check, build, crates, npm, python, go]
+    needs: [check, draft]
     if: needs.check.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20

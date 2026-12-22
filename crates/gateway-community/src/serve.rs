@@ -1,5 +1,5 @@
-//! A gateway's process (`leader0-gateway-community`, and the Enterprise edition's
-//! `leader0-gateway`): its arguments, its doors with the tenancy it is given, and its stop.
+//! A gateway's process (`leader0-gateway-community`, and another gateway's
+//! over its own `Admit`): its arguments, its doors with the tenancy it is given, and its stop.
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -34,7 +34,7 @@ enum Cmd {
 }
 
 /// Runs the gateway named `name` with the tenancy `make` makes, until it is told to stop;
-/// `routes`: it runs the agent trace router (the Enterprise gateway's), else a config with
+/// `routes`: it runs the agent trace router (a gateway with its own admission), else a config with
 /// a `router` section is refused (its spans would be copied and never delivered).
 pub async fn main(name: &str, make: MakeAdmit, routes: bool) -> Result<()> {
     tracing_subscriber::fmt()
@@ -57,7 +57,7 @@ pub async fn main(name: &str, make: MakeAdmit, routes: bool) -> Result<()> {
                 serde_json::from_slice(&std::fs::read(&config).context("read config")?)?;
             anyhow::ensure!(
                 routes || cfg.router.is_none(),
-                "router: the agent trace router runs in the Enterprise gateway (leader0-gateway): \
+                "router: the agent trace router runs in a gateway with its own admission: \
                  leave the section out of {name}'s config"
             );
             leader0_gateway::open_with(cfg, make, crate::PRODUCTS).await?;

@@ -736,7 +736,7 @@ int main(void) {
     }
     snprintf(c.bin, sizeof c.bin, "%s", bin ? bin : "../../target/release/leader0-node");
     if (access(c.bin, X_OK) != 0) {
-        fprintf(stderr, "no leader0-node at %s (cargo build --release -p leader0-tenancy --bin leader0-node, or set "
+        fprintf(stderr, "no leader0-node at %s (cargo build --release --bin leader0-node, or set "
                         "LEADER0_NODE): skipped\n", c.bin);
         return 77;
     }

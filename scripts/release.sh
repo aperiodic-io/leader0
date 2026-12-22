@@ -2,8 +2,10 @@
 # What release.yml runs (docs/RELEASING.md), each step runnable by hand:
 #
 #   scripts/release.sh versions <version>          every manifest says <version>, or fail naming it
+#   scripts/release.sh third-party <file>          the licences of the crates in the shipped binaries
 #   scripts/release.sh binaries <version> <target> <out>
-#                                                  leader0-<version>-<target>.tar.gz of target/<target>/release
+#                                                  leader0-<version>-<target>.tar.gz of target/<target>/release,
+#                                                  with target/THIRD-PARTY.txt (third-party)
 #   scripts/release.sh c-tarballs <version> <out>  leader0-client-{c,cpp}-<version>.tar.gz
 #   scripts/release.sh c-check <version> <out>     each C/C++ tarball configured, built and installed
 #                                                  alone, and an example built against the install
@@ -73,6 +75,8 @@ binaries() {
     install -m 755 "$root/target/$target/release/$b" "$dir/$name/$b"
   done
   cp "$root/LICENSE" "$root/NOTICE" "$dir/$name/"
+  cp "$root/target/THIRD-PARTY.txt" "$dir/$name/" \
+    || die "no target/THIRD-PARTY.txt: scripts/release.sh third-party target/THIRD-PARTY.txt"
   cat > "$dir/$name/README.md" <<EOF
 # Leader0 $v ($target)
 
@@ -84,6 +88,14 @@ EOF
   tar -C "$dir" --owner=0 --group=0 --numeric-owner --sort=name -czf "$out/$name.tar.gz" "$name"
   rm -rf "$dir"
   echo "$out/$name.tar.gz"
+}
+
+# THIRD-PARTY.txt: every crate linked into the shipped binaries, with its licence and notice files.
+third_party() {
+  local out=$1
+  mkdir -p "$(dirname "$out")"
+  "$root/scripts/third-party.py" > "$out"
+  echo "$out"
 }
 
 # A client's directory as a tarball holds it: headers, sources, the build file, its pkg-config
@@ -303,29 +315,26 @@ VERSIONED="Cargo.toml Cargo.lock fuzz/Cargo.lock jepsen/sidecar/Cargo.lock clien
   clients/python/pyproject.toml clients/python/src/leader0_client/__init__.py clients/c/CMakeLists.txt
   clients/c/include/leader0.h clients/cpp/CMakeLists.txt CHANGELOG.md README.md clients/go/README.md"
 
-# A job that holds a registry's credential (its secret, or `id-token: write`, which is every step's
-# of its job) runs no build, which would run its dependencies' code. The builds are a list of
-# commands: a tripwire, not a proof.
+# A job that can publish (a registry's secret, or a token that may write anything, which is every
+# step's of its job) runs no build, which would run its dependencies' code. The builds are a list
+# of commands: a tripwire, not a proof.
 publishers_build_nothing() {
   python3 - "$root/.github/workflows/release.yml" <<'EOF'
 import re, sys
 text = re.sub(r"(?m)(^|\s)#.*$", "", open(sys.argv[1]).read()).replace("\\\n", " ")
 head, body = text.split("\njobs:\n")
-credential = (r"id-token['\"]?: *['\"]?write|write-all|secrets: *inherit|\(\s*secrets\s*\)|secrets\s*\["
+credential = (r": *['\"]?write\b(?!\))|secrets: *inherit|\(\s*secrets\s*\)|secrets\s*\[|secrets\.\*"
               r"|secrets\.(?!GITHUB_TOKEN\b)\w+(?! != '')\b")
 assert re.search(r"(?m)^permissions: \{ contents: read \}$", head) and not re.search(credential, head), "the workflow's own permissions or env"
 jobs = dict(re.findall(r"^  ([\w-]+):[^\n]*\n(.*?)(?=^  [\w-]+:|\Z)", body, re.M | re.S))
 can = {n for n, b in jobs.items() if re.search(credential, b)}
-assert can == {"crates-publish", "npm-publish", "pypi-publish"}, f"jobs that hold a registry's credential: {can}"
-builds = (r"\bnpm\b.* (ci|i|install|pack|run|test)\b|\bnpx\b|-m +build\b|\buv +build|python-dists|c-check|\bcmake\b|\bgo +build|\b(build|ci)\.sh"
+assert can == {"draft", "images", "crates-publish", "npm-publish", "pypi-publish", "release"}, f"jobs that can publish: {can}"
+builds = (r"\bnpm\b.* (ci|i|install|pack|run|test)\b|\bnpx\b|-m +build\b|\buv +build|python-dists|c-check|\bcmake\b|\bgo +(build|install|run|test|vet)\b|\b(build|ci)\.sh"
           r"|\bpip3? +install +(?!-q --only-binary :all: twine$)|\bcargo +(\+\S+ +)?(b|build|check|rustc|r|run|t|test|nextest|install|package)\b"
           r"|\bcargo +publish(?!.*--no-verify)|\bnpm +publish(?!.*--ignore-scripts)")
 for n in sorted(can):
     m = re.search(builds, jobs[n], re.M)
     assert not m, f"{n} builds beside its credential: {m[0]}"
-build = jobs["build"]
-assert build.count("persist-credentials: false") == build.count("actions/checkout@"), "build leaves its token in .git/config"
-assert build.count("github.token") == 1, "build gives its token to more than its last step"
 EOF
 }
 
@@ -366,12 +375,23 @@ self_test() {
       || die "self-test: $l still has a workspace crate at $old"
   done
   ! ("$t/scripts/release.sh" set-version "$new" > /dev/null 2>&1) || die "self-test: set-version to the version it is at went on"
+  # a binaries tarball holds the licences of the crates built into them, or is not made
+  mkdir -p "$t/target/fake/release"
+  cp "$root/LICENSE" "$root/NOTICE" "$t/"
+  for b in leader0-node leader0-node-single; do echo binary > "$t/target/fake/release/$b"; done
+  ! "$t/scripts/release.sh" binaries "$new" fake "$t/dist" > /dev/null 2>&1 \
+    || die "self-test: a binaries tarball was made with no target/THIRD-PARTY.txt"
+  echo "the notices" > "$t/target/THIRD-PARTY.txt"
+  "$t/scripts/release.sh" binaries "$new" fake "$t/dist" > /dev/null
+  expect "the tarball's THIRD-PARTY.txt" "$(tar -xzOf "$t/dist/leader0-$new-fake.tar.gz" "leader0-$new-fake/THIRD-PARTY.txt")" "the notices"
+  "$root/scripts/third-party.py" test
   echo "release.sh: self-test passed ($old -> $new)"
 }
 
 cmd=${1:-}; shift || true
 case $cmd in
   versions) versions "$@" ;;
+  third-party) third_party "$@" ;;
   binaries) binaries "$@" ;;
   c-tarballs) c_tarballs "$@" ;;
   c-check) c_check "$@" ;;
@@ -382,5 +402,5 @@ case $cmd in
   crates-to-publish) crates_to_publish "$@" ;;
   set-version) set_version "$@" ;;
   test) self_test ;;
-  *) sed -n '2,18p' "$0" >&2; exit 64 ;;
+  *) sed -n '2,21p' "$0" >&2; exit 64 ;;
 esac

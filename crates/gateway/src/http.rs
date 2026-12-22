@@ -1004,7 +1004,7 @@ impl Http {
                     Some(Err(e)) => refuse(StatusCode::BAD_GATEWAY, format!("{e:#}")),
                     None => refuse(
                         StatusCode::NOT_FOUND,
-                        "the usage ledger is the Enterprise gateway's (leader0-gateway)",
+                        "the usage ledger is kept by a gateway with its own admission",
                     ),
                 }
             }

@@ -243,7 +243,7 @@ pub struct NodeConfig {
     #[serde(default = "recovery_progress_ms")]
     pub recovery_progress_ms: u64,
     /// Bytes of requests held in memory while they are served (appends above all), for clients;
-    /// peers' replication has as much again, and an Enterprise node's copies that go on after
+    /// peers' replication has as much again, and a clustered node's copies that go on after
     /// their append's ack as much again (`Node::tail`). Past it a connection is not read until there is
     /// room, so its sender waits (docs/MEMORY.md).
     #[serde(default = "inflight_bytes")]
