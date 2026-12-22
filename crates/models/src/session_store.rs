@@ -19,12 +19,15 @@
 //! - `Crash`: the process is killed; the next one is a new producer.
 //! - `Elsewhere`: another process writes the session that was deleted: its transcript exists
 //!   again, and knows no producer of this process.
-//! - `Delete` (`delete`): the transcript is deleted, then the index says so.
+//! - `Delete` (`delete`): the transcript is deleted, then the index says so. Another process's, or
+//!   this one's, which may still have a batch pending that the SDK dropped, of a session the
+//!   index may not name yet.
 //!
 //! Invariants: `StoredOnce` (a batch is once in the transcript, and once in the index),
 //! `InOrder`, `Listed` (the index names a session that holds anything: it can be resumed, and
 //! its delete can be asked again), `AckedStored` (a batch whose append returned is in the
-//! transcript) and `NoConflict` (no append is refused as another's). Rules, a switch each,
+//! transcript), `NoConflict` (no append is refused as another's) and `Deleted` (a batch dropped
+//! before this process's delete is not stored after it). Rules, a switch each,
 //! every one of which off fails:
 //! - `index_first`: the index record is stored before the entries. Off: a process killed
 //!   between the two leaves a session no listing names.
@@ -38,6 +41,8 @@
 //!   have been stored, its answer lost, and its number is taken: every batch after is refused.
 //! - `renew_unknown`: a producer the stream does not know (400) is a new one, as after a 404. Off:
 //!   the session deleted and written elsewhere refuses this process for good.
+//! - `delete_drops`: this process's delete drops what is pending, whether the index names the
+//!   session or not. Off (only if it does): the next append brings back a batch from before it.
 //! - `gone_last`: the index says a session is deleted once its transcript is. Off: a delete cut
 //!   between leaves entries nothing names.
 //! - `quiet_delete`: no process is writing the session that is deleted. The caller's to keep,
@@ -82,6 +87,9 @@ struct State {
     acked: Vec<u8>,
     conflict: bool,
     elsewhere: bool,
+    /// When this process last deleted the session: the batch the SDK was at, and the index's end.
+    deleted_at: u8,
+    since: u8,
     faults: u8,
 }
 
@@ -92,6 +100,7 @@ struct SessionStore {
     settle: bool,
     renew_dropped: bool,
     renew_unknown: bool,
+    delete_drops: bool,
     gone_last: bool,
     quiet_delete: bool,
     max_faults: u8,
@@ -165,6 +174,8 @@ impl Model for SessionStore {
             acked: vec![],
             conflict: false,
             elsewhere: false,
+            deleted_at: 0,
+            since: 0,
             faults: 0,
         }]
     }
@@ -234,19 +245,29 @@ impl Model for SessionStore {
             (ns.pending, ns.seqs, ns.table) = (vec![], [0; 2], Default::default());
             out.push(ns);
         }
-        // Delete: of a session the index names
+        // Delete
         let idle = !s.running && s.pending.is_empty();
-        if s.deleting == Deleting::No
-            && s.deletes < 2
-            && matches!(s.index.last(), Some(Some(_)))
-            && (idle || !self.quiet_delete)
-        {
+        let named = matches!(s.index.last(), Some(Some(_)));
+        if s.deleting == Deleting::No && s.deletes < 2 {
             let mut ns = s.clone();
             ns.deletes += 1;
             ns.acked.clear();
-            self.delete_step(&mut ns, true);
-            ns.deleting = Deleting::Half;
-            out.push(ns);
+            if named {
+                self.delete_step(&mut ns, true);
+                ns.deleting = Deleting::Half;
+            }
+            // (another process's)
+            if named && (idle || !self.quiet_delete) {
+                out.push(ns.clone());
+            }
+            // (this one's)
+            if !s.running && (named || !idle) {
+                (ns.deleted_at, ns.since) = (s.at, s.index.len() as u8);
+                if named || self.delete_drops {
+                    (ns.pending, ns.seqs, ns.table) = (vec![], [0; 2], Default::default());
+                }
+                out.push(ns);
+            }
         }
         // Elsewhere
         if s.deletes > 0
@@ -281,7 +302,9 @@ impl Model for SessionStore {
             return Err("NoConflict");
         }
         let twice = |log: &[u8]| (0..=BATCHES).any(|b| log.iter().filter(|x| **x == b).count() > 1);
-        let records: Vec<u8> = s.index.iter().flatten().copied().collect();
+        // (a batch whose tries a delete came between is recorded again after it)
+        let since = &s.index[s.since as usize..];
+        let records: Vec<u8> = since.iter().flatten().copied().collect();
         if twice(&s.transcript) || twice(&records) {
             return Err("StoredOnce");
         }
@@ -293,6 +316,9 @@ impl Model for SessionStore {
         }
         if self.quiet_delete && s.acked.iter().any(|b| !s.transcript.contains(b)) {
             return Err("AckedStored");
+        }
+        if s.transcript.iter().any(|b| (1..s.deleted_at).contains(b)) {
+            return Err("Deleted");
         }
         Ok(())
     }
@@ -307,6 +333,7 @@ fn run(off: fn(&mut SessionStore)) -> CheckResult {
         settle: true,
         renew_dropped: true,
         renew_unknown: true,
+        delete_drops: true,
         gone_last: true,
         quiet_delete: true,
         max_faults: 3,
@@ -353,6 +380,11 @@ pub fn cases() -> Vec<Case> {
             "session_store/MC_store_unknown_producer_kept",
             Some("NoConflict"),
             || run(|m| m.renew_unknown = false),
+        ),
+        case(
+            "session_store/MC_store_delete_keeps_pending",
+            Some("Deleted"),
+            || run(|m| m.delete_drops = false),
         ),
         case("session_store/MC_store_gone_first", Some("Listed"), || {
             run(|m| m.gone_last = false)

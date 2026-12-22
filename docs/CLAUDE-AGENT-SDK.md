@@ -82,7 +82,9 @@ digits, `.`, `_` and `-`, is there as its SHA-256):
 
 ## What it does not
 
-- The store is a mirror, and the agent does not wait for it to go on. The SDK drops a batch after
+- The store is a mirror: the agent works on while it is written, but the SDK gives a turn's result
+  once each transcript's last batch is stored or given up. A gateway that does not answer holds
+  that back, for up to 45 s a transcript. The SDK drops a batch after
   three failures and says so (a `mirror_error` message). One whose outcome is not known is settled
   before the next; one that never arrived is lost to the store.
 - Run one gateway for a store's readers and writers. Through a second one a transcript may read

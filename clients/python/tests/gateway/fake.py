@@ -154,7 +154,7 @@ class Fake:
                 self.durable.setdefault(name, {"messages": [], "producers": {}})
                 return say(200 if s else 201)
             fault = self.faults.pop(0) if self.faults and h.command in ("POST", "DELETE") else None
-            if fault in ("429", "503", "400", "401"):
+            if fault in ("429", "503", "400", "401", "409", "413"):
                 return h.say(int(fault), {"code": "refused", "error": f"refused: {fault}"})
             if s is None:
                 return h.say(404, {"code": "not_found", "error": "no such stream"})

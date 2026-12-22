@@ -39,7 +39,8 @@ else:
 # most twice that once escaped, and a request ends before `_BODY` bytes or at `_MESSAGES`.
 _PART, _BODY, _MESSAGES = 1 << 20, 3 << 20, 1000
 # An append gives up after this many seconds, and so does any one request: the SDK's own limit is
-# 60, and a thread is not cancelled.
+# 60, and a thread is not cancelled. Limitation: an answer that trickles in is read to its end
+# (`Leader0._ask`'s time is for each read of the socket).
 _APPEND_S = 45.0
 # What the door says (400) to a producer that a stream does not know, past its first batch.
 _UNKNOWN = "Producer-Seq 0"
@@ -283,7 +284,11 @@ class Leader0SessionStore(_SessionStore):
         known = _fold(self._read(self._stream(project))).get(session)
         for each in [sub] if sub is not None else [*(known.subs if known else ()), None]:
             stream = self._stream(project, session, each)
-            self._logs.pop(stream, None)
+            # (with what is pending, of a transcript the index may not name yet: model rule
+            # `delete_drops`)
+            for name in list(self._logs):
+                if name == stream or (sub is None and name.startswith(f"{self._stream(project, session)}/")):
+                    self._logs.pop(name, None)
             try:
                 self._ask("DELETE", stream)
             except Leader0Error as e:

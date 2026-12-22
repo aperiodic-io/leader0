@@ -105,11 +105,29 @@ class Stores(unittest.TestCase):
         # the one to settle first, it would refuse every batch after it.
         s, c = self.door()
         a = Leader0SessionStore(c)
-        s.faults = [None, "400", "400"]
-        with self.assertRaises(Leader0Error):
-            run(a.append(MAIN, [entry(0)]))
-        run(a.append(MAIN, [entry(1)]))
-        self.assertEqual(run(a.load(MAIN)), [entry(1)])
+        for i, status in enumerate(("400", "409", "413")):
+            s.faults = [None, status, status]
+            with self.assertRaises(Leader0Error):
+                run(a.append(MAIN, [entry(-1)]))
+            run(a.append(MAIN, [entry(i)]))
+        self.assertEqual(run(a.load(MAIN)), [entry(0), entry(1), entry(2)])
+
+    def test_a_delete_drops_what_was_given_before_it(self):
+        # Why: a batch the SDK dropped waits for the next append. Of a transcript the index does
+        # not name yet, a delete of its session missed it: an entry deleted came back.
+        s, c = self.door()
+        for named in (False, True):
+            a = Leader0SessionStore(c)
+            if named:
+                run(a.append(SUB, [entry(0)]))
+            s.faults = ["503"] * 3
+            for _ in range(3):
+                with self.assertRaises(Leader0Error):
+                    run(a.append(SUB, [entry(1)]))
+            run(a.delete(MAIN))
+            run(a.append(SUB, [entry(2)]))
+            self.assertEqual(run(a.load(SUB)), [entry(2)])
+            run(a.delete(MAIN))
 
     def test_a_number_that_may_be_stored_is_not_used_again_for_another_batch(self):
         # Why: a send whose answer was lost, refused when it is sent again, was dropped and its
