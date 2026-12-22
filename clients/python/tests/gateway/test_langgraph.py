@@ -120,7 +120,7 @@ class Saver(unittest.TestCase):
                         # (one that may be applied is not sent again but by its caller)
                         try:
                             s.delete_thread(args[0])
-                        except Leader0Error:
+                        except (Leader0Error, ConnectionError):
                             s.delete_thread(args[0])
                 elif op == "restart":
                     savers[who] = self.saver()
