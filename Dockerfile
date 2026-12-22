@@ -1,6 +1,6 @@
 # The node image (docs/RELEASING.md): `core`, ghcr.io/aperiodic-io/leader0 (leader0-node, the
-# cluster's binary; a one-node config serves one node). Adapted from the private monorepo's image (its Dockerfile):
-# the same base, user, data directory and licences under /usr/share/doc/leader0, but the binaries
+# cluster's binary; a one-node config serves one node).
+# Its base, user, data directory and licences under /usr/share/doc/leader0, but the binaries
 # are the release's own, built by release.yml for each architecture on GitHub's hosted runner
 # (aarch64 cross-compiled), and copied in, so an arm64 image needs no emulated build. The build
 # context holds them as `bin/<amd64|arm64>/<binary>`, beside LICENSE and NOTICE:
