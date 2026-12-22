@@ -24,10 +24,13 @@ const FAILS: u8 = 2;
 /// taker); each stream's other node keeps it throughout and is not modelled. A stream has two
 /// batches: the first is there from the start, the second a client's, taken while the stream moves.
 ///
+/// Each node learns a list in its own time: the giver, and each taker (`Learn`).
+///
 /// `Start(s)` is `hand_off_stream`'s look at what the giver holds; `Hand(s)` its `Lacks`, the
 /// batches and the taker's vouch; `Release(s)` its end under the lock no list is adopted under;
-/// `Fail(s)` a peer that did not answer; `Settle` is `Node::record_handed_off`; `Crash` drops
-/// what is in flight and keeps the disk.
+/// `Fail(s)` a peer that did not answer; `Checkpoint` and `Settle` are `Node::hand_off`'s
+/// checkpoint and `Node::record_handed_off` after it; `Crash` drops what is in flight, and what
+/// was given up since the checkpoint is back.
 ///
 /// `Back` and `Return` are the taker's own hand-off of the stream a list gave back: the giver
 /// vouches, and the taker gives it up.
@@ -45,8 +48,13 @@ const FAILS: u8 = 2;
 /// - `budgeted`: a hand-off starts only while fewer than the budget run (`WithinBudget`).
 /// - `returns`: one that fails, or whose stream the list gave back, returns its room. Off: the room leaks and the move
 ///   stops (`Moves`).
-/// - `all_gone`: the giver settles once it holds nothing that is not its own, not once the
-///   streams a pass started are done (`SettledHandedOff`).
+/// - `all_gone`: the giver settles once it holds nothing that is not its own. Off: once one of
+///   the streams is gone (`SettledHandedOff`).
+/// - `own_list`: a node vouches only for a stream its own list gives it (`Control::Lacks`
+///   refuses the others). Off: a giver not yet told that a stream is its own again vouches for
+///   it, and gives it up by the list it still goes by (`StreamKept`).
+/// - `checkpointed`: the giver settles once a checkpoint covers what it gave up. Off: a crash
+///   after brings a stream back on a node that will not look for it (`SettledHandedOff`).
 struct Rebalance {
     budget: u8,
     under_list: bool,
@@ -54,6 +62,8 @@ struct Rebalance {
     budgeted: bool,
     returns: bool,
     all_gone: bool,
+    own_list: bool,
+    checkpointed: bool,
 }
 
 /// A stream's hand-off: the list it began under, what the giver held (a bit per batch), and
@@ -67,12 +77,16 @@ struct Move {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct RebalanceState {
+    /// The list the giver goes by, and each stream's taker.
     list: u8,
+    told: [u8; STREAMS],
     settled: bool,
     /// The batches of each stream on the giver, on its taker, and taken by the giver at all.
     giver: [u8; STREAMS],
     taker: [u8; STREAMS],
     took: [u8; STREAMS],
+    /// What the giver gave up of each stream since its last checkpoint.
+    since: [u8; STREAMS],
     moving: [Option<Move>; STREAMS],
     /// The giver vouched for all the taker holds of stream 0, given back.
     back: bool,
@@ -82,6 +96,7 @@ struct RebalanceState {
     fails: u8,
 }
 
+/// Whether list `list` has stream `s` on the giver, and not on its taker.
 fn mine(list: u8, s: usize) -> bool {
     list == 0 || list == 2 && s == 0
 }
@@ -100,6 +115,8 @@ impl Rebalance {
         if s.crashes == 0 {
             push(
                 RebalanceState {
+                    giver: std::array::from_fn(|i| s.giver[i] | s.since[i]),
+                    since: [0; STREAMS],
                     moving: [None; STREAMS],
                     room: 0,
                     crashes: 1,
@@ -108,14 +125,26 @@ impl Rebalance {
                 0,
             );
         }
+        // Checkpoint
+        if s.since != [0; STREAMS] {
+            let since = [0; STREAMS];
+            push(RebalanceState { since, ..*s }, 1 << (3 + 2 * STREAMS));
+        }
         for i in 0..STREAMS {
+            // Learn: a taker, before the giver or after it (list 2 says of the other streams what
+            // list 1 does: their takers are done with 1)
+            if s.told[i] < if i == 0 { NEWEST } else { 1 } {
+                let mut ns = *s;
+                ns.told[i] += 1;
+                push(ns, 1 << (4 + 2 * STREAMS + i));
+            }
             let end = |ns: &mut RebalanceState, back: bool| {
                 ns.moving[i] = None;
                 ns.room -= back as u8;
             };
-            // Write: a client's batch, while the giver is one of the stream's nodes by a list
-            // since it settled (`Node::takes`)
-            if !s.settled && !has(s.took[i], 1) {
+            // Write: a client's batch, while the giver is one of the stream's nodes by its list,
+            // or by one since it settled (`Node::takes`)
+            if (!s.settled || mine(s.list, i)) && !has(s.took[i], 1) {
                 let mut ns = *s;
                 ns.giver[i] |= 2;
                 ns.took[i] |= 2;
@@ -140,10 +169,10 @@ impl Rebalance {
                 Some(m) => {
                     let mut ns = *s;
                     if !m.vouched {
-                        // Hand (a taker vouches only for a stream its own list gives it)
+                        // Hand
                         if mine(s.list, i) {
                             end(&mut ns, self.returns);
-                        } else {
+                        } else if !self.own_list || !mine(s.told[i], i) {
                             ns.taker[i] |= m.found;
                             ns.moving[i] = Some(Move { vouched: true, ..m });
                         }
@@ -152,11 +181,14 @@ impl Rebalance {
                         let gives = (!self.under_list || m.under == s.list && !mine(s.list, i))
                             && (!self.as_found || m.found == s.giver[i]);
                         if gives {
+                            ns.since[i] |= s.giver[i];
                             ns.giver[i] = 0;
                         }
                         end(&mut ns, true);
                     }
-                    push(ns, 1 << (1 + STREAMS + i));
+                    if ns != *s {
+                        push(ns, 1 << (1 + STREAMS + i));
+                    }
                     // Fail
                     if s.fails < FAILS {
                         let mut ns = *s;
@@ -168,7 +200,8 @@ impl Rebalance {
             }
         }
         // Back (repair, then the giver's vouch), Return
-        if mine(s.list, 0) && s.taker[0] != 0 {
+        let vouches = !self.own_list || mine(s.list, 0);
+        if s.told[0] == NEWEST && s.taker[0] != 0 && (vouches || s.back) {
             let mut ns = *s;
             if !s.back {
                 ns.giver[0] |= s.taker[0];
@@ -184,7 +217,8 @@ impl Rebalance {
             true => (0..STREAMS).all(|i| mine(s.list, i) || s.giver[i] == 0),
             false => (0..STREAMS).any(|i| !mine(s.list, i) && s.giver[i] == 0),
         };
-        if !s.settled && s.list > 0 && gone && s.moving.iter().all(Option::is_none) {
+        let covered = !self.checkpointed || s.since == [0; STREAMS];
+        if !s.settled && s.list > 0 && gone && covered && s.moving.iter().all(Option::is_none) {
             push(
                 RebalanceState {
                     settled: true,
@@ -202,10 +236,12 @@ impl Model for Rebalance {
     fn init(&self) -> Vec<RebalanceState> {
         vec![RebalanceState {
             list: 0,
+            told: [0; STREAMS],
             settled: true,
             giver: [1; STREAMS],
             taker: [0; STREAMS],
             took: [1; STREAMS],
+            since: [0; STREAMS],
             moving: [None; STREAMS],
             back: false,
             room: 0,
@@ -241,7 +277,7 @@ impl FairModel for Rebalance {
     }
 
     fn num_fair_actions(&self) -> usize {
-        3 + 2 * STREAMS
+        4 + 3 * STREAMS
     }
 
     fn next_fair(&self, s: &RebalanceState, out: &mut Vec<(RebalanceState, u64)>) {
@@ -259,59 +295,109 @@ impl FairModel for Rebalance {
 
 const LOGS: usize = 2;
 const PEERS: usize = 2;
-/// The batches a log grows to, and those one answer holds at most.
+/// The batches a log grows to.
 const LONG: u8 = 2;
-const PAGE: u8 = 1;
 
-/// A node replaced empty, two peers that hold the same two logs, each up to its own end, and the
-/// batches of each log numbered from 0.
+/// A node replaced empty, and two peers that hold the same two logs, each up to its own end; the
+/// batches of a log are numbered from 0, and an answer holds one.
 ///
 /// `Ask(p)` is `Control::Inventory`: the peer names its logs and how far it holds each.
-/// `Fetch(p, l)` is one log's part of `Control::FetchLogs` (to build): the answer is cut at
-/// `PAGE` batches. `Sync` is the group commit of what was fetched; `Follow(p)` is `save_cursor`:
-/// the node will not ask about what the peer named again. A peer can die for good, and the node
-/// can crash, losing what no commit covered.
+/// `Request(p)` is a part of a log asked of peer `p` (`Control::FetchLogs`, to build): the first
+/// batch the node lacks that `p` named and no request under way is for (a claim). `Answer(p)`
+/// is what `p` holds of it then, perhaps nothing; `Lost(p)` a peer that is down. Parts come in
+/// any order, so the node may hold a batch and lack the one before. `Sync` is the group commit of
+/// what was fetched; `Follow(p)` is `save_cursor`: the node will not ask `p` about what it named
+/// again. Of the faults `FAULTS` happen, each once at most: a peer dies for good (`Die`); a peer
+/// restarts without its unsynced tail (`Cut`, write caching: `Node::repair_peer`); the node
+/// crashes and loses what no commit covered, and its positions, unless a checkpoint has them
+/// (`Crash`).
 ///
-/// Invariants: `FollowedHeld` (what a peer named to a node that followed it is on the node's
-/// disk), and `Rebuilt` (`<>[]` every peer that is up is followed).
+/// Invariants: `FollowedHeld` (every batch a peer named to a node that followed it is on the
+/// node's disk), and `Rebuilt` (`<>[]` every peer that is up is followed).
 ///
 /// Rules, a switch each:
-/// - `by_held`: a peer is followed once the node holds all it named, whichever peer each log came
-///   from. Off: once every log named was fetched from the peer it was given to; that one may hold
-///   less, or its answer have been cut (`FollowedHeld`).
-/// - `durable_first`: and holds it on disk (`FollowedHeld`, a crash after).
-/// - `reassign`: a log goes to any peer that named it, so another takes over one whose peer died.
-///   Off: the lower peer serves every log it named, up or not (`Rebuilt`).
+/// - `by_held`: a peer is followed once the node holds all it named, whichever peer each batch
+///   came from. Off: once a part of every log it named was answered, by any peer
+///   (`FollowedHeld`: the part was not the whole).
+/// - `no_hole`: every batch it named, and not the last of each log (`FollowedHeld`: parts come in
+///   any order).
+/// - `durable_first`: and holds them on disk (`FollowedHeld`: a crash then loses them, and nothing
+///   asks for them again).
+/// - `reassign`: a batch goes to any peer that named it, so another takes over one whose peer
+///   died. Off: the lower peer serves what it named, up or not (`Rebuilt`).
+/// - `released`: a request whose peer is down gives its claim up (`Rebuilt`).
+/// - `reincarnated`: a peer that restarts is asked again from the start: what it named under its
+///   last incarnation says nothing. Off: the node waits for a batch no node has (`Rebuilt`).
 struct Rebuild {
+    faults: u8,
     by_held: bool,
+    no_hole: bool,
     durable_first: bool,
     reassign: bool,
+    released: bool,
+    reincarnated: bool,
 }
+
+/// How far a peer holds each log.
+type Ends = [u8; LOGS];
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct RebuildState {
     /// How far each peer holds each log, and how far it said it does (None: not asked).
-    peer: [[u8; LOGS]; PEERS],
-    named: [Option<[u8; LOGS]>; PEERS],
-    /// How far the node holds each log, and how far on disk.
-    held: [u8; LOGS],
-    disk: [u8; LOGS],
-    /// The logs a fetch was answered for since they were named (a bit per log).
+    peer: [Ends; PEERS],
+    named: [Option<Ends>; PEERS],
+    /// The batches the node holds, and those on its disk (a bit each, `batch`).
+    held: u8,
+    disk: u8,
+    /// The batch each peer was asked for, and the logs a peer answered a part of since the last
+    /// peer named its logs (a bit per log).
+    asked: [Option<u8>; PEERS],
     answered: u8,
-    followed: [Option<[u8; LOGS]>; PEERS],
+    followed: [Option<Ends>; PEERS],
     up: u8,
-    crashed: bool,
+    /// The faults that happened: Die, Cut, Crash (a bit each).
+    faults: u8,
+}
+
+fn batch(log: usize, seq: u8) -> usize {
+    log * LONG as usize + seq as usize
+}
+
+/// The batches of logs that go as far as `ends`.
+fn all_of(ends: &Ends) -> u8 {
+    (0..LOGS).fold(0, |m, l| m | ((1 << ends[l]) - 1) << batch(l, 0))
+}
+
+/// The last batch of each log that goes as far as `ends`.
+fn last_of(ends: &Ends) -> u8 {
+    (0..LOGS)
+        .filter(|&l| ends[l] > 0)
+        .fold(0, |m, l| m | 1 << batch(l, ends[l] - 1))
 }
 
 impl Rebuild {
+    /// Peer `p` may be asked for batch `b` now.
+    fn may_ask(&self, s: &RebuildState, p: usize, b: usize) -> bool {
+        let named = |q: usize| s.named[q].is_some_and(|n| has(all_of(&n), b));
+        let claimed = s.asked.iter().flatten().any(|&a| a as usize == b);
+        let free = has(s.up, p) && s.asked[p].is_none() && !claimed;
+        free && named(p) && !has(s.held, b) && (self.reassign || !(0..p).any(named))
+    }
+
+    fn follows(&self, s: &RebuildState, n: &Ends) -> bool {
+        let on = if self.durable_first { s.disk } else { s.held };
+        if !self.by_held {
+            let answered = |l| n[l] == 0 || has(s.answered, l) || has(on, batch(l, 0));
+            return (0..LOGS).all(answered) && (!self.durable_first || s.disk == s.held);
+        }
+        let need = if self.no_hole { all_of(n) } else { last_of(n) };
+        need & !on == 0
+    }
+
     fn steps(&self, s: &RebuildState, mut push: impl FnMut(RebuildState, u64)) {
+        let fault =
+            |f: u8| !has(s.faults, f as usize) && (s.faults.count_ones() as u8) < self.faults;
         for p in 0..PEERS {
-            // Grow: the peer takes a batch of a client's
-            for l in (0..LOGS).filter(|&l| has(s.up, p) && s.peer[p][l] < LONG) {
-                let mut ns = *s;
-                ns.peer[p][l] += 1;
-                push(ns, 0);
-            }
             // Ask, while there is something it did not name
             if has(s.up, p) && s.named[p].is_none() && s.followed[p] != Some(s.peer[p]) {
                 let mut ns = *s;
@@ -319,57 +405,74 @@ impl Rebuild {
                 ns.answered = 0;
                 push(ns, 1 << p);
             }
-            // Fetch
-            for l in 0..LOGS {
-                let lower = (0..p).any(|q| s.named[q].is_some_and(|n| n[l] > s.held[l]));
-                let its = s.named[p].is_some_and(|n| n[l] > s.held[l]);
-                if has(s.up, p) && its && (self.reassign || !lower) {
-                    let mut ns = *s;
-                    ns.held[l] = (s.held[l] + PAGE).min(s.peer[p][l]).max(s.held[l]);
-                    ns.answered |= 1 << l;
-                    push(ns, 1 << (PEERS + l));
+            // Request
+            let next = |l| {
+                (0..LONG)
+                    .map(move |i| batch(l, i))
+                    .find(|&b| self.may_ask(s, p, b))
+            };
+            for b in (0..LOGS).filter_map(next) {
+                let mut ns = *s;
+                ns.asked[p] = Some(b as u8);
+                push(ns, 1 << (PEERS + p));
+            }
+            if let Some(b) = s.asked[p] {
+                let mut ns = *s;
+                ns.asked[p] = None;
+                if has(s.up, p) {
+                    // Answer
+                    ns.held |= 1 << b & all_of(&s.peer[p]);
+                    ns.answered |= 1 << (b / LONG);
+                    push(ns, 1 << (2 * PEERS + p));
+                } else if self.released {
+                    // Lost
+                    push(ns, 1 << (2 * PEERS + p));
                 }
             }
             // Follow
-            if let Some(n) = s.named[p] {
-                let on = if self.durable_first { s.disk } else { s.held };
-                let all = (0..LOGS).all(|l| match self.by_held {
-                    true => on[l] >= n[l],
-                    false => n[l] == 0 || has(s.answered, l),
-                });
-                if all {
-                    let mut ns = *s;
-                    ns.followed[p] = Some(n);
-                    ns.named[p] = None;
-                    push(ns, 1 << (PEERS + LOGS + p));
-                }
+            if let Some(n) = s.named[p].filter(|n| self.follows(s, n)) {
+                let mut ns = *s;
+                ns.followed[p] = Some(n);
+                ns.named[p] = None;
+                push(ns, 1 << (3 * PEERS + p));
             }
-            // Die: one of the peers, for good; what it named is asked of no one
-            if s.up.count_ones() as usize == PEERS {
+            // Die: what it named is asked of no one
+            if fault(0) {
+                let mut ns = *s;
+                ns.up &= !(1 << p);
+                ns.faults |= 1;
+                push(ns, 0);
+            }
+            // Cut
+            for l in (0..LOGS).filter(|&l| fault(1) && has(s.up, p) && s.peer[p][l] > 0) {
+                let mut ns = *s;
+                ns.peer[p][l] -= 1;
+                ns.faults |= 2;
+                if self.reincarnated {
+                    (ns.named[p], ns.followed[p]) = (None, None);
+                }
+                push(ns, 0);
+            }
+        }
+        if s.disk != s.held {
+            push(RebuildState { disk: s.held, ..*s }, 1 << (4 * PEERS));
+        }
+        // Crash
+        if fault(2) {
+            for followed in [s.followed, [None; PEERS]] {
                 push(
                     RebuildState {
-                        up: s.up & !(1 << p),
+                        held: s.disk,
+                        named: [None; PEERS],
+                        asked: [None; PEERS],
+                        answered: 0,
+                        followed,
+                        faults: s.faults | 4,
                         ..*s
                     },
                     0,
                 );
             }
-        }
-        if s.disk != s.held {
-            push(RebuildState { disk: s.held, ..*s }, 1 << (2 * PEERS + LOGS));
-        }
-        // Crash: the positions are the checkpoint's, the logs the disk's
-        if !s.crashed {
-            push(
-                RebuildState {
-                    held: s.disk,
-                    named: [None; PEERS],
-                    answered: 0,
-                    crashed: true,
-                    ..*s
-                },
-                0,
-            );
         }
     }
 }
@@ -384,12 +487,13 @@ impl Model for Rebuild {
             .map(|peer| RebuildState {
                 peer,
                 named: [None; PEERS],
-                held: [0; LOGS],
-                disk: [0; LOGS],
+                held: 0,
+                disk: 0,
+                asked: [None; PEERS],
                 answered: 0,
                 followed: [None; PEERS],
                 up: (1 << PEERS) - 1,
-                crashed: false,
+                faults: 0,
             })
             .collect()
     }
@@ -399,10 +503,10 @@ impl Model for Rebuild {
     }
 
     fn check_inv(&self, s: &RebuildState, _has_next: bool) -> Result<(), &'static str> {
-        let on_disk = |n: &[u8; LOGS]| (0..LOGS).all(|l| s.disk[l] >= n[l]);
-        match s.followed.iter().flatten().all(on_disk) {
-            true => Ok(()),
-            false => Err("FollowedHeld"),
+        let followed = s.followed.iter().flatten();
+        match followed.fold(0, |m, n| m | all_of(n)) & !s.disk {
+            0 => Ok(()),
+            _ => Err("FollowedHeld"),
         }
     }
 }
@@ -413,7 +517,7 @@ impl FairModel for Rebuild {
     }
 
     fn num_fair_actions(&self) -> usize {
-        2 * PEERS + LOGS + 1
+        4 * PEERS + 1
     }
 
     fn next_fair(&self, s: &RebuildState, out: &mut Vec<(RebuildState, u64)>) {
@@ -432,12 +536,18 @@ const BUDGETED: Rebalance = Rebalance {
     budgeted: true,
     returns: true,
     all_gone: true,
+    own_list: true,
+    checkpointed: true,
 };
 
 const SPLIT: Rebuild = Rebuild {
+    faults: 3,
     by_held: true,
+    no_hole: true,
     durable_first: true,
     reassign: true,
+    released: true,
+    reincarnated: true,
 };
 
 pub fn cases() -> Vec<Case> {
@@ -500,6 +610,26 @@ pub fn cases() -> Vec<Case> {
                 })
             },
         ),
+        bal(
+            "rebalance/MC_rebalance_vouches_early",
+            Some("StreamKept"),
+            || {
+                check_safety(&Rebalance {
+                    own_list: false,
+                    ..BUDGETED
+                })
+            },
+        ),
+        bal(
+            "rebalance/MC_rebalance_uncheckpointed",
+            Some("SettledHandedOff"),
+            || {
+                check_safety(&Rebalance {
+                    checkpointed: false,
+                    ..BUDGETED
+                })
+            },
+        ),
         reb("rebalance/MC_rebuild", None, || check_liveness(&SPLIT)),
         reb(
             "rebalance/MC_rebuild_by_answer",
@@ -517,6 +647,28 @@ pub fn cases() -> Vec<Case> {
             || {
                 check_safety(&Rebuild {
                     durable_first: false,
+                    ..SPLIT
+                })
+            },
+        ),
+        reb("rebalance/MC_rebuild_hole", Some("FollowedHeld"), || {
+            check_safety(&Rebuild {
+                no_hole: false,
+                ..SPLIT
+            })
+        }),
+        reb("rebalance/MC_rebuild_claim_kept", Some("Rebuilt"), || {
+            check_liveness(&Rebuild {
+                released: false,
+                ..SPLIT
+            })
+        }),
+        reb(
+            "rebalance/MC_rebuild_same_incarnation",
+            Some("Rebuilt"),
+            || {
+                check_liveness(&Rebuild {
+                    reincarnated: false,
                     ..SPLIT
                 })
             },
@@ -540,8 +692,8 @@ mod tests {
     #[test]
     fn the_configs_give_their_outcomes() {
         let states = [
-            ("rebalance/MC_rebalance", 208_745),
-            ("rebalance/MC_rebuild", 1_961_745),
+            ("rebalance/MC_rebalance", 1_472_338),
+            ("rebalance/MC_rebuild", 799_243),
         ];
         for c in cases() {
             let r = (c.run)();

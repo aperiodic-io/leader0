@@ -221,7 +221,7 @@ mod tests {
                 ("owned_writer", owned_writer::cases().len(), 37),
                 ("owner_rpc", owner_rpc::cases().len(), 8),
                 ("peer_link", peer_link::cases().len(), 5),
-                ("rebalance", rebalance::cases().len(), 10),
+                ("rebalance", rebalance::cases().len(), 15),
                 ("repairskip", repairskip::cases().len(), 39),
                 ("replicate_many", replicate_many::cases().len(), 9),
                 ("restore", restore::cases().len(), 9),
