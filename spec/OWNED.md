@@ -1093,10 +1093,10 @@ no step away.
 | `MC_owned_config_writer_shrink` | ABCD → ABC, a plain writer, claims from ABC | none | holds, 744,792 |
 | `MC_owned_config_writer_shrink_down` | the writer's shrink, D down and back | none | holds, 3,587,820 |
 | `MC_owned_config_writer_shrink_down_waits` | the writer's shrink, D down and back | `forget_dropped` and `heeds_forgotten` (the other fix, §11.6) | holds, 1,235,416 |
-| `MC_owned_config_shrink_one_down` (nightly) | ABCD → ABC, D down and back | none | holds, SHRINK_ONE_DOWN |
-| `MC_owned_config_shrink_five` (nightly) | ABCDE → ABC | none | holds, 31,285,002 (178 s) |
-| `MC_owned_config_shrink_minority` (nightly) | ABCDE → AB | none | holds, 65,478,118 (430 s) |
-| `MC_owned_config_raise_back` (nightly) | ABC → ABCDE, claim 0's round to run by a node on ABCDE, claim 1 by one on ABC | none | holds, 116,094,125 (833 s) |
+| `MC_owned_config_shrink_one_down` (nightly) | ABCD → ABC, D down and back | none | holds, 11,643,840 (50 s) |
+| `MC_owned_config_shrink_five` (nightly) | ABCDE → ABC | none | holds, 60,095,090 (472 s) |
+| `MC_owned_config_shrink_minority` (nightly) | ABCDE → AB | none | holds, 207,514,874 (1,935 s) |
+| `MC_owned_config_raise_back` (nightly) | ABC → ABCDE, claim 0's round to run by a node on ABCDE, claim 1 by one on ABC | none | holds, 116,094,125 (870 s) |
 | `MC_owned_config_shrink_half_live` | ABCD → AB, the leaving nodes gone by AB first | none | claim 1 established (reached) |
 | `MC_owned_config_shrink_half_stuck` | the same | `serve_until_retired` | claim 1 never established, 2,729,979 states |
 | `MC_owned_config_phase1_view` | A → ABC | `phase1_all` | `NoLostAck` |
@@ -1105,7 +1105,7 @@ no step away.
 | `MC_owned_config_seal_first` | ABC → ABCD | `append_before_seal_check` (the erratum) | `NoLostAck` |
 | `MC_owned_config_tail_first` | ABC → ABCD | `tail_after_seal` (the erratum) | `NoLostAck` |
 | `MC_owned_config_settle_early` | the writer's shrink | `settle_waits` | `ExclusiveMode` |
-| `MC_owned_config_settle_early_owned` (nightly) | ABCDE → ABC, claim 0's round to run | `settle_waits` | `NoLostAck` (647 s) |
+| `MC_owned_config_settle_early_owned` (nightly) | ABCDE → ABC, claim 0's round to run | `settle_waits` | `NoLostAck` (1,450 s) |
 | `MC_owned_config_single_ack` | the writer's raise | `joint_ack` | `ExclusiveMode` |
 | `MC_owned_config_settle_before_hand_off` | the writer's shrink | `wait_hand_off` | `ExclusiveMode` |
 | `MC_owned_config_forgot_dropped` | the writer's shrink, D down and back | `heeds_forgotten` | `ExclusiveMode` |
@@ -1255,13 +1255,16 @@ the same happens in a race: D answers going by ABC before its hand-off has run.
 
 **The model.** `OwnedConfig` now has `HandOff(n)` (a dropped node gives the nodes of its list
 its plain batches, then says it settled), a settle that takes plain batches from its own list
-alone, and `downs`, the nodes that may go down and come back (`Crash`, `Restart`). With the
+alone, and `downs`, the nodes that may go down and come back (`Crash`, `Restart`). Down, a node takes
+no step and serves nothing (`serves`), whatever `serve_until_retired` would let it serve. With the
 code's rules the shrink fails `ExclusiveMode` both ways: `MC_owned_config_settle_before_hand_off`
 (D up) and `MC_owned_config_forgot_dropped` (D down).
+
 The configs that hold with D down are minutes long (`BIG`, `nightly`), so
 `a_node_down_takes_no_step_and_a_settle_records_the_dropped_nodes_it_passed` (a unit test of
-the model, in the time cargo-mutants gives a mutant) walks their first 60,000 states, and the
-same with C, a node the shrink keeps, down: at every step a node that stays down keeps all it
+the model, in the time cargo-mutants gives a mutant) walks the first 60,000 states of the
+writer's, and of the writer's and an owned stream's with C, a node the shrink keeps, down
+(no config takes one down): at every step a node that stays down keeps all it
 holds, a settle waits for a node of its own list that is down and records each dropped node it
 passes down, and no promise is given past a node recorded that has not handed off.
 
