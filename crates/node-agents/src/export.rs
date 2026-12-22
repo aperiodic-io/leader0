@@ -132,11 +132,13 @@ const OTLP_FIELDS: [(&str, &str); 9] = [
 ];
 
 /// An attribute of a span the OTLP door stored (`span_json`'s `attributes`, by its key), or
-/// the field a version 3 span holds it in.
+/// the field a version 3 span holds it in. A field of one value wins: it is the door's
+/// reading, and an attribute left under its key is one the door could not use (docs/OTLP.md).
 pub fn take(a: &str, doc: &serde_json::Value) -> Option<serde_json::Value> {
-    let field = || Some(OTLP_FIELDS.iter().find(|(k, _)| *k == a)?.1);
-    let v = (doc.get("attributes").and_then(|x| x.get(a)))
-        .or_else(|| doc.get(field()?))?
+    let field = || doc.get(OTLP_FIELDS.iter().find(|(k, _)| *k == a)?.1);
+    let v = (field().filter(|v| !v.is_array()))
+        .or_else(|| doc.get("attributes").and_then(|x| x.get(a)))
+        .or_else(field)?
         .clone();
     (!v.is_null()).then_some(v)
 }

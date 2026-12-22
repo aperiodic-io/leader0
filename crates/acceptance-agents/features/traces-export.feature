@@ -50,6 +50,6 @@ Feature: What a tenant sends the gateway is exported as it sent it, its traces a
     Given a 1-node cluster with 1 MiB segments
     And every node exports the gateway's spans as otel_traces, class "acme/*" to the export table every 200 ms
     And the service's gateway where tenant "acme" holds a token for "acme/"
-    When docs/OTLP.md's examples run as printed, and service "codex_cli_rs" exports a log record of no conversation and no trace, as tenant "acme"
-    Then stream "acme/services/codex_cli_rs" holds that log record once as tenant "acme"
+    When docs/OTLP.md's examples run as printed, and service "batch-job" exports a log record of no conversation and no trace, as tenant "acme"
+    Then stream "acme/services/batch-job" holds that log record once as tenant "acme"
     And within 60 seconds DuckDB's delta_scan reads both examples' calls with their conversation, operation, model and tokens as columns, and the log record by its service

@@ -1,7 +1,7 @@
 """docs/OTLP.md's examples, run as printed against the door (features/traces-export.feature): its
 shell block, then each Python block with the environment that left. Only the model is a stand-in:
 `OPENAI_BASE_URL` points at a server here that answers one chat completion. Then a log record of no
-conversation and no trace, of service `codex_cli_rs` as Codex CLI sends them, through the SDK.
+conversation and no trace, of service `batch-job`, through the SDK.
 
 Arguments: the page, the door's URL, the tenant's token. Exits non-zero if a block fails.
 """
@@ -22,9 +22,9 @@ from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
 from opentelemetry.sdk.resources import Resource
 
-provider = LoggerProvider(resource=Resource.create({"service.name": "codex_cli_rs"}))
+provider = LoggerProvider(resource=Resource.create({"service.name": "batch-job"}))
 provider.add_log_record_processor(BatchLogRecordProcessor(OTLPLogExporter()))
-provider.get_logger("codex").emit(LogRecord(event_name="codex.user_prompt", body="of no id"))
+provider.get_logger("job").emit(LogRecord(event_name="job.finished", body="of no id"))
 provider.shutdown()
 """
 

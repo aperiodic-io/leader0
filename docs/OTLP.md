@@ -22,6 +22,10 @@ service's). In a service's name anything else is `_`, up to 128 bytes, and a rec
 `service.name` is in `services/unknown_service`. A service's stream takes all its records of no
 id, so it grows with them: give its class a `retention_ms`.
 
+Give OTLP a token whose prefix takes OTLP alone. A record's stream is written without an owner,
+so an id that names a stream an agent [owns](SESSION-LOG.md) is refused (503, and the exporter
+retries the batch), and a record that arrives first keeps the agent from claiming it.
+
 ## Which attributes fill which field
 
 The stored event has these fields, and the Delta table their columns. A value is the first of

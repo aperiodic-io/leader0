@@ -379,11 +379,7 @@ pub async fn holds_the_log(w: &mut Mesh, stream: String, tenant: String) {
     let log: serde_json::Value = serde_json::from_str(events[0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(
         (&log["signal"], &log["body"], &log["eventName"]),
-        (
-            &"log".into(),
-            &"of no id".into(),
-            &"codex.user_prompt".into()
-        ),
+        (&"log".into(), &"of no id".into(), &"job.finished".into()),
         "{log}"
     );
 }
@@ -421,7 +417,7 @@ pub async fn duckdb_reads_conventions(w: &mut Mesh, secs: u64) {
                     &rows[2]["signal"],
                     &rows[2]["body"]
                 ),
-                (&"codex_cli_rs".into(), &"log".into(), &"of no id".into()),
+                (&"batch-job".into(), &"log".into(), &"of no id".into()),
                 "{rows:?}"
             );
             return;

@@ -3782,8 +3782,8 @@ mod props {
             prop_assert_eq!(stream_of("acme/", &s), Ok(format!("acme/s-{n}")));
         }
 
-        /// Why (F4): a log record of no conversation and no trace is all some tools send
-        /// (Codex CLI): it is filed by its service, whatever that is called, under a name
+        /// Why (F4): a log record of no conversation and no trace is all some tools send:
+        /// it is filed by its service, whatever that is called, under a name
         /// no conversation or trace has, and not refused.
         #[test]
         fn a_log_record_of_no_id_is_filed_by_its_service(service in proptest::option::of(".{0,300}")) {
@@ -3818,7 +3818,7 @@ mod props {
             .unwrap()
         };
         let named = |s: &str| of(Some(Value::Str(s.into())));
-        assert_eq!(named("codex_cli_rs"), "acme/services/codex_cli_rs");
+        assert_eq!(named("batch-job"), "acme/services/batch-job");
         assert_eq!(named("my app/v2"), "acme/services/my_app_v2");
         for none in [None, Some(Value::Str(String::new())), Some(Value::Int(1))] {
             assert_eq!(of(none), "acme/services/unknown_service");
