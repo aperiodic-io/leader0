@@ -2,8 +2,11 @@
 # What release.yml runs (docs/RELEASING.md), each step runnable by hand:
 #
 #   scripts/release.sh versions <version>          every manifest says <version>, or fail naming it
+#   scripts/release.sh third-party <file>          the licences of the crates in the shipped binaries
+#                                                  (needs cargo-about, and the crates fetched)
 #   scripts/release.sh binaries <version> <target> <out>
-#                                                  leader0-<version>-<target>.tar.gz of target/<target>/release
+#                                                  leader0-<version>-<target>.tar.gz of target/<target>/release,
+#                                                  with target/THIRD-PARTY.txt (third-party)
 #   scripts/release.sh c-tarballs <version> <out>  leader0-client-{c,cpp}-<version>.tar.gz
 #   scripts/release.sh c-check <version> <out>     each C/C++ tarball configured, built and installed
 #                                                  alone, and an example built against the install
@@ -70,6 +73,8 @@ binaries() {
     install -m 755 "$root/target/$target/release/$b" "$dir/$name/$b"
   done
   cp "$root/LICENSE" "$root/NOTICE" "$dir/$name/"
+  cp "$root/target/THIRD-PARTY.txt" "$dir/$name/" \
+    || die "no target/THIRD-PARTY.txt: scripts/release.sh third-party target/THIRD-PARTY.txt"
   cat > "$dir/$name/README.md" <<EOF
 # Leader0 $v ($target)
 
@@ -80,6 +85,20 @@ EOF
   tar -C "$dir" --owner=0 --group=0 --numeric-owner --sort=name -czf "$out/$name.tar.gz" "$name"
   rm -rf "$dir"
   echo "$out/$name.tar.gz"
+}
+
+# THIRD-PARTY.txt: every crate linked into the shipped binaries (about.toml: both architectures,
+# no build or dev dependencies), with its licence and notice files.
+third_party() {
+  local out=$1 dir; dir=$(mktemp -d)
+  mkdir -p "$(dirname "$out")"
+  # (--frozen: the texts from the crates' own files, never an outside service's)
+  cargo fetch --locked -q
+  cargo about generate --frozen --fail -c "$root/about.toml" \
+    --manifest-path "$root/crates/node/Cargo.toml" --format json -o "$dir/about.json"
+  "$root/scripts/third-party.py" "$dir/about.json" > "$out"
+  rm -rf "$dir"
+  echo "$out"
 }
 
 # A client's directory as a tarball holds it: headers, sources, the build file, its pkg-config
@@ -303,12 +322,23 @@ self_test() {
       || die "self-test: $l still has a workspace crate at $old"
   done
   ! ("$t/scripts/release.sh" set-version "$new" > /dev/null 2>&1) || die "self-test: set-version to the version it is at went on"
+  # a binaries tarball holds the licences of the crates built into them, or is not made
+  mkdir -p "$t/target/fake/release"
+  cp "$root/LICENSE" "$root/NOTICE" "$t/"
+  echo binary > "$t/target/fake/release/leader0-node"
+  ! "$t/scripts/release.sh" binaries "$new" fake "$t/dist" > /dev/null 2>&1 \
+    || die "self-test: a binaries tarball was made with no target/THIRD-PARTY.txt"
+  echo "the notices" > "$t/target/THIRD-PARTY.txt"
+  "$t/scripts/release.sh" binaries "$new" fake "$t/dist" > /dev/null
+  expect "the tarball's THIRD-PARTY.txt" "$(tar -xzOf "$t/dist/leader0-$new-fake.tar.gz" "leader0-$new-fake/THIRD-PARTY.txt")" "the notices"
+  "$root/scripts/third-party.py" test
   echo "release.sh: self-test passed ($old -> $new)"
 }
 
 cmd=${1:-}; shift || true
 case $cmd in
   versions) versions "$@" ;;
+  third-party) third_party "$@" ;;
   binaries) binaries "$@" ;;
   c-tarballs) c_tarballs "$@" ;;
   c-check) c_check "$@" ;;
@@ -318,5 +348,5 @@ case $cmd in
   crates-to-publish) crates_to_publish "$@" ;;
   set-version) set_version "$@" ;;
   test) self_test ;;
-  *) sed -n '2,18p' "$0" >&2; exit 64 ;;
+  *) sed -n '2,21p' "$0" >&2; exit 64 ;;
 esac

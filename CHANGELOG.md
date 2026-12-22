@@ -6,6 +6,9 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- The node's release tarballs and images hold `THIRD-PARTY.txt`, the licence and notice files of
+  the crates built into `leader0-node` (in the images, under `/usr/share/doc/leader0/`).
+
 - The agents' features are here, built from source: `leader0-node-single-agents`
   (`crates/node-agents`), a node with a stream class for agent sessions (`extents`: each request
   of a session stored as what it adds to the one before it), a read of one such event rebuilt,

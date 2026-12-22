@@ -41,7 +41,7 @@ pub mod tiered;
 
 /// What a suite runs its scenarios with (`run`).
 pub struct Suite {
-    /// Its Core node (`LEADER0_CORE_NODE_BIN` overrides it); its Enterprise node is the
+    /// Its Core node (`LEADER0_CORE_NODE_BIN` overrides it); its clustered node is the
     /// `leader0-node` beside it.
     pub core_node: PathBuf,
     /// Its Community node's file name, beside the node's (`community_bin`).
@@ -117,8 +117,7 @@ pub fn node_bin() -> &'static Path {
     &BIN
 }
 
-/// The Enterprise node built beside this suite: leader0-tenancy's `leader0-node`, beside
-/// leader0-cluster's own binary (`leader0-node`, Core's; the one node of a public export).
+/// The `leader0-node` built beside this suite, next to `Suite::core_node`.
 pub fn built_node() -> PathBuf {
     suite().core_node.with_file_name("leader0-node")
 }
@@ -3444,10 +3443,10 @@ pub async fn restore_refused(w: &mut Mesh, i: usize, file: String, msg: String) 
 }
 
 #[then(
-    regex = r#"^the Enterprise node refuses to start on node (\d+)'s directory, saying "([^"]+)"$"#
+    regex = r#"^the clustered node refuses to start on node (\d+)'s directory, saying "([^"]+)"$"#
 )]
 pub async fn enterprise_refuses_dir(w: &mut Mesh, i: usize, msg: String) {
-    // (the Enterprise node cargo built for the suite: the Community job's LEADER0_NODE_BIN is
+    // (the clustered node cargo built for the suite: the Community job's LEADER0_NODE_BIN is
     // the Community one, and acceptance.tar holds this one at its path)
     let bin = built_node();
     let out = Command::new(&bin)
@@ -6345,7 +6344,7 @@ impl Mesh {
         };
         assert!(
             bin.exists(),
-            "{bin:?} is not built: cargo build -p leader0-gateway -p leader0-tenancy"
+            "{bin:?} is not built: set LEADER0_GATEWAY_BIN to a built gateway"
         );
         let child = Command::new(bin)
             .arg("--config")
@@ -8274,9 +8273,9 @@ pub async fn restart_on_edition(w: &mut Mesh, i: usize, edition: String) {
 }
 
 /// The operator's export of a stopped node of the cluster to one file, with its config: the
-/// Enterprise node's `backup`, which the Community node's `restore` takes.
+/// clustered node's `backup`, which the Community node's `restore` takes.
 #[when(
-    regex = r#"^the operator exports node (\d+) to "([\w.-]+)" with the Enterprise node( though it is not the cluster's whole)?$"#
+    regex = r#"^the operator exports node (\d+) to "([\w.-]+)" with the clustered node( though it is not the cluster's whole)?$"#
 )]
 pub async fn export_node(w: &mut Mesh, i: usize, file: String, partial: String) {
     let mut cmd = Command::new(node_bin());
@@ -8294,7 +8293,7 @@ pub async fn export_node(w: &mut Mesh, i: usize, file: String, partial: String) 
 }
 
 #[then(
-    regex = r#"^the operator's export of node (\d+) with the Enterprise node is refused, saying "([^"]+)", and writes no file$"#
+    regex = r#"^the operator's export of node (\d+) with the clustered node is refused, saying "([^"]+)", and writes no file$"#
 )]
 pub async fn export_refused(w: &mut Mesh, i: usize, msg: String) {
     let to = w.root().join("refused.backup");
@@ -9383,8 +9382,8 @@ pub async fn replaced_node_is_out(w: &mut Mesh, version: u64) {
 // ---------------------------------------------------------------------------
 // The Enterprise edition's entitlement (features/entitlement.feature)
 
-/// The seed of the key the tests sign entitlement files with (leader0-tenancy's
-/// `entitlement::TEST_SEED`), which a build for tests trusts. (As numbers: an export renames
+/// The seed of the key the tests sign entitlement files with (the entitlement
+/// check's `TEST_SEED`), which a build for tests trusts. (As numbers: an export renames
 /// the words of a byte string, and the key with them.)
 pub const ENTITLEMENT_TEST_SEED: [u8; 32] = [
     112, 114, 101, 99, 111, 103, 45, 101, 110, 116, 105, 116, 108, 101, 109, 101, 110, 116, 45,
@@ -9392,8 +9391,8 @@ pub const ENTITLEMENT_TEST_SEED: [u8; 32] = [
 ];
 
 /// Writes the entitlement file the nodes read, signed with the tests' key: `expires_s`
-/// seconds from now (below zero: ago). Its bytes as the vendor's tool writes them (leader0-tenancy's
-/// `entitlement::Policy::sign`: magic, format 1, the expiry, the nodes, the tenants, the
+/// seconds from now (below zero: ago). Its bytes as the vendor's tool writes them (the entitlement
+/// check's `Policy::sign`: magic, format 1, the expiry, the nodes, the tenants, the
 /// customer's name, then the signature of all of it).
 pub fn write_entitlement(w: &Mesh, tenants: u32, nodes: u32, expires_s: i64) {
     let now = std::time::SystemTime::now()

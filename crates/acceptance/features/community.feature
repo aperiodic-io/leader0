@@ -95,7 +95,7 @@ Feature: The Community edition is one node that keeps one copy
     And node 0's data directory is wiped
     And the operator's restore of node 0 from "node-0.backup" is killed after its first chunk
     Then node 0 refuses to start, saying "a restore of this directory did not finish"
-    And the Enterprise node refuses to start on node 0's directory, saying "a restore of this directory did not finish"
+    And the clustered node refuses to start on node 0's directory, saying "a restore of this directory did not finish"
     And the operator restoring node 0 from "other.backup" is refused, saying "another backup file"
     When the operator restores node 0 from "node-0.backup"
     And node 0 is started

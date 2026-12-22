@@ -21,7 +21,7 @@ dedup, positions, metrics, copy-forward, the capped log's, and `cluster.rs`'s of
 `one_node.rs`) run in `crates/node/tests`, less their write-caching
 cases (a node on its own refuses write caching). The rows are cut to one node by the next change.
 
-**What the public tree holds.** The protocol models (`crates/models`, `private:crates/models-private`) and the Enterprise node
+**What the public tree holds.** The protocol models (`crates/models`, `private:crates/models-private`) and the clustered node
 (`crates/cluster`: replication, repair, placement, the control plane, tenants, the archive) are
 private. The public export names each path it does not hold `private:` (`private:scripts/brand-export.sh`):
 those rows record what is checked, and the public tree cannot run them. What it runs: the property
@@ -186,7 +186,7 @@ cargo run --release --locked -p leader0-models -- pr       # all 598 PR model co
 cargo run --release --locked -p leader0-models -- nightly  # also the 43 nightly configs
 cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup
 env -u RUSTFLAGS cargo kani -p leader0-storage -Z stubbing
-# also: -p leader0-codec, leader0-wire, "leader0-kafka -Z stubbing", "leader0-cluster --lib", "leader0-tenancy --lib",
+# also: -p leader0-codec, leader0-wire, "leader0-kafka -Z stubbing", "leader0-cluster --lib",
 # "leader0-node --lib --features export", and the products' (ci.yml's `kani` matrix)
 ```
 
@@ -443,7 +443,7 @@ manifests' targets, no live ingestion):
 | Criterion | Scenario | What it asserts |
 |---|---|---|
 | Rolling upgrade under traffic, and back | `features/upgrade.feature`: every node rolled to this release under writes and reads, one rolled back (`@nightly`); a node of this release beside the previous release's, rolled back; and "A retried batch stays a duplicate and a saved position holds, through an upgrade and a rollback" | every acknowledged batch read byte for byte by a cursor from every node, each once; a producer's retry of a batch it sent before the upgrade is acknowledged after it and after the rollback and stored once; other bytes under its identity refused; a reader group's position committed on the previous release reads back on this one, and one committed on this one on the previous, and a reader resuming from it reads exactly the batches after it |
-| Standalone to cluster import, authorized export back | `features/import.feature` | a Community node's data directory served by the Enterprise node, taken to three copies on three nodes by a new list, then a stopped node exported (`leader0-node backup`, the operator's, with the node's config) and restored into an empty Community node: the same three assertions each way. The export is refused unless the list gives the node every stream and no log it holds has a gap repair has not filled (`short_export`, `node::props_export`, failed first; `--partial` exports what it holds), and a backup or export of a directory with no log or no stream is refused (`backup::props::a_backup_of_a_directory_with_no_log_or_no_stream_is_refused`, failed first: an empty file was written) |
+| Standalone to cluster import, authorized export back | `features/import.feature` | a Community node's data directory served by the clustered node, taken to three copies on three nodes by a new list, then a stopped node exported (`leader0-node backup`, the operator's, with the node's config) and restored into an empty Community node: the same three assertions each way. The export is refused unless the list gives the node every stream and no log it holds has a gap repair has not filled (`short_export`, `node::props_export`, failed first; `--partial` exports what it holds), and a backup or export of a directory with no log or no stream is refused (`backup::props::a_backup_of_a_directory_with_no_log_or_no_stream_is_refused`, failed first: an empty file was written) |
 | Licence expiry | `features/entitlement.feature`: "An expired entitlement keeps serving and refuses a new tenant", "... refuses a node joining and the cluster keeps its data", and "A node killed and restarted after the entitlement expired loses no acknowledged batch" | expiry refuses a new tenant and a node joining, nothing else: a node restarted under an expired entitlement starts, and every batch acknowledged before and after the expiry is held by every node |
 | A node rejects unsupported formats before writing | `features/formats.feature`, above | |
 
@@ -1278,7 +1278,7 @@ any node deciding as if it led and its command applied to one log; after every s
 of a list keeps `VersionUp`, `NoReAdd`, `OneAtATime` and `FloorKept`, `replacement` agrees with
 the Replace model's Look written as the spec has it, a node taken out had not answered for the grace,
 and a command is refused exactly when Commit says. `tenants::model` checks `Replace` against a
-reference of the commands applied, through snapshots. `props_control` in leader0-tenancy's
+reference of the commands applied, through snapshots. `props_control` in the tenant suite's
 `tests/control.rs` runs `Node::replace` itself: four nodes in process, one switched off, the leader's list of
 three, and the stream back on them. `features/replace.feature` runs real
 nodes: a node of four killed, its stream back on three and readable from each, the node back
@@ -3176,7 +3176,7 @@ a cgroup limit).
 | A request whose caller gives up while its frame waits for room on the connection's way out leaves nothing registered (`RpcClient::enqueue`: a guard takes it out of `pending` unless its frame was taken); the error says nothing was sent (`client::NotSent`) | `rpc::props::model_a_request_cancelled_before_its_frame_is_queued_is_not_left_registered` (a peer that reads nothing, 5,000 requests each under a 1 ms timeout on a paused clock; `pending` holds exactly the requests whose frames were taken; failed first: all 5,000 registered, 4,128 taken) | 5,000 requests |
 | An event-time read keeps the first events in read order, within `limit` and its byte budget, with no hole, and never holds more than the budget and one event | `store::props_read` (events offered in any order, against all of them sorted and cut) | 256 / 2,000 |
 | The requests a node holds are within `inflight_bytes` on the clients' side and the peers', one over it passes alone, and all of it is given back | `props_memory::requests_in_flight_hold_no_more_than_the_budget_and_all_complete` (`tests/cluster.rs`: 3 nodes over TCP, 6 connections of 24 appends at once, sampled throughout) | one run |
-| A client's compressed append is charged its batches' raw lengths (what `client_refuses` decompresses) before it is served, within `inflight_bytes`, and given back; the raw length read from a header is the one `Batch::parse` holds the block to, and any bytes read without a panic | `props_memory::compressed_appends_in_flight_are_charged_their_raw_length` (`tests/cluster.rs`: 8 blocks of 1 MiB of zeros, ~4 KiB each, held at their fsync: charged 2 MiB and more, never over a 3 MiB budget), `proto::props::the_raw_length_from_the_header_is_the_parsed_one`; `features/memory.feature` (16 connections of 32 MiB blocks of zeros, bound 124 MiB: 137 MiB peak before on 4 cores; after, the Enterprise node 79 in CI and 102 to 108 under a cgroup, the Community node 65 once glibc gives the buffer back, `large_blocks_back_at_once`) | one run; proptest's default cases |
+| A client's compressed append is charged its batches' raw lengths (what `client_refuses` decompresses) before it is served, within `inflight_bytes`, and given back; the raw length read from a header is the one `Batch::parse` holds the block to, and any bytes read without a panic | `props_memory::compressed_appends_in_flight_are_charged_their_raw_length` (`tests/cluster.rs`: 8 blocks of 1 MiB of zeros, ~4 KiB each, held at their fsync: charged 2 MiB and more, never over a 3 MiB budget), `proto::props::the_raw_length_from_the_header_is_the_parsed_one`; `features/memory.feature` (16 connections of 32 MiB blocks of zeros, bound 124 MiB: 137 MiB peak before on 4 cores; after, the clustered node 79 in CI and 102 to 108 under a cgroup, the Community node 65 once glibc gives the buffer back, `large_blocks_back_at_once`) | one run; proptest's default cases |
 | A reader that stops reading stalls only itself and loses nothing when it reads again | `props_memory::a_reader_that_stops_reading_stalls_only_itself_and_loses_nothing` | one run |
 | The streams in RAM come back under the budget with no retention pass | `props_memory::streams_leave_ram_between_passes_once_they_cost_more_than_the_budget` | one run |
 | A connection carries at most `MAX_FEEDS_PER_CONN` feeds, by one rule for the node's listener and the gateway's frames door (`node::Feeds`) | `props_tokens::a_connection_carries_a_bounded_number_of_live_feeds` (as before); `node::feeds::props_feeds` (a feed past the limit refused on its own id, an ended one leaving its place, a change of an open many-stream feed sent to it at the limit) | one run each |
@@ -3249,10 +3249,10 @@ scenario of a key used before two nodes are frozen, failed 1 in 25 runs that way
 (fails on the code before CheckNo), `consensus::Consensus::confirm`,
 `Node::authenticate` and `Node::allow`, `Node::feed_goes_on` (Push, in the three feed loops).
 `node_tests::props_tokens::a_feed_open_with_a_key_ends_when_the_key_stops` and
-`props_control::a_revoked_key_s_live_feeds_end_on_every_node` (leader0-tenancy's `tests/control.rs`: the stream's
+`props_control::a_revoked_key_s_live_feeds_end_on_every_node` (the tenant suite's `tests/control.rs`: the stream's
 nodes and the nodes that carry their feed) check the feeds. `tenants::model_lease` takes the model's steps against
 `Plane`; `node_tests::props_tokens::a_tenant_s_key_opens_its_streams_while_the_node_s_copy_says_so`
-and `props_control` in leader0-tenancy's `tests/control.rs` check the node; `features/control.feature` checks
+and `props_control` in the tenant suite's `tests/control.rs` check the node; `features/control.feature` checks
 three processes: one of them down when the key is revoked, and one alive and cut off from the
 others (they are stopped with SIGSTOP), which must stop taking the key by itself and take it
 again when they run. `tenants::model_lease` asserts the model's own rule at every take
@@ -4333,7 +4333,7 @@ Under a second.
 | mark | `restore/MC_restore_no_mark` | NoPartialServe | killed after a chunk and before the marker: the node serves that chunk alone |
 | unmark_last | `restore/MC_restore_unmark_early` | NoPartialServe | the marker gone before the last chunk, then killed: the rest never comes |
 | refuse | `restore/MC_restore_no_refuse` | NoPartialServe | killed in the middle, then started: a marked node serves what it holds |
-| refuse_enterprise | `restore/MC_restore_no_refuse_enterprise` | NoPartialServe | killed in the middle, then the same directory started by the Enterprise node (found in review of an earlier change) |
+| refuse_enterprise | `restore/MC_restore_no_refuse_enterprise` | NoPartialServe | killed in the middle, then the same directory started by the clustered node (found in review of an earlier change) |
 | resume | `restore/MC_restore_no_resume` | Finishes | killed in the middle: the node is not empty, refuses to serve, and is refused a restore |
 | named | `restore/MC_restore_unnamed` | OneBackup | killed in the middle of one file, run again with another: the node holds both (found in review of an earlier change) |
 | digest | `restore/MC_restore_named_by_length` | OneBackup | the marker before the audit of 2026-12-10, the file's length and a CRC-32C of its sealed index (the same for every index: a CRC over a message and its own CRC): killed in the middle of one file, run again with the other of the same length, the node holds both. Kept as that bug's counterexample |
@@ -4446,7 +4446,7 @@ it was acknowledged for, and checks the three invariants, that a record says wha
 that no identity is ever sent with other bytes, and that a leader that lives empties the
 pending ones. `tenants::model_audit::only_a_tenant_s_command_is_recorded_and_the_pending_are_bounded`
 has the refusals and the bound by example. `props_control::every_action_on_a_tenant_is_in_its_audit_stream_once_and_nobody_writes_it`
-(leader0-tenancy's `tests/control.rs`: 5 nodes, tenants whose streams the leader, whichever it is, holds and
+(the tenant suite's `tests/control.rs`: 5 nodes, tenants whose streams the leader, whichever it is, holds and
 does not) checks the node: every action once, in order, on every node, a delete recorded,
 nothing for a stream of no tenant, a client's forged `Logged` or `Drained` refused, the stream
 unwritable and undeletable, nothing pending at the end, with the first leader deposed alive (its
@@ -4956,7 +4956,7 @@ no committed tenant was lost, on 1,000 seeds with crashes.
 
 The Go, Rust, TypeScript and Python SDKs run against `leader0-node` built from the
 a brand's public export (`brand-export.sh <brand> public`, run there), not
-only against the Enterprise node: CI's `sdk-community` (Go and Rust) and `sdk-clients`
+only against the clustered node: CI's `sdk-community` (Go and Rust) and `sdk-clients`
 (TypeScript and Python, with the export's gateway). A test of what holds on any cluster runs on
 the Community node's one node (Go: `startAny`; Rust: `any_cluster`); a test of what several
 nodes do is skipped there, naming the node's own refusal (since an earlier change, `--nodes 3: this binary
@@ -5413,7 +5413,7 @@ and librdkafka (`bench/kafka`).
   stream's writer logs, a compacted stream's keys, reader groups, a feed's held batches,
   `Status`): there is no rule to check until there is a bound.
 - **Kani for the mesh's decoders.** CI's `kani` job runs on `leader0-storage`, `leader0-codec`,
-  `leader0-wire`, `leader0-cluster`, `leader0-tenancy`, `leader0-node` and the products', at the
+  `leader0-wire`, `leader0-cluster`, `leader0-node` and the products', at the
   functions over plain slices; the codecs over `Bytes` and anyhow errors (above) stay out, which
   Kani does not finish. The frame's length check is a pure function
   (`rpc::frame_len_ok`) whose property test covers both limits' edges and any 32-bit length;

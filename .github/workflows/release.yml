@@ -141,9 +141,10 @@ jobs:
           if [ $missing = 1 ] && [ "$PUBLISH" = true ]; then echo "::error::a secret the release needs is not set"; exit 1; fi
           if [ $missing = 1 ]; then echo "::warning::a secret a release needs is not set (a pull request from a fork has none)"; fi
 
-  # The binaries (x86_64, and aarch64 cross-compiled), their tarballs, the C and C++ clients'
-  # tarballs (each built and installed alone), SHA256SUMS, and both images for both platforms,
-  # each run (`--version`). On a tag: the draft release with every tarball.
+  # The binaries (x86_64, and aarch64 cross-compiled), the third-party licences of their crates
+  # (THIRD-PARTY.txt), their tarballs, the C and C++ clients' tarballs (each built and installed
+  # alone), SHA256SUMS, and both images for both platforms, each run (`--version`) and holding
+  # THIRD-PARTY.txt. On a tag: the draft release with every tarball.
   build:
     needs: check
     if: needs.check.outputs.docs_only != 'true'
@@ -166,7 +167,10 @@ jobs:
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
         run: cargo build --release --locked --target aarch64-unknown-linux-gnu --bin leader0-node
+      - env: { RUSTFLAGS: "" }
+        run: cargo install --locked cargo-about --version 0.9.3 --features cli
       - run: |
+          scripts/release.sh third-party target/THIRD-PARTY.txt
           for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do scripts/release.sh binaries "$V" "$t" dist; done
           scripts/release.sh c-tarballs "$V" dist
           scripts/release.sh c-check "$V" dist
@@ -175,7 +179,7 @@ jobs:
       # the images from the same binaries; nothing runs on the target platform but the check
       - run: |
           mkdir -p image/bin/amd64 image/bin/arm64
-          cp Dockerfile LICENSE NOTICE image/
+          cp Dockerfile LICENSE NOTICE target/THIRD-PARTY.txt image/
           cp target/x86_64-unknown-linux-gnu/release/leader0-node image/bin/amd64/
           cp target/aarch64-unknown-linux-gnu/release/leader0-node image/bin/arm64/
           docker run --privileged --rm tonistiigi/binfmt --install arm64
@@ -185,6 +189,8 @@ jobs:
             docker buildx build -q --platform "linux/$arch" --target core --load -t "check/core:$arch" image
             said=$(docker run --rm --platform "linux/$arch" "check/core:$arch" --version)
             [ "$said" = "leader0-node $V" ] || { echo "::error::core ($arch) --version said '$said', not 'leader0-node $V'"; exit 1; }
+            docker run --rm --platform "linux/$arch" --entrypoint cat "check/core:$arch" /usr/share/doc/leader0/THIRD-PARTY.txt \
+              | cmp - target/THIRD-PARTY.txt || { echo "::error::core ($arch) does not hold THIRD-PARTY.txt"; exit 1; }
             echo "image core ($arch): $said"
           done
       - run: |
@@ -291,6 +297,7 @@ jobs:
           (cd dist && sha256sum -c --ignore-missing SHA256SUMS)
           mkdir -p image/bin/amd64 image/bin/arm64
           cp Dockerfile LICENSE NOTICE image/
+          tar -xzf "dist/leader0-$V-x86_64-unknown-linux-gnu.tar.gz" -C image --strip-components=1 --wildcards '*/THIRD-PARTY.txt'
           tar -xzf "dist/leader0-$V-x86_64-unknown-linux-gnu.tar.gz" -C image/bin/amd64 --strip-components=1 --wildcards '*/leader0-node'
           tar -xzf "dist/leader0-$V-aarch64-unknown-linux-gnu.tar.gz" -C image/bin/arm64 --strip-components=1 --wildcards '*/leader0-node'
           docker run --privileged --rm tonistiigi/binfmt --install arm64
