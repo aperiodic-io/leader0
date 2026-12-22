@@ -576,6 +576,40 @@ pub async fn puts_bounded(w: &mut Mesh, i: usize, rows: u64, most: u64) {
     assert_eq!(metric(w, i, "leader0_export_skipped_total").await, 0.0);
 }
 
+#[when("every Parquet file of the export table is gone from the directory")]
+pub async fn data_files_gone(w: &mut Mesh) {
+    fn remove(dir: &std::path::Path) -> usize {
+        let entries = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+        let mut n = 0;
+        for p in entries {
+            if p.is_dir() {
+                n += remove(&p);
+            } else if p.extension().is_some_and(|x| x == "parquet") {
+                std::fs::remove_file(p).unwrap();
+                n += 1;
+            }
+        }
+        n
+    }
+    assert!(remove(&table(w)) > 0);
+}
+
+#[then(
+    regex = r"^within (\d+) seconds node (\d+)'s metrics count (\d+) copies skipped by the export, and no failed pass$"
+)]
+pub async fn copies_skipped(w: &mut Mesh, secs: u64, i: usize, want: u64) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        let got = metric(w, i, "leader0_export_late_copies_total").await as u64;
+        assert_eq!(metric(w, i, "leader0_export_failures_total").await, 0.0);
+        if got == want {
+            return;
+        }
+        assert!(std::time::Instant::now() < end, "{got} copies skipped");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 // ---- a cluster's export (features/export-cluster.feature) ----
 
 #[given(

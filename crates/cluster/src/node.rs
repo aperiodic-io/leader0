@@ -982,6 +982,10 @@ impl<T: Tenancy> NodeOf<T> {
             let weak = Arc::downgrade(&node);
             let route = move |s: &str| weak.upgrade()?.export_route(s);
             _ = x.route.set(Box::new(route));
+            let weak = Arc::downgrade(&node);
+            let filled =
+                move || (weak.upgrade()).is_some_and(|n| n.followed.load(Ordering::Acquire));
+            _ = x.filled.set(Box::new(filled));
         }
         Ok(node)
     }

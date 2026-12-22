@@ -47,6 +47,17 @@ Feature: An export class's streams are a Delta or Iceberg table of Parquet files
     Then stream "raw" holds 4 events on node 0
     And within 30 seconds the export table holds 1 event of stream "raw", with dedup key "t1"
 
+  Scenario: A restarted node skips a copy of a dedup id without reading the table's files
+    Given a 1-node cluster with 4 MiB segments
+    And the operator exports class "raw" of node 0 to a directory every 200 ms
+    When writers "a" and "b" each append an event with dedup key "t1" to stream "raw"
+    Then within 30 seconds the export table holds 1 event of stream "raw", with dedup key "t1"
+    When node 0 is stopped
+    And every Parquet file of the export table is gone from the directory
+    And node 0 is started
+    And writers "c" and "d" each append an event with dedup key "t1" to stream "raw"
+    Then within 30 seconds node 0's metrics count 2 copies skipped by the export, and no failed pass
+
   Scenario: A cardinality bomb lands in _other, and a commit's PUTs stay bounded
     Given a 1-node cluster with 1 MiB segments
     And the operator exports class "raw.*" of node 0 to a directory every 200 ms, partitioned by the JSON field "/symbol" as "symbol" with at most 4 partitions a commit, with the double "price" from "/price"

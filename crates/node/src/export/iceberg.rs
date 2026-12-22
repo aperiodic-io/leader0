@@ -1178,36 +1178,6 @@ impl<X: Ext> Exporter<X> {
         rows_of_n(bytes, Some(self.cfg.columns.len()))
     }
 
-    async fn rebuild_iceberg<A: Addon>(
-        &self,
-        node: &LocalNode<A>,
-        table: &IceTable,
-        st: &mut State<X>,
-    ) -> Result<()> {
-        let Some(w) = self.window(node) else {
-            return Ok(());
-        };
-        let newest = table
-            .files
-            .values()
-            .map(|f| f.max_accept_ms)
-            .max()
-            .unwrap_or(0);
-        for f in table.files.values() {
-            if f.max_accept_ms.saturating_add(w) < newest {
-                continue;
-            }
-            for r in self.read_ice_file(&st.prefix, &f.rel, f.size).await? {
-                let floor = self.floor(node, &r.stream);
-                if !r.key.is_empty() {
-                    st.seen
-                        .admit(&r.stream, &r.key, (r.epoch, floor), r.accept_ms, w);
-                }
-            }
-        }
-        Ok(())
-    }
-
     fn follow_iceberg<A: Addon>(
         &self,
         node: &LocalNode<A>,
@@ -1573,7 +1543,7 @@ impl<X: Ext> Exporter<X> {
         removes: Vec<String>,
         now: u64,
     ) -> Result<()> {
-        let mut adds = vec![];
+        let (mut adds, mut parts) = (vec![], vec![]);
         for (part, rows) in std::mem::take(&mut st.rows) {
             let keep = node
                 .class(&part.topic)
@@ -1584,9 +1554,13 @@ impl<X: Ext> Exporter<X> {
                 .filter(|r| r.epoch >= floor)
                 .filter(|r| keep.is_none_or(|k| r.accept_ms.saturating_add(k) >= now))
                 .collect();
-            if rows.is_empty() {
-                continue;
+            if !rows.is_empty() {
+                parts.push((part, rows));
             }
+        }
+        self.record(node, st, parts.iter().flat_map(|p| &p.1))
+            .await?;
+        for (part, rows) in parts {
             adds.push(
                 self.write_ice_file(&st.prefix, &st.url, &part, &rows)
                     .await?,
@@ -1596,6 +1570,7 @@ impl<X: Ext> Exporter<X> {
         self.iceberg_commit_files(st, adds, removes, &[], now, true)
             .await?;
         st.read.retain(|_, r| r.0 != r.1);
+        st.landed = st.swept;
         Ok(())
     }
 
@@ -1734,7 +1709,9 @@ impl<X: Ext> Exporter<X> {
             let table = self.iceberg_ensure_table(&st.prefix, &st.url, now).await?;
             // (a crash between a version and its hint left the hint behind: readers follow it)
             self.iceberg_version_hint(&st.prefix, table.version).await?;
-            self.rebuild_iceberg(node, &table, st).await?;
+            let newest = table.files.values().map(|f| f.max_accept_ms).max();
+            let marks = table.watermarks.clone().into_iter().collect();
+            self.rebuild(node, &marks, newest.unwrap_or(0), st).await?;
             st.ice = Some(table);
             st.loaded = true;
         }
@@ -1747,6 +1724,7 @@ impl<X: Ext> Exporter<X> {
         }
         if let Some(w) = self.window(node) {
             st.seen.sweep(now, w);
+            st.swept = now;
         }
         let removes = {
             let table = st.ice.as_ref().context("no Iceberg table")?;
@@ -3702,24 +3680,6 @@ mod model_iceberg {
         ex.faults.lock().overtaken = 1;
         ex.merge_iceberg(&node, &mut st, vec![rel.to_string()], 50)
             .await?;
-        // Rebuilding the dedup window skips an old file outside it.
-        let mut old_files = tbl.files.clone();
-        let mut old = file.clone();
-        old.rel = "data/a-old.parquet".into();
-        old.uri = format!("{url}/data/a-old.parquet");
-        old.max_accept_ms = 0;
-        old_files.insert(old.rel.clone(), old);
-        let oldest = IceTable {
-            files: old_files,
-            ..tbl.clone()
-        };
-        let wst = State::<NoExt> {
-            prefix: ex.prefix.clone(),
-            url: url.to_string(),
-            ..Default::default()
-        };
-        let mut wst = wst;
-        ex.rebuild_iceberg(&node, &oldest, &mut wst).await?;
         // A purge with no loaded table returns at once.
         let mut empty = State::<NoExt>::default();
         ex.purge_iceberg(&mut empty, 0).await?;
