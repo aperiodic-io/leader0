@@ -28,7 +28,10 @@
 //! of meanwhile, and never read by the other, is exported.
 //! Limitation: a log no node was seen to hold is given up at once: one so new that this replica
 //! has nothing of it, its exporter dead meanwhile, is one too, and its ids are not read should
-//! a peer bring it later: the list says there is nothing of it to hold.
+//! a peer bring it later: the list says there is nothing of it to hold. So is the start of a
+//! log it holds only from later on, taken for one retention took.
+//! Limitation: ids read from the logs may hold a copy that was skipped, the first just outside
+//! the window: a later one, more than a window after the first, is skipped with it.
 //! Limitation: a deleted scope's list is let go of by the node that exports it; one that did
 //! before keeps it until its streams' own floors say so.
 
@@ -54,7 +57,7 @@ pub(crate) const MARKS: TableDefinition<(&str, &[u8]), u64> = TableDefinition::n
 /// How much of a log a rebuild reads at a time.
 const READ_BYTES: usize = 4 << 20;
 /// How many ids one commit of the database takes: its other writers wait for it.
-const CHUNK: usize = 10_000;
+const CHUNK: usize = if cfg!(test) { 4 } else { 10_000 };
 /// How long a stream waits for the ids of its logs (`Exporter::fill`).
 const FILL_WAIT: Duration = Duration::from_secs(600);
 
@@ -472,15 +475,15 @@ impl<X: Ext> Exporter<X> {
             );
         }
         let mut waiting = self.waiting.lock();
+        let n = missing.len();
         match gap(!missing.is_empty(), filled.is_some(), waited) {
             Gap::None => _ = waiting.remove(s),
             Gap::Waits => {
                 if asked.is_none() {
                     waiting.insert(s.to_string(), now);
                     tracing::info!(
-                        "export: stream {s:?} waits for {} of its logs, which this node does \
-                         not hold to where the table does: its peers may bring them",
-                        missing.len()
+                        "export: stream {s:?} waits for {n} of its logs, which this node does \
+                         not hold to where the table does: its peers may bring them"
                     );
                 }
                 st.waits.insert(s.to_string());
@@ -488,10 +491,9 @@ impl<X: Ext> Exporter<X> {
             Gap::Lost => {
                 waiting.remove(s);
                 tracing::warn!(
-                    "export: stream {s:?} is exported on without all the dedup ids of {} of its \
+                    "export: stream {s:?} is exported on without all the dedup ids of {n} of its \
                      logs, which this node does not hold whole: a copy of their events may be in \
-                     the table twice",
-                    missing.len()
+                     the table twice"
                 );
                 let at = |id| (id, (now, FILL_WAIT));
                 self.lost.lock().extend(missing.into_iter().map(at));
@@ -595,23 +597,23 @@ impl<X: Ext> Exporter<X> {
         if !self.purge.swap(false, Relaxed) {
             return Ok(());
         }
-        let db = node.store.db().share();
-        let logs = blocking(move || db.export_logs()).await;
-        let r = match logs.and_then(|r| r) {
-            Ok(mut logs) => {
-                logs.retain(|l| l.epoch < self.floor(node, &l.stream));
-                let (db, dead) = (node.store.db().share(), logs.into_iter().collect());
-                match HashSet::is_empty(&dead) {
-                    true => Ok(()),
-                    false => (blocking(move || db.forget_export_ids(&dead)).await).and_then(|r| r),
-                }
-            }
-            Err(e) => Err(e),
-        };
-        if r.is_err() {
-            self.purge.store(true, Relaxed);
-        }
+        let r = self.forget_dead(node).await;
+        // (or'ed: a delete meanwhile asked for it too)
+        self.purge.fetch_or(r.is_err(), Relaxed);
         r
+    }
+
+    async fn forget_dead<A: Addon>(&self, node: &LocalNode<A>) -> Result<()> {
+        let db = node.store.db().share();
+        let logs = blocking(move || db.export_logs()).await??;
+        let dead: HashSet<LogId> = (logs.into_iter())
+            .filter(|l| l.epoch < self.floor(node, &l.stream))
+            .collect();
+        if dead.is_empty() {
+            return Ok(());
+        }
+        let db = node.store.db().share();
+        blocking(move || db.forget_export_ids(&dead)).await?
     }
 
     /// The model's `ids_first`: the ids of the `rows` a commit writes, and how far it takes each
@@ -683,6 +685,7 @@ mod model_ids {
 
     fn cfg(data: &std::path::Path, table: &std::path::Path, format: &str) -> NodeConfig {
         let mut c = NodeConfig::single(0, "a", data.into(), "tok".into());
+        c.tail_cache_bytes = 0; // (every read is the disk's)
         let x = serde_json::json!({
             "url": format!("file://{}", table.display()),
             "format": format,
@@ -948,6 +951,68 @@ mod model_ids {
         }
     }
 
+    /// Why: a node alone has no peer to bring what it lost: it reads on at once, and says once
+    /// that the ids are gone. The ids of many streams are listed in more than one commit.
+    #[tokio::test]
+    async fn a_node_alone_reads_on_without_what_it_lost() {
+        let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut c = cfg(data.path(), table.path(), "delta");
+        c.streams.insert("r".into(), c.streams["s"].clone());
+        let node = LocalNode::open(c.clone()).await.unwrap();
+        let keys: Vec<Vec<u8>> = (0..CHUNK as u8).map(|k| vec![k]).collect();
+        let many: Vec<_> = keys.iter().map(|k| (1, &k[..], &b"{}"[..])).collect();
+        let from = |stream: &str| LogId {
+            stream: stream.into(),
+            ..log("a")
+        };
+        let batches = ["r", "s"].map(|s| Batch::encode_keyed(&from(s), 0, &many).unwrap());
+        let tail = Batch::encode_keyed(&log("a"), CHUNK as u64, &[(1, b"tail", b"{}")]).unwrap();
+        for b in batches.iter().chain([&tail]) {
+            assert!(node.append(1, b.clone()).await.is_success());
+        }
+        copies(&node, 0).await;
+        node.shutdown().await;
+        let wiped = tempfile::tempdir().unwrap();
+        c.data_dir = wiped.path().into();
+        let node = LocalNode::open(c).await.unwrap();
+        for b in &batches {
+            assert!(node.append(1, b.clone()).await.is_success());
+        }
+        append(&node, "b", &keys[0]).await;
+        put(&node, "r", "b", &keys[1]).await;
+        copies(&node, 2).await;
+        let (ids, marks) = node.store.db().export_ids("_").unwrap();
+        assert_eq!(ids.len(), 2 * CHUNK);
+        assert_eq!(marks.get(&log("a")), Some(&(CHUNK as u64 + 1)), "for good");
+    }
+
+    /// Why: a record damaged on the disk below the watermark does not stop a node alone, which
+    /// has no peer to repair it from; the log is not said to be whole, and is looked at again.
+    #[tokio::test]
+    async fn a_batch_that_does_not_read_is_not_said_whole() {
+        use std::os::unix::fs::FileExt;
+        let (dirs, node) = replaced(0).await;
+        let held = Batch::encode_keyed(&log("a"), 0, &[(1, b"k", b"{}")]).unwrap();
+        let hit = (std::fs::read_dir(dirs[1].path().join("log")).unwrap())
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "log"))
+            .find_map(|p| {
+                let b = std::fs::read(&p).unwrap();
+                let at = b.windows(held.len()).position(|w| w == &held[..])?;
+                Some((p, (at + held.len() - 1) as u64, b[at + held.len() - 1]))
+            });
+        let (p, at, was) = hit.expect("the batch on the disk");
+        let f = std::fs::File::options().write(true).open(p).unwrap();
+        f.write_all_at(&[was ^ 0x20], at).unwrap();
+        append(&node, "b", b"new").await;
+        copies(&node, 0).await;
+        let x = node.exporter.as_ref().unwrap();
+        assert_eq!(x.stats.rows.load(Relaxed), 1);
+        assert!(x.lost.lock().contains_key(&app_id(&log("a"))));
+        let (_, marks) = node.store.db().export_ids("_").unwrap();
+        assert_eq!(marks.get(&log("a")).copied().unwrap_or(0), 0);
+    }
+
     /// Why (fourth review): a log given up is looked at again: once its peers brought it, the
     /// ids of it are held, and the list says it is whole.
     #[tokio::test]
@@ -966,13 +1031,21 @@ mod model_ids {
         *x.waiting.lock().get_mut("s").unwrap() = ago;
         copies(&node, 0).await;
         assert_eq!(x.stats.rows.load(Relaxed), 1, "it is given up");
+        // (looked at again, and not there yet: twice as long till the next)
+        let again = |x: &Exporter| {
+            for at in x.lost.lock().values_mut() {
+                at.0 -= at.1;
+            }
+        };
+        again(x);
+        append(&node, "d", b"more").await;
+        copies(&node, 0).await;
+        assert_eq!(x.lost.lock()[&app_id(&log("a"))].1, FILL_WAIT * 2);
         // (its peer is back)
         append(&node, "a", b"").await;
         let held = Batch::encode_keyed(&log("a"), 1, &[(1, b"k", b"{}")]).unwrap();
         assert!(node.append(1, held).await.is_success());
-        for at in x.lost.lock().values_mut() {
-            at.0 -= FILL_WAIT;
-        }
+        again(x);
         append(&node, "c", b"k").await;
         copies(&node, 1).await;
         assert!(x.lost.lock().is_empty());
@@ -1029,17 +1102,29 @@ mod model_ids {
     /// Why (review of this change): a deleted stream's keys and names leave the node's database
     /// with the next pass, though nothing more is exported.
     #[tokio::test]
-    async fn a_deleted_stream_leaves_the_list() {
+    async fn a_deleted_stream_leaves_the_list_of_a_delta_table() {
+        a_deleted_stream_leaves_the_list("delta").await;
+    }
+    #[tokio::test]
+    async fn a_deleted_stream_leaves_the_list_of_an_iceberg_table() {
+        a_deleted_stream_leaves_the_list("iceberg").await;
+    }
+    async fn a_deleted_stream_leaves_the_list(format: &str) {
         let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let node = LocalNode::open(cfg(data.path(), table.path(), "delta"));
+        let node = LocalNode::open(cfg(data.path(), table.path(), format));
         let node = node.await.unwrap();
         append(&node, "a", b"k").await;
         copies(&node, 0).await;
         assert_eq!(node.store.db().export_ids("_").unwrap().0.len(), 1);
+        let x = node.exporter.as_ref().unwrap();
+        let route = |_: &str| Some(("_".to_string(), false));
+        assert!(x.route.set(Box::new(route)).is_ok());
         node.delete_stream("s").await.unwrap();
         copies(&node, 0).await;
         let (ids, marks) = node.store.db().export_ids("_").unwrap();
         assert!(ids.is_empty() && marks.is_empty(), "{ids:?} {marks:?}");
+        // (its files went: a scope deleted with no delete here is looked for at the next pass)
+        assert!(x.purge.load(Relaxed));
     }
 
     /// A copy of `id`'s log on `node`, as a peer's repair brings it.
@@ -1202,8 +1287,8 @@ mod model_ids {
 
     /// Why: only a log kept for less than the window can lose an id's first copy, and the
     /// operator is told of its stream, whichever limit is the shorter; the node still starts.
-    #[test]
-    fn a_log_shorter_than_the_window_is_said() {
+    #[tokio::test]
+    async fn a_log_shorter_than_the_window_is_said() {
         let dir = std::path::Path::new("/d");
         let mut c = cfg(dir, dir, "delta");
         assert_eq!(short_logs(&c), None);
@@ -1221,6 +1306,9 @@ mod model_ids {
         assert_eq!(short_logs(&c), None);
         c.dedup_window_ms = Some(2);
         assert!(short_logs(&c).is_some());
+        let dir = tempfile::tempdir().unwrap();
+        c.data_dir = dir.path().into();
+        LocalNode::open(c).await.unwrap().shutdown().await;
     }
 
     proptest! {
