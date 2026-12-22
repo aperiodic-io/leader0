@@ -1,5 +1,8 @@
 # Query agent traces
 
+> **Not in this repository yet:** the HTTP door's gateway, which takes OTLP. The node's export
+> and the queries work today.
+
 A node writes the spans and log records that the [HTTP door](QUICKSTART.md) takes at
 `POST /v1/traces` and `POST /v1/logs` (OTLP/HTTP) as two Delta tables on an object store or a
 directory, read in place by any engine that reads Delta. No leader0 process serves a query.
@@ -19,7 +22,7 @@ row of nulls. Give the door a token whose prefix takes OTLP alone (here `acme/`)
 recordings and other sessions under other prefixes.
 
 The class needs `extents: true` as well as `export: true`: the door stores spans encoded, and the
-node refuses to start with one and not the other. `url` is `s3://bucket/prefix` or
+node refuses to start with `export` and not `extents`. `url` is `s3://bucket/prefix` or
 `file:///dir`. The store's credentials come from the `AWS_*` variables, or from
 `export.options` (`object_store`'s names, such as `aws_endpoint_url` and `aws_allow_http`).
 The table's other settings are in [export formats](EXPORT-FORMATS.md). This kind is Delta only.

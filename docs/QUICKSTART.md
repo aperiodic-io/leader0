@@ -1,5 +1,8 @@
 # Quickstart: the HTTP door
 
+> **Not in this repository yet:** the HTTP door's gateway and the `leader0` command. The commands
+> on this page that build or run them do not work here until they arrive.
+
 The gateway is a door for clients with no SDK: it appends, reads and follows sessions over
 HTTP, in front of one leader0 node. This page goes from nothing to a session appended, read back
 and followed as it grows: with `curl`, with the `leader0` command, in TypeScript and in Python.
@@ -323,8 +326,10 @@ before it is sent again, so the items are stored once.
 cargo run --release -p leader0-gateway-community -- --config gateway.json
 ```
 
-Give the classes the door writes `"extents": true` on the node, so that the context a session
-re-sends is stored once. `tls` (a certificate and key) serves the door over HTTPS.
+The door stores long context a session re-sends once, where the stream's class on the node sets
+`"extents": true` (retention then keeps what a kept event needs). Set it only for streams that
+take plain appends, proxy recordings or OTLP: a stream of such a class takes no owner, so
+claims, forks, journals and `Leader0Session` fail there (503). Give those another class. `tls` (a certificate and key) serves the door over HTTPS.
 
 ## What the SDKs do for you
 

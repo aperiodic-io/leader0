@@ -5,8 +5,8 @@ OTLP/HTTP destinations: a collector, or a tracing backend with an OTLP endpoint.
 share of the traces, send only the spans that match, and redact them on the way out. Ingest and
 delivery are separate, so a slow or dead destination does not slow ingest.
 
-**Status.** The router is a library (`leader0-router`). The gateway binary in this repository does
-not start it, and refuses a config with a `router` section. A program that runs the gateway as a
+**Status.** The router is a library (`leader0-router`), not in this repository yet, as the HTTP door's
+gateway is not. The gateway binary does not start it, and refuses a config with a `router` section. A program that runs the gateway as a
 library starts it with `leader0_router::spawn`.
 
 ## How it works
@@ -75,7 +75,9 @@ its own entry's name. A config that does not hold these rules stops the start.
 
 Give the route streams a retention on the node, as a [stream class](SESSION-LOG.md#run-a-node-for-sessions)
 on `_route/*`. It is how long an undelivered span is kept, and it also bounds the lease streams
-(one small event every 2 seconds for each destination and shard) and the dead letters.
+(one small event every 2 seconds for each destination and shard) and the dead letters. Set
+retention only: the class must not set `extents`, `tier` or `compacted`, because the leases are
+owned streams, which such a class refuses, and then nothing is delivered.
 
 ### Routes
 
@@ -90,8 +92,8 @@ a destination only if a route that lists it `to` there matches and keeps the spa
   (`gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.system_instructions`,
   `gen_ai.tool.definitions`, `gen_ai.prompt`, `gen_ai.completion`) and the message content of events.
 - `redact.attributes`: names of attributes to remove.
-- `redact.patterns`: regular expressions, or `email` and `credit_card`, masked in every string of
-  the span as `[REDACTED]`. With `"with": "hash"` and `"key": "acme/<secret>"`, a keyed hash
+- `redact.patterns`: regular expressions, or `email` and `credit_card`, masked in every string value,
+  the span name, the status message and event names (attribute keys are left as sent), as `[REDACTED]`. With `"with": "hash"` and `"key": "acme/<secret>"`, a keyed hash
   replaces the match instead, so equal values stay joinable.
 
 If several routes send one span to one destination, it gets the strictest of their redactions.
@@ -101,7 +103,7 @@ Redaction happens at delivery: the session stream and the route stream keep the 
 
 - **At least once.** A batch whose answer is lost is sent again. Every send carries an
   `Idempotency-Key` header that is the same for the same batch.
-- A 2xx takes the batch. A 429, a 408, a 5xx, a timeout or no answer is retried with backoff
+- A 2xx takes the batch. A 429, a 408, a 3xx, a 5xx, a timeout or no answer is retried with backoff
   (from 100 ms, doubling), the position held. Any other 4xx, or `max_attempts` sends, dead-letters
   the batch to `_route/<name>/dead/<destination>` with the reason and the request (base64).
 - A secret missing from the secrets file holds the batch. Nothing is dead-lettered for it.

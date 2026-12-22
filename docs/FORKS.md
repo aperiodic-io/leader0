@@ -16,7 +16,7 @@ the [HTTP door](QUICKSTART.md#owning-a-stream).
   checkpoints grows past its retention.
 - A plain writer's batch of an owned stream is refused. A class can be marked owned
   (`"owned": true`), so that its streams are never written by a plain writer.
-- A class that keeps arenas (`extents`), packs or compaction takes no owner.
+- A class with `extents`, `tier` or `compacted` takes no owner.
 
 ## Forks
 

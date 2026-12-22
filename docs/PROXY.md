@@ -1,5 +1,8 @@
 # The model providers' proxy: an LLM flight recorder
 
+> **Not in this repository yet:** the HTTP door's gateway, which this proxy is part of, and the
+> `leader0` command.
+
 The [HTTP door](QUICKSTART.md) forwards a model call to its provider, streams the answer back as
 it comes, and records the request and the answer in a stream. The recording is a session like any
 other: read it, tail it, export it, or replay it in a test with no provider.
