@@ -256,12 +256,25 @@ async fn call(
     tenant: &str,
     more: &str,
     body: &[u8],
+    each: impl FnMut(usize) -> bool,
+) -> (u16, Vec<u8>) {
+    let to = format!("{upstream}/v1/messages");
+    call_to(port, &to, tenant, more, body, each).await
+}
+
+/// `call`, to `to`: the upstream's name, then the path and query sent to it.
+async fn call_to(
+    port: u16,
+    to: &str,
+    tenant: &str,
+    more: &str,
+    body: &[u8],
     mut each: impl FnMut(usize) -> bool,
 ) -> (u16, Vec<u8>) {
     let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     // (HTTP/1.0: the answer ends with the connection, and comes as it was sent)
     let head = format!(
-        "POST /v1/proxy/{upstream}/v1/messages HTTP/1.0\r\nleader0-key: tok-{tenant}\r\n\
+        "POST /v1/proxy/{to} HTTP/1.0\r\nleader0-key: tok-{tenant}\r\n\
          x-api-key: sk-agent\r\nanthropic-version: 2023-06-01\r\ncontent-type: application/json\r\n\
          {more}content-length: {}\r\n\r\n",
         body.len()
@@ -723,4 +736,62 @@ async fn replays_fork(w: &mut Mesh, fork: String, n: usize) {
         assert_eq!(status, 200, "call {i}: {}", String::from_utf8_lossy(&got));
         assert_eq!(got, w.ext.get::<Proxy>().replayed[i], "call {i}");
     }
+}
+
+#[when(
+    regex = r#"^tenant "(\w+)"'s agent calls "(\w+)" through the proxy in session "([\w/-]+)" with query "([^"]+)"$"#
+)]
+async fn calls_with_query(w: &mut Mesh, tenant: String, upstream: String, s: String, q: String) {
+    w.ext.get::<Proxy>().provider.gate.add_permits(1000);
+    let (to, more) = (
+        format!("{upstream}/v1/messages?{q}"),
+        format!("leader0-session: {s}\r\n"),
+    );
+    let port = w.http_port.unwrap();
+    let (status, got) = call_to(port, &to, &tenant, &more, &request(0), |_| true).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&got));
+    w.ext.get::<Proxy>().recorded.push((request(0), got));
+}
+
+#[then(regex = r#"^the provider was sent query "([^"]+)"$"#)]
+async fn sent_query(w: &mut Mesh, q: String) {
+    let head = w.ext.get::<Proxy>().provider.calls.lock().unwrap()[0]
+        .0
+        .clone();
+    assert!(
+        head.starts_with(&format!("post /v1/messages?{q} ")),
+        "{head}"
+    );
+}
+
+#[then(
+    regex = r#"^stream "([\w/-]+)" holds the call with query "([^"]+)", and nowhere "([^"]+)"$"#
+)]
+async fn holds_query(w: &mut Mesh, stream: String, q: String, key: String) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while (recording(w, &stream).last()).is_none_or(|e| e["type"] != "end") {
+        assert!(Instant::now() < deadline, "{:?}", recording(w, &stream));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let events = recording(w, &stream);
+    assert_eq!(events[0]["path"], format!("/v1/messages?{q}"));
+    assert!(
+        events.iter().all(|e| !e.to_string().contains(&key)),
+        "{events:?}"
+    );
+}
+
+#[then(
+    regex = r#"^the call replayed from session "([\w/-]+)" with query "([^"]+)" is answered from the recording$"#
+)]
+async fn replays_query(w: &mut Mesh, recorded: String, q: String) {
+    let upstream = w.ext.get::<Proxy>().upstream.clone().unwrap().0;
+    let more = format!("leader0-replay: {recorded}\r\n");
+    let to = format!("{upstream}/v1/messages?{q}");
+    let port = w.http_port.unwrap();
+    let (status, got) = call_to(port, &to, "acme", &more, &request(0), |_| true).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&got));
+    let p = w.ext.get::<Proxy>();
+    assert_eq!(got, p.recorded[0].1);
+    assert_eq!(p.provider.calls.lock().unwrap().len(), 1);
 }

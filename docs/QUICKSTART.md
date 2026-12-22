@@ -429,7 +429,8 @@ takes a step of its own in the nodes' protocol, with its model.
 Many tools need only configuration to send to the gateway. Each page prints it, and CI runs it
 as printed: [OTLP exporters and SDKs](integrations/OTLP.md),
 [collectors, AI gateways and voice frameworks](integrations/OTLP-GATEWAYS.md) and
-[agent apps](integrations/OTLP-APPS.md).
+[agent apps](integrations/OTLP-APPS.md). [Durable Streams clients](integrations/DURABLE-STREAMS.md)
+work with it too.
 
 ## What the SDKs do for you
 
