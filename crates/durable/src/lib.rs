@@ -3006,6 +3006,9 @@ mod model {
             ("", Some(&*tail))
         );
         assert_eq!(now.h("etag"), None);
+        // (a read at an offset is kept, up to date or not; one of the tail is another each time)
+        assert_eq!(now.h("cache-control"), Some("no-store"));
+        assert!(end.h("cache-control").unwrap().contains("max-age"));
         for bad in ["abc", "1", "99999999999999999999"] {
             assert_eq!(
                 ask(at, "GET", &format!("{s}?offset={bad}"), "", "")
@@ -3810,6 +3813,10 @@ mod model {
             "{seen}"
         );
         assert!(seen.contains("text/event-stream"));
+        // (closed with nothing appended, by when the reader knows it is up to date)
+        let close = format!("{TEXT}stream-closed: true\r\n");
+        assert_eq!(ask(at, "POST", s, &close, "").await.status, 204);
+        until(&mut c, &mut seen, "\"streamClosed\":true").await;
         let b = "/v1/stream/bin";
         assert_eq!(
             ask(
@@ -4876,6 +4883,54 @@ mod model {
         held.tail.send_modify(|_| {});
         let got = poll.await.unwrap();
         assert_eq!(got.status, 503, "{got:?}");
+    }
+
+    /// Why: a read that stops short of the tail (`READ_BYTES`) says nothing of it, and one that
+    /// had to load the stream first knows who holds it, which is not the same.
+    #[tokio::test]
+    async fn a_first_read_that_stops_short_of_the_tail_is_not_up_to_date() {
+        let (node, _n, _d) = node().await;
+        let ((_a, a), (_b, b)) = (door(node, |_| {}).await, door(node, |_| {}).await);
+        let s = "/v1/stream/long";
+        let part = "x".repeat(600 << 10);
+        assert_eq!(ask(a, "PUT", s, TEXT, &part).await.status, 201);
+        for _ in 0..2 {
+            assert_eq!(ask(a, "POST", s, TEXT, &part).await.status, 204);
+        }
+        let got = ask(b, "GET", s, "", "").await;
+        assert_eq!((got.status, got.body.len()), (200, 2 * part.len()));
+        assert_eq!(got.h("stream-up-to-date"), None);
+        assert!(got.h("cache-control").unwrap().contains("max-age"));
+        let next = got.h("stream-next-offset").unwrap();
+        let rest = ask(b, "GET", &format!("{s}?offset={next}"), "", "").await;
+        assert_eq!(rest.body.len(), part.len());
+        assert_eq!(rest.h("stream-up-to-date"), Some("true"));
+    }
+
+    /// Why: a long poll waits for `tail`, not for the nodes: what a request here brings of
+    /// another gateway's appends (a writer's read at an offset this gateway did not know)
+    /// answers it then, not at its end with nothing.
+    #[tokio::test]
+    async fn a_long_poll_is_answered_by_what_another_read_loads() {
+        let (node, _n, _d) = node().await;
+        let poll_for = Duration::from_secs(30);
+        let (a_http, a) = door(node, |h| h.part_mut::<Durable>().long_poll = poll_for).await;
+        let (_b, b) = door(node, |_| {}).await;
+        let s = "/v1/stream/brought";
+        assert_eq!(ask(a, "PUT", s, TEXT, "a").await.status, 201);
+        let held = a_http.part::<Durable>().streams.held("acme/brought", 9);
+        let path = format!("{s}?offset=now&live=long-poll");
+        let poll = tokio::spawn(async move { ask(a, "GET", &path, "", "").await });
+        while !matches!(*held.looked.lock().await, Some((_, _, Some(true)))) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let began = leader0_gateway::clock::now();
+        let more = ask(b, "POST", s, TEXT, "b").await;
+        let past = format!("{s}?offset={}", more.h("stream-next-offset").unwrap());
+        assert_eq!(ask(a, "GET", &past, "", "").await.status, 200);
+        let got = poll.await.unwrap();
+        assert_eq!((got.status, got.body.as_str()), (200, "b"));
+        assert!(leader0_gateway::clock::elapsed(began) < poll_for / 2);
     }
 
     /// Why: a look at the nodes proves a read's end only if it began after the read did (model
