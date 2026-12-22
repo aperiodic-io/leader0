@@ -9647,6 +9647,12 @@ mod freeze_tests {
         const NAME: &str = "freeze_tests::a_frozen_process_has_no_thread_left_running";
         // (the child: more busy threads than cores, so that some wait for one as the signal comes)
         if std::env::var_os("LEADER0_BUSY").is_some() {
+            // (at the lowest priority, which its threads inherit: tests beside this one go first)
+            // SAFETY: lowers this process's own priority
+            #[allow(unsafe_code)]
+            unsafe {
+                libc::nice(19);
+            }
             for _ in 0..32 {
                 std::thread::spawn(|| {
                     loop {

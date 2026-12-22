@@ -75,7 +75,7 @@ function running(pid: number, tid: string): boolean {
  * after `kill`, even with the main thread stopped already. */
 export async function freeze(p: ChildProcess): Promise<void> {
   if (!p.pid) return;
-  p.kill("SIGSTOP");
+  if (!p.kill("SIGSTOP")) throw new Error(`process ${p.pid} is gone`);
   let tids: string[] = [];
   try {
     tids = readdirSync(`/proc/${p.pid}/task`);
