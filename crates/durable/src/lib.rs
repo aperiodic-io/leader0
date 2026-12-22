@@ -5293,6 +5293,17 @@ mod model {
         for seq in 0..4 {
             let got = ask(at, "POST", s, &producing("p", 0, seq), &body).await;
             assert_eq!(got.status, 200, "{got:?}");
+            // (none before there is 1 MiB for a takeover to read)
+            let held = h.part::<Durable>().streams.held("acme/long", 1);
+            let made = held
+                .ds
+                .read()
+                .await
+                .as_ref()
+                .unwrap()
+                .owner
+                .checkpoint_seq();
+            assert_eq!(made.is_some(), seq == 3, "{seq}");
         }
         let mut owner = h.client.own("acme/long").await.unwrap();
         assert!(owner.checkpoint_seq().is_some(), "no checkpoint");
@@ -5544,6 +5555,28 @@ mod model {
             let got = ask(at, "POST", s, json, body).await;
             assert_eq!(got.status, 204, "{i} {got:?}");
             assert_eq!(due().await.1, last, "stored with a checkpoint");
+        }
+    }
+
+    /// Why: a batch may be as large as the refusal of a larger one says, with what it says
+    /// beside its message.
+    #[tokio::test]
+    async fn a_batch_of_exactly_the_most_is_stored() {
+        let (node, _n, _d) = node_of(8 << 20).await;
+        let (h, at) = door(node, |_| {}).await;
+        let s = "/v1/stream/most";
+        assert_eq!(ask(at, "PUT", s, TEXT, "").await.status, 201);
+        let grown = async || {
+            let held = h.part::<Durable>().streams.held("acme/most", 1);
+            held.ds.read().await.as_ref().unwrap().grown as usize
+        };
+        let before = grown().await;
+        assert_eq!(ask(at, "POST", s, TEXT, "x").await.status, 204);
+        let beside = grown().await - before - 1;
+        let most = leader0_gateway::http::most_owned("acme/most") - beside;
+        for (len, status) in [(most + 1, 413), (most, 204)] {
+            let got = ask(at, "POST", s, TEXT, &"x".repeat(len)).await;
+            assert_eq!(got.status, status, "{len} {got:?}");
         }
     }
 
