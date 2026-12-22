@@ -1,7 +1,7 @@
 package leader0
 
 // The owner's tests against real nodes (needs leader0-node, as integration_test.go): the node
-// runs the owner (leader0_node::owner), so what is tested here is what the SDK says of it.
+// runs the owner, so what is tested here is what the SDK says of it.
 
 import (
 	"bytes"

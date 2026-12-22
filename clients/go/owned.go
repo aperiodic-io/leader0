@@ -5,7 +5,7 @@ package leader0
 //
 // The owner runs on a node (leader0's complexity audit S5): an Owner asks one node of the
 // cluster for each operation (frame kind 19, Kind::Owner), and that node runs the owned
-// protocol with the stream's nodes for it (leader0_node::owner; the model is leader0's
+// protocol with the stream's nodes for it (the model is
 // crates/models/src/owner_rpc.rs). The node holds the owner under its claim's epoch: one that
 // restarted, or another node, holds none, and answers reclaim: the caller takes over again
 // (Own), which fences the old claim. As the Rust SDK's owner (clients/rust/src/owned.rs).

@@ -38,19 +38,13 @@ const scenarios = new Map(
 );
 const enumerated = new Set<string>();
 
-/** A test of scenario `id`, its title the scenario's. `unless`: why it is skipped, asked when it
- * runs (a `before` hook has started the nodes by then: a `skip` option is read when the test is
- * declared, before any hook). */
+/** A test of scenario `id`, its title the scenario's. */
 type Fn = (t: any) => void | Promise<void>;
-function scenario(id: string, opts: { skip?: boolean | string; unless?: () => string | false }, fn: Fn): void {
+function scenario(id: string, opts: { skip?: boolean | string }, fn: Fn): void {
   const title = scenarios.get(id);
   if (!title) throw new Error(`no scenario ${id} in clients/conformance/scenarios.json`);
   enumerated.add(id);
-  const { unless, ...rest } = opts;
-  test(`${id}: ${title}`, rest, (t: any) => {
-    const why = unless?.();
-    return why ? t.skip(why) : fn(t);
-  });
+  test(`${id}: ${title}`, opts, fn);
 }
 const dec = new TextDecoder();
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -276,7 +270,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     assert.deepEqual(await drain(cl, "ts.ahead"), ["ahead", "behind"]);
   });
 
-  scenario("C11", { unless: () => !three && "the node runs alone" }, async () => {
+  scenario("C11", { skip: !three }, async () => {
     const cl = client();
     const p = cl.producer("ts.kill", "w");
     sendNumbered(p, 0, 10);
@@ -290,7 +284,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     assert.deepEqual(await drain(cl, "ts.kill"), numbered(0, 20));
   });
 
-  scenario("C12", { unless: () => !three && "the node runs alone" }, async () => {
+  scenario("C12", { skip: !three }, async () => {
     const cl = client();
     const p = cl.producer("ts.window", "w", { codec: Codec.None });
     const pref = cl.preferred("ts.window");
@@ -305,7 +299,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     await c.start(pref);
   });
 
-  scenario("C13", { unless: () => !three && "the node runs alone" }, async () => {
+  scenario("C13", { skip: !three }, async () => {
     const pref = client().preferred("ts.stall");
     // (a client of that node alone: no other to fail over to)
     const cl = client({ rpcTimeoutMs: 300, appendDeadlineMs: 1200 }, c.token, [c.dialAddrs[pref]]);
@@ -327,7 +321,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     assert.deepEqual(await drain(client(), "ts.stall"), numbered(0, 10));
   });
 
-  scenario("C14", { unless: () => !three && "the node runs alone" }, async () => {
+  scenario("C14", { skip: !three }, async () => {
     const all = client();
     await all.append("ts.del", "w", 1n, 0n, [{ timeUs: 1n, payload: "x" }]);
     const pref = all.preferred("ts.del");
@@ -349,7 +343,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     assert.ok(below > 0n, "the delete the stalled node took applied once it ran again");
   });
 
-  scenario("C15", { unless: () => !three && "the node runs alone" }, async () => {
+  scenario("C15", { skip: !three }, async () => {
     const cl = client();
     await cl.append("ts.del2", "w", 1n, 0n, [{ timeUs: 1n, payload: "x" }]);
     const pref = cl.preferred("ts.del2");
@@ -363,7 +357,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     }
   });
 
-  scenario("C16", { unless: () => !three && "the node runs alone" }, async () => {
+  scenario("C16", { skip: !three }, async () => {
     const all = client();
     const pref = all.preferred("ts.own.stall");
     const cl = client({ rpcTimeoutMs: 500 }, c.token, [c.dialAddrs[pref]]);
@@ -383,7 +377,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     assert.deepEqual(read.map((e) => dec.decode(e.payload)), n.len === 2n ? ["a", "b"] : ["a"]);
   });
 
-  scenario("C17", { unless: () => !three && "the node runs alone" }, async () => {
+  scenario("C17", { skip: !three }, async () => {
     const cl = client();
     const o = await cl.own("ts.own.kill");
     await o.append([{ timeUs: 1n, payload: "a" }]);
@@ -400,7 +394,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     }
   });
 
-  scenario("C18", { unless: () => !three && "the node runs alone" }, async () => {
+  scenario("C18", { skip: !three }, async () => {
     const cl = client();
     const pc = client();
     const p = pc.producer("ts.tail", "w");
@@ -439,7 +433,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     t.close();
   });
 
-  scenario("C19", { unless: () => !three && "the node runs alone" }, async () => {
+  scenario("C19", { skip: !three }, async () => {
     const cl = client();
     const pc = client();
     let a = "";

@@ -253,90 +253,81 @@ mod props_addon {
         let f = ask(&node, Kind::Control, read(9)).await;
         let r: ControlResp = serde_json::from_slice(&f.body).unwrap();
         assert!(matches!(r, ControlResp::Event { gone: true }), "{r:?}");
-        // (the node alone's owners, through its door, and the coordinator's on the same node)
-        for to in ["b", "c"] {
-            let ask = async |req: OwnerReq, tail: Bytes| {
-                let body = match to {
-                    "b" => {
-                        ask(&node, Kind::Owner, encode_owner(&req, &tail))
-                            .await
-                            .body
-                    }
-                    _ => leader0_node::owner::serve(&node, req, tail).await,
-                };
-                decode_owner::<OwnerResp>(&body).unwrap().0
-            };
-            let from = format!("from-{to}");
-            let (stream, epoch) = (from.clone(), 1);
-            let r = ask(OwnerReq::Claim { stream, epoch }, Bytes::new()).await;
-            assert!(matches!(r, OwnerResp::Claimed { len: 0, .. }), "{r:?}");
-            let append = |stream: &str, seq: u64, p: &'static [u8]| {
-                let log = LogId {
-                    stream: stream.into(),
-                    writer: OWNER.into(),
-                    epoch,
-                };
-                let req = OwnerReq::Append {
-                    stream: stream.into(),
-                    epoch,
-                    expect: Some(seq),
-                    ckpt: false,
-                    told: true,
-                };
-                (req, Batch::encode(&log, seq, &[(1, p)]).unwrap())
-            };
-            let (req, b) = append(&from, 0, b"forked");
-            let r = ask(req, b).await;
-            assert!(matches!(r, OwnerResp::Stored { seq: 0 }), "{r:?}");
-            let fork = |at| OwnerReq::Fork {
-                from: from.clone(),
-                at,
-                to: to.into(),
+        let to = "b";
+        let ask = async |req: OwnerReq, tail: Bytes| {
+            let f = ask(&node, Kind::Owner, encode_owner(&req, &tail)).await;
+            decode_owner::<OwnerResp>(&f.body).unwrap().0
+        };
+        let from = "a".to_string();
+        let (stream, epoch) = (from.clone(), 1);
+        let r = ask(OwnerReq::Claim { stream, epoch }, Bytes::new()).await;
+        assert!(matches!(r, OwnerResp::Claimed { len: 0, .. }), "{r:?}");
+        let append = |stream: &str, seq: u64, p: &'static [u8]| {
+            let log = LogId {
+                stream: stream.into(),
+                writer: OWNER.into(),
                 epoch,
             };
-            let r = ask(fork(5), Bytes::new()).await;
-            let refused = matches!(
+            let req = OwnerReq::Append {
+                stream: stream.into(),
+                epoch,
+                expect: Some(seq),
+                ckpt: false,
+                told: true,
+            };
+            (req, Batch::encode(&log, seq, &[(1, p)]).unwrap())
+        };
+        let (req, b) = append(&from, 0, b"forked");
+        let r = ask(req, b).await;
+        assert!(matches!(r, OwnerResp::Stored { seq: 0 }), "{r:?}");
+        let fork = |at| OwnerReq::Fork {
+            from: from.clone(),
+            at,
+            to: to.into(),
+            epoch,
+        };
+        let r = ask(fork(5), Bytes::new()).await;
+        let refused = matches!(
+            r,
+            OwnerResp::Refused {
+                code: OwnerCode::BeyondEnd,
+                at: 3,
+                ..
+            }
+        );
+        assert!(refused, "{r:?}");
+        let (req, b) = append(&from, 1, b"on");
+        let r = ask(req, b).await;
+        assert!(matches!(r, OwnerResp::Stored { seq: 1 }), "{r:?}");
+        let r = ask(fork(2), Bytes::new()).await;
+        assert!(
+            matches!(
                 r,
-                OwnerResp::Refused {
-                    code: OwnerCode::BeyondEnd,
-                    at: 3,
-                    ..
+                OwnerResp::Forked {
+                    whole: false,
+                    epoch: 1,
+                    len: 2,
+                    bytes: 8,
                 }
-            );
-            assert!(refused, "{r:?}");
-            let (req, b) = append(&from, 1, b"on");
-            let r = ask(req, b).await;
-            assert!(matches!(r, OwnerResp::Stored { seq: 1 }), "{r:?}");
-            let r = ask(fork(2), Bytes::new()).await;
-            assert!(
-                matches!(
-                    r,
-                    OwnerResp::Forked {
-                        whole: false,
-                        epoch: 1,
-                        len: 2,
-                        bytes: 8,
-                    }
-                ),
-                "{r:?}"
-            );
-            // (the fork's owner is held where a claim's is: its next event goes on)
-            let (req, b) = append(to, 2, b"own");
-            let r = ask(req, b).await;
-            assert!(matches!(r, OwnerResp::Stored { seq: 2 }), "{r:?}");
-            let r = ask(fork(3), Bytes::new()).await;
-            assert!(
-                matches!(
-                    r,
-                    OwnerResp::Forked {
-                        whole: true,
-                        epoch: 0,
-                        len: 4,
-                        bytes: 0,
-                    }
-                ),
-                "{r:?}"
-            );
-        }
+            ),
+            "{r:?}"
+        );
+        // (the fork's owner is held where a claim's is: its next event goes on)
+        let (req, b) = append(to, 2, b"own");
+        let r = ask(req, b).await;
+        assert!(matches!(r, OwnerResp::Stored { seq: 2 }), "{r:?}");
+        let r = ask(fork(3), Bytes::new()).await;
+        assert!(
+            matches!(
+                r,
+                OwnerResp::Forked {
+                    whole: true,
+                    epoch: 0,
+                    len: 4,
+                    bytes: 0,
+                }
+            ),
+            "{r:?}"
+        );
     }
 }

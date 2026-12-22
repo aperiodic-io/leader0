@@ -1433,6 +1433,35 @@ async fn a_spans_commit_after_another_node_removed_its_messages_is_read_again() 
     );
 }
 
+/// Why (the ExportCompact model's `topic_check`): a node whose messages commit finds its version
+/// taken by another node's, of another conversation, goes on at the next one in the same pass:
+/// refusing it would hold back each conversation for every other's commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_messages_commit_goes_on_past_another_conversation_s() {
+    let (a, b, table) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let (na, nb) = (
+        open_traces(a.path(), table.path()).await,
+        open_traces(b.path(), table.path()).await,
+    );
+    // (A's second pass has the tables as its first left them, before B's commits)
+    for (node, conv, n) in [(&na, "c-1", 1), (&nb, "c-2", 2), (&na, "c-1", 3)] {
+        let log = LogId {
+            stream: format!("acme/{conv}"),
+            writer: format!("w{n}"),
+            epoch: 1,
+        };
+        let m = serde_json::json!({ "role": "user", "content": format!("ask {n}") });
+        append_spans(node, &log, 0, &[call_span_of(conv, n, &[m], &[])]).await;
+        node.export_pass_at(now_ms()).await.unwrap();
+    }
+    let (got, messages) = trace_tables(table.path()).await;
+    assert_eq!((got.len(), messages.len()), (3, 3));
+}
+
 /// Why: a messages file of spans at the floor's epoch is live,
 /// and merged as any other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

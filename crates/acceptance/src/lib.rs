@@ -3075,7 +3075,7 @@ pub async fn init_needs_a_cluster(w: &mut Mesh, n: u32) {
     assert!(
         !out.status.success()
             && said.contains(
-                "--nodes 3: this binary runs one node; clustering is the Enterprise edition's"
+                "--nodes 3: this binary runs one node; for a cluster run leader0-node (Core)"
             ),
         "{said}"
     );
@@ -9386,8 +9386,8 @@ pub async fn replaced_node_is_out(w: &mut Mesh, version: u64) {
 /// check's `TEST_SEED`), which a build for tests trusts. (As numbers: an export renames
 /// the words of a byte string, and the key with them.)
 pub const ENTITLEMENT_TEST_SEED: [u8; 32] = [
-    112, 114, 101, 99, 111, 103, 45, 101, 110, 116, 105, 116, 108, 101, 109, 101, 110, 116, 45,
-    116, 101, 115, 116, 45, 107, 101, 121, 45, 111, 110, 108, 121,
+    108, 101, 97, 100, 101, 114, 48, 45, 101, 110, 116, 105, 116, 108, 101, 109, 101, 110, 116, 45,
+    116, 101, 115, 116, 45, 115, 101, 101, 100, 45, 48, 49,
 ];
 
 /// Writes the entitlement file the nodes read, signed with the tests' key: `expires_s`
@@ -9477,7 +9477,7 @@ pub async fn vendor_signs_ok(w: &mut Mesh, tenants: u32, nodes: u32, secs: i64) 
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{said}");
     // the key it says it signed with is the one the vendor builds the nodes to trust
-    assert!(said.contains("LEADER0_ENTITLEMENT_KEY=58cadbe9"), "{said}");
+    assert!(said.contains("LEADER0_ENTITLEMENT_KEY=5f1366a3"), "{said}");
 }
 
 #[then(

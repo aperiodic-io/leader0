@@ -1217,7 +1217,6 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
- "smallvec",
  "tokio",
  "tokio-rustls",
  "tracing",
