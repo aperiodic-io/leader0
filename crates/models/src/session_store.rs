@@ -1,6 +1,7 @@
 //! A Claude Agent SDK session store over two streams: a session's transcript, and its project's
 //! index, which says which sessions there are and which was written last. The code is the SDKs'
-//! `Leader0SessionStore` (`clients/python/src/leader0_client/claude_agent_sdk.py`), over the
+//! `Leader0SessionStore` (`clients/python/src/leader0_client/claude_agent_sdk.py`,
+//! `clients/typescript/gateway/claude-agent-sdk.js`), over the
 //! Durable Streams door (`durable.rs` models a producer's batch there).
 //!
 //! The agent's SDK mirrors its session a batch at a time (`append`): it tries a batch `TRIES`
