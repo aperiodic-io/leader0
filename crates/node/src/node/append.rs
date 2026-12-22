@@ -4,6 +4,19 @@ use super::*;
 use crate::addon::Addon;
 
 impl<A: Addon> LocalNode<A> {
+    /// A write to the log, run to its end once begun, whoever stops waiting for it (`to_end`):
+    /// from where a batch is reserved until the store counts it durable or failed, holding its
+    /// stream's gate. Every path that logs a batch goes through it (`append`, `store_local`,
+    /// `store_unexpired`, `replace_with`, `restore_with`, `copy_forward`); a batch queued by an
+    /// append and never counted would stop every reader of the node at its record.
+    pub(super) fn to_end<F>(&self, work: impl FnOnce(Arc<Self>) -> F) -> crate::to_end::ToEnd<F>
+    where
+        F: Future<Output: Send> + Send + 'static,
+    {
+        let me = self.me.upgrade().expect("the node its caller holds");
+        crate::to_end::to_end(&self.rt, work(me))
+    }
+
     /// A client batch: if it is new, drops its duplicate events and queues it to the log, both
     /// under the dedup lock (ids are claimed in log order). Returns the batch to store and
     /// replicate, and its queued write; `None` leaves it to `store_local` (a retry, a conflict).
@@ -182,6 +195,12 @@ impl<A: Addon> LocalNode<A> {
     /// `Repaired`), so an acknowledged batch a fenced node missed still reaches it. Its plain
     /// batches still wait while every gate is held (`hold_plain_writes`).
     pub async fn store_local(&self, batch: &Batch, fenced: bool) -> Result<Local> {
+        let batch = batch.clone();
+        self.to_end(|node| async move { node.store_local_now(&batch, fenced).await })
+            .await
+    }
+
+    async fn store_local_now(&self, batch: &Batch, fenced: bool) -> Result<Local> {
         let _gate = match fenced && batch.id.log.writer != OWNER {
             true => match (self.plain_write_gate(&batch.id.log.stream, || {
                 self.store.has(&batch.id, batch.ident())
@@ -209,9 +228,10 @@ impl<A: Addon> LocalNode<A> {
 
     /// `store_local` for a caller that already holds the plain-write gate for a plain writer's
     /// stream (the append paths, where admission and delivery must be one covered interval):
-    /// takes no gate of its own, so the same task never awaits a second read guard.
+    /// takes no gate of its own, so the same task never awaits a second read guard. The caller
+    /// runs to its end (`to_end`), and so does this.
     pub async fn store_local_gated(&self, batch: &Batch, fenced: bool) -> Result<Local> {
-        let stored = self.store_unexpired(batch, fenced).await?;
+        let stored = self.store_unexpired_now(batch, fenced).await?;
         Ok(stored.unwrap_or_else(Local::Expired))
     }
 
@@ -219,6 +239,16 @@ impl<A: Addon> LocalNode<A> {
     /// node has trimmed or deleted of its log (to an append and a repair `Local::Expired`;
     /// to a restore what the cluster had dropped).
     pub async fn store_unexpired(
+        &self,
+        batch: &Batch,
+        fenced: bool,
+    ) -> Result<Result<Local, String>> {
+        let batch = batch.clone();
+        self.to_end(|node| async move { node.store_unexpired_now(&batch, fenced).await })
+            .await
+    }
+
+    async fn store_unexpired_now(
         &self,
         batch: &Batch,
         fenced: bool,
@@ -269,7 +299,8 @@ impl<A: Addon> LocalNode<A> {
 
 impl<A: Addon> LocalNode<A> {
     /// Accepts a batch, acknowledged at `copies` (`leader0_append_seconds` times it): the
-    /// cluster's append, else this node's copy, which is all there is (`copies` 1).
+    /// cluster's append, else this node's copy, which is all there is (`copies` 1). Once polled
+    /// it runs to its end, waited for or not (`to_end`), as the append of a client that left.
     pub async fn append(self: &Arc<Self>, copies: u8, bytes: Bytes) -> Ack {
         // an owner log takes a batch only through its owner's fence (`Control::Own`), in
         // either edition
@@ -281,13 +312,16 @@ impl<A: Addon> LocalNode<A> {
                 crc: ack_crc(batch_ident(&bytes)),
             };
         }
-        if let Some(x) = self.ext() {
-            return x.append(copies, bytes).await;
-        }
-        let t = crate::clock::now();
-        let (ack, dup) = self.append_here(copies, bytes).await;
-        self.appended(&ack, dup, t);
-        ack
+        self.to_end(|node| async move {
+            if let Some(x) = node.ext() {
+                return x.append(copies, bytes).await;
+            }
+            let t = crate::clock::now();
+            let (ack, dup) = node.append_here(copies, bytes).await;
+            node.appended(&ack, dup, t);
+            ack
+        })
+        .await
     }
 
     /// An append's answer, timed from `t` (`leader0_append_seconds`).

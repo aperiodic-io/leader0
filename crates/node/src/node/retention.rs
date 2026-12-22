@@ -568,66 +568,73 @@ impl<A: Addon> LocalNode<A> {
         all.sort_unstable_by_key(|k| (k.time, k.lsn));
         let mut relief = 0;
         for lsns in groups(&all, self.copy_limit()) {
-            let _g = self.clean.lock().await;
-            // a record that does not read back goes with its segment, as before copying: failing
-            // the pass would fail every later one at it, and the cap would drop nothing again
-            let (reader, store) = (self.wal.reader.clone(), self.store.clone());
-            let (recs, unread) = blocking(move || {
-                let mut unread = false;
-                let recs: Vec<_> = lsns
-                    .iter()
-                    .filter_map(|&l| match reader.read(l) {
-                        Ok(Some(r)) => Some(r),
-                        r => {
-                            let e = r.err();
-                            tracing::error!("retention: lsn {l} to copy does not read: {e:?}");
-                            unread = true;
-                            None
-                        }
-                    })
-                    // a replacement may have superseded it since it was picked (the lock keeps
-                    // replacements out from here to `moved`)
-                    .filter(|r| store.retains(r.lsn, &r.meta))
-                    .collect();
-                (recs, unread)
-            })
-            .await?;
-            if whole && unread {
+            let copied = self.to_end(|node| async move { node.copy_group(lsns, whole).await });
+            if !copied.await? {
                 return Ok(false);
             }
-            if !recs.is_empty() {
-                let first = self
-                    .wal
-                    .copy(
-                        recs.iter()
-                            .map(|r| (r.meta.clone(), r.payload.clone()))
-                            .collect(),
-                    )
-                    .await?;
-                let bytes: usize = recs
-                    .iter()
-                    .map(|r| {
-                        leader0_storage::record::encoded_len(r.meta.key.len(), r.payload.len())
-                    })
-                    .sum();
-                let count = recs.len() as u64;
-                let store = self.store.clone();
-                blocking(move || {
-                    store.moved(
-                        recs.iter()
-                            .zip(first..)
-                            .map(|(r, lsn)| (r.lsn, lsn, &r.meta, r.payload.len() as u32)),
-                    );
-                })
-                .await?;
-                if whole {
-                    self.rewritten_bytes
-                        .fetch_add(bytes as u64, Ordering::Relaxed);
-                }
-                self.copied_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
-                self.copied_batches.fetch_add(count, Ordering::Relaxed);
-            }
             self.relieve_in_pass(&mut relief).await?;
+        }
+        Ok(true)
+    }
+
+    /// One group of `copy_forward`: false if a record of it does not read (`whole`).
+    async fn copy_group(&self, lsns: Vec<u64>, whole: bool) -> Result<bool> {
+        let _g = self.clean.lock().await;
+        // a record that does not read back goes with its segment, as before copying: failing
+        // the pass would fail every later one at it, and the cap would drop nothing again
+        let (reader, store) = (self.wal.reader.clone(), self.store.clone());
+        let (recs, unread) = blocking(move || {
+            let mut unread = false;
+            let recs: Vec<_> = lsns
+                .iter()
+                .filter_map(|&l| match reader.read(l) {
+                    Ok(Some(r)) => Some(r),
+                    r => {
+                        let e = r.err();
+                        tracing::error!("retention: lsn {l} to copy does not read: {e:?}");
+                        unread = true;
+                        None
+                    }
+                })
+                // a replacement may have superseded it since it was picked (the lock keeps
+                // replacements out from here to `moved`)
+                .filter(|r| store.retains(r.lsn, &r.meta))
+                .collect();
+            (recs, unread)
+        })
+        .await?;
+        if whole && unread {
+            return Ok(false);
+        }
+        if !recs.is_empty() {
+            let first = self
+                .wal
+                .copy(
+                    recs.iter()
+                        .map(|r| (r.meta.clone(), r.payload.clone()))
+                        .collect(),
+                )
+                .await?;
+            let bytes: usize = recs
+                .iter()
+                .map(|r| leader0_storage::record::encoded_len(r.meta.key.len(), r.payload.len()))
+                .sum();
+            let count = recs.len() as u64;
+            let store = self.store.clone();
+            blocking(move || {
+                store.moved(
+                    recs.iter()
+                        .zip(first..)
+                        .map(|(r, lsn)| (r.lsn, lsn, &r.meta, r.payload.len() as u32)),
+                );
+            })
+            .await?;
+            if whole {
+                self.rewritten_bytes
+                    .fetch_add(bytes as u64, Ordering::Relaxed);
+            }
+            self.copied_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+            self.copied_batches.fetch_add(count, Ordering::Relaxed);
         }
         Ok(true)
     }

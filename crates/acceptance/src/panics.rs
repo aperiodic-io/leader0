@@ -5,12 +5,13 @@
 use super::*;
 
 #[when(
-    regex = r#"^node (\d+) is restarted to panic (?:on its WAL thread at its next write|in a read of stream "([\w/-]+)")$"#
+    regex = r#"^node (\d+) is restarted to panic (?:on its WAL thread at its next write|in (a read of|an append to) stream "([\w/-]+)")$"#
 )]
-pub async fn restarted_to_panic(w: &mut Mesh, i: usize, stream: String) {
-    let at = match stream.as_str() {
+pub async fn restarted_to_panic(w: &mut Mesh, i: usize, what: String, stream: String) {
+    let at = match what.as_str() {
         "" => "wal".to_string(),
-        s => format!("read {s}"),
+        "an append to" => format!("append {stream}"),
+        _ => format!("read {stream}"),
     };
     w.kill(i);
     w.panic_at.insert(i, at);
@@ -69,4 +70,29 @@ pub async fn read_fails_alone(w: &mut Mesh, stream: String, i: usize) {
         .try_wait()
         .unwrap();
     assert!(st.is_none(), "node {i} exited: {st:?}: {log}");
+}
+
+/// One frame of two appends (`Kind::AppendMany`), as a client with several waiting sends them:
+/// the second panics in the node, so the frame's task fails and neither is answered.
+#[when(
+    regex = r#"^a client sends node (\d+) one frame of an append to stream "([\w/-]+)" and one to stream "([\w/-]+)", and gets no answer$"#
+)]
+pub async fn frame_unanswered(w: &mut Mesh, i: usize, first: String, second: String) {
+    let appends = [&first, &second].map(|stream| {
+        let log = LogId {
+            stream: stream.clone(),
+            writer: "framed".into(),
+            epoch: 1,
+        };
+        encode_append(1, &Batch::encode(&log, 0, &[(0, &b"x"[..])]).unwrap())
+    });
+    let client = w.client();
+    let answer = client.call(i, Kind::AppendMany, encode_append_many(&appends));
+    let answer = tokio::time::timeout(Duration::from_secs(2), answer).await;
+    assert!(!matches!(answer, Ok(Ok(_))), "the frame was answered");
+    let log = w.node_log(i);
+    assert!(
+        log.contains(&format!("a test's fault at append {second}")),
+        "{log}"
+    );
 }

@@ -565,8 +565,10 @@ impl<A: Addon> LocalNode<A> {
         let committed = (copies.into_iter())
             .map(|(s, c)| (s, (c.log, c.acked)))
             .collect();
-        let node = Arc::new(LocalNode {
+        let node = Arc::new_cyclic(|me| LocalNode {
             addon: std::marker::PhantomData,
+            me: me.clone(),
+            rt: tokio::runtime::Handle::current(),
             uploader,
             #[cfg(feature = "export")]
             exporter,
