@@ -1,8 +1,5 @@
 # Quickstart: the HTTP door
 
-> **Not in this repository yet:** the HTTP door's gateway and the `leader0` command. The commands
-> on this page that build or run them do not work here until they arrive.
-
 The gateway is a door for clients with no SDK: it appends, reads and follows sessions over
 HTTP, in front of one leader0 node. This page goes from nothing to a session appended, read back
 and followed as it grows: with `curl`, with the `leader0` command, in TypeScript and in Python.

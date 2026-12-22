@@ -175,4 +175,5 @@ back through the node ([architecture](ARCHITECTURE.md)).
 - `/metrics` is a separate listener with no token: bind it where only your scraper reaches it.
 - Tokens are read when the node starts: to rotate one, restart with the old and the new, then
   with the new.
-- Clustering (replication, failover) is not part of this repository.
+- Replication and failover need a cluster of nodes ([architecture](ARCHITECTURE.md)). The session
+  features of the agents' build are described here for one node.

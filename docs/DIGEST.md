@@ -1,8 +1,5 @@
 # A stream's digest, and how to check one
 
-> **Not in this repository yet:** the HTTP door's gateway, which answers digests, and the
-> `leader0` command.
-
 `GET /v1/streams/{stream}/digest` answers with a digest of what the stream holds:
 
 ```json
@@ -16,7 +13,8 @@ ends. While it reads, a digest holds a place among the token's and the door's ta
 none free the door answers 503. Save the answer. Later,
 `leader0 verify <stream> --digest file.json` reads the stream's events itself, recomputes the
 chains, and passes if each writer log still starts with the events the digest covers. It
-trusts nothing the service says of them: the rule below is all it uses.
+trusts nothing the service says of them: the rule below is all it uses
+(`crates/gateway/src/chain.rs`).
 
 ## The rule
 
