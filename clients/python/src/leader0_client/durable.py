@@ -39,7 +39,8 @@ def _read(res: Any) -> dict[str, Any]:
 
 class DurableStream:
     """The stream `name`, under the key's first prefix. Each request is sent again after no
-    answer, 429, 502 and 503, for `wait_s` seconds at most: `TimeoutError` then."""
+    answer, 429, 502 and 503, for `wait_s` seconds at most: `TimeoutError` then. A delete after
+    429 alone, or it could delete what another process has begun there since."""
 
     def __init__(self, leader0: Leader0, name: str, wait_s: float = 45.0) -> None:
         self._leader0, self.name, self._wait_s = leader0, name, wait_s
@@ -52,12 +53,13 @@ class DurableStream:
         headers: Mapping[str, str] | None = None,
         deadline: float | None = None,
     ) -> Read:
+        again = (429,) if method == "DELETE" else (0, 429, 502, 503)
         try:
             got: Read = self._leader0._ask(
                 method,
                 f"/v1/stream/{quote(self.name)}{query}",
                 body,
-                lambda status: status in (0, 429, 502, 503),
+                lambda status: status in again,
                 {"Content-Type": "application/json", **(headers or {})},
                 deadline=deadline or time.monotonic() + self._wait_s,
                 take=_read,

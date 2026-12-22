@@ -46,17 +46,21 @@ except CheckpointConflict:
 ```
 
 A checkpoint is then stored only on the latest one of its thread and namespace, whichever process or
-gateway the runs use. The run that is refused stores no checkpoint after the one they shared.
+gateway the runs use. With `"sync"` durability, the run that is refused
+stores no checkpoint after the one they shared.
 
 - **Say `durability="sync"`.** The refused run then stops before its next step. LangGraph's default
   stores checkpoints while the steps run on, and `"exit"` only at the end: such a run is refused too,
-  but may have run every step before it is told.
+  but may have run every step before it is told, and the checkpoints its subgraphs made meanwhile
+  stay in the thread. A subgraph that keeps a state of its own (`checkpointer=True`) may then go on
+  from them in the run that won.
   A replay through a subgraph that keeps a state of its own (`checkpointer=True`) needs `"sync"` too:
   else the subgraph's checkpoint may come before the replay's, and is refused.
 - **It refuses a checkpoint, not the work before it.** Two processes that resume one interrupt both
   run its node, until one is refused. Do what must happen once behind a check of your own (a
   [journal](QUICKSTART.md#an-agents-tool-calls-each-recorded-once) records a tool call once).
-- A replay from an older checkpoint forks the thread, and is stored. New input, a resume or
+- A replay from an older checkpoint forks the thread, and is stored, but not with `"exit"`: LangGraph
+  then does not say that it is one, and it is refused as a second run's. New input, a resume or
   `update_state` addressed to an older checkpoint is refused.
 - A checkpoint's id is a time, and the latest is the greatest. A machine whose clock is behind the
   thread's latest checkpoint is refused until it has caught up.
@@ -87,6 +91,8 @@ long, or has other characters than letters, digits, `.`, `_` and `-`, is there a
 - What `prune` and `delete_for_runs` drop is no longer answered, but its bytes stay until the thread
   is deleted.
 - A process keeps the threads it used last in memory (`threads`, 64), each as far as it has read it.
+- A delete whose answer is lost raises, and is not sent again: another process may have begun the
+  thread again by then.
 - Do not delete a thread that a run is using: the run may go on in the thread that takes its place.
 - A listing of every thread, and `delete_for_runs`, need a key of one prefix.
 - LangGraph's beta `TranscriptChannel` is not supported.
