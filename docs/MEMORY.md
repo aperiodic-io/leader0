@@ -238,6 +238,14 @@ Each was reproduced by a scenario before it was fixed; "The suite" has the numbe
     10-24% more appends/s at 50,000 streams (8.6-9.5k against 7.7-7.9k), which without them
     is within noise. THP for throughput at the cost of the memory bounds is a choice left
     open; it would need the bounds, or the scenarios' limits, raised.
+    **`leader0-node-single` stays on glibc.** Measured on the one-node binary before clustering came
+    back into this repository (4-core VM, the perf gate's rows of one node and the memory
+    scenarios). At mimalloc's default purge delay (1 s), peak RSS was 15-33% higher on five of the
+    twelve rows (24-32% lower on three), every memory scenario peaked higher, and the worst ack
+    stall was 111 ms against 73. At a delay of 0, peak RSS was lower on most rows (up to 45%) and
+    the stall was gone, but only one row was faster outside the noise (one record a batch, +5%),
+    and the owned-stream rows peaked higher (12 owners: 227 MiB against 194, +17%; one owner: 206
+    against 182, +14%). The 250 ms of the node that ships was not measured there.
 
 Finding 15, and finding 7's `frontiers(None)` callers, are not fixed: each is measured by the
 suite at a size the node survives. 6 and 7 (`Status`) and 12 are fixed; 8,
