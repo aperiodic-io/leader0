@@ -521,6 +521,10 @@ pub fn rate_key(token: &str) -> String {
 pub struct LocalNode<A: Addon = NoAddon> {
     /// The build's addon (`addon::Addon`): a type, no value.
     addon: std::marker::PhantomData<fn() -> A>,
+    /// The node itself, for a write that outlives its caller (`to_end`).
+    me: std::sync::Weak<LocalNode<A>>,
+    /// The runtime the node was opened on, where the rest of such a write runs.
+    rt: tokio::runtime::Handle,
     pub cfg: NodeConfig,
     /// (shared with the blocking thread a checkpoint commits on)
     pub store: Arc<Store>,
@@ -1996,6 +2000,11 @@ mod props_gate;
 mod model_dedup_gap;
 #[cfg(test)]
 mod model_dedup_index;
+
+/// Appends whose caller stops waiting for them (`to_end`): what the node acknowledged before
+/// and after is read, whatever was dropped and when.
+#[cfg(test)]
+mod model_dropped;
 
 /// An owned stream's node reopened over its `streams.redb`: its fence is kept, a stale
 /// completion of an earlier incarnation releases nothing, and release clears the caches.

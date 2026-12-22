@@ -8,6 +8,12 @@ impl<A: Addon> LocalNode<A> {
     /// the same range). A restore does so too, for the bytes an archived log held last
     /// (`Archive::settle`).
     pub async fn replace_with(&self, theirs: &Batch) -> Result<()> {
+        let theirs = theirs.clone();
+        self.to_end(|node| async move { node.replace_now(&theirs).await })
+            .await
+    }
+
+    async fn replace_now(&self, theirs: &Batch) -> Result<()> {
         let _g = self.clean.lock().await;
         anyhow::ensure!(
             self.store.replaceable(theirs),
@@ -98,6 +104,11 @@ impl<A: Addon> LocalNode<A> {
     /// not read, if they are the bytes this node acknowledged (the Scrub model, Restore:
     /// `same_ident`); false if they are not.
     pub async fn restore_with(&self, lsn: u64, theirs: Batch) -> Result<bool> {
+        self.to_end(|node| async move { node.restore_now(lsn, theirs).await })
+            .await
+    }
+
+    async fn restore_now(&self, lsn: u64, theirs: Batch) -> Result<bool> {
         if !self.store.restorable(&theirs) {
             return Ok(false);
         }

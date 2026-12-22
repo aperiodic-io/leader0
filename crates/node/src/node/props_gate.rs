@@ -12,7 +12,7 @@ fn batch(seq: u64) -> Bytes {
 
 async fn append(node: &Arc<LocalNode>, seq: u64) -> Ack {
     let f = Frame::new(Kind::Append, 1, encode_append(1, &batch(seq)));
-    Ack::decode(node.serve_write(f, Ident::Client).await.unwrap().body).unwrap()
+    Ack::decode(node.serve_write(f, Ident::Client, None).await.unwrap().body).unwrap()
 }
 
 fn metric(node: &LocalNode, name: &str) -> u64 {

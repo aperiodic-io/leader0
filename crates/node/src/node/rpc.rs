@@ -243,7 +243,7 @@ impl<A: Addon> LocalNode<A> {
         if f.kind != Kind::Control {
             edition_serves(f.kind, None, cluster)?;
             // an ack: a line, whatever was sent
-            return Ok((self.serve_write(f, ident).await?, None));
+            return Ok((self.serve_write(f, ident, body.map(Arc::new)).await?, None));
         }
         let c: Control = serde_json::from_slice(&f.body)?;
         // (what `KINDS` calls it)
@@ -305,13 +305,34 @@ impl<A: Addon> LocalNode<A> {
         Ok((self.serve_control(c, id, ident).await?, room))
     }
 
-    /// An append or a replicate: its ack.
-    pub(super) async fn serve_write(self: &Arc<Self>, f: Frame, ident: Ident) -> Result<Frame> {
+    /// `serve_write` of one append of a frame, which outlives the frame (`to_end`). (Boxed: the
+    /// frame's arm calls the function it is in.)
+    fn serve_one(
+        self: Arc<Self>,
+        f: Frame,
+        ident: Ident,
+        room: Option<Arc<OwnedSemaphorePermit>>,
+    ) -> BoxFuture<'static, Result<Frame>> {
+        Box::pin(async move { self.serve_write(f, ident, room).await })
+    }
+
+    /// An append or a replicate: its ack. `room`: what its request's bytes hold (`admitted`),
+    /// a frame's shared by its appends, given back once the last of them is written.
+    pub(super) async fn serve_write(
+        self: &Arc<Self>,
+        f: Frame,
+        ident: Ident,
+        room: Option<Arc<OwnedSemaphorePermit>>,
+    ) -> Result<Frame> {
         let id = f.req_id;
         match f.kind {
             Kind::Append => {
                 let body = f.body.clone();
                 let (copies, batch) = decode_append(f.body)?;
+                #[cfg(any(test, feature = "test-util"))]
+                if let Some(s) = Batch::stream_of(&batch) {
+                    crate::panics::fault(&format!("append {}", String::from_utf8_lossy(s)));
+                }
                 let traffic = self.traffic(ident);
                 let reject = |crc| {
                     let ack = Ack {
@@ -423,10 +444,12 @@ impl<A: Addon> LocalNode<A> {
                 // own (crates/models/src/append_many.rs, `each_as_append`); the answer goes once
                 // each has its outcome (`answer_when_durable`), one that errs answered `Unknown`
                 // in its place (`answer_every_batch`: the client reads ack i as append i's; its
-                // crc 0: an append that errs may not even hold a batch)
-                let acks = appends.into_iter().map(|a| async move {
-                    let alone = Box::pin(self.serve_write(Frame::new(Kind::Append, id, a), ident));
-                    let ack = alone.await.and_then(|f| Ack::decode(f.body));
+                // crc 0: an append that errs may not even hold a batch). One that panics takes
+                // none of the others with it: each runs to its end, its room with it
+                let acks = appends.into_iter().map(|a| async {
+                    let f = Frame::new(Kind::Append, id, a);
+                    let one = self.to_end(|node| node.serve_one(f, ident, room.clone()));
+                    let ack = one.await.and_then(|f| Ack::decode(f.body));
                     ack.unwrap_or(Ack {
                         status: AckStatus::Unknown,
                         copies: 0,

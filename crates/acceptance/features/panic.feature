@@ -23,3 +23,14 @@ Feature: A node whose core thread panics stops and comes back whole; a request t
     And a writer appends 20 batches of 4000 bytes to stream "session-1" with 1 copy
     Then a read of stream "boom" from node 0 fails, and node 0 still runs
     And node 0 holds exactly the writer's 20 batches
+
+  # A client sends the appends it has waiting in one frame, and the node runs them side by side.
+  # The one that panicked took the others with it, half done: queued to the log, and never
+  # counted as written, so readers waited there for good, short of all acknowledged after.
+  @node
+  Scenario: An append that panics leaves what is acknowledged after its frame readable
+    Given a 1-node cluster with 1 MiB segments
+    When node 0 is restarted to panic in an append to stream "boom"
+    And a client sends node 0 one frame of an append to stream "session-0" and one to stream "boom", and gets no answer
+    And a writer appends 20 batches of 4000 bytes to stream "session-1" with 1 copy
+    Then every writer's acknowledged batches are read once each from every node
