@@ -3473,6 +3473,17 @@ a node that lags (three terms, one client's entry, no other change), 956,866 and
 `a_wiped_voter_of_a_cluster_grown_by_a_list_waits_for_the_node_added`,
 `a_dead_voter_is_replaced_by_a_learner_and_then_leaves_with_the_list`.
 
+A rejoin is said (`Consensus::settle`: the log line, and `leader0_control_rejoining` back to
+0) once the node's own log says what it is: the leader answers once the promotion is
+committed, which the other voters may do alone, so the node could log "rejoined the control
+plane as a learner" before the entry that made it a voter again reached it
+(`control.feature`, "rejoins as a learner", 4 of 89 runs):
+`a_wiped_voter_has_rejoined_once_its_own_log_makes_it_a_voter`. It votes from the answer on,
+as the cluster counts it (`Ungate`): `a_rejoined_voter_votes_before_the_promotion_reaches_it`
+(the leader lost in between). Both send the node its entries late. The first failed first;
+the second fails a node that stays gated until the promotion reaches it. The
+model's promotion is one step and says nothing of what the node knows of it.
+
 **Not verified, and why.**
 - Two directories lost at once, and a cluster that grows while its node probes, are out of the
   bounds; the wiped node's demotion and promotion are `WipedVoter`'s, over a fixed set.
@@ -4953,7 +4964,7 @@ no committed tenant was lost, on 1,000 seeds with crashes.
 ## The codec's `unsafe`, the SDK's API and the dependencies
 
 - **The codec's C ABI and wasm FFI (`private:clients/codec`) under Miri and AddressSanitizer**
-  (`nightly.yml`, `codec-unsafe`, run on dispatch as that workflow is): its three tests, which call every `extern "C"` function, the
+  (`codec-unsafe.yml`, run on dispatch): its three tests, which call every `extern "C"` function, the
   property test at 16 cases under Miri (with `-Zmiri-disable-isolation`: the fixture test
   reads and writes files). Checked locally on 2026-11-29 (4 cases): clean under both, and both
   report a `leader0_out` read after `leader0_encoder_free` that was put in to test them. Not
@@ -5588,4 +5599,10 @@ Not verified, and why: libzstd itself (C: the props and the fuzz targets reach i
 does); an extents class's behaviour over more than one node, and the agents' own fork (the
 agents' node, `leader0-node-single-agents`, runs one; a toy addon's fork runs over three,
 `props_fork_host` in `crates/cluster/tests/owned.rs`); a model test of the rule that refuses an event whose root is trimmed over random steps
-(`tests/agents/extents.rs` holds the model's counterexamples as examples).
+(`tests/agents/extents.rs` holds the model's counterexamples as examples); the decoder whole under
+Kani (libzstd is C: its checks over plain slices, `check` and `frame`, are proved instead); that a
+trim never falls inside an arena, which `ExtentsRead` leaves to a writer that resets
+(`MC_read_no_resets` is what one that does not costs; the events after such a trim are passed over by
+a consumer and answered gone by a node, both checked); and the producer's failure rule against
+appends failed at random (the SDK has no seam for it: a stream deleted under the producer is the
+example).

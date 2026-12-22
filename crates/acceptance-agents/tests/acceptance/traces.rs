@@ -77,9 +77,11 @@ pub async fn sdk_exports(
     regex = r#"^within (\d+) seconds DuckDB's delta_scan of the traces' table finds the exporter's span of no conversation by its trace id, and each of its (\d+) spans once by service "([\w-]+)"$"#
 )]
 pub async fn duckdb_finds_spans(w: &mut Mesh, secs: u64, n: usize, service: String) {
-    let at = table(w).join("spans");
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
+        // (a cluster's tables are under the first part of their streams' names, as `table_of`'s)
+        let scope = table(w).join("acme");
+        let at = if scope.exists() { scope } else { table(w) }.join("spans");
         let by_trace = duckdb(&format!(
             "SELECT service_name, trace_id FROM delta_scan('{}') WHERE trace_id = '{}'",
             at.display(),

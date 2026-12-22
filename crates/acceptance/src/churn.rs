@@ -103,7 +103,12 @@ pub async fn churn_writers(w: &mut Mesh, n: usize, prefix: String, stream: Strin
     }
     for _ in 0..n {
         let writer = format!("{prefix}-{}", ch.sent.len());
+        // (200 a second at most: a position names every writer retention has not taken, about
+        // the last 11 s of them, and past `MAX_CURSOR_LOGS` the reader holds while retention
+        // takes what it has not read)
+        let paced = tokio::time::sleep(Duration::from_millis(5));
         ch.start_reading(w, &stream, &writer).await;
+        paced.await;
         if ch.sent.len().is_multiple_of(64) {
             ch.drain().await;
         }

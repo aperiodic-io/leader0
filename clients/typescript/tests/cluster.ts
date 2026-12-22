@@ -5,7 +5,7 @@
 // The node binary: $LEADER0_NODE (CI sets it, and a run without one there fails), else
 // ../../target/release/leader0-node from this package, else the scenarios are skipped.
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { accessSync, constants, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import * as net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -58,6 +58,34 @@ function listening(addr: string): Promise<boolean> {
     });
     s.once("error", () => ok(false));
   });
+}
+
+/** Whether thread `tid` of `pid` is not stopped (one that is gone is not running). */
+function running(pid: number, tid: string): boolean {
+  try {
+    const s = readFileSync(`/proc/${pid}/task/${tid}/stat`, "utf8");
+    return s[s.lastIndexOf(")") + 2] !== "T";
+  } catch {
+    return false;
+  }
+}
+
+/** SIGSTOP, resolved once every thread of the process is stopped, where there is a /proc: the
+ * signal is taken when a thread next runs, so one could still answer a request sent right
+ * after `kill`, even with the main thread stopped already. */
+export async function freeze(p: ChildProcess): Promise<void> {
+  if (!p.pid) return;
+  if (!p.kill("SIGSTOP")) throw new Error(`process ${p.pid} is gone`);
+  let tids: string[] = [];
+  try {
+    tids = readdirSync(`/proc/${p.pid}/task`);
+  } catch {
+    return; // (no /proc: not Linux)
+  }
+  for (let n = 0; tids.some((t) => running(p.pid!, t)); n++) {
+    if (n === 5000) throw new Error(`process ${p.pid} did not stop`);
+    await sleep(2);
+  }
 }
 
 export class Cluster {
@@ -146,26 +174,10 @@ export class Cluster {
     }
   }
 
-  /** Stops node i (SIGSTOP): it takes connections and requests, and answers none, till cont.
-   * Resolves once the kernel says it is stopped (`T` in /proc/<pid>/stat, where there is one):
-   * a signal is delivered when the process next runs, so a request sent right after `kill`
-   * could still be answered (C13, C16 flaked so). */
+  /** Stops node i (SIGSTOP): it takes connections and requests, and answers none, till cont. */
   async stop(i: number): Promise<void> {
     const p = this.procs[i];
-    if (!p?.pid) return;
-    p.kill("SIGSTOP");
-    const stat = `/proc/${p.pid}/stat`;
-    const state = (): string | undefined => {
-      try {
-        const s = readFileSync(stat, "utf8");
-        return s.slice(s.lastIndexOf(")") + 2, s.lastIndexOf(")") + 3);
-      } catch {
-        return undefined; // (no /proc: not Linux)
-      }
-    };
-    for (let n = 0; n < 500 && state() !== undefined && state() !== "T"; n++) {
-      await new Promise((r) => setTimeout(r, 2));
-    }
+    if (p) await freeze(p);
   }
 
   cont(i: number): void {

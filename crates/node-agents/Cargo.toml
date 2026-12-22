@@ -23,6 +23,8 @@ rand = "0.9"
 serde_json = "1"
 
 [dev-dependencies]
+# (tests/: the in-process cluster on this addon; leader0-cluster holds its clustered binary, a dev-dependency back)
+leader0-cluster = { path = "../cluster" }
 # (go_fixtures: the Go client's golden bytes)
 crc32c = "0.6"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
