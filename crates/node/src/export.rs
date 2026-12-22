@@ -1125,7 +1125,11 @@ pub struct Meta {
     pub partition_columns: Vec<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub configuration: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "delta_long_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub created_time: Option<u64>,
 }
 
@@ -1139,7 +1143,8 @@ where
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
-/// A number Delta types as long (a file's size and times, a txn's version): one past
+/// A number Delta types as long (a file's size and times, a txn's version, a table's
+/// `createdTime`): one past
 /// `i64::MAX` is refused, as a checkpoint could not hold it (code review of this change: it was
 /// accepted, and the next checkpoint wrote it negative and was refused at every later start).
 fn delta_long<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
@@ -2216,8 +2221,8 @@ impl<X: Ext> Exporter<X> {
         };
         let (mut at, mut mark) = st.read.get(log).copied().unwrap_or((mark_at, mark_at));
         let class = node.class(&log.stream).map(|c| c.1).unwrap_or_default();
-        let mut full = false;
-        while !full {
+        let (mut full, mut held) = (false, false);
+        while !full && !held {
             let (local, floor) = node.store.begins(log);
             let floor = floor.max(self.floor(node, &log.stream));
             let Some(got) = self
@@ -2232,6 +2237,16 @@ impl<X: Ext> Exporter<X> {
                 break;
             }
             for (accept, b) in got {
+                // (a Delta txn's version is a long: a batch that ends past it waits, its log held
+                // where its watermark still is one, the rest of the table going on)
+                if self.cfg.format == ExportFormat::Delta && i64::try_from(b.end_seq()).is_err() {
+                    tracing::warn!(
+                        "export: {log:?} held at {at}: its next batch ends past a Delta txn's \
+                         version, a long"
+                    );
+                    held = true;
+                    break;
+                }
                 // (a log its stream is deleted below: no rows)
                 let rows = (log.epoch >= floor)
                     .then(|| self.rows_of(node, &b, at, accept, floor, now, st));
@@ -3275,10 +3290,16 @@ fn parquet_rows<T>(
     use parquet::record::reader::RowIter;
     // (the schema's elements bound how deep it nests: the `parquet` crate builds it by a
     // recursion a level, on a thread whose stack holds `PARQUET_ELEMENTS` levels)
-    let n = parquet_elements(&bytes)?;
+    let (n, footer) = parquet_elements(&bytes)?;
     ensure!(
         n <= PARQUET_ELEMENTS,
         "a Parquet schema of {n} elements, past the {PARQUET_ELEMENTS} it can have"
+    );
+    // (and each leaf's path is copied into it: at most its elements' names, the footer's bytes)
+    ensure!(
+        n.saturating_mul(footer) <= PARQUET_SCHEMA_BYTES,
+        "a Parquet schema of {n} elements in a footer of {footer} bytes, past the \
+         {PARQUET_SCHEMA_BYTES} its paths can take"
     );
     let open = std::thread::scope(|s| {
         let open = std::thread::Builder::new()
@@ -3313,6 +3334,12 @@ fn parquet_rows<T>(
 /// what a file's schema uses of it is touched.
 const PARQUET_ELEMENTS: usize = 4096;
 const PARQUET_STACK: usize = 64 << 20;
+/// What a schema's paths may take as the `parquet` crate builds it: it copies a leaf's whole
+/// path into the leaf, so a schema's elements times its footer's bytes (every name is in the
+/// footer) bound it (a second code review of this change:
+/// `a_parquet_schema_whose_paths_would_outgrow_its_bound_is_refused_before_it_is_built`; this
+/// module's files are tens of elements in footers of kilobytes).
+const PARQUET_SCHEMA_BYTES: usize = 256 << 20;
 /// How deep a schema may nest (this module's nest 4 deep): its readers of rows are built and
 /// read by a recursion a level too, on the caller's stack.
 const PARQUET_DEPTH: usize = 64;
@@ -3322,14 +3349,15 @@ const PARQUET_DEPTH: usize = 64;
 /// (field 1, an i32) and then the schema (field 2, a list of structs), as every writer puts
 /// them; a footer that does not is refused. The crate reads the same bytes the same way, so its
 /// schema has these many elements.
-fn parquet_elements(file: &[u8]) -> Result<usize> {
+fn parquet_elements(file: &[u8]) -> Result<(usize, usize)> {
     footer_elements(file).context(
         "not a Parquet file, or one whose footer does not begin with its version and schema",
     )
 }
 
-/// `parquet_elements`, by the bytes alone (no allocation: Kani's, `proofs`).
-fn footer_elements(file: &[u8]) -> Option<usize> {
+/// `parquet_elements`, by the bytes alone (no allocation: Kani's, `proofs`), with the
+/// footer's length.
+fn footer_elements(file: &[u8]) -> Option<(usize, usize)> {
     let n = file.len();
     if n < 12 || file[n - 4..] != *b"PAR1" || file[..4] != *b"PAR1" {
         return None;
@@ -3354,14 +3382,15 @@ fn footer_elements(file: &[u8]) -> Option<usize> {
     let head = b.next()?;
     // (a list of no elements, as some writers put it)
     if head == 0 {
-        return Some(0);
+        return Some((0, len));
     }
     // (of structs)
     (head & 0x0f == 12).then_some(())?;
-    match head >> 4 {
-        15 => usize::try_from(i32::try_from(varint(&mut b)?).ok()?).ok(),
-        n => Some(usize::from(n)),
-    }
+    let n = match head >> 4 {
+        15 => usize::try_from(i32::try_from(varint(&mut b)?).ok()?).ok()?,
+        n => usize::from(n),
+    };
+    Some((n, len))
 }
 
 /// How deep a schema nests (its root 0, a leaf under it 1), walked without a recursion.
@@ -3964,7 +3993,9 @@ mod props {
     /// Why (code review of this change): Delta types a file's size and times and a txn's
     /// version as long. A commit with one past `i64::MAX` was accepted, written to the next
     /// checkpoint as a negative long, and that checkpoint refused at every later start. It is
-    /// refused, the table as it was; at `i64::MAX` it reads and checkpoints back.
+    /// refused, the table as it was; at `i64::MAX` it reads, and its table checkpoints and reads
+    /// back (a checkpoint keeps no add's `modificationTime` or txn's `lastUpdated`: those two
+    /// are refused past a long on read alone). `metaData.createdTime` too (a second review).
     #[test]
     fn a_commit_number_past_a_long_is_refused_without_changing_the_table() {
         let l = Layout {
@@ -3999,7 +4030,10 @@ mod props {
             }),
             ..Default::default()
         };
+        let mut meta = first(&l).remove(1);
+        meta.meta.as_mut().unwrap().created_time = Some(7776);
         let cases = [
+            (&t, &meta, "7776"),
             (&t, &add, "7771"),
             (&t, &add, "7772"),
             (&t, &txn, "7773"),
@@ -4052,6 +4086,52 @@ mod props {
         file
     }
 
+    /// A Parquet file whose footer's schema is a root, one group named `name` bytes long, and
+    /// `leaves` INT32 leaves under it (`nested_parquet`'s encoding).
+    fn wide_parquet(name: usize, leaves: usize) -> Vec<u8> {
+        fn varint(out: &mut Vec<u8>, mut v: u64) {
+            while v >= 0x80 {
+                out.push(v as u8 | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        }
+        let mut f = vec![0x15, 0x02, 0x19, 0xfc];
+        varint(&mut f, leaves as u64 + 2);
+        f.extend([0x48, 0x01, b'm', 0x15, 0x02, 0x00]);
+        f.extend([0x35, 0x00, 0x18]);
+        varint(&mut f, name as u64);
+        f.extend(std::iter::repeat_n(b'g', name));
+        f.push(0x15);
+        varint(&mut f, (leaves as u64) << 1);
+        f.push(0x00);
+        for _ in 0..leaves {
+            f.extend([0x15, 0x02, 0x25, 0x00, 0x18, 0x01, b'x', 0x00]);
+        }
+        f.extend([0x16, 0x00, 0x19, 0x0c, 0x00]);
+        let mut file = b"PAR1".to_vec();
+        file.extend(&f);
+        file.extend((f.len() as u32).to_le_bytes());
+        file.extend(b"PAR1");
+        file
+    }
+
+    /// Why (a second code review of this change): the `parquet` crate copies a leaf's whole
+    /// path into it as it builds a schema, so a footer of 4000 leaves under one group of a
+    /// 100 KB name took 400 MB, and a 3 MB footer about 10 GB. A schema's elements times its
+    /// footer's bytes bound what that takes, and past `PARQUET_SCHEMA_BYTES` the file is refused
+    /// before the reader builds it; the same schema with a short name reads.
+    #[test]
+    fn a_parquet_schema_whose_paths_would_outgrow_its_bound_is_refused_before_it_is_built() {
+        let wide = rows_of(Bytes::from(wide_parquet(100_000, 3000)));
+        assert!(format!("{:#}", wide.unwrap_err()).contains("past the"));
+        assert!(
+            rows_of(Bytes::from(wide_parquet(10, 3000)))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     /// Why (code review of this change): the `parquet` crate builds a file's schema by a
     /// recursion a level a group, unbounded: a footer of groups nested 100000 deep (700 KB,
     /// within any bound on a file's size) overflowed the stack, which aborts the process (no
@@ -4069,7 +4149,7 @@ mod props {
         );
         assert!(past.contains("nested 1001 levels"), "{past}");
         let file = nested_parquet(3);
-        assert_eq!(parquet_elements(&file).unwrap(), 5);
+        assert_eq!(parquet_elements(&file).unwrap().0, 5);
         let r = parquet::file::reader::SerializedFileReader::new(Bytes::from(file)).unwrap();
         use parquet::file::reader::FileReader;
         assert_eq!(parquet_depth(r.metadata().file_metadata().schema()), 4);
@@ -4083,7 +4163,7 @@ mod props {
         #[test]
         fn a_footer_s_schema_counts_as_the_parquet_crate_reads_it(depth in 0usize..300, cut in any::<prop::sample::Index>()) {
             let file = nested_parquet(depth);
-            prop_assert_eq!(footer_elements(&file), Some(depth + 2));
+            prop_assert_eq!(footer_elements(&file).map(|(n, _)| n), Some(depth + 2));
             let r = parquet::file::reader::SerializedFileReader::new(Bytes::from(file.clone())).unwrap();
             use parquet::file::reader::FileReader;
             prop_assert_eq!(r.metadata().file_metadata().schema_descr().root_schema().get_fields().len(), 1);
@@ -4099,7 +4179,7 @@ mod props {
             };
             let long = [vec![0x15], vec![0x80; 10], vec![0x01, 0x19, 0x1c]].concat();
             prop_assert_eq!(footer_elements(&wrap(&long)), None);
-            prop_assert_eq!(footer_elements(&wrap(&[0x15, 0x02, 0x19, 0x00])), Some(0));
+            prop_assert_eq!(footer_elements(&wrap(&[0x15, 0x02, 0x19, 0x00])), Some((0, 4)));
             prop_assert!(parquet_rows(Bytes::from(wrap(&[0x15, 0x02, 0x19, 0x00])), Ok).is_err());
             prop_assert_eq!(footer_elements(&wrap(&[0x15, 0x02, 0x19, 0x15])), None);
             prop_assert_eq!(footer_elements(&wrap(&[0x15, 0x02, 0x16, 0x1c])), None);
@@ -5807,11 +5887,14 @@ mod model_export {
         );
     }
 
-    /// Why (code review of this change): a txn's version is a Delta long, and a writer's
+    /// Why (code review of this change): a txn's version is a Delta long. A writer's
     /// watermark past `i64::MAX` was committed, a version every later replay refused
-    /// (`delta_long`). The pass is refused before the commit is put: the table still reads.
+    /// (`delta_long`); refused at the commit instead, it failed every pass after its files were
+    /// put, every other stream's export stopped and orphans piled up. The log is held where its
+    /// watermark still is a long, and the rest of the table goes on: no file is put that no
+    /// commit names, and the table reads.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_watermark_past_a_delta_long_is_refused_before_its_commit_is_put() {
+    async fn a_log_past_a_delta_long_is_held_and_the_rest_of_the_table_goes_on() {
         let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let class = StreamConfig {
             export: true,
@@ -5821,37 +5904,48 @@ mod model_export {
             data.path(),
             table.path(),
             None,
-            &[("s", class)],
+            &[("s", class.clone()), ("t", class)],
             serde_json::json!({}),
         )
         .await;
-        node.export_pass_at(crate::store::now_ms()).await.unwrap();
-        let log_dir = table.path().join("_delta_log");
-        let names = || {
-            let mut n: Vec<_> = (std::fs::read_dir(&log_dir).unwrap().flatten())
-                .map(|e| e.file_name())
-                .collect();
-            n.sort();
-            n
-        };
-        let before = names();
-        let log = LogId {
-            stream: "s".into(),
+        let log = |stream: &str| LogId {
+            stream: stream.into(),
             writer: "w".into(),
             epoch: 1,
         };
-        let seq = i64::MAX as u64 + 1;
-        let b = Batch::encode(&log, seq, &[(1, b"x")]).unwrap();
+        let edge = i64::MAX as u64 - 1;
+        let b = Batch::encode(&log("s"), edge, &[(1, b"x")]).unwrap();
         assert!(node.append(1, b).await.is_success());
-        let refused = node.export_pass_at(crate::store::now_ms()).await;
-        assert!(refused.is_err(), "{refused:?}");
-        assert_eq!(names(), before);
-        // (the table still reads: nothing it cannot hold was put)
-        node.export_pass_at(crate::store::now_ms())
-            .await
-            .unwrap_err();
+        let b = Batch::encode(&log("s"), edge + 1, &[(2, b"y")]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        for pass in 0..3u64 {
+            let b = Batch::encode(&log("t"), pass, &[(3, b"z")]).unwrap();
+            assert!(node.append(1, b).await.is_success());
+            node.export_pass_at(crate::store::now_ms()).await.unwrap();
+        }
         let x = node.exporter.as_ref().unwrap();
-        x.read_log_table(&x.prefix).await.unwrap();
+        let t = x.read_log_table(&x.prefix).await.unwrap();
+        assert_eq!(t.txns.get(&app_id(&log("s"))), Some(&(i64::MAX as u64)));
+        assert_eq!(t.txns.get(&app_id(&log("t"))), Some(&3));
+        let rows: Vec<_> = scan(&format!("file://{}", table.path().display()))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, r)| (r.stream, r.seq))
+            .collect();
+        assert_eq!(rows.iter().filter(|(s, _)| s == "t").count(), 3);
+        assert_eq!(rows.iter().filter(|(s, _)| s == "s").count(), 1);
+        let mut put = 0;
+        let mut todo = vec![table.path().to_path_buf()];
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                match e.path().is_dir() {
+                    true => todo.push(e.path()),
+                    false => put += e.path().extension().is_some_and(|x| x == "parquet") as usize,
+                }
+            }
+        }
+        assert_eq!(put, t.files.len(), "no file put that no commit names");
     }
 
     /// Why: a commit with nothing to say (no file, no remove, no watermark moved) writes no
@@ -7012,8 +7106,9 @@ mod proofs {
 
     /// The count of a Parquet footer's schema elements (`footer_elements`, what bounds how
     /// deep the `parquet` crate's recursion goes): it never panics on any file of up to 24
-    /// bytes, and counts only a file whose ends are `PAR1` and whose footer begins with a
-    /// version and a list of structs, as the crate reads it.
+    /// bytes, and counts only a file whose ends are `PAR1`, whose footer (the length it says,
+    /// within the file) begins with field 1, and whose count fits an i32. (That the count is
+    /// the crate's: `props::a_footer_s_schema_counts_as_the_parquet_crate_reads_it`.)
     #[kani::proof]
     #[kani::unwind(25)]
     fn footer_elements_never_panics_and_counts_only_a_version_then_a_schema() {
@@ -7021,13 +7116,13 @@ mod proofs {
         let len: usize = kani::any();
         kani::assume(len <= b.len());
         let f = &b[..len];
-        if let Some(n) = footer_elements(f) {
+        if let Some((n, footer)) = footer_elements(f) {
             assert!(len >= 12 && f[..4] == *b"PAR1" && f[len - 4..] == *b"PAR1");
             let at = len
                 - 8
                 - u32::from_le_bytes([f[len - 8], f[len - 7], f[len - 6], f[len - 5]]) as usize;
             assert!(f[at] == 0x15);
-            assert!(n <= i32::MAX as usize);
+            assert!(n <= i32::MAX as usize && at + footer == len - 8);
         }
     }
 

@@ -558,13 +558,41 @@ fn avro_reader(bytes: &[u8]) -> Result<AvroReader<'_, &[u8]>> {
         match s {
             AvroSchema::Ref { name } => bail!("an Avro schema that refers to {name}"),
             AvroSchema::Record(r) => todo.extend(r.fields.iter().map(|f| &f.schema)),
-            AvroSchema::Array(a) => todo.push(&a.items),
+            AvroSchema::Array(a) => {
+                ensure!(
+                    avro_min_bytes(&a.items) > 0,
+                    "an Avro array of items no bytes encode"
+                );
+                todo.push(&a.items)
+            }
             AvroSchema::Map(m) => todo.push(&m.types),
             AvroSchema::Union(u) => todo.extend(u.variants()),
             _ => {}
         }
     }
     Ok(reader)
+}
+
+/// The fewest bytes a value of `s` encodes in. An array's items are counted by its blocks'
+/// counts, so where they take no bytes (null, a record of nulls, a fixed of none) a few bytes
+/// make as many values as a count says: a 126-byte manifest list took 1.8 GB (a second code
+/// review of this change; `apache-avro` bounds each array, not a value). An array of such
+/// items is refused (`avro_reader`), so a value holds no more items than its file has bytes.
+/// (`s` holds no reference, `avro_reader`, so the recursion is the schema's depth: its JSON's.)
+fn avro_min_bytes(s: &AvroSchema) -> usize {
+    use apache_avro::schema::InnerDecimalSchema;
+    match s {
+        AvroSchema::Null => 0,
+        AvroSchema::Record(r) => r.fields.iter().map(|f| avro_min_bytes(&f.schema)).sum(),
+        AvroSchema::Fixed(f) => f.size,
+        AvroSchema::Decimal(d) => match &d.inner {
+            InnerDecimalSchema::Fixed(f) => f.size,
+            InnerDecimalSchema::Bytes => 1,
+        },
+        // (12 bytes; a varint, a length, a count, a union's index or a float: one at least)
+        AvroSchema::Duration(_) => 12,
+        _ => 1,
+    }
 }
 
 fn read_manifest_list_bytes(bytes: &[u8]) -> Result<Vec<ManifestFileAvro>> {
@@ -3912,6 +3940,19 @@ mod props_iceberg_numbers {
             );
             assert!(avro_reader(&container(&s, &[0x00])).is_err(), "{s}");
         }
+        // (second review of this change: an array of items no bytes encode, null or a record
+        // of nulls or a fixed of none, read as many as its count says: 126 bytes took 1.8 GB)
+        for items in [
+            r#""null""#,
+            r#"{"type":"array","items":"null"}"#,
+            r#"{"type":"record","name":"e","fields":[{"name":"a","type":"null"}]}"#,
+            r#"{"type":"fixed","name":"f","size":0}"#,
+        ] {
+            let s = format!(r#"{{"type":"array","items":{items}}}"#);
+            assert!(avro_reader(&container(&s, &[0x00])).is_err(), "{s}");
+        }
+        let s = r#"{"type":"array","items":{"type":"fixed","name":"f","size":1}}"#;
+        assert!(avro_reader(&container(s, &[0x00])).is_ok());
         let flat = r#"{"type":"record","name":"r","fields":[{"name":"n","type":["null","long"]}]}"#;
         assert_eq!(
             avro_reader(&container(flat, &[0x02, 0x04]))
