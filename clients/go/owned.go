@@ -17,7 +17,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"time"
 )
 
@@ -210,12 +209,12 @@ func (cl *Client) Own(ctx context.Context, stream string) (*Owner, error) {
 				return o, err
 			}
 			fenced = true
-			epoch = nextClaim(epochNow(), r.Epoch)
+			epoch = nextEpoch(epochNow(), 0, r.Epoch)
 		default:
 			if tries--; tries < 1 {
 				return o, err
 			}
-			epoch = max(epochNow(), epoch+1)
+			epoch = nextEpoch(epochNow(), epoch, 0)
 		}
 	}
 }
@@ -423,17 +422,4 @@ func (o *Owner) Told(ctx context.Context) error {
 	req := map[string]any{"op": "current", "stream": o.stream, "epoch": o.epoch, "told": true}
 	_, _, _ = o.cl.owner(ctx, o.node, req, nil)
 	return ctx.Err()
-}
-
-// nextClaim is the epoch of a claim after a refusal naming fence: above it, and at least the
-// clock's (the OwnedClockAhead model's past_fence).
-func nextClaim(now, fence uint64) uint64 {
-	return max(now, satAdd(fence, 1))
-}
-
-func satAdd(a, b uint64) uint64 {
-	if a+b < a {
-		return math.MaxUint64
-	}
-	return a + b
 }
