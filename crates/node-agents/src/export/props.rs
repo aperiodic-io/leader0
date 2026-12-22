@@ -1631,3 +1631,89 @@ async fn the_trace_tables_are_sorted_and_filtered_for_their_queries() {
             .is_empty()
     );
 }
+
+/// Why (independent review): the messages table's files are read under the export's bounds
+/// too: one that decodes past what it may is refused, not held.
+#[test]
+fn a_messages_file_that_decodes_past_its_bound_is_refused() {
+    let m = Message {
+        hash: 1,
+        role: Some("r".repeat(5 << 20)),
+        content: "c".into(),
+        first_seen_ns: 1,
+        conversation_id: None,
+    };
+    // (a dictionary of one 5 MiB role, 220 times: 1.1 GiB from a file of kilobytes)
+    let file = write_messages(&vec![m; 220]).unwrap();
+    let err = messages_of(Bytes::from(file)).map(|m| m.len()).unwrap_err();
+    assert!(format!("{err:#}").contains("decodes past"), "{err:#}");
+}
+
+/// Why (independent review): a messages file is read back under the export's bounds, so a
+/// commit splits its messages and a compaction merges no more than a file may hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_messages_file_holds_no_more_than_a_file_may() {
+    let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let node = open_traces(data.path(), table.path()).await;
+    // (each message is charged 200 bytes and more: one a file)
+    node.exporter
+        .as_ref()
+        .unwrap()
+        .merge_bytes
+        .store(300, Relaxed);
+    let m = |t: &str| serde_json::json!({ "role": "user", "content": t });
+    let url = format!("file://{}/messages", table.path().display());
+    for n in 1..=2u64 {
+        let log = LogId {
+            stream: "acme/c-1".into(),
+            writer: format!("w{n}"),
+            epoch: 1,
+        };
+        let asked = [m(&format!("a{n}")), m(&format!("b{n}"))];
+        append_spans(&node, &log, 0, &[call_span(n, &asked, &[])]).await;
+        node.export_pass_at(now_ms()).await.unwrap();
+    }
+    node.export_pass_at(now_ms()).await.unwrap();
+    assert_eq!(live_files(&url).await.unwrap().len(), 4);
+    let (spans, messages) = trace_tables(table.path()).await;
+    assert_eq!((spans.len(), messages.len()), (2, 4));
+}
+
+/// Why (independent review): a messages file the store could not give this once is read again,
+/// not left out of compaction for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_messages_file_the_store_failed_to_give_is_merged_later() {
+    let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let class = StreamConfig {
+        export: true,
+        extents: true,
+        ..Default::default()
+    };
+    let more = serde_json::json!({ "kind": "otel_traces", "compact_files": 3, "compact_grace_ms": 0, "timeout_ms": 120_000 });
+    let node = open_with(data.path(), table.path(), None, &[("acme/*", class)], more).await;
+    let url = format!("file://{}/messages", table.path().display());
+    let m = |t: &str| serde_json::json!({ "role": "user", "content": t });
+    let pass = async |n: u64| {
+        let log = LogId {
+            stream: "acme/c-1".into(),
+            writer: format!("w{n}"),
+            epoch: 1,
+        };
+        append_spans(&node, &log, 0, &[call_span(n, &[m(&format!("q{n}"))], &[])]).await;
+        let _ = node.export_pass_at(now_ms()).await;
+    };
+    pass(1).await;
+    pass(2).await;
+    let path = live_files(&url).await.unwrap()[0].clone();
+    let path = table.path().join("messages").join(un_uri(&path).unwrap());
+    let aside = path.with_extension("aside");
+    std::fs::rename(&path, &aside).unwrap();
+    // (a link to itself: the store's read fails, as it does when the store is away)
+    std::os::unix::fs::symlink(&path, &path).unwrap();
+    pass(3).await;
+    std::fs::remove_file(&path).unwrap();
+    std::fs::rename(&aside, &path).unwrap();
+    node.export_pass_at(now_ms()).await.unwrap();
+    assert_eq!(live_files(&url).await.unwrap().len(), 1, "all three merged");
+    assert_eq!(trace_tables(table.path()).await.0.len(), 3);
+}
