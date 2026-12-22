@@ -4760,6 +4760,8 @@ and `readable_only` (option A: a batch's ids recorded only once it is readable).
 | `dedup/MC_gap_release_at_fence` (expect) | the same, the stranded ids also released when `P`'s key is revoked (`dead` 1) | `AckedAreRead` fails |
 | `dedup/MC_gap_release_on_expiry` (expect) | the same, released once the gap outlives the window (`dead` 2: at any step after the refusal, of an epoch `P` left) | `AckedAreRead` fails |
 | `dedup/MC_gap_release_dead` | `release` and `dead` 2, a refusal of `x` alone | holds, 175 states |
+| `dedup/MC_gap_late_ack` | `release`, a batch acknowledged some steps after it is stored (`Late::Present`): `y` stranded, released by `x`'s resend, then acknowledged | `AckedAreRead` holds, 385 states: an ack confirms the claims still in the window and brings none back (`Dedup::confirm`) |
+| `dedup/MC_gap_late_ack_inserts` (expect) | the same, ids put in the window by the ack, with no claim before it (`Late::Inserts`) | `AckedAreRead` fails: the stranded `y`'s id comes back, and its resend is dropped |
 
 Option A breaks dedup between two feeds whenever a pipelined batch is stored before the one ahead
 of it, so the code takes B. **At the code:** `Store::stranded_by` (the writer's older logs in RAM

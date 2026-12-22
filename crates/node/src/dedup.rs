@@ -1198,6 +1198,9 @@ mod model {
         /// The batch of the `n`th last check not yet acknowledged is: what it claimed is
         /// confirmed (`confirm`, as the node calls it).
         Ack(usize),
+        /// The `n`th last such batch lies past a gap (DedupGap's `release`): its claims leave the
+        /// window. Its ack may still come (`Ack`): `MC_gap_late_ack`.
+        Strand(usize),
         /// These ids confirmed, whatever holds them: ids absent (expired, released, capped,
         /// never seen) or only recorded stay as they are.
         Confirm(Vec<u64>),
@@ -1211,6 +1214,7 @@ mod model {
                 4 => ids.clone().prop_map(Op::Check),
                 2 => ids.clone().prop_map(Op::Record),
                 3 => (0usize..4).prop_map(Op::Ack),
+                1 => (0usize..4).prop_map(Op::Strand),
                 1 => ids.prop_map(Op::Confirm),
                 2 => (0u64..6).prop_map(Op::Tick),
             ],
@@ -1306,12 +1310,30 @@ mod model {
             }
         }
 
-        /// The `n`th last batch not yet acknowledged, acknowledged: its claims (`Op::Ack`).
-        fn ack(&mut self, n: usize) -> Vec<u64> {
-            if self.batches.is_empty() {
-                return vec![];
+        /// Where the `n`th last batch not yet acknowledged is.
+        fn waiting(&self, n: usize) -> Option<usize> {
+            let len = self.batches.len();
+            (len > 0).then(|| len - 1 - n % len)
+        }
+
+        /// It lies past a gap: its ids are no claims, whoever claimed them last, and none is
+        /// recorded (`Op::Strand`). It is still to be acknowledged, which claims nothing.
+        fn strand(&mut self, n: usize) -> Vec<u64> {
+            let ids = self.waiting(n).map(|i| self.batches[i].clone());
+            let ids = ids.unwrap_or_default();
+            for h in &ids {
+                self.claims.remove(h);
+                self.bound.remove(h);
             }
-            let i = self.batches.len() - 1 - n % self.batches.len();
+            self.recorded.retain(|(h, _)| !ids.contains(h));
+            ids
+        }
+
+        /// It is acknowledged: its claims (`Op::Ack`).
+        fn ack(&mut self, n: usize) -> Vec<u64> {
+            let Some(i) = self.waiting(n) else {
+                return vec![];
+            };
             let ids = self.batches.remove(i);
             self.confirm(&ids);
             ids
@@ -1558,6 +1580,10 @@ mod model {
                             s.confirm(streams[st], &ids);
                             prop_assert_eq!((s.entries(), s.memory_bytes()), before, "a confirm adds and drops nothing");
                         }
+                        Op::Strand(_) => {
+                            s.release(streams[st], &checked);
+                            prop_assert_eq!(s.total, s.len());
+                        }
                         Op::Tick(t) => now += t,
                     }
                     let (i, p) = s.entries();
@@ -1615,6 +1641,7 @@ mod model {
                             r.record(&ids, now);
                         }
                         Op::Ack(n) => s.confirm(names[st], &r.ack(n)),
+                        Op::Strand(n) => s.release(names[st], &r.strand(n)),
                         Op::Confirm(ids) => {
                             s.confirm(names[st], &ids);
                             r.confirm(&ids);
@@ -1814,6 +1841,7 @@ mod model {
                     r.record(&ids, now);
                 }
                 Op::Ack(n) => d.confirm(&r.ack(n)),
+                Op::Strand(n) => d.release(&r.strand(n)),
                 Op::Confirm(ids) => {
                     d.confirm(&ids);
                     r.confirm(&ids);
@@ -1866,6 +1894,7 @@ mod model {
                 }
                 // (an ack names no second: the stream was used at its check)
                 Op::Ack(n) => d.confirm(name(s), &r.ack(n)),
+                Op::Strand(n) => d.release(name(s), &r.strand(n)),
                 Op::Confirm(ids) => {
                     d.confirm(name(s), &ids);
                     r.confirm(&ids);
