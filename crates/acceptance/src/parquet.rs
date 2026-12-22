@@ -289,6 +289,19 @@ pub async fn delta_log_as_it_was(w: &mut Mesh) {
     assert_eq!(delta_log_names(w), w.delta_log_at_damage);
 }
 
+/// An export class's local retention, beside what its class says (a pass every 200 ms, not ten
+/// seconds).
+#[given(regex = r#"^class "([\w./*-]+)" of node (\d+) keeps at most (\d+) bytes a stream$"#)]
+pub async fn class_keeps(w: &mut Mesh, class: String, i: usize, bytes: u64) {
+    let (p, mut v) = node_config(w, i);
+    v["retention_interval_ms"] = 200.into();
+    v["streams"][&class]["retention_bytes"] = bytes.into();
+    std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    w.kill(i);
+    w.start(i);
+    w.wait_ready(i).await;
+}
+
 /// `what` in node `i`'s log since its last start `n` times: a pass that fails says why, and
 /// the next pass goes on (a pass whose task ended would say it once).
 #[then(regex = r#"^node (\d+)'s log says "([^"]+)" at (\d+) passes within (\d+) seconds$"#)]

@@ -6,6 +6,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- A Delta export goes on when local retention trims a writer's log past sequence `i64::MAX` (a Delta
+  long): that log is held there with a warning. Before, every export pass failed after it had written
+  its Parquet files, and no stream of the table was exported.
+
 - A node with no cluster (`leader0-node`) runs an owned stream's owner on its own copy of the
   stream, with no multi-node coordinator: the answers an owner's client sees are the same.
 
