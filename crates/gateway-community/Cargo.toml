@@ -1,0 +1,49 @@
+[package]
+name = "leader0-gateway-community"
+description = "The Community gateway's process: the doors with the products they serve, `dev`, and the binary"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+version.workspace = true
+
+[[bin]]
+name = "leader0-gateway-community"
+path = "src/main.rs"
+
+[dependencies]
+leader0-gateway = { path = "../gateway" }
+leader0-node = { path = "../node", default-features = false }
+leader0-node-agents = { path = "../node-agents" }
+leader0-otlp = { path = "../otlp" }
+leader0-proxy = { path = "../proxy" }
+leader0-durable = { path = "../durable" }
+leader0-agents = { path = "../agents" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+rand = "0.9"
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+leader0-cli = { path = "../cli" }
+leader0-client = { path = "../../clients/rust", default-features = false, features = ["wire"] }
+leader0-client-agents = { path = "../../clients/rust-agents" }
+leader0-gateway = { path = "../gateway", features = ["testkit"] }
+leader0-node = { path = "../node", default-features = false, features = ["test-util"] }
+leader0-wire-agents = { path = "../wire-agents" }
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+libc = "0.2"
+proptest = "1"
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+tempfile = "3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[lints]
+workspace = true

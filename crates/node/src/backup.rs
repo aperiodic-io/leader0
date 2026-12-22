@@ -522,7 +522,7 @@ mod props {
                 drop(node);
                 let e = LocalNode::start(cfg(&b)).await.err().expect("refused");
                 assert!(e.to_string().contains("did not finish"), "{e:#}");
-                // nor does the Enterprise node serve it (model rule `refuse_enterprise`)
+                // nor does the clustered node serve it (model rule `refuse_enterprise`)
                 let e = LocalNode::open_with(cfg(&b), Arc::default(), true).await.err();
                 assert!(e.expect("refused").to_string().contains("did not finish"));
                 let node = open(&b).await;

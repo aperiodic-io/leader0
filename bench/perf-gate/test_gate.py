@@ -60,6 +60,15 @@ SAME_B = [1.966, 1.726, 1.914, 1.888, 1.799, 1.807]
 assert verdict(SAME_A, SAME_B, 0.08, lower=True)[0] and verdict(SAME_B, SAME_A, 0.08, lower=True)[0], "identical builds must pass"
 print("perf-gate CPU per message verdict: ok")
 
+# Values under 1 are judged as they are (the CPU per message row is ~0.7 us: a floor of 1 read
+# every sample as 1, a row that could not fail). One build in two sessions, 5 runs each:
+ONE = [0.646, 0.666, 0.684, 0.718, 0.728]
+AGAIN = [0.658, 0.742, 0.741, 0.675, 0.732]
+assert not verdict(ONE, [1.2 * x for x in ONE], 0.08, lower=True)[0], "20% more CPU/msg under 1 us must fail"
+assert verdict(ONE, AGAIN, 0.08, lower=True)[0] and verdict(AGAIN, ONE, 0.08, lower=True)[0], "identical builds must pass"
+assert verdict([0, 0], [0, 0], 0.5, lower=True)[0], "a stall of 0 ms on both sides passes"
+print("perf-gate verdict under 1: ok")
+
 # The Go SDK's CPU path (BenchmarkProducerAndSubscriberPath, MB/s): its output read, and a base
 # from before the benchmark (a test binary that runs none) is no sample.
 from gate import go_mb_per_s  # noqa: E402
@@ -100,8 +109,7 @@ print("perf-gate owned base node separate from driver: ok")
 # producer, batches of 100, one append in flight, 3 nodes, 2 copies, fsync before the ack). Each
 # runs unthrottled: a fixed offered rate below capacity made msg/s the offered rate (10,016.7 on
 # every run), a row that cannot fail. With one append in flight, nothing queues behind it, so the
-# same run's ack p99 is the path's latency, not a queue's. The p99 is in microseconds: the
-# verdict reads a lower-is-better value below 1 as 1, and ~0.6 ms rows judged 1.000 on any head.
+# same run's ack p99 is the path's latency, not a queue's. The p99 is in microseconds.
 import json as _json  # noqa: E402
 cmds, configs = [], []
 class FakeNode:

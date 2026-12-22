@@ -1011,7 +1011,7 @@ fn metadata(v: i16, r: &mut Rd<'_>, w: &mut Wr, state: &Tenant, adv: &Advertised
     Ok(())
 }
 
-/// The code a request the tenancy refuses is answered: at a quota the tenant stores no more
+/// The code a request admission refuses is answered: at a quota the tenant stores no more
 /// (`POLICY_VIOLATION`); over its rate past the longest wait it is told to try again
 /// (`REQUEST_TIMED_OUT`).
 pub(crate) fn refused_code(r: &Refused) -> i16 {
@@ -1576,14 +1576,14 @@ async fn list_offsets<A: Admission>(
                     },
                     // (-3, the largest timestamp, is v7's: not served)
                     ..-2 => Err(UNSUPPORTED_VERSION),
-                    // (a scan from the start, asked of the tenancy holding nothing: before it, what
+                    // (a scan from the start, asked of admission holding nothing: before it, what
                     // the tenant owes is waited for; after it, what it read is charged)
                     ts => match admit.seek(&grant.tenant, 0).await {
                         Err(r) => Err(refused_code(&r)),
                         Ok(()) => match state.offset_for_timestamp(&stream, ts).await {
                             Ok((found, read)) => {
                                 // (the scan is done: its answer is the client's, whatever
-                                // the tenancy makes of the charge)
+                                // admission makes of the charge)
                                 let _ = admit.seek(&grant.tenant, read).await;
                                 Ok(found.map_or((-1, -1), |(off, at)| (at, off)))
                             }

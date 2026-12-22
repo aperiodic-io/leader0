@@ -1,6 +1,6 @@
 @export
 Feature: An export class's sessions are rows of a Delta table
-  A node's derived export (crates/acceptance/features/export.feature) writes a class's events
+  A node's derived export (crates/cluster/tests/acceptance/features/export.feature) writes a class's events
   as Parquet files that engines read with no Leader0 decoder: a trace-codec session goes there
   as the requests its producer sent.
 

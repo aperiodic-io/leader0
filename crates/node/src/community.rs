@@ -1,5 +1,5 @@
 //! The Community node and its admin CLI: one node, one copy, no cluster (the design notes,
-//! "Edition boundary"). The Enterprise node is leader0-cluster's `leader0-node`, with the same
+//! "Edition boundary"). The clustered node is leader0-cluster's `leader0-node`, with the same
 //! commands and more; their configs and `cluster.json` are the same files.
 
 use crate::backup;

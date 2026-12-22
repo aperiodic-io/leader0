@@ -200,7 +200,7 @@ def single_stream(bindir, work, port, bench):
     bench's own, not the SDK's window), 3 nodes, 2 copies, fsync before the ack. Unthrottled: a
     rate below capacity is what such a run measures, not the path. With one append in flight
     nothing queues behind it, so the same run's ack p99 is the path's tail. (owned msg/s, owned
-    ack p99 us, plain msg/s, plain ack p99 us); us, as the verdict reads a value below 1 as 1."""
+    ack p99 us, plain msg/s, plain ack p99 us)."""
     ro = owned(bindir, work, port, bench=bench, producers=1, takeovers=1)
     rm = mesh(bindir, work, port + 5, producers=1, batch=100, latency=True, bench=bench)
     return ro["msgs_per_sec"], ro["ack_p99_us"], rm["msgs_per_sec"], rm["ack_p99_us"]
@@ -248,7 +248,8 @@ def verdict(base, head, threshold, lower=False):
     """(ok, head/base of the best runs, median of head/base pair by pair); `lower`: a metric
     where less is better (a stall), judged on its reciprocal by the same rule."""
     if lower:
-        base, head = [1 / max(x, 1) for x in base], [1 / max(x, 1) for x in head]
+        # (the floor only keeps a 0 from dividing)
+        base, head = [1 / max(x, 0.001) for x in base], [1 / max(x, 0.001) for x in head]
     best = max(head) / max(base) if max(base) else 0
     pairs = median([h / b if b else 0 for b, h in zip(base, head)])
     return best >= 1 - threshold or pairs >= 1 - threshold, best, pairs

@@ -18,12 +18,13 @@ pub struct ExtentsClasses(pub Vec<String>);
 pub struct MessageParts(pub Vec<Vec<u8>>);
 
 /// The agents' build's settings of a stream class (`Suite::class`): an extents class, for one a
-/// step named (`stream S is to be an extents class`) and for sessions; kept an hour unless the step said how long.
+/// step named (`stream S is to be an extents class`), for sessions and for the gateway's spans, which the
+/// gateway stores encoded; kept an hour unless the step said how long.
 pub fn extents_class(ext: &Ext, class: &str, named: &str, settings: &mut serde_json::Value) {
     let listed = ext
         .peek::<ExtentsClasses>()
         .is_some_and(|c| c.0.iter().any(|x| x == class));
-    if listed || named == "sessions under" {
+    if listed || named == "sessions under" || named == "spans" {
         settings["extents"] = true.into();
         if settings["retention_ms"].is_null() {
             settings["retention_ms"] = 3_600_000.into();
@@ -433,8 +434,8 @@ pub async fn forks_on(w: &mut Mesh, from: String, at: u64, to: String, node: usi
     regex = r#"^a reader of stream "([\w/-]+)" reads the first (\d+) events of stream "([\w/-]+)" and the fork event$"#
 )]
 pub async fn reads_whole_fork(w: &mut Mesh, to: String, at: usize, from: String) {
-    let a = read_owned(w, &from, at).await;
-    let b = read_owned(w, &to, at + 1).await;
+    let a = owned_http::read_owned(w, &from, at).await;
+    let b = owned_http::read_owned(w, &to, at + 1).await;
     assert_eq!(b.len(), at + 1, "{to}'s events");
     assert!(b[..at] == a[..at], "{to}'s first {at} are not {from}'s");
     let event: serde_json::Value = serde_json::from_slice(&b[at]).unwrap();
@@ -442,31 +443,6 @@ pub async fn reads_whole_fork(w: &mut Mesh, to: String, at: usize, from: String)
         event,
         serde_json::json!({"type": "fork", "from": from, "at": at})
     );
-}
-
-/// What a reader of the nodes reads of owned stream `stream` (the SDK's, over TCP), by
-/// sequence number, once it reads `want` events (or 20 s went by).
-async fn read_owned(w: &Mesh, stream: &str, want: usize) -> Vec<Vec<u8>> {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let mut c = sdk(w).consumer_at(stream, leader0_client::Cursor::new());
-        let mut got = std::collections::BTreeMap::new();
-        loop {
-            let evs = c.poll(4 << 20).await.unwrap();
-            if evs.is_empty() {
-                break;
-            }
-            got.extend(evs.into_iter().map(|e| (e.seq, e.payload.to_vec())));
-        }
-        if got.len() >= want || Instant::now() > deadline {
-            assert!(
-                got.keys().copied().eq(0..got.len() as u64),
-                "{stream} read past a gap"
-            );
-            return got.into_values().collect();
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
 }
 
 #[then(

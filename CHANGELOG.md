@@ -6,6 +6,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- The node's release tarballs and images hold `THIRD-PARTY.txt`, the licence and notice files of
+  the crates built into `leader0-node` and `leader0-node-single`
+  (in the images, under `/usr/share/doc/leader0/`).
+
 - A cluster's nodes that settled under a list without a node it left out while that node was down
   promise no claim of a stream it may hold a plain writer's batch of, until it is back
   (`leader0_settled_without{node}`, docs/runbooks/replace-a-node.md). Before, an owner could claim
@@ -26,6 +30,15 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   OpenTelemetry spans as a table; the Rust SDK's agent features (`clients/rust-agents`:
   mailboxes, request and reply, sessions, checkpoints, appendable messages, forks); and the trace
   codec (`clients/codec`). `leader0-node` is unchanged: it refuses each by name.
+- The gateway is here, built from source: `leader0-gateway-community` (`crates/gateway`,
+  `crates/gateway-community`), a door to a node for clients with no SDK. Over HTTP it appends,
+  reads and tails streams, owns and forks them, commits positions, and gives read-only links,
+  digests and exports of a stream. Above streams it serves Durable Streams, OTLP/HTTP traces and
+  logs, a recording proxy to model providers, MCP (with tasks) and A2A. `leader0-gateway-community
+  dev` runs a node and the door in one process with no config. `leader0` (`crates/cli`) is the
+  same door from a shell. The agent trace router (`crates/router`) is a library here: this gateway
+  refuses a config with a `router` section. A stream's digest is of version 1, which its separators
+  name (`leader0-chain-v1`, `leader0-digest-v1`): one made with others is refused.
 
 - The SDKs' packages carry the trace codec, for the encoders of their gateway clients: the npm
   package, and the Python wheel for Linux x86_64 with glibc 2.34 or newer. Elsewhere

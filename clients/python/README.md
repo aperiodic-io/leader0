@@ -163,7 +163,8 @@ writer logs (past 4096, a poll is refused), lz4 for writing (lz4 batches are rea
 ## The gateway's HTTP API and the agent helpers
 
 The package also holds a blocking client of a Leader0 gateway's HTTP API, and helpers for
-agents on it. The gateway is not built from this repository yet.
+agents on it. The gateway is `leader0-gateway-community`
+(`crates/gateway-community`).
 
 ```python
 from leader0_client.gateway import Leader0

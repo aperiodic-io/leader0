@@ -1,5 +1,5 @@
 //! The control plane across the editions (the design notes, "Clustering in Core"):
-//! Enterprise nodes and a Core node in one cluster, as an upgrade to Enterprise or a rollback
+//! Nodes that serve tenants and a Core node in one cluster, as an upgrade to Enterprise or a rollback
 //! has them, on one committed log. The Core state (`control::State<NoTenants>`) holds the
 //! cluster's own commands (`Command::Replace`) and no tenant: a Core node cannot serve a
 //! tenant's command (its keys, its class, its audit), so it must never run on a state that
@@ -20,7 +20,7 @@
 //! Its rules, a switch each:
 //! - `halt`: the Core node stops at a tenant's entry, before it applies it or counts it applied
 //!   (`Machine::apply`'s `Tenancy::serves` check). Off: it skips the entry and goes on, its state
-//!   lacks the tenant (`Prefix`), and so does an Enterprise node installed from its snapshot.
+//!   lacks the tenant (`Prefix`), and so does a tenant-serving node installed from its snapshot.
 //! - `refuse`: the Core node refuses a snapshot that holds a tenant (`NoTenants`'s
 //!   `Deserialize`, through `State::load`), and stops. Off: it reads the snapshot without the
 //!   tenant, as serde reads a field it does not know (`Prefix`).
@@ -30,8 +30,8 @@
 //! Abstracted: the log's order is Raft's (one committed log); a stopped plane is a crashed node
 //! to its peers (the control model's elections cover those); a Core node's refusal of a
 //! client's tenant command before it proposes (`edition_serves`) is a liveness nicety, not a
-//! rule: an Enterprise node's proposal still commits. A Core state's snapshot is an empty
-//! Enterprise state's to the byte (`NoTenants`'s `Serialize`), so an Enterprise node installs it
+//! rule: a tenant-serving node's proposal still commits. A Core state's snapshot is an empty
+//! Enterprise state's to the byte (`NoTenants`'s `Serialize`), so a tenant-serving node installs it
 //! as any: one with nothing of a tenant's is the Core node's `held` as it is.
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
@@ -93,7 +93,7 @@ impl Model for Editions {
     }
 
     fn next(&self, s: &State, out: &mut Vec<State>) {
-        // Commit: a leader commits a command (a tenant's through an Enterprise node)
+        // Commit: a leader commits a command (a tenant's through a tenant-serving node)
         if (s.len as usize) < LOG {
             for cmd in [CLUSTER, TENANT] {
                 let mut ns = *s;

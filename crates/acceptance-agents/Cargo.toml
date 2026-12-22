@@ -12,10 +12,21 @@ publish = false
 leader0-acceptance = { path = "../acceptance" }
 leader0-client = { path = "../../clients/rust", default-features = false, features = ["wire"] }
 leader0-client-agents = { path = "../../clients/rust-agents" }
+leader0-gateway = { path = "../gateway" }
+leader0-kafka = { path = "../kafka" }
+leader0-node = { path = "../node", default-features = false }
+leader0-otlp = { path = "../otlp" }
 leader0-wire = { path = "../wire", default-features = false }
+leader0-wire-agents = { path = "../wire-agents" }
+anyhow = "1"
+base64 = "0.22"
 bytes = "1"
 cucumber = "0.23"
+futures = "0.3"
+# (features/kafka.feature's Kafka client library)
+rskafka = "0.6"
 serde_json = "1"
+tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 
 # The agents' scenarios against real nodes of the agents' build: run with

@@ -41,7 +41,7 @@ pub mod tiered;
 
 /// What a suite runs its scenarios with (`run`).
 pub struct Suite {
-    /// Its Core node (`LEADER0_CORE_NODE_BIN` overrides it); its Enterprise node is the
+    /// Its Core node (`LEADER0_CORE_NODE_BIN` overrides it); its clustered node is the
     /// `leader0-node` beside it.
     pub core_node: PathBuf,
     /// Its Community node's file name, beside the node's (`community_bin`).
@@ -117,8 +117,7 @@ pub fn node_bin() -> &'static Path {
     &BIN
 }
 
-/// The Enterprise node built beside this suite: leader0-tenancy's `leader0-node`, beside
-/// leader0-cluster's own binary (`leader0-node`, Core's; the one node of a public export).
+/// The `leader0-node` built beside this suite, next to `Suite::core_node`.
 pub fn built_node() -> PathBuf {
     suite().core_node.with_file_name("leader0-node")
 }
@@ -2816,7 +2815,7 @@ pub async fn tenant_read(mc: &MeshClient, i: usize, stream: &str) -> anyhow::Res
 }
 
 #[when(
-    regex = r#"^the tenant "(\w+)" appends (\d+) batches of (\d+) bytes to stream "([\w/-]+)" with (\d+) copies$"#
+    regex = r#"^the tenant "(\w+)" appends (\d+) batches of (\d+) bytes to stream "([\w/-]+)" with (\d+) cop(?:y|ies)$"#
 )]
 pub async fn tenant_appends(
     w: &mut Mesh,
@@ -3444,10 +3443,10 @@ pub async fn restore_refused(w: &mut Mesh, i: usize, file: String, msg: String) 
 }
 
 #[then(
-    regex = r#"^the Enterprise node refuses to start on node (\d+)'s directory, saying "([^"]+)"$"#
+    regex = r#"^the clustered node refuses to start on node (\d+)'s directory, saying "([^"]+)"$"#
 )]
 pub async fn enterprise_refuses_dir(w: &mut Mesh, i: usize, msg: String) {
-    // (the Enterprise node cargo built for the suite: the Community job's LEADER0_NODE_BIN is
+    // (the clustered node cargo built for the suite: the Community job's LEADER0_NODE_BIN is
     // the Community one, and acceptance.tar holds this one at its path)
     let bin = built_node();
     let out = Command::new(&bin)
@@ -4208,38 +4207,27 @@ pub async fn key_refused_everywhere(w: &mut Mesh, key: String, node: String, sec
 /// Stops (`STOP`) or continues (`CONT`) node `i`'s process: stopped, it is alive and holds
 /// its connections, and answers nothing.
 pub fn signal(w: &Mesh, i: usize, signal: &str) {
-    let pid = w.procs.lock().unwrap()[i].as_ref().unwrap().id();
-    send(pid, signal);
-}
-
-/// `signal` to the child `pid`; a `STOP` is waited for.
-fn send(pid: u32, signal: &str) {
+    let pid = w.procs.lock().unwrap()[i]
+        .as_ref()
+        .unwrap()
+        .id()
+        .to_string();
     let done = Command::new("kill")
-        .args([&format!("-{signal}"), &pid.to_string()])
+        .args([&format!("-{signal}"), &pid])
         .status();
     assert!(done.unwrap().success());
-    if signal == "STOP" {
-        stopped(pid);
-    }
-}
-
-/// Waits until the stopped child `pid` has no thread left running: `kill` returns before that,
-/// and a thread still running on a busy machine could answer a request sent after it.
-fn stopped(pid: u32) {
-    // (WNOWAIT: what is waited for stays, for the next call and for the child's owner)
-    let how = libc::WSTOPPED | libc::WEXITED | libc::WNOWAIT;
-    // SAFETY: a wait for a child of this process, into a zeroed `siginfo_t`
-    #[allow(unsafe_code)]
-    let (done, code) = unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        let done = libc::waitid(libc::P_PID, pid, &mut info, how);
-        (done, info.si_code)
+    // (the signal returns before every thread has stopped: one still running on a busy machine
+    // answers a request sent after it)
+    let running = |t: std::fs::DirEntry| {
+        let stat = std::fs::read_to_string(t.path().join("stat")).unwrap_or_default();
+        (stat.rsplit_once(") ")).is_some_and(|(_, state)| !state.starts_with('T'))
     };
-    assert_eq!(
-        (done, code),
-        (0, libc::CLD_STOPPED),
-        "process {pid} is gone"
-    );
+    while signal == "STOP"
+        && std::fs::read_dir(format!("/proc/{pid}/task"))
+            .is_ok_and(|threads| threads.flatten().any(running))
+    {
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 #[when(regex = r"^every node but node (\d+) is frozen$")]
@@ -6373,7 +6361,7 @@ impl Mesh {
         };
         assert!(
             bin.exists(),
-            "{bin:?} is not built: cargo build -p leader0-gateway -p leader0-tenancy"
+            "{bin:?} is not built: set LEADER0_GATEWAY_BIN to a built gateway"
         );
         let child = Command::new(bin)
             .arg("--config")
@@ -6384,13 +6372,20 @@ impl Mesh {
             .spawn()
             .expect("spawn the gateway");
         *self.gateway.lock().unwrap() = Some(child);
+        // (every door its config names: it binds them one after another, and a step that asked the
+        // second as soon as the first answered was refused)
+        let cfg = std::fs::read(self.root().join("gateway.json")).unwrap();
+        let cfg: serde_json::Value = serde_json::from_slice(&cfg).unwrap();
+        let doors = ["listen_tcp", "listen_http", "listen_kafka"];
         let deadline = Instant::now() + Duration::from_secs(30);
-        while tokio::net::TcpStream::connect(("127.0.0.1", self.gateway_port))
-            .await
-            .is_err()
-        {
-            assert!(Instant::now() < deadline, "the gateway does not listen");
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        for at in doors.iter().filter_map(|d| cfg[*d].as_str()) {
+            while tokio::net::TcpStream::connect(at).await.is_err() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the gateway does not listen at {at}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
     }
 }
@@ -7407,13 +7402,13 @@ pub async fn follow_holds_all(w: &mut Mesh) {
 
 #[then(regex = r"^a batch appended to each of (\d+) of those streams reaches the tenant's feed$")]
 pub async fn follow_gets(w: &mut Mesh, k: usize) {
-    let writer = w.client();
+    let (writer, copies) = (w.client(), w.n.min(2) as u8);
     let (_, many, streams) = w.follow.as_mut().unwrap();
     let step = streams.len() / k;
     let mut want = std::collections::BTreeSet::new();
     for (stream, seq) in streams.iter_mut().step_by(step).take(k) {
         writer
-            .append(0, &tenant_batch(stream, *seq, 100), 2)
+            .append(0, &tenant_batch(stream, *seq, 100), copies)
             .await
             .unwrap();
         want.insert((stream.clone(), *seq));
@@ -7437,13 +7432,13 @@ pub async fn follow_gets(w: &mut Mesh, k: usize) {
     regex = r"^a batch appended to one of those streams reaches the tenant's feed no sooner than (\d+) ms after its append began$"
 )]
 pub async fn follow_lingers(w: &mut Mesh, ms: u64) {
-    let writer = w.client();
+    let (writer, copies) = (w.client(), w.n.min(2) as u8);
     let (_, many, streams) = w.follow.as_mut().unwrap();
     let (stream, seq) = streams.first_mut().unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
     let t = Instant::now();
     writer
-        .append(0, &tenant_batch(stream, *seq, 100), 2)
+        .append(0, &tenant_batch(stream, *seq, 100), copies)
         .await
         .unwrap();
     let want = (stream.clone(), *seq);
@@ -8302,9 +8297,9 @@ pub async fn restart_on_edition(w: &mut Mesh, i: usize, edition: String) {
 }
 
 /// The operator's export of a stopped node of the cluster to one file, with its config: the
-/// Enterprise node's `backup`, which the Community node's `restore` takes.
+/// clustered node's `backup`, which the Community node's `restore` takes.
 #[when(
-    regex = r#"^the operator exports node (\d+) to "([\w.-]+)" with the Enterprise node( though it is not the cluster's whole)?$"#
+    regex = r#"^the operator exports node (\d+) to "([\w.-]+)" with the clustered node( though it is not the cluster's whole)?$"#
 )]
 pub async fn export_node(w: &mut Mesh, i: usize, file: String, partial: String) {
     let mut cmd = Command::new(node_bin());
@@ -8322,7 +8317,7 @@ pub async fn export_node(w: &mut Mesh, i: usize, file: String, partial: String) 
 }
 
 #[then(
-    regex = r#"^the operator's export of node (\d+) with the Enterprise node is refused, saying "([^"]+)", and writes no file$"#
+    regex = r#"^the operator's export of node (\d+) with the clustered node is refused, saying "([^"]+)", and writes no file$"#
 )]
 pub async fn export_refused(w: &mut Mesh, i: usize, msg: String) {
     let to = w.root().join("refused.backup");
@@ -9411,17 +9406,17 @@ pub async fn replaced_node_is_out(w: &mut Mesh, version: u64) {
 // ---------------------------------------------------------------------------
 // The Enterprise edition's entitlement (features/entitlement.feature)
 
-/// The seed of the key the tests sign entitlement files with (leader0-tenancy's
-/// `entitlement::TEST_SEED`), which a build for tests trusts. (As numbers: an export renames
+/// The seed of the key the tests sign entitlement files with (the entitlement
+/// check's `TEST_SEED`), which a build for tests trusts. (As numbers: an export renames
 /// the words of a byte string, and the key with them.)
 pub const ENTITLEMENT_TEST_SEED: [u8; 32] = [
-    112, 114, 101, 99, 111, 103, 45, 101, 110, 116, 105, 116, 108, 101, 109, 101, 110, 116, 45,
-    116, 101, 115, 116, 45, 107, 101, 121, 45, 111, 110, 108, 121,
+    108, 101, 97, 100, 101, 114, 48, 45, 101, 110, 116, 105, 116, 108, 101, 109, 101, 110, 116, 45,
+    116, 101, 115, 116, 45, 115, 101, 101, 100, 45, 48, 49,
 ];
 
 /// Writes the entitlement file the nodes read, signed with the tests' key: `expires_s`
-/// seconds from now (below zero: ago). Its bytes as the vendor's tool writes them (leader0-tenancy's
-/// `entitlement::Policy::sign`: magic, format 1, the expiry, the nodes, the tenants, the
+/// seconds from now (below zero: ago). Its bytes as the vendor's tool writes them (the entitlement
+/// check's `Policy::sign`: magic, format 1, the expiry, the nodes, the tenants, the
 /// customer's name, then the signature of all of it).
 pub fn write_entitlement(w: &Mesh, tenants: u32, nodes: u32, expires_s: i64) {
     let now = std::time::SystemTime::now()
@@ -9506,7 +9501,7 @@ pub async fn vendor_signs_ok(w: &mut Mesh, tenants: u32, nodes: u32, secs: i64) 
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{said}");
     // the key it says it signed with is the one the vendor builds the nodes to trust
-    assert!(said.contains("LEADER0_ENTITLEMENT_KEY=58cadbe9"), "{said}");
+    assert!(said.contains("LEADER0_ENTITLEMENT_KEY=5f1366a3"), "{said}");
 }
 
 #[then(
@@ -9634,66 +9629,4 @@ async fn repair_metrics(w: &mut Mesh) {
         dropped += skipped;
     }
     assert_eq!(dropped, 0.0);
-}
-
-#[cfg(test)]
-mod freeze_tests {
-    use std::io::{BufRead, BufReader};
-    use std::process::{Command, Stdio};
-
-    /// Why: the fault scenarios stand on a frozen node answering nothing.
-    #[test]
-    fn a_frozen_process_has_no_thread_left_running() {
-        const NAME: &str = "freeze_tests::a_frozen_process_has_no_thread_left_running";
-        // (the child: more busy threads than cores, so that some wait for one as the signal comes)
-        if std::env::var_os("LEADER0_BUSY").is_some() {
-            // (at the lowest priority, which its threads inherit: tests beside this one go first)
-            // SAFETY: lowers this process's own priority
-            #[allow(unsafe_code)]
-            unsafe {
-                libc::nice(19);
-            }
-            for _ in 0..32 {
-                std::thread::spawn(|| {
-                    loop {
-                        std::hint::spin_loop();
-                    }
-                });
-            }
-            println!("busy-up");
-            std::thread::sleep(std::time::Duration::from_secs(120));
-            return;
-        }
-        // (killed however the test ends: a frozen child would hold the run's output open)
-        struct Killed(std::process::Child);
-        impl Drop for Killed {
-            fn drop(&mut self) {
-                let _ = (self.0.kill(), self.0.wait());
-            }
-        }
-        let child = Command::new(std::env::current_exe().unwrap())
-            .args([NAME, "--exact", "--nocapture"])
-            .env("LEADER0_BUSY", "1")
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut child = Killed(child);
-        let lines = BufReader::new(child.0.stdout.take().unwrap()).lines();
-        assert!(lines.map(Result::unwrap).any(|l| l.contains("busy-up")));
-        let pid = child.0.id();
-        let running = || {
-            let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).unwrap();
-            tasks
-                .map(|t| std::fs::read_to_string(t.unwrap().path().join("stat")).unwrap())
-                .filter(|s| !s.rsplit_once(") ").unwrap().1.starts_with('T'))
-                .count()
-        };
-        for round in 0..20 {
-            super::send(pid, "STOP");
-            assert_eq!(running(), 0, "round {round}");
-            super::stopped(pid); // (asked again of a stopped one: it says so again)
-            super::send(pid, "CONT");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    }
 }
