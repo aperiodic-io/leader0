@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Builds this crate's C ABI (src/abi.rs) for SDKs in other languages: codec.wasm
 # beside the TypeScript SDK's gateway/codec.js, and the platform's shared library beside the Python
-# SDK's extents.py. Neither is committed, nor in the SDKs' packages; their tests that encode run
-# where they are built.
+# SDK's extents.py. Neither is committed: each SDK's ci.sh runs this before its tests, `npm pack`
+# too (`prepack`), and `scripts/release.sh python-dists` for the wheel that carries the library.
 #   clients/codec/build.sh
 set -euo pipefail
 # the SDKs' folder, clients/; typescript/ and python/ beside

@@ -3,6 +3,7 @@
 # $LEADER0_NODE the leader0-node the acceptance scenarios run.
 #   clients/typescript/ci.sh
 # Steps:
+#   codec   gateway/codec.wasm (clients/codec/build.sh: Rust, clang)
 #   types   tsc --noEmit over src and tests (strict, no unused symbols, erasable syntax only)
 #   build   dist/: ESM and .d.ts, as a publish would ship it
 #   cov     every suite under Node (the corpus, props and models, the fuzz test, the client against
@@ -20,6 +21,10 @@ step deps
 npm ci --no-audit --no-fund
 done_
 
+step codec
+../codec/build.sh
+done_
+
 step types
 npm run --silent typecheck
 done_
@@ -34,7 +39,7 @@ step cov
 npm run --silent coverage > coverage.txt 2>&1 || { cat coverage.txt; exit 1; }
 sed -n '/start of coverage report/,/end of coverage report/p' coverage.txt
 # (the gateway client, gateway/*.js, apart, so that neither side's floor hides the other's: its
-# live tests and the ones that encode are skipped here, and the floors are what runs without them)
+# live tests are skipped here, and the floors are what runs without them)
 node --test --experimental-test-coverage --test-coverage-include='gateway/*.js' --test-coverage-lines=75 \
   --test-coverage-functions=70 --test-coverage-branches=85 'tests/gateway/*.test.js' > coverage.txt 2>&1 || { cat coverage.txt; exit 1; }
 sed -n '/start of coverage report/,/end of coverage report/p' coverage.txt
@@ -56,6 +61,7 @@ step pkg
 npm pack --dry-run 2>&1 | tee pack.txt | tail -3
 grep -q 'dist/index.js' pack.txt && grep -q 'dist/index.d.ts' pack.txt
 grep -q 'gateway/index.js' pack.txt && grep -q 'gateway/resumable-stream.d.ts' pack.txt
+grep -q 'gateway/codec.wasm' pack.txt
 node --input-type=module -e "
   const m = await import('$PWD/dist/index.js');
   for (const k of ['Client', 'Producer', 'Consumer', 'Tail', 'Follow', 'Owner', 'Cursor', 'Start', 'Codec', 'decodeBatch', 'encodeBatch', 'dedupKey', 'xxh3_64', 'RefusedError', 'OutcomeUnknownError', 'NotSentError'])

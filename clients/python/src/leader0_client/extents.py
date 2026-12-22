@@ -3,7 +3,7 @@ library loaded with ctypes. An event goes as a zstd frame with its writer log's 
 as its prefix.
 
 The library is `LEADER0_CODEC` if set, else `libleader0_codec.so` (`.dylib`, `leader0_codec.dll`)
-beside this file. It is built from the codec crate and the package does not carry it yet: without
+beside this file: the Linux x86_64 wheel carries it, and clients/codec/build.sh builds it. Without
 it only an encoder (`Leader0.writer`, `claim(..., encode=True)`) cannot be made."""
 
 import ctypes

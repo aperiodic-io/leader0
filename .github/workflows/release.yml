@@ -250,11 +250,8 @@ jobs:
         env: { V: "${{ needs.check.outputs.version }}" }
         run: |
           python3 -m venv "$RUNNER_TEMP/venv" && . "$RUNNER_TEMP/venv/bin/activate"
-          pip install -q build twine
-          python -m build --outdir dist clients/python
-          twine check --strict dist/*
-          ls dist/
-          test -f "dist/leader0_client-$V-py3-none-any.whl" && test -f "dist/leader0_client-$V.tar.gz"
+          pip install -q build twine wheel auditwheel patchelf
+          scripts/release.sh python-dists "$V" dist
       - if: needs.check.outputs.python != 'true'
         run: 'echo "::notice::no clients/python on this commit, nothing to check"'
 
@@ -370,11 +367,11 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with: { ref: "${{ env.RELEASE_REF }}" }
-      - run: |
+      - env: { V: "${{ needs.check.outputs.version }}" }
+        run: |
           python3 -m venv "$RUNNER_TEMP/venv" && . "$RUNNER_TEMP/venv/bin/activate"
-          pip install -q build twine
-          python -m build --outdir dist clients/python
-          twine check --strict dist/*
+          pip install -q build twine wheel auditwheel patchelf
+          scripts/release.sh python-dists "$V" dist
           audience=$(curl -fsS https://pypi.org/_/oidc/audience | jq -r .audience)
           oidc=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$audience" | jq -r .value)
           echo "::add-mask::$oidc"

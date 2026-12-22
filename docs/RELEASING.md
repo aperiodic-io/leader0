@@ -17,7 +17,7 @@ checked before anything is published.
 | Rust SDK | crates.io | `leader0-client`, and `leader0-wire` (its dependency) |
 | Go SDK | Go module proxy | `github.com/aperiodic-io/leader0/clients/go`, tag `clients/go/v<version>` |
 | TypeScript SDK | npm | `@aperiodic-io/leader0-client` (with provenance), only with the repository variable `NPM_PUBLISH` = `true`: off by default, and off for 0.9.0 |
-| Python SDK | PyPI | `leader0-client` (trusted publishing) |
+| Python SDK | PyPI | `leader0-client` (trusted publishing): the sdist, a pure wheel, and a Linux x86_64 wheel with the trace codec |
 
 The crates `leader0-storage`, `leader0-node` and `leader0-models` are not
 published; the node ships as binaries and images.
@@ -40,8 +40,9 @@ jobs. Markdown files, `docs/`, `LICENSE` and `NOTICE` count as documentation.
   one configured, built and installed alone, and an example linked against it), `SHA256SUMS`,
   and both images for both platforms, each one run with `--version`.
 - `crates`: `cargo publish --dry-run -p leader0-wire -p leader0-client`, and the testkit's pin.
-- `npm`: `npm publish --dry-run`.
-- `python`: the sdist and wheel built, and `twine check --strict` run on them.
+- `npm`: `npm publish --dry-run`, which builds the trace codec into the package (`prepack`).
+- `python`: the sdist and both wheels built (`scripts/release.sh python-dists`), and
+  `twine check --strict` run on them.
 - `go`: the module builds and vets at its path.
 
 On a tag `vX.Y.Z`, pushed or passed by cut-release (`workflow_call`, below), the same jobs run first. `check` also requires the tag on `main`, the tag
@@ -121,5 +122,5 @@ Then check that each artifact installs from its registry:
 - the tarballs: `sha256sum -c SHA256SUMS`.
 
 Every step is in `scripts/release.sh` and can be run by hand, without publishing: `versions`,
-`next`, `set-version`, `binaries`, `c-tarballs`, `c-check`, `notes` and `sums`; `test` is its own
+`next`, `set-version`, `binaries`, `c-tarballs`, `c-check`, `python-dists`, `notes` and `sums`; `test` is its own
 check, which the release's dry run runs with actionlint over both release workflows.

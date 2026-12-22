@@ -7,6 +7,9 @@
 #   scripts/release.sh c-tarballs <version> <out>  leader0-client-{c,cpp}-<version>.tar.gz
 #   scripts/release.sh c-check <version> <out>     each C/C++ tarball configured, built and installed
 #                                                  alone, and an example built against the install
+#   scripts/release.sh python-dists <version> <out>  the Python SDK's sdist, its pure wheel and its
+#                                                  Linux wheel with the trace codec (build, twine and
+#                                                  auditwheel on the PATH)
 #   scripts/release.sh notes <version>             the release's notes: docs/releases/<version>.md
 #   scripts/release.sh sums <dir>                  SHA256SUMS of the tarballs in <dir>
 #   scripts/release.sh next <version> <patch|minor|major|none>   the version after <version>
@@ -149,6 +152,35 @@ notes() {
   local f="$root/docs/releases/$1.md"
   [ -f "$f" ] || die "no $f"
   cat "$f"
+}
+
+# The Python SDK's files for PyPI. The codec is a library of this machine's platform, so the wheel
+# that carries it is a platform's (auditwheel names the oldest glibc it runs on), and the pure one,
+# which every other platform installs, is built before the library is there.
+python_dists() {
+  local v=$1 out=$2 py=$root/clients/python w
+  w=$(mktemp -d)
+  rm -rf "$py"/build "$py"/src/leader0_client/libleader0_codec.*
+  python -m build --outdir "$out" "$py"
+  "$root/clients/codec/build.sh"
+  python -m build --wheel --outdir "$w" "$py"
+  python -m wheel tags --remove --platform-tag "linux_$(uname -m)" "$w"/*.whl
+  auditwheel repair --wheel-dir "$out" "$w"/*.whl
+  rm -rf "$w"
+  twine check --strict "$out"/*
+  ls "$out"
+  python3 - "$v" "$out" <<'EOF'
+import glob, sys, zipfile
+v, out = sys.argv[1:]
+def one(pattern):
+    found = glob.glob(f"{out}/leader0_client-{v}{pattern}")
+    assert len(found) == 1, f"{pattern}: {found}"
+    return found[0]
+def codec(wheel): return any("libleader0_codec" in n for n in zipfile.ZipFile(wheel).namelist())
+one(".tar.gz")
+assert not codec(one("-py3-none-any.whl")), "the pure wheel carries one platform's codec"
+assert codec(one("-py3-none-manylinux*.whl")), "the platform wheel has no codec"
+EOF
 }
 
 sums() { (cd "$1" && sha256sum -- *.tar.gz > SHA256SUMS && cat SHA256SUMS); }
@@ -312,6 +344,7 @@ case $cmd in
   binaries) binaries "$@" ;;
   c-tarballs) c_tarballs "$@" ;;
   c-check) c_check "$@" ;;
+  python-dists) python_dists "$@" ;;
   notes) notes "$@" ;;
   sums) sums "$@" ;;
   next) next "$@" ;;
