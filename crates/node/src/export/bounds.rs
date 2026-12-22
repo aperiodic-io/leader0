@@ -1842,6 +1842,7 @@ mod props {
             (&[1, 3, 0xff, 3, 0], &[3, 5], 16, Some(64)),   // two packed runs
             (&[1, 3, 0xaa], &[3, 5], 8, Some(32)),
             (&[2, 3, 0xe4, 0x1b], &[1, 10, 100, 1000], 8, Some(2222)),
+            (&[1, 3, 0xff, 3, 0], &[3, 5], 8, Some(40)), // a run past the last value
         ] {
             assert_eq!(expanded(page, lengths, values), total, "{page:?}");
         }
