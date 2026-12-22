@@ -464,6 +464,13 @@ Not built: a read that proves the stream's end at the nodes without taking the s
 would be needed where several gateways must serve one stream's readers while it is written, and
 takes a step of its own in the nodes' protocol, with its model.
 
+## Other tools
+
+Many tools need only configuration to send to the gateway. Each page prints it, and CI runs it
+as printed: [OTLP exporters and SDKs](integrations/OTLP.md),
+[collectors, AI gateways and voice frameworks](integrations/OTLP-GATEWAYS.md) and
+[agent apps](integrations/OTLP-APPS.md).
+
 ## What the SDKs do for you
 
 - **A tail goes on.** When its connection drops, or says nothing for 45 seconds (the door says

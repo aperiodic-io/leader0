@@ -512,7 +512,6 @@ impl Ds {
             for (seq, b) in got {
                 self.grown += b.len() as u64;
                 if self.config.is_none()
-                    && seq > 0
                     && let Some(s) = Snapshot::decode(&b)
                 {
                     self.restore(s);
@@ -3006,6 +3005,9 @@ mod model {
             ("", Some(&*tail))
         );
         assert_eq!(now.h("etag"), None);
+        // (a read at an offset is kept, up to date or not; one of the tail is another each time)
+        assert_eq!(now.h("cache-control"), Some("no-store"));
+        assert!(end.h("cache-control").unwrap().contains("max-age"));
         for bad in ["abc", "1", "99999999999999999999"] {
             assert_eq!(
                 ask(at, "GET", &format!("{s}?offset={bad}"), "", "")
@@ -3810,6 +3812,10 @@ mod model {
             "{seen}"
         );
         assert!(seen.contains("text/event-stream"));
+        // (closed with nothing appended, by when the reader knows it is up to date)
+        let close = format!("{TEXT}stream-closed: true\r\n");
+        assert_eq!(ask(at, "POST", s, &close, "").await.status, 204);
+        until(&mut c, &mut seen, "\"streamClosed\":true").await;
         let b = "/v1/stream/bin";
         assert_eq!(
             ask(
@@ -4878,6 +4884,54 @@ mod model {
         assert_eq!(got.status, 503, "{got:?}");
     }
 
+    /// Why: a read that stops short of the tail (`READ_BYTES`) says nothing of it, and one that
+    /// had to load the stream first knows who holds it, which is not the same.
+    #[tokio::test]
+    async fn a_first_read_that_stops_short_of_the_tail_is_not_up_to_date() {
+        let (node, _n, _d) = node().await;
+        let ((_a, a), (_b, b)) = (door(node, |_| {}).await, door(node, |_| {}).await);
+        let s = "/v1/stream/long";
+        let part = "x".repeat(600 << 10);
+        assert_eq!(ask(a, "PUT", s, TEXT, &part).await.status, 201);
+        for _ in 0..2 {
+            assert_eq!(ask(a, "POST", s, TEXT, &part).await.status, 204);
+        }
+        let got = ask(b, "GET", s, "", "").await;
+        assert_eq!((got.status, got.body.len()), (200, 2 * part.len()));
+        assert_eq!(got.h("stream-up-to-date"), None);
+        assert!(got.h("cache-control").unwrap().contains("max-age"));
+        let next = got.h("stream-next-offset").unwrap();
+        let rest = ask(b, "GET", &format!("{s}?offset={next}"), "", "").await;
+        assert_eq!(rest.body.len(), part.len());
+        assert_eq!(rest.h("stream-up-to-date"), Some("true"));
+    }
+
+    /// Why: a long poll waits for `tail`, not for the nodes: what a request here brings of
+    /// another gateway's appends (a writer's read at an offset this gateway did not know)
+    /// answers it then, not at its end with nothing.
+    #[tokio::test]
+    async fn a_long_poll_is_answered_by_what_another_read_loads() {
+        let (node, _n, _d) = node().await;
+        let poll_for = Duration::from_secs(30);
+        let (a_http, a) = door(node, |h| h.part_mut::<Durable>().long_poll = poll_for).await;
+        let (_b, b) = door(node, |_| {}).await;
+        let s = "/v1/stream/brought";
+        assert_eq!(ask(a, "PUT", s, TEXT, "a").await.status, 201);
+        let held = a_http.part::<Durable>().streams.held("acme/brought", 9);
+        let path = format!("{s}?offset=now&live=long-poll");
+        let poll = tokio::spawn(async move { ask(a, "GET", &path, "", "").await });
+        while !matches!(*held.looked.lock().await, Some((_, _, Some(true)))) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let began = leader0_gateway::clock::now();
+        let more = ask(b, "POST", s, TEXT, "b").await;
+        let past = format!("{s}?offset={}", more.h("stream-next-offset").unwrap());
+        assert_eq!(ask(a, "GET", &past, "", "").await.status, 200);
+        let got = poll.await.unwrap();
+        assert_eq!((got.status, got.body.as_str()), (200, "b"));
+        assert!(leader0_gateway::clock::elapsed(began) < poll_for / 2);
+    }
+
     /// Why: a look at the nodes proves a read's end only if it began after the read did (model
     /// rule `look_after`), and of the owner it asked about; one serves every read that waited
     /// for it, whatever it said: each asking its own, a stream's live readers would queue its
@@ -5207,7 +5261,9 @@ mod model {
         until(&mut c, &mut seen, "data:[5,6]").await;
         assert!(seen.contains("stream-message: 5\r\n"), "{seen}");
         for q in [
+            "offset=x",
             "message=8",
+            "message=18446744073709551615",
             "message=-1",
             "message=x",
             "last=-1",
@@ -5218,6 +5274,9 @@ mod model {
         ] {
             let got = ask(at, "GET", &format!("{s}?{q}"), "", "").await;
             assert_eq!(got.status, 400, "{q} {got:?}");
+            // (one that is no offset is said to be, not to be two of them)
+            let why = got.body.contains("not an offset");
+            assert_eq!(why, q == "offset=x", "{q} {got:?}");
         }
     }
 
@@ -5233,6 +5292,17 @@ mod model {
         for seq in 0..4 {
             let got = ask(at, "POST", s, &producing("p", 0, seq), &body).await;
             assert_eq!(got.status, 200, "{got:?}");
+            // (none before there is 1 MiB for a takeover to read)
+            let held = h.part::<Durable>().streams.held("acme/long", 1);
+            let made = held
+                .ds
+                .read()
+                .await
+                .as_ref()
+                .unwrap()
+                .owner
+                .checkpoint_seq();
+            assert_eq!(made.is_some(), seq == 3, "{seq}");
         }
         let mut owner = h.client.own("acme/long").await.unwrap();
         assert!(owner.checkpoint_seq().is_some(), "no checkpoint");
@@ -5458,6 +5528,15 @@ mod model {
                 let by = format!("{json}{}", &by[TEXT.len()..]);
                 assert_eq!(ask(at, "POST", s, &by, "[0]").await.status, 200);
             }
+            // (none for less than some times what it takes: its cost is bounded by the appends')
+            let last = h.client.own(&format!("acme/full-{i}")).await.unwrap();
+            let last = last.checkpoint_seq();
+            let some = format!("[\"{}\"]", "x".repeat(100 << 10));
+            for body in [&*some, "[0]"] {
+                assert_eq!(ask(at, "POST", s, json, body).await.status, 204);
+            }
+            let now = h.client.own(&format!("acme/full-{i}")).await.unwrap();
+            assert_eq!(now.checkpoint_seq(), last, "a checkpoint too soon");
             // (as many bytes stored as make a checkpoint of that table due with the next)
             let fill = format!("[\"{}\"]", "x".repeat(230 << 10));
             assert_eq!(ask(at, "POST", s, json, &fill).await.status, 204);
@@ -5476,6 +5555,43 @@ mod model {
             assert_eq!(got.status, 204, "{i} {got:?}");
             assert_eq!(due().await.1, last, "stored with a checkpoint");
         }
+    }
+
+    /// Why: a batch may be as large as the refusal of a larger one says, with what it says
+    /// beside its message.
+    #[tokio::test]
+    async fn a_batch_of_exactly_the_most_is_stored() {
+        let (node, _n, _d) = node_of(8 << 20).await;
+        let (h, at) = door(node, |_| {}).await;
+        let s = "/v1/stream/most";
+        assert_eq!(ask(at, "PUT", s, TEXT, "").await.status, 201);
+        let grown = async || {
+            let held = h.part::<Durable>().streams.held("acme/most", 1);
+            held.ds.read().await.as_ref().unwrap().grown as usize
+        };
+        let before = grown().await;
+        assert_eq!(ask(at, "POST", s, TEXT, "x").await.status, 204);
+        let beside = grown().await - before - 1;
+        let most = leader0_gateway::http::most_owned("acme/most") - beside;
+        for (len, status) in [(most + 1, 413), (most, 204)] {
+            let got = ask(at, "POST", s, TEXT, &"x".repeat(len)).await;
+            assert_eq!(got.status, status, "{len} {got:?}");
+        }
+    }
+
+    /// Why: only an append that had a checkpoint beside it is tried again without one. One that
+    /// fits no segment of the nodes' would be sent for ever.
+    #[tokio::test]
+    async fn an_append_no_segment_holds_is_refused() {
+        let (node, _n, _d) = node_of(1 << 20).await;
+        let (_h, at) = door(node, |_| {}).await;
+        let s = "/v1/stream/big";
+        assert_eq!(ask(at, "PUT", s, TEXT, "").await.status, 201);
+        let body = "x".repeat(1200 << 10);
+        let sent = ask(at, "POST", s, TEXT, &body);
+        let got = tokio::time::timeout(Duration::from_secs(20), sent).await;
+        assert_eq!(got.expect("an answer").status, 503);
+        assert_eq!(ask(at, "GET", s, "", "").await.body, "");
     }
 
     /// A step of `a_stream_s_state_is_the_reference_s_whatever_was_checkpointed`.

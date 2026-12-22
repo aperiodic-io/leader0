@@ -117,7 +117,11 @@ class Saver(unittest.TestCase):
                         s.put_writes(config(thread, ns, id), writes, task, path)
                 elif op == "delete":
                     for s in (saver, reference):
-                        s.delete_thread(args[0])
+                        # (one that may be applied is not sent again but by its caller)
+                        try:
+                            s.delete_thread(args[0])
+                        except Leader0Error:
+                            s.delete_thread(args[0])
                 elif op == "restart":
                     savers[who] = self.saver()
                 elif op == "fault":
@@ -365,6 +369,45 @@ class Saver(unittest.TestCase):
                 self.prefix = f"replay-{durability}-{exclusive}"
                 with self.subTest(durability=durability, exclusive=exclusive):
                     self.assertEqual(said(self.saver(exclusive=exclusive), durability), want)
+
+    def test_a_replay_that_completes_a_step_is_stored_but_an_exclusive_one_at_its_end_alone(self):
+        # Why: with `exit` LangGraph never says that it was a replay (no checkpoint of source
+        # `fork`), so it is what a run that lost is. docs/LANGGRAPH.md says so.
+        def said(durability, exclusive):
+            self.prefix = f"steps-{durability}-{exclusive}"
+            b = StateGraph(Said).add_node("a", lambda _: {"said": ["a"]}).add_node("b", lambda _: {"said": ["b"]})
+            graph = b.add_edge(START, "a").add_edge("a", "b").compile(checkpointer=self.saver(exclusive=exclusive))
+            for turn in ("1", "2"):
+                graph.invoke({"said": [turn]}, config("t"), durability="sync")
+            old = [h for h in graph.get_state_history(config("t")) if h.next == ("a",)][-1]
+            return graph.invoke(None, old.config, durability=durability)["said"]
+
+        for durability in ("sync", "async", "exit"):
+            for exclusive in (True, False):
+                with self.subTest(durability=durability, exclusive=exclusive):
+                    if exclusive and durability == "exit":
+                        with self.assertRaises(CheckpointConflict):
+                            said(durability, exclusive)
+                    else:
+                        self.assertEqual(said(durability, exclusive), ["1", "a", "b"])
+
+    def test_a_delete_whose_answer_was_lost_is_not_sent_again(self):
+        # Why: another process's thread may be there by then.
+        a, b = self.saver(), self.saver()
+        put(a, "t", number(1))
+        real, begun = a._leader0._send, []
+
+        def send(method, *args, **kwargs):
+            got = real(method, *args, **kwargs)
+            if method != "DELETE":
+                return got
+            if not begun:
+                begun.append(put(b, "t", number(2)))
+            raise ConnectionResetError("the answer is lost")
+
+        with mock.patch.object(a._leader0, "_send", send), self.assertRaises(ConnectionResetError):
+            a.delete_thread("t")
+        self.assertEqual([c.checkpoint["id"] for c in b.list(config("t"))], [number(2)])
 
     def test_two_runs_within_one_checkpoint_s_subgraph_are_judged(self):
         # Why: what lets a replay's subgraph begin again must not let a second run in after it.

@@ -308,6 +308,25 @@ jobs:
           suite leader0-node-core-agents "@cluster" || failed=1
           [ -z "$failed" ]
 
+  # The tools that need configuration only (integrations/config-suite): each at a pinned
+  # version, run as docs/integrations/ prints it against `leader0-gateway-community dev`, and
+  # what it sent read back.
+  config-suite:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: config-suite }
+      - run: cargo build --locked -p leader0-gateway-community
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with: { node-version: "22" }
+      - run: pipx install uv==0.11.32
+      - run: python3 integrations/config-suite/test_run.py
+      - run: integrations/config-suite/run.py
+
   # Wall-clock throughput, the pull request against its merge base on this one runner, runs
   # alternating (bench/perf-gate/gate.py): storage group commit, a 3-node mesh durable and with
   # write caching, one record a batch through the SDK's window from one producer and from 16,
