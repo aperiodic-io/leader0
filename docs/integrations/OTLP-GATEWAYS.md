@@ -3,7 +3,8 @@
 The door and where records go are as in [OTLP.md](OTLP.md). Each section below is run in CI as
 printed ([config suite](../../integrations/config-suite)), at the version it names, against
 `leader0-gateway-community dev`, and what arrived is read back. They read two variables:
-`LEADER0_URL` (the gateway's HTTP door) and `LEADER0_KEY` (a token that writes your prefix).
+`LEADER0_URL` (the gateway's HTTP door) and `LEADER0_KEY` (a token that writes your prefix);
+the AI gateways also read your model's `OPENAI_API_KEY` and `OPENAI_BASE_URL`.
 
 ## OpenTelemetry Collector
 
@@ -114,9 +115,9 @@ llm:
 
 ```sh
 export OTLP_HOST="${LEADER0_URL#*://}"
+export OPENAI_BASE_URL="${OPENAI_BASE_URL:-https://api.openai.com/v1}"
 agentgateway -f config.yaml &
-sleep 2
-curl -sSf http://127.0.0.1:4001/v1/chat/completions -H 'content-type: application/json' \
+curl -sSf --retry 60 --retry-delay 1 --retry-connrefused http://127.0.0.1:4001/v1/chat/completions -H 'content-type: application/json' \
   -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"What is the capital of France? (leader0 config suite)"}]}'
 # it sends what it holds when it is stopped
 kill $!
@@ -128,12 +129,13 @@ The test's gateway speaks `http`; an `https` one also needs a `backendTLS` polic
 
 ## Agent Router (was Envoy AI Gateway)
 
-<!-- tool: agent-router -->
+<!-- tool: agent-router nightly -->
 
 `aigw run` takes the standard OTLP variables. Its logs and metrics exporters are turned off:
 it logs over gRPC only, and the gateway takes no metrics. Its spans follow OpenInference, so the
 prompt and reply are attributes (`llm.input_messages.*`, `llm.output_messages.*`), not message
-fields. Tested with the `aigw` 1.3.0 release, which downloads its Envoy on the first run.
+fields. Tested with the `aigw` 1.3.0 release, which downloads its Envoy on the first run
+(so CI runs it by hand, not on each pull request).
 
 ```sh
 export OTEL_EXPORTER_OTLP_ENDPOINT="$LEADER0_URL"
@@ -190,7 +192,8 @@ fields. Tested with the `bifrost-http` 2.9.2 release.
 export OTLP_TRACES_URL="$LEADER0_URL/v1/traces"
 export OTLP_AUTHORIZATION="Bearer $LEADER0_KEY"
 mkdir app
-# (the model's address: here the test's own)
+# (the model's address: OpenAI's, unless OPENAI_BASE_URL names another)
+export OPENAI_BASE_URL="${OPENAI_BASE_URL:-https://api.openai.com/v1}"
 sed "s|https://api.openai.com|${OPENAI_BASE_URL%/v1}|" config.json > app/config.json
 bifrost-http -app-dir app -host 127.0.0.1 -port 8090 &
 curl -sSf --retry 60 --retry-delay 1 --retry-connrefused http://127.0.0.1:8090/v1/chat/completions \

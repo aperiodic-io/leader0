@@ -323,6 +323,7 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with: { node-version: "22" }
       - run: pipx install uv==0.11.32
+      - run: python3 integrations/config-suite/test_run.py
       - run: integrations/config-suite/run.py
 
   # Wall-clock throughput, the pull request against its merge base on this one runner, runs

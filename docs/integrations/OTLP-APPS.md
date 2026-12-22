@@ -10,7 +10,8 @@ gateway's HTTP door and `LEADER0_KEY` a token that writes your prefix.
 
 The `[otel]` section of `~/.codex/config.toml`: log events to `/v1/logs`, spans to
 `/v1/traces`, each URL given whole. TOML reads no variables, so the lines below write the key
-into the file.
+into the file. If your `config.toml` already has an `[otel]` table (as after running these
+lines once), edit it instead: TOML refuses a second one, and Codex then reads none of the file.
 
 Records are filed by trace: Codex names its conversation `conversation.id`, which the gateway
 does not file by. The log events Codex sends outside a span carry no trace id, and the gateway
