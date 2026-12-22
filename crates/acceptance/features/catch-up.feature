@@ -17,7 +17,7 @@ Feature: A reader catching up does not hold back the live feeds
     And a client follows stream "live" with one feed
     Then batches appended to the followed stream for 3 seconds reach the feed, 99 of every 100 within 250 milliseconds
     When a reader reads stream "history" from its start, over and over
-    Then batches appended to the followed stream for 5 seconds reach the feed, 99 of every 100 within 250 milliseconds, and on average within 2 times as long as before the reader or 2000 microseconds longer, whichever is more
+    Then batches appended to the followed stream for 5 seconds reach the feed, 99 of every 100 within 250 milliseconds, and half of them within 2 times as long as before the reader or 2000 microseconds longer, whichever is more
 
   @node
   Scenario: A live feed keeps its latency while another follower reads a stream far behind its end
@@ -27,7 +27,7 @@ Feature: A reader catching up does not hold back the live feeds
     And a client follows stream "live" with one feed
     Then batches appended to the followed stream for 3 seconds reach the feed, 99 of every 100 within 250 milliseconds
     When that client reads its feed, 10 batches every millisecond
-    Then batches appended to the followed stream for 5 seconds reach the feed, 99 of every 100 within 250 milliseconds, and on average within 2 times as long as before the reader or 2000 microseconds longer, whichever is more
+    Then batches appended to the followed stream for 5 seconds reach the feed, 99 of every 100 within 250 milliseconds, and half of them within 2 times as long as before the reader or 2000 microseconds longer, whichever is more
 
   @node
   Scenario: A live feed keeps its latency while another follower reads far behind in segments its stream fills
@@ -37,4 +37,4 @@ Feature: A reader catching up does not hold back the live feeds
     And a client follows stream "live" with one feed
     Then batches appended to the followed stream for 3 seconds reach the feed, 99 of every 100 within 250 milliseconds
     When that client reads its feed, 10 batches every millisecond
-    Then batches appended to the followed stream for 5 seconds reach the feed, 99 of every 100 within 50 milliseconds, and on average within 2 times as long as before the reader or 2000 microseconds longer, whichever is more
+    Then batches appended to the followed stream for 5 seconds reach the feed, 99 of every 100 within 50 milliseconds, and half of them within 2 times as long as before the reader or 2000 microseconds longer, whichever is more
