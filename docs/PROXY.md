@@ -72,6 +72,14 @@ A JSON event each, all with the call's `call` id (an agent's calls may overlap):
 | `body` | `text`: the answer's bytes, whole server-sent events | As they come; what came while an append was on its way goes in one event |
 | `end` | `done`: the answer ended as the provider ends one (Anthropic's `message_stop`, OpenAI's `[DONE]`, or the end of a body that is no event stream); `error` if the provider could not be reached | When the answer ends |
 
+`path` holds the call's query, but not a key given in it: the value of a parameter whose name
+says it is one (`key`, `api_key`, `access_token`, `client_secret`, `password`, `sig`,
+`X-Amz-Signature`, ..., in any spelling) is recorded as `REDACTED`, up to the next `&`. A page's
+token (`pageToken`, `nextToken`) is recorded. The provider is sent the call as it came. A replay's
+call is compared the same way, so it may be made with another key. It goes by the name: a key in a
+parameter of another name is recorded, as is one the provider's answer repeats. A recording made by
+a release before 0.10.0 still holds such a key in its stream, and an export of it as calls does too.
+
 A body that is not UTF-8 is `body_base64` (`text_base64`). A gateway killed mid-answer keeps
 what was acknowledged: the request, and the events appended before it went. The bytes waiting
 to be recorded hold the door's room for requests (`inflight_bytes`): past it, the provider is

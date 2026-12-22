@@ -1,0 +1,2 @@
+apache-airflow==3.4.1
+apache-airflow-core[otel]==3.4.1

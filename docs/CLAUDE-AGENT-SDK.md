@@ -87,8 +87,9 @@ digits, `.`, `_` and `-`, is there as its SHA-256):
   that back, for up to 45 s a transcript. The SDK drops a batch after
   three failures and says so (a `mirror_error` message). One whose outcome is not known is settled
   before the next; one that never arrived is lost to the store.
-- Run one gateway for a store's readers and writers. Through a second one a transcript may read
-  short, with no error, until that gateway writes to it.
+- Any gateway serves a store, whole. Route its readers and writers to one where you can: a second
+  one [takes each stream over](QUICKSTART.md#durable-streams-through-more-than-one-gateway),
+  reading its log again, and may make an append fail (503), which is then tried again.
 - Two processes on one session both append to it. Nothing fences the first.
 - Nothing expires, given that class: call `delete` (with a `SessionKey`). Do not delete a session an agent is
   writing to: that may leave entries no listing names.
