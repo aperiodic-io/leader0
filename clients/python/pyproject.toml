@@ -45,7 +45,8 @@ Issues = "https://github.com/aperiodic-io/leader0/issues"
 where = ["src"]
 
 [tool.setuptools.package-data]
-leader0_client = ["py.typed"]
+# (the trace codec, where clients/codec/build.sh put it: the platform wheels carry it)
+leader0_client = ["py.typed", "libleader0_codec.*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
