@@ -4953,7 +4953,7 @@ no committed tenant was lost, on 1,000 seeds with crashes.
 ## The codec's `unsafe`, the SDK's API and the dependencies
 
 - **The codec's C ABI and wasm FFI (`private:clients/codec`) under Miri and AddressSanitizer**
-  (`nightly.yml`, `codec-unsafe`, run on dispatch as that workflow is): its three tests, which call every `extern "C"` function, the
+  (`codec-unsafe.yml`, run on dispatch): its three tests, which call every `extern "C"` function, the
   property test at 16 cases under Miri (with `-Zmiri-disable-isolation`: the fixture test
   reads and writes files). Checked locally on 2026-11-29 (4 cases): clean under both, and both
   report a `leader0_out` read after `leader0_encoder_free` that was put in to test them. Not
@@ -5588,4 +5588,10 @@ Not verified, and why: libzstd itself (C: the props and the fuzz targets reach i
 does); an extents class's behaviour over more than one node, and the agents' own fork (the
 agents' node, `leader0-node-single-agents`, runs one; a toy addon's fork runs over three,
 `props_fork_host` in `crates/cluster/tests/owned.rs`); a model test of the rule that refuses an event whose root is trimmed over random steps
-(`tests/agents/extents.rs` holds the model's counterexamples as examples).
+(`tests/agents/extents.rs` holds the model's counterexamples as examples); the decoder whole under
+Kani (libzstd is C: its checks over plain slices, `check` and `frame`, are proved instead); that a
+trim never falls inside an arena, which `ExtentsRead` leaves to a writer that resets
+(`MC_read_no_resets` is what one that does not costs; the events after such a trim are passed over by
+a consumer and answered gone by a node, both checked); and the producer's failure rule against
+appends failed at random (the SDK has no seam for it: a stream deleted under the producer is the
+example).

@@ -1,0 +1,19 @@
+# The trace codec's `unsafe` (its C ABI, which the Python SDK and the wasm build call) under Miri
+# and AddressSanitizer (spec/README.md, "The codec's `unsafe`"). By hand only (Actions tab): Miri
+# takes minutes, and `unsafe` there changes rarely.
+name: codec-unsafe
+on: { workflow_dispatch: {} }
+permissions: { contents: read }
+jobs:
+  codec-unsafe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - run: rustup toolchain install nightly --profile minimal --no-self-update --component miri,rust-src
+      # (--lib: tests/alloc.rs counts through a `malloc` of its own, which neither tool runs under;
+      # ci.yml's `test` runs it)
+      - env: { MIRIFLAGS: -Zmiri-disable-isolation, PROPTEST_CASES: "16" }
+        run: cargo +nightly miri test -p leader0-codec --lib
+      - env: { RUSTFLAGS: -Zsanitizer=address, RUSTDOCFLAGS: -Zsanitizer=address }
+        run: cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu -p leader0-codec --lib

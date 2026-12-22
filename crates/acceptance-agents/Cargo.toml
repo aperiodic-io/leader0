@@ -10,6 +10,7 @@ publish = false
 
 [dev-dependencies]
 leader0-acceptance = { path = "../acceptance" }
+leader0-cluster = { path = "../cluster", features = ["export"] }
 leader0-client = { path = "../../clients/rust", default-features = false, features = ["wire"] }
 leader0-client-agents = { path = "../../clients/rust-agents" }
 leader0-gateway = { path = "../gateway" }
@@ -30,7 +31,8 @@ tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 
 # The agents' scenarios against real nodes of the agents' build: run with
-# `cargo build && cargo test -p leader0-acceptance-agents --test acceptance`.
+# `cargo build && cargo build -p leader0-cluster --features agents --bin leader0-node-core-agents`,
+# then `cargo test -p leader0-acceptance-agents --test acceptance`.
 [[test]]
 name = "acceptance"
 path = "tests/acceptance/main.rs"

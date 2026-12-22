@@ -27,8 +27,12 @@ mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
 # The test hooks another edition's tests use on a node: a plane's copy
 # forgotten or renewed, the archive's refresh aged. Never in a build that ships.
 test-util = ["leader0-node/test-util"]
+# The agents' build of the clustered node (`leader0-node-core-agents`): `LocalNode<Agents>` under the same CLI.
+agents = ["dep:leader0-node-agents"]
 
 [dependencies]
+# (the `agents` feature's: src/bin/leader0-node-core-agents.rs)
+leader0-node-agents = { path = "../node-agents", optional = true }
 mimalloc = { version = "0.1", default-features = false, optional = true, features = ["no_thp"] }
 # (its options: the purge delay, `leader0-node`'s `purge_at_once`)
 libmimalloc-sys = { version = "0.1", default-features = false, optional = true, features = ["extended"] }
@@ -96,6 +100,13 @@ test = false
 [[bench]]
 name = "gate"
 harness = false
+
+# (no tests of their own: a test target would link the whole node again)
+[[bin]]
+name = "leader0-node-core-agents"
+# (its allocator is mimalloc, unconditionally)
+required-features = ["agents", "mimalloc"]
+test = false
 
 [lints]
 workspace = true

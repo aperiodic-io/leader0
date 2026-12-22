@@ -56,6 +56,14 @@ target/release/leader0-node-single-agents init --dir sessions
 target/release/leader0-node-single-agents serve --config sessions/node-0.json
 ```
 
+On several nodes the agents' build is `leader0-node-core-agents`, which takes `leader0-node`'s
+commands:
+
+```sh
+cargo build --release -p leader0-cluster --features agents --bin leader0-node-core-agents
+target/release/leader0-node-core-agents init --dir sessions --nodes 3
+```
+
 ## Append, read, delete
 
 With the [Python client](../clients/python) (`pip install clients/python`; every SDK has the
