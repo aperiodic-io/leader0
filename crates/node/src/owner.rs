@@ -1665,6 +1665,20 @@ mod props_serve {
         assert!(f.next().await.is_none());
     }
 
+    /// Why (mutants): two forks into one stream take turns on one lock while either has it, and
+    /// a stream no fork copies into any more leaves nothing behind.
+    #[test]
+    fn forks_into_one_stream_share_a_lock_until_neither_runs() {
+        let c = Copying::default();
+        let one = c.of("b");
+        assert!(Arc::ptr_eq(&one, &c.of("b")), "a lock of its own");
+        assert!(!Arc::ptr_eq(&one, &c.of("c")));
+        assert_eq!(c.of("d").try_lock().map(|_| c.0.lock().len()).ok(), Some(2));
+        drop(one);
+        let _d = c.of("d");
+        assert_eq!(c.0.lock().keys().collect::<Vec<_>>(), ["d"]);
+    }
+
     /// Why: an addon's fork asks the stream's nodes and fetches its log with `ask_all` and
     /// `fetch_log` (`addon::Addon::fork`): each node's copy, and the batches it holds.
     #[tokio::test]

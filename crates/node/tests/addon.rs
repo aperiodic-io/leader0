@@ -91,7 +91,7 @@ mod props_addon {
             epoch: u64,
         ) -> Result<(Option<H::Owner>, u64)> {
             anyhow::ensure!(at <= 3, Past(3));
-            if at == 1 {
+            if at < 3 {
                 // (what an addon's fork has of Core's: a stream's copies and their batches,
                 // the owner it takes over, its appends and length, and a read)
                 let copies = host.copies(from).await?;
@@ -304,21 +304,7 @@ mod props_addon {
                 }
             );
             assert!(refused, "{r:?}");
-            let r = ask(fork(1), Bytes::new()).await;
-            assert!(
-                matches!(
-                    r,
-                    OwnerResp::Forked {
-                        whole: false,
-                        epoch: 1,
-                        len: 1,
-                        bytes: 6,
-                    }
-                ),
-                "{r:?}"
-            );
-            // (the fork's owner is held where a claim's is: its next event goes on)
-            let (req, b) = append(to, 1, b"own");
+            let (req, b) = append(&from, 1, b"on");
             let r = ask(req, b).await;
             assert!(matches!(r, OwnerResp::Stored { seq: 1 }), "{r:?}");
             let r = ask(fork(2), Bytes::new()).await;
@@ -326,9 +312,26 @@ mod props_addon {
                 matches!(
                     r,
                     OwnerResp::Forked {
+                        whole: false,
+                        epoch: 1,
+                        len: 2,
+                        bytes: 8,
+                    }
+                ),
+                "{r:?}"
+            );
+            // (the fork's owner is held where a claim's is: its next event goes on)
+            let (req, b) = append(to, 2, b"own");
+            let r = ask(req, b).await;
+            assert!(matches!(r, OwnerResp::Stored { seq: 2 }), "{r:?}");
+            let r = ask(fork(3), Bytes::new()).await;
+            assert!(
+                matches!(
+                    r,
+                    OwnerResp::Forked {
                         whole: true,
                         epoch: 0,
-                        len: 3,
+                        len: 4,
                         bytes: 0,
                     }
                 ),
