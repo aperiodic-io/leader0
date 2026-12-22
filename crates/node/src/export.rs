@@ -33,6 +33,8 @@
 //!   cap, overflow `Exporter::hold`: `max_open_partitions` a commit, the rest to `_other`
 //!   reserve       `key_value`: a value that starts with `_` gets one more, so none is `_other`
 
+mod bounds;
+pub use bounds::split_by;
 mod delta;
 mod iceberg;
 #[cfg(feature = "fuzz")]
@@ -1797,6 +1799,15 @@ pub struct Exporter<X: Ext = NoExt> {
     pub dirty: crate::tier::Dirty,
     pub stats: Stats,
     pub faults: parking_lot::Mutex<Faults>,
+    /// What one compaction takes of its files' events in bytes (`bounds::MERGE_BYTES`; a
+    /// test sets less).
+    pub merge_bytes: AtomicU64,
+    /// What one row may be charged (`bounds::MERGE_BYTES`; a test sets less): past it, no
+    /// reader takes its file.
+    row_bytes: AtomicU64,
+    /// Files a compaction leaves as they are: it could not read them, or they are too big to
+    /// merge (until the node restarts).
+    set_aside: parking_lot::Mutex<std::collections::HashSet<String>>,
 }
 
 impl<X: Ext> Bucket for Exporter<X> {
@@ -1846,6 +1857,9 @@ impl<X: Ext> Exporter<X> {
             dirty: Default::default(),
             stats: Default::default(),
             faults: Default::default(),
+            merge_bytes: bounds::MERGE_BYTES.into(),
+            row_bytes: bounds::MERGE_BYTES.into(),
+            set_aside: Default::default(),
         })
     }
 
@@ -2160,7 +2174,7 @@ impl<X: Ext> Exporter<X> {
         let at = Self::at(prefix, &un_uri(path).map_err(anyhow::Error::msg)?)?;
         let (_, bytes) = (self.get_object(&at, size).await?)
             .with_context(|| format!("{path}: a file of the table not in the store"))?;
-        rows_of(bytes)
+        rows_of(bytes).with_context(|| path.to_string())
     }
 
     async fn source_batches<A: Addon>(
@@ -2376,6 +2390,23 @@ impl<X: Ext> Exporter<X> {
             if self.named() {
                 X::split(&self.cfg, &mut r, doc.as_ref());
             }
+            // (a row of very many small values can be charged past what a file may decode to:
+            // one charged past what a file's events are held to is left out, as a sequence
+            // skipped, on the safe side. Before its partition, which it then takes no place
+            // of)
+            let charged = bounds::events_bytes(std::slice::from_ref(&r), &self.cfg.columns);
+            if charged > self.row_bytes.load(Relaxed) {
+                tracing::warn!(
+                    "export: {}: event {} of writer {} epoch {} left out: {charged} bytes of \
+                     row, more than a file of the table may hold",
+                    r.stream,
+                    r.seq,
+                    r.writer,
+                    r.epoch
+                );
+                self.stats.skipped.fetch_add(1, Relaxed);
+                continue;
+            }
             let us = if r.event_time_us > 0 {
                 r.event_time_us
             } else {
@@ -2457,17 +2488,22 @@ impl<X: Ext> Exporter<X> {
             X::commit(self, node, st, &parts, &removes, now).await?;
         }
         let mut adds = vec![];
-        for (n, (part, rows)) in parts.into_iter().enumerate() {
+        let limit = self.merge_bytes.load(Relaxed);
+        // (each partition's rows in files the node reads back, `bounds`)
+        let files = (parts.into_iter()).flat_map(|(part, mut rows)| {
+            if self.named() {
+                X::sort(&self.cfg, &mut rows);
+            }
+            (bounds::split(rows, &self.cfg.columns, limit).into_iter())
+                .map(move |rows| (part.clone(), rows))
+        });
+        for (n, (part, rows)) in files.enumerate() {
             let (Some(min), Some(max)) = (
                 rows.iter().map(|r| r.event_time_us).min(),
                 rows.iter().map(|r| r.event_time_us).max(),
             ) else {
                 continue;
             };
-            let mut rows = rows;
-            if self.named() {
-                X::sort(&self.cfg, &mut rows);
-            }
             let bytes = write_rows(&rows, &self.cfg.columns, self.level())?;
             // (the model's `unique_names`: a name of its own, so a commit of an earlier attempt
             // at this version that lands late names the file it put, not this one)
@@ -2646,6 +2682,7 @@ impl<X: Ext> Exporter<X> {
             .files
             .iter()
             .filter(|(_, f)| f.size < self.cfg.target_file_bytes)
+            .filter(|(path, _)| !self.set_aside.lock().contains(*path))
         {
             let dir = path.rsplit_once('/').map_or("", |d| d.0);
             by.entry(dir.to_string())
@@ -2690,6 +2727,37 @@ impl<X: Ext> Exporter<X> {
         Ok(o)
     }
 
+    /// A compaction's next file, of `bytes` taken so far: its events to merge, `Some(None)`
+    /// where they wait for the next compaction, or None where the file is set aside. A file the
+    /// node cannot read, or one of more than half what a merge takes (no two such fit), stays
+    /// as it is, said in the log, and fails no pass and holds up no other file.
+    pub fn mergeable<T>(
+        &self,
+        path: &str,
+        file: Result<Vec<T>>,
+        bytes: &mut u64,
+        charge: impl FnOnce(&[T]) -> u64,
+    ) -> Option<Option<Vec<T>>> {
+        let limit = self.merge_bytes.load(Relaxed);
+        let why = match file {
+            Ok(file) => {
+                let n = charge(&file);
+                if n <= limit / 2 {
+                    if bytes.saturating_add(n) > limit {
+                        return Some(None);
+                    }
+                    *bytes += n;
+                    return Some(Some(file));
+                }
+                format!("{n} bytes of events, past half the {limit} a compaction takes")
+            }
+            Err(e) => format!("{e:#}"),
+        };
+        tracing::warn!("export: {path} left out of compaction: {why}");
+        self.set_aside.lock().insert(path.to_string());
+        None
+    }
+
     /// One compaction of `compact`: `picked`, files of the partition at `dir`, merged.
     pub async fn merge<A: Addon>(
         &self,
@@ -2705,8 +2773,17 @@ impl<X: Ext> Exporter<X> {
         let live = |accept: u64| keep.is_none_or(|k| accept.saturating_add(k) >= now);
         let prefix = st.prefix.clone();
         let (mut accept, mut epoch, mut rows, mut dropped) = (0, 0, vec![], false);
-        for (path, f) in &picked {
-            for r in self.read_file(&prefix, path, f.size).await? {
+        let (mut bytes, mut taken) = (0, vec![]);
+        for (path, f) in picked {
+            let at = Self::at(&prefix, &un_uri(&path).map_err(anyhow::Error::msg)?)?;
+            let (_, data) = (self.get_object(&at, f.size).await?)
+                .with_context(|| format!("{path}: a file of the table not in the store"))?;
+            let charge = |rows: &[Row]| bounds::events_bytes(rows, &self.cfg.columns);
+            let Some(file) = self.mergeable(&path, rows_of(data), &mut bytes, charge) else {
+                continue;
+            };
+            let Some(file) = file else { break };
+            for r in file {
                 match r.epoch >= floor && live(r.accept_ms) {
                     true => {
                         (accept, epoch) = (accept.max(r.accept_ms), epoch.max(r.epoch));
@@ -2715,6 +2792,11 @@ impl<X: Ext> Exporter<X> {
                     false => dropped = true,
                 }
             }
+            taken.push((path, f));
+        }
+        let picked = taken;
+        if picked.len() < 2 {
+            return Ok(());
         }
         let v = st.table.as_ref().context("no table")?.next;
         let r = rand::random::<u64>();
@@ -3293,8 +3375,28 @@ fn list_leaf(
 /// but `bytes` and no lock, and once it panicked it is dropped, never asked again. Only the
 /// reader's own steps are inside: `each` is this module's code, and its panic stays a panic
 /// (the fuzz targets find it). The panic hook still reports the reader's panic in the log.
-fn parquet_rows<T>(
+/// Every reader of a table's Parquet files reads them here (a build's own tables too), under
+/// `bounds`.
+pub fn parquet_rows<T>(
     bytes: Bytes,
+    each: impl FnMut(parquet::record::Row) -> Result<T>,
+) -> Result<Vec<T>> {
+    let limits = Limits {
+        page: bounds::PAGE_BOUND,
+        decoded: bounds::decoded_bound(bytes.len()),
+    };
+    parquet_rows_within(bytes, limits, each)
+}
+
+/// What `parquet_rows` holds a file to (`bounds`).
+struct Limits {
+    page: usize,
+    decoded: u64,
+}
+
+fn parquet_rows_within<T>(
+    bytes: Bytes,
+    limits: Limits,
     mut each: impl FnMut(parquet::record::Row) -> Result<T>,
 ) -> Result<Vec<T>> {
     use parquet::file::reader::{FileReader, SerializedFileReader};
@@ -3312,6 +3414,7 @@ fn parquet_rows<T>(
         "a Parquet schema of {n} elements in a footer of {footer} bytes, past the \
          {PARQUET_SCHEMA_BYTES} its paths can take"
     );
+    let file = bytes.clone();
     let open = std::thread::scope(|s| {
         let open = std::thread::Builder::new()
             .stack_size(PARQUET_STACK)
@@ -3320,6 +3423,13 @@ fn parquet_rows<T>(
             .map_err(|_| anyhow::anyhow!("a Parquet file's reader ended"))
     })??;
     let r = open?;
+    // (no page is read before every page's header is held to its bounds)
+    bounds::check_pages(
+        &file,
+        r.metadata(),
+        limits.page,
+        &mut bounds::Budget::new(limits.decoded),
+    )?;
     // (its readers of rows are built and read by a recursion a level too, on this thread)
     let depth = parquet_depth(r.metadata().file_metadata().schema());
     ensure!(
@@ -3328,9 +3438,12 @@ fn parquet_rows<T>(
     );
     let mut rows = parquet_step(move || RowIter::from_file_into(Box::new(r)))?;
     let mut out = vec![];
+    let mut budget = bounds::Budget::new(limits.decoded);
     // (on a panic the reader is dropped at once: nothing reads its half-made state)
     while let Some(row) = parquet_step(|| rows.next())? {
-        out.push(each(row?)?);
+        let row = row?;
+        budget.row(&row)?;
+        out.push(each(row)?);
     }
     Ok(out)
 }
