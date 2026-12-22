@@ -363,20 +363,7 @@ async fn digests(w: &mut Mesh, _agent: String, stream: String) {
 /// The official SDK's client (`mcp-tasks/tasks.mjs`), its packages installed once a run as the
 /// lockfile pins them: what it prints.
 fn sdk(w: &Mesh, args: &[&str]) -> String {
-    static INSTALLED: std::sync::Once = std::sync::Once::new();
-    let dir = format!("{}/tests/acceptance/mcp-tasks", env!("CARGO_MANIFEST_DIR"));
-    INSTALLED.call_once(|| {
-        let out = Command::new("npm")
-            .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
-            .current_dir(&dir)
-            .output()
-            .expect("npm");
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    });
+    let dir = clients::npm_ci("mcp-tasks");
     let url = format!("http://127.0.0.1:{}/mcp", w.http_port.unwrap());
     let out = Command::new("node")
         .arg("tasks.mjs")

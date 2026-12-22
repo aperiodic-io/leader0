@@ -169,6 +169,14 @@ await mailbox.commit();
 Python has the same: `inbox`, `Message(id, reply_to, body)` with `encode`, `decode` and
 `reply`, and `Leader0.send`, `requester` and `mailbox` (`leader0_client.gateway`).
 
+### `@aperiodic-io/leader0-client/claude-agent-sdk`: a Claude Agent SDK session store
+
+`new Leader0SessionStore(leader0)` as the
+[Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/session-storage)'s `sessionStore`: a
+session begun on one machine is resumed on another, by the Python SDK too
+([its page](../../docs/CLAUDE-AGENT-SDK.md)). It needs Node's or Bun's `node:crypto`, and no
+`@anthropic-ai/claude-agent-sdk` import.
+
 ### `@aperiodic-io/leader0-client/resumable-stream`: Vercel's resumable streams, without Redis
 
 The same API as Vercel's [`resumable-stream`](https://www.npmjs.com/package/resumable-stream):
