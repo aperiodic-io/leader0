@@ -2,11 +2,16 @@
 # What release.yml runs (docs/RELEASING.md), each step runnable by hand:
 #
 #   scripts/release.sh versions <version>          every manifest says <version>, or fail naming it
+#   scripts/release.sh third-party <file>          the licences of the crates in the shipped binaries
 #   scripts/release.sh binaries <version> <target> <out>
-#                                                  leader0-<version>-<target>.tar.gz of target/<target>/release
+#                                                  leader0-<version>-<target>.tar.gz of target/<target>/release,
+#                                                  with target/THIRD-PARTY.txt (third-party)
 #   scripts/release.sh c-tarballs <version> <out>  leader0-client-{c,cpp}-<version>.tar.gz
 #   scripts/release.sh c-check <version> <out>     each C/C++ tarball configured, built and installed
 #                                                  alone, and an example built against the install
+#   scripts/release.sh python-dists <version> <out>  the Python SDK's sdist, its pure wheel and its
+#                                                  Linux wheel with the trace codec (build, twine and
+#                                                  auditwheel on the PATH)
 #   scripts/release.sh notes <version>             the release's notes: docs/releases/<version>.md
 #   scripts/release.sh sums <dir>                  SHA256SUMS of the tarballs in <dir>
 #   scripts/release.sh next <version> <patch|minor|major|none>   the version after <version>
@@ -66,20 +71,31 @@ binaries() {
   local v=$1 target=$2 out=$3 name="leader0-$1-$2"
   local dir; dir=$(mktemp -d)
   mkdir -p "$dir/$name" "$out"
-  for b in leader0-node; do
+  for b in leader0-node leader0-node-single; do
     install -m 755 "$root/target/$target/release/$b" "$dir/$name/$b"
   done
   cp "$root/LICENSE" "$root/NOTICE" "$dir/$name/"
+  cp "$root/target/THIRD-PARTY.txt" "$dir/$name/" \
+    || die "no target/THIRD-PARTY.txt: scripts/release.sh third-party target/THIRD-PARTY.txt"
   cat > "$dir/$name/README.md" <<EOF
 # Leader0 $v ($target)
 
-- \`leader0-node\`: the node and its admin CLI
+- \`leader0-node\`: Core, the clustered node and its admin CLI
+- \`leader0-node-single\`: one node and its admin CLI
 
-Linux only, linked against glibc. Getting started: https://github.com/aperiodic-io/leader0#quickstart
+Linux only, linked against glibc. Getting started: https://github.com/aperiodic-io/leader0#quickstart-a-three-node-docker-cluster
 EOF
   tar -C "$dir" --owner=0 --group=0 --numeric-owner --sort=name -czf "$out/$name.tar.gz" "$name"
   rm -rf "$dir"
   echo "$out/$name.tar.gz"
+}
+
+# THIRD-PARTY.txt: every crate linked into the shipped binaries, with its licence and notice files.
+third_party() {
+  local out=$1
+  mkdir -p "$(dirname "$out")"
+  "$root/scripts/third-party.py" > "$out"
+  echo "$out"
 }
 
 # A client's directory as a tarball holds it: headers, sources, the build file, its pkg-config
@@ -151,6 +167,38 @@ notes() {
   cat "$f"
 }
 
+# The Python SDK's files for PyPI. The codec is a library of this machine's platform, so the wheel
+# that carries it is a platform's (auditwheel refuses one that needs a newer glibc than its tag
+# says), and the pure one, which every other platform installs, is built before the library is there.
+python_dists() {
+  local v=$1 out=$2 py=$root/clients/python w
+  w=$(mktemp -d)
+  rm -rf "$py"/build "$py"/src/leader0_client/libleader0_codec.*
+  python -m build --outdir "$out" "$py"
+  "$root/clients/codec/build.sh"
+  python -m build --wheel --outdir "$w" "$py"
+  python -m wheel tags --remove --platform-tag linux_x86_64 "$w"/*.whl
+  auditwheel repair --plat manylinux_2_34_x86_64 --wheel-dir "$out" "$w"/*.whl
+  rm -rf "$w"
+  twine check --strict "$out"/*
+  ls "$out"
+  python3 - "$v" "$out" <<'EOF'
+import glob, sys, zipfile
+v, out = sys.argv[1:]
+def one(pattern):
+    found = glob.glob(f"{out}/leader0_client-{v}{pattern}")
+    assert len(found) == 1, f"{pattern}: {found}"
+    return found[0]
+def codec(wheel): return any("libleader0_codec.so" in n for n in zipfile.ZipFile(wheel).namelist())
+one(".tar.gz")
+assert not codec(one("-py3-none-any.whl")), "the pure wheel carries one platform's codec"
+linux = one("-py3-none-manylinux_2_34_x86_64.whl")
+assert codec(linux), "the platform wheel has no codec"
+names = zipfile.ZipFile(linux).namelist()
+assert "leader0_client/libleader0_codec.NOTICES" in names, "the codec without its libraries' licenses"
+EOF
+}
+
 sums() { (cd "$1" && sha256sum -- *.tar.gz > SHA256SUMS && cat SHA256SUMS); }
 
 
@@ -208,7 +256,7 @@ def lock(t):
         if re.search(r'^name = "leader0-[\w-]+"$', b, re.M) and not re.search(r'^source = ', b, re.M):
             blocks[i] = re.sub(r'^version = "' + q + '"$', 'version = "' + new + '"', b, count=1, flags=re.M)
     return "\n[[package]]\n".join(blocks)
-for l in ("Cargo.lock", "fuzz/Cargo.lock"):
+for l in ("Cargo.lock", "fuzz/Cargo.lock", "jepsen/sidecar/Cargo.lock"):
     edit(l, lock)
 edit("clients/typescript/package.json", once(r'"version": "' + q + '"', '"version": "' + new + '"'))
 # (the lockfile's own version and its root package's: its first two)
@@ -262,15 +310,39 @@ crates_to_publish() {
 }
 
 # The files a version lives in (`manifests`, `set_version`), as a scratch copy holds them.
-VERSIONED="Cargo.toml Cargo.lock fuzz/Cargo.lock clients/rust/Cargo.toml
+VERSIONED="Cargo.toml Cargo.lock fuzz/Cargo.lock jepsen/sidecar/Cargo.lock clients/rust/Cargo.toml
   clients/rust/src/testkit.rs clients/typescript/package.json clients/typescript/package-lock.json
   clients/python/pyproject.toml clients/python/src/leader0_client/__init__.py clients/c/CMakeLists.txt
   clients/c/include/leader0.h clients/cpp/CMakeLists.txt CHANGELOG.md README.md clients/go/README.md"
+
+# A job that can publish (a registry's secret, or a token that may write anything, which is every
+# step's of its job) runs no build, which would run its dependencies' code. The builds are a list
+# of commands: a tripwire, not a proof.
+publishers_build_nothing() {
+  python3 - "$root/.github/workflows/release.yml" <<'EOF'
+import re, sys
+text = re.sub(r"(?m)(^|\s)#.*$", "", open(sys.argv[1]).read()).replace("\\\n", " ")
+head, body = text.split("\njobs:\n")
+credential = (r": *['\"]?write\b(?!\))|secrets: *inherit|\(\s*secrets\s*\)|secrets\s*\[|secrets\.\*"
+              r"|secrets\.(?!GITHUB_TOKEN\b)\w+(?! != '')\b")
+assert re.search(r"(?m)^permissions: \{ contents: read \}$", head) and not re.search(credential, head), "the workflow's own permissions or env"
+jobs = dict(re.findall(r"^  ([\w-]+):[^\n]*\n(.*?)(?=^  [\w-]+:|\Z)", body, re.M | re.S))
+can = {n for n, b in jobs.items() if re.search(credential, b)}
+assert can == {"draft", "images", "crates-publish", "npm-publish", "pypi-publish", "release"}, f"jobs that can publish: {can}"
+builds = (r"\bnpm\b.* (ci|i|install|pack|run|test)\b|\bnpx\b|-m +build\b|\buv +build|python-dists|c-check|\bcmake\b|\bgo +(build|install|run|test|vet)\b|\b(build|ci)\.sh"
+          r"|\bpip3? +install +(?!-q --only-binary :all: twine$)|\bcargo +(\+\S+ +)?(b|build|check|rustc|r|run|t|test|nextest|install|package)\b"
+          r"|\bcargo +publish(?!.*--no-verify)|\bnpm +publish(?!.*--ignore-scripts)")
+for n in sorted(can):
+    m = re.search(builds, jobs[n], re.M)
+    assert not m, f"{n} builds beside its credential: {m[0]}"
+EOF
+}
 
 # Its own check (CI's release dry run runs it): `next` counts as semver does, and `set-version`
 # on a copy of this tree moves every version source, and only those, so that `versions` then
 # passes for the new version and fails for the old.
 self_test() {
+  publishers_build_nothing
   local t; t=$(mktemp -d)
   trap 'rm -rf "$t"' RETURN
   expect() { [ "$2" = "$3" ] || die "self-test: $1: got '$2', want '$3'"; }
@@ -298,25 +370,37 @@ self_test() {
   ! grep -q "$old" "$t/README.md" || die "self-test: README.md still names $old"
   grep -q "ghcr.io/aperiodic-io/leader0:$new" "$t/README.md" \
     || die "self-test: README.md does not use the node image at $new"
-  for l in fuzz/Cargo.lock; do
+  for l in fuzz/Cargo.lock jepsen/sidecar/Cargo.lock; do
     ! grep -A1 -E '^name = "leader0-(client|wire|node|storage)"$' "$t/$l" | grep -q "^version = \"$old\"" \
       || die "self-test: $l still has a workspace crate at $old"
   done
   ! ("$t/scripts/release.sh" set-version "$new" > /dev/null 2>&1) || die "self-test: set-version to the version it is at went on"
+  # a binaries tarball holds the licences of the crates built into them, or is not made
+  mkdir -p "$t/target/fake/release"
+  cp "$root/LICENSE" "$root/NOTICE" "$t/"
+  for b in leader0-node leader0-node-single; do echo binary > "$t/target/fake/release/$b"; done
+  ! "$t/scripts/release.sh" binaries "$new" fake "$t/dist" > /dev/null 2>&1 \
+    || die "self-test: a binaries tarball was made with no target/THIRD-PARTY.txt"
+  echo "the notices" > "$t/target/THIRD-PARTY.txt"
+  "$t/scripts/release.sh" binaries "$new" fake "$t/dist" > /dev/null
+  expect "the tarball's THIRD-PARTY.txt" "$(tar -xzOf "$t/dist/leader0-$new-fake.tar.gz" "leader0-$new-fake/THIRD-PARTY.txt")" "the notices"
+  "$root/scripts/third-party.py" test
   echo "release.sh: self-test passed ($old -> $new)"
 }
 
 cmd=${1:-}; shift || true
 case $cmd in
   versions) versions "$@" ;;
+  third-party) third_party "$@" ;;
   binaries) binaries "$@" ;;
   c-tarballs) c_tarballs "$@" ;;
   c-check) c_check "$@" ;;
+  python-dists) python_dists "$@" ;;
   notes) notes "$@" ;;
   sums) sums "$@" ;;
   next) next "$@" ;;
   crates-to-publish) crates_to_publish "$@" ;;
   set-version) set_version "$@" ;;
   test) self_test ;;
-  *) sed -n '2,18p' "$0" >&2; exit 64 ;;
+  *) sed -n '2,21p' "$0" >&2; exit 64 ;;
 esac

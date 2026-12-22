@@ -119,15 +119,16 @@ log the furthest), not the Go SDK's by order.
 `@aperiodic-io/leader0-client/gateway` is a client of a Leader0 gateway's HTTP API: append,
 read, tail, own a stream, fork it, delete, list, usage, a journal of an agent's tool calls,
 mailboxes and cassettes. It uses only the platform (`fetch`, a `ReadableStream`), and
-`resumable-stream` is built on it. The gateway is not built from this repository yet.
+`resumable-stream` is built on it. The gateway is `leader0-gateway-community`
+(`crates/gateway-community`).
 
 An encoder (`writer`, `claim(stream, { encode: true })`) reads `codec.wasm` beside
-`gateway/codec.js`, built from the trace codec's crate, which the package does not carry yet:
+`gateway/codec.js`, which the package carries. In a checkout, build it with `../codec/build.sh` (Rust and clang):
 everything else works without it.
 
 Tests are in `tests/gateway`, against a fake gateway. The live ones run only when
 `LEADER0_BIN_DIR` names a directory holding `leader0-node` and `leader0-gateway-community`,
-and those that encode only when `codec.wasm` is there; both are skipped otherwise.
+and those that encode only when `codec.wasm` is there (`ci.sh` builds it); both are skipped otherwise.
 
 ### Agent mailboxes: request and reply by correlation id
 

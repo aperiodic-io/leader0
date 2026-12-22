@@ -60,6 +60,15 @@ SAME_B = [1.966, 1.726, 1.914, 1.888, 1.799, 1.807]
 assert verdict(SAME_A, SAME_B, 0.08, lower=True)[0] and verdict(SAME_B, SAME_A, 0.08, lower=True)[0], "identical builds must pass"
 print("perf-gate CPU per message verdict: ok")
 
+# Values under 1 are judged as they are (the CPU per message row is ~0.7 us: a floor of 1 read
+# every sample as 1, a row that could not fail). One build in two sessions, 5 runs each:
+ONE = [0.646, 0.666, 0.684, 0.718, 0.728]
+AGAIN = [0.658, 0.742, 0.741, 0.675, 0.732]
+assert not verdict(ONE, [1.2 * x for x in ONE], 0.08, lower=True)[0], "20% more CPU/msg under 1 us must fail"
+assert verdict(ONE, AGAIN, 0.08, lower=True)[0] and verdict(AGAIN, ONE, 0.08, lower=True)[0], "identical builds must pass"
+assert verdict([0, 0], [0, 0], 0.5, lower=True)[0], "a stall of 0 ms on both sides passes"
+print("perf-gate verdict under 1: ok")
+
 # The Go SDK's CPU path (BenchmarkProducerAndSubscriberPath, MB/s): its output read, and a base
 # from before the benchmark (a test binary that runs none) is no sample.
 from gate import go_mb_per_s  # noqa: E402
@@ -97,11 +106,10 @@ assert seen == [("base-dir", "/tmp", 18030, "head-dir")], seen
 print("perf-gate owned base node separate from driver: ok")
 
 # The single-stream rows: one owned stream against one plain stream at the same shape (one
-# producer, batches of 100, one append in flight, one node, fsync before the ack). Each
+# producer, batches of 100, one append in flight, 3 nodes, 2 copies, fsync before the ack). Each
 # runs unthrottled: a fixed offered rate below capacity made msg/s the offered rate (10,016.7 on
 # every run), a row that cannot fail. With one append in flight, nothing queues behind it, so the
-# same run's ack p99 is the path's latency, not a queue's. The p99 is in microseconds: the
-# verdict reads a lower-is-better value below 1 as 1, and ~0.6 ms rows judged 1.000 on any head.
+# same run's ack p99 is the path's latency, not a queue's. The p99 is in microseconds.
 import json as _json  # noqa: E402
 cmds, configs = [], []
 class FakeNode:
@@ -110,11 +118,11 @@ class FakeNode:
     def wait(self): pass
 def fake_subprocess_run(cmd, **kw):  # `leader0-node init`: the nodes' configs as it writes them
     d = cmd[cmd.index("--dir") + 1]
-    assert cmd[cmd.index("--nodes") + 1] == "1", f"the gate runs one node: {cmd}"
-    _json.dump({"flush_delay_ms": 0}, open(f"{d}/node-0.json", "w"))
+    for i in range(3):
+        _json.dump({"flush_delay_ms": 0}, open(f"{d}/node-{i}.json", "w"))
 def fake_run(cmd, timeout, d):  # the bench: what it was asked, and its report
     cmds.append(cmd)
-    configs.append(_json.load(open(f"{d}/node-0.json")))
+    configs.extend(_json.load(open(f"{d}/node-{i}.json")) for i in range(3))
     owned = cmd[1] == "owned"
     open(cmd[cmd.index("--json") + 1], "w").write(_json.dumps(
         {"msgs_per_sec": 160e3 if owned else 170e3, "ack_p99_us": 900 if owned else 800}) + "\n")
@@ -134,7 +142,7 @@ for c in cmds:
     assert (arg(c, "--producers"), arg(c, "--batch")) == ("1", "100"), c
     assert arg(c, "--rate") in (None, "0"), f"a single-stream run must be unthrottled: {c}"
     assert "--pipelined" not in c, f"one append in flight, as an owner has: {c}"
-assert arg(cmds[1], "--copies") == "1" and "--latency" in cmds[1], cmds[1]
+assert arg(cmds[1], "--copies") == "2" and "--latency" in cmds[1], cmds[1]
 assert all(c["flush_delay_ms"] == 0 for c in configs), configs
 # a head whose ack is 3x slower fails its row; the same code's spread passes
 P99_BASE = [880.0, 910.0, 1250.0, 870.0, 905.0]

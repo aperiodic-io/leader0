@@ -80,7 +80,7 @@ pub enum Edition {
 
 /// What a binary that runs one node says of a cluster's setting or request.
 pub const ONE_NODE: &str =
-    "this binary runs one node; clustering is the Enterprise edition's, see /editions/ in the docs";
+    "this binary runs one node; for a cluster run leader0-node (Core), see /editions/ in the docs";
 
 /// Why a node on its own refuses `what` of a cluster (`config::edition`, `edition_serves`).
 pub fn one_node(what: impl std::fmt::Display) -> anyhow::Error {
@@ -320,12 +320,6 @@ pub mod ext {
         fn owned_class(&self, _stream: &str) -> bool {
             false
         }
-        /// Whether a claim of the stream needs only a majority by its owned class: the node's
-        /// list owns it and every node of that list goes by it, or by a newer one that owns
-        /// it (crates/models/src/owned_writer.rs, rule `class_settled`).
-        fn classed(&self, _stream: &str) -> bool {
-            false
-        }
         /// Whether the stream's requests wait for the node's first copy of the tenants' classes.
         fn class_unknown(&self, stream: &str) -> bool;
         /// Whether a request of `ident` for the stream goes to one of the stream's nodes.
@@ -403,7 +397,7 @@ pub mod ext {
             ident: Ident,
         ) -> BoxFuture<'static, Result<ControlResp>>;
         /// The owner of an owned stream's request (`Kind::Owner`, `OwnerReq`; `tail`: an
-        /// append's batch), when the cluster runs it: its answer as `owner::serve` encodes it.
+        /// append's batch), when the cluster runs it: its answer as `encode_owner` encodes it.
         /// None: the node runs it alone (`owner::Local`, crates/models/src/owned_local.rs), as
         /// a node with no cluster does.
         fn owner(
@@ -413,14 +407,6 @@ pub mod ext {
         ) -> Option<BoxFuture<'static, Bytes>> {
             None
         }
-        /// The cluster's nodes by its list, this one among them: those an owner on this node
-        /// asks (`owner::Mesh`).
-        fn members(&self) -> Vec<u32>;
-        /// Peer `id`'s answer to an owner's request `c` (`owner::Mesh::call`): a
-        /// `Control::Own` with its batch in binary to a peer that speaks `OWNER_PROTOCOL`
-        /// (`OwnerReq::Peer`), else in JSON. An error that is `NotSent`: the peer could not be
-        /// dialled, and was sent nothing.
-        fn peer_owner(self: Arc<Self>, id: u32, c: Control) -> BoxFuture<'static, Result<Frame>>;
         /// Restores a batch whose copy here (at `lsn`) does not read, from a peer.
         fn restore(self: Arc<Self>, id: BatchId, lsn: u64) -> BoxFuture<'static, Result<()>>;
         /// A batch was logged in place of another (the archive takes note).
@@ -658,8 +644,6 @@ pub struct LocalNode<A: Addon = NoAddon> {
     /// How many of `contested`'s entries are hidden, changed under its lock: 0, the normal
     /// state, lets a read skip the lock (`hidden_end`, `owner_ends`).
     hidden: AtomicUsize,
-    /// The owners of owned streams this node runs for clients (`Kind::Owner`, `owner`).
-    pub owners: crate::owner::Owners<A>,
     /// The owners of owned streams this node runs alone, with no cluster's (`owner::Local`).
     pub owner_local: crate::owner::Local,
     /// Striped per-stream gates serializing a plain writer's admission and durable storage
@@ -775,11 +759,6 @@ impl<A: Addon> LocalNode<A> {
         self.ext.get().and_then(std::sync::Weak::upgrade)
     }
 
-    /// Whether a claim of `stream` needs only a majority by its owned class (`Ext::classed`).
-    pub(crate) fn owned_classed(&self, stream: &str) -> bool {
-        self.ext().is_some_and(|x| x.classed(stream))
-    }
-
     /// This node's failure domain.
     fn domain(&self) -> String {
         self.ext()
@@ -796,26 +775,11 @@ impl<A: Addon> LocalNode<A> {
         self.ext().map_or(1, |x| x.majority())
     }
 
-    /// The nodes an owner on this node asks (`owner::Mesh`): the cluster's, or this one alone.
-    pub(crate) fn members(&self) -> Vec<u32> {
-        self.ext()
-            .map_or_else(|| vec![self.cfg.id], |x| x.members())
-    }
-
-    /// Node `id`'s answer to an owner's request (`owner::Mesh::call`): this node's own, as a
-    /// peer's request is answered, or a peer's.
+    /// This node's answer to its own owner's request, as a peer's owner is answered.
     #[doc(hidden)] // (a cluster's owner: `ext::Ext::owner`)
-    pub async fn owner_call(self: &Arc<Self>, id: u32, c: Control) -> Result<Frame> {
-        if id == self.cfg.id {
-            return self
-                .serve_control(c, 0, Ident::Peer(id, self.incarnation))
-                .await;
-        }
-        // (no peers: nothing was sent)
-        let x = (self.ext()).ok_or_else(|| {
-            leader0_wire::client::NotSent(anyhow::anyhow!("this node has no peers"))
-        })?;
-        x.peer_owner(id, c).await
+    pub async fn owner_call(self: &Arc<Self>, c: Control) -> Result<Frame> {
+        self.serve_control(c, 0, Ident::Peer(self.cfg.id, self.incarnation))
+            .await
     }
 
     /// What a reader of this node reads (`c`, a read: a fork's, `addon::Addon::fork`).

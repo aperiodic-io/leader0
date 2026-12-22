@@ -52,7 +52,7 @@ func nodeBinary(t *testing.T) string {
 		bin = "../../target/release/leader0-node" // leader0's own build, from clients/go
 	}
 	if _, err := os.Stat(bin); err != nil {
-		t.Skipf("no leader0-node at %s (in leader0: cargo build --release -p leader0-tenancy --bin leader0-node; else set LEADER0_NODE: the binary is in ghcr.io/aperiodic-io/leader0 at /usr/local/bin/leader0-node)", bin)
+		t.Skipf("no leader0-node at %s (in leader0: cargo build --release --bin leader0-node; else set LEADER0_NODE: the binary is in ghcr.io/aperiodic-io/leader0 at /usr/local/bin/leader0-node)", bin)
 	}
 	abs, _ := filepath.Abs(bin)
 	return abs
@@ -701,7 +701,7 @@ func TestAFollowOfSeveralStreamsGoesOnWhenItsNodeIsKilled(t *testing.T) {
 // binary that lost its edition, a failure. Its other refusals (write caching, an archive,
 // --tenant) are a failure on any run.
 func TestOnlyTheClusterRefusalSkipsAndOnlyOnTheCommunityRun(t *testing.T) {
-	nodes := "Error: --nodes 3: this binary runs one node; clustering is the Enterprise edition's, see /editions/ in the docs\n"
+	nodes := "Error: --nodes 3: this binary runs one node; for a cluster run leader0-node (Core), see /editions/ in the docs\n"
 	if err := communityRefusal(nodes, true); !errors.Is(err, errCommunity) {
 		t.Fatalf("the cluster refusal on the Community run: %v", err)
 	}

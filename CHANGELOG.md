@@ -6,6 +6,23 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- The node's release tarballs and images hold `THIRD-PARTY.txt`, the licence and notice files of
+  the crates built into `leader0-node` and `leader0-node-single`
+  (in the images, under `/usr/share/doc/leader0/`).
+
+- A cluster's nodes that settled under a list without a node it left out while that node was down
+  promise no claim of a stream it may hold a plain writer's batch of, until it is back
+  (`leader0_settled_without{node}`, docs/runbooks/replace-a-node.md). Before, an owner could claim
+  the stream beside an acknowledged batch. While a node records such a one, its record of the
+  list (in `streams.redb`) is of format 5, which the release before refuses by name: wait for the metric to go before a rollback.
+
+- A control-plane voter started on an empty directory waits for a majority of each voter set the
+  other nodes name before it takes a leader's word, and its log says for which nodes. Before, half
+  of them was enough, and it could help a deposed leader commit over a newer one's entries.
+
+- An owner's append that every node left in the list refused is answered as refused, not with an
+  unknown outcome, when a node of the stream has left the cluster.
+
 - The agents' features are here, built from source: `leader0-node-single-agents`
   (`crates/node-agents`), a node with a stream class for agent sessions (`extents`: each request
   of a session stored as what it adds to the one before it), a read of one such event rebuilt,
@@ -13,12 +30,25 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   OpenTelemetry spans as a table; the Rust SDK's agent features (`clients/rust-agents`:
   mailboxes, request and reply, sessions, checkpoints, appendable messages, forks); and the trace
   codec (`clients/codec`). `leader0-node` is unchanged: it refuses each by name.
+- The gateway is here, built from source: `leader0-gateway-community` (`crates/gateway`,
+  `crates/gateway-community`), a door to a node for clients with no SDK. Over HTTP it appends,
+  reads and tails streams, owns and forks them, commits positions, and gives read-only links,
+  digests and exports of a stream. Above streams it serves Durable Streams, OTLP/HTTP traces and
+  logs, a recording proxy to model providers, MCP (with tasks) and A2A. `leader0-gateway-community
+  dev` runs a node and the door in one process with no config. `leader0` (`crates/cli`) is the
+  same door from a shell. The agent trace router (`crates/router`) is a library here: this gateway
+  refuses a config with a `router` section. A stream's digest is of version 1, which its separators
+  name (`leader0-chain-v1`, `leader0-digest-v1`): one made with others is refused.
+
+- The SDKs' packages carry the trace codec, for the encoders of their gateway clients: the npm
+  package, and the Python wheel for Linux x86_64 with glibc 2.34 or newer. Elsewhere
+  the Python package has everything else, and encodes where `LEADER0_CODEC` names the library.
 
 - A Delta export goes on when local retention trims a writer's log past sequence `i64::MAX` (a Delta
   long): that log is held there with a warning. Before, every export pass failed after it had written
   its Parquet files, and no stream of the table was exported.
 
-- A node with no cluster (`leader0-node`) runs an owned stream's owner on its own copy of the
+- A node with no cluster (`leader0-node-single`) runs an owned stream's owner on its own copy of the
   stream, with no multi-node coordinator: the answers an owner's client sees are the same.
 
 - A node whose copy record of an owned stream in `streams.redb` does not read refuses to start, naming
@@ -27,19 +57,14 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   (written by a release older than the one before this), refused by name before at the stream's first use, is refused at the
   start the same way.
 
-- leader0 is one node: clustering (replication, repair, placement, moves, failover, the control
-  plane, archive takeover) is the Enterprise edition's and leaves this repository with
-  `crates/cluster`, its models and the Jepsen suite. The one-node binary (`leader0-node-community`
-  in 0.9.0) is now `leader0-node`, the image's and the tarballs' only binary. It refuses a
-  cluster's config by name (`peers`, `target_copies > 1`, `control`, write caching), as 0.9.0's
-  one-node binary did, now saying that clustering is the Enterprise edition's. `leader0-node
-  demo`, a command of the clustered binary, is gone: write with an SDK (README's quickstart).
-  `serve --runtime multi-thread` is `serve --threads N`. The clustered binary's mimalloc went with
-  it: the node allocates with glibc's malloc, as the one-node binary always has, and holds more
-  memory at many thousands of streams (docs/MEMORY.md, finding 18).
+- The one-node binary `leader0-node-community` is now `leader0-node-single`: anything that builds or runs it by name
+  (`cargo build --bin`, the release tarballs, `LEADER0_NODE_BIN`) must switch.
 
 - The Community image `ghcr.io/aperiodic-io/leader0-community` is no longer published (the 0.9.0 tags stay).
   Run one node from `ghcr.io/aperiodic-io/leader0` with a one-node config (`leader0-node init --nodes 1`).
+
+- `leader0-node demo` waits for the copies the SDKs' producers do, two or fewer on a smaller cluster,
+  unless `--copies` says otherwise: on one node it no longer has its appends refused.
 
 - Every SDK's producer refused by a node's fence (ack `Rejected`) goes on past the newest epoch
   of its writer that the stream's nodes name (`Control::Ends`), not at its clock alone: a

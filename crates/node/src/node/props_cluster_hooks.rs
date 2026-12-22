@@ -363,26 +363,6 @@ async fn the_bytes_a_frame_on_its_way_holds_are_counted_by_whose_it_is() {
     assert_eq!(node.admitted_bytes(), (1_004, 2_004));
 }
 
-/// Why (OwnedWriter rule `class_settled`): a claim takes the majority by a stream's owned
-/// class only when the node's cluster says so (`Ext::classed`), which the owner's mesh asks
-/// (`Mesh::classed`); a node with no cluster, or one that says not, claims none by a class.
-#[tokio::test]
-async fn a_claim_goes_by_a_class_only_as_the_node_s_cluster_says() {
-    for classed in [false, true] {
-        let d = tempfile::tempdir().unwrap();
-        let node = Node::open(config(d.path())).await.unwrap();
-        let mesh = crate::owner::Mesh::of(&node);
-        assert!(!node.owned_classed("s") && !mesh.classed("s"), "no cluster");
-        let _x = Fake {
-            classed,
-            ..Default::default()
-        }
-        .attach(&node);
-        assert_eq!(node.owned_classed("s"), classed);
-        assert_eq!(mesh.classed("s"), classed);
-    }
-}
-
 /// Why (review of the owned class, rule `adopt_clean`): while a list that makes a class owned
 /// holds every stream's plain-write gate (`hold_plain_writes`), repair's plain batch waits for
 /// it, though it is never refused: one stored under it is one the look at what the node holds

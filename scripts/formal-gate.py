@@ -33,16 +33,16 @@ NOT_GATED = (":(exclude)crates/models/", ":(exclude)crates/models-private/", ":(
 # Process setup, transport setup, and test-only sources are outside the gate, and so is every
 # crate's binaries' `src/bin/` (a main: argument parsing and process setup).
 EXEMPT = {
-    "crates/tenancy/src/bin/": "the Enterprise leader0-node CLI: the tenants' commands' argument parsing",
-    "crates/node/src/bin/": "the leader0-node CLI: argument parsing and process setup",
-    "crates/node/src/community.rs": "the leader0-node CLI's body, which a build with an addon's binary runs too",
+    "crates/cluster/src/bin/": "the leader0-node binary: its main",
+    "crates/cluster/src/cli.rs": "the leader0-node CLI: argument parsing and process setup",
+    "crates/node/src/bin/": "the leader0-node-single CLI: argument parsing and process setup",
+    "crates/node/src/community.rs": "the leader0-node-single CLI's body, which a build with an addon's binary runs too",
     "crates/node/src/sigterm.rs": "process setup: SIGTERM's thread (the drain it starts is gated)",
     "crates/node/src/panics.rs": "process setup: the panic hook, which aborts (an abort writes no coverage; its rule and its abort are tested, spec/README.md)",
     "crates/wire/src/transport.rs": "TCP dialing and DNS resolution",
     "clients/rust/src/testkit.rs": "Docker testkit harness for standalone Rust SDK tests",
     "crates/gateway-community/src/main.rs": "the leader0-gateway-community binary: its tenancy, and serve.rs",
     "crates/gateway-community/src/serve.rs": "the gateways' CLI: argument parsing and process setup",
-    "crates/tenancy/src/main.rs": "the leader0-gateway binary: its tenancy, and the gateway's serve.rs",
     "crates/cli/src/main.rs": "the leader0 CLI's main: the environment and the exit status",
     "crates/kafka/src/main.rs": "the leader0-kafka binary: its config file and process setup",
     "crates/node/src/test_util.rs": "test code: the log capture the node's dependents' tests share (`test-util`)",
@@ -50,8 +50,8 @@ EXEMPT = {
 # Files of declarations only (`mod`, `pub use`): llvm-cov gives them no record at all.
 # What a build `--without` a feature holds (ci.yml's test-leader0, the design notes §6.5): the
 # formal-coverage job judges every other crate's lines
-WITHOUT = ("crates/wire/src/", "crates/node/src/", "crates/tenancy/src/", "clients/rust/src/")
-DECLARATIONS = {"crates/node/src/lib.rs", "crates/storage/src/lib.rs", "crates/wire/src/lib.rs"}
+WITHOUT = ("crates/wire/src/", "crates/node/src/", "crates/cluster/src/", "clients/rust/src/")
+DECLARATIONS = {"crates/cluster/src/lib.rs", "crates/node/src/lib.rs", "crates/storage/src/lib.rs", "crates/wire/src/lib.rs"}
 
 
 def hits(lcov):
@@ -200,46 +200,46 @@ def test():
     code = "pub fn f(x: u64) -> u64 {\n    let y = x + 1;\n    y * 2\n}\n"
     tests = "\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {}\n}\n"
     moved = "fn g(values: &[u64]) -> u64 {\n    let total: u64 = values.iter().sum();\n    total * 3\n}\n"
-    lcov_a = "SF:{root}/crates/kafka/src/a.rs\nDA:1,{n}\nDA:2,{n}\nDA:3,{n}\nend_of_record\n"
+    lcov_a = "SF:{root}/crates/cluster/src/a.rs\nDA:1,{n}\nDA:2,{n}\nDA:3,{n}\nend_of_record\n"
     cases = [
         # (what, {path: head content}, lcov, passes)
-        ("no coverage data at all", {"crates/kafka/src/a.rs": code}, "", False),
-        ("a record of another file only", {"crates/kafka/src/a.rs": code},
-         "SF:{root}/crates/kafka/src/b.rs\nDA:1,1\nend_of_record\n", False),
-        ("a record under a path that is not the file's", {"crates/kafka/src/a.rs": code},
-         "SF:{root}/crates/kafka/src/a.rs.orig\nDA:1,1\nDA:2,1\nDA:3,1\nend_of_record\n", False),
+        ("no coverage data at all", {"crates/cluster/src/a.rs": code}, "", False),
+        ("a record of another file only", {"crates/cluster/src/a.rs": code},
+         "SF:{root}/crates/cluster/src/b.rs\nDA:1,1\nend_of_record\n", False),
+        ("a record under a path that is not the file's", {"crates/cluster/src/a.rs": code},
+         "SF:{root}/crates/cluster/src/a.rs.orig\nDA:1,1\nDA:2,1\nDA:3,1\nend_of_record\n", False),
         ("a documentation change", {"the design notes": "words\n"}, "", True),
         # (the crates gated are every crate's src/, so one an export does not hold is not named here)
         ("a protocol model's source, not gated", {"crates/models/src/x.rs": code}, "", True),
         ("a private protocol model's source, not gated", {"crates/models-private/src/x.rs": code}, "", True),
         ("a crate no list names, gated", {"crates/newcrate/src/x.rs": code}, "", False),
         ("a binary's main, of any crate, exempt", {"crates/newcrate/src/bin/x.rs": code}, "", True),
-        ("a change to tests only, of a file with no record", {"crates/kafka/src/c.rs": tests}, "", True),
-        ("a declarations-only file, exempt", {"crates/storage/src/lib.rs": "pub mod a;\npub mod b;\n"}, "", True),
+        ("a change to tests only, of a file with no record", {"crates/cluster/src/c.rs": tests}, "", True),
+        ("a declarations-only file, exempt", {"crates/cluster/src/lib.rs": "pub mod a;\npub mod b;\n"}, "", True),
         ("any crate's file of declarations only (modules, uses, docs), exempt",
          {"crates/newcrate/src/lib.rs": "//! x\n\n#[cfg(test)]\nmod t;\npub mod a;\npub use a::B;\n"}, "", True),
-        ("every changed line run", {"crates/kafka/src/a.rs": code}, lcov_a.replace("{n}", "1"), True),
-        ("a changed line not run", {"crates/kafka/src/a.rs": code}, lcov_a.replace("{n}", "0"), False),
+        ("every changed line run", {"crates/cluster/src/a.rs": code}, lcov_a.replace("{n}", "1"), True),
+        ("a changed line not run", {"crates/cluster/src/a.rs": code}, lcov_a.replace("{n}", "0"), False),
         # a test-only item above the code: the code after it is still gated (it was not, and
         # most of archive.rs went unchecked behind a `#[cfg(test)] const`)
         ("code after a test-only item, not run",
-         {"crates/kafka/src/a.rs": "#[cfg(test)]\nconst T: u8 = 1;\n" + code},
-         "SF:{root}/crates/kafka/src/a.rs\nDA:3,0\nDA:4,0\nDA:5,0\nend_of_record\n", False),
+         {"crates/cluster/src/a.rs": "#[cfg(test)]\nconst T: u8 = 1;\n" + code},
+         "SF:{root}/crates/cluster/src/a.rs\nDA:3,0\nDA:4,0\nDA:5,0\nend_of_record\n", False),
         ("a test-only item's own lines, not run",
-         {"crates/kafka/src/a.rs": code + "#[cfg(test)]\nfn helper() {\n    let _ = 1;\n}\n"},
+         {"crates/cluster/src/a.rs": code + "#[cfg(test)]\nfn helper() {\n    let _ = 1;\n}\n"},
          lcov_a.replace("{n}", "1") .replace("end_of_record", "DA:6,0\nDA:7,0\nend_of_record"), True),
         ("production code after an inline test module, not run",
-         {"crates/kafka/src/a.rs": tests + code},
-         "SF:{root}/crates/kafka/src/a.rs\nDA:7,0\nDA:8,0\nDA:9,0\nend_of_record\n", False),
+         {"crates/cluster/src/a.rs": tests + code},
+         "SF:{root}/crates/cluster/src/a.rs\nDA:7,0\nDA:8,0\nDA:9,0\nend_of_record\n", False),
         ("production code after an external proof module, not run",
-         {"crates/kafka/src/a.rs": "#[cfg(kani)]\nmod proofs;\n" + code},
-         "SF:{root}/crates/kafka/src/a.rs\nDA:3,0\nDA:4,0\nDA:5,0\nend_of_record\n", False),
+         {"crates/cluster/src/a.rs": "#[cfg(kani)]\nmod proofs;\n" + code},
+         "SF:{root}/crates/cluster/src/a.rs\nDA:3,0\nDA:4,0\nDA:5,0\nend_of_record\n", False),
         ("production code after a module with a brace in a literal, not run",
-         {"crates/kafka/src/a.rs": '#[cfg(test)]\nmod tests {\n    fn helper() { println!("{{"); }\n}\n' + code},
-         "SF:{root}/crates/kafka/src/a.rs\nDA:5,0\nDA:6,0\nDA:7,0\nend_of_record\n", False),
+         {"crates/cluster/src/a.rs": '#[cfg(test)]\nmod tests {\n    fn helper() { println!("{{"); }\n}\n' + code},
+         "SF:{root}/crates/cluster/src/a.rs\nDA:5,0\nDA:6,0\nDA:7,0\nend_of_record\n", False),
         ("a test helper is exempt when production code follows it",
-         {"crates/kafka/src/a.rs": "#[cfg(test)]\nmod tests {\n    fn helper() {}\n}\n" + code},
-         "SF:{root}/crates/kafka/src/a.rs\nDA:3,0\nDA:5,1\nDA:6,1\nDA:7,1\nend_of_record\n", True),
+         {"crates/cluster/src/a.rs": "#[cfg(test)]\nmod tests {\n    fn helper() {}\n}\n" + code},
+         "SF:{root}/crates/cluster/src/a.rs\nDA:3,0\nDA:5,1\nDA:6,1\nDA:7,1\nend_of_record\n", True),
         ("a module requiring test and another cfg is exempt",
          {"crates/storage/src/a.rs": '#[cfg(all(test, shuttle))]\nmod model_shuttle {\n    fn t() {}\n}\n'},
          "", True),
@@ -299,8 +299,8 @@ def test():
         # (the formal-coverage job cats the shards' reports, and llvm-cov ends one with no
         # newline: the next shard's first record, clients/codec/src/lib.rs, went unread)
         ("every changed line run in the second of two shards' reports, cat'ed",
-         {"crates/kafka/src/a.rs": code},
-         lcov_a.replace("{n}", "0") + "SF:{root}/crates/kafka/src/b.rs\nDA:1,1\nend_of_record"
+         {"crates/cluster/src/a.rs": code},
+         lcov_a.replace("{n}", "0") + "SF:{root}/crates/cluster/src/b.rs\nDA:1,1\nend_of_record"
          + lcov_a.replace("{n}", "1").rstrip("\n"), True),
     ]
     failed = 0
