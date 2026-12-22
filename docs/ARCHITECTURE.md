@@ -222,7 +222,7 @@ lowest open since (`Store::rejoin`, `Inventory` (`crates/models/src/mesh_a.rs`))
 taking the repair lock, the hand-off apart), `leader0_peer_requests_total{kind}` (outgoing
 `Placement`, `Inventory` (one per page) and `FetchLog` calls, failures included, from any caller),
 `leader0_lists_pulled_total` (answers to those `Placement` calls that brought a list of nodes: it
-stands still while every node goes by one list), `leader0_inventory_frontiers_total` (frontiers
+stands still while every node goes by one list and is of a release that says so), `leader0_inventory_frontiers_total` (frontiers
 decoded from peers' inventory pages, repeats included) and `leader0_inventory_frontiers_dropped_total` (of those, ones the fetch scan skipped
 because this node does not hold the stream; an interrupted scan leaves some unexamined).
 
@@ -1435,7 +1435,7 @@ the nodes the list adds, and off the nodes it leaves out.
 - **A list has a version**, one above the newest any node goes by. A node goes by the newest
   list it has seen: the operator's command sends it to every node, and a node it did not reach
   takes it from a peer in its next repair pass. The ask names the list the asker goes by, by its
-  version and a hash of all of it, and a peer that goes by that one says so in place of sending it
+  version and a hash of all of it (of a config's list, all but the addresses), and a peer that goes by that one says so in place of sending it
   (`NodeOf::ask_list`; ListPull, crates/models/src/list_pull.rs). Of two lists given one version,
   every node ends on the same one. The list is in `<data_dir>/streams.redb` (format 4, `Db::placement`;
   `placement.json` before streams.redb 11, carried into it at the first start) before a node

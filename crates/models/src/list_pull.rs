@@ -1,4 +1,4 @@
-//! How a list of nodes spreads (`Node::ask_list`, `crates/cluster/src/node.rs`): each node asks
+//! How a list of nodes spreads (`NodeOf::ask_list`, `crates/cluster/src/node/lists.rs`): each node asks
 //! each peer, every repair pass, for the list it goes by, and goes by the newest it hears. The
 //! ask names the list the asker goes by (`Control::Placement`'s `have`), and a peer that goes by
 //! that very list says so (`ControlResp::PlacementSame`) in place of sending it back. A node of

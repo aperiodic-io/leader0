@@ -250,10 +250,9 @@ mod model_list_pull {
             let dir = d.path().join(format!("n{i}"));
             let mut c =
                 leader0_node::test_util::single(i as u32, &format!("d{i}"), dir, "t".into());
-            c.listen_tcp = nodes[i]
-                .addr
-                .strip_prefix("tcp://")
-                .map(|a| a.parse().unwrap());
+            // (on every local address: the list moves node 1 to another below)
+            let port = l.local_addr().unwrap().port();
+            c.listen_tcp = Some(([0, 0, 0, 0], port).into());
             c.peers = vec![nodes[1 - i].clone()];
             c.target_copies = 2;
             c.segment_size = 1 << 20;
@@ -300,7 +299,8 @@ mod model_list_pull {
             );
             want += 1;
             for _ in 0..2 {
-                up[0].repair_pass().await;
+                let (_, errors) = up[0].repair_pass().await;
+                assert!(errors.is_empty(), "{errors:?}");
                 assert_eq!(up[0].members().nodes, nodes, "version {version}");
                 assert_eq!(up[0].members().version, version);
                 assert_eq!(pulled(), want, "version {version}, moved {moved}");

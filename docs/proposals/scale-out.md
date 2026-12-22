@@ -25,7 +25,8 @@ control plane already has a few voters and any number of learners ("The control 
 ## 1. Lists pulled by version (built)
 
 An ask for a peer's list names the list the asker goes by: its version and a hash of all of it,
-addresses included. A peer that goes by that very list answers `PlacementSame`, with whether it
+addresses included (a config's own list, version 0, is named without addresses: each node's names
+itself with none, and no node ever takes another's). A peer that goes by that very list answers `PlacementSame`, with whether it
 has settled and what it waits for, and no list. A peer of the release before does not know the
 field, ignores it and sends its list. No protocol version is needed.
 
@@ -50,8 +51,9 @@ computed by, in a cache of a fixed number of entries that goes with the list.
 
 A link with no request on it for a minute is closed, and the next request dials again. An answer
 is matched on the link its request went out on, as now (`PeerLink`). The answers queued for peers
-count in the node's one bound for queued answers. `leader0_peer_up` keeps its meaning: whether the
-last exchange with the peer worked, not whether a link is open.
+get one bound for the node; today each connection has its own. `leader0_peer_up` says today whether
+a link is open. It has to change with this, to whether the last exchange with the peer worked, or
+every idle peer would read as down.
 
 ## 5. A credential for each node
 
@@ -126,10 +128,10 @@ only when the shares it stood for are stored, from whichever peer they came.
 
 ## What lifting the 32-node cap still changes
 
-New fields above name nodes by id, never by a bit's position, so none of them changes again. These
-do:
+New fields above name nodes by id, never by a bit's position, so none of them changes again. An append's
+acknowledgement names them so too (peer protocol 12). These do:
 
-- the append acknowledgement's 32-bit mask of nodes, in every client;
+- the lists an owner's promise is counted by (`ControlResp::Copy`'s `lists`), each a 32-bit mask;
 - node ids below 32, and the masks in the node of whom a settle waits for (the wire has ids);
 - the bound on the bytes of a list;
 - the 64 failure domains an append's copies are counted by.
