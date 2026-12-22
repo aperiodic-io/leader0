@@ -14,8 +14,7 @@ fn runner_self_test_passes() {
 
 #[test]
 fn liveness_cases_explore_beyond_the_initial_state() {
-    {
-        let case = "cursor/MC_cursorbound_clock_ahead";
+    for case in ["mesh/MC_converge", "mesh/MC_replace_heals"] {
         let output = Command::new(env!("CARGO_BIN_EXE_leader0-models"))
             .args(["pr", case])
             .env_remove("SHARD")

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 3709533c000a66e98c2ef0694dc8f2032277b02776b1fe16bab7d19b061c6c43 # shrinks to (seq, doms, lists) = ([LocalStored, Peer(0, 7)], [0, 0], []), copies = 1, my_id = 0
