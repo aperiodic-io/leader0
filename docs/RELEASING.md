@@ -49,8 +49,9 @@ jobs. Markdown files, `docs/`, `LICENSE` and `NOTICE` count as documentation.
 On a tag `vX.Y.Z`, pushed or passed by cut-release (`workflow_call`, below), the same jobs run first. `check` also requires the tag on `main`, the tag
 `clients/go/vX.Y.Z` on the same commit, the Python client in the tree and the secrets set. `build`
 creates the GitHub release as a draft with every tarball. Only when all of them are green do the
-publishing jobs run, on what the dry run built (none that holds
-a registry's secret or `id-token: write` builds anything): `images`, `crates-publish`, `npm-publish` (only with `NPM_PUBLISH` = `true`;
+publishing jobs run, on what the dry run built (none that
+holds the crates.io, npm or PyPI credential builds anything; `images` puts the built binaries in an
+image, with `GITHUB_TOKEN`): `images`, `crates-publish`, `npm-publish` (only with `NPM_PUBLISH` = `true`;
 skipped otherwise, which keeps the release green) and `pypi-publish`. Last, `release`
 makes the draft the latest release.
 

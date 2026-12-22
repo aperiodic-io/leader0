@@ -12,7 +12,7 @@
 #      `true`: off by default, and off for v0.9.0), pypi-publish (each only once every job of phase 1 is
 #      green), then the draft made the latest release. A publish that fails leaves the release a
 #      draft: re-run that job only, never the others (crates.io and PyPI refuse a version twice).
-# No job that holds a registry's credential (its secret, or `id-token: write`) builds anything
+# No job that holds the crates.io, npm or PyPI credential (`id-token: write` is one) builds anything
 # (`scripts/release.sh test` looks): npm and PyPI get the files phase 1 built and checked, and
 # crates.io the crates it compiled. `build` does compile in a job that may write the release: only
 # its last step is given that token.

@@ -303,24 +303,28 @@ VERSIONED="Cargo.toml Cargo.lock fuzz/Cargo.lock clients/rust/Cargo.toml
   clients/c/include/leader0.h clients/cpp/CMakeLists.txt CHANGELOG.md README.md clients/go/README.md"
 
 # A job that holds a registry's credential (its secret, or `id-token: write`, which is every step's
-# of its job) runs no build, which would run its dependencies' code. The builds are a list of the
-# commands this repository uses: a tripwire, not a proof.
+# of its job) runs no build, which would run its dependencies' code. The builds are a list of
+# commands: a tripwire, not a proof.
 publishers_build_nothing() {
   python3 - "$root/.github/workflows/release.yml" <<'EOF'
 import re, sys
-text = re.sub(r"(?m)^\s*#.*$", "", open(sys.argv[1]).read()).replace("\\\n", " ")
+text = re.sub(r"(?m)(^|\s)#.*$", "", open(sys.argv[1]).read()).replace("\\\n", " ")
 head, body = text.split("\njobs:\n")
-assert re.search(r"(?m)^permissions: \{ contents: read \}$", head) and "secrets." not in head, "the workflow's own permissions or env"
-jobs = dict(re.findall(r"^  ([a-z-]+):\n(.*?)(?=^  [a-z-]+:\n|\Z)", body, re.M | re.S))
-credential = r"id-token: *write|write-all|secrets\.(?!GITHUB_TOKEN\b)\w+(?! != '')\b|secrets\["
+credential = (r"id-token['\"]?: *['\"]?write|write-all|secrets: *inherit|\(\s*secrets\s*\)|secrets\s*\["
+              r"|secrets\.(?!GITHUB_TOKEN\b)\w+(?! != '')\b")
+assert re.search(r"(?m)^permissions: \{ contents: read \}$", head) and not re.search(credential, head), "the workflow's own permissions or env"
+jobs = dict(re.findall(r"^  ([\w-]+):[^\n]*\n(.*?)(?=^  [\w-]+:|\Z)", body, re.M | re.S))
 can = {n for n, b in jobs.items() if re.search(credential, b)}
 assert can == {"crates-publish", "npm-publish", "pypi-publish"}, f"jobs that hold a registry's credential: {can}"
-builds = (r"\bnpm +(ci|i|install|pack|run)\b|\bnpx\b|-m +build\b|\buv +build|python-dists|\b(build|ci)\.sh|\bpip +install +(?!-q --only-binary :all: )"
-          r"|\bcargo +(b|build|rustc|r|run|t|test|install|package)\b|\bcargo +publish(?!.*--no-verify)|\bnpm +publish(?!.*--ignore-scripts)")
+builds = (r"\bnpm\b.* (ci|i|install|pack|run|test)\b|\bnpx\b|-m +build\b|\buv +build|python-dists|c-check|\bcmake\b|\bgo +build|\b(build|ci)\.sh"
+          r"|\bpip3? +install +(?!-q --only-binary :all: twine$)|\bcargo +(\+\S+ +)?(b|build|check|rustc|r|run|t|test|nextest|install|package)\b"
+          r"|\bcargo +publish(?!.*--no-verify)|\bnpm +publish(?!.*--ignore-scripts)")
 for n in sorted(can):
-    m = re.search(builds, jobs[n])
+    m = re.search(builds, jobs[n], re.M)
     assert not m, f"{n} builds beside its credential: {m[0]}"
-assert "persist-credentials: false" in jobs["build"], "build leaves its token in .git/config"
+build = jobs["build"]
+assert build.count("persist-credentials: false") == build.count("actions/checkout@"), "build leaves its token in .git/config"
+assert build.count("github.token") == 1, "build gives its token to more than its last step"
 EOF
 }
 
