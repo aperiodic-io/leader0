@@ -93,6 +93,7 @@ in the pull request.
 | Format, lint | `cargo fmt --all` then `cargo clippy --workspace --all-targets -- -D warnings` |
 | Unit and integration tests | `cargo nextest run --workspace` (or `cargo test --workspace`) |
 | Acceptance scenarios | `cargo build && cargo build -p leader0-node --features enterprise,export,test-util --bin leader0-node-single && cargo test -p leader0-cluster --test acceptance` (filter: `-- --tags '@storage'`; `LEADER0_NODE_BIN` names another node binary, `leader0-node-single` for the `@node` and `@community` ones); the agents': `cargo build && cargo build -p leader0-cluster --features agents --bin leader0-node-core-agents && cargo test -p leader0-acceptance-agents --test acceptance` (the `@cluster` ones start three nodes; CI runs the others on `leader0-node-single-agents`) |
+| Config suite (other tools against a `dev` gateway; needs `uv`, Node 22) | `cargo build -p leader0-gateway-community && integrations/config-suite/run.py` (name tools to run some) |
 | Protocol models (`crates/models`) | `cargo run --release --locked -p leader0-models -- pr` (`nightly` for the bigger bounds) |
 | The real threads under shuttle | `RUSTFLAGS='-D warnings --cfg shuttle' cargo test -p leader0-storage -p leader0-node --lib model_shuttle` |
 | Kani proofs | `env -u RUSTFLAGS cargo kani -p leader0-storage -Z stubbing` (also `-p leader0-wire`, `-p leader0-kafka -Z stubbing`, `-p leader0-cluster --lib`, `-p leader0-node --lib --features export`, `-p leader0-codec`, `-p leader0-otlp --lib`; kani-verifier 0.68.0) |
@@ -149,6 +150,7 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
 | `crates/bench`, `bench/perf-gate` | `leader0-bench`, the mesh driver of the wall-clock perf gate, and the gate that compares a pull request with its merge base |
 | `bench/session`, `bench/agentflow`, `bench/traces-export` | benches run by hand: a session's requests stored as extents and a small writer beside large ones, an agent workflow platform on Leader0 and on PostgreSQL (a workspace of its own), and what the traces export stores of what it was sent |
 | `crates/models` | `leader0-models`: the protocol models and their checker |
+| `integrations/config-suite` | the tools that need configuration only, each run as `docs/integrations/` prints it and read back (its README) |
 | `clients/` | the SDKs (Rust, Go, C, C++, Python, TypeScript), the Rust SDK's agent features (`rust-agents`) and the trace codec (`codec`) |
 | `fuzz/`, `jepsen/` | fuzz targets; the Jepsen suite |
 | `spec/README.md` | what is verified, how, to what bound, and what is not |

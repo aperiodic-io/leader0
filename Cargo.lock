@@ -1980,6 +1980,7 @@ dependencies = [
  "leader0-wire",
  "libc",
  "litemap",
+ "miniz_oxide",
  "object_store",
  "parking_lot",
  "parquet",
