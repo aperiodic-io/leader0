@@ -80,6 +80,7 @@ async fn a_node_keeps_an_owned_stream_s_checkpoint_through_retention() {
         gone: 0,
         acked,
         ckpt,
+        handed: false,
     };
     let first = |node: &Arc<LocalNode>, s: &str| node.store.ids(&owner(s), 0, 1).unwrap()[0].0;
     let node = LocalNode::start(community(d.path())).await.unwrap();
@@ -150,6 +151,7 @@ async fn a_hand_off_hands_the_copy_with_how_far_the_node_holds_it() {
         gone: 0,
         acked: q,
         ckpt: None,
+        handed: false,
     };
     let promise = Control::Promise {
         stream: "s".into(),
@@ -174,6 +176,8 @@ async fn a_hand_off_hands_the_copy_with_how_far_the_node_holds_it() {
         gone: 3,
         acked: 3,
         ckpt: None,
+        // (no owner's write: taken under a newer claim's fence, OwnedSettle rule `under_fence`)
+        handed: true,
     };
     let json = |c: &Control| serde_json::to_value(c).unwrap();
     assert_eq!(json(&handed), json(&want));
@@ -193,6 +197,58 @@ async fn a_hand_off_hands_the_copy_with_how_far_the_node_holds_it() {
         3,
         "the node handed to holds it as far"
     );
+}
+
+/// Why (OwnedSettle rule `keeps_ckpt`): the last nodes a stream leaves hand its checkpoint on
+/// with their copies, or the next owner resumes from nothing. The node handed to takes it, though
+/// the copy says it is held past it, and keeps its own when handed a copy that has none.
+#[tokio::test]
+async fn a_hand_off_hands_the_checkpoint_and_drops_none() {
+    let owner = LogId {
+        stream: "s".into(),
+        writer: OWNER.into(),
+        epoch: 1,
+    };
+    let own = |batch: Option<u64>, acked: u64, ckpt: Option<u64>| Control::Own {
+        stream: "s".into(),
+        epoch: 1,
+        log: vec![(1, 0)],
+        batch: batch.map(|q| {
+            let b = Batch::encode(&owner, q, &[(q, &b"e"[..])]);
+            b.unwrap().to_vec()
+        }),
+        gone: 0,
+        acked,
+        ckpt,
+        handed: false,
+    };
+    let d = tempfile::tempdir().unwrap();
+    let mut nodes = vec![];
+    for (name, ckpt) in [("a", Some(1)), ("b", None), ("c", Some(2))] {
+        let n = LocalNode::start(community(&d.path().join(name)));
+        let n = n.await.unwrap();
+        for q in 0..4 {
+            n.owned_control(own(Some(q), q, None)).await.unwrap();
+        }
+        n.owned_control(own(None, 4, ckpt)).await.unwrap();
+        nodes.push(n);
+    }
+    let [a, b, c] = &nodes[..] else { panic!() };
+    let mut has = vec![];
+    for (from, to) in [(a, b), (a, c), (b, a)] {
+        let copy = from.handed_copy("s").unwrap().expect("a log");
+        match to.owned_control(copy).await.unwrap() {
+            ControlResp::Copy {
+                refused: None,
+                ckpt,
+                held: 4,
+                ..
+            } => has.push((ckpt, to.store.kept("s"))),
+            r => panic!("{r:?}"),
+        }
+    }
+    let at = |k| (Some(k), Some(k));
+    assert_eq!(has, [at(1), at(2), at(1)]);
 }
 
 #[tokio::test]
@@ -220,6 +276,7 @@ async fn a_promise_hands_the_runs_the_node_holds_to() {
         acked: 0,
         gone: 0,
         ckpt: None,
+        handed: false,
     };
     let copy = async |c| match node.owned_control(c).await.unwrap() {
         ControlResp::Copy { log, held, .. } => (log, held),
@@ -317,6 +374,7 @@ async fn an_owner_is_refused_a_stream_whose_class_retention_cuts_another_way() {
             gone: 0,
             acked: 0,
             ckpt: None,
+            handed: false,
         };
         assert!(node.owned_control(own).await.is_err(), "{s}");
         assert_eq!(node.owned.get(s).unwrap(), crate::owned::Copy::default());
@@ -364,6 +422,7 @@ async fn a_rebuild_that_finds_owner_batches_and_no_copies_is_refused() {
         gone: 0,
         acked: 0,
         ckpt: None,
+        handed: false,
     };
     ask(&node, own).await;
     node.shutdown().await;
@@ -449,6 +508,7 @@ async fn a_node_on_its_own_serves_an_owner() {
         gone: 0,
         acked: 0,
         ckpt: None,
+        handed: false,
     };
     assert_eq!(
         ask(&node, own(3, Some(&b))).await,
@@ -503,6 +563,7 @@ async fn a_node_on_its_own_serves_an_owner() {
         gone: 0,
         acked: 0,
         ckpt: None,
+        handed: false,
     };
     assert!(matches!(
         ask(&node, own7).await.3,
@@ -539,6 +600,7 @@ fn own(epoch: u64, log: &[(u64, u64)], b: Option<&Bytes>, acked: u64) -> Control
         gone: 0,
         acked,
         ckpt: None,
+        handed: false,
     }
 }
 async fn ask_as(node: &Arc<LocalNode>, c: &Control, ident: Ident) -> Result<Frame> {
@@ -1025,6 +1087,7 @@ async fn readers_read_an_owned_stream_only_as_far_as_its_owner_said() {
         gone: 0,
         acked,
         ckpt: None,
+        handed: false,
     };
     let batch =
         |epoch, seq| Batch::encode(&owner(epoch), seq, &[(seq + 1, &[epoch as u8][..])]).unwrap();
@@ -1177,6 +1240,7 @@ async fn an_owned_stream_numbers_on_past_what_retention_took() {
         acked: 0,
         gone: 0,
         ckpt: None,
+        handed: false,
     };
     ask(Control::Promise {
         stream: s(),
@@ -1237,6 +1301,7 @@ async fn a_node_counts_a_new_log_held_afresh_not_from_where_it_held_the_last() {
         acked: 0,
         gone: 0,
         ckpt: None,
+        handed: false,
     };
     ask(Control::Promise {
         stream: s(),
@@ -1283,6 +1348,7 @@ async fn owned_node(
         acked: gone,
         gone,
         ckpt: None,
+        handed: false,
     };
     (node, batch, own)
 }
@@ -1322,6 +1388,7 @@ async fn what_a_node_answers_it_holds_survives_a_crash_during_a_catch_up() {
         acked: gone,
         gone,
         ckpt: None,
+        handed: false,
     };
     let owned = || Control::Owned {
         stream: "session".into(),
@@ -1442,6 +1509,7 @@ async fn a_gone_past_what_the_owner_inherited_or_knows_acknowledged_is_refused()
         acked,
         gone,
         ckpt: None,
+        handed: false,
     };
     let promise = Control::Promise {
         stream: s(),
@@ -2238,6 +2306,7 @@ async fn a_retry_of_an_acknowledged_plain_batch_is_a_duplicate_after_a_promise()
         gone: 0,
         acked: 0,
         ckpt: None,
+        handed: false,
     };
     assert_eq!(ask_copy(&node, owned).await.1, None);
     let promise = Control::Promise {

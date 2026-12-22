@@ -1510,6 +1510,7 @@ mod props_serve {
                 gone: 0,
                 acked: 0,
                 ckpt: None,
+                handed: false,
             };
             n.owner_call(1, own(Some(b.to_vec()))).await.unwrap();
             let f = peer.await.unwrap();

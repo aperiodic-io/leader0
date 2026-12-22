@@ -19,6 +19,8 @@ pub struct Owned {
     ///.
     pub kept: Option<usize>,
     pub moved_to: Vec<usize>,
+    /// The three nodes a list of 3 copies keeps of a stream on more.
+    pub stay: Vec<usize>,
 }
 
 impl std::fmt::Debug for Owned {
@@ -578,12 +580,59 @@ pub async fn takeover_unsettled(w: &mut Mesh, owner: String, stream: String) {
     );
 }
 
+/// Two of the three nodes that a list with 3 copies will keep of `stream`, now on more: a list
+/// that places it on fewer nodes keeps the first of them.
+#[when(regex = r#"^two of the three nodes that 3 copies of stream "([\w/-]+)" keep are stopped$"#)]
+pub async fn two_that_stay_stopped(w: &mut Mesh, stream: String) {
+    let ask = Control::Nodes {
+        stream: stream.clone(),
+    };
+    let on = match w.client().control(0, &ask).await.unwrap() {
+        ControlResp::Nodes { nodes, .. } => nodes,
+        r => panic!("{r:?}"),
+    };
+    assert_eq!(on.len(), 5, "{stream}'s nodes: {on:?}");
+    w.owned.stay = on[..3].iter().map(|m| m.id as usize).collect();
+    for i in [w.owned.stay[0], w.owned.stay[1]] {
+        w.kill(i);
+    }
+}
+
+/// Every node killed, those down with them, then all started: no owner's background tell
+/// outlives it to bring the two up.
+#[when(regex = r"^the nodes still up are killed, and every node is started$")]
+pub async fn all_started_again(w: &mut Mesh) {
+    for i in (0..w.n).filter(|&i| w.is_up(i)).collect::<Vec<_>>() {
+        w.kill(i);
+    }
+    for i in 0..w.n {
+        w.start(i);
+    }
+    for i in 0..w.n {
+        w.wait_ready(i).await;
+    }
+}
+
+#[when(regex = r"^the third of them is stopped$")]
+pub async fn third_that_stays_stopped(w: &mut Mesh) {
+    w.kill(w.owned.stay[2]);
+}
+
+#[when(regex = r#"^the three nodes the list kept of stream "([\w/-]+)" settle under it$"#)]
+pub async fn stay_settle(w: &mut Mesh, stream: String) {
+    settle_nodes(w, w.owned.stay.clone(), &stream).await;
+}
+
 #[when(regex = r#"^the two nodes the list moved stream "([\w/-]+)" to settle under it$"#)]
 pub async fn moved_to_settle(w: &mut Mesh, stream: String) {
+    settle_nodes(w, w.owned.moved_to.clone(), &stream).await;
+}
+
+async fn settle_nodes(w: &mut Mesh, nodes: Vec<usize>, stream: &str) {
     // (a repair pass each, as the operator's `leader0-node repair` runs it, till every peer is
     // followed: the nodes the list left out still hold the stream, and hand nothing off)
     let deadline = Instant::now() + Duration::from_secs(60);
-    for i in w.owned.moved_to.clone() {
+    for i in nodes {
         loop {
             match w.client().control(i, &Control::Repair).await {
                 Ok(ControlResp::Repair { errors, .. }) if errors.is_empty() => break,

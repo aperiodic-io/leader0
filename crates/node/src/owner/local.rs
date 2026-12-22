@@ -455,6 +455,7 @@ impl Claim {
             gone: 0,
             acked: self.len,
             ckpt: self.ckpt,
+            handed: false,
         }
     }
 
