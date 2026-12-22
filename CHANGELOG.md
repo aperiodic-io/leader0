@@ -6,6 +6,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- The node's release tarballs and images hold `THIRD-PARTY.txt`, the licence and notice files of
+  the crates built into `leader0-node` and `leader0-node-single`
+  (in the images, under `/usr/share/doc/leader0/`).
+
 - A cluster's nodes that settled under a list without a node it left out while that node was down
   promise no claim of a stream it may hold a plain writer's batch of, until it is back
   (`leader0_settled_without{node}`, docs/runbooks/replace-a-node.md). Before, an owner could claim
