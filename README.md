@@ -293,8 +293,9 @@ Start with the [documentation home](https://leader0.com/docs/), then choose a pa
 | `crates/storage` | Segment log, group commit, indexes and crash recovery |
 | `crates/wire` | Wire protocol, RPC framing and transport |
 | `crates/kafka` | Experimental Kafka listener |
+| `crates/wire-agents`, `crates/node-agents` | Agent sessions: context extents, forks and the traces export, as an addon to the node |
 | `crates/models` | Protocol models and model checker |
-| `clients/` | Rust, Go, Python, TypeScript, C and C++ SDKs |
+| `clients/` | Rust, Go, Python, TypeScript, C and C++ SDKs, the Rust SDK's agent features and the trace codec |
 | `fuzz/`, `jepsen/` | Decoder fuzz targets and the Jepsen suite |
 
 Run the Rust test suite with:

@@ -53,6 +53,21 @@ mod tiered;
 mod voters;
 mod wal;
 
+// The agents' (crates/wire-agents, crates/node-agents, clients/codec, clients/rust-agents), and the
+// protocols their gateway's doors speak.
+mod a2a;
+mod agui;
+mod client_agents;
+mod door_room;
+mod durable;
+mod extents;
+mod fork;
+mod journal;
+mod mailbox;
+mod otlp;
+mod session;
+mod tasks;
+
 // (the models' `crate::checker`)
 use leader0_models::checker::{self, Case};
 use std::process::ExitCode;
@@ -111,6 +126,18 @@ fn all_cases() -> Vec<Case> {
     out.extend(sync::cases());
     out.extend(tiered::cases());
     out.extend(wal::cases());
+    out.extend(a2a::cases());
+    out.extend(agui::cases());
+    out.extend(client_agents::cases());
+    out.extend(door_room::cases());
+    out.extend(durable::cases());
+    out.extend(extents::cases());
+    out.extend(fork::cases());
+    out.extend(journal::cases());
+    out.extend(mailbox::cases());
+    out.extend(otlp::cases());
+    out.extend(session::cases());
+    out.extend(tasks::cases());
     out
 }
 
@@ -180,6 +207,18 @@ mod tests {
                 ("sync", sync::cases().len(), 12),
                 ("tiered", tiered::cases().len(), 11),
                 ("wal", wal::cases().len(), 9),
+                ("a2a", a2a::cases().len(), 6),
+                ("agui", agui::cases().len(), 6),
+                ("client_agents", client_agents::cases().len(), 7),
+                ("door_room", door_room::cases().len(), 8),
+                ("durable", durable::cases().len(), 12),
+                ("extents", extents::cases().len(), 9),
+                ("fork", fork::cases().len(), 7),
+                ("journal", journal::cases().len(), 5),
+                ("mailbox", mailbox::cases().len(), 5),
+                ("otlp", otlp::cases().len(), 7),
+                ("session", session::cases().len(), 8),
+                ("tasks", tasks::cases().len(), 7),
             ],
         );
     }
