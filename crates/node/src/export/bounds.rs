@@ -2013,6 +2013,46 @@ mod props {
         let files = live_files(&url).await.unwrap();
         assert!(files[0].contains("dt=1970-01-03"), "{files:?}");
     }
+
+    /// Why: a long name is charged once a row and once each value the reader builds with it.
+    #[test]
+    fn a_long_name_is_charged_the_row_and_each_value() {
+        let cols: Vec<Column> = (0..4)
+            .map(|i| Column {
+                name: format!("{i}{}", "n".repeat(99)),
+                from: Source::Json("/n".into()),
+                kind: Kind::List,
+            })
+            .collect();
+        let values = vec![
+            Some(Val::List(vec!["a".into(), "b".into(), "c".into()])),
+            Some(Val::Map(vec![
+                ("k".into(), Some("v".into())),
+                ("n".into(), None),
+            ])),
+            Some(Val::Str("s".into())),
+            Some(Val::List(vec![])),
+        ];
+        let rows = [row(vec![], values)];
+        // (100 bytes and 20 of path past the 64 within a value's charge: 56)
+        let more = events_bytes(&rows, &cols) - events_bytes(&rows, &[]);
+        assert_eq!(more, 56 * (4 + 5 + 2 + 2));
+    }
+
+    /// Why: a row charged exactly what one may be is written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_row_at_its_bound_is_written() {
+        let (node, _data, table, url) = node("delta", 100).await;
+        let x = node.exporter.as_ref().unwrap();
+        append(&node, 0).await;
+        let first = un_uri(&live_files(&url).await.unwrap()[0]).unwrap();
+        let bytes = std::fs::read(table.path().join(first)).unwrap();
+        let one = events_bytes(&rows_of(bytes.into()).unwrap(), &[]);
+        x.row_bytes.store(one, Relaxed);
+        append(&node, 1).await;
+        assert_eq!(rows("delta", &url).await, 2);
+        assert_eq!(x.stats.skipped.load(Relaxed), 0);
+    }
 }
 
 #[cfg(kani)]
