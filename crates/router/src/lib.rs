@@ -1078,6 +1078,7 @@ mod props {
             "192.88.99.1",        // 6to4 relays
             "fec0::1",            // site-local
             "2001:0:808:808::1",  // Teredo
+            "2001:1ff::1",        // the last of the IETF protocols' 2001::/23
             "2001:db8::1",        // documentation
             "3fff::1",            // documentation
             "64:ff9b:1::1",       // NAT64's local-use prefix
