@@ -305,7 +305,24 @@ VERSIONED="Cargo.toml Cargo.lock fuzz/Cargo.lock clients/rust/Cargo.toml
 # Its own check (CI's release dry run runs it): `next` counts as semver does, and `set-version`
 # on a copy of this tree moves every version source, and only those, so that `versions` then
 # passes for the new version and fails for the old.
+# A job that can publish runs no build: `id-token: write` is every step's of its job, and a build
+# runs its dependencies' code (their build scripts, npm's lifecycle scripts, a Python build backend).
+publishers_build_nothing() {
+  python3 - "$root/.github/workflows/release.yml" <<'EOF'
+import re, sys
+jobs = dict(re.findall(r"^  ([a-z-]+):\n(.*?)(?=^  [a-z-]+:\n|\Z)", open(sys.argv[1]).read().split("\njobs:\n")[1], re.M | re.S))
+code = {n: re.sub(r"(?m)^\s*#.*$", "", b) for n, b in jobs.items()}
+can = {n for n, b in code.items() if "id-token: write" in b or re.search(r"TOKEN: \"\$\{\{ secrets\.", b)}
+assert can == {"crates-publish", "npm-publish", "pypi-publish"}, f"jobs that hold a publishing credential: {can}"
+builds = r"npm (ci|install|pack|run)|-m build|python-dists|build\.sh|cargo (build|rustc|test)|cargo publish(?!.*--no-verify)|npm publish(?!.*--ignore-scripts)"
+for n in sorted(can):
+    m = re.search(builds, code[n])
+    assert not m, f"{n} builds beside its credential: {m[0]}"
+EOF
+}
+
 self_test() {
+  publishers_build_nothing
   local t; t=$(mktemp -d)
   trap 'rm -rf "$t"' RETURN
   expect() { [ "$2" = "$3" ] || die "self-test: $1: got '$2', want '$3'"; }

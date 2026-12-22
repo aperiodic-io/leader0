@@ -40,7 +40,8 @@ jobs. Markdown files, `docs/`, `LICENSE` and `NOTICE` count as documentation.
   one configured, built and installed alone, and an example linked against it), `SHA256SUMS`,
   and both images for both platforms, each one run with `--version`.
 - `crates`: `cargo publish --dry-run -p leader0-wire -p leader0-client`, and the testkit's pin.
-- `npm`: `npm publish --dry-run`, which builds the trace codec into the package (`prepack`).
+- `npm`: `npm pack`, which builds the trace codec into the package (`prepack`), and
+  `npm publish --dry-run` of that file.
 - `python`: the sdist and both wheels built (`scripts/release.sh python-dists`), and
   `twine check --strict` run on them.
 - `go`: the module builds and vets at its path.
@@ -48,7 +49,8 @@ jobs. Markdown files, `docs/`, `LICENSE` and `NOTICE` count as documentation.
 On a tag `vX.Y.Z`, pushed or passed by cut-release (`workflow_call`, below), the same jobs run first. `check` also requires the tag on `main`, the tag
 `clients/go/vX.Y.Z` on the same commit, the Python client in the tree and the secrets set. `build`
 creates the GitHub release as a draft with every tarball. Only when all of them are green do the
-publishing jobs run: `images`, `crates-publish`, `npm-publish` (only with `NPM_PUBLISH` = `true`;
+publishing jobs run, on what the dry run built (none that holds a publishing credential builds
+anything): `images`, `crates-publish`, `npm-publish` (only with `NPM_PUBLISH` = `true`;
 skipped otherwise, which keeps the release green) and `pypi-publish`. Last, `release`
 makes the draft the latest release.
 
