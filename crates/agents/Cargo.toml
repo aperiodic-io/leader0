@@ -1,0 +1,38 @@
+[package]
+name = "leader0-agents"
+description = "The agents' protocols at the gateway: MCP (with its tasks extension) and A2A"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+version.workspace = true
+
+[dependencies]
+leader0-gateway = { path = "../gateway" }
+leader0-client = { path = "../../clients/rust", default-features = false, features = ["wire"] }
+leader0-node = { path = "../node", default-features = false }
+leader0-wire = { path = "../wire", default-features = false }
+anyhow = "1"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1"] }
+parking_lot = "0.12"
+rand = "0.9"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
+tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+leader0-gateway = { path = "../gateway", features = ["testkit"] }
+leader0-node = { path = "../node", default-features = false, features = ["test-util"] }
+proptest = "1"
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -14,9 +14,9 @@ that the tree lacks.
 records what is checked there, and this tree cannot run it. What it runs: the protocol models of
 `crates/models`, the property and model tests (`props`, `model` modules) of `crates/storage`,
 `crates/node`, `crates/wire`, `crates/cluster`, the agents' crates and the clients, the Kani proofs in
-`crates/storage`, `crates/wire`, `crates/node`, `crates/kafka`, `crates/cluster` and
-`clients/codec`, and the fuzz targets in `fuzz/`. The agents' (context extents, forks, the traces
-export, the SDK's agent features) are in
+`crates/storage`, `crates/wire`, `crates/node`, `crates/kafka`, `crates/cluster`,
+`crates/otlp` and `clients/codec`, and the fuzz targets in `fuzz/`. The agents' (context extents, forks, the traces
+export, the SDK's agent features, the gateway and its products) are in
 [a section of their own](#the-agents-context-extents-forks-and-their-protocols).
 
 | Part | Tool | Why this tool | Where |
@@ -5496,21 +5496,44 @@ refuses what needs them by name (`crates/acceptance-agents/features/no-agents.fe
 | The export of sessions as their requests, and of OpenTelemetry spans as a table | proptest | each event once and whole, whatever a class's config says of extents; damaged events held to their bounds | `props` in `crates/node-agents/src/export` |
 | The SDK's agent features over a node: mailboxes, request and reply, checkpoints, extents, messages | proptest, model-based | each request of any session comes back whole, from the start, from a position committed anywhere and from the end; a message's codec round-trips and refuses damage | `crates/node-agents/tests/agents/sdk_model.rs`; `props*` in `clients/rust-agents/src` |
 
-These protocols' code (the HTTP door, its products and the SDKs that speak to it) is not in
-this repository yet: their models were written before the code, and are here for it.
+### The gateway and its products
 
-| Model | Protocol | Where |
-|---|---|---|
-| `Door` | a client that encodes its own events and retries them over HTTP with an idempotency key | `crates/models/src/client_agents.rs` |
-| `door_room` | the door's room for requests in flight, against clients that send a head and no body | `crates/models/src/door_room.rs` |
-| `mailbox` | request and reply by correlation id | `crates/models/src/mailbox.rs` |
-| `Journal` | a journal of tool calls over an owned stream | `crates/models/src/journal.rs` |
-| `session` | an agent framework's session over an owned stream | `crates/models/src/session.rs` |
-| `durable` | Durable Streams' idempotent producers and expiry | `crates/models/src/durable.rs` |
-| `A2aTasks` | A2A tasks over streams | `crates/models/src/a2a.rs` |
-| `AguiThread` | an AG-UI thread, posted to and followed | `crates/models/src/agui.rs` |
-| `Tasks` | MCP tasks in owned streams | `crates/models/src/tasks.rs` |
-| `OtlpRetry` | an exporter's retries of a span | `crates/models/src/otlp.rs` |
+The gateway (`crates/gateway`) speaks the nodes' protocol on one side and HTTP, the nodes' frames
+or Kafka's protocol on the other; its products are routes made of the same appends, reads and
+owned streams. Their protocols are modelled, and each model names the function its actions are:
+
+| Model | Protocol | Model's file | Code, and its test against the model's rules |
+|---|---|---|---|
+| `Door` | a client that encodes its own events and retries them over HTTP with an idempotency key | `crates/models/src/client_agents.rs` | `http::append` in `crates/gateway`; `http::model::an_encoded_event_goes_in_an_lz4_batch_the_same_on_every_retry` |
+| `DoorRoom` | the door's room for requests in flight, against clients that send a head and no body | `crates/models/src/door_room.rs` | `http::body`; `http::model::a_head_with_no_body_holds_no_room_a_ready_append_needs`, `two_bodies_that_fit_one_at_a_time_are_both_served` |
+| `mailbox` | request and reply by correlation id | `crates/models/src/mailbox.rs` | the SDKs' |
+| `Journal` | a journal of tool calls over an owned stream | `crates/models/src/journal.rs` | the SDKs' |
+| `session` | an agent framework's session over an owned stream | `crates/models/src/session.rs` | the SDKs' |
+| `durable` | Durable Streams' idempotent producers and expiry | `crates/models/src/durable.rs` | `crates/durable`: `props`, `model` |
+| `A2aTasks` | A2A tasks over streams | `crates/models/src/a2a.rs` | `a2a` in `crates/agents`: `a2a::props`, `a2a::model` |
+| `AguiThread` | an AG-UI thread, posted to and followed | `crates/models/src/agui.rs` | `agui` in `crates/gateway`: `agui::props`, `agui::model` |
+| `Tasks` | MCP tasks in owned streams | `crates/models/src/tasks.rs` | `tasks` in `crates/agents`: `tasks::props`, `tasks::model` |
+| `OtlpRetry` | an exporter's retries of a span | `crates/models/src/otlp.rs` | `crates/otlp`: `props_route`, `model` |
+| `TraceRouter` | a span teed to a route stream and delivered to each destination by a leased worker: at least once, dead-lettered before it is passed | `crates/models/src/router.rs` | `crates/router`: `props`, `model` |
+
+What the code is checked for beyond them:
+
+| Part | Tool | What it checks | Where |
+|---|---|---|---|
+| The HTTP door's paths, positions, keys, bodies and queries | proptest | each comes back as what it was made from, and any other bytes are refused or name something a tenant may name; no path reaches the nodes' own streams | `http::props` in `crates/gateway` |
+| Owned streams through the door | proptest model-based | a request is served by its own claim's owner or refused, whichever claims, evictions and failures come between | `http::model_owners` in `crates/gateway`; `http::model` (`forks_through_the_door_keep_the_models_invariants`) |
+| Who a request is: the operator's tokens, share links, and the tenancy hook (`admit::Admit`) | proptest, model tests over a node | a token opens its own prefixes alone; a link reads its one stream until it expires, and no altered link reads; each request is admitted and metered by the tenancy; a config asking for what `Operator` does not do is refused at the start | `share::props`, `frames::props`, `frames::model_admit`, `admit::props` in `crates/gateway` |
+| The Kafka door's admission | proptest | a token signs in to its first prefix with its rights; a revoked key's recheck finds nothing; an open prefix signs nothing in; each produce and scan is admitted and metered | `kafka::props` in `crates/gateway` |
+| A stream's digest (docs/DIGEST.md) | proptest, a published vector | a digest of any prefix verifies against the stream however its logs were read; any edit, drop or reordering of what it covers fails | `chain::props` in `crates/gateway` |
+| OTLP's decoders of an exporter's bytes | Kani, proptest | `varint` over every 11 bytes agrees with a reference and never panics, `fields` never takes more than the message holds, an id is its length or refused; any bytes are spans or refused; protobuf and JSON decode to the same spans; the bounds on spans, values, events and depth | `proofs`, `props` in `crates/otlp/src/lib.rs` (CI job `kani`) |
+| The proxy's paths, headers and recording | proptest, model tests against a provider | a call stays under its upstream's host and path; a hop's headers and Leader0's do not go on; an answer is recorded whole however it is cut, and replays as it was | `props`, `model` in `crates/proxy/src/lib.rs` |
+| MCP's and A2A's JSON-RPC | proptest | any bytes are a call or refused with the specification's code; parameters are kept as the values they were, without decoding a body to many times its size | `mcp::props`, `a2a::props`, `tests/decode_memory.rs` in `crates/agents` |
+| The router's config, addresses and redaction | proptest | a destination is a public address unless the operator allows any, checked where its name is resolved; redaction leaves no match and is idempotent; a trace is kept or dropped whole | `props`, `transform::props` in `crates/router` |
+
+Not verified, and why: the doors under Kani (hyper and serde_json); the doors' memory under many
+tails (bounded by count, not by bytes); the doors over more than one node (their tests run one); the
+batch's lz4 block across gateways of two versions (one that compressed differently would make a
+retry across an upgrade a conflict, which the client sees as 409).
 
 ### The codec and the decoder: `props` and `proofs` in `clients/codec` (`leader0-codec`, re-exported as `leader0_wire_agents::extents`)
 

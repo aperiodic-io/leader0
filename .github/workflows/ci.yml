@@ -166,7 +166,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: ["leader0-storage -Z stubbing", leader0-wire, "leader0-kafka -Z stubbing", leader0-cluster --lib, leader0-node --lib --features export, leader0-codec]
+        crate: ["leader0-storage -Z stubbing", leader0-wire, "leader0-kafka -Z stubbing", leader0-cluster --lib, leader0-node --lib --features export, leader0-codec, leader0-otlp --lib]
     name: kani (${{ matrix.crate }})
     env: { KANI: 0.68.0 }
     steps:

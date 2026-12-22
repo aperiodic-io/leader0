@@ -65,6 +65,7 @@ mod fork;
 mod journal;
 mod mailbox;
 mod otlp;
+mod router;
 mod session;
 mod tasks;
 
@@ -136,6 +137,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(journal::cases());
     out.extend(mailbox::cases());
     out.extend(otlp::cases());
+    out.extend(router::cases());
     out.extend(session::cases());
     out.extend(tasks::cases());
     out
@@ -217,6 +219,7 @@ mod tests {
                 ("journal", journal::cases().len(), 5),
                 ("mailbox", mailbox::cases().len(), 5),
                 ("otlp", otlp::cases().len(), 7),
+                ("router", router::cases().len(), 12),
                 ("session", session::cases().len(), 8),
                 ("tasks", tasks::cases().len(), 7),
             ],
