@@ -487,7 +487,7 @@ async fn an_append_stored_before_a_newer_claim_is_answered_stored() {
 
 /// Why: what no request through the node's door reaches is still the owner's: past its bound
 /// it forgets the idle claims, never one a request holds; a claim whose append's outcome is
-/// unknown takes no other; a peer's request and a fork are not its own; and an answer of the
+/// unknown takes no other; a peer's request is not its own, and a fork is an addon's; and an answer of the
 /// copy that is not a copy is an error, not a copy read as empty.
 #[tokio::test]
 async fn the_owner_s_bounds_and_the_requests_not_its_own() {
@@ -522,9 +522,9 @@ async fn the_owner_s_bounds_and_the_requests_not_its_own() {
         to: "b".into(),
         epoch: 1,
     };
-    // (through the door, a fork is the coordinator's, which this build refuses by name)
+    // (a fork is the addon's, which this build has none of and refuses by name)
     let Said::Refused(OwnerCode::Unknown, 0) = ask(&node, fork.clone(), Bytes::new()).await else {
-        panic!("a fork answered as Local's");
+        panic!("a fork in a build without one");
     };
     for req in [OwnerReq::Peer { own }, fork] {
         let r = node.owner_local.serve_(&node, req, Bytes::new()).await;
@@ -647,26 +647,6 @@ async fn a_claim_makes_what_it_took_over_readable() {
     let n = Local::claim(&node, STREAM, 2).await.unwrap();
     assert_eq!(n.len, 1);
     assert_eq!(plain(node.clone()).await, 1, "the claim's, acknowledged");
-    node.shutdown().await;
-}
-
-/// Why (mutants): a claim a fork made on this node is the coordinator's (`Owners`): its
-/// requests go to it, not to `Local`, which holds no such claim and would answer `reclaim`.
-#[tokio::test]
-async fn a_fork_s_claim_is_served_by_the_coordinator() {
-    let d = tempfile::tempdir().unwrap();
-    let node = LocalNode::start(config(d.path())).await.unwrap();
-    let o = crate::owner::Owner::takeover(crate::owner::Mesh::of(&node), STREAM, 1)
-        .await
-        .unwrap();
-    node.owners.claimed(STREAM, 1, o);
-    let read = OwnerReq::Read {
-        stream: STREAM.into(),
-        epoch: 1,
-        from: 0,
-        max_bytes: u32::MAX,
-    };
-    assert_eq!(ask(&node, read, Bytes::new()).await, Said::Events(vec![]));
     node.shutdown().await;
 }
 

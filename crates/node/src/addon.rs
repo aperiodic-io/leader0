@@ -7,14 +7,13 @@
 //! trim call the addon directly, never through a `dyn`.
 
 use crate::node::{LocalNode, NodeConfig};
-use crate::owner::{Mesh, Owner};
+use crate::owner::ForkHost;
 use crate::proto::{Batch, LogId, OwnerCode};
 use crate::store::{Kept, Store};
 use anyhow::Result;
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
 
 /// What a build adds to the node. Each function is called only where `ON` holds, for a stream
 /// whose class sets the reserved field, or for the request it names.
@@ -46,14 +45,15 @@ pub trait Addon:
         seq: u64,
     ) -> impl Future<Output = Result<Result<Vec<u8>, bool>>> + Send;
     /// `OwnerReq::Fork`: owned stream `to` from the first `at` events of `from`, at `epoch`:
-    /// its owner (None: the fork was done already) and the bytes it copied.
-    fn fork(
-        mesh: &Arc<Mesh<Self>>,
+    /// its owner (None: the fork was done already, and nothing was copied) and the bytes it
+    /// copied. `host`: the owners it asks.
+    fn fork<H: ForkHost>(
+        host: &H,
         from: &str,
         at: u64,
         to: &str,
         epoch: u64,
-    ) -> impl Future<Output = Result<(Option<Owner<Self>>, u64)>> + Send;
+    ) -> impl Future<Output = Result<(Option<H::Owner>, u64)>> + Send;
     /// The `OwnerCode` a fork's refusal is answered with (`OwnerResp::Refused`), if `e` is one.
     fn fork_refused(e: &anyhow::Error) -> Option<(OwnerCode, u64)>;
 }
@@ -101,13 +101,13 @@ impl Addon for NoAddon {
     async fn read_event(_: &LocalNode<Self>, _: &LogId, _: u64) -> Result<Result<Vec<u8>, bool>> {
         anyhow::bail!("an event read is {NOT_IN_BUILD}")
     }
-    async fn fork(
-        _: &Arc<Mesh<Self>>,
+    async fn fork<H: ForkHost>(
+        _: &H,
         _: &str,
         _: u64,
         _: &str,
         _: u64,
-    ) -> Result<(Option<Owner<Self>>, u64)> {
+    ) -> Result<(Option<H::Owner>, u64)> {
         anyhow::bail!("a fork is {NOT_IN_BUILD}")
     }
     #[inline(always)]

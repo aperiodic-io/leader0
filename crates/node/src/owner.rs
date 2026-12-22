@@ -25,8 +25,8 @@ use crate::owned::decide;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use leader0_wire::proto::{
-    Batch, Control, ControlResp, Kind, LogId, OWNER, OwnerCode, OwnerReq, OwnerResp, Refused,
-    encode_owner,
+    Batch, Control, ControlResp, Frame, Kind, LogId, OWNER, OwnerCode, OwnerReq, OwnerResp,
+    Refused, encode_owner,
 };
 use std::collections::HashMap;
 use std::future::Future;
@@ -37,7 +37,127 @@ use std::sync::{Arc, Weak};
 pub use crate::owned::coordinator::TOLD_WAIT;
 
 mod local;
-pub use local::Local;
+pub use local::{Alone, Local};
+
+/// What a fork's copier asks of the owners that serve it (`addon::Addon::fork`): the node alone
+/// (`Alone`), or the stream's nodes through the coordinator (`Arc<Mesh>`). The copy is the
+/// addon's, the same on both.
+pub trait ForkHost: Send + Sync {
+    /// An owned stream's owner, as `takeover` gives it.
+    type Owner: Send;
+    /// Each copy of owned stream `stream` as its node answers, one that is no log of an
+    /// owner's among them (`from_zero`).
+    fn copies(&self, stream: &str) -> impl Future<Output = Result<Vec<Copy>>> + Send;
+    /// The batches of owner log `epoch` of `stream` that copy `node` (`Copy::node`) holds from
+    /// `seq`, below `end` (`Control::FetchLog`: what a node holds, read or not), about
+    /// `max_bytes` of them.
+    fn fetch_log(
+        &self,
+        node: usize,
+        stream: &str,
+        run: (u64, u64, u64),
+        max_bytes: u32,
+    ) -> impl Future<Output = Result<Vec<Batch>>> + Send;
+    /// What a reader of this node reads (`c`, a read).
+    fn read(&self, c: &Control) -> impl Future<Output = Result<Frame>> + Send;
+    /// Takes `stream` over at `epoch`, above every owner before it.
+    fn takeover(
+        &self,
+        stream: &str,
+        epoch: u64,
+    ) -> impl Future<Output = Result<Self::Owner>> + Send;
+    /// Appends `events` (time in µs, payload) as one batch at the owner's next sequence
+    /// number, which it returns.
+    fn append(
+        &self,
+        o: &mut Self::Owner,
+        events: &[(u64, &[u8])],
+    ) -> impl Future<Output = Result<u64>> + Send;
+    /// The sequence number the owner's next event takes.
+    fn next_seq(&self, o: &Self::Owner) -> u64;
+}
+
+impl<A: Addon> ForkHost for Arc<Mesh<A>> {
+    type Owner = Owner<A>;
+    async fn copies(&self, stream: &str) -> Result<Vec<Copy>> {
+        let c = Control::Owned {
+            stream: stream.into(),
+        };
+        let (_, copies) = ask_all(self, stream, &c).await?;
+        let copy = |(node, c): (usize, Option<_>)| {
+            let (log, held, _, ckpt, _) = c?;
+            Some(Copy {
+                node,
+                log,
+                held,
+                ckpt,
+            })
+        };
+        Ok(copies.into_iter().filter_map(copy).collect())
+    }
+    async fn fetch_log(
+        &self,
+        node: usize,
+        stream: &str,
+        run: (u64, u64, u64),
+        max_bytes: u32,
+    ) -> Result<Vec<Batch>> {
+        fetch_log(self, node, stream, run, max_bytes, false).await
+    }
+    async fn read(&self, c: &Control) -> Result<Frame> {
+        Mesh::read(self, c).await
+    }
+    async fn takeover(&self, stream: &str, epoch: u64) -> Result<Owner<A>> {
+        Owner::takeover(self.clone(), stream, epoch).await
+    }
+    async fn append(&self, o: &mut Owner<A>, events: &[(u64, &[u8])]) -> Result<u64> {
+        o.append_as(events, false).await
+    }
+    fn next_seq(&self, o: &Owner<A>) -> u64 {
+        o.len()
+    }
+}
+
+/// The streams forks copy into on this node, each locked while one does: a fork asked again
+/// (its client gave up; the node goes on) waits for the one running.
+#[derive(Default)]
+struct Copying(parking_lot::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>);
+
+impl Copying {
+    fn of(&self, to: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut forks = self.0.lock();
+        forks.retain(|_, l| l.strong_count() > 0);
+        let l = forks.get(to).and_then(Weak::upgrade);
+        l.unwrap_or_else(|| {
+            let l = Arc::new(tokio::sync::Mutex::new(()));
+            forks.insert(to.into(), Arc::downgrade(&l));
+            l
+        })
+    }
+
+    /// `OwnerReq::Fork` by the addon on `host`: its answer, and the fork's owner if it copied.
+    async fn fork<A: Addon, H: ForkHost>(
+        &self,
+        host: &H,
+        (from, at): (&str, u64),
+        (to, epoch): (&str, u64),
+    ) -> Result<(OwnerResp, Option<H::Owner>)> {
+        let lock = self.of(to);
+        let _copying = lock.lock().await;
+        let (o, bytes) = A::fork(host, from, at, to, epoch).await?;
+        let (whole, epoch, len) = match &o {
+            Some(o) => (false, epoch, host.next_seq(o)),
+            None => (true, 0, at + 1),
+        };
+        let at = OwnerResp::Forked {
+            whole,
+            epoch,
+            len,
+            bytes,
+        };
+        Ok((at, o))
+    }
+}
 
 /// The nodes an owner on this node asks (`Owner::takeover`'s, by index): every node of the
 /// cluster as this one lists them, itself among them; a node that is not one of the stream's
@@ -53,11 +173,7 @@ pub struct Mesh<A: Addon = NoAddon> {
 /// A test's nodes: node `id`'s answer to `c`, as `LocalNode::owner_call` gives it.
 #[cfg(test)]
 pub(crate) trait Net: Send + Sync {
-    fn call(
-        &self,
-        id: u32,
-        c: Control,
-    ) -> Pin<Box<dyn Future<Output = Result<leader0_wire::proto::Frame>> + Send>>;
+    fn call(&self, id: u32, c: Control) -> Pin<Box<dyn Future<Output = Result<Frame>> + Send>>;
 }
 
 impl<A: Addon> Mesh<A> {
@@ -110,7 +226,7 @@ impl<A: Addon> Mesh<A> {
 
     /// Node `i`'s answer to `c`: this node's own, or a peer's (an error that is `NotSent`: it
     /// could not be dialled, and was sent nothing).
-    pub(crate) async fn call(&self, i: usize, c: Control) -> Result<leader0_wire::proto::Frame> {
+    pub(crate) async fn call(&self, i: usize, c: Control) -> Result<Frame> {
         #[cfg(test)]
         if let Some(net) = &self.net {
             return net.call(self.ids[i], c).await;
@@ -121,7 +237,7 @@ impl<A: Addon> Mesh<A> {
 
     /// What a reader of this node reads (`c`, a read: of a stream it does not hold, one of
     /// the stream's nodes answers).
-    pub async fn read(&self, c: &Control) -> Result<leader0_wire::proto::Frame> {
+    pub async fn read(&self, c: &Control) -> Result<Frame> {
         let node = self.node.upgrade().context("the node stopped")?;
         node.owner_read(c.clone()).await
     }
@@ -597,9 +713,7 @@ pub struct Owners<A: Addon = NoAddon> {
     live: Arc<std::sync::atomic::AtomicUsize>,
     /// Owners it holds at most before it forgets idle ones (`MOST`).
     most: usize,
-    /// The streams a fork copies into on this node, each locked while it does: a fork asked
-    /// again (its client gave up; the node goes on) waits for the one running.
-    forks: parking_lot::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    forks: Copying,
 }
 
 impl<A: Addon> Default for Owners<A> {
@@ -623,12 +737,6 @@ impl<A: Addon> Owners<A> {
     /// How many of this node's owners' tells run in the background, catching nodes up.
     pub fn catch_ups(&self) -> usize {
         self.live.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// Whether this node holds an owner of the claim of `stream` at `epoch` (a fork's, on a
-    /// node whose owners are `owner::Local`'s).
-    pub(crate) fn holds(&self, stream: &str, epoch: u64) -> bool {
-        self.held.lock().contains_key(&(stream.into(), epoch))
     }
 
     /// The owner of the claim of `stream` at `epoch`, if this node holds it (a superseded
@@ -740,35 +848,12 @@ async fn serve_<A: Addon>(
             to,
             epoch,
         } => {
-            let lock = {
-                let mut forks = owners.forks.lock();
-                forks.retain(|_, l| l.strong_count() > 0);
-                let l = forks.get(to).and_then(std::sync::Weak::upgrade);
-                l.unwrap_or_else(|| {
-                    let l = Arc::new(tokio::sync::Mutex::new(()));
-                    forks.insert(to.clone(), Arc::downgrade(&l));
-                    l
-                })
-            };
-            let _copying = lock.lock().await;
-            let at = match A::fork(&mesh(), from, *at, to, *epoch).await? {
-                (Some(o), bytes) => {
-                    let len = o.len();
-                    owners.claimed(to, *epoch, o);
-                    OwnerResp::Forked {
-                        whole: false,
-                        epoch: *epoch,
-                        len,
-                        bytes,
-                    }
-                }
-                (None, _) => OwnerResp::Forked {
-                    whole: true,
-                    epoch: 0,
-                    len: at + 1,
-                    bytes: 0,
-                },
-            };
+            let (at, o) = (owners.forks)
+                .fork::<A, _>(&mesh(), (from, *at), (to, *epoch))
+                .await?;
+            if let Some(o) = o {
+                owners.claimed(to, *epoch, o);
+            }
             return Ok((at, Bytes::new()));
         }
         OwnerReq::Peer { .. } => bail!("a peer's request is a node's (`LocalNode::serve_write`)"),
@@ -1486,8 +1571,7 @@ mod props_serve {
                 &self,
                 _: u32,
                 _: Control,
-            ) -> Pin<Box<dyn Future<Output = Result<leader0_wire::proto::Frame>> + Send>>
-            {
+            ) -> Pin<Box<dyn Future<Output = Result<Frame>> + Send>> {
                 Box::pin(std::future::pending())
             }
         }
