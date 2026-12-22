@@ -1662,8 +1662,8 @@ async fn found(
                 (*g, again) = (None, true);
                 known(http, stream, &mut g).await?;
             }
-            Err(e) => return Err(failed(&e)),
-            Ok(mut f) => {
+            r => {
+                let mut f = r.map_err(|e| failed(&e))?;
                 let claim = (ds.owner.epoch(), ds.since);
                 f.up = f.next >= f.len
                     && proven(held, claim, ds.owner.looking(), t.at).await == Some(true);
@@ -4419,6 +4419,30 @@ mod model {
             (200, Some("true"))
         );
         assert_eq!(epoch().await, mine);
+    }
+
+    /// Why: a long poll that wakes at the tail while the nodes do not say who holds the stream
+    /// has nothing to give: 503, and its client asks again. A 204 would say, with its offset,
+    /// that nothing came.
+    #[tokio::test]
+    async fn a_long_poll_the_nodes_stop_vouching_for_is_refused() {
+        let (node, _n, _d) = node().await;
+        let (http, at) = door(node, |_| {}).await;
+        let s = "/v1/stream/hushed";
+        assert_eq!(ask(at, "PUT", s, TEXT, "a").await.status, 201);
+        let held = http.part::<Durable>().streams.held("acme/hushed", 9);
+        let path = format!("{s}?offset=now&live=long-poll");
+        let poll = tokio::spawn(async move { ask(at, "GET", &path, "", "").await });
+        // (it waits once a look has said the stream is this gateway's)
+        while !matches!(*held.looked.lock().await, Some((_, _, Some(true)))) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let epoch = held.ds.read().await.as_ref().unwrap().owner.epoch();
+        let later = leader0_gateway::clock::now() + Duration::from_secs(3600);
+        *held.looked.lock().await = Some((epoch, later, None));
+        held.tail.send_modify(|_| {});
+        let got = poll.await.unwrap();
+        assert_eq!(got.status, 503, "{got:?}");
     }
 
     /// Why: a look at the nodes proves a read's end only if it began after the read did (model
