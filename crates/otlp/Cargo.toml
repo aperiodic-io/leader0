@@ -1,0 +1,32 @@
+[package]
+name = "leader0-otlp"
+description = "OTLP/HTTP (`/v1/traces`, `/v1/logs`) at the gateway: spans and log records stored as streams"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+version.workspace = true
+
+[dependencies]
+leader0-gateway = { path = "../gateway" }
+leader0-node = { path = "../node", default-features = false }
+leader0-wire = { path = "../wire", default-features = false }
+anyhow = "1"
+base64 = "0.22"
+bytes = "1"
+flate2 = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1"] }
+parking_lot = "0.12"
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
+tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+leader0-gateway = { path = "../gateway", features = ["testkit"] }
+leader0-node = { path = "../node", default-features = false, features = ["test-util"] }
+proptest = "1"
+tempfile = "3"
+
+[lints]
+workspace = true
