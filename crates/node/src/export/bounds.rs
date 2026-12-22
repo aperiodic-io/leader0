@@ -1420,8 +1420,9 @@ mod props {
     /// it, so nothing more was exported.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_file_a_compaction_cannot_read_is_set_aside() {
-        for format in ["delta", "iceberg"] {
-            let (node, _data, table, url) = node(format, 3).await;
+        // (of two files, one unreadable: nothing to merge it with)
+        for (format, compact) in [("delta", 3), ("iceberg", 3), ("delta", 2), ("iceberg", 2)] {
+            let (node, _data, table, url) = node(format, compact).await;
             append(&node, 0).await;
             let first = match format {
                 "delta" => un_uri(&live_files(&url).await.unwrap()[0]).unwrap(),
@@ -1531,6 +1532,74 @@ mod props {
         ] {
             assert!(page_header(bad).is_none(), "{bad:?}");
         }
+    }
+
+    /// Why: a v2 page keeps its levels ahead of its body and may store it as it is, so a
+    /// list's indices are counted from past them, and the levels may not pass the page.
+    #[test]
+    fn a_v2_page_of_a_list_s_indices_is_counted_past_its_levels() {
+        let dictionary = with(page(2, 5, 5, 1), b"\x01\0\0\0x");
+        // (the indices: a width of one bit, one value of entry 0; two level bytes before)
+        let body = [9u8, 9, 1, 2, 0];
+        let v2 = |levels: i64, stored: bool| {
+            let mut f = vec![];
+            int(&mut f, 1, 5, 3);
+            int(&mut f, 1, 5, body.len() as i64);
+            int(&mut f, 1, 5, body.len() as i64);
+            f.push(0x5c); // field 8, a struct
+            int(&mut f, 1, 5, 1); // values
+            int(&mut f, 1, 5, 0); // nulls
+            int(&mut f, 1, 5, 1); // rows
+            int(&mut f, 1, 5, 8); // RLE_DICTIONARY
+            int(&mut f, 1, 5, levels);
+            int(&mut f, 1, 5, 0);
+            f.push(if stored { 0x12 } else { 0x11 }); // is_compressed
+            f.extend([0, 0]);
+            let pages = [dictionary.clone(), with(f, &body)].concat();
+            let c = Chunk {
+                repetition: 2,
+                codec: 0,
+                ..Default::default()
+            };
+            check(&chunked(&pages, 1, true, c))
+        };
+        for stored in [true, false] {
+            v2(2, stored).unwrap();
+            let err = v2(6, stored).unwrap_err();
+            assert!(format!("{err:#}").contains("damaged data page"), "{err:#}");
+        }
+    }
+
+    /// Why: a block is passed over by its schema, whatever shapes a writer's holds (floats,
+    /// maps, a null branch, a count with its block's length); a logical type no manifest
+    /// has is refused, not guessed at.
+    #[test]
+    fn an_avro_value_of_each_shape_is_passed_over() {
+        let schema = Schema::parse_str(
+            r#"{"type":"record","name":"o","fields":[
+                {"name":"f","type":"float"},{"name":"d","type":"double"},
+                {"name":"m","type":{"type":"map","values":"long"}},
+                {"name":"u","type":["null","long"]},
+                {"name":"a","type":{"type":"array","items":"long"}}]}"#,
+        )
+        .unwrap();
+        let mut b = vec![0; 12];
+        put_long(&mut b, 1);
+        put_sized(&mut b, b"k");
+        put_long(&mut b, 7);
+        put_long(&mut b, 0);
+        put_long(&mut b, 0); // the union's null
+        put_long(&mut b, -2); // two items, their length in bytes next
+        put_long(&mut b, 2);
+        put_long(&mut b, 1);
+        put_long(&mut b, 2);
+        put_long(&mut b, 0);
+        avro_block(&schema, 1, &b).unwrap();
+        for cut in 0..b.len() {
+            assert!(avro_block(&schema, 1, &b[..cut]).is_err(), "{cut}");
+        }
+        let uuid = Schema::parse_str(r#"{"type":"string","logicalType":"uuid"}"#).unwrap();
+        assert!(avro_block(&uuid, 1, b"\x02x").is_err());
     }
 }
 
