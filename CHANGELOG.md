@@ -6,6 +6,13 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- The gateway's OTLP door fills `conversationId`, `operationName`, `requestModel`,
+  `inputTokens` and `outputTokens` (the `otel_traces` table's columns) from LangSmith's,
+  OpenInference's and Traceloop's attributes too, and files a record by their session ids
+  ([docs/OTLP.md](docs/OTLP.md)). A span or log record of Claude Code's `session.id` now has a
+  `conversationId`. A log record of no conversation and no trace, refused before, is stored in
+  `<prefix>/services/<service.name>`.
+
 - The node's release tarballs and images hold `THIRD-PARTY.txt`, the licence and notice files of
   the crates built into `leader0-node` and `leader0-node-single`
   (in the images, under `/usr/share/doc/leader0/`).

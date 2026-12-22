@@ -346,3 +346,87 @@ pub async fn query_docs_answer(w: &mut Mesh, secs: u64) {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[when(
+    regex = r#"^docs/OTLP.md's examples run as printed, and service "[\w-]+" exports a log record of no conversation and no trace, as tenant "(\w+)"$"#
+)]
+pub async fn docs_otlp_runs(w: &mut Mesh, tenant: String) {
+    let repo = crate::otlp::REPO;
+    let out = Command::new("python3")
+        .arg(format!(
+            "{repo}/crates/acceptance-agents/tests/acceptance/otlp_docs.py"
+        ))
+        .arg(format!("{repo}/docs/OTLP.md"))
+        .arg(format!("http://127.0.0.1:{}", w.http_port.unwrap()))
+        .arg(format!("tok-{tenant}"))
+        .output()
+        .unwrap_or_else(|e| panic!("python3 does not run (is it installed?): {e}"));
+    assert!(
+        out.status.success(),
+        "the page's examples: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[then(regex = r#"^stream "([\w/-]+)" holds that log record once as tenant "(\w+)"$"#)]
+pub async fn holds_the_log(w: &mut Mesh, stream: String, tenant: String) {
+    let (status, said) = crate::curl(w, &tenant, &[], &format!("/v1/streams/{stream}/events"));
+    assert_eq!(status, 200, "{said}");
+    let page: serde_json::Value = serde_json::from_str(&said).unwrap();
+    let events = page["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "{said}");
+    let log: serde_json::Value = serde_json::from_str(events[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        (&log["signal"], &log["body"], &log["eventName"]),
+        (
+            &"log".into(),
+            &"of no id".into(),
+            &"codex.user_prompt".into()
+        ),
+        "{log}"
+    );
+}
+
+#[then(
+    regex = r#"^within (\d+) seconds DuckDB's delta_scan reads both examples' calls with their conversation, operation, model and tokens as columns, and the log record by its service$"#
+)]
+pub async fn duckdb_reads_conventions(w: &mut Mesh, secs: u64) {
+    let at = table(w).join("spans");
+    // (a model's span is LangSmith's `call_model` and OpenInference's `ChatCompletion`)
+    let sql = format!(
+        "SELECT service_name, conversation_id, operation_name, request_model, input_tokens, \
+         output_tokens, signal, body FROM delta_scan('{}') ORDER BY conversation_id NULLS LAST",
+        at.display()
+    );
+    let call = |id: &str| {
+        serde_json::json!({
+            "conversation_id": id, "operation_name": "chat", "request_model": "gpt-5",
+            "input_tokens": 11, "output_tokens": 7,
+        })
+    };
+    let want = [call("langsmith-thread-1"), call("openinference-session-1")];
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let rows = duckdb(&sql);
+        if rows.len() == 3 {
+            for (row, want) in rows.iter().zip(&want) {
+                for (k, v) in want.as_object().unwrap() {
+                    assert_eq!(&row[k], v, "{k}: {rows:?}");
+                }
+            }
+            assert_eq!(
+                (
+                    &rows[2]["service_name"],
+                    &rows[2]["signal"],
+                    &rows[2]["body"]
+                ),
+                (&"codex_cli_rs".into(), &"log".into(), &"of no id".into()),
+                "{rows:?}"
+            );
+            return;
+        }
+        assert!(Instant::now() < deadline, "rows: {rows:?}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}

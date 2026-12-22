@@ -3,13 +3,14 @@
 //! - **Encodings.** `application/x-protobuf` (`decode_protobuf`, a hand-written decoder of the
 //!   few messages a span or a log record takes) or `application/json` (`decode_json`: hex ids,
 //!   integer enums, 64-bit numbers as strings or numbers); either may be `Content-Encoding: gzip`.
-//! - **Where a record goes** (`stream_of`): one with `gen_ai.conversation.id` (else
-//!   `session.id`, Claude Code's) to `{prefix}/{conversation id}`, the others to `{prefix}/traces/{trace id}`, under the
-//!   tenant's first prefix (a log record of neither is not taken). Each is one event, its JSON
-//!   (`span_json`, `log_json`, `SPAN_VERSION`): every attribute it was sent (the GenAI ones of
-//!   `TYPED` as fields of their own, the rest a map within `MAX_ATTRIBUTES`), a span's events and
-//!   links, the message content wherever it was sent (`Content`) as one list in and one out, and
-//!   its resource's attributes whole (`service.name` among them).
+//! - **Where a record goes** (`stream_of`, docs/OTLP.md): one with a conversation or session id
+//!   to `{prefix}/{id}`, one with none to `{prefix}/traces/{trace id}`, a log record of neither
+//!   to `{prefix}/services/{service.name}`, under the tenant's first prefix. Each is one event,
+//!   its JSON (`span_json`, `log_json`, `SPAN_VERSION`): every attribute it was sent (the GenAI
+//!   ones of `TYPED` as fields of their own, those fields filled from other conventions'
+//!   (`ALIASES`) where it has none, the rest a map within `MAX_ATTRIBUTES`), a span's events and
+//!   links, the message content wherever it was sent (`Content`) as one list in and one out,
+//!   and its resource's attributes whole (`service.name` among them).
 //! - **Answers.** 200 `{}`, or `partialSuccess` naming the records no stream could take; 400
 //!   for bad data; a refused append's own answer (429, 503) otherwise, which the exporter
 //!   retries.
@@ -27,9 +28,36 @@ pub const TYPED: [(&str, &str); 7] = [
     ("gen_ai.usage.input_tokens", "inputTokens"),
     ("gen_ai.usage.output_tokens", "outputTokens"),
 ];
+/// Other conventions' attributes that fill a field of `TYPED`'s where its GenAI one does not,
+/// each field's in the order they are taken (the precedence: GenAI's, then OpenInference's,
+/// LangSmith's, Traceloop's). Each stays among the other attributes too. As
+/// openinference-semantic-conventions 0.1.48, langsmith 0.18.2 (its OTel exporter and its
+/// threads' metadata keys) and opentelemetry-semantic-conventions-ai 0.5.1 (OpenLLMetry
+/// 0.64.2; its token counts are GenAI's earlier names) write them. LangSmith's
+/// `langsmith.trace.session_id` is its project, not a conversation, and is not here.
+pub const ALIASES: [(&str, &str); 13] = [
+    ("session.id", "conversationId"),
+    ("langsmith.metadata.session_id", "conversationId"),
+    ("langsmith.metadata.thread_id", "conversationId"),
+    (
+        "traceloop.association.properties.session_id",
+        "conversationId",
+    ),
+    ("openinference.span.kind", "operationName"),
+    ("langsmith.span.kind", "operationName"),
+    ("traceloop.span.kind", "operationName"),
+    ("llm.model_name", "requestModel"),
+    ("langsmith.metadata.ls_model_name", "requestModel"),
+    ("llm.token_count.prompt", "inputTokens"),
+    ("gen_ai.usage.prompt_tokens", "inputTokens"),
+    ("llm.token_count.completion", "outputTokens"),
+    ("gen_ai.usage.completion_tokens", "outputTokens"),
+];
 /// How deep values nest in arrays and maps: deeper is refused. (A map is 4 levels of
 /// OTLP/JSON, whose parser stops at 128: 16 is where both encodings take the same values.)
 pub const MAX_DEPTH: usize = 16;
+/// Most bytes of a service's name in its stream's (`services/{name}`).
+pub const MAX_SERVICE: usize = 128;
 
 /// Why a request's bytes are not records.
 pub type Bad = &'static str;
@@ -164,6 +192,7 @@ pub trait Record: Sized + Send + 'static {
     fn js(v: &Json, left: &mut usize) -> Result<Self, Bad>;
     fn set_resource(&mut self, r: Resource);
     fn attributes(&self) -> &[(String, Value)];
+    fn resource(&self) -> &[(String, Value)];
     fn trace(&self) -> Option<[u8; 16]>;
     /// The event it is stored as.
     fn json(&self) -> Json;
@@ -189,6 +218,9 @@ impl Record for Span {
     }
     fn attributes(&self) -> &[(String, Value)] {
         &self.attributes
+    }
+    fn resource(&self) -> &[(String, Value)] {
+        &self.resource
     }
     fn trace(&self) -> Option<[u8; 16]> {
         Some(self.trace_id)
@@ -220,6 +252,9 @@ impl Record for Log {
     }
     fn attributes(&self) -> &[(String, Value)] {
         &self.attributes
+    }
+    fn resource(&self) -> &[(String, Value)] {
+        &self.resource
     }
     fn trace(&self) -> Option<[u8; 16]> {
         self.trace_id
@@ -950,34 +985,101 @@ fn hex(b: &[u8]) -> String {
 
 pub const NO_STREAM: Bad =
     "a conversation id of other than [A-Za-z0-9._~-], or too long: its record is not stored";
-pub const NO_TRACE: Bad =
-    "a log record of no trace id and no conversation id: no stream of a trace takes it";
-
 /// The stream a record is stored to, under the tenant's `prefix`: its conversation's (a
-/// non-empty string `gen_ai.conversation.id`, else `session.id`), else its trace's (`NO_TRACE`: a log record of
-/// none). A conversation id is the name's last part and nothing else, so none names another
-/// stream (`traces/…`), a request on one (`…/events`), a query or a line: `NO_STREAM`
-/// otherwise.
+/// non-empty string `gen_ai.conversation.id`, else `session.id`, else another convention's of
+/// `ALIASES`), else its trace's, else (a log record of no id at all) its service's,
+/// `services/{service.name}`. A conversation id is the name's last part and nothing else, so
+/// none names another stream (`traces/…`), a request on one (`…/events`), a query or a line:
+/// a GenAI or `session.id` one that is not is `NO_STREAM`; another convention's is then not
+/// the stream's (it was not read before, and its record was taken).
 pub fn stream_of<R: Record>(prefix: &str, s: &R) -> Result<String, Bad> {
     let prefix = prefix.trim_end_matches('/');
-    let named_by = |key: &str| {
-        s.attributes().iter().rev().find_map(|(k, v)| match v {
-            Value::Str(c) if k == key && !c.is_empty() => Some(c),
-            _ => None,
-        })
+    let stream_named = |c: &str| {
+        let all = c.bytes().all(plain);
+        all.then(|| named(format!("{prefix}/{c}"))).flatten()
     };
     // (Claude Code names its session `session.id`, and sends most log records of no trace)
-    let conversation = named_by("gen_ai.conversation.id").or_else(|| named_by("session.id"));
-    let Some(c) = conversation else {
-        let trace = s.trace().ok_or(NO_TRACE)?;
-        return Ok(format!("{prefix}/traces/{}", hex(&trace)));
-    };
-    let plain = |b: &u8| b.is_ascii_alphanumeric() || b"._~-".contains(b);
-    let stream = format!("{prefix}/{c}");
-    match c.bytes().all(|b| plain(&b)) {
-        true => named(stream).ok_or(NO_STREAM),
-        false => Err(NO_STREAM),
+    let said = |key: &str| text_of(s.attributes(), "conversationId", key);
+    if let Some(c) = said("gen_ai.conversation.id").or_else(|| said("session.id")) {
+        return stream_named(c).ok_or(NO_STREAM);
     }
+    let other = (ALIASES.iter())
+        .filter(|(_, field)| *field == "conversationId")
+        .find_map(|(key, _)| said(key));
+    if let Some(stream) = other.and_then(stream_named) {
+        return Ok(stream);
+    }
+    if let Some(trace) = s.trace() {
+        return Ok(format!("{prefix}/traces/{}", hex(&trace)));
+    }
+    named(format!("{prefix}/services/{}", service_of(s.resource()))).ok_or(NO_STREAM)
+}
+
+/// A byte a conversation's or a service's stream name holds.
+fn plain(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"._~-".contains(&b)
+}
+
+/// A resource's `service.name` as its stream's name holds it: `_` for what it cannot, the
+/// first `MAX_SERVICE` of it, and an SDK's `unknown_service` for none.
+fn service_of(resource: &[(String, Value)]) -> String {
+    let name = resource.iter().rev().find_map(|(k, v)| match v {
+        Value::Str(n) if k == "service.name" => Some(n.as_str()),
+        _ => None,
+    });
+    let name: String = (name.unwrap_or("").chars())
+        .map(|c| match u8::try_from(c) {
+            Ok(b) if plain(b) => c,
+            _ => '_',
+        })
+        .take(MAX_SERVICE)
+        .collect();
+    match name.as_str() {
+        "" | "." | ".." => "unknown_service".into(),
+        _ => name,
+    }
+}
+
+/// Whether `field` of `TYPED`'s takes `v`: a count an integer, the others a string that is
+/// not empty.
+fn takes(field: &str, v: &Value) -> bool {
+    match (field, v) {
+        ("inputTokens" | "outputTokens", v) => matches!(v, Value::Int(_)),
+        (_, Value::Str(s)) => !s.is_empty(),
+        _ => false,
+    }
+}
+
+/// The last value of attribute `key` that `field` takes.
+fn typed<'a>(kv: &'a [(String, Value)], field: &str, key: &str) -> Option<&'a Value> {
+    (kv.iter().rev())
+        .find(|(k, v)| k == key && takes(field, v))
+        .map(|(_, v)| v)
+}
+
+/// `typed` of a field that takes a string.
+fn text_of<'a>(kv: &'a [(String, Value)], field: &str, key: &str) -> Option<&'a str> {
+    kv.iter().rev().find_map(|(k, v)| match v {
+        Value::Str(s) if k == key && takes(field, v) => Some(s.as_str()),
+        _ => None,
+    })
+}
+
+/// A convention's span kind as `gen_ai.operation.name` says it: GenAI's name where there is
+/// one, else the kind in lower case; `unknown` says nothing.
+fn operation(kind: &str) -> Option<String> {
+    let kind = kind.to_ascii_lowercase();
+    let name = match kind.as_str() {
+        "llm" => "chat",
+        "tool" => "execute_tool",
+        "agent" => "invoke_agent",
+        "embedding" => "embeddings",
+        "retriever" => "retrieval",
+        "chain" | "workflow" => "invoke_workflow",
+        "unknown" => return None,
+        _ => return Some(kind),
+    };
+    Some(name.into())
 }
 
 fn value_json(v: &Value) -> Json {
@@ -1224,17 +1326,23 @@ fn split(
     let mut rest = vec![];
     for (k, v) in kv {
         let field = TYPED.iter().find(|(a, _)| a == k).map(|(_, f)| *f);
-        let typed = match (field, v) {
-            (Some("inputTokens" | "outputTokens"), Value::Int(_)) => true,
-            (Some("inputTokens" | "outputTokens"), _) | (None, _) => false,
-            (Some(_), Value::Str(s)) => !s.is_empty(),
-            (Some(_), _) => false,
-        };
         let j = value_json(v);
-        if let (true, Some(f)) = (typed, field) {
+        if let Some(f) = field.filter(|f| takes(f, v)) {
             fields.insert(f.into(), j);
         } else if !content.attribute(k, &j) {
             rest.push((k.clone(), j));
+        }
+    }
+    for (alias, field) in ALIASES {
+        if fields.contains_key(field) {
+            continue;
+        }
+        let v = match field {
+            "operationName" => (text_of(kv, field, alias).and_then(operation)).map(Json::from),
+            _ => typed(kv, field, alias).map(value_json),
+        };
+        if let Some(v) = v {
+            fields.insert(field.into(), v);
         }
     }
     rest
@@ -2588,7 +2696,10 @@ mod props {
         ] {
             let l = &got.unwrap()[0];
             assert_eq!((l.trace_id, l.span_id), (None, None));
-            assert_eq!(stream_of("acme", l), Err(NO_TRACE));
+            assert_eq!(
+                stream_of("acme", l),
+                Ok("acme/services/unknown_service".into())
+            );
         }
         let mut s = Span {
             trace_id: [1; 16],
@@ -3527,6 +3638,255 @@ mod props {
         assert!(js_spans(br#"{"resourceSpans": {}}"#).is_err(), "not a list");
         assert_eq!(js_spans(b"{}"), Ok(vec![]));
     }
+
+    // ---- other conventions' attributes, and records of no id ----
+
+    /// A call's session, kind, model and token counts as each convention writes them
+    /// (`ALIASES`), in the order of the precedence rule: GenAI, OpenInference, LangSmith,
+    /// Traceloop. `n` tells the conventions' values apart.
+    fn spelled(convention: usize, n: u64) -> Vec<(String, Value)> {
+        let s = |v: String| Value::Str(v);
+        let (session, kind, kind_value, model, input, output) = [
+            (
+                "gen_ai.conversation.id",
+                "gen_ai.operation.name",
+                "chat",
+                "gen_ai.request.model",
+                "gen_ai.usage.input_tokens",
+                "gen_ai.usage.output_tokens",
+            ),
+            (
+                "session.id",
+                "openinference.span.kind",
+                "LLM",
+                "llm.model_name",
+                "llm.token_count.prompt",
+                "llm.token_count.completion",
+            ),
+            (
+                "langsmith.metadata.session_id",
+                "langsmith.span.kind",
+                "llm",
+                "langsmith.metadata.ls_model_name",
+                // (LangSmith has no counts of its own: its SDK writes GenAI's)
+                "llm.token_count.prompt",
+                "llm.token_count.completion",
+            ),
+            (
+                "traceloop.association.properties.session_id",
+                "traceloop.span.kind",
+                "tool",
+                "gen_ai.request.model",
+                "gen_ai.usage.prompt_tokens",
+                "gen_ai.usage.completion_tokens",
+            ),
+        ][convention];
+        [
+            (session, s(format!("s-{n}"))),
+            (kind, s(kind_value.into())),
+            (model, s(format!("m-{n}"))),
+            (input, Value::Int(n as i64)),
+            (output, Value::Int(n as i64 + 1)),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect()
+    }
+
+    fn with(attributes: Vec<(String, Value)>) -> Span {
+        Span {
+            trace_id: [0xab; 16],
+            span_id: [0xcd; 8],
+            attributes,
+            ..Span::default()
+        }
+    }
+
+    fn operation_of(convention: usize) -> &'static str {
+        ["chat", "chat", "chat", "execute_tool"][convention]
+    }
+
+    proptest! {
+        /// Why (F4): a tenant queries one set of columns, whichever convention its
+        /// instrumentation speaks: each fills what the GenAI one fills, and its own
+        /// attributes are kept among the others, as anything unknown is.
+        #[test]
+        fn every_convention_fills_the_genai_columns(
+            convention in 0usize..4,
+            n in 0u64..1000,
+            unknown in proptest::collection::btree_map("x\\.[a-z]{1,6}", "[a-z]{0,6}", 0..4),
+        ) {
+            let mut attributes = spelled(convention, n);
+            attributes.extend(unknown.iter().map(|(k, v)| (k.clone(), Value::Str(v.clone()))));
+            let sent = attributes.clone();
+            for j in [span_json(&with(attributes.clone())), log_json(&Log { attributes, ..Log::default() })] {
+                prop_assert_eq!(&j["conversationId"], &format!("s-{n}"));
+                prop_assert_eq!(&j["operationName"], operation_of(convention));
+                prop_assert_eq!(&j["requestModel"], &format!("m-{n}"));
+                prop_assert_eq!(&j["inputTokens"], n);
+                prop_assert_eq!(&j["outputTokens"], n + 1);
+                for (k, v) in &sent {
+                    let typed = TYPED.iter().any(|(a, _)| a == k);
+                    let kept = (!typed).then(|| value_json(v));
+                    prop_assert_eq!(j["attributes"].get(k), kept.as_ref());
+                }
+            }
+        }
+
+        /// Why: two conventions on one record (LangSmith's SDK writes GenAI's and its own) are
+        /// one value a column, the same whatever order they are sent in: GenAI's, else
+        /// OpenInference's, else LangSmith's, else Traceloop's; a value of no use (empty, or
+        /// of the wrong type) is as if absent.
+        #[test]
+        fn the_precedence_rule_holds(
+            present in proptest::sample::subsequence(vec![0usize, 1, 2, 3], 1..=4),
+            reversed in any::<bool>(),
+            useless in proptest::sample::select(vec![None, Some(Value::Str(String::new())), Some(Value::Bool(true))]),
+        ) {
+            // (conventions that share a key, LangSmith's counts and Traceloop's model, cannot
+            // say two things in it: the first of them is its value)
+            let mut attributes: Vec<(String, Value)> = vec![];
+            for &c in &present {
+                for (k, v) in spelled(c, 10 * (c as u64 + 1)) {
+                    if !attributes.iter().any(|(a, _)| *a == k) {
+                        attributes.push((k, v));
+                    }
+                }
+            }
+            if reversed {
+                attributes.reverse();
+            }
+            if let Some(v) = useless {
+                for k in ["gen_ai.conversation.id", "gen_ai.request.model", "gen_ai.usage.input_tokens"] {
+                    if !attributes.iter().any(|(a, _)| a == k) {
+                        attributes.push((k.to_string(), v.clone()));
+                    }
+                }
+            }
+            let first = present[0];
+            let n = 10 * (first as u64 + 1);
+            let j = span_json(&with(attributes));
+            // (the rule is by the key: Traceloop's model is under GenAI's)
+            let model = [0, 3].into_iter().find(|c| present.contains(c)).unwrap_or(first);
+            prop_assert_eq!(&j["requestModel"], &format!("m-{}", 10 * (model as u64 + 1)));
+            prop_assert_eq!(&j["conversationId"], &format!("s-{n}"));
+            prop_assert_eq!(&j["operationName"], operation_of(first));
+            prop_assert_eq!(&j["inputTokens"], n);
+            prop_assert_eq!(&j["outputTokens"], n + 1);
+        }
+
+        /// Why: what the column says is the conversation the record is filed by.
+        #[test]
+        fn a_record_of_any_convention_s_session_is_in_its_stream(convention in 0usize..4, n in 0u64..1000) {
+            let s = with(spelled(convention, n));
+            prop_assert_eq!(stream_of("acme/", &s), Ok(format!("acme/s-{n}")));
+        }
+
+        /// Why (F4): a log record of no conversation and no trace is all some tools send
+        /// (Codex CLI): it is filed by its service, whatever that is called, under a name
+        /// no conversation or trace has, and not refused.
+        #[test]
+        fn a_log_record_of_no_id_is_filed_by_its_service(service in proptest::option::of(".{0,300}")) {
+            let resource = service.iter()
+                .map(|s| ("service.name".to_string(), Value::Str(s.clone())))
+                .collect::<Vec<_>>();
+            let l = Log { resource: resource.into(), ..Log::default() };
+            let stream = stream_of("acme/", &l).unwrap();
+            let name = stream.strip_prefix("acme/services/").expect("under services/");
+            prop_assert!(!name.is_empty() && name.len() <= MAX_SERVICE, "{}", name);
+            prop_assert!(name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._~-".contains(&b)));
+            prop_assert!(named(stream.clone()).is_some());
+            prop_assert!(name != "." && name != "..");
+        }
+    }
+
+    /// Why: `.` for what a stream name cannot hold, the name kept otherwise; none is
+    /// `unknown_service`, as an SDK names a service it was not told.
+    #[test]
+    fn a_service_s_stream_is_named_after_it() {
+        let of = |v: Option<Value>| {
+            let resource: Vec<_> = (v.into_iter())
+                .map(|v| ("service.name".to_string(), v))
+                .collect();
+            stream_of(
+                "acme/",
+                &Log {
+                    resource: resource.into(),
+                    ..Log::default()
+                },
+            )
+            .unwrap()
+        };
+        let named = |s: &str| of(Some(Value::Str(s.into())));
+        assert_eq!(named("codex_cli_rs"), "acme/services/codex_cli_rs");
+        assert_eq!(named("my app/v2"), "acme/services/my_app_v2");
+        for none in [None, Some(Value::Str(String::new())), Some(Value::Int(1))] {
+            assert_eq!(of(none), "acme/services/unknown_service");
+        }
+        assert_eq!(named(".."), "acme/services/unknown_service");
+        // (a span has a trace and is never filed by its service, but says its resource too)
+        let mut s = with(vec![]);
+        let kv: Vec<_> = vec![("service.name".to_string(), Value::Str("api".into()))];
+        s.set_resource(kv.clone().into());
+        assert_eq!(Record::resource(&s), kv);
+    }
+
+    /// Why: LangSmith's `langsmith.trace.session_id` is its project, not a conversation:
+    /// taken for one, every run of a project would be one stream. Its threads are its
+    /// metadata's `session_id` or `thread_id`. A thread id that no stream name holds is
+    /// kept in the column, and its record is in its trace's stream as before.
+    #[test]
+    fn a_langsmith_project_is_no_conversation() {
+        let kv = |k: &str, v: &str| vec![(k.to_string(), Value::Str(v.into()))];
+        let trace = format!("acme/traces/{}", "ab".repeat(16));
+        let project = with(kv("langsmith.trace.session_id", "p-1"));
+        assert_eq!(stream_of("acme/", &project), Ok(trace.clone()));
+        assert_eq!(span_json(&project).get("conversationId"), None);
+        let thread = with(kv("langsmith.metadata.thread_id", "t-1"));
+        assert_eq!(stream_of("acme/", &thread), Ok("acme/t-1".into()));
+        for k in [
+            "langsmith.metadata.thread_id",
+            "traceloop.association.properties.session_id",
+        ] {
+            let odd = with(kv(k, "user 7/chat"));
+            assert_eq!(stream_of("acme/", &odd), Ok(trace.clone()));
+            assert_eq!(span_json(&odd)["conversationId"], "user 7/chat");
+        }
+    }
+
+    /// Why: a span's kind is one vocabulary in `operationName`, GenAI's: a convention's kind
+    /// is its GenAI name where there is one, itself in lower case where there is none, and
+    /// `unknown` says nothing.
+    #[test]
+    fn a_span_s_kind_is_said_in_genai_s_words() {
+        let op = |k: &str, v: &str| {
+            span_json(&with(vec![(k.to_string(), Value::Str(v.into()))]))
+                .get("operationName")
+                .cloned()
+        };
+        for (kind, want) in [
+            ("LLM", "chat"),
+            ("llm", "chat"),
+            ("TOOL", "execute_tool"),
+            ("AGENT", "invoke_agent"),
+            ("EMBEDDING", "embeddings"),
+            ("RETRIEVER", "retrieval"),
+            ("CHAIN", "invoke_workflow"),
+            ("workflow", "invoke_workflow"),
+            ("GUARDRAIL", "guardrail"),
+            ("task", "task"),
+        ] {
+            assert_eq!(
+                op("openinference.span.kind", kind),
+                Some(want.into()),
+                "{kind}"
+            );
+        }
+        assert_eq!(op("openinference.span.kind", "UNKNOWN"), None);
+        assert_eq!(op("traceloop.span.kind", "unknown"), None);
+        // (GenAI's own is kept as it was sent)
+        assert_eq!(op("gen_ai.operation.name", "LLM"), Some("LLM".into()));
+    }
 }
 
 #[cfg(test)]
@@ -3680,7 +4040,7 @@ mod props_route {
     /// Why: Claude Code names its session `session.id`, never `gen_ai.conversation.id`, and
     /// sends most of its log records with no trace id: by `session.id` a session's records
     /// are one stream, `{prefix}/{session id}`, not one per prompt or not stored at all
-    /// (`NO_TRACE`). A record that names both is its conversation's, whatever their order,
+    /// (its service's stream). A record that names both is its conversation's, whatever their order,
     /// and a session id is held to a conversation id's rules (`NO_STREAM`).
     #[test]
     fn a_record_of_a_claude_code_session_goes_to_its_session_s_stream() {
@@ -3712,7 +4072,10 @@ mod props_route {
             stream_of("acme/", &log(vec![session("traces/ab")])),
             Err(NO_STREAM)
         );
-        assert_eq!(stream_of("acme/", &log(vec![session("")])), Err(NO_TRACE));
+        assert_eq!(
+            stream_of("acme/", &log(vec![session("")])),
+            Ok("acme/services/unknown_service".into())
+        );
     }
 
     /// Why: the stored span is what a reader of the conversation gets (version 3):
@@ -3777,7 +4140,7 @@ mod props_route {
     /// on its span, not on it), or its conversation's if it names one itself,
     /// with the ids that join it to its span, its time, severity, event name, body and
     /// attributes, its resource's attributes, as `log_json` writes them; one of no trace and
-    /// no conversation has no stream of a trace to go to, and is named among those not taken.
+    /// no conversation is in its service's.
     #[test]
     fn a_log_record_is_stored_in_its_trace_s_stream_with_its_ids() {
         let mut l = Log {
@@ -3811,7 +4174,7 @@ mod props_route {
         assert_eq!(log_json(&l)["conversationId"], "c-1");
         l.attributes.clear();
         (l.trace_id, l.span_id) = (None, None);
-        assert_eq!(stream_of("acme/", &l), Err(NO_TRACE));
+        assert_eq!(stream_of("acme/", &l), Ok("acme/services/api".into()));
         assert_eq!(
             (
                 log_json(&l)["traceId"].clone(),
@@ -4337,9 +4700,10 @@ mod model {
     /// body's room waited for the other's to inflate, and that one for it.
     /// Taken in the one admission at the body's first part, the second waits holding nothing.
     /// Why: an exporter's log records fill the stream of their trace (or the conversation
-    /// they name), each once however often it is sent; one of no trace and no
-    /// conversation is named in `partialSuccess` (`rejectedLogRecords`) and the others are
-    /// stored. Against one node over loopback.
+    /// they name), each once however often it is sent; one of no trace and no conversation
+    /// is in its service's; one of a conversation id no stream holds is named in
+    /// `partialSuccess` (`rejectedLogRecords`) and the others are stored. Against one node over
+    /// loopback.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_exporter_s_log_records_fill_their_streams_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -4358,6 +4722,8 @@ mod model {
                 { "traceId": "01".repeat(16), "spanId": "03".repeat(8), "severityText": "WARN",
                   "body": { "stringValue": "slow" } },
                 { "body": { "stringValue": "of no trace" } },
+                { "body": { "stringValue": "of no stream" },
+                  "attributes": [{ "key": "gen_ai.conversation.id", "value": { "stringValue": "a b" } }] },
             ]}],
         }]});
         let body = serde_json::to_vec(&logs).unwrap();
@@ -4377,6 +4743,9 @@ mod model {
             );
             assert_eq!(c[0]["inputMessages"][0]["parts"][0]["content"], "hi");
             assert_eq!(c[0]["resource"]["service.name"], "api");
+            let service = events(at, "acme/services/api").await;
+            assert_eq!(service.len(), 1, "{service:?}");
+            assert_eq!(service[0]["body"], "of no trace");
             let t = events(at, &trace).await;
             assert_eq!(t.len(), 1, "{t:?}");
             assert_eq!(

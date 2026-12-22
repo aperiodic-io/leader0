@@ -291,7 +291,8 @@ jobs:
           [ -z "$failed" ]
       # (the agents' scenarios run the SDKs and other tools' clients against the gateway: the SDKs'
       # codec, node, and python3 with the OpenTelemetry SDK, what docs/QUERY-TRACES.md's examples
-      # import, the A2A SDK and the OpenAI Agents SDK, these two pinned and hashed whole)
+      # import, the A2A SDK, the OpenAI Agents SDK, and docs/OTLP.md's LangSmith and OpenInference,
+      # these three pinned and hashed whole)
       - run: clients/codec/build.sh
       - run: |
           python3 -m venv "$RUNNER_TEMP/agents" && export PATH="$RUNNER_TEMP/agents/bin:$PATH"
@@ -300,6 +301,7 @@ jobs:
             polars==2.2.0 deltalake==1.7.0 pyarrow==27.0.0
           python3 -m pip install --require-hashes -r crates/acceptance-agents/tests/acceptance/a2a-requirements.txt
           python3 -m pip install --require-hashes -r crates/acceptance-agents/tests/acceptance/agents-requirements.txt
+          python3 -m pip install --require-hashes -r crates/acceptance-agents/tests/acceptance/otlp-requirements.txt
       - run: |
           suite() { LEADER0_NODE_BIN=$PWD/target/debug/$1 LEADER0_GATEWAY_BIN=$PWD/target/debug/leader0-gateway-community cargo test --locked -p leader0-acceptance-agents --test acceptance -- --tags "$2 and not @nightly"; }
           failed=
