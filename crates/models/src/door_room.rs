@@ -514,6 +514,22 @@ mod tests {
         assert_eq!(after.need(0, 1, 2), 0, "mid-body: nothing more");
         assert_eq!(after.need(0, 2, 2), 2, "its body in: the extra");
         assert_eq!(after.need(0, 2, 4), 0, "its extra held: nothing more");
+        // (part by part: each part's room and, its body in, nothing more)
+        let parts = DoorRoom::senders(Room::PerPart);
+        assert_eq!(parts.need(0, 2, 2), 1, "its last part");
+        assert_eq!(parts.need(0, 3, 3), 0, "its body in");
+        // (an extra of another size than what is held: added to it, within the budget)
+        let uneven = DoorRoom {
+            extra: 1,
+            ..DoorRoom::inflating(Extra::Try)
+        };
+        assert_eq!(check_safety(&uneven).violated, None);
+        let mut held = DoorRoom::inflating(Extra::Try).init()[0];
+        held.req[0] = Req::Open(0, 2, 2, None);
+        let mut next = vec![];
+        uneven.next(&held, &mut next);
+        let took = next.iter().map(|s| s.req[0]).find(|r| *r != held.req[0]);
+        assert_eq!(took, Some(Req::Open(0, 2, 3, None)), "its extra taken");
         let with_first = DoorRoom::inflating(Extra::WithFirst);
         assert_eq!(
             with_first.need(0, 0, 0),
