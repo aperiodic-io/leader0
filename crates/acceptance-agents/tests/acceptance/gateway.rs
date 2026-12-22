@@ -188,6 +188,22 @@ pub async fn http_refuses(
     }
 }
 
+#[when(regex = r#"^the node the gateway asks first about stream "([\w/-]+)" is frozen$"#)]
+pub async fn freeze_gateway_first(w: &mut Mesh, stream: String) {
+    signal(w, leader0_gateway::frames::preferred(&stream, w.n), "STOP");
+}
+
+#[then(
+    regex = r#"^every node but the one the gateway asks first about stream "([\w/-]+)" still serves its (\d+) batches$"#
+)]
+pub async fn others_still_serve(w: &mut Mesh, stream: String, n: usize) {
+    let first = leader0_gateway::frames::preferred(&stream, w.n);
+    for i in (0..w.n).filter(|&i| i != first) {
+        let held = tenant_read(&w.client(), i, &stream).await.unwrap();
+        assert_eq!(held.len(), n, "node {i}");
+    }
+}
+
 #[when(regex = r"^the node the tenant's feed is on is killed$")]
 pub async fn kill_follow_node(w: &mut Mesh) {
     let (_, _, streams) = w.follow.as_ref().unwrap();

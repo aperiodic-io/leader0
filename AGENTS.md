@@ -92,7 +92,7 @@ in the pull request.
 |---|---|
 | Format, lint | `cargo fmt --all` then `cargo clippy --workspace --all-targets -- -D warnings` |
 | Unit and integration tests | `cargo nextest run --workspace` (or `cargo test --workspace`) |
-| Acceptance scenarios | `cargo build && cargo build -p leader0-node --features enterprise,export,test-util --bin leader0-node-single && cargo test -p leader0-cluster --test acceptance` (filter: `-- --tags '@storage'`; `LEADER0_NODE_BIN` names another node binary, `leader0-node-single` for the `@node` and `@community` ones); the agents': `cargo build && cargo test -p leader0-acceptance-agents --test acceptance` |
+| Acceptance scenarios | `cargo build && cargo build -p leader0-node --features enterprise,export,test-util --bin leader0-node-single && cargo test -p leader0-cluster --test acceptance` (filter: `-- --tags '@storage'`; `LEADER0_NODE_BIN` names another node binary, `leader0-node-single` for the `@node` and `@community` ones); the agents': `cargo build && cargo build -p leader0-cluster --features agents --bin leader0-node-core-agents && cargo test -p leader0-acceptance-agents --test acceptance` (the `@cluster` ones start three nodes; CI runs the others on `leader0-node-single-agents`) |
 | Protocol models (`crates/models`) | `cargo run --release --locked -p leader0-models -- pr` (`nightly` for the bigger bounds) |
 | The real threads under shuttle | `RUSTFLAGS='-D warnings --cfg shuttle' cargo test -p leader0-storage -p leader0-node --lib model_shuttle` |
 | Kani proofs | `env -u RUSTFLAGS cargo kani -p leader0-storage -Z stubbing` (also `-p leader0-wire`, `-p leader0-kafka -Z stubbing`, `-p leader0-cluster --lib`, `-p leader0-node --lib --features export`, `-p leader0-codec`, `-p leader0-otlp --lib`; kani-verifier 0.68.0) |
@@ -136,7 +136,7 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
 | `crates/storage` | `leader0-storage`: segment log, group commit, index files, manifest, recovery, retention |
 | `crates/wire` | `leader0-wire`: the wire protocol, RPC framing, transport, the control plane's commands |
 | `crates/node` | `leader0-node`: the local node (WAL, stream store, summaries, tiering, dedup) and the one-node binary `leader0-node-single` |
-| `crates/wire-agents`, `crates/node-agents` | the agents' wire (context extents, forks) and their addon to the node (`Agents`: the extents class, the event read, forks, the traces export), with its binary `leader0-node-single-agents` |
+| `crates/wire-agents`, `crates/node-agents` | the agents' wire (context extents, forks) and their addon to the node (`Agents`: the extents class, the event read, forks, the traces export), with its binary `leader0-node-single-agents` (the clustered one is `leader0-node-core-agents`, `crates/cluster` with its feature `agents`) |
 | `crates/gateway` | `leader0-gateway`: the tenants' door to the nodes, in the nodes' frames, over HTTP and to Kafka clients; who may do what is its `admit::Admit` hook (`admit::Operator`: the operator's tokens) |
 | `crates/otlp`, `crates/proxy`, `crates/durable`, `crates/agents` | the gateway's products, each an `http::Adapter`: OTLP/HTTP, the model providers' proxy, Durable Streams, and MCP (with its tasks) and A2A; their tests open doors with leader0-gateway's `testkit` feature |
 | `crates/gateway-community` | the gateway's process: the products its doors serve (`PRODUCTS`), its arguments, `dev`, and the binary `leader0-gateway-community` |
@@ -144,9 +144,10 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
 | `crates/cli` | the `leader0` command: the HTTP door from a shell |
 | `crates/acceptance` | `leader0-acceptance`: the acceptance suite's World and one-node steps; no dependency on `leader0-cluster` |
 | `crates/cluster` | `leader0-cluster`: replication, repair, placement, moves, the Raft control plane, the archive, the clustered `leader0-node`, and the acceptance suite |
-| `crates/acceptance-agents` | the agents' acceptance scenarios, on that World and its steps |
+| `crates/acceptance-agents` | the agents' acceptance scenarios (`features/cluster`: the ones of several nodes), on that World and its steps |
 | `crates/kafka` | `leader0-kafka`: the experimental Kafka listener, a binary beside the nodes (docs/KAFKA-COMPATIBILITY.md) |
 | `crates/bench`, `bench/perf-gate` | `leader0-bench`, the mesh driver of the wall-clock perf gate, and the gate that compares a pull request with its merge base |
+| `bench/session`, `bench/agentflow`, `bench/traces-export` | benches run by hand: a session's requests stored as extents and a small writer beside large ones, an agent workflow platform on Leader0 and on PostgreSQL (a workspace of its own), and what the traces export stores of what it was sent |
 | `crates/models` | `leader0-models`: the protocol models and their checker |
 | `clients/` | the SDKs (Rust, Go, C, C++, Python, TypeScript), the Rust SDK's agent features (`rust-agents`) and the trace codec (`codec`) |
 | `fuzz/`, `jepsen/` | fuzz targets; the Jepsen suite |

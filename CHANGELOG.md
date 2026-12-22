@@ -20,7 +20,8 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   unknown outcome, when a node of the stream has left the cluster.
 
 - The agents' features are here, built from source: `leader0-node-single-agents`
-  (`crates/node-agents`), a node with a stream class for agent sessions (`extents`: each request
+  (`crates/node-agents`) and, for several nodes, `leader0-node-core-agents` (`leader0-cluster`'s
+  feature `agents`), a node with a stream class for agent sessions (`extents`: each request
   of a session stored as what it adds to the one before it), a read of one such event rebuilt,
   forks of owned streams (`fork(A, at, B)`), and the export of sessions as their requests and of
   OpenTelemetry spans as a table; the Rust SDK's agent features (`clients/rust-agents`:

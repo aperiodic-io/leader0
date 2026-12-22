@@ -77,7 +77,7 @@ pub async fn lossy_relay(door: u16, nth: usize) -> (u16, Arc<AtomicUsize>) {
 }
 
 #[when(
-    regex = r#"^the OpenTelemetry Python SDK exports (\d+) GenAI spans of conversation "([\w-]+)" as tenant "(\w+)" through a network that loses every (\d+)th answer, and the node is killed and restarted while it does$"#
+    regex = r#"^the OpenTelemetry Python SDK exports (\d+) GenAI spans of conversation "([\w-]+)" as tenant "(\w+)" through a network that loses every (\d+)th answer, and (?:the node|the node the gateway writes stream "([\w/-]+)" to first) is killed(?: and restarted)? while it does$"#
 )]
 async fn exports_through_a_kill(
     w: &mut Mesh,
@@ -85,6 +85,7 @@ async fn exports_through_a_kill(
     conversation: String,
     tenant: String,
     nth: usize,
+    stream: String,
 ) {
     let (relay, lost) = lossy_relay(w.http_port.unwrap(), nth).await;
     let url = format!("http://127.0.0.1:{relay}/v1/traces");
@@ -112,8 +113,14 @@ async fn exports_through_a_kill(
         assert!(Instant::now() < deadline, "the exporter is slow to start");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    w.kill(0);
-    w.start(0);
+    if stream.is_empty() {
+        w.kill(0);
+        w.start(0);
+    } else {
+        let first = leader0_gateway::frames::preferred(&stream, w.n);
+        w.kill(first);
+        w.killed = Some(first);
+    }
     let out = tokio::task::spawn_blocking(move || child.wait_with_output())
         .await
         .unwrap()

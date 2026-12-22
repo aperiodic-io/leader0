@@ -1,0 +1,33 @@
+@cluster @durable @http
+Feature: A client of the Durable Streams protocol reads and writes through the gateway
+  The service's gateway serves the Durable Streams protocol (PROTOCOL.md, "DRAFT v1.0") at
+  `/v1/stream/{name}`, the name under the tenant's prefix. Each stream is an owned stream whose
+  owner the gateway holds, so a client's appends are acknowledged once a majority of the
+  stream's nodes hold them, and an offset is the event's sequence number. A producer's batch is
+  stored once however often it is sent, and a live reader (a long poll, or server-sent events)
+  is told of each append as it is stored.
+
+  Scenario: A stream created, appended to and read through a node killed
+    Given a 3-node cluster with 1 MiB segments
+    And the service's gateway where tenant "acme" holds a token for "acme/"
+    When tenant "acme" creates durable stream "chat" with content type "text/plain"
+    And tenant "acme" appends "hello" to durable stream "chat"
+    And node 1 is stopped
+    And tenant "acme" appends " world" to durable stream "chat"
+    Then tenant "acme" reads "hello world" from durable stream "chat"
+    When node 1 is started
+    And node 0 is killed and restarted
+    And tenant "acme" appends "!" to durable stream "chat"
+    Then tenant "acme" reads "hello world!" from durable stream "chat"
+
+  Scenario: A fork reads its source's messages, then its own, after the source is deleted and a node killed
+    Given a 3-node cluster with 1 MiB segments
+    And the service's gateway where tenant "acme" holds a token for "acme/"
+    When tenant "acme" creates durable stream "draft" with content type "text/plain"
+    And tenant "acme" appends "v1" to durable stream "draft"
+    And tenant "acme" forks durable stream "draft" to "branch"
+    And tenant "acme" appends " in the source" to durable stream "draft"
+    And tenant "acme" appends " in the fork" to durable stream "branch"
+    And tenant "acme" deletes durable stream "draft"
+    And node 0 is killed and restarted
+    Then tenant "acme" reads "v1 in the fork" from durable stream "branch"

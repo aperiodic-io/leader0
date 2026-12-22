@@ -32,7 +32,7 @@ and deleting one leaves the other. Use it to try a different turn, or to branch 
 point. To fork from a checkpoint at sequence number `n`, pass `at = n + 1`.
 
 The node needs the [agents' build](SESSION-LOG.md#run-a-node-for-sessions)
-(`leader0-node-single-agents`): `leader0-node` refuses a fork by name.
+(`leader0-node-single-agents`, or `leader0-node-core-agents` on several nodes): `leader0-node` refuses a fork by name.
 
 ```rust
 use leader0_client::Client;

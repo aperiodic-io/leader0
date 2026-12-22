@@ -2,7 +2,6 @@
 //! and the build without agents.
 
 use super::*;
-use leader0_acceptance::archive::{series, up};
 use leader0_acceptance::tiered::*;
 
 /// The extents producer a scenario sent its session with.
@@ -371,6 +370,20 @@ pub async fn restart_on_build(w: &mut Mesh, i: usize, build: String) {
     w.wait_ready(i).await;
 }
 
+/// `roll` (leader0_acceptance) between the builds: the suite's node (`node_bin`) has the agents,
+/// Core's own beside it has not.
+#[when(
+    regex = r"^(each node in turn|node (\d+)) is restarted on the build (with|without) agents while a writer appends with (\d+) copies$"
+)]
+pub async fn roll_build(w: &mut Mesh, which: String, node: String, build: String, copies: u8) {
+    w.previous = Some(built_node());
+    let release = match build.as_str() {
+        "with" => "this release",
+        _ => "the previous release",
+    };
+    roll(w, which, node, release.into(), copies).await;
+}
+
 #[then(
     regex = r#"^a client asking node (\d+) for one event of stream "([\w/-]+)" is told an event read is not in this build$"#
 )]
@@ -476,27 +489,6 @@ pub async fn still_on_disk(w: &mut Mesh, stream: String) {
         let held = w.fetch(i, &ws, &seqs).await.len();
         assert_eq!(held, first.len(), "node {i} holds {held} batches");
         assert!(served(w, i, &stream).await.unwrap() == first, "node {i}");
-    }
-}
-
-#[then(
-    regex = r"^within (\d+) seconds every node's metrics count failed passes of the archive, and how far it is behind$"
-)]
-pub async fn behind(w: &mut Mesh, secs: u64) {
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    for i in up(w) {
-        loop {
-            let failed = series(w, i, "leader0_archive_failures_total").await["default"];
-            let lag = series(w, i, "leader0_archive_lag_seconds").await["default"];
-            if failed > 0.0 && lag > 1.0 {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "node {i}: {failed} failures, {lag} s behind"
-            );
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
     }
 }
 

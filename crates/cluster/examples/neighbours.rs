@@ -1,4 +1,4 @@
-//! The neighbour test of `results/session-log.md`, in one process: three nodes on loopback, each
+//! The neighbour test, in one process: three nodes on loopback, each
 //! on a runtime thread of its own (as `leader0-node serve` runs by default), and a small writer
 //! (10 x 256-byte events every 5 ms, one append in flight, 2 copies) beside `large` tenants that
 //! append events of `large_kib` KiB back to back through one token, with or without an append
@@ -8,7 +8,7 @@
 //!
 //! `large` 0: the small writer alone. `rate_kib` 0: no rate. The rate is per node, and a client
 //! refused on one node retries on the next, so the tenants get up to three times it.
-//! `bench/session/neighbours.sh` runs the cases of the results file.
+//! `bench/session/neighbours.sh` runs its cases.
 // (it runs on the real clock: the seam is the crate's own code)
 #![allow(clippy::disallowed_methods)]
 
