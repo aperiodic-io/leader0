@@ -54,8 +54,8 @@ pub(crate) const IDS: TableDefinition<(&str, u64, &[u8], u64), &[u8]> =
 /// How far `IDS` holds all a log's ids: by the table's scope and the log's key.
 pub(crate) const MARKS: TableDefinition<(&str, &[u8]), u64> = TableDefinition::new("export_marks");
 
-/// How much of a log a rebuild reads at a time.
-const READ_BYTES: usize = 4 << 20;
+/// How much of a log `fill` reads at a time (a test: a batch).
+const READ_BYTES: usize = if cfg!(test) { 1 } else { 4 << 20 };
 /// How many ids one commit of the database takes: its other writers wait for it.
 const CHUNK: usize = if cfg!(test) { 4 } else { 10_000 };
 /// How long a stream waits for the ids of its logs (`Exporter::fill`).
@@ -211,6 +211,13 @@ fn gap(missing: bool, may: bool, waited: Duration) -> Gap {
         true if may && waited < FILL_WAIT => Gap::Waits,
         true => Gap::Lost,
     }
+}
+
+/// Whether what a log lacks between the ids `known` and its `first` batch here may still come.
+/// `contiguous` counts from 0: short of that batch, the log's start is retention's, gone for
+/// good once every peer was followed, or a hole after a start this node holds, a peer's to bring.
+fn short(known: u64, first: u64, contiguous: u64, filled: Option<bool>) -> bool {
+    known < first && contiguous < first && (contiguous > 0 || filled == Some(false))
 }
 
 /// What an operator is told at the start of the export's streams whose log is kept for less
@@ -416,12 +423,9 @@ impl<X: Ext> Exporter<X> {
                     mark
                 }
                 Some(&contiguous) => {
-                    // (the first batch of the window held here. Contiguous counts from 0: short
-                    // of it, the log's start is retention's, and gone for good, or still a
-                    // peer's to bring, as a hole after a start this node holds is)
+                    // (the first batch of the window held here)
                     let first = start.get(&log).copied().unwrap_or(mark).min(mark);
-                    let short = known < first && contiguous < first;
-                    let short = short && (contiguous > 0 || filled == Some(false));
+                    let short = short(known, first, contiguous, filled);
                     let over = over || lost.is_some();
                     let at = known.max(first);
                     if short && !over {
@@ -671,6 +675,7 @@ mod model_ids {
     use super::*;
     use crate::node::{LocalNode, NodeConfig, StreamConfig};
     use crate::proto::{Batch, LogId};
+    use crate::test_util::Buf;
     use proptest::prelude::*;
     use std::sync::Arc;
     use std::sync::atomic::Ordering::Relaxed;
@@ -769,7 +774,10 @@ mod model_ids {
         drop(node);
         let node = LocalNode::open(c).await.unwrap();
         append(&node, "b", b"k").await;
+        let (said, _on) = logs();
         copies(&node, 1).await;
+        let said = said.text();
+        assert!(!said.contains(GONE) && !said.contains(BEGINS), "{said}");
         let (ids, marks) = node.store.db().export_ids("_").unwrap();
         assert_eq!(ids, was.0);
         assert_eq!(marks.get(&log("a")), Some(&1));
@@ -813,6 +821,17 @@ mod model_ids {
         copies(&node, 1).await;
         assert_eq!(x.stats.rows.load(Relaxed), 0);
     }
+
+    /// What this thread's node logs from here on.
+    fn logs() -> (Buf, tracing::subscriber::DefaultGuard) {
+        let buf = Buf::default();
+        let sub = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(buf.clone());
+        (buf, tracing::subscriber::set_default(sub.finish()))
+    }
+    const GONE: &str = "logs in the table that no node holds";
+    const BEGINS: &str = "within the dedup window";
 
     fn state_known(x: &Exporter, id: &LogId) -> impl Future<Output = Option<u64>> {
         let id = app_id(id);
@@ -871,7 +890,9 @@ mod model_ids {
         let node = LocalNode::open(cfg(wiped.path(), table.path(), "delta"));
         let node = node.await.unwrap();
         append(&node, "b", b"new").await;
+        let (said, _on) = logs();
         copies(&node, 0).await;
+        assert!(said.text().contains(&format!("has 1 {GONE}")));
         let x = node.exporter.as_ref().unwrap();
         assert_eq!(x.stats.rows.load(Relaxed), 1);
         let (_, marks) = node.store.db().export_ids("_").unwrap();
@@ -879,6 +900,31 @@ mod model_ids {
             (marks.get(&log("a")), marks.get(&log("b"))),
             (Some(&1), Some(&1))
         );
+    }
+
+    /// Why: a log lost whose events are all a window old costs no id: the operator is not told
+    /// of copies that cannot come.
+    #[tokio::test]
+    async fn a_lost_log_older_than_the_window_is_not_said() {
+        let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let node = LocalNode::open(cfg(data.path(), table.path(), "delta"));
+        let node = node.await.unwrap();
+        append(&node, "a", b"k").await;
+        copies(&node, 0).await;
+        let accept = node.store.db().export_ids("_").unwrap().0[0].accept;
+        node.shutdown().await;
+        for (later, told) in [(59_999, true), (60_000, false), (90_000, false)] {
+            let wiped = tempfile::tempdir().unwrap();
+            let node = LocalNode::open(cfg(wiped.path(), table.path(), "delta"));
+            let node = node.await.unwrap();
+            append(&node, "a2", b"").await;
+            let (said, _on) = logs();
+            // (its rows wait: the table's newest stays log a's)
+            node.exporter.as_ref().unwrap().faults.lock().fail_commit = true;
+            _ = node.export_pass_at(accept + later).await;
+            assert_eq!(said.text().contains(GONE), told, "{later}");
+            node.shutdown().await;
+        }
     }
 
     /// A node on an empty disk, over the table that `log` a's events `from` and on are in, its
@@ -933,6 +979,7 @@ mod model_ids {
     /// to be gone; and the list does not say the log is whole.
     #[tokio::test]
     async fn a_stream_given_up_has_every_id_held_here() {
+        // (given up at the first pass that sees it: an earlier one's reading does not help)
         for (from, hole) in [(5, false), (3, true)] {
             let (_dirs, node) = replaced(from).await;
             let x = node.exporter.as_ref().unwrap();
@@ -941,13 +988,189 @@ mod model_ids {
                 append(&node, "a", b"").await; // (0 of it, and 3: a hole between)
             }
             append(&node, "b", b"k").await;
-            copies(&node, 0).await;
-            assert_eq!(x.stats.rows.load(Relaxed), 0, "it waits");
             let ago = crate::clock::now() - FILL_WAIT;
-            *x.waiting.lock().get_mut("s").unwrap() = ago;
+            x.waiting.lock().insert("s".into(), ago);
             copies(&node, 1).await;
+            assert_eq!(x.stats.rows.load(Relaxed), 0);
             let (_, marks) = node.store.db().export_ids("_").unwrap();
             assert!(marks.get(&log("a")).is_none_or(|&m| m <= 1), "{marks:?}");
+        }
+    }
+
+    async fn append_at(node: &Arc<LocalNode>, writer: &str, seq: u64, key: &[u8]) {
+        let b = Batch::encode_keyed(&log(writer), seq, &[(1, key, b"{}")]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+    }
+
+    /// Exports log a's events of `keys`; then a node on an empty disk, which its peers filled
+    /// with those of `held`, in that order.
+    async fn refilled(keys: &[&[u8]], held: &[u64]) -> (Vec<tempfile::TempDir>, Arc<LocalNode>) {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let node = LocalNode::open(cfg(dirs[0].path(), dirs[2].path(), "delta"));
+        let node = node.await.unwrap();
+        for (seq, key) in keys.iter().enumerate() {
+            append_at(&node, "a", seq as u64, key).await;
+        }
+        copies(&node, 0).await;
+        node.shutdown().await;
+        let node = LocalNode::open(cfg(dirs[1].path(), dirs[2].path(), "delta"));
+        let node = node.await.unwrap();
+        for &seq in held {
+            append_at(&node, "a", seq, keys[seq as usize]).await;
+        }
+        (dirs, node)
+    }
+
+    /// Why: a log longer than one read is read to its end, and past a hole only once its stream
+    /// is given up: then to its end too.
+    #[tokio::test]
+    async fn a_log_longer_than_one_read_is_read_to_its_end() {
+        let keys: [&[u8]; 5] = [b"k0", b"k1", b"k2", b"k3", b"k4"];
+        let (_dirs, node) = refilled(&keys, &[0, 1, 2, 3, 4]).await;
+        let x = node.exporter.as_ref().unwrap();
+        _ = x.filled.set(Box::new(|| true));
+        append(&node, "b", b"k4").await;
+        copies(&node, 1).await;
+        assert_eq!(state_known(x, &log("a")).await, Some(5));
+
+        let (_dirs, node) = refilled(&keys, &[0, 1, 3, 4]).await;
+        let x = node.exporter.as_ref().unwrap();
+        _ = x.filled.set(Box::new(|| true));
+        append(&node, "b", b"k4").await;
+        copies(&node, 0).await;
+        assert_eq!(x.stats.rows.load(Relaxed), 0, "it waits");
+        let ago = crate::clock::now() - FILL_WAIT;
+        x.waiting.lock().insert("s".into(), ago);
+        copies(&node, 1).await;
+        assert_eq!(x.stats.rows.load(Relaxed), 0);
+        assert_eq!(state_known(x, &log("a")).await, Some(2), "to the hole");
+    }
+
+    /// Why: a range retention took between batches this node holds (a peer brought them out of
+    /// their order) is no hole: no peer is waited for to bring it.
+    #[tokio::test]
+    async fn a_range_retention_took_is_no_hole() {
+        let (_dirs, node) = refilled(&[b"k0", b"k1", b"k2"], &[1, 0, 2]).await;
+        let x = node.exporter.as_ref().unwrap();
+        _ = x.filled.set(Box::new(|| true));
+        let now = crate::store::now_ms();
+        let trim = |max: u64| node.store.trim_stream("s", Some(max), None, now);
+        assert_eq!((0..5000).rev().map(trim).find(|&n| n > 0), Some(1));
+        assert_eq!(node.store.past_gone(&log("a"), 1), 2);
+        append(&node, "b", b"k2").await;
+        copies(&node, 1).await;
+        assert_eq!(state_known(x, &log("a")).await, Some(3));
+    }
+
+    /// Why: what a log lacks is waited for only where a peer may hold it.
+    #[test]
+    fn a_log_is_short_of_what_a_peer_may_bring() {
+        let all = [None, Some(false), Some(true)];
+        // (known, first, contiguous; when it is short)
+        for (known, first, contiguous, want) in [
+            // its start is not here: retention's, once every peer was followed
+            (0, 5, 0, [false, true, false]),
+            // a hole after the start this node holds
+            (0, 5, 1, [true; 3]),
+            (0, 5, 4, [true; 3]),
+            // nothing is missing below the first
+            (0, 5, 5, [false; 3]),
+            (0, 5, 9, [false; 3]),
+            (0, 0, 0, [false; 3]),
+            // the ids of what is missing are held
+            (5, 5, 0, [false; 3]),
+            (5, 5, 1, [false; 3]),
+            (6, 5, 1, [false; 3]),
+        ] {
+            let got = all.map(|f| short(known, first, contiguous, f));
+            assert_eq!(got, want, "{known} {first} {contiguous}");
+        }
+    }
+
+    /// Why: only the logs of the streams asked for, past the ids held of them and not given up,
+    /// are filled.
+    #[test]
+    fn a_log_is_behind_only_past_its_ids() {
+        let mut st = State::<crate::export::NoExt>::default();
+        let mut t = crate::export::Table::default();
+        let other = LogId {
+            stream: "r".into(),
+            ..log("a")
+        };
+        for (l, mark, known) in [
+            (log("whole"), 5, Some(5)),
+            (log("ahead"), 5, Some(4)),
+            (log("new"), 5, None),
+            (log("empty"), 0, None),
+            (log("lost"), 5, None),
+            (other, 5, None),
+        ] {
+            t.txns.insert(app_id(&l), mark);
+            known.map(|k| st.known.insert(app_id(&l), k));
+        }
+        st.table = Some(t);
+        let lost = |id: &str| id == app_id(&log("lost"));
+        let mut got = st.behind(&["s".to_string()].into(), lost);
+        got.values_mut().for_each(|v| v.sort());
+        let want = vec![(log("ahead"), 5), (log("new"), 5)];
+        assert_eq!(got, [("s".to_string(), want)].into());
+    }
+
+    /// Why: a stream's wait is counted from when it began to wait: over passes that do not read
+    /// it too, and anew once its logs were whole.
+    #[tokio::test]
+    async fn a_wait_ends_when_its_logs_are_whole() {
+        let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let node = LocalNode::open(cfg(data.path(), table.path(), "delta"));
+        let node = node.await.unwrap();
+        let x = node.exporter.as_ref().unwrap();
+        for s in ["s", "r"] {
+            x.waiting.lock().insert(s.into(), crate::clock::now());
+        }
+        append(&node, "a", b"k").await;
+        copies(&node, 0).await;
+        assert_eq!(x.waiting.lock().keys().collect::<Vec<_>>(), ["r"]);
+    }
+
+    /// Why: a stream deleted and written again is listed as any: its new log is at the floor.
+    #[tokio::test]
+    async fn a_stream_written_again_after_its_delete_is_listed() {
+        let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let node = LocalNode::open(cfg(data.path(), table.path(), "delta"));
+        let node = node.await.unwrap();
+        append(&node, "a", b"k").await;
+        copies(&node, 0).await;
+        node.delete_stream("s").await.unwrap();
+        let again = LogId {
+            epoch: node.store.floor("s"),
+            ..log("a")
+        };
+        assert!(again.epoch > 1);
+        let b = Batch::encode_keyed(&again, 0, &[(1, b"k", b"{}")]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        copies(&node, 0).await;
+        let (ids, marks) = node.store.db().export_ids("_").unwrap();
+        assert_eq!(ids.iter().map(|i| &i.log).collect::<Vec<_>>(), [&again]);
+        assert_eq!(marks, [(again, 1)].into());
+    }
+
+    /// Why: the list holds a window, no more: an id a window before a sweep goes with the next
+    /// commit, one a millisecond newer stays.
+    #[tokio::test]
+    async fn an_id_leaves_the_list_a_window_after_it() {
+        for (later, held) in [(59_999, true), (60_000, false)] {
+            let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let node = LocalNode::open(cfg(data.path(), table.path(), "delta"));
+            let node = node.await.unwrap();
+            append(&node, "a", b"k").await;
+            copies(&node, 0).await;
+            let list = || node.store.db().export_ids("_").unwrap().0;
+            let at = list()[0].accept + later;
+            for w in ["b", "c"] {
+                append(&node, w, w.as_bytes()).await;
+                node.export_pass_at(at).await.unwrap();
+            }
+            assert_eq!(list().iter().any(|i| i.key == b"k"), held, "{later}");
         }
     }
 
@@ -980,7 +1203,9 @@ mod model_ids {
         }
         append(&node, "b", &keys[0]).await;
         put(&node, "r", "b", &keys[1]).await;
+        let (said, _on) = logs();
         copies(&node, 2).await;
+        assert!(said.text().contains(&format!("has 1 {GONE}")));
         let (ids, marks) = node.store.db().export_ids("_").unwrap();
         assert_eq!(ids.len(), 2 * CHUNK);
         assert_eq!(marks.get(&log("a")), Some(&(CHUNK as u64 + 1)), "for good");
@@ -1031,6 +1256,10 @@ mod model_ids {
         *x.waiting.lock().get_mut("s").unwrap() = ago;
         copies(&node, 0).await;
         assert_eq!(x.stats.rows.load(Relaxed), 1, "it is given up");
+        append(&node, "e", b"early").await;
+        copies(&node, 0).await;
+        let a = app_id(&log("a"));
+        assert_eq!(x.lost.lock()[&a].1, FILL_WAIT, "not looked at before");
         // (looked at again, and not there yet: twice as long till the next)
         let again = |x: &Exporter| {
             for at in x.lost.lock().values_mut() {
@@ -1067,7 +1296,9 @@ mod model_ids {
         copies(&node, 0).await;
         assert_eq!(x.stats.rows.load(Relaxed), 0, "it waits");
         full.store(true, Relaxed);
+        let (said, _on) = logs();
         copies(&node, 1).await;
+        assert!(said.text().contains(BEGINS), "{}", said.text());
         assert_eq!(x.stats.rows.load(Relaxed), 0);
         let (_, marks) = node.store.db().export_ids("_").unwrap();
         assert_eq!(marks.get(&log("a")), Some(&6));
@@ -1314,7 +1545,7 @@ mod model_ids {
     proptest! {
         /// Why: a stream waits only for ids that may still come, and never past `FILL_WAIT`.
         #[test]
-        fn a_stream_waits_only_for_ids_that_may_come(missing: bool, may: bool, s in 0..1200u64) {
+        fn a_stream_waits_only_for_ids_that_may_come(missing: bool, may: bool, s in prop_oneof![Just(600), 0..1200u64]) {
             let want = match (missing, may && s < 600) {
                 (false, _) => Gap::None,
                 (true, true) => Gap::Waits,
