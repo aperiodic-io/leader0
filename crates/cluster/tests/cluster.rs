@@ -7304,7 +7304,12 @@ mod model_metrics {
     /// retention pass forgets those, and only those.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_batch_the_node_no_longer_holds_is_not_counted_below_target() {
-        let c = cluster(3, &["a", "b", "c"]);
+        let mut c = cluster(3, &["a", "b", "c"]);
+        // (what is counted, not how soon: a peer's fdatasync took longer than the suite's
+        // 500 ms on a loaded runner, and the first append was not acknowledged)
+        for cfg in &mut c.cfgs {
+            cfg.rpc_timeout_ms = PATIENCE.as_millis() as u64;
+        }
         let n0 = start(&c, 0).await;
         let _n1 = start(&c, 1).await;
         for (stream, n) in [("gone", 3), ("kept", 2)] {
