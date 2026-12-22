@@ -27,6 +27,8 @@
 //! - `judge_again`: a put is judged again once the process read on. Off: it is stored after
 //!   another's on the same checkpoint.
 //! - `judge_rest`: so is the rest of a put whose first part was found stored. Off: the same.
+//! - `newer`: a put whose id is not above the latest one's is refused. Off: the latest stays the
+//!   latest, and another put goes on from it too (ids are times, and clocks differ).
 //! - `by_id`: an append whose answer was lost is looked for by its id. Off: the runner is
 //!   refused for its own checkpoint.
 //! - `keep_early`: a state record holds the writes whose checkpoint has not come. Off: the
@@ -127,6 +129,7 @@ struct Saver {
     expect: bool,
     judge_again: bool,
     judge_rest: bool,
+    newer: bool,
     by_id: bool,
     keep_early: bool,
     keep_parts: bool,
@@ -208,7 +211,7 @@ impl Saver {
                 && self.exclusive
                 && self.judge_again
                 && judged
-                && read.latest() != parent
+                && (read.latest() != parent || (self.newer && id <= parent))
             {
                 // (the conflict: the runner is told, and stops)
                 ns.refused_stored |= read.holds(id) && s.log.contains(&last);
@@ -285,7 +288,7 @@ impl Model for Saver {
                         begin(vec![Rec::Writes { tag, id }]);
                     }
                     // Put: an exclusive saver's on the latest it knows of, with a newer id
-                    let judged = id > p.at && fold.latest() == p.at;
+                    let judged = (id > p.at || !self.newer) && fold.latest() == p.at;
                     if fold.holds(id) || (self.exclusive && !judged) {
                         continue;
                     }
@@ -366,6 +369,7 @@ fn run(off: fn(&mut Saver)) -> CheckResult {
         expect: true,
         judge_again: true,
         judge_rest: true,
+        newer: true,
         by_id: true,
         keep_early: true,
         keep_parts: true,
@@ -405,6 +409,9 @@ pub fn cases() -> Vec<Case> {
             Some("OneChild"),
             || run(|m| m.judge_rest = false),
         ),
+        case("checkpoint_saver/MC_saver_any_id", Some("OneChild"), || {
+            run(|m| m.newer = false)
+        }),
         case(
             "checkpoint_saver/MC_saver_no_id",
             Some("StoredNotRefused"),
@@ -442,6 +449,7 @@ mod tests {
             ("checkpoint_saver/MC_saver_no_expect", 689),
             ("checkpoint_saver/MC_saver_judged_once", 105337),
             ("checkpoint_saver/MC_saver_rest_not_judged", 290375),
+            ("checkpoint_saver/MC_saver_any_id", 379957),
             ("checkpoint_saver/MC_saver_no_id", 845),
             ("checkpoint_saver/MC_saver_early_writes_lost", 3086),
             ("checkpoint_saver/MC_saver_parts_lost", 948),

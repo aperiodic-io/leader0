@@ -3,8 +3,10 @@ gateway: LangGraph's conformance suite and the two runners of crates/acceptance-
 
 import asyncio
 import copy
+import operator
 import unittest
 import uuid
+from typing import Annotated, TypedDict
 from unittest import mock
 
 import pytest
@@ -16,6 +18,8 @@ from hypothesis import strategies as st
 from langgraph.checkpoint.base import ERROR, empty_checkpoint
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from langgraph.graph import START, StateGraph
+from langgraph.types import Command, interrupt
 
 import leader0_client.langgraph as langgraph
 from leader0_client.durable import DurableStream
@@ -45,6 +49,10 @@ def put(saver, thread, id, parent=None, ns="", values=None, new=None, **metadata
     versions = checkpoint["channel_versions"]
     versions = versions if new is None else {c: n for c, n in versions.items() if c in new}
     return saver.put(config(thread, ns, parent), checkpoint, {"source": "loop", "step": 1, **metadata}, versions)
+
+
+class Said(TypedDict):
+    said: Annotated[list, operator.add]
 
 
 def number(n):
@@ -252,6 +260,124 @@ class Saver(unittest.TestCase):
         self.between(a, lambda: b.delete_thread("t"))
         put(a, "t", number(5))
         self.assertEqual([t.config["configurable"]["checkpoint_id"] for t in b.list(None)], ["0005"])
+
+    def test_a_thread_deleted_and_written_again_as_a_long_checkpoint_goes_in_has_all_of_it(self):
+        # Why: what of it went into the stream that was deleted is gone with it. The rest alone would
+        # be told stored, and never read.
+        a, b = self.saver(), self.saver()
+        put(a, "t", number(1))
+
+        def again():
+            # (not as long as it was: docs/LANGGRAPH.md says what that would do)
+            b.delete_thread("t")
+            put(b, "t", number(2))
+            put(b, "t", number(2))
+
+        with mock.patch.multiple(langgraph, _PART=200, _BODY=600):
+            self.between(a, None, again)
+            put(a, "t", number(3), number(1), values={"x": (1, "x" * 2000)})
+        self.assertEqual(self.saver().get_tuple(config("t")).checkpoint["channel_values"], {"x": "x" * 2000})
+
+    def test_a_checkpoint_of_a_clock_that_is_behind_is_refused(self):
+        # Why (model rule `newer`): the latest is the one with the greatest id, a time. An older
+        # one stored on the latest would leave it the latest, and another run would go on from it too.
+        a = self.saver(exclusive=True)
+        put(a, "t", number(5))
+        for more in ({}, {"source": "fork"}):
+            with self.assertRaisesRegex(CheckpointConflict, "0003 is older than the thread's latest, 0005: .* clock"):
+                put(a, "t", number(3), number(5), **more)
+        # (its own again is a retry)
+        put(a, "t", number(5))
+        put(a, "t", number(6), number(5))
+
+    def test_a_copy_asked_for_again_is_refused_unless_it_was_cut(self):
+        # Why: the door finds the fork there and says so with no error, and nothing would be copied.
+        a = self.saver()
+        put(a, "t", number(1))
+        with (
+            mock.patch.object(langgraph._Thread, "commit", side_effect=TimeoutError),
+            self.assertRaises(TimeoutError),
+        ):
+            a.copy_thread("t", "u")
+        self.assertEqual(len(list(a.list(None))), 1)
+        a.copy_thread("t", "u")
+        put(a, "t", number(2), number(1))
+        with self.assertRaisesRegex(Leader0Error, "thread u is there already"):
+            a.copy_thread("t", "u")
+        self.assertEqual([t.checkpoint["id"] for t in a.list(config("u"))], [number(1)])
+
+    def test_a_put_that_meets_a_drop_twice_is_stored(self):
+        # Why: what a state record left out is read from the thread's start, each time it is asked.
+        self.tiny()
+        a, b = self.saver(exclusive=True), self.saver(threads=0)
+        for n in (1, 2, 3):
+            put(b, "t", number(n), number(n - 1) if n > 1 else None, run_id=f"r{n}")
+
+        def drop(n):
+            b.put_writes(config("t", id=number(n)), [("x", 1)], "t1")
+            b.delete_for_runs([f"r{n}"])
+
+        self.between(a, lambda: drop(3), lambda: drop(2))
+        with self.assertRaises(CheckpointConflict):
+            put(a, "t", number(4), number(3))
+
+    def graph(self, saver):
+        """A graph that asks a person within a subgraph, which keeps a state of its own."""
+        sub = (
+            StateGraph(Said)
+            .add_node("saw", lambda s: {"said": [f"saw {len(s['said'])}"]})
+            .add_node("ask", lambda s: {"said": ["ans:" + interrupt("q")]})
+            .add_edge(START, "saw")
+            .add_edge("saw", "ask")
+            .compile(checkpointer=True)
+        )
+        node = lambda s: {"said": [sub.invoke({"said": ["in"]})["said"][-1]]}  # noqa: E731
+        return StateGraph(Said).add_node("sub", node).add_edge(START, "sub").compile(checkpointer=saver)
+
+    def test_two_branches_of_a_thread_keep_their_own_values(self):
+        # Why: two runs that go on from one checkpoint give a channel its next version each. With
+        # one version for both, the value stored last would be read in both branches.
+        echo = lambda s: {"said": ["re: " + s["said"][-1]]}  # noqa: E731
+        graph = StateGraph(Said).add_node("echo", echo).add_edge(START, "echo").compile(checkpointer=self.saver())
+        graph.invoke({"said": ["hi"]}, config("t"))
+        hi = graph.get_state(config("t"))
+        said = [graph.invoke({"said": [word]}, hi.config)["said"] for word in ("a", "b")]
+        self.assertEqual(said, [["hi", "re: hi", "a", "re: a"], ["hi", "re: hi", "b", "re: b"]])
+        ends = [h.values["said"] for h in graph.get_state_history(config("t")) if not h.next]
+        self.assertEqual(sorted(ends), [hi.values["said"], *said])
+
+    def test_a_replay_answers_as_the_in_memory_saver_s(self):
+        # Why: one process that replays an older checkpoint is no second run, though the subgraph's
+        # namespace, the same in each turn, went on since. Refused there, the thread's latest is
+        # a fork whose resume is answered with an older turn's.
+        def said(saver, durability):
+            graph, at = self.graph(saver), config(f"t-{durability}")
+            for n in (1, 2):
+                graph.invoke({"said": [f"turn {n}"]}, at, durability=durability)
+                graph.invoke(Command(resume=f"r{n}"), at, durability=durability)
+            old = [h for h in graph.get_state_history(at) if h.next == ("sub",)][-1]
+            graph.invoke(None, old.config, durability=durability)
+            return graph.invoke(Command(resume="new"), at, durability=durability)["said"]
+
+        for durability in ("sync", "exit"):
+            for exclusive in (True, False):
+                want = said(InMemorySaver(), durability)
+                self.prefix = f"replay-{durability}-{exclusive}"
+                with self.subTest(durability=durability, exclusive=exclusive):
+                    self.assertEqual(said(self.saver(exclusive=exclusive), durability), want)
+
+    def test_two_runs_within_one_checkpoint_s_subgraph_are_judged(self):
+        # Why: what lets a replay's subgraph begin again must not let a second run in after it.
+        a, b = self.saver(exclusive=True), self.saver(exclusive=True)
+        put(a, "t", number(1))
+        put(a, "t", number(2), ns="sub", parents={"": number(1)})
+        put(a, "t", number(3), number(1))
+        put(b, "t", number(4), ns="sub", parents={"": number(3)})
+        with self.assertRaises(CheckpointConflict):
+            put(a, "t", number(5), ns="sub", parents={"": number(3)})
+        # (nor one of a checkpoint that is not the thread's latest)
+        with self.assertRaises(CheckpointConflict):
+            put(a, "t", number(5), ns="sub", parents={"": number(1)})
 
     def test_a_clone_with_another_serializer_reads_with_it(self):
         # Why: LangGraph compiles a graph with a clone of the saver whose serializer knows the

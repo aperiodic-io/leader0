@@ -17,6 +17,7 @@ import base64
 import collections
 import hashlib
 import json
+import random
 import re
 import threading
 import uuid
@@ -397,16 +398,11 @@ class _Thread:
         self._due = max(_STATE_EVERY, _STATE_RATIO * sum(len(_json(m)) for m in messages))
         if self._grown < self._due:
             return
-        whole = self.state if self.state.floor is None else None
         try:
             for body in self._bodies(messages):
                 self._post(body)
         except Moved:
             pass
-        # (a thread held whole stays so: the record says less)
-        if whole is not None and self.state.floor is not None:
-            whole.parts.pop("state", None)
-            self.state = whole
 
     def commit(
         self, record: _Message, serde: SerializerProtocol, judge: Callable[[_State], None] = lambda s: None
@@ -428,9 +424,13 @@ class _Thread:
                 self._post(bodies[at])
                 at += 1
             except Moved:
+                birth = self._birth
                 # (model rule `by_id`: moved by this append itself, whose answer was lost)
                 if bodies[at][0]["i"] in self.sync():
                     at += 1
+                elif self._birth != birth:
+                    # (deleted since, and written again: what of the record was in it is gone)
+                    at = 0
             except Leader0Error as e:
                 if e.status != 404:
                     raise
@@ -448,7 +448,7 @@ class Leader0Saver(BaseCheckpointSaver[Any]):
     `exclusive`: a checkpoint is stored only on the latest one of its thread and namespace, so of
     two runs that go on from the same checkpoint one goes on, and the other's next checkpoint is
     refused (`CheckpointConflict`), whichever process or saver each is in. A run that replays an
-    older checkpoint forks it, which is stored; `update_state` on an older one is refused.
+    older checkpoint forks it, which is stored; new input to an older one, or `update_state`, is refused.
 
     Limitation: a listing, a read of an older checkpoint, and `delete_for_runs` or `prune` read the
     thread from its start, and a listing of every thread reads each. What they drop is hidden, and
@@ -479,7 +479,7 @@ class Leader0Saver(BaseCheckpointSaver[Any]):
                 stream = DurableStream(self._leader0, self._name(thread_id))
                 self._threads[thread_id] = _Thread(stream, thread_id)
             self._threads.move_to_end(thread_id)
-            if len(self._threads) > self._most:
+            if len(self._threads) > max(self._most, 1):
                 self._threads.popitem(last=False)
             return self._threads[thread_id]
 
@@ -512,7 +512,13 @@ class Leader0Saver(BaseCheckpointSaver[Any]):
                 continue
             if end:
                 ids.append(end[0]["t"])
-        return ids
+        # (a copy cut before its first record is still its source's)
+        return [*dict.fromkeys(ids)]
+
+    def get_next_version(self, current: Any, channel: None) -> str:
+        """As LangGraph's in-memory saver's: two runs that go on from one checkpoint give a channel
+        versions of their own, and so values of their own."""
+        return f"{int(str(current or 0).split('.')[0]) + 1:032}.{random.random():016}"
 
     def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
         return self._ask(str(config["configurable"]["thread_id"]), lambda v: v.get_tuple(config))
@@ -568,24 +574,37 @@ class Leader0Saver(BaseCheckpointSaver[Any]):
         }
 
         def judge(s: _State) -> None:
-            if not self._exclusive or metadata.get("source") == "fork":
+            latest = s.latest(ns) if self._exclusive else id
+            if latest == id:
                 return
-            latest = s.latest(ns)
-            if latest not in (parent, id):
+            root = (metadata.get("parents") or {}).get("")
+            if latest is not None and id < latest:
+                # (model rule `newer`)
+                why = f"checkpoint {id} is older than the thread's latest, {latest}: this machine's clock is behind"
+            elif latest == parent or metadata.get("source") == "fork" or (root and self._begins(s, ns, root)):
+                return
+            else:
                 why = f"thread {thread_id} went on to checkpoint {latest} from {parent or 'its start'}, in another run"
-                raise CheckpointConflict(409, why, "conflict")
+            raise CheckpointConflict(409, why, "conflict")
 
         self._commit(thread_id, record, judge)
         return _config(thread_id, ns, id)
 
+    def _begins(self, s: _State, ns: str, root: str) -> bool:
+        """Whether a subgraph's checkpoint is its first within `root`, the thread's latest: it may
+        go on from an older one of its namespace, when `root` is a replay's."""
+        latest = s.checkpoints.get((ns, s.latest(ns) or ""))
+        within = latest and _loads(self.serde, latest[1]).get("parents", {}).get("")
+        return ns != "" and s.latest("") == root != within
+
     def _commit(self, thread_id: str, record: _Message, judge: Callable[[_State], None] = lambda s: None) -> None:
         t = self._thread(thread_id)
         with t.lock:
-            try:
-                t.commit(record, self.serde, judge)
-            except _Unknown:
-                t._open(whole=True)
-                t.commit(record, self.serde, judge)
+            while True:
+                try:
+                    return t.commit(record, self.serde, judge)
+                except _Unknown:
+                    t._open(whole=True)
 
     def put_writes(
         self, config: RunnableConfig, writes: Sequence[tuple[str, Any]], task_id: str, task_path: str = ""
@@ -642,6 +661,9 @@ class Leader0Saver(BaseCheckpointSaver[Any]):
         t = self._thread(str(target_thread_id))
         with t.lock:
             t._stream.create(forked_from=self._name(str(source_thread_id)))
+            # (the door says nothing of one that was there: its last message does)
+            if any(m["t"] == target_thread_id for m in t._stream.read("last=1").messages):
+                raise Leader0Error(409, f"thread {target_thread_id} is there already", "conflict")
             t.commit({"k": "copy"}, self.serde)
 
     # (each waits for its answer in a thread of asyncio's executor)
