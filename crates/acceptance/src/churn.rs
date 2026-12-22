@@ -40,6 +40,12 @@ impl Churn {
     }
 }
 
+/// A new name no sooner than this after the last. A position names every writer whose logs
+/// retention has not taken (about the last 11 s of them where the stream keeps 10 s), and past
+/// `MAX_CURSOR_LOGS` of them the reader holds, its commit is refused and retention takes what
+/// it has not read: the scenario's failures on a runner that wrote over 370 of them a second.
+const NEW_NAME_EVERY: Duration = Duration::from_millis(5);
+
 pub fn text(b: &[u8]) -> String {
     String::from_utf8(b.to_vec()).unwrap()
 }
@@ -103,7 +109,9 @@ pub async fn churn_writers(w: &mut Mesh, n: usize, prefix: String, stream: Strin
     }
     for _ in 0..n {
         let writer = format!("{prefix}-{}", ch.sent.len());
+        let paced = tokio::time::sleep(NEW_NAME_EVERY);
         ch.start_reading(w, &stream, &writer).await;
+        paced.await;
         if ch.sent.len().is_multiple_of(64) {
             ch.drain().await;
         }
@@ -143,7 +151,9 @@ pub async fn churn_until_unnamed(
         let left = named(&ch, &prefix, from, to);
         assert!(Instant::now() < deadline, "{left} of them still named");
         let writer = format!("{prefix}-{}", ch.sent.len());
+        let paced = tokio::time::sleep(NEW_NAME_EVERY);
         ch.start_reading(w, &stream, &writer).await;
+        paced.await;
         ch.drain().await;
     }
     w.churn = ch;
