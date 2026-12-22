@@ -554,31 +554,35 @@ fn write_manifest_list_bytes(
 /// levels at most.
 fn avro_reader(bytes: &[u8]) -> Result<AvroReader<'static, std::io::Cursor<Vec<u8>>>> {
     let plain = bounds::avro_plain(bytes, bounds::INFLATED_BYTES)?;
-    // (what it reserves at once for a count, set once for the process: this is its one user)
-    apache_avro::util::max_allocation_bytes(bounds::INFLATED_BYTES);
-    let reader = AvroReader::new(std::io::Cursor::new(plain))?;
-    // (each schema, and whether it is inside an array or a map)
-    let mut todo = vec![(reader.writer_schema(), false)];
-    while let Some((s, inside)) = todo.pop() {
+    let reader = AvroReader::new(&plain.bytes[..])?;
+    let mut todo = vec![reader.writer_schema()];
+    while let Some(s) = todo.pop() {
         match s {
             AvroSchema::Ref { name } => bail!("an Avro schema that refers to {name}"),
-            AvroSchema::Record(r) => todo.extend(r.fields.iter().map(|f| (&f.schema, inside))),
-            AvroSchema::Array(_) | AvroSchema::Map(_) if inside => {
-                bail!("an Avro schema of an array or a map inside another")
+            AvroSchema::Record(r) => {
+                ensure!(
+                    r.fields.iter().all(|f| avro_min_bytes(&f.schema) > 0),
+                    "an Avro record of a field no bytes encode"
+                );
+                todo.extend(r.fields.iter().map(|f| &f.schema))
             }
             AvroSchema::Array(a) => {
                 ensure!(
                     avro_min_bytes(&a.items) > 0,
                     "an Avro array of items no bytes encode"
                 );
-                todo.push((&a.items, true))
+                todo.push(&a.items)
             }
-            AvroSchema::Map(m) => todo.push((&m.types, true)),
-            AvroSchema::Union(u) => todo.extend(u.variants().iter().map(|s| (s, inside))),
+            AvroSchema::Map(m) => todo.push(&m.types),
+            AvroSchema::Union(u) => todo.extend(u.variants()),
             _ => {}
         }
     }
-    Ok(reader)
+    for (values, at) in &plain.blocks {
+        bounds::avro_block(reader.writer_schema(), *values, &plain.bytes[at.clone()])?;
+    }
+    drop(reader);
+    Ok(AvroReader::new(std::io::Cursor::new(plain.bytes))?)
 }
 
 /// The fewest bytes a value of `s` encodes in. An array's items are counted by its blocks'
@@ -1599,10 +1603,12 @@ impl<X: Ext> Exporter<X> {
             if rows.is_empty() {
                 continue;
             }
-            adds.push(
-                self.write_ice_file(&st.prefix, &st.url, &part, &rows)
-                    .await?,
-            );
+            for rows in bounds::split(rows, self.merge_bytes.load(Relaxed)) {
+                adds.push(
+                    self.write_ice_file(&st.prefix, &st.url, &part, &rows)
+                        .await?,
+                );
+            }
         }
         (st.bytes, st.since, st.open) = (0, None, 0);
         self.iceberg_commit_files(st, adds, removes, &[], now, true)
@@ -1629,25 +1635,22 @@ impl<X: Ext> Exporter<X> {
             .and_then(|c| c.1.remote_retention_ms);
         let live = |accept: u64| keep.is_none_or(|k| accept.saturating_add(k) >= now);
         let mut rows = vec![];
-        let (mut bytes, mut taken) = (0u64, 0);
-        for p in &picked {
-            let f = table.files.get(p).context("a picked file is not live")?;
-            let file = self.read_ice_file(&st.prefix, &f.rel, f.size).await?;
-            // (as Delta's `merge`: the merged file is one the node reads back)
-            bytes = bytes.saturating_add(bounds::events_bytes(&file));
-            if bytes > self.merge_bytes.load(Relaxed) {
-                break;
-            }
-            taken += 1;
-            for r in file {
-                if r.epoch >= floor && live(r.accept_ms) {
-                    rows.push(r);
-                }
-            }
+        let (mut bytes, mut taken) = (0, vec![]);
+        for p in picked {
+            let f = table.files.get(&p).context("a picked file is not live")?;
+            let at = Self::at(&st.prefix, &f.rel)?;
+            let (_, data) = (self.get_object(&at, f.size).await?)
+                .with_context(|| format!("{}: a data file not in the store", f.rel))?;
+            let file = rows_of_n(data, Some(self.cfg.columns.len()));
+            let Some(file) = self.mergeable(&p, file, &mut bytes) else {
+                continue;
+            };
+            let Some(file) = file else { break };
+            rows.extend((file.into_iter()).filter(|r| r.epoch >= floor && live(r.accept_ms)));
+            taken.push(p);
         }
-        let mut picked = picked;
-        picked.truncate(taken);
-        if taken < 2 || self.overtaken()? || self.floor(node, &part.topic) != floor {
+        let picked = taken;
+        if picked.len() < 2 || self.overtaken()? || self.floor(node, &part.topic) != floor {
             return Ok(());
         }
         let mut adds = vec![];
@@ -1675,6 +1678,7 @@ impl<X: Ext> Exporter<X> {
             .files
             .values()
             .filter(|f| f.size < self.cfg.target_file_bytes)
+            .filter(|f| !self.set_aside.lock().contains(&f.rel))
         {
             by.entry(f.part.dir())
                 .or_default()

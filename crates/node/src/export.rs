@@ -1798,6 +1798,9 @@ pub struct Exporter<X: Ext = NoExt> {
     /// What one compaction takes of its files' events in bytes (`bounds::MERGE_BYTES`; a
     /// test sets less).
     merge_bytes: AtomicU64,
+    /// Files a compaction leaves as they are: it could not read them, or they are too big to
+    /// merge (until the node restarts).
+    set_aside: parking_lot::Mutex<std::collections::HashSet<String>>,
 }
 
 impl<X: Ext> Bucket for Exporter<X> {
@@ -1848,6 +1851,7 @@ impl<X: Ext> Exporter<X> {
             stats: Default::default(),
             faults: Default::default(),
             merge_bytes: bounds::MERGE_BYTES.into(),
+            set_aside: Default::default(),
         })
     }
 
@@ -2460,17 +2464,21 @@ impl<X: Ext> Exporter<X> {
             X::commit(self, node, st, &parts, &removes, now).await?;
         }
         let mut adds = vec![];
-        for (n, (part, rows)) in parts.into_iter().enumerate() {
+        let limit = self.merge_bytes.load(Relaxed);
+        // (each partition's rows in files the node reads back, `bounds`)
+        let files = (parts.into_iter()).flat_map(|(part, mut rows)| {
+            if self.named() {
+                X::sort(&self.cfg, &mut rows);
+            }
+            (bounds::split(rows, limit).into_iter()).map(move |rows| (part.clone(), rows))
+        });
+        for (n, (part, rows)) in files.enumerate() {
             let (Some(min), Some(max)) = (
                 rows.iter().map(|r| r.event_time_us).min(),
                 rows.iter().map(|r| r.event_time_us).max(),
             ) else {
                 continue;
             };
-            let mut rows = rows;
-            if self.named() {
-                X::sort(&self.cfg, &mut rows);
-            }
             let bytes = write_rows(&rows, &self.cfg.columns, self.level())?;
             // (the model's `unique_names`: a name of its own, so a commit of an earlier attempt
             // at this version that lands late names the file it put, not this one)
@@ -2649,6 +2657,7 @@ impl<X: Ext> Exporter<X> {
             .files
             .iter()
             .filter(|(_, f)| f.size < self.cfg.target_file_bytes)
+            .filter(|(path, _)| !self.set_aside.lock().contains(*path))
         {
             let dir = path.rsplit_once('/').map_or("", |d| d.0);
             by.entry(dir.to_string())
@@ -2693,6 +2702,36 @@ impl<X: Ext> Exporter<X> {
         Ok(o)
     }
 
+    /// A compaction's next file, of `bytes` taken so far: its events to merge, `Some(None)`
+    /// where they wait for the next compaction, or None where the file is set aside. A file the
+    /// node cannot read, or one of more than half what a merge takes (no two such fit), stays
+    /// as it is, said in the log, and fails no pass and holds up no other file.
+    fn mergeable(
+        &self,
+        path: &str,
+        file: Result<Vec<Row>>,
+        bytes: &mut u64,
+    ) -> Option<Option<Vec<Row>>> {
+        let limit = self.merge_bytes.load(Relaxed);
+        let why = match file {
+            Ok(file) => {
+                let n = bounds::events_bytes(&file);
+                if n <= limit / 2 {
+                    if bytes.saturating_add(n) > limit {
+                        return Some(None);
+                    }
+                    *bytes += n;
+                    return Some(Some(file));
+                }
+                format!("{n} bytes of events, past half the {limit} a compaction takes")
+            }
+            Err(e) => format!("{e:#}"),
+        };
+        tracing::warn!("export: {path} left out of compaction: {why}");
+        self.set_aside.lock().insert(path.to_string());
+        None
+    }
+
     /// One compaction of `compact`: `picked`, files of the partition at `dir`, merged.
     pub async fn merge<A: Addon>(
         &self,
@@ -2708,16 +2747,15 @@ impl<X: Ext> Exporter<X> {
         let live = |accept: u64| keep.is_none_or(|k| accept.saturating_add(k) >= now);
         let prefix = st.prefix.clone();
         let (mut accept, mut epoch, mut rows, mut dropped) = (0, 0, vec![], false);
-        let (mut bytes, mut taken) = (0u64, 0);
-        for (path, f) in &picked {
-            let file = self.read_file(&prefix, path, f.size).await?;
-            // (the merged file is one the node reads back, `bounds`: the files past what it
-            // may hold wait for another compaction)
-            bytes = bytes.saturating_add(bounds::events_bytes(&file));
-            if bytes > self.merge_bytes.load(Relaxed) {
-                break;
-            }
-            taken += 1;
+        let (mut bytes, mut taken) = (0, vec![]);
+        for (path, f) in picked {
+            let at = Self::at(&prefix, &un_uri(&path).map_err(anyhow::Error::msg)?)?;
+            let (_, data) = (self.get_object(&at, f.size).await?)
+                .with_context(|| format!("{path}: a file of the table not in the store"))?;
+            let Some(file) = self.mergeable(&path, rows_of(data), &mut bytes) else {
+                continue;
+            };
+            let Some(file) = file else { break };
             for r in file {
                 match r.epoch >= floor && live(r.accept_ms) {
                     true => {
@@ -2727,10 +2765,10 @@ impl<X: Ext> Exporter<X> {
                     false => dropped = true,
                 }
             }
+            taken.push((path, f));
         }
-        let mut picked = picked;
-        picked.truncate(taken);
-        if taken < 2 {
+        let picked = taken;
+        if picked.len() < 2 {
             return Ok(());
         }
         let v = st.table.as_ref().context("no table")?.next;

@@ -61,7 +61,8 @@ a new prefix and a fresh export.
 - A file of the table is read within bounds (`spec/README.md`): a Parquet page or an Avro
   file's deflated blocks inflate to 128 MiB at most, a Parquet file decodes to 1 GiB or 128
   times its size, and only the PLAIN, RLE and dictionary encodings are read. A file past them
-  is refused by name. A compaction (Delta's too) merges at most 512 MiB of events at a time.
+  is refused by name. A commit writes, and a compaction merges, at most 512 MiB of events to one file
+  (Delta's too); a compaction leaves a file it cannot read as it is, and says so in the log.
 - A key value that starts with `_` is stored with one more `_` (Delta's rule too), so
   `WHERE key = '_x'` finds nothing; `_other` is the overflow partition.
 

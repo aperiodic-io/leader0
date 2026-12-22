@@ -8,6 +8,7 @@
 //!            (`decoded_bound`); then each row as it is read (`Budget`)
 
 use anyhow::{Context, Result, bail, ensure};
+use apache_avro::Schema;
 use parquet::basic::{Compression, Type as Physical};
 use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
 use parquet::record::{Field, Row};
@@ -19,9 +20,16 @@ pub(super) const INFLATED_BYTES: usize = 2 * crate::archive::MAX_CHUNK as usize;
 /// What a Parquet file may decode to, whatever its size: as much as the largest object the
 /// export reads (1 GiB)...
 pub(super) const FILE_BYTES: u64 = 1 << 30;
-/// ... and this many bytes a byte of the file, so a large file keeps its events: a compaction's
-/// merge of well compressed ones.
+/// ... and this many bytes a byte of the file, so a large one that was merged before commits
+/// and compactions were held to `MERGE_BYTES` keeps its events...
 const FILE_RATIO: u64 = 128;
+/// ... and no more than this, whatever its size: its rows are held in memory at once.
+const FILE_CEILING: u64 = 8 << 30;
+/// A name this long or shorter is within a value's charge; a longer one is charged past it.
+const NAME_BYTES: usize = 64;
+/// The most entries an Avro header's metadata may have (Iceberg's have under ten): each takes
+/// 16 times what the shortest takes of the file.
+const AVRO_HEADER_ENTRIES: usize = 1024;
 /// What one value of a list or a map is charged besides its bytes, and one of a dictionary's.
 const VALUE_BYTES: u64 = 32;
 /// What a page is charged besides its bytes: empty pages bound too.
@@ -32,7 +40,8 @@ const FIELD_BYTES: u64 = 8;
 
 /// What a file of `len` bytes may decode to.
 pub(super) fn decoded_bound(len: usize) -> u64 {
-    FILE_BYTES.max((len as u64).saturating_mul(FILE_RATIO))
+    let scaled = (len as u64).saturating_mul(FILE_RATIO);
+    scaled.clamp(FILE_BYTES, FILE_CEILING)
 }
 
 /// What is left of a bound.
@@ -63,9 +72,12 @@ impl Budget {
     }
 }
 
+/// (a row is built with a copy of each of its fields' names)
 fn row_bytes(row: &Row) -> u64 {
     row.get_column_iter()
-        .map(|(_, f)| field_bytes(f))
+        .map(|(name, f)| {
+            field_bytes(f).saturating_add(name.len().saturating_sub(NAME_BYTES) as u64)
+        })
         .fold(0, u64::saturating_add)
 }
 
@@ -86,37 +98,60 @@ fn field_bytes(f: &Field) -> u64 {
     FIELD_BYTES.saturating_add(bytes)
 }
 
-/// What one compaction takes of its files' events: half what a file may decode to, so the
-/// file it writes is read back.
+/// What a file this node writes holds of events at most, a commit's and a compaction's: half
+/// what a file may decode to, so it is read back.
 pub(super) const MERGE_BYTES: u64 = FILE_BYTES / 2;
 
-/// What a file's events are charged as they are read back (`Budget::row`), near enough.
-pub(super) fn events_bytes(events: &[super::Row]) -> u64 {
-    let text = |s: &str| FIELD_BYTES + s.len() as u64;
+/// What a row of a file is charged, at least as much as the page walk and `Budget::row` then
+/// charge it: a list's or a map's values as the walk charges them.
+fn event_bytes(r: &super::Row) -> u64 {
+    let text = |s: &str| VALUE_BYTES + s.len() as u64;
     let value = |v: &Option<super::Val>| match v {
         Some(super::Val::Str(s)) => text(s),
-        Some(super::Val::List(l)) => FIELD_BYTES + l.iter().map(|s| text(s)).sum::<u64>(),
-        Some(super::Val::Map(m)) => {
-            FIELD_BYTES
-                + (m.iter())
-                    .map(|(k, v)| text(k) + v.as_deref().map_or(FIELD_BYTES, text))
-                    .sum::<u64>()
-        }
-        _ => FIELD_BYTES,
+        Some(super::Val::List(l)) if !l.is_empty() => l.iter().map(|s| text(s)).sum::<u64>(),
+        Some(super::Val::Map(m)) if !m.is_empty() => (m.iter())
+            .map(|(k, v)| text(k) + v.as_deref().map_or(VALUE_BYTES, text))
+            .sum::<u64>(),
+        // (none, or an empty list's or map's one level in each of its columns)
+        _ => 2 * VALUE_BYTES,
     };
-    (events.iter())
-        .map(|r| {
-            ROW_BYTES
-                + text(&r.stream)
-                + text(&r.writer)
-                + 4 * FIELD_BYTES
-                + FIELD_BYTES
-                + r.key.len() as u64
-                + FIELD_BYTES
-                + r.payload.len() as u64
-                + r.cols.iter().map(value).sum::<u64>()
-        })
-        .fold(0, u64::saturating_add)
+    [
+        ROW_BYTES,
+        text(&r.stream),
+        text(&r.writer),
+        4 * FIELD_BYTES,
+        VALUE_BYTES + r.key.len() as u64,
+        VALUE_BYTES + r.payload.len() as u64,
+        r.cols.iter().map(value).sum::<u64>(),
+    ]
+    .into_iter()
+    .fold(0, u64::saturating_add)
+}
+
+/// What a file's events are charged.
+pub(super) fn events_bytes(events: &[super::Row]) -> u64 {
+    (events.iter().map(event_bytes)).fold(0, u64::saturating_add)
+}
+
+/// `rows`, in order, as the files a commit writes them to: each of `limit` bytes of events at
+/// most, or one row.
+pub(super) fn split(rows: Vec<super::Row>, limit: u64) -> Vec<Vec<super::Row>> {
+    let mut files: Vec<Vec<super::Row>> = vec![];
+    let mut left = 0;
+    for r in rows {
+        let n = event_bytes(&r);
+        match files.last_mut() {
+            Some(file) if n <= left => {
+                left -= n;
+                file.push(r);
+            }
+            _ => {
+                left = limit.saturating_sub(n);
+                files.push(vec![r]);
+            }
+        }
+    }
+    files
 }
 
 // ---- Parquet page headers ----
@@ -141,6 +176,12 @@ struct PageHeader {
     compressed: i32,
     values: i32,
     encoding: i32,
+    /// A data page's definition and repetition levels' encodings.
+    levels: [i32; 2],
+    /// A v2 data page's levels' lengths, uncompressed at its start, and whether what follows
+    /// them is stored.
+    level_bytes: [i32; 2],
+    stored: bool,
 }
 
 /// The bytes of a page header as they are read; no allocation (Kani's, `proofs`).
@@ -180,7 +221,7 @@ impl Thrift<'_> {
     /// The next field of a struct after field `last`, as its id and type: None at its end.
     /// Only the short form, so ids ascend and none is given twice: what this reads of a header
     /// is then what the `parquet` crate reads of it.
-    fn field(&mut self, last: u8) -> Option<Option<(u8, u8)>> {
+    fn field(&mut self, last: u8) -> Option<Option<(u8, u8, bool)>> {
         let head = self.byte()?;
         if head == 0 {
             return Some(None);
@@ -189,17 +230,16 @@ impl Thrift<'_> {
         if delta == 0 || ty == 0 {
             return None;
         }
-        // (a bool's two types are its values)
-        Some(Some((
-            last.checked_add(delta)?,
-            if ty == 2 { BOOL } else { ty },
-        )))
+        // (a bool's two types are its values: 1 true, 2 false)
+        let flag = ty == BOOL;
+        let ty = if ty == 2 { BOOL } else { ty };
+        Some(Some((last.checked_add(delta)?, ty, flag)))
     }
 
     /// A `Statistics`, passed over: its fields by their types.
     fn statistics(&mut self) -> Option<()> {
         let mut last = 0;
-        while let Some((id, ty)) = self.field(last)? {
+        while let Some((id, ty, _)) = self.field(last)? {
             last = id;
             match (id, ty) {
                 (1 | 2 | 5 | 6, BINARY) => {
@@ -220,19 +260,26 @@ impl Thrift<'_> {
     fn sub_header(&mut self, kind: i32, h: &mut PageHeader) -> Option<()> {
         let mut last = 0;
         let mut seen = 0u16;
-        while let Some((id, ty)) = self.field(last)? {
+        while let Some((id, ty, flag)) = self.field(last)? {
             last = id;
             match (kind, id, ty) {
                 (_, 1, I32) => h.values = self.i32()?,
                 (DATA | DICTIONARY, 2, I32) | (DATA_V2, 4, I32) => h.encoding = self.i32()?,
                 // (the levels' encodings: RLE or BIT_PACKED, which allocate nothing)
-                (DATA, 3 | 4, I32) => matches!(self.i32()?, 3 | 4).then_some(())?,
+                (DATA, 3 | 4, I32) => {
+                    let encoding = self.i32()?;
+                    matches!(encoding, 3 | 4).then_some(())?;
+                    h.levels[usize::from(id == 4)] = encoding;
+                }
                 (DICTIONARY, 3, BOOL) => {}
                 (DATA, 5, STRUCT) | (DATA_V2, 8, STRUCT) => self.statistics()?,
-                (DATA_V2, 2 | 3 | 5 | 6, I32) => {
+                (DATA_V2, 2 | 3, I32) => {
                     (self.i32()? >= 0).then_some(())?;
                 }
-                (DATA_V2, 7, BOOL) => {}
+                (DATA_V2, 5 | 6, I32) => {
+                    h.level_bytes[usize::from(id == 6)] = self.i32().filter(|&n| n >= 0)?;
+                }
+                (DATA_V2, 7, BOOL) => h.stored = !flag,
                 _ => return None,
             }
             seen |= 1u16.checked_shl(u32::from(id))?;
@@ -250,7 +297,7 @@ fn page_header(bytes: &[u8]) -> Option<(PageHeader, usize)> {
     let mut h = PageHeader::default();
     let mut last = 0;
     let mut seen = 0u16;
-    while let Some((id, ty)) = t.field(last)? {
+    while let Some((id, ty, _)) = t.field(last)? {
         last = id;
         match (id, ty) {
             (1, I32) => h.kind = t.i32()?,
@@ -276,21 +323,90 @@ fn page_header(bytes: &[u8]) -> Option<(PageHeader, usize)> {
     (seen & needed == needed).then_some((h, t.at))
 }
 
-/// The longest of the `values` byte strings a dictionary page holds (PLAIN: each a length of 4
-/// bytes, then its bytes).
-fn longest(mut page: &[u8], values: u32) -> Option<u64> {
-    let mut longest = 0;
+/// The lengths of the `values` byte strings a dictionary page holds (PLAIN: each a length of
+/// 4 bytes, then its bytes).
+fn lengths(mut page: &[u8], values: u32) -> Option<Vec<u32>> {
+    // (`values` of 4 bytes each are within the page: the caller's)
+    let mut lengths = Vec::with_capacity(values as usize);
     for _ in 0..values {
         let (n, rest) = page.split_first_chunk::<4>()?;
-        let n = u32::from_le_bytes(*n) as usize;
-        page = rest.get(n..)?;
-        longest = longest.max(n as u64);
+        let n = u32::from_le_bytes(*n);
+        page = rest.get(n as usize..)?;
+        lengths.push(n);
     }
-    Some(longest)
+    Some(lengths)
 }
 
-/// Every page of every column chunk of `file`, by its header alone (a dictionary of a list's
-/// or a map's strings also inflated, within its bound), before the `parquet` crate reads one:
+/// A level stream of a v1 data page (its length in 4 bytes, then as many), passed over.
+fn levels(page: &[u8]) -> Option<&[u8]> {
+    let (n, rest) = page.split_first_chunk::<4>()?;
+    rest.get(u32::from_le_bytes(*n) as usize..)
+}
+
+/// What a data page's dictionary indices `page` expand to: the lengths (`lengths`) of the
+/// first `values` of them. The page is the bit width, then runs (a header's low bit: set, that
+/// many groups of 8 packed; clear, one value that many times), as the `parquet` crate reads
+/// them.
+fn expanded(page: &[u8], lengths: &[u32], values: u32) -> Option<u64> {
+    let (&width, mut page) = page.split_first()?;
+    let width = usize::from(width);
+    (width <= 32).then_some(())?;
+    let length = |i: u64| {
+        lengths
+            .get(usize::try_from(i).ok()?)
+            .copied()
+            .map(u64::from)
+    };
+    let mut left = u64::from(values);
+    let mut total = 0u64;
+    while left > 0 && !page.is_empty() {
+        let mut t = Thrift { bytes: page, at: 0 };
+        let head = t.varint()?;
+        page = &page[t.at..];
+        let n = head >> 1;
+        (n > 0).then_some(())?;
+        if head & 1 == 0 {
+            let (value, rest) = page.split_at_checked(width.div_ceil(8))?;
+            page = rest;
+            let index = (value.iter().rev()).fold(0, |v, &b| v << 8 | u64::from(b));
+            let n = n.min(left);
+            total = total.saturating_add(length(index)?.saturating_mul(n));
+            left -= n;
+        } else {
+            let bytes = usize::try_from(n).ok()?.checked_mul(width)?;
+            let (packed, rest) = page.split_at_checked(bytes)?;
+            page = rest;
+            let count = n.saturating_mul(8).min(left);
+            for k in 0..count {
+                let from = k * width as u64;
+                let index = (0..width as u64).fold(0, |v, bit| {
+                    let at = from + bit;
+                    let set = width > 0 && packed[(at / 8) as usize] >> (at % 8) & 1 == 1;
+                    v | u64::from(set) << bit
+                });
+                total = total.saturating_add(length(index)?);
+            }
+            left -= count;
+        }
+    }
+    Some(total)
+}
+
+/// The bytes of a page's body as the `parquet` crate reads it: `raw` bytes, stored or inflated.
+fn inflated<'a>(
+    body: &'a [u8],
+    codec: Compression,
+    raw: usize,
+) -> Result<std::borrow::Cow<'a, [u8]>> {
+    Ok(match codec {
+        Compression::UNCOMPRESSED => body.into(),
+        Compression::ZSTD(_) => crate::proto::zstd_decompress(body, raw)?.into(),
+        other => bail!("a page compressed by {other}, which this node does not read"),
+    })
+}
+
+/// Every page of every column chunk of `file`, by its header alone (a list's or a map's pages
+/// of strings and their dictionary indices also inflated, within its bound), before the `parquet` crate reads one:
 /// a page that inflates past `page` bytes, or a file whose pages decode past `budget`, is
 /// refused. The crate allocates what a header declares, so nothing is left to it unchecked.
 pub(super) fn check_pages(
@@ -322,7 +438,9 @@ fn check_chunk(
         .zip(usize::try_from(column.compressed_size()).ok())
         .and_then(|(start, len)| file.get(start..start.checked_add(len)?))
         .context("a column chunk outside the file")?;
-    let repeated = column.column_descr().max_rep_level() > 0;
+    let descr = column.column_descr();
+    let repeated = descr.max_rep_level() > 0;
+    let strings = column.column_type() == Physical::BYTE_ARRAY;
     // (what a value of the dictionary takes at least, in its page)
     let width = match column.column_type() {
         Physical::BYTE_ARRAY | Physical::INT32 | Physical::FLOAT => 4,
@@ -330,7 +448,16 @@ fn check_chunk(
         Physical::INT96 => 12,
         Physical::BOOLEAN | Physical::FIXED_LEN_BYTE_ARRAY => 1,
     };
-    let mut entry = width;
+    // (a list's value is built with its field's name)
+    let name = column
+        .column_path()
+        .string()
+        .len()
+        .saturating_sub(NAME_BYTES);
+    let value = VALUE_BYTES + name as u64;
+    // (what a dictionary's value of a fixed length takes)
+    let fixed = width.max(u64::try_from(descr.type_length()).unwrap_or(0));
+    let mut dictionary: Option<Vec<u32>> = None;
     while !chunk.is_empty() {
         let (h, len) = page_header(chunk).context("a page header this node does not read")?;
         let rest = &chunk[len..];
@@ -363,22 +490,51 @@ fn check_chunk(
                 "a dictionary page of {uncompressed} bytes that says it holds {values} values"
             );
             budget.take(u64::from(values) * VALUE_BYTES)?;
-            if repeated && column.column_type() == Physical::BYTE_ARRAY {
-                let inflated = match column.compression() {
-                    Compression::UNCOMPRESSED => body.to_vec(),
-                    Compression::ZSTD(_) => crate::proto::zstd_decompress(body, uncompressed)?,
-                    other => bail!("a page compressed by {other}, which this node does not read"),
-                };
-                entry = longest(&inflated, values).context("a damaged dictionary page")?;
+            if repeated && strings {
+                // (one a chunk: which of two the crate would use is not this walk's to say)
+                ensure!(
+                    dictionary.is_none(),
+                    "a column chunk of two dictionary pages"
+                );
+                let raw = inflated(body, column.compression(), uncompressed)?;
+                dictionary = Some(lengths(&raw, values).context("a damaged dictionary page")?);
             }
         } else if repeated {
-            // (a list's values are built into one row: each may repeat the dictionary's
-            // longest)
-            let each = match h.encoding {
-                2 | 8 => VALUE_BYTES.saturating_add(entry),
-                _ => VALUE_BYTES,
-            };
-            budget.take(u64::from(values).saturating_mul(each))?;
+            // (a list's values are built into one row, so its pages are charged before a
+            // row is: each value, and what the dictionary's indices expand to)
+            budget.take(u64::from(values).saturating_mul(value))?;
+            let indexed = matches!(h.encoding, 2 | 8);
+            if indexed && !strings {
+                budget.take(u64::from(values).saturating_mul(fixed))?;
+            } else if indexed {
+                let dictionary = dictionary
+                    .as_deref()
+                    .context("a page of indices before its dictionary")?;
+                let at = if h.kind == DATA_V2 {
+                    let n = h.level_bytes[0] as usize + h.level_bytes[1] as usize;
+                    ensure!(n <= body.len() && n <= uncompressed, "a damaged data page");
+                    n
+                } else {
+                    0
+                };
+                let codec = if h.stored {
+                    Compression::UNCOMPRESSED
+                } else {
+                    column.compression()
+                };
+                let raw = inflated(&body[at..], codec, uncompressed - at)?;
+                let mut indices: &[u8] = &raw;
+                if h.kind == DATA {
+                    // (its levels first: repetition's, then definition's, each RLE)
+                    ensure!(h.levels == [3, 3], "a list's levels that are not RLE");
+                    indices = levels(indices)
+                        .and_then(levels)
+                        .context("a damaged data page")?;
+                }
+                let n = expanded(indices, dictionary, values)
+                    .context("a damaged page of dictionary indices")?;
+                budget.take(n)?;
+            }
         }
         chunk = rest;
     }
@@ -417,12 +573,19 @@ fn put_sized(out: &mut Vec<u8>, b: &[u8]) {
     out.extend_from_slice(b);
 }
 
+/// An Avro file as `avro_plain` leaves it: its bytes, and each block's value count and place.
+#[derive(Debug)]
+pub(super) struct Plain {
+    pub(super) bytes: Vec<u8>,
+    pub(super) blocks: Vec<(u64, std::ops::Range<usize>)>,
+}
+
 /// The Avro file `file` with its blocks stored, deflated ones inflated to `cap` bytes in all:
 /// what `apache-avro` is handed. It takes a length at its word (it allocates a block, or a
 /// header's value, to 512 MiB before it reads it) and inflates each block to as much again, so
 /// every length is held here against the file, and every block against the cap. A block holds
 /// no more values than bytes.
-pub(super) fn avro_plain(file: &[u8], cap: usize) -> Result<Vec<u8>> {
+pub(super) fn avro_plain(file: &[u8], cap: usize) -> Result<Plain> {
     const CUT: &str = "an Avro file cut short, or one that declares more bytes than it has";
     let mut b = file
         .strip_prefix(b"Obj\x01")
@@ -439,6 +602,10 @@ pub(super) fn avro_plain(file: &[u8], cap: usize) -> Result<Vec<u8>> {
             n = n.checked_neg().context(CUT)?;
         }
         for _ in 0..n {
+            ensure!(
+                meta.len() < AVRO_HEADER_ENTRIES,
+                "an Avro file of more than {AVRO_HEADER_ENTRIES} header entries"
+            );
             meta.push((sized(&mut b).context(CUT)?, sized(&mut b).context(CUT)?));
         }
     }
@@ -464,6 +631,7 @@ pub(super) fn avro_plain(file: &[u8], cap: usize) -> Result<Vec<u8>> {
     put_long(&mut out, 0);
     out.extend_from_slice(sync);
     let mut inflated = 0;
+    let mut blocks = vec![];
     while !b.is_empty() {
         let values = long(&mut b).context(CUT)?;
         let block = sized(&mut b).context(CUT)?;
@@ -490,9 +658,88 @@ pub(super) fn avro_plain(file: &[u8], cap: usize) -> Result<Vec<u8>> {
         );
         put_long(&mut out, values);
         put_sized(&mut out, &stored);
+        blocks.push((values as u64, out.len() - stored.len()..out.len()));
         out.extend_from_slice(sync);
     }
-    Ok(out)
+    Ok(Plain { bytes: out, blocks })
+}
+
+/// Holds a block of `values` values of `schema` to its bytes, before `apache-avro` reads it:
+/// that crate allocates a `fixed`'s size and a count's items before the bytes are there, and
+/// reads a union or a boolean past the end as null. So every value is read here, strictly, and
+/// the block holds them and nothing more. (`schema` holds no reference, and no field or item
+/// of no bytes: `avro_reader`. The recursion is the schema's depth.)
+pub(super) fn avro_block(schema: &Schema, values: u64, mut block: &[u8]) -> Result<()> {
+    for _ in 0..values {
+        avro_value(schema, &mut block)
+            .context("an Avro block cut short, or one whose values are not what its schema says")?;
+    }
+    ensure!(block.is_empty(), "an Avro block of bytes past its values");
+    Ok(())
+}
+
+/// One value of `s`, passed over.
+fn avro_value(s: &Schema, b: &mut &[u8]) -> Option<()> {
+    let fixed = |b: &mut &[u8], n: usize| -> Option<()> {
+        *b = b.get(n..)?;
+        Some(())
+    };
+    match s {
+        Schema::Null => Some(()),
+        Schema::Boolean => {
+            let (&v, rest) = b.split_first()?;
+            *b = rest;
+            (v <= 1).then_some(())
+        }
+        Schema::Int
+        | Schema::Long
+        | Schema::Date
+        | Schema::TimeMillis
+        | Schema::TimeMicros
+        | Schema::TimestampMillis
+        | Schema::TimestampMicros
+        | Schema::TimestampNanos
+        | Schema::LocalTimestampMillis
+        | Schema::LocalTimestampMicros
+        | Schema::LocalTimestampNanos
+        | Schema::Enum(_) => long(b).map(drop),
+        Schema::Float => fixed(b, 4),
+        Schema::Double => fixed(b, 8),
+        Schema::Bytes | Schema::String => sized(b).map(drop),
+        Schema::Fixed(f) => fixed(b, f.size),
+        Schema::Union(u) => {
+            let at = usize::try_from(long(b)?).ok()?;
+            avro_value(u.variants().get(at)?, b)
+        }
+        Schema::Record(r) => r.fields.iter().try_for_each(|f| avro_value(&f.schema, b)),
+        Schema::Array(a) => avro_items(b, |b| avro_value(&a.items, b)),
+        Schema::Map(m) => avro_items(b, |b| {
+            sized(b)?;
+            avro_value(&m.types, b)
+        }),
+        // (the other logical types: none in a manifest)
+        _ => None,
+    }
+}
+
+/// An array's or a map's blocks of items, each item `item`, to the block of none.
+fn avro_items(b: &mut &[u8], mut item: impl FnMut(&mut &[u8]) -> Option<()>) -> Option<()> {
+    loop {
+        let mut n = long(b)?;
+        if n == 0 {
+            return Some(());
+        }
+        // (a negative count is followed by the block's length in bytes)
+        if n < 0 {
+            long(b)?;
+            n = n.checked_neg()?;
+        }
+        for _ in 0..n {
+            let before = b.len();
+            item(b)?;
+            (b.len() < before).then_some(())?;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -500,7 +747,7 @@ mod props {
     use super::super::iceberg::{ManifestFileAvro, read_manifest_list_bytes};
     use super::super::{
         Column, Kind, Limits, Row, Source, Val, live_files, live_files_iceberg,
-        parquet_rows_within, rows_of, scan, un_uri, write_rows,
+        parquet_rows_within, rows_of, scan, scan_iceberg, un_uri, write_rows,
     };
     use super::*;
     use crate::node::{LocalNode, NodeConfig, StreamConfig};
@@ -594,6 +841,8 @@ mod props {
     /// What of `parquet`'s column a test says otherwise.
     #[derive(Clone, Copy)]
     struct Chunk {
+        /// 3 INT96, 6 byte arrays.
+        physical: i64,
         /// 0 required, 2 repeated.
         repetition: i64,
         /// 0 uncompressed, 2 gzip, 6 zstd.
@@ -605,6 +854,7 @@ mod props {
     impl Default for Chunk {
         fn default() -> Self {
             Chunk {
+                physical: 6,
                 repetition: 0,
                 codec: 6,
                 len: None,
@@ -621,7 +871,7 @@ mod props {
         f.extend([0x48, 1, b'r']);
         int(&mut f, 1, 5, 1);
         f.push(0);
-        int(&mut f, 1, 5, 6); // BYTE_ARRAY
+        int(&mut f, 1, 5, c.physical);
         int(&mut f, 2, 5, c.repetition);
         f.extend([0x18, 1, b'c', 0]);
         int(&mut f, 1, 6, rows);
@@ -629,7 +879,7 @@ mod props {
         f.extend([0x19, 0x1c]); // one column chunk
         int(&mut f, 2, 6, 4);
         f.push(0x1c); // its metadata
-        int(&mut f, 1, 5, 6);
+        int(&mut f, 1, 5, c.physical);
         f.extend([0x19, 0x15, 0x00]); // encodings
         f.extend([0x19, 0x18, 1, b'c']); // path
         int(&mut f, 1, 5, c.codec);
@@ -706,6 +956,11 @@ mod props {
         refused(one(page(0, 5, n, -1)), "negative count");
         refused(one(page(1, 5, n, 1)), "page header");
         refused(one(vec![0x15]), "page header");
+        // (a size in a varint that never ends)
+        refused(
+            one([&[0x15, 0x00, 0x15][..], &[0x80; 11]].concat()),
+            "page header",
+        );
         let mut delta = page(0, 5, n, 1);
         let at = delta.len() - 8;
         assert_eq!(delta[at..at + 2], [0x15, 0x00], "the encoding");
@@ -716,11 +971,20 @@ mod props {
             chunked(&pages, 1, true, c)
         };
         refused(dictionary(2, Chunk::default()), "values");
+        // (an INT96 takes 12 bytes: 5 hold none)
+        let int96 = Chunk {
+            physical: 3,
+            ..Default::default()
+        };
+        refused(dictionary(1, int96), "says it holds 1 values");
         let repeated = Chunk {
             repetition: 2,
             ..Default::default()
         };
         assert!(check(&dictionary(1, repeated)).is_ok());
+        // (a list's plain page: charged its values)
+        let plain = chunked(&with(page(0, 5, n, 1), &body), 1, false, repeated);
+        assert!(check(&plain).is_ok());
         let gzip = Chunk {
             codec: 2,
             ..repeated
@@ -821,7 +1085,8 @@ mod props {
         let err = check_pages(&file, r.metadata(), 1 << 20, &mut budget).unwrap_err();
         assert!(format!("{err:#}").contains("decodes past"), "{err:#}");
         assert_eq!(decoded_bound(10), FILE_BYTES);
-        assert_eq!(decoded_bound(1 << 30), 128 << 30);
+        assert_eq!(decoded_bound(16 << 20), 2 << 30);
+        assert_eq!(decoded_bound(1 << 30), 8 << 30);
     }
 
     /// Why: the bounds must take every file this node writes, its largest values too: two of a
@@ -841,7 +1106,7 @@ mod props {
     /// Why: an error says which file, or an operator of a table of thousands finds it by hand.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_refused_file_is_named() {
-        let (node, _data, table, url) = node("delta").await;
+        let (node, _data, table, url) = node("delta", 2).await;
         append(&node, 0).await;
         let paths = live_files(&url).await.unwrap();
         let name = paths[0].rsplit_once('/').unwrap().1.to_string();
@@ -858,25 +1123,19 @@ mod props {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_compaction_takes_no_more_than_a_file_may_hold() {
         for format in ["delta", "iceberg"] {
-            let (node, _data, _table, url) = node(format).await;
+            let (node, _data, _table, url) = node(format, 3).await;
             let x = node.exporter.as_ref().unwrap();
             let live = async || match format {
                 "delta" => live_files(&url).await.unwrap().len(),
                 _ => live_files_iceberg(&url).await.unwrap().len(),
             };
-            // (each file's one event is charged a few hundred bytes: none fits, then one)
-            for (seq, limit) in [(0, 1), (1, 1), (2, 1)] {
-                x.merge_bytes.store(limit, Relaxed);
-                append(&node, seq).await;
-            }
-            assert_eq!(live().await, 3, "{format}: nothing fits");
             let one = events_bytes(&[row(b"x".to_vec(), vec![])]);
             x.merge_bytes.store(2 * one + 100, Relaxed);
-            node.export_pass_at(crate::store::now_ms()).await.unwrap();
+            for seq in 0..3 {
+                append(&node, seq).await;
+            }
             assert_eq!(live().await, 2, "{format}: two of three merged");
-            x.merge_bytes.store(MERGE_BYTES, Relaxed);
-            node.export_pass_at(crate::store::now_ms()).await.unwrap();
-            assert_eq!(live().await, 1, "{format}");
+            assert_eq!(rows(format, &url).await, 3, "{format}");
         }
     }
 
@@ -913,6 +1172,7 @@ mod props {
     /// A node of one exported stream, its table of `format`, compacting two files.
     async fn node(
         format: &str,
+        compact_files: usize,
     ) -> (
         std::sync::Arc<LocalNode>,
         tempfile::TempDir,
@@ -924,7 +1184,7 @@ mod props {
         let mut c = NodeConfig::single(0, "a", data.path().into(), "tok".into());
         let x = serde_json::json!({
             "url": url, "format": format, "max_delay_ms": 0, "interval_ms": 60_000,
-            "compact_files": 2,
+            "compact_files": compact_files,
         });
         c.export = Some(serde_json::from_value(x).unwrap());
         let class = StreamConfig {
@@ -936,37 +1196,21 @@ mod props {
     }
 
     async fn append(node: &std::sync::Arc<LocalNode>, seq: u64) {
+        append_of(node, seq, b"x").await;
+    }
+
+    async fn append_of(node: &std::sync::Arc<LocalNode>, seq: u64, payload: &[u8]) {
         let log = LogId {
             stream: "s".into(),
             writer: "w".into(),
             epoch: 1,
         };
-        let b = Batch::encode(&log, seq, &[(seq + 1, b"x")]).unwrap();
+        let b = Batch::encode(&log, seq, &[(seq + 1, payload)]).unwrap();
         assert!(node.append(1, b).await.is_success());
         node.export_pass_at(crate::store::now_ms()).await.unwrap();
     }
 
     // ---- Avro ----
-
-    /// Why: `apache-avro` reserves an array's declared count before it reads an item, so
-    /// arrays one inside another stack their reservations, each to its limit, from a few
-    /// bytes. No manifest nests them.
-    #[test]
-    fn an_avro_schema_of_arrays_in_arrays_is_refused() {
-        for schema in [
-            r#"{"type":"array","items":{"type":"array","items":"long"}}"#,
-            r#"{"type":"array","items":{"type":"record","name":"r","fields":
-                [{"name":"m","type":["null",{"type":"map","values":"long"}]}]}}"#,
-            r#"{"type":"map","values":{"type":"array","items":"long"}}"#,
-        ] {
-            let schema = format!(
-                r#"{{"type":"record","name":"o","fields":[{{"name":"a","type":{schema}}}]}}"#
-            );
-            let file = avro(&[("avro.schema", schema.as_bytes())], &[]);
-            let err = read_manifest_list_bytes(&file).unwrap_err();
-            assert!(format!("{err:#}").contains("inside another"), "{err:#}");
-        }
-    }
 
     /// An Avro file of the metadata `meta` and the blocks (their value counts and bytes).
     fn avro(meta: &[(&str, &[u8])], blocks: &[(i64, &[u8])]) -> Vec<u8> {
@@ -1001,7 +1245,10 @@ mod props {
         let codec: &[(&str, &[u8])] = &[("avro.codec", b"deflate")];
         let block = deflated(&[1; 60]);
         let good = avro(codec, &[(1, &block)]);
-        assert_eq!(avro_plain(&good, 100).unwrap(), avro(&[], &[(1, &[1; 60])]));
+        assert_eq!(
+            avro_plain(&good, 100).unwrap().bytes,
+            avro(&[], &[(1, &[1; 60])])
+        );
         // (two blocks, each within the bound, past it together)
         not(&avro(codec, &[(1, &block), (1, &block)]), "past the 100");
         not(&avro(codec, &[(1, b"\xff\xff")]), "damaged deflated");
@@ -1035,7 +1282,7 @@ mod props {
         put_sized(&mut sized_map, b"null");
         put_long(&mut sized_map, 0);
         sized_map.extend([9; 16]);
-        assert_eq!(avro_plain(&sized_map, 100).unwrap(), avro(&[], &[]));
+        assert_eq!(avro_plain(&sized_map, 100).unwrap().bytes, avro(&[], &[]));
     }
 
     proptest! {
@@ -1050,18 +1297,18 @@ mod props {
             let user: (&str, &[u8]) = ("k", b"v");
             let stored: Vec<(i64, &[u8])> = blocks.iter().map(|b| (1, &b[..])).collect();
             let plain = avro(&[user], &stored);
-            prop_assert_eq!(&avro_plain(&plain, 0).unwrap(), &plain);
+            prop_assert_eq!(&avro_plain(&plain, 0).unwrap().bytes, &plain);
             let packed: Vec<Vec<u8>> = (blocks.iter())
                 .map(|b| miniz_oxide::deflate::compress_to_vec(b, 6))
                 .collect();
             let packed: Vec<(i64, &[u8])> = packed.iter().map(|b| (1, &b[..])).collect();
             let file = avro(&[user, ("avro.codec", b"deflate")], &packed);
-            prop_assert_eq!(&avro_plain(&file, 1000).unwrap(), &plain);
+            prop_assert_eq!(&avro_plain(&file, 1000).unwrap().bytes, &plain);
             let _ = avro_plain(&file[..at.index(file.len())], 1000);
             let mut bad = file.clone();
             bad[at.index(file.len())] ^= 1 << bit;
             if let Ok(got) = avro_plain(&bad, 1000) {
-                prop_assert!(got.len() <= bad.len() + 1000 + 64);
+                prop_assert!(got.bytes.len() <= bad.len() + 1000 + 64);
             }
         }
 
@@ -1087,6 +1334,168 @@ mod props {
                 prop_assert!(page_header(&h[..cut]).is_none());
             }
         }
+    }
+
+    /// Why (independent review): a list's or a map's dictionary-encoded values were each
+    /// charged the dictionary's longest, so one long value made the node refuse its own file.
+    #[test]
+    fn a_map_with_one_long_value_reads_back() {
+        let rows: Vec<Row> = (0..10_000)
+            .map(|i| {
+                let mut m: Vec<(String, Option<String>)> = (0..12)
+                    .map(|k| (format!("k{k}"), Some("v".into())))
+                    .collect();
+                if i == 0 {
+                    m[0].1 = Some("x".repeat(10_240));
+                }
+                row(vec![], vec![None, Some(Val::Map(m)), None, None])
+            })
+            .collect();
+        let file = write_rows(&rows, &columns(), 1).unwrap();
+        assert_eq!(rows_of(file.into()).unwrap().len(), 10_000);
+    }
+
+    /// Why (independent review): what a compaction counts must cover what the page walk
+    /// charges too, or a list of short strings merges into a file the walk refuses.
+    #[test]
+    fn a_merge_counts_what_the_page_walk_charges() {
+        let list = Some(Val::List(vec![String::new(); 100_000]));
+        let rows = vec![row(vec![], vec![list, None, None, None]); 3];
+        let file = write_rows(&rows, &columns(), 1).unwrap();
+        let file = Bytes::from(file);
+        let r = SerializedFileReader::new(file.clone()).unwrap();
+        let mut budget = Budget::new(2 * events_bytes(&rows));
+        check_pages(&file, r.metadata(), INFLATED_BYTES, &mut budget).unwrap();
+    }
+
+    /// Why (independent review): a row is built with its fields' names, once a value in a
+    /// list, so a long name is memory the file's values multiply.
+    #[test]
+    fn a_long_name_in_a_list_is_charged_each_value() {
+        let cols = vec![Column {
+            name: "n".repeat(100_000),
+            from: Source::Json("/n".into()),
+            kind: Kind::List,
+        }];
+        let list = Some(Val::List(vec![String::new(); 1000]));
+        let file = write_rows(&[row(vec![], vec![list])], &cols, 1).unwrap();
+        let err = within(&file, 1 << 20, 20 << 20).unwrap_err();
+        assert!(format!("{err:#}").contains("decodes past"), "{err:#}");
+    }
+
+    /// Why (independent review): a commit had no bound, so `target_file_bytes` of gigabytes
+    /// wrote a file the node then refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commit_writes_no_file_past_what_one_may_hold() {
+        for format in ["delta", "iceberg"] {
+            let (node, _data, _table, url) = node(format, 100).await;
+            let x = node.exporter.as_ref().unwrap();
+            x.merge_bytes.store(1000, Relaxed);
+            let log = LogId {
+                stream: "s".into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            let events: Vec<(u64, &[u8])> = (1..=10).map(|i| (i, &b"x"[..])).collect();
+            let b = Batch::encode(&log, 0, &events).unwrap();
+            assert!(node.append(1, b).await.is_success());
+            node.export_pass_at(crate::store::now_ms()).await.unwrap();
+            let files = match format {
+                "delta" => live_files(&url).await.unwrap().len(),
+                _ => live_files_iceberg(&url).await.unwrap().len(),
+            };
+            assert!(files > 1, "{format}: {files}");
+            assert_eq!(rows(format, &url).await, 10, "{format}");
+        }
+    }
+
+    async fn rows(format: &str, url: &str) -> usize {
+        match format {
+            "delta" => scan(url).await.unwrap().len(),
+            _ => scan_iceberg(url).await.unwrap().len(),
+        }
+    }
+
+    /// Why (independent review): a file a compaction could not read failed every pass after
+    /// it, so nothing more was exported.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_a_compaction_cannot_read_is_set_aside() {
+        for format in ["delta", "iceberg"] {
+            let (node, _data, table, url) = node(format, 3).await;
+            append(&node, 0).await;
+            let first = match format {
+                "delta" => un_uri(&live_files(&url).await.unwrap()[0]).unwrap(),
+                _ => live_files_iceberg(&url).await.unwrap()[0].clone(),
+            };
+            std::fs::write(table.path().join(first), b"junk").unwrap();
+            for seq in 1..5 {
+                append(&node, seq).await;
+            }
+            let files = match format {
+                "delta" => live_files(&url).await.unwrap().len(),
+                _ => live_files_iceberg(&url).await.unwrap().len(),
+            };
+            assert!(files < 5, "{format}: the others merge: {files}");
+        }
+    }
+
+    /// Why (independent review): files too big to merge, smallest by their compressed size,
+    /// were picked first at every pass, and nothing in their partition was ever merged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn files_too_big_to_merge_leave_the_others_to() {
+        for format in ["delta", "iceberg"] {
+            let (node, _data, _table, url) = node(format, 4).await;
+            let x = node.exporter.as_ref().unwrap();
+            x.merge_bytes.store(50_000, Relaxed);
+            let noise: Vec<u8> = (0..3000u32).map(|_| rand::random()).collect();
+            let zeros = vec![0; 40_000];
+            for (seq, payload) in [&zeros, &zeros, &noise, &noise].into_iter().enumerate() {
+                append_of(&node, seq as u64, payload).await;
+            }
+            for _ in 0..3 {
+                node.export_pass_at(crate::store::now_ms()).await.unwrap();
+            }
+            let files = match format {
+                "delta" => live_files(&url).await.unwrap().len(),
+                _ => live_files_iceberg(&url).await.unwrap().len(),
+            };
+            assert_eq!(files, 3, "{format}: the two small ones merged");
+        }
+    }
+
+    /// Why (independent review): a header of empty entries took 16 times its bytes.
+    #[test]
+    fn an_avro_header_of_many_entries_is_refused() {
+        let meta: Vec<(&str, &[u8])> = vec![("", b""); 2000];
+        not(&avro(&meta, &[]), "header entries");
+    }
+
+    /// A manifest list of `schema` and one block of `values` values, `block`.
+    fn listed(schema: &str, values: i64, block: &[u8]) -> Vec<u8> {
+        avro(&[("avro.schema", schema.as_bytes())], &[(values, block)])
+    }
+
+    /// Why (independent review): `apache-avro` allocates a `fixed`'s size before it reads
+    /// it (an abort), reads a union or a boolean past a block's end as null (values no byte
+    /// is for), and builds a value for a field no byte encodes.
+    #[test]
+    fn an_avro_block_is_read_only_as_its_schema_and_bytes_say() {
+        let refused = |file: Vec<u8>, why: &str| {
+            let err = read_manifest_list_bytes(&file).unwrap_err();
+            assert!(format!("{err:#}").contains(why), "{why}: {err:#}");
+        };
+        let record = |field: &str| {
+            format!(r#"{{"type":"record","name":"o","fields":[{{"name":"a","type":{field}}}]}}"#)
+        };
+        let huge = record(r#"{"type":"fixed","name":"f","size":4611686018427387904}"#);
+        refused(listed(&huge, 1, b"x"), "cut short");
+        let unions = record(r#"{"type":"array","items":["null","long"]}"#);
+        let mut claim = vec![];
+        put_long(&mut claim, 1000);
+        refused(listed(&unions, 1, &claim), "cut short");
+        let nulls = r#"{"type":"record","name":"o","fields":
+            [{"name":"a","type":"long"},{"name":"b","type":"null"}]}"#;
+        refused(listed(nulls, 1, b"x"), "no bytes encode");
     }
 
     /// Why: the other shapes a writer's header takes are read: a v2 data page, statistics, a
@@ -1129,16 +1538,21 @@ mod props {
 mod proofs {
     use super::*;
 
-    /// A page header of any bytes, up to 14: no panic, and one accepted ends within them.
+    /// What a page header's walk reads it with, on any bytes, up to 12: a field, a number and
+    /// a size end within them (the walk over them is the props': it did not finish here).
     #[kani::proof]
-    #[kani::unwind(16)]
-    fn any_page_header_is_refused_or_ends_within_its_bytes() {
-        let b: [u8; 14] = kani::any();
+    #[kani::unwind(13)]
+    fn any_thrift_field_and_number_end_within_their_bytes() {
+        let b: [u8; 12] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= b.len());
-        if let Some((_, n)) = page_header(&b[..len]) {
-            assert!(n <= len);
-        }
+        let mut t = Thrift {
+            bytes: &b[..len],
+            at: 0,
+        };
+        let _ = t.field(kani::any());
+        let _ = t.i32();
+        assert!(t.at <= len);
     }
 
     /// An Avro length of any bytes, up to 12: no panic, and what it takes was there.
@@ -1154,15 +1568,18 @@ mod proofs {
         }
     }
 
-    /// A dictionary page of any bytes, up to 12: no panic, and its longest string is in it.
+    /// Dictionary indices of 3 bytes, of widths up to 2 bits (wider ones ran Kani out of
+    /// memory): no panic, and no more counted than the page says it holds, each the longest
+    /// string at most.
     #[kani::proof]
-    #[kani::unwind(5)]
-    fn any_dictionary_s_longest_string_is_within_it() {
-        let b: [u8; 12] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= b.len());
-        if let Some(n) = longest(&b[..len], 3) {
-            assert!(n <= len as u64);
+    #[kani::unwind(6)]
+    fn any_dictionary_indices_count_no_more_than_their_values() {
+        let b: [u8; 3] = kani::any();
+        kani::assume(b[0] <= 2);
+        let values: u32 = kani::any();
+        kani::assume(values <= 4);
+        if let Some(n) = expanded(&b, &[3, 5], values) {
+            assert!(n <= 5 * u64::from(values));
         }
     }
 }
