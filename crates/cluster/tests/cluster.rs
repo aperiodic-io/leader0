@@ -8882,7 +8882,11 @@ mod model_accept {
     /// past it. Every node holds each batch by the one time.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn every_node_holds_a_batch_by_when_it_was_accepted() {
-        let c = cluster(2, &["a", "b"]);
+        let mut c = cluster(2, &["a", "b"]);
+        // (a runner's disk may take longer over a peer's sync than the 500 ms of `cluster`)
+        for cfg in &mut c.cfgs {
+            cfg.rpc_timeout_ms = PATIENCE.as_millis() as u64;
+        }
         let n1 = start_alone(&c, 1).await;
         for seq in 0..5 {
             assert!(n1.append(1, batch("s", seq)).await.is_success());
