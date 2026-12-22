@@ -6356,13 +6356,20 @@ impl Mesh {
             .spawn()
             .expect("spawn the gateway");
         *self.gateway.lock().unwrap() = Some(child);
+        // (every door its config names: it binds them one after another, and a step that asked the
+        // second as soon as the first answered was refused)
+        let cfg = std::fs::read(self.root().join("gateway.json")).unwrap();
+        let cfg: serde_json::Value = serde_json::from_slice(&cfg).unwrap();
+        let doors = ["listen_tcp", "listen_http", "listen_kafka"];
         let deadline = Instant::now() + Duration::from_secs(30);
-        while tokio::net::TcpStream::connect(("127.0.0.1", self.gateway_port))
-            .await
-            .is_err()
-        {
-            assert!(Instant::now() < deadline, "the gateway does not listen");
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        for at in doors.iter().filter_map(|d| cfg[*d].as_str()) {
+            while tokio::net::TcpStream::connect(at).await.is_err() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the gateway does not listen at {at}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
     }
 }
