@@ -423,6 +423,9 @@ impl Gateway {
         let Some((who, hello)) = hello.and_then(known) else {
             return;
         };
+        // (its acks are of the protocol its hello says, as a node's: `acks_for`)
+        let speaks = serde_json::from_slice::<Hello>(&hello.body);
+        let speaks = speaks.ok().and_then(|h| h.protocol).unwrap_or(0);
         let (tx, rx) = mpsc::channel::<Frame>(4096);
         let meter = Meter::new(CONN_OUT_BYTES);
         let tx = Out::metered(tx, meter.clone());
@@ -494,7 +497,7 @@ impl Gateway {
                     ),
                 };
                 drop(room);
-                let _ = tx.send(resp, &mut out).await;
+                let _ = tx.send(acks_for(resp, speaks), &mut out).await;
                 drop(permit);
             });
         }
@@ -713,7 +716,7 @@ impl Gateway {
             Ack {
                 status,
                 copies: 0,
-                nodes: 0,
+                nodes: vec![],
                 crc,
             }
             .encode()
@@ -1523,6 +1526,11 @@ mod model_append_many {
     /// A tenant's connection to a gateway in front of the node at `nodes`, and the protocol
     /// the door speaks.
     async fn open_door(nodes: &str) -> (RpcClient, u32) {
+        open_door_as(nodes, None).await
+    }
+
+    /// `open_door`, by a client whose hello says `protocol`.
+    async fn open_door_as(nodes: &str, protocol: Option<u32>) -> (RpcClient, u32) {
         let config = format!(
             r#"{{"nodes": ["{nodes}"], "node_token": "tok",
                 "tokens": [{{"token": "acme", "prefixes": ["acme/"]}}]}}"#
@@ -1540,7 +1548,7 @@ mod model_append_many {
             token: "acme".into(),
             node_id: None,
             incarnation: None,
-            protocol: None,
+            protocol,
         };
         let hello = Bytes::from(serde_json::to_vec(&hello).unwrap());
         let speaks = c
@@ -1548,6 +1556,35 @@ mod model_append_many {
             .await
             .unwrap();
         (c, peer_protocol(&speaks.body).unwrap())
+    }
+
+    /// Why: a tenant's SDK upgrades on its own, after the door or before it. The door answers
+    /// each in the acks its hello says it reads, as a node does: one before peer protocol 12
+    /// takes an ack of 10 bytes alone, and sends a batch it is told of otherwise again for good.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_door_acks_in_the_layout_the_client_s_hello_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_held, at) = leader0_node::test_util::reserve();
+        let mut node = NodeConfig::single(3, "d0", dir.path().into(), "tok".into());
+        (node.segment_size, node.listen_tcp) = (1 << 20, Some(at));
+        let node = Node::open_as(node).await.unwrap();
+        node.spawn_listeners().await.unwrap();
+        let t = Duration::from_secs(5);
+        let parts = [append(0, 0, false, false), append(2, 0, false, false)];
+        for (protocol, len) in [(None, 10), (Some(11), 10), (Some(12), 12)] {
+            let (c, _) = open_door_as(&format!("tcp://{at}"), protocol).await;
+            let one = c.call(Kind::Append, parts[0].clone(), t).await.unwrap();
+            assert_eq!(one.body.len(), len, "{protocol:?}");
+            assert_eq!(Ack::decode(one.body).unwrap().nodes, [3]);
+            let many = encode_append_many(&parts);
+            let many = c.call(Kind::AppendMany, many, t).await.unwrap();
+            let acks = decode_acks(many.body, 2).unwrap();
+            assert_eq!(acks[0].nodes, [3], "{protocol:?}");
+            assert_eq!(
+                (acks[1].status, &acks[1].nodes[..]),
+                (AckStatus::Rejected, &[][..])
+            );
+        }
     }
 
     /// What the door answers a tenant who asks where `acme/0` is.

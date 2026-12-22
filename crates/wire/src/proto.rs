@@ -1077,10 +1077,14 @@ pub fn encode_replicate(origin: u32, batch: &Bytes) -> Bytes {
 /// 11: `Kind::Owner`, an owned stream's owner on a node (`OWNER_PROTOCOL`); a coordinator
 /// sends a peer of 9 or 10 its `Control::Own` in JSON, as before, so at 11 a hello answer of 9
 /// or 10 is still taken.
+/// 12: an ack names the nodes that hold its batch by their ids (`Ack::encode`,
+/// `HOLDERS_PROTOCOL`), not by a bit each of 32; a connection whose hello says less is answered
+/// the ack of before (`acks_for`), and an ack of 9 to 11 is still read (`Ack::decode`), so at 12
+/// a hello answer of 9 to 11 is still taken.
 /// Protocols 1 to 8 are no longer spoken (`OLDEST_PEER_PROTOCOL`).
 /// (A new control request is no new protocol: a node of a version before it refuses the
 /// request, an unknown op, and keeps the connection; see `Control::ScopeOf`.)
-pub const PEER_PROTOCOL: u32 = 11;
+pub const PEER_PROTOCOL: u32 = 12;
 
 /// The first peer protocol with `Kind::Owner`: a coordinator sends a peer an owner's batch in
 /// one (`OwnerReq::Peer`) only if its hello says it; else `Control::Own` in JSON.
@@ -1090,10 +1094,14 @@ pub const OWNER_PROTOCOL: u32 = 11;
 /// only on a connection whose hello says it (`Hello::protocol`).
 pub const TIMED_PROTOCOL: u32 = 7;
 
+/// The first peer protocol whose acks name nodes by id (`Ack::encode`): a node or a door sends
+/// one only on a connection whose hello says it (`acks_for`).
+pub const HOLDERS_PROTOCOL: u32 = 12;
+
 /// The oldest peer protocol a node or a client takes (`peer_protocol`), the previous release's
 /// (this one's and the one before alone are kept, until 1.0): a node of 9 speaks every kind
 /// this version sends to it (an owner's `Control::Own` in JSON: `OWNER_PROTOCOL`), and answers
-/// a status of every log without its total, read as 0; so a cluster rolls from 9 or 10 to 11 a
+/// a status of every log without its total, read as 0; so a cluster rolls from 9, 10 or 11 to 12 a
 /// node at a time (features/upgrade.feature). A node of 8 or below is refused, naming its protocol: it rolls through a release of 9 first.
 pub const OLDEST_PEER_PROTOCOL: u32 = 9;
 
@@ -1237,25 +1245,87 @@ pub fn decode_timed_batches(body: Bytes) -> Result<(Vec<u64>, Bytes)> {
     Ok((times, body.slice(4 + 8 * n..)))
 }
 
-/// The answer to a `Kind::ReplicateMany`: each batch's ack, in order.
+/// The answer to a `Kind::ReplicateTimed` or a `Kind::AppendMany`: each batch's ack, in order.
 pub fn encode_acks(acks: &[Ack]) -> Bytes {
-    let mut b = BytesMut::with_capacity(10 * acks.len());
+    let mut b = BytesMut::with_capacity(acks.iter().map(|a| 8 + 4 * a.nodes.len()).sum());
     for a in acks {
-        b.put_slice(&a.encode());
+        a.put(&mut b);
     }
     b.freeze()
 }
 
-/// `encode_acks`' acks, refused unless there is one for each of the frame's `n` batches.
+/// `encode_acks`' acks, of either layout, refused unless there is one for each of the frame's
+/// `n` batches.
 pub fn decode_acks(body: Bytes, n: usize) -> Result<Vec<Ack>> {
+    let acks: Vec<Ack> = acks_in(&body).map(Ack::read).collect();
+    let read: usize = acks_in(&body).map(<[u8]>::len).sum();
     ensure!(
-        body.len() == 10 * n,
+        acks.len() == n && read == body.len(),
         "{} bytes of acks for {n} batches",
         body.len()
     );
-    (0..n)
-        .map(|i| Ack::decode(body.slice(10 * i..10 * i + 10)))
-        .collect()
+    Ok(acks)
+}
+
+/// Set in the first byte of an ack that names its nodes by id (`HOLDERS_PROTOCOL`); the rest of
+/// the byte is its status, in either layout.
+const ACK_BY_ID: u8 = 0x80;
+
+/// The length of the ack `b` begins with, of either layout, if it begins with one: a status
+/// there is and all its bytes; by id, its ids in ascending order, each once.
+fn ack_len(b: &[u8]) -> Option<usize> {
+    let first = *b.first()?;
+    if first & !ACK_BY_ID > AckStatus::Rejected as u8 {
+        return None;
+    }
+    if first & ACK_BY_ID == 0 {
+        return (b.len() >= 10).then_some(10);
+    }
+    let n = u16::from_le_bytes([*b.get(6)?, *b.get(7)?]) as usize;
+    let ids = b.get(8..8 + 4 * n)?;
+    let id = |i: usize| u32::from_le_bytes([ids[i], ids[i + 1], ids[i + 2], ids[i + 3]]);
+    let mut at = 4;
+    while at < ids.len() {
+        if id(at - 4) >= id(at) {
+            return None;
+        }
+        at += 4;
+    }
+    Some(8 + 4 * n)
+}
+
+/// The acks of a frame's body, one after another, up to the first bytes that are none.
+fn acks_in(mut body: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        let (ack, rest) = body.split_at(ack_len(body)?);
+        body = rest;
+        Some(ack)
+    })
+}
+
+/// Whether each ack of an `Ack` frame's body says its batch is stored (`Ack::is_success`),
+/// without its nodes.
+pub fn acks_succeed(body: &[u8]) -> impl Iterator<Item = bool> {
+    acks_in(body).map(|a| a[0] & !ACK_BY_ID <= AckStatus::Duplicate as u8)
+}
+
+/// Whether `body` is one ack and no more (`Ack::decode`), and it says its batch is stored.
+pub fn ack_succeeds(body: &[u8]) -> bool {
+    ack_len(body) == Some(body.len()) && acks_succeed(body).eq([true])
+}
+
+/// An answer as a connection whose hello says `protocol` reads it: an `Ack` frame's acks as they
+/// are from `HOLDERS_PROTOCOL` on, else in the layout of before (`Ack::put_mask`). Any other
+/// frame is itself.
+pub fn acks_for(f: Frame, protocol: u32) -> Frame {
+    if f.kind != Kind::Ack || protocol >= HOLDERS_PROTOCOL {
+        return f;
+    }
+    let mut b = BytesMut::new();
+    for a in acks_in(&f.body) {
+        Ack::read(a).put_mask(&mut b);
+    }
+    Frame::new(f.kind, f.req_id, b.freeze())
 }
 
 pub fn decode_replicate(mut body: Bytes) -> Result<(u32, Bytes)> {
@@ -1284,8 +1354,9 @@ pub struct Ack {
     pub status: AckStatus,
     /// Number of distinct failure domains with a durable copy at reply time.
     pub copies: u8,
-    /// Bitmask of node ids (< 32) that confirmed a durable copy.
-    pub nodes: u32,
+    /// The ids of the nodes that confirmed a durable copy, in ascending order. (Read from a node
+    /// of a peer protocol below `HOLDERS_PROTOCOL`: those below 32.)
+    pub nodes: Vec<u32>,
     /// The identity of the batch the replying node stored, folded to 32 bits (`ack_crc`).
     pub crc: u32,
 }
@@ -1299,37 +1370,65 @@ pub fn ack_crc(ident: u64) -> u32 {
 }
 
 impl Ack {
+    /// `u8 0x80 | status | u8 copies | u32 crc | u16 n | n * u32 node id`, the ids in ascending
+    /// order (`HOLDERS_PROTOCOL`).
     pub fn encode(&self) -> Bytes {
-        let mut b = BytesMut::with_capacity(10);
-        b.put_u8(self.status as u8);
-        b.put_u8(self.copies);
-        b.put_u32_le(self.nodes);
-        b.put_u32_le(self.crc);
+        let mut b = BytesMut::with_capacity(8 + 4 * self.nodes.len());
+        self.put(&mut b);
         b.freeze()
     }
-    pub fn decode(mut b: Bytes) -> Result<Ack> {
-        ensure!(b.len() == 10, "bad ack length");
-        let status = match b.get_u8() {
+    fn put(&self, b: &mut BytesMut) {
+        // (a node confirms once, and no cluster has 65,536: `peers_of`)
+        let n = u16::try_from(self.nodes.len()).expect("an ack's nodes");
+        debug_assert!(self.nodes.is_sorted_by(|a, b| a < b), "{:?}", self.nodes);
+        b.put_u8(ACK_BY_ID | self.status as u8);
+        b.put_u8(self.copies);
+        b.put_u32_le(self.crc);
+        b.put_u16_le(n);
+        self.nodes.iter().for_each(|&id| b.put_u32_le(id));
+    }
+    /// The layout before `HOLDERS_PROTOCOL`: `u8 status | u8 copies | u32 nodes | u32 crc`, a bit
+    /// of `nodes` for each id. An id of 32 or more has none: it is left out, and `copies` counts
+    /// its copy all the same, so what the ack promises is whole.
+    fn put_mask(&self, b: &mut BytesMut) {
+        let bit = |&id: &u32| 1u32.checked_shl(id).unwrap_or(0);
+        b.put_u8(self.status as u8);
+        b.put_u8(self.copies);
+        b.put_u32_le(self.nodes.iter().map(bit).fold(0, |m, b| m | b));
+        b.put_u32_le(self.crc);
+    }
+    /// An ack of either layout, refused unless the bytes are one and no more.
+    pub fn decode(b: Bytes) -> Result<Ack> {
+        ensure!(ack_len(&b) == Some(b.len()), "bad ack of {} bytes", b.len());
+        Ok(Ack::read(&b))
+    }
+    /// The ack `ack_len` found `b` to be.
+    fn read(b: &[u8]) -> Ack {
+        let word = |at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+        let status = match b[0] & !ACK_BY_ID {
             0 => AckStatus::Ok,
             1 => AckStatus::Duplicate,
             2 => AckStatus::Conflict,
             3 => AckStatus::Unknown,
-            4 => AckStatus::Rejected,
-            v => bail!("bad ack status {v}"),
+            _ => AckStatus::Rejected,
         };
-        Ok(Ack {
+        let (crc, nodes) = match b[0] & ACK_BY_ID != 0 {
+            true => (word(2), (8..b.len()).step_by(4).map(word).collect()),
+            false => (word(6), (0..32).filter(|i| word(2) >> i & 1 == 1).collect()),
+        };
+        Ack {
             status,
-            copies: b.get_u8(),
-            nodes: b.get_u32_le(),
-            crc: b.get_u32_le(),
-        })
+            copies: b[1],
+            nodes,
+            crc,
+        }
     }
     pub fn is_success(&self) -> bool {
         matches!(self.status, AckStatus::Ok | AckStatus::Duplicate)
     }
     /// Whether this is node `node`'s own word that it holds the batch of this identity durably.
     pub fn confirms(&self, ident: u64, node: u32) -> bool {
-        self.is_success() && self.crc == ack_crc(ident) && self.nodes == 1 << node
+        self.is_success() && self.crc == ack_crc(ident) && self.nodes == [node]
     }
 }
 
@@ -2657,7 +2756,7 @@ mod tests {
         let a = Ack {
             status: AckStatus::Unknown,
             copies: 1,
-            nodes: 0b101,
+            nodes: vec![0, 40],
             crc: 99,
         };
         assert_eq!(Ack::decode(a.encode()).unwrap(), a);
@@ -3242,14 +3341,15 @@ mod props {
             AckStatus::Unknown,
             AckStatus::Rejected,
         ]);
-        (status, any::<u8>(), any::<u32>(), any::<u32>()).prop_map(
-            |(status, copies, nodes, crc)| Ack {
-                status,
-                copies,
-                nodes,
-                crc,
-            },
-        )
+        // (ids about the 32 a mask could name, and any)
+        let id = prop_oneof![0u32..40, any::<u32>()];
+        let nodes = prop::collection::btree_set(id, 0..5);
+        (status, any::<u8>(), nodes, any::<u32>()).prop_map(|(status, copies, nodes, crc)| Ack {
+            status,
+            copies,
+            nodes: nodes.into_iter().collect(),
+            crc,
+        })
     }
 
     proptest! {
@@ -3695,12 +3795,16 @@ mod props {
             nodes,
             crc,
         };
-        assert!(ack(AckStatus::Ok, 7, 1 << 3).confirms(7, 3));
-        assert!(ack(AckStatus::Duplicate, 7, 1 << 3).confirms(7, 3));
-        assert!(!ack(AckStatus::Conflict, 7, 1 << 3).confirms(7, 3));
-        assert!(!ack(AckStatus::Ok, 8, 1 << 3).confirms(7, 3));
-        assert!(!ack(AckStatus::Ok, 7, 1 << 2).confirms(7, 3));
-        assert!(!ack(AckStatus::Ok, 7, 0).confirms(7, 3));
+        assert!(ack(AckStatus::Ok, 7, vec![3]).confirms(7, 3));
+        assert!(ack(AckStatus::Duplicate, 7, vec![3]).confirms(7, 3));
+        assert!(!ack(AckStatus::Conflict, 7, vec![3]).confirms(7, 3));
+        assert!(!ack(AckStatus::Ok, 8, vec![3]).confirms(7, 3));
+        assert!(!ack(AckStatus::Ok, 7, vec![2]).confirms(7, 3));
+        assert!(!ack(AckStatus::Ok, 7, vec![]).confirms(7, 3));
+        assert!(!ack(AckStatus::Ok, 7, vec![3, 4]).confirms(7, 3));
+        // (a node of an id past the 32 the ack of before has a bit for)
+        assert!(ack(AckStatus::Ok, 7, vec![40]).confirms(7, 40));
+        assert!(!ack(AckStatus::Ok, 7, vec![8]).confirms(7, 40));
     }
 
     #[test]
@@ -3921,19 +4025,85 @@ mod props {
             }
         }
 
+        /// Why: an ack that names a node twice, or its nodes out of order, is not one a node
+        /// wrote: read, it would count one node's copy as two. It is refused alone and among
+        /// others, by the client that reads it and by a node that counts it.
+        #[test]
+        fn an_ack_whose_nodes_are_not_in_ascending_order_is_refused(
+            ids in prop::collection::vec(prop_oneof![30u32..36, any::<u32>()], 0..5),
+        ) {
+            let ordered = ids.windows(2).all(|w| w[0] < w[1]);
+            let mut a = vec![0x80, 2, 7, 0, 0, 0, ids.len() as u8, 0];
+            ids.iter().for_each(|id| a.extend_from_slice(&id.to_le_bytes()));
+            prop_assert_eq!(Ack::decode(a.clone().into()).is_ok(), ordered);
+            prop_assert_eq!(decode_acks([&a[..], &a[..]].concat().into(), 2).is_ok(), ordered);
+            prop_assert_eq!(acks_succeed(&a).count(), ordered as usize);
+        }
+
+        /// Why: an ack is what a client counts a batch stored by, and a fan-out a peer's copy.
+        /// It reads back as written whatever the nodes' ids (a bit each of 32 lost those of 32
+        /// and more), alone or among others; one of a node of peer protocol 9 to 11 still reads;
+        /// a connection of before is sent the ack of before, whose status, copies and crc are
+        /// whole and whose nodes are those it can name; and any other bytes are refused.
         #[test]
         fn acks_round_trip_and_any_body_decodes_or_is_refused(
-            status in 0u8..5, copies: u8, nodes: u32, crc: u32,
-            junk in prop::collection::vec(any::<u8>(), 0..14),
+            acks in prop::collection::vec(ack(), 1..4),
+            status in 0u8..5, copies: u8, mask: u32, crc: u32,
+            at: prop::sample::Index, flip in 1u8..,
+            junk in prop::collection::vec(any::<u8>(), 0..24),
         ) {
-            let mut b = vec![status, copies];
-            b.extend_from_slice(&nodes.to_le_bytes());
-            b.extend_from_slice(&crc.to_le_bytes());
-            let a = Ack::decode(Bytes::from(b.clone())).unwrap();
-            prop_assert_eq!(&a.encode()[..], &b[..]);
-            if let Ok(a) = Ack::decode(Bytes::from(junk.clone())) {
-                prop_assert_eq!(&a.encode()[..], &junk[..]);
+            let a = &acks[0];
+            prop_assert_eq!(&Ack::decode(a.encode()).unwrap(), a);
+            let many = encode_acks(&acks);
+            prop_assert_eq!(&decode_acks(many.clone(), acks.len()).unwrap(), &acks);
+            let ok: Vec<bool> = acks.iter().map(Ack::is_success).collect();
+            prop_assert_eq!(acks_succeed(&many).collect::<Vec<_>>(), ok.clone());
+
+            // the layout before
+            let mut old = vec![status, copies];
+            old.extend_from_slice(&mask.to_le_bytes());
+            old.extend_from_slice(&crc.to_le_bytes());
+            let read = Ack::decode(Bytes::from(old.clone())).unwrap();
+            prop_assert_eq!((read.status as u8, read.copies, read.crc), (status, copies, crc));
+            let named: Vec<u32> = (0..32).filter(|i| mask & 1 << i != 0).collect();
+            prop_assert_eq!(&read.nodes, &named);
+            let f = Frame::new(Kind::Ack, 7, read.encode());
+            prop_assert_eq!(&acks_for(f, HOLDERS_PROTOCOL - 1).body[..], &old[..]);
+
+            let f = Frame::new(Kind::Ack, 7, many.clone());
+            prop_assert_eq!(&acks_for(f.clone(), HOLDERS_PROTOCOL).body, &many);
+            let before = acks_for(f, HOLDERS_PROTOCOL - 1);
+            prop_assert_eq!((before.kind, before.req_id, before.body.len()), (Kind::Ack, 7, 10 * acks.len()));
+            prop_assert_eq!(acks_succeed(&before.body).collect::<Vec<_>>(), ok);
+            let before = decode_acks(before.body, acks.len()).unwrap();
+            for (b, a) in before.iter().zip(&acks) {
+                let nodes = a.nodes.iter().copied().filter(|&id| id < 32).collect();
+                prop_assert_eq!(b, &Ack { nodes, ..a.clone() });
             }
+            let other = Frame::new(Kind::Push, 7, many);
+            prop_assert_eq!(acks_for(other.clone(), 0).body, other.body);
+
+            // (what is taken is what an encoder writes: nothing else reads as an ack)
+            let mut hurt = a.encode().to_vec();
+            hurt[at.index(8)] ^= flip;
+            for b in [hurt, junk] {
+                if let Ok(a) = Ack::decode(Bytes::from(b.clone())) {
+                    let by_id = b[0] & 0x80 != 0;
+                    let f = Frame::new(Kind::Ack, 0, a.encode());
+                    let again = acks_for(f, if by_id { HOLDERS_PROTOCOL } else { 0 });
+                    prop_assert_eq!(&again.body[..], &b[..]);
+                }
+            }
+        }
+
+        /// Why: only a peer's own word counts as its copy, whatever its id: a peer of id 32 or
+        /// more confirms as any other, and an ack that names another node, or more than it, is
+        /// not its word.
+        #[test]
+        fn an_ack_confirms_the_one_node_it_names(a in ack(), node: u32, ident: u64, own: bool) {
+            let a = Ack { nodes: if own { vec![node] } else { a.nodes }, crc: ack_crc(ident), ..a };
+            prop_assert_eq!(a.confirms(ident, node), a.is_success() && a.nodes == vec![node]);
+            prop_assert!(!a.confirms(ident ^ 1, node));
         }
 
         #[test]
@@ -4182,6 +4352,31 @@ mod props_owner {
 #[cfg(kani)]
 mod proofs {
     use super::*;
+
+    /// `ack_len`'s parse of a node's or a peer's bytes never panics, and takes only an ack of
+    /// either layout: a status there is, and by a bit each its 10 bytes, or by id as many ids as
+    /// it says, all inside the bytes and ascending.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn an_ack_is_one_of_its_two_layouts() {
+        let b: [u8; 24] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= b.len());
+        if let Some(end) = ack_len(&b[..n]) {
+            assert!(end <= n && b[0] & 0x7f <= 4);
+            if b[0] & 0x80 == 0 {
+                assert!(end == 10);
+            } else {
+                let ids = u16::from_le_bytes([b[6], b[7]]) as usize;
+                assert!(end == 8 + 4 * ids);
+                let id =
+                    |i: usize| u32::from_le_bytes(b[8 + 4 * i..12 + 4 * i].try_into().unwrap());
+                let i: usize = kani::any();
+                kani::assume(i < 3 && i + 1 < ids);
+                assert!(id(i) < id(i + 1));
+            }
+        }
+    }
 
     /// `decode_owner`'s split of a node's or a client's bytes never panics, and takes only a
     /// head inside the frame, after its length.

@@ -6,6 +6,13 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- **Breaking, on the wire:** an acknowledgement names the nodes that hold a batch by id, not as a
+  32-bit mask (peer protocol 12), so it can name node 32 and over. In the Rust SDK `Ack::nodes` is a
+  `Vec<u32>`; `leader0-node demo` prints `nodes [0, 1]`, not `nodes 0b11`. Upgrade nodes and
+  clients in any order: a node or a gateway answers a client of the release before in the old layout
+  (which leaves out a node of 32 and over, and still counts its copy), and every SDK of this release
+  reads both.
+
 - The model proxy records a call's path without the keys in its query (`?key=`): their values are
   `REDACTED` in the session's stream (docs/PROXY.md). A recording made before still holds them:
   delete the streams of sessions whose calls carried a key so, or replace the key.

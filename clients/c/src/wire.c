@@ -175,9 +175,20 @@ l0_status frame_header(const uint8_t h[13], uint8_t *kind, uint64_t *id, uint32_
     return L0_OK;
 }
 
+size_t ack_len(const uint8_t *b, size_t n) {
+    if (n < 8 || (b[0] & ~ACK_BY_ID) > 4) return 0;
+    if (!(b[0] & ACK_BY_ID)) return n >= 10 ? 10 : 0;
+    size_t end = 8 + 4 * ((size_t)b[6] | (size_t)b[7] << 8);
+    if (end > n) return 0;
+    for (size_t at = 12; at < end; at += 4)
+        if (rd32(b + at - 4) >= rd32(b + at)) return 0;
+    return end;
+}
+
 bool acks_split(const uint8_t *body, size_t len, size_t n) {
-    (void)body;
-    return n <= SIZE_MAX / 10 && len == 10 * n;
+    size_t at = 0, l;
+    for (; n && (l = ack_len(body + at, len - at)); n--) at += l;
+    return n == 0 && at == len;
 }
 
 /* ---- LZ4 block ---- */

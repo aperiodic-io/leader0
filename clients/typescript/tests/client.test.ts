@@ -27,7 +27,7 @@ import {
 } from "../src/index.ts";
 import { epochNow } from "../src/clock.ts";
 import { K } from "../src/wire.ts";
-import { FakeNode, ack, batches, deadPort, fakes, json, reply, type Req } from "./fake.ts";
+import { FakeNode, ack, oldAck, batches, deadPort, fakes, json, reply, type Req } from "./fake.ts";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -82,6 +82,14 @@ describe("connect", () => {
     const c = client([n]);
     await assert.rejects(c.append("s", "w", 1n, 0n, [ev("x")]), OldProtocolError);
     assert.equal(n.of(K.Append).length, 0);
+  });
+
+  test("the ack of a node before peer protocol 12 is read", async () => {
+    const [n] = await cluster(1, () => ({ kind: K.Ack, body: oldAck(0) }));
+    await client([n]).append("s", "w", 1n, 0n, [ev("x")]);
+    assert.equal(n.of(K.Append).length, 1);
+    n.handler = () => ({ kind: K.Ack, body: oldAck(2) });
+    await assert.rejects(client([n]).append("s", "w", 1n, 1n, [ev("y")]), RefusedError);
   });
 
   test("a token the node does not take: not sent, saying the token", async () => {

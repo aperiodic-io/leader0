@@ -96,12 +96,11 @@ docker run --rm --network host --user "$(id -u):$(id -g)" \
 A demo acknowledgement looks like this:
 
 ```text
-seq 0 -> node 0 copies 2 nodes 0b11
+seq 0 -> node 0 copies 2 nodes [0, 1]
 ```
 
-`copies 2` means two copies are durable. In this example, `nodes 0b11` is the bitmask of nodes 0
-and 1; another run may acknowledge nodes 0 and 2 as `0b101`. The third copy follows in the
-background.
+`copies 2` means two copies are durable. In this example, nodes 0 and 1 hold them; another run
+may say `nodes [0, 2]`. The third copy follows in the background.
 
 ### 4. Kill a node and keep writing
 

@@ -235,7 +235,7 @@ proptest! {
     }
 
     /// Why: `Node::answer` counts ack outcomes on the hot path by inspecting the frame's
-    /// status byte directly instead of decoding the full 10-byte `Ack`. It must agree with
+    /// status byte directly instead of decoding the `Ack` and its nodes, of either layout. It must agree with
     /// `parse_frame_ack(f).is_ok_and(|a| a.is_success())` for every kind and body.
     #[test]
     fn ack_frame_is_success_matches_parse_frame_ack(
@@ -244,6 +244,7 @@ proptest! {
         nodes: u32,
         crc: u32,
         is_ack: bool,
+        ids in prop::collection::btree_set(any::<u32>(), 0..4),
         junk in prop::collection::vec(any::<u8>(), 0..16),
     ) {
         let kind = if is_ack { Kind::Ack } else { Kind::Push };
@@ -255,6 +256,17 @@ proptest! {
             ack_frame_is_success(&f),
             parse_frame_ack(&f).is_ok_and(|a| a.is_success())
         );
+        let mut by_id = vec![0x80 | status, copies];
+        by_id.extend_from_slice(&crc.to_le_bytes());
+        by_id.extend_from_slice(&(ids.len() as u16).to_le_bytes());
+        ids.iter().for_each(|id| by_id.extend_from_slice(&id.to_le_bytes()));
+        for more in [&[][..], &junk[..], &by_id.clone()[..]] {
+            let f = Frame::new(kind, 1, Bytes::from([&by_id[..], more].concat()));
+            prop_assert_eq!(
+                ack_frame_is_success(&f),
+                parse_frame_ack(&f).is_ok_and(|a| a.is_success())
+            );
+        }
         let fj = Frame::new(kind, 1, Bytes::from(junk));
         prop_assert_eq!(
             ack_frame_is_success(&fj),
