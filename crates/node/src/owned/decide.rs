@@ -134,8 +134,7 @@ pub(crate) fn promise(copy: &Replica, epoch: u64, floor: u64) -> Result<Replica,
 /// A promise's handed copy, unless the node holds a writer's log of the stream (`written`)
 /// and no owner's log: a writer's stream, refused (OwnedWriter rules `refuse_written`,
 /// `by_log`: by the absence of an owner's log, not by the fence, which a refused promise
-/// leaves where it was). With a claim's need (`claim_need`), every claim then meets a node
-/// that holds any batch a plain writer had acknowledged, and that node refuses.
+/// leaves where it was).
 pub(crate) fn written(handed: Replica, written: bool) -> Result<Replica, Refused> {
     match written && handed.log.is_empty() {
         true => Err(Refused::Written),

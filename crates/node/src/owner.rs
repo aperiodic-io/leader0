@@ -360,10 +360,12 @@ mod props_batches {
         assert_eq!(code(Refused::Fenced(4).into()), (OwnerCode::Fenced, 4));
         assert_eq!(code(Refused::Deleted(5).into()), (OwnerCode::Deleted, 5));
         assert_eq!(code(Refused::Malformed.into()), (OwnerCode::Malformed, 0));
+        // (a stream a plain writer wrote: no owner's to claim)
+        assert_eq!(code(Refused::Written.into()), (OwnerCode::Exists, 0));
         assert_eq!(code(anyhow::anyhow!("lost")), (OwnerCode::Unknown, 0));
     }
 
-    /// Why: a coordinator's `Own` with its batch in binary is a node's request: from a client
+    /// Why: a peer's owner's `Own` with its batch in binary is a node's request: from a client
     /// it is refused (it would write past the owner), and only a `Control::Own` is one.
     #[tokio::test]
     async fn an_owner_s_batch_to_a_peer_is_a_peer_s_alone() {

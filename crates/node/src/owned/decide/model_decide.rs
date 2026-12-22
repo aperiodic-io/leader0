@@ -563,7 +563,7 @@ proptest! {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(500))]
     /// Why: takeover ranking, adopted prefix, checkpoint choice and delete-floor retry are
-    /// the coordinator's ballot and prefix decisions (`Promise`, `Own`); every result must
+    /// an owner's ballot and prefix decisions (`Promise`, `Own`); every result must
     /// match the old inline decision on the same random copies, floors and epochs.
     #[test]
     fn takeover_decisions_match_the_old_inline_logic(

@@ -440,6 +440,38 @@ async fn an_append_past_the_length_or_below_the_floor_is_refused() {
     .await;
 }
 
+/// Why (review): an append whose expected number is not the claim's next is answered
+/// `seq_mismatch` before its batch is looked at, whatever the tail holds: the client reads the
+/// claim's number, rather than claim again on an outcome it was told unknown. At the right
+/// number, a batch of another stream's log or of another first number is `malformed`, and
+/// stores nothing.
+#[tokio::test]
+async fn a_wrong_expect_is_answered_before_the_batch_is_read() {
+    let d = tempfile::tempdir().unwrap();
+    let node = LocalNode::start(config(d.path())).await.unwrap();
+    let claim = OwnerReq::Claim {
+        stream: STREAM.into(),
+        epoch: 1,
+    };
+    assert_eq!(ask(&node, claim, Bytes::new()).await, Said::Claimed(0));
+    let append = |expect| OwnerReq::Append {
+        stream: STREAM.into(),
+        epoch: 1,
+        expect: Some(expect),
+        ckpt: false,
+        told: true,
+    };
+    let r = ask(&node, append(1), Bytes::from_static(b"not a batch")).await;
+    assert_eq!(r, Said::Refused(OwnerCode::SeqMismatch, 0));
+    for bad in [batch_of("another", 1, 0, b"x"), batch(1, 1, b"x")] {
+        let r = ask(&node, append(0), bad).await;
+        assert_eq!(r, Said::Refused(OwnerCode::Malformed, 0));
+    }
+    let r = ask(&node, append(0), batch(1, 0, b"x")).await;
+    assert_eq!(r, Said::Stored(0), "nothing stored before it");
+    node.shutdown().await;
+}
+
 /// Why: a cluster's layer supplies its own owner (`Ext::owner`, the cluster's coordinator): its
 /// answer is the node's, and the node's own owner is not asked; a cluster that supplies none
 /// leaves the node's (`owner::Local`), as a node with no cluster has.
@@ -797,5 +829,45 @@ async fn a_read_counts_a_batch_s_events_by_its_length() {
     let got = c.read(&node, full, u32::MAX).await.unwrap();
     let seqs: Vec<u64> = got.iter().map(|e| e.0).collect();
     assert_eq!(seqs, [full, full + 1]);
+    node.shutdown().await;
+}
+
+/// Why (review): the cut counted the stored batches' own bytes, but the answer is one new
+/// format-3 batch of all their events, and an event costs 2 bytes more there than in format 1:
+/// 9 stored batches of 65,536 one-byte events (7.5 MiB) were one answer of 8.4 MiB, past
+/// `MAX_BATCH_BYTES`, and the read failed on every try.
+#[tokio::test]
+async fn a_read_is_cut_at_the_size_it_is_answered_in() {
+    let d = tempfile::tempdir().unwrap();
+    let node = LocalNode::start(config(d.path())).await.unwrap();
+    let mut c = Local::claim(&node, STREAM, 1).await.unwrap();
+    let log = LogId {
+        stream: STREAM.into(),
+        writer: OWNER.into(),
+        epoch: 1,
+    };
+    let per = 65_536u64;
+    let events: Vec<(u64, &[u8])> = (0..per).map(|_| (0, &b"x"[..])).collect();
+    for k in 0..9 {
+        let b = Batch::encode_v1(&log, k * per, &events).unwrap();
+        c.append(&node, &b, (k + 1) * per, (false, true))
+            .await
+            .unwrap();
+    }
+    node.owner_local.claimed(c);
+    let mut from = 0;
+    while from < 9 * per {
+        let read = OwnerReq::Read {
+            stream: STREAM.into(),
+            epoch: 1,
+            from,
+            max_bytes: u32::MAX,
+        };
+        let Said::Events(got) = ask(&node, read, Bytes::new()).await else {
+            panic!("not events at {from}");
+        };
+        assert!(!got.is_empty());
+        from += got.len() as u64;
+    }
     node.shutdown().await;
 }

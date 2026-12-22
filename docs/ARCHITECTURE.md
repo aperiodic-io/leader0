@@ -1494,29 +1494,14 @@ the nodes the list adds, and off the nodes it leaves out.
   admission: they copy a batch a peer already holds, are never refused by a fence and never
   count toward an acknowledgement, so a batch acknowledged before a promise still reaches a
   fenced node that missed it (OwnedWriter `Repaired`).
-- **A writer's stream is no owner's to claim, and a claim of a stream no owner has held
-  needs every node**: a node that holds a plain writer's log of a stream (`Store::ends`, which
+- **A writer's stream is no owner's to claim**: a node that holds a plain writer's log of a stream (`Store::ends`, which
   keeps a log retention took all of) and no owner's log refuses a promise
   (`Refused::Written`, answered to an SDK as `OwnerCode::Exists`), storing nothing and raising
   no fence (`decide::written`). It looks under the stream's plain-write gate, so no plain
   batch lands between the look and the promise (`Node::owned_control`; OwnedWriter rules
-  `refuse_written`, `look_after`, `by_log`). A local refusal alone is not enough: a producer's
-  batch may be acknowledged on `copies` = 1 node, and a claim of a majority need never ask
-  it. A claim therefore needs `n - k + 1` promises (the fence-set rule, `decide::claim_need`,
-  `n` the stream's nodes and those of each list named, `k` the fewest copies a plain batch is
-  acknowledged on), so it meets every node set a writer's batch was acknowledged on. Nothing
-  on the nodes records the `copies` a writer used, so `k` is taken as 1: a claim needs every
-  node's promise, unless a promise hands over an owner's log. That log was adopted after a
-  claim every node promised, and each of them refuses plain writes since, so a majority then
-  suffices (rule `owned_log`; a fence alone is no such sign: a refused or partial claim leaves
-  one). Only a log of the stream's current generation counts: each promise names the node's
-  delete floor (`ControlResp::Copy`'s `floor`), and a log with a run below the highest floor
-  named is the deleted stream's, handed over by a node that missed the delete (rule
-  `live_log`; a claim's promises meet the delete's majority, `decide::owned_above`). The Kafka
-  listener claims a topic's partitions when it creates the topic (docs/KAFKA-COMPATIBILITY.md). The alternatives were the stream's class config (a minimum writer copies, a config
-  field every operator sets and a list format change) and the copies count recorded with the
-  writer's log (a disk-format change, and it would be read only from the nodes that hold the
-  batch, which already refuse). **Owned classes** close the gap for the streams an operator
+  `refuse_written`, `look_after`, `by_log`). In a cluster a claim then needs the promises that
+  meet every node a writer's batch may be acknowledged on: its layer's rule (`Ext::owner`). The Kafka
+  listener claims a topic's partitions when it creates the topic (docs/KAFKA-COMPATIBILITY.md). **Owned classes** close the gap for the streams an operator
   names: a class the list makes owned (`Rules::owned`, `StreamConfig::owned`) takes no plain
   writer's batch on any node going by the list (a client's or a peer's; repair as before,
   `plain_write_refused`), so no batch of it can be acknowledged anywhere, and a claim of it
@@ -1539,7 +1524,7 @@ the nodes the list adds, and off the nodes it leaves out.
   partitions are owned streams: give the list an owned class for the listener's prefix
   (`<tenant>/kafka/*`, docs/KAFKA-COMPATIBILITY.md). **Limitation (availability):** a stream
   of no owned class needs every one of its nodes up for its first claim, and the first after
-  a delete; with one down it fails, saying so (`decide::unclaimed`), and the client claims
+  a delete; with one down it fails, saying so, and the client claims
   again once the node is back. Later claims, and every claim of an owned class, need a
   majority. A stream claimed by a release before this one, by a majority,
   keeps a majority's claims; while a cluster rolls, a node of the release before promises a
@@ -1547,14 +1532,6 @@ the nodes the list adds, and off the nodes it leaves out.
   answer (a claim it runs fails, its outcome not known). Not covered: a plain writer's batch of
   a recreated stream acknowledged before the delete reached a majority of its nodes (no
   promise then names the floor).
-- **An owner's majority is of every list its nodes name**: each node's answer to an owner
-  (`ControlResp::Copy`'s `lists`) names the stream's nodes by the list it goes by and by each
-  list since it last settled (`Node::owner_lists`), and an owner's takeover (its promises and
-  its sync) and each append are taken only by a majority of each of them, beside the majority
-  of the count it read at its takeover (`Owner::enough`; OwnedCopies in
-  crates/models/src/owned.rs). The count alone, read from one node, let the copies change
-  under it: raised from three to five, two of five took an append and it was acknowledged. An
-  append a node answers fenced is not acknowledged: the owner steps down.
 - **One list at a time**: `leader0-node place` refuses a new list while more than one
   node has not settled under the one the cluster goes by, as the controller replaces a node
   only while every other has (`--force` gives it anyway, and says what it can lose). Lists

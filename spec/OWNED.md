@@ -2,8 +2,8 @@
 
 What a node decides of an owned stream: its copy (the replica), and the owner it runs for its
 clients when it is alone. A cluster's layer gives a node an owner over the stream's nodes
-(`Ext::owner`), and is specified with it. The Rust models are the executable checks; this document
-is their shared specification. (The section numbers are the ones the code cites.)
+(`Ext::owner`), and is specified with it. The checks are the property and model tests named below and
+`crates/models/src/owned_local.rs`. (The section numbers are the ones the code cites.)
 
 ## 1. The copy
 
@@ -42,6 +42,33 @@ what its durable facts refuse, and reports the facts an owner asks for.
 5. **Determinism boundary.** The engine reads no clock, creates no task, chooses no random
    value and waits for no I/O. The host supplies the resulting actions.
 
+## 4. Plain writers and owners
+
+A stream is a plain writer's or an owner's, never both in one generation.
+
+- **A promised owner refuses a plain write**, a client's or a peer's. Repair is not admission: it
+  copies a batch its source already holds, and is never refused by a promise. An admitted write
+  finishes before a promise commits, and a later one sees the fence: `LocalNode::plain_gates`
+  (striped, by the stream's hash), `plain_write_gate`, `plain_fence_gate` and `owned_fences`. A plain
+  batch holds its stream's read guard through admission and durable storage; a `Promise`, or an
+  `Own` that raises the fence from not live, holds the write guard; an `Own` at a live fence takes none.
+- **A writer's stream refuses a claim** (`decide::written`, `Refused::Written`, `OwnerCode::Exists` to a
+  client): a node that holds a writer's log and no owner's log promises nothing, stores nothing and
+  raises no fence. It looks under the plain-write gate, so no plain batch lands in between.
+- **Retention** keeps that evidence: `Store::ends` names a writer log whose batches it took.
+- **A delete** clears it: a stream of the name starts again unclaimed above the floor.
+- **Edges.** A fence equal to the delete floor is live: a promise at the floor's own epoch is the
+  new stream's owner. A byte-identical retry of a batch the node holds passes the gate and is
+  answered as a duplicate. The fence is raised in RAM before the durable step, so a request dropped
+  while its commit runs cannot leave the durable fence above it.
+
+The tests are `node::props_edition`'s (`a_plain_write_is_refused_once_an_owner_has_promised_the_stream`,
+`a_write_admitted_before_a_promise_finishes_before_the_promise_commits`,
+`a_claim_of_a_stream_a_writer_wrote_is_refused_and_the_writer_writes_on`,
+`an_owner_promised_at_the_delete_floor_refuses_a_plain_write`,
+`a_retry_of_an_acknowledged_plain_batch_is_a_duplicate_after_a_promise`) and
+`owned-one-node.feature`.
+
 ## 8. The decisions
 
 `crates/node/src/owned/decide.rs` holds the ballot and prefix decisions as functions of values and
@@ -69,10 +96,11 @@ operations, and release answers only after persistence.
 | Whether a checkpoint is still held past the gone point | `checkpoint_still` | `Adopt`, `Append`; `ckpt_held` |
 | Whether a told checkpoint needs the node's retention look | `keep_candidate` | `Append`, `Adopt`; `ckpt_acked`, `ckpt_held` |
 | Mark and checkpoint merge (carry only below the mark and while held) | `mark` | `Append`, `Adopt`, `Promise`; `ckpt_acked`, `ckpt_held`, `reads_committed` |
+| Whether a writer's log and no owner's refuses a promise | `written` | `Look`; `refuse_written`, `by_log` |
 | Copy kept on release (fence alone) | `forgotten` | `Release`; `release_forgets` |
 | Whether an accept/mark/go request must be stored | `accept_writes`, `checkpoint_kept` | `Adopt`, `Append`, `CatchUp`; `ckpt_held`, `gone_durable` |
 
-### 8.2 One owner's log (`owner.rs`)
+### 8.2 One owner's log (`owner/local.rs`, a cluster's owner)
 
 | Decision point | Pure function in `owned::decide` | Model action / rule |
 |---|---|---|
@@ -158,7 +186,7 @@ engine emits `FenceNode` and ignores all later events.
 | `StoreBatch { id, copy, batch }` | store an owner's batch on this node | `LocalNode::own_batch`; its refusal becomes `Event::Stored`, a fatal store error returns the request's error |
 | `FenceNode` | storage failed: fence the node, never retry and acknowledge | `Db::fence_now` and `Copies::fence_node` |
 
-### 9.2 Host obligations kept from stages 0–1
+### 9.2 Host obligations
 
 - **Request and write order.** `plain_fence_gate` serializes a first promise or `Own` against
   admitted plain writer batches; `note_owned_fence` raises the RAM owned fence before the
@@ -173,7 +201,7 @@ engine emits `FenceNode` and ignores all later events.
   redb transaction and one `Db::durable` (one fsync): a group commits once no request is on its
   way into it, after `GROUP_WAIT` (2 ms), or at `GROUP_MAX` (256) streams. No request of a
   group is answered before its commit; a failed commit fails every request of the group, and
-  every later one, and fences the node (crates/models/src/owned_group.rs, `OwnedGroup`).
+  every later one, and fences the node.
 - **Inline no-write path.** An `Own` probes with `Copies::drive(wait = false)` under
   `try_lock`: if the engine needs no write, its actions run inline with no blocking-pool hop;
   a write carries the probe engine to the blocking pool, which rebuilds the request with
@@ -197,7 +225,7 @@ engine emits `FenceNode` and ignores all later events.
 
 ### 9.3 Model, differential check and crash tests
 
-`crates/models/src/owned_replica.rs` (`OwnedReplica`) models one replica and its host through
+A model (`OwnedReplica`) has one replica and its host through
 `Receive`, `Decide`, `PersistStart`, `PersistDone`, `PersistFail`, `Reply`, `Crash`, `Recover`,
 `StaleCompletion` and `Cancel` (the engine action names in the host's table above). It checks:
 
@@ -219,9 +247,7 @@ Each rule is a switch, and each off configuration fails its named invariant:
 `MC_owned_replica_failed_answers` (`FailedFences`),
 `MC_owned_replica_late_fence` (`CancelledFence`),
 `MC_owned_replica_cancelled_reply` (`CancelledNoReply`) and
-`MC_owned_replica_no_write_stale` (`NoWriteAnswer`) each violate it. All run in `leader0-models
-pr` in under a second, and a model test pins each config's verdict and state count (25,192
-with every rule on; 90, 557, 2,617, 1,605, 178, 44, 94 and 1,201 for the rule-off configs).
+`MC_owned_replica_no_write_stale` (`NoWriteAnswer`) each violate it.
 
 At the code, `owned::replica::model_replica` differentially runs random traces through the new
 engine/adapter action sequence and an independent reference of the previous inline path (its
@@ -232,9 +258,8 @@ database and crashes/reopens at each boundary: after receive, after decision bef
 after `Db::durable` before reply, after a reply, a delayed completion after restart, a
 failed durable write fencing the node, and a resumed probe re-pinning under the write lock
 (`a_resumed_probe_pins_again_in_the_write_look`). `node::model_owned_crash` reopens a node's `streams.redb`
-and checks its fence and stale completion. The existing acceptance scenario "The node running a
-takeover is killed while it brings a node up: the next claim holds every event, and fences the
-first" (`features/owned.feature`) exercises a node killed mid-claim over the wire.
+and checks its fence and stale completion. `owned-one-node.feature` kills a node between a claim's
+promise and its answer.
 
 Not verified by `OwnedReplica`: the model abstracts the batch store outcome (`StoreBatch`'s
 `own_batch` validation and physical log bytes are exercised by the existing node/cluster

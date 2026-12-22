@@ -37,7 +37,7 @@ use std::sync::Arc;
 
 /// The claims this node holds, by stream and epoch (a superseded one too: it reads its log,
 /// and the copy refuses its appends). Limitation: `MOST` of them, the idle ones past it
-/// forgotten (their clients claim again), as `Owners` holds a cluster node's.
+/// forgotten (their clients claim again).
 pub struct Local {
     held: parking_lot::Mutex<HashMap<(String, u64), Pen>>,
     most: usize,
@@ -399,7 +399,7 @@ impl<A: Addon> super::ForkHost for Alone<A> {
         run: (u64, u64, u64),
         max_bytes: u32,
     ) -> Result<Vec<Batch>> {
-        // (from the first batch that starts at `seq` or past it: `owner::fetch_log`)
+        // (from the first batch that starts at `seq` or past it)
         let got = fetch(&self.0, stream, run, max_bytes).await?;
         Ok((got.into_iter())
             .filter(|x| x.id.first_seq >= run.1)
@@ -462,8 +462,8 @@ impl Claim {
     /// it is): stored once the copy holds the log through it. Refused (`Refused`) if the copy
     /// refused it: a newer claim, or a delete. Any other failure is an outcome not known: the
     /// claim takes no other append. Then the copy is told the batch is acknowledged (its
-    /// readers read it, F1-1): before the answer if `told`, else in the background, as the
-    /// coordinator tells its nodes (one durable write before the answer, not two); the next
+    /// readers read it, F1-1): before the answer if `told`, else in the background
+    /// (one durable write before the answer, not two); the next
     /// request carries the mark too. What the telling comes to is not the append's: the
     /// batch is durable, and on the log of a claim that came between (OwnedLocal's `Ack` after
     /// a newer `Answer`).
