@@ -2221,6 +2221,12 @@ impl<X: Ext> Exporter<X> {
         };
         let (mut at, mut mark) = st.read.get(log).copied().unwrap_or((mark_at, mark_at));
         let class = node.class(&log.stream).map(|c| c.1).unwrap_or_default();
+        // (a Delta txn's version is a long: a log's watermark goes no further, whether a batch or
+        // retention's skip would take it past, and the log is held, the rest of the table going on)
+        let last = match self.cfg.format {
+            ExportFormat::Delta => i64::MAX as u64,
+            ExportFormat::Iceberg => u64::MAX,
+        };
         let (mut full, mut held) = (false, false);
         while !full && !held {
             let (local, floor) = node.store.begins(log);
@@ -2229,21 +2235,17 @@ impl<X: Ext> Exporter<X> {
                 .source_batches(node, log, at, synced, local, class.tier)
                 .await?
             else {
-                self.stats.skipped.fetch_add(local - at, Relaxed);
-                (at, mark) = (local, local);
+                let to = local.min(last);
+                self.stats.skipped.fetch_add(to - at, Relaxed);
+                (at, mark) = (to, to);
+                held = to < local;
                 continue;
             };
             if got.is_empty() {
                 break;
             }
             for (accept, b) in got {
-                // (a Delta txn's version is a long: a batch that ends past it waits, its log held
-                // where its watermark still is one, the rest of the table going on)
-                if self.cfg.format == ExportFormat::Delta && i64::try_from(b.end_seq()).is_err() {
-                    tracing::warn!(
-                        "export: {log:?} held at {at}: its next batch ends past a Delta txn's \
-                         version, a long"
-                    );
+                if b.end_seq() > last {
                     held = true;
                     break;
                 }
@@ -2263,6 +2265,11 @@ impl<X: Ext> Exporter<X> {
             if let Some(r) = X::resume(&st.side, log) {
                 mark = r.min(at);
             }
+        }
+        if held {
+            tracing::warn!(
+                "export: {log:?} held at {at}: what follows ends past a Delta txn's version, a long"
+            );
         }
         st.read.insert(log.clone(), (at, mark));
         Ok(!full)
@@ -5951,8 +5958,14 @@ mod model_export {
             .collect();
         assert_eq!(rows.iter().filter(|(s, _)| s == "t").count(), 3);
         assert_eq!(rows.iter().filter(|(s, _)| s == "s").count(), 1);
+        let put = parquet_files(table.path());
+        assert_eq!(put, t.files.len(), "no file put that no commit names");
+    }
+
+    /// The Parquet files under `dir`, those no commit names too.
+    fn parquet_files(dir: &std::path::Path) -> usize {
         let mut put = 0;
-        let mut todo = vec![table.path().to_path_buf()];
+        let mut todo = vec![dir.to_path_buf()];
         while let Some(d) = todo.pop() {
             for e in std::fs::read_dir(d).unwrap().flatten() {
                 match e.path().is_dir() {
@@ -5961,7 +5974,66 @@ mod model_export {
                 }
             }
         }
-        assert_eq!(put, t.files.len(), "no file put that no commit names");
+        put
+    }
+
+    /// Why (post-merge review of #79): retention that trims a log past `i64::MAX` moved its
+    /// watermark to where the log then begins, past a Delta long, by the skip that has no batch
+    /// to hold at: every pass failed at the commit after its files were put, the other streams'
+    /// watermarks frozen and orphans piling up. The skip holds at the long too, whether the log
+    /// was exported up to it (`exported`) or nothing of it was, and counts as skipped what it
+    /// moved over, once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_log_retention_trims_past_a_delta_long_is_held_and_the_rest_goes_on() {
+        for exported in [true, false] {
+            let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let class = StreamConfig {
+                retention_ms: Some(AGE),
+                export: true,
+                ..Default::default()
+            };
+            let node = open_with(
+                data.path(),
+                table.path(),
+                None,
+                &[("s", class.clone()), ("t", class)],
+                serde_json::json!({}),
+            )
+            .await;
+            let log = |stream: &str| LogId {
+                stream: stream.into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            let long = i64::MAX as u64;
+            for (stream, seq) in [("s", long - 1), ("s", long), ("t", 0)] {
+                let b = Batch::encode(&log(stream), seq, &[(1, b"x")]).unwrap();
+                assert!(node.append(1, b).await.is_success());
+            }
+            if exported {
+                node.export_pass_at(crate::store::now_ms()).await.unwrap();
+            }
+            node.apply_retention_at(crate::store::now_ms() + 2 * AGE)
+                .await
+                .unwrap();
+            let b = Batch::encode(&log("s"), long + 1, &[(2, b"y")]).unwrap();
+            assert!(node.append(1, b).await.is_success());
+            assert_eq!(node.store.begins(&log("s")).0, long + 1, "trimmed past it");
+            let x = node.exporter.as_ref().unwrap();
+            for pass in 1..4u64 {
+                let b = Batch::encode(&log("t"), pass, &[(3, b"z")]).unwrap();
+                assert!(node.append(1, b).await.is_success());
+                node.export_pass_at(crate::store::now_ms()).await.unwrap();
+                let t = x.read_log_table(&x.prefix).await.unwrap();
+                assert_eq!(t.txns.get(&app_id(&log("t"))), Some(&(pass + 1)));
+                assert_eq!(t.txns.get(&app_id(&log("s"))), Some(&long));
+                let put = parquet_files(table.path());
+                assert_eq!(put, t.files.len(), "no file put that no commit names");
+            }
+            // (of `t`, its first event where no pass read it before retention did)
+            let skipped = if exported { 0 } else { long + 1 };
+            assert_eq!(x.stats.skipped.load(Relaxed), skipped);
+        }
     }
 
     /// Why: a commit with nothing to say (no file, no remove, no watermark moved) writes no
