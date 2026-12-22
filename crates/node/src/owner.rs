@@ -121,7 +121,8 @@ impl<A: Addon> ForkHost for Arc<Mesh<A>> {
 /// The streams forks copy into on this node, each locked while one does: a fork asked again
 /// (its client gave up; the node goes on) waits for the one running.
 #[derive(Default)]
-struct Copying(parking_lot::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>);
+#[doc(hidden)] // (a cluster's owners' too: `ext::Ext::owner`)
+pub struct Copying(parking_lot::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>);
 
 impl Copying {
     fn of(&self, to: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -136,7 +137,7 @@ impl Copying {
     }
 
     /// `OwnerReq::Fork` by the addon on `host`: its answer, and the fork's owner if it copied.
-    async fn fork<A: Addon, H: ForkHost>(
+    pub async fn fork<A: Addon, H: ForkHost>(
         &self,
         host: &H,
         (from, at): (&str, u64),
@@ -782,7 +783,8 @@ fn refusal(code: OwnerCode, at: u64, why: impl Into<String>) -> OwnerResp {
 
 /// What an owner's error `e` answers: a node's refusal at a majority (`Refused`) or a fork's
 /// (`addon::Addon::fork_refused`) by its code; any other is an outcome not known.
-fn answer_of<A: Addon>(e: &anyhow::Error) -> OwnerResp {
+#[doc(hidden)] // (a cluster's owners' too: `ext::Ext::owner`)
+pub fn answer_of<A: Addon>(e: &anyhow::Error) -> OwnerResp {
     let why = format!("{e:#}");
     if let Some((code, at)) = A::fork_refused(e) {
         return refusal(code, at, why);
