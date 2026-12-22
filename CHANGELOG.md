@@ -9,8 +9,8 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 - A cluster's nodes that settled under a list without a node it left out while that node was down
   promise no claim of a stream it may hold a plain writer's batch of, until it is back
   (`leader0_settled_without{node}`, docs/runbooks/replace-a-node.md). Before, an owner could claim
-  the stream beside an acknowledged batch. While a node records such a one its `placement.json` is
-  of format 5, which the release before refuses by name: wait for the metric to go before a rollback.
+  the stream beside an acknowledged batch. While a node records such a one, its record of the
+  list (in `streams.redb`) is of format 5, which the release before refuses by name: wait for the metric to go before a rollback.
 
 - A control-plane voter started on an empty directory waits for a majority of each voter set the
   other nodes name before it takes a leader's word, and its log says for which nodes. Before, half

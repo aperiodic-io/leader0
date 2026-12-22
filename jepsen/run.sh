@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The Jepsen suite's cluster (jepsen/README.md): build, start, test, stop.
 #
-#   jepsen/run.sh build             # both node builds, the sidecar, LazyFS, the images
+#   jepsen/run.sh build             # the node, the sidecar, LazyFS, the images
 #   jepsen/run.sh up [nodes]        # a control container and n1..nN (default 5)
 #   jepsen/run.sh test <lein run test args>   # e.g. --workload append --nemesis partition,kill
 #   jepsen/run.sh suite <args>      # the standard matrix (lein run suite)

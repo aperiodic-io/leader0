@@ -21,7 +21,7 @@
 //! - `guard`: only if the link is dead (closed, or nothing heard over it for the whole wait).
 //!   Off: a live link whose request was only slow is dropped (`LiveLinkKept`).
 //!
-//! Both off is `Node::forward`'s clear after `peer_raw` before aperiodic-io/leader0#545: any
+//! Both off is `Node::forward`'s clear after `peer_raw` before its fix: any
 //! failure cleared whatever was the link.
 //!
 //! Abstracted: a link that answers others and then stalls is live here until it is dead; the

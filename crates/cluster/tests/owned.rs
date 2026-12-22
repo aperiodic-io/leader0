@@ -2363,8 +2363,28 @@ mod props_fork_host {
     use leader0_cluster::node::{Ident, NodeOf};
     use leader0_node::addon::{Addon, Cut};
     use leader0_node::node::LocalNode;
-    use leader0_node::owner::{ForkHost, best, from_zero, run_of};
+    use leader0_node::owner::{ForkHost, batches, best, from_zero, run_of};
     use leader0_node::store::Store;
+
+    fn reads(stream: &str) -> Control {
+        Control::ReadCursor {
+            stream: stream.into(),
+            cursor: Default::default(),
+            max_bytes: 1 << 20,
+            times: false,
+        }
+    }
+
+    fn payloads(f: &Frame) -> Vec<Bytes> {
+        let got = batches(f).unwrap();
+        let events = got.iter().flat_map(|b| b.events());
+        events.map(|e| e.payload.to_vec().into()).collect()
+    }
+
+    /// The first `n` events of owner 1, as `batch` has them.
+    fn want(n: u64) -> Vec<Bytes> {
+        (0..n).map(|seq| format!("1/{seq}").into()).collect()
+    }
 
     /// Copies the first `at` events of a stream by each of the host's calls.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2423,14 +2443,9 @@ mod props_fork_host {
                     k += 1;
                 }
             }
-            let read = Control::ReadCursor {
-                stream: to.into(),
-                cursor: Default::default(),
-                max_bytes: 1 << 20,
-                times: false,
-            };
-            let f = host.read(&read).await?;
-            anyhow::ensure!(f.kind == Kind::Batches, "{:?}", f.kind);
+            // (a read is the source's, whose events were all told acknowledged)
+            let read = payloads(&host.read(&reads(from)).await?);
+            anyhow::ensure!(read == want(3), "{from} reads {read:?}");
             Ok((Some(o), copied))
         }
     }
@@ -2457,7 +2472,7 @@ mod props_fork_host {
     /// Why: an addon's fork reaches the stream's nodes through the cluster's host alone, and the
     /// owner it hands back is the node's to go on with: asked of one node of three, it copies
     /// what a majority holds, says its length and bytes, and the fork's next append needs no
-    /// new claim and is on a majority as any owner's.
+    /// new claim. Every node then reads the copied events and that one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_addon_forks_an_owned_stream_across_a_cluster() {
         let (cfgs, _, _held, _dir) = configs(3, 3);
@@ -2499,15 +2514,12 @@ mod props_fork_host {
         assert!(forked, "{r:?}");
         let r = append(&nodes[1], "b", 2).await;
         assert!(matches!(r, OwnerResp::Stored { seq: 2 }), "{r:?}");
-        let mut hold = 0;
+        // (told: every node reads the fork, the copied events and its own)
         for n in &nodes {
-            let b = Control::Owned { stream: "b".into() };
-            let body = Bytes::from(serde_json::to_vec(&b).unwrap());
+            let body = Bytes::from(serde_json::to_vec(&reads("b")).unwrap());
             let f = Frame::new(Kind::Control, 1, body);
             let f = n.local.handle(f, Ident::Client).await.unwrap();
-            let r: ControlResp = serde_json::from_slice(&f.body).unwrap();
-            hold += matches!(r, ControlResp::Copy { held: 3, .. }) as usize;
+            assert_eq!(payloads(&f), want(3), "node {}", n.local.cfg.id);
         }
-        assert!(hold >= 2, "{hold} nodes hold the fork");
     }
 }

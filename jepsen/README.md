@@ -30,7 +30,7 @@ Results go to `jepsen/store/<test>/<time>/` (`store/latest` is the last run). `l
 | `--workload` | `append` | `append`, `set`, `order`, `dedup`, `owned`, `cursor` |
 | `--nemesis` | none | comma-separated faults, `all` or `none` |
 | `--durability` | `fsync` | `fsync` (`flush_delay_ms` 0) or `cache` (write caching, `--flush-delay-ms`, 100) |
-| `--build` | `leader0` | `leader0` (Leader0's build, the design notes §4.2) or `full` |
+| `--build` | `leader0` | `leader0` or `full`: the same node here |
 | `--lose` | `all` / `one` | killed nodes that lose their un-fsynced writes (LazyFS): `all`, `one` or `none` |
 | `--[no-]lazyfs` | on | data directories on LazyFS |
 | `--time-limit`, `--concurrency`, `--rate` | 60 s, 5, 50/s | |
@@ -60,8 +60,8 @@ is invalid.
 ## The cluster
 
 `jepsen/docker/`: `node.Dockerfile` is Debian with sshd, iptables, libfaketime and LazyFS
-(0.3.0, the commit `jepsen.lazyfs` pins, plus a `statfs` patch, below). It also holds both node
-binaries, `leader0-node-leader0` and `leader0-node-full`. `control.Dockerfile` has the JDK,
+(0.3.0, the commit `jepsen.lazyfs` pins, plus a `statfs` patch, below). It also holds the node,
+as `leader0-node-leader0` and `leader0-node-full` (`--build`). `control.Dockerfile` has the JDK,
 Leiningen and Jepsen's plotting tools. The suite and the sidecar are the checkout, mounted at
 `/jepsen`. `run.sh up` writes `compose.yml` for N nodes. Each node's `/var/lib/leader0` is a tmpfs
 of its own (`JEPSEN_DISK_MB`, 2 GiB; CI 512 MiB: it is held in memory, as is the control JVM, `JEPSEN_HEAP`, 6g; CI 3g), which the disk-full fault fills, and the data directory
