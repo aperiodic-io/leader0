@@ -3,11 +3,12 @@
 # $LEADER0_NODE the node the acceptance scenarios run and $PYTHON the interpreter uv finds or
 # fetches (default 3.12).
 #   clients/python/ci.sh [work dir]
+#   codec  the trace codec's library built beside the module (clients/codec/build.sh: Rust, clang)
 #   lint   ruff (lint and format) and mypy --strict
 #   test   every test: the corpus and the conformance suite (clients/conformance), property, model
 #          and fuzz tests (hypothesis), the client against fake nodes, the acceptance scenarios
 #          (scenarios.json's, each by id) against real nodes; under coverage, at its floors
-#   pkg    the sdist and the wheel built, and the wheel installed alone (no publish step)
+#   pkg    the sdist and the wheel built, and the wheel installed alone, where it encodes (no publish step)
 set -euo pipefail
 : "${LEADER0_NODE:?the leader0-node the acceptance scenarios run}"
 here=$(cd "$(dirname "$0")" && pwd)
@@ -18,6 +19,10 @@ BRANCH_FLOOR=85
 step() { echo "::group::$1"; }
 done_() { echo "::endgroup::"; }
 export LEADER0_NODE=$(cd "$(dirname "$LEADER0_NODE")" && pwd)/$(basename "$LEADER0_NODE")
+
+step codec
+"$here/../codec/build.sh"
+done_
 
 uv venv -q -p "${PYTHON:-3.12}" "$w/venv"
 py="$w/venv/bin"
@@ -50,5 +55,7 @@ rm -rf "$w/dist"
 uv build -q --out-dir "$w/dist" "$here"
 uv venv -q -p "${PYTHON:-3.12}" "$w/clean"
 VIRTUAL_ENV="$w/clean" uv pip install -q "$w"/dist/*.whl
-"$w/clean/bin/python" -c 'import leader0_client, leader0_client.sync; print("wheel:", leader0_client.__version__)'
+"$w/clean/bin/python" -c 'import leader0_client, leader0_client.sync, leader0_client.gateway, leader0_client.extents, leader0_client.openai_agents; print("wheel:", leader0_client.__version__)'
+# (from the wheel's own library: the module's folder is the clean venv's)
+"$w/clean/bin/python" -c 'from leader0_client.extents import Encoder; assert Encoder().encode(0, b"an event")[0] == 2; print("wheel encodes")'
 done_

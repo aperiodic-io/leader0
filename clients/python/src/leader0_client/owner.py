@@ -129,7 +129,7 @@ class Owner:
         _, h, tail = await self._c._owner(self._node, self._head("read", **{"from": from_seq, "max_bytes": max_bytes}))
         if h["is"] != "events":
             raise ProtocolError("leader0: unexpected answer to an owner's read")
-        return codec.decode_batch(tail).events if tail else []  # (one batch, raw: crates/node/src/owner.rs)
+        return codec.decode_batch(tail).events if tail else []  # (one batch, raw, as the node's owner answers)
 
     async def told(self) -> None:
         """Tells every node what the owner knows acknowledged (best effort, half a second at most):

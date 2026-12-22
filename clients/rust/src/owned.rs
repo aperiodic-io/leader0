@@ -3,7 +3,7 @@
 //!
 //! The owner runs on a node (complexity audit S5): `Owner` asks one node of the cluster for
 //! each operation (`Kind::Owner`), and that node runs the owned protocol with the stream's
-//! nodes for it (`leader0_node::owner`; crates/models/src/owner_rpc.rs). The node holds the
+//! nodes for it (crates/models/src/owner_rpc.rs). The node holds the
 //! owner under its claim's epoch: one that restarted, or another node, holds none, and answers
 //! `reclaim`: the caller takes over again (`Client::own`), which fences the old claim.
 

@@ -1,0 +1,156 @@
+@damage @storage
+Feature: One node's damaged files are detected and repaired from the healthy majority, and two damaged nodes refuse loudly
+  A disk can tear the end of a node's log, hand back a file shorter than it was, or flip bytes
+  of its segments, indexes, manifest and streams database (the faults Jepsen's analysis of NATS
+  JetStream used: one node of three, then two). The node that reads it must say so and not
+  serve it: a torn final group is cut and nothing before it; damage followed by a later group
+  stops the node; an operator replaces the copy (a node's data directory emptied) and repair
+  fills it from its peers. No acknowledged batch is lost or changed on the way, and with two of
+  three copies damaged the stream's writes are refused, never acknowledged short.
+
+  # (node 1 runs no retention pass, which would checkpoint past the record: its one checkpoint
+  # is its start's, before the writer's batches, so the cut record is past it, as a crash's torn
+  # write is)
+  @cluster
+  Scenario Outline: A final record the disk kept to byte <kept> is cut, and repair fills it from the peers
+    Given a 3-node cluster with 1 MiB segments
+    When the operator sets "retention_interval_ms" to 3600000 in node 1's config
+    And node 1 is killed and restarted
+    And a writer appends 600 batches of 4000 bytes with 3 copies
+    And node 1 is stopped
+    And node 1's active segment is cut <kept> bytes into its last record
+    And node 1 is started
+    Then node 1's log says "recovery truncated the end of the log"
+    And node 1's metrics count the bytes its recovery cut from the end of its log, and no record that still read
+    When repair has run on every node
+    Then every acknowledged batch is readable from node 1
+    And every acknowledged batch is readable from node 0
+    And every acknowledged batch is readable from node 2
+    And node 1 holds exactly the writer's 600 batches
+
+    # (a cut that keeps less than a record's first 24 bytes, its magic to its segment's
+    # generation, leaves what reads as never written: there is nothing to cut, and the next
+    # append writes over it)
+    # ponytail: the first and last byte that make a torn record per pull request (a scenario's
+    # minute each); the cuts between them nightly, and at every byte in props_torn_bytes
+    Examples:
+      | kept |
+      | 24   |
+      | 4067 |
+
+    @nightly
+    Examples:
+      | kept |
+      | 37   |
+      | 2000 |
+
+  # A disk that loses records it synced leaves a log that reads as one that ends early. The
+  # node's streams database says how far the log reached at its last checkpoint (at the end of
+  # each start and each retention pass): a log that ends before it is refused.
+  @cluster
+  Scenario: Acknowledged records the disk lost off the end of a node's log are refused, and a replaced copy is filled from its peers
+    Given a 3-node cluster with 1 MiB segments
+    When a writer appends 600 batches of 4000 bytes with 3 copies
+    And node 1 is stopped
+    And node 1 is started
+    And node 1 is stopped
+    And node 1's active segment loses its last 20 records
+    Then node 1 refuses to start, saying "the streams database covers the log up to lsn"
+    When node 1's data directory is wiped
+    And node 1 is started
+    And repair has run on every node
+    Then every acknowledged batch is readable from node 1
+    And node 1 holds exactly the writer's 600 batches
+    When the writer appends 50 more batches
+    Then every acknowledged batch is readable from node 1
+
+  @cluster
+  Scenario: A node whose active segment is damaged before later records refuses to start, and a replaced copy is filled from its peers
+    Given a 3-node cluster with 1 MiB segments
+    When a writer appends 600 batches of 4000 bytes with 3 copies
+    And node 1 is stopped
+    And an early record of node 1's active segment is damaged
+    Then node 1 refuses to start, saying "corrupt"
+    And every acknowledged batch is readable from node 0
+    And every acknowledged batch is readable from node 2
+    When node 1's data directory is wiped
+    And node 1 is started
+    And repair has run on every node
+    Then every acknowledged batch is readable from node 1
+    And node 1 holds exactly the writer's 600 batches
+
+  # (the start reads a sealed segment's index, not the segment: a sealed segment cut short
+  # is found by the reads it fails, each one, and by a scrub, which takes each batch back from
+  # a peer, as for a record damaged in it: features/scrub.feature)
+  @cluster
+  Scenario: A node whose oldest sealed segment is cut short fails the reads of what it lost, and a scrub restores them from its peers
+    Given a 3-node cluster with 1 MiB segments
+    When a writer appends 600 batches of 4000 bytes with 3 copies
+    And node 1 is stopped
+    And node 1's oldest sealed segment is cut short in the middle of a record
+    And node 1 is started
+    Then a read from node 1 fails for the batches its disk lost, and serves every other whole
+    And a scrub of node 1 restores every damaged batch it finds
+    And a scrub of node 1 finds no damaged batch
+    And every acknowledged batch is readable from node 1
+
+  @node
+  Scenario: A node whose sealed segment's index file is damaged rebuilds it from the segment
+    Given a 1-node cluster with 1 MiB segments
+    When a writer appends 600 batches of 4000 bytes with 1 copy
+    And node 0 is stopped
+    And node 0's index of its oldest sealed segment is damaged
+    And node 0 is started
+    Then every acknowledged batch is readable from node 0
+    And a scrub of node 0 finds no damaged batch
+
+  @node
+  Scenario: A node whose manifest is damaged in both slots refuses to start, and one slot alone is survived
+    Given a 1-node cluster with 1 MiB segments
+    When a writer appends 600 batches of 4000 bytes with 1 copy
+    And node 0 is stopped
+    And node 0's MANIFEST is damaged in its first slot
+    And node 0 is started
+    Then every acknowledged batch is readable from node 0
+    When node 0 is stopped
+    And node 0's MANIFEST is damaged in both slots
+    Then node 0 refuses to start, saying "both manifest slots are invalid"
+
+  @cluster
+  Scenario: Two nodes of three damaged: both refuse, the third serves what it holds, and a write is refused, not acknowledged short
+    Given a 3-node cluster with 1 MiB segments
+    When a writer appends 600 batches of 4000 bytes with 3 copies
+    And node 1 is stopped
+    And node 2 is stopped
+    And an early record of node 1's active segment is damaged
+    And an early record of node 2's active segment is damaged
+    Then node 1 refuses to start, saying "corrupt"
+    And node 2 refuses to start, saying "corrupt"
+    And every acknowledged batch is readable from node 0
+    When 1 writers each send stream "after-damage" a batch with 3 copies that is not acknowledged
+    When node 1's data directory is wiped
+    And node 2's data directory is wiped
+    And node 1 is started
+    And node 2 is started
+    And repair has run on every node
+    Then every acknowledged batch is readable from node 1
+    And every acknowledged batch is readable from node 2
+
+  # (a start reads each owned stream's fence and mark from its copy's record: one that does
+  # not read is refused, never left out, which forgot the fence and took a plain writer's batch
+  # on the stream)
+  @cluster
+  Scenario: A node whose copy of an owned stream is damaged in its streams database refuses to start, and a replaced copy takes the owner's events
+    Given a 3-node cluster with 1 MiB segments
+    When owner "first" takes stream "session-1" over
+    And owner "first" appends 10 events to stream "session-1"
+    And node 1 is stopped
+    And node 1's copy of owned stream "session-1" is damaged in its streams database
+    Then node 1 refuses to start, saying "its copy's record is damaged"
+    When node 1's data directory is wiped
+    And node 1 is started
+    And owner "second" takes stream "session-1" over
+    And owner "second" appends 5 events to stream "session-1"
+    Then a new writer of stream "session-1" is refused by node 1
+    And owner "second" reads every acknowledged event of stream "session-1" at its number, 15 of them
+    And owner "first"'s next append to stream "session-1" is refused, as another owner took over

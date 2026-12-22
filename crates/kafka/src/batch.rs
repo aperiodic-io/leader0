@@ -566,6 +566,12 @@ mod proofs {
         kani::any()
     }
 
+    /// A CRC that must not be taken: reaching it fails the proof, and ends the path there, so
+    /// Kani does not build the decode past it.
+    fn crc_never(_b: &[u8]) -> u32 {
+        panic!("a CRC taken of a batch of a refused length")
+    }
+
     fn digest_any(_b: &[u8]) -> [u8; 32] {
         kani::any()
     }
@@ -617,23 +623,48 @@ mod proofs {
         }
     }
 
-    /// A batch's header never panics, whatever its bytes and whatever the decompressor and
-    /// the CRC answer, and is accepted only whole, of magic 2 (its records:
-    /// `one_record_never_panics`; a record set of several: `decode_produce`'s props). 61 bytes:
-    /// a header and no record.
+    // A batch's header never panics, whatever its bytes and whatever the decompressor and
+    // the CRC answer, and is accepted only whole, of magic 2 (its records:
+    // `one_record_never_panics`; a record set of several: `decode_produce`'s props). 61 bytes:
+    // a header and no record. Two harnesses cover it, split on the batch length: the one length
+    // 61 bytes hold (`WHOLE`), a constant there so every slice after it is too, and every other.
+    // One harness with the length symbolic is 24M clauses, past a hosted runner.
+
+    /// The batch length of a header with no record.
+    const WHOLE: i32 = HEADER as i32 - 12;
+
+    fn batch_len(buf: &[u8; HEADER]) -> i32 {
+        i32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]])
+    }
+
+    /// A header of the whole length: taken only whole, of magic 2.
     #[kani::proof]
     #[kani::unwind(2)]
     #[kani::stub(crc32c::crc32c, crc_any)]
     #[kani::stub(decompress, decompress_any)]
     #[kani::stub(digest, digest_any)]
     #[kani::stub(decode_record, record_any)]
-    fn a_batch_header_never_panics_and_is_taken_whole() {
-        let buf: [u8; HEADER] = kani::any();
-        if let Ok((recs, used, _)) = decode_one(&buf, MAX_RECORDS_BYTES, 1 << 16) {
+    fn a_batch_header_of_the_whole_length_never_panics_and_is_taken_whole() {
+        let mut buf: [u8; HEADER] = kani::any();
+        buf[8..12].copy_from_slice(&WHOLE.to_be_bytes());
+        let read = decode_one(&buf, MAX_RECORDS_BYTES, 1 << 16);
+        kani::cover!(read.is_ok(), "a whole header is taken");
+        if let Ok((recs, used, _)) = read {
             assert!(buf[16] == 2 && recs.is_empty() && used == HEADER);
-            let batch = i32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
-            assert_eq!(12 + batch as usize, HEADER);
         }
+    }
+
+    /// A header of any other length: refused, and before its CRC is taken.
+    #[kani::proof]
+    #[kani::unwind(2)]
+    #[kani::stub(crc32c::crc32c, crc_never)]
+    #[kani::stub(decompress, decompress_any)]
+    #[kani::stub(digest, digest_any)]
+    #[kani::stub(decode_record, record_any)]
+    fn a_batch_header_of_any_other_length_is_refused() {
+        let buf: [u8; HEADER] = kani::any();
+        kani::assume(batch_len(&buf) != WHOLE);
+        assert!(decode_one(&buf, MAX_RECORDS_BYTES, 1 << 16).is_err());
     }
 
     /// A batch's record never panics, and is taken only as exactly its fields, at its own

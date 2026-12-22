@@ -97,7 +97,7 @@ assert seen == [("base-dir", "/tmp", 18030, "head-dir")], seen
 print("perf-gate owned base node separate from driver: ok")
 
 # The single-stream rows: one owned stream against one plain stream at the same shape (one
-# producer, batches of 100, one append in flight, one node, fsync before the ack). Each
+# producer, batches of 100, one append in flight, 3 nodes, 2 copies, fsync before the ack). Each
 # runs unthrottled: a fixed offered rate below capacity made msg/s the offered rate (10,016.7 on
 # every run), a row that cannot fail. With one append in flight, nothing queues behind it, so the
 # same run's ack p99 is the path's latency, not a queue's. The p99 is in microseconds: the
@@ -110,11 +110,11 @@ class FakeNode:
     def wait(self): pass
 def fake_subprocess_run(cmd, **kw):  # `leader0-node init`: the nodes' configs as it writes them
     d = cmd[cmd.index("--dir") + 1]
-    assert cmd[cmd.index("--nodes") + 1] == "1", f"the gate runs one node: {cmd}"
-    _json.dump({"flush_delay_ms": 0}, open(f"{d}/node-0.json", "w"))
+    for i in range(3):
+        _json.dump({"flush_delay_ms": 0}, open(f"{d}/node-{i}.json", "w"))
 def fake_run(cmd, timeout, d):  # the bench: what it was asked, and its report
     cmds.append(cmd)
-    configs.append(_json.load(open(f"{d}/node-0.json")))
+    configs.extend(_json.load(open(f"{d}/node-{i}.json")) for i in range(3))
     owned = cmd[1] == "owned"
     open(cmd[cmd.index("--json") + 1], "w").write(_json.dumps(
         {"msgs_per_sec": 160e3 if owned else 170e3, "ack_p99_us": 900 if owned else 800}) + "\n")
@@ -134,7 +134,7 @@ for c in cmds:
     assert (arg(c, "--producers"), arg(c, "--batch")) == ("1", "100"), c
     assert arg(c, "--rate") in (None, "0"), f"a single-stream run must be unthrottled: {c}"
     assert "--pipelined" not in c, f"one append in flight, as an owner has: {c}"
-assert arg(cmds[1], "--copies") == "1" and "--latency" in cmds[1], cmds[1]
+assert arg(cmds[1], "--copies") == "2" and "--latency" in cmds[1], cmds[1]
 assert all(c["flush_delay_ms"] == 0 for c in configs), configs
 # a head whose ack is 3x slower fails its row; the same code's spread passes
 P99_BASE = [880.0, 910.0, 1250.0, 870.0, 905.0]

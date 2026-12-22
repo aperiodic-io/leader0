@@ -522,14 +522,14 @@ mod props {
     /// refusals (write caching, an archive, `--tenant`) are a single-node test's failure.
     #[test]
     fn only_the_editions_refusal_reads_as_needing_enterprise() {
-        let peers = "2026 INFO recovered\nError: peers (2 given): this binary runs one node; clustering is the Enterprise edition's, see /editions/ in the docs\n";
-        let said = "peers (2 given): this binary runs one node; clustering is the Enterprise edition's, see /editions/ in the docs";
+        let peers = "2026 INFO recovered\nError: peers (2 given): this binary runs one node; for a cluster run leader0-node (Core), see /editions/ in the docs\n";
+        let said = "peers (2 given): this binary runs one node; for a cluster run leader0-node (Core), see /editions/ in the docs";
         assert_eq!(runs_one_node(peers, true), Some(OneNodeOnly(said.into())));
-        let nodes = "Error: --nodes 3: this binary runs one node; clustering is the Enterprise edition's, see /editions/ in the docs";
+        let nodes = "Error: --nodes 3: this binary runs one node; for a cluster run leader0-node (Core), see /editions/ in the docs";
         assert!(runs_one_node(nodes, true).is_some());
         assert_eq!(runs_one_node(peers, false), None);
         for other in [
-            "Error: flush_delay_ms = 5 (write caching rests on replicas): this binary runs one node; clustering is the Enterprise edition's, see /editions/ in the docs",
+            "Error: flush_delay_ms = 5 (write caching rests on replicas): this binary runs one node; for a cluster run leader0-node (Core), see /editions/ in the docs",
             "Error: archive needs the Enterprise edition: a Community node keeps no off-site archive yet",
             "Error: --tenant needs the Enterprise edition: a Community node runs alone with one copy",
             "Error: bind 127.0.0.1:7000: address in use",

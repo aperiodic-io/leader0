@@ -1787,8 +1787,8 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// An owned stream's request to the node that runs its owner (`Kind::Owner`; the coordinator,
-/// `leader0_node::owner`): one call an operation, whose answer is an `OwnerResp`. The owner is
+/// An owned stream's request to the node that runs its owner (`Kind::Owner`;
+/// `leader0_node::owner::Local` on a node alone, `leader0_cluster`'s `owner` in a cluster): one call an operation, whose answer is an `OwnerResp`. The owner is
 /// the node's under (stream, epoch): a request of an epoch it holds no owner of is answered
 /// `reclaim` (crates/models/src/owner_rpc.rs, rule `no_resume`), of an older one `fenced`.
 #[derive(Clone, Debug, Serialize, Deserialize)]

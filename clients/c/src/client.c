@@ -2019,7 +2019,7 @@ l0_status l0_owner_read(l0_owner *o, uint64_t from, uint32_t max_bytes, l0_event
         } else if (tail == resp.len) {
             l0_events_free(out);
         } else {
-            /* (one batch, raw: crates/node/src/owner.rs) */
+            /* (one batch, raw, as the node's owner answers) */
             l0_batch b;
             st = l0_batch_decode(resp.p + tail, resp.len - tail, &b);
             if (!st) {

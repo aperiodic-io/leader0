@@ -1142,6 +1142,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "leader0-codec"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "zstd",
+]
+
+[[package]]
 name = "leader0-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -1152,6 +1160,7 @@ dependencies = [
  "leader0-kafka",
  "leader0-node",
  "leader0-wire",
+ "leader0-wire-agents",
  "libfuzzer-sys",
  "serde",
  "serde_json",
@@ -1209,7 +1218,6 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
- "smallvec",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -1245,6 +1253,16 @@ dependencies = [
  "tracing",
  "xxhash-rust",
  "zstd",
+]
+
+[[package]]
+name = "leader0-wire-agents"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "leader0-codec",
+ "leader0-wire",
 ]
 
 [[package]]

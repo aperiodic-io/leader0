@@ -16,3 +16,10 @@ test("the package is @aperiodic-io/leader0-client", () => {
   assert.equal(lock.name, pkg.name);
   assert.equal(lock.packages[""]?.name, pkg.name);
 });
+
+test("the gateway client and resumable streams are subpaths of the one package", async () => {
+  const gateway = await import("@aperiodic-io/leader0-client/gateway");
+  const resumable = await import("@aperiodic-io/leader0-client/resumable-stream");
+  for (const name of ["Leader0", "ForkRefused", "inbox", "session", "controlEvent"]) assert.ok(name in gateway, name);
+  assert.ok(resumable.createResumableStreamContext);
+});

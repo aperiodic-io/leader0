@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/storage", "crates/wire", "crates/acceptance", "crates/node", "crates/models", "crates/kafka", "crates/bench", "clients/rust"]
+members = ["crates/storage", "crates/wire", "crates/cluster", "crates/acceptance", "crates/node", "crates/models", "crates/kafka", "crates/bench", "crates/wire-agents", "crates/node-agents", "crates/acceptance-agents", "clients/rust", "clients/codec", "clients/rust-agents"]
 # A build from the root without `-p` (release.yml's, by `--bin`): every member but the acceptance
-# suite's World, whose leader0-node has `test-util`, which feature unification would lend the
-# binaries that ship (scripts/shipped-features.sh).
-default-members = ["crates/storage", "crates/wire", "crates/node", "crates/models", "crates/kafka", "crates/bench", "clients/rust"]
+# suites' Worlds (the cluster's and the agents'), whose leader0-node has `test-util`, which feature
+# unification would lend the binaries that ship (scripts/shipped-features.sh).
+default-members = ["crates/storage", "crates/wire", "crates/cluster", "crates/node", "crates/models", "crates/kafka", "crates/bench", "crates/wire-agents", "crates/node-agents", "clients/rust", "clients/codec", "clients/rust-agents"]
 exclude = ["fuzz"]
 
 # Every member opts in (`[lints] workspace = true`). `unsafe_code` is denied here, and forbidden

@@ -160,6 +160,33 @@ are out, a consumer's dedup window of the ids it delivered, folding a cursor of 
 writer logs (past 4096, a poll is refused), lz4 for writing (lz4 batches are read), and Go's
 `AppendWindow` of AppendMany frames per node.
 
+## The gateway's HTTP API and the agent helpers
+
+The package also holds a blocking client of a Leader0 gateway's HTTP API, and helpers for
+agents on it. The gateway is not built from this repository yet.
+
+```python
+from leader0_client.gateway import Leader0
+
+with Leader0("https://leader0.example", key) as leader0:
+    leader0.append("acme/session-1", '{"role": "user", "content": "hello"}')
+    for page in leader0.tail("acme/session-1"):
+        for event in page.events:
+            print(event.body)
+```
+
+- `leader0_client.gateway`: append, read, tail, delete, list and usage; owned streams (`claim`,
+  checkpoints, handoffs, `fork`); a journal of an agent's tool calls (`journal`); agents'
+  mailboxes and request and reply by correlation id (`mailbox`, `requester`, `send`); and
+  `cassette`, to record a model client's calls through the gateway's proxy and replay them.
+- `leader0_client.openai_agents.Leader0Session`: an [OpenAI Agents
+  SDK](https://openai.github.io/openai-agents-python/) session kept in an owned stream. It
+  needs no `openai-agents` import.
+- `leader0_client.extents`: the encoder behind `writer` and `claim(..., encode=True)`. It loads
+  the trace codec's shared library (`LEADER0_CODEC`, or beside the module). The wheel for
+  Linux x86_64 with glibc 2.34 or newer carries it. Elsewhere pip installs the pure wheel, without it: build it
+  with `clients/codec/build.sh` (Rust and clang); everything else works without it.
+
 ## Tests
 
 ```sh
@@ -201,3 +228,7 @@ LEADER0_NODE=../../target/release/leader0-node ./ci.sh  # what CI runs: lint, my
   are a node killed (SIGKILL) mid-request, a node stalled (SIGSTOP) with a producer's batch, a
   delete and an owner's append out, a peer down, and a refused token. C07 runs the codecs this
   client writes (none, zstd); it writes no lz4.
+
+`tests/gateway` tests these against a fake gateway. Its live tests run only when
+`LEADER0_BIN_DIR` names a directory holding `leader0-node` and `leader0-gateway-community`,
+and the tests that encode only when the codec library is there (`ci.sh` builds it); both are skipped otherwise.

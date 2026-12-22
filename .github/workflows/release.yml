@@ -12,6 +12,10 @@
 #      `true`: off by default, and off for v0.9.0), pypi-publish (each only once every job of phase 1 is
 #      green), then the draft made the latest release. A publish that fails leaves the release a
 #      draft: re-run that job only, never the others (crates.io and PyPI refuse a version twice).
+# No job that holds the crates.io, npm or PyPI credential (`id-token: write` is one) builds anything
+# (`scripts/release.sh test` looks): npm and PyPI get the files phase 1 built and checked, and
+# crates.io the crates it compiled. `build` does compile in a job that may write the release: only
+# its last step is given that token.
 #
 # Secrets: CRATES_IO_TOKEN (crates.io, publish-new and publish-update of leader0-wire and
 # leader0-client), NPM_TOKEN (npm, publish of @aperiodic-io/leader0-client, needed only with
@@ -152,20 +156,21 @@ jobs:
     permissions: { contents: write }
     env: { V: "${{ needs.check.outputs.version }}" }
     steps:
+      # (no token left in .git/config, where a dependency's build script could read it)
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with: { ref: "${{ env.RELEASE_REF }}" }
+        with: { ref: "${{ env.RELEASE_REF }}", persist-credentials: false }
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: release }
       - run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends \
             gcc-aarch64-linux-gnu g++-aarch64-linux-gnu cmake pkg-config libssl-dev libzstd-dev
           rustup target add aarch64-unknown-linux-gnu
-      - run: cargo build --release --locked --target x86_64-unknown-linux-gnu --bin leader0-node
+      - run: cargo build --release --locked --target x86_64-unknown-linux-gnu --bin leader0-node --bin leader0-node-single
       - env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
-        run: cargo build --release --locked --target aarch64-unknown-linux-gnu --bin leader0-node
+        run: cargo build --release --locked --target aarch64-unknown-linux-gnu --bin leader0-node --bin leader0-node-single
       - run: |
           for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do scripts/release.sh binaries "$V" "$t" dist; done
           scripts/release.sh c-tarballs "$V" dist
@@ -236,7 +241,13 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with: { node-version: "22", cache: npm, cache-dependency-path: clients/typescript/package-lock.json }
       - run: npm ci
-      - run: npm publish --dry-run --access public
+      # (packed once: the file checked here is the one npm-publish uploads)
+      - run: |
+          mkdir -p "$RUNNER_TEMP/npm"
+          npm pack --pack-destination "$RUNNER_TEMP/npm"
+          npm publish --dry-run --access public "$RUNNER_TEMP"/npm/*.tgz
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with: { name: npm, path: "${{ runner.temp }}/npm/*.tgz", if-no-files-found: error, overwrite: true, retention-days: "${{ needs.check.outputs.publish == 'true' && 90 || 1 }}" }
 
   python:
     needs: check
@@ -250,11 +261,11 @@ jobs:
         env: { V: "${{ needs.check.outputs.version }}" }
         run: |
           python3 -m venv "$RUNNER_TEMP/venv" && . "$RUNNER_TEMP/venv/bin/activate"
-          pip install -q build twine
-          python -m build --outdir dist clients/python
-          twine check --strict dist/*
-          ls dist/
-          test -f "dist/leader0_client-$V-py3-none-any.whl" && test -f "dist/leader0_client-$V.tar.gz"
+          pip install -q build twine wheel auditwheel patchelf
+          scripts/release.sh python-dists "$V" dist
+      - if: needs.check.outputs.python == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with: { name: python, path: dist/*, if-no-files-found: error, overwrite: true, retention-days: "${{ needs.check.outputs.publish == 'true' && 90 || 1 }}" }
       - if: needs.check.outputs.python != 'true'
         run: 'echo "::notice::no clients/python on this commit, nothing to check"'
 
@@ -333,7 +344,8 @@ jobs:
           crates=$(scripts/release.sh crates-to-publish "$V" leader0-wire leader0-client)
           if [ -z "$crates" ]; then echo "crates.io has every crate at $V"; exit 0; fi
           args=(); while read -r c; do args+=(-p "$c"); done <<< "$crates"
-          cargo publish --locked "${args[@]}"
+          # (--no-verify: `crates` compiled them, without the token)
+          cargo publish --locked --no-verify "${args[@]}"
 
   # Off unless the repository variable NPM_PUBLISH is `true` (v0.9.0 does not publish to npm)
   npm-publish:
@@ -342,20 +354,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions: { contents: read, id-token: write }
-    defaults: { run: { working-directory: clients/typescript } }
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with: { ref: "${{ env.RELEASE_REF }}" }
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with: { name: npm, path: npm }
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with: { node-version: "22", registry-url: "https://registry.npmjs.org" }
-      - run: npm ci
       - env: { NODE_AUTH_TOKEN: "${{ secrets.NPM_TOKEN }}", V: "${{ needs.check.outputs.version }}" }
         run: |
-          name=$(node -p 'require("./package.json").name')
+          name=@aperiodic-io/leader0-client
           if [ "$(npm view "$name@$V" version 2> /dev/null)" = "$V" ]; then
             echo "npm has $name $V already: not published again"
           else
-            npm publish --provenance --access public
+            npm publish --ignore-scripts --provenance --access public ./npm/*.tgz
           fi
 
   # PyPI's trusted publishing, by hand (PyPI's documented exchange): the job's OIDC token for
@@ -368,13 +378,11 @@ jobs:
     environment: { name: release, url: "https://pypi.org/project/leader0-client/" }
     permissions: { contents: read, id-token: write }
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with: { ref: "${{ env.RELEASE_REF }}" }
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with: { name: python, path: dist }
       - run: |
           python3 -m venv "$RUNNER_TEMP/venv" && . "$RUNNER_TEMP/venv/bin/activate"
-          pip install -q build twine
-          python -m build --outdir dist clients/python
-          twine check --strict dist/*
+          pip install -q --only-binary :all: twine
           audience=$(curl -fsS https://pypi.org/_/oidc/audience | jq -r .audience)
           oidc=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$audience" | jq -r .value)
           echo "::add-mask::$oidc"

@@ -1,6 +1,6 @@
 [package]
 name = "leader0-bench"
-description = "The driver of the wall-clock perf gate (bench/perf-gate): producers and feeds against a running node, one JSON line of rates and stalls"
+description = "The mesh driver of the wall-clock perf gate (bench/perf-gate): producers and feeds against a running cluster, one JSON line of rates and stalls"
 edition.workspace = true
 license.workspace = true
 # (never published: the perf gate's driver)
@@ -14,8 +14,7 @@ anyhow = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 leader0-client = { path = "../../clients/rust", default-features = false, features = ["wire"] }
-leader0-wire = { path = "../wire", default-features = false }
-leader0-storage = { path = "../storage" }
+leader0-cluster = { path = "../cluster", default-features = false }
 rand = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

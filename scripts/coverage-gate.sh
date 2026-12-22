@@ -40,11 +40,14 @@ fi
 [ "$#" -gt 0 ] || set -- lcov.info
 # measured at 96.5% when the gate was set; raise it as tests grow
 gate 'crates/storage/src/' leader0-storage 95 "$@"
-# the node (crates/node): at the level the clustered node's gate was set to (83%)
+# the CLI binary is exercised by the acceptance suite only (85% overall when set)
+gate 'crates/cluster/src/' leader0-cluster 83 "$@"
+# the local node, out of the mesh (crates/node): at the mesh's level, which it was part of
 gate 'crates/node/src/' leader0-node 83 "$@"
-# the trace codec and the SDKs' C ABI over it (clients/codec): at the mesh's level, where the tree
-# holds it (Leader0's export does not: no codec there)
-if [ -f clients/codec/Cargo.toml ]; then gate 'clients/codec/src/' leader0-codec 83 "$@"; fi
+# the trace codec and the SDKs' C ABI over it (clients/codec)
+gate 'clients/codec/src/' leader0-codec 83 "$@"
+# the agents' wire, their addon to the node and the Rust SDK's agent features
+gate '(crates/(wire|node)-agents|clients/rust-agents)/src/' leader0-node-agents 98 "$@"
 # the Rust SDK (clients/rust): its lib, property and model tests reached 85.5% when the gate was
 # set (its testkit suites, against nodes in containers, add to it where they run)
 gate 'clients/rust/src/' leader0-client 85 "$@"

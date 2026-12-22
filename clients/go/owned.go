@@ -5,7 +5,7 @@ package leader0
 //
 // The owner runs on a node (leader0's complexity audit S5): an Owner asks one node of the
 // cluster for each operation (frame kind 19, Kind::Owner), and that node runs the owned
-// protocol with the stream's nodes for it (leader0_node::owner; the model is leader0's
+// protocol with the stream's nodes for it (the model is
 // crates/models/src/owner_rpc.rs). The node holds the owner under its claim's epoch: one that
 // restarted, or another node, holds none, and answers reclaim: the caller takes over again
 // (Own), which fences the old claim. As the Rust SDK's owner (clients/rust/src/owned.rs).
@@ -121,9 +121,16 @@ func decodeOwner(b []byte) (ownerResp, []byte, error) {
 	return r, b[4+n:], nil
 }
 
-// refusals are the owner answers' codes a build adds, each with the error it is read as (its
-// code, and the answer's at): registered by that build's own files, in their init.
-var refusals = map[string]func(code string, at uint64) error{}
+// refusals are a fork's owner answer codes, each read as a *ForkRefused (its code, and the
+// answer's at).
+var refusals = map[string]func(code string, at uint64) error{
+	ForkNotOwned:  forkRefused,
+	ForkBeyondEnd: forkRefused,
+	ForkConflict:  forkRefused,
+	ForkExists:    forkRefused,
+}
+
+func forkRefused(code string, at uint64) error { return &ForkRefused{Kind: code, Len: at} }
 
 // refusal is r's refusal as an error (nil: none): a *Refused for a node's refusal at a
 // majority, the error a build's own code says (`refusals`), an *OwnerAnswer for any other.

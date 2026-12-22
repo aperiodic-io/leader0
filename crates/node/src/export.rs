@@ -209,14 +209,16 @@ pub trait Ext: Default + Send + Sync + 'static {
     /// A scope's export table under `base` (a named kind's).
     fn table(cfg: &ExportConfig, base: Path) -> Path;
     /// Batch `b`'s events at or past `at`, decoded, where they are stored encoded (as they
-    /// say, or its stream's `class` does); None: they are not. `Err(seq)`: the log is read
-    /// again from `seq`.
+    /// say, or its stream's `class` does); None: they are not. It stops at the event that
+    /// takes it to `room` bytes decoded (a batch may decode to any size). `Some(seq)` beside
+    /// them: the log is read again from `seq`, and the rest of the batch is not read.
     fn decode(
         side: &mut Self::Scope,
         b: &Batch,
         at: u64,
         class: &crate::node::StreamConfig,
-    ) -> Option<Result<Vec<crate::proto::Event>, u64>>;
+        room: usize,
+    ) -> Option<(Vec<crate::proto::Event>, Option<u64>)>;
     /// Where a log read decoded commits: never inside an event.
     fn resume(side: &Self::Scope, log: &LogId) -> Option<u64>;
     /// The kind's step before a scope's table is read (a pass's first, or after a failed one).
@@ -272,7 +274,8 @@ impl Ext for NoExt {
         _: &Batch,
         _: u64,
         _: &crate::node::StreamConfig,
-    ) -> Option<Result<Vec<crate::proto::Event>, u64>> {
+        _: usize,
+    ) -> Option<(Vec<crate::proto::Event>, Option<u64>)> {
         None
     }
     #[inline]
@@ -2264,10 +2267,11 @@ impl<X: Ext> Exporter<X> {
                 let rows = (log.epoch >= floor)
                     .then(|| self.rows_of(node, &b, at, accept, floor, now, st));
                 let back = rows.transpose()?.flatten();
-                // (read again from `back` (a trace-codec chain's root), or what waits is full)
+                // (read again from `back` (a trace-codec chain's root, or the event what waits
+                // is full before), or what waits is full)
                 at = back.unwrap_or(b.end_seq());
-                if back.is_some() || st.bytes >= self.cfg.target_file_bytes {
-                    full = back.is_none();
+                full = st.bytes >= self.cfg.target_file_bytes;
+                if back.is_some() || full {
                     break;
                 }
             }
@@ -2322,19 +2326,17 @@ impl<X: Ext> Exporter<X> {
         let log = &b.id.log;
         let mut rows: Vec<Row> = vec![];
         // (a log of events the build stores encoded, decoded: its reader may go back to read
-        // one it starts inside (`Err`), and resumes there, `Ext::resume`)
+        // one it starts inside, and resumes there, `Ext::resume`)
         let class = node.class(&log.stream).map(|c| c.1).unwrap_or_default();
-        match X::decode(&mut st.side, b, at, &class) {
-            Some(Err(back)) => return Ok(Some(back)),
-            Some(Ok(events)) => {
-                for e in events {
-                    let (t, p) = (e.event_time_us, e.payload.to_vec());
-                    rows.push(row(log, e.seq, t, accept, vec![], p));
-                }
-                self.hold(rows, now, st);
-                return Ok(None);
+        // (decoded as far as what waits is a file's bytes: at least an event)
+        let room = (self.cfg.target_file_bytes.saturating_sub(st.bytes)).max(1) as usize;
+        if let Some((events, back)) = X::decode(&mut st.side, b, at, &class, room) {
+            for e in events {
+                let (t, p) = (e.event_time_us, e.payload.to_vec());
+                rows.push(row(log, e.seq, t, accept, vec![], p));
             }
-            None => {}
+            self.hold(rows, now, st);
+            return Ok(back);
         }
         let w = self.window(node);
         // (a batch that starts before `at`: its events from `at` on)
@@ -7059,11 +7061,12 @@ mod props_ext {
             b: &Batch,
             at: u64,
             _: &StreamConfig,
-        ) -> Option<Result<Vec<crate::proto::Event>, u64>> {
+            _: usize,
+        ) -> Option<(Vec<crate::proto::Event>, Option<u64>)> {
             let mut events: Vec<_> = b.events().filter(|e| e.seq >= at).collect();
             // (a reader that starts inside a run goes back to its start, two before)
             if events.iter().any(|e| e.payload.starts_with(b"back:")) {
-                return Some(Err(at.saturating_sub(2)));
+                return Some((vec![], Some(at.saturating_sub(2))));
             }
             if !events.iter().any(|e| e.payload.starts_with(b"enc:")) {
                 return None;
@@ -7072,7 +7075,7 @@ mod props_ext {
             for e in &mut events {
                 e.payload = e.payload.slice(4..);
             }
-            Some(Ok(events))
+            Some((events, None))
         }
         fn resume(_: &Steps, _: &LogId) -> Option<u64> {
             None

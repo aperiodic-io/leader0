@@ -1,0 +1,30 @@
+[package]
+name = "leader0-acceptance-agents"
+description = "The agents' acceptance scenarios (features/) on Core's World and steps (leader0-acceptance), with the agents' own"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish = false
+
+[dev-dependencies]
+leader0-acceptance = { path = "../acceptance" }
+leader0-client = { path = "../../clients/rust", default-features = false, features = ["wire"] }
+leader0-client-agents = { path = "../../clients/rust-agents" }
+leader0-wire = { path = "../wire", default-features = false }
+bytes = "1"
+cucumber = "0.23"
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+
+# The agents' scenarios against real nodes of the agents' build: run with
+# `cargo build && cargo test -p leader0-acceptance-agents --test acceptance`.
+[[test]]
+name = "acceptance"
+path = "tests/acceptance/main.rs"
+harness = false
+test = false
+
+[lints]
+workspace = true
