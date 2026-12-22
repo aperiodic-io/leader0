@@ -1,9 +1,9 @@
 @import
 Feature: A Community node's data is taken into a cluster, and back out to a Community node
-  An operator outgrows one Community node: they stop it, start the Enterprise node on the same
+  An operator outgrows one Community node: they stop it, start the clustered node on the same
   config and data directory, add nodes and give every node the list with three copies of every
   stream. Later they take the cluster's data back to one Community node: they stop a node that
-  holds every stream, export it with the Enterprise node's command line (the operator's, with
+  holds every stream, export it with the clustered node's command line (the operator's, with
   the node's config: the authority a Community node's backup asks for) and restore the file
   into an empty Community node. Each way every acknowledged batch is served byte for byte, a
   producer's retry stays a duplicate (and other bytes under its identity a conflict), and a
@@ -34,7 +34,7 @@ Feature: A Community node's data is taken into a cluster, and back out to a Comm
     And node 0 is stopped
     And node 1 is stopped
     And node 2 is stopped
-    And the operator exports node 2 to "cluster.backup" with the Enterprise node
+    And the operator exports node 2 to "cluster.backup" with the clustered node
     And node 0's data directory is wiped
     And the operator restores node 0 from "cluster.backup"
     And node 0 is started on the Community edition
@@ -56,7 +56,7 @@ Feature: A Community node's data is taken into a cluster, and back out to a Comm
     And a writer appends 30 batches of 1000 bytes with 2 copies
     And the cluster has settled
     And node 2 is stopped
-    Then the operator's export of node 2 with the Enterprise node is refused, saying "does not give this node every stream", and writes no file
-    When the operator exports node 2 to "partial.backup" with the Enterprise node though it is not the cluster's whole
+    Then the operator's export of node 2 with the clustered node is refused, saying "does not give this node every stream", and writes no file
+    When the operator exports node 2 to "partial.backup" with the clustered node though it is not the cluster's whole
     And node 2's data directory is wiped
-    Then the operator's export of node 2 with the Enterprise node is refused, saying "holds no log", and writes no file
+    Then the operator's export of node 2 with the clustered node is refused, saying "holds no log", and writes no file

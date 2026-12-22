@@ -51,7 +51,7 @@ Feature: A node stays within its memory, whatever is asked of it
     worker thread at once; and the buffer goes back to the system once freed, not kept by each
     thread's arena (the Community node's glibc malloc, `large_blocks_back_at_once`). (Before:
     each was charged its ~130 KiB frame: 137 MiB on 4 cores, and the Community node 155 after
-    the charge until its arenas let go, 65 since. The Enterprise node peaks at 79 in CI, 102 to
+    the charge until its arenas let go, 65 since. The clustered node peaks at 79 in CI, 102 to
     108 on 4 cores under a cgroup.)
     Given a 1-node cluster of nodes limited to 384 MiB of memory each, with 32 MiB segments and:
       | tail_cache_bytes | 4194304  |

@@ -10,7 +10,7 @@ checked before anything is published.
 | Artifact | Registry | Name |
 |---|---|---|
 | Core node image | ghcr.io | `ghcr.io/aperiodic-io/leader0:<version>`, `:<major.minor>`, `:latest` (linux/amd64, linux/arm64) |
-| Binaries (`leader0-node`, `leader0-node-single`) | GitHub release | `leader0-<version>-{x86_64,aarch64}-unknown-linux-gnu.tar.gz` |
+| Binaries (`leader0-node`, `leader0-node-single`) | GitHub release | `leader0-<version>-{x86_64,aarch64}-unknown-linux-gnu.tar.gz` (with `LICENSE`, `NOTICE`, `THIRD-PARTY.txt`) |
 | C client | GitHub release | `leader0-client-c-<version>.tar.gz` (headers, sources, CMake, pkg-config template, examples; library and pkg-config `leader0-client`) |
 | C++ client | GitHub release | `leader0-client-cpp-<version>.tar.gz` (`cpp/` and the C client it builds, `c/`; library and pkg-config `leader0-client++`) |
 | Checksums | GitHub release | `SHA256SUMS` of every tarball |
@@ -26,6 +26,11 @@ The images hold the release's own binaries, the ones in its tarballs. The aarch6
 cross-compiled on x86_64, so the arm64 image needs no emulated build. The `Dockerfile` copies them
 in, and the images run as user 65532 in `/data`.
 
+The tarballs and the images (`/usr/share/doc/leader0/`) hold `THIRD-PARTY.txt`: the licence and
+notice files of every crate linked into the binaries. `scripts/release.sh third-party` makes it
+(`scripts/third-party.py`) from `cargo tree`, resolved as the release build is. A crate with no
+licence file of its own gets the Apache-2.0 text if it offers that licence, else fails it; which licences are allowed is `cargo deny`'s (`deny.toml`).
+
 ## The workflow
 
 On a pull request that changes code (and by hand), the workflow is a dry run. It builds and checks
@@ -36,9 +41,10 @@ jobs. Markdown files, `docs/`, `LICENSE` and `NOTICE` count as documentation.
 - `check`: every manifest is at the workspace's version (`scripts/release.sh versions`), runs
   `scripts/release.sh test` (including the README version references) and actionlint, and reports
   which publish secrets are set (whether each is set, never its value).
-- `build`: both binaries for both architectures and their tarballs, the C and C++ tarballs (each
+- `build`: both binaries for both architectures, `THIRD-PARTY.txt` and their tarballs, the C and C++ tarballs (each
   one configured, built and installed alone, and an example linked against it), `SHA256SUMS`,
-  and both images for both platforms, each one run with `--version`.
+  and both images for both platforms, each one run with `--version` and checked to hold
+  `THIRD-PARTY.txt`.
 - `crates`: `cargo publish --dry-run -p leader0-wire -p leader0-client`, and the testkit's pin.
 - `npm`: `npm pack`, which builds the trace codec into the package (`prepack`), and
   `npm publish --dry-run` of that file.
@@ -124,5 +130,5 @@ Then check that each artifact installs from its registry:
 - the tarballs: `sha256sum -c SHA256SUMS`.
 
 Every step is in `scripts/release.sh` and can be run by hand, without publishing: `versions`,
-`next`, `set-version`, `binaries`, `c-tarballs`, `c-check`, `python-dists`, `notes` and `sums`; `test` is its own
+`next`, `set-version`, `third-party`, `binaries`, `c-tarballs`, `c-check`, `python-dists`, `notes` and `sums`; `test` is its own
 check, which the release's dry run runs with actionlint over both release workflows.

@@ -3611,7 +3611,7 @@ mod model_archive {
             assert_eq!(Archive::open(&c).is_ok(), ok, "{name:?}");
         }
     }
-    /// Why: one config of the store (the design notes, U5): an Enterprise node
+    /// Why: one config of the store (the design notes, U5): a clustered node
     /// takes `object_store` as its archive, and the archive's passes are the only ones that
     /// put. The node's own uploader (a node alone's passes) puts nothing: it knows nothing of
     /// a stream's other nodes, and two would put every batch twice. What the archive puts is
@@ -4872,7 +4872,7 @@ mod model_archive {
         assert_eq!(stat(&a, |s| &s.late_copies), 0);
     }
     /// A tier stream on a cluster of three over one object store (the design notes,
-    /// U5; the Tiered model's rules on Enterprise nodes): the archive's owner pass is the only
+    /// U5; the Tiered model's rules on clustered nodes): the archive's owner pass is the only
     /// uploader, and every node records what the store holds of the tier logs it holds in its
     /// `REMOTE` table, trims them only below it, and serves a reader from the start whole,
     /// from its disk and the store. Against a reference of what each node was given.
