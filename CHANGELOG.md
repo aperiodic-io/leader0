@@ -6,10 +6,6 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
-- A control-plane voter started on an empty directory says in its log whom it waits for each
-  minute while it waits, all the nodes silent then named, where it said so once and again for a
-  node not named before.
-
 - The node's release tarballs and images hold `THIRD-PARTY.txt`, the licence and notice files of
   the crates built into `leader0-node` and `leader0-node-single`
   (in the images, under `/usr/share/doc/leader0/`).
@@ -21,7 +17,7 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   list (in `streams.redb`) is of format 5, which the release before refuses by name: wait for the metric to go before a rollback.
 
 - A control-plane voter started on an empty directory waits for a majority of each voter set the
-  other nodes name before it takes a leader's word, and its log says for which nodes. Before, half
+  other nodes name before it takes a leader's word, and its log says for which nodes, each minute. Before, half
   of them was enough, and it could help a deposed leader commit over a newer one's entries.
 
 - An owner's append that every node left in the list refused is answered as refused, not with an

@@ -3565,7 +3565,7 @@ the entry that made it a learner, `change_membership` to add it), asked by the n
 `MC_wiped_voter`'s steps on the code, then the rule's with the leader stopped while the node
 is a learner; the history test wipes nodes among its faults.
 
-The lost vote, which this model abstracts, is `Voters`' (`tell`, below): a gated node takes
+The lost vote, which this model abstracts, is `Voters`' (`tell`, above): a gated node takes
 entries only from a leader no older than the newest vote among the answers of a majority of each
 voter set its peers name, or of every other node, itself not counted, and nodes gated themselves
 not counted either (their votes are

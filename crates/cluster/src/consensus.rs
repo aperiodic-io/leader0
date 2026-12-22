@@ -1045,9 +1045,13 @@ fn differs(answers: &[(u64, Probed)], beyond: &BTreeSet<u64>, first: &BTreeSet<u
         .any(|(_, a)| pristine(a) && !a.3.iter().eq(first.iter()))
 }
 
-/// Whether `settle` says now whom it waits for: from `at` on, once a minute.
-fn due(at: &mut tokio::time::Instant) -> bool {
+/// Whether `settle` says now whom it waits for, if it `waits`: once it has for `patience`, from
+/// `at` on, and each minute after.
+fn due(waits: bool, patience: Duration, at: &mut tokio::time::Instant) -> bool {
     let now = crate::clock::tokio_now();
+    if !waits {
+        *at = now + patience;
+    }
     let due = now >= *at;
     if due {
         *at = now + Duration::from_secs(60);
@@ -1338,7 +1342,7 @@ impl<T: Tenancy> ConsensusOf<T> {
             }
             logged |= answers.iter().any(|(_, a)| heard(a));
             let now = silent(others.iter().chain(&beyond), &answers, logged);
-            if !now.is_empty() && due(&mut say) {
+            if due(!now.is_empty(), PATIENCE, &mut say) {
                 tracing::warn!(
                     "the control plane's directory is empty: whether the cluster has a log, and \
                      what this node may have promised in it, waits for nodes {now:?} (down, not \
@@ -1355,7 +1359,8 @@ impl<T: Tenancy> ConsensusOf<T> {
                 "the control plane's directory is empty and the cluster has a log: rejoining as a learner"
             );
             // (longer than an election takes, `Config::election_ms`: 10 s by default)
-            let mut say = crate::clock::tokio_now() + 5 * self.lease;
+            let patience = 5 * self.lease;
+            let mut say = crate::clock::tokio_now() + patience;
             loop {
                 // (asked of every node: it took no leader's entries yet, and may know of none)
                 let last = {
@@ -1373,7 +1378,7 @@ impl<T: Tenancy> ConsensusOf<T> {
                 self.clears.fetch_add(1, Ordering::Relaxed);
                 self.unclear
                     .fetch_add(leader.is_none() as u64, Ordering::Relaxed);
-                if leader.is_none() && due(&mut say) {
+                if due(leader.is_none(), patience, &mut say) {
                     let term = floor.leader_id().term;
                     tracing::warn!(
                         "rejoining the control plane waits for a leader: none of nodes {all:?} \
@@ -5248,6 +5253,25 @@ mod model {
             assert!(matches!(gate, Gate::Floor { leader: None, .. }), "{gate:?}");
             assert!(n.unclear.load(Ordering::Relaxed) > 0);
             assert!([1, 2].iter().all(|id| !leads(id)), "a leader of one vote");
+        });
+    }
+
+    /// Why (review): a leader lost after one was found is an election's wait again, which the log
+    /// says nothing of until it has lasted: the time is counted from when the node last waited
+    /// for none.
+    #[test]
+    fn a_wait_that_ended_is_not_said_until_the_next_has_lasted() {
+        paused(async {
+            let mut at = crate::clock::tokio_now() + PATIENCE;
+            tokio::time::sleep(2 * PATIENCE).await;
+            assert!(!due(false, PATIENCE, &mut at), "it waits for none");
+            assert!(!due(true, PATIENCE, &mut at), "it waits since now");
+            tokio::time::sleep(PATIENCE).await;
+            assert!(due(true, PATIENCE, &mut at));
+            tokio::time::sleep(Duration::from_secs(59)).await;
+            assert!(!due(true, PATIENCE, &mut at), "said already");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(due(true, PATIENCE, &mut at));
         });
     }
 
