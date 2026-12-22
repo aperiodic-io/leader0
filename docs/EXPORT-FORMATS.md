@@ -68,7 +68,11 @@ a new prefix and a fresh export.
   export reads them before it writes there) stops that table's export, every topic of it, on each
   pass that writes its topic and day, until a Delta commit with a `remove` action for the file
   takes it out of the table (deleting the object alone leaves it listed, and the passes fail on
-  the missing file). An event
+  the missing file). Removing it loses its messages: spans already exported name hashes that
+  then match nothing, and the node deletes the object after `compact_grace_ms`, so copy it
+  first. The `remove` needs `path` (as the log lists it), `deletionTimestamp` and `dataChange`
+  (the node requires all three), and the commit file ends with a newline; a commit this node
+  cannot read stops the table too. An event
   whose one row is past 512 MiB of values (millions of list items) is left out, logged and counted
   in `leader0_export_skipped_total`.
 - A key value that starts with `_` is stored with one more `_` (Delta's rule too), so
