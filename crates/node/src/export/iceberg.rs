@@ -3902,6 +3902,16 @@ mod props_iceberg_numbers {
         assert!(read_manifest_list_bytes(&file).is_err());
         assert!(read_manifest_entries(&file, &[]).is_err());
         assert!(avro_reader(&container(recursive, &[0x00])).is_err());
+        // (a reference anywhere: a map's values, an array's items)
+        for inner in [
+            r#"{"type":"map","values":"r"}"#,
+            r#"{"type":"array","items":"r"}"#,
+        ] {
+            let s = format!(
+                r#"{{"type":"record","name":"r","fields":[{{"name":"n","type":{inner}}}]}}"#
+            );
+            assert!(avro_reader(&container(&s, &[0x00])).is_err(), "{s}");
+        }
         let flat = r#"{"type":"record","name":"r","fields":[{"name":"n","type":["null","long"]}]}"#;
         assert_eq!(
             avro_reader(&container(flat, &[0x02, 0x04]))

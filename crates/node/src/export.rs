@@ -4075,6 +4075,37 @@ mod props {
         assert_eq!(parquet_depth(r.metadata().file_metadata().schema()), 4);
     }
 
+    proptest! {
+        /// Why: the count of a footer's schema elements is what bounds the `parquet` crate's
+        /// recursion, so it must be the count the crate reads: a footer of any nesting counts
+        /// as its elements, one with a version past 64 bits or no list of structs after its
+        /// version counts as none, and an empty list as no elements.
+        #[test]
+        fn a_footer_s_schema_counts_as_the_parquet_crate_reads_it(depth in 0usize..300, cut in any::<prop::sample::Index>()) {
+            let file = nested_parquet(depth);
+            prop_assert_eq!(footer_elements(&file), Some(depth + 2));
+            let r = parquet::file::reader::SerializedFileReader::new(Bytes::from(file.clone())).unwrap();
+            use parquet::file::reader::FileReader;
+            prop_assert_eq!(r.metadata().file_metadata().schema_descr().root_schema().get_fields().len(), 1);
+            prop_assert_eq!(parquet_depth(r.metadata().file_metadata().schema()), depth + 1);
+            let i = cut.index(file.len());
+            prop_assert!(footer_elements(&file[..i]).is_none_or(|_| i == file.len()));
+            let wrap = |footer: &[u8]| {
+                let mut f = b"PAR1".to_vec();
+                f.extend(footer);
+                f.extend((footer.len() as u32).to_le_bytes());
+                f.extend(b"PAR1");
+                f
+            };
+            let long = [vec![0x15], vec![0x80; 10], vec![0x01, 0x19, 0x1c]].concat();
+            prop_assert_eq!(footer_elements(&wrap(&long)), None);
+            prop_assert_eq!(footer_elements(&wrap(&[0x15, 0x02, 0x19, 0x00])), Some(0));
+            prop_assert!(parquet_rows(Bytes::from(wrap(&[0x15, 0x02, 0x19, 0x00])), Ok).is_err());
+            prop_assert_eq!(footer_elements(&wrap(&[0x15, 0x02, 0x19, 0x15])), None);
+            prop_assert_eq!(footer_elements(&wrap(&[0x15, 0x02, 0x16, 0x1c])), None);
+        }
+    }
+
     #[test]
     fn a_checkpoint_at_the_last_version_is_refused() {
         let l = Layout {
