@@ -1,0 +1,12 @@
+{
+  "name": "config-suite-durable-state",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@durable-streams/client": "0.2.7",
+    "@durable-streams/state": "0.3.2",
+    "@tanstack/db": "0.15.2",
+    "zod": "4.6.7"
+  }
+}
