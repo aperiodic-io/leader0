@@ -3824,6 +3824,16 @@ mod props {
             assert_eq!(of(none), "acme/services/unknown_service");
         }
         assert_eq!(named(".."), "acme/services/unknown_service");
+        // (named by `service.name` and no other attribute of its resource)
+        let resource: Vec<_> = [("service.name", "api"), ("host.name", "h-1")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), Value::Str(v.into())))
+            .collect();
+        let l = Log {
+            resource: resource.into(),
+            ..Log::default()
+        };
+        assert_eq!(stream_of("acme/", &l), Ok("acme/services/api".into()));
         // (a span has a trace and is never filed by its service, but says its resource too)
         let mut s = with(vec![]);
         let kv: Vec<_> = vec![("service.name".to_string(), Value::Str("api".into()))];
