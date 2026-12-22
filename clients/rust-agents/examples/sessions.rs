@@ -6,8 +6,7 @@
 //!            [--mode extents|plain] [--reset-events 64] [--in-flight 16] [--passes 1]
 //!            [--pids 1,2,3] [--label run]
 //!
-//! `--trace`: `[u32 session][u32 len][body]`, little endian (bench/session/extents.sh makes
-//! them). `--pids`: the nodes' processes, for their CPU time. One JSON line.
+//! `--trace`: `[u32 session][u32 len][body]`, little endian. `--pids`: the nodes' processes, for their CPU time. One JSON line.
 
 // (it runs on the real clock: the seam is the crate's own code)
 #![allow(clippy::disallowed_methods)]

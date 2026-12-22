@@ -24,7 +24,7 @@ pub fn inbox(prefix: &str, id: &str) -> String {
 }
 
 /// Session `id`'s (input, output) streams: under `<prefix>/agents/`, as every agent stream, which
-/// the HTTP door keeps raw (`leader0_gateway::http::raw_stream`).
+/// the HTTP door keeps raw.
 pub fn session(prefix: &str, id: &str) -> (String, String) {
     let s = format!("{prefix}/agents/sessions/{id}");
     (format!("{s}/in"), format!("{s}/out"))
@@ -278,9 +278,8 @@ mod props {
         assert!(matching(&[event(b"not a message".to_vec())], "r-1").is_err());
     }
 
-    /// Why: a message is these bytes in every SDK: the TypeScript and Python SDKs' tests hold
-    /// the same (`clients/typescript/test/mailbox.test.js`, `clients/python/tests/test_agent.py`),
-    /// so the three interoperate whatever an id holds: serde_json's escapes, the short ones and
+    /// Why: a message is these bytes in every SDK: one that writes them otherwise does
+    /// not interoperate, whatever an id holds: serde_json's escapes, the short ones and
     /// `\u00XX` in lower case for the other controls, and nothing else.
     #[test]
     fn a_message_is_these_bytes_in_every_sdk() {

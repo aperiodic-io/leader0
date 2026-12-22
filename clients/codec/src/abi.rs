@@ -1,7 +1,6 @@
 //! The trace codec's encoder (`crate::Encoder`) behind a C ABI, so that one codec serves
-//! every SDK: built for `wasm32-unknown-unknown` it is the TypeScript
-//! SDK's (`clients/typescript/codec.wasm`), built as a shared library the Python SDK's, through
-//! `ctypes` (`clients/python/libleader0_codec.so`). No allocator is shared with the host: it
+//! every SDK: built for `wasm32-unknown-unknown` it is for a
+//! TypeScript SDK, built as a shared library for a Python one, through `ctypes` (`build.sh`). No allocator is shared with the host: it
 //! asks for room (`leader0_alloc`), writes the event there, and reads the encoded event from
 //! the encoder's own buffer (`leader0_out`) until the next call.
 //!

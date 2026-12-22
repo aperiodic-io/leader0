@@ -473,7 +473,7 @@ mod model {
         // takes with it bytes that later events name, so both are refused where they are sent.
         // And after an append failed the producer has encoded events against bytes the stream
         // may not hold, and the broker serves nothing of a writer log past a missing batch: the
-        // producer must stop, loudly (the Extents model in crates/models/src/client.rs), and a new producer's events
+        // producer must stop, loudly (the Extents model in crates/models/src/client_agents.rs), and a new producer's events
         // must be readable.
         let dir = tempdir();
         let c = One::new(dir.path()).await;

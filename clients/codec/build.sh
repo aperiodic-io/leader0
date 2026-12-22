@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Builds the SDKs' codec from this crate: codec.wasm beside the
-# TypeScript SDK, and the shared library for the platform beside the Python SDK's leader0.py.
-# Neither is committed: CI builds them before the SDKs' tests, `npm pack` runs this
-# (`prepack`), and a Python wheel carries the library.
+# Builds this crate's C ABI (src/abi.rs) for SDKs in other languages: codec.wasm in
+# clients/typescript, and the platform's shared library in clients/python. Neither is committed.
+# No SDK of this repository loads them yet.
 #   clients/codec/build.sh
 set -euo pipefail
 # the SDKs' folder, clients/; typescript/ and python/ beside

@@ -274,7 +274,11 @@ mod props_extents_class {
         node.apply_retention_at(later).await.unwrap();
         let held = || node.store.ids(&session, 0, 100).unwrap().len();
         assert_eq!(held(), 0, "the arena is trimmed");
-        assert!(refused(&mc, &batch(&session, 3, 3)).await, "acknowledged");
+        let orphan = batch(&session, 3, 3);
+        assert!(refused(&mc, &orphan).await, "acknowledged");
+        // (for its arena, not as a log gone idle, which this one is too)
+        let why = leader0_node_agents::extents::refuses(&node, &orphan, later);
+        assert!(why.unwrap().contains("whose start retention has taken"));
         assert_eq!(held(), 0, "an event without its arena");
         mc.append(0, &batch(&log("acme/session-1", 2), 0, 0), 1)
             .await

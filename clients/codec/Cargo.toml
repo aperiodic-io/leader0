@@ -20,8 +20,8 @@ zstd = { version = "0.14.4", default-features = false }
 proptest = { version = "1", optional = true }
 
 [features]
-# the C ABI (`abi`, its `#[no_mangle]` exports): build.sh and setup.py's builds of the SDKs'
-# libraries alone, not every crate that takes the codec (its tests build it with `cfg(test)`)
+# the C ABI (`abi`, its `#[no_mangle]` exports): build.sh's libraries for the
+# SDKs alone, not every crate that takes the codec (its tests build it with `cfg(test)`)
 abi = []
 # the sessions the codec's tests write, for the mesh's reader tests
 sessions = ["dep:proptest"]

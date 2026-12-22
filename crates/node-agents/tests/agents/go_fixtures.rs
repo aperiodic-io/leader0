@@ -2,7 +2,7 @@
 //! (`leader0_client_agents::fork_event`): each encodes the same inputs and must match byte for
 //! byte. Fails when the committed fixture drifts;
 //! regenerate it with `LEADER0_WRITE_FIXTURES=1 cargo test -p leader0-node-agents --test agents
-//! go_fixtures`. The wire's own fixtures are crates/node's (`clients/fixtures/wire.json`).
+//! go_fixtures`. The wire's own fixtures are crates/wire's (`clients/fixtures/wire.json`).
 
 use serde_json::json;
 
