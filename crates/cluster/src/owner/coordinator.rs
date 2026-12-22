@@ -3,7 +3,7 @@
 //! `Coordinator::step` takes a node's answer (or a host observation) and returns the actions
 //! the host performs: the requests to send to the stream's nodes, the observations it asks
 //! for, the waits, a background tell to start, and the operation's outcome. It reads no clock,
-//! starts no task, takes no lock and does no I/O: every decision is in `owned::decide`, and
+//! starts no task, takes no lock and does no I/O: every decision is in `owner::decide`, and
 //! the host (`crate::owner`: `Owner`, `Owners`, `serve`) owns the mesh, the tasks, the timers
 //! and the owners' map. The model is `crates/models/src/owned_coordinator.rs`
 //! (`OwnedCoordinator`): `poison_first` (an append's owner is poisoned as its sends are
@@ -22,10 +22,10 @@
 //! (the newest fence and floor a majority answers, for a request whose owner this node does
 //! not hold).
 
-use crate::owned::decide;
-use crate::owner::Copy as Snapshot;
+use crate::owner::decide;
 use anyhow::{Context, anyhow};
 use bytes::Bytes;
+use leader0_node::owner::Copy as Snapshot;
 use leader0_wire::client::NotSent;
 use leader0_wire::owned::ControlEvent;
 use leader0_wire::proto::{Batch, Control, ControlResp, LogId, OWNER, OwnerCode, Refused};
@@ -222,7 +222,7 @@ pub struct Coordinator {
     /// majority of the stream's.
     held: Vec<(usize, u64)>,
     need: usize,
-    /// The stream is of an owned class every one of its nodes goes by (`Ext::classed`): no
+    /// The stream is of an owned class every one of its nodes goes by (`NodeOf::classed`): no
     /// plain writer's batch can be acknowledged on it, and a claim needs a majority.
     classed: bool,
     /// The highest delete floor the nodes' copies named since the takeover's promises
@@ -652,7 +652,7 @@ impl Coordinator {
         }
     }
 
-    /// The batches of a fetch's answer from `seq` below `end` (`fetch_log`): from the batch
+    /// The batches of a fetch's answer from `seq` below `end` (`fetch_req`): from the batch
     /// that holds `seq` if `holding`, else from the first that starts at `seq` or past it.
     fn fetched(reply: Reply, seq: u64, end: u64, holding: bool) -> anyhow::Result<Vec<Batch>> {
         let got = match reply? {
@@ -1233,9 +1233,9 @@ impl Coordinator {
             TellAt::Sync(s) => match self.sync_step(s, e)? {
                 Step::Act(a) => Some(smallvec![a]),
                 Step::Done(r) => {
-                    let len = self.len;
                     match r {
-                        Ok(h) if h >= len => {}
+                        // (it holds the log through its end: `sync_loop` ends no sooner)
+                        Ok(_) => {}
                         Err(e) if e.downcast_ref::<Refused>().is_some() => {}
                         _ => t.behind.push(t.left[t.k]),
                     }
@@ -1522,7 +1522,7 @@ impl Coordinator {
         let out = std::mem::take(&mut r.out);
         let done = match r.then {
             Then::Events => Done::Events(out),
-            // (the first event read is `k`'s: `fetch_log` keeps the batch that holds it, no
+            // (the first event read is `k`'s: `fetched` keeps the batch that holds it, no
             // later)
             Then::Checkpoint(k) => match out.first().and_then(|e| ControlEvent::parse(&e.1)) {
                 Some(ControlEvent::Checkpoint { state }) => Done::Checkpoint(Some((k, state))),

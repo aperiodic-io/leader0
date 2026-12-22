@@ -66,3 +66,25 @@ Feature: The control plane has a fixed set of voters, and every other node is a 
     When node 2 is killed
     And the operator sets "control_voters" to 4 in node 2's config
     Then node 2 refuses to start, saying "control_voters 4: 3 or 5"
+
+  # An empty node cannot tell what it promised, so it takes no leader's word before a majority of the
+  # voters besides itself answers; an operator reads whom it waits for in its log.
+  Scenario: A voter replaced by an empty one says which node it waits for, and rejoins once that one is back
+    Given a 3-node cluster with 1 MiB segments, where the nodes keep the control plane
+    Then within 60 seconds every node that is up has confirmed its copy of the control plane
+    When nodes 1 and 2 are killed
+    And node 2's data directory is wiped
+    And node 2 is started
+    Then node 2's log says "waits for nodes {1}" within 60 seconds
+    When node 1 is started
+    Then within 60 seconds every node that is up has confirmed its copy of the control plane
+
+  # Of two voters one is no majority: the other can lead only with the emptied one's vote, which
+  # that one gives no one until a leader has cleared it. No node can end the wait, so it is said.
+  Scenario: One of two voters emptied says that it waits for a leader
+    Given a 2-node cluster with 1 MiB segments, where the nodes keep the control plane
+    Then within 60 seconds every node that is up has confirmed its copy of the control plane
+    When nodes 0 and 1 are killed
+    And node 0's data directory is wiped
+    And nodes 0 and 1 are started
+    Then node 0's log says "waits for a leader" within 60 seconds

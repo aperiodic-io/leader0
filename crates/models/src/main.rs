@@ -32,6 +32,7 @@ mod mesh_b;
 mod multifeed;
 mod multirelay;
 mod owned;
+mod owned_config;
 mod owned_coordinator;
 mod owned_group;
 mod owned_local;
@@ -91,6 +92,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(multirelay::cases());
     out.extend(manifest_chain::cases());
     out.extend(owned::cases());
+    out.extend(owned_config::cases());
     out.extend(owned_coordinator::cases());
     out.extend(owned_group::cases());
     out.extend(owned_local::cases());
@@ -133,8 +135,8 @@ mod tests {
                 ("dedup_read", dedup_read::cases().len(), 14),
                 ("client", client::cases().len(), 24),
                 ("consumers", consumers::cases().len(), 24),
-                ("control", control::cases().len(), 13),
-                ("voters", voters::cases().len(), 6),
+                ("control", control::cases().len(), 15),
+                ("voters", voters::cases().len(), 13),
                 ("cursor", cursor::cases().len(), 25),
                 ("deletes", deletes::cases().len(), 19),
                 ("editions", editions::cases().len(), 4),
@@ -159,6 +161,7 @@ mod tests {
                 ("latest", latest::cases().len(), 4),
                 ("manifest_chain", manifest_chain::cases().len(), 8),
                 ("owned", owned::cases().len(), 68),
+                ("owned_config", owned_config::cases().len(), 35),
                 ("owned_coordinator", owned_coordinator::cases().len(), 4),
                 ("owned_group", owned_group::cases().len(), 4),
                 ("owned_local", owned_local::cases().len(), 6),

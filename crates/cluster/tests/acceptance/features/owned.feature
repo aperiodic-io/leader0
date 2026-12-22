@@ -17,6 +17,20 @@ Feature: An owned stream has one owner, who numbers its events densely
     When owner "second" appends 5 events to stream "session-1"
     Then owner "second" reads every acknowledged event of stream "session-1" at its number, 15 of them
 
+  @cluster
+  Scenario: A superseded owner is told so though a node of its stream left the cluster
+    The operator takes a node out of the list while the owner holds the stream. The node that runs
+    the owner has no such peer any more and sends it nothing, so the others' refusal is the whole
+    answer: the owner is told another took over, not that its batch may be stored.
+    Given a 3-node cluster with 1 MiB segments
+    When owner "first" takes stream "session-9" over through node 0
+    And owner "first" appends 10 events to stream "session-9"
+    And the operator gives every node the list of nodes 0 and 1
+    And the cluster has settled
+    And owner "second" takes stream "session-9" over through node 1
+    Then owner "first"'s next append to stream "session-9" is refused, as another owner took over
+    And owner "second" reads every acknowledged event of stream "session-9" at its number, 10 of them
+
   # An owner's epoch is its clock's, and a node refuses a claim below its fence. An owner whose
   # clock ran ahead fences the nodes past what the clock of the owner after it reads: that
   # owner's claim is refused `Fenced` (a node refuses a claim at or below its fence), and
@@ -271,6 +285,32 @@ Feature: An owned stream has one owner, who numbers its events densely
     Then owner "first" taking stream "plain-1" over through node 1 cannot complete, as it needs all 3 nodes' promises
     When node 0 is started
     Then owner "first" taking stream "plain-1" over through node 1 is refused, as a writer wrote it
+
+  # (crates/models/src/owned_config.rs, MC_owned_config_down_forgotten)
+  @cluster
+  Scenario: A plain writer's batch on a node taken out of the cluster while it was down keeps every claim out
+    A writer's batch is acknowledged on one node alone, which goes down, and the operator takes
+    it out of the cluster. The others settle without it, and know they did: they promise no
+    claim of a stream it may hold a batch of till it is back. Back, it hands its batch over,
+    and the claim is refused as the stream is a writer's.
+    Given a 4-node cluster with 1 MiB segments
+    And node 3 says it has heard its peers since it started, within 10 seconds
+    When node 0 is stopped
+    And node 1 is stopped
+    And node 2 is stopped
+    And a writer appends a batch to stream "plain-6" through node 3 with 1 copies
+    And node 0 is started
+    And node 1 is started
+    And node 2 is started
+    And node 3 is stopped
+    And the operator forces the list of the nodes other than node 3
+    And the cluster has settled
+    Then node 0's metrics say it settled without node 3, within 10 seconds
+    And owner "first" taking stream "plain-6" over through node 0 cannot complete, as it needs all 3 nodes' promises
+    When node 3 is started
+    And the cluster has settled
+    Then node 0's metrics say it settled without no node, within 10 seconds
+    And owner "first" taking stream "plain-6" over through node 0 is refused, as a writer wrote it
 
   @cluster
   Scenario: A plain writer's batch acknowledged on a majority keeps a claim out, asked of the node that missed it

@@ -137,7 +137,7 @@ async fn ask(cl: &Cluster, n: usize, c: Control) -> (u64, Vec<(u64, u64)>, u64, 
 mod props_owner_moved {
     use super::*;
 
-    /// Why: an owner's requests to the nodes are a node's (`leader0_node::owner`): a client's
+    /// Why: an owner's requests to the nodes are a node's (the cluster's `owner`): a client's
     /// `Promise` or `Own` (an SDK of a version before it, which ran the owner itself) is refused,
     /// loudly, as forbidden, and fences nothing; a peer's is taken.
     #[test]
@@ -926,7 +926,8 @@ mod model_owner {
                 let p = Bytes::from(format!("{n}"));
                 want.insert(o.append(&[(n, &p)]).await.unwrap(), p);
             }
-            let live = |c: &Cluster| c.nodes[1].local.owners.catch_ups();
+            let live = |c: &Cluster| c.nodes[1].catch_ups();
+            assert!(live(&c) > 0, "no catch-up counted with node 0 behind");
             let end = std::time::Instant::now() + Duration::from_secs(2);
             while live(&c) > 1 {
                 assert!(
@@ -1437,7 +1438,7 @@ mod model_owner_read {
 }
 
 /// A delete fenced at an owner's epoch (`Control::DeleteOwned`) on three nodes, as the Durable
-/// Streams door sends it (crates/models-private/src/durable.rs, rule `fenced_delete`).
+/// Streams door sends it (crates/models/src/durable.rs, rule `fenced_delete`).
 mod model_fenced_delete {
     use super::*;
 
@@ -1994,5 +1995,347 @@ mod model_owner_copies {
                 c.nodes[i].shutdown().await;
             }
         });
+    }
+}
+
+/// A plain writer's batch on one node alone, which a list then leaves out
+/// (crates/models/src/owned_config.rs, OwnedConfig: `forget_refuses`, `follow_dropped`,
+/// `meet_waits`).
+mod model_owner_dropped {
+    use super::*;
+    use leader0_client::owned::Owner;
+
+    fn plain(stream: &str) -> Bytes {
+        let log = LogId {
+            stream: stream.into(),
+            writer: "w".into(),
+            epoch: 0,
+        };
+        Batch::encode(&log, 0, &[(0, &b"plain"[..])]).unwrap()
+    }
+
+    async fn reopen(c: &mut Cluster, i: usize) {
+        c.nodes[i] = Node::open(c.cfgs[i].clone()).await.unwrap();
+        c.nodes[i].spawn_listeners().await.unwrap();
+    }
+
+    /// Four nodes, a stream on three of them, `d` one of those, and the other nodes: a plain
+    /// writer's batch of it acknowledged on `d` alone, the others down for it and back since.
+    async fn batch_on_one() -> (Cluster, String, usize, Vec<usize>) {
+        let mut c = cluster_of(4, 3).await;
+        let stream = "dropped/s".to_string();
+        let d = c.mc.nodes_of(&stream, 0).await.unwrap()[0].1 as usize;
+        let rest: Vec<usize> = (0..4).filter(|&i| i != d).collect();
+        c.nodes[d].repair_pass().await; // (it heard its peers: it may acknowledge)
+        for &i in &rest {
+            c.nodes[i].shutdown().await;
+        }
+        let ack = c.nodes[d].append(1, plain(&stream)).await;
+        assert_eq!(ack.status, AckStatus::Ok);
+        for &i in &rest {
+            reopen(&mut c, i).await;
+        }
+        (c, stream, d, rest)
+    }
+
+    /// Node `i` goes by list `version`, of the nodes `on`.
+    async fn adopt(c: &Cluster, i: usize, version: u64, on: &[usize]) {
+        let members = (on.iter())
+            .map(|&i| Member {
+                id: i as u32,
+                domain: c.cfgs[i].domain.clone(),
+                addr: format!("tcp://{}", c.cfgs[i].listen_tcp.unwrap()),
+            })
+            .collect();
+        let rules = Rules {
+            scheme: PLACEMENT_SCHEME,
+            target_copies: 3,
+            copies: Default::default(),
+            owned: Default::default(),
+        };
+        assert!(
+            c.nodes[i]
+                .adopt_list(version, members, rules)
+                .await
+                .unwrap()
+        );
+    }
+
+    async fn settled(c: &Cluster, i: usize) -> bool {
+        match c.mc.control(i, &Control::Placement).await.unwrap() {
+            ControlResp::Placement { settled, .. } => settled,
+            r => panic!("{r:?}"),
+        }
+    }
+
+    async fn settle(c: &Cluster, on: &[usize]) {
+        for _ in 0..40 {
+            let mut all = true;
+            for &i in on {
+                c.nodes[i].repair_pass().await;
+                c.nodes[i].hand_off().await;
+                all &= settled(c, i).await;
+            }
+            if all {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{on:?} do not settle");
+    }
+
+    async fn claim(c: &Cluster, i: usize, stream: &str, epoch: u64) -> Result<(), String> {
+        let o = Owner::takeover_on(c.mc.clone(), i, stream, epoch).await;
+        o.map(drop).map_err(|e| format!("{e:#}"))
+    }
+
+    /// Why (OwnedConfig `MC_owned_config_down_forgotten`): a node the list leaves out while it
+    /// is down holds no settle up, and what it took on its own copy no other node knows of. A
+    /// claim by the list's nodes would then own the stream beside the acknowledged batch. They
+    /// promise none till that node is back and heard; then the claim is refused as a writer's
+    /// stream, and one no writer wrote is claimed, the node struck off.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_claim_waits_for_a_node_the_list_dropped_while_it_was_down() {
+        let (mut c, stream, d, rest) = batch_on_one().await;
+        c.nodes[d].shutdown().await;
+        for &i in &rest {
+            adopt(&c, i, 1, &rest).await;
+        }
+        settle(&c, &rest).await; // (`forget_dropped`: it does not wait for `d`)
+        let e = claim(&c, rest[0], &stream, 1).await;
+        assert!(
+            e.is_err(),
+            "claimed beside a batch acknowledged on node {d}"
+        );
+        let without = format!("leader0_settled_without{{node=\"{d}\"}} 1\n");
+        assert!(c.nodes[rest[0]].local.metrics().contains(&without));
+        // (refused before it is recorded: no fence shuts the writer out of its stream)
+        let copy = c.nodes[rest[0]].local.owned.get(&stream).unwrap();
+        assert_eq!(copy.fence, 0);
+        // (what the nodes forgot is on disk, and a newer list keeps it)
+        for &i in &rest {
+            c.nodes[i].shutdown().await;
+            reopen(&mut c, i).await;
+        }
+        settle(&c, &rest).await;
+        for &i in &rest {
+            adopt(&c, i, 2, &rest).await;
+        }
+        settle(&c, &rest).await;
+        let e = claim(&c, rest[0], &stream, 2).await;
+        assert!(e.is_err(), "claimed after a restart and a newer list");
+        // `d` is back and asked, but has not handed off its batch yet; then it is gone again
+        let without_d = |c: &Cluster| c.nodes[rest[0]].local.metrics().contains(&without);
+        reopen(&mut c, d).await;
+        c.nodes[d].repair_pass().await;
+        c.nodes[rest[0]].repair_pass().await;
+        assert!(without_d(&c), "met before it handed off");
+        c.nodes[d].repair_pass().await;
+        c.nodes[d].shutdown().await;
+        c.nodes[rest[0]].repair_pass().await;
+        assert!(without_d(&c), "met, down");
+        // back, it hands off what it holds
+        reopen(&mut c, d).await;
+        settle(&c, &[d]).await;
+        settle(&c, &rest).await;
+        let e = claim(&c, rest[0], &stream, 3).await.unwrap_err();
+        assert!(e.contains("writer"), "{e}");
+        assert_eq!(claim(&c, rest[0], "dropped/new", 4).await, Ok(()));
+        assert!(!c.nodes[rest[0]].local.metrics().contains(&without));
+    }
+
+    /// Why (OwnedWriter rule `owned_log`): an owner's log on any one of the stream's nodes says
+    /// every node promised its claim, the one forgotten too, so no writer's batch is on it. The
+    /// log may be on a majority alone, and the node forgotten one of them: a takeover that
+    /// those left without it refused would wait for a dead node.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_takeover_needs_no_forgotten_node_where_one_node_left_holds_the_owner_s_log() {
+        let c = cluster_of(4, 3).await;
+        let stream = "dropped/owned";
+        let on = c.mc.nodes_of(stream, 0).await.unwrap();
+        let on: Vec<usize> = on.iter().map(|n| n.1 as usize).collect();
+        let (d, holder) = (on[0], on[1]);
+        for i in 0..4 {
+            c.nodes[i].repair_pass().await;
+        }
+        for i in [d, holder] {
+            let own = Control::Own {
+                stream: stream.into(),
+                epoch: 1,
+                log: vec![(1, 0)],
+                batch: None,
+                gone: 0,
+                acked: 0,
+                ckpt: None,
+            };
+            assert_eq!(ask(&c, i, own).await.3, None);
+        }
+        c.nodes[d].shutdown().await;
+        let rest: Vec<usize> = (0..4).filter(|&i| i != d).collect();
+        for &i in &rest {
+            adopt(&c, i, 1, &rest).await;
+        }
+        settle(&c, &rest).await;
+        assert_eq!(claim(&c, holder, stream, 2).await, Ok(()));
+    }
+
+    /// Why (Placement rule `settle_waits`): a node the list drops may have moved between two
+    /// lists. It answers at its later address alone, still by the older list, and serves
+    /// readers by it: a settle that asked only its first address would take it for down.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_settle_waits_for_a_dropped_node_that_answers_at_its_later_address() {
+        let mut c = cluster_of(3, 3).await;
+        let (_held, gone) = leader0_node::test_util::reserve();
+        c.nodes[0].shutdown().await;
+        let old = c.cfgs[0].peers.iter_mut().find(|p| p.id == 2).unwrap();
+        old.addr = format!("tcp://{gone}");
+        reopen(&mut c, 0).await;
+        for i in 0..3 {
+            adopt(&c, i, 2, &[0, 1, 2]).await;
+        }
+        for i in 0..2 {
+            adopt(&c, i, 3, &[0, 1]).await;
+        }
+        for _ in 0..2 {
+            c.nodes[0].repair_pass().await;
+            c.nodes[0].hand_off().await;
+        }
+        assert!(!settled(&c, 0).await, "node 2 answers, by list 2");
+        adopt(&c, 2, 3, &[0, 1]).await;
+        settle(&c, &[0]).await;
+        assert!(
+            !c.nodes[0]
+                .local
+                .metrics()
+                .contains("leader0_settled_without{")
+        );
+    }
+
+    /// Why (OwnedConfig `Meet`): each node forgotten is met on its own. One back with a log
+    /// that does not read is not, and keeps no other from being struck off.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_back_with_a_damaged_log_keeps_no_other_from_being_met() {
+        let mut c = cluster_of(5, 3).await;
+        let rest = [0, 1, 2];
+        for d in [3, 4] {
+            c.nodes[d].repair_pass().await;
+        }
+        for i in rest {
+            c.nodes[i].shutdown().await;
+        }
+        for d in [3, 4] {
+            fill(&c, d).await;
+        }
+        for d in [3, 4] {
+            c.nodes[d].shutdown().await;
+        }
+        for i in rest {
+            reopen(&mut c, i).await;
+        }
+        for i in rest {
+            adopt(&c, i, 1, &rest).await;
+        }
+        settle(&c, &rest).await;
+        for d in [3, 4] {
+            reopen(&mut c, d).await;
+        }
+        settle(&c, &[3, 4]).await;
+        damage(&c, 3).await;
+        for i in rest {
+            c.nodes[i].repair_pass().await;
+        }
+        let m = c.nodes[0].local.metrics();
+        let without = |d: u32| m.contains(&format!("leader0_settled_without{{node=\"{d}\"}} 1\n"));
+        assert!(without(3), "met, its log not followed");
+        assert!(!without(4), "node 3 keeps node 4 from being met");
+    }
+
+    /// Why (OwnedConfig rule `follow_dropped`): a node the list leaves out that answers, and
+    /// whose log cannot be followed, may hold a batch no other has: the settle waits for it, and
+    /// names it. Stopped, it holds no settle up, and is recorded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_settle_waits_for_a_leaving_node_whose_log_does_not_read_till_it_is_stopped() {
+        let c = cluster_of(4, 3).await;
+        for i in 0..4 {
+            c.nodes[i].repair_pass().await;
+        }
+        fill(&c, 3).await;
+        damage(&c, 3).await;
+        for i in 0..4 {
+            adopt(&c, i, 1, &[0, 1, 2]).await;
+        }
+        for _ in 0..2 {
+            for i in 0..3 {
+                c.nodes[i].repair_pass().await;
+                c.nodes[i].hand_off().await;
+            }
+        }
+        assert!(!settled(&c, 0).await, "node 3's log was not followed");
+        let m = c.nodes[0].local.metrics();
+        assert!(
+            m.contains("leader0_settle_waits_for{node=\"3\"} 1\n"),
+            "{m}"
+        );
+        c.nodes[3].shutdown().await;
+        settle(&c, &[0, 1, 2]).await;
+        let m = c.nodes[0].local.metrics();
+        assert!(m.contains("leader0_settled_without{node=\"3\"} 1\n"));
+    }
+
+    /// Batches of a stream of the nodes' own (on every node) at node `d`, past two segments' ends:
+    /// the second waits for the first's index, which is then read from the disk.
+    async fn fill(c: &Cluster, d: usize) {
+        for epoch in 0..7 {
+            let log = LogId {
+                stream: "__damaged/s".into(),
+                writer: "w".into(),
+                epoch,
+            };
+            let b = Batch::encode(&log, 0, &[(0, &vec![7; 300_000][..])]).unwrap();
+            assert_eq!(c.nodes[d].append(1, b).await.status, AckStatus::Ok);
+        }
+    }
+
+    /// Node `i`'s segments' indexes, overwritten in place, once a sealed segment's is written: a
+    /// thread of the log's own writes it after the segment's last append is acknowledged.
+    async fn damage(c: &Cluster, i: usize) {
+        use std::os::unix::fs::FileExt;
+        let end = std::time::Instant::now() + PATIENCE;
+        let indexes = loop {
+            let of = |x: &str| -> Vec<std::path::PathBuf> {
+                let dir = std::fs::read_dir(c.cfgs[i].data_dir.join("log")).unwrap();
+                (dir.map(|e| e.unwrap().path()))
+                    .filter(|p| p.extension().is_some_and(|e| e == x))
+                    .collect()
+            };
+            match (of("tmp"), of("idx")) {
+                (writing, done) if writing.is_empty() && !done.is_empty() => break done,
+                _ => assert!(std::time::Instant::now() < end, "node {i} has no index"),
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        for p in indexes {
+            let len = p.metadata().unwrap().len();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.write_all_at(&vec![0xff; len as usize], 0).unwrap();
+        }
+    }
+
+    /// Why (OwnedConfig `MC_owned_config_dropped_unfollowed`): a node the list leaves out that
+    /// answers has gone by the list, and hands its batches off at its own time. The list's nodes
+    /// follow it before they settle: else a claim between the two misses its batch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_claim_meets_a_batch_on_a_node_the_list_dropped_before_it_hands_it_off() {
+        let (c, stream, d, rest) = batch_on_one().await;
+        for i in 0..4 {
+            adopt(&c, i, 1, &rest).await;
+        }
+        settle(&c, &rest).await;
+        assert!(!settled(&c, d).await, "node {d} handed off already");
+        let e = claim(&c, rest[0], &stream, 1).await;
+        assert!(
+            e.as_ref().is_err_and(|e| e.contains("writer")),
+            "node {d}'s batch: {e:?}"
+        );
     }
 }

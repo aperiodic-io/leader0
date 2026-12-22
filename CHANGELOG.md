@@ -6,6 +6,18 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- A cluster's nodes that settled under a list without a node it left out while that node was down
+  promise no claim of a stream it may hold a plain writer's batch of, until it is back
+  (`leader0_settled_without{node}`, docs/runbooks/replace-a-node.md). Before, an owner could claim
+  the stream beside an acknowledged batch.
+
+- A control-plane voter started on an empty directory waits for a majority of each voter set the
+  other nodes name before it takes a leader's word, and its log says for which nodes. Before, half
+  of them was enough, and it could help a deposed leader commit over a newer one's entries.
+
+- An owner's append that every node left in the list refused is answered as refused, not with an
+  unknown outcome, when a node of the stream has left the cluster.
+
 - A Delta export goes on when local retention trims a writer's log past sequence `i64::MAX` (a Delta
   long): that log is held there with a warning. Before, every export pass failed after it had written
   its Parquet files, and no stream of the table was exported.

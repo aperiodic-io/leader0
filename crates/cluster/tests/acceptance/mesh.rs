@@ -6,3 +6,4 @@
 mod archive;
 mod followed;
 mod object_store;
+mod settled;

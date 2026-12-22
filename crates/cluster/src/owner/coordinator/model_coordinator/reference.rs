@@ -1,22 +1,24 @@
 //! The owner before its coordinator was a state machine (`crate::owner` as it was before
 //! spec/OWNED.md §10): the reference `model_coordinator` replays schedules against. Its quorum,
-//! ranking and refusal decisions are `owned::decide::model_decide`'s independent copies of the
+//! ranking and refusal decisions are `owner::decide::model_decide`'s independent copies of the
 //! old inline logic, and its inline checks are as they were before stage 1 (`decide::took`,
 //! `fenced`, `source_index`, `sync_*`, `expect_matches`, `owner_batch_matches` inline): it
 //! shares no decision helper with the engine. Its transport is the host's `Mesh` (a test's
 //! nodes, `Mesh::sim`), and its owners a map of its own.
 #![allow(dead_code)]
 
-use crate::addon::{Addon, NoAddon};
-use crate::owned::decide::MissingOwner;
-use crate::owned::decide::model_decide::{
+use crate::control::{Edition, Tenancy};
+use crate::owner::Mesh;
+use crate::owner::decide::MissingOwner;
+use crate::owner::decide::model_decide::{
     OldAnswer, old_adopt, old_best, old_current, old_enough, old_fetch_bound, old_from_zero,
     old_missing_owner, old_newer_of_answers, old_not_promised, old_not_taken, old_promise_answer,
     old_run_of, old_source, old_with_unknown,
 };
-use crate::owner::{Copy, Mesh};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
+use leader0_node::addon::Addon;
+use leader0_node::owner::Copy;
 use leader0_wire::client::NotSent;
 use leader0_wire::owned::ControlEvent;
 use leader0_wire::proto::{
@@ -27,8 +29,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// The stream's owner, at one epoch.
-pub struct Owner<A: Addon = NoAddon> {
-    mc: Arc<Mesh<A>>,
+pub struct Owner<T: Tenancy = Edition> {
+    mc: Arc<Mesh<T>>,
     stream: String,
     epoch: u64,
     log: Vec<(u64, u64)>,
@@ -65,7 +67,7 @@ pub struct Owner<A: Addon = NoAddon> {
     floor_seen: std::sync::Mutex<u64>,
 }
 
-impl<A: Addon> Drop for Owner<A> {
+impl<T: Tenancy> Drop for Owner<T> {
     /// (the owner's background tells stop at their next request: none outlives it)
     fn drop(&mut self) {
         if self.this == 0 {
@@ -145,13 +147,13 @@ fn not_taken(
     old_not_taken(&why, unsent, nodes, got, need)
 }
 
-impl<A: Addon> Owner<A> {
+impl<T: Tenancy> Owner<T> {
     /// Takes the stream over at `epoch`, above every owner before it (a clock in nanoseconds
     /// is: `Client::own`). A majority of the stream's nodes must promise (model rule
     /// `majority_tail`): the owner takes the best of their copies, and makes a majority hold
     /// it as its own log before it returns. Refused (`Refused::Fenced`) if a majority promised
     /// a newer owner, and `Refused::Deleted` if the stream is deleted below `epoch`.
-    pub async fn takeover(mc: Arc<Mesh<A>>, stream: &str, epoch: u64) -> Result<Owner<A>> {
+    pub async fn takeover(mc: Arc<Mesh<T>>, stream: &str, epoch: u64) -> Result<Owner<T>> {
         let promise = Control::Promise {
             stream: stream.into(),
             epoch,
@@ -682,8 +684,8 @@ impl<A: Addon> Owner<A> {
 /// The batches of owner log `epoch` of `stream` that node `from` holds from `seq`, below
 /// `end` (`Control::FetchLog`: what a node holds, read or not).
 #[doc(hidden)] // (an addon's fork: `addon::Addon::fork`)
-pub async fn fetch_log<A: Addon>(
-    mc: &Mesh<A>,
+pub async fn fetch_log<T: Tenancy>(
+    mc: &Mesh<T>,
     from: usize,
     stream: &str,
     (epoch, seq, end): (u64, u64, u64),
@@ -770,8 +772,8 @@ fn with_unknown(e: anyhow::Error, ids: &[u32], lists: &[u32]) -> anyhow::Error {
 /// has, and each one's copy as it answered, with the lists it named (None: not one of the
 /// stream's, or no answer).
 #[doc(hidden)] // (an addon's fork: `addon::Addon::fork`)
-pub async fn ask_all<A: Addon>(
-    mc: &Mesh<A>,
+pub async fn ask_all<T: Tenancy>(
+    mc: &Mesh<T>,
     stream: &str,
     c: &Control,
 ) -> Result<(
@@ -856,8 +858,8 @@ async fn futures_lite<F: std::future::Future>(fs: impl Iterator<Item = F>) -> Ve
 /// of an older one it is `fenced`, else `reclaim` (rule `no_resume`, decision O2).
 /// Limitation: `MOST` streams, the idle ones past it forgotten (their clients claim again); an
 /// order by last use if claims churn at the limit.
-pub struct Owners<A: Addon = NoAddon> {
-    held: parking_lot::Mutex<HashMap<(String, u64), Pen<A>>>,
+pub struct Owners<T: Tenancy = Edition> {
+    held: parking_lot::Mutex<HashMap<(String, u64), Pen<T>>>,
     /// How many of its owners' tells run in the background, catching nodes up (`Owner::tell`).
     live: Arc<std::sync::atomic::AtomicUsize>,
     /// Owners it holds at most before it forgets idle ones (`MOST`).
@@ -867,8 +869,8 @@ pub struct Owners<A: Addon = NoAddon> {
     forks: parking_lot::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
 }
 
-impl<A: Addon> Default for Owners<A> {
-    fn default() -> Owners<A> {
+impl<T: Tenancy> Default for Owners<T> {
+    fn default() -> Owners<T> {
         Owners {
             held: Default::default(),
             live: Default::default(),
@@ -879,12 +881,12 @@ impl<A: Addon> Default for Owners<A> {
 }
 
 /// An owner a request holds while it uses it.
-type Pen<A> = Arc<tokio::sync::Mutex<Owner<A>>>;
+type Pen<T> = Arc<tokio::sync::Mutex<Owner<T>>>;
 
 /// Owners a node holds at most before it forgets idle ones.
 const MOST: usize = 4096;
 
-impl<A: Addon> Owners<A> {
+impl<T: Tenancy> Owners<T> {
     /// How many of this node's owners' tells run in the background, catching nodes up.
     pub fn catch_ups(&self) -> usize {
         self.live.load(std::sync::atomic::Ordering::SeqCst)
@@ -892,13 +894,13 @@ impl<A: Addon> Owners<A> {
 
     /// The owner of the claim of `stream` at `epoch`, if this node holds it (a superseded
     /// one too: it reads its log, and the nodes refuse its appends).
-    fn get(&self, stream: &str, epoch: u64) -> Option<Pen<A>> {
+    fn get(&self, stream: &str, epoch: u64) -> Option<Pen<T>> {
         self.held.lock().get(&(stream.into(), epoch)).cloned()
     }
 
     /// Holds `owner`, of the claim of `stream` at `epoch`; past `most`, the owners no request
     /// holds are forgotten (their clients claim again).
-    fn claimed(&self, stream: &str, epoch: u64, owner: Owner<A>) {
+    fn claimed(&self, stream: &str, epoch: u64, owner: Owner<T>) {
         let mut held = self.held.lock();
         if held.len() >= self.most {
             held.retain(|_, o| Arc::strong_count(o) > 1);
@@ -916,7 +918,7 @@ impl<A: Addon> Owners<A> {
 
 /// The newest fence and delete floor of the stream's nodes (`Control::Owned`, `Control::Floor`),
 /// if a majority of the nodes this one asks answers.
-async fn newer_of<A: Addon>(mc: &Mesh<A>, stream: &str) -> Option<(u64, u64)> {
+async fn newer_of<T: Tenancy>(mc: &Mesh<T>, stream: &str) -> Option<(u64, u64)> {
     let (owned, floor) = (
         Control::Owned {
             stream: stream.into(),
@@ -949,9 +951,9 @@ fn refusal(code: OwnerCode, at: u64, why: impl Into<String>) -> OwnerResp {
 
 /// What an owner's error `e` answers: a node's refusal at a majority (`Refused`) or a fork's
 /// (`addon::Addon::fork_refused`) by its code; any other is an outcome not known.
-fn answer_of<A: Addon>(e: &anyhow::Error) -> OwnerResp {
+fn answer_of<T: Tenancy>(e: &anyhow::Error) -> OwnerResp {
     let why = format!("{e:#}");
-    if let Some((code, at)) = A::fork_refused(e) {
+    if let Some((code, at)) = <T::Addon as Addon>::fork_refused(e) {
         return refusal(code, at, why);
     }
     match e.downcast_ref::<Refused>() {
@@ -965,22 +967,22 @@ fn answer_of<A: Addon>(e: &anyhow::Error) -> OwnerResp {
 
 /// Answers an owned stream's request on this node (`Kind::Owner`; the model's `Serve`): its
 /// owner's answer, then the tail (a read's batch). `tail`: an append's batch.
-pub async fn serve<A: Addon>(
-    owners: &Owners<A>,
-    mesh: &(dyn Fn() -> Arc<Mesh<A>> + Send + Sync),
+pub async fn serve<T: Tenancy>(
+    owners: &Owners<T>,
+    mesh: &(dyn Fn() -> Arc<Mesh<T>> + Send + Sync),
     req: OwnerReq,
     tail: Bytes,
 ) -> Bytes {
     let (head, tail) = match serve_(owners, mesh, req, tail).await {
         Ok(r) => r,
-        Err(e) => (answer_of::<A>(&e), Bytes::new()),
+        Err(e) => (answer_of::<T>(&e), Bytes::new()),
     };
     encode_owner(&head, &tail)
 }
 
-async fn serve_<A: Addon>(
-    owners: &Owners<A>,
-    mesh: &(dyn Fn() -> Arc<Mesh<A>> + Send + Sync),
+async fn serve_<T: Tenancy>(
+    owners: &Owners<T>,
+    mesh: &(dyn Fn() -> Arc<Mesh<T>> + Send + Sync),
     req: OwnerReq,
     tail: Bytes,
 ) -> Result<(OwnerResp, Bytes)> {
@@ -1014,7 +1016,8 @@ async fn serve_<A: Addon>(
             };
             let _copying = lock.lock().await;
             // (a fork's owner is the host's: the schedules ask none, and no build here has one)
-            let _ = A::fork(&mesh(), from, *at, to, *epoch).await?;
+            let _ = <T::Addon as Addon>::fork(&crate::owner::Forks(mesh()), from, *at, to, *epoch)
+                .await?;
             bail!("a fork's owner is the new host's");
         }
         OwnerReq::Peer { .. } => bail!("a peer's request is a node's (`LocalNode::serve_write`)"),

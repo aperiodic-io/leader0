@@ -516,7 +516,7 @@ impl<A: Addon> LocalNode<A> {
             Kind::Owner => {
                 let (req, tail): (OwnerReq, Bytes) = decode_owner(&f.body)?;
                 if let OwnerReq::Peer { own } = req {
-                    // a coordinator's `Control::Own`, its batch after the head
+                    // a peer's owner's `Control::Own`, its batch after the head
                     let Ident::Peer(..) = ident else {
                         bail!("an owner's batch to a peer from a non-peer connection")
                     };
@@ -638,7 +638,7 @@ impl<A: Addon> LocalNode<A> {
             // An owner's fetch of an owner log is refused unless every number from it up to the
             // first batch answered (or the end the owner fetches to; with none named, the end of
             // the log here) is held here, or held as gone: the owner takes what the answer lacks
-            // for this node's retention (`Owner::sync`'s `gone`), and the node it catches up
+            // for this node's retention (`Control::Own`'s `gone`), and the node it catches up
             // would hold a hole as gone and vouch for it to a hand-off (crates/models/src/
             // owned.rs, OwnedLists rules `source_says`, `whole_range`). An owner asks for what
             // this node holds (`passes_on` does not pass it on); a peer's fetch (repair's, an

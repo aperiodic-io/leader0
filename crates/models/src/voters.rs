@@ -17,6 +17,12 @@
 //!   asks for the leader's commit, `Raft::ensure_linearizable`, first). Without it a leader that
 //!   was elected on a set a change in flight has since altered may commit a change the next
 //!   election cannot see: the known single-server bug (Ongaro, 2015).
+//! - `tell`: a voter whose directory was lost forgot its vote, and takes entries only from a
+//!   leader at the newest vote of enough voters or above (`told`, `Consensus::settle`): a
+//!   majority of each voter set their answers name, or every other node. Half of all the voters named, as one set
+//!   (the code before), or half of each, lets it help a deposed leader commit over what the
+//!   leader it helped elect committed (`CommittedAgree`); so does every other node of a set,
+//!   once the cluster has grown from it (`grown`).
 //!
 //! Invariants: one leader a term (`OneLeaderPerTerm`), and a leader's log holds every entry
 //! committed before its term (`NoCommittedLost`), and every commit agrees with the ones before
@@ -31,7 +37,7 @@
 use crate::checker::{Case, Model, check_safety};
 
 const N: usize = 5;
-const L: usize = 4;
+const L: usize = 6;
 const T: u8 = 3;
 /// The voters before any change: nodes 0 to 2, the default of three.
 const THREE: u8 = 0b00111;
@@ -56,8 +62,40 @@ struct VState {
     /// Who won each term, plus one.
     won: [u8; T as usize + 1],
     changes: u8,
+    /// Client's entries appended (`Voters::clients`).
+    clients: u8,
+    /// The wiped node (`Voters::tell`), once there is one.
+    wiped: Option<Wiped>,
     /// The first invariant a step broke.
     bad: &'static str,
+}
+
+/// A voter whose directory was lost (`Consensus::settle`): gated from then on (it votes for no
+/// one), and here for good: control.rs's `WipedVoter` has its demotion and promotion.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+struct Wiped {
+    node: u8,
+    /// `Gate::Floor`'s floor, once its probe is answered (`told`): None is `Gate::Shut`.
+    floor: Option<u8>,
+    /// The term of the leader that cleared it (`Msg::Clear`): it takes that one's entries.
+    cleared: Option<u8>,
+}
+
+/// Which answers to a wiped node's probe are enough for a floor (`consensus::told`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Enough {
+    /// Half of all the voters the answers name, as one set (the code before the rule): a voter
+    /// replaced since, which names the voters it knew, makes up the half.
+    Union,
+    /// Half of each set an answer names. A leader deposed with a voter's addition not committed
+    /// names four, and it and the voter added are half of them.
+    HalfOfEach,
+    /// A majority of each set an answer names, or every other node of that set. A node that
+    /// lags names the one or two voters there were before the cluster grew, and is enough alone.
+    OrRestOfEach,
+    /// A majority of each set an answer names, or every other node's answer: a majority of a
+    /// set meets every one of a set one voter from it (the rule).
+    MajorityOfEach,
 }
 
 struct Voters {
@@ -72,6 +110,17 @@ struct Voters {
     /// The bounds: terms (at most `T`) and changes in all (`pr`'s: 3 and 2).
     terms: u8,
     changes: u8,
+    /// The nodes there are, of `N`, and the entries a client appends.
+    nodes: usize,
+    clients: u8,
+    /// The entries a log holds at most, of `L`.
+    entries: usize,
+    /// The state it starts from: None is every log empty.
+    seed: Option<VState>,
+    /// The least voters a change leaves (`change_local` refuses fewer than 3 in a cluster of 3).
+    least: u32,
+    /// A voter's directory may be lost, once, and its probe ends as this says. None: never.
+    tell: Option<Enough>,
 }
 
 /// The voters a log makes: its newest change's set, committed or not, else the first.
@@ -109,7 +158,91 @@ impl Voters {
             perms: perms.collect(),
             terms: T,
             changes: 2,
+            nodes: N,
+            clients: 0,
+            entries: 4,
+            seed: None,
+            least: 1,
+            tell: None,
         }
+    }
+
+    /// Four nodes, three of them voters, one of which loses its directory (`Consensus::settle`).
+    fn wiping(rule: Enough) -> Voters {
+        let mut v = Voters::new(THREE, true, true, true);
+        (v.nodes, v.terms, v.changes, v.clients) = (4, 2, 2, 1);
+        (v.least, v.tell) = (3, Some(rule));
+        // (the node of `N` there is not stays where it is)
+        v.perms.retain(|p| (v.nodes..N).all(|i| p[i] == i));
+        v
+    }
+
+    /// The same of a cluster grown from one voter: nodes 0 to 2 vote, in a log node 3 has the
+    /// first entry of alone, and so names node 0 its only voter.
+    fn grown(rule: Enough) -> Voters {
+        let log = [(1, 0), (1, 0b0011), (1, 0b0111)];
+        Voters::seeded(rule, 0b0001, &log, [3, 3, 3, 1, 0])
+    }
+
+    /// The same of a cluster of two voters that one was added to, and then node 1's place
+    /// given to another while it was down: it names nodes 0 and 1.
+    fn grown_from_two(rule: Enough) -> Voters {
+        let log = [(1, 0), (1, 0b0111), (1, 0b1111), (1, 0b1101)];
+        Voters::seeded(rule, 0b0011, &log, [4, 1, 4, 4, 0])
+    }
+
+    /// `wiping` from term 1, led by node 0, each node with the first `len` entries of `log`,
+    /// all committed; three terms, one client's entry, and no other change.
+    fn seeded(rule: Enough, init: u8, log: &[Entry], len: [u8; N]) -> Voters {
+        let mut v = Voters::new(init, true, true, true);
+        (v.nodes, v.terms, v.tell) = (4, 3, Some(rule));
+        (v.clients, v.entries) = (1, log.len() + 2);
+        // (the nodes are not alike)
+        v.perms
+            .retain(|p| p.iter().enumerate().all(|(i, &to)| i == to));
+        let mut s = v.init().remove(0);
+        for n in 0..v.nodes {
+            s.term[n] = 1;
+            s.len[n] = len[n];
+            s.log[n][..len[n] as usize].copy_from_slice(&log[..len[n] as usize]);
+        }
+        s.committed[..log.len()].copy_from_slice(log);
+        (s.commit, s.leader, s.won[1], s.changes) = (log.len() as u8, 1, 1, v.changes);
+        v.seed = Some(s);
+        v
+    }
+
+    /// Whether node `n` takes a leader's entries of `term` (`admitted`).
+    fn admits(s: &VState, n: usize, term: u8) -> bool {
+        match s.wiped {
+            Some(w) if w.node as usize == n => w.cleared == Some(term),
+            _ => true,
+        }
+    }
+
+    /// The floor the answers of the nodes `of` give the wiped one, if they are enough (`told`).
+    fn floor(&self, s: &VState, every: u8, rule: Enough) -> Option<u8> {
+        let of = || (0..self.nodes).filter(move |&n| every & (1 << n) != 0);
+        let met = |set: u8| of().filter(|&n| set & (1 << n) != 0).count() as u32;
+        let half = |set: u8| met(set) * 2 >= set.count_ones();
+        let others = ((1u8 << self.nodes) - 1) & !s.wiped.map_or(0, |w| 1 << w.node);
+        let enough = match rule {
+            Enough::Union => half(of().fold(0, |m, n| m | self.voters(s, n))),
+            Enough::HalfOfEach => of().all(|n| half(self.voters(s, n))),
+            Enough::OrRestOfEach => of().all(|n| {
+                let set = self.voters(s, n);
+                met(set) >= (set.count_ones() / 2 + 1).min((set & others).count_ones())
+            }),
+            Enough::MajorityOfEach => {
+                every == others
+                    || of().all(|n| met(self.voters(s, n)) * 2 > self.voters(s, n).count_ones())
+            }
+        };
+        // (some node heard from a leader: else it is a first start)
+        let heard = of().any(|n| s.len[n] > 0);
+        (enough && heard)
+            .then(|| of().map(|n| s.term[n]).max())
+            .flatten()
     }
 
     /// Whether `set` carries the vote or the commit of `voters`, and a step that only a learner
@@ -121,6 +254,60 @@ impl Voters {
         } else {
             let all = set.count_ones() * 2 > voters.count_ones();
             (all, all && !by_voters)
+        }
+    }
+
+    /// The steps of the node whose directory is lost.
+    fn wipe(&self, s: &VState, rule: Enough, out: &mut Vec<VState>) {
+        let mut to = |w: Wiped| {
+            out.push(VState {
+                wiped: Some(w),
+                ..s.clone()
+            })
+        };
+        match s.wiped {
+            None => {
+                // Wipe(n): its log and its vote are gone, and it is gated (`Gate::Shut`).
+                for n in (0..self.nodes).filter(|&n| s.len[n] > 0) {
+                    let mut ns = s.clone();
+                    ns.leader &= !(1 << n);
+                    (ns.term[n], ns.len[n], ns.log[n]) = (0, 0, [(0, 0); L]);
+                    ns.wiped = Some(Wiped {
+                        node: n as u8,
+                        floor: None,
+                        cleared: None,
+                    });
+                    out.push(ns);
+                }
+            }
+            // Settle(P): the nodes P answer its probe. (The lowest floors matter: a set of
+            // answers more only raises it.)
+            Some(w) if w.floor.is_none() => {
+                let others = ((1u8 << self.nodes) - 1) & !(1 << w.node);
+                let mut floors: Vec<u8> = (1..=others)
+                    .filter(|p| p & !others == 0)
+                    .filter_map(|p| self.floor(s, p, rule))
+                    .collect();
+                floors.sort_unstable();
+                floors.dedup();
+                for f in floors {
+                    to(Wiped {
+                        floor: Some(f),
+                        ..w
+                    });
+                }
+            }
+            // Clear(l): a leader at the floor or above answers.
+            Some(w) => {
+                for l in (0..self.nodes).filter(|&l| s.leader & (1 << l) != 0) {
+                    if w.cleared.is_none() && Some(s.term[l]) >= w.floor {
+                        to(Wiped {
+                            cleared: Some(s.term[l]),
+                            ..w
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -147,6 +334,9 @@ impl Model for Voters {
     type State = VState;
 
     fn init(&self) -> Vec<VState> {
+        if let Some(seed) = &self.seed {
+            return vec![seed.clone()];
+        }
         vec![VState {
             term: [0; N],
             len: [0; N],
@@ -156,6 +346,8 @@ impl Model for Voters {
             committed: [(0, 0); L],
             won: [0; T as usize + 1],
             changes: 0,
+            clients: 0,
+            wiped: None,
             bad: "",
         }]
     }
@@ -170,20 +362,26 @@ impl Model for Voters {
             }
         }
 
+        if let Some(rule) = self.tell {
+            self.wipe(s, rule, out);
+        }
+
         // Elect(c, Q)
-        for c in 0..N {
+        let gated = |v: usize| s.wiped.is_some_and(|w| w.node as usize == v);
+        for c in (0..self.nodes).filter(|&c| !gated(c)) {
             let own = self.voters(s, c);
             // (a node outside its own voters stands for nothing: a learner never does)
             if own & (1 << c) == 0 || s.term[c] >= self.terms {
                 continue;
             }
             let t = s.term[c] + 1;
-            for q in 0u8..(1 << N) {
+            for q in 0u8..(1 << self.nodes) {
                 if q & (1 << c) == 0 {
                     continue;
                 }
                 let grants = (0..N).filter(|&v| q & (1 << v) != 0).all(|v| {
-                    s.term[v] < t
+                    !gated(v)
+                        && s.term[v] < t
                         && (last_term(&s.log[c], s.len[c]), s.len[c])
                             >= (last_term(&s.log[v], s.len[v]), s.len[v])
                 });
@@ -209,7 +407,7 @@ impl Model for Voters {
                 }
                 *led = c as u8 + 1;
                 // (the library's leader appends a blank entry of its term at once)
-                if (s.len[c] as usize) < L {
+                if (s.len[c] as usize) < self.entries {
                     ns.log[c][s.len[c] as usize] = (t, 0);
                     ns.len[c] += 1;
                 }
@@ -225,11 +423,11 @@ impl Model for Voters {
             // Change(l, x): one voter added or removed.
             let ready = (!self.one_at_a_time || self.change_settled(s, l))
                 && (!self.own_term || self.own_term_committed(s, l));
-            if ready && s.changes < self.changes && (s.len[l] as usize) < L {
+            if ready && s.changes < self.changes && (s.len[l] as usize) < self.entries {
                 let v = self.voters(s, l);
-                for x in 0..N {
+                for x in 0..self.nodes {
                     let next = v ^ (1 << x);
-                    if next == 0 {
+                    if next.count_ones() < self.least {
                         continue;
                     }
                     let mut ns = s.clone();
@@ -240,8 +438,19 @@ impl Model for Voters {
                 }
             }
 
+            // Write(l): a client's entry.
+            if s.clients < self.clients && (s.len[l] as usize) < self.entries {
+                let mut ns = s.clone();
+                ns.log[l][s.len[l] as usize] = (s.term[l], 0);
+                ns.len[l] += 1;
+                ns.clients += 1;
+                out.push(ns);
+            }
+
             // Replicate(l, f, k): the first k entries of the leader's log, to any node.
-            for f in (0..N).filter(|&f| f != l && s.term[f] <= s.term[l]) {
+            let takes =
+                |f: usize| f != l && s.term[f] <= s.term[l] && Self::admits(s, f, s.term[l]);
+            for f in (0..self.nodes).filter(|&f| takes(f)) {
                 for k in 1..=s.len[l] {
                     let ku = k as usize;
                     let agrees = (0..ku.min(s.len[f] as usize)).all(|j| s.log[f][j] == s.log[l][j]);
@@ -312,6 +521,10 @@ impl Model for Voters {
                 }
                 ns.leader = mask(s.leader, p);
                 ns.committed = s.committed.map(e);
+                ns.wiped = s.wiped.map(|w| Wiped {
+                    node: p[w.node as usize] as u8,
+                    ..w
+                });
                 ns.won = s.won.map(|w| {
                     if w == 0 {
                         0
@@ -361,6 +574,34 @@ pub fn cases() -> Vec<Case> {
             (THREE, true, true, false),
         ),
     ];
+    type Run = fn() -> crate::checker::CheckResult;
+    // (a wiped voter's: the rule, and each it is not)
+    const LOST: Option<&str> = Some("CommittedAgree");
+    let wiped: [(&'static str, Option<&'static str>, Run); 7] = [
+        ("voters/MC_voters_wiped", None, || {
+            check_safety(&Voters::wiping(Enough::MajorityOfEach))
+        }),
+        ("voters/MC_voters_wiped_half_of_all", LOST, || {
+            check_safety(&Voters::wiping(Enough::Union))
+        }),
+        ("voters/MC_voters_wiped_half_of_each", LOST, || {
+            check_safety(&Voters::wiping(Enough::HalfOfEach))
+        }),
+        ("voters/MC_voters_wiped_grown", None, || {
+            check_safety(&Voters::grown(Enough::MajorityOfEach))
+        }),
+        ("voters/MC_voters_wiped_grown_rest_of_each", LOST, || {
+            check_safety(&Voters::grown(Enough::OrRestOfEach))
+        }),
+        ("voters/MC_voters_wiped_grown_from_two", None, || {
+            check_safety(&Voters::grown_from_two(Enough::MajorityOfEach))
+        }),
+        (
+            "voters/MC_voters_wiped_grown_from_two_half_of_all",
+            Some("NoCommittedLost"),
+            || check_safety(&Voters::grown_from_two(Enough::Union)),
+        ),
+    ];
     fn run<const K: usize>() -> crate::checker::CheckResult {
         let (init, a, b, c) = CASES[K].2;
         check_safety(&Voters::new(init, a, b, c))
@@ -376,6 +617,14 @@ pub fn cases() -> Vec<Case> {
             nightly: false,
             run,
         })
+        .chain(wiped.map(|(name, expect, run)| Case {
+            name,
+            spec: "Voters",
+            source_file: file!(),
+            expect,
+            nightly: false,
+            run,
+        }))
         .collect()
 }
 
@@ -415,5 +664,69 @@ mod tests {
         assert!(counts.iter().all(|c| c.violated.is_none()), "{counts:?}");
         let distinct: Vec<usize> = counts.iter().map(|c| c.distinct).collect();
         assert_eq!(distinct, vec![40_071, 30_583, 278_257]);
+    }
+
+    /// Why (mutants): the rules themselves, on answers that tell them apart. Node 1 is wiped, and
+    /// every other node, in term 1, names the voters `set`: those of `of` answer.
+    #[test]
+    fn each_rule_takes_the_answers_it_says() {
+        let floor = |rule, set: u8, of: u8| {
+            let v = Voters::wiping(rule);
+            let mut s = v.init().remove(0);
+            for n in [0, 2, 3] {
+                (s.term[n], s.len[n], s.log[n][0]) = (1, 1, (1, set));
+            }
+            s.wiped = Some(Wiped {
+                node: 1,
+                floor: None,
+                cleared: None,
+            });
+            v.floor(&s, of, rule)
+        };
+        use Enough::{HalfOfEach, MajorityOfEach, OrRestOfEach, Union};
+        // (a majority of three; of two there is none without node 1, but every other node)
+        assert_eq!(floor(MajorityOfEach, 0b0111, 0b0101), Some(1));
+        assert_eq!(floor(MajorityOfEach, 0b0111, 0b0001), None);
+        assert_eq!(floor(MajorityOfEach, 0b0110, 0b0101), None);
+        assert_eq!(floor(MajorityOfEach, 0b0110, 0b1101), Some(1));
+        // (the rest of the set, where it is less than a majority)
+        assert_eq!(floor(OrRestOfEach, 0b0110, 0b0100), Some(1));
+        assert_eq!(floor(OrRestOfEach, 0b1111, 0b0101), None);
+        assert_eq!(floor(OrRestOfEach, 0b1101, 0b0101), Some(1));
+        for half in [HalfOfEach, Union] {
+            assert_eq!(floor(half, 0b1111, 0b0101), Some(1));
+            assert_eq!(floor(half, 0b1111, 0b0001), None);
+        }
+        // (a grown cluster's log has room for a leader's blank entry and a client's)
+        assert_eq!(Voters::grown(MajorityOfEach).entries, 5);
+        assert_eq!(Voters::grown_from_two(MajorityOfEach).entries, 6);
+    }
+
+    /// `told`'s rules at small bounds: the states each took to its counterexample, and those
+    /// the rule holds over (two terms, one change or one client's entry).
+    #[test]
+    fn a_wiped_voter_s_floor_takes_a_majority_of_each_set() {
+        let run = |rule, changes, clients| {
+            let mut v = Voters::wiping(rule);
+            (v.changes, v.clients) = (changes, clients);
+            let r = check_safety(&v);
+            (r.violated, r.distinct)
+        };
+        assert_eq!(run(Enough::Union, 1, 1), (Some("CommittedAgree"), 186_439));
+        assert_eq!(
+            run(Enough::HalfOfEach, 1, 1),
+            (Some("CommittedAgree"), 181_745)
+        );
+        assert_eq!(run(Enough::MajorityOfEach, 1, 0), (None, 27_732));
+        assert_eq!(run(Enough::MajorityOfEach, 0, 1), (None, 55_123));
+        // (a grown cluster, no client's entry: the states alone tell the rules apart)
+        let grown = |v: Voters| {
+            let r = check_safety(&Voters { clients: 0, ..v });
+            (r.violated, r.distinct)
+        };
+        let rule = Enough::MajorityOfEach;
+        assert_eq!(grown(Voters::grown(rule)), (None, 198_962));
+        assert_eq!(grown(Voters::grown(Enough::OrRestOfEach)), (None, 224_307));
+        assert_eq!(grown(Voters::grown_from_two(rule)), (None, 269_506));
     }
 }

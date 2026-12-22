@@ -60,3 +60,10 @@ Feature: One node runs an owned stream's owner by itself
     When owner "second" takes stream "session-5" over
     And owner "second" appends 2 events to stream "session-5"
     Then owner "second" reads every acknowledged event of stream "session-5" at its number, 5 of them
+
+  Scenario: A stream a plain writer wrote is no owner's to claim, and the writer writes on
+    Given a 1-node cluster with 1 MiB segments
+    When a writer appends 3 batches of 100 bytes to stream "session-6" with 1 copy
+    Then owner "first" taking stream "session-6" over through node 0 is refused, as a writer wrote it
+    When the writer appends 3 more batches
+    Then owner "first" taking stream "session-6" over through node 0 is refused, as a writer wrote it

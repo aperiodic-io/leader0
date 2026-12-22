@@ -1,11 +1,11 @@
-//! Three rules of an owned stream's coordinator (`crates/node/src/owned/coordinator.rs`,
-//! `Coordinator::step`) and its host (`crates/node/src/owner.rs`) for appends: an append's
+//! Three rules of an owned stream's coordinator (`crates/cluster/src/owner/coordinator.rs`,
+//! `Coordinator::step`) and its host (`crates/cluster/src/owner.rs`) for appends: an append's
 //! answers are matched to the request that sent them, an outcome is decided only once each of
 //! its sends is answered, and an append whose future is dropped leaves its owner taking no
 //! other append. It is not a model of the engine and host whole: the takeover is one step, and
 //! sync and catch-up, reads, `current`, the lookup, tells and tellings, and the host's routing
 //! (`drive`, `start_tells`) are not modelled (the differential check
-//! `owned::coordinator::model_coordinator` and `owned.rs`'s `OwnedStreams` are theirs). The
+//! `owner::coordinator::model_coordinator` and `owned.rs`'s `OwnedStreams` are theirs). The
 //! protocol the sends serve (promises, ranking, catch-up, lists) is `owned.rs`'s, and what moving
 //! the owner into a node adds (a claim again, `reclaim`, `expect`) is `owner_rpc.rs`'s.
 //!

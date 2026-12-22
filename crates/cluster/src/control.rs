@@ -569,7 +569,7 @@ impl<T: Tenancy> PlaneOf<T> {
 
     /// The plane that stopped at what it cannot serve (`consensus::Machine::apply`): its copy
     /// is no state, confirmed by nothing, as a node's that has started and asked none
-    /// (crates/models-private/src/brands.rs, `forget`; crates/models/src/editions.rs, `fence`).
+    /// (crates/models/src/brands.rs, `forget`; crates/models/src/editions.rs, `fence`).
     pub fn stop(&self) {
         *self.copy.write() = Default::default();
         // and fences the node's storage as a fatal error does: it takes no write or replicate

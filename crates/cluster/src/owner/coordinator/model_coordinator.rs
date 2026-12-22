@@ -1,7 +1,7 @@
 //! Differential check of the owned coordinator (spec/OWNED.md §10): the same random schedules
 //! of client requests, faults and timing replayed against the owner before its coordinator was
 //! a state machine (`reference`, the old inline path, which shares no quorum or ranking helper
-//! with the engine: `owned::decide::model_decide`'s copies) and the new host and engine
+//! with the engine: `owner::decide::model_decide`'s copies) and the new host and engine
 //! (`crate::owner::serve_`, `Owner`, `Coordinator::step`). Both run on a paused clock against
 //! simulated nodes of their own, which answer as a replica does and whose faults are drawn
 //! per node and per call: a request not sent (`NotSent`), lost before or after the node took
@@ -20,7 +20,7 @@
 //! of answers fed in order, and a stale answer changes nothing.
 
 use super::*;
-use crate::addon::NoAddon;
+use crate::control::Edition;
 use crate::owner::{self, Mesh, Net, Owners};
 use leader0_wire::proto::{Frame, Kind, Member, OwnerReq, OwnerResp, decode_owner};
 use proptest::prelude::*;
@@ -626,9 +626,9 @@ fn replay(schedule: &[Step], seed: u64, flaky: u64, new: bool) -> (Vec<String>, 
     rt.block_on(async move {
         let sim = Sim::new(seed, flaky, 3);
         let net: Arc<dyn Net> = sim.clone();
-        let mesh = Mesh::<NoAddon>::sim(vec![0, 1, 2], net);
+        let mesh = Mesh::<Edition>::sim(vec![0, 1, 2], net);
         let mesh = move || mesh.clone();
-        let (mut owners, mut old) = (Owners::<NoAddon>::default(), reference::Owners::default());
+        let (mut owners, mut old) = (Owners::<Edition>::default(), reference::Owners::default());
         let mut client = Client { epoch: 1, len: 0 };
         let mut out = vec![];
         for (k, step) in schedule.iter().enumerate() {
@@ -1169,6 +1169,62 @@ mod engine {
         assert!(!said.contains("Claimed"), "{said}");
     }
 
+    /// Why (rule `delete_refuses`): a delete that lands once every node promised makes the log the
+    /// claim adopted a deleted generation's, and each node refuses it (`Refused::Deleted`). The
+    /// claim adopts again above that floor: it holds the stream, empty, rather than fail or take
+    /// a deleted event.
+    #[test]
+    fn a_claim_whose_log_is_deleted_under_it_starts_the_stream_again() {
+        let sim = Sim::new(0, 0, 3);
+        for n in &mut *sim.nodes.lock().unwrap() {
+            (n.fence, n.log) = (5, vec![(5, 0)]);
+            let b = owner_batch(5, 0, &[b"deleted".to_vec()]);
+            n.batches.insert(0, (5, 1, b));
+        }
+        // (once all promised, the stream is deleted on them: floor 8)
+        let mut pick = |_: usize| {
+            let promised = (sim.sent.lock().unwrap().iter())
+                .all(|s| s.iter().any(|r| r.contains("\"op\":\"promise\"")));
+            if promised {
+                for n in &mut *sim.nodes.lock().unwrap() {
+                    n.floor = 8;
+                }
+            }
+            0
+        };
+        let (mut co, acts) = Coordinator::takeover(STREAM, 11, vec![0, 1, 2]);
+        let (said, _) = run(&sim, &mut co, acts, &mut pick, false, &[], 0);
+        assert!(said.contains("Claimed"), "{said}");
+        assert_eq!(co.len(), 0);
+        for n in &*sim.nodes.lock().unwrap() {
+            assert_eq!(n.log, [(11, 0)]);
+        }
+    }
+
+    /// Why (rule: a majority of each list a node names): an owner asks its nodes whether it is
+    /// still the stream's while the placement grows to five. Two answers are a majority of the
+    /// three it claimed on, not of the five they name: a newer owner may hold the other three,
+    /// so the ask fails rather than say it is current.
+    #[test]
+    fn an_owner_is_current_only_by_a_majority_of_each_list_its_nodes_name() {
+        for (lists, current) in [(vec![0b111], true), (vec![0b111, 0b11111], false)] {
+            let sim = Sim::new(0, 0, 3);
+            let (mut co, acts) = Coordinator::takeover(STREAM, 1, vec![0, 1, 2]);
+            let mut first = |_: usize| 0;
+            let (said, _) = run(&sim, &mut co, acts, &mut first, false, &[], 0);
+            assert!(said.contains("Claimed"), "{said}");
+            {
+                let mut nodes = sim.nodes.lock().unwrap();
+                nodes[2].down = true;
+                (nodes[0].lists, nodes[1].lists) = (lists.clone(), lists);
+            }
+            let acts = co.current();
+            let (said, _) = run(&sim, &mut co, acts, &mut first, false, &[], 0);
+            assert_eq!(said.contains("Current(true)"), current, "{said}");
+            assert_eq!(said.contains("nodes needed answered"), !current, "{said}");
+        }
+    }
+
     /// Why: `Owner::append` is public (an addon's fork appends through it): bytes that are no
     /// batch fail the append before anything is sent, and a telling of no nodes ends at once.
     #[test]
@@ -1544,9 +1600,9 @@ fn bench_the_coordinator() {
         let sim = Sim::new(0, 0, 3);
         sim.quiet.store(true, std::sync::atomic::Ordering::Relaxed);
         let net: Arc<dyn Net> = sim.clone();
-        let mesh = Mesh::<NoAddon>::sim(vec![0, 1, 2], net);
+        let mesh = Mesh::<Edition>::sim(vec![0, 1, 2], net);
         let mesh = move || mesh.clone();
-        let (owners, old) = (Owners::<NoAddon>::default(), reference::Owners::default());
+        let (owners, old) = (Owners::<Edition>::default(), reference::Owners::default());
         let ask = |req: OwnerReq, tail: Bytes| async {
             let body = match new {
                 true => owner::serve_with(&owners, &mesh, req, tail).await,
@@ -1604,9 +1660,9 @@ fn allocations(new: bool, n: u64) -> (u64, u64) {
         let sim = Sim::new(0, 0, 3);
         sim.quiet.store(true, std::sync::atomic::Ordering::Relaxed);
         let net: Arc<dyn Net> = sim.clone();
-        let mesh = Mesh::<NoAddon>::sim(vec![0, 1, 2], net);
+        let mesh = Mesh::<Edition>::sim(vec![0, 1, 2], net);
         let mesh = move || mesh.clone();
-        let (owners, old) = (Owners::<NoAddon>::default(), reference::Owners::default());
+        let (owners, old) = (Owners::<Edition>::default(), reference::Owners::default());
         let ask = |req: OwnerReq, tail: Bytes| async {
             let body = match new {
                 true => owner::serve_with(&owners, &mesh, req, tail).await,

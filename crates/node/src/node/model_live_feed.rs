@@ -264,12 +264,6 @@ impl ext::Ext for ToggleExt {
     fn domain(&self) -> String {
         "a".into()
     }
-    fn members(&self) -> Vec<u32> {
-        vec![0]
-    }
-    fn peer_owner(self: Arc<Self>, _: u32, _: Control) -> BoxFuture<'static, Result<Frame>> {
-        Box::pin(async { anyhow::bail!("no peers") })
-    }
     fn holds(&self, _: &str) -> bool {
         self.held.load(Ordering::Acquire)
     }
@@ -393,8 +387,6 @@ async fn direct_multicast_enforces_holds_and_key_revocation() {
     });
     let ext_dyn: Arc<dyn ext::Ext> = ext.clone();
     node.ext.set(Arc::downgrade(&ext_dyn)).unwrap();
-    // (hooks that say nothing of owned classes claim no stream by one, `Ext::classed`)
-    assert!(!node.owned_classed("s"));
 
     // 1. Key revoked while parked on direct multicast.
     let key = Ident::Key(Presented {

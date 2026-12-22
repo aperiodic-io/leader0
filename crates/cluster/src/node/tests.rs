@@ -364,6 +364,47 @@ mod props_tokens {
         release.0.send(()).unwrap();
         drop(asking);
     }
+    /// Why (mutants): the leading node reconciles the control plane's learners with its list, and
+    /// says whether an operator gave it (`Consensus::reconcile`). On its own config, which an
+    /// operator's list may have added to elsewhere, it removes no learner; on an operator's
+    /// list that leaves the learner out, it does.
+    #[cfg(feature = "enterprise")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_leader_removes_a_learner_on_an_operator_s_list_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "t".into());
+        c.control = true;
+        let node = Node::open(c).await.unwrap();
+        node.spawn_listeners().await.unwrap();
+        let plane = node.consensus.get().unwrap().clone();
+        let learners = async |want: &[u64], within: Duration| {
+            let t = Instant::now();
+            while plane.members().learners != want && t.elapsed() < within {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            plane.members().learners
+        };
+        // (as a leader on a list that names node 1 adds it: refused until this node leads)
+        let t = Instant::now();
+        while plane.members().learners != [1] {
+            assert!(t.elapsed() < Duration::from_secs(60), "node 1 not added");
+            let _ = plane.reconcile(&[0, 1].into(), true).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (version, nodes) = node.placement();
+        assert_eq!((version, nodes.len()), (0, 1), "its config's list");
+        let passes = Duration::from_millis(3 * crate::control::CONFIRM_MS);
+        assert_eq!(
+            learners(&[], passes).await,
+            [1],
+            "removed by a config's list"
+        );
+        let rules = node.members().rules.clone();
+        assert!(node.adopt_list(1, nodes, rules).await.unwrap());
+        assert_eq!(learners(&[], Duration::from_secs(60)).await, [0; 0]);
+        node.shutdown().await;
+    }
+
     /// Why: a commit the disk holds for good, or a node that knows a leader and whose commits
     /// keep failing, is not "no leader", and would hold the test for ever: past the backstop,
     /// by the clock, it ends the test, saying so (the review of an earlier change).
@@ -1307,7 +1348,7 @@ mod model_limiter {
     }
 
     /// Why: the rate of a key is counted on one node of the cluster, whichever node an append
-    /// reaches (crates/models-private/src/rate.rs, `forward`): a node that is not first in the key's
+    /// reaches (crates/models/src/rate.rs, `forward`): a node that is not first in the key's
     /// order passes the append to it, and a node asked that way counts it and passes it on
     /// to none. Three nodes, a call at each: only the first holds a counter. (Mutants of
     /// `admit_rate`: no forwarding, forwarding by the wrong comparison, and to the wrong peer.)
@@ -1381,7 +1422,7 @@ mod model_limiter {
     }
 
     /// Why: every node and gateway must pick the same node to count a rate, whatever order
-    /// its list is in, or the rate is counted twice (crates/models-private/src/rate.rs,
+    /// its list is in, or the rate is counted twice (crates/models/src/rate.rs,
     /// `shared_order`); and a key must pick its node by its digest, or every rate of the
     /// cluster is counted on the lowest node (a mutant of `rate_order`: `if !ids.is_empty()`
     /// without its `!`, which never turned a list, and divided by zero for none).
@@ -1892,24 +1933,89 @@ mod props_since {
                 rules: rules.clone(),
                 handed_off: since.is_empty(),
                 since: since.clone(),
+                forgot: Forgot::default(),
             };
             let mut v = serde_json::to_value(&f).unwrap();
-            let (m, handed_off, got) = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).unwrap();
+            let (m, handed_off, got, _) = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).unwrap();
             prop_assert_eq!((m.version, handed_off), (7, since.is_empty()));
             prop_assert_eq!(&got, &since);
             v["format"] = 3.into();
             for l in v["since"].as_array_mut().unwrap() {
                 l.as_object_mut().unwrap().remove("version");
             }
-            let (_, _, got) = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).unwrap();
+            let (_, _, got, _) = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).unwrap();
             let config: Vec<Listed> = since.iter().map(|l| Listed { version: 0, ..l.clone() }).collect();
             prop_assert_eq!(&got, &config);
             v["format"] = 2.into();
             v.as_object_mut().unwrap().remove("since");
             let why = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).err().map(|e| format!("{e:#}")).unwrap_or_default();
-            prop_assert!(why.contains("format 2") && why.contains("reads 3 to 4") && why.contains("a release before"), "{}", why);
+            prop_assert!(why.contains("format 2") && why.contains("reads 3 to 5") && why.contains("a release before"), "{}", why);
             v["format"] = (PLACEMENT_FORMAT + 1).into();
             prop_assert!(decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).is_err());
+        }
+
+        /// Why (OwnedConfig rule `forget_refuses`): a node that settled without another says so
+        /// across a restart, or it would promise a claim of a stream that node may hold a batch
+        /// of. Along settles that forget nodes and nodes heard again, what it keeps names a
+        /// node of a stream exactly while a list it settled from placed the stream there, that
+        /// node silent then or since, not heard again, and the list did not own the stream (a
+        /// config's list, version 0, says nothing by its classes). A record with some is of
+        /// format 5, which the release before refuses; with none it is one that release reads.
+        #[test]
+        fn a_node_keeps_which_nodes_it_settled_without_till_it_hears_them(
+            steps in prop::collection::vec(
+                (0u64..3, prop::collection::btree_set(0u32..6, 1..6), any::<bool>(), 0u32..64, any::<bool>()),
+                1..8,
+            ),
+        ) {
+            let cfg = NodeConfig::single(0, "d0", "/nowhere".into(), "tok".into());
+            let mut forgot = Forgot::default();
+            // (the reference: each list settled from with a silent node of it, and the silent)
+            let (mut kept, mut silent) = (Vec::<Listed>::new(), BTreeSet::<u32>::new());
+            for (version, on, classed, bits, settles) in steps {
+                let some = ids(bits);
+                if settles {
+                    let mut rules = Rules { target_copies: 2, ..cfg.rules() };
+                    if classed {
+                        rules.owned.insert("o/*".into(), true);
+                    }
+                    let l = Listed { version, nodes: on.iter().copied().map(member).collect(), rules };
+                    let gone: Vec<u32> = some.into_iter().filter(|id| on.contains(id)).collect();
+                    forgot.add(&gone, std::slice::from_ref(&l));
+                    if !gone.is_empty() {
+                        kept.push(l);
+                    }
+                    silent.extend(gone);
+                } else {
+                    forgot.strike(&some);
+                    silent.retain(|id| !some.contains(id));
+                    kept.retain(|l| l.nodes.iter().any(|n| silent.contains(&n.id)));
+                }
+                prop_assert_eq!(forgot.nodes.iter().copied().collect::<BTreeSet<_>>(), silent.clone());
+                prop_assert_eq!(forgot.is_empty(), silent.is_empty());
+                prop_assert_eq!(forgot.lists.is_empty(), silent.is_empty(), "lists kept for no node");
+                for stream in ["o/a", "o/b", "p/a", "p/b", "p/c"] {
+                    let on = |l: &&Listed| placed_by(stream, &l.nodes, &l.rules).iter().any(|id| silent.contains(id));
+                    let owns = |l: &&Listed| l.version > 0 && stream.starts_with("o/") && !l.rules.owned.is_empty();
+                    let want = kept.iter().any(|l| on(&l) && !owns(&l));
+                    let got = forgot.one_of(stream);
+                    prop_assert_eq!(got.is_some(), want, "{}", stream);
+                    prop_assert!(got.is_none_or(|id| silent.contains(&id)));
+                }
+            }
+            let f = PlacementFile {
+                format: PLACEMENT_FORMAT,
+                version: 7,
+                nodes: (0..3).map(member).collect(),
+                rules: cfg.rules(),
+                handed_off: true,
+                since: vec![],
+                forgot: forgot.clone(),
+            };
+            let v = serde_json::to_value(&f).unwrap();
+            prop_assert_eq!(v.get("forgot").is_some(), !forgot.is_empty());
+            let (_, _, _, got) = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).unwrap();
+            prop_assert_eq!(got, forgot);
         }
 
         /// Why: a node asks an earlier list for a stream's nodes (`pull_copies`), and decides by
@@ -1931,6 +2037,95 @@ mod props_since {
             let back: Vec<Member> = nodes.iter().rev().cloned().collect();
             prop_assert_eq!(placed_by(&stream, &back, &rules), on);
         }
+    }
+}
+
+/// The nodes a node settled without, met one by one (OwnedConfig `Settle`, `Meet`:
+/// crates/models/src/owned_config.rs), step by step on one node with peers.
+#[cfg(test)]
+mod model_forgot {
+    use super::*;
+    use leader0_node::test_util::{Buf, reserve, single};
+
+    /// Node 0, that settled without nodes 1 and 2: 1 is back and settled, 2 answers nothing.
+    /// Neither asked node 0 for its log.
+    async fn node(dir: &std::path::Path) -> (Arc<Node>, Arc<Node>) {
+        let ((_held, at), (_held2, gone)) = (reserve(), reserve());
+        let peer = |id: u32, at: std::net::SocketAddr| PeerConfig {
+            id,
+            domain: format!("d{id}"),
+            addr: format!("tcp://{at}"),
+        };
+        let mut c = single(1, "d1", dir.join("1"), "tok".into());
+        c.listen_tcp = Some(at);
+        let back = Node::open(c).await.unwrap();
+        back.spawn_listeners().await.unwrap();
+        let mut c = single(0, "d0", dir.join("0"), "tok".into());
+        c.peers = vec![peer(1, at), peer(2, gone)];
+        let node = Node::open(c).await.unwrap();
+        node.forgot.lock().nodes = vec![1, 2];
+        (node, back)
+    }
+
+    fn asked(n: &Node) -> u32 {
+        n.asked_by.load(Ordering::Relaxed)
+    }
+
+    /// Why: a node forgotten is asked only once it asked for this node's log, or a machine lost
+    /// for good would cost each pass a timeout; one that asked and is gone again is not asked
+    /// till it asks anew, and what the others asked stands.
+    #[tokio::test]
+    async fn a_forgotten_node_is_asked_only_once_it_asked() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, _back) = node(d.path()).await;
+        n.meet_forgotten().await.unwrap();
+        assert_eq!(
+            n.forgot.lock().nodes,
+            [1, 2],
+            "met, though it asked nothing"
+        );
+        n.asked_by.store(mask(&[1, 2]), Ordering::Relaxed);
+        n.meet_forgotten().await.unwrap();
+        assert_eq!(n.forgot.lock().nodes, [2]);
+        assert_eq!(asked(&n), mask(&[1]), "node 2 is gone again");
+    }
+
+    /// Why (rule `meet_waits`): a node met by one list is not struck off once a newer one was
+    /// adopted meanwhile: by the list it goes by it may take a plain write yet.
+    #[tokio::test]
+    async fn a_node_met_as_a_newer_list_is_adopted_is_not_struck_off() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, _back) = node(d.path()).await;
+        n.asked_by.store(mask(&[1]), Ordering::Relaxed);
+        let mut meet = std::pin::pin!(n.meet_forgotten());
+        // (one poll: it goes by the list it has, and waits for node 1's answer)
+        assert!(futures::poll!(meet.as_mut()).is_pending());
+        let m = n.members();
+        assert!(n.adopt(1, m.nodes.clone()).await.unwrap());
+        meet.await.unwrap();
+        assert_eq!(n.forgot.lock().nodes, [1, 2]);
+    }
+
+    /// Why: a node that did not answer the settle is met only once it asks after it, what it
+    /// asked before being of the time it was up; and the log names it, for the operator who
+    /// must bring it back. A settle that heard every node says nothing.
+    #[tokio::test]
+    async fn a_settle_without_a_node_forgets_what_it_asked_and_says_so() {
+        let buf = Buf::default();
+        let sub = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(buf.clone())
+            .finish();
+        let _sub = tracing::subscriber::set_default(sub);
+        let d = tempfile::tempdir().unwrap();
+        let (n, _back) = node(d.path()).await;
+        n.asked_by.store(mask(&[1, 2]), Ordering::Relaxed);
+        let said = || buf.text().contains("settled without nodes");
+        n.record_handed_off(0, &[]).await.unwrap();
+        assert!(!said() && asked(&n) == mask(&[1, 2]));
+        n.record_handed_off(0, &[2]).await.unwrap();
+        assert!(said(), "{}", buf.text());
+        assert_eq!(asked(&n), mask(&[1]));
     }
 }
 
@@ -7661,6 +7856,7 @@ mod props_export {
             rules: c.rules(),
             handed_off: true,
             since: vec![],
+            forgot: Forgot::default(),
         };
         std::fs::create_dir_all(d.path()).unwrap();
         std::fs::write(
@@ -8444,6 +8640,9 @@ mod model_owned_class {
         let (_, errors) = node.hand_off().await;
         assert!(errors.is_empty(), "{errors:?}");
         assert!(node.classed("o/x") && !node.classed("p/x"));
+        // (an owner on this node claims by it: what its takeover asks)
+        let mesh = crate::owner::Mesh::of(&node);
+        assert!(mesh.classed("o/x") && !mesh.classed("p/x"));
         // (repair copies a peer's batch all the same: it holds what a peer took)
         let b = Batch::parse(plain("o/x", 2)).unwrap();
         let repaired = node.local.store_local(&b, false).await.unwrap();
@@ -8619,7 +8818,6 @@ mod model_owned_class {
         for (key, classed) in [((2, 7), true), ((1, 7), false)] {
             node.heard_list(1, Some((key, &owning)));
             assert_eq!(node.classed("o/x"), classed, "{key:?}");
-            assert_eq!(<Node as ext::Ext>::classed(&node, "o/x"), classed);
         }
     }
 

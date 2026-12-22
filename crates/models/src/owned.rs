@@ -56,11 +56,12 @@
 //!
 //! What an owner's client is told (`told`, found by the Jepsen suite: jepsen/README.md, `owned`):
 //! - `Refuse(o)` (`Owner::append`'s end when fewer than a majority took the batch, `not_taken` in
-//!   crates/node/src/owner.rs): the client of `o`'s last entry is told it was refused, which
+//!   crates/cluster/src/owner.rs): the client of `o`'s last entry is told it was refused, which
 //!   says nothing of it is read; `o` then appends nothing more (its caller takes over again).
 //!   `RefusedNotAcked`: no entry a client was told refused is ever acknowledged. Its rule:
 //! - `refuse_unheld`: an append is told refused only when none holds the entry: each node refused
-//!   it or was sent nothing (down: it could not be dialled, `NotSent`); one node's refusal with
+//!   it or was sent nothing (down: it could not be dialled, or it left
+//!   the list: `NotSent`); one node's refusal with
 //!   another holding it, or sent it and not answering, is an outcome unknown (off, as the SDKs were: one node refusing and fewer than a majority taking it was a
 //!   refusal, and a newer owner's takeover that took the holder's copy as the best acknowledged
 //!   the entry: `MC_owned_told_one_refusal`).
@@ -1631,7 +1632,7 @@ fn run_lists(
 // - `ChangeCopies` (`Node::adopt_list` of a list with other `copies`, at every node at once,
 //   gated as the controller gives lists: every node settled under the one before): the stream
 //   on five nodes. A node the list adds is new to the stream (`gained`).
-// - `Begin(o)` (`Owner::takeover`'s `ask_all`): the owner reads how many nodes the stream has
+// - `Begin(o)` (`Coordinator::takeover`'s `Control::Nodes`): the owner reads how many nodes the stream has
 //   from one node, and keeps a majority of that number as `need`.
 // - `Promise(o, n)` (`owned::Copy::promise`, by `Node::owned_control`): a node of the stream not
 //   new to it (OwnedLists rule `gained_refuses`) raises its fence to the epoch and hands over

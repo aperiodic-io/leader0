@@ -8,7 +8,7 @@ use crate::node::{NodeConfig, NodeOf, PeerConfig};
 use crate::proto::{Control, ControlResp};
 use crate::transport::Addr;
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -491,23 +491,28 @@ fn set_purge_delay() {
 }
 
 /// Core's binary (`leader0-node`): the cluster's commands, for a node of no tenant.
-pub fn core() -> Result<()> {
-    core_as::<leader0_node::addon::NoAddon>()
+pub fn core(bin: &'static str) -> Result<()> {
+    core_as::<leader0_node::addon::NoAddon>(bin)
 }
 
 /// `core` of a build whose node has addon `X` (the binary of a build with one).
-pub fn core_as<X: leader0_node::addon::Addon>() -> Result<()> {
-    main::<NoTenants<X>, NoCommands>(async |x| match x {})
+pub fn core_as<X: leader0_node::addon::Addon>(bin: &'static str) -> Result<()> {
+    main::<NoTenants<X>, NoCommands>(bin, async |x| match x {})
 }
 
-/// The binary of an edition `T` with its own commands `X`, which `edition` runs.
-pub fn main<T: Tenancy, X: Subcommand>(edition: impl AsyncFnOnce(X) -> Result<()>) -> Result<()> {
+/// The binary `bin` (its `--version` says so) of an edition `T` with its own commands `X`, which
+/// `edition` runs.
+pub fn main<T: Tenancy, X: Subcommand>(
+    bin: &'static str,
+    edition: impl AsyncFnOnce(X) -> Result<()>,
+) -> Result<()> {
     // (first: a page the allocator touches before it is huge for good)
     no_huge_pages();
     #[cfg(feature = "mimalloc")]
     set_purge_delay();
     not_simulated()?;
-    let cli = Cli::<X>::parse();
+    let cli = Cli::<X>::from_arg_matches(&Cli::<X>::command().name(bin).get_matches())
+        .unwrap_or_else(|e| e.exit());
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),

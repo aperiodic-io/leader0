@@ -1551,7 +1551,7 @@ the nodes the list adds, and off the nodes it leaves out.
   (`ControlResp::Copy`'s `lists`) names the stream's nodes by the list it goes by and by each
   list since it last settled (`Node::owner_lists`), and an owner's takeover (its promises and
   its sync) and each append are taken only by a majority of each of them, beside the majority
-  of the count it read at its takeover (`Owner::enough`; OwnedCopies in
+  of the count it read at its takeover (`Coordinator::enough`; OwnedCopies in
   crates/models/src/owned.rs). The count alone, read from one node, let the copies change
   under it: raised from three to five, two of five took an append and it was acknowledged. An
   append a node answers fenced is not acknowledged: the owner steps down.
@@ -1592,7 +1592,8 @@ the nodes the list adds, and off the nodes it leaves out.
 - **A delete during a move** asks every node for the stream's writers and counts the answers
   of the stream's nodes: a leaving node may hold writers the new nodes do not yet.
 - **Operators see** `leader0_placement_version`, `leader0_streams_leaving` (streams a node is
-  handing off) and `leader0_streams_released_total`.
+  handing off), `leader0_streams_released_total` and `leader0_settled_without{node}` (a node
+  left out while it was down: docs/runbooks/replace-a-node.md, step 5).
 
 Limits.
 - **Clients are not told, but find out.** A client that asks where a stream is learns the

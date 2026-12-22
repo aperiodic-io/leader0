@@ -427,11 +427,98 @@ impl Model for Propose {
 }
 
 // ============================================================================
+// Reconcile: `Consensus::reconcile` (crates/cluster/src/consensus.rs)
+// ============================================================================
+
+/// Three nodes, each on the config it started with (list 0) until it learns an operator's list:
+/// 1, which names a node more, or 2 after it, which leaves that one out again. Whoever leads
+/// makes the log's learners its own list's.
+struct Reconcile {
+    /// Only a leader on an operator's list removes a learner its list leaves out. Off: any does.
+    listed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct RcState {
+    /// The list each node goes by.
+    list: [u8; 3],
+    leader: u8,
+    /// Whether the log has the added node as a learner.
+    has: bool,
+    /// Whether it ever did.
+    had: bool,
+}
+
+impl Model for Reconcile {
+    type State = RcState;
+
+    fn init(&self) -> Vec<RcState> {
+        vec![RcState {
+            list: [0; 3],
+            leader: 0,
+            has: false,
+            had: false,
+        }]
+    }
+
+    fn next(&self, s: &RcState, out: &mut Vec<RcState>) {
+        for n in 0..3 {
+            // Learn(n): a newer list. Elect(n).
+            for newer in s.list[n] + 1..=2 {
+                let mut ns = *s;
+                ns.list[n] = newer;
+                out.push(ns);
+            }
+            out.push(RcState {
+                leader: n as u8,
+                ..*s
+            });
+        }
+        // Reconcile, by the leader
+        let list = s.list[s.leader as usize];
+        if list == 1 {
+            out.push(RcState {
+                has: true,
+                had: true,
+                ..*s
+            });
+        } else if s.has && (list > 0 || !self.listed) {
+            out.push(RcState { has: false, ..*s });
+        }
+    }
+
+    fn check_inv(&self, s: &RcState, _has_next: bool) -> Result<(), &'static str> {
+        // a learner an operator's list added stays while no node knows of a list that leaves it out
+        if s.had && !s.has && !s.list.contains(&2) {
+            return Err("AddedStays");
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
 // Cases
 // ============================================================================
 
 pub fn cases() -> Vec<Case> {
     vec![
+        // Reconcile
+        Case {
+            name: "control/MC_reconcile",
+            spec: "Reconcile",
+            source_file: file!(),
+            expect: None,
+            nightly: false,
+            run: || check_safety(&Reconcile { listed: true }),
+        },
+        Case {
+            name: "control/MC_reconcile_by_config",
+            spec: "Reconcile",
+            source_file: file!(),
+            expect: Some("AddedStays"),
+            nightly: false,
+            run: || check_safety(&Reconcile { listed: false }),
+        },
         // Propose
         Case {
             name: "control/MC_propose",
@@ -661,4 +748,31 @@ pub fn cases() -> Vec<Case> {
             },
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Why: a rule that lets no learner go would keep `AddedStays` too. With the rule a learner
+    /// the newest list leaves out is removed, by a leader on that list.
+    #[test]
+    fn a_learner_left_out_by_the_newest_list_goes() {
+        let m = Reconcile { listed: true };
+        let s = RcState {
+            list: [2, 1, 0],
+            leader: 0,
+            has: true,
+            had: true,
+        };
+        let mut out = Vec::new();
+        m.next(&s, &mut out);
+        assert!(out.iter().any(|n| !n.has));
+        out.clear();
+        m.next(&RcState { leader: 2, ..s }, &mut out);
+        assert!(out.iter().all(|n| n.has), "removed by a config's list");
+        assert_eq!(check_safety(&m).distinct, 216);
+        let by_config = check_safety(&Reconcile { listed: false });
+        assert_eq!(by_config.violated, Some("AddedStays"));
+    }
 }

@@ -88,6 +88,10 @@ pub const PATIENCE: Duration = Duration::from_secs(5);
 /// A node rejoining asks its peers again after this.
 const RETRY: Duration = Duration::from_millis(200);
 
+/// The nodes a list names, as it is when asked (`Config::listed`); None: no one can say (the
+/// node is stopping), which is no list that names none.
+pub type Listed = Arc<dyn Fn() -> Option<Vec<u64>> + Send + Sync>;
+
 pub struct Config {
     /// This node.
     pub id: u64,
@@ -100,6 +104,9 @@ pub struct Config {
     /// Every node of the cluster, this one included; empty: the voters. The others are
     /// learners, and every one is asked whether the cluster has a log (`settle`).
     pub nodes: Vec<u64>,
+    /// The nodes of the operator's list this node goes by now, which may name more than the
+    /// config (`nodes`): an empty directory asks these too, each time it asks (`told`).
+    pub listed: Listed,
     pub heartbeat_ms: u64,
     /// An election timeout is drawn from this range. A follower stands for election after the
     /// leader's lease (the range's end) and then this: a dead leader is replaced in two to
@@ -116,6 +123,7 @@ impl Default for Config {
             dir: PathBuf::new(),
             voters: Vec::new(),
             nodes: Vec::new(),
+            listed: Arc::new(|| Some(Vec::new())),
             heartbeat_ms: leader0_node::node::control_heartbeat_ms(),
             election_ms: leader0_node::node::control_election_ms(),
             hold_commit: None,
@@ -541,7 +549,7 @@ impl<T: Tenancy> Machine<T> {
     }
 
     /// The plane stops at what this build cannot serve (`why`), and so does this node's part
-    /// in the log: a stopped plane is a crashed node to its peers (crates/models-private/src/brands.rs,
+    /// in the log: a stopped plane is a crashed node to its peers (crates/models/src/brands.rs,
     /// `stop`; crates/models/src/editions.rs, `halt` and `refuse`).
     fn stop(&self, why: String) -> io::Error {
         // (and the node serves no tenant from the copy it last confirmed: it waits as one
@@ -655,7 +663,7 @@ impl<T: Tenancy> RaftStateMachine<Types> for Machine<T> {
             };
             // (a build without a class setting, the design notes §4.3: it applies every entry as every build
             // does, so no plane differs by build, and stops at a class it cannot serve; a
-            // stopped plane is a crashed node to its peers: crates/models-private/src/brands.rs, the
+            // stopped plane is a crashed node to its peers: crates/models/src/brands.rs, the
             // rules `same` and `stop`)
             if let Some(why) = halt.or_else(|| applied.state.unserved()) {
                 return Err(self.stop(why));
@@ -894,6 +902,8 @@ pub struct ConsensusOf<T: Tenancy> {
     first: BTreeSet<u64>,
     /// Every node of the cluster, this one included (`Config::nodes`).
     nodes: BTreeSet<u64>,
+    /// The operator's list's (`Config::listed`).
+    listed: Listed,
     /// The end of the election range (`Config::election_ms`): `heard`.
     lease: Duration,
     /// Held by the leader's changes of the membership that read it first (a rejoin, an
@@ -926,9 +936,9 @@ pub struct ConsensusOf<T: Tenancy> {
 
 /// What a node that found its directory empty takes from its peers until it is a voter
 /// again (WipedVoter: it neither votes nor stands, `enable_elect` off, until Ungate). It has
-/// forgotten its vote too: entries are taken only from a leader no older than the newest
-/// vote half the cluster holds (itself not counted), which is at least every leader it helped elect, so
-/// no leader deposed without knowing it counts its answers.
+/// forgotten its vote too: entries are taken only from a leader no older than the newest vote
+/// of enough voters (`told`), which is at least every leader it helped elect, so no leader
+/// deposed without knowing it counts its answers.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Gate {
     /// No vote, no entries: its peers have not said whether the cluster has a log.
@@ -955,31 +965,117 @@ type Probed = (VoteOf<Types>, Option<u64>, bool, Vec<u64>);
 /// (no entry past its log's first, no committed vote: a log is the durable word, a vote is
 /// committed only until its node stands for election, `MC_wiped_known_by_vote`) and every one
 /// names `first` its voters (the log's first entry is the same on every node); a rejoin at the
-/// newest vote among them if one did and half the voters, itself not counted, answered (every
-/// majority it helped elect meets them), of the nodes not gated themselves. The voters are
-/// those the answers name, every one's (a learner, which never voted, counts for no half).
-fn told(answers: &[(u64, Probed)], others: usize, first: &BTreeSet<u64>) -> Option<Gate> {
-    let heard =
-        (answers.iter()).any(|(_, (v, last, ..))| v.is_committed() || last.is_some_and(|i| i > 0));
-    // (a gated node's vote is one it does not remember: no floor, and it counts for no half)
+/// newest vote among them if one did and enough voters answered, of the nodes not gated
+/// themselves: a majority of each set of voters an answer names, or every other node. A leader
+/// the node helped elect was voted for by a majority of the voters it had, and a majority of
+/// those or of a set one voter from them meets it (Voters' `tell`,
+/// crates/models/src/voters.rs). Not of the sets as one: a voter replaced since names
+/// the voters it knew. Not half: a leader deposed with a voter added names four, and is half of
+/// them with the one added. Not every other node of the set: one that lags names the one or two
+/// voters there were before the cluster grew. (A learner, which never voted, is in no set.)
+/// `beyond`: the nodes an operator's list names that neither the config nor an answer does, asked
+/// too: the operator gave a cluster that list, so no first start is taken while one is silent
+/// (what their own configs name first is not this node's to compare).
+/// Limitation: a rejoin waits for a majority besides the node itself. Four voters with one gone for
+/// good and another wiped wait for the one gone: two are left of four, a majority of neither the
+/// voters nor what may have elected a leader, and no change of the voters commits. A node gone for
+/// good that is no voter ends the wait once it is out of the operator's list
+/// (`leader0-node place`) and of the wiped node's own config; a voter that comes back must be in the
+/// list again too, or no node dials it. `settle` logs whom it waits for. And a
+/// voter replaced long since, up again with its old log, holds it back while too few of the
+/// voters it names are up: stop that one, or wipe it.
+fn told(
+    answers: &[(u64, Probed)],
+    others: usize,
+    beyond: &BTreeSet<u64>,
+    first: &BTreeSet<u64>,
+) -> Option<Gate> {
+    let heard = answers.iter().any(|(_, a)| heard(a));
+    // (a gated node's vote is one it does not remember: no floor, and it counts for nothing)
     let ungated = || answers.iter().filter(|(_, a)| !a.2);
-    let voters: BTreeSet<u64> = ungated().flat_map(|(_, a)| a.3.iter().copied()).collect();
-    let voters = if voters.is_empty() { first } else { &voters };
-    let kept: Vec<VoteOf<Types>> = (ungated())
-        .filter(|(id, _)| voters.contains(id))
-        .map(|(_, a)| a.0)
-        .collect();
+    let every = ungated().count() == others + beyond.len();
+    let enough = every
+        || ungated().all(|(_, (.., voters))| {
+            ungated().filter(|(id, _)| voters.contains(id)).count() * 2 > voters.len()
+        });
     let floor = (ungated().map(|(_, a)| a.0)).reduce(|m, v| if v > m { v } else { m });
-    let agree = (answers.iter()).all(|(_, a)| a.3.iter().eq(first.iter()));
+    let named = || answers.iter().filter(|(id, _)| !beyond.contains(id));
+    let agree = named().all(|(_, a)| a.3.iter().eq(first.iter()));
     match floor {
-        Some(floor) if heard && kept.len() * 2 >= voters.len() => Some(Gate::Floor {
+        Some(floor) if heard && enough => Some(Gate::Floor {
             floor,
             leader: None,
         }),
-        _ if !heard && answers.len() == others && agree => {
+        _ if !heard && answers.len() == others + beyond.len() && agree => {
             Some(floor.map_or(Gate::Open, Gate::Fresh))
         }
         _ => None,
+    }
+}
+
+/// The nodes of `asked` that `told` waits for: those that gave no answer, and in a rejoin (`rejoin`:
+/// a peer has said there is a log) those gated themselves, whose answers count for nothing. (Every
+/// node of a first start is gated, and its answer is all that is asked of it.)
+fn silent<'a>(
+    asked: impl Iterator<Item = &'a u64>,
+    answers: &[(u64, Probed)],
+    rejoin: bool,
+) -> BTreeSet<u64> {
+    let counts = |v: &u64| (answers.iter()).any(|(id, a)| id == v && !(rejoin && a.2));
+    asked.copied().filter(|v| !counts(v)).collect()
+}
+
+/// Whether a peer's answer says the cluster has a log: of a node that heard from a leader and is
+/// not gated itself.
+fn knows(a: &Probed) -> bool {
+    !a.2 && heard(a)
+}
+
+/// Whether a peer's answer, gated or not, is of a node that heard from a leader (`told`).
+fn heard(a: &Probed) -> bool {
+    a.0.is_committed() || a.1.is_some_and(|i| i > 0)
+}
+
+/// Whether a peer of the config names other voters than `first` for the first start: one that heard
+/// from no leader, which names its config's, or its log's first entry's, the same.
+fn differs(answers: &[(u64, Probed)], beyond: &BTreeSet<u64>, first: &BTreeSet<u64>) -> bool {
+    let pristine = |a: &Probed| !a.0.is_committed() && a.1.is_none_or(|i| i == 0);
+    (answers.iter().filter(|(id, _)| !beyond.contains(id)))
+        .any(|(_, a)| pristine(a) && !a.3.iter().eq(first.iter()))
+}
+
+/// Whom `settle` waits for, and since when, each node on its own: its log names those waited for
+/// `patience` or longer (nodes started one after another are not worth a line each), once, and
+/// again when there is one it has not named since it last waited for none so long.
+struct Waits {
+    patience: Duration,
+    since: BTreeMap<u64, tokio::time::Instant>,
+    said: BTreeSet<u64>,
+}
+
+impl Waits {
+    fn new(patience: Duration) -> Waits {
+        Waits {
+            patience,
+            since: BTreeMap::new(),
+            said: BTreeSet::new(),
+        }
+    }
+
+    /// The nodes to name now, if any: those of `now` are waited for at `at`.
+    fn say(&mut self, now: BTreeSet<u64>, at: tokio::time::Instant) -> Option<BTreeSet<u64>> {
+        self.since.retain(|v, _| now.contains(v));
+        for v in now {
+            self.since.entry(v).or_insert(at);
+        }
+        let due = self.since.iter().filter(|(_, s)| at - **s >= self.patience);
+        let due: BTreeSet<u64> = due.map(|(v, _)| *v).collect();
+        if due.is_empty() {
+            self.said.clear();
+        }
+        let more = !due.is_subset(&self.said);
+        self.said.extend(&due);
+        more.then_some(due)
     }
 }
 
@@ -1167,6 +1263,7 @@ impl<T: Tenancy> ConsensusOf<T> {
         let c = Arc::new(ConsensusOf {
             id: cfg.id,
             nodes: (cfg.nodes.iter().chain(&cfg.voters).copied()).collect(),
+            listed: cfg.listed,
             first: cfg.voters.into_iter().collect(),
             lease: Duration::from_millis(cfg.election_ms.1),
             changing: tokio::sync::Mutex::new(()),
@@ -1184,8 +1281,11 @@ impl<T: Tenancy> ConsensusOf<T> {
             held,
             db,
         });
-        // (a cluster of one has no one to ask)
-        if gated && c.nodes.len() == 1 {
+        // (a cluster of one has no one to ask: no node in its config, nor in an operator's list,
+        // whose nodes reach this one only once it listens, after this returns)
+        let listed = (c.listed)();
+        let alone = (listed.as_ref()).is_some_and(|l| l.iter().chain(&c.nodes).all(|&v| v == c.id));
+        if gated && alone {
             c.clone().settle(store).await;
         } else if gated {
             *c.settling.lock() = Some(tokio::spawn(c.clone().settle(store)));
@@ -1200,8 +1300,8 @@ impl<T: Tenancy> ConsensusOf<T> {
     /// and it rejoins (WipedVoter, `Tell::Every`; `MC_wiped_first_by_majority` is what a
     /// majority's word alone lets through). Once a leader answers that it promoted it, it
     /// votes and stands (Ungate).
-    /// Limitation: a first start waits for every node to answer, and a rejoin for half the
-    /// cluster; one node that never comes holds a first start back.
+    /// Limitation: a first start waits for every node to answer, and a rejoin for a
+    /// majority of the voters or every other node (`told`); one node that never comes holds a first start back.
     async fn settle(self: Arc<Self>, db: Arc<redb::Database>) {
         // (the config's nodes, and the voters the answers name: a voter a newer list added is
         // in no config of the nodes before it)
@@ -1213,10 +1313,20 @@ impl<T: Tenancy> ConsensusOf<T> {
             .collect();
         // (None: a first start; else the floor it rejoins at)
         let mut said = false;
+        let mut waits = Waits::new(PATIENCE);
+        // (a peer said there is a log, whether or not it answers now)
+        let mut logged = false;
         let rejoin = loop {
             let me = &self;
-            let probes = others
-                .iter()
+            // (the operator's list's nodes that no config or answer names)
+            let Some(listed) = (self.listed)() else {
+                tokio::time::sleep(RETRY).await;
+                continue;
+            };
+            let beyond: BTreeSet<u64> = (listed.into_iter())
+                .filter(|v| *v != self.id && !others.contains(v))
+                .collect();
+            let probes = (others.iter().chain(&beyond))
                 .map(|&to| async move { Some((to, me.call::<Probed>(to, &Msg::Probe).await?)) });
             let answers: Vec<(u64, Probed)> = (futures::future::join_all(probes).await)
                 .into_iter()
@@ -1224,7 +1334,6 @@ impl<T: Tenancy> ConsensusOf<T> {
                 .collect();
             // (of a node that heard from a leader alone: a pristine one names its config's,
             // which may be a typo, `told`'s `agree`)
-            let knows = |a: &Probed| !a.2 && (a.0.is_committed() || a.1.is_some_and(|i| i > 0));
             let named = (answers.iter())
                 .filter(|(_, a)| knows(a))
                 .flat_map(|(_, a)| a.3.iter().copied());
@@ -1235,24 +1344,31 @@ impl<T: Tenancy> ConsensusOf<T> {
                 others.extend(new);
                 continue;
             }
-            // (a node that heard from no leader names its config's first voters, or its log's
-            // first entry's, the same)
-            let pristine = |a: &Probed| !a.0.is_committed() && a.1.is_none_or(|i| i == 0);
-            let differs =
-                (answers.iter()).any(|(_, a)| pristine(a) && !a.3.iter().eq(self.first.iter()));
             let first = &self.first;
-            if differs && !std::mem::replace(&mut said, true) {
+            if differs(&answers, &beyond, first) && !std::mem::replace(&mut said, true) {
                 tracing::error!(
                     "the control plane's first start: a peer's config names other voters than \
                      this node's {first:?} (`control_voters` and the list must be the same on every node)"
                 );
             }
-            if let Some(gate) = told(&answers, others.len(), &self.first) {
+            if let Some(gate) = told(&answers, others.len(), &beyond, &self.first) {
                 *self.gate.lock() = gate;
                 match gate {
                     Gate::Floor { floor, .. } => break Some(floor),
                     _ => break None,
                 }
+            }
+            logged |= answers.iter().any(|(_, a)| heard(a));
+            let now = silent(others.iter().chain(&beyond), &answers, logged);
+            if let Some(now) = waits.say(now, crate::clock::tokio_now()) {
+                tracing::warn!(
+                    "the control plane's directory is empty: whether the cluster has a log, and \
+                     what this node may have promised in it, waits for nodes {now:?} (down, not \
+                     reached, or waiting too). A first start needs every node; a rejoin a majority \
+                     of the voters besides this node, or every other node. One gone for good that is \
+                     no voter is left out of the operator's list and of this node's config; a voter \
+                     must be up and in both"
+                );
             }
             tokio::time::sleep(RETRY).await;
         };
@@ -1260,6 +1376,8 @@ impl<T: Tenancy> ConsensusOf<T> {
             tracing::warn!(
                 "the control plane's directory is empty and the cluster has a log: rejoining as a learner"
             );
+            // (longer than an election takes, `Config::election_ms`: 10 s by default)
+            let mut leaderless = Waits::new(5 * self.lease);
             loop {
                 // (asked of every node: it took no leader's entries yet, and may know of none)
                 let last = {
@@ -1267,14 +1385,28 @@ impl<T: Tenancy> ConsensusOf<T> {
                     self.raft.metrics().borrow_watched().last_log_index
                 };
                 let clear = Msg::Clear(self.id, last);
-                let asks = others
-                    .iter()
-                    .map(|&to| self.call::<Option<VoteOf<Types>>>(to, &clear));
+                // (whoever leads may be a node the operator's list alone names)
+                let mut all: BTreeSet<u64> = others.iter().copied().collect();
+                let listed = (self.listed)().unwrap_or_default();
+                all.extend(listed.into_iter().filter(|v| *v != self.id));
+                let asks = (all.iter()).map(|&to| self.call::<Option<VoteOf<Types>>>(to, &clear));
                 let answers = futures::future::join_all(asks).await;
                 let leader = clearer(answers.into_iter().flatten().flatten(), floor);
                 self.clears.fetch_add(1, Ordering::Relaxed);
                 self.unclear
                     .fetch_add(leader.is_none() as u64, Ordering::Relaxed);
+                let now = match leader {
+                    None => all,
+                    Some(_) => BTreeSet::new(),
+                };
+                if let Some(all) = leaderless.say(now, crate::clock::tokio_now()) {
+                    let term = floor.leader_id().term;
+                    tracing::warn!(
+                        "rejoining the control plane waits for a leader: none of nodes {all:?} \
+                         leads at term {term} or above (a majority of the voters must be up \
+                         without this one, which votes for none until then)"
+                    );
+                }
                 if let Some(leader) = leader {
                     *self.gate.lock() = Gate::Floor {
                         floor,
@@ -1532,12 +1664,16 @@ impl<T: Tenancy> ConsensusOf<T> {
     /// The leader's step of `reconcile`: every node of `nodes` (the cluster's list) that the
     /// log has neither as a voter nor as a learner is added as a learner, one at a time, and a
     /// learner the list no longer names is removed, unless it is a voter that rejoins (marked:
-    /// `Rejoins`). A voter the list leaves out stays one: only an operator changes the voters
+    /// `Rejoins`), and only by an operator's list (`listed`): a node's own config may be behind
+    /// the list that added it (Reconcile, crates/models/src/control.rs).
+    /// Limitation: a cluster that never had an operator's list keeps a learner taken out of every
+    /// config, until it is given one (`leader0-node place`). And a leader on an operator's list older than another's does remove what the
+    /// newer added, until it learns that list (the next repair) and adds it again. A voter the list leaves out stays one: only an operator changes the voters
     /// (`change`). Nothing if this node does not lead; each change only while it still leads
     /// (`change_membership_if`). Called after every confirmation of the node's copy, and given up
     /// after `PATIENCE` (a leader cut off from the voters commits nothing): a change refused or
     /// given up is made by a later call.
-    pub async fn reconcile(&self, nodes: &BTreeSet<u64>) -> anyhow::Result<()> {
+    pub async fn reconcile(&self, nodes: &BTreeSet<u64>, listed: bool) -> anyhow::Result<()> {
         let Some(at) = self.led_at() else {
             return Ok(());
         };
@@ -1555,7 +1691,9 @@ impl<T: Tenancy> ConsensusOf<T> {
             let membership = m.membership_config.membership();
             let known = membership.nodes().map(|(&id, _)| id).collect();
             let gone = (membership.non_write_voter_ids())
-                .filter(|id| !nodes.contains(id) && membership.get_node(id) != Some(&Some(true)))
+                .filter(|id| {
+                    listed && !nodes.contains(id) && membership.get_node(id) != Some(&Some(true))
+                })
                 .collect();
             (known, gone)
         };
@@ -2217,7 +2355,12 @@ mod props {
             let answers: Vec<(u64, Probed)> = (answers.iter().zip(2..))
                 .map(|(&(v, last, gated), id)| (id, (v, last, gated, all.clone())))
                 .collect();
-            super::told(&answers, others, &all.iter().copied().collect())
+            super::told(
+                &answers,
+                others,
+                &BTreeSet::new(),
+                &all.iter().copied().collect(),
+            )
         };
         let (x, c) = (vote(0, 2, false), vote(4, 3, true));
         let answers = [(x, None, true), (c, Some(9), false), (c, Some(9), false)];
@@ -2678,6 +2821,8 @@ mod model {
         n: u64,
         /// The voters of the first start (`Config::voters`): every node unless `start_with`.
         voters: Vec<u64>,
+        /// The operator's list's nodes (`Config::listed`), as every node goes by them.
+        listed: Arc<Mutex<Option<Vec<u64>>>>,
         net: Arc<Net>,
         dir: tempfile::TempDir,
         planes: Vec<Arc<Plane>>,
@@ -2733,6 +2878,7 @@ mod model {
                 holds: Default::default(),
                 n,
                 voters,
+                listed: Arc::new(Mutex::new(Some(vec![]))),
                 net: Arc::default(),
                 dir: tempfile::tempdir().unwrap(),
                 planes,
@@ -2763,6 +2909,10 @@ mod model {
                 dir: self.dir.path().join(id.to_string()),
                 voters: self.voters.clone(),
                 nodes: (1..=self.n).collect(),
+                listed: {
+                    let listed = self.listed.clone();
+                    Arc::new(move || listed.lock().clone())
+                },
                 hold_commit: self.holds.lock().get(&id).cloned(),
                 ..Default::default()
             };
@@ -2792,7 +2942,7 @@ mod model {
             for _ in 0..200 {
                 let nodes: Vec<_> = self.net.nodes.lock().values().cloned().collect();
                 for n in &nodes {
-                    let _ = n.reconcile(list).await;
+                    let _ = n.reconcile(list, true).await;
                 }
                 let has = |m: &Members| {
                     let mut known: BTreeSet<u64> = m.learners.iter().copied().collect();
@@ -3965,6 +4115,7 @@ mod model {
             let n = 3;
             let planes = (0..n).map(|_| Arc::new(Plane::default())).collect();
             let c = Cluster {
+                listed: Arc::new(Mutex::new(Some(vec![]))),
                 holds: Default::default(),
                 n,
                 voters: (1..=n).collect(),
@@ -4023,6 +4174,7 @@ mod model {
             let n = 3;
             let planes = (0..n).map(|_| Arc::new(Plane::default())).collect();
             let c = Arc::new(Cluster {
+                listed: Arc::new(Mutex::new(Some(vec![]))),
                 holds: Default::default(),
                 n,
                 voters: (1..=n).collect(),
@@ -4227,6 +4379,18 @@ mod model {
             c.stop(1).await; // (with 3 down: 2 and 4 of the voters 1, 2, 4)
             c.commit(2, &acme()[1]).await.unwrap();
             c.open(1).await;
+            // (a leader on its config's list, which the operator's may have added to, removes none:
+            // MC_reconcile_by_config in crates/models/src/control.rs)
+            let leads = |id: &u64| c.node(*id).is_some_and(|n| n.led_term().is_some());
+            let l = [1, 2, 4].into_iter().find(leads).expect("a leader");
+            let l = c.node(l).unwrap();
+            l.reconcile(&set([1, 2, 4, 5]), false).await.unwrap();
+            assert_eq!(
+                l.members().learners,
+                vec![3, 5],
+                "removed by a config's list"
+            );
+            drop(l);
             c.reconcile(&set([1, 2, 4, 5])).await;
             roles_become(&c, 1, (set([1, 2, 4]), set([5]))).await;
         });
@@ -4363,9 +4527,9 @@ mod model {
         let voters = vec![1, 2, 3];
         let a = |id| (id, (c, Some(9), false, voters.clone()));
         let first = set([1, 2, 3]);
-        assert_eq!(told(&[a(2), a(4), a(5)], 4, &first), None);
+        assert_eq!(told(&[a(2), a(4), a(5)], 4, &NONE, &first), None);
         assert_eq!(
-            told(&[a(1), a(2), a(4)], 4, &first),
+            told(&[a(1), a(2), a(4)], 4, &NONE, &first),
             Some(Gate::Floor {
                 floor: c,
                 leader: None
@@ -4375,12 +4539,108 @@ mod model {
         let pristine =
             |id, voters: Vec<u64>| (id, (openraft::Vote::new(0, id), None, true, voters));
         let agree = [pristine(2, vec![1, 2, 3]), pristine(3, vec![1, 2, 3])];
-        assert_eq!(told(&agree, 2, &first), Some(Gate::Open));
+        assert_eq!(told(&agree, 2, &NONE, &first), Some(Gate::Open));
         let other = [pristine(2, vec![1, 2, 3]), pristine(3, vec![1, 2])];
         assert_eq!(
-            told(&other, 2, &first),
+            told(&other, 2, &NONE, &first),
             None,
             "a first start on two first entries"
+        );
+    }
+
+    /// No node beyond the configs' (`told`).
+    const NONE: BTreeSet<u64> = BTreeSet::new();
+
+    /// Why (review): the half was counted of all the voters the answers name, as one set. A
+    /// voter replaced since names the voters it knew and made up the half, and so did a deposed
+    /// leader with the voter whose addition it never committed: the newest leader the wiped
+    /// node helped elect went unheard, the floor was under it, and the node's answers let the
+    /// deposed one commit over it (crates/models/src/voters.rs, `MC_voters_wiped_half_of_all`).
+    /// A majority of each set an answer names is asked for, or every other node.
+    #[test]
+    fn a_floor_takes_a_majority_of_each_voter_set_named() {
+        let first = set([1, 2, 3]);
+        let v = |term, node| openraft::Vote::new_committed(term, node);
+        let a = |id, vote, voters: &[u64]| (id, (vote, Some(9), false, voters.to_vec()));
+        let floor = |floor| {
+            Some(Gate::Floor {
+                floor,
+                leader: None,
+            })
+        };
+        // 4 took 3's place and is wiped; it helped elect node 1, unheard
+        let (old, new) = ([1, 2, 3], [1, 2, 4]);
+        let replaced = [a(2, v(1, 2), &new), a(3, v(1, 2), &old)];
+        assert_eq!(
+            told(&replaced, 3, &NONE, &first),
+            None,
+            "a replaced voter's word"
+        );
+        let heard = [
+            a(1, v(2, 1), &new),
+            replaced[0].clone(),
+            replaced[1].clone(),
+        ];
+        assert_eq!(told(&heard, 3, &NONE, &first), floor(v(2, 1)));
+        assert_eq!(told(&heard[..2], 3, &NONE, &first), floor(v(2, 1)));
+        // 2 is wiped; it helped elect node 3, unheard. Node 1, deposed, had added voter 4
+        let four = [1, 2, 3, 4];
+        let deposed = [a(1, v(1, 1), &four), a(4, v(1, 1), &four)];
+        assert_eq!(
+            told(&deposed, 3, &NONE, &first),
+            None,
+            "half of four voters"
+        );
+        // a cluster of two: the other node is every other one
+        let two = set([1, 2]);
+        assert_eq!(
+            told(&[a(1, v(1, 1), &[1, 2])], 1, &NONE, &two),
+            floor(v(1, 1))
+        );
+        // a set the cluster has grown from: a node that lags is not enough alone, whether it
+        // names two voters or one (`MC_voters_wiped_grown`, `MC_voters_wiped_grown_from_two`)
+        assert_eq!(
+            told(&[a(2, v(1, 1), &[1, 2])], 3, &NONE, &two),
+            None,
+            "of two"
+        );
+        assert_eq!(
+            told(&[a(4, v(1, 1), &[1])], 3, &NONE, &set([1])),
+            None,
+            "of one"
+        );
+        let all = [
+            a(2, v(1, 1), &[1, 2]),
+            a(3, v(2, 3), &new),
+            a(4, v(1, 1), &new),
+        ];
+        assert_eq!(
+            told(&all, 3, &NONE, &two),
+            floor(v(2, 3)),
+            "every other node's word"
+        );
+        // node 4, of the operator's list alone, does not answer: not every other node. Its answer
+        // holds back no first start, whatever its config names
+        let four = set([4]);
+        assert_eq!(
+            told(&[a(2, v(1, 1), &[1, 2])], 1, &four, &two),
+            None,
+            "beyond"
+        );
+        let fresh = |id, voters: &[u64]| {
+            let vote = openraft::Vote::new(0, id);
+            (id, (vote, None, true, voters.to_vec()))
+        };
+        let start = [fresh(2, &[1, 2]), fresh(4, &[4])];
+        assert_eq!(told(&start, 1, &four, &two), Some(Gate::Open));
+        let both = [a(2, v(1, 1), &[1, 2]), a(4, v(2, 4), &[1, 2, 4])];
+        assert_eq!(told(&both, 1, &four, &two), floor(v(2, 4)), "each answers");
+        // (silent, it may hold the log of a cluster there is: an operator gave it a list)
+        assert_eq!(told(&start[..1], 1, &four, &two), None, "a second cluster");
+        assert_eq!(
+            told(&[], 0, &four, &set([1])),
+            None,
+            "a second cluster of one"
         );
     }
 
@@ -4483,7 +4743,7 @@ mod model {
             let demote = ChangeMembers::RemoveVoters(BTreeSet::from([voter]));
             n.raft.change_membership(demote, true).await.unwrap();
             let without: BTreeSet<u64> = (1..=4).filter(|&v| v != voter).collect();
-            n.reconcile(&without).await.unwrap();
+            n.reconcile(&without, true).await.unwrap();
             assert!(
                 roles(&c, leader).1.contains(&voter),
                 "a rejoining voter removed"
@@ -4493,7 +4753,7 @@ mod model {
                 c.cut(leader, id);
             }
             let t = crate::clock::tokio_now();
-            let _ = n.reconcile(&set([1, 2, 3, 4, 7])).await;
+            let _ = n.reconcile(&set([1, 2, 3, 4, 7]), true).await;
             let took = crate::clock::tokio_now() - t;
             assert!(took <= PATIENCE + Duration::from_secs(1), "{took:?}");
         });
@@ -4544,7 +4804,7 @@ mod model {
                 .unwrap();
             let n = c.node(follower).unwrap();
             assert_eq!(n.change_local(VoterChange::Promote(4)).await.unwrap(), None);
-            assert!(n.reconcile(&set([1, 2, 3, 4, 5, 6])).await.is_ok());
+            assert!(n.reconcile(&set([1, 2, 3, 4, 5, 6]), true).await.is_ok());
         });
     }
 
@@ -4555,6 +4815,7 @@ mod model {
     fn no_first_start_is_taken_while_two_configs_name_other_voters() {
         paused(async {
             let mut c = Cluster {
+                listed: Arc::new(Mutex::new(Some(vec![]))),
                 holds: Default::default(),
                 n: 3,
                 voters: vec![1, 2, 3],
@@ -4669,6 +4930,303 @@ mod model {
             c.n = 4;
             c.settled().await;
             roles_become(&c, 1, (set([1, 3, 4]), set([2]))).await;
+        });
+    }
+
+    /// Why (review): a cluster of two grew by the operator's list. The follower, down since
+    /// before node 3 became a voter, names nodes 1 and 2 the voters, all the wiped leader's
+    /// config names too: alone it was "every other node", and node 3, which the wiped node may
+    /// have helped elect since, went unheard. The operator's list names it: it is waited for.
+    #[test]
+    fn a_wiped_voter_of_a_cluster_grown_by_a_list_waits_for_the_node_added() {
+        paused(async {
+            let mut c = Cluster::start(2).await;
+            c.n = 3;
+            c.planes.push(Arc::new(Plane::default()));
+            c.open(3).await;
+            c.learners().await;
+            c.settled().await;
+            c.commit(1, &acme()[0]).await.unwrap();
+            let leads = |id: &u64| c.node(*id).is_some_and(|n| n.led_term().is_some());
+            let l = [1, 2].into_iter().find(leads).expect("a leader");
+            // (the other confirmed it led, and is gone before the change reaches it: the step
+            // after `change_local`'s check)
+            c.stop(3 - l).await;
+            let add = ChangeMembers::AddVoterIds(set([3]));
+            let leader = c.node(l).unwrap();
+            leader.raft.change_membership(add, true).await.unwrap();
+            drop(leader);
+            c.stop(3).await;
+            c.n = 2;
+            c.open(3 - l).await;
+            *c.listed.lock() = Some(vec![1, 2, 3]);
+            c.wipe(l).await;
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            assert_eq!(*c.node(l).unwrap().gate.lock(), Gate::Shut, "a floor");
+            c.n = 3;
+            c.open(3).await;
+            c.settled().await;
+            roles_become(&c, l, (set([1, 2, 3]), set([]))).await;
+        });
+    }
+
+    /// Why (review): a cluster of one, whose config names no other node, grew by the operator's
+    /// list. Wiped, the node settled before it listened, as one with no one to ask: it formed a
+    /// cluster of its own again, or, hearing of the log, waited for a leader that could not
+    /// reach it. It asks the list's nodes as any node does, and the list as it is by then.
+    #[test]
+    fn a_wiped_voter_whose_config_names_it_alone_rejoins_by_the_list() {
+        paused(async {
+            let mut c = Cluster::start(1).await;
+            c.commit(1, &acme()[0]).await.unwrap();
+            for id in [2, 3] {
+                c.n = id;
+                c.planes.push(Arc::new(Plane::default()));
+                c.open(id).await;
+                c.learners().await;
+                c.settled().await;
+                assert_eq!(change(&c, 1, VoterChange::Promote(id)).await, Ok(()));
+            }
+            c.n = 1;
+            *c.listed.lock() = Some(vec![1, 2]);
+            c.stop(2).await;
+            // (it opens, and so listens, before it has settled)
+            let opened = tokio::time::timeout(Duration::from_secs(60), c.wipe(1)).await;
+            opened.expect("settles before it listens");
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            assert_eq!(*c.node(1).unwrap().gate.lock(), Gate::Shut, "settled alone");
+            // (the list this node goes by changes as it asks)
+            *c.listed.lock() = Some(vec![1, 2, 3]);
+            c.open(2).await;
+            c.settled().await;
+            roles_become(&c, 1, (set([1, 2, 3]), set([]))).await;
+        });
+    }
+
+    /// Why (mutants): a node with no one to ask has settled when it is open: a cluster of one takes
+    /// its first command at once, not after a task of its own.
+    #[test]
+    fn a_node_alone_has_settled_when_it_opens() {
+        paused(async {
+            let c = Cluster::start(1).await;
+            c.wipe(1).await;
+            assert_eq!(*c.node(1).unwrap().gate.lock(), Gate::Open);
+        });
+    }
+
+    /// Why (mutants): the node that leads may be one no answer named when the floor was taken: a
+    /// voter added since, whom the operator's list alone names to a wiped node. It is asked for
+    /// its word too, or the node waits for ever beside a leader.
+    #[test]
+    fn a_wiped_voter_asks_a_leader_only_the_list_names() {
+        paused(async {
+            let mut c = Cluster::start_with(3, vec![1, 2, 3]).await;
+            c.n = 4;
+            c.planes.push(Arc::new(Plane::default()));
+            c.open(4).await;
+            c.learners().await;
+            c.settled().await;
+            c.commit(1, &acme()[0]).await.unwrap();
+            // (its config names nodes 1 to 3 alone; the other two answer, and elect no leader)
+            c.n = 3;
+            *c.listed.lock() = Some(vec![1, 2, 3, 4]);
+            c.cut(2, 3);
+            c.wipe(1).await;
+            c.n = 4;
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            let gate = *c.node(1).unwrap().gate.lock();
+            assert!(matches!(gate, Gate::Floor { leader: None, .. }), "{gate:?}");
+            // (out of its hearing, node 4 takes node 2's place and leads)
+            c.net.cut.lock().clear();
+            c.cut(1, 2);
+            c.cut(1, 3);
+            let replace = VoterChange::Replace { dead: 2, with: 4 };
+            assert_eq!(change(&c, 3, replace).await, Ok(()));
+            c.stop(2).await;
+            for _ in 0..60 {
+                if c.node(4).unwrap().led_term().is_some() {
+                    break;
+                }
+                let _ = c.node(3).unwrap().raft.trigger().transfer_leader(4).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            assert!(c.node(4).unwrap().led_term().is_some(), "node 4 leads");
+            c.net.cut.lock().clear();
+            c.settled().await;
+            roles_become(&c, 1, (set([1, 3, 4]), set([2]))).await;
+        });
+    }
+
+    /// Why (review): of two voters, a wiped one waits for every node it knows of, a node of the
+    /// operator's list that is gone among them, and the operator's way out is a list without it:
+    /// the list is read each time the node asks. A node that is stopping has no list to read,
+    /// which is not a list that names no one: settled on that, it had a floor on one answer.
+    #[test]
+    fn a_wiped_voter_of_two_waits_for_a_node_until_the_list_leaves_it_out() {
+        paused(async {
+            let c = Cluster::start(2).await;
+            c.commit(1, &acme()[0]).await.unwrap();
+            let leads = |id: &u64| c.node(*id).is_some_and(|n| n.led_term().is_some());
+            let l = [1, 2].into_iter().find(leads).expect("a leader");
+            let w = 3 - l;
+            *c.listed.lock() = Some(vec![1, 2, 4]);
+            c.wipe(w).await;
+            for listed in [Some(vec![1, 2, 4]), None] {
+                *c.listed.lock() = listed.clone();
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                let gate = *c.node(w).unwrap().gate.lock();
+                assert_eq!(gate, Gate::Shut, "by the list {listed:?}");
+            }
+            *c.listed.lock() = Some(vec![1, 2]);
+            c.settled().await;
+            roles_become(&c, w, (set([1, 2]), set([]))).await;
+        });
+    }
+
+    /// What the tests' nodes log.
+    #[derive(Clone, Default)]
+    struct Said(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Said {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Why (review): the leader of two voters, wiped, has the other's word for its floor and
+    /// waits for a leader that the other cannot become without its vote: a limit told in the
+    /// spec, not a floor passed over. Its log says so once, and not while an election may still
+    /// end the wait (review: it said so within one).
+    #[test]
+    fn a_wiped_leader_of_two_waits_for_a_leader_and_votes_for_none() {
+        paused(async {
+            let c = Cluster::start(2).await;
+            c.commit(1, &acme()[0]).await.unwrap();
+            let leads = |id: &u64| c.node(*id).is_some_and(|n| n.led_term().is_some());
+            let l = [1, 2].into_iter().find(leads).expect("a leader");
+            let said = Said::default();
+            let writer = said.clone();
+            let sub = tracing_subscriber::fmt().with_writer(move || writer.clone());
+            let _sub = tracing::subscriber::set_default(sub.finish());
+            let lines = || {
+                said.0
+                    .lock()
+                    .windows(18)
+                    .filter(|w| w == b"waits for a leader")
+                    .count()
+            };
+            c.wipe(l).await;
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            assert_eq!(lines(), 0, "within an election");
+            tokio::time::sleep(Duration::from_secs(52)).await;
+            assert_eq!(lines(), 1);
+            let n = c.node(l).unwrap();
+            let gate = *n.gate.lock();
+            assert!(matches!(gate, Gate::Floor { leader: None, .. }), "{gate:?}");
+            assert!(n.unclear.load(Ordering::Relaxed) > 0);
+            assert!([1, 2].iter().all(|id| !leads(id)), "a leader of one vote");
+        });
+    }
+
+    /// Why (review): a node that waits says for whom, or an operator has no way to tell a
+    /// cluster that forms from one that never will. A rejoin waits for the nodes gated too; a
+    /// first start, whose nodes all are, named every healthy one.
+    #[test]
+    fn a_node_that_settles_waits_for_those_whose_answer_it_lacks() {
+        let heard = openraft::Vote::new_committed(1, 2);
+        let fresh = |id| (id, (openraft::Vote::new(0, id), None, true, vec![1, 2, 3]));
+        let a = |id, gated| (id, (heard, Some(9), gated, vec![1, 2, 3]));
+        let asked = [2, 3, 4];
+        let log = [a(2, false), fresh(3)];
+        assert_eq!(silent(asked.iter(), &log, true), set([3, 4]));
+        assert_eq!(silent([2].iter(), &log, true), set([]));
+        assert_eq!(silent(asked.iter(), &[fresh(2), fresh(3)], false), set([4]));
+        assert_eq!(silent(asked.iter(), &[], false), set(asked));
+        // (two emptied, one of them cleared since: its log is no word for the other's floor)
+        assert_eq!(silent([2].iter(), &[a(2, true)], true), set([2]));
+        // (the one that said there is a log misses a round: the emptied one is waited for still)
+        assert_eq!(silent(asked.iter(), &[fresh(3)], true), set(asked));
+    }
+
+    /// Why (mutants): an operator is told of a config that names other voters only when one does:
+    /// not for the voters of a log that has moved on, nor for a node its list alone names.
+    #[test]
+    fn a_config_that_names_other_voters_is_told_of_and_a_log_that_does_is_not() {
+        let (led, own) = (
+            openraft::Vote::new_committed(1, 2),
+            openraft::Vote::new(1, 2),
+        );
+        let (first, other) = (set([1, 2, 3]), vec![1, 2]);
+        let told = |vote, last, voters: &[u64], beyond: &BTreeSet<u64>| {
+            differs(&[(2, (vote, last, true, voters.to_vec()))], beyond, &first)
+        };
+        for last in [None, Some(0)] {
+            assert!(told(own, last, &other, &NONE), "{last:?}");
+            assert!(!told(own, last, &[1, 2, 3], &NONE), "{last:?}");
+            assert!(!told(own, last, &other, &set([2])), "a listed node");
+            assert!(!told(led, last, &other, &NONE), "a leader's word");
+        }
+        assert!(
+            !told(own, Some(1), &other, &NONE),
+            "a log past its first entry"
+        );
+    }
+
+    /// Why (mutants): a peer knows of a log by a committed vote or an entry past the first,
+    /// either alone, and a gated one's word counts for neither: taken for one that knows, it
+    /// has its own config's voters asked.
+    #[test]
+    fn a_peer_knows_of_a_log_by_its_vote_or_an_entry_past_the_first() {
+        let (led, own) = (
+            openraft::Vote::new_committed(1, 2),
+            openraft::Vote::new(1, 2),
+        );
+        for (vote, last, want) in [
+            (own, None, false),
+            (own, Some(0), false),
+            (own, Some(1), true),
+            (led, None, true),
+            (led, Some(0), true),
+        ] {
+            assert_eq!(knows(&(vote, last, false, vec![])), want, "{vote} {last:?}");
+            assert!(
+                !knows(&(vote, last, true, vec![])),
+                "gated: {vote} {last:?}"
+            );
+        }
+    }
+
+    /// Why (review): a line for each node of a cluster that starts says nothing, and one said
+    /// each pass buries the log: a node is named once it was waited for `PATIENCE`, whoever else
+    /// comes and goes, and again only after a time when none was.
+    #[test]
+    fn whom_a_node_waits_for_is_said_once_it_lasts_and_again_when_it_changes() {
+        paused(async {
+            let (t, mut w) = (crate::clock::tokio_now(), Waits::new(PATIENCE));
+            let step = Duration::from_millis(1);
+            assert_eq!(w.say(set([2, 3]), t), None);
+            assert_eq!(w.say(set([2, 3]), t + PATIENCE - step), None);
+            // (each node its own time: 2, which answers now and then, holds back no word of 3)
+            assert_eq!(w.say(set([3]), t + PATIENCE - step), None);
+            assert_eq!(w.say(set([2, 3]), t + PATIENCE), Some(set([3])));
+            assert_eq!(w.say(set([3]), t + PATIENCE + step), None);
+            assert_eq!(w.say(set([2, 3]), t + 2 * PATIENCE), None, "said already");
+            assert_eq!(w.say(set([2, 3]), t + 3 * PATIENCE), Some(set([2, 3])));
+            assert_eq!(w.say(set([3]), t + 9 * PATIENCE), None, "one fewer");
+            assert_eq!(w.say(set([2, 3]), t + 9 * PATIENCE), None);
+            assert_eq!(
+                w.say(set([2, 3]), t + 10 * PATIENCE),
+                None,
+                "2 comes and goes"
+            );
+            assert_eq!(w.say(set([]), t + 10 * PATIENCE), None);
+            assert_eq!(w.say(set([]), t + 12 * PATIENCE), None, "no one");
+            assert_eq!(w.say(set([2]), t + 12 * PATIENCE), None);
+            assert_eq!(w.say(set([2]), t + 13 * PATIENCE), Some(set([2])));
         });
     }
 
@@ -4821,6 +5379,7 @@ mod model {
     fn a_typo_in_a_peer_s_first_voters_holds_no_first_start_once_mended() {
         paused(async {
             let mut c = Cluster {
+                listed: Arc::new(Mutex::new(Some(vec![]))),
                 holds: Default::default(),
                 n: 3,
                 voters: vec![1, 2, 3],
@@ -4877,7 +5436,7 @@ mod model {
                 assert_eq!(n.change_local(VoterChange::Promote(4)).await.unwrap(), None);
                 let voter = (1..=3).find(|&v| v != leader).unwrap();
                 assert_eq!(n.rejoin_local(voter).await.unwrap(), None);
-                n.reconcile(&set([1, 2, 3, 4])).await.unwrap();
+                n.reconcile(&set([1, 2, 3, 4]), true).await.unwrap();
             }
             assert_eq!(roles(&c, leader), (set([1, 2, 3]), set([4, 5])));
         });
@@ -5118,6 +5677,7 @@ mod model {
         runtime.block_on(async {
             let n = 3;
             let c = Cluster {
+                listed: Arc::new(Mutex::new(Some(vec![]))),
                 holds: Default::default(),
                 n,
                 voters: (1..=n).collect(),

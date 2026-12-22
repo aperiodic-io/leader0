@@ -1,5 +1,9 @@
 # Owned streams: stage 0 transition system, host assumptions and counterexamples
 
+The coordinator (§1.2, §4 to §6, §8.2, §10) is the cluster's: `crates/cluster/src/owner.rs`,
+`owner/coordinator.rs` and `owner/decide.rs`. The replica (§8.1, §8.3, §9) and one node's owner
+(§11) are `crates/node`'s.
+
 This is the stage-0 record for owned streams at reference revision
 `8eac680520b25d0fc5b28df75d503f4eb45ed940` (`crates/node/src/owner.rs`,
 `crates/node/src/owned.rs`, `crates/node/src/node/ownership.rs`,
@@ -216,7 +220,7 @@ counterexample (`writer_majority` off). Therefore **the local refusal rule alone
 establish exclusion**. The required policy is: every permitted writer acknowledgement set
 must intersect every successful ownership claim set — for a fixed list, at least a
 majority of the stream's nodes. With that rule the models hold (`MC_owned_writer`,
-23,082 states). Alternatives beside a majority writer acknowledgement, each with a
+53,257 states). Alternatives beside a majority writer acknowledgement, each with a
 different availability or product cost:
 
 - a claim needs `n - w + 1` promises, where `w` is the writer's acknowledgement count;
@@ -326,15 +330,18 @@ the highest floor named (`decide::owned_above`): its promises meet the delete's 
 node of them knows the floor before any adoption is sent. `MC_owned_writer_k1_recreate` (a
 delete with a node that missed it, the old generation's claims at epochs 1 and 2 and the
 floor at 3) holds at 505,585 states;
-`owned::coordinator::model_coordinator::engine::an_owner_s_log_from_before_a_delete_does_not_let_a_majority_claim`
+`owner::coordinator::model_coordinator::engine::an_owner_s_log_from_before_a_delete_does_not_let_a_majority_claim`
 failed first (`Claimed`). Not covered: a writer's batch of the recreated stream acknowledged
 before the delete reached a majority (no promise then names the floor).
 
 *Availability cost.* A stream of no owned class needs every node of the stream up for its first
-claim (and the first after a delete); with one down it fails and says why (`decide::unclaimed`: "no owner has held
-the stream: a claim needs all 3 of its nodes' promises"). A refused promise stores nothing and
-raises no fence (`decide::written`), so a failed claim does not shut the writer out of its own
-stream at the node that refused.
+claim (and the first after a delete), and any node a list dropped while it was down that may hold
+a plain batch of it ([OWNED-CONFIG.md](OWNED-CONFIG.md) §4). With one down it fails with
+`decide::unclaimed`'s "no owner has held the stream: a claim needs all 3 of its nodes' promises".
+A dropped node is not named: the node that knows of it says so in the error of its promise
+(`Node::forgot_none_of`), which the coordinator counts as no answer. A promise refused as a
+writer's (`decide::written`) stores nothing and raises no fence, so a failed claim does not
+shut the writer out of its own stream at the node that refused.
 
 Model results (each `pr`, pinned in `owned_writer::tests`): `MC_owned_writer_k1` (30,411
 states), `_k2` (61,841) and `_k3` (59,640) hold with the shortcut on; `_k1_short` and
@@ -429,19 +436,20 @@ stale follow (`MC_owned_writer_copies_k1_stale` holds, 23,286 states;
 On a shrink the writer's node may leave the list, which the rule alone does not reach: the
 fresh follow carries its evidence (`MC_owned_writer_copies_shrink_k1` holds, 24,880 states;
 `_copies_shrink_stale` fails `ExclusiveMode`). The fence-set rule is therefore sufficient on
-a fixed list and on a raise, and on a shrink together with the fresh follow the code already
-has (§5.1). Not modelled: a plain writer acknowledged on a node added after a claim (owner
+a fixed list and on a raise, and on a shrink together with the fresh follow (§5.1) and with the
+nodes a list dropped remembered: the follow passed over a dropped node that did not answer, and
+nothing recorded it ([OWNED-CONFIG.md](OWNED-CONFIG.md) §4). Not modelled: a plain writer acknowledged on a node added after a claim (owner
 first, then writer); its rules are the joint acknowledgement (`Node::joint`, a batch accepted
 by a node not yet settled needs copies on each list since) and `pull_copies` before settling.
 
 ### 4.4 Retention, deletion and recreation
 
 - **Retention:** `Store::ends` keeps the writer log's presence after retention takes its
-  batches, so the node still refuses a claim (`MC_owned_writer_retention`, 894 states).
+  batches, so the node still refuses a claim (`MC_owned_writer_retention`, 6,050 states).
   Forgetting the end with the batch lets a claim majority take the stream
   (`MC_owned_writer_trim_no_end`, `trim_keeps_end` off; `WriterStreamUnclaimed`).
 - **Deletion / recreation:** a majority delete closes the generation and clears its
-  evidence; recreation starts a fresh generation (`MC_owned_writer_recreate`, 2,459
+  evidence; recreation starts a fresh generation (`MC_owned_writer_recreate`, 8,099
   states). Carrying the deleted generation's acknowledgement flags into the new one makes
   a valid new-generation owner conflict (`MC_owned_writer_recreate_carries_ack`,
   `new_generation` off; `WriterStreamUnclaimed`).
@@ -457,7 +465,8 @@ and cross-list evidence transfer before exclusion is claimed for all legal setti
 Models `OwnedSkew` (five nodes) allow each node to adopt the new list at its own time,
 follow every peer's log under it (`Follow`), and settle only when its own `followed` is set,
 every peer and old-list node goes by the new list (`peers_go_by`, all adopted in this
-two-list model), and a new member has pulled copies from a majority of the old list
+two-list model; the code passes over a dropped node that is silent, and remembers it:
+[OWNED-CONFIG.md](OWNED-CONFIG.md) §4), and a new member has pulled copies from a majority of the old list
 (`Pull`, in every config). The old owner acknowledges on a reachable subset meeting its old
 majority and every list in the replies it hears; the new owner gathers promises and list
 obligations from the nodes it reaches.
@@ -538,7 +547,7 @@ All cases are in `crates/models` and run under `leader0-models pr` unless marked
 
 | Model | Cases and bounds |
 |---|---|
-| `OwnedWriter` (`owned_writer.rs`) | 3 nodes, one writer batch, up to 2 claims; `MC_owned_writer` 23,082 states; retention config 894 states; recreation config 2,459 states; each rule-off config above fails its named invariant. |
+| `OwnedWriter` (`owned_writer.rs`) | 3 nodes, one writer batch, up to 2 claims; `MC_owned_writer` 53,257 states; retention config 6,050 states; recreation config 8,099 states; each rule-off config above fails its named invariant. |
 | `OwnedWriter`, fence-set rule | `k` = 1, 2, 3 of 3 nodes, two claims, the owner's-log shortcut; `MC_owned_writer_k1` 30,411, `_k2` 61,841, `_k3` 59,640 states; `_k1_short`, `_k2_short`, `_k1_claimed`, `_k1_look_first`, `_k1_by_fence`, `_k1_fence_as_log` fail `ExclusiveMode` (§4.1); across a delete with a node that missed it, `MC_owned_writer_k1_recreate` 505,585 states, `_k1_stale_log` fails `ExclusiveMode`. |
 | `OwnedWriter`, owned class | each node takes the class at its own step (the list's skew), two claims; `MC_owned_writer_class` 182,119 states; `_class_takes_writes` (`class_refuses` off) 418,067, `_class_over_a_batch` (`adopt_clean` off) 421,058 and `_class_by_promisers` (`class_settled` off: a majority once the claim's promisers go by it) 33,059 fail `ExclusiveMode`; a node wiped and back on a config without the class, `MC_owned_writer_class_wiped` 333,827 states holds, `_class_wiped_fresh` (an empty node taken as looked, `restart_looks` off for it) 406,235 fails `ExclusiveMode` (§4.1). |
 | `WriterCopies` (`owned_writer.rs`) | 5 nodes, lists ABC → ABCDE (and ABCDE → ABC), one claim, per-node adoption and follow; `MC_owned_writer_copies` and `MC_owned_writer_copies_minority` 6,627 states; `MC_owned_writer_copies_stale_follow` and `MC_owned_writer_copies_main` fail `ExclusiveMode`; with the fence-set rule `_copies_k1` 6,522, `_copies_k1_stale` 23,286, `_copies_shrink_k1` 24,880 states, `_copies_k1_short` and `_copies_shrink_stale` fail `ExclusiveMode` (§4.3). |
@@ -604,7 +613,7 @@ Preserved configs and existing tests:
 ## 8. Stage 1 decision boundary
 
 Stage 1 extracts the ballot, prefix and quorum decisions behind the existing callers of
-`crates/node/src/owned.rs` (`Copy`), `crates/node/src/owner.rs` (`Owner`) and
+`crates/node/src/owned.rs` (`Copy`), `crates/cluster/src/owner.rs` (`Owner`) and
 `crates/node/src/node/ownership.rs` (the adapter that feeds them) into
 `crates/node/src/owned/decide.rs`. The functions there take values and slices only: no I/O,
 no async, no locks, no clocks and no tasks. Callers keep the durability, network, scheduling
@@ -639,9 +648,12 @@ Model action and rule names in the right-hand column refer to `crates/models/src
 | Copy kept on release (fence alone) | `forgotten` | `Release`; `release_forgets` |
 | Whether an accept/mark/go request must be stored | `accept_writes`, `checkpoint_kept` | `Adopt`, `Append`, `CatchUp`; `ckpt_held`, `gone_durable` |
 
-### 8.2 Coordinator (`owner.rs`)
+### 8.2 Coordinator (`crates/cluster/src/owner.rs`)
 
-| Decision point | Pure function in `owned::decide` | Model action / rule |
+(What one owner's log or one copy decides is the node's `owned::decide`, which `owner::decide` takes; the
+quorum's, a claim's and a catch-up's are `owner::decide`'s own.)
+
+| Decision point | Pure function in `owner::decide` | Model action / rule |
 |---|---|---|
 | Winning copy from promised copies: newest run held, then furthest held | `best` | `Promise`, `Own`; `stamp_epoch`, `rank_held` (`MC_owned_last_entry_rank`, `MC_owned_split_unheld_rank`) |
 | Checkpoint a takeover takes from a copy (below length, same owner run) | `handed` | `Promise`; `ckpt_on_log` (`MC_owned_checkpoint_deleted_handed`) |
@@ -686,7 +698,8 @@ Model action and rule names in the right-hand column refer to `crates/models/src
 | Whether a copy names a deleted owner log and therefore holds nothing | `names_deleted` | `Promise`, `Read`; `delete_refuses` |
 | Quorum of the reads, appends and takeover decisions after adapter observations | `enough`, `best`, `adopt`, `missing_owner` | as §8.2 |
 
-The stage 1 equivalence checks live in `owned::decide::model_decide`: randomized replication,
+The stage 1 equivalence checks live in `owned::decide::model_decide` (the replica's and one
+log's) and `owner::decide::model_decide` (the quorum's): randomized replication,
 takeover, append, list-mask and adapter event traces run through both the extracted functions
 and an independent copy of the previous inline logic (no shared quorum or ranking helper),
 and assert equal decisions after every step. The existing protocol model cases remain the
@@ -831,12 +844,12 @@ owned scenario measures a healthy append through an owner and a cold takeover.
 ## 10. Stage 3 coordinator state machine
 
 Stage 3 moves the coordinator of one owned stream (the owner a node runs for its clients,
-`crates/node/src/owner.rs`) behind a deterministic state machine in
-`crates/node/src/owned/coordinator.rs` (`Coordinator::step(Event) -> Vec<Action>`). The engine
+`crates/cluster/src/owner.rs`) behind a deterministic state machine in
+`crates/cluster/src/owner/coordinator.rs` (`Coordinator::step(Event) -> Vec<Action>`). The engine
 decides from values (the owner's runs, length, each node's held prefix, the lists heard, the
 poisoned flag, the acknowledged mark and checkpoint) and the answers it is fed, calling only
-`owned::decide`; it reads no clock, starts no task, takes no lock and does no I/O.
-`crates/node/src/owner.rs` is its host: `drive` performs the actions against the `Mesh`,
+`owner::decide`; it reads no clock, starts no task, takes no lock and does no I/O.
+`crates/cluster/src/owner.rs` is its host: `drive` performs the actions against the `Mesh`,
 `start_tells` starts the background tells, `Owner` keeps a coordinator and its count of tells,
 and `Owners` keeps the owners by claim. No wire or durable format changes; the healthy append
 is still one round of `Control::Own` with its batch (a tell after it, in the background, as
@@ -943,7 +956,7 @@ states) and `MC_owned_coordinator_early_refusal` (`join_round` off: refused once
 refused, and the third node takes it; `RefusedHeldNowhere`, 12,668 states). The model test
 pins each verdict.
 
-At the code, `owned::coordinator::model_coordinator` replays random schedules of client
+At the code, `owner::coordinator::model_coordinator` replays random schedules of client
 requests (claims, appends with checkpoints and handoffs, stale epochs and wrong expected
 numbers, reads, current, control) and of faults (each call not sent, lost before or after the
 node took it, taken twice, taken late, never answered: the request cancelled; a refusal of the
@@ -952,7 +965,7 @@ node answered; a node that answers without taking the request; nodes down and up
 fence, a delete floor, lists that change, a node's retention taking what it holds, a node
 taking the stream afresh with no runs, the coordinator's node restarting, time passing)
 against the owner before this stage
-(`model_coordinator/reference.rs`, whose decisions are `owned::decide::model_decide`'s
+(`model_coordinator/reference.rs`, whose decisions are `owner::decide::model_decide`'s
 independent copies of the old inline logic) and the new host and engine, each on simulated
 nodes of its own and a paused clock. After every step it compares the client's answer and every
 node's fence, runs, held prefix, acknowledged mark, checkpoint, gone point and floor; at the end,

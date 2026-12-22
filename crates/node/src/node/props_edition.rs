@@ -2278,8 +2278,7 @@ async fn a_retry_of_an_acknowledged_plain_batch_is_a_duplicate_after_a_promise()
 
 #[tokio::test]
 async fn a_claim_of_a_stream_a_writer_wrote_is_refused_and_the_writer_writes_on() {
-    // Why (OwnedWriter, rules `refuse_written`, `look_after`, `by_log`; with the claim's need of
-    // `decide::claim_need`, every claim meets a node holding any acknowledged plain batch): a
+    // Why (OwnedWriter, rules `refuse_written`, `look_after`, `by_log`): a
     // node holding a writer's log of a stream and no owner's log refuses a claim's promise,
     // and the refusal stores nothing and raises no fence, so the plain writer is not shut out
     // of its own stream by a claim that failed. A later claim is refused too: by the absence

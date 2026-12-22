@@ -6,7 +6,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// Core's node (`leader0-node` in a public export, scripts/core-strip.toml): the cluster's
 /// commands, no tenant.
 fn main() -> anyhow::Result<()> {
-    leader0_cluster::cli::core()
+    leader0_cluster::cli::core(env!("CARGO_BIN_NAME"))
 }
 
 #[cfg(all(test, feature = "mimalloc"))]
