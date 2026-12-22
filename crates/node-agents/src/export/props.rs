@@ -1678,3 +1678,42 @@ async fn a_messages_file_holds_no_more_than_a_file_may() {
     let (spans, messages) = trace_tables(table.path()).await;
     assert_eq!((spans.len(), messages.len()), (2, 4));
 }
+
+/// Why (independent review): a messages file the store could not give this once is read again,
+/// not left out of compaction for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_messages_file_the_store_failed_to_give_is_merged_later() {
+    let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let class = StreamConfig {
+        export: true,
+        extents: true,
+        ..Default::default()
+    };
+    let more = serde_json::json!({ "kind": "otel_traces", "compact_files": 3, "compact_grace_ms": 0, "timeout_ms": 120_000 });
+    let node = open_with(data.path(), table.path(), None, &[("acme/*", class)], more).await;
+    let url = format!("file://{}/messages", table.path().display());
+    let m = |t: &str| serde_json::json!({ "role": "user", "content": t });
+    let pass = async |n: u64| {
+        let log = LogId {
+            stream: "acme/c-1".into(),
+            writer: format!("w{n}"),
+            epoch: 1,
+        };
+        append_spans(&node, &log, 0, &[call_span(n, &[m(&format!("q{n}"))], &[])]).await;
+        let _ = node.export_pass_at(now_ms()).await;
+    };
+    pass(1).await;
+    pass(2).await;
+    let path = live_files(&url).await.unwrap()[0].clone();
+    let path = table.path().join("messages").join(un_uri(&path).unwrap());
+    let aside = path.with_extension("aside");
+    std::fs::rename(&path, &aside).unwrap();
+    // (a link to itself: the store's read fails, as it does when the store is away)
+    std::os::unix::fs::symlink(&path, &path).unwrap();
+    pass(3).await;
+    std::fs::remove_file(&path).unwrap();
+    std::fs::rename(&aside, &path).unwrap();
+    node.export_pass_at(now_ms()).await.unwrap();
+    assert_eq!(live_files(&url).await.unwrap().len(), 1, "all three merged");
+    assert_eq!(trace_tables(table.path()).await.0.len(), 3);
+}

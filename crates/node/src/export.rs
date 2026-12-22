@@ -1802,6 +1802,9 @@ pub struct Exporter<X: Ext = NoExt> {
     /// What one compaction takes of its files' events in bytes (`bounds::MERGE_BYTES`; a
     /// test sets less).
     pub merge_bytes: AtomicU64,
+    /// What one row may be charged (`bounds::MERGE_BYTES`; a test sets less): past it, no
+    /// reader takes its file.
+    row_bytes: AtomicU64,
     /// Files a compaction leaves as they are: it could not read them, or they are too big to
     /// merge (until the node restarts).
     set_aside: parking_lot::Mutex<std::collections::HashSet<String>>,
@@ -1855,6 +1858,7 @@ impl<X: Ext> Exporter<X> {
             stats: Default::default(),
             faults: Default::default(),
             merge_bytes: bounds::MERGE_BYTES.into(),
+            row_bytes: bounds::MERGE_BYTES.into(),
             set_aside: Default::default(),
         })
     }
@@ -2412,6 +2416,21 @@ impl<X: Ext> Exporter<X> {
                         (part.dt, part.hr) = (dt, self.cfg.hour.then_some(hr));
                     }
                 }
+            }
+            // (a row of very many small values can be charged past what any file may decode
+            // to: no reader would take its file, so it is left out, as a sequence skipped)
+            let charged = bounds::events_bytes(std::slice::from_ref(&r), &self.cfg.columns);
+            if charged > self.row_bytes.load(Relaxed) {
+                tracing::warn!(
+                    "export: {}: event {} of writer {} epoch {} left out: {charged} bytes of \
+                     row, more than a file of the table may hold",
+                    r.stream,
+                    r.seq,
+                    r.writer,
+                    r.epoch
+                );
+                self.stats.skipped.fetch_add(1, Relaxed);
+                continue;
             }
             let held: usize = r.messages.iter().map(|m| m.content.len() + 64).sum();
             st.bytes += (r.payload.len() + r.key.len() + 64 + held) as u64;

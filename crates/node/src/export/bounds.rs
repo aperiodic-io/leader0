@@ -15,9 +15,7 @@ use parquet::record::{Field, Row};
 
 use super::Column;
 
-/// What one decompression may inflate to: a Parquet page, or a whole Avro file's deflated
-/// blocks. A page of this node's writer holds two values past its 1 MiB at most, each within a
-/// batch's raw bound (`4 * MAX_BATCH_BYTES`): under `2 * MAX_CHUNK`.
+/// What a whole Avro file's deflated blocks may inflate to (a Parquet page: `PAGE_BOUND`).
 pub(super) const INFLATED_BYTES: usize = 2 * crate::archive::MAX_CHUNK as usize;
 /// What a Parquet file may decode to, whatever its size: as much as the largest object the
 /// export reads (1 GiB)...
@@ -1963,6 +1961,21 @@ mod props {
         check_pages(&file, r.metadata(), PAGE_BOUND, &mut budget).unwrap();
         for read in r.get_row_iter(None).unwrap() {
             budget.row(&read.unwrap()).unwrap();
+        }
+    }
+
+    /// Why (independent review): a row of very many small values can be charged more than any
+    /// file may decode to, and its file could then not be read: it is left out, counted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_row_no_file_may_hold_is_left_out_and_counted() {
+        for format in ["delta", "iceberg"] {
+            let (node, _data, _table, url) = node(format, 100).await;
+            let x = node.exporter.as_ref().unwrap();
+            x.row_bytes.store(2000, Relaxed);
+            append_of(&node, 0, &[b'x'; 4000]).await;
+            append(&node, 1).await;
+            assert_eq!(rows(format, &url).await, 1, "{format}");
+            assert_eq!(x.stats.skipped.load(Relaxed), 1, "{format}");
         }
     }
 }

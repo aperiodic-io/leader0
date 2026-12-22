@@ -64,7 +64,10 @@ a new prefix and a fresh export.
   is refused by name. A commit writes, and a compaction merges, at most 512 MiB of events to one file
   (Delta's too); a compaction leaves a file it cannot read as it is, and says so in the log. A file
   merged by an earlier version that is past these bounds is refused too: with `dedup_window_ms`
-  set, the export waits until that file leaves the window.
+  set, the export waits until that file leaves the window; a messages file so (the agents'
+  export reads them before it writes there) stops that topic and day until it is removed. An event
+  whose one row is past 512 MiB of values (millions of list items) is left out, logged and counted
+  in `leader0_export_skipped_total`.
 - A key value that starts with `_` is stored with one more `_` (Delta's rule too), so
   `WHERE key = '_x'` finds nothing; `_other` is the overflow partition.
 
