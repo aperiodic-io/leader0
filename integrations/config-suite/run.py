@@ -31,6 +31,7 @@ CACHE = Path(os.environ.get("CONFIG_SUITE_CACHE") or Path.home() / ".cache/leade
 
 
 NIGHTLY = set()
+GLOBAL = set()  # (installed with `npm install -g`: their commands are on the reader's PATH)
 
 
 def sections():
@@ -52,6 +53,8 @@ def sections():
                     pins += re.findall(r"([\w@./-]+?)(?:\[[\w,-]*\])?(?:==|@)(\d+\.\d+[\w.-]*)", text)
             assert name not in out, f"two sections of {name}"
             out[name] = ("\n".join(sh), files, pins)
+            if re.search(r"^npm install -g ", body, re.M):
+                GLOBAL.add(name)
             if nightly:
                 NIGHTLY.add(name)
     return out
@@ -178,6 +181,8 @@ def run(tool, section):
     for name, version in pins:
         assert have.get(name) == version, f"{tool}: the page installs {name} {version}, the lock {have.get(name)}"
     path, env = install(tool)
+    if "NODE_MODULES" in env and tool not in GLOBAL:
+        path = []
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         (tmp / "gw").mkdir()

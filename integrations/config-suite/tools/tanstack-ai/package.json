@@ -1,0 +1,10 @@
+{
+  "name": "config-suite-tanstack-ai",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@tanstack/ai": "1.15.0",
+    "@tanstack/ai-durable-stream": "1.1.1"
+  }
+}
