@@ -175,7 +175,7 @@ pub struct Config {
     #[serde(default)]
     pub public_url: Option<String>,
     /// The agent trace router (docs/TRACE-ROUTER.md): its section as the router reads it. The
-    /// OTLP door tees each span of a tenant it names to the tenant's route streams
+    /// OTLP door tees each span under a prefix it names to that prefix's route streams
     /// (`leader0_otlp::Route`).
     #[serde(default)]
     pub router: Option<serde_json::Value>,

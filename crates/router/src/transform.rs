@@ -237,9 +237,9 @@ fn hashed(key: &[u8], text: &str) -> String {
 
 /// A tenant's routes checked: destinations it has, rates in [0, 1], patterns that compile,
 /// a hash's key one of its secrets.
-pub fn check(tenant: &str, routes: &[Route], dests: &BTreeSet<&String>) -> Result<()> {
+pub fn check(prefix: &str, routes: &[Route], dests: &BTreeSet<&String>) -> Result<()> {
     for (i, r) in routes.iter().enumerate() {
-        let at = format!("router.tenants.{tenant}.routes[{i}]");
+        let at = format!("router.prefixes.{prefix}.routes[{i}]");
         for t in &r.to {
             ensure!(
                 dests.contains(t),
@@ -262,8 +262,8 @@ pub fn check(tenant: &str, routes: &[Route], dests: &BTreeSet<&String>) -> Resul
             let Some(key) = &r.redact.key else {
                 bail!("{at}.redact: `with: hash` needs `key`, a secret's name");
             };
-            let mine = key.strip_prefix(tenant).is_some_and(|k| k.starts_with('/'));
-            ensure!(mine, "{at}.redact.key: {key:?} is not this tenant's secret");
+            let mine = key.strip_prefix(prefix).is_some_and(|k| k.starts_with('/'));
+            ensure!(mine, "{at}.redact.key: {key:?} is not this prefix's secret");
         }
     }
     Ok(())

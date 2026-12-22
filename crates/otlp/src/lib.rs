@@ -1550,11 +1550,11 @@ pub const ROUTE: &str = "_route/";
 /// The tenants whose spans the door tees to their route streams, by their first prefix less
 /// its `/` (`acme` for `acme/`), and the shards a tenant's spans are spread over by trace.
 /// The router's section of the gateway's config (`router`): its `shards` and the names
-/// of its `tenants`, whatever else each holds.
+/// of its `prefixes`, whatever else each holds.
 #[derive(Debug, Default, PartialEq)]
 pub struct Route {
     pub shards: u32,
-    pub tenants: std::collections::BTreeSet<String>,
+    pub prefixes: std::collections::BTreeSet<String>,
 }
 
 /// A tenant's route streams.
@@ -1569,23 +1569,28 @@ impl Route {
                 .filter(|n| (1..=256).contains(n))
                 .ok_or_else(|| anyhow::anyhow!("router.shards: 1 to 256"))?,
         };
-        let tenants = match router.get("tenants") {
+        // (its earlier name: passed over, no span would be routed and nothing would say so)
+        anyhow::ensure!(
+            router.get("tenants").is_none(),
+            "router.tenants is router.prefixes now, its entries the same: rename it"
+        );
+        let prefixes = match router.get("prefixes") {
             None => Default::default(),
             Some(t) => (t.as_object())
-                .ok_or_else(|| anyhow::anyhow!("router.tenants: an object of tenants"))?
+                .ok_or_else(|| anyhow::anyhow!("router.prefixes: an object, a prefix each"))?
                 .keys()
                 .cloned()
                 .collect(),
         };
-        Ok(Route { shards, tenants })
+        Ok(Route { shards, prefixes })
     }
 
     /// The route stream of a span of `trace` of the tenant whose first prefix is `prefix`, if
     /// the tenant is routed: its shard the trace id's last 8 bytes (W3C's random part) modulo
     /// `shards`, so a trace's spans are in one shard, in the order they came.
     pub fn stream(&self, prefix: &str, trace: [u8; 16]) -> Option<String> {
-        let tenant = prefix.strip_suffix('/')?;
-        if !self.tenants.contains(tenant) {
+        let name = prefix.strip_suffix('/')?;
+        if !self.prefixes.contains(name) {
             return None;
         }
         let low = u64::from_be_bytes(trace[8..].try_into().expect("8 bytes"));
@@ -3540,7 +3545,7 @@ mod props_route {
             other: [u8; 8],
             shards in 1u32..=256,
         ) {
-            let route = Route::of(&serde_json::json!({"shards": shards, "tenants": {"acme": {}}}))
+            let route = Route::of(&serde_json::json!({"shards": shards, "prefixes": {"acme": {}}}))
                 .unwrap();
             let stream = route.stream("acme/", trace).unwrap();
             let shard: u32 = stream.strip_prefix("_route/acme/").unwrap().parse().unwrap();
@@ -3567,7 +3572,7 @@ mod props_route {
             }
             serde_json::from_value::<leader0_gateway::Config>(c).unwrap()
         };
-        let r = serde_json::json!({"shards": 2, "tenants": {"acme": {}}});
+        let r = serde_json::json!({"shards": 2, "prefixes": {"acme": {}}});
         let otlp = Otlp::new(&cfg(Some(r.clone()))).unwrap();
         assert_eq!(otlp.route, Route::of(&r).unwrap());
         assert_eq!(Otlp::new(&cfg(None)).unwrap().route, Route::default());
@@ -3591,25 +3596,28 @@ mod props_route {
         let acme = || ["acme".to_string()].into();
         let want = Route {
             shards: SHARDS,
-            tenants: acme(),
+            prefixes: acme(),
         };
         assert_eq!(
-            of(serde_json::json!({"tenants": {"acme": {}}})).unwrap(),
+            of(serde_json::json!({"prefixes": {"acme": {}}})).unwrap(),
             want
         );
         let want = Route {
             shards: 256,
-            tenants: Default::default(),
+            prefixes: Default::default(),
         };
         assert_eq!(of(serde_json::json!({"shards": 256})).unwrap(), want);
         for bad in [
             serde_json::json!({"shards": 0}),
             serde_json::json!({"shards": 257}),
             serde_json::json!({"shards": "4"}),
-            serde_json::json!({"tenants": ["acme"]}),
+            serde_json::json!({"prefixes": ["acme"]}),
         ] {
             assert!(of(bad.clone()).is_err(), "{bad}");
         }
+        // (the section's earlier key says what it is called now)
+        let old = of(serde_json::json!({"tenants": {"acme": {}}})).unwrap_err();
+        assert!(old.to_string().contains("router.prefixes"), "{old}");
     }
 
     fn span(attributes: Vec<(String, Value)>) -> Span {
@@ -4267,7 +4275,7 @@ mod model {
         let node = Node::open_as(node).await.unwrap();
         node.spawn_listeners().await.unwrap();
         const ROUTED: Products = |_| {
-            let router = serde_json::json!({"shards": 2, "tenants": {"acme": {}}});
+            let router = serde_json::json!({"shards": 2, "prefixes": {"acme": {}}});
             let otlp = Otlp {
                 route: Route::of(&router).unwrap(),
                 ..Otlp::default()

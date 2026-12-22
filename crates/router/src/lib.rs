@@ -1,5 +1,5 @@
 //! The agent trace router (docs/TRACE-ROUTER.md): each routed tenant's route streams
-//! (`_route/<tenant>/<shard>`, which the OTLP door fills: `leader0_otlp::Route`) delivered to
+//! (`_route/<prefix>/<shard>`, which the OTLP door fills: `leader0_otlp::Route`) delivered to
 //! its OTLP/HTTP destinations. A gateway's tenancy
 //! starts it (`admit::Admit::spawn`), one worker for each tenant, destination and shard.
 //!
@@ -7,7 +7,7 @@
 //! kept here, where the comment says:
 //! - `own_group`: a destination's position is its own reader group, `route:<destination>`.
 //! - `lease`: one worker a destination and shard, by a lease (`Lease`): an owned stream it
-//!   holds, `_route/<tenant>/lease/<destination>/<shard>`, renewed by a heartbeat, taken by
+//!   holds, `_route/<prefix>/lease/<destination>/<shard>`, renewed by a heartbeat, taken by
 //!   another only once no heartbeat came for `Timing::lease_ttl`; the worker asks whether it
 //!   still holds it before each send, and stops when it does not.
 //! - `commit_after`: the group is committed past a batch only once the destination took it,
@@ -15,7 +15,7 @@
 //! - `hold`: a 429, a 5xx, a timeout or no answer is sent again, with backoff, the position
 //!   held, until `retry.max_attempts`; then it is dead-lettered.
 //! - `dead_letter_first`: a batch a destination refused (any other 4xx, or past its attempts)
-//!   is appended to `_route/<tenant>/dead/<destination>` with the answer, and only then
+//!   is appended to `_route/<prefix>/dead/<destination>` with the answer, and only then
 //!   committed past.
 //! - `generation` and `count_expired`: Core's (a commit of an older generation is ignored; a
 //!   read from a position retention cut resumes at the stream's start). The router
@@ -46,8 +46,8 @@ pub struct Config {
     /// The OTLP door's (`leader0_otlp::Route`).
     #[serde(default = "shards")]
     pub shards: u32,
-    /// A JSON object of secrets, by `<tenant>/<name>`: what a destination's headers name as
-    /// `${secret:<tenant>/<name>}`. Read at each send: a changed file needs no restart.
+    /// A JSON object of secrets, by `<prefix>/<name>`: what a destination's headers name as
+    /// `${secret:<prefix>/<name>}`. Read at each send: a changed file needs no restart.
     #[serde(default)]
     pub secrets_file: Option<PathBuf>,
     /// Destinations on private, loopback or link-local addresses, and over plain HTTP (an
@@ -57,8 +57,10 @@ pub struct Config {
     /// Where `/metrics` is served (none: not served).
     #[serde(default)]
     pub listen_metrics: Option<SocketAddr>,
+    /// Whose spans are delivered, and where: by a tenant's first prefix less its `/` (`acme`
+    /// for `acme/`).
     #[serde(default)]
-    pub tenants: BTreeMap<String, Tenant>,
+    pub prefixes: BTreeMap<String, Prefix>,
 }
 
 fn shards() -> u32 {
@@ -67,7 +69,7 @@ fn shards() -> u32 {
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct Tenant {
+pub struct Prefix {
     #[serde(default)]
     pub destinations: BTreeMap<String, Destination>,
     /// What goes where, redacted how (`transform`); none: every span to every destination
@@ -81,7 +83,7 @@ pub struct Tenant {
 pub struct Destination {
     /// Where spans are sent: an OTLP/HTTP traces endpoint (`.../v1/traces`).
     pub otlp_http: String,
-    /// Sent with each request; a value may name secrets (`${secret:<tenant>/<name>}`), never
+    /// Sent with each request; a value may name secrets (`${secret:<prefix>/<name>}`), never
     /// hold one.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
@@ -151,16 +153,16 @@ impl Config {
     /// The section as the gateway's config holds it, checked: what does not hold stops the
     /// gateway at its start, not at a send.
     pub fn of(router: &serde_json::Value) -> Result<Config> {
-        let cfg: Config = serde_json::from_value(router.clone()).context("router")?;
         leader0_otlp::Route::of(router)?;
-        for (tenant, t) in &cfg.tenants {
+        let cfg: Config = serde_json::from_value(router.clone()).context("router")?;
+        for (prefix, t) in &cfg.prefixes {
             ensure!(
-                leader0_node::keys::is_id(tenant),
-                "router.tenants: {tenant:?} is no tenant's name"
+                leader0_node::keys::is_id(prefix),
+                "router.prefixes: {prefix:?} is no prefix's name: 1 to 32 of a-z, 0-9 and -"
             );
-            transform::check(tenant, &t.routes, &t.destinations.keys().collect())?;
+            transform::check(prefix, &t.routes, &t.destinations.keys().collect())?;
             for (name, d) in &t.destinations {
-                let at = format!("router.tenants.{tenant}.destinations.{name}");
+                let at = format!("router.prefixes.{prefix}.destinations.{name}");
                 ensure!(
                     leader0_node::keys::is_id(name),
                     "{at}: a name of 1 to 32 of a-z, 0-9 and -"
@@ -176,9 +178,9 @@ impl Config {
                         .with_context(|| format!("{at}.headers: {h:?}"))?;
                     for name in secrets_named(v)? {
                         ensure!(
-                            name.strip_prefix(tenant)
+                            name.strip_prefix(prefix)
                                 .is_some_and(|n| n.starts_with('/')),
-                            "{at}.headers.{h}: secret {name:?} is not this tenant's"
+                            "{at}.headers.{h}: secret {name:?} is not this prefix's"
                         );
                     }
                 }
@@ -357,22 +359,22 @@ pub fn backoff(attempt: u32, max_ms: u64, jitter: f64) -> Duration {
 // ---- the streams a worker reads and writes ----
 
 /// The stream of a tenant's destination's lease for `shard`, and its dead letters'.
-pub fn lease_stream(tenant: &str, dest: &str, shard: u32) -> String {
-    format!("{}{tenant}/lease/{dest}/{shard}", leader0_otlp::ROUTE)
+pub fn lease_stream(prefix: &str, dest: &str, shard: u32) -> String {
+    format!("{}{prefix}/lease/{dest}/{shard}", leader0_otlp::ROUTE)
 }
 
-pub fn dead_stream(tenant: &str, dest: &str) -> String {
-    format!("{}{tenant}/dead/{dest}", leader0_otlp::ROUTE)
+pub fn dead_stream(prefix: &str, dest: &str) -> String {
+    format!("{}{prefix}/dead/{dest}", leader0_otlp::ROUTE)
 }
 
-pub fn route_stream(tenant: &str, shard: u32) -> String {
-    format!("{}{tenant}/{shard}", leader0_otlp::ROUTE)
+pub fn route_stream(prefix: &str, shard: u32) -> String {
+    format!("{}{prefix}/{shard}", leader0_otlp::ROUTE)
 }
 
 /// A batch's `Idempotency-Key`: its tenant, group and shard, and its first and last events'
 /// identities, so a batch sent again is the same key and one of another range another.
 pub fn idempotency_key(
-    tenant: &str,
+    prefix: &str,
     group: &str,
     shard: u32,
     events: &[leader0_client::Event],
@@ -383,7 +385,7 @@ pub fn idempotency_key(
         })
     };
     format!(
-        "{tenant}:{group}:{shard}:{}-{}",
+        "{prefix}:{group}:{shard}:{}-{}",
         id(events.first()),
         id(events.last())
     )
@@ -505,7 +507,7 @@ async fn claim(
 pub struct Worker {
     pub client: Client,
     pub http: reqwest::Client,
-    pub tenant: String,
+    pub prefix: String,
     pub dest: String,
     pub cfg: Destination,
     pub shard: u32,
@@ -540,8 +542,8 @@ impl Worker {
     pub async fn run(self) {
         loop {
             if let Err(e) = self.deliver().await {
-                let (tenant, dest, shard) = (&self.tenant, &self.dest, self.shard);
-                tracing::warn!("router: {tenant}/{dest}/{shard} starts again: {e:#}");
+                let (prefix, dest, shard) = (&self.prefix, &self.dest, self.shard);
+                tracing::warn!("router: {prefix}/{dest}/{shard} starts again: {e:#}");
                 tokio::time::sleep(self.timing.renew).await;
             }
         }
@@ -550,9 +552,9 @@ impl Worker {
     /// `Worker::resume` and `Worker::step` of the model, until an error.
     async fn deliver(&self) -> Result<()> {
         let t = &self.timing;
-        let lease = lease_stream(&self.tenant, &self.dest, self.shard);
+        let lease = lease_stream(&self.prefix, &self.dest, self.shard);
         let lease = Lease::take(&self.client, &lease, t).await?;
-        let (stream, group) = (route_stream(&self.tenant, self.shard), group(&self.dest));
+        let (stream, group) = (route_stream(&self.prefix, self.shard), group(&self.dest));
         // a destination new to the stream starts at its start, what retention keeps of it
         // (the model's first position): one at the end would pass by every span acknowledged
         // before its worker first resumed (`AckedIsDelivered`)
@@ -562,7 +564,7 @@ impl Worker {
         let mut c = (self.client.consumer(&stream, &group, start).await?)
             .with_hook(ExtentsReader::new(true));
         let mut dead: Option<leader0_client::Producer<ExtentsWriter>> = None;
-        let held = Held::new(&self.metrics, &self.tenant, &self.dest, self.shard);
+        let held = Held::new(&self.metrics, &self.prefix, &self.dest, self.shard);
         loop {
             lease.held().await?;
             let events = c.poll(self.cfg.batch.max_bytes).await?;
@@ -574,7 +576,7 @@ impl Worker {
             // (the oldest span not yet delivered: its batch's first, as it waits now)
             let now_us = leader0_client::now_ms() * 1000;
             held.lag(now_us.saturating_sub(first.event_time_us) / 1000);
-            let key = idempotency_key(&self.tenant, &group, self.shard, &events);
+            let key = idempotency_key(&self.prefix, &group, self.shard, &events);
             let all = events.len() as u64;
             let (body, sent, why) = match self.body(&events)? {
                 // (none of the batch is this destination's: passed, as a send that was taken)
@@ -586,10 +588,10 @@ impl Worker {
                 Err((raw, why)) => (raw, all, Some(why)),
             };
             self.metrics
-                .count(&self.tenant, &self.dest, "filtered", all - sent);
+                .count(&self.prefix, &self.dest, "filtered", all - sent);
             if let Some(why) = &why {
                 // (`dead_letter_first`)
-                let stream = dead_stream(&self.tenant, &self.dest);
+                let stream = dead_stream(&self.prefix, &self.dest);
                 let writer = format!("router-{}-{}", self.dest, self.shard);
                 // (encoded as the door writes a stream's events, so its reads give them back)
                 let p = dead.get_or_insert_with(|| {
@@ -607,13 +609,13 @@ impl Worker {
             match why {
                 None if sent > 0 => {
                     self.metrics
-                        .count(&self.tenant, &self.dest, "delivered", sent);
-                    (self.delivered)(&self.tenant, sent, body.len() as u64);
+                        .count(&self.prefix, &self.dest, "delivered", sent);
+                    (self.delivered)(&self.prefix, sent, body.len() as u64);
                 }
                 None => {}
                 Some(_) => self
                     .metrics
-                    .count(&self.tenant, &self.dest, "dead_lettered", sent),
+                    .count(&self.prefix, &self.dest, "dead_lettered", sent),
             }
         }
     }
@@ -629,7 +631,7 @@ impl Worker {
             // send spent on it, nothing dead-lettered)
             let headers = self.headers()?;
             let answer = self.post(key, body, headers).await;
-            self.metrics.answered(&self.tenant, &self.dest, answer);
+            self.metrics.answered(&self.prefix, &self.dest, answer);
             match step(answer, attempt, &self.cfg.retry, rand::random()) {
                 Step::Commit => return Ok(None),
                 Step::DeadLetter(why) => return Ok(Some(why)),
@@ -763,19 +765,19 @@ struct Row {
 }
 
 impl Metrics {
-    fn row<T>(&self, tenant: &str, dest: &str, f: impl FnOnce(&mut Row) -> T) -> T {
+    fn row<T>(&self, prefix: &str, dest: &str, f: impl FnOnce(&mut Row) -> T) -> T {
         let mut rows = self
             .rows
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        f(rows.entry((tenant.into(), dest.into())).or_default())
+        f(rows.entry((prefix.into(), dest.into())).or_default())
     }
 
-    fn count(&self, tenant: &str, dest: &str, outcome: &'static str, n: u64) {
-        self.row(tenant, dest, |r| *r.spans.entry(outcome).or_default() += n);
+    fn count(&self, prefix: &str, dest: &str, outcome: &'static str, n: u64) {
+        self.row(prefix, dest, |r| *r.spans.entry(outcome).or_default() += n);
     }
 
-    fn answered(&self, tenant: &str, dest: &str, answer: Answer) {
+    fn answered(&self, prefix: &str, dest: &str, answer: Answer) {
         let code = match answer {
             Some(200..=299) => "2xx",
             Some(429) => "429",
@@ -783,7 +785,7 @@ impl Metrics {
             Some(_) => "5xx",
             None => "none",
         };
-        self.row(tenant, dest, |r| *r.requests.entry(code).or_default() += 1);
+        self.row(prefix, dest, |r| *r.requests.entry(code).or_default() += 1);
     }
 
     /// The metrics in Prometheus' text format.
@@ -799,7 +801,7 @@ impl Metrics {
                 let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
                 for ((t, d), r) in rows.iter() {
                     each(
-                        &format!("{name}{{tenant=\"{t}\",destination=\"{d}\""),
+                        &format!("{name}{{prefix=\"{t}\",destination=\"{d}\""),
                         r,
                         &mut out,
                     );
@@ -849,16 +851,16 @@ impl Metrics {
 /// A worker's lease, counted in `Metrics` while it holds it.
 struct Held<'a> {
     metrics: &'a Metrics,
-    tenant: &'a str,
+    prefix: &'a str,
     dest: &'a str,
     shard: u32,
 }
 
 impl<'a> Held<'a> {
-    fn new(metrics: &'a Metrics, tenant: &'a str, dest: &'a str, shard: u32) -> Held<'a> {
+    fn new(metrics: &'a Metrics, prefix: &'a str, dest: &'a str, shard: u32) -> Held<'a> {
         let held = Held {
             metrics,
-            tenant,
+            prefix,
             dest,
             shard,
         };
@@ -868,14 +870,14 @@ impl<'a> Held<'a> {
 
     fn lag(&self, ms: u64) {
         self.metrics
-            .row(self.tenant, self.dest, |r| r.lag_ms.insert(self.shard, ms));
+            .row(self.prefix, self.dest, |r| r.lag_ms.insert(self.shard, ms));
     }
 }
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
         self.metrics
-            .row(self.tenant, self.dest, |r| r.lag_ms.remove(&self.shard));
+            .row(self.prefix, self.dest, |r| r.lag_ms.remove(&self.shard));
     }
 }
 
@@ -926,13 +928,13 @@ pub fn spawn(client: &Client, router: &serde_json::Value, delivered: Delivered) 
             metrics.clone(),
         ));
     }
-    for (tenant, t) in &cfg.tenants {
+    for (prefix, t) in &cfg.prefixes {
         for (dest, d) in &t.destinations {
             for shard in 0..cfg.shards {
                 let w = Worker {
                     client: client.clone(),
                     http: http.clone(),
-                    tenant: tenant.clone(),
+                    prefix: prefix.clone(),
                     dest: dest.clone(),
                     cfg: d.clone(),
                     shard,
@@ -955,7 +957,7 @@ mod props {
     use proptest::prelude::*;
 
     fn acme(dest: serde_json::Value) -> serde_json::Value {
-        serde_json::json!({"tenants": {"acme": {"destinations": {"d": dest}}}})
+        serde_json::json!({"prefixes": {"acme": {"destinations": {"d": dest}}}})
     }
 
     /// Why: an operator's section is refused at the gateway's start for what
@@ -965,12 +967,12 @@ mod props {
     fn the_section_takes_destinations_and_refuses_what_would_not_hold() {
         let ok = serde_json::json!({
             "shards": 2, "secrets_file": "/etc/s.json",
-            "tenants": {"acme": {"destinations": {"honeycomb": {
+            "prefixes": {"acme": {"destinations": {"honeycomb": {
                 "otlp_http": "https://api.honeycomb.io/v1/traces",
                 "headers": {"x-honeycomb-team": "${secret:acme/honeycomb}"},
                 "batch": {"max_bytes": 1000}, "retry": {"max_attempts": 3}}}}}});
         let cfg = Config::of(&ok).unwrap();
-        let d = &cfg.tenants["acme"].destinations["honeycomb"];
+        let d = &cfg.prefixes["acme"].destinations["honeycomb"];
         assert_eq!(
             (cfg.shards, d.batch.max_bytes, d.retry.max_attempts),
             (2, 1000, 3)
@@ -1002,8 +1004,8 @@ mod props {
             ),
             acme(serde_json::json!({"otlp_http": "https://c.example/", "batch": {"max_bytes": 0}})),
             acme(serde_json::json!({"otlp_http": "https://c.example/", "typo": 1})),
-            serde_json::json!({"tenants": {"acme": {"destinations": {"Bad_Name": url("https://c.example/")}}}}),
-            serde_json::json!({"tenants": {"a/b": {}}}),
+            serde_json::json!({"prefixes": {"acme": {"destinations": {"Bad_Name": url("https://c.example/")}}}}),
+            serde_json::json!({"prefixes": {"a/b": {}}}),
             serde_json::json!({"shards": 0}),
         ] {
             assert!(Config::of(&bad).is_err(), "{bad}");
@@ -1024,7 +1026,7 @@ mod props {
             serde_json::json!({"otlp_http": "https://c.example/"}),
         ))
         .unwrap();
-        let d = &cfg.tenants["acme"].destinations["d"];
+        let d = &cfg.prefixes["acme"].destinations["d"];
         assert_eq!(d.batch.max_bytes, 1 << 20);
         assert_eq!(
             (
@@ -1037,7 +1039,7 @@ mod props {
         assert_eq!(d.retry, Retry::default());
         assert_eq!(d.batch, Batch::default());
         assert_eq!(route_stream("acme", 3), "_route/acme/3");
-        let tee = leader0_otlp::Route::of(&serde_json::json!({"tenants": {"acme": {}}})).unwrap();
+        let tee = leader0_otlp::Route::of(&serde_json::json!({"prefixes": {"acme": {}}})).unwrap();
         let trace = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3];
         assert_eq!(
             tee.stream("acme/", trace).unwrap(),
@@ -1121,7 +1123,7 @@ mod props {
         let text = m.render();
         for (code, n) in [("2xx", 2), ("4xx", 1), ("429", 1), ("5xx", 1), ("none", 2)] {
             let line = format!(
-                r#"leader0_router_requests_total{{tenant="acme",destination="d",code="{code}"}} {n}"#
+                r#"leader0_router_requests_total{{prefix="acme",destination="d",code="{code}"}} {n}"#
             );
             assert!(text.lines().any(|l| l == line), "{line} in\n{text}");
         }
@@ -1375,7 +1377,7 @@ mod model {
         Worker {
             client: client.clone(),
             http: http(true).unwrap(),
-            tenant: "acme".into(),
+            prefix: "acme".into(),
             dest: dest.into(),
             cfg,
             shard: 0,
@@ -1464,8 +1466,8 @@ mod model {
         let metrics = Arc::new(Metrics::default());
         let ledger = Arc::new(Mutex::new((0u64, 0u64)));
         let to_ledger = ledger.clone();
-        let delivered: Delivered = Arc::new(move |tenant, spans, bytes| {
-            assert_eq!(tenant, "acme");
+        let delivered: Delivered = Arc::new(move |prefix, spans, bytes| {
+            assert_eq!(prefix, "acme");
             let mut l = to_ledger.lock().unwrap();
             (l.0, l.1) = (l.0 + spans, l.1 + bytes);
         });
@@ -1503,11 +1505,11 @@ mod model {
         // (what an operator reads, and what the tenant is billed)
         let text = metrics.render();
         for line in [
-            r#"leader0_router_spans_total{tenant="acme",destination="a",outcome="delivered"} 4"#,
-            r#"leader0_router_spans_total{tenant="acme",destination="b",outcome="delivered"} 4"#,
-            r#"leader0_router_requests_total{tenant="acme",destination="a",code="5xx"} 2"#,
-            r#"leader0_router_leases{tenant="acme",destination="a"} 1"#,
-            r#"leader0_router_lag_seconds{tenant="acme",destination="a"} 0"#,
+            r#"leader0_router_spans_total{prefix="acme",destination="a",outcome="delivered"} 4"#,
+            r#"leader0_router_spans_total{prefix="acme",destination="b",outcome="delivered"} 4"#,
+            r#"leader0_router_requests_total{prefix="acme",destination="a",code="5xx"} 2"#,
+            r#"leader0_router_leases{prefix="acme",destination="a"} 1"#,
+            r#"leader0_router_lag_seconds{prefix="acme",destination="a"} 0"#,
         ] {
             assert!(text.lines().any(|l| l == line), "{line} in\n{text}");
         }
@@ -1604,7 +1606,7 @@ mod model {
             "the tool span's batch: nothing sent"
         );
         let filtered =
-            r#"leader0_router_spans_total{tenant="acme",destination="a",outcome="filtered"} 1"#;
+            r#"leader0_router_spans_total{prefix="acme",destination="a",outcome="filtered"} 1"#;
         assert!(
             metrics_a.render().lines().any(|l| l == filtered),
             "{}",
@@ -1632,7 +1634,7 @@ mod model {
         let (_held, at) = leader0_node::test_util::reserve();
         let router = serde_json::json!({"shards": 1, "allow_private": true,
             "listen_metrics": at.to_string(),
-            "tenants": {"acme": {"destinations": {"d": {"otlp_http": url}}}}});
+            "prefixes": {"acme": {"destinations": {"d": {"otlp_http": url}}}}});
         let billed = Arc::new(AtomicUsize::new(0));
         let bill = billed.clone();
         let delivered: Delivered = Arc::new(move |_, spans, _| {
@@ -1655,7 +1657,7 @@ mod model {
         let text = get("/metrics").await;
         assert!(text.starts_with("HTTP/1.1 200"), "{text}");
         let line =
-            r#"leader0_router_spans_total{tenant="acme",destination="d",outcome="delivered"} 2"#;
+            r#"leader0_router_spans_total{prefix="acme",destination="d",outcome="delivered"} 2"#;
         assert!(text.lines().any(|l| l == line), "{text}");
         assert!(
             text.contains("# TYPE leader0_router_lag_seconds gauge"),
@@ -1663,7 +1665,7 @@ mod model {
         );
         assert!(get("/").await.starts_with("HTTP/1.1 404"));
         // (a section that does not hold is refused, nothing started)
-        let bad = serde_json::json!({"tenants": {"acme": {"destinations": {"d": {"otlp_http": "http://x"}}}}});
+        let bad = serde_json::json!({"prefixes": {"acme": {"destinations": {"d": {"otlp_http": "http://x"}}}}});
         assert!(spawn(&client, &bad, Arc::new(|_, _, _| {})).is_err());
     }
 
@@ -1686,7 +1688,7 @@ mod model {
         p.sync().await.unwrap();
         until("in flight", || d.now.load(Ordering::SeqCst) == 1).await;
         let gauge = |name: &str| -> f64 {
-            let line = format!(r#"{name}{{tenant="acme",destination="d"}} "#);
+            let line = format!(r#"{name}{{prefix="acme",destination="d"}} "#);
             let text = metrics.render();
             let v = text
                 .lines()
@@ -1822,7 +1824,7 @@ mod model {
     /// tenant's secret, read from the secrets file at the send; one missing from it holds the
     /// batch (no send spent), as a header's missing secret does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_hash_s_key_is_the_tenant_s_secret_and_a_missing_one_holds() {
+    async fn a_hash_s_key_is_the_prefix_s_secret_and_a_missing_one_holds() {
         let dir = tempfile::tempdir().unwrap();
         let (_node, client) = node(dir.path()).await;
         let (d, url) = destination(&[]).await;
@@ -2078,7 +2080,7 @@ mod model {
         assert_eq!(dead[0].1, [span(1)]);
         assert_eq!(dead[1].1, [span(2)]);
         assert_eq!(committed_past(&client, "d").await, 3);
-        let dead = r#"leader0_router_spans_total{tenant="acme",destination="d",outcome="dead_lettered"} 2"#;
+        let dead = r#"leader0_router_spans_total{prefix="acme",destination="d",outcome="dead_lettered"} 2"#;
         assert!(
             metrics.render().lines().any(|l| l == dead),
             "{}",

@@ -33,7 +33,8 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   logs, a recording proxy to model providers, MCP (with tasks) and A2A. `leader0-gateway-community
   dev` runs a node and the door in one process with no config. `leader0` (`crates/cli`) is the
   same door from a shell. The agent trace router (`crates/router`) is a library here: this gateway
-  refuses a config with a `router` section.
+  refuses a config with a `router` section. A stream's digest is of version 1, which its separators
+  name (`leader0-chain-v1`, `leader0-digest-v1`): one made with others is refused.
 
 - The SDKs' packages carry the trace codec, for the encoders of their gateway clients: the npm
   package, and the Python wheel for Linux x86_64 with glibc 2.34 or newer. Elsewhere

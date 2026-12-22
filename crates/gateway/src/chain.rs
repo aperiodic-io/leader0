@@ -287,6 +287,34 @@ mod props {
             "99f7a4076ad9c4e00abaecb907604173e864a0ffdc7eea62463915a701a38643"
         );
         assert_eq!(unhex(&format!("+f{}", "0".repeat(62))), None);
+        // (the separators are the digest's version: one made with another version's root is
+        // refused before a stream is read, and one with another's chains once it is)
+        let l = &d.logs[1];
+        let of = |sep: &[u8], h: &Hash| {
+            let n = |n: u64| n.to_be_bytes();
+            hex(&sha(&[sep, &n(2), b"w1", &n(1), &n(2), h]))
+        };
+        let logs = vec![l.clone()];
+        let sent = |digest: String, logs: Vec<Log>| Digest {
+            digest,
+            logs,
+            cursor: String::new(),
+        };
+        let mine = unhex(&l.head).unwrap();
+        assert_eq!(root(&logs), Some(of(DIGEST, &mine)));
+        assert!(Verifier::new(&sent(of(b"leader0-digest-v0", &mine), logs)).is_err());
+        let mut h = sha(&[b"leader0-chain-v0"]);
+        for (seq, p) in [(0u64, b"hello"), (1, b"world")] {
+            h = sha(&[&h, &seq.to_be_bytes(), &5u64.to_be_bytes(), p]);
+        }
+        let logs = vec![Log {
+            head: hex(&h),
+            ..l.clone()
+        }];
+        let mut v = Verifier::new(&sent(of(DIGEST, &h), logs)).unwrap();
+        v.add("w1", 1, 0, b"hello");
+        v.add("w1", 1, 1, b"world");
+        assert!(v.done() && v.finish().is_err());
         assert_eq!(
             root(&[]).unwrap(),
             "1f99467980ec7685e52c8453a5a85e4dc9047702f601d63a1ec0cc2736082e9b"
