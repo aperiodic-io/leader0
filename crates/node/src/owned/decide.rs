@@ -394,7 +394,7 @@ pub(crate) fn source(held: &[(usize, u64)], len: u64, round: usize) -> Option<us
 
 /// Whether a copy's runs are a log of the owner's: none, or the first from 0 (else `run_of`
 /// finds no run below it). One that is not is passed over as malformed, never taken over.
-pub(crate) fn from_zero(log: &[(u64, u64)]) -> bool {
+pub fn from_zero(log: &[(u64, u64)]) -> bool {
     log.first().is_none_or(|r| r.1 == 0)
 }
 
@@ -406,7 +406,7 @@ pub(crate) fn runs(c: &Snapshot, epoch: u64) -> Vec<(u64, u64)> {
 }
 
 /// The epoch of the run that holds `seq`, and where that run ends.
-pub(crate) fn run_of(log: &[(u64, u64)], seq: u64) -> (u64, u64) {
+pub fn run_of(log: &[(u64, u64)], seq: u64) -> (u64, u64) {
     let i = log
         .iter()
         .rposition(|r| r.1 <= seq)
@@ -416,7 +416,7 @@ pub(crate) fn run_of(log: &[(u64, u64)], seq: u64) -> (u64, u64) {
 
 /// The owner log that holds `seq`, and where a fetch of it from there ends: its run's end, and
 /// no further than `len`, what the owner knows acknowledged (past it: an append that failed).
-pub(crate) fn fetch_bound(log: &[(u64, u64)], len: u64, seq: u64) -> Result<(u64, u64)> {
+pub fn fetch_bound(log: &[(u64, u64)], len: u64, seq: u64) -> Result<(u64, u64)> {
     let start = log.first().map_or(0, |r| r.1);
     ensure!(
         seq >= start,
@@ -586,7 +586,7 @@ pub(crate) fn promise_answer(node: usize, answer: Option<PromiseReply>) -> Promi
 }
 
 /// Copies eligible to adopt after a delete floor (model `Own` floor loop; `delete_refuses`).
-pub(crate) fn adoptable(copies: &[Snapshot], floor: u64) -> Vec<Snapshot> {
+pub fn adoptable(copies: &[Snapshot], floor: u64) -> Vec<Snapshot> {
     (copies.iter())
         .filter(|c| c.log.iter().all(|r| r.0 >= floor))
         .cloned()
@@ -595,7 +595,7 @@ pub(crate) fn adoptable(copies: &[Snapshot], floor: u64) -> Vec<Snapshot> {
 
 /// The copy, log, length and handed checkpoint a takeover adopts at `floor` (model `Own`;
 /// `delete_refuses`, `rank_held`, `stamp_epoch`, `ckpt_on_log`).
-pub(crate) struct Adopted {
+pub struct Adopted {
     pub source: Snapshot,
     pub log: Vec<(u64, u64)>,
     pub len: u64,
@@ -604,7 +604,7 @@ pub(crate) struct Adopted {
 }
 
 /// Choose the log a takeover adopts from the copies that survive `floor` (model `Own`).
-pub(crate) fn adopt(copies: &[Snapshot], floor: u64, epoch: u64) -> Adopted {
+pub fn adopt(copies: &[Snapshot], floor: u64, epoch: u64) -> Adopted {
     let live = adoptable(copies, floor);
     let empty = Snapshot {
         node: 0,
@@ -626,7 +626,7 @@ pub(crate) fn adopt(copies: &[Snapshot], floor: u64, epoch: u64) -> Adopted {
 
 /// Whether an owner still holds the stream at `epoch`: no node answered with a fence or
 /// delete above it (model `Read`, `Own`; rules `fence`, `delete_refuses`).
-pub(crate) fn current(epoch: u64, said: &[(usize, u64, u64)]) -> bool {
+pub fn current(epoch: u64, said: &[(usize, u64, u64)]) -> bool {
     said.iter()
         .all(|&(_, fence, deleted)| fence <= epoch && deleted <= epoch)
 }
@@ -643,7 +643,7 @@ pub(crate) fn newer_of_answers(said: &[(u64, u64)], node_count: usize) -> Option
 /// Why a node holding no owner of a request's epoch refuses it (model `Serve`; rules
 /// `no_resume`, `epoch_key`, `fence`, `delete_refuses`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MissingOwner {
+pub enum MissingOwner {
     Deleted(u64),
     Fenced(u64),
     Reclaim,
@@ -651,7 +651,7 @@ pub(crate) enum MissingOwner {
 
 /// Answer a request for an owner this node does not hold: deleted above the epoch, fenced by
 /// a newer claim, else reclaim (never resume).
-pub(crate) fn missing_owner(epoch: u64, newest: Option<(u64, u64)>) -> MissingOwner {
+pub fn missing_owner(epoch: u64, newest: Option<(u64, u64)>) -> MissingOwner {
     match newest {
         Some((_, floor)) if floor > epoch => MissingOwner::Deleted(floor),
         Some((fence, _)) if fence > epoch => MissingOwner::Fenced(fence),
@@ -701,13 +701,13 @@ pub(crate) fn sync_takes_gone(first: u64, held: u64) -> bool {
 
 /// Whether an append request's expected sequence number matches the owner's length (model
 /// `Serve`, `Append`; rule `expect_seq`).
-pub(crate) fn expect_matches(expect: Option<u64>, len: u64) -> bool {
+pub fn expect_matches(expect: Option<u64>, len: u64) -> bool {
     expect.is_none_or(|x| x == len)
 }
 
 /// Whether a batch is of this owner's log at its next sequence number (model `Serve`,
 /// `Append`; rules `expect_seq`, `identity_conflict`).
-pub(crate) fn owner_batch_matches(
+pub fn owner_batch_matches(
     stream: &str,
     epoch: u64,
     len: u64,
@@ -719,7 +719,7 @@ pub(crate) fn owner_batch_matches(
 
 /// Whether adding a batch (`cost` bytes, `n` events) to a read of `bytes` and `count` would
 /// pass what one wire batch carries; the first batch is always taken whole.
-pub(crate) fn overfull(bytes: u64, count: u64, cost: u64, n: u64) -> bool {
+pub fn overfull(bytes: u64, count: u64, cost: u64, n: u64) -> bool {
     use leader0_wire::proto::{MAX_BATCH_BYTES, MAX_EVENTS_PER_BATCH};
     count > 0
         && (bytes + cost > MAX_BATCH_BYTES as u64 - 4096

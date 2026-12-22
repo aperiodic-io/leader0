@@ -376,7 +376,7 @@ async fn fetch<A: Addon>(
 }
 
 /// The owners of a node alone, as a fork's copier asks them: its own copy, and its claims.
-pub struct Alone<A: Addon>(pub(crate) Arc<LocalNode<A>>);
+pub struct Alone<A: Addon>(pub Arc<LocalNode<A>>);
 
 impl<A: Addon> super::ForkHost for Alone<A> {
     type Owner = Claim;

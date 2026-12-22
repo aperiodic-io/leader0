@@ -804,7 +804,8 @@ impl<A: Addon> LocalNode<A> {
 
     /// Node `id`'s answer to an owner's request (`owner::Mesh::call`): this node's own, as a
     /// peer's request is answered, or a peer's.
-    pub(crate) async fn owner_call(self: &Arc<Self>, id: u32, c: Control) -> Result<Frame> {
+    #[doc(hidden)] // (a cluster's owner: `ext::Ext::owner`)
+    pub async fn owner_call(self: &Arc<Self>, id: u32, c: Control) -> Result<Frame> {
         if id == self.cfg.id {
             return self
                 .serve_control(c, 0, Ident::Peer(id, self.incarnation))

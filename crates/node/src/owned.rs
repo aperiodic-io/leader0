@@ -21,7 +21,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) mod coordinator;
-pub(crate) mod decide;
+#[doc(hidden)] // (a cluster's owner decides by the same rules: `ext::Ext::owner`)
+pub mod decide;
 pub(crate) mod replica;
 use replica::{Action, Answer, Event, Observe, Replica};
 
