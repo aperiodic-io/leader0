@@ -170,7 +170,7 @@ mod tests {
                 ("deletes", deletes::cases().len(), 19),
                 ("editions", editions::cases().len(), 4),
                 ("emptiest", emptiest::cases().len(), 10),
-                ("export", export::cases().len(), 16),
+                ("export", export::cases().len(), 22),
                 ("export parts", export::parts_cases().len(), 5),
                 ("export window", export::window_cases().len(), 5),
                 ("export takeover", export::takeover_cases().len(), 6),
