@@ -578,8 +578,10 @@ fn avro_reader(bytes: &[u8]) -> Result<AvroReader<'static, std::io::Cursor<Vec<u
             _ => {}
         }
     }
+    let mut budget = bounds::Budget::new(bounds::FILE_BYTES);
     for (values, at) in &plain.blocks {
-        bounds::avro_block(reader.writer_schema(), *values, &plain.bytes[at.clone()])?;
+        let block = &plain.bytes[at.clone()];
+        bounds::avro_block(reader.writer_schema(), *values, &mut budget, block)?;
     }
     drop(reader);
     Ok(AvroReader::new(std::io::Cursor::new(plain.bytes))?)
@@ -1603,7 +1605,7 @@ impl<X: Ext> Exporter<X> {
             if rows.is_empty() {
                 continue;
             }
-            for rows in bounds::split(rows, self.merge_bytes.load(Relaxed)) {
+            for rows in bounds::split(rows, &self.cfg.columns, self.merge_bytes.load(Relaxed)) {
                 adds.push(
                     self.write_ice_file(&st.prefix, &st.url, &part, &rows)
                         .await?,
@@ -1642,7 +1644,8 @@ impl<X: Ext> Exporter<X> {
             let (_, data) = (self.get_object(&at, f.size).await?)
                 .with_context(|| format!("{}: a data file not in the store", f.rel))?;
             let file = rows_of_n(data, Some(self.cfg.columns.len()));
-            let Some(file) = self.mergeable(&p, file, &mut bytes) else {
+            let charge = |rows: &[Row]| bounds::events_bytes(rows, &self.cfg.columns);
+            let Some(file) = self.mergeable(&p, file, &mut bytes, charge) else {
                 continue;
             };
             let Some(file) = file else { break };

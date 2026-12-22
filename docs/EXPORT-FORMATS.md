@@ -58,11 +58,13 @@ a new prefix and a fresh export.
   watermark map, so metadata grows with the number of logs times 100.
 - Not supported: map and list columns, `export.kind` other than the default, schema evolution,
   time travel past the kept snapshots, deleting orphans (nothing does; see the limits above before adding a lifecycle rule).
-- A file of the table is read within bounds (`spec/README.md`): a Parquet page or an Avro
-  file's deflated blocks inflate to 128 MiB at most, a Parquet file decodes to 1 GiB or 128
+- A file of the table is read within bounds (`spec/README.md`): a Parquet page
+  inflates to 512 MiB at most and an Avro file's deflated blocks to 128 MiB, a Parquet file decodes to 1 GiB or 128
   times its size, and only the PLAIN, RLE and dictionary encodings are read. A file past them
   is refused by name. A commit writes, and a compaction merges, at most 512 MiB of events to one file
-  (Delta's too); a compaction leaves a file it cannot read as it is, and says so in the log.
+  (Delta's too); a compaction leaves a file it cannot read as it is, and says so in the log. A file
+  merged by an earlier version that is past these bounds is refused too: with `dedup_window_ms`
+  set, the export waits until that file leaves the window.
 - A key value that starts with `_` is stored with one more `_` (Delta's rule too), so
   `WHERE key = '_x'` finds nothing; `_other` is the overflow partition.
 

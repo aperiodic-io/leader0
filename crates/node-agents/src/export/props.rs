@@ -1631,3 +1631,50 @@ async fn the_trace_tables_are_sorted_and_filtered_for_their_queries() {
             .is_empty()
     );
 }
+
+/// Why (independent review): the messages table's files are read under the export's bounds
+/// too: one that decodes past what it may is refused, not held.
+#[test]
+fn a_messages_file_that_decodes_past_its_bound_is_refused() {
+    let m = Message {
+        hash: 1,
+        role: Some("r".repeat(5 << 20)),
+        content: "c".into(),
+        first_seen_ns: 1,
+        conversation_id: None,
+    };
+    // (a dictionary of one 5 MiB role, 220 times: 1.1 GiB from a file of kilobytes)
+    let file = write_messages(&vec![m; 220]).unwrap();
+    let err = messages_of(Bytes::from(file)).map(|m| m.len()).unwrap_err();
+    assert!(format!("{err:#}").contains("decodes past"), "{err:#}");
+}
+
+/// Why (independent review): a messages file is read back under the export's bounds, so a
+/// commit splits its messages and a compaction merges no more than a file may hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_messages_file_holds_no_more_than_a_file_may() {
+    let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let node = open_traces(data.path(), table.path()).await;
+    // (each message is charged 200 bytes and more: one a file)
+    node.exporter
+        .as_ref()
+        .unwrap()
+        .merge_bytes
+        .store(300, Relaxed);
+    let m = |t: &str| serde_json::json!({ "role": "user", "content": t });
+    let url = format!("file://{}/messages", table.path().display());
+    for n in 1..=2u64 {
+        let log = LogId {
+            stream: "acme/c-1".into(),
+            writer: format!("w{n}"),
+            epoch: 1,
+        };
+        let asked = [m(&format!("a{n}")), m(&format!("b{n}"))];
+        append_spans(&node, &log, 0, &[call_span(n, &asked, &[])]).await;
+        node.export_pass_at(now_ms()).await.unwrap();
+    }
+    node.export_pass_at(now_ms()).await.unwrap();
+    assert_eq!(live_files(&url).await.unwrap().len(), 4);
+    let (spans, messages) = trace_tables(table.path()).await;
+    assert_eq!((spans.len(), messages.len()), (2, 4));
+}

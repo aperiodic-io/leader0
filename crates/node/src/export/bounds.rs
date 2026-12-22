@@ -13,6 +13,8 @@ use parquet::basic::{Compression, Type as Physical};
 use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
 use parquet::record::{Field, Row};
 
+use super::Column;
+
 /// What one decompression may inflate to: a Parquet page, or a whole Avro file's deflated
 /// blocks. A page of this node's writer holds two values past its 1 MiB at most, each within a
 /// batch's raw bound (`4 * MAX_BATCH_BYTES`): under `2 * MAX_CHUNK`.
@@ -36,7 +38,7 @@ const VALUE_BYTES: u64 = 32;
 const PAGE_BYTES: u64 = 64;
 /// What a row is charged besides its values' bytes, and each of its values.
 const ROW_BYTES: u64 = 128;
-const FIELD_BYTES: u64 = 8;
+const FIELD_BYTES: u64 = 32;
 
 /// What a file of `len` bytes may decode to.
 pub(super) fn decoded_bound(len: usize) -> u64 {
@@ -59,7 +61,7 @@ impl Budget {
     fn take(&mut self, n: u64) -> Result<()> {
         self.left = self.left.checked_sub(n).with_context(|| {
             format!(
-                "a Parquet file that decodes past the {} bytes it may",
+                "a file of the table that decodes past the {} bytes it may",
                 self.bound
             )
         })?;
@@ -101,10 +103,21 @@ fn field_bytes(f: &Field) -> u64 {
 /// What a file this node writes holds of events at most, a commit's and a compaction's: half
 /// what a file may decode to, so it is read back.
 pub(super) const MERGE_BYTES: u64 = FILE_BYTES / 2;
+/// What one Parquet page may inflate to: as much as a file this node writes holds of events. An
+/// event a build's kind decodes may be `MAX_EVENT_BYTES` (256 MiB), past `INFLATED_BYTES`, and
+/// is then a file of its own (`split`), its page within this.
+pub(super) const PAGE_BOUND: usize = MERGE_BYTES as usize;
+
+/// What each value of the column named `name` is charged past its bytes, at least what the
+/// reader charges a long name (`row_bytes`, and a list's or a map's path in `check_chunk`).
+fn name_bytes(name: &str) -> u64 {
+    // (a list's or a map's leaf path is the name and at most 20 bytes more)
+    (name.len() + 20).saturating_sub(NAME_BYTES) as u64
+}
 
 /// What a row of a file is charged, at least as much as the page walk and `Budget::row` then
 /// charge it: a list's or a map's values as the walk charges them.
-fn event_bytes(r: &super::Row) -> u64 {
+fn event_bytes(r: &super::Row, columns: &[Column]) -> u64 {
     let text = |s: &str| VALUE_BYTES + s.len() as u64;
     let value = |v: &Option<super::Val>| match v {
         Some(super::Val::Str(s)) => text(s),
@@ -122,24 +135,39 @@ fn event_bytes(r: &super::Row) -> u64 {
         4 * FIELD_BYTES,
         VALUE_BYTES + r.key.len() as u64,
         VALUE_BYTES + r.payload.len() as u64,
-        r.cols.iter().map(value).sum::<u64>(),
+        (r.cols.iter().enumerate())
+            .map(|(i, v)| {
+                let long = columns.get(i).map_or(0, |c| name_bytes(&c.name));
+                let values = match v {
+                    Some(super::Val::List(l)) => l.len().max(1),
+                    Some(super::Val::Map(m)) => 2 * m.len().max(1),
+                    _ => 1,
+                };
+                value(v).saturating_add(long.saturating_mul(1 + values as u64))
+            })
+            .fold(0, u64::saturating_add),
     ]
     .into_iter()
     .fold(0, u64::saturating_add)
 }
 
 /// What a file's events are charged.
-pub(super) fn events_bytes(events: &[super::Row]) -> u64 {
-    (events.iter().map(event_bytes)).fold(0, u64::saturating_add)
+pub(super) fn events_bytes(events: &[super::Row], columns: &[Column]) -> u64 {
+    (events.iter().map(|r| event_bytes(r, columns))).fold(0, u64::saturating_add)
 }
 
 /// `rows`, in order, as the files a commit writes them to: each of `limit` bytes of events at
 /// most, or one row.
-pub(super) fn split(rows: Vec<super::Row>, limit: u64) -> Vec<Vec<super::Row>> {
-    let mut files: Vec<Vec<super::Row>> = vec![];
+pub(super) fn split(rows: Vec<super::Row>, columns: &[Column], limit: u64) -> Vec<Vec<super::Row>> {
+    split_by(rows, limit, |r| event_bytes(r, columns))
+}
+
+/// `items`, in order, in groups of `limit` of what `bytes` charges them at most, or one item.
+pub fn split_by<T>(items: Vec<T>, limit: u64, bytes: impl Fn(&T) -> u64) -> Vec<Vec<T>> {
+    let mut files: Vec<Vec<T>> = vec![];
     let mut left = 0;
-    for r in rows {
-        let n = event_bytes(&r);
+    for r in items {
+        let n = bytes(&r);
         match files.last_mut() {
             Some(file) if n <= left => {
                 left -= n;
@@ -669,17 +697,36 @@ pub(super) fn avro_plain(file: &[u8], cap: usize) -> Result<Plain> {
 /// reads a union or a boolean past the end as null. So every value is read here, strictly, and
 /// the block holds them and nothing more. (`schema` holds no reference, and no field or item
 /// of no bytes: `avro_reader`. The recursion is the schema's depth.)
-pub(super) fn avro_block(schema: &Schema, values: u64, mut block: &[u8]) -> Result<()> {
+pub(super) fn avro_block(
+    schema: &Schema,
+    values: u64,
+    budget: &mut Budget,
+    mut block: &[u8],
+) -> Result<()> {
     for _ in 0..values {
-        avro_value(schema, &mut block)
-            .context("an Avro block cut short, or one whose values are not what its schema says")?;
+        let read = avro_value(schema, &mut block, budget);
+        ensure!(
+            budget.left > 0,
+            "a file of the table that decodes past the {} bytes it may",
+            budget.bound
+        );
+        read.context("an Avro block cut short, or one whose values are not what its schema says")?;
     }
     ensure!(block.is_empty(), "an Avro block of bytes past its values");
     Ok(())
 }
 
-/// One value of `s`, passed over.
-fn avro_value(s: &Schema, b: &mut &[u8]) -> Option<()> {
+/// One value of `s`, passed over and charged what `apache-avro` holds of it: a value, and a
+/// record's copy of its fields' names. A budget spent is left at none.
+fn avro_value(s: &Schema, b: &mut &[u8], budget: &mut Budget) -> Option<()> {
+    let names = match s {
+        Schema::Record(r) => r.fields.iter().map(|f| f.name.len() as u64).sum(),
+        _ => 0,
+    };
+    budget.left = budget
+        .left
+        .saturating_sub(VALUE_BYTES.saturating_add(names));
+    (budget.left > 0).then_some(())?;
     let fixed = |b: &mut &[u8], n: usize| -> Option<()> {
         *b = b.get(n..)?;
         Some(())
@@ -709,13 +756,13 @@ fn avro_value(s: &Schema, b: &mut &[u8]) -> Option<()> {
         Schema::Fixed(f) => fixed(b, f.size),
         Schema::Union(u) => {
             let at = usize::try_from(long(b)?).ok()?;
-            avro_value(u.variants().get(at)?, b)
+            avro_value(u.variants().get(at)?, b, budget)
         }
-        Schema::Record(r) => r.fields.iter().try_for_each(|f| avro_value(&f.schema, b)),
-        Schema::Array(a) => avro_items(b, |b| avro_value(&a.items, b)),
+        Schema::Record(r) => (r.fields.iter()).try_for_each(|f| avro_value(&f.schema, b, budget)),
+        Schema::Array(a) => avro_items(b, |b| avro_value(&a.items, b, budget)),
         Schema::Map(m) => avro_items(b, |b| {
             sized(b)?;
-            avro_value(&m.types, b)
+            avro_value(&m.types, b, budget)
         }),
         // (the other logical types: none in a manifest)
         _ => None,
@@ -1012,7 +1059,7 @@ mod props {
     fn check(file: &Bytes) -> anyhow::Result<()> {
         let r = SerializedFileReader::new(file.clone())?;
         let mut budget = Budget::new(decoded_bound(file.len()));
-        check_pages(file, r.metadata(), INFLATED_BYTES, &mut budget)
+        check_pages(file, r.metadata(), PAGE_BOUND, &mut budget)
     }
 
     fn row(payload: Vec<u8>, cols: Vec<Option<Val>>) -> Row {
@@ -1129,7 +1176,7 @@ mod props {
                 "delta" => live_files(&url).await.unwrap().len(),
                 _ => live_files_iceberg(&url).await.unwrap().len(),
             };
-            let one = events_bytes(&[row(b"x".to_vec(), vec![])]);
+            let one = events_bytes(&[row(b"x".to_vec(), vec![])], &[]);
             x.merge_bytes.store(2 * one + 100, Relaxed);
             for seq in 0..3 {
                 append(&node, seq).await;
@@ -1166,7 +1213,7 @@ mod props {
             decoded: 1 << 20,
         };
         parquet_rows_within(file, limits, |r| read.row(&r)).unwrap();
-        assert!(events_bytes(&rows) >= (1 << 20) - read.left);
+        assert!(events_bytes(&rows, &columns()) >= (1 << 20) - read.left);
     }
 
     /// A node of one exported stream, its table of `format`, compacting two files.
@@ -1364,8 +1411,8 @@ mod props {
         let file = write_rows(&rows, &columns(), 1).unwrap();
         let file = Bytes::from(file);
         let r = SerializedFileReader::new(file.clone()).unwrap();
-        let mut budget = Budget::new(2 * events_bytes(&rows));
-        check_pages(&file, r.metadata(), INFLATED_BYTES, &mut budget).unwrap();
+        let mut budget = Budget::new(2 * events_bytes(&rows, &columns()));
+        check_pages(&file, r.metadata(), PAGE_BOUND, &mut budget).unwrap();
     }
 
     /// Why (independent review): a row is built with its fields' names, once a value in a
@@ -1594,12 +1641,15 @@ mod props {
         put_long(&mut b, 1);
         put_long(&mut b, 2);
         put_long(&mut b, 0);
-        avro_block(&schema, 1, &b).unwrap();
+        avro_block(&schema, 1, &mut Budget::new(FILE_BYTES), &b).unwrap();
         for cut in 0..b.len() {
-            assert!(avro_block(&schema, 1, &b[..cut]).is_err(), "{cut}");
+            assert!(
+                avro_block(&schema, 1, &mut Budget::new(FILE_BYTES), &b[..cut]).is_err(),
+                "{cut}"
+            );
         }
         let uuid = Schema::parse_str(r#"{"type":"string","logicalType":"uuid"}"#).unwrap();
-        assert!(avro_block(&uuid, 1, b"\x02x").is_err());
+        assert!(avro_block(&uuid, 1, &mut Budget::new(FILE_BYTES), b"\x02x").is_err());
     }
 
     /// Why: what a compaction counts and what the walk charges are what keeps a file readable:
@@ -1621,10 +1671,10 @@ mod props {
         ];
         let r = row(b"payload".to_vec(), cols);
         let text = |n: usize| 32 + n as u64;
-        let fixed = 128 + text(r.stream.len()) + text(r.writer.len()) + 4 * 8;
+        let fixed = 128 + text(r.stream.len()) + text(r.writer.len()) + 4 * 32;
         let body = text(r.key.len()) + text(7);
         let values = text(3) + 64 + 64 + 66 + 64 + 131;
-        assert_eq!(events_bytes(&[r]), fixed + body + values);
+        assert_eq!(events_bytes(&[r], &[]), fixed + body + values);
 
         // (a list's chunk: its dictionary of one value, then a plain page of one)
         let body = zstd_frame(b"\x01\0\0\0x");
@@ -1693,9 +1743,9 @@ mod props {
             let (_, f) = read.get_column_iter().find(|(n, _)| *n == name).unwrap();
             field_bytes(f)
         };
-        assert_eq!(of(&cols[0].name), 8 + (8 + 2) + 8);
-        assert_eq!(of(&cols[1].name), 8 + (9 + 10) + (9 + 8));
-        assert_eq!(of(&cols[2].name), 8 + 3);
+        assert_eq!(of(&cols[0].name), 32 + (32 + 2) + 32);
+        assert_eq!(of(&cols[1].name), 32 + (33 + 34) + (33 + 32));
+        assert_eq!(of(&cols[2].name), 32 + 3);
 
         // (a struct: none this node writes, one another writer may)
         use parquet::data_type::{ByteArray, ByteArrayType};
@@ -1722,7 +1772,7 @@ mod props {
         let r = SerializedFileReader::new(Bytes::from(file)).unwrap();
         let read = r.get_row_iter(None).unwrap().next().unwrap().unwrap();
         let (_, f) = read.get_column_iter().next().unwrap();
-        assert_eq!(field_bytes(f), 8 + (8 + 4));
+        assert_eq!(field_bytes(f), 32 + (32 + 4));
     }
 
     /// Why: what the walk reads of a header is what it checks: each field in its place, none
@@ -1805,11 +1855,17 @@ mod props {
     fn avro_items_are_counted_apart_from_their_bytes() {
         let strings = Schema::parse_str(r#"{"type":"array","items":"string"}"#).unwrap();
         // (-2 items, of 4 bytes)
-        avro_block(&strings, 1, &[3, 8, 2, b'a', 2, b'b', 0]).unwrap();
+        avro_block(
+            &strings,
+            1,
+            &mut Budget::new(FILE_BYTES),
+            &[3, 8, 2, b'a', 2, b'b', 0],
+        )
+        .unwrap();
         let fixed = Schema::parse_str(r#"{"type":"fixed","name":"f","size":3}"#).unwrap();
-        avro_block(&fixed, 1, b"abc").unwrap();
+        avro_block(&fixed, 1, &mut Budget::new(FILE_BYTES), b"abc").unwrap();
         let nulls = Schema::parse_str(r#"{"type":"array","items":"null"}"#).unwrap();
-        assert!(avro_block(&nulls, 1, &[4, 0]).is_err());
+        assert!(avro_block(&nulls, 1, &mut Budget::new(FILE_BYTES), &[4, 0]).is_err());
     }
 
     /// Why: files merge up to exactly what a compaction takes, and any number of them.
@@ -1824,7 +1880,7 @@ mod props {
                 _ => live_files_iceberg(&url).await.unwrap()[0].clone(),
             };
             let bytes = std::fs::read(table.path().join(first)).unwrap();
-            let one = events_bytes(&rows_of(bytes.into()).unwrap());
+            let one = events_bytes(&rows_of(bytes.into()).unwrap(), &[]);
             // (three files of one event each: the bound holds exactly all three)
             x.merge_bytes.store(3 * one, Relaxed);
             append(&node, 1).await;
@@ -1835,6 +1891,78 @@ mod props {
             };
             assert_eq!(files, 1, "{format}");
             assert_eq!(rows(format, &url).await, 3, "{format}");
+        }
+    }
+
+    /// Why (independent review): an exported event may decode past a batch's bound
+    /// (`MAX_EVENT_BYTES`), and its file must still read back.
+    #[test]
+    fn a_value_past_128_mib_reads_back() {
+        let rows = vec![row(vec![7; 150 << 20], vec![])];
+        let file = write_rows(&rows, &[], 1).unwrap();
+        assert_eq!(rows_of(file.into()).unwrap(), rows);
+    }
+
+    /// Why (independent review): `apache-avro` copies a record's field names into every value
+    /// of it, so a long name is memory a block's values multiply.
+    #[test]
+    fn a_long_avro_field_name_is_charged_each_record() {
+        let schema = Schema::parse_str(&format!(
+            r#"{{"type":"array","items":{{"type":"record","name":"o","fields":
+                [{{"name":"{}","type":"boolean"}}]}}}}"#,
+            "n".repeat(1 << 20),
+        ))
+        .unwrap();
+        let mut b = vec![];
+        put_long(&mut b, 20_000);
+        b.extend([0; 20_000]);
+        put_long(&mut b, 0);
+        let err = avro_block(&schema, 1, &mut Budget::new(FILE_BYTES), &b).unwrap_err();
+        assert!(format!("{err:#}").contains("decodes past"), "{err:#}");
+    }
+
+    /// Why (independent review): a null value is held as a value, so a file of many null
+    /// columns takes memory its bytes do not show.
+    #[test]
+    fn a_null_value_is_charged_what_it_takes_in_memory() {
+        let cols: Vec<Column> = (0..100)
+            .map(|i| Column {
+                name: format!("c{i}"),
+                from: Source::Json(format!("/{i}")),
+                kind: Kind::Long,
+            })
+            .collect();
+        let rows = vec![row(vec![], vec![None; 100])];
+        let file = Bytes::from(write_rows(&rows, &cols, 1).unwrap());
+        let r = SerializedFileReader::new(file).unwrap();
+        let read = r.get_row_iter(None).unwrap().next().unwrap().unwrap();
+        let mut budget = Budget::new(1 << 20);
+        budget.row(&read).unwrap();
+        let taken = (1 << 20) - budget.left;
+        let held = 100 * std::mem::size_of::<Option<Val>>() as u64;
+        assert!(taken >= held, "{taken} < {held}");
+    }
+
+    /// Why (independent review): the reader charges a long column name to each value of a map
+    /// of it, so what a commit counts must too, or the node writes a file it refuses.
+    #[test]
+    fn a_commit_counts_a_long_name_as_reading_does() {
+        let cols = vec![Column {
+            name: "n".repeat(200),
+            from: Source::Json("/n".into()),
+            kind: Kind::Map,
+        }];
+        let entries = (0..1000)
+            .map(|i| (i.to_string(), Some("v".into())))
+            .collect();
+        let rows = vec![row(vec![], vec![Some(Val::Map(entries))])];
+        let file = Bytes::from(write_rows(&rows, &cols, 1).unwrap());
+        let r = SerializedFileReader::new(file.clone()).unwrap();
+        // (a file holds half what it may decode to: `MERGE_BYTES`)
+        let mut budget = Budget::new(2 * events_bytes(&rows, &cols));
+        check_pages(&file, r.metadata(), PAGE_BOUND, &mut budget).unwrap();
+        for read in r.get_row_iter(None).unwrap() {
+            budget.row(&read.unwrap()).unwrap();
         }
     }
 }

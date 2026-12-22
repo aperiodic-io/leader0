@@ -34,6 +34,7 @@
 //!   reserve       `key_value`: a value that starts with `_` gets one more, so none is `_other`
 
 mod bounds;
+pub use bounds::split_by;
 mod delta;
 mod iceberg;
 #[cfg(feature = "fuzz")]
@@ -1800,7 +1801,7 @@ pub struct Exporter<X: Ext = NoExt> {
     pub faults: parking_lot::Mutex<Faults>,
     /// What one compaction takes of its files' events in bytes (`bounds::MERGE_BYTES`; a
     /// test sets less).
-    merge_bytes: AtomicU64,
+    pub merge_bytes: AtomicU64,
     /// Files a compaction leaves as they are: it could not read them, or they are too big to
     /// merge (until the node restarts).
     set_aside: parking_lot::Mutex<std::collections::HashSet<String>>,
@@ -2472,7 +2473,8 @@ impl<X: Ext> Exporter<X> {
             if self.named() {
                 X::sort(&self.cfg, &mut rows);
             }
-            (bounds::split(rows, limit).into_iter()).map(move |rows| (part.clone(), rows))
+            (bounds::split(rows, &self.cfg.columns, limit).into_iter())
+                .map(move |rows| (part.clone(), rows))
         });
         for (n, (part, rows)) in files.enumerate() {
             let (Some(min), Some(max)) = (
@@ -2708,16 +2710,17 @@ impl<X: Ext> Exporter<X> {
     /// where they wait for the next compaction, or None where the file is set aside. A file the
     /// node cannot read, or one of more than half what a merge takes (no two such fit), stays
     /// as it is, said in the log, and fails no pass and holds up no other file.
-    fn mergeable(
+    pub fn mergeable<T>(
         &self,
         path: &str,
-        file: Result<Vec<Row>>,
+        file: Result<Vec<T>>,
         bytes: &mut u64,
-    ) -> Option<Option<Vec<Row>>> {
+        charge: impl FnOnce(&[T]) -> u64,
+    ) -> Option<Option<Vec<T>>> {
         let limit = self.merge_bytes.load(Relaxed);
         let why = match file {
             Ok(file) => {
-                let n = bounds::events_bytes(&file);
+                let n = charge(&file);
                 if n <= limit / 2 {
                     if bytes.saturating_add(n) > limit {
                         return Some(None);
@@ -2754,7 +2757,8 @@ impl<X: Ext> Exporter<X> {
             let at = Self::at(&prefix, &un_uri(&path).map_err(anyhow::Error::msg)?)?;
             let (_, data) = (self.get_object(&at, f.size).await?)
                 .with_context(|| format!("{path}: a file of the table not in the store"))?;
-            let Some(file) = self.mergeable(&path, rows_of(data), &mut bytes) else {
+            let charge = |rows: &[Row]| bounds::events_bytes(rows, &self.cfg.columns);
+            let Some(file) = self.mergeable(&path, rows_of(data), &mut bytes, charge) else {
                 continue;
             };
             let Some(file) = file else { break };
@@ -3350,12 +3354,14 @@ fn list_leaf(
 /// but `bytes` and no lock, and once it panicked it is dropped, never asked again. Only the
 /// reader's own steps are inside: `each` is this module's code, and its panic stays a panic
 /// (the fuzz targets find it). The panic hook still reports the reader's panic in the log.
-fn parquet_rows<T>(
+/// Every reader of a table's Parquet files reads them here (a build's own tables too), under
+/// `bounds`.
+pub fn parquet_rows<T>(
     bytes: Bytes,
     each: impl FnMut(parquet::record::Row) -> Result<T>,
 ) -> Result<Vec<T>> {
     let limits = Limits {
-        page: bounds::INFLATED_BYTES,
+        page: bounds::PAGE_BOUND,
         decoded: bounds::decoded_bound(bytes.len()),
     };
     parquet_rows_within(bytes, limits, each)

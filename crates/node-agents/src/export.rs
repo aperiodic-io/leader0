@@ -591,16 +591,23 @@ pub async fn commit_messages<A: Addon>(
     let side = &mut st.side;
     let v = side.mtable.as_ref().context("no table")?.next;
     let mut adds = vec![];
-    for (n, (mp, (_, mut new, accept, epoch))) in by.into_iter().enumerate() {
+    let limit = x.merge_bytes.load(Relaxed);
+    let files = by
+        .into_iter()
+        .flat_map(|(mp, (_, mut new, accept, epoch))| {
+            new.sort_by(|a, b| {
+                (&a.conversation_id, a.first_seen_ns).cmp(&(&b.conversation_id, b.first_seen_ns))
+            });
+            (leader0_node::export::split_by(new, limit, message_bytes).into_iter())
+                .map(move |new| (mp.clone(), new, accept, epoch))
+        });
+    for (n, (mp, new, accept, epoch)) in files.enumerate() {
         let (Some(min), Some(max)) = (
             new.iter().map(|m| m.first_seen_ns / 1000).min(),
             new.iter().map(|m| m.first_seen_ns / 1000).max(),
         ) else {
             continue;
         };
-        new.sort_by(|a, b| {
-            (&a.conversation_id, a.first_seen_ns).cmp(&(&b.conversation_id, b.first_seen_ns))
-        });
         let bytes = write_messages(&new)?;
         let r = rand::random::<u64>();
         let name = format!(
@@ -738,15 +745,28 @@ pub async fn merge<A: Addon>(
     let live = |accept: u64| keep.is_none_or(|k| accept.saturating_add(k) >= now);
     let prefix = side.mprefix.clone();
     let (mut accept, mut epoch, mut msgs) = (0, 0, vec![]);
-    for (path, f) in &picked {
+    let (mut taken, mut bytes) = (vec![], 0);
+    for (path, f) in picked {
         // (a messages file of deleted or expired spans is not merged: the commit that removes
         // it writes again what surviving spans name, the ExportCompact model's `carry`; one a
         // delete made so since `compact` picked it drops the merge)
         if f.max_epoch < floor || !live(f.max_accept_ms) {
             return Ok(());
         }
-        msgs.extend(read_messages(x, &prefix, path, f.size).await?);
+        // (as the spans' compaction: a file not read, or too big, left as it is)
+        let read = read_messages(x, &prefix, &path, f.size).await;
+        let charge = |m: &[Message]| m.iter().map(message_bytes).sum();
+        let Some(file) = x.mergeable(&path, read, &mut bytes, charge) else {
+            continue;
+        };
+        let Some(file) = file else { break };
+        msgs.extend(file);
         (accept, epoch) = (accept.max(f.max_accept_ms), epoch.max(f.max_epoch));
+        taken.push((path, f));
+    }
+    let picked = taken;
+    if picked.len() < 2 {
+        return Ok(());
     }
     let v = side.mtable.as_ref().context("no table")?.next;
     let r = rand::random::<u64>();
@@ -909,23 +929,27 @@ pub fn write_messages(rows: &[Message]) -> Result<Vec<u8>> {
 
 /// The rows of a messages file this module wrote (`write_messages`), or why it is none.
 pub fn messages_of(bytes: Bytes) -> Result<Vec<Message>> {
-    use parquet::file::reader::{FileReader, SerializedFileReader};
     use parquet::record::RowAccessor;
-    let r = SerializedFileReader::new(bytes)?;
-    let mut out = vec![];
-    for row in r.get_row_iter(None)? {
-        let row = row?;
+    leader0_node::export::parquet_rows(bytes, |row| {
         let hash = row.get_string(0)?;
         ensure!(hash.len() == 32, "a bad hash: {hash:?}");
-        out.push(Message {
+        Ok(Message {
             hash: u128::from_str_radix(hash, 16)?,
             role: row.get_string(1).ok().cloned(),
             content: row.get_string(2)?.clone(),
             first_seen_ns: row.get_long(3)?,
             conversation_id: row.get_string(4).ok().cloned(),
-        });
-    }
-    Ok(out)
+        })
+    })
+}
+
+/// What a message of a file is charged, at least what reading it charges (the export's
+/// bounds): the row and its values, and each string's bytes.
+fn message_bytes(m: &Message) -> u64 {
+    let strings = [&m.role, &m.conversation_id].into_iter().flatten();
+    let bytes = strings.map(String::len).sum::<usize>() + m.content.len();
+    // (the row, five values, and the hash's 32 hex digits)
+    (128 + 5 * 32 + 32 + bytes) as u64
 }
 
 /// What a reader of the messages table at `url` reads: each live file's messages, with its
