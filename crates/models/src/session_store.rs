@@ -324,20 +324,22 @@ impl Model for SessionStore {
     }
 }
 
+const ALL: SessionStore = SessionStore {
+    index_first: true,
+    identity: true,
+    same_batch: true,
+    settle: true,
+    renew_dropped: true,
+    renew_unknown: true,
+    delete_drops: true,
+    gone_last: true,
+    quiet_delete: true,
+    max_faults: 3,
+};
+
 /// Every rule on, but the one `off` turns off.
 fn run(off: fn(&mut SessionStore)) -> CheckResult {
-    let mut m = SessionStore {
-        index_first: true,
-        identity: true,
-        same_batch: true,
-        settle: true,
-        renew_dropped: true,
-        renew_unknown: true,
-        delete_drops: true,
-        gone_last: true,
-        quiet_delete: true,
-        max_faults: 3,
-    };
+    let mut m = ALL;
     off(&mut m);
     check_safety(&m)
 }
@@ -395,4 +397,33 @@ pub fn cases() -> Vec<Case> {
             || run(|m| m.quiet_delete = false),
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    /// Why: `leader0-models pr` runs the configs and `cargo test` does not: these take a few ms,
+    /// so a mutant of the model that changes what a config finds, or the states it reaches,
+    /// fails a test.
+    #[test]
+    fn the_session_store_cases_find_what_they_expect() {
+        for c in super::cases() {
+            let r = (c.run)();
+            assert_eq!(r.violated, c.expect, "{}", c.name);
+            if c.name == "session_store/MC_store" {
+                assert_eq!(r.distinct, 31691, "{}: the states it reaches", c.name);
+            }
+        }
+    }
+
+    /// Why: the config that fails `StoredOnce` need not say which stream it was: a batch twice
+    /// in the transcript alone, or in the index alone, is caught.
+    #[test]
+    fn a_batch_twice_in_one_stream_is_caught() {
+        use super::*;
+        for (index, transcript) in [(vec![Some(1)], vec![1, 1]), (vec![Some(1); 2], vec![1])] {
+            let mut s = ALL.init().remove(0);
+            (s.index, s.transcript) = (index, transcript);
+            assert_eq!(ALL.check_inv(&s, false), Err("StoredOnce"));
+        }
+    }
 }
