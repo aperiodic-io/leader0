@@ -1466,6 +1466,66 @@ mod props_serve {
         }
     }
 
+    /// Why: while a cluster rolls, an owner's nodes may be of the release before, which refuses
+    /// a `Kind::Owner` it does not know: it would take no append of the owner. An
+    /// owner's batch goes in binary only to a peer whose hello says `OWNER_PROTOCOL`, else as the
+    /// JSON `Control::Own` it always took; either way whole.
+    #[tokio::test]
+    async fn an_owner_s_batch_goes_to_a_peer_as_its_protocol_takes_it() {
+        use crate::proto::{OLDEST_PEER_PROTOCOL, OWNER_PROTOCOL, PEER_PROTOCOL};
+        use tokio::io::AsyncWriteExt;
+        for protocol in OLDEST_PEER_PROTOCOL..=PEER_PROTOCOL {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = format!("tcp://{}", l.local_addr().unwrap());
+            let peer = tokio::spawn(async move {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut buf = bytes::BytesMut::new();
+                loop {
+                    let f = crate::rpc::read_frame(&mut s, &mut buf).await;
+                    let f = f.unwrap().unwrap();
+                    let hello = f.kind == Kind::Hello;
+                    let said = Bytes::copy_from_slice(&protocol.to_le_bytes());
+                    let mut out = bytes::BytesMut::new();
+                    Frame::new(Kind::Ack, f.req_id, said).encode_into(&mut out);
+                    s.write_all(&out).await.unwrap();
+                    if !hello {
+                        return f;
+                    }
+                }
+            });
+            let d = tempfile::tempdir().unwrap();
+            let mut c = NodeConfig::single(0, "a", d.path().into(), "tok".into());
+            c.peers = vec![crate::node::PeerConfig {
+                id: 1,
+                domain: "b".into(),
+                addr,
+            }];
+            let n: Arc<NodeOf<Edition>> = NodeOf::open(c).await.unwrap();
+            let b = batch("s", 1, 0, b"x");
+            let own = |batch| Control::Own {
+                stream: "s".into(),
+                epoch: 1,
+                log: vec![(1, 0)],
+                batch,
+                gone: 0,
+                acked: 0,
+                ckpt: None,
+            };
+            n.owner_call(1, own(Some(b.to_vec()))).await.unwrap();
+            let f = peer.await.unwrap();
+            if protocol < OWNER_PROTOCOL {
+                assert_eq!(f.kind, Kind::Control, "{protocol}");
+                let sent: serde_json::Value = serde_json::from_slice(&f.body).unwrap();
+                let whole = serde_json::to_value(own(Some(b.to_vec()))).unwrap();
+                assert_eq!(sent, whole, "{protocol}");
+            } else {
+                assert_eq!(f.kind, Kind::Owner, "{protocol}");
+                let whole = encode_owner(&OwnerReq::Peer { own: own(None) }, &b);
+                assert_eq!(f.body, whole, "{protocol}");
+            }
+        }
+    }
+
     /// A node that says which nodes the stream has, and answers every other request `.0`.
     struct Says(&'static str);
 
