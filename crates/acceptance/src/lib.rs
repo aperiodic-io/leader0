@@ -7972,7 +7972,12 @@ pub async fn place_forced_says(w: &mut Mesh) {
 #[then(regex = r"^every node up goes by list (\d+)$")]
 pub async fn up_goes_by(w: &mut Mesh, version: u64) {
     for i in (0..w.n).filter(|&i| w.is_up(i)) {
-        match w.client().control(i, &Control::Placement).await.unwrap() {
+        match w
+            .client()
+            .control(i, &Control::Placement { have: None })
+            .await
+            .unwrap()
+        {
             ControlResp::Placement { version: v, .. } => assert_eq!(v, version, "node {i}"),
             r => panic!("node {i}: {r:?}"),
         }
@@ -9379,7 +9384,11 @@ pub async fn history_checks_out(w: &mut Mesh) {
 
 /// The version of the list node `i` goes by, and the ids of its nodes.
 pub async fn list_of(w: &Mesh, i: usize) -> (u64, Vec<u32>) {
-    match w.client().control(i, &Control::Placement).await {
+    match w
+        .client()
+        .control(i, &Control::Placement { have: None })
+        .await
+    {
         Ok(ControlResp::Placement { version, nodes, .. }) => {
             (version, nodes.iter().map(|n| n.id).collect())
         }
@@ -9644,6 +9653,36 @@ pub fn node_version(_w: &mut Mesh) {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(said, format!("{name} {}\n", env!("CARGO_PKG_VERSION")));
+}
+
+/// Lists of nodes a peer sent node `i` whole, and its peers were asked for.
+async fn lists_pulled(w: &Mesh, i: usize) -> (f64, f64) {
+    let asked = "leader0_peer_requests_total{kind=\"Placement\"}";
+    (
+        gauge(w, i, "leader0_lists_pulled_total").await,
+        gauge(w, i, asked).await,
+    )
+}
+
+#[then(regex = r"^(\d+) more repair passes of every node bring it no list of nodes$")]
+async fn passes_bring_no_list(w: &mut Mesh, passes: usize) {
+    for i in 0..w.n {
+        let (pulled, asked) = lists_pulled(w, i).await;
+        for _ in 0..passes {
+            let r = w.client().control(i, &Control::Repair).await.unwrap();
+            let clean = matches!(&r, ControlResp::Repair { errors, .. } if errors.is_empty());
+            assert!(clean, "node {i}: {r:?}");
+        }
+        let (now, asks) = lists_pulled(w, i).await;
+        assert_eq!(now, pulled, "node {i} was sent a list it goes by");
+        let peers = passes * (w.n - 1);
+        assert!(asks >= asked + peers as f64, "node {i} asked each peer");
+    }
+}
+
+#[then(regex = r"^node (\d+)'s metrics say a peer sent it a list of nodes$")]
+async fn a_peer_sent_a_list(w: &mut Mesh, i: usize) {
+    assert!(lists_pulled(w, i).await.0 > 0.0);
 }
 
 #[then("the repair metrics show peer requests and no discarded frontiers")]

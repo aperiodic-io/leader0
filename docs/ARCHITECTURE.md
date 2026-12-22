@@ -221,8 +221,9 @@ lowest open since (`Store::rejoin`, `Inventory` (`crates/models/src/mesh_a.rs`))
 `leader0_repair_pass_seconds` (a histogram of completed passes, errors included, timed from
 taking the repair lock, the hand-off apart), `leader0_peer_requests_total{kind}` (outgoing
 `Placement`, `Inventory` (one per page) and `FetchLog` calls, failures included, from any caller),
-`leader0_inventory_frontiers_total` (frontiers decoded from peers' inventory pages, repeats
-included) and `leader0_inventory_frontiers_dropped_total` (of those, ones the fetch scan skipped
+`leader0_lists_pulled_total` (answers to those `Placement` calls that brought a list of nodes: it
+stands still while every node goes by one list), `leader0_inventory_frontiers_total` (frontiers
+decoded from peers' inventory pages, repeats included) and `leader0_inventory_frontiers_dropped_total` (of those, ones the fetch scan skipped
 because this node does not hold the stream; an interrupted scan leaves some unexamined).
 
 **Metrics**: `leader0_streams_hot`, `leader0_streams_dormant`, `leader0_stream_loads_total`,
@@ -1433,8 +1434,10 @@ the nodes the list adds, and off the nodes it leaves out.
 
 - **A list has a version**, one above the newest any node goes by. A node goes by the newest
   list it has seen: the operator's command sends it to every node, and a node it did not reach
-  takes it from a peer in its next repair pass. Of two lists given one version, every node
-  ends on the same one. The list is in `<data_dir>/streams.redb` (format 4, `Db::placement`;
+  takes it from a peer in its next repair pass. The ask names the list the asker goes by, by its
+  version and a hash of all of it, and a peer that goes by that one says so in place of sending it
+  (`NodeOf::ask_list`; ListPull, crates/models/src/list_pull.rs). Of two lists given one version,
+  every node ends on the same one. The list is in `<data_dir>/streams.redb` (format 4, `Db::placement`;
   `placement.json` before streams.redb 11, carried into it at the first start) before a node
   goes by it, and replaces the peers of its config from then on, across restarts.
 - **A list says how it places streams** (`proto::Rules`): `target_copies`, the `copies` of
@@ -1761,8 +1764,9 @@ Not built, in the order they are worth building:
 5. **Weights and per-prefix pins**: new placement schemes, which is what the list's scheme
    number is for.
 6. **More than 32 nodes**. An ack names its nodes by id (peer protocol 12); a node still keeps
-   its own sets of nodes as 32-bit masks, and refuses a list of more.
-   A plan for it, proposed: scaling the mesh past 32 nodes.
+   its own sets of nodes as 32-bit masks, and refuses a list of more. What makes a node's work not
+   grow with the cluster, and what the cap still needs:
+   [proposals/scale-out.md](proposals/scale-out.md).
 7. **The Go client's producer asking where a stream is**: built (`nodesAndDedup`).
 
 ## Upgrading and rolling back
