@@ -1978,6 +1978,40 @@ mod props {
             assert_eq!(x.stats.skipped.load(Relaxed), 1, "{format}");
         }
     }
+
+    /// Why (independent review): a row left out opens no partition, so it takes no other
+    /// partition's place under `max_open_partitions`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_row_left_out_takes_no_partition_s_place() {
+        let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let url = format!("file://{}", table.path().display());
+        let mut c = NodeConfig::single(0, "a", data.path().into(), "tok".into());
+        let x = serde_json::json!({
+            "url": url, "max_delay_ms": 0, "interval_ms": 60_000, "max_open_partitions": 1,
+        });
+        c.export = Some(serde_json::from_value(x).unwrap());
+        let class = StreamConfig {
+            export: true,
+            ..Default::default()
+        };
+        c.streams.insert("s".into(), class);
+        let node = LocalNode::open(c).await.unwrap();
+        let x = node.exporter.as_ref().unwrap();
+        x.row_bytes.store(2000, Relaxed);
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        // (two days of event time: the first's row left out, the second's in its own)
+        let day = 86_400_000_000;
+        let big = [b'x'; 4000];
+        let b = Batch::encode(&log, 0, &[(1, &big[..]), (2 * day, b"x")]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        node.export_pass_at(crate::store::now_ms()).await.unwrap();
+        let files = live_files(&url).await.unwrap();
+        assert!(files[0].contains("dt=1970-01-03"), "{files:?}");
+    }
 }
 
 #[cfg(kani)]

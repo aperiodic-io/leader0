@@ -2390,6 +2390,23 @@ impl<X: Ext> Exporter<X> {
             if self.named() {
                 X::split(&self.cfg, &mut r, doc.as_ref());
             }
+            // (a row of very many small values can be charged past what a file may decode to:
+            // one charged past what a file's events are held to is left out, as a sequence
+            // skipped, on the safe side. Before its partition, which it then takes no place
+            // of)
+            let charged = bounds::events_bytes(std::slice::from_ref(&r), &self.cfg.columns);
+            if charged > self.row_bytes.load(Relaxed) {
+                tracing::warn!(
+                    "export: {}: event {} of writer {} epoch {} left out: {charged} bytes of \
+                     row, more than a file of the table may hold",
+                    r.stream,
+                    r.seq,
+                    r.writer,
+                    r.epoch
+                );
+                self.stats.skipped.fetch_add(1, Relaxed);
+                continue;
+            }
             let us = if r.event_time_us > 0 {
                 r.event_time_us
             } else {
@@ -2416,21 +2433,6 @@ impl<X: Ext> Exporter<X> {
                         (part.dt, part.hr) = (dt, self.cfg.hour.then_some(hr));
                     }
                 }
-            }
-            // (a row of very many small values can be charged past what any file may decode
-            // to: no reader would take its file, so it is left out, as a sequence skipped)
-            let charged = bounds::events_bytes(std::slice::from_ref(&r), &self.cfg.columns);
-            if charged > self.row_bytes.load(Relaxed) {
-                tracing::warn!(
-                    "export: {}: event {} of writer {} epoch {} left out: {charged} bytes of \
-                     row, more than a file of the table may hold",
-                    r.stream,
-                    r.seq,
-                    r.writer,
-                    r.epoch
-                );
-                self.stats.skipped.fetch_add(1, Relaxed);
-                continue;
             }
             let held: usize = r.messages.iter().map(|m| m.content.len() + 64).sum();
             st.bytes += (r.payload.len() + r.key.len() + 64 + held) as u64;
