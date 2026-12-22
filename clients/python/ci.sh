@@ -50,5 +50,5 @@ rm -rf "$w/dist"
 uv build -q --out-dir "$w/dist" "$here"
 uv venv -q -p "${PYTHON:-3.12}" "$w/clean"
 VIRTUAL_ENV="$w/clean" uv pip install -q "$w"/dist/*.whl
-"$w/clean/bin/python" -c 'import leader0_client, leader0_client.sync; print("wheel:", leader0_client.__version__)'
+"$w/clean/bin/python" -c 'import leader0_client, leader0_client.sync, leader0_client.gateway, leader0_client.extents, leader0_client.openai_agents; print("wheel:", leader0_client.__version__)'
 done_

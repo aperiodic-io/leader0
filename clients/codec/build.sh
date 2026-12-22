@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Builds this crate's C ABI (src/abi.rs) for SDKs in other languages: codec.wasm in
-# clients/typescript, and the platform's shared library in clients/python. Neither is committed.
-# No SDK of this repository loads them yet.
+# Builds this crate's C ABI (src/abi.rs) for SDKs in other languages: codec.wasm
+# beside the TypeScript SDK's gateway/codec.js, and the platform's shared library beside the Python
+# SDK's extents.py. Neither is committed, nor in the SDKs' packages; their tests that encode run
+# where they are built.
 #   clients/codec/build.sh
 set -euo pipefail
 # the SDKs' folder, clients/; typescript/ and python/ beside
@@ -23,10 +24,10 @@ if ! command -v clang > /dev/null && [ "${CI:-}" = true ]; then
 fi
 command -v clang > /dev/null || { echo "build.sh: the wasm codec needs clang (apt install clang; brew install llvm)" >&2; exit 1; }
 cargo rustc -q --release --manifest-path codec/Cargo.toml --features abi --crate-type cdylib --target wasm32-unknown-unknown --target-dir "$target"
-cp "$target/wasm32-unknown-unknown/release/leader0_codec.wasm" typescript/codec.wasm
+cp "$target/wasm32-unknown-unknown/release/leader0_codec.wasm" typescript/gateway/codec.wasm
 cargo rustc -q --release --manifest-path codec/Cargo.toml --features abi --crate-type cdylib --target-dir "$target"
 case "$(uname -s)" in
   Darwin) lib=libleader0_codec.dylib ;;
   *) lib=libleader0_codec.so ;;
 esac
-cp "$target/release/$lib" python/
+cp "$target/release/$lib" python/src/leader0_client/
