@@ -595,8 +595,8 @@ impl Worker {
                 continue;
             };
             // (the oldest span not yet delivered: its batch's first, as it waits now)
-            let now_us = leader0_client::now_ms() * 1000;
-            held.lag(now_us.saturating_sub(first.event_time_us) / 1000);
+            let oldest = first.event_time_us;
+            held.behind(oldest);
             let key = |events: &[_]| idempotency_key(&self.prefix, &group, self.shard, events);
             let all = events.len() as u64;
             let Batched { body, sent, bad } = self.body(&events)?;
@@ -613,7 +613,9 @@ impl Worker {
                 0 => None,
                 _ => {
                     let key = key(&events);
-                    let why = self.send(&lease, &key, &body).await?;
+                    let why = self
+                        .send(&lease, &key, &body, || held.behind(oldest))
+                        .await?;
                     why.map(|why| (key, why, &body[..]))
                 }
             };
@@ -652,8 +654,14 @@ impl Worker {
     }
 
     /// Sends `body` until a step says commit (None) or dead-letter (why), checking the lease
-    /// before each send (`lease`).
-    async fn send(&self, lease: &Lease, key: &str, body: &[u8]) -> Result<Option<String>> {
+    /// before each send (`lease`), and `again` after each that failed.
+    async fn send(
+        &self,
+        lease: &Lease,
+        key: &str,
+        body: &[u8],
+        again: impl Fn(),
+    ) -> Result<Option<String>> {
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -666,7 +674,16 @@ impl Worker {
             match step(answer, attempt, &self.cfg.retry, rand::random()) {
                 Step::Commit => return Ok(None),
                 Step::DeadLetter(why) => return Ok(Some(why)),
-                Step::Retry(wait) => tokio::time::sleep(wait).await,
+                Step::Retry(wait) => {
+                    // (a wait is up to a minute: the lag goes on through it)
+                    let mut left = wait;
+                    while !left.is_zero() {
+                        again();
+                        let some = left.min(self.timing.renew);
+                        tokio::time::sleep(some).await;
+                        left -= some;
+                    }
+                }
             }
         }
     }
@@ -900,6 +917,12 @@ impl<'a> Held<'a> {
         };
         held.lag(0);
         held
+    }
+
+    /// The lag of a worker whose oldest span not delivered is of the time `oldest_us`.
+    fn behind(&self, oldest_us: u64) {
+        let now_us = leader0_client::now_ms() * 1000;
+        self.lag(now_us.saturating_sub(oldest_us) / 1000);
     }
 
     fn lag(&self, ms: u64) {
@@ -1784,6 +1807,37 @@ mod model {
         until("caught up", || gauge("leader0_router_lag_seconds") == 0.0).await;
         t.abort();
         until("no lease", || gauge("leader0_router_leases") == 0.0).await;
+    }
+
+    /// Why: a batch is retried for minutes, and the lag stood still at what it was before its
+    /// first send: a destination down for ten minutes showed as fresh.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_lag_grows_while_a_batch_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_node, client) = node(dir.path()).await;
+        let (_d, url) = destination(&[500; 1000]).await;
+        let retry = Retry {
+            max_attempts: 1000,
+            max_backoff_ms: 50,
+            ..Retry::default()
+        };
+        let w = worker(&client, "d", &url, retry);
+        let metrics = w.metrics.clone();
+        let t = tokio::spawn(w.run());
+        let p = client.producer(&route_stream("acme", 0), "door");
+        let mut p = p.with_hook(ExtentsWriter::new(Some(Default::default())));
+        let now_us = leader0_client::now_ms() * 1000;
+        p.send(now_us, &[], &leader0_otlp::encode_spans(&[span(1)]));
+        p.sync().await.unwrap();
+        let lag = |least: u64| {
+            let mut lag = 0;
+            metrics.row("acme", "d", |r| {
+                lag = r.lag_ms.get(&0).copied().unwrap_or(0)
+            });
+            lag >= least
+        };
+        until("two seconds behind", || lag(2000)).await;
+        t.abort();
     }
 
     /// Why (SSRF): a destination's name is checked where it is resolved, at each

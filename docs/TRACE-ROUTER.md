@@ -108,6 +108,9 @@ Redaction happens at delivery: the session stream and the route stream keep the 
 - A 2xx takes the batch. A 429, a 408, a 3xx, a 5xx, a timeout or no answer is retried with backoff
   (from 100 ms, doubling), the position held. Any other 4xx, or `max_attempts` sends, dead-letters
   the batch to `_route/<name>/dead/<destination>` with the reason and the request (base64).
+- A batch that is retried holds back the rest of its destination's shard. Keep the route stream's
+  retention well above the longest a destination may be down: with the defaults, one batch is
+  retried for 5 to 14 minutes.
 - An event of the route stream that does not decode is dead-lettered with its own reason. The
   other events of its batch are delivered.
 - A secret missing from the secrets file holds the batch. Nothing is dead-lettered for it.
