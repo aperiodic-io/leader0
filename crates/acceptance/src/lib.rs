@@ -4208,15 +4208,38 @@ pub async fn key_refused_everywhere(w: &mut Mesh, key: String, node: String, sec
 /// Stops (`STOP`) or continues (`CONT`) node `i`'s process: stopped, it is alive and holds
 /// its connections, and answers nothing.
 pub fn signal(w: &Mesh, i: usize, signal: &str) {
-    let pid = w.procs.lock().unwrap()[i]
-        .as_ref()
-        .unwrap()
-        .id()
-        .to_string();
+    let pid = w.procs.lock().unwrap()[i].as_ref().unwrap().id();
+    send(pid, signal);
+}
+
+/// `signal` to the child `pid`; a `STOP` is waited for.
+fn send(pid: u32, signal: &str) {
     let done = Command::new("kill")
-        .args([&format!("-{signal}"), &pid])
+        .args([&format!("-{signal}"), &pid.to_string()])
         .status();
     assert!(done.unwrap().success());
+    if signal == "STOP" {
+        stopped(pid);
+    }
+}
+
+/// Waits until the stopped child `pid` has no thread left running: `kill` returns before that,
+/// and a thread still running on a busy machine could answer a request sent after it.
+fn stopped(pid: u32) {
+    // (WNOWAIT: what is waited for stays, for the next call and for the child's owner)
+    let how = libc::WSTOPPED | libc::WEXITED | libc::WNOWAIT;
+    // SAFETY: a wait for a child of this process, into a zeroed `siginfo_t`
+    #[allow(unsafe_code)]
+    let (done, code) = unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let done = libc::waitid(libc::P_PID, pid, &mut info, how);
+        (done, info.si_code)
+    };
+    assert_eq!(
+        (done, code),
+        (0, libc::CLD_STOPPED),
+        "process {pid} is gone"
+    );
 }
 
 #[when(regex = r"^every node but node (\d+) is frozen$")]
@@ -9611,4 +9634,60 @@ async fn repair_metrics(w: &mut Mesh) {
         dropped += skipped;
     }
     assert_eq!(dropped, 0.0);
+}
+
+#[cfg(test)]
+mod freeze_tests {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    /// Why: the fault scenarios stand on a frozen node answering nothing.
+    #[test]
+    fn a_frozen_process_has_no_thread_left_running() {
+        const NAME: &str = "freeze_tests::a_frozen_process_has_no_thread_left_running";
+        // (the child: more busy threads than cores, so that some wait for one as the signal comes)
+        if std::env::var_os("LEADER0_BUSY").is_some() {
+            for _ in 0..32 {
+                std::thread::spawn(|| {
+                    loop {
+                        std::hint::spin_loop();
+                    }
+                });
+            }
+            println!("busy-up");
+            std::thread::sleep(std::time::Duration::from_secs(120));
+            return;
+        }
+        // (killed however the test ends: a frozen child would hold the run's output open)
+        struct Killed(std::process::Child);
+        impl Drop for Killed {
+            fn drop(&mut self) {
+                let _ = (self.0.kill(), self.0.wait());
+            }
+        }
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env("LEADER0_BUSY", "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut child = Killed(child);
+        let lines = BufReader::new(child.0.stdout.take().unwrap()).lines();
+        assert!(lines.map(Result::unwrap).any(|l| l.contains("busy-up")));
+        let pid = child.0.id();
+        let running = || {
+            let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).unwrap();
+            tasks
+                .map(|t| std::fs::read_to_string(t.unwrap().path().join("stat")).unwrap())
+                .filter(|s| !s.rsplit_once(") ").unwrap().1.starts_with('T'))
+                .count()
+        };
+        for round in 0..20 {
+            super::send(pid, "STOP");
+            assert_eq!(running(), 0, "round {round}");
+            super::stopped(pid); // (asked again of a stopped one: it says so again)
+            super::send(pid, "CONT");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
 }
