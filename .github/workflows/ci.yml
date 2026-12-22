@@ -282,8 +282,11 @@ jobs:
       - env: { SKIP: "not @nightly and not @stress and not @memory and not @lostwrites and not @disk and not @upgrade" }
         run: |
           suite() { LEADER0_NODE_BIN=$PWD/target/debug/$1 cargo test --locked -p leader0-cluster --test acceptance -- --tags "$2 and $SKIP"; }
-          suite leader0-node-single "(@community or @node) and not @community_build"
-          suite leader0-node "(@core or @cluster) and not @node"
+          # (both, whatever the first says)
+          failed=
+          suite leader0-node-single "(@community or @node) and not @community_build" || failed=1
+          suite leader0-node "(@core or @cluster) and not @node" || failed=1
+          [ -z "$failed" ]
       - run: cargo test --locked -p leader0-acceptance-agents --test acceptance -- --tags "not @nightly"
 
   # Wall-clock throughput, the pull request against its merge base on this one runner, runs

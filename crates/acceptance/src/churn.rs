@@ -161,16 +161,15 @@ pub async fn churn_read(w: &mut Mesh) {
 
 #[when(regex = r"^the reader commits$")]
 pub async fn churn_commit(w: &mut Mesh) {
-    let c = w.churn.reader.as_ref().unwrap();
-    let mut r = c.commit().await;
-    for _ in 0..50 {
-        if r.is_ok() {
-            break;
-        }
+    // (on a fast disk more writers send within the stream's retention than a position names: a
+    // node refuses the commit till a poll folds those retention took since, as a reader that goes
+    // on polling does)
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while let Err(e) = w.churn.reader.as_ref().unwrap().commit().await {
+        assert!(Instant::now() < deadline, "{e:#}");
         tokio::time::sleep(Duration::from_millis(100)).await;
-        r = c.commit().await;
+        w.churn.drain().await;
     }
-    r.unwrap();
 }
 
 #[then(
