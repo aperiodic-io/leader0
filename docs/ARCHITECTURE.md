@@ -896,8 +896,9 @@ control plane's directory is empty and the cluster has a log: rejoining as a lea
 asks the leader to rejoin it. The leader marks it, makes it a learner (`change_membership`,
 `add_learner`), waits until it holds the log, promotes it, and answers (a node that was a
 learner is answered once it holds the log, and stays one; the mark in the membership is what
-a leader after a lost answer promotes by); the node logs
-"rejoined the control plane as a voter" (or "as a learner", a learner's rejoin) and votes again. A leader that changes on the way does
+a leader after a lost answer promotes by); the node votes again, and once its own log names
+it, logs "rejoined the control plane as a voter" (or "as a learner", a learner's rejoin) and
+counts itself rejoined (`leader0_control_rejoining` 0). A leader that changes on the way does
 it all again, and so does a node stopped on the way (`meta["rejoin"]` in `state.redb`).
 While it is a learner, the other voters must all be up to commit (two of a cluster of three).
 

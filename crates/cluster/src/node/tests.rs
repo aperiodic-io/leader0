@@ -7401,6 +7401,15 @@ mod model_acked {
         }
         // written again: its record starts mid-log, so it is named, not skipped
         append(2).await;
+        // (the copy to node 1 goes on after the ack of 1 copy: its record comes with node 1's
+        // answer, which the looks below need)
+        for _ in 0..1000 {
+            if !nodes[0].acked.lock().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!nodes[0].acked.lock().is_empty(), "no record of the copy");
         assert_eq!(
             named(0).await,
             1,

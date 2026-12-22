@@ -4938,11 +4938,17 @@ mod props_move {
         }
         let n0 = start(&c, 0).await;
         let before = n0.local.status().fsyncs;
+        // the log's thread lingers before it waits for more: batches sent to it together
+        // commit together, however fast the disk. Left to a fast one (a tmpfs, fsync made a
+        // no-op), it commits them about as they come.
+        let linger = &n0.local.wal.stats.park_delay_ms;
+        linger.store(100, Ordering::Relaxed);
         let (fetched, errors) = n0.repair_pass().await;
+        linger.store(0, Ordering::Relaxed);
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(fetched, 300);
         let fsyncs = n0.local.status().fsyncs - before;
-        // (how many share an fsync is timing: far fewer than one each is the claim)
+        // (how many share an fsync is not the claim: far fewer than one each is)
         assert!(fsyncs < 100, "{fsyncs} fsyncs for 300 batches of one page");
         // all of it is there, in order, and durable: a second pass finds nothing to fetch
         let log = LogId {
@@ -7304,7 +7310,12 @@ mod model_metrics {
     /// retention pass forgets those, and only those.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_batch_the_node_no_longer_holds_is_not_counted_below_target() {
-        let c = cluster(3, &["a", "b", "c"]);
+        let mut c = cluster(3, &["a", "b", "c"]);
+        // (what is counted, not how soon: a peer's fdatasync took longer than the suite's
+        // 500 ms on a loaded runner, and the first append was not acknowledged)
+        for cfg in &mut c.cfgs {
+            cfg.rpc_timeout_ms = PATIENCE.as_millis() as u64;
+        }
         let n0 = start(&c, 0).await;
         let _n1 = start(&c, 1).await;
         for (stream, n) in [("gone", 3), ("kept", 2)] {

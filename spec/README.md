@@ -3473,6 +3473,17 @@ a node that lags (three terms, one client's entry, no other change), 956,866 and
 `a_wiped_voter_of_a_cluster_grown_by_a_list_waits_for_the_node_added`,
 `a_dead_voter_is_replaced_by_a_learner_and_then_leaves_with_the_list`.
 
+A rejoin is said (`Consensus::settle`: the log line, and `leader0_control_rejoining` back to
+0) once the node's own log says what it is: the leader answers once the promotion is
+committed, which the other voters may do alone, so the node could log "rejoined the control
+plane as a learner" before the entry that made it a voter again reached it
+(`control.feature`, "rejoins as a learner", 4 of 89 runs):
+`a_wiped_voter_has_rejoined_once_its_own_log_makes_it_a_voter`. It votes from the answer on,
+as the cluster counts it (`Ungate`): `a_rejoined_voter_votes_before_the_promotion_reaches_it`
+(the leader lost in between). Both send the node its entries late. The first failed first;
+the second fails a node that stays gated until the promotion reaches it. The
+model's promotion is one step and says nothing of what the node knows of it.
+
 **Not verified, and why.**
 - Two directories lost at once, and a cluster that grows while its node probes, are out of the
   bounds; the wiped node's demotion and promotion are `WipedVoter`'s, over a fixed set.
