@@ -157,13 +157,10 @@ pub async fn stalling(node: SocketAddr) -> (SocketAddr, tokio::sync::watch::Send
             let mut stalled = stalled.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0; 64 << 10];
-                while let Ok(n @ 1..) = said.read(&mut buf).await {
-                    if stalled.wait_for(|s| !s).await.is_err()
-                        || answers.write_all(&buf[..n]).await.is_err()
-                    {
-                        return;
-                    }
-                }
+                while let Ok(n @ 1..) = said.read(&mut buf).await
+                    && stalled.wait_for(|s| !s).await.is_ok()
+                    && answers.write_all(&buf[..n]).await.is_ok()
+                {}
             });
         }
     });
