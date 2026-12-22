@@ -119,7 +119,7 @@ EOF
   [ ! -e "$t/target/debug/incremental" ] || fail "kept the incremental cache"
   # leader0-node's mutants built with `export` (export.rs compiles only with it), the rest apart
   ! grep -- 'drops CARGO_BIN_EXE_x-y' "$t/args" || fail "the coverage run's wrapper or runner drops an env var with a -"
-  grep -q -- '-p leader0-node --features enterprise,export' "$t/args" || fail "node's run without export"
+  grep -q -- '-p leader0-node --features export' "$t/args" || fail "node's run without export"
   grep -qF -- "-e crates/node/src/**" "$t/args" || fail "the rest's run took node's mutants too"
   # (the acceptance suite's World and steps: test support the scenarios run, which no unit test kills)
   grep -qF -- "-e crates/acceptance/**" "$t/args" || fail "the rest's run took the acceptance suite's mutants"
@@ -438,7 +438,7 @@ print("\n".join(s["binary-path"] for s in json.load(sys.stdin)["rust-suites"].va
   done
   [ "$x" -le "$c" ] || c=$x
 }
-mutate node enterprise,export -p leader0-node --features enterprise,export "$@"
+mutate node export -p leader0-node --features export "$@"
 mutate rest '' -e 'crates/node/src/**' -e 'crates/acceptance/**' "$@"
 # mutants.out: each group's (mutants.out/<run>/<group>), and their lists together, a run's and
 # all; of a narrowed group's missed, those not run again against every test (a run that died
