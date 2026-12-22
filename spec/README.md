@@ -5546,6 +5546,13 @@ tails (bounded by count, not by bytes); the doors over more than one node (their
 batch's lz4 block across gateways of two versions (one that compressed differently would make a
 retry across an upgrade a conflict, which the client sees as 409).
 
+Not built: a proof of a Durable Streams stream's end with no claim. A gateway that lost a stream
+takes it over again to answer a read at its end, a read-only token's too, once a second at most
+(`Held::retake_in`): each reads the whole log, and a writer can get 503 while its gateway reloads.
+A read answered from the nodes, with what proves that no acknowledged write is past it, would be
+needed where several gateways must serve one stream's readers while it is written. It is a new
+step of the owners' protocol: modelled first, beside `FreshTail`.
+
 ### The codec and the decoder: `props` and `proofs` in `clients/codec` (`leader0-codec`, re-exported as `leader0_wire_agents::extents`)
 
 Format version 2: one zstd frame (level 3) with the writer log's previous event as its prefix,
