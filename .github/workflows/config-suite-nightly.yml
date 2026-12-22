@@ -1,5 +1,5 @@
 # What is too slow or heavy for every pull request, by hand only (Actions tab).
-name: nightly
+name: config-suite-nightly
 on:
   workflow_dispatch:
 permissions: { contents: read }

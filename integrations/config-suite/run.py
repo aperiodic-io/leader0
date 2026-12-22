@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -47,7 +48,8 @@ def sections():
                 elif lang == "sh":
                     sh.append(text)
                 elif lang == "console":  # (how to install: never run, its pins are checked)
-                    pins += re.findall(r"([\w@./-]+?)(?:==|@)(\d+\.\d+[\w.-]*)", text)
+                    # (`name[extra]==1.2`'s name is `name`)
+                    pins += re.findall(r"([\w@./-]+?)(?:\[[\w,-]*\])?(?:==|@)(\d+\.\d+[\w.-]*)", text)
             assert name not in out, f"two sections of {name}"
             out[name] = ("\n".join(sh), files, pins)
             if nightly:
@@ -67,35 +69,59 @@ def locked(tool):
 
 
 def install(tool):
-    """`tool`'s environment, from its lockfile: the directory its commands are found in."""
+    """`tool`'s environment, from its files in `tools/`: the directories its commands are found
+    in, and its variables. A change to any of those files installs it again."""
     d, at = HERE / "tools" / tool, CACHE / tool
+    if not d.is_dir():
+        return [], {}
+    want = "".join(f"{f.name}\n{f.read_text()}" for f in sorted(d.iterdir()) if f.name != "before.sh")
+    stamp = at / "installed"
+    fresh = not stamp.exists() or stamp.read_text() != want
+    if fresh:
+        shutil.rmtree(at, ignore_errors=True)
+        at.mkdir(parents=True)
+    path, env = [], {}
     if (d / "requirements.txt").exists():
-        stamp = at / "requirements.txt"
-        want = (d / "requirements.txt").read_text()
-        if not stamp.exists() or stamp.read_text() != want:
-            shutil.rmtree(at, ignore_errors=True)
-            subprocess.run(["uv", "venv", "-q", str(at)], check=True)
-            subprocess.run(
-                ["uv", "pip", "sync", "-q", "--require-hashes", "-p", str(at), str(d / "requirements.txt")],
-                check=True,
-            )
-            stamp.write_text(want)
-        path = [at / "bin"]
-        if (d / "install.sh").exists():  # (a binary beside the SDK that calls it)
-            subprocess.run(["sh", str(d / "install.sh"), str(at)], check=True)
-            path.append(at)
-        return path, {"VIRTUAL_ENV": str(at)}
+        venv = at / "venv"
+        if fresh:
+            subprocess.run(["uv", "venv", "-q", str(venv)], check=True)
+            lock = str(d / "requirements.txt")
+            subprocess.run(["uv", "pip", "sync", "-q", "--require-hashes", "-p", str(venv), lock], check=True)
+        path, env = [venv / "bin"], {"VIRTUAL_ENV": str(venv)}
     if (d / "package.json").exists():
-        at.mkdir(parents=True, exist_ok=True)
-        for f in ("package.json", "package-lock.json"):
-            shutil.copy(d / f, at / f)
-        subprocess.run(["npm", "ci", "--silent", "--legacy-peer-deps", "--no-audit", "--no-fund"], cwd=at, check=True)
-        return [at / "node_modules/.bin"], {"NODE_MODULES": str(at / "node_modules")}
-    if (d / "install.sh").exists():
-        at.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["sh", str(d / "install.sh"), str(at)], check=True)
-        return [at], {}
-    return [], {}
+        if fresh:
+            for f in ("package.json", "package-lock.json"):
+                shutil.copy(d / f, at / f)
+            npm = ["npm", "ci", "--silent", "--legacy-peer-deps", "--no-audit", "--no-fund"]
+            subprocess.run(npm, cwd=at, check=True)
+        path, env = [at / "node_modules/.bin"], {"NODE_MODULES": str(at / "node_modules")}
+    if (d / "install.sh").exists():  # (a release binary, alone or beside the SDK that calls it)
+        if fresh:
+            subprocess.run(["sh", str(d / "install.sh"), str(at)], check=True)
+        path.append(at)
+    stamp.write_text(want)
+    return path, env
+
+
+def shell(script, cwd, env, timeout):
+    """`sh -e` of `script`: its exit code and what it and all it started printed. Whatever it
+    left running (a page that failed before it stopped its server) is killed."""
+    with tempfile.TemporaryFile("w+") as out:
+        p = subprocess.Popen(
+            ["sh", "-e", "-c", script], cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT, start_new_session=True
+        )
+        try:
+            code = p.wait(timeout)
+        except subprocess.TimeoutExpired:
+            code = f"none within {timeout}s"
+        finally:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait()
+        out.seek(0)
+        return code, out.read()
 
 
 class Gateway:
@@ -183,11 +209,8 @@ def run(tool, section):
             before = HERE / "tools" / tool / "before.sh"
             if before.exists():
                 sh = f". '{before}'\n{sh}"
-            got = subprocess.run(
-                ["sh", "-e", "-c", sh], cwd=work, env=env, capture_output=True, text=True, timeout=300
-            )
-            said = got.stdout + got.stderr
-            assert got.returncode == 0, f"{tool}: the page's commands failed:\n{said}"
+            code, said = shell(sh, work, env, 300)
+            assert code == 0, f"{tool}: the page's commands failed ({code}):\n{said}"
             check = getattr(checks, tool.replace("-", "_"))
             gw.said, gw.work = said, work
             # (an exporter may still be flushing from a process it left)
