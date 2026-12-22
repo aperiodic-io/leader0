@@ -6,7 +6,8 @@ share of the traces, send only the spans that match, and redact them on the way 
 delivery are separate, so a slow or dead destination does not slow ingest.
 
 **Status.** The router is a library ([`leader0-router`](../crates/router)). The gateway binary does
-not start it, and refuses a config with a `router` section. A program that runs the gateway as a library starts it with `leader0_router::spawn`.
+not start it, and refuses a config with a `router` section. A program that runs the gateway as a
+library starts it with `leader0_router::spawn`.
 
 ## How it works
 
