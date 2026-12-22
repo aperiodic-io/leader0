@@ -47,7 +47,7 @@ def community(test) -> str:
     d = tempfile.mkdtemp(prefix="leader0-py-")
     node_port, http_port = _port(), _port()
     subprocess.run(
-        [_bin("leader0-node"), "init", "--segment-mb", "1", "--base-port", str(node_port), "--dir", d],
+        [_bin("leader0-node"), "init", "--nodes", "1", "--segment-mb", "1", "--base-port", str(node_port), "--dir", d],
         check=True,
         capture_output=True,
     )

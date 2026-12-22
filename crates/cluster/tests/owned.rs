@@ -2443,9 +2443,18 @@ mod props_fork_host {
                     k += 1;
                 }
             }
-            // (a read is the source's, whose events were all told acknowledged)
-            let read = payloads(&host.read(&reads(from)).await?);
-            anyhow::ensure!(read == want(3), "{from} reads {read:?}");
+            // (a node reads as far as it was told acknowledged, which may come after the append's
+            // answer: `TOLD_WAIT`)
+            let end = std::time::Instant::now() + PATIENCE;
+            loop {
+                let read = payloads(&host.read(&reads(from)).await?);
+                if read == want(3) {
+                    break;
+                }
+                anyhow::ensure!(want(3).starts_with(&read), "{from} reads {read:?}");
+                anyhow::ensure!(std::time::Instant::now() < end, "{from} reads {read:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             Ok((Some(o), copied))
         }
     }
@@ -2514,12 +2523,20 @@ mod props_fork_host {
         assert!(forked, "{r:?}");
         let r = append(&nodes[1], "b", 2).await;
         assert!(matches!(r, OwnerResp::Stored { seq: 2 }), "{r:?}");
-        // (told: every node reads the fork, the copied events and its own)
+        // (every node comes to read the fork: the copied events and its own)
         for n in &nodes {
-            let body = Bytes::from(serde_json::to_vec(&reads("b")).unwrap());
-            let f = Frame::new(Kind::Control, 1, body);
-            let f = n.local.handle(f, Ident::Client).await.unwrap();
-            assert_eq!(payloads(&f), want(3), "node {}", n.local.cfg.id);
+            let end = std::time::Instant::now() + PATIENCE;
+            loop {
+                let body = Bytes::from(serde_json::to_vec(&reads("b")).unwrap());
+                let f = Frame::new(Kind::Control, 1, body);
+                let read = payloads(&n.local.handle(f, Ident::Client).await.unwrap());
+                if read == want(3) {
+                    break;
+                }
+                let so_far = want(3).starts_with(&read) && std::time::Instant::now() < end;
+                assert!(so_far, "node {} reads {read:?}", n.local.cfg.id);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         }
     }
 }
