@@ -219,7 +219,7 @@ mod tests {
                 ("journal", journal::cases().len(), 5),
                 ("mailbox", mailbox::cases().len(), 5),
                 ("otlp", otlp::cases().len(), 7),
-                ("router", router::cases().len(), 12),
+                ("router", router::cases().len(), 13),
                 ("session", session::cases().len(), 8),
                 ("tasks", tasks::cases().len(), 7),
             ],
