@@ -12,6 +12,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 - The MCP and A2A doors hold a request's room (`inflight_bytes`) until the message, update or
   task it carries is stored, not until it is parsed, and its write takes no more beside it.
+  An A2A send that waits, and a stream, then hold their task's size of it until they are
+  answered: 8 waits of 420 KB held 1 GB of memory and 3 MB of room. With no room for the task
+  they answer 503 at once, and one whose task outgrows the room ends early (a stream with the
+  error, a wait with the task as it stands).
 
 - The node's release tarballs and images hold `THIRD-PARTY.txt`, the licence and notice files of
   the crates built into `leader0-node` and `leader0-node-single`

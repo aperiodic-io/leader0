@@ -162,6 +162,14 @@ impl Meter {
         room.await.ok()
     }
 
+    /// Room for `bytes` if there is some now, without waiting: for a request that holds room
+    /// already, which must not wait for more (`Extra::Try` of `DoorRoom`, crates/models). None
+    /// too for more than the whole budget.
+    pub fn try_admit(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        let n = u32::try_from(bytes).ok()?;
+        self.room.clone().try_acquire_many_owned(n).ok()
+    }
+
     fn release_batch(meter: &Option<Meter>, lens: impl IntoIterator<Item = usize>) {
         if let Some(m) = meter {
             let release: usize = lens.into_iter().map(|n| m.cost(n) as usize).sum();
@@ -1289,6 +1297,29 @@ mod props {
     }
 
     proptest! {
+        /// Why (`Extra::Try` of `DoorRoom`, crates/models): a request that holds room takes more
+        /// only if it is there now: exactly what is left is given, one byte past it is not,
+        /// whatever was asked before, and all comes back.
+        #[test]
+        fn more_room_is_given_at_once_or_not_at_all(
+            limit in 1usize..5000, asks in proptest::collection::vec(0usize..3000, 0..8),
+        ) {
+            let meter = Meter::new(limit);
+            let mut held = vec![];
+            for n in asks {
+                let left = limit - meter.held();
+                let got = meter.try_admit(n);
+                prop_assert_eq!(got.is_some(), n <= left, "{} of {}", n, left);
+                held.extend(got);
+            }
+            let left = limit - meter.held();
+            prop_assert!(meter.try_admit(left + 1).is_none());
+            prop_assert!(meter.try_admit(u32::MAX as usize + 1).is_none());
+            prop_assert!(meter.try_admit(left).is_some());
+            drop(held);
+            prop_assert_eq!(meter.held(), 0);
+        }
+
         /// Why: a fixed deadline gave a large batch the time of a small one, and a busy peer
         /// answered it `Unknown` (`props_deadline` in tests/cluster.rs). The deadline grows with
         /// the bytes, never shrinks, and a small request keeps the base within a millisecond.

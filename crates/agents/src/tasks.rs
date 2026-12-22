@@ -1197,7 +1197,7 @@ mod model {
         assert_eq!(holds(&meter, 0).await, 0);
 
         let pad = "x".repeat(7000);
-        let wait = json!({"stream": "acme/room", "timeout_ms": 1500, "junk": pad});
+        let wait = json!({"stream": "acme/room", "timeout_ms": 30_000, "junk": pad});
         let append = json!({"stream": "acme/other", "text": pad});
         for (tool, args) in [("wait", wait), ("append", append)] {
             stall.send_replace(true);
@@ -1213,17 +1213,23 @@ mod model {
             } else {
                 1
             };
-            assert_eq!(meter.held(), len * factor, "{tool}: what it parsed to");
+            let parsed = len * factor;
+            assert_eq!(
+                holds(&meter, parsed).await,
+                parsed,
+                "{tool}: its arguments'"
+            );
             stall.send_replace(false);
             let (status, said) = asked.await.unwrap();
             assert!(status == 200 && said.get("error").is_none(), "{said}");
             if task {
                 assert_eq!(said["result"]["status"], "working", "{said}");
             }
+            // (long before the tool ends)
             assert_eq!(
-                meter.held(),
+                holds(&meter, 0).await,
                 0,
-                "{tool}: all of it given back once answered"
+                "{tool}: given back once answered"
             );
         }
     }

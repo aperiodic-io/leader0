@@ -98,6 +98,34 @@ impl Http {
         }
     }
 
+    /// Makes `room` `want` bytes (the whole budget at most, as any admission): what is over is
+    /// given back, and what is short is taken if there is some now, else 503. It never waits:
+    /// waiting while it holds the rest, two requests would each wait for the other
+    /// (`MC_door_room_extra_after`).
+    pub fn resize(
+        &self,
+        room: &mut Option<OwnedSemaphorePermit>,
+        want: usize,
+    ) -> Result<(), Refusal> {
+        let want = want.min(self.admitted.limit());
+        let held = room.as_ref().map_or(0, |r| r.num_permits());
+        if want <= held {
+            Self::shrink(room, want);
+            return Ok(());
+        }
+        let Some(mut all) = self.admitted.try_admit(want - held) else {
+            return refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no room for the request among those in flight: try again",
+            );
+        };
+        if let Some(had) = room.take() {
+            all.merge(had);
+        }
+        *room = Some(all);
+        Ok(())
+    }
+
     /// The most bytes a body of `factor` times its length held may be: what its room is, at
     /// most the whole budget (`Config::inflight_bytes`).
     pub fn most_held(&self, factor: usize) -> usize {
