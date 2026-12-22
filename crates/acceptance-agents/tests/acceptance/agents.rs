@@ -12,6 +12,10 @@ pub struct Agents {
     requests: usize,
     agent: Option<leader0_client::Consumer>,
     answered: Vec<String>,
+    /// The HTTP SDKs' requests (features/clients.feature): each one's body, and the cursor
+    /// its requester saved with it.
+    bodies: std::collections::HashMap<String, String>,
+    saved: std::collections::HashMap<String, String>,
 }
 
 impl std::fmt::Debug for Agents {
@@ -222,4 +226,170 @@ async fn output(w: &mut Mesh, id: String, prefix: String, n: usize) {
     for m in got {
         assert_eq!(&m.body[..], format!("answer to {}", m.id).as_bytes());
     }
+}
+
+// The HTTP SDKs' requesters and a Rust agent (features/clients.feature): the wire is the Rust
+// SDK's, so the three interoperate.
+
+/// The answer the Rust agent sends to request `id` of `body`.
+fn answer(id: &str, body: &str) -> String {
+    format!("answer to {id}: {body}")
+}
+
+#[when(
+    regex = r#"^(the TypeScript SDK|the Python SDK) sends request "([\w-]+)" with body "([^"]*)" to stream "([\w/-]+)", its reply to stream "([\w/-]+)", with key "(\w+)"$"#
+)]
+async fn sdk_request(
+    w: &mut Mesh,
+    who: String,
+    id: String,
+    body: String,
+    inbox: String,
+    reply_to: String,
+    key: String,
+) {
+    let args = [
+        "request",
+        inbox.as_str(),
+        reply_to.as_str(),
+        id.as_str(),
+        body.as_str(),
+    ];
+    let (ok, out, err) = crate::clients::ran(crate::clients::client(w, &who, &key, &args));
+    assert!(ok, "{err}");
+    let cursor: String = serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("{e}: {out}"));
+    w.ext.get::<Agents>().saved.insert(id.clone(), cursor);
+    w.ext.get::<Agents>().bodies.insert(id, body);
+}
+
+#[when(
+    regex = r#"^the Rust agent "([\w-]+)" of tenant "(\w+)" answers every request in its mailbox(, and is killed before its commit)?$"#
+)]
+async fn rust_agent(w: &mut Mesh, id: String, tenant: String, killed: String) {
+    let client = sdk(w);
+    let mut c = client.mailbox(&tenant, &id).await.unwrap();
+    let mut answered = 0;
+    loop {
+        let evs = c.poll(1 << 20).await.unwrap();
+        if evs.is_empty() {
+            break;
+        }
+        for e in evs {
+            let m = Message::decode(&e.payload).unwrap();
+            // what the HTTP SDK sent is the Rust SDK's encoding of what it holds, byte for byte
+            assert_eq!(m.encode(), e.payload.to_vec(), "{m:?}");
+            let body = String::from_utf8(m.body.to_vec()).unwrap();
+            send(
+                w,
+                &m.reply_to,
+                &format!("agent-{id}"),
+                &[m.reply(answer(&m.id, &body))],
+            )
+            .await;
+            answered += 1;
+        }
+    }
+    assert!(answered > 0, "no request in the mailbox of {id}");
+    if killed.is_empty() {
+        c.commit().await.unwrap();
+    }
+}
+
+/// `who`'s wait for request `id`'s reply on `reply_to`, of `ms`, from the cursor saved with
+/// request `from` if one is named.
+fn wait(w: &Mesh, who: &str, key: &str, reply_to: &str, id: &str, ms: u64, from: &str) -> Command {
+    let ms = ms.to_string();
+    let mut args = vec!["reply", reply_to, id, ms.as_str()];
+    if !from.is_empty() {
+        args.push(&w.ext.peek::<Agents>().expect("saved").saved[from]);
+    }
+    crate::clients::client(w, who, key, &args)
+}
+
+#[then(
+    regex = r#"^(the TypeScript SDK|the Python SDK) takes the reply to "([\w-]+)" from stream "([\w/-]+)" with key "(\w+)"(?: from the position saved with "([\w-]+)")?$"#
+)]
+async fn sdk_reply(
+    w: &mut Mesh,
+    who: String,
+    id: String,
+    reply_to: String,
+    key: String,
+    from: String,
+) {
+    let (ok, out, err) = crate::clients::ran(wait(w, &who, &key, &reply_to, &id, 20_000, &from));
+    assert!(ok, "{err}");
+    let want = serde_json::to_string(&answer(&id, &w.ext.get::<Agents>().bodies[&id])).unwrap();
+    assert_eq!(out.trim(), want);
+}
+
+#[then(
+    regex = r#"^(the TypeScript SDK|the Python SDK)'s wait for the reply to "([\w-]+)" from stream "([\w/-]+)" with key "(\w+)" ends with none within (\d+) ms$"#
+)]
+async fn sdk_no_reply(
+    w: &mut Mesh,
+    who: String,
+    id: String,
+    reply_to: String,
+    key: String,
+    ms: u64,
+) {
+    let t0 = Instant::now();
+    let (ok, out, err) = crate::clients::ran(wait(w, &who, &key, &reply_to, &id, ms, ""));
+    assert!(ok, "{err}");
+    assert_eq!(out.trim(), "none");
+    assert!(
+        t0.elapsed() < Duration::from_millis(ms + 10_000),
+        "{:?}",
+        t0.elapsed()
+    );
+}
+
+#[when(
+    regex = r#"^(the TypeScript SDK|the Python SDK)'s wait for the reply to "([\w-]+)" from stream "([\w/-]+)" with key "(\w+)" is killed after (\d+) ms$"#
+)]
+async fn sdk_wait_killed(
+    w: &mut Mesh,
+    who: String,
+    id: String,
+    reply_to: String,
+    key: String,
+    ms: u64,
+) {
+    let mut c = wait(w, &who, &key, &reply_to, &id, 60_000, &id);
+    let mut child = c.stdout(Stdio::null()).spawn().unwrap();
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the wait ended before it was killed"
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[when(regex = r#"^an older gateway wrote (\d+) encoded events to stream "([\w/-]+)"$"#)]
+async fn older_encoded(w: &mut Mesh, n: usize, stream: String) {
+    // (as a gateway from before streams under agents/ were raw wrote them: its writer, its
+    // events in the codec's format version 1, the one it had)
+    let mut p = sdk(w).producer(&stream, "http-older");
+    for i in 0..n {
+        p.send(i as u64, &[], &crate::v1_stored_event());
+    }
+    p.sync().await.unwrap();
+}
+
+#[then(
+    regex = r#"^a read and a tail of stream "([\w/-]+)" over HTTP with key "(\w+)" are refused, saying it holds encoded events, and give none of their bytes$"#
+)]
+async fn encoded_refused(w: &mut Mesh, stream: String, key: String) {
+    let (status, said) = curl(w, &key, &[], &format!("/v1/streams/{stream}/events"));
+    assert_eq!(status, 502, "{said}");
+    assert!(said.contains("encoded event"), "{said}");
+    let (status, said) = curl(w, &key, &["-N"], &format!("/v1/streams/{stream}/tail"));
+    assert_eq!(status, 200, "{said}");
+    assert!(
+        said.contains("event: error") && said.contains("encoded event"),
+        "{said}"
+    );
+    assert!(!said.contains("data: {\"cursor\""), "{said}");
 }

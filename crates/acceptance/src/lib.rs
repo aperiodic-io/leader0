@@ -2815,7 +2815,7 @@ pub async fn tenant_read(mc: &MeshClient, i: usize, stream: &str) -> anyhow::Res
 }
 
 #[when(
-    regex = r#"^the tenant "(\w+)" appends (\d+) batches of (\d+) bytes to stream "([\w/-]+)" with (\d+) copies$"#
+    regex = r#"^the tenant "(\w+)" appends (\d+) batches of (\d+) bytes to stream "([\w/-]+)" with (\d+) cop(?:y|ies)$"#
 )]
 pub async fn tenant_appends(
     w: &mut Mesh,
@@ -4216,6 +4216,18 @@ pub fn signal(w: &Mesh, i: usize, signal: &str) {
         .args([&format!("-{signal}"), &pid])
         .status();
     assert!(done.unwrap().success());
+    // (the signal returns before every thread has stopped: one still running on a busy machine
+    // answers a request sent after it)
+    let running = |t: std::fs::DirEntry| {
+        let stat = std::fs::read_to_string(t.path().join("stat")).unwrap_or_default();
+        (stat.rsplit_once(") ")).is_some_and(|(_, state)| !state.starts_with('T'))
+    };
+    while signal == "STOP"
+        && std::fs::read_dir(format!("/proc/{pid}/task"))
+            .is_ok_and(|threads| threads.flatten().any(running))
+    {
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 #[when(regex = r"^every node but node (\d+) is frozen$")]
@@ -6355,13 +6367,20 @@ impl Mesh {
             .spawn()
             .expect("spawn the gateway");
         *self.gateway.lock().unwrap() = Some(child);
+        // (every door its config names: it binds them one after another, and a step that asked the
+        // second as soon as the first answered was refused)
+        let cfg = std::fs::read(self.root().join("gateway.json")).unwrap();
+        let cfg: serde_json::Value = serde_json::from_slice(&cfg).unwrap();
+        let doors = ["listen_tcp", "listen_http", "listen_kafka"];
         let deadline = Instant::now() + Duration::from_secs(30);
-        while tokio::net::TcpStream::connect(("127.0.0.1", self.gateway_port))
-            .await
-            .is_err()
-        {
-            assert!(Instant::now() < deadline, "the gateway does not listen");
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        for at in doors.iter().filter_map(|d| cfg[*d].as_str()) {
+            while tokio::net::TcpStream::connect(at).await.is_err() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the gateway does not listen at {at}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
     }
 }
@@ -7378,13 +7397,13 @@ pub async fn follow_holds_all(w: &mut Mesh) {
 
 #[then(regex = r"^a batch appended to each of (\d+) of those streams reaches the tenant's feed$")]
 pub async fn follow_gets(w: &mut Mesh, k: usize) {
-    let writer = w.client();
+    let (writer, copies) = (w.client(), w.n.min(2) as u8);
     let (_, many, streams) = w.follow.as_mut().unwrap();
     let step = streams.len() / k;
     let mut want = std::collections::BTreeSet::new();
     for (stream, seq) in streams.iter_mut().step_by(step).take(k) {
         writer
-            .append(0, &tenant_batch(stream, *seq, 100), 2)
+            .append(0, &tenant_batch(stream, *seq, 100), copies)
             .await
             .unwrap();
         want.insert((stream.clone(), *seq));
@@ -7408,13 +7427,13 @@ pub async fn follow_gets(w: &mut Mesh, k: usize) {
     regex = r"^a batch appended to one of those streams reaches the tenant's feed no sooner than (\d+) ms after its append began$"
 )]
 pub async fn follow_lingers(w: &mut Mesh, ms: u64) {
-    let writer = w.client();
+    let (writer, copies) = (w.client(), w.n.min(2) as u8);
     let (_, many, streams) = w.follow.as_mut().unwrap();
     let (stream, seq) = streams.first_mut().unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
     let t = Instant::now();
     writer
-        .append(0, &tenant_batch(stream, *seq, 100), 2)
+        .append(0, &tenant_batch(stream, *seq, 100), copies)
         .await
         .unwrap();
     let want = (stream.clone(), *seq);

@@ -55,6 +55,14 @@ def _free_base() -> int:
     raise RuntimeError("no three free ports")
 
 
+def running(stat: Path) -> bool:
+    """Whether the thread of this /proc stat file is not stopped (one that ended is not running)."""
+    try:
+        return stat.read_text().rsplit(")", 1)[1].split()[0] != "T"
+    except OSError:
+        return False
+
+
 class Cluster:
     def __init__(self, n: int, tls: bool = False) -> None:
         self.dir = Path(tempfile.mkdtemp(prefix="leader0-py-"))
@@ -163,6 +171,10 @@ class Cluster:
         p = self.procs[i]
         assert p is not None
         p.send_signal(signal.SIGSTOP)
+        # (the signal returns before every thread has stopped: one still running on a busy machine
+        # took a batch and answered it)
+        while any(running(f) for f in Path(f"/proc/{p.pid}/task").glob("*/stat")):
+            time.sleep(0.001)
 
     def thaw(self, i: int) -> None:
         """Lets a frozen node i run again (SIGCONT)."""

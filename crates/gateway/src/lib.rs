@@ -264,7 +264,7 @@ pub type MakeAdmit = fn(&leader0_client::Client) -> Arc<dyn admit::Admit>;
 pub const NO_PRODUCTS: http::Products = |_| Ok(vec![]);
 
 /// The tenancy of a gateway this crate opens: the operator's tokens alone (`admit::Operator`;
-/// the Enterprise gateway makes its own).
+/// a gateway with its own admission makes its own).
 pub const DEFAULT_ADMIT: MakeAdmit = |_| Arc::new(admit::Operator);
 
 /// The doors of `cfg` that listen and what they share (`frames::Shared`, which checks the
@@ -406,7 +406,7 @@ mod model {
     }
 
     /// Why: the gateway this crate opens is the Community one (`admit::Operator`): a token's
-    /// rate refuses it, naming the Enterprise gateway, and its usage route says the ledger is
+    /// rate refuses it, naming a gateway with its own admission, and its usage route says the ledger is
     /// that gateway's, not an empty usage.
     #[tokio::test]
     async fn the_gateway_this_crate_opens_is_the_operator_s() {
@@ -423,7 +423,7 @@ mod model {
             .await
             .map(|_| ())
             .unwrap_err();
-        assert!(format!("{e:#}").contains("Enterprise"), "{e:#}");
+        assert!(format!("{e:#}").contains("own admission"), "{e:#}");
         let token = serde_json::json!({"token": "acme", "prefixes": ["acme/"]});
         let at = super::open(cfg(token), super::NO_PRODUCTS)
             .await
@@ -441,7 +441,7 @@ mod model {
             .await
             .unwrap();
         assert!(
-            got.starts_with("HTTP/1.1 404") && got.contains("Enterprise"),
+            got.starts_with("HTTP/1.1 404") && got.contains("own admission"),
             "{got}"
         );
     }
