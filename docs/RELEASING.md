@@ -29,7 +29,7 @@ in, and the images run as user 65532 in `/data`.
 The tarballs and the images (`/usr/share/doc/leader0/`) hold `THIRD-PARTY.txt`: the licence and
 notice files of every crate linked into the binaries. `scripts/release.sh third-party` makes it
 (`scripts/third-party.py`) from `cargo tree`, resolved as the release build is. A crate with no
-licence file of its own fails it; which licences are allowed is `cargo deny`'s (`deny.toml`).
+licence file of its own gets the Apache-2.0 text if it offers that licence, else fails it; which licences are allowed is `cargo deny`'s (`deny.toml`).
 
 ## The workflow
 

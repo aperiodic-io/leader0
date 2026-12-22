@@ -8,10 +8,12 @@ The crates are those of the shipped binaries' packages in `cargo tree` run from 
 root, as release.yml builds them: features unified over `default-members`, which links crates a
 package resolved alone (`-p`) does not. The texts are the files each crate ships: its licences,
 its NOTICE (Apache-2.0 §4(d)) and those of code it vendors. A crate with no licence file at its
-root fails the release; `cargo deny check licenses` (ci.yml) holds which licences are allowed.
+root is shipped under Apache-2.0 if it offers it, else fails the release; `cargo deny check
+licenses` (ci.yml) holds which licences are allowed.
 """
 import json
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -60,12 +62,18 @@ def render(packages):
         used.append((who, p["license"]))
         root = pathlib.Path(p["manifest_path"]).parent
         files = list(shipped_files(root))
+        found = [(f.relative_to(root).as_posix(), f.read_text(encoding="utf-8", errors="replace"))
+                 for f in files]
         if not any(f.parent == root and f.name.upper().startswith(LICENCE) for f in files):
-            sys.exit(f"third-party.py: {who} ({p['license']}) ships no licence file")
-        for f in files:
-            text = f.read_text(encoding="utf-8", errors="replace")
+            # (some crates publish none: one that offers Apache-2.0 is shipped under it, and its
+            # text is this repository's own LICENSE; any other has to be dealt with by hand)
+            if "Apache-2.0" not in re.split(r" OR |/", p["license"] or ""):
+                sys.exit(f"third-party.py: {who} ({p['license']}) ships no licence file")
+            apache = pathlib.Path(__file__).resolve().parent.parent / "LICENSE"
+            found.append(("Apache-2.0 (the crate ships no licence file)", apache.read_text(encoding="utf-8")))
+        for name, text in found:
             text = "\n".join(line.rstrip() for line in text.strip().splitlines())
-            texts.setdefault(text, []).append(f"{who}: {f.relative_to(root).as_posix()}")
+            texts.setdefault(text, []).append(f"{who}: {name}")
     out = ["Third-party software in leader0's node binaries, and its licences.", "",
            "The binaries also hold the Rust standard library (MIT OR Apache-2.0).", ""]
     out += [f"{who} ({license})" for who, license in sorted(used)]
@@ -113,13 +121,13 @@ def test():
         raise AssertionError("a shipped package the tree does not hold was accepted")
 
     with tempfile.TemporaryDirectory() as tmp:
-        def crate(name, files, source="registry+x"):
+        def crate(name, files, source="registry+x", license="MIT"):
             d = pathlib.Path(tmp, name)
             d.mkdir(exist_ok=True)
             for f, text in files.items():
                 (d / f).parent.mkdir(parents=True, exist_ok=True)
                 (d / f).write_text(text)
-            return {"name": name, "version": "1.0.0", "source": source, "license": "MIT",
+            return {"name": name, "version": "1.0.0", "source": source, "license": license,
                     "manifest_path": str(d / "Cargo.toml")}
 
         out = render([
@@ -134,6 +142,15 @@ def test():
         assert out.count("shared text") == 1, "one text two crates ship is printed once"
         for never in ("our own text", "ours 1.0.0", "nested copying", "code"):
             assert never not in out, f"{never!r} is in the notices"
+        out = render([crate("dual", {}, license="MIT OR Apache-2.0"), crate("slashed", {}, license="MIT/Apache-2.0")])
+        for want in ("dual 1.0.0: Apache-2.0", "slashed 1.0.0: Apache-2.0", "TERMS AND CONDITIONS"):
+            assert want in out, f"{want!r} is missing"
+        try:
+            render([crate("both", {}, license="Apache-2.0 AND MIT")])
+        except SystemExit as e:
+            assert "both" in str(e), e
+        else:
+            raise AssertionError("a file-less crate that needs more than Apache-2.0 was accepted")
         for name, files in (("bare", {}), ("noticeonly", {"NOTICE": "n"}),
                             ("copyrightonly", {"COPYRIGHT": "c"}), ("vendoronly", {"v/LICENSE": "v"})):
             try:
