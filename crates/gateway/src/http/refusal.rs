@@ -185,8 +185,13 @@ pub(super) fn reclaim() -> Refusal {
 }
 
 /// What an owner's refusal answers with (`Owner::takeover`, `Owner::append`): a newer owner's
-/// fence 409 `fenced`, a delete 404 `deleted`, anything else 503.
+/// fence 409 `fenced`, a delete 404 `deleted`, a claim its node holds no more (it restarted) 409
+/// `reclaim`, anything else 503 (a node that cannot be reached too).
 pub fn owner_refusal(e: &leader0_client::Error) -> Refusal {
+    use leader0_client::owned::OwnerAnswer;
+    if let Some(OwnerAnswer(leader0_wire::proto::OwnerCode::Reclaim, _)) = e.downcast_ref() {
+        return reclaim();
+    }
     match e.refused() {
         Some(OwnerRefused::Fenced(newer)) => fenced(*newer),
         Some(OwnerRefused::Deleted(floor)) => refuse_as(

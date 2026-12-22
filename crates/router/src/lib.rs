@@ -1,7 +1,7 @@
 //! The agent trace router (docs/TRACE-ROUTER.md): each routed tenant's route streams
 //! (`_route/<tenant>/<shard>`, which the OTLP door fills: `leader0_otlp::Route`) delivered to
-//! its OTLP/HTTP destinations. It runs in the Enterprise gateway (started by its
-//! tenancy), one worker for each tenant, destination and shard.
+//! its OTLP/HTTP destinations. A gateway's tenancy
+//! starts it (`admit::Admit::spawn`), one worker for each tenant, destination and shard.
 //!
 //! The protocol is `TraceRouter` (crates/models/src/router.rs); each rule it names is
 //! kept here, where the comment says:
@@ -31,6 +31,7 @@ pub mod transform;
 use anyhow::{Context, Result, bail, ensure};
 use leader0_client::{Client, Start};
 use leader0_client_agents::{ExtentsReader, ExtentsWriter};
+use reqwest::header::HeaderValue;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -604,7 +605,7 @@ impl Worker {
     }
 
     /// One send: the destination's status, or none.
-    async fn post(&self, key: &str, body: &[u8], headers: Vec<(String, String)>) -> Answer {
+    async fn post(&self, key: &str, body: &[u8], headers: Vec<(String, HeaderValue)>) -> Answer {
         let mut req = (self.http.post(&self.cfg.otlp_http))
             .timeout(Duration::from_millis(self.cfg.retry.timeout_ms))
             .header("content-type", "application/x-protobuf")
@@ -613,18 +614,28 @@ impl Worker {
         for (k, v) in headers {
             req = req.header(k, v);
         }
-        let r = req.send().await.ok()?;
+        let mut r = req.send().await.ok()?;
         let status = r.status().as_u16();
-        // (the answer read, so the connection is kept)
-        let _ = r.bytes().await;
+        // (the answer read, so the connection is kept, and none of it held; a long one is let go
+        // with its connection)
+        let mut read = 0;
+        while read < 64 << 10
+            && let Ok(Some(part)) = r.chunk().await
+        {
+            read += part.len();
+        }
         Some(status)
     }
 
-    /// The destination's headers with their secrets put in.
-    fn headers(&self) -> Result<Vec<(String, String)>> {
+    /// The destination's headers with their secrets put in. An error if a value is none a header
+    /// carries (never with the value, which holds a secret).
+    fn headers(&self) -> Result<Vec<(String, HeaderValue)>> {
         let secrets = self.secrets()?;
         (self.cfg.headers.iter())
-            .map(|(k, v)| Ok((k.clone(), with_secrets(v, &secrets)?)))
+            .map(|(k, v)| {
+                let v = HeaderValue::try_from(with_secrets(v, &secrets)?);
+                Ok((k.clone(), v.with_context(|| format!("header {k:?}"))?))
+            })
             .collect()
     }
 }
@@ -837,11 +848,13 @@ impl Drop for Held<'_> {
 /// Serves `metrics` at `GET /metrics` on `listener` (`router.listen_metrics`).
 pub async fn serve_metrics(listener: tokio::net::TcpListener, metrics: Arc<Metrics>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    while let Ok((mut s, _)) = listener.accept().await {
+    loop {
+        let (mut s, _) = leader0_node::node::retried(|| listener.accept()).await;
         let metrics = metrics.clone();
         tokio::spawn(async move {
             let mut head = vec![0; 1024];
-            let n = s.read(&mut head).await.unwrap_or(0);
+            let asked = tokio::time::timeout(Duration::from_secs(10), s.read(&mut head));
+            let Ok(Ok(n)) = asked.await else { return };
             let get = head[..n].starts_with(b"GET /metrics ");
             let (status, body) = match get {
                 true => ("200 OK", metrics.render()),
@@ -1829,6 +1842,77 @@ mod model {
             "{got:?}"
         );
         t.abort();
+    }
+
+    /// Why (`hold`): a secret no header can carry (its file ends in a newline) is the operator's
+    /// to fix, as a missing one is: no send went, and each batch was dead-lettered as though its
+    /// destination had not answered. It holds the batch until the file is right.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_secret_no_header_carries_holds_the_batch_until_it_is_right() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_node, client) = node(dir.path()).await;
+        let (d, url) = destination(&[]).await;
+        let secrets = dir.path().join("secrets.json");
+        std::fs::write(&secrets, br#"{"acme/k": "key\n"}"#).unwrap();
+        let retry = Retry {
+            max_attempts: 1,
+            ..Retry::default()
+        };
+        let mut w = worker(&client, "d", &url, retry);
+        w.secrets = Some(secrets.clone());
+        let team = ("x-team".to_string(), "${secret:acme/k}".to_string());
+        w.cfg.headers = [team].into();
+        let t = tokio::spawn(w.run());
+        ingest(&client, &[span(1)]).await;
+        tokio::time::sleep(FAST.lease_ttl * 3).await;
+        assert!(dead_raw(&client, "d").await.is_empty(), "dead-lettered");
+        std::fs::write(&secrets, br#"{"acme/k": "key"}"#).unwrap();
+        until("sent", || d.spans().len() == 1).await;
+        assert_eq!(d.took.lock().unwrap()[0].1["x-team"], "key");
+        t.abort();
+    }
+
+    /// Why: a destination's answer is read so its connection is kept, and none of it is used. One
+    /// that never ends must not be gathered in memory until the send's timeout: its status is
+    /// the answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_that_does_not_end_is_let_go_and_its_status_counts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/traces", l.local_addr().unwrap());
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = sent.clone();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let _ = s.read(&mut [0; 4096]).await.unwrap();
+            let head = b"HTTP/1.1 200 OK\r\ncontent-length: 1000000000000\r\n\r\n";
+            s.write_all(head).await.unwrap();
+            while s.write_all(&[b'x'; 64 << 10]).await.is_ok() {
+                count.fetch_add(64 << 10, Ordering::SeqCst);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (_node, client) = node(dir.path()).await;
+        let w = worker(&client, "d", &url, Retry::default());
+        let t = leader0_client::now_ms();
+        assert_eq!(w.post("k", b"", vec![]).await, Some(200));
+        assert!(leader0_client::now_ms() - t < 5000);
+        // (what the sockets' buffers took besides)
+        let sent = sent.load(Ordering::SeqCst);
+        assert!(sent < 32 << 20, "{sent} bytes of an answer read");
+    }
+
+    /// Why: whoever reaches the metrics' port and says nothing must not hold a connection of
+    /// the gateway's for good.
+    #[tokio::test(start_paused = true)]
+    async fn a_metrics_connection_that_asks_nothing_is_closed() {
+        use tokio::io::AsyncReadExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        tokio::spawn(serve_metrics(l, Default::default()));
+        let mut s = tokio::net::TcpStream::connect(at).await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(60), s.read(&mut [0; 1024])).await;
+        ended.expect("closed").unwrap();
     }
 
     /// Why (`lease`, `hold`, `NoDuplicateWithoutFault`): a destination slower

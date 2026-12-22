@@ -18,7 +18,7 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
 /// A node alone, not started.
-struct Cluster {
+struct Alone {
     cfg: NodeConfig,
     addrs: Vec<Addr>,
     /// The node's port, held until the node listens on it: bound, not listening, so a node not
@@ -27,14 +27,14 @@ struct Cluster {
     _dir: tempfile::TempDir,
 }
 
-fn cluster() -> Cluster {
+fn alone() -> Alone {
     let dir = tempfile::tempdir().unwrap();
     let (reserved, at) = leader0_node::test_util::reserve();
     let mut cfg =
         leader0_node::test_util::single(0, "a", dir.path().join("n0"), "secret-token".into());
     cfg.listen_tcp = Some(at);
     cfg.segment_size = 1 << 20;
-    Cluster {
+    Alone {
         cfg,
         addrs: vec![format!("tcp://{at}").parse().unwrap()],
         _reserved: reserved,
@@ -42,13 +42,13 @@ fn cluster() -> Cluster {
     }
 }
 
-async fn start(c: &Cluster) -> Arc<Node> {
+async fn start(c: &Alone) -> Arc<Node> {
     let node = Node::open_as(c.cfg.clone()).await.unwrap();
     node.spawn_listeners().await.unwrap();
     node
 }
 
-async fn client(c: &Cluster) -> Arc<MeshClient> {
+async fn client(c: &Alone) -> Arc<MeshClient> {
     let mut mc = MeshClient::new(c.addrs.clone(), "secret-token".into()).unwrap();
     // keep failing tests fast
     let m = Arc::get_mut(&mut mc).unwrap();
@@ -74,8 +74,10 @@ fn any() -> SocketAddr {
 
 mod props_gateway {
     use super::*;
-    use leader0_gateway::admit::{Use, testing::Counted};
+    use leader0_gateway::admit::testing::{Counted, Room};
+    use leader0_gateway::admit::{Admit, Use};
     use leader0_gateway::frames::Gateway;
+    use leader0_gateway::frames::Shared;
 
     fn batch(stream: &str, seq: u64) -> Bytes {
         let log = LogId {
@@ -103,7 +105,7 @@ mod props_gateway {
     }
 
     /// A gateway in front of `c`, and its address.
-    async fn gateway(c: &Cluster, tokens: Vec<TokenConfig>) -> (Arc<Gateway>, Addr) {
+    async fn gateway(c: &Alone, tokens: Vec<TokenConfig>) -> (Arc<Gateway>, Addr) {
         let gw = open_gw(config(&c.addrs, tokens, 500)).unwrap();
         let at = gw.spawn_listener(any()).await.unwrap();
         (gw, format!("tcp://{at}").parse().unwrap())
@@ -124,7 +126,7 @@ mod props_gateway {
     /// for an answer before it asks a node, so the reads it has not room for wait unasked.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_tenant_that_does_not_read_its_socket_has_few_answers_fetched_for_it() {
-        let c = cluster();
+        let c = alone();
         let node = start(&c).await;
         let mc = client(&c).await;
         let log = LogId {
@@ -210,13 +212,13 @@ mod props_gateway {
         Ok(seqs)
     }
 
-    /// Why: the gateway is the only thing between a stranger and the cluster. What a tenant
+    /// Why: the gateway is the only thing between a stranger and the node. What a tenant
     /// sends through it must be stored as the node stores anything (acknowledged, read back from
     /// the node, a retry stored once, whichever gateway it comes through), and everything outside the tenant's prefix, everything that is not about
     /// one stream and everything a node says to a node must stop at the gateway.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_tenant_s_requests_reach_its_streams_through_the_gateway_and_nothing_else_does() {
-        let c = cluster();
+        let c = alone();
         let node = start(&c).await;
         let direct = client(&c).await;
         let tenants = vec![
@@ -489,7 +491,7 @@ mod props_gateway {
     /// what the tenant's members push is metered as its reads, and changes go on as a node's.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_tenant_s_feed_of_several_streams_through_the_gateway_reads_only_its_prefix() {
-        let c = cluster();
+        let c = alone();
         let _node = start(&c).await;
         let direct = client(&c).await;
         let tenants = vec![tenant("acme", "acme/", true), tenant("bolt", "bolt/", true)];
@@ -565,7 +567,7 @@ mod props_gateway {
     /// and its tenant gone it ends and gives its place back.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_edges_of_a_tenant_s_feed_of_several_streams_through_the_gateway() {
-        let c = cluster();
+        let c = alone();
         let _node = start(&c).await;
         // (a second address, first in the list: a node that is down)
         let (_held, dead) = down();
@@ -638,12 +640,82 @@ mod props_gateway {
         panic!("the gone tenant's feed kept its place");
     }
 
+    /// Why: the frames door goes by what its tenancy says of a key at each request, not at the
+    /// hello alone. A key it does not take opens nothing; one revoked while its connection is
+    /// open writes no more, and one no node can speak for is told the outcome is unknown, never
+    /// that its batch was refused or stored. A tenant past its rate is told so too, and what a
+    /// tenant reads back is metered as its events' length.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_key_is_asked_about_at_each_request_and_a_rate_and_a_read_are_counted() {
+        let c = alone();
+        let _node = start(&c).await;
+        let (_held, dead) = down();
+        let slow = TokenConfig {
+            append_bytes_per_s: Some(1),
+            ..tenant("slow", "slow/", true)
+        };
+        let door = async |nodes: &[Addr], counted: &Arc<Counted>| {
+            let cfg = config(nodes, vec![slow.clone()], 500);
+            let admit = |_: &leader0_client::Client| counted.clone() as Arc<dyn Admit>;
+            let gw = Gateway::open_with(cfg.clone(), Shared::open(&cfg, admit).unwrap());
+            let at = gw.spawn_listener(any()).await.unwrap();
+            format!("tcp://{at}").parse::<Addr>().unwrap()
+        };
+        let counted = Counted::new();
+        let at = door(&c.addrs, &counted).await;
+        let key = "pk_acme_k1_secret";
+        let send = async |mc: &MeshClient, stream: &str, seq: u64| {
+            ack(mc, encode_append(1, &batch(stream, seq))).await.status
+        };
+        // (a hello with a key not taken: no answer, and the connection closed)
+        assert!(through(&at, key).streams("acme/", 0).await.is_err());
+        counted.grant(key, "acme/", Room::None);
+        let acme = through(&at, key);
+        assert_eq!(send(&acme, "acme/s", 0).await, AckStatus::Ok);
+        let q = Control::Read {
+            stream: "acme/s".into(),
+            from_time_us: 0,
+            limit: 10,
+        };
+        acme.control(0, &q).await.unwrap();
+        assert_eq!(counted.used("acme/", Use::ReadBytes), 100);
+        // over its rate: the burst goes at once, and what would wait too long is not sent
+        let slow = through(&at, "slow");
+        let mut told = vec![];
+        for seq in 0..3 {
+            told.push(send(&slow, "slow/s", seq).await);
+        }
+        assert!(told.contains(&AckStatus::Unknown), "{told:?}");
+        // revoked with its connection open, then one no node can speak for
+        counted.revoke(key);
+        assert_eq!(send(&acme, "acme/s", 1).await, AckStatus::Rejected);
+        counted.silence();
+        assert_eq!(send(&acme, "acme/s", 1).await, AckStatus::Unknown);
+        let why = through(&at, key).streams("acme/", 0).await.unwrap_err();
+        assert!(format!("{why:#}").contains("no node could say"), "{why:#}");
+        // a feed of many streams with no node up says so
+        let counted = Counted::new();
+        counted.grant(key, "acme/", Room::None);
+        let at = door(&[dead], &counted).await;
+        let many = SubscribeMany {
+            add: vec!["acme/s".into()],
+            remove: vec![],
+        };
+        let acme = through(&at, key);
+        let (_conn, _, mut rx) = acme.subscribe_many_raw(0, &many).await.unwrap();
+        let f = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+        let f = f.expect("the feed is late").expect("an answer");
+        assert_eq!(f.kind, Kind::Error);
+        let why = String::from_utf8_lossy(&f.body).into_owned();
+        assert!(why.contains("no node took the feed"), "{why}");
+    }
+
     /// Why: a node down must not be the tenant's problem: the gateway asks the next node, and
     /// what was acknowledged is read back; and with no node up the tenant gets an answer it
     /// retries, not a hang.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn with_a_node_down_the_gateway_asks_the_next_and_with_none_up_it_says_so() {
-        let c = cluster();
+        let c = alone();
         let _node = start(&c).await;
         // the stream's first node is the one that is down, which a request that asked it
         // whatever came of it would ask again and again
@@ -738,7 +810,7 @@ mod props_gateway {
     /// that it opens another: a feed that just went quiet would look like an idle session.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_node_that_hangs_costs_one_timeout_and_a_feed_whose_node_dies_says_so() {
-        let c = cluster();
+        let c = alone();
         let _node = start(&c).await;
         let tenants = || vec![tenant("acme", "acme/", true)];
         // the stream's first node hangs
@@ -810,7 +882,7 @@ mod props_gateway {
         use tokio::io::AsyncReadExt;
         // (each feed is a connection of the gateway's to the node, both ends in this process)
         open_files(4 * leader0_node::node::MAX_FEEDS_PER_CONN as u64);
-        let c = cluster();
+        let c = alone();
         let _node = start(&c).await;
         let at = gateway_to(c.addrs.clone(), vec![tenant("acme", "acme/", true)]).await;
         let status = serde_json::to_vec(&Control::Status).unwrap();
@@ -874,7 +946,7 @@ mod props_gateway {
     /// refused); another tenant's are its own.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_gateway_bounds_its_connections_and_a_tenant_s_feeds_over_all_of_them() {
-        let c = cluster();
+        let c = alone();
         let _node = start(&c).await;
         let mc = client(&c).await;
         mc.append(0, &batch("acme/s", 0), 1).await.unwrap();
@@ -965,7 +1037,7 @@ mod props_gateway {
     /// in the SDK that knows a gateway from a node.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_sdk_writes_and_reads_a_session_through_the_gateway() {
-        let c = cluster();
+        let c = alone();
         let _node = start(&c).await;
         let (_gw, at) = gateway(&c, vec![tenant("acme", "acme/", true)]).await;
         let client = leader0_client::Client::connect(&[at.to_string()], "acme").unwrap();
@@ -1036,11 +1108,11 @@ mod props_tls {
 
     /// The one CA of these tests: a process trusts one set of CAs (`transport::trust`), and
     /// under `cargo test` the tests share a process.
-    static PKI: std::sync::LazyLock<Pki> = std::sync::LazyLock::new(|| Pki::new("the cluster's"));
+    static PKI: std::sync::LazyLock<Pki> = std::sync::LazyLock::new(|| Pki::new("the node's"));
 
     /// A node that serves and is dialed over TLS, its certificate in its directory.
-    fn tls_cluster(pki: &Pki) -> (Cluster, TlsConfig) {
-        let mut c = cluster();
+    fn tls_node(pki: &Pki) -> (Alone, TlsConfig) {
+        let mut c = alone();
         let dir = c._dir.path().to_path_buf();
         let (cert, key) = pki.issue();
         std::fs::write(dir.join("ca.pem"), pki.ca.pem()).unwrap();
@@ -1062,7 +1134,7 @@ mod props_tls {
     /// is served, and a client that does not speak TLS gets nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_gateway_with_a_certificate_serves_tls_and_no_plain_client() {
-        let (c, tls) = tls_cluster(&PKI);
+        let (c, tls) = tls_node(&PKI);
         leader0_node::transport::trust(tls.ca.as_ref().unwrap()).unwrap();
         let _node = start(&c).await;
         let tokens = vec![TokenConfig {

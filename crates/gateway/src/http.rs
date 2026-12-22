@@ -11,7 +11,7 @@
 //!   its own writer log's encoder, and names each event's batch in its `Idempotency-Key`
 //!   (`<writer>:<epoch>:<seq>`). The door checks the bytes (`extents::check`) and sends them
 //!   as that batch, a function of the request alone: a retry through any gateway, a
-//!   restarted one too, is a duplicate (the Door model in crates/models/src/client.rs). The answer's `next_seq` is
+//!   restarted one too, is a duplicate (the Door model in crates/models/src/client_agents.rs). The answer's `next_seq` is
 //!   the key of the log's next event. A 409 says the key names other bytes: nothing of the
 //!   request is stored, and the event goes again in a new writer log, from a reset.
 //! - **A position is a page's.** A read answers with the position after the events it gave,
@@ -276,7 +276,7 @@ pub const SHARE_ONLY_READS: &str = "a share link reads, tails and digests its st
 
 /// Whether `req` comes with a share link (`Leader0-Share`, or `?share=`): a product's request
 /// with one is refused 403 (`SHARE_ONLY_READS`), never served by the token it also names.
-pub fn names_a_share(req: &Request<Incoming>) -> bool {
+fn names_a_share(req: &Request<Incoming>) -> bool {
     let query = params(req.uri().query().unwrap_or("")).unwrap_or_default();
     req.headers().contains_key("leader0-share") || query.contains_key("share")
 }
@@ -450,7 +450,7 @@ impl Http {
 
     /// The tenant a request's bearer token names: every token of the config is compared,
     /// each to its end; a token that is none of them and is shaped as a key is its tenant's
-    /// if the nodes take the key now (`Keys`: asked again every `KEY_TTL`). 401: no tenant's.
+    /// if the nodes take the key now (`Admit::key`). 401: no tenant's.
     /// 503: a key, and no node to say whether it is good.
     pub async fn tenant(&self, req: &Request<Incoming>) -> Result<Arc<Tenant>, Refusal> {
         let given = req.headers().get(AUTHORIZATION);
@@ -573,8 +573,8 @@ impl Http {
         Ok(r)
     }
 
-    /// The reader a share link stands for (`share::verify`), metered the request: the tenant it is metered to,
-    /// reading exactly its stream, on a read, a tail or a digest of that stream and nothing else. 401:
+    /// The reader a share link stands for (`share::verify`), metered the request: the tenant it is
+    /// metered to, reading exactly its stream, on a read, a tail or a digest of that stream and nothing else. 401:
     /// not a share this gateway gave, or expired; 403: another request or another stream.
     async fn shared(&self, route: &Route, share: &str) -> Result<Arc<Tenant>, Refusal> {
         let now_s = leader0_client::now_ms() / 1000;
@@ -703,8 +703,11 @@ impl Http {
         }
         // the products' own layouts, in order
         let mut req = req;
+        let shared = names_a_share(&req);
         for a in &self.adapters {
             match a.take(self, req) {
+                // (its answer is not begun: nothing of the request was read)
+                Ok(_) if shared => return refuse(StatusCode::FORBIDDEN, SHARE_ONLY_READS),
                 Ok(answer) => return answer.await,
                 Err(r) => req = r,
             }
@@ -1015,8 +1018,6 @@ impl Http {
     }
 }
 
-/// An append's answer, `at` (where it was stored, and the event's length as a reader gets it
-/// back), metered as the tenant's: `wire` is the body's bytes.
 /// 409 `seq_mismatch` if an owner's append expects (`Leader0-Expect-Seq`) another sequence
 /// number than the stream's next, `seq`.
 fn expected(seq: u64, expect: Option<u64>) -> Result<(), Refusal> {
@@ -1031,6 +1032,8 @@ fn expected(seq: u64, expect: Option<u64>) -> Result<(), Refusal> {
     }
 }
 
+/// An append's answer, `at` (where it was stored, and the event's length as a reader gets it
+/// back), metered as the tenant's: `wire` is the body's bytes.
 fn appended(
     tenant: &Tenant,
     (at, logical): (serde_json::Value, usize),
@@ -1061,11 +1064,10 @@ pub fn page(events: &[Event], cursor: &str) -> serde_json::Value {
 pub(crate) mod props;
 
 /// The door on one node over loopback, where a test needs a limit of its own (the tests of
-/// the door as a tenant meets it are `tests/model.rs`).
+/// the door as a tenant meets it are `crates/gateway-community/tests/http_door.rs`).
 #[cfg(test)]
 pub(crate) mod model;
 
-/// The door's owners (`Owners`) against a reference that takes the same steps: the model's
-/// rules `epoch_key` and reclaim (`crates/models/src/owned.rs`).
+/// The door's owners (`Owners`) against a reference that takes the same steps.
 #[cfg(test)]
 mod model_owners;

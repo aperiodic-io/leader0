@@ -225,7 +225,7 @@ proptest! {
     /// Why: an owner's refusal is what its client branches on: a newer owner (stop, or
     /// claim again), a delete (the session is gone), or a fault (try again). Whatever the
     /// epochs, a fence is 409 `fenced` with the newer epoch, a delete 404 `deleted` with
-    /// its floor, and anything else 503.
+    /// its floor, a claim its node holds no more 409 `reclaim`, and anything else 503.
     #[test]
     fn an_owner_s_refusal_says_its_code_and_epoch(e in any::<u64>(), ctx in ".{0,20}") {
         let says = |r: OwnerRefused| owner_refusal(&leader0_client::Error::new(r));
@@ -237,6 +237,9 @@ proptest! {
         prop_assert_eq!(status, StatusCode::NOT_FOUND);
         prop_assert_eq!(body["code"].as_str(), Some(code::DELETED));
         prop_assert_eq!(body["deleted_below"].as_u64(), Some(e));
+        let gone = leader0_client::owned::OwnerAnswer(leader0_wire::proto::OwnerCode::Reclaim, e);
+        let Refusal(status, body) = owner_refusal(&leader0_client::Error::new(gone));
+        prop_assert_eq!((status, body["code"].as_str()), (StatusCode::CONFLICT, Some(code::RECLAIM)));
         let other = leader0_client::Error::new(std::io::Error::other(ctx.clone()));
         for other in [leader0_client::Error::new(OwnerRefused::Malformed), other] {
             let Refusal(status, body) = owner_refusal(&other);

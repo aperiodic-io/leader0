@@ -1,5 +1,4 @@
-//! The service's gateway: the one door a tenant
-//! reaches, in two forms from one config.
+//! The service's gateway: the one door a tenant reaches, in two forms from one config.
 //!
 //! - **Frames** (`listen_tcp`): the nodes' own protocol, for the SDK (`frames`).
 //! - **Kafka** (`listen_kafka`, off unless given): Kafka clients, signed in over SASL/PLAIN
@@ -131,7 +130,7 @@ pub struct Config {
     /// that reads nothing gives back its connection and its tail's place.
     #[serde(default = "write_timeout_ms")]
     pub write_timeout_ms: u64,
-    /// How often the gateway writes each tenant's usage to its ledger (`usage`), and how
+    /// How often the gateway writes each tenant's usage to its ledger, and how
     /// often it samples what the tenant stores from the nodes.
     #[serde(default = "usage_interval_ms")]
     pub usage_interval_ms: u64,
@@ -161,8 +160,9 @@ pub struct Config {
     #[serde(default = "proxy_upstreams")]
     pub proxy_upstreams: std::collections::BTreeMap<String, String>,
     /// The origins a browser's page may call the HTTP door from (CORS: its preflight is
-    /// answered, its answers carry the origin), or `*` among them for any page (the viewer). Empty: no page of another origin. `leader0-gateway dev` sets `*` on a
-    /// loopback address alone (`dev::configs`).
+    /// answered, its answers carry the origin), or `*` among them for any page (the viewer).
+    /// Empty: no page of another origin. `leader0-gateway-community dev` sets `*` on a loopback
+    /// address alone.
     /// `POST /mcp` serves a request that says an `Origin` only if it is one of these by
     /// name (`mcp`): `*` does not admit one there, where a page that reached a local door by
     /// DNS rebinding would call an agent's tools. An agent sends none.
@@ -448,7 +448,7 @@ mod model {
 
     /// Why: a client that takes nothing is dropped after `write_timeout_ms`, 30 s unless the
     /// config says otherwise: long for a reader on a slow link, short enough that one that
-    /// reads nothing gives its place back (P0.6).
+    /// reads nothing gives its place back.
     #[test]
     fn a_config_that_names_no_write_timeout_drops_a_stalled_client_after_30_s() {
         let cfg = serde_json::json!({"nodes": [], "node_token": "t", "tokens": []});

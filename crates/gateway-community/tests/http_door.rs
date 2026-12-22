@@ -953,6 +953,25 @@ mod model {
         );
     }
 
+    /// Why: a share link reads its stream and nothing else, whichever product's route it is sent
+    /// to: a request that carries one is refused there, not served by the token beside it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_share_link_is_refused_by_every_product_s_route() {
+        let s = service(100).await;
+        for (method, path) in [
+            (Method::GET, "/v1/stream/x"),
+            (Method::POST, "/v1/traces"),
+            (Method::POST, "/v1/proxy/none/x"),
+            (Method::POST, "/mcp"),
+            (Method::POST, "/a2a/x"),
+        ] {
+            let shared = format!("{path}?share=x");
+            let (status, said) = s.json(method.clone(), &shared, "acme", vec![]).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {said}");
+            assert_eq!(said["error"], leader0_gateway::http::SHARE_ONLY_READS);
+        }
+    }
+
     /// Why: a tenant lists its sessions and deletes one over HTTP; a session deleted is gone
     /// from the list and from reads, and its name works again from an empty stream. And the
     /// door keeps a writer for a bounded number of sessions: past it the idlest goes, and

@@ -39,7 +39,7 @@ pub fn configs(
 ) -> (NodeConfig, Config) {
     let mut n = NodeConfig::single(0, "dev", dir.join("node"), node_token.into());
     n.listen_tcp = Some(node);
-    // (Community's one copy whatever this build's features: a workspace build's are Enterprise's)
+    // (Community's one copy whatever this build's features)
     n.target_copies = copies_of(1);
     // (not the default 1 GiB, zero-filled at the first start and again for the spare)
     n.segment_size = 64 << 20;
@@ -151,7 +151,7 @@ mod props {
     proptest! {
         /// Why: `dev` is run with no config, so what it generates must be what both sides
         /// take: the node as Community takes it (`edition`: one copy, whatever this build's
-        /// features, which a workspace build sets to Enterprise's three), and the gateway's
+        /// features), and the gateway's
         /// doors as they check a config they open (`doors`). And it serves beyond the machine
         /// only when told to: at any address and with `--listen` or not, the door listens
         /// where it is allowed (loopback, or `--listen`), any page may call it (`*`) only on

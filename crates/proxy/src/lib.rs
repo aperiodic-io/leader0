@@ -10,7 +10,7 @@
 //!   UTF-8 is `body_base64` (`text_base64`) instead.
 //! - **The request goes through the writer** of the session (`Http::append_as`): the
 //!   context an agent sends again with every call is stored once.
-//! - **The answer is teed** (`Http::tee`): its bytes go to the client as each chunk comes,
+//! - **The answer is teed** (`Door::tee`): its bytes go to the client as each chunk comes,
 //!   while a copy is recorded, coalesced while the last append is on its way. A client that
 //!   goes away, or reads nothing for `body_timeout`, stops neither (one left behind has its
 //!   connection cut once it reads again, `conn::Cut`), and the bytes waiting to be recorded hold the door's room for
@@ -21,8 +21,8 @@
 //!   a call whose request is not the one recorded (409 `replay_mismatch`) and an answer that
 //!   did not end (409 `replay_incomplete`). Nothing is sent to the provider, nor recorded.
 //! - **Time travel** (`Leader0-Replay-Until: n`, with `Leader0-Session`): the first `n` calls
-//!   are replayed and copied into the session, one event each (`Http::copy`), the rest go
-//!   live and are recorded there. Where the run stands is the session's (`Http::held`, under
+//!   are replayed and copied into the session, one event each (`Door::copy`), the rest go
+//!   live and are recorded there. Where the run stands is the session's (`Door::held`, under
 //!   `Proxy::session`'s lock, held by a task of its own), not a count in the door. A recording is no owned stream, so this is a
 //!   copy through the session's writer, not a fork (`fork_as`).
 #![forbid(unsafe_code)]
@@ -219,6 +219,15 @@ impl Replays {
         let n = mine.get(by).expect("counted");
         *n += 1;
         *n - 1
+    }
+
+    /// The `n`th call of `tenant`'s counted by `by` was not answered: it is the next again,
+    /// unless another was counted since.
+    pub fn back(&mut self, tenant: &str, by: &str, n: usize) {
+        let mine = self.counts.get_mut(tenant).and_then(|m| m.get(by));
+        if let Some(at) = mine.filter(|at| **at == n + 1) {
+            *at = n;
+        }
     }
 }
 
@@ -443,7 +452,13 @@ impl Door {
                 .replays
                 .lock()
                 .next(&tenant.cfg.prefixes[0], &by);
-            let Some((_, head, body)) = self.recorded(&tenant, &r, n, &request).await? else {
+            let recorded = self.recorded(&tenant, &r, n, &request).await;
+            // (a fault of the nodes', not an answer: the call is sent again)
+            if matches!(&recorded, Err(Refusal(s, _)) if s.is_server_error()) {
+                let mut replays = self.part::<Proxy>().replays.lock();
+                replays.back(&tenant.cfg.prefixes[0], &by, n);
+            }
+            let Some((_, head, body)) = recorded? else {
                 let why = format!("{r} records no call {}", n + 1);
                 return Err(refuse_as(
                     StatusCode::CONFLICT,
@@ -467,7 +482,7 @@ impl Door {
         let res = match sent {
             Ok(res) => res,
             Err(e) => {
-                let why = format!("{upstream}: {e}");
+                let why = format!("{upstream}: {}", e.without_url());
                 let end = serde_json::json!({
                     "type": "end", "call": call, "done": false, "error": why,
                 });
@@ -561,7 +576,8 @@ impl Door {
                 let _ = rec.send(Rec::Bytes(piece, std::mem::take(&mut held))).await;
             }
         }
-        if let Some(to) = client {
+        // (an answer broken off gets no end: its connection is cut, as one left behind's)
+        if let Some(to) = client.filter(|_| ended) {
             let _ = timeout(self.body_timeout, to.send(Bytes::new())).await;
         }
         let done = ended && (!sse || framed.done);
@@ -851,7 +867,7 @@ type Held = Arc<tokio::sync::Mutex<Stands>>;
 /// A call found in a recording: its request, its head, its answer.
 type Recorded = (serde_json::Value, serde_json::Value, Vec<u8>);
 
-/// Where a time travel's session stands (`Http::held`): `calls` it copied and their keys,
+/// Where a time travel's session stands (`Door::held`): `calls` it copied and their keys,
 /// its last call's key if that was a copy and the position of the page it is in, and the
 /// position read up to.
 #[derive(Default)]
@@ -1037,7 +1053,7 @@ mod props {
 
         /// Why: the provider's answer reaches the agent through the door's origin, not the
         /// provider's: a cookie it sets would be the door's, for every page of that origin,
-        /// and its CORS headers would say which pages may read the door (P1). Both stay
+        /// and its CORS headers would say which pages may read the door. Both stay
         /// behind, the rest goes on as a request's does (failed first: both went on).
         #[test]
         fn an_answer_s_cookies_and_cors_stay_behind(
@@ -1629,9 +1645,19 @@ mod model {
         }
         assert!(p.calls.lock().is_empty());
         let more = "leader0-key: acme\r\nleader0-session: acme/down\r\n";
-        let (status, _, _) = call(at, "/v1/proxy/down/v1/messages", more, b"{}").await;
+        let (status, _, got) = call(at, "/v1/proxy/down/v1/messages", more, b"{}").await;
         assert_eq!(status, 502);
         let events = recording(at, "acme/down", 2).await;
+        // (said by its name: where it is on the operator's network is not the tenant's to know)
+        for said in [
+            String::from_utf8_lossy(&got).into_owned(),
+            events[1].to_string(),
+        ] {
+            assert!(
+                said.contains("down: ") && !said.contains("127.0.0.1"),
+                "{said}"
+            );
+        }
         assert_eq!(
             (events[1]["type"].as_str(), events[1]["done"].as_bool()),
             (Some("end"), Some(false))
@@ -1646,8 +1672,77 @@ mod model {
         );
     }
 
+    /// Why: an agent must not take the part of an answer that came for the answer. A provider
+    /// that breaks off mid-answer ended the agent's as one that ended does (the last chunk of a
+    /// chunked body); the agent's connection is cut instead, as the provider's was.
+    #[tokio::test]
+    async fn an_answer_the_provider_broke_off_is_not_ended_as_a_whole_one() {
+        let (node_at, _node, _dir) = node().await;
+        for (last, whole) in [
+            (CLOSE.to_vec(), false),
+            (b"data: [DONE]\n\n".to_vec(), true),
+        ] {
+            let p = provider(SSE, vec![b"data: {}\n\n".to_vec(), last], 9).await;
+            let at = door_to(node_at, p.at, serde_json::json!({})).await;
+            let mut s = TcpStream::connect(at).await.unwrap();
+            let head = "POST /v1/proxy/anthropic/v1/messages HTTP/1.1\r\nhost: x\r\nconnection: close\r\nleader0-key: acme\r\nleader0-session: acme/broken\r\ncontent-length: 2\r\n\r\n{}";
+            s.write_all(head.as_bytes()).await.unwrap();
+            let mut got = vec![];
+            let read = timeout(Duration::from_secs(10), s.read_to_end(&mut got)).await;
+            let _ = read.expect("the connection is cut");
+            let got = String::from_utf8_lossy(&got).into_owned();
+            assert!(got.contains("data: {}"), "{got}");
+            assert_eq!(got.ends_with("0\r\n\r\n"), whole, "{got}");
+        }
+    }
+
+    /// Why: a replay's calls are answered in turn. A call the door could not answer (its node
+    /// did not) is sent again by the agent's SDK, and must be the same call of the recording:
+    /// counted as answered, the retry was given the next one's answer, or refused.
+    #[tokio::test]
+    async fn a_replay_s_call_that_failed_is_the_same_call_when_sent_again() {
+        let (node_at, _node, _dir) = node().await;
+        let (relay, cut) = leader0_gateway::testkit::relay(node_at).await;
+        let more = serde_json::json!({ "rpc_timeout_ms": 300 });
+        let at = door_to(relay, node_at, more).await;
+        let direct = door_to(node_at, node_at, serde_json::json!({})).await;
+        for (c, text) in [("a", "first"), ("b", "second")] {
+            for e in [
+                serde_json::json!({"type": "request", "call": c, "upstream": "anthropic", "method": "POST", "path": "/v1/messages", "body": "{}"}),
+                serde_json::json!({"type": "response", "call": c, "status": 200, "headers": {}}),
+                serde_json::json!({"type": "body", "call": c, "text": text}),
+                serde_json::json!({"type": "end", "call": c, "done": true}),
+            ] {
+                post_event(direct, "acme/two", &e).await;
+            }
+        }
+        let path = "/v1/proxy/anthropic/v1/messages";
+        let replay = "leader0-key: acme\r\nleader0-replay: acme/two\r\n";
+        cut.abort();
+        let _ = cut.await;
+        let (status, _, _) = call(at, path, replay, b"{}").await;
+        assert!((500..600).contains(&status), "{status}");
+        // (the node back where the door asks it)
+        let l = TcpListener::bind(relay).await.unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut from, _)) = l.accept().await {
+                let mut to = TcpStream::connect(node_at).await.unwrap();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
+                });
+            }
+        });
+        for want in ["first", "second"] {
+            let (status, _, got) = call(at, path, replay, b"{}").await;
+            assert_eq!(
+                (status, String::from_utf8_lossy(&got).as_ref()),
+                (200, want)
+            );
+        }
+    }
+
     /// Why: an upstream's base may name a path, and a call reaches nothing above it however
-    /// it spells `..` (P1): it is refused, nothing goes to the provider, nothing is recorded.
+    /// it spells `..`: it is refused, nothing goes to the provider, nothing is recorded.
     /// A call under it goes, and the provider's cookies and CORS headers stay behind: they
     /// would be the door's origin's (failed first: `/../../admin` went to the provider's
     /// `/admin`, and its cookie and CORS headers came back).
@@ -1943,7 +2038,7 @@ mod model {
     /// Why: an agent that stops reading holds up neither the recording nor the door. The
     /// recording goes on whole; the agent left behind (it read nothing for `body_timeout`) is
     /// cut off once it reads again, with no last chunk that would say it has the answer whole,
-    /// and its connection gives back its place among the door's (P0.6; failed first: its
+    /// and its connection gives back its place among the door's (failed first: its
     /// answer waited forever once `tee` let go of it, and the place with it).
     #[tokio::test]
     async fn an_agent_that_stops_reading_does_not_hold_the_recording_up() {
@@ -2007,7 +2102,7 @@ mod model {
         }
     }
 
-    /// Why: a client that never reads keeps no place at the door (P0.6: no route's answer was
+    /// Why: a client that never reads keeps no place at the door (no route's answer was
     /// bounded in time, and such readers held the door's places as long as they liked). Its
     /// connection is dropped once the door could write it nothing for `write_timeout_ms`,
     /// and the recording goes on whole (failed first: its place was held to the test's end).

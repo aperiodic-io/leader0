@@ -451,7 +451,6 @@ pub fn worker_event(task: &Value, event: &Value, ms: u64) -> Result<Value, Strin
     Ok(Value::Object([(kind.clone(), b)].into_iter().collect()))
 }
 
-/// The agent's card: served at `url`.
 /// A2A (`PREFIX`) as a product of the door: the URL its cards name (`public_url`), and the
 /// events a task holds at most (`TASK_EVENTS`; a field for its test).
 pub struct A2a {

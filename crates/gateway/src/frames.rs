@@ -1,15 +1,13 @@
 //! The gateway: the one door a tenant reaches.
 //!
-//! It speaks the nodes' own frames (`rpc`, `proto`), which `results/protocol.md` measured as
-//! the fastest of eight candidates, so the SDK (`leader0-client`) works through it unchanged. It
-//! holds no stream and no state a restart loses: a tenant's request is checked against the
+//! It speaks the nodes' own frames (`rpc`, `proto`), so the SDK
+//! (`leader0-client`) works through it unchanged. It holds no stream and no state a restart loses: a tenant's request is checked against the
 //! tenant's token, then sent as it is to a node under the gateway's own token, and the node's
 //! answer goes back as it came. What it adds is the checking:
 //!
 //! - **Who.** A connection's hello names a tenant by its token (`Config::tokens`), or
-//!   by a key the control plane issued (`control`, `Keys`): the gateway asks a node what the
-//!   key opens, goes by the answer for `KEY_TTL`, and asks again at the next request after
-//!   that, so a key revoked while its connection is open stops here too. The nodes' token is
+//!   by a key its tenancy takes (`admit::Admit`), asked again as the connection is used, so a
+//!   key revoked while its connection is open stops here too. The nodes' token is
 //!   not a tenant's, and a tenant's token is no node's.
 //! - **What.** One rule, the node's (`node::need`, `TokenConfig::allows`): a request about a
 //!   stream under one of the tenant's prefixes, to read or write as the token may. A request
@@ -17,8 +15,7 @@
 //!   replicate are refused: no tenant's token has them. So is an owner's (`Promise`, `Own`, and
 //!   `FetchLog` of an owner log): it counts a majority of the stream's nodes, and this door is
 //!   one to them all.
-//! - **How much.** A tenant's `append_bytes_per_s` is one rate for the cluster, counted by one
-//!   node however many gateways it comes through (`Keys::admit`, `Node::admit_rate`); the
+//! - **How much.** A tenant's `append_bytes_per_s` is its tenancy's to count (`Admit`); the
 //!   requests in flight are held to `inflight_bytes`, a connection's answers to
 //!   `CONN_OUT_BYTES` and its feeds to `MAX_FEEDS_PER_CONN`, as on a node; the gateway's
 //!   connections to `max_conns` and a tenant's feeds over all of its to `tenant_feeds`. Room for an
@@ -546,8 +543,7 @@ impl Gateway {
                     t.counts.refused.fetch_add(1, Ordering::Relaxed);
                     bail!("forbidden: a node's own answer");
                 }
-                // an owner counts a majority of the stream's nodes (crates/models/src/owned.rs,
-                // `majority_tail`), and this door is one to them all: it would count one node's
+                // an owner counts a majority of the stream's nodes, and this door is one to them all: it would count one node's
                 // promise as a majority's. An owner log by its sequence is an owner's read, past
                 // what readers read (`node::need`)
                 let owner_log = matches!(&c, Control::FetchLog { log, .. } if log.writer == OWNER);
@@ -1130,8 +1126,7 @@ mod props {
         assert!(gw.admitted.held() > 100_000, "{} held", gw.admitted.held());
     }
 
-    /// Why: an owner counts a majority of the stream's nodes (crates/models/src/owned.rs,
-    /// `majority_tail`), and the gateway is one door to them all: it would count one node's
+    /// Why: an owner counts a majority of the stream's nodes, and the gateway is one door to them all: it would count one node's
     /// promise as a majority's, and an owner that took over through it lost the events
     /// acknowledged to the one before when that one node froze. The owner's requests are
     /// refused, before any node is asked (its one node here takes no connection).

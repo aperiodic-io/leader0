@@ -37,9 +37,8 @@ fn tenant(s: usize) -> String {
 
 proptest! {
     /// Why: an owned append must be served by the owner of its own claim's epoch and no
-    /// other: an owner of a newer claim would acknowledge a client it fenced (the model's
-    /// `MC_owned_gateway_stream_key`), and one rebuilt at the epoch after its owner was
-    /// lost can lose acknowledged events (`MC_owned_resume`). Along any claims of two
+    /// other: an owner of a newer claim would acknowledge a client it fenced, and one rebuilt at the epoch after its owner was
+    /// lost can lose acknowledged events. Along any claims of two
     /// tenants (in any order of epochs, as claims at once finish), requests and failures,
     /// the door finds what the reference does: the owner claimed at that very epoch while
     /// it has not failed or been put out, `fenced` below the newest epoch it knows, and

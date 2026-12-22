@@ -51,7 +51,7 @@ impl Http {
     /// `POST /v1/streams/<s>/checkpoint` (`checkpoint`; the body: the owner's state, JSON) or
     /// `/handoff` (the body: `{"to", "note"}`): an owner's control event, appended as an
     /// owner's event is, by the owner of the claim of `Leader0-Owner-Epoch` (with
-    /// `Leader0-Expect-Seq` if any): where it was stored. A handoff fences no one (decision 6).
+    /// `Leader0-Expect-Seq` if any): where it was stored. A handoff fences no one.
     pub(super) async fn control_event(
         &self,
         tenant: &Tenant,
@@ -81,7 +81,7 @@ impl Http {
             return refuse(StatusCode::PAYLOAD_TOO_LARGE, why);
         }
         self.admit(tenant, stream, len as u64).await?;
-        let (body, _room) = self.body(req, len, 0).await?;
+        let (body, mut room) = self.body(req, len, len * (JSON_FACTOR - 1)).await?;
         let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else {
             return refuse(StatusCode::BAD_REQUEST, "a control event's body is JSON");
         };
@@ -99,13 +99,15 @@ impl Http {
                 );
             }
         };
+        // (parsed: what is held now is the body's own)
+        Http::shrink(&mut room, body.len());
         let time_us = leader0_client::now_ms() * 1000;
         let at = self.owned_event(stream, epoch, expect, time_us, &e).await?;
         Ok(appended(tenant, at, body.len()))
     }
 
     /// The epoch of this door's owner of `stream`, if it holds one: a claim's that has not
-    /// failed (`crate::a2a`'s writes go on as it).
+    /// failed (A2A's writes go on as it).
     pub fn held_epoch(&self, stream: &str) -> Option<u64> {
         self.owners.lock().epoch_of(stream)
     }
@@ -279,10 +281,6 @@ impl Http {
             );
         };
         let owner = forked.map_err(|e| {
-            let e = match e.downcast::<Refusal>() {
-                Ok(r) => return r,
-                Err(e) => e,
-            };
             let why = format!("{e:#}");
             let null = serde_json::Value::Null;
             match e.downcast_ref::<ForkRefused>() {
@@ -364,11 +362,16 @@ impl Http {
                 });
                 Ok((page, events.iter().map(|e| e.1.len() as u64).sum()))
             }
-            Err(e) => Err(read_refusal(
-                &e,
-                self.client.deleted_below(stream).await,
-                epoch,
-            )),
+            Err(e) => {
+                drop(h);
+                let floor = self.client.deleted_below(stream).await;
+                let r = read_refusal(&e, floor, epoch);
+                // (fenced, or held by its node no more: let go of, as a failed append's owner is)
+                if r.0 == StatusCode::CONFLICT {
+                    self.let_go(stream, epoch, &e);
+                }
+                Err(r)
+            }
         }
     }
 
@@ -490,15 +493,20 @@ impl Http {
                 Ok((at, logical))
             }
             Err(e) => {
-                let fence = match e.downcast_ref::<OwnerRefused>() {
-                    Some(OwnerRefused::Fenced(newer)) => *newer,
-                    _ => epoch,
-                };
                 drop(h);
-                self.owners.lock().failed(stream, epoch, fence);
+                self.let_go(stream, epoch, &e);
                 Err(owner_refusal(&e))
             }
         }
+    }
+
+    /// Holds the owner of `stream` at `epoch` no more: it failed with `e`.
+    fn let_go(&self, stream: &str, epoch: u64, e: &leader0_client::Error) {
+        let fence = match e.downcast_ref::<OwnerRefused>() {
+            Some(OwnerRefused::Fenced(newer)) => *newer,
+            _ => epoch,
+        };
+        self.owners.lock().failed(stream, epoch, fence);
     }
 
     /// Sends one event by the stream's writer: where it is stored. A writer whose append

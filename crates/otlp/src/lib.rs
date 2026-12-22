@@ -1005,6 +1005,10 @@ pub const SPAN_VERSION: u64 = 3;
 /// in `droppedAttributesCount`. Message content is not counted (`Content`): it is what is kept.
 // Limitation: one bound for every tenant; a tenant's own if one sends larger attributes
 pub const MAX_ATTRIBUTES: usize = 256 << 10;
+/// Most values a record's message content parses to where it was sent as JSON in a string, all
+/// of the record's strings together (`parsed`): they are not of the request's `MAX_VALUES`, nor
+/// in its room. Content past it is kept as text.
+pub const MAX_PARSED: usize = 1 << 18;
 
 type Object = serde_json::Map<String, Json>;
 
@@ -1016,20 +1020,41 @@ struct Content {
     output: Vec<Json>,
     /// `gen_ai.{prompt,completion}.<i>.<field>`: by out or in, then the index as a number.
     indexed: std::collections::BTreeMap<(bool, u64), Object>,
+    /// The values parsed out of the record's strings so far (`parsed`).
+    parsed: usize,
 }
 
 const INPUT: &str = "gen_ai.input.messages";
 const OUTPUT: &str = "gen_ai.output.messages";
 
-/// A list of messages as an attribute holds it: a JSON list of objects, or a string of one.
-fn listed(v: &Json) -> Option<Vec<Json>> {
-    let parsed;
+/// The list or object a string holds as JSON, if the values it may be (one for each `[`, `{`, `,`
+/// and `:` in it, in its strings too: never fewer than it holds) are within what is left of
+/// `MAX_PARSED` after `used`, which they are added to.
+fn parsed(s: &str, used: &mut usize) -> Option<Json> {
+    if !s.trim_start().starts_with(['[', '{']) {
+        return None;
+    }
+    let values = (s.bytes())
+        .filter(|b| matches!(b, b'[' | b'{' | b',' | b':'))
+        .count();
+    let all = *used + values;
+    if all > MAX_PARSED {
+        return None;
+    }
+    *used = all;
+    serde_json::from_str(s).ok()
+}
+
+/// A list of messages as an attribute holds it: a JSON list of objects, or a string of one
+/// (`parsed`, whose `used` this is).
+fn listed(v: &Json, used: &mut usize) -> Option<Vec<Json>> {
+    let list;
     let a = match v {
         Json::Array(a) => a,
-        Json::String(s) => match serde_json::from_str(s) {
-            Ok(Json::Array(a)) => {
-                parsed = a;
-                &parsed
+        Json::String(s) => match parsed(s, used) {
+            Some(Json::Array(a)) => {
+                list = a;
+                &list
             }
             _ => return None,
         },
@@ -1072,14 +1097,21 @@ impl Content {
         let role = if out { "assistant" } else { "user" };
         match k {
             INPUT | OUTPUT => {
-                let Some(list) = listed(v) else { return false };
-                let messages = list.into_iter().map(|m| message(m, role));
+                let messages = match (listed(v, &mut self.parsed), v) {
+                    (Some(list), _) => list.into_iter().map(|m| message(m, role)).collect(),
+                    // (past what is parsed: text, where as an attribute it would be past
+                    // `MAX_ATTRIBUTES` and dropped)
+                    (None, Json::String(s)) if s.len() > MAX_ATTRIBUTES => {
+                        vec![message(s.as_str().into(), role)]
+                    }
+                    _ => return false,
+                };
                 self.to(out).extend(messages);
                 true
             }
             "gen_ai.prompt" | "gen_ai.completion" => {
                 let Json::String(s) = v else { return false };
-                let messages = match listed(v) {
+                let messages = match listed(v, &mut self.parsed) {
                     Some(list) => list.into_iter().map(|m| message(m, role)).collect(),
                     None => vec![message(s.as_str().into(), role)],
                 };
@@ -1145,7 +1177,7 @@ impl Content {
                     .filter_map(|k| Some((k, body.get(k)?)))
                     .collect();
                 // (each list it holds taken, or none: a list of no known shape keeps the event)
-                if held.is_empty() || !held.iter().all(|(_, v)| listed(v).is_some()) {
+                if held.is_empty() || !held.iter().all(|(_, v)| listed(v, &mut 0).is_some()) {
                     return vec![];
                 }
                 return (held.into_iter())
@@ -1232,7 +1264,7 @@ const EVENT_CONTENT: &str = "gen_ai.event.content";
 /// a JSON string, that one attribute if any of the object is taken.
 fn event_rest(content: &mut Content, name: &str, kv: &[(String, Value)]) -> Vec<(String, Json)> {
     let inner = kv.iter().rev().find_map(|(k, v)| match v {
-        Value::Str(s) if k == EVENT_CONTENT => serde_json::from_str(s).ok(),
+        Value::Str(s) if k == EVENT_CONTENT => parsed(s, &mut content.parsed),
         _ => None,
     });
     let all = kv_json(kv);
@@ -1316,7 +1348,7 @@ pub fn log_json(l: &Log) -> Json {
         .or(named);
     let mut body = value_json(&l.body);
     let as_object = match &body {
-        Json::String(s) => serde_json::from_str(s).ok(),
+        Json::String(s) => parsed(s, &mut content.parsed),
         b => Some(b.clone()),
     };
     let as_object = match as_object {
@@ -1570,12 +1602,6 @@ impl leader0_gateway::http::Adapter for Otlp {
         }
         let door = door.clone();
         Ok(Box::pin(async move {
-            if leader0_gateway::http::names_a_share(&req) {
-                return refuse(
-                    StatusCode::FORBIDDEN,
-                    leader0_gateway::http::SHARE_ONLY_READS,
-                );
-            }
             let tenant = door.tenant(&req).await?;
             match spans {
                 true => post::<Span>(&door, tenant, req).await,
@@ -3029,6 +3055,65 @@ mod props {
                 "server.address": "api.example.com", "gen_ai.request.temperature": 0.5,
             })
         );
+    }
+
+    /// Why: message content comes as JSON in a string, which a request's `MAX_VALUES` does not
+    /// count. A few MiB of `{},` parsed to gigabytes, and any token that writes could end the
+    /// gateway. A record's strings are parsed to `MAX_PARSED` values in all; the content past
+    /// it is kept as the text it is.
+    #[test]
+    fn content_in_a_string_is_parsed_within_a_bound_and_kept_as_text_past_it() {
+        let list = |n: usize| format!("[{}]", vec!["{}"; n].join(","));
+        // (`[`, a `{` each and a `,` between: 2n values)
+        let most = list(MAX_PARSED / 2);
+        let past = list(MAX_PARSED / 2 + 1);
+        let sent = |attributes: Vec<(&str, &str)>| {
+            let attributes = (attributes.into_iter())
+                .map(|(k, v)| (k.to_string(), s(v)))
+                .collect();
+            span_json(&Span {
+                attributes,
+                ..Span::default()
+            })
+        };
+        for key in ["gen_ai.prompt", INPUT] {
+            let j = sent(vec![(key, &most)]);
+            assert_eq!(j["inputMessages"].as_array().unwrap().len(), MAX_PARSED / 2);
+            let j = sent(vec![(key, &past)]);
+            assert_eq!(
+                j["inputMessages"],
+                serde_json::json!([{"role": "user",
+                    "parts": [{"type": "text", "content": past}]}]),
+                "{key}"
+            );
+            assert_eq!(j["droppedAttributesCount"], 0);
+        }
+        // the bound is the record's, not each string's
+        let j = sent(vec![
+            ("gen_ai.prompt", &most),
+            ("gen_ai.completion", "[{}]"),
+        ]);
+        assert_eq!(j["outputMessages"][0]["parts"][0]["content"], "[{}]");
+        // a log's body and an event's content: as they came
+        let body = format!("{{\"content\":{past}}}");
+        let l = log_json(&Log {
+            event_name: "gen_ai.user.message".into(),
+            body: s(&body),
+            ..Log::default()
+        });
+        assert_eq!(
+            (&l["body"], &l["inputMessages"]),
+            (&body.as_str().into(), &serde_json::json!([]))
+        );
+        let j = span_json(&Span {
+            events: vec![Event {
+                name: "gen_ai.user.message".into(),
+                attributes: vec![(EVENT_CONTENT.into(), s(&body))],
+                ..Event::default()
+            }],
+            ..Span::default()
+        });
+        assert_eq!(j["inputMessages"], serde_json::json!([]));
     }
 
     /// Why: a span's attributes are kept whole up to `MAX_ATTRIBUTES` bytes (its own, its

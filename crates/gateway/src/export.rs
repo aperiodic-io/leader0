@@ -91,7 +91,7 @@ struct Call {
     row: serde_json::Value,
     request: String,
     answer: String,
-    raw: String,
+    raw: Vec<u8>,
 }
 
 impl Call {
@@ -102,7 +102,7 @@ impl Call {
     fn finish(mut self, done: serde_json::Value) -> String {
         let request = serde_json::from_str(&self.request).unwrap_or(self.request.into());
         self.row["request"] = request;
-        self.row["answer"] = (self.answer + &answer(&self.raw)).into();
+        self.row["answer"] = (self.answer + &answer(&String::from_utf8_lossy(&self.raw))).into();
         self.row["done"] = done;
         format!("{}\n", self.row)
     }
@@ -148,7 +148,7 @@ impl Calls {
                 row,
                 request: body.into(),
                 answer: String::new(),
-                raw: String::new(),
+                raw: vec![],
             };
             (self.next, self.held) = (self.next + 1, self.held + c.bytes());
             self.open.insert(call.into(), c);
@@ -165,7 +165,14 @@ impl Calls {
                 }
                 ("body", Some(text)) => {
                     self.held += text.len();
-                    c.raw += text;
+                    c.raw.extend(text.as_bytes());
+                }
+                // (a piece cut inside a character, or of a body that is no text)
+                ("body", None) => {
+                    let piece = v["text_base64"].as_str().unwrap_or_default();
+                    let piece = STANDARD.decode(piece).unwrap_or_default();
+                    self.held += piece.len();
+                    c.raw.extend(piece);
                 }
                 _ => {}
             }
@@ -456,6 +463,47 @@ mod props {
         }
     }
 
+    /// Why: the proxy records an answer in pieces cut at any byte, and one cut inside a
+    /// character is no text (`text_base64`). Its bytes are the answer's as the others' are:
+    /// passed over, a large answer in Japanese was not JSON any more and exported as nothing.
+    #[test]
+    fn an_answer_cut_inside_a_character_is_exported_whole() {
+        let whole =
+            r#"{"choices":[{"message":{"role":"assistant","content":"\u{3053}\u{3093}"}}]}"#
+                .replace("\\u{3053}\\u{3093}", "\u{3053}\u{3093}");
+        for cut in 0..=whole.len() {
+            let mut fold = Calls::default();
+            let mut steps = vec![serde_json::json!({"type": "request", "call": "n", "body": "{}"})];
+            for piece in [&whole.as_bytes()[..cut], &whole.as_bytes()[cut..]] {
+                steps.push(match std::str::from_utf8(piece) {
+                    Ok(t) => serde_json::json!({"type": "body", "call": "n", "text": t}),
+                    Err(_) => {
+                        let b = STANDARD.encode(piece);
+                        serde_json::json!({"type": "body", "call": "n", "text_base64": b})
+                    }
+                });
+            }
+            // (a kind a later gateway records is passed over)
+            steps.push(serde_json::json!({"type": "later", "call": "n", "text": "x"}));
+            steps.push(serde_json::json!({"type": "end", "call": "n", "done": true}));
+            let rows: Vec<String> = (steps.iter())
+                .flat_map(|v| {
+                    fold.add(&Event {
+                        stream: "acme/s".into(),
+                        writer: "w".into(),
+                        epoch: 1,
+                        seq: 0,
+                        event_time_us: 0,
+                        payload: Bytes::from(v.to_string()),
+                    })
+                })
+                .collect();
+            let row: serde_json::Value = serde_json::from_str(rows.concat().trim_end()).unwrap();
+            assert_eq!(row["answer"], "\u{3053}\u{3093}", "cut at {cut}");
+            assert_eq!(fold.held, 0);
+        }
+    }
+
     /// Why: a call is put out when the export holds more than its bounds, not at them.
     #[test]
     fn calls_are_put_out_past_the_bounds_not_at_them() {
@@ -494,10 +542,10 @@ mod props {
             assert_eq!(answer(body), "hello", "{body}");
         }
         assert_eq!(answer("not json"), "");
-        // an answer that is no event stream, in pieces cut anywhere: whole at its end; a piece
-        // that is not UTF-8 (`text_base64`) adds no text
+        // an answer that is no event stream, in pieces cut anywhere: whole at its end; a byte
+        // that is no text (`text_base64`) is the answer's as sent, shown as U+FFFD
         let mut fold = Calls::default();
-        let (a, b) = openai.split_at(20);
+        let (a, b) = openai.split_at(openai.find("lo\"").unwrap());
         let steps = [
             serde_json::json!({"type": "request", "call": "n", "upstream": "openai", "path": "/v1/chat/completions", "body": "{}"}),
             serde_json::json!({"type": "body", "call": "n", "text": a}),
@@ -518,7 +566,10 @@ mod props {
             })
             .collect();
         let row: serde_json::Value = serde_json::from_str(rows.concat().trim_end()).unwrap();
-        assert_eq!((row["answer"].as_str(), rows.len()), (Some("hello"), 1));
+        assert_eq!(
+            (row["answer"].as_str(), rows.len()),
+            (Some("hel\u{fffd}lo"), 1)
+        );
         assert_eq!(Format::parse(None), Some(Format::Jsonl));
         assert_eq!(Format::parse(Some("jsonl")), Some(Format::Jsonl));
         assert_eq!(Format::parse(Some("calls")), Some(Format::Calls));

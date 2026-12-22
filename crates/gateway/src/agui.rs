@@ -47,12 +47,15 @@
 //!   answers SSE, which every AG-UI client takes. A proxy that runs an agent (`RunAgentInput`
 //!   posted, its events stored as they stream back) is the LLM proxy's pattern (`proxy`).
 
-use crate::http::{Body, Http, Refusal, Tenant, content_length, json, refuse};
+use crate::http::{
+    Body, Http, JSON_FACTOR, Refusal, Tenant, content_length, json, most_owned, refuse,
+};
 use hyper::StatusCode;
 use hyper::body::Incoming;
 use hyper::{Request, Response};
 use leader0_client::Event;
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 /// The event types of AG-UI 1.0 (docs.ag-ui.com/spec/1.0), each with the fields it requires
 /// beside `type`.
@@ -105,7 +108,8 @@ pub const MOST_EVENTS: usize = 4096;
 /// A thread's id as a client gives it: 1 to 128 of letters, digits and `._:-` (a UUID is one).
 pub fn thread_ok(thread: &str) -> bool {
     let ok = |b: u8| b.is_ascii_alphanumeric() || b"._:-".contains(&b);
-    (1..=128).contains(&thread.len()) && thread.bytes().all(ok)
+    // (`.` and `..` name no stream: `http::named`)
+    !matches!(thread, "." | "..") && (1..=128).contains(&thread.len()) && thread.bytes().all(ok)
 }
 
 /// The stream of `thread` (its input with `input`) under a tenant's `prefix`.
@@ -148,16 +152,16 @@ pub fn check(e: &Value) -> Result<(), String> {
 pub fn events(body: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     let text = std::str::from_utf8(body).map_err(|_| "a body of UTF-8")?;
     let trimmed = text.trim_start();
-    let values: Vec<Value> = if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        match serde_json::from_str(trimmed).map_err(|e| format!("not JSON: {e}"))? {
-            Value::Array(all) => all,
-            one => vec![one],
-        }
+    let (list, sent);
+    let (values, what): (Vec<&str>, _) = if trimmed.starts_with('[') {
+        list = serde_json::from_str::<Texts>(trimmed).map_err(|e| format!("not JSON: {e}"))?;
+        (list.0.iter().map(|v| v.get()).collect(), "")
+    } else if trimmed.starts_with('{') {
+        (vec![trimmed], "")
     } else {
-        sse(text)
-            .into_iter()
-            .map(|d| serde_json::from_str(&d).map_err(|e| format!("an SSE `data:` not JSON: {e}")))
-            .collect::<Result<_, _>>()?
+        sent = sse(text);
+        let sent = sent.iter().map(String::as_str);
+        (sent.collect(), "an SSE `data:` ")
     };
     if values.is_empty() {
         return Err("no event".into());
@@ -165,10 +169,46 @@ pub fn events(body: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     if values.len() > MOST_EVENTS {
         return Err(format!("a post of more than {MOST_EVENTS} events"));
     }
-    values
-        .iter()
-        .map(|v| check(v).map(|()| serde_json::to_vec(v).expect("JSON")))
-        .collect()
+    // (one parsed at a time, in the room `post` holds for one)
+    let stored = |text: &str| {
+        // (longer than any owner's event: as it is, for its append to refuse)
+        if text.len() > most_owned("") {
+            return Ok(text.into());
+        }
+        let v = serde_json::from_str(text).map_err(|e| format!("{what}not JSON: {e}"))?;
+        check(&v).map(|()| serde_json::to_vec(&v).expect("JSON"))
+    };
+    values.into_iter().map(stored).collect()
+}
+
+/// A JSON array's values as their texts, `MOST_EVENTS` and one more of them at most: the rest
+/// passed over.
+struct Texts<'a>(Vec<&'a RawValue>);
+
+impl<'de> serde::Deserialize<'de> for Texts<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Seq;
+        impl<'de> serde::de::Visitor<'de> for Seq {
+            type Value = Texts<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an array")
+            }
+            fn visit_seq<S: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: S,
+            ) -> Result<Texts<'de>, S::Error> {
+                let mut all = vec![];
+                while all.len() <= MOST_EVENTS
+                    && let Some(v) = seq.next_element()?
+                {
+                    all.push(v);
+                }
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(Texts(all))
+            }
+        }
+        d.deserialize_seq(Seq)
+    }
 }
 
 /// The `data:` of each message of an SSE body (its lines joined by `\n`, as the SSE spec says);
@@ -307,8 +347,14 @@ pub(crate) async fn post(
             format!("a post past {MAX_POST} bytes"),
         );
     }
-    // (the body's room is its events': each is appended in it, `Http::owned_as`)
-    let (body, _room) = door.body(req, len, 0).await?;
+    // (an input is one event: one longer than an owner's is refused before it is parsed)
+    let most = most_owned(&stream);
+    let parses = len.min(most) * (JSON_FACTOR - 1);
+    let (body, mut room) = door.body(req, len, parses).await?;
+    if input && body.len() > most {
+        let why = format!("an owner's event is at most {most} bytes");
+        return refuse(StatusCode::PAYLOAD_TOO_LARGE, why);
+    }
     let stored = match input {
         false => events(&body),
         true => input_one(&body),
@@ -317,6 +363,8 @@ pub(crate) async fn post(
         Ok(s) => s,
         Err(why) => return refuse(StatusCode::BAD_REQUEST, why),
     };
+    // (the body's own room is its events' from here: each is appended in it, `Http::owned_as`)
+    Http::shrink(&mut room, body.len());
     // each event appended in turn: one refused says how many before it are stored
     let mut next = None;
     for (i, e) in stored.iter().enumerate() {
@@ -379,6 +427,18 @@ mod props {
             check(&serde_json::json!({"type": "THINKING_START"})),
             Ok(())
         );
+        // (an event longer than an owner's is not parsed: the append refuses it, 413)
+        let long = format!("{{{}}}", "x".repeat(crate::http::most_owned("")));
+        assert_eq!(events(long.as_bytes()), Ok(vec![long.clone().into_bytes()]));
+        assert_eq!(events(b"[]"), Err("no event".into()));
+        let no = serde_json::from_str::<Texts>("{}")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(no.contains("expected an array"), "{no}");
+        // (nor is an array past its bound, whatever its values are)
+        let zeros = format!("[{}1]", "0,".repeat(MOST_EVENTS));
+        assert!(events(zeros.as_bytes()).unwrap_err().contains("4096"));
         // a post of up to its bound of events
         let post = |n| Value::from(vec![event("RUN_STARTED"); n]).to_string();
         assert_eq!(
@@ -448,7 +508,7 @@ mod props {
         /// its tenant's and its own: a thread and its input, under the tenant's prefix, and a
         /// route back to that thread exactly.
         #[test]
-        fn a_thread_s_path_is_that_thread_and_its_streams_are_its_own(thread in "[A-Za-z0-9._:-]{1,40}", junk in ".{0,40}") {
+        fn a_thread_s_path_is_that_thread_and_its_streams_are_its_own(thread in "[A-Za-z0-9_:-][A-Za-z0-9._:-]{0,39}", junk in ".{0,40}") {
             prop_assert!(thread_ok(&thread));
             for (what, input) in [("events", false), ("input", true)] {
                 let path = format!("/v1/agui/threads/{thread}/{what}");
@@ -460,7 +520,7 @@ mod props {
                 prop_assert!(thread_ok(&t) && !t.contains('/'));
             }
             prop_assert_eq!(route(&format!("/v1/agui/threads/{thread}/other")), None);
-            for bad in [String::new(), "a".repeat(129), format!("{thread}/x"), format!("{thread} ")] {
+            for bad in [String::new(), "a".repeat(129), format!("{thread}/x"), format!("{thread} "), ".".into(), "..".into()] {
                 prop_assert!(!thread_ok(&bad), "{bad:?}");
                 prop_assert_eq!(route(&format!("/v1/agui/threads/{bad}/events")), None);
             }
@@ -925,6 +985,11 @@ mod model {
             (413, Some(1), Some(events.len() as u64)),
             "{got}"
         );
+        // (an input is one event: refused before it is parsed)
+        let input = json!({"messages": [{"id": "m", "role": "user", "content": "x".repeat(most)}]});
+        let path_in = "/v1/agui/threads/t1/input";
+        let (status, got) = raw(at, "POST", path_in, ACME, input.to_string().as_bytes()).await;
+        assert_eq!(status, 413, "{got}");
         // a post of no length said (chunked) is taken
         let e = json!({"type": "CUSTOM", "name": "chunked", "value": 1}).to_string();
         let mut s = TcpStream::connect(at).await.unwrap();

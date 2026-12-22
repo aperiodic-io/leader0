@@ -42,8 +42,7 @@ pub struct Claims {
 }
 
 /// The key that gave a link, by its tenant, its id and the digest of its secret (base64url):
-/// what the door asks the nodes about while the link is used (`Keys::tenant_of`, the nodes'
-/// `Control::ScopeOf`). Whoever holds the link reads all three (the claims are signed, not
+/// what the door asks the nodes about while the link is used (`Control::ScopeOf`). Whoever holds the link reads all three (the claims are signed, not
 /// encrypted). Never the secret, which is 32 random bytes, so its digest gives nothing back;
 /// and the digest is never taken as a credential: no node or door opens anything for it, and
 /// only the cluster's token may ask the nodes about it.

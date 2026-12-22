@@ -1,5 +1,5 @@
 //! MCP tasks (the `io.modelcontextprotocol/tasks` extension of the 2026-07-28 revision) kept
-//! in owned streams, as `crates/models/src/tasks.rs` models them.
+//! in owned streams (modelled in `crates/models/src/tasks.rs`).
 //!
 //! - **A task is an owned stream** of the tenant's, `<prefix>mcp-tasks/<id>` (`stream_of`),
 //!   of status records (`Record`): `working` first, with the request it runs (a re-drive runs

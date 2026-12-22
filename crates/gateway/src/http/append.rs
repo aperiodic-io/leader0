@@ -79,7 +79,7 @@ impl Http {
         // the body's length before any of it is read: room for it, and the tenant's rate
         let len = content_length(&req)?;
         // an event the client encoded comes with its key, and its time (the batch is the
-        // request's alone: the Door model in crates/models/src/client.rs, SameBytes)
+        // request's alone: the Door model in crates/models/src/client_agents.rs, SameBytes)
         let header = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok());
         // an owner's append says its claim's epoch, and the sequence number it expects if any
         let number = |name: &str| header(name).map(str::parse::<u64>).transpose();
@@ -227,7 +227,8 @@ impl Http {
     }
 
     /// Appends `body` as one event to `stream`, a stream the door writes for its own ends and
-    /// no tenant reaches (the OTLP door's tee to a tenant's route streams, docs/TRACE-ROUTER.md): outside every tenant's scope, rate, quotas and meter, in room its caller holds.
+    /// no tenant reaches (the OTLP door's tee to a tenant's route streams, docs/TRACE-ROUTER.md): outside
+    /// every tenant's scope, rate, quotas and meter, in room its caller holds.
     pub async fn append_own(
         &self,
         stream: &str,
@@ -238,7 +239,7 @@ impl Http {
     }
 
     /// As `append_as`, on `tenant`'s behalf but not within its scope: for a stream the door
-    /// writes for a request its caller checked (`crate::a2a`'s inbox, which an agent's clients
+    /// writes for a request its caller checked (A2A's inbox, which an agent's clients
     /// write to through their tasks and do not read).
     pub async fn append_for(
         &self,

@@ -176,7 +176,7 @@ pub mod testing {
         own: parking_lot::Mutex<Vec<Own>>,
         /// No node can say what a key opens (as with no node up); else no key is taken but
         /// those `grant` gave.
-        unsaid: bool,
+        unsaid: std::sync::atomic::AtomicBool,
         /// The keys `grant` gave: each one's tenant's prefix, and its room.
         keys: parking_lot::Mutex<HashMap<String, (String, Room)>>,
         /// The prefixes whose key's tenancy counts no bytes (`Held::meters`).
@@ -190,10 +190,14 @@ pub mod testing {
 
         /// A tenancy no node can say anything of a key to.
         pub fn unsaid() -> Arc<Counted> {
-            Arc::new(Counted {
-                unsaid: true,
-                ..Default::default()
-            })
+            let counted = Counted::new();
+            counted.silence();
+            counted
+        }
+
+        /// From now on no node can say anything of a key.
+        pub fn silence(&self) {
+            self.unsaid.store(true, Ordering::Relaxed);
         }
 
         /// Takes `key` (`pk_<tenant>_<id>_<secret>`) as the tenant of `prefix`'s, held to `room`.
@@ -213,7 +217,7 @@ pub mod testing {
 
         /// What is said of the key the first of the given ones `grant` gave names.
         fn said(&self, named: impl Fn(&str) -> bool) -> anyhow::Result<Option<Grant>> {
-            if self.unsaid {
+            if self.unsaid.load(Ordering::Relaxed) {
                 anyhow::bail!("no node could say whether the key is good");
             }
             let keys = self.keys.lock();
@@ -377,11 +381,18 @@ pub mod testing {
 
         fn usage<'a>(
             &'a self,
-            _: &'a str,
-            _: u64,
-            _: u64,
+            prefix: &'a str,
+            from_ms: u64,
+            to_ms: u64,
         ) -> Fut<'a, Option<anyhow::Result<serde_json::Value>>> {
-            Box::pin(async { None })
+            Box::pin(async move {
+                if self.unsaid.load(Ordering::Relaxed) {
+                    return Some(Err(anyhow::anyhow!("no node could read the ledger")));
+                }
+                let requests = self.used(prefix, Use::Requests);
+                let u = serde_json::json!({ "requests": requests, "from": from_ms, "to": to_ms });
+                Some(Ok(u))
+            })
         }
 
         fn spawn(&self, _: &Config) {}
@@ -441,6 +452,8 @@ mod props {
                 .is_none()
         );
         assert!(Operator.usage("acme/", 0, u64::MAX).await.is_none());
-        Operator.spawn(&config(token, serde_json::json!({})));
+        let cfg = config(token, serde_json::json!({}));
+        Operator.spawn(&cfg);
+        testing::Counted::new().spawn(&cfg);
     }
 }

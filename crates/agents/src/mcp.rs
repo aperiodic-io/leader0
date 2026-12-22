@@ -1346,6 +1346,7 @@ mod props {
                 Ok(Door::List { prefix: Some(stream.clone()), after: cursor.clone(), limit }));
             prop_assert_eq!(door("list_streams", &json!({})),
                 Ok(Door::List { prefix: None, after: String::new(), limit: None }));
+            prop_assert_eq!(door("none", &json!({})), Err("Unknown tool: none".to_string()));
             prop_assert_eq!(door("claim", &json!({"stream": stream})),
                 Ok(Door::Claim { stream: stream.clone() }));
             prop_assert_eq!(door("fork", &json!({"stream": stream, "at": epoch, "to": format!("{stream}-b")})),

@@ -5,9 +5,8 @@ use crate::lru::Lru;
 
 /// The owners this door holds (docs/FORKS.md): a stream's, of
 /// its newest claim through this door, under that claim's epoch. A request of another epoch
-/// is never served by it (model rule `epoch_key`, `MC_owned_gateway_stream_key`), nor by an
-/// owner rebuilt at its epoch (`MC_owned_resume`): below the epoch held it is `fenced`,
-/// else `reclaim` (`MC_owned_reclaim`).
+/// is never served by it, nor by an owner rebuilt at its epoch: below the epoch held it is
+/// `fenced`, else `reclaim`.
 pub(super) struct Owners<T> {
     /// Each tenant's streams, by the tenant's first prefix.
     tenants: HashMap<String, Streams<T>>,

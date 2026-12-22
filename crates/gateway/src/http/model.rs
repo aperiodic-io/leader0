@@ -1924,7 +1924,7 @@ async fn an_event_the_door_cannot_decode_is_refused_not_passed_over() {
 /// Why: an append whose future is dropped mid-flight (a client gone, a timeout) may have
 /// reached some nodes. An owner that then appended other bytes at the same sequence
 /// number would put two logs at one epoch, which a later takeover can resolve against
-/// the acknowledged one (the model's `MC_owned_resume`). A cancelled append leaves the
+/// the acknowledged one. A cancelled append leaves the
 /// owner to take over again: its next append is refused, never acknowledged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_append_cancelled_mid_flight_leaves_the_owner_to_take_over_again() {
@@ -2293,6 +2293,81 @@ async fn a_checkpoint_and_a_handoff_reach_the_next_claim() {
     assert_eq!((status, a["seq"].as_u64()), (200, Some(4)), "{a}");
 }
 
+/// Why: a key no node can speak for is 503, to be asked again, not 401, which an SDK takes as
+/// final; and the ledger's route gives what the tenancy keeps, says a time it cannot read is the
+/// caller's fault (400), and a ledger it could not read the service's (502).
+#[tokio::test]
+async fn a_key_or_a_ledger_no_node_speaks_for_is_the_service_s_fault() {
+    let config = r#"{"nodes": ["tcp://127.0.0.1:1"], "node_token": "tok",
+        "tokens": [{"token": "acme", "prefixes": ["acme/"]}]}"#;
+    let (http, counted) = open_counted(&serde_json::from_str(config).unwrap()).unwrap();
+    let at = http.spawn_listener("127.0.0.1:0".parse().unwrap());
+    let at = at.await.unwrap();
+    let usage = "/v1/usage?from_ms=5&to_ms=9";
+    let (status, a) = ask(at, "GET", usage, "acme", b"").await;
+    assert_eq!(
+        (status, &a["from"], &a["to"]),
+        (200, &5.into(), &9.into()),
+        "{a}"
+    );
+    let (status, _) = ask(at, "GET", "/v1/usage?from_ms=soon", "acme", b"").await;
+    assert_eq!(status, 400);
+    let key = "pk_bolt_k1_secret";
+    assert_eq!(ask(at, "GET", usage, key, b"").await.0, 401);
+    counted.silence();
+    assert_eq!(ask(at, "GET", usage, key, b"").await.0, 503);
+    assert_eq!(ask(at, "GET", usage, "acme", b"").await.0, 502);
+}
+
+/// Why: JSON parses to many times its length (`JSON_FACTOR`), and what is parsed must be in the
+/// door's room, or a few posts of dense JSON end the gateway. A post to a thread, its input and
+/// an owner's checkpoint each hold that much while they parse: with some of the room taken they
+/// wait for it, and they give it back before their events' appends ask for room of their own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_parsed_as_json_holds_the_room_of_what_it_parses_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_held, node_at) = leader0_node::test_util::reserve();
+    let mut node = one_node(dir.path());
+    node.listen_tcp = Some(node_at);
+    let node = Node::open_as(node).await.unwrap();
+    node.spawn_listeners().await.unwrap();
+    let config = format!(
+        r#"{{"nodes": ["tcp://{node_at}"], "node_token": "tok", "inflight_bytes": 1048576,
+            "body_timeout_ms": 1000, "tokens": [{{"token": "acme", "prefixes": ["acme/"]}}]}}"#
+    );
+    let http = Http::open(&serde_json::from_str(&config).unwrap()).unwrap();
+    let at = http.spawn_listener("127.0.0.1:0".parse().unwrap());
+    let at = at.await.unwrap();
+    let (status, c) = ask(at, "POST", "/v1/streams/acme/ck/claim", "acme", b"").await;
+    assert_eq!(status, 200, "{c}");
+    let epoch = format!("leader0-owner-epoch: {}\r\n", c["epoch"]);
+    // (of 128 times their length: more than is left of the 1 MiB)
+    let event = format!(r#"{{"type":"RAW","event":"{}"}}"#, "x".repeat(8000));
+    let input = format!(
+        r#"{{"messages":[{{"id":"m","role":"user","content":"{}"}}]}}"#,
+        "x".repeat(8000)
+    );
+    let posts = [
+        ("/v1/agui/threads/t/events", "", event.as_bytes()),
+        ("/v1/agui/threads/t/input", "", input.as_bytes()),
+        ("/v1/streams/acme/ck/checkpoint", &epoch, event.as_bytes()),
+    ];
+    for (path, head, body) in &posts {
+        // a body begun and never finished holds its length, for `body_timeout`
+        let mut slow = TcpStream::connect(at).await.unwrap();
+        let begun = "POST /v1/streams/acme/slow/events HTTP/1.1\r\nauthorization: Bearer acme\r\ncontent-length: 524288\r\n\r\nx";
+        slow.write_all(begun.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let began = crate::clock::now();
+        let (status, a) = ask_with(at, "POST", path, "acme", head, body).await;
+        assert!(
+            crate::clock::elapsed(began) > Duration::from_millis(400),
+            "{path}: parsed with no room for it: {status} {a}"
+        );
+        assert_eq!(status, 200, "{path}: {a}");
+    }
+}
+
 #[tokio::test]
 async fn an_owner_reads_its_claim_s_log() {
     let dir = tempfile::tempdir().unwrap();
@@ -2359,17 +2434,41 @@ async fn an_owner_reads_its_claim_s_log() {
     // a deleted stream: 404 `deleted`, as an append is told (not a 503 to try again)
     let (status, d) = ask(at, "DELETE", s, "acme", b"").await;
     assert_eq!(status, 200, "{d}");
-    let (status, r) = read(at, epoch(&c2), "").await;
-    assert_eq!((status, r["code"].as_str()), (404, Some("deleted")), "{r}");
-    assert_eq!(r["deleted_below"], d["deleted_below"], "{r}");
+    for _ in 0..2 {
+        let (status, r) = read(at, epoch(&c2), "").await;
+        assert_eq!((status, r["code"].as_str()), (404, Some("deleted")), "{r}");
+        assert_eq!(r["deleted_below"], d["deleted_below"], "{r}");
+    }
     // a door that does not hold the claim's owner
     drop(door);
-    let (_door, at) = door_to(node_at, |_| {}).await;
+    let (door, at) = door_to(node_at, |_| {}).await;
     let (status, r) = read(at, epoch(&c2), "").await;
     assert_eq!((status, r["code"].as_str()), (409, Some("reclaim")), "{r}");
+    // a node that restarted holds no owner it held: the claim is to be made again, by a read's
+    // answer and by an append's
+    let (_, c3) = ask(at, "POST", &format!("{s}/claim"), "acme", b"").await;
+    node.shutdown().await;
+    drop(node);
+    // (on its address again: the old listener's port can take a moment to free)
+    let node = loop {
+        let mut again = one_node(dir.path());
+        again.listen_tcp = Some(node_at);
+        let node = Node::open_as(again).await.unwrap();
+        if node.spawn_listeners().await.is_ok() {
+            break node;
+        }
+        node.shutdown().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let (status, r) = read(at, epoch(&c3), "").await;
+    assert_eq!((status, r["code"].as_str()), (409, Some("reclaim")), "{r}");
+    // (let go of: A2A's writes go on as the owner held, and tried this one again to the last)
+    assert_eq!(door.held_epoch("acme/j"), None);
+    let events = format!("{s}/events");
+    let (status, a) = ask_with(at, "POST", &events, "acme", &epoch(&c3), b"one").await;
+    assert_eq!((status, a["code"].as_str()), (409, Some("reclaim")), "{a}");
     // the nodes not answering: 503, the outcome of a read being nothing to lose
     let (_, c3) = ask(at, "POST", &format!("{s}/claim"), "acme", b"").await;
-    let events = format!("{s}/events");
     let (status, a) = ask_with(at, "POST", &events, "acme", &epoch(&c3), b"one").await;
     assert_eq!(status, 200, "{a}");
     node.shutdown().await;
@@ -2698,7 +2797,7 @@ async fn a_share_link_reads_and_tails_its_stream_alone() {
         "{got}"
     );
     // the same link in a header (`Leader0-Share`), where a client can set one: out of the
-    // URLs that logs and referrers keep (P1; failed first: 401), and still its stream alone
+    // URLs that logs and referrers keep (failed first: 401), and still its stream alone
     let in_head = format!("leader0-share: {share}\r\n");
     let got = raw(at, "GET", "/v1/streams/acme/s1/events", &in_head).await;
     assert!(
@@ -3002,7 +3101,7 @@ async fn a_page_of_a_listed_origin_calls_the_door_and_another_does_not() {
     let got = raw(at, "GET", "/v1/streams", token).await;
     assert!(got.contains("vary: origin"), "{got}");
     // `*` lets any page call it, and says `*`: never a page's origin given back, which a
-    // browser would take with credentials (P1; failed first: the origin came back)
+    // browser would take with credentials (failed first: the origin came back)
     let (any, _node, _dir) = door(|h| h.cors_origins = vec!["*".into()]).await;
     let got = raw(any, "OPTIONS", "/v1/streams", other).await;
     assert!(
@@ -3041,7 +3140,7 @@ async fn a_page_of_a_listed_origin_calls_the_door_and_another_does_not() {
         .0;
     let digest = ring::digest::digest(&ring::digest::SHA256, script.as_bytes());
     let hash = format!("'sha256-{}'", STANDARD.encode(digest.as_ref()));
-    // (its own styles by their hash too, and no inline style: P1, failed first: style-src
+    // (its own styles by their hash too, and no inline style: failed first: style-src
     // was 'unsafe-inline')
     let style = page
         .split_once("<style>")

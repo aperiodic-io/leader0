@@ -149,14 +149,15 @@ function render(e, from) {
 async function open(stream, from) {
   if (follow) follow.abort();
   follow = new AbortController();
-  current = { stream, cursor: from };
+  current = { stream, cursor: from, next: 0 };
   $("name").textContent = stream;
   $("name").className = "";
   for (const a of $("streams").children) a.classList.toggle("on", a.textContent === stream);
   $("events").replaceChildren();
   $("start").hidden = false;
   $("share").hidden = !!share || !token;
-  probe(stream);
+  $("digest").hidden = false;
+  $("fork").hidden = !!share || !token;
   say("following");
   try {
     const r = await fetch("/v1/streams/" + path(stream) + "/tail" + q(from ? { cursor: from } : {}), { headers: headers(), signal: follow.signal });
@@ -179,7 +180,10 @@ async function open(stream, from) {
         const page = JSON.parse(data);
         if (page.error) { say("ended: " + page.error); continue; }
         const at = current.cursor;
-        for (const e of page.events) $("events").append(render(e, at));
+        for (const e of page.events) {
+          $("events").append(render(e, at));
+          current.next = e.seq + 1;
+        }
         current.cursor = page.cursor;
       }
     }
@@ -187,18 +191,6 @@ async function open(stream, from) {
   } catch (e) {
     if (e.name !== "AbortError") say("ended: " + e.message);
   }
-}
-
-// The fork and digest buttons show only where this gateway answers those routes.
-async function probe(stream) {
-  $("fork").hidden = $("digest").hidden = true;
-  const base = "/v1/streams/" + path(stream);
-  const answers = async (r) => r.status !== 404 || (await r.json().catch(() => ({}))).error !== "no such request";
-  try {
-    $("digest").hidden = !(await answers(await fetch(base + "/digest" + q({}), { headers: headers() })));
-    // (a fork with no source forks nothing: the door says whether it knows the route)
-    if (!share) $("fork").hidden = !(await answers(await fetch(base + "/fork", { method: "POST", headers: headers(), body: "{}" })));
-  } catch (_) {}
 }
 
 $("list").onclick = list;
@@ -213,7 +205,7 @@ $("share").onclick = async () => {
 $("fork").onclick = async () => {
   const to = prompt("Fork into stream:", current.stream + "-fork");
   if (!to) return;
-  const r = await fetch("/v1/streams/" + path(to) + "/fork", { method: "POST", headers: { ...headers(), "Content-Type": "application/json" }, body: JSON.stringify({ from: current.stream, cursor: current.cursor }) });
+  const r = await fetch("/v1/streams/" + path(current.stream) + "/fork", { method: "POST", headers: { ...headers(), "Content-Type": "application/json" }, body: JSON.stringify({ at: current.next, to }) });
   const body = await r.json().catch(() => ({}));
   if (!r.ok) return say(r.status + ": " + (body.error || "refused"));
   open(to, "");

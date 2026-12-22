@@ -25,7 +25,7 @@ pub fn one_node(dir: &std::path::Path) -> NodeConfig {
     node
 }
 
-/// A door to a cluster of one node, changed by `change` before it listens.
+/// A door to one node, changed by `change` before it listens.
 pub async fn door(
     products: Products,
     change: impl FnOnce(&mut Http),
@@ -41,7 +41,6 @@ pub async fn door(
     (at, node, dir)
 }
 
-/// A door to the node at `node`: a gateway of its cluster, and where it listens.
 /// The door's `i`th tenant of its config.
 pub fn tenant_of(door: &Http, i: usize) -> Arc<Tenant> {
     door.tenants[i].clone()
