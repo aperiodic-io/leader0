@@ -108,7 +108,8 @@ Redaction happens at delivery: the session stream and the route stream keep the 
 - A new destination starts at the start of what the route stream still retains.
 - Two gateways may run the same config: a lease, held in a stream, lets one deliver each
   destination and shard. A worker waits 10 seconds with no heartbeat before it takes a lease,
-  so delivery starts about 10 seconds after a start.
+  so delivery starts about 10 seconds after a start. Of the workers that find a lease free
+  together, one takes it; the others wait a random moment and watch again.
 - Destinations must be `https` and resolve to public addresses unless `allow_private` is set.
   Redirects are not followed, and proxy environment variables are ignored.
 
