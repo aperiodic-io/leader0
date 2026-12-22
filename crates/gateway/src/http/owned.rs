@@ -194,11 +194,13 @@ impl Http {
         };
         let why = why["code"].as_str().unwrap_or("");
         let stale = why == code::SEQ_MISMATCH && held.is_some();
-        if !stale && ![code::FENCED, code::RECLAIM].contains(&why) {
+        // (its node restarted, and stored nothing of the post: sent again, it is stored once)
+        let lost = why == code::RECLAIM;
+        if !stale && !lost && why != code::FENCED {
             return done;
         }
         let (epoch, next_seq) = claim().await?;
-        if expect.is_none() {
+        if expect.is_none() && !lost {
             return Err(refuse_as(
                 StatusCode::CONFLICT,
                 code::FENCED,

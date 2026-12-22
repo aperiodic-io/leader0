@@ -349,8 +349,18 @@ pub(crate) async fn post(
     }
     // (an input is one event: one longer than an owner's is refused before it is parsed)
     let most = most_owned(&stream);
-    let parses = len.min(most) * (JSON_FACTOR - 1);
-    let (body, mut room) = door.body(req, len, parses).await?;
+    let parses = |len: usize| len.min(most) * (JSON_FACTOR - 1);
+    // (of no length said, room to parse the most it may be would be the whole door's: it is
+    // taken for what came, all at once and holding none, `MC_door_room_extra_after`)
+    // Limitation: a chunked body past MAX_POST / JSON_FACTOR waits for that room uncounted; a
+    // place among a few such waits if clients send many
+    let extra = if chunked { 0 } else { parses(len) };
+    let (body, mut room) = door.body(req, len, extra).await?;
+    let needs = body.len() + parses(body.len());
+    if room.as_ref().is_some_and(|r| r.num_permits() < needs) && chunked {
+        drop(room);
+        room = door.room(needs).await?;
+    }
     if input && body.len() > most {
         let why = format!("an owner's event is at most {most} bytes");
         return refuse(StatusCode::PAYLOAD_TOO_LARGE, why);

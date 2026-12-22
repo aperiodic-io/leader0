@@ -2368,6 +2368,105 @@ async fn a_body_parsed_as_json_holds_the_room_of_what_it_parses_to() {
     }
 }
 
+/// Why: a post with no length holds room for the most it may be while it comes. Holding what that
+/// would parse to, one small chunked post (or one stalled after its first byte) held the whole
+/// door's room, and every other request waited behind it. What it parses to is its own length's,
+/// taken once it is in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chunked_post_holds_the_room_of_its_own_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_held, node_at) = leader0_node::test_util::reserve();
+    let mut node = one_node(dir.path());
+    node.listen_tcp = Some(node_at);
+    let node = Node::open_as(node).await.unwrap();
+    node.spawn_listeners().await.unwrap();
+    const ROOM: usize = 64 << 20;
+    let (door, at) = door_to(node_at, |h| {
+        (h.admitted, h.budget) = (Meter::new(ROOM), ROOM);
+        h.body_timeout = Duration::from_secs(1);
+    })
+    .await;
+    let post = |t: &str| {
+        format!(
+            "POST /v1/agui/threads/{t}/events HTTP/1.1\r\nauthorization: Bearer acme\r\n\
+             connection: close\r\ntransfer-encoding: chunked\r\n\r\n"
+        )
+    };
+    let chunk = |b: &str| format!("{:x}\r\n{b}\r\n", b.len());
+    let stall = async |t: &str| {
+        let mut c = TcpStream::connect(at).await.unwrap();
+        let begun = post(t) + &chunk("{");
+        c.write_all(begun.as_bytes()).await.unwrap();
+        c
+    };
+    let _one = stall("one").await;
+    let _two = stall("two").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(door.admitted.held(), 32 << 20);
+    // (a small one's room for parsing is within what it holds: it waits for none; one that
+    // parses to more than is left waits for the two to end)
+    for (n, waits) in [(2000, false), (300 << 10, true)] {
+        let event = format!(r#"{{"type":"RAW","event":"{}"}}"#, "x".repeat(n));
+        let mut c = TcpStream::connect(at).await.unwrap();
+        let whole = post("t") + &chunk(&event) + "0\r\n\r\n";
+        let began = crate::clock::now();
+        c.write_all(whole.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        c.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200"), "{n}: {answer}");
+        let waited = crate::clock::elapsed(began) > Duration::from_millis(300);
+        assert_eq!(waited, waits, "{n}");
+    }
+}
+
+/// `node` again at `at`, from its directory: it holds no owner it held before.
+async fn restarted(node: Arc<Node>, at: SocketAddr, dir: &std::path::Path) -> Arc<Node> {
+    node.shutdown().await;
+    drop(node);
+    // (on its address again: the old listener's port can take a moment to free)
+    loop {
+        let mut again = one_node(dir);
+        again.listen_tcp = Some(at);
+        let node = Node::open_as(again).await.unwrap();
+        if node.spawn_listeners().await.is_ok() {
+            return node;
+        }
+        node.shutdown().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Why: a node that restarted holds no owner it held, and stored nothing of a post it so
+/// refuses (`reclaim`): the door claims the thread again and sends the post again. It told the
+/// client another door had taken the thread over, and the event was lost.
+#[tokio::test]
+async fn a_post_after_the_thread_s_node_restarted_is_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_held, node_at) = leader0_node::test_util::reserve();
+    let mut node = one_node(dir.path());
+    node.listen_tcp = Some(node_at);
+    let node = Node::open_as(node).await.unwrap();
+    node.spawn_listeners().await.unwrap();
+    let (_door, at) = door_to(node_at, |_| {}).await;
+    let (_other, other) = door_to(node_at, |_| {}).await;
+    let path = "/v1/agui/threads/t/events";
+    let event = |n: u8| format!(r#"{{"type":"RAW","event":{n}}}"#);
+    let (status, a) = ask(at, "POST", path, "acme", event(1).as_bytes()).await;
+    assert_eq!((status, a["next_seq"].as_u64()), (200, Some(1)), "{a}");
+    let _node = restarted(node, node_at, dir.path()).await;
+    let (status, a) = ask(at, "POST", path, "acme", event(2).as_bytes()).await;
+    assert_eq!((status, a["next_seq"].as_u64()), (200, Some(2)), "{a}");
+    // (another door took the thread over: one that says its offset is sent again, one that does
+    // not is refused)
+    let (status, a) = ask(other, "POST", path, "acme", event(3).as_bytes()).await;
+    assert_eq!((status, a["next_seq"].as_u64()), (200, Some(3)), "{a}");
+    let at3 = "leader0-expect-seq: 3\r\n";
+    let (status, a) = ask_with(at, "POST", path, "acme", at3, event(4).as_bytes()).await;
+    assert_eq!((status, a["next_seq"].as_u64()), (200, Some(4)), "{a}");
+    let (status, a) = ask(other, "POST", path, "acme", event(5).as_bytes()).await;
+    assert_eq!((status, a["code"].as_str()), (409, Some("fenced")), "{a}");
+}
+
 #[tokio::test]
 async fn an_owner_reads_its_claim_s_log() {
     let dir = tempfile::tempdir().unwrap();
@@ -2447,19 +2546,7 @@ async fn an_owner_reads_its_claim_s_log() {
     // a node that restarted holds no owner it held: the claim is to be made again, by a read's
     // answer and by an append's
     let (_, c3) = ask(at, "POST", &format!("{s}/claim"), "acme", b"").await;
-    node.shutdown().await;
-    drop(node);
-    // (on its address again: the old listener's port can take a moment to free)
-    let node = loop {
-        let mut again = one_node(dir.path());
-        again.listen_tcp = Some(node_at);
-        let node = Node::open_as(again).await.unwrap();
-        if node.spawn_listeners().await.is_ok() {
-            break node;
-        }
-        node.shutdown().await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
+    let node = restarted(node, node_at, dir.path()).await;
     let (status, r) = read(at, epoch(&c3), "").await;
     assert_eq!((status, r["code"].as_str()), (409, Some("reclaim")), "{r}");
     // (let go of: A2A's writes go on as the owner held, and tried this one again to the last)

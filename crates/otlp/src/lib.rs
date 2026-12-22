@@ -1182,7 +1182,11 @@ impl Content {
                 }
                 return (held.into_iter())
                     .map(|(k, v)| {
-                        self.attribute(k, v);
+                        // (past what is left to parse of the record's: the text it is)
+                        if !self.attribute(k, v) {
+                            let role = if k == OUTPUT { "assistant" } else { "user" };
+                            self.to(k == OUTPUT).push(message(v.clone(), role));
+                        }
                         k.to_string()
                     })
                     .collect();
@@ -3094,6 +3098,29 @@ mod props {
             ("gen_ai.completion", "[{}]"),
         ]);
         assert_eq!(j["outputMessages"][0]["parts"][0]["content"], "[{}]");
+        // (of one event's lists, its attributes or its JSON content: the one past it is text too)
+        // (the JSON content's own values count: half the bound, then its input's the other)
+        let (half, two) = (MAX_PARSED / 4 - 2, "[{},{}]");
+        let inner = serde_json::json!({INPUT: list(half), OUTPUT: two}).to_string();
+        for (n, attributes) in [
+            (
+                MAX_PARSED / 2,
+                vec![(INPUT.into(), s(&most)), (OUTPUT.into(), s(two))],
+            ),
+            (half, vec![(EVENT_CONTENT.into(), s(&inner))]),
+        ] {
+            let j = span_json(&Span {
+                events: vec![Event {
+                    name: "gen_ai.client.inference.operation.details".into(),
+                    attributes,
+                    ..Event::default()
+                }],
+                ..Span::default()
+            });
+            assert_eq!(j["inputMessages"].as_array().unwrap().len(), n);
+            assert_eq!(j["outputMessages"][0]["parts"][0]["content"], two);
+            assert_eq!(j["outputMessages"][0]["role"], "assistant");
+        }
         // a log's body and an event's content: as they came
         let body = format!("{{\"content\":{past}}}");
         let l = log_json(&Log {
