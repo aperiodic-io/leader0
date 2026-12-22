@@ -61,7 +61,7 @@ step pkg
 npm pack --dry-run 2>&1 | tee pack.txt | tail -3
 grep -q 'dist/index.js' pack.txt && grep -q 'dist/index.d.ts' pack.txt
 grep -q 'gateway/index.js' pack.txt && grep -q 'gateway/resumable-stream.d.ts' pack.txt
-grep -q 'gateway/codec.wasm' pack.txt
+grep -q 'gateway/codec.wasm' pack.txt && grep -q 'gateway/codec.NOTICES' pack.txt
 node --input-type=module -e "
   const m = await import('$PWD/dist/index.js');
   for (const k of ['Client', 'Producer', 'Consumer', 'Tail', 'Follow', 'Owner', 'Cursor', 'Start', 'Codec', 'decodeBatch', 'encodeBatch', 'dedupKey', 'xxh3_64', 'RefusedError', 'OutcomeUnknownError', 'NotSentError'])

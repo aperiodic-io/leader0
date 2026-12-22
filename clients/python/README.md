@@ -183,8 +183,8 @@ with Leader0("https://leader0.example", key) as leader0:
   SDK](https://openai.github.io/openai-agents-python/) session kept in an owned stream. It
   needs no `openai-agents` import.
 - `leader0_client.extents`: the encoder behind `writer` and `claim(..., encode=True)`. It loads
-  the trace codec's shared library (`LEADER0_CODEC`, or beside the module). The Linux
-  x86_64 wheel (glibc) carries it. Elsewhere pip installs the pure wheel, without it: build it
+  the trace codec's shared library (`LEADER0_CODEC`, or beside the module). The wheel for
+  Linux x86_64 with glibc 2.34 or newer carries it. Elsewhere pip installs the pure wheel, without it: build it
   with `clients/codec/build.sh` (Rust and clang); everything else works without it.
 
 ## Tests

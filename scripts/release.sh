@@ -155,8 +155,8 @@ notes() {
 }
 
 # The Python SDK's files for PyPI. The codec is a library of this machine's platform, so the wheel
-# that carries it is a platform's (auditwheel names the oldest glibc it runs on), and the pure one,
-# which every other platform installs, is built before the library is there.
+# that carries it is a platform's (auditwheel refuses one that needs a newer glibc than its tag
+# says), and the pure one, which every other platform installs, is built before the library is there.
 python_dists() {
   local v=$1 out=$2 py=$root/clients/python w
   w=$(mktemp -d)
@@ -164,8 +164,8 @@ python_dists() {
   python -m build --outdir "$out" "$py"
   "$root/clients/codec/build.sh"
   python -m build --wheel --outdir "$w" "$py"
-  python -m wheel tags --remove --platform-tag "linux_$(uname -m)" "$w"/*.whl
-  auditwheel repair --wheel-dir "$out" "$w"/*.whl
+  python -m wheel tags --remove --platform-tag linux_x86_64 "$w"/*.whl
+  auditwheel repair --plat manylinux_2_34_x86_64 --wheel-dir "$out" "$w"/*.whl
   rm -rf "$w"
   twine check --strict "$out"/*
   ls "$out"
@@ -176,10 +176,13 @@ def one(pattern):
     found = glob.glob(f"{out}/leader0_client-{v}{pattern}")
     assert len(found) == 1, f"{pattern}: {found}"
     return found[0]
-def codec(wheel): return any("libleader0_codec" in n for n in zipfile.ZipFile(wheel).namelist())
+def codec(wheel): return any("libleader0_codec.so" in n for n in zipfile.ZipFile(wheel).namelist())
 one(".tar.gz")
 assert not codec(one("-py3-none-any.whl")), "the pure wheel carries one platform's codec"
-assert codec(one("-py3-none-manylinux*.whl")), "the platform wheel has no codec"
+linux = one("-py3-none-manylinux_2_34_x86_64.whl")
+assert codec(linux), "the platform wheel has no codec"
+names = zipfile.ZipFile(linux).namelist()
+assert "leader0_client/libleader0_codec.NOTICES" in names, "the codec without its libraries' licenses"
 EOF
 }
 

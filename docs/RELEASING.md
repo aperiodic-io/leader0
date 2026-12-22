@@ -17,7 +17,7 @@ checked before anything is published.
 | Rust SDK | crates.io | `leader0-client`, and `leader0-wire` (its dependency) |
 | Go SDK | Go module proxy | `github.com/aperiodic-io/leader0/clients/go`, tag `clients/go/v<version>` |
 | TypeScript SDK | npm | `@aperiodic-io/leader0-client` (with provenance), only with the repository variable `NPM_PUBLISH` = `true`: off by default, and off for 0.9.0 |
-| Python SDK | PyPI | `leader0-client` (trusted publishing): the sdist, a pure wheel, and a Linux x86_64 wheel with the trace codec |
+| Python SDK | PyPI | `leader0-client` (trusted publishing): the sdist, a pure wheel, and a Linux x86_64 wheel (`manylinux_2_34`) with the trace codec |
 
 The crates `leader0-storage`, `leader0-node` and `leader0-models` are not
 published; the node ships as binaries and images.
