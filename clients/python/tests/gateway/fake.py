@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from leader0_client import extents
 
 # A test that encodes needs the codec's shared library (`LEADER0_CODEC`, or beside extents.py),
-# built from `clients/codec`: without it, skipped.
+# built by clients/codec/build.sh (ci.sh runs it): without it, skipped.
 BESIDE = os.path.exists(os.path.join(os.path.dirname(extents.__file__), extents._NAME))
 ENCODES = unittest.skipUnless(BESIDE or os.environ.get("LEADER0_CODEC"), "needs the codec library")
 
