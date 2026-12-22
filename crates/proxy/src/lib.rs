@@ -3,7 +3,8 @@
 //! records it in the stream `Leader0-Session` names, as the tenant `Leader0-Key` names.
 //!
 //! - **The recording** is a stream of JSON events, each with the call's `call` id (calls of
-//!   one session may overlap): `request` (`upstream`, `method`, `path`, `body`) before the call
+//!   one session may overlap): `request` (`upstream`, `method`, `path`, `body`; the values of
+//!   keys in the path's query left out, `recordable`) before the call
 //!   goes; `response` (`status`, the `headers` worth keeping) once its head is back; `body`
 //!   events, the answer's bytes as they came, each piece whole server-sent events (`Sse`);
 //!   and `end`, with `done` if the answer ended as the provider ends one. A body that is not
@@ -287,6 +288,52 @@ pub fn url(base: &str, path: &str) -> Option<reqwest::Url> {
     reqwest::Url::parse(&format!("{base}{path}")).ok()
 }
 
+/// What a recording holds in place of a key's value in a call's query.
+const REDACTED: &str = "REDACTED";
+
+/// A call's path as a recording holds it: the values of its query's keys (`secret`) left out,
+/// the rest as it came. (Split at `;` and `?` too, which some servers take for `&`.)
+fn recordable(path: &str) -> String {
+    let Some((path, query)) = path.split_once('?') else {
+        return path.into();
+    };
+    let mut out = format!("{path}?");
+    for param in query.split_inclusive(['&', ';', '?']) {
+        let end = param.trim_end_matches(['&', ';', '?']).len();
+        let (param, sep) = param.split_at(end);
+        match param.split_once('=') {
+            Some((name, _)) if secret(name) => out.extend([name, "=", REDACTED, sep]),
+            _ => out.extend([param, sep]),
+        }
+    }
+    out
+}
+
+/// Whether a query's parameter holds a key, by its name, percent-encoded or not and in any
+/// spelling (`api_key`, `X-Api-Key`): one taken for a key that is none is only left out of a
+/// recording, so what may be one is. A count of tokens and a page's token are none.
+fn secret(name: &str) -> bool {
+    let Some(name) = percent_decode(name) else {
+        return true;
+    };
+    let name: String = (name.chars().filter(char::is_ascii_alphanumeric))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let holds = [
+        "key",
+        "token",
+        "secret",
+        "password",
+        "credential",
+        "signature",
+        "auth",
+        "jwt",
+    ];
+    let is = ["sig", "code", "pwd", "pass"];
+    let none = name.ends_with("tokens") || name.ends_with("pagetoken");
+    !none && (holds.iter().any(|h| name.contains(h)) || is.contains(&name.as_str()))
+}
+
 /// An upstream's base as `proxy_upstreams` names it: an `http` or `https` URL with a host,
 /// and no query, fragment or credentials (a call's path and query go after it).
 fn upstream(name: &str, base: &str) -> anyhow::Result<()> {
@@ -428,7 +475,7 @@ impl Door {
         let call = format!("{:016x}", rand::random::<u64>());
         let mut request = serde_json::json!({
             "type": "request", "call": call, "upstream": upstream, "method": method.as_str(),
-            "path": path,
+            "path": recordable(&path),
         });
         put_body(&mut request, "body", &body);
         let mut logged = false;
@@ -665,25 +712,29 @@ impl Door {
                 };
                 let Some(r) = &recorded else {
                     // (a request, or a call copied whole by a time travel)
-                    let req = match e["type"].as_str() {
-                        Some("request") => &e,
-                        Some("call") => &e["request"],
+                    let mut req = match e["type"].as_str() {
+                        Some("request") => e.clone(),
+                        Some("call") => e["request"].clone(),
                         _ => continue,
                     };
                     if seen < n {
                         seen += 1;
                         continue;
                     }
-                    if !same(req, request) {
+                    // (a recording made before keys were left out of it: no answer nor copy has it)
+                    if let Some(path) = req["path"].as_str() {
+                        req["path"] = recordable(path).into();
+                    }
+                    if !same(&req, request) {
                         let why = format!("call {} is not the one {stream} records", n + 1);
                         let more = serde_json::json!({ "recorded": req });
                         return refused(REPLAY_MISMATCH, why, more);
                     }
                     if e["type"] == "call" {
                         let body = get_body(&e, "text").unwrap_or_default();
-                        return Ok(Some((req.clone(), e["response"].clone(), body)));
+                        return Ok(Some((req, e["response"].clone(), body)));
                     }
-                    recorded = Some(e);
+                    recorded = Some(req);
                     continue;
                 };
                 if e["call"] != r["call"] {
@@ -888,10 +939,12 @@ fn same(a: &serde_json::Value, b: &serde_json::Value) -> bool {
 
 /// A call's request as a key: what `same` compares.
 fn key(r: &serde_json::Value) -> u64 {
+    // (a copy made before keys were left out of a recording is the same call)
+    let path = r["path"].as_str().map(recordable);
     let k = serde_json::json!([
         r["upstream"],
         r["method"],
-        r["path"],
+        path,
         r["body"],
         r["body_base64"]
     ]);
@@ -1108,6 +1161,39 @@ mod props {
                 };
                 prop_assert_eq!(r.next(&format!("t{t}/"), &format!("s{by}")), want);
             }
+        }
+
+        /// Why: some providers take the caller's key in the query (`?key=`), and every reader of
+        /// a session reads its recording: a key's value is never in the path recorded, however
+        /// its name is spelled, and everything else is as it came.
+        #[test]
+        fn a_key_in_the_query_is_never_in_the_recorded_path(
+            path in "(/[a-z0-9:.-]{1,8}){0,3}",
+            params in prop::collection::vec(
+                (prop_oneof![
+                    prop::sample::select(vec![
+                        ("key", true), ("Key", true), ("api_key", true), ("api-key", true),
+                        ("%6bey", true), ("k%65y", true), ("%zz", true), ("access_token", true),
+                        ("subscription-key", true), ("X-Amz-Signature", true),
+                        ("X-Amz-Credential", true), ("sig", true), ("client_secret", true),
+                        ("code", true), ("token", true), ("password", true),
+                        ("beta", false), ("alt", false), ("api-version", false),
+                        ("pageToken", false), ("max_tokens", false), ("signal", false),
+                    ]),
+                ], "S[0-9]{6}(=[0-9]{1,3})?", prop::sample::select(vec!["&", ";", "?"])),
+                0..6,
+            ),
+        ) {
+            let (mut came, mut want) = (path.clone(), path);
+            for (i, ((name, secret), value, sep)) in params.iter().enumerate() {
+                let sep = if i == 0 { "?" } else { sep };
+                came.push_str(&format!("{sep}{name}={value}"));
+                let kept = if *secret { REDACTED } else { value };
+                want.push_str(&format!("{sep}{name}={kept}"));
+            }
+            let got = recordable(&came);
+            prop_assert_eq!(&got, &want);
+            prop_assert_eq!(recordable(&got), got);
         }
 
         /// Why: a call goes to the host its upstream names, whatever path a client sends:
@@ -1587,6 +1673,50 @@ mod model {
         assert_eq!(said["recorded"]["call"], req["call"]);
         let other = "leader0-key: acme\r\nleader0-replay: acme/s1\r\nleader0-session: acme/r3\r\n";
         assert_eq!(call(at, path, other, body).await.0, 200);
+    }
+
+    /// Why: a provider that takes its key in the query (`?key=`) is sent it, and the session's
+    /// readers never see it: not in the recording, a replay's refusal, nor a time travel's
+    /// copy, of a recording made before keys were left out too. A replay is the same call
+    /// whichever key it is made with.
+    #[tokio::test]
+    async fn a_key_in_the_query_reaches_the_provider_and_no_recording() {
+        let p = provider(SSE, vec![b"data: [DONE]\n\n".to_vec()], 9).await;
+        let (at, _node, _dir) = door(p.at).await;
+        let to = |key: &str| format!("/v1/proxy/anthropic/v1/messages?alt=sse&key={key}");
+        let live = "leader0-key: acme\r\nleader0-session: acme/q\r\n";
+        assert_eq!(call(at, &to("sk-query-1"), live, b"{}").await.0, 200);
+        let sent = p.calls.lock()[0].0.clone();
+        assert!(sent.contains("?alt=sse&key=sk-query-1 "), "{sent}");
+        let events = ended(at, "acme/q").await;
+        assert_eq!(events[0]["path"], "/v1/messages?alt=sse&key=REDACTED");
+        for e in &events {
+            assert!(!e.to_string().contains("sk-query"), "{e}");
+        }
+        let replay = "leader0-key: acme\r\nleader0-replay: acme/q\r\nleader0-session: acme/q2\r\n";
+        assert_eq!(call(at, &to("sk-query-2"), replay, b"{}").await.0, 200);
+        assert_eq!(p.calls.lock().len(), 1, "answered from the recording");
+
+        // a recording of a release that kept the key
+        let mut old = events.clone();
+        old[0]["path"] = "/v1/messages?alt=sse&key=sk-query-0".into();
+        // (a session's copy of it is found again by the call it was)
+        assert_eq!(key(&old[0]), key(&events[0]));
+        for e in &old {
+            post_event(at, "acme/old", e).await;
+        }
+        let other = "leader0-key: acme\r\nleader0-replay: acme/old\r\nleader0-session: acme/q3\r\n";
+        let (status, _, got) = call(at, &to("sk-query-1"), other, b"[]").await;
+        let said = String::from_utf8(got).unwrap();
+        assert!(
+            status == 409 && !said.contains("sk-query"),
+            "{status} {said}"
+        );
+        let travel = "leader0-key: acme\r\nleader0-replay: acme/old\r\nleader0-session: acme/q4\r\nleader0-replay-until: 1\r\n";
+        assert_eq!(call(at, &to("sk-query-1"), travel, b"{}").await.0, 200);
+        let copied = recording(at, "acme/q4", 1).await;
+        assert_eq!(copied[0]["type"], "call");
+        assert!(!copied[0].to_string().contains("sk-query"), "{}", copied[0]);
     }
 
     /// Why: who may call, and where it is recorded, are the tenant's: a call with no key, no
