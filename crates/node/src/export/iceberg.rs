@@ -589,8 +589,8 @@ fn avro_min_bytes(s: &AvroSchema) -> usize {
             InnerDecimalSchema::Fixed(f) => f.size,
             InnerDecimalSchema::Bytes => 1,
         },
-        // (12 bytes; a varint, a length, a count, a union's index or a float: one at least)
-        AvroSchema::Duration(_) => 12,
+        // (a duration's 12 bytes, a varint, a length, a count, a union's index or a float: one
+        // at least, all a caller asks of these)
         _ => 1,
     }
 }
@@ -3947,6 +3947,7 @@ mod props_iceberg_numbers {
             r#"{"type":"array","items":"null"}"#,
             r#"{"type":"record","name":"e","fields":[{"name":"a","type":"null"}]}"#,
             r#"{"type":"fixed","name":"f","size":0}"#,
+            r#"{"type":"fixed","name":"z","size":0,"logicalType":"decimal","precision":1}"#,
         ] {
             let s = format!(r#"{{"type":"array","items":{items}}}"#);
             assert!(avro_reader(&container(&s, &[0x00])).is_err(), "{s}");
