@@ -1,0 +1,305 @@
+//! A Claude Agent SDK session store over two streams: a session's transcript, and its project's
+//! index, which says which sessions there are and which was written last. The code is the SDKs'
+//! `Leader0SessionStore` (`clients/python/src/leader0_client/claude_agent_sdk.py`), over the
+//! Durable Streams door (`durable.rs` models a producer's batch there).
+//!
+//! The agent's SDK mirrors its session a batch at a time (`append`): it tries a batch `TRIES`
+//! times, then drops it and goes on with the next. A send may be stored and its answer lost, or
+//! not stored; the process may be killed anywhere, and another goes on with later batches. A
+//! user deletes the session, and the delete may be cut between its steps and asked again.
+//!
+//! Actions:
+//! - `Begin` (`append`): what is left of the batch before is sent first, then this batch's
+//!   index record and its entries (`_Log.pending`).
+//! - `Send` (`_Log.flush`): the next one goes under its producer's sequence number. The door
+//!   answers a stored number with the same bytes as a duplicate, with others as a conflict; a
+//!   stream that is not there is created, and numbered from 0 (`_Producer.send`).
+//! - `Crash`: the process is killed; the next one is a new producer.
+//! - `Delete` (`delete`): the transcript is deleted, then the index says so.
+//!
+//! Invariants: `StoredOnce` (a batch is once in the transcript, and once in the index),
+//! `InOrder`, `Listed` (the index names a session that holds anything: it can be resumed, and
+//! its delete can be asked again), `AckedStored` (a batch whose append returned is in the
+//! transcript) and `NoConflict` (no append is refused as another's). Rules, a switch each,
+//! every one of which off fails:
+//! - `index_first`: the index record is stored before the entries. Off: a process killed
+//!   between the two leaves a session no listing names.
+//! - `identity`: a send names its producer's sequence number. Off: a send repeated after a lost
+//!   answer is stored twice.
+//! - `same_batch`: a batch given again while it is pending is the pending one
+//!   (`_Log.text`). Off: the SDK's retry is a second batch.
+//! - `settle`: what is left of a batch the SDK dropped is sent before the next. Off: the next
+//!   takes a number that may be stored.
+//! - `gone_last`: the index says a session is deleted once its transcript is. Off: a delete cut
+//!   between leaves entries nothing names.
+//! - `quiet_delete`: no process is writing the session that is deleted. The caller's to keep,
+//!   not the code's: off, an append whose record came before the delete stores entries after it.
+
+use crate::checker::{Case, CheckResult, Model, check_safety};
+
+/// Batches the agent's SDK mirrors, and how often it tries each (three, in the SDK).
+const BATCHES: u8 = 3;
+const TRIES: u8 = 2;
+
+const INDEX: u8 = 0;
+const TRANSCRIPT: u8 = 1;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Deleting {
+    No,
+    /// Its first step is done.
+    Half,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct State {
+    /// The index: a batch's record, or None: the session is deleted.
+    index: Vec<Option<u8>>,
+    transcript: Vec<u8>,
+    /// Whether each stream exists, and what the door holds of the live producer's numbers.
+    exists: [bool; 2],
+    table: [Vec<u8>; 2],
+    /// The process: the batch its SDK is at, its try, whether an append runs and this batch is
+    /// among `pending`; what is left to send, and of which batch; its next numbers.
+    at: u8,
+    tries: u8,
+    running: bool,
+    taken: bool,
+    pending: Vec<(u8, u8)>,
+    seqs: [u8; 2],
+    deleting: Deleting,
+    deletes: u8,
+    acked: Vec<u8>,
+    conflict: bool,
+    faults: u8,
+}
+
+struct SessionStore {
+    index_first: bool,
+    identity: bool,
+    same_batch: bool,
+    settle: bool,
+    gone_last: bool,
+    quiet_delete: bool,
+    max_faults: u8,
+}
+
+impl SessionStore {
+    fn batch(&self, b: u8) -> Vec<(u8, u8)> {
+        match self.index_first {
+            true => vec![(INDEX, b), (TRANSCRIPT, b)],
+            false => vec![(TRANSCRIPT, b), (INDEX, b)],
+        }
+    }
+
+    /// The door takes the send at the head of `pending`: whether it is stored now.
+    fn store(&self, s: &mut State) {
+        let (stream, b) = s.pending[0];
+        let i = stream as usize;
+        if !s.exists[i] {
+            // (404: created, and a producer's numbers start again)
+            (s.exists[i], s.seqs[i]) = (true, 0);
+            s.table[i].clear();
+        }
+        if self.identity {
+            match s.table[i].get(s.seqs[i] as usize) {
+                Some(&had) if had == b => return,
+                Some(_) => return s.conflict = true,
+                None => s.table[i].push(b),
+            }
+        }
+        match stream {
+            INDEX => s.index.push(Some(b)),
+            _ => s.transcript.push(b),
+        }
+    }
+
+    fn delete_step(&self, s: &mut State, first: bool) {
+        if first == self.gone_last {
+            s.transcript.clear();
+            s.exists[TRANSCRIPT as usize] = false;
+        } else {
+            s.index.push(None);
+        }
+    }
+}
+
+impl Model for SessionStore {
+    type State = State;
+
+    fn init(&self) -> Vec<State> {
+        vec![State {
+            index: vec![],
+            transcript: vec![],
+            exists: [false; 2],
+            table: Default::default(),
+            at: 0,
+            tries: 0,
+            running: false,
+            taken: false,
+            pending: vec![],
+            seqs: [0; 2],
+            deleting: Deleting::No,
+            deletes: 0,
+            acked: vec![],
+            conflict: false,
+            faults: 0,
+        }]
+    }
+
+    fn next(&self, s: &State, out: &mut Vec<State>) {
+        let fault = s.faults < self.max_faults;
+        let quiet = !self.quiet_delete || s.deleting == Deleting::No;
+        // Begin(at)
+        if !s.running && s.at < BATCHES && quiet {
+            let mut ns = s.clone();
+            ns.running = true;
+            let mine = s.pending.first().is_some_and(|(_, b)| *b == s.at);
+            ns.taken = self.same_batch && mine;
+            if !self.settle && !mine {
+                ns.pending.clear();
+            }
+            out.push(ns);
+        }
+        if s.running && s.pending.is_empty() {
+            let mut ns = s.clone();
+            if s.taken {
+                // the append returns
+                ns.acked.push(s.at);
+                (ns.at, ns.tries, ns.running) = (s.at + 1, 0, false);
+            } else {
+                (ns.pending, ns.taken) = (self.batch(s.at), true);
+            }
+            out.push(ns);
+        } else if s.running {
+            // Send: stored and answered
+            let mut ns = s.clone();
+            self.store(&mut ns);
+            let stored = ns.clone();
+            let (stream, _) = ns.pending.remove(0);
+            ns.seqs[stream as usize] += 1;
+            out.push(ns);
+            // or its answer lost, or it never came: the append fails, and the SDK tries the
+            // batch again, or drops it
+            if fault {
+                for mut ns in [stored, s.clone()] {
+                    ns.faults += 1;
+                    (ns.running, ns.tries) = (false, s.tries + 1);
+                    if ns.tries == TRIES {
+                        (ns.at, ns.tries) = (s.at + 1, 0);
+                    }
+                    out.push(ns);
+                }
+            }
+        }
+        // Crash: another process goes on, with the batches after
+        if s.running && fault {
+            let mut ns = s.clone();
+            ns.faults += 1;
+            (ns.at, ns.tries, ns.running, ns.taken) = (s.at + 1, 0, false, false);
+            (ns.pending, ns.seqs, ns.table) = (vec![], [0; 2], Default::default());
+            out.push(ns);
+        }
+        // Delete: of a session the index names
+        let idle = !s.running && s.pending.is_empty();
+        if s.deleting == Deleting::No
+            && s.deletes < 2
+            && matches!(s.index.last(), Some(Some(_)))
+            && (idle || !self.quiet_delete)
+        {
+            let mut ns = s.clone();
+            ns.deletes += 1;
+            ns.acked.clear();
+            self.delete_step(&mut ns, true);
+            ns.deleting = Deleting::Half;
+            out.push(ns);
+        }
+        if s.deleting == Deleting::Half {
+            let mut ns = s.clone();
+            self.delete_step(&mut ns, false);
+            ns.deleting = Deleting::No;
+            out.push(ns);
+            if fault {
+                let mut ns = s.clone();
+                (ns.faults, ns.deleting) = (s.faults + 1, Deleting::No);
+                out.push(ns);
+            }
+        }
+    }
+
+    fn check_inv(&self, s: &State, _has_next: bool) -> Result<(), &'static str> {
+        if s.conflict {
+            return Err("NoConflict");
+        }
+        let twice = |log: &[u8]| (0..BATCHES).any(|b| log.iter().filter(|x| **x == b).count() > 1);
+        let records: Vec<u8> = s.index.iter().flatten().copied().collect();
+        if twice(&s.transcript) || twice(&records) {
+            return Err("StoredOnce");
+        }
+        if !s.transcript.is_sorted() {
+            return Err("InOrder");
+        }
+        if !s.transcript.is_empty() && !matches!(s.index.last(), Some(Some(_))) {
+            return Err("Listed");
+        }
+        if self.quiet_delete && s.acked.iter().any(|b| !s.transcript.contains(b)) {
+            return Err("AckedStored");
+        }
+        Ok(())
+    }
+}
+
+/// Every rule on, but the one `off` turns off.
+fn run(off: fn(&mut SessionStore)) -> CheckResult {
+    let mut m = SessionStore {
+        index_first: true,
+        identity: true,
+        same_batch: true,
+        settle: true,
+        gone_last: true,
+        quiet_delete: true,
+        max_faults: 3,
+    };
+    off(&mut m);
+    check_safety(&m)
+}
+
+pub fn cases() -> Vec<Case> {
+    let case = |name, expect, run| Case {
+        name,
+        spec: "SessionStore",
+        source_file: file!(),
+        expect,
+        nightly: false,
+        run,
+    };
+    vec![
+        case("session_store/MC_store", None, || run(|_| ())),
+        case("session_store/MC_store_index_last", Some("Listed"), || {
+            run(|m| m.index_first = false)
+        }),
+        case(
+            "session_store/MC_store_no_identity",
+            Some("StoredOnce"),
+            || run(|m| m.identity = false),
+        ),
+        case(
+            "session_store/MC_store_retry_is_new",
+            Some("StoredOnce"),
+            || run(|m| m.same_batch = false),
+        ),
+        case(
+            "session_store/MC_store_no_settle",
+            Some("NoConflict"),
+            || run(|m| m.settle = false),
+        ),
+        case("session_store/MC_store_gone_first", Some("Listed"), || {
+            run(|m| m.gone_last = false)
+        }),
+        case(
+            "session_store/MC_store_delete_while_written",
+            Some("Listed"),
+            || run(|m| m.quiet_delete = false),
+        ),
+    ]
+}

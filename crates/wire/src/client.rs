@@ -1292,19 +1292,22 @@ mod props {
         });
     }
 
+    /// A node that refuses every dial: its port bound and not listened on, so nothing else is
+    /// given it while the socket is held (a port let go went to the test's next node).
+    fn refusing() -> (tokio::net::TcpSocket, Addr) {
+        let s = tokio::net::TcpSocket::new_v4().unwrap();
+        s.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = format!("tcp://{}", s.local_addr().unwrap());
+        (s, addr.parse().unwrap())
+    }
+
     /// Why: an append whose nodes cannot be reached is retried until `append_deadline`, and
     /// then said to be of unknown outcome: not given up at the first try, nor retried for
     /// good.
     #[test]
     fn an_append_no_node_takes_is_retried_until_its_deadline_and_no_longer() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        // (a port nothing listens on: refused at once)
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let addr = format!("tcp://127.0.0.1:{port}").parse().unwrap();
+        let (_held, addr) = refusing();
         let mut client = MeshClient::new(vec![addr], String::new()).unwrap();
         Arc::get_mut(&mut client).unwrap().append_deadline = Duration::from_millis(300);
         let b = batch(0, 0, 1).bytes;
@@ -1947,13 +1950,18 @@ mod props {
     /// requests it was sent.
     async fn taking(t: Takes, sent: Arc<AtomicUsize>) -> Addr {
         use tokio::io::AsyncWriteExt;
+        if matches!(t, Takes::Refuses) {
+            let (held, addr) = refusing();
+            tokio::spawn(async move {
+                let _held = held; // (till the runtime ends)
+                std::future::pending::<()>().await
+            });
+            return addr;
+        }
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("tcp://{}", l.local_addr().unwrap())
             .parse()
             .unwrap();
-        if matches!(t, Takes::Refuses) {
-            return addr; // (dropped: nothing listens)
-        }
         tokio::spawn(async move {
             loop {
                 let (mut c, _) = l.accept().await.unwrap();
