@@ -3921,6 +3921,22 @@ mod props {
         }
     }
 
+    /// A file is Parquet by both its ends (`footer_elements`): the `parquet` crate reads only
+    /// its tail, so a file whose head is damaged is refused here, and one too short for both
+    /// ends and a footer's length.
+    #[test]
+    fn a_parquet_file_is_refused_unless_both_its_ends_say_par1() {
+        let file = nested_parquet(1);
+        assert!(parquet_elements(&file).is_ok());
+        for at in [0, 3, file.len() - 4, file.len() - 1] {
+            let mut damaged = file.clone();
+            damaged[at] ^= 1;
+            assert!(parquet_elements(&damaged).is_err(), "byte {at}");
+        }
+        assert!(parquet_elements(b"PAR1\0\0\0\0PAR1").is_err());
+        assert!(parquet_elements(b"PAR1PAR1").is_err());
+    }
+
     /// A Parquet file of `schema`, one row group, each leaf column written by `leaf`.
     fn parquet_of(
         schema: &str,
