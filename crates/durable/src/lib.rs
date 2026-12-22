@@ -5209,6 +5209,7 @@ mod model {
         for q in [
             "offset=x",
             "message=8",
+            "message=18446744073709551615",
             "message=-1",
             "message=x",
             "last=-1",
@@ -5462,6 +5463,15 @@ mod model {
                 let by = format!("{json}{}", &by[TEXT.len()..]);
                 assert_eq!(ask(at, "POST", s, &by, "[0]").await.status, 200);
             }
+            // (none for less than some times what it takes: its cost is bounded by the appends')
+            let last = h.client.own(&format!("acme/full-{i}")).await.unwrap();
+            let last = last.checkpoint_seq();
+            let some = format!("[\"{}\"]", "x".repeat(100 << 10));
+            for body in [&*some, "[0]"] {
+                assert_eq!(ask(at, "POST", s, json, body).await.status, 204);
+            }
+            let now = h.client.own(&format!("acme/full-{i}")).await.unwrap();
+            assert_eq!(now.checkpoint_seq(), last, "a checkpoint too soon");
             // (as many bytes stored as make a checkpoint of that table due with the next)
             let fill = format!("[\"{}\"]", "x".repeat(230 << 10));
             assert_eq!(ask(at, "POST", s, json, &fill).await.status, 204);
@@ -5480,6 +5490,21 @@ mod model {
             assert_eq!(got.status, 204, "{i} {got:?}");
             assert_eq!(due().await.1, last, "stored with a checkpoint");
         }
+    }
+
+    /// Why: only an append that had a checkpoint beside it is tried again without one. One that
+    /// fits no segment of the nodes' would be sent for ever.
+    #[tokio::test]
+    async fn an_append_no_segment_holds_is_refused() {
+        let (node, _n, _d) = node_of(1 << 20).await;
+        let (_h, at) = door(node, |_| {}).await;
+        let s = "/v1/stream/big";
+        assert_eq!(ask(at, "PUT", s, TEXT, "").await.status, 201);
+        let body = "x".repeat(1200 << 10);
+        let sent = ask(at, "POST", s, TEXT, &body);
+        let got = tokio::time::timeout(Duration::from_secs(20), sent).await;
+        assert_eq!(got.expect("an answer").status, 503);
+        assert_eq!(ask(at, "GET", s, "", "").await.body, "");
     }
 
     /// A step of `a_stream_s_state_is_the_reference_s_whatever_was_checkpointed`.
