@@ -354,7 +354,10 @@ impl Model for Saver {
             .cloned()
             .collect();
         let (whole, opened) = (self.open(&log), self.open(&s.log));
-        let same = |id| opened.get(id).is_err() || opened.get(id) == whole.get(id);
+        // (what was read whole knows of every checkpoint, there or not)
+        let same = |id| {
+            whole.get(id).is_ok() && (opened.get(id).is_err() || opened.get(id) == whole.get(id))
+        };
         if opened.latest() != whole.latest() || !(1..=IDS).all(same) {
             return Err("SameAnswer");
         }
