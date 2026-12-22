@@ -3951,8 +3951,16 @@ mod props_iceberg_numbers {
             let s = format!(r#"{{"type":"array","items":{items}}}"#);
             assert!(avro_reader(&container(&s, &[0x00])).is_err(), "{s}");
         }
-        let s = r#"{"type":"array","items":{"type":"fixed","name":"f","size":1}}"#;
-        assert!(avro_reader(&container(s, &[0x00])).is_ok());
+        // (items of a byte at least read: a fixed of one, decimals, a duration's 12)
+        for items in [
+            r#"{"type":"fixed","name":"f","size":1}"#,
+            r#"{"type":"fixed","name":"x","size":4,"logicalType":"decimal","precision":2}"#,
+            r#"{"type":"bytes","logicalType":"decimal","precision":4,"scale":2}"#,
+            r#"{"type":"fixed","name":"d","size":12,"logicalType":"duration"}"#,
+        ] {
+            let s = format!(r#"{{"type":"array","items":{items}}}"#);
+            assert!(avro_reader(&container(&s, &[0x00])).is_ok(), "{s}");
+        }
         let flat = r#"{"type":"record","name":"r","fields":[{"name":"n","type":["null","long"]}]}"#;
         assert_eq!(
             avro_reader(&container(flat, &[0x02, 0x04]))
