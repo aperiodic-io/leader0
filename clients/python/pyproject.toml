@@ -72,6 +72,11 @@ files = ["src", "tests"]
 module = ["zstandard", "xxhash", "compression.*"]
 ignore_missing_imports = true
 
+# Limitation: the gateway client's tests are unannotated; annotate them when one changes shape
+[[tool.mypy.overrides]]
+module = ["tests.gateway.*"]
+ignore_errors = true
+
 [tool.ruff]
 line-length = 120
 target-version = "py310"
@@ -82,3 +87,4 @@ ignore = ["RUF001", "RUF002", "RUF003", "RUF005", "B904"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["E501"]
+"tests/gateway/*" = ["E501", "B023", "B905", "RUF007", "RUF059"]

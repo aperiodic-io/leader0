@@ -54,6 +54,13 @@ between): unanswered, it is `ErrOutcomeUnknown` unless the stream's floor rose, 
 outcome unknown, and a request after it fails with `ErrClosed`. A `Follow` and a `Tail` have
 connections of their own: close each with its own `Close`.
 
+## Forks of owned streams
+
+`Client.Fork(ctx, from, at, to)` copies owned stream `from`'s first `at` events into `to`, then
+a fork event, and returns `to`'s owner (nil if the fork was already made). A refusal is a
+`*ForkRefused`. It needs a node whose build serves forks: `leader0-node` as built here does not
+yet, and refuses the request.
+
 ## Batching without linger
 
 While any of a producer's appends is unanswered (`CoalesceAt`), a `Flush` does not send its

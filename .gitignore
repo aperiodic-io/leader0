@@ -13,3 +13,7 @@ clients/python/libleader0_codec.*
 clients/typescript/codec.wasm
 clients/python/build/
 clients/python/*.egg-info/
+
+# the codec the encoding tests and clients load, built from its crate, never committed
+clients/typescript/gateway/codec.wasm
+clients/python/src/leader0_client/libleader0_codec.*
