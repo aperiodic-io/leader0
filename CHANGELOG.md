@@ -12,6 +12,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   another node, the first start of this release). A node says at its start which exported streams
   keep their log for less than the window: a copy of an event may be in their tables twice then.
 
+- The model proxy records a call's path without the keys in its query (`?key=`): their values are
+  `REDACTED` in the session's stream (docs/PROXY.md). A recording made before still holds them:
+  delete the streams of sessions whose calls carried a key so, or replace the key.
+
 - The node's release tarballs and images hold `THIRD-PARTY.txt`, the licence and notice files of
   the crates built into `leader0-node` and `leader0-node-single`
   (in the images, under `/usr/share/doc/leader0/`).
