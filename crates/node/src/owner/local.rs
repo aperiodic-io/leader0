@@ -368,7 +368,7 @@ async fn fetch<A: Addon>(
         end: Some(end),
     };
     // (`batches`: its refusal in its own words, if not batches)
-    let got = super::batches(&node.owner_call(node.cfg.id, c).await?)?;
+    let got = super::batches(&node.owner_call(c).await?)?;
     Ok(got
         .into_iter()
         .filter(|x| x.end_seq() > seq && x.end_seq() <= end)

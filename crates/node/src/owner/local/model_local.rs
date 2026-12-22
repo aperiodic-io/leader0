@@ -686,7 +686,7 @@ async fn a_read_is_the_claim_s_log_from_its_number_within_its_budget() {
 }
 
 /// Why: a read carries what one wire batch carries, a stored batch whole and at least one
-/// (`decide::overfull`), as the coordinator's does (`owner::props_serve`): 4 events of 3 MiB
+/// (`decide::overfull`): 4 events of 3 MiB
 /// are read 1 or 2 at a time, whatever the reader's `max_bytes`.
 #[tokio::test]
 async fn a_read_is_cut_at_what_one_wire_batch_carries() {

@@ -1,11 +1,10 @@
-//! Pure ballot, prefix and quorum decisions for owned streams (`spec/OWNED.md` §8).
+//! Pure ballot and prefix decisions for owned streams (`spec/OWNED.md` §8).
 //!
-//! The replica decisions are the actions of `crates/models/src/owned.rs` (`OwnedStreams`) and
-//! `owned_writer.rs` (`OwnedWriter`): `Promise`, `Adopt`, `Trim`, `CatchUp` and `Release`.
-//! The coordinator decisions are `Owner`'s `Promise`, `Own`, `Append`, `Serve` and `Read`
-//! (`owned.rs`, `owned_skew.rs`, `owned_writer.rs`, `owner_rpc.rs`). The functions read only
-//! their arguments (and supplied observation callbacks): no I/O, no async, no locks, no clock
-//! and no tasks. Callers keep persistence, transport, scheduling and retention.
+//! The replica decisions are the actions of an owned copy (`Promise`, `Adopt`, `Trim`, `CatchUp`
+//! and `Release`); an owner's, those of one owner's log and its claim, which a node alone
+//! (`owner::Local`, crates/models/src/owned_local.rs) and a cluster's owner (`Ext::owner`) both take.
+//! The functions read only their arguments (and supplied observation callbacks): no I/O, no async,
+//! no locks, no clock and no tasks. Callers keep persistence, transport, scheduling and retention.
 
 use crate::owned::Copy as Replica;
 use crate::owner::Copy as Snapshot;
@@ -385,13 +384,6 @@ pub(crate) fn handed(live: &[Snapshot], log: &[(u64, u64)], len: u64) -> Option<
         .cloned()
 }
 
-/// The node a tell's round `round` catches nodes up from (model `catch_up_idle`): the next,
-/// round by round, of those `held` says hold the log through `len`; None if none does.
-pub(crate) fn source(held: &[(usize, u64)], len: u64, round: usize) -> Option<usize> {
-    let holders: Vec<usize> = (0..held.len()).filter(|&i| held[i].1 >= len).collect();
-    holders.get(round % holders.len().max(1)).copied()
-}
-
 /// Whether a copy's runs are a log of the owner's: none, or the first from 0 (else `run_of`
 /// finds no run below it). One that is not is passed over as malformed, never taken over.
 pub fn from_zero(log: &[(u64, u64)]) -> bool {
@@ -424,165 +416,6 @@ pub fn fetch_bound(log: &[(u64, u64)], len: u64, seq: u64) -> Result<(u64, u64)>
     );
     let (epoch, end) = run_of(log, seq);
     Ok((epoch, end.min(len)))
-}
-
-/// An error that is a node's refusal at a majority, as `Refused`, worst first: deleted, then
-/// fenced, then malformed.
-pub(crate) fn refused(why: Vec<Refused>, got: usize, need: usize) -> anyhow::Error {
-    let worst = why.iter().max_by_key(|r| match r {
-        Refused::Deleted(e) => (2, *e),
-        Refused::Fenced(e) => (1, *e),
-        Refused::Written => (0, 1),
-        Refused::Malformed => (0, 0),
-    });
-    match worst {
-        Some(r) => anyhow::Error::new(*r).context(format!("{got} of the {need} nodes needed")),
-        None => anyhow::anyhow!("{got} of the {need} nodes needed answered"),
-    }
-}
-
-/// An append fewer than `need` nodes took: refused only when every node refused it or was
-/// sent nothing (down: `NotSent`), and one refused (model rule `refuse_unheld`); else unknown.
-pub(crate) fn not_taken(
-    why: Vec<Refused>,
-    unsent: usize,
-    nodes: usize,
-    got: usize,
-    need: usize,
-) -> anyhow::Error {
-    match !why.is_empty() && why.len() + unsent == nodes {
-        true => refused(why, got, need),
-        false => anyhow::anyhow!(
-            "{got} of the {need} nodes needed took the log, {} of {nodes} refused it: outcome unknown",
-            why.len()
-        ),
-    }
-}
-
-/// Whether the nodes `took` are what an owner needs: `need` of them and a majority of each
-/// list named in the answers (model `Own`, `Append`, `OldAck`; rules `majority_tail`, `joint`).
-pub(crate) fn enough(ids: &[u32], took: &[usize], need: usize, lists: &[u32]) -> bool {
-    let mask = (took.iter())
-        .filter_map(|&i| ids.get(i))
-        .fold(0u32, |m, &id| m | 1u32.checked_shl(id).unwrap_or(0));
-    took.len() >= need
-        && (lists.iter()).all(|&l| l == 0 || (mask & l).count_ones() * 2 > l.count_ones())
-}
-
-/// The nodes a plain writer's batch may be acknowledged on, at the fewest: a producer's
-/// `copies` of 1 (`Node::append_timed`). Nothing on a stream's nodes records the count a
-/// writer used, so a claim assumes the fewest.
-pub(crate) const WRITER_COPIES: usize = 1;
-
-/// The promises a claim needs of `nodes` nodes (crates/models/src/owned_writer.rs, rule
-/// `fence_set`): `n - k + 1`, `k` a plain writer's fewest copies (`WRITER_COPIES`), never fewer
-/// than a majority, so every claim meets every node set a writer's batch was acknowledged on.
-/// With `k = 1` that is every node. `owned`: a promise handed over an owner's log, adopted
-/// after a claim that every node promised and each of which refuses plain writes since
-/// (rule `owned_log`; a raised fence alone is no such sign): a majority.
-pub(crate) fn claim_need(nodes: usize, owned: bool) -> usize {
-    let majority = nodes / 2 + 1;
-    match owned {
-        true => majority,
-        false => majority.max((nodes + 1).saturating_sub(WRITER_COPIES)),
-    }
-}
-
-/// Whether a promise handed over an owner's log of the stream's current generation: one above
-/// `floor`, the highest delete floor the answers named (crates/models/src/owned_writer.rs,
-/// rule `live_log`: a node that missed a delete hands over the deleted generation's log, which
-/// says nothing of the new one; a claim's promises meet the delete's majority).
-pub(crate) fn owned_above(copies: &[Snapshot], floor: u64) -> bool {
-    adoptable(copies, floor).iter().any(|c| !c.log.is_empty())
-}
-
-/// Whether the nodes `took` hold a claim (model `Own`): `claim_need` of the stream's `nodes`,
-/// and `claim_need` of each list named in the answers (rule `joint`; a writer's batch was
-/// acknowledged on the nodes of the list its node went by).
-pub(crate) fn claimed(
-    ids: &[u32],
-    took: &[usize],
-    nodes: usize,
-    lists: &[u32],
-    owned: bool,
-) -> bool {
-    let mask = (took.iter())
-        .filter_map(|&i| ids.get(i))
-        .fold(0u32, |m, &id| m | 1u32.checked_shl(id).unwrap_or(0));
-    let of = |l: u32| claim_need(l.count_ones() as usize, owned);
-    took.len() >= claim_need(nodes, owned)
-        && (lists.iter()).all(|&l| l == 0 || (mask & l).count_ones() as usize >= of(l))
-}
-
-/// A takeover's failure `e`, told why when the claim needed every node: no node handed over
-/// an owner's log, so a plain writer's batch may be on any one node.
-pub(crate) fn unclaimed(e: anyhow::Error, owned: bool, nodes: usize) -> anyhow::Error {
-    match owned || claim_need(nodes, false) == nodes / 2 + 1 {
-        true => e,
-        false => e.context(format!(
-            "no owner has held the stream: a claim needs all {nodes} of its nodes' promises, \
-             as a plain writer's batch may be on one node alone"
-        )),
-    }
-}
-
-/// A takeover `promised` nodes promised, not what it needs: refused as `refused` says when
-/// fewer than `need` promised; enough but not a majority of each list is changed-list unknown.
-pub(crate) fn not_promised(
-    why: Vec<Refused>,
-    ids: &[u32],
-    lists: &[u32],
-    promised: usize,
-    need: usize,
-) -> anyhow::Error {
-    if promised < need {
-        return refused(why, promised, need);
-    }
-    let e = anyhow::anyhow!(
-        "{promised} of the stream's nodes promised, not a majority of each list its nodes name: \
-         its nodes changed under the takeover"
-    );
-    with_unknown(e, ids, lists)
-}
-
-/// `e`, told to take over again if a list of `lists` names a node not among `ids`.
-pub(crate) fn with_unknown(e: anyhow::Error, ids: &[u32], lists: &[u32]) -> anyhow::Error {
-    let known = ids
-        .iter()
-        .fold(0u32, |m, &id| m | 1u32.checked_shl(id).unwrap_or(0));
-    match lists.iter().any(|&l| l & !known != 0) {
-        true => {
-            e.context("a list of the stream names a node added since the takeover: take over again")
-        }
-        false => e,
-    }
-}
-
-/// The fields of one node's answer to a takeover's promise: its runs, held prefix, refusal
-/// and checkpoint.
-pub(crate) type PromiseReply = (Vec<(u64, u64)>, u64, Option<Refused>, Option<u64>);
-
-/// What one answer to a takeover's promise is: a copy (after the malformed-runs check), a
-/// refusal, or silence from a node not of the stream (model `Promise`).
-pub(crate) enum PromiseAnswer {
-    Copy(Snapshot),
-    Refused(Refused),
-    None,
-}
-
-/// Classify a node's promise answer (model `Promise`; malformed runs, `delete_refuses`, `fence`).
-pub(crate) fn promise_answer(node: usize, answer: Option<PromiseReply>) -> PromiseAnswer {
-    match answer {
-        Some((log, _, None, _)) if !from_zero(&log) => PromiseAnswer::Refused(Refused::Malformed),
-        Some((log, held, None, ckpt)) => PromiseAnswer::Copy(Snapshot {
-            node,
-            log,
-            held,
-            ckpt,
-        }),
-        Some((_, _, Some(r), _)) => PromiseAnswer::Refused(r),
-        None => PromiseAnswer::None,
-    }
 }
 
 /// Copies eligible to adopt after a delete floor (model `Own` floor loop; `delete_refuses`).
@@ -631,15 +464,6 @@ pub fn current(epoch: u64, said: &[(usize, u64, u64)]) -> bool {
         .all(|&(_, fence, deleted)| fence <= epoch && deleted <= epoch)
 }
 
-/// The newest fence and delete floor of the nodes that answered, if they are more than half
-/// of the cluster (model `Read`; rules `fence`, `delete_refuses`, `no_resume`).
-pub(crate) fn newer_of_answers(said: &[(u64, u64)], node_count: usize) -> Option<(u64, u64)> {
-    (said.len() > node_count / 2).then(|| {
-        let newest = |f: fn(&(u64, u64)) -> u64| said.iter().map(f).max().unwrap_or(0);
-        (newest(|s| s.0), newest(|s| s.1))
-    })
-}
-
 /// Why a node holding no owner of a request's epoch refuses it (model `Serve`; rules
 /// `no_resume`, `epoch_key`, `fence`, `delete_refuses`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -657,46 +481,6 @@ pub fn missing_owner(epoch: u64, newest: Option<(u64, u64)>) -> MissingOwner {
         Some((fence, _)) if fence > epoch => MissingOwner::Fenced(fence),
         _ => MissingOwner::Reclaim,
     }
-}
-
-/// Whether an append answer holds the batch through `end` (model `Append`, `Adopt`).
-pub(crate) fn took(held: u64, end: u64) -> bool {
-    held >= end
-}
-
-/// Whether an append must catch lagging nodes up before it can decide: not enough took it
-/// (model `Append`; rule `catch_up_idle`).
-pub(crate) fn append_needs_catch_up(enough: bool) -> bool {
-    !enough
-}
-
-/// Whether a node's refusal fences the owner, stopping it whatever the others took (model
-/// `Append`; rule `fence`).
-pub(crate) fn fenced(why: &[Refused]) -> bool {
-    why.iter().any(|r| matches!(r, Refused::Fenced(_)))
-}
-
-/// The first node in `held` that holds the log through `end`, for an append's catch-up.
-pub(crate) fn source_index(held: &[(usize, u64)], end: u64) -> Option<usize> {
-    held.iter().position(|h| h.1 >= end)
-}
-
-/// The first batch a catch-up source holds at the node's `held` position, or its run's end
-/// when the source holds none from there (model `CatchUp`; rule `skip_trimmed`).
-pub(crate) fn sync_first(log: &[(u64, u64)], held: u64, first_batch: Option<u64>) -> u64 {
-    first_batch.map_or(run_of(log, held).1, |first| first)
-}
-
-/// The gone point a catch-up tells a node: the first missing sequence number, no further
-/// than the owner's acknowledged length (model `CatchUp`; rules `skip_trimmed`, `gone_durable`).
-pub(crate) fn sync_gone(first: u64, len: u64) -> u64 {
-    first.min(len)
-}
-
-/// Whether a catch-up tells the node gone rather than batches (model `CatchUp`; rule
-/// `skip_trimmed`).
-pub(crate) fn sync_takes_gone(first: u64, held: u64) -> bool {
-    first > held
 }
 
 /// Whether an append request's expected sequence number matches the owner's length (model

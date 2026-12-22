@@ -516,7 +516,7 @@ impl<A: Addon> LocalNode<A> {
             Kind::Owner => {
                 let (req, tail): (OwnerReq, Bytes) = decode_owner(&f.body)?;
                 if let OwnerReq::Peer { own } = req {
-                    // a coordinator's `Control::Own`, its batch after the head
+                    // a peer's owner's `Control::Own`, its batch after the head
                     let Ident::Peer(..) = ident else {
                         bail!("an owner's batch to a peer from a non-peer connection")
                     };
