@@ -198,47 +198,45 @@ pub fn addr_allowed(ip: IpAddr, allow_private: bool) -> bool {
         return true;
     }
     // (an IPv6 address that reaches an IPv4 one is that one's: mapped, NAT64's well-known
-    // prefix, 6to4, IPv4-compatible; NAT64's local-use prefix leads where the network says)
+    // prefix, 6to4)
     let ip = match ip {
         IpAddr::V6(v6) => {
-            let s = v6.segments();
             let v4 = |hi: u16, lo: u16| {
                 let [a, b] = hi.to_be_bytes();
                 let [c, d] = lo.to_be_bytes();
                 IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d))
             };
-            match s {
-                [0x64, 0xff9b, 1, ..] => return false,
+            match v6.segments() {
                 [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] => v4(hi, lo),
                 [0x2002, hi, lo, ..] => v4(hi, lo),
-                [0, 0, 0, 0, 0, 0, hi, lo] if (hi, lo) > (0, 1) => v4(hi, lo),
-                _ => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+                _ => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
             }
         }
         v4 => v4,
     };
     match ip {
         IpAddr::V4(a) => {
-            let [x, y, ..] = a.octets();
+            let [x, y, z, _] = a.octets();
             !(a.is_private()
                 || a.is_loopback()
                 || a.is_link_local()
-                || a.is_unspecified()
-                || a.is_broadcast()
                 || a.is_multicast()
                 || a.is_documentation()
                 || x == 0
                 || (x == 100 && (64..128).contains(&y)) // shared address space (CGNAT)
                 || (x == 198 && (18..20).contains(&y)) // benchmarking
+                || [x, y, z] == [192, 0, 0] // IETF protocols, and a cloud's metadata
+                || [x, y, z] == [192, 88, 99] // 6to4 relays
+                || a.octets() == [168, 63, 129, 16] // a cloud's services to its machines
                 || x >= 240)
         }
         IpAddr::V6(a) => {
-            let s = a.segments()[0];
-            !(a.is_loopback()
-                || a.is_unspecified()
-                || a.is_multicast()
-                || (s & 0xfe00) == 0xfc00 // unique local
-                || (s & 0xffc0) == 0xfe80) // link-local
+            // (global unicast alone: every internal range, and the forms not named here, is
+            // outside it)
+            let [s, t, ..] = a.segments();
+            s >> 13 == 1
+                && !(s == 0x2001 && (t < 0x200 || t == 0xdb8)) // IETF protocols (Teredo), documentation
+                && !(s == 0x3fff && t < 0x1000) // documentation
         }
     }
 }
@@ -1075,23 +1073,47 @@ mod props {
             "fe80::1",
             "fd00::1",
             "::1",
+            "192.0.0.192",        // a cloud's metadata address, in 192.0.0.0/24
+            "168.63.129.16",      // a cloud's own services to its machines, at a public address
+            "192.88.99.1",        // 6to4 relays
+            "fec0::1",            // site-local
+            "2001:0:808:808::1",  // Teredo
+            "2001:db8::1",        // documentation
+            "3fff::1",            // documentation
+            "64:ff9b:1::1",       // NAT64's local-use prefix
+            "::ffff:0:127.0.0.1", // IPv4-translated
+            "::8.8.8.8",          // IPv4-compatible
+            "100::1",             // discard
         ] {
             assert!(!addr_allowed(ip.parse().unwrap(), false), "{ip}");
         }
-        assert!(addr_allowed("8.8.8.8".parse().unwrap(), false));
+        for ip in [
+            "8.8.8.8",
+            "168.63.129.15",
+            "192.0.1.1",
+            "2606:4700:4700::1111",
+            "2001:200::1",
+            "2001:4860:4860::8888",
+            "3fff:1000::1",
+        ] {
+            assert!(addr_allowed(ip.parse().unwrap(), false), "{ip}");
+        }
     }
 
     /// A reference of the address ranges a destination may not be at, by prefix.
     fn private_v4(a: std::net::Ipv4Addr) -> bool {
         let n = u32::from(a);
-        let nets: [(u32, u32); 14] = [
+        let nets: [(u32, u32); 17] = [
             (0x0000_0000, 8),
             (0x0a00_0000, 8),
             (0x6440_0000, 10),
             (0x7f00_0000, 8),
             (0xa9fe_0000, 16),
             (0xac10_0000, 12),
+            (0xc000_0000, 24),
             (0xc000_0200, 24),
+            (0xc058_6300, 24),
+            (0xa83f_8110, 32),
             (0xc0a8_0000, 16),
             (0xc612_0000, 15),
             (0xc633_6400, 24),
@@ -1164,27 +1186,29 @@ mod props {
             prop_assert_eq!(addr_allowed(IpAddr::V6(v4.to_ipv6_mapped()), false), !private_v4(v4));
             prop_assert!(addr_allowed(IpAddr::V4(v4), true));
             // (the IPv6 forms that reach an IPv4 address, each the address's
-            // answer: NAT64's well-known prefix, 6to4, IPv4-compatible)
+            // answer: NAT64's well-known prefix, 6to4)
             let [a0, a1, a2, a3] = v4.octets();
             let (hi, lo) = (u16::from_be_bytes([a0, a1]), u16::from_be_bytes([a2, a3]));
             for (form, v6) in [
                 ("nat64", std::net::Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, hi, lo)),
                 ("6to4", std::net::Ipv6Addr::new(0x2002, hi, lo, 0, 0, 0, 0, 1)),
-                ("compatible", std::net::Ipv6Addr::new(0, 0, 0, 0, 0, 0, hi, lo)),
             ] {
                 prop_assert_eq!(addr_allowed(IpAddr::V6(v6), false), !private_v4(v4), "{} {}", form, v6);
             }
-            // (NAT64's local-use prefix: where it leads is the network's own)
-            let local = std::net::Ipv6Addr::new(0x64, 0xff9b, 1, 0, 0, 0, hi, lo);
-            prop_assert!(!addr_allowed(IpAddr::V6(local), false));
+            // (any other address: global unicast alone, 2000::/3, less what it reserves; half
+            // of them drawn near a reserved one's first two segments)
+            let near: [u128; 5] = [0x2001_0000, 0x2001_0200, 0x2001_0db8, 0x3fff_0000, 0x3fff_1000];
+            let b = match b as usize % 10 {
+                i @ 0..5 => (near[i] << 96) | (b >> 32),
+                _ => b,
+            };
             let v6 = std::net::Ipv6Addr::from(b);
             let embeds = v6.to_ipv4_mapped().is_some() || v6.segments()[..2] == [0x64, 0xff9b]
-                || v6.segments()[0] == 0x2002 || v6.segments()[..6] == [0; 6];
+                || v6.segments()[0] == 0x2002;
             if !embeds {
-                let s = v6.segments()[0];
-                let private = v6.is_loopback() || v6.is_unspecified() || s >> 8 == 0xff
-                    || s >> 9 == 0xfc >> 1 || s >> 6 == 0xfe80 >> 6;
-                prop_assert_eq!(addr_allowed(IpAddr::V6(v6), false), !private);
+                let reserved = b >> 105 == 0x2001_0000 >> 9 || b >> 96 == 0x2001_0db8
+                    || b >> 108 == 0x3fff_0000 >> 12;
+                prop_assert_eq!(addr_allowed(IpAddr::V6(v6), false), b >> 125 == 1 && !reserved);
             }
         }
 
