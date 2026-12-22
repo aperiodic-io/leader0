@@ -248,7 +248,7 @@ def verdict(base, head, threshold, lower=False):
     """(ok, head/base of the best runs, median of head/base pair by pair); `lower`: a metric
     where less is better (a stall), judged on its reciprocal by the same rule."""
     if lower:
-        # (the floor only keeps a 0 from dividing: every row's values are far above it)
+        # (the floor only keeps a 0 from dividing)
         base, head = [1 / max(x, 0.001) for x in base], [1 / max(x, 0.001) for x in head]
     best = max(head) / max(base) if max(base) else 0
     pairs = median([h / b if b else 0 for b, h in zip(base, head)])
