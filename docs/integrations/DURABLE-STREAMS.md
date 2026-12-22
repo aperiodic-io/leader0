@@ -21,9 +21,12 @@ npm install @durable-streams/client@0.2.7
 
 ```sh
 node app.mjs
+node app.mjs  # a restart: its events are stored too
 ```
 
 ```js app.mjs
+import { randomUUID } from "node:crypto"
+
 import { DurableStream, IdempotentProducer, stream } from "@durable-streams/client"
 
 const url = process.env.LEADER0_URL + "/v1/stream/chat"
@@ -32,8 +35,16 @@ const headers = { Authorization: "Bearer " + process.env.LEADER0_KEY }
 const chat = await DurableStream.create({ url, headers, contentType: "application/json" })
 await chat.append(JSON.stringify({ n: 1 }))
 
-// A producer's batches are stored once, however often they are sent.
-const producer = new IdempotentProducer(chat, "writer-1", { autoClaim: true })
+// A producer's batch is stored once, however often the client sends it: a retry has the same
+// producer id, epoch and sequence. So a new run takes a new id, or its first batches would be
+// taken for the last run's. A refused batch is reported to `onError`, not thrown by `flush`.
+const producer = new IdempotentProducer(chat, "writer-" + randomUUID(), {
+  autoClaim: true,
+  onError: (error) => {
+    console.error(error)
+    process.exitCode = 1
+  },
+})
 for (const n of [2, 3, 4]) producer.append(JSON.stringify({ n }))
 await producer.flush()
 
@@ -98,6 +109,10 @@ they only read.
 The Yjs server keeps documents on a Durable Streams server: give it the gateway's URL and your
 token. Its optional snapshot webhooks need the protocol's subscription API (`__ds`), which the
 gateway does not serve.
+
+The Yjs server checks no credentials of its own: it sends your token with whatever reaches it.
+Keep it on loopback or behind your app's authentication, and give it a token limited to the
+prefix its documents are under.
 
 ```console
 npm install @durable-streams/y-durable-streams@0.2.9 yjs@13.6.33 y-protocols@1.0.7 lib0@0.2.117
@@ -209,16 +224,16 @@ console.log("resumed:", text)
 passes against the gateway but for nine tests of one difference: a fork here is a copy, so a
 deleted source is gone rather than kept (soft-deleted) for its forks. Its skipped tests are of
 subscriptions (`__ds`), which the gateway does not serve. The suite takes no token, so a proxy
-adds it:
+adds it. npm 10 needs `--legacy-peer-deps` to install it:
 
 ```console
-npm install @durable-streams/server-conformance-tests@0.3.7 vitest@4.1.12
+npm install --legacy-peer-deps @durable-streams/server-conformance-tests@0.3.7 vitest@4.1.12
 ```
 
 ```sh
 node proxy.mjs > port &
 while [ ! -s port ]; do sleep 0.1; done
-PROXY="http://127.0.0.1:$(cat port)" vitest run --reporter=json --outputFile=report.json || true
+PROXY="http://127.0.0.1:$(cat port)" npx vitest run --reporter=json --outputFile=report.json || true
 kill $!
 ```
 

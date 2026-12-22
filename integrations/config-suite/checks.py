@@ -130,7 +130,8 @@ def durable(gw, stream):
 
 
 def durable_client(gw):
-    assert json.loads(durable(gw, "chat")) == [{"n": n} for n in (1, 2, 3, 4)], durable(gw, "chat")
+    # (the page runs the app twice: what a restarted writer appends is stored too)
+    assert json.loads(durable(gw, "chat")) == [{"n": n} for n in (1, 2, 3, 4)] * 2, durable(gw, "chat")
     assert '[{"n":1},{"n":2},{"n":3},{"n":4}]' in gw.said, gw.said
 
 
