@@ -284,6 +284,7 @@ fn config(dir: &std::path::Path, peer_token: Option<&str>) -> NodeConfig {
         id: 1,
         domain: "b".into(),
         addr: "tcp://127.0.0.1:1".parse().unwrap(),
+        group: None,
     }];
     c.rpc_timeout_ms = 50; // nobody listens there
     c

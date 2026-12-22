@@ -1554,6 +1554,7 @@ mod props_serve {
                 id: 1,
                 domain: "b".into(),
                 addr,
+                group: None,
             }];
             let n: Arc<NodeOf<Edition>> = NodeOf::open(c).await.unwrap();
             let b = batch("s", 1, 0, b"x");
@@ -1595,6 +1596,7 @@ mod props_serve {
                         id: 1,
                         domain: "a".into(),
                         addr: String::new(),
+                        group: None,
                     }],
                     dedup: None,
                 };

@@ -40,6 +40,7 @@ async fn a_node_alone_names_itself_for_every_stream_and_takes_no_key() {
         id: 3,
         domain: "z".into(),
         addr: String::new(),
+        group: None,
     };
     assert_eq!((nodes, dedup), (vec![me], Some((60_000, 7))));
 }

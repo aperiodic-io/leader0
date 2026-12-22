@@ -68,6 +68,7 @@ fn configs(
                     id: j,
                     domain: DOMAINS[j as usize].into(),
                     addr: addrs[j as usize].clone(),
+                    group: None,
                 })
                 .collect();
             c.rpc_timeout_ms = PATIENCE.as_millis() as u64;
@@ -1787,6 +1788,7 @@ mod model_owner_copies {
                     id: i as u32,
                     domain: c.cfgs[i].domain.clone(),
                     addr: format!("tcp://{}", c.cfgs[i].listen_tcp.unwrap()),
+                    group: None,
                 })
                 .collect();
             let five = Rules {
@@ -1794,6 +1796,7 @@ mod model_owner_copies {
                 target_copies: 5,
                 copies: Default::default(),
                 owned: Default::default(),
+                groups: vec![],
             };
             // old owner on the three-node list, no event yet
             let old_owner = Owner::takeover_on(c.mc.clone(), on[0], stream, 1)
@@ -1925,6 +1928,7 @@ mod model_owner_copies {
                     id: i as u32,
                     domain: c.cfgs[i].domain.clone(),
                     addr: format!("tcp://{}", c.cfgs[i].listen_tcp.unwrap()),
+                    group: None,
                 })
                 .collect();
             let rules = Rules {
@@ -1932,6 +1936,7 @@ mod model_owner_copies {
                 target_copies: 3,
                 copies: Default::default(),
                 owned: Default::default(),
+                groups: vec![],
             };
             assert!(c.nodes[0].adopt_list(1, members, rules).await.unwrap());
             c.nodes[2].shutdown().await;
@@ -1983,6 +1988,7 @@ mod model_owner_copies {
                     id: i as u32,
                     domain: c.cfgs[i].domain.clone(),
                     addr: format!("tcp://{}", c.cfgs[i].listen_tcp.unwrap()),
+                    group: None,
                 })
                 .collect();
             let five = Rules {
@@ -1990,6 +1996,7 @@ mod model_owner_copies {
                 target_copies: 5,
                 copies: Default::default(),
                 owned: Default::default(),
+                groups: vec![],
             };
             for n in &c.nodes {
                 assert!(
@@ -2070,6 +2077,7 @@ mod model_owner_dropped {
                 id: i as u32,
                 domain: c.cfgs[i].domain.clone(),
                 addr: format!("tcp://{}", c.cfgs[i].listen_tcp.unwrap()),
+                group: None,
             })
             .collect();
         let rules = Rules {
@@ -2077,6 +2085,7 @@ mod model_owner_dropped {
             target_copies: 3,
             copies: Default::default(),
             owned: Default::default(),
+            groups: vec![],
         };
         assert!(
             c.nodes[i]
@@ -2482,12 +2491,14 @@ mod model_owner_shrunk {
     async fn adopt(c: &Cluster, i: usize, version: u64, copies: u8) {
         let members: Vec<Member> = (0..5)
             .map(|i| Member {
+                group: None,
                 id: i as u32,
                 domain: c.cfgs[i].domain.clone(),
                 addr: format!("tcp://{}", c.cfgs[i].listen_tcp.unwrap()),
             })
             .collect();
         let rules = Rules {
+            groups: vec![],
             scheme: PLACEMENT_SCHEME,
             target_copies: copies,
             copies: Default::default(),

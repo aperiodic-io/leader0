@@ -1842,6 +1842,7 @@ mod model {
             id: 1,
             domain: "d1".into(),
             addr: "tcp://127.0.0.1:7001".parse().unwrap(),
+            group: None,
         }];
         // (a cluster's export with no object_store is refused before anything is written)
         let d2 = tempfile::tempdir().unwrap();
@@ -1901,6 +1902,7 @@ mod model {
             id: 1,
             domain: "d1".into(),
             addr: "tcp://127.0.0.1:7001".parse().unwrap(),
+            group: None,
         }];
         let o = serde_json::json!({ "url": format!("file://{}", store.path().display()) });
         let o: ObjectStoreConfig = serde_json::from_value(o).unwrap();
@@ -1964,6 +1966,7 @@ mod model {
             id: 1,
             domain: "d1".into(),
             addr: "tcp://127.0.0.1:7001".parse().unwrap(),
+            group: None,
         }];
         let o = serde_json::json!({ "url": format!("file://{}", store.path().display()) });
         c.object_store = Some(serde_json::from_value(o).unwrap());

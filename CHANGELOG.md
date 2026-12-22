@@ -77,6 +77,11 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   every node was sent every peer's whole list each repair pass. A node of the release before answers
   its list, as before.
 
+- A cluster's nodes may be laid out in placement groups (`leader0-node place --groups-of [N]`, or a
+  `group` for each node of the list): a stream is then on nodes of one group, so a node added
+  or lost moves streams of its group alone (docs/runbooks/placement-groups.md). Off unless a list
+  names groups.
+
 - The model proxy records a call's path without the keys in its query (`?key=`): their values are
   `REDACTED` in the session's stream (docs/PROXY.md). A recording made before still holds them:
   delete the streams of sessions whose calls carried a key so, or replace the key.

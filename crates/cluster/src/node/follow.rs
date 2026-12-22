@@ -69,6 +69,7 @@ mod model_follow {
             id,
             domain: format!("d{id}"),
             addr: format!("tcp://{at}").parse().unwrap(),
+            group: None,
         }
     }
 

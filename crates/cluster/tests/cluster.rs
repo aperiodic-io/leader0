@@ -73,6 +73,7 @@ fn cluster(n: u32, domains: &[&str]) -> Cluster {
                     id: j,
                     domain: domains[j as usize].into(),
                     addr: addrs[j as usize].clone(),
+                    group: None,
                 })
                 .collect();
             c.rpc_timeout_ms = 500;
@@ -4780,6 +4781,7 @@ mod props_move {
             id,
             domain: DOMAINS[id as usize].into(),
             addr: c.addrs[id as usize].to_string(),
+            group: None,
         };
         ids.iter().map(member).collect()
     }
@@ -4791,6 +4793,7 @@ mod props_move {
             target_copies: target,
             copies: classes.iter().map(|(k, c)| (k.to_string(), *c)).collect(),
             owned: Default::default(),
+            groups: vec![],
         }
     }
 
@@ -8418,6 +8421,7 @@ mod props_tail {
                 id,
                 domain: DOMAINS[id as usize].into(),
                 addr: c.addrs[id as usize].to_string(),
+                group: None,
             })
             .collect();
         for n in &nodes {
