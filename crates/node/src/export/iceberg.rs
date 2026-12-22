@@ -7,7 +7,7 @@
 use super::bounds;
 use super::*;
 use apache_avro::types::Value as Avro;
-use apache_avro::{Reader as AvroReader, Schema as AvroSchema, Writer as AvroWriter};
+use apache_avro::{Schema as AvroSchema, Writer as AvroWriter};
 
 const FORMAT_VERSION: u8 = 2;
 /// How many snapshots (and log entries) the metadata keeps: each holds every watermark, so
@@ -542,79 +542,30 @@ fn write_manifest_list_bytes(
     Ok(w.into_inner()?)
 }
 
-/// A reader of an Avro file from the store, its writer schema read (the header) and checked.
-///
-/// `apache-avro` decodes a value by the writer schema in the file's own header, by a recursion
-/// a level of the value: a schema that names a type and refers to it again (a record holding
-/// itself) nests a value as deep as its bytes go, and the stack overflowed, which aborts the
-/// process (code review of this change:
-/// `a_manifest_whose_schema_refers_to_itself_is_refused_before_it_is_decoded`). Neither this
-/// node's manifests nor Iceberg's refer to a named type, so one that does is refused; without a
-/// reference a value nests no deeper than its schema, whose JSON `serde_json` reads to 128
-/// levels at most.
-fn avro_reader(bytes: &[u8]) -> Result<AvroReader<'static, std::io::Cursor<Vec<u8>>>> {
+/// Each value of an Avro file from the store, decoded by the writer schema in the file's own
+/// header, to `each`. `apache-avro` decodes a block only once `bounds::avro_block` has walked
+/// all of it: no value that refers to a named type (the stack), and none past its bytes or the
+/// file's budget (the memory).
+fn avro_values(bytes: &[u8], mut each: impl FnMut(Avro) -> Result<()>) -> Result<()> {
     let plain = bounds::avro_plain(bytes, bounds::INFLATED_BYTES)?;
-    let reader = AvroReader::new(&plain.bytes[..])?;
-    let mut todo = vec![reader.writer_schema()];
-    while let Some(s) = todo.pop() {
-        match s {
-            AvroSchema::Ref { name } => bail!("an Avro schema that refers to {name}"),
-            AvroSchema::Record(r) => {
-                ensure!(
-                    r.fields.iter().all(|f| avro_min_bytes(&f.schema) > 0),
-                    "an Avro record of a field no bytes encode"
-                );
-                todo.extend(r.fields.iter().map(|f| &f.schema))
-            }
-            AvroSchema::Array(a) => {
-                ensure!(
-                    avro_min_bytes(&a.items) > 0,
-                    "an Avro array of items no bytes encode"
-                );
-                todo.push(&a.items)
-            }
-            AvroSchema::Map(m) => todo.push(&m.types),
-            AvroSchema::Union(u) => todo.extend(u.variants()),
-            _ => {}
+    let schema = plain.schema.context("an Avro file of no schema")?;
+    let schema = AvroSchema::parse(&serde_json::from_slice(schema)?)?;
+    let reader = apache_avro::reader::datum::GenericDatumReader::builder(&schema).build()?;
+    let mut budget = bounds::Budget::new(bounds::FILE_BYTES);
+    for (values, block) in &plain.blocks {
+        bounds::avro_block(&schema, *values, &mut budget, block)?;
+        let mut block = &block[..];
+        for _ in 0..*values {
+            each(reader.read_value(&mut block)?)?;
         }
     }
-    let mut budget = bounds::Budget::new(bounds::FILE_BYTES);
-    for (values, at) in &plain.blocks {
-        let block = &plain.bytes[at.clone()];
-        bounds::avro_block(reader.writer_schema(), *values, &mut budget, block)?;
-    }
-    drop(reader);
-    Ok(AvroReader::new(std::io::Cursor::new(plain.bytes))?)
-}
-
-/// The fewest bytes a value of `s` encodes in. An array's items are counted by its blocks'
-/// counts, so where they take no bytes (null, a record of nulls, a fixed of none) a few bytes
-/// make as many values as a count says: a 126-byte manifest list took 1.8 GB (a second code
-/// review of this change; `apache-avro` bounds each array, not a value). An array of such
-/// items is refused (`avro_reader`), so a value holds no more items than its block has bytes,
-/// inflated: a file's deflated blocks inflate to `bounds::INFLATED_BYTES` in all (`avro_plain`).
-/// (`s` holds no reference, `avro_reader`, so the recursion is the schema's depth: its JSON's.)
-fn avro_min_bytes(s: &AvroSchema) -> usize {
-    use apache_avro::schema::InnerDecimalSchema;
-    match s {
-        AvroSchema::Null => 0,
-        AvroSchema::Record(r) => r.fields.iter().map(|f| avro_min_bytes(&f.schema)).sum(),
-        AvroSchema::Fixed(f) => f.size,
-        AvroSchema::Decimal(d) => match &d.inner {
-            InnerDecimalSchema::Fixed(f) => f.size,
-            InnerDecimalSchema::Bytes => 1,
-        },
-        // (a duration's 12 bytes, a varint, a length, a count, a union's index or a float: one
-        // at least, all a caller asks of these)
-        _ => 1,
-    }
+    Ok(())
 }
 
 pub(super) fn read_manifest_list_bytes(bytes: &[u8]) -> Result<Vec<ManifestFileAvro>> {
-    let reader = avro_reader(bytes)?;
     let mut out = vec![];
-    for v in reader {
-        let m = apache_avro::from_value::<ManifestFileAvro>(&v?)?;
+    avro_values(bytes, |v| {
+        let m = apache_avro::from_value::<ManifestFileAvro>(&v)?;
         // (this node writes data manifests alone: one of deletes is not read as data)
         ensure!(
             m.content == 0,
@@ -623,7 +574,8 @@ pub(super) fn read_manifest_list_bytes(bytes: &[u8]) -> Result<Vec<ManifestFileA
             m.content
         );
         out.push(m);
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -679,10 +631,8 @@ struct RawEntry {
 }
 
 fn read_manifest_entries(bytes: &[u8], parts: &[PartitionFieldJson]) -> Result<Vec<RawEntry>> {
-    let reader = avro_reader(bytes)?;
     let mut out = vec![];
-    for v in reader {
-        let v = v?;
+    avro_values(bytes, |v| {
         // (0 EXISTING, 1 ADDED, 2 DELETED: any other is no status a live file is read by)
         let status = avro_i64(avro_field(&v, "status")?)?;
         ensure!(
@@ -722,7 +672,8 @@ fn read_manifest_entries(bytes: &[u8], parts: &[PartitionFieldJson]) -> Result<V
             size,
             partition,
         });
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -3956,6 +3907,8 @@ mod props_iceberg_numbers {
     /// type is refused before a value is decoded; the same schema written out once reads.
     #[test]
     fn a_manifest_whose_schema_refers_to_itself_is_refused_before_it_is_decoded() {
+        // (a count of 2^30 items, and no more)
+        const HOSTILE: &[u8] = &[0x80, 0x80, 0x80, 0x80, 0x08, 0x00];
         let recursive =
             r#"{"type":"record","name":"r","fields":[{"name":"n","type":["null","r"]}]}"#;
         let mut deep = vec![0x02; 100_000];
@@ -3963,7 +3916,7 @@ mod props_iceberg_numbers {
         let file = container(recursive, &deep);
         assert!(read_manifest_list_bytes(&file).is_err());
         assert!(read_manifest_entries(&file, &[]).is_err());
-        assert!(avro_reader(&container(recursive, &[0x00])).is_err());
+        assert!(avro_values(&container(recursive, &[0x02, 0x00]), |_| Ok(())).is_err());
         // (a reference anywhere: a map's values, an array's items)
         for inner in [
             r#"{"type":"map","values":"r"}"#,
@@ -3972,7 +3925,10 @@ mod props_iceberg_numbers {
             let s = format!(
                 r#"{{"type":"record","name":"r","fields":[{{"name":"n","type":{inner}}}]}}"#
             );
-            assert!(avro_reader(&container(&s, &[0x00])).is_err(), "{s}");
+            assert!(
+                avro_values(&container(&s, HOSTILE), |_| Ok(())).is_err(),
+                "{s}"
+            );
         }
         // (second review of this change: an array of items no bytes encode, null or a record
         // of nulls or a fixed of none, read as many as its count says: 126 bytes took 1.8 GB)
@@ -3984,7 +3940,10 @@ mod props_iceberg_numbers {
             r#"{"type":"fixed","name":"z","size":0,"logicalType":"decimal","precision":1}"#,
         ] {
             let s = format!(r#"{{"type":"array","items":{items}}}"#);
-            assert!(avro_reader(&container(&s, &[0x00])).is_err(), "{s}");
+            assert!(
+                avro_values(&container(&s, HOSTILE), |_| Ok(())).is_err(),
+                "{s}"
+            );
         }
         // (items of a byte at least read: a fixed of one, decimals, a duration's 12)
         for items in [
@@ -3994,15 +3953,40 @@ mod props_iceberg_numbers {
             r#"{"type":"fixed","name":"d","size":12,"logicalType":"duration"}"#,
         ] {
             let s = format!(r#"{{"type":"array","items":{items}}}"#);
-            assert!(avro_reader(&container(&s, &[0x00])).is_ok(), "{s}");
+            assert!(
+                avro_values(&container(&s, &[0x00]), |_| Ok(())).is_ok(),
+                "{s}"
+            );
         }
         let flat = r#"{"type":"record","name":"r","fields":[{"name":"n","type":["null","long"]}]}"#;
-        assert_eq!(
-            avro_reader(&container(flat, &[0x02, 0x04]))
-                .unwrap()
-                .count(),
-            1
-        );
+        let mut n = 0;
+        avro_values(&container(flat, &[0x02, 0x04]), |_| {
+            n += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    /// Why: a live file named after a block of no values is a live file still. `apache-avro`'s
+    /// reader of files ends at such a block, and what came after it was left out of the table
+    /// without a word.
+    #[test]
+    fn values_after_an_avro_block_of_none_are_read() {
+        let file = container(r#""long""#, &[0x02]);
+        let header = file.len() - (1 + 1 + 1 + 16);
+        let (sync, block) = (&file[header - 16..header], &file[header..]);
+        let mut none = file[..header].to_vec();
+        none.extend([0, 0]);
+        none.extend(sync);
+        none.extend(block);
+        let mut read = vec![];
+        avro_values(&none, |v| {
+            read.push(v);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(read, [Avro::Long(1)]);
     }
 
     proptest! {

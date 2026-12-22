@@ -12,6 +12,9 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   `leader0_dedup_entries{state="pending"}` is gone; on a node that mostly replicates, the other
   dedup figures (entries, memory, capped ids, the window) fall. The one-node binary is unchanged.
 
+- The Iceberg export reads the live files an Avro manifest names after a block of no values (no
+  writer we know makes one). Before, it left them out of the table without a word.
+
 - The node's release tarballs and images hold `THIRD-PARTY.txt`, the licence and notice files of
   the crates built into `leader0-node` and `leader0-node-single`
   (in the images, under `/usr/share/doc/leader0/`).
