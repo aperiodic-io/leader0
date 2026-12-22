@@ -292,6 +292,17 @@ jobs:
           suite leader0-node-single "(@community or @node) and not @community_build" || failed=1
           suite leader0-node "(@core or @cluster) and not @node" || failed=1
           [ -z "$failed" ]
+      # (the agents' scenarios run the SDKs and other tools' clients against the gateway: the SDKs'
+      # codec, node, and python3 with the OpenTelemetry SDK, what docs/QUERY-TRACES.md's examples
+      # import, the A2A SDK and the OpenAI Agents SDK, these two pinned and hashed whole)
+      - run: clients/codec/build.sh
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/agents" && export PATH="$RUNNER_TEMP/agents/bin:$PATH"
+          echo "$RUNNER_TEMP/agents/bin" >> "$GITHUB_PATH"
+          python3 -m pip install opentelemetry-sdk==1.45.3 opentelemetry-exporter-otlp-proto-http==1.45.3 \
+            polars==2.2.0 deltalake==1.7.0 pyarrow==27.0.0
+          python3 -m pip install --require-hashes -r crates/acceptance-agents/tests/acceptance/a2a-requirements.txt
+          python3 -m pip install --require-hashes -r crates/acceptance-agents/tests/acceptance/agents-requirements.txt
       - run: cargo test --locked -p leader0-acceptance-agents --test acceptance -- --tags "not @nightly"
 
   # Wall-clock throughput, the pull request against its merge base on this one runner, runs

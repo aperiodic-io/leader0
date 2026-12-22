@@ -1,6 +1,6 @@
 //! What the doors ask of tenancy. The Community gateway's is
-//! `Operator`: the operator's tokens, each with its prefixes, and nothing else. The Enterprise
-//! gateway's, another crate's `Admit`, adds a tenant's rate and quotas, the usage ledger and
+//! `Operator`: the operator's tokens, each with its prefixes, and nothing else. Another
+//! crate's `Admit`, a gateway with its own admission, adds a tenant's rate and quotas, the usage ledger and
 //! the control plane's keys (`pk_<tenant>_<key>_<secret>`).
 
 use crate::Config;
@@ -103,17 +103,17 @@ impl Held for Free {
 
 impl Admit for Operator {
     fn check(&self, cfg: &Config) -> anyhow::Result<()> {
-        let enterprise = "the Enterprise gateway's (leader0-gateway)";
+        let own = "kept by a gateway with its own admission";
         for t in &cfg.tokens {
             anyhow::ensure!(
                 t.append_bytes_per_s.is_none(),
-                "a token's append_bytes_per_s is a tenant's rate: {enterprise}"
+                "a token's append_bytes_per_s is a tenant's rate, {own}"
             );
         }
         let usage = (cfg.usage_interval_ms, cfg.stored_interval_ms);
         anyhow::ensure!(
             usage == (crate::usage_interval_ms(), crate::stored_interval_ms()),
-            "usage_interval_ms and stored_interval_ms are the usage ledger's: {enterprise}"
+            "usage_interval_ms and stored_interval_ms are the usage ledger's, {own}"
         );
         Ok(())
     }
@@ -148,7 +148,7 @@ impl Admit for Operator {
 }
 
 /// A tenancy for the doors' tests: what each tenant used, a rate counted here (`Limiter`, as
-/// the Enterprise gateway counts one while no node answers), and quotas a test sets.
+/// a gateway that shares one through the nodes counts it while none answers), and quotas a test sets.
 #[cfg(any(test, feature = "testkit"))]
 pub mod testing {
     use super::*;
@@ -414,7 +414,7 @@ mod props {
 
     /// Why: the Community gateway serves the operator's tokens and no tenancy.
     /// A config that asks for a tenant's rate or the usage ledger
-    /// must not start it as though it had them: it is refused, naming the Enterprise gateway;
+    /// must not start it as though it had them: it is refused, naming a gateway with its own admission;
     /// and what it does serve admits and counts nothing, knows no key and keeps no ledger.
     #[tokio::test]
     async fn the_operator_s_gateway_serves_its_tokens_and_refuses_a_tenant_s_rate_and_ledger() {
@@ -428,7 +428,7 @@ mod props {
             .unwrap_err()
             .to_string();
         assert!(
-            e.contains("append_bytes_per_s") && e.contains("Enterprise"),
+            e.contains("append_bytes_per_s") && e.contains("own admission"),
             "{e}"
         );
         for more in [

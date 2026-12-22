@@ -1222,7 +1222,7 @@ async fn a_key_s_tenant_and_its_links_are_its_tenancy_s_to_say() {
     };
     assert!(Http::open(&cfg(None)).is_ok());
     let e = Http::open(&cfg(Some(1000))).map(|_| ()).unwrap_err();
-    assert!(format!("{e:#}").contains("Enterprise"), "{e:#}");
+    assert!(format!("{e:#}").contains("own admission"), "{e:#}");
     drop(node);
 }
 
