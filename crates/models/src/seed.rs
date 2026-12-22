@@ -27,6 +27,10 @@
 //!   (`LocalNode::open`). Off: its window is lost with its memory, and a retry after a restart is
 //!   stored again (`OnceStored`).
 //!
+//! The model's node drops against every id it holds, as the code did before `drop_acked_only`
+//! (`Claim::Acked` in mesh_a.rs). Since, a replica and a repair hold no ids and only a node alone
+//! rebuilds its window, so `local` has no code any more and `rebuild` is the one-node binary's.
+//!
 //! What is not a rule: one seed on every node. No digest leaves its node, so each node's may be
 //! its own, and a new one at every start. Not modelled: a chance collision on one node and not
 //! on another (n / 2^64 at random ids), which drops the event on that node alone.

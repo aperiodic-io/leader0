@@ -56,7 +56,6 @@ impl<A: Addon> LocalNode<A> {
                 // checkpoint failed (the pass reports that): a look sorts the streams in RAM
                 // under the store's lock, so the next one waits longer
                 node.look(crate::gate::available_memory());
-                node.index_dedup().await;
                 let left = node.relieve().await.unwrap_or(Some(0));
                 drop(node);
                 let wait = relief_wait(left);

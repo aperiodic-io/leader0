@@ -7885,9 +7885,9 @@ mod props_export {
 }
 
 /// an earlier change on a replica (the `DedupGap` model's `release`, crates/models/src/dedup_gap.rs): a
-/// writer's batch past a gap reached this node as a peer's copy; its newer epoch's first copy
-/// releases the stranded batch's ids here too, so after a failover this node does not drop the
-/// writer's resend under the same ids.
+/// writer's batch past a gap was accepted here and its newer epoch's first batch by a peer: its
+/// copy releases the stranded batch's ids here too, so after a failover back this node does not
+/// drop the writer's resend under the same ids.
 #[cfg(test)]
 mod model_dedup_gap {
     use super::*;
@@ -7901,21 +7901,21 @@ mod model_dedup_gap {
         Batch::encode_keyed(&log, seq, &[(seq, key, &b"v"[..])]).unwrap()
     }
 
-    /// Why: an event acked and never read is lost. The replica recorded the stranded `y`'s id;
-    /// the writer's epoch 2 reached it as a copy, then the writer's resend of `y` in epoch 2
-    /// came to it as their origin: dropped as a duplicate of the copy no reader reads.
+    /// Why: an event acked and never read is lost. This node took the stranded `y` and claimed
+    /// its id; the writer's epoch 2 reached it as a peer's copy, then the writer's resend of `y`
+    /// in epoch 2 came to it as their origin: dropped as a duplicate of the copy no reader reads.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_replica_releases_a_stranded_batch_s_ids_when_its_writer_s_newer_epoch_arrives() {
         let d = tempfile::tempdir().unwrap();
         let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
         c.dedup_window_ms = Some(300_000);
         let node = Node::open(c).await.unwrap();
-        for b in [keyed(1, 1, b"y"), keyed(2, 0, b"x")] {
-            assert_eq!(
-                node.replicate(b, true, (1, 0), None).await.status,
-                AckStatus::Ok
-            );
-        }
+        let held = || node.local.dedup.lock().as_ref().map(|d| d.len());
+        assert!(node.append(1, keyed(1, 1, b"y")).await.is_success());
+        assert_eq!(held(), Some(1), "y claimed");
+        let copy = node.replicate(keyed(2, 0, b"x"), true, (1, 0), None).await;
+        assert_eq!(copy.status, AckStatus::Ok);
+        assert_eq!(held(), Some(0), "y released, and a copy's ids are not held");
         assert!(node.append(1, keyed(2, 1, b"y")).await.is_success());
         let (bs, _) = (node.local.store.read_cursor("s", &Cursor::new(), 1 << 20)).unwrap();
         let read: Vec<Vec<u8>> = (bs.into_iter().map(|b| Batch::parse(b).unwrap()))

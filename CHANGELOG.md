@@ -6,6 +6,12 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- A node with peers holds dedup ids of the batches it accepted alone: not of its peers' copies,
+  of what repair brought, or of its log at a restart, none of which could drop an event. Its
+  restart reads no dedup window back (1.4 s of CPU per GiB of it) and
+  `leader0_dedup_entries{state="pending"}` is gone; on a node that mostly replicates, the other
+  dedup figures (entries, memory, capped ids, the window) fall. The one-node binary is unchanged.
+
 - The node's release tarballs and images hold `THIRD-PARTY.txt`, the licence and notice files of
   the crates built into `leader0-node` and `leader0-node-single`
   (in the images, under `/usr/share/doc/leader0/`).

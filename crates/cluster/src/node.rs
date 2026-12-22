@@ -3484,8 +3484,7 @@ impl<T: Tenancy> NodeOf<T> {
                         "the disk is under the write gate's floor: repair waits for room"
                     );
                 };
-                // the page's batches go to the log together: one group commit, not one each.
-                // Every batch that was stored has its dedup ids recorded, whichever failed
+                // the page's batches go to the log together: one group commit, not one each
                 let stored = futures::future::join_all(
                     page.iter().map(|b| self.local.store_local(b, false)),
                 );
@@ -3502,16 +3501,6 @@ impl<T: Tenancy> NodeOf<T> {
                                 c.replicated_events += b.kept();
                                 c.replicated_bytes += b.bytes.len() as u64;
                             });
-                            // as a replica records the ids the origin kept: a node that got the
-                            // batch only by repair dedups its events too. Limitation: its ids count
-                            // from the repair, so an old batch's are kept up to a window too long
-                            // (not one past a gap its writer's newer epoch left: never read)
-                            let stranded = self.local.store.stranded(&b.id);
-                            if let Some(d) = self.local.dedup.lock().as_mut().filter(|_| !stranded)
-                            {
-                                let ds: Vec<u64> = digests(b).into_iter().map(|(_, h)| h).collect();
-                                d.record(&b.id.log.stream, &ds, dedup_now_s());
-                            }
                         }
                         // (what this node forgot is a peer's to keep, not missing here)
                         Local::Duplicate | Local::Expired(_) => {}

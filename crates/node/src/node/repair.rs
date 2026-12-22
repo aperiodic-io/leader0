@@ -32,15 +32,14 @@ impl<A: Addon> LocalNode<A> {
         self.store.replace(theirs, lsn);
         // the events this node held under the identity are the winner's now: the loser's ids
         // leave the window (a claim of one, confirmed, dropped a later copy of an event the
-        // node no longer held), and the winner's are recorded as a replica's are (they drop
-        // nothing: `drop_acked_only`)
+        // node no longer held); the winner's, a peer's copy's, would drop nothing
+        // (`drop_acked_only`)
         let compacted = self.compact.lock().contains_key(&id.log.stream);
-        if let Some(d) = self.dedup.lock().as_mut().filter(|_| !compacted) {
-            let ids = |b: &Batch| -> Vec<u64> { digests(b).into_iter().map(|(_, h)| h).collect() };
-            if let Some(ours) = &ours {
-                d.release(&id.log.stream, &ids(ours));
-            }
-            d.record(&id.log.stream, &ids(theirs), dedup_now_s());
+        if let (Some(d), Some(ours)) = (self.dedup.lock().as_mut(), &ours)
+            && !compacted
+        {
+            let ids: Vec<u64> = digests(ours).into_iter().map(|(_, h)| h).collect();
+            d.release(&id.log.stream, &ids);
         }
         if let Some(x) = self.ext() {
             x.replaced(&theirs.id.log, theirs.id.first_seq);

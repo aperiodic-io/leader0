@@ -141,8 +141,8 @@ pub struct NodeConfig {
     /// no window. Events without a key are never dropped.
     #[serde(default = "dedup_window_ms")]
     pub dedup_window_ms: Option<u64>,
-    /// At most this many dedup ids per stream (~28 bytes each where the stream is accepted, 8
-    /// where it is only replicated); past it the stream's window shortens.
+    /// At most this many dedup ids per stream (~28 bytes each); past it the stream's window
+    /// shortens.
     #[serde(default = "dedup_max_entries")]
     pub dedup_max_entries: usize,
     /// At most this many dedup ids across every stream: past it every stream's window
@@ -293,7 +293,7 @@ pub struct NodeConfig {
     #[serde(skip)]
     pub hold_control_commit: Option<Arc<std::sync::Mutex<()>>>,
     /// The node runs alone for good (the one-node binary, `community::run`): it acknowledges
-    /// every batch at its one copy, so a restart's rebuilt dedup window counts as acknowledged
+    /// every batch at its one copy, so a restart rebuilds its dedup window, as acknowledged
     /// (`Streams::record_acked`). Set by the binary, never by a config file: a cluster's node
     /// learns its peers after it opens.
     #[serde(skip)]

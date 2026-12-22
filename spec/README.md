@@ -53,7 +53,7 @@ export, the SDK's agent features, the gateway and its products) are in
 | Wire codecs: batches (every format), acks, append and replicate bodies, log keys, compacted-stream snapshots, repair's inventory answer (binary; JSON refused) | proptest | The bytes come from the network or the disk; Kani does not finish them (below) | `mod props` in `crates/wire/src/proto.rs` and `crates/node/src/node/props.rs` |
 | A client's batch carries an identity a node can keep (findings 10 and 11): a client's batch under the last epoch (`u64::MAX`, which no delete's floor reaches) or whose header names a CRC other than its own as its identity (which every node would take for a retry of that batch, or a conflict with it) is refused before it is acknowledged (`client_refuses`); a peer's is not checked again | proptest, unit, acceptance | any epoch (the last, the one before it, small ones) and a forged identity or none, keyed and compressed batches: refused exactly under the last epoch or a forged identity, with its identity, and never for a peer; `features/storage.feature` (a 1-node cluster, both editions). Not verified: logs written under the last epoch before this refusal stay undeletable (a versioned `__floors` change, deferred). The identity is 64 bits from an earlier change (below, `Identity`); a batch of a format before 3 keeps its CRC-32 identity | `node::props::a_client_s_batch_is_refused_under_the_last_epoch_or_another_s_identity` |
 | Batch identity 64 bits wide: a retry is matched by its id and its identity, and other bytes under the id are a conflict, however their CRC was forged; a dedup rewrite keeps the identity; old-format batches and records keep theirs across the upgrade | `leader0-models` (`Identity`), proptest, Kani, acceptance | One id, contents of one forged CRC and one whose own identity is 0, each in the old format or the new, a dedup rewrite, an upgrade. Invariants `DifferentIsConflict` (other bytes are never a duplicate, unless both are of the old format) and `RetryIsDuplicate`. Each rule off fails: `wide` (the 64-bit hash, `MC_identity_narrow`), `keep` (a rewrite carries the identity, `MC_identity_renamed`), `whole` (a batch whose own identity is 0 is kept whole, `MC_identity_zero`), `legacy` (an old-format batch keeps its CRC as its identity, `MC_identity_rehashed`); 187 states. The code: `proto::props::two_batches_of_one_crc_are_two_identities` (failed first: two batches of one forged CRC had one identity), the record's 64-bit tag and format 2's read (`record::tests`, Kani `record::proofs`), the log of format 2 read and appended in 3 (`log::model_format`), the Go SDK's format-2 read. An ack names the identity folded to 32 bits (`ack_crc`): the node decides at 64 (`Store::reserve`), and the ack's word only tells acks apart, so acks stay 10 bytes and no peer protocol changes. `features/formats.feature`: other bytes under a batch's id with its CRC are a conflict, before and after a restart, and the batch again a retry. The nodes' own records are the bytes the release before wrote, which their peers of that release take in a rollout: a reader's position in format 2 (`Batch::encode_keyed_v2`), a delete's floor and an audit record in format 1 (`Batch::encode_v1`), pinned to that release's bytes (`proto::props_golden::a_node_s_own_records_are_the_bytes_of_the_release_before`, `tenants::model_audit::an_audit_record_s_batch_is_the_bytes_of_the_release_before`). An audit record is built again by whichever node leads (the Audit model, Same), so a record a leader of the release before left pending and a leader of this one builds again must be the same bytes: in format 2 it was a conflict and dropped (review of an earlier change; `features/upgrade.feature`, "An audit record left pending by a leader of the previous release is stored once by a leader of this one", @nightly, from the commit this release comes from: the pinned previous release's control-plane messages are another version, and nodes of the two make no control plane). Not verified: two batches of the old format under one id with one CRC stay one (an old client's, or a node's own record, which the node builds as the release before did; the release's SDKs write format 3). A dedup id across an SDK upgrade: an SDK before sent its 8-byte xxh3, this release's sends the id, so a retry across the switch is stored twice (docs/ARCHITECTURE.md, Upgrading: drain the producer or wait out the window) | `crates/models/src/identity.rs`, `proto::props`, `record::tests`, `record::proofs`, `log::model_format`, `features/formats.feature` |
-| The nodes' dedup seed: each node hashes dedup ids by a secret of its own, drawn at its start and held in memory alone; a replica and a repair record a batch's ids by their own digests of its keys, and a start rebuilds the window from the log by the new secret; no producer crafts two ids of one digest | `leader0-models` (`Seed`), proptest, acceptance | Two nodes of two secrets, the honest id `K` sent twice and two ids `X`, `Y` crafted to collide under the public seed, a crash and a restart (a new secret). Invariants `NoWrongDrop` (no event dropped as a duplicate of an id never stored) and `OnceStored` (a retry within the window is stored once through a crash, a restart and a failover). Each rule off fails: `secret` (the stream's name as the seed, `MC_seed_public`), `local` (a replica records its own digests of the keys, not the origin's, `MC_seed_origin_digests`), `rebuild` (a start rebuilds the window by its new secret, `MC_seed_no_rebuild`); 60 states. One seed on every node is no rule: no digest leaves its node. The code: `dedup::props_seed::two_nodes_hash_the_same_id_differently` and `a_secret_is_fixed_only_before_it_is_drawn` (the test hook, `fix_secret`; both failed first: no secret), the SDKs send ids as they are (`props_dedup_id`, failed first; Go's `DedupKey`), and what a process indexes ids by in its memory alone (a consumer's window, the batches in flight, the archive's and an export's ids, a door's record names) is seeded by a secret of the process (`proto::id_digest`). `features/dedup.feature`: a retry met through a failover to a node of another secret and a restart of every node. Not verified: below | `crates/models/src/seed.rs`, `dedup::props_seed`, `props_dedup_id` (`clients/rust`), `features/dedup.feature` |
+| The nodes' dedup seed: each node hashes dedup ids by a secret of its own, drawn at its start and held in memory alone; a node alone's start rebuilds the window from the log by the new secret (a replica and a repair hold no ids, `drop_acked_only`); no producer crafts two ids of one digest | `leader0-models` (`Seed`), proptest, acceptance | Two nodes of two secrets, the honest id `K` sent twice and two ids `X`, `Y` crafted to collide under the public seed, a crash and a restart (a new secret). Invariants `NoWrongDrop` (no event dropped as a duplicate of an id never stored) and `OnceStored` (a retry within the window is stored once through a crash, a restart and a failover). Each rule off fails: `secret` (the stream's name as the seed, `MC_seed_public`), `local` (a replica records its own digests of the keys, not the origin's, `MC_seed_origin_digests`), `rebuild` (a start rebuilds the window by its new secret, `MC_seed_no_rebuild`); 60 states. One seed on every node is no rule: no digest leaves its node. The code: `dedup::props_seed::two_nodes_hash_the_same_id_differently` and `a_secret_is_fixed_only_before_it_is_drawn` (the test hook, `fix_secret`; both failed first: no secret), the SDKs send ids as they are (`props_dedup_id`, failed first; Go's `DedupKey`), and what a process indexes ids by in its memory alone (a consumer's window, the batches in flight, the archive's and an export's ids, a door's record names) is seeded by a secret of the process (`proto::id_digest`). `features/dedup.feature`: a retry met through a failover to a node of another secret and a restart of every node. Not verified: below | `crates/models/src/seed.rs`, `dedup::props_seed`, `props_dedup_id` (`clients/rust`), `features/dedup.feature` |
 | What a node acknowledges reads, and a read claims only what it read (finding 12): a client's compressed batch whose block does not decompress to its length is refused before it is acknowledged (`Batch::readable`; parsing does not decompress); a read by event time (`Store::read`) whose stream's index, or a batch's events, do not read is an error, not a partial list with the whole coverage | proptest, unit, acceptance | `readable` against `visit_events` and `try_events` over damaged blocks (any byte flipped, a block of a shorter buffer) and the good one; at the node, a client's damaged batch refused and nothing stored, a good one taken; at the store, an absorbed segment's index cut to nothing fails the read; `features/storage.feature`. Not verified: the compacted stream's replay (`Store::lsns`) and a cursor read's walk still log an index that does not read and go on with what they have (deferred: neither claims a coverage) | `proto::props::visit_events_refuses_damaged_compressed_blocks`, `props_tokens::a_client_s_compressed_batch_that_does_not_decompress_is_refused`, `store::props_tail::a_read_whose_index_does_not_read_is_an_error` |
 | Pooled zstd contexts (audit §1.1): a PCZ5 batch's block and an archive chunk compressed and read with the thread's contexts (`proto::zstd_compress`, `zstd_decompress`) instead of a fresh one each call | proptest | A context reused across calls must leave nothing of one call in the next: each frame is byte for byte a fresh one-shot context's at `ZSTD_LEVEL`, and each side reads the other's, so batches and chunks written before pooling read after it and the other way; a capacity short of a frame's content is refused. Not verified: memory a context holds between calls (a few MiB a thread, no bound tested) | `proto::props::pooled_zstd_is_one_shot_zstd_both_ways` |
 | Cold reads coalesced, and the object store's two lanes (audit §7.1): concurrent reads of one chunk in one lane make one ranged GET (`obj::Inflight`, `Uploader::get_cold`: keyed by the lane too, so a cursor's read never waits in the export's); a cursor's cold reads take `obj::FOREGROUND`'s room, every other call (a pass, compaction, the archive, the export) `obj::BACKGROUND`'s, the wait for room within the call's deadline (`obj::bounded`) | proptest (model-based), unit | `obj::model_inflight`: callers ask for keys, fetches answer with a value or an error, callers are woken or give up, in any order, against a reference: a key has one fetch while a caller waits for it and none otherwise, the fetches made are the reference's, a caller woken has its own fetch's answer (an error alike) or none yet, a fetch every caller gave up on is dropped. Each of its rules turned off fails it (the drop when all give up, the end of a fetch once its answer is taken). At the uploader, two cursors' cold reads of one chunk make one GET and both get it, and they go while every background permit is held, a pass and an export's read of the same chunk waiting meanwhile; a call that finds no room fails at its deadline (`obj::props::a_call_that_finds_no_room_fails_at_its_deadline`). Not verified: the lanes' sizes (64 and 32, fixed: no bench of an S3 store); sequential readahead is not built: no cold-replay bench exists to show it gains | `obj::model_inflight`, `obj::props`, `tier::props_tier::cold_reads_of_one_chunk_make_one_get_and_go_while_background_calls_wait` |
@@ -122,15 +122,14 @@ export, the SDK's agent features, the gateway and its products) are in
 | Operating metrics (the design notes): a stream's ingest counted after dedup and under its config key, every append timed under the answer its client got, each group commit timed with the bytes it made durable | proptest, model-based | Against a model of the node (which identities it holds, which keys each stream has seen): the counters per key, their sum against what the node holds, the outcomes; the fsync count against `leader0_fsyncs_total`, its bytes against the log's growth, with and without write caching | `node::props_metrics` |
 | Repair metrics | model-based, acceptance | Two peers, three passes including two floor refusals. Four nodes, three copies outside the fourth node's placement. Five real nodes under `@mesh-cost`. Counts only, no timing bound | `node::tests::model_acked`, `model_metrics` |
 | Histogram buckets | proptest | Each `le` bucket counts exactly the values at or below its bound, for any values, bounds and their neighbours included | `metrics::props` |
-| Dedup memory by owner: indexed and recorded ids, and what the indexes hold on to | proptest, model-based | The split after every check, record and tick; the memory against what the maps have room for; nothing after a sweep of idle streams | `dedup::model` |
-| Recorded dedup ids indexed in slices between appends (`Dedup::index`, `LocalNode::index_dedup`, the listeners' tick), so a check and a release find little of them left under the dedup lock | proptest, acceptance | An index that takes index steps of any budget between checks, records, releases, confirms and ticks answers every check as one that takes none (a recorded id that meets another batch's claim waits in `deferred` for the check, so a `confirm` between them still reaches the claim: failed first, check, record, step, confirm, check) (`dedup::model::index_steps_between_operations_change_no_answer`; failed first: no step existed); a step takes no more than its budget, drops what the window passed and sweeps as a check does (`dedup::tests`); `features/dedup.feature`: a replica no client appends to holds its recorded ids as indexed, none pending. The tick runs on a runtime worker and only `try_lock`s the dedup lock: one that finds it held returns at once, and the next tick takes what is left. Waiting for the lock blocked the worker, and on two workers a scrape cut short never was (`node::model_dedup_index::a_tick_that_finds_the_dedup_lock_held_returns_without_waiting_for_it`, failed first: the tick waited for the lock; `model_conns::a_scrape_cut_short_holds_its_place_until_its_walk_ends` pinned to one CPU hung 12 of 12 runs before, none after). A tick that indexes nothing is a step of budget 0, which the model above covers. Not modelled in `crates/models`: the step moves ids between two structures of one index, and the DedupGap and DedupRead models' windows do not tell them apart. Not verified: past `dedup_max_entries` a step's sweep and a check's fall at different times, so which ids the cap dropped may differ from the unstepped index's (the cap's own tests hold either way: no id is claimed a duplicate it was not) | `dedup::model`, `dedup::tests`, `features/dedup.feature` |
+| Dedup memory: what the indexes hold on to | proptest, model-based | The memory after every check, release, ack and tick against what the maps have room for; nothing after a sweep of idle streams | `dedup::model` |
 | Copies below target: a batch counted from before it is sent until each peer confirms it by its reply or by holding it when repair reads its log | `leader0-models`, examples | Lost replicates and lost replies interleaved with the origin's repair reading the peer's log from a cursor | `UnderReplicated` (`crates/models/src/mesh_a.rs`), `model_metrics` in `tests/cluster.rs` |
 | A token's append rate: what is admitted, what waits, what is refused | proptest | For any appends at any times, what is admitted carries no more over any stretch than the rate allows plus one burst; a refusal charges nothing; a writer at its rate never waits | `node::model_limiter` |
 | TLS: which addresses parse and how they are dialed; who a node serves; a certificate replaced on disk | proptest, examples | An address keeps its scheme, host and port and nothing else parses (property); 3 nodes over TLS, a plain client, another CA and another name refused, half a pair not served (examples: the handshake itself is rustls's) | `transport::props`, `props_tls` in `tests/cluster.rs` |
 | Events larger than a batch: the SDK's chunk codec and the reader's reassembly | proptest, model-based | Any events round-trip in chunks of any size; a reader from any position yields exactly the events that begin at or after it and resumes at an event's start; whatever chunks are missing it yields only events that were sent, in order; on a cluster against the events sent | `leader0-client`: `props`, `model` |
 | A producer's retry of an event beside its first copy in flight | `leader0-models` | The node keeps the copy of a dedup id that reaches it first, and batches in flight reach it in any order: `MC_retry` (4 batches, 2 ids, 3 in flight) keeps `FirstSentIsKept` (of the copies that did not fail) with the rule of `Producer::flush` (a batch repeating an id in flight waits), `MC_retry_pipelined` fails it without, and `MC_retry_forgets` fails it for a producer that forgot every id in flight when one batch failed (a review found it; `a_failed_batch_frees_its_own_ids_and_no_others`). In code: the client's model test `events_larger_than_a_batch_come_back_whole_once_and_in_order` (a nightly run of 2,000 cases found it). Not modelled: two producers of one stream sending the same id, where the first to arrive is kept by design; a failed batch of unknown outcome that reaches the node after its retry (no producer can order that) | `Retry` (`crates/models/src/client.rs`) |
 | A hedged append: one batch sent to the next node while the first has not answered (`MeshClient::append`) | Rust model (`crates/models`), model test | Attempts that arrive, are answered, or are given up on and arrive later, at any nodes in any order, the batch spreading between nodes, and the append deadline passing at any step with attempts in flight (an outcome unknown; that it is said by the deadline, not an attempt's `rpc_timeout` after it, is timing the model has no clock for: `client::props::an_attempt_in_flight_does_not_outlast_the_append_deadline`): `client/MC_hedge` keeps `AckedOnce`, `HedgeNeverConflicts` and `RefusedStoresNothing`; `client/MC_hedge_encoded_again` (each attempt encoded anew) fails `AckedOnce`, and on one node (`_one_node`) `HedgeNeverConflicts`, `MC_hedge_refuses_in_flight` (a refusal said while another attempt flies) and `MC_hedge_forgets_silence` (a refusal said after an attempt given up on) fail `RefusedStoresNothing`. The mesh side, two attempts of a batch at any two of 3 nodes at once, crashes and a lost disk: `mesh/MC_append_hedged` (one batch; two batches outgrow 15 GB). The code against a reference that tries the nodes in turn: `client::props::a_hedged_append_settles_as_the_nodes_tried_in_turn_say`. Which node is next is the model's free choice (any node, any order), so a producer's, hedged among the stream's nodes and failed over to the client's others once none of those flies (`MeshClient::append_to`, `tries` in `clients/rust`), keeps the same invariants; that it is that order: `client::props::a_hedge_goes_to_the_next_node_it_is_told_to_try`, `client::props::a_slow_stream_s_node_is_not_hedged_to_another_but_one_down_is_failed_over`, `props::an_append_is_hedged_among_the_stream_s_nodes_from_its_home_or_all_if_none_say` | `crates/models/src/client.rs` (`hedge`), `crates/models/src/mesh_a.rs` |
-| The dedup window and its cap; an idle stream's index swept; the window's clock: counted on the process's start plus a monotonic clock (`dedup::Clock`, `node::dedup_now_s`), and an index never lets its second run back | proptest, model-based | Against a map of each id's last-kept second (`dedup::model`); a stepped clock: ids checked at seconds that pass, a wall clock set back or forward between (it reads no wall time after its start), and an index handed seconds that run back, every resend within the window of its kept second a duplicate (`dedup::props_clock`, failed first: a window of 60 s, ids at 1000..1100 s, the clock set back to 900 s, a resend at 901 s and at 1000 s both new). Not modelled: the Dedup models in `crates/models` (`dedup_gap`, `dedup_read`) take the window by accept times of one clock, as abstracted; a node's clock stepping is not in them. A restart's rebuild reads the log by wall time (a range) and counts the ids it records on the monotonic clock | `dedup::model`, `dedup::props_clock` |
+| The dedup window and its cap; an idle stream's index swept; the window's clock: counted on the process's start plus a monotonic clock (`dedup::Clock`, `node::dedup_now_s`), and an index never lets its second run back | proptest, model-based | Against a map of each id's last-kept second (`dedup::model`); a stepped clock: ids checked at seconds that pass, a wall clock set back or forward between (it reads no wall time after its start), and an index handed seconds that run back, every resend within the window of its kept second a duplicate (`dedup::props_clock`, failed first: a window of 60 s, ids at 1000..1100 s, the clock set back to 900 s, a resend at 901 s and at 1000 s both new). Not modelled: the Dedup models in `crates/models` (`dedup_gap`, `dedup_read`) take the window by accept times of one clock, as abstracted; a node's clock stepping is not in them. A node alone's restart reads the log by wall time (a range) and counts the ids it rebuilds on the monotonic clock | `dedup::model`, `dedup::props_clock` |
 | Restarts: a compacted stream's newest values, a rebuild beside an older node's `floors` file refused, naming it; a restart within the dedup window holds the hot budget and indexes only streams with ids, and wakes a stream over the budget once, not once a record | proptest | | `node::props_restart` |
 | One log a directory: a second open of a segment log's directory, in the same process or another, refused before it reads or changes anything; the holder goes on; a successor opens it once the holder is dropped or its process ends; a second node on a data directory refuses to start, and a node opened again in one process waits for the one before; a node shut down in place (`Node::shutdown`) lets its directory and ports go at once, whoever still holds it, and takes no write after, nor answers a request on a connection it took before | proptest (model-based), examples | Two handles opening, appending and dropping in any order against a model of who holds the directory and what was appended (the codebase audit of 2026-11-27, finding 2: two handles both acknowledged LSN 1). Not in a protocol model: the lock is the operating system's, with no protocol of the log's | `props_lock` in `crates/storage/tests/log.rs`, `node::props_restart`, `node::model_append_many::a_stopped_node_answers_nothing_on_a_connection_it_took_before`, `features/storage.feature`, the restarts in `crates/cluster/tests/cluster.rs` |
 | Recovery: the index replay in chunks of any size, with late, twice-logged and replaced batches, from nothing and from a checkpoint; what a start says of its phases; its probes; a start killed at any step | proptest, model-based, examples | A replay that absorbs segments on the way against one that keeps the log in RAM and against the live store  An absorb leaves the store's lock free at least a third of its length, sampled from another thread (`model_replay::absorb_leaves_the_store_s_lock_free_between_slices`, an earlier change: one lock grant a slice stalled appends for the whole absorb). Not verified: what an append waits through a pass, a timing (measured by `crates/cluster/tests/copy_forward.rs`, `private:results/copy-forward.md`; no acceptance scenario on the debug binary tells it apart) | `store::model_replay`, `store::props_recovery`, `node::props_recovery`, `summary::props`, `props` in `crates/storage/tests/log.rs` |
@@ -1870,8 +1869,6 @@ Storing at a replica and replying are one step; a power loss between them is a l
   preferred node) store each key once.
 - `DedupLosesNothing`: every key of an acknowledged batch is kept (not a tombstone) in some
   durable copy.
-- `IndexCoversHeld`: a running node's dedup index holds the keys of every batch it holds,
-  however the copy arrived (accepted, replicated, repaired, recovered).
 - `Converge` (liveness, under weak fairness of commit, flush, restart and repair): every node
   ends up with every batch some node holds durably.
 - `EndCoversAcked`: the ends of any `EndNeed` nodes, merged per log, cover every acknowledged
@@ -1882,8 +1879,8 @@ replicas sending the same key, one attempt per batch plus repair; `MC_one_copy`:
 
 | Config | Faults | Checks | Distinct states |
 |---|---|---|---|
-| `MC_append` | 1 power loss, 1 lost disk | `AckedSurvive`, `AckedInCopiesDomains`, `NoConflictingAcks`, `EndCoversAcked`, `IndexCoversHeld` | 1,171,030 |
-| `MC_dedup` | 2 power losses | `AckedSurvive`, `DedupLosesNothing`, `IndexCoversHeld` | 455,955 |
+| `MC_append` | 1 power loss, 1 lost disk | `AckedSurvive`, `AckedInCopiesDomains`, `NoConflictingAcks`, `EndCoversAcked` | 781,413 |
+| `MC_dedup` | 2 power losses | `AckedSurvive`, `DedupLosesNothing` | 291,035 |
 | `MC_one_index` (expect) | none, one entry node, `drop_acked_only` | `OneCopyPerKey` fails: the rule's cost, a second batch that reaches the node before the first is acknowledged keeps its copy | |
 | `MC_one_index_claimed` | none, one entry node, a key claimed at once | `OneCopyPerKey`, `DedupLosesNothing` | 487,933 |
 | `MC_conflict` | 1 power loss, 1 lost disk; two variants of one identity | `AckedSurvive`, `NoConflictingAcks` | 97,184 |
@@ -1910,19 +1907,18 @@ replicas sending the same key, one attempt per batch plus repair; `MC_one_copy`:
 | `MC_contested_answers_lost` | Conflict answers lost after they were sent | holds: the peer that answered learns of it (`replica_learns`) | 99,841 |
 | `MC_contested_restart_compared` | both, with `repair_compares` (not built) | as `MC_contested` | 561,137 |
 | `MC_converge` | write caching, 1 power loss | `Converge` | 5,295 |
-| `MC_one_copy` | one node, `copies = 1` (the Community default), 2 power losses, no lost disk | `AckedSurvive`, `AckedInCopiesDomains`, `NoConflictingAcks`, `EndCoversAcked`, `IndexCoversHeld` | 2,713 |
+| `MC_one_copy` | one node, `copies = 1` (the Community default), 2 power losses, no lost disk | `AckedSurvive`, `AckedInCopiesDomains`, `NoConflictingAcks`, `EndCoversAcked` | 3,361 |
 | `MC_one_copy_write_caching` (expect) | one node, `copies = 1`, write caching, 1 power loss, no lost disk (`max_losses: 0`) | `AckedSurvive` fails: why a Community node refuses `flush_delay_ms > 0` | |
 | `MC_one_copy_write_caching_off` | the same bound without write caching | `AckedSurvive` | 18 |
 | `MC_end4_fixed` | none, four nodes, 3 ends | `EndCoversAcked`, `AckedInCopiesDomains` | 880 |
 | `MC_end4` (expect) | none, four nodes, 2 ends | `EndCoversAcked` fails | |
-| `MC_dedup_caching` | write caching, 1 power loss or 1 lost disk; `drop_acked_only` | `DedupLosesNothing`, `AckedSurvive`, `AckedInCopiesDomains` | 4,926,514 |
+| `MC_dedup_caching` | write caching, 1 power loss or 1 lost disk; `drop_acked_only` | `DedupLosesNothing`, `AckedSurvive`, `AckedInCopiesDomains` | 4,879,408 |
 | `MC_dedup_caching_claimed` (expect) | as `MC_dedup_caching`, a key claimed at once (the code before the rule) | `DedupLosesNothing` fails: the finding below | |
-| `MC_dedup_caching_durable` | write caching, 1 power loss, no lost disk; a claim counts once its batch is synced on the node | `DedupLosesNothing` | 3,783,827 |
-| `MC_dedup_lost_disk` | no write caching, 1 lost disk; `drop_acked_only` | `DedupLosesNothing`, `AckedSurvive`, `AckedInCopiesDomains` | 791,586 |
+| `MC_dedup_caching_durable` | write caching, 1 power loss, no lost disk; a claim counts once its batch is synced on the node | `DedupLosesNothing` | 3,665,477 |
+| `MC_dedup_lost_disk` | no write caching, 1 lost disk; `drop_acked_only` | `DedupLosesNothing`, `AckedSurvive`, `AckedInCopiesDomains` | 781,413 |
 | `MC_dedup_lost_disk_claimed` (expect) | as `MC_dedup_lost_disk`, claimed at once | `DedupLosesNothing` fails | |
 | `MC_dedup_lost_disk_durable` (expect) | as `MC_dedup_lost_disk`, a claim counts once synced on the node | `DedupLosesNothing` fails: the claimer's only copy was on the disk lost | |
-| `MC_repair_unfixed` (expect) | 1 power loss; repair not recording keys | `IndexCoversHeld` fails |
-| `MC_dedup_refused` (expect) | 2 power losses; a replica records the keys of a batch it refuses | `DedupLosesNothing` fails | |
+| `MC_dedup_refused` (expect) | 2 power losses, a key claimed at once; a replica records the keys of a batch it refuses | `DedupLosesNothing` fails | |
 
 **Found and fixed.** `Client::end` merged the ends of `min(n, 2)` nodes. An acked batch is on
 `copies` nodes, so only `n - copies + 1` ends are sure to include one: on four nodes with 2
@@ -1978,21 +1974,19 @@ rules were checked against it (`Claim` in `crates/models/src/mesh_a.rs`):
 Built: `Acked`. `Dedup::check` drops an event only against an entry confirmed acknowledged
 (its `CONFIRMED` bit) or an earlier event of its own batch, and claims the rest unconfirmed;
 `Node::append_timed` confirms a batch's claims (`LocalNode::confirm`) once its ack is a
-success, and `append_here` once its one copy is durable. A replica's copy, repair and a
-restart's rebuild record ids unconfirmed: a node that did not accept a batch cannot know it was
-acknowledged, and a durable copy of its own is not enough (the `Durable` row), so they drop
-nothing. A duplicate is the cost, never a loss; a consumer skips a later copy within its window
+success, and `append_here` once its one copy is durable. A node that did not accept a batch
+cannot know it was acknowledged, and a durable copy of its own is not enough (the `Durable`
+row): the ids of a replica's copy, of repair's, and of a log a node with peers restarts on could
+drop nothing, so none is held (at first they were recorded, unconfirmed: memory and the caps'
+room for ids that dropped nothing). A duplicate is the cost, never a loss; a consumer skips a later copy within its window
 (`dedup_read`). Limits of the built rule, each a duplicate kept, never a loss: a batch acknowledged only
 on a retry (its first attempt's outcome unknown) confirms nothing, as the retry reserves no
 claim (`begin_local` takes a byte-identical retry as a duplicate before its check); the caps
-(`dedup_max_entries`, `dedup_max_total_entries`) count recorded and unconfirmed entries too,
-which drop nothing, so on a node that mostly replicates the window that drops duplicates is
-shorter than `effective_window_s` says. An ack confirms only entries a check claimed, not a
-record that took a released, expired or capped claim's place (`RECORDED`; a late ack confirmed
-a replica's record, and a copy was dropped against a batch the node never saw acknowledged:
-the review, `a_late_ack_confirms_no_record_that_took_its_claim_s_place`); a claim another batch
-took in its place is confirmed by the first one's ack, which is sound unless the first was
-released as stranded in between. The one-node binary (`NodeConfig::alone`, set by it, never by
+(`dedup_max_entries`, `dedup_max_total_entries`) count unconfirmed entries too, which drop
+nothing. An ack confirms the claims the window still holds and brings back none that was
+released, expired or capped (`a_late_ack_brings_no_released_id_back`, `MC_gap_late_ack`); a
+claim another batch took in its place is confirmed by the first one's ack, which is sound unless
+the first was released as stranded in between. The one-node binary (`NodeConfig::alone`, set by it, never by
 a config file) rebuilds its window as acknowledged: it acknowledged every batch at its one copy
 (`only_a_node_alone_for_good_rebuilds_its_window_acknowledged`; the first version took a node
 with no peers in its config for one alone, and a cluster's node learns its peers after it
@@ -2002,19 +1996,15 @@ second batch's event was dropped against the first, which its peer refused),
 `dedup::tests::an_id_is_dropped_only_against_a_claim_confirmed_acknowledged`.
 
 `replace_with` (a node logs the majority's bytes, or a restore's, in place of its own under an
-identity) takes the loser's ids out of the window and records the winner's (unconfirmed). A
+identity) takes the loser's ids out of the window. A
 confirmed claim of the loser's dropped a later copy of an event the node no longer held. Test:
-`props_alone::a_replaced_batch_s_ids_leave_the_window_and_the_winner_s_are_recorded` (failed
+`props_alone::a_replaced_batch_s_ids_leave_the_window` (failed
 first: the later event was dropped). Not verified by the model at a bound CI runs: a config with
 dedup and the yield (two batches, two bytes under one identity, three nodes) is over 8 GB of
 states. Under `Acked` the release is not needed for `DedupLosesNothing`: a claim drops only once
 its batch was acknowledged, and a node does not yield a batch it knows acknowledged
 (`ack_settles`); after a restart nothing is confirmed. The model's `Yield` takes the winner's
-kept bit and releases the loser's claim, as the code does. A recorded copy's ids still count
-from when the copy arrived, not from when its batch was accepted: under the rule a recorded id
-drops nothing, so its second decides only when its memory is freed, and a record's second is
-kept at or past the index's newest (its recorded ids stay in order; an origin's clock near 1970
-would otherwise put a window's start out of reach of its 30-bit seconds).
+kept bit and releases the loser's claim, as the code does.
 
 **Found and fixed.** A replica recorded the origin's kept keys before it stored the batch, and
 kept them when it then refused it (a conflict, a batch below its floor, a batch no segment of
@@ -2023,21 +2013,17 @@ it never stored, and that batch was acknowledged (SESSION-LOG §8: the client's 
 refused batch). `Refuse(m)` is that step; `MC_dedup_refused` (`RecordRefused = TRUE`) keeps
 the counterexample (`DedupLosesNothing`), and every other config runs with the fix. Test:
 `node::props::a_refused_replica_drops_no_later_event_as_its_duplicate` (failed first: the
-later event was dropped). Limitation: the replica now records the keys just after its copy is
-durable, so a producer replica's batch arriving there in between keeps a key twice (a
-duplicate, never a loss); the model's replica step is atomic and does not see that window.
-A peer's connection that drops does not widen it: each request is served in a task of its
-own (`Node::serve_frames`), which outlives its connection, and `replicate` awaits nothing
-between its copy and the record (read in the code, stage 14's review; no test).
+later event was dropped). Since `drop_acked_only` a replica records no keys at all.
 
-**Found and fixed.** Repair stored a batch without recording its dedup keys (replication and
-a restart's rebuild both record them), so a node that got a batch only by repair (it was down,
+**Found and fixed, then superseded.** Repair stored a batch without recording its dedup keys
+(replication and a restart's rebuild both recorded them), so a node that got a batch only by repair (it was down,
 or lost its disk) accepted a later duplicate of its events: a producer replica's copy, or a
 resend, landing on it once it was back as the stream's preferred node. Found by the cluster
 model (`crates/cluster/tests/sdk_model.rs`: node 1 down, `e13` sent, node 1 joins and repairs, `e13`
-sent again, read twice); `MC_repair_unfixed` keeps it. Test:
-`a_node_that_got_a_batch_by_repair_drops_a_later_duplicate_of_its_events` (failed first: both
-copies stored).
+sent again, read twice). Under `drop_acked_only` the node keeps that duplicate, as it cannot
+know the first acknowledged, and records no keys of either; the config that kept the finding
+(`MC_repair_unfixed`, its invariant `IndexCoversHeld`) went with the index it was about. Test:
+`a_node_that_got_a_batch_by_repair_keeps_a_later_duplicate_and_drops_the_next`.
 
 Also visible, not a bug: after a lost disk `Client::end` can be short until repair (a reader at
 the end re-reads a little).
@@ -2344,18 +2330,10 @@ restarted with smaller segments (it failed first too, then on three nodes).
 
 ### The dedup window: `dedup::model`
 
-Checks, records (what a replica or repair keeps) and clock ticks against a map of each id's
-last-kept second. Without the cap dedup is exact (a duplicate iff kept within the window,
+Checks, acks, releases and clock ticks against a map of each id's last claim and whether it was
+confirmed. Without the cap dedup is exact (a duplicate iff kept within the window,
 inclusive); at any cap it never claims a duplicate for an id not kept within the window, and
 catches every id kept within `effective_window_s`.
-
-**Found and fixed.** Past `max_entries`, `record` dropped the oldest quarter of the recorded ids
-without shortening the window, so `effective_window_s` (`leader0_dedup_window_seconds`) kept
-reporting ids as remembered that were gone, and could drop ids of the current second (the
-check path keeps a second's ids: the cap is soft within a second). It now raises the window's
-floor past what it drops, and never drops the current second. Test:
-`at_the_cap_dedup_is_sound_and_keeps_its_effective_window` (failed first: an id recorded at 100
-missed at 100 within a reported 0 s window).
 
 **Found and fixed (a market's open).** At its own cap a stream's window lost a quarter of the
 time from the window's start, not from its oldest id: a burst of seconds in a window of minutes,
@@ -3963,7 +3941,8 @@ does not restart it. A damaged record of a compacted stream (`__positions`, the 
 positions, is one on every node) still refuses the start too: the compacted replay before the
 dedup window's rebuild returns its read's error. Its skip is a separate change.
 
-**A damaged record in the dedup window.** The window's rebuild at a start skips a record of a
+**A damaged record in the dedup window.** The window's rebuild at a node alone's start (a
+node with peers rebuilds none) skips a record of a
 sealed segment that fails validation (`Error::Corrupt`; any other error of the read, a disk's
 I/O error, still refuses the start): it warns, naming the batch, counts it
 (`leader0_dedup_rebuild_unread_total`) and the node starts (`rebuild_skips_unread`; before, one
@@ -3972,8 +3951,9 @@ it is never served (`serve_validated`), and a scrub restores it. **The cost:** t
 dedup ids are missing from the window until it expires, so a retried event of it could be
 stored twice within the window. Checked by `props_damage::a_restart_skips_a_batch_of_its_dedup_window_that_does_not_read`,
 `props_damage::a_restart_refuses_a_dedup_window_it_cannot_read_for_an_io_error` (which failed
-first on a skip of every error) and the scenario "A node restarted with a damaged batch in its dedup window starts, and a scrub
-restores the batch" (`features/scrub.feature`), which failed first on the node's start.
+first on a skip of every error) and the scenario "A node alone restarted with a damaged batch in
+its dedup window starts, and counts and logs it" (`features/scrub.feature`; the scenario it was
+split from failed first on the node's start).
 
 ## Session packs and range packs: retired in U6 (the design notes, O3)
 
@@ -4771,10 +4751,10 @@ from `begin_local` and `Node::replicate`, before the batch is stored, once per w
 writer's newest epoch here counts only durable batches: each batch of the new epoch in flight
 before then released again, and took the id its own readable resend had claimed; a later epoch
 releases only the newest held, so a restart cannot release a resend's id either), and not a
-log whose gap batch is still on its way; a restart's rebuild of the
-window and repair's record skip a batch `Store::stranded` says lies past such a gap. Tests:
+log whose gap batch is still on its way; a node alone's rebuild of the
+window skips a batch `Store::stranded` says lies past such a gap. Tests:
 `node::model_dedup_gap` (the resend read and a later copy dropped; once an epoch and never a
-gap still filling; the release kept across a restart and a later epoch), the cluster's `node::tests::model_dedup_gap` (a replica releasing on the newer epoch's
+gap still filling; the release kept across a restart and a later epoch), the cluster's `node::tests::model_dedup_gap` (a node releasing what it claimed on the newer epoch's
 copy), `features/control.feature` (a key revoked mid-window, the refused events sent again under
 their ids with a new key, each read once; it fails on the code before).
 
@@ -4788,11 +4768,8 @@ no longer holds; a release can only spare copies that come after it. (Released a
 gaps of the writer's current epoch, still in flight and bound to fill, broke `OneCopy`: the rule
 takes only the epochs it left.) Not built, then: what it spares is a second feed's copy arriving
 after the fence or the window, and B already keeps such a copy from being dropped once the
-writer's newer epoch arrives. The model has one node: a replica records a peer's ids without
-checking them, so its window can hold one id for two copies from two origins (a failover between
-them), and a release for the stranded one forgets the readable one's too, letting a later copy in
-after a second failover (dedup across nodes is best effort already: an earlier change's `dedup_read`, which the
-SDK's consumers apply, drops it on read). The scenario's stranded copy depends on timing (the
+writer's newer epoch arrives. The model has one node: dedup across nodes is best effort (`dedup_read`, which the SDK's
+consumers apply, drops a later copy on read). The scenario's stranded copy depends on timing (the
 revocation reaching a node between a batch and the one after it): it asserts some events were
 refused, and failed on the code before in the runs made. A writer's retired log (out of RAM) keeps
 its stranded batches' ids till the window ends (`Limitation:` in `stranded_by`). An event told

@@ -260,7 +260,7 @@ A node serves once `Node::open` is done. Its phases, in order, each single-threa
 | `index replay` | `Store::open`: the log's index from the checkpoint's `cold_end` on (the unabsorbed segments); without a checkpoint, all of it | 40 B a record and its key; a segment's by-key run for a log once to learn its sequences (and once more when a writer's frontier walks through it), and only for a log whose batches arrived out of sequence |
 | `deletes` | Applies the deletes the log still holds, again | Their records |
 | `compacted replay` | Each compacted stream's batches the log holds (and the positions') | Those batches |
-| `dedup window` | The batches appended within `dedup_window_ms`: their dedup ids (none with dedup off, the default) | Those batches |
+| `dedup window` | The batches appended within `dedup_window_ms`: their dedup ids, on the one-node binary (none with dedup off, the default, nor on a node with peers, which cannot know the batches acknowledged) | Those batches |
 
 The checkpoint is written at the end of each retention pass and at the end of a start. A node
 killed while it starts has written nothing but that last checkpoint, whole or not at all (one
@@ -312,7 +312,7 @@ time or more, plus the disk's time to deliver the bytes read when the page cache
 |---|---|---|
 | From a checkpoint, nothing in the dedup window | 0.08 s per GiB of log, plus the active segment's scan | The index files and the active segment: 0.07 of the log's bytes here |
 | The index replay of a whole log (no checkpoint) | 2.3 s per million batches (0.7 s per GiB at 3.4 KB a batch) | 41 B a batch more |
-| The dedup window | 1.4 s per GiB of batches inside the window | 1.03 times those bytes |
+| The dedup window (the one-node binary) | 1.4 s per GiB of batches inside the window | 1.03 times those bytes |
 | The compacted replay | not measured apart: it reads and parses its batches as the dedup window does, without hashing them | Those batches |
 
 For the 78 GiB, 24 million batch log of an earlier change that is about 6 s for a start from a

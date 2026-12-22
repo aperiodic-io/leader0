@@ -549,16 +549,16 @@ async fn live_subscribers_receive_everything_in_writer_order() {
     );
 }
 
-/// Why: a replica records the ids the origin kept (a warm index), but cannot know their batch
-/// was acknowledged, so its record drops nothing (`drop_acked_only`, `MC_dedup_caching`): after
+/// Why: a replica cannot know that the batch of a peer's copy was acknowledged, so the copy's ids
+/// drop nothing (`drop_acked_only`, `MC_dedup_caching`), and it holds none of them: after
 /// a failover the other producer replica's copy is kept (a duplicate, never a loss; a consumer
 /// skips it within its window). That copy, acknowledged on the node that took it, is a claim the
 /// node knows acknowledged, and the next copy is dropped. The test failed first on the rule
 /// before it, which dropped b's copy of t2 on the replica.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_replicas_record_drops_nothing_and_its_own_acknowledged_claim_drops_the_next() {
+async fn a_replicas_copy_drops_nothing_and_its_own_acknowledged_claim_drops_the_next() {
     // Producer replica a's events land on node 0 and are replicated; replica b's copies then
-    // reach node 1 (as after node 0 fails): node 1 keeps them, having recorded a's ids only;
+    // reach node 1 (as after node 0 fails): node 1 keeps them, having seen no ack of a's;
     // replica c's copy of one of b's is dropped there.
     let c = cluster(3, &["a", "b", "c"]);
     let nodes: Vec<_> = futures::future::join_all((0..3).map(|i| start(&c, i))).await;
@@ -580,7 +580,7 @@ async fn a_replicas_record_drops_nothing_and_its_own_acknowledged_claim_drops_th
     assert_eq!(
         count(),
         4,
-        "b's t2 is kept: a's record is not known acknowledged"
+        "b's t2 is kept: a's batch is not known acknowledged"
     );
     assert_eq!(nodes[1].local.status().dedup_dropped, 0);
     let cc = Batch::encode_keyed(&log("c"), 0, &[(1, b"t3", b"z"), (4, b"t4", b"w")]).unwrap();
@@ -1107,9 +1107,8 @@ async fn a_batch_copied_forward_is_not_new_to_feeds_or_peers() {
     );
 }
 
-/// Why: a node that got a batch only by repair records its keys (`MC_repair_unfixed`,
-/// `IndexCoversHeld`) but cannot know the batch was acknowledged, so its record drops nothing
-/// (`drop_acked_only`, `MC_dedup_caching`): a producer replica's copy landing on it is kept (a
+/// Why: a node that got a batch only by repair cannot know the batch was acknowledged, so its
+/// ids drop nothing (`drop_acked_only`, `MC_dedup_caching`) and it holds none: a producer replica's copy landing on it is kept (a
 /// duplicate, never a loss: the original may be lost with the node's copy, and a consumer
 /// skips the later copy within its window). Once that copy is acknowledged here it is a claim
 /// the node knows acknowledged, and the next copy is dropped. The test failed first on the rule
@@ -1137,8 +1136,8 @@ async fn a_node_that_got_a_batch_by_repair_keeps_a_later_duplicate_and_drops_the
     assert!(errors.is_empty() && fetched == 1, "{fetched} {errors:?}");
     assert_eq!(
         n2.local.dedup.lock().as_ref().map(|d| d.len()),
-        Some(1),
-        "repair recorded the key"
+        Some(0),
+        "a repaired batch's id could drop nothing"
     );
     let send = async |w: &str, seq: u64, payload: &'static [u8]| {
         let ev: [(u64, &[u8], &[u8]); 1] = [(seq, b"k", payload)];
@@ -1154,7 +1153,7 @@ async fn a_node_that_got_a_batch_by_repair_keeps_a_later_duplicate_and_drops_the
     assert_eq!(
         got,
         [b"from-a".to_vec(), b"from-b".to_vec()],
-        "b's copy of k is kept: the record of a's batch is not known acknowledged"
+        "b's copy of k is kept: a's batch is not known acknowledged"
     );
     let got = send("c", 3, b"from-c").await;
     assert_eq!(
