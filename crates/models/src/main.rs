@@ -223,7 +223,7 @@ mod tests {
                 ("otlp", otlp::cases().len(), 7),
                 ("router", router::cases().len(), 13),
                 ("session", session::cases().len(), 8),
-                ("session_store", session_store::cases().len(), 7),
+                ("session_store", session_store::cases().len(), 9),
                 ("tasks", tasks::cases().len(), 7),
             ],
         );

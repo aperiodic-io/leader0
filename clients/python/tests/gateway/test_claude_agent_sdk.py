@@ -4,14 +4,16 @@ real gateway (crates/acceptance-agents/features/clients.feature)."""
 
 import asyncio
 import json
+import time
 import unittest
 from unittest import mock
 
+import anyio
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from leader0_client import claude_agent_sdk
-from leader0_client.claude_agent_sdk import Leader0SessionStore, _fold
+from leader0_client.claude_agent_sdk import Leader0SessionStore, _fold, _part
 from leader0_client.gateway import Leader0, Leader0Error
 
 from .fake import Fake
@@ -103,11 +105,95 @@ class Stores(unittest.TestCase):
         # the one to settle first, it would refuse every batch after it.
         s, c = self.door()
         a = Leader0SessionStore(c)
-        s.faults = [None, "400"]
+        s.faults = [None, "400", "400"]
         with self.assertRaises(Leader0Error):
             run(a.append(MAIN, [entry(0)]))
         run(a.append(MAIN, [entry(1)]))
         self.assertEqual(run(a.load(MAIN)), [entry(1)])
+
+    def test_a_number_that_may_be_stored_is_not_used_again_for_another_batch(self):
+        # Why: a send whose answer was lost, refused when it is sent again, was dropped and its
+        # number kept: the next batch went under it, and it and every one after were refused
+        # (409, stored with other bytes) until the process restarted.
+        s, c = self.door()
+        a = Leader0SessionStore(c)
+        run(a.append(MAIN, [entry(0)]))
+        s.faults = [None, "503-stored", "400", "400", "400"]
+        for _ in range(3):
+            with self.assertRaises(Leader0Error):
+                run(a.append(MAIN, [entry(1)]))
+        for i in (2, 3):
+            run(a.append(MAIN, [entry(i)]))
+        self.assertEqual(run(a.load(MAIN)), [entry(i) for i in range(4)])
+
+    def test_a_key_refused_for_a_moment_makes_no_hole_and_no_duplicate(self):
+        # Why: a 401 (a key the gateway cannot check just now) says nothing of the batch. Dropped
+        # then, a batch yet to be settled was a hole, and one half stored was stored again.
+        s, c = self.door()
+        a = Leader0SessionStore(c)
+        s.faults = ["503", "503", "503", "401"]
+        for _ in range(3):
+            with self.assertRaises(Leader0Error):
+                run(a.append(MAIN, [entry(1)]))
+        with self.assertRaises(Leader0Error):
+            run(a.append(MAIN, [entry(2)]))
+        run(a.append(MAIN, [entry(2)]))
+        self.assertEqual(run(a.load(MAIN)), [entry(1), entry(2)])
+        run(a.append(SUB, [entry(0)]))
+        many = [{"type": "x", "n": i} for i in range(1500)]  # (two requests, the second refused)
+        s.faults = [None, None, "401"]
+        with self.assertRaises(Leader0Error):
+            run(a.append(SUB, many))
+        run(a.append(SUB, many))
+        self.assertEqual(stored(s, INDEX + "/s1/" + _part("subagents/agent-1")), [entry(0), *many])
+
+    def test_a_session_deleted_and_written_by_another_process_takes_the_first_one_s_batches(self):
+        # Why: the stream is there again and does not know the first process's producer: its
+        # batches were refused (400) until it restarted.
+        _, c = self.door()
+        a, b = Leader0SessionStore(c), Leader0SessionStore(c)
+        run(a.append(MAIN, [entry(0)]))
+        run(a.append(MAIN, [entry(1)]))
+        run(b.delete(MAIN))
+        run(b.append(MAIN, [entry(2)]))
+        run(a.append(MAIN, [entry(3)]))
+        self.assertEqual(run(a.load(MAIN)), [entry(2), entry(3)])
+
+    def test_appends_at_once_to_one_session_are_each_stored_once(self):
+        # Why: two clients of one process may write one session, each from a thread of its own:
+        # two sends under one number are a conflict.
+        s, c = self.door()
+        a = Leader0SessionStore(c)
+
+        async def at_once():
+            await asyncio.gather(*(a.append(MAIN, [entry(i)]) for i in range(20)))
+
+        run(at_once())
+        self.assertEqual(sorted(e["n"] for e in run(a.load(MAIN))), list(range(20)))
+        self.assertEqual(len(stored(s, INDEX)), 20)
+        # (what is stored is not kept: a transcript's batches may be megabytes)
+        self.assertEqual([(log.text, log.pending) for log in a._logs.values()], [("", [])])
+        # (and one behind another gives up in the time it has)
+        log = a._logs[INDEX.removeprefix("acme/") + "/s1"]
+        with log.lock, mock.patch.object(claude_agent_sdk, "_APPEND_S", 0.05), self.assertRaises(TimeoutError):
+            run(a.append(MAIN, [entry(20)]))
+
+    def test_a_load_that_is_given_up_ends_then(self):
+        # Why: the SDK gives a load `load_timeout_ms`, and a thread is not cancelled: it waited
+        # for the door as long as the client tries, minutes.
+        s, c = self.door()
+        run(Leader0SessionStore(c).append(MAIN, [entry(0)]))
+        s.slow = 1.0
+
+        async def load():
+            t = time.monotonic()
+            with self.assertRaises(TimeoutError), anyio.fail_after(0.05):  # (as the SDK does)
+                await Leader0SessionStore(c).load(MAIN)
+            return time.monotonic() - t
+
+        self.assertLess(run(load()), 0.8)
+        with mock.patch.object(claude_agent_sdk, "_APPEND_S", 0.05), self.assertRaises(TimeoutError):
+            run(Leader0SessionStore(c).load(MAIN))
 
     def test_a_door_that_does_not_answer_ends_an_append_with_a_timeout(self):
         # Why: the SDK gives an append 60 s and waits for a thread it cannot cancel: the append
@@ -213,7 +299,7 @@ class Props(unittest.TestCase):
                 SESSIONS,
                 st.sampled_from([None, None, "subagents/agent-1"]),
                 st.sampled_from(["append", "append", "append", "delete", "restart"]),
-                st.lists(st.sampled_from([None, None, "503", "503-stored", "reset-stored"]), max_size=8),
+                st.lists(st.sampled_from([None, None, "503", "503-stored", "reset-stored", "401", "400"]), max_size=8),
             ),
             max_size=12,
         )

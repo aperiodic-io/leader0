@@ -14,7 +14,11 @@
 //! - `Send` (`_Log.flush`): the next one goes under its producer's sequence number. The door
 //!   answers a stored number with the same bytes as a duplicate, with others as a conflict; a
 //!   stream that is not there is created, and numbered from 0 (`_Producer.send`).
+//! - `Refuse`: what is left of a batch the SDK dropped is refused for good (400, 409, 413) as it
+//!   is settled: it is dropped here too.
 //! - `Crash`: the process is killed; the next one is a new producer.
+//! - `Elsewhere`: another process writes the session that was deleted: its transcript exists
+//!   again, and knows no producer of this process.
 //! - `Delete` (`delete`): the transcript is deleted, then the index says so.
 //!
 //! Invariants: `StoredOnce` (a batch is once in the transcript, and once in the index),
@@ -30,6 +34,10 @@
 //!   (`_Log.text`). Off: the SDK's retry is a second batch.
 //! - `settle`: what is left of a batch the SDK dropped is sent before the next. Off: the next
 //!   takes a number that may be stored.
+//! - `renew_dropped`: a producer whose send is dropped is a new one from then on. Off: the send may
+//!   have been stored, its answer lost, and its number is taken: every batch after is refused.
+//! - `renew_unknown`: a producer the stream does not know (400) is a new one, as after a 404. Off:
+//!   the session deleted and written elsewhere refuses this process for good.
 //! - `gone_last`: the index says a session is deleted once its transcript is. Off: a delete cut
 //!   between leaves entries nothing names.
 //! - `quiet_delete`: no process is writing the session that is deleted. The caller's to keep,
@@ -40,6 +48,8 @@ use crate::checker::{Case, CheckResult, Model, check_safety};
 /// Batches the agent's SDK mirrors, and how often it tries each (three, in the SDK).
 const BATCHES: u8 = 3;
 const TRIES: u8 = 2;
+/// Another process's batch (this one's are from 1).
+const ELSEWHERE: u8 = 0;
 
 const INDEX: u8 = 0;
 const TRANSCRIPT: u8 = 1;
@@ -71,6 +81,7 @@ struct State {
     deletes: u8,
     acked: Vec<u8>,
     conflict: bool,
+    elsewhere: bool,
     faults: u8,
 }
 
@@ -79,6 +90,8 @@ struct SessionStore {
     identity: bool,
     same_batch: bool,
     settle: bool,
+    renew_dropped: bool,
+    renew_unknown: bool,
     gone_last: bool,
     quiet_delete: bool,
     max_faults: u8,
@@ -101,13 +114,21 @@ impl SessionStore {
             (s.exists[i], s.seqs[i]) = (true, 0);
             s.table[i].clear();
         }
+        if self.renew_unknown && s.seqs[i] as usize > s.table[i].len() {
+            // (400: its numbers start at 0, those of a new producer)
+            s.seqs[i] = 0;
+        }
+        if s.seqs[i] as usize > s.table[i].len() {
+            return s.conflict = true;
+        }
         if self.identity {
             match s.table[i].get(s.seqs[i] as usize) {
                 Some(&had) if had == b => return,
                 Some(_) => return s.conflict = true,
-                None => s.table[i].push(b),
+                None => {}
             }
         }
+        s.table[i].push(b);
         match stream {
             INDEX => s.index.push(Some(b)),
             _ => s.transcript.push(b),
@@ -133,7 +154,7 @@ impl Model for SessionStore {
             transcript: vec![],
             exists: [false; 2],
             table: Default::default(),
-            at: 0,
+            at: 1,
             tries: 0,
             running: false,
             taken: false,
@@ -143,6 +164,7 @@ impl Model for SessionStore {
             deletes: 0,
             acked: vec![],
             conflict: false,
+            elsewhere: false,
             faults: 0,
         }]
     }
@@ -151,13 +173,25 @@ impl Model for SessionStore {
         let fault = s.faults < self.max_faults;
         let quiet = !self.quiet_delete || s.deleting == Deleting::No;
         // Begin(at)
-        if !s.running && s.at < BATCHES && quiet {
+        if !s.running && s.at <= BATCHES && quiet {
             let mut ns = s.clone();
             ns.running = true;
             let mine = s.pending.first().is_some_and(|(_, b)| *b == s.at);
             ns.taken = self.same_batch && mine;
             if !self.settle && !mine {
                 ns.pending.clear();
+            }
+            // Refuse
+            if fault && !mine && !ns.pending.is_empty() {
+                let mut ns = ns.clone();
+                ns.faults += 1;
+                for (stream, _) in std::mem::take(&mut ns.pending) {
+                    if self.renew_dropped {
+                        ns.seqs[stream as usize] = 0;
+                        ns.table[stream as usize].clear();
+                    }
+                }
+                out.push(ns);
             }
             out.push(ns);
         }
@@ -214,6 +248,21 @@ impl Model for SessionStore {
             ns.deleting = Deleting::Half;
             out.push(ns);
         }
+        // Elsewhere
+        if s.deletes > 0
+            && s.deleting == Deleting::No
+            && idle
+            && !s.elsewhere
+            && !s.exists[TRANSCRIPT as usize]
+        {
+            let mut ns = s.clone();
+            ns.elsewhere = true;
+            ns.index.push(Some(ELSEWHERE));
+            ns.transcript.push(ELSEWHERE);
+            ns.exists[TRANSCRIPT as usize] = true;
+            ns.table[TRANSCRIPT as usize].clear();
+            out.push(ns);
+        }
         if s.deleting == Deleting::Half {
             let mut ns = s.clone();
             self.delete_step(&mut ns, false);
@@ -231,7 +280,7 @@ impl Model for SessionStore {
         if s.conflict {
             return Err("NoConflict");
         }
-        let twice = |log: &[u8]| (0..BATCHES).any(|b| log.iter().filter(|x| **x == b).count() > 1);
+        let twice = |log: &[u8]| (0..=BATCHES).any(|b| log.iter().filter(|x| **x == b).count() > 1);
         let records: Vec<u8> = s.index.iter().flatten().copied().collect();
         if twice(&s.transcript) || twice(&records) {
             return Err("StoredOnce");
@@ -256,6 +305,8 @@ fn run(off: fn(&mut SessionStore)) -> CheckResult {
         identity: true,
         same_batch: true,
         settle: true,
+        renew_dropped: true,
+        renew_unknown: true,
         gone_last: true,
         quiet_delete: true,
         max_faults: 3,
@@ -292,6 +343,16 @@ pub fn cases() -> Vec<Case> {
             "session_store/MC_store_no_settle",
             Some("NoConflict"),
             || run(|m| m.settle = false),
+        ),
+        case(
+            "session_store/MC_store_dropped_number_kept",
+            Some("NoConflict"),
+            || run(|m| m.renew_dropped = false),
+        ),
+        case(
+            "session_store/MC_store_unknown_producer_kept",
+            Some("NoConflict"),
+            || run(|m| m.renew_unknown = false),
         ),
         case("session_store/MC_store_gone_first", Some("Listed"), || {
             run(|m| m.gone_last = false)

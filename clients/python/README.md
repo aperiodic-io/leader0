@@ -185,7 +185,7 @@ with Leader0("https://leader0.example", key) as leader0:
   needs no `openai-agents` import.
 - `leader0_client.claude_agent_sdk.Leader0SessionStore`: a [Claude Agent
   SDK](https://code.claude.com/docs/en/agent-sdk/session-storage) session store
-  ([its page](../../docs/CLAUDE-AGENT-SDK.md)). It needs `anyio`, which `claude-agent-sdk` installs.
+  ([its page](../../docs/CLAUDE-AGENT-SDK.md)). It needs `anyio` 4.1 or newer, which `claude-agent-sdk` installs.
 - `leader0_client.extents`: the encoder behind `writer` and `claim(..., encode=True)`. It loads
   the trace codec's shared library (`LEADER0_CODEC`, or beside the module). The wheel for
   Linux x86_64 with glibc 2.34 or newer carries it. Elsewhere pip installs the pure wheel, without it: build it

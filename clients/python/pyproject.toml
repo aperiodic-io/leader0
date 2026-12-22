@@ -33,7 +33,7 @@ dependencies = []
 
 [project.optional-dependencies]
 zstd = ["zstandard>=0.22; python_version < '3.14'"]
-test = ["pytest>=8", "hypothesis>=6.100", "coverage[toml]>=7.4", "xxhash>=3.4", "anyio>=4"]
+test = ["pytest>=8", "hypothesis>=6.100", "coverage[toml]>=7.4", "xxhash>=3.4", "anyio>=4.1"]
 dev = ["leader0-client[test,zstd]", "mypy>=1.10", "ruff>=0.5"]
 
 [project.urls]

@@ -42,6 +42,23 @@ its id. A project is the working directory's path. The transcript is kept, not t
 files. The [quickstart](QUICKSTART.md#a-claude-agent-sdk-session-store) has an example that needs
 no model.
 
+## The node's config
+
+Give the store's streams a [class](SESSION-LOG.md#retention-stream-classes) of their own with no
+retention, whatever the tenant's other streams have:
+
+```json
+"streams": {
+  "acme/*": {"retention_ms": 2592000000},
+  "acme/claude/*": {}
+}
+```
+
+Retention cuts a stream's start. Of a session that loses entries, and of an index that loses
+sessions, neither says so, and once a stream's first event is gone the gateway refuses its appends
+(409): the index's refusal stops the whole project's sessions. The class must not have
+`"extents": true` either (appends fail, 503). `leader0-gateway-community dev` needs none of this.
+
 ## What it keeps
 
 JSON streams of the gateway's Durable Streams door, under the key's first prefix (`claude` is the
@@ -56,7 +73,8 @@ digits, `.`, `_` and `-`, is there as its SHA-256):
 
 - **A batch is stored once.** The SDK gives a batch again when an append failed, and the first may
   have been stored: it goes under the same producer's sequence number, and the gateway stores a
-  number once.
+  number once. A batch the gateway refuses for good (400, 409, 413) is dropped, and the ones after
+  it are stored.
 - **The latest session is the one written last**, by the order of the index's records. Machines
   whose clocks differ do not change it.
 - **Whatever is stored is listed.** The index's record is stored before the entries, and a
@@ -70,8 +88,7 @@ digits, `.`, `_` and `-`, is there as its SHA-256):
 - Run one gateway for a store's readers and writers. Through a second one a transcript may read
   short, with no error, until that gateway writes to it.
 - Two processes on one session both append to it. Nothing fences the first.
-- Nothing expires: call `delete` (with a `SessionKey`). Do not delete a session an agent is
+- Nothing expires, given that class: call `delete` (with a `SessionKey`). Do not delete a session an agent is
   writing to: that may leave entries no listing names.
 - A listing reads the project's whole index, and the SDK's `list_sessions_from_store` then loads
   each session: the store has no `list_session_summaries`.
-- The streams' class must not have `"extents": true` (appends fail, 503).

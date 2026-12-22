@@ -5520,7 +5520,7 @@ owned streams. Their protocols are modelled, and each model names the function i
 | `mailbox` | request and reply by correlation id | `crates/models/src/mailbox.rs` | the SDKs' |
 | `Journal` | a journal of tool calls over an owned stream | `crates/models/src/journal.rs` | the SDKs' |
 | `session` | an agent framework's session over an owned stream | `crates/models/src/session.rs` | the SDKs' |
-| `SessionStore` | a Claude Agent SDK session store over a transcript's stream and its project's index: batches given again, dropped after their tries, a process killed anywhere, a delete cut and asked again. `StoredOnce`, `InOrder`, `Listed`, `AckedStored`, `NoConflict`; each of its six rules off fails | `crates/models/src/session_store.rs` | `clients/python/src/leader0_client/claude_agent_sdk.py`; `test_model_a_store_agrees_with_what_the_sdk_was_told`, `test_props_the_last_record_is_the_latest_session_whatever_the_clocks_said` in `clients/python/tests/gateway/test_claude_agent_sdk.py`, and the SDK's own conformance suite and a node and a machine killed (`features/clients.feature`, `features/cluster/claude-agent-sdk.feature`) |
+| `SessionStore` | a Claude Agent SDK session store over a transcript's stream and its project's index: batches given again, dropped after their tries, a process killed anywhere, a batch refused for good, a delete cut and asked again, the session then written by another process. `StoredOnce`, `InOrder`, `Listed`, `AckedStored`, `NoConflict`; each of its eight rules off fails | `crates/models/src/session_store.rs` | `clients/python/src/leader0_client/claude_agent_sdk.py`; `test_model_a_store_agrees_with_what_the_sdk_was_told`, `test_props_the_last_record_is_the_latest_session_whatever_the_clocks_said` in `clients/python/tests/gateway/test_claude_agent_sdk.py`, and the SDK's own conformance suite and a node and a machine killed (`features/clients.feature`, `features/cluster/claude-agent-sdk.feature`) |
 | `durable` | Durable Streams' idempotent producers and expiry | `crates/models/src/durable.rs` | `crates/durable`: `props`, `model` |
 | `A2aTasks` | A2A tasks over streams | `crates/models/src/a2a.rs` | `a2a` in `crates/agents`: `a2a::props`, `a2a::model` |
 | `AguiThread` | an AG-UI thread, posted to and followed | `crates/models/src/agui.rs` | `agui` in `crates/gateway`: `agui::props`, `agui::model` |
@@ -5543,8 +5543,8 @@ What the code is checked for beyond them:
 | The router's config, addresses and redaction | proptest | a destination is a public address unless the operator allows any, checked where its name is resolved; redaction leaves no match in a string value and is idempotent; a trace is kept or dropped whole | `props`, `transform::props` in `crates/router` |
 
 Not verified, and why: a session store read through a gateway that does not own the stream's
-newest writes, and a delete of a session that is being written (docs/CLAUDE-AGENT-SDK.md says to do
-neither; the model's `quiet_delete` off is the second); the doors under Kani (hyper and serde_json); the doors' memory under many
+newest writes, one whose streams a class's retention trims, and a delete of a session that is being written
+(docs/CLAUDE-AGENT-SDK.md says to do none of them, and gives a class with no retention; the model's `quiet_delete` off is the second); the doors under Kani (hyper and serde_json); the doors' memory under many
 tails (bounded by count, not by bytes); the doors over more than one node (their tests run one); the
 batch's lz4 block across gateways of two versions (one that compressed differently would make a
 retry across an upgrade a conflict, which the client sees as 409).
