@@ -12,8 +12,10 @@
 #      `true`: off by default, and off for v0.9.0), pypi-publish (each only once every job of phase 1 is
 #      green), then the draft made the latest release. A publish that fails leaves the release a
 #      draft: re-run that job only, never the others (crates.io and PyPI refuse a version twice).
-# No job that holds a publishing credential builds anything (`scripts/release.sh test` checks it):
-# npm and PyPI get the files phase 1 built and checked, and crates.io the crates it compiled.
+# No job that holds a registry's credential (its secret, or `id-token: write`) builds anything
+# (`scripts/release.sh test` looks): npm and PyPI get the files phase 1 built and checked, and
+# crates.io the crates it compiled. `build` does compile in a job that may write the release: only
+# its last step is given that token.
 #
 # Secrets: CRATES_IO_TOKEN (crates.io, publish-new and publish-update of leader0-wire and
 # leader0-client), NPM_TOKEN (npm, publish of @aperiodic-io/leader0-client, needed only with
@@ -245,7 +247,7 @@ jobs:
           npm pack --pack-destination "$RUNNER_TEMP/npm"
           npm publish --dry-run --access public "$RUNNER_TEMP"/npm/*.tgz
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with: { name: npm, path: "${{ runner.temp }}/npm/*.tgz", if-no-files-found: error, overwrite: true }
+        with: { name: npm, path: "${{ runner.temp }}/npm/*.tgz", if-no-files-found: error, overwrite: true, retention-days: "${{ needs.check.outputs.publish == 'true' && 90 || 1 }}" }
 
   python:
     needs: check
@@ -263,7 +265,7 @@ jobs:
           scripts/release.sh python-dists "$V" dist
       - if: needs.check.outputs.python == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with: { name: python, path: dist/*, if-no-files-found: error, overwrite: true }
+        with: { name: python, path: dist/*, if-no-files-found: error, overwrite: true, retention-days: "${{ needs.check.outputs.publish == 'true' && 90 || 1 }}" }
       - if: needs.check.outputs.python != 'true'
         run: 'echo "::notice::no clients/python on this commit, nothing to check"'
 

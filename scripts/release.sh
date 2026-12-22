@@ -302,25 +302,31 @@ VERSIONED="Cargo.toml Cargo.lock fuzz/Cargo.lock clients/rust/Cargo.toml
   clients/python/pyproject.toml clients/python/src/leader0_client/__init__.py clients/c/CMakeLists.txt
   clients/c/include/leader0.h clients/cpp/CMakeLists.txt CHANGELOG.md README.md clients/go/README.md"
 
-# Its own check (CI's release dry run runs it): `next` counts as semver does, and `set-version`
-# on a copy of this tree moves every version source, and only those, so that `versions` then
-# passes for the new version and fails for the old.
-# A job that can publish runs no build: `id-token: write` is every step's of its job, and a build
-# runs its dependencies' code (their build scripts, npm's lifecycle scripts, a Python build backend).
+# A job that holds a registry's credential (its secret, or `id-token: write`, which is every step's
+# of its job) runs no build, which would run its dependencies' code. The builds are a list of the
+# commands this repository uses: a tripwire, not a proof.
 publishers_build_nothing() {
   python3 - "$root/.github/workflows/release.yml" <<'EOF'
 import re, sys
-jobs = dict(re.findall(r"^  ([a-z-]+):\n(.*?)(?=^  [a-z-]+:\n|\Z)", open(sys.argv[1]).read().split("\njobs:\n")[1], re.M | re.S))
-code = {n: re.sub(r"(?m)^\s*#.*$", "", b) for n, b in jobs.items()}
-can = {n for n, b in code.items() if "id-token: write" in b or re.search(r"TOKEN: \"\$\{\{ secrets\.", b)}
-assert can == {"crates-publish", "npm-publish", "pypi-publish"}, f"jobs that hold a publishing credential: {can}"
-builds = r"npm (ci|install|pack|run)|-m build|python-dists|build\.sh|cargo (build|rustc|test)|cargo publish(?!.*--no-verify)|npm publish(?!.*--ignore-scripts)"
+text = re.sub(r"(?m)^\s*#.*$", "", open(sys.argv[1]).read()).replace("\\\n", " ")
+head, body = text.split("\njobs:\n")
+assert re.search(r"(?m)^permissions: \{ contents: read \}$", head) and "secrets." not in head, "the workflow's own permissions or env"
+jobs = dict(re.findall(r"^  ([a-z-]+):\n(.*?)(?=^  [a-z-]+:\n|\Z)", body, re.M | re.S))
+credential = r"id-token: *write|write-all|secrets\.(?!GITHUB_TOKEN\b)\w+(?! != '')\b|secrets\["
+can = {n for n, b in jobs.items() if re.search(credential, b)}
+assert can == {"crates-publish", "npm-publish", "pypi-publish"}, f"jobs that hold a registry's credential: {can}"
+builds = (r"\bnpm +(ci|i|install|pack|run)\b|\bnpx\b|-m +build\b|\buv +build|python-dists|\b(build|ci)\.sh|\bpip +install +(?!-q --only-binary :all: )"
+          r"|\bcargo +(b|build|rustc|r|run|t|test|install|package)\b|\bcargo +publish(?!.*--no-verify)|\bnpm +publish(?!.*--ignore-scripts)")
 for n in sorted(can):
-    m = re.search(builds, code[n])
+    m = re.search(builds, jobs[n])
     assert not m, f"{n} builds beside its credential: {m[0]}"
+assert "persist-credentials: false" in jobs["build"], "build leaves its token in .git/config"
 EOF
 }
 
+# Its own check (CI's release dry run runs it): `next` counts as semver does, and `set-version`
+# on a copy of this tree moves every version source, and only those, so that `versions` then
+# passes for the new version and fails for the old.
 self_test() {
   publishers_build_nothing
   local t; t=$(mktemp -d)
