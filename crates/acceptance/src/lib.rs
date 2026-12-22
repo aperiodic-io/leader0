@@ -4399,12 +4399,15 @@ pub async fn reads_slowly(w: &mut Mesh, n: u64) {
 
 /// The followed stream's batches, appended one at a time, each timed from its append to its
 /// arrival on the feed; and with a reader catching up, it stopped, how much it read, and the
-/// batches' median against the one measured before it began. A reader served on the runtime
-/// thread delays most batches, so the median moves with it (2.8 to 3.9 ms higher on 2 to 4
-/// cores, 1.6 ms at most as it is), while the average also moves with a few batches a busy
+/// batches' median against the one measured before it began. A reader on a good node raises
+/// it by 1.6 ms at most here (2 to 4 cores); an average also moves with a few batches a busy
 /// runner stalls, and crossed the bound with nothing wrong. The bound is the larger of a ratio
 /// and a margin: on two cores a baseline under a millisecond more than doubles while the reader
-/// runs (1.86 ms against 0.80 ms).
+/// runs (1.86 ms against 0.80 ms). A reader's answer read and encoded on the runtime thread
+/// raises this latency by 2 to 3.9 ms, too near a busy runner to fail here every time:
+/// `leader0-node`'s `a_cursor_read_is_read_off_the_thread_that_serves` fails on it. A median
+/// does not see stalls of under half the batches; the 99th percentile sees those of over 1 in
+/// 100 that are longer than the step's bound.
 #[then(
     regex = r"^batches appended to the followed stream for (\d+) seconds reach the feed, 99 of every 100 within (\d+) milliseconds(?:, and half of them within (\d+) times as long as before the reader or (\d+) microseconds longer, whichever is more)?$"
 )]
