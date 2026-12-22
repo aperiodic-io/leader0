@@ -14,7 +14,6 @@ crates/models/src/session_store.rs. Tested with claude-agent-sdk 0.2.202."""
 
 from __future__ import annotations
 
-import functools
 import hashlib
 import json
 import re
@@ -24,10 +23,10 @@ import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeVar
-from urllib.parse import quote
 
 import anyio.to_thread
 
+from .durable import DurableStream
 from .gateway import Leader0, Leader0Error, _Expired
 
 if TYPE_CHECKING:
@@ -130,16 +129,15 @@ class _Producer:
     """A producer of a stream: a batch is stored once however often it is sent, by the sequence
     number it goes under (Leader0's batch identity)."""
 
-    def __init__(self, store: Leader0SessionStore, stream: str) -> None:
-        self._store, self._stream = store, stream
+    def __init__(self, stream: DurableStream) -> None:
+        self._stream = stream
         self._id, self._seq = uuid.uuid4().hex, 0
 
     def send(self, body: bytes, deadline: float | None = None) -> None:
-        ask = functools.partial(self._store._ask, stream=self._stream, deadline=deadline)
         for created in (False, True):
             producer = {"Producer-Id": self._id, "Producer-Epoch": "0", "Producer-Seq": str(self._seq)}
             try:
-                ask("POST", body=body, headers=producer)
+                self._stream.append(body, headers=producer, deadline=deadline)
                 self._seq += 1
                 return
             except Leader0Error as e:
@@ -147,7 +145,7 @@ class _Producer:
                     raise
             # (no such stream, or deleted since, and its producers with it)
             self._id, self._seq = uuid.uuid4().hex, 0
-            ask("PUT")
+            self._stream.create(deadline=deadline)
 
 
 @dataclass
@@ -198,49 +196,21 @@ class Leader0SessionStore(_SessionStore):
     def _stream(self, project: str, session: str | None = None, sub: str | None = None) -> str:
         return "/".join([self._prefix, *(_part(p) for p in (project, session, sub) if p is not None)])
 
-    def _ask(
-        self,
-        method: str,
-        stream: str,
-        query: str = "",
-        body: bytes | None = None,
-        headers: dict[str, str] | None = None,
-        deadline: float | None = None,
-    ) -> dict[str, Any]:
-        """A request to the Durable Streams door, each safe to send again: its page, of a read."""
-        return self._leader0._ask(
-            method,
-            f"/v1/stream/{quote(stream)}{query}",
-            body,
-            lambda status: status in (0, 429, 502, 503),
-            {"Content-Type": "application/json", **(headers or {})},
-            deadline=deadline,
-            take=lambda res: {
-                "messages": json.loads(res.read() or b"[]"),
-                "next": res.headers["Stream-Next-Offset"],
-                "end": res.headers["Stream-Up-To-Date"] == "true",
-            },
-        )
+    def _at(self, name: str) -> DurableStream:
+        return DurableStream(self._leader0, name)
 
-    def _read(self, stream: str) -> list[Any]:
+    def _read(self, name: str) -> list[Any]:
         """The stream's messages (none: there is no such stream)."""
-        messages: list[Any] = []
-        offset = "-1"
-        while True:
-            try:
-                page = self._ask("GET", stream, f"?offset={offset}")
-            except Leader0Error as e:
-                if e.status == 404:
-                    return []
-                raise
-            messages += page["messages"]
-            offset = page["next"]
-            if page["end"]:
-                return messages
+        try:
+            return self._at(name).read_on().messages
+        except Leader0Error as e:
+            if e.status == 404:
+                return []
+            raise
 
     def _append(self, project: str, session: str, sub: str | None, entries: list[Any]) -> None:
         stream, index = self._stream(project, session, sub), self._stream(project)
-        log = self._logs.setdefault(stream, _Log(_Producer(self, index), _Producer(self, stream)))
+        log = self._logs.setdefault(stream, _Log(_Producer(self._at(index)), _Producer(self._at(stream))))
         text = _json(entries)
         with log.lock:
             deadline = time.monotonic() + _APPEND_S
@@ -264,15 +234,11 @@ class Leader0SessionStore(_SessionStore):
         for each in [sub] if sub is not None else [*(known.subs if known else ()), None]:
             stream = self._stream(project, session, each)
             self._logs.pop(stream, None)
-            try:
-                self._ask("DELETE", stream)
-            except Leader0Error as e:
-                if e.status != 404:
-                    raise
+            self._at(stream).delete()
         # (last, model rule `gone_last`: a delete cut before this is asked again)
         if known and (sub is None or sub in known.subs):
             gone = {"session": session, "gone": True} | ({} if sub is None else {"sub": sub})
-            _Producer(self, self._stream(project)).send(_json([gone]).encode())
+            _Producer(self._at(self._stream(project))).send(_json([gone]).encode())
 
     async def _run(self, op: Callable[..., _T], *args: Any) -> _T:
         return await anyio.to_thread.run_sync(op, *args)

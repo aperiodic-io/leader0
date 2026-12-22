@@ -135,8 +135,9 @@ class Fake:
         return {"events": events, "cursor": _token(at + len(got))}
 
     def serve_durable(self, h: BaseHTTPRequestHandler, name: str, q: dict, body: bytes):
-        """The Durable Streams door, as far as a JSON stream's producer and reader go: PUT, POST
-        under a producer's identity, GET by offset, DELETE. An offset is a message's index."""
+        """The Durable Streams door, as far as a JSON stream's writers and readers go: PUT (of a
+        fork too), POST under a producer's identity or where the stream ends, GET by offset,
+        `message` or `last`, DELETE. An offset is a message's index."""
 
         def say(status: int, v: bytes = b"", **headers: str):
             h.send_response(status)
@@ -150,7 +151,8 @@ class Fake:
         with self.changed:
             s = self.durable.get(name)
             if h.command == "PUT":
-                self.durable.setdefault(name, {"messages": [], "producers": {}})
+                source = self.durable.get("acme/" + unquote(h.headers["Stream-Forked-From"] or ""), {})
+                self.durable.setdefault(name, {"messages": [*source.get("messages", ())], "producers": {}})
                 return say(200 if s else 201)
             fault = self.faults.pop(0) if self.faults and h.command in ("POST", "DELETE") else None
             if fault in ("429", "503", "400"):
@@ -158,14 +160,26 @@ class Fake:
             if s is None:
                 return h.say(404, {"code": "not_found", "error": "no such stream"})
             if h.command == "GET":
-                at = max(int(q["offset"]), 0)
+                n = len(s["messages"])
+                at = int(q["message"]) if "message" in q else max(n - int(q["last"]), 0) if "last" in q else None
+                numbered = {} if at is None else {"Stream_Message": str(at)}
+                at = max(int(q["offset"]), 0) if at is None else at
+                if at > n:
+                    return h.say(400, {"code": "bad_request", "error": "past the stream's tail"})
                 got = s["messages"][at : at + self.page_size]
                 up = {"Stream_Up_To_Date": "true"} if at + len(got) == len(s["messages"]) else {}
-                return say(200, b"[" + b",".join(got) + b"]", Stream_Next_Offset=f"{at + len(got):020}", **up)
+                return say(
+                    200, b"[" + b",".join(got) + b"]", Stream_Next_Offset=f"{at + len(got):020}", **up, **numbered
+                )
             if h.command == "DELETE":
                 del self.durable[name]
             else:
-                had, seq = s["producers"].setdefault(h.headers["Producer-Id"], []), int(h.headers["Producer-Seq"])
+                end, id = f"{len(s['messages']):020}", h.headers["Producer-Id"]
+                if h.headers["Stream-Expected-Offset"] not in (None, end):
+                    return h.say(409, {"code": "conflict", "error": "the stream does not end there"})
+                # (one with no identity is stored each time it is sent)
+                had, seq = s["producers"].setdefault(id, []), int(h.headers["Producer-Seq"] or 0)
+                had = had if id else []
                 if seq < len(had):
                     if had[seq] != body:
                         return h.say(409, {"code": "conflict", "error": "stored with other bytes"})
@@ -178,7 +192,8 @@ class Fake:
                 return h.say(503, {"code": "unavailable", "error": "no answer in time"})
             if fault == "reset-stored":
                 return h.connection.shutdown(socket.SHUT_RDWR)
-            return say(200 if h.command == "POST" else 204)
+            end = f"{len(s['messages']):020}"
+            return say(200, Stream_Next_Offset=end) if h.command == "POST" else say(204)
 
     def serve(self, h: BaseHTTPRequestHandler):
         drops = self.drops  # (before the key is looked at: a tail of a key since revoked ends)
@@ -202,7 +217,7 @@ class Fake:
             )
         if u.path == "/v1/streams":
             prefix, after, limit = q.get("prefix", "acme/"), q.get("after", ""), int(q.get("limit", 100))
-            names = sorted(n for n in self.streams if n.startswith(prefix) and n > after)
+            names = sorted(n for n in {**self.streams, **self.durable} if n.startswith(prefix) and n > after)
             return h.say(200, {"streams": names[:limit], "more": len(names) > limit})
         if u.path.startswith("/v1/stream/"):
             return self.serve_durable(h, "acme/" + unquote(u.path[len("/v1/stream/") :]), q, body)

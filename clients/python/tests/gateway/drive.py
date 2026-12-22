@@ -20,6 +20,12 @@ CLI's arguments and environment:
     latest first: each one's user turns, a JSON list a line)
     ... python3 drive.py claude-conformance <prefix>   (the SDK's conformance suite of a session
     store, each of its stores a prefix of its own under `prefix`)
+    ... python3 drive.py langgraph <thread>   (a LangGraph graph on an exclusive Leader0Saver, its
+    one node a model that answers with how many messages the thread holds: a turn a line of
+    stdin, `{"turn", "reply"}` out. A turn "ask <x>" interrupts, "resume <y>" resumes it, and
+    "hold: <x>" prints `{"asked": turn}` and waits for the file LEADER0_HOLD names)
+    ... python3 drive.py langgraph-conformance <prefix>   (LangGraph's conformance suite of a
+    checkpointer, each of its savers a prefix of its own under `prefix`)
     ... python3 drive.py journal-log <stream>   (claims the stream and prints each event of
     its log, as JSON, a line)
     ... python3 drive.py request <inbox> <reply_to> <id> <body>, reply <reply_to> <id>
@@ -175,6 +181,60 @@ try:
         n = itertools.count()
         asyncio.run(run_session_store_conformance(lambda: Leader0SessionStore(leader0, f"{stream}/{next(n)}")))
         print(f"{next(n)} stores")
+    elif op == "langgraph":
+        import operator
+        from typing import Annotated, TypedDict
+
+        from langgraph.graph import START, StateGraph
+        from langgraph.types import Command, interrupt
+
+        from leader0_client.langgraph import Leader0Saver
+
+        class Thread(TypedDict):
+            said: Annotated[list[str], operator.add]
+
+        def model(state):
+            heard = state["said"][-1]
+            if heard.startswith("ask "):
+                return {"said": [f"{heard[4:]}: {interrupt(heard[4:])}"]}
+            if heard.startswith("hold"):
+                print(json.dumps({"asked": heard}), flush=True)
+                while not os.path.exists(os.environ["LEADER0_HOLD"]):
+                    time.sleep(0.05)
+            return {"said": [f"heard {len(state['said'])}: {heard}"]}
+
+        graph = StateGraph(Thread).add_node("model", model).add_edge(START, "model")
+        graph = graph.compile(checkpointer=Leader0Saver(leader0, exclusive=True))
+        print(json.dumps({"session": stream}), flush=True)
+        for line in sys.stdin:
+            turn = line.strip()
+            what = Command(resume=turn[7:]) if turn.startswith("resume ") else {"said": [turn]}
+            try:
+                got = graph.invoke(what, {"configurable": {"thread_id": stream}}, durability="sync")
+            except Leader0Error as e:
+                print(json.dumps({"turn": turn, "error": f"{type(e).__name__} {e.status}"}), flush=True)
+                sys.exit(3)
+            waits = got.get("__interrupt__")
+            reply = f"waits: {waits[0].value}" if waits else got["said"][-1]
+            print(json.dumps({"turn": turn, "reply": reply}), flush=True)
+    elif op == "langgraph-conformance":
+        import asyncio
+        import itertools
+
+        from langgraph.checkpoint.conformance import checkpointer_test, validate
+
+        from leader0_client.langgraph import Leader0Saver
+
+        n = itertools.count()
+
+        @checkpointer_test(name="Leader0Saver")
+        async def saver():
+            yield Leader0Saver(leader0, f"{stream}/{next(n)}")
+
+        report = asyncio.run(validate(saver))
+        report.print_report()
+        print(sorted(name for name, r in report.results.items() if r.passed))
+        sys.exit(not report.passed_all_base())
     elif op == "journal-log":
         owner, start = leader0.claim(stream), 0
         while True:
