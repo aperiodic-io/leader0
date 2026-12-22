@@ -366,27 +366,6 @@ pub fn ends(event: &Value) -> bool {
     s.is_some_and(|s| TERMINAL.contains(&s) || INTERRUPTED.contains(&s))
 }
 
-/// Bytes `v` takes beside its own `Value`, at least what its lists, maps and strings allocate: a
-/// map's node has room for 11 entries, and each past the first is 5 full at least, so a map of
-/// one small field takes ~100 times its text.
-pub fn size(v: &Value) -> usize {
-    const NODE: usize = 11 * (size_of::<String>() + size_of::<Value>()) + 128;
-    match v {
-        Value::String(s) => s.capacity(),
-        Value::Array(a) => a.capacity() * size_of::<Value>() + a.iter().map(size).sum::<usize>(),
-        Value::Object(m) => {
-            let held = m.iter().map(|(k, v)| k.capacity() + size(v));
-            let nodes = match m.len() {
-                0 => 0,
-                1..=11 => 1,
-                n => 1 + n / 5,
-            };
-            nodes * NODE + held.sum::<usize>()
-        }
-        _ => 0,
-    }
-}
-
 /// `task` with only its last `history` messages, if a length was asked for.
 pub fn trimmed(task: &Value, history: Option<u64>) -> Value {
     let mut t = task.clone();
@@ -606,11 +585,12 @@ struct Follow {
     /// The request it answers.
     id: Value,
     cursor: String,
-    pub(crate) task: Value,
-    /// The task as it stood when the stream started, to be sent first (a stream's).
+    /// The task's state, all of it a stream needs (`apply` takes an event or not by it alone):
+    /// held whole, a task is `Value`s of up to ~100 times its text, in no one's room for as
+    /// long as its client waits (`MC_door_room_follow_whole`).
+    state: String,
+    /// The task as it stood when the stream started, to be sent first.
     first: Option<String>,
-    /// What it holds of the door's room, its task's size (`Follow::hold`).
-    room: Room,
     ended: bool,
     /// Its last wait ended with a batch (`Http::wait_live`).
     woke: bool,
@@ -620,19 +600,7 @@ struct Follow {
     ),
 }
 
-/// Room a request holds of the door's (`Http::body_of`).
-type Room = Option<tokio::sync::OwnedSemaphorePermit>;
-
 impl Follow {
-    /// Its room made the size of what it holds now: the task, `Value`s of up to ~100 times their
-    /// text, for as long as it follows it (model rule `Follow::Taken` of `DoorRoom`). 503 if
-    /// there is none now.
-    fn hold(&mut self) -> Result<(), Refusal> {
-        let first = self.first.as_ref().map_or(0, String::len);
-        let held = size(&self.task) + size(&self.id) + first;
-        self.door.resize(&mut self.room, held)
-    }
-
     /// The next bytes to the client: the task first, then the frames of the updates of one
     /// read, or a comment when nothing came for a while. None: it ended.
     async fn next(&mut self) -> Option<String> {
@@ -640,7 +608,7 @@ impl Follow {
             return None;
         }
         if let Some(first) = self.first.take() {
-            self.ended = TERMINAL.contains(&state(&self.task));
+            self.ended = TERMINAL.contains(&&self.state[..]);
             return Some(first);
         }
         loop {
@@ -658,10 +626,11 @@ impl Follow {
                 let Ok(event) = serde_json::from_slice::<Value>(&e.payload) else {
                     continue;
                 };
-                let Ok(task) = apply(Some(&self.task), &event) else {
+                let known = json!({ "status": { "state": self.state } });
+                let Ok(task) = apply(Some(&known), &event) else {
                     continue;
                 };
-                self.task = task;
+                self.state = state(&task).into();
                 out.extend(frame(&self.id, &event));
                 if ends(&event) {
                     self.ended = true;
@@ -669,13 +638,6 @@ impl Follow {
                 }
             }
             self.cursor = next;
-            // (its task grown past what there is room for: a stream ends with the error, and a
-            // wait answers the task as it stands)
-            if let Err(r) = self.hold() {
-                self.ended = true;
-                let f = refusal(&door_fail(&self.id, r));
-                out.push_str(&format!("event: error\ndata: {f}\n\n"));
-            }
             if !out.is_empty() {
                 self.woke = false;
                 return Some(out);
@@ -767,16 +729,13 @@ impl crate::AgentDoor {
         // (a message and an update are `Value`s until they are stored, and hold the room their
         // body was parsed in until then: `MC_door_room_release_at_body`. Of any other request
         // what is held now is its body's own)
-        // Limitation: a write builds copies of the message, and it and a read hold the task they
-        // read, and an answer its copy, uncounted for the moment it takes; charge them if large
-        // messages of many small parts crowd the door
+        // Limitation: a write builds copies of the message, and reads the task, uncounted;
+        // charge them if large messages of many small parts crowd the door
         let len = body.len();
         drop((call, body));
         if !matches!(stepped, Step::Send { .. } | Step::Update { .. }) {
             Http::shrink(&mut room, len);
         }
-        // (what a wait's task holds, until it is answered)
-        let mut _waited = None;
         let served = match stepped {
             Step::Fail(f) => Err(f),
             Step::Get { id: task, history } => {
@@ -821,9 +780,9 @@ impl crate::AgentDoor {
             }
             Step::Subscribe { id: task } => {
                 let stream = task_stream(&agent, &task);
-                match (self.a2a_stream(&tenant, stream, &id, Some(DEFAULT_HISTORY), room)).await {
-                    Ok(f) if TERMINAL.contains(&state(&f.task)) => {
-                        let why = format!("the task is {}: nothing more comes", state(&f.task));
+                match (self.a2a_follow(&tenant, stream, &id, Some(DEFAULT_HISTORY))).await {
+                    Ok(f) if TERMINAL.contains(&&f.state[..]) => {
+                        let why = format!("the task is {}: nothing more comes", f.state);
                         Err(fail(200, &id, err::UNSUPPORTED, why))
                     }
                     f => return Ok(f.map_or_else(|f| answer(&f), sse)),
@@ -841,17 +800,16 @@ impl crate::AgentDoor {
                 }
                 Ok(t) => {
                     let at = task_stream(&agent, t["id"].as_str().unwrap_or_default());
-                    // (stored: a wait or a stream reads the task again, and its room is the
-                    // task's from then on, `Follow::hold`)
+                    // (stored: a wait or a stream reads the task again, and holds a place among
+                    // the tails for it)
                     drop((t, message));
+                    Http::shrink(&mut room, len);
                     if stream {
-                        let f = self.a2a_stream(&tenant, at, &id, history, room).await;
+                        let f = self.a2a_follow(&tenant, at, &id, history).await;
                         return Ok(f.map_or_else(|f| answer(&f), sse));
                     }
-                    self.a2a_wait(&tenant, at, &id, room).await.map(|f| {
-                        _waited = f.room;
-                        json!({ "task": trimmed(&f.task, history) })
-                    })
+                    let t = self.a2a_wait(&tenant, at, &id).await;
+                    t.map(|t| json!({ "task": trimmed(&t, history) }))
                 }
             },
         };
@@ -1033,65 +991,48 @@ impl crate::AgentDoor {
         Ok(t)
     }
 
-    /// Task `stream` followed for request `id` (`Follow`), from the task as it stands, in a
-    /// place among the tenant's tails and the door's, and in `room`, the request's, made the
-    /// task's: 503 if there is no more now (a send is stored, and is sent again as any).
+    /// A stream to request `id`'s client of task `stream` (`Follow`), from the task as it
+    /// stands, in a place among the tenant's tails and the door's.
     async fn a2a_follow(
         &self,
         tenant: &Arc<Tenant>,
         stream: String,
         id: &Value,
-        room: Room,
+        history: Option<u64>,
     ) -> Result<Follow, Fail> {
         let place = self.tail_place(tenant).map_err(|r| door_fail(id, r))?;
         let (task, cursor) =
             (self.a2a_read(tenant, &stream).await).map_err(|r| door_fail(id, r))?;
         let task = task.ok_or_else(|| not_found(id))?;
-        let mut f = Follow {
+        let first = frame(id, &json!({ "task": trimmed(&task, history) }));
+        Ok(Follow {
             door: self.0.clone(),
             tenant: tenant.clone(),
             stream,
             id: id.clone(),
             cursor,
-            ended: TERMINAL.contains(&state(&task)),
-            task,
-            first: None,
-            room,
+            state: state(&task).into(),
+            first,
+            ended: false,
             woke: false,
             _place: place,
-        };
-        f.hold().map_err(|r| door_fail(id, r))?;
-        Ok(f)
-    }
-
-    /// A stream to request `id`'s client of task `stream`: the task first, then its updates.
-    async fn a2a_stream(
-        &self,
-        tenant: &Arc<Tenant>,
-        stream: String,
-        id: &Value,
-        history: Option<u64>,
-        room: Room,
-    ) -> Result<Follow, Fail> {
-        let mut f = self.a2a_follow(tenant, stream, id, room).await?;
-        f.first = frame(id, &json!({ "task": trimmed(&f.task, history) }));
-        f.ended = false;
-        f.hold().map_err(|r| door_fail(id, r))?;
-        Ok(f)
+        })
     }
 
     /// A blocking `SendMessage`'s wait: task `stream` once it ends or asks for input, or as
-    /// it stands after `MAX_WAIT`, with the room it holds.
+    /// it stands after `MAX_WAIT`.
     async fn a2a_wait(
         &self,
         tenant: &Arc<Tenant>,
         stream: String,
         id: &Value,
-        room: Room,
-    ) -> Result<Follow, Fail> {
-        let mut f = self.a2a_follow(tenant, stream, id, room).await?;
+    ) -> Result<Value, Fail> {
+        let mut f = self.a2a_follow(tenant, stream, id, None).await?;
         let _ = tokio::time::timeout(MAX_WAIT, async { while f.next().await.is_some() {} }).await;
-        Ok(f)
+        // (read again: none of it was held)
+        let read = self.a2a_read(tenant, &f.stream).await;
+        let (task, _) = read.map_err(|r| door_fail(id, r))?;
+        task.ok_or_else(|| not_found(id))
     }
 }
 
@@ -2347,7 +2288,7 @@ mod model {
         let tenant = leader0_gateway::testkit::tenant_of(&http, 0);
         let stream = task_stream("acme/echo", &id);
         let mut f = crate::AgentDoor(http.clone())
-            .a2a_stream(&tenant, stream, &json!(9), None, None)
+            .a2a_follow(&tenant, stream, &json!(9), None)
             .await
             .unwrap();
         assert!(f.next().await.unwrap().contains(SUBMITTED));
@@ -2623,7 +2564,7 @@ mod model {
     /// back as soon as it was parsed, though its `Value` was held until its task was stored:
     /// clients of a slow node had any number of them in memory at once. It is held as long as
     /// the message is, through the writes, which take no room of their own beside it
-    /// (`MC_door_room_extra_after`); then a wait holds its task's, and its answer nothing.
+    /// (`MC_door_room_extra_after`); then a wait holds its body's own, and its answer nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_message_holds_its_room_until_its_task_is_stored() {
         let dir = tempfile::tempdir().unwrap();
@@ -2659,84 +2600,13 @@ mod model {
             let held = leader0_gateway::testkit::holds(&meter, want).await;
             assert_eq!(held, want, "{method}: its message's");
             stall.send_replace(false);
-            if then {
-                // (its text, and what little a task has beside)
-                while meter.held() > 2 * len {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                assert!(meter.held() > len, "{method}: the task it follows");
-            } else {
-                assert_eq!(leader0_gateway::testkit::holds(&meter, 0).await, 0);
-            }
+            let after = if then { len } else { 0 };
+            let held = leader0_gateway::testkit::holds(&meter, after).await;
+            assert_eq!(held, after, "{method}: once stored");
         }
         for asked in asked {
             let (status, said) = asked.await.unwrap();
             assert!(status == 200 && said.get("error").is_none(), "{said}");
         }
-    }
-
-    /// Why (`Follow::Taken` of `DoorRoom`): a request that follows a task holds the task's room,
-    /// and never waits for it holding its own: with none it is told to come back at once. One
-    /// whose task grows past the room there is ends with the error, and a wait answers the task
-    /// as it stands.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_followed_task_with_no_room_is_told_to_come_back() {
-        const ROOM: usize = 256 << 10;
-        let (_at, node, _dir) = door(|_| {}).await;
-        let node_at = node.cfg.listen_tcp.unwrap();
-        let meter = leader0_wire::rpc::Meter::new(ROOM);
-        let own = meter.clone();
-        let (_door, at) = door_to(node_at, |d| (d.admitted, d.budget) = (own, ROOM)).await;
-        // (the tasks' writers, by a door of their own room)
-        let (_other, worker) = door_to(node_at, |_| {}).await;
-        let ten = Duration::from_secs(10);
-        let small = |n: usize| {
-            json!({"artifactUpdate": {"taskId": task_id("t"),
-            "artifact": {"artifactId": "out", "parts": [{"data": vec![json!({"": 0}); n]}]}}})
-        };
-
-        ok(worker, "SendMessage", send(msg("t", "hi"))).await;
-        let subscribed = tokio::spawn(sse(at, "SubscribeToTask", json!({"id": task_id("t")})));
-        // (followed: a small task's room is held, less than a request's as it parses)
-        let small_task = async |above: usize| {
-            while !(above + 1000..above + 8000).contains(&meter.held()) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            meter.held()
-        };
-        let one = small_task(0).await;
-        let waits = json!({"message": msg("t", "hi")});
-        let waited = tokio::spawn(async move { ok(at, "SendMessage", waits).await });
-        small_task(one).await;
-        let others = (meter.try_admit(ROOM - meter.held() - (100 << 10))).unwrap();
-        // (~150 KB of it held: more than the 100 KB left)
-        ok(worker, UPDATE, small(200)).await;
-        let (frames, _) = tokio::time::timeout(ten, subscribed)
-            .await
-            .unwrap()
-            .unwrap();
-        let last = frames.last().unwrap().to_string();
-        assert!(last.contains("no room for the request"), "{last}");
-        let said = tokio::time::timeout(ten, waited).await.unwrap().unwrap();
-        assert_eq!(state(&said["task"]), SUBMITTED, "{said}");
-        assert_eq!(said["task"]["artifacts"].as_array().unwrap().len(), 1);
-
-        let held = meter.held();
-        let (status, said) = rpc(at, "acme", "SubscribeToTask", json!({"id": task_id("t")})).await;
-        assert_eq!(status, 503, "{said}");
-        assert_eq!(leader0_gateway::testkit::holds(&meter, held).await, held);
-        // (and with room again, it is followed)
-        drop(others);
-        let subscribed = tokio::spawn(sse(at, "SubscribeToTask", json!({"id": task_id("t")})));
-        while meter.held() < 100 << 10 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        ok(worker, "CancelTask", json!({"id": task_id("t")})).await;
-        let (frames, _) = tokio::time::timeout(ten, subscribed)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(frames.last().unwrap().to_string().contains("CANCELED"));
-        assert_eq!(leader0_gateway::testkit::holds(&meter, 0).await, 0);
     }
 }

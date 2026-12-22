@@ -38,24 +38,17 @@
 //! and bodies in memory outgrow the budget: invariant `Bounded`, the memory of the requests that
 //! hold room or parse is at most the budget.
 //!
-//! A request may be answered long after it is parsed, holding something else: an A2A send that
-//! waits, or a stream, follows its task (`Req::Following`, `a2a::Follow`), of its own size. How
-//! its room goes on (`Follow`):
-//! - `Taken`: the parsed values are let go, and the room they had becomes the task's: what is
-//!   over is given back, and what is short is taken if there is some now. With none the request
-//!   is told to come back at once (`Req::Back`, 503): waiting for it, holding the rest, is
-//!   `MC_door_room_extra_after`.
-//! - `Uncounted`: the room shrinks to the body's own and the task is held uncounted (as the A2A
-//!   door did: 8 waits of 420 KB held 3 MB of room and 1 GB of memory,
-//!   `MC_door_room_follow_uncounted`, `Bounded`).
-//!
-//! Invariant `Progress`: a request told to come back at once is so because another held the
-//! room: they do not all turn each other away.
+//! A request may be answered long after it is parsed: an A2A send that waits, or a stream,
+//! follows its task (`Req::Following`, `a2a::Follow`), in its body's own room, a unit
+//! (`Http::shrink`). `let_go`: it holds nothing parsed meanwhile, neither its message nor its
+//! task (the task's state alone; a wait reads the task again for its answer). Holding them, as
+//! the A2A door did, is `MC_door_room_follow_whole` (`Bounded`): 8 waits of 420 KB held 3 MB of
+//! room and 1 GB of memory. (Room taken for the task instead would keep out the update that
+//! ends it.)
 //!
 //! Not modelled: a sender that trickles its body, which holds its room until its `body_timeout`
 //! as a head once did; the node's half of the room for bodies on their way (`Meter::unread`)
-//! is not the door's; how long a request follows its task (its end is a step like any other: a
-//! request that waits for room behind it waits past its own deadline if it is longer).
+//! is not the door's.
 
 use crate::checker::{Case, Model, check_safety};
 
@@ -68,12 +61,6 @@ enum Room {
     ForLength,
     PerPart,
     FirstPart,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Follow {
-    Taken,
-    Uncounted,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -92,14 +79,12 @@ enum Req {
     Open(u8, u8, u8, Option<u8>),
     /// Its body is in and it parses, in memory of `.0` units, holding room of `.1` of them.
     Parsing(u8, u8),
-    /// Stored, it follows a task of `.0` units, holding room of `.1` of them.
-    Following(u8, u8),
+    /// Stored, it follows its task, in memory of `.0` units, holding room of one.
+    Following(u8),
     /// Answered: served, or a head's 408.
     Done,
     /// Told to come back (503), or 408 with its body on its way.
     Refused,
-    /// Told to come back at once (503), stored: no room for the task it would follow.
-    Back,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -122,9 +107,10 @@ struct DoorRoom {
     extra_with_first: bool,
     /// The room is held while the request parses (`Http::body_of`), not given back with its body.
     hold: bool,
-    /// A sender of more than one unit then follows a task of this many units (0: none).
-    task: u8,
-    follow: Follow,
+    /// A sender of more than one unit then follows its task, as large as what it parsed.
+    follows: bool,
+    /// What it follows with is let go: one unit of memory, its body's.
+    let_go: bool,
 }
 
 impl DoorRoom {
@@ -138,8 +124,8 @@ impl DoorRoom {
             extra: 0,
             extra_with_first: true,
             hold: true,
-            task: 0,
-            follow: Follow::Taken,
+            follows: false,
+            let_go: true,
         }
     }
 
@@ -153,8 +139,8 @@ impl DoorRoom {
             extra: 0,
             extra_with_first: true,
             hold: true,
-            task: 0,
-            follow: Follow::Taken,
+            follows: false,
+            let_go: true,
         }
     }
 
@@ -169,18 +155,16 @@ impl DoorRoom {
             extra: 2,
             extra_with_first,
             hold: true,
-            task: 0,
-            follow: Follow::Taken,
+            follows: false,
+            let_go: true,
         }
     }
 
-    /// Two senders of half the budget that then follow tasks of three quarters of it (a message
-    /// sent to a task that holds more), and a ready request.
-    fn following(follow: Follow) -> Self {
+    /// Two inflating senders that then follow their tasks, and a ready request.
+    fn following(let_go: bool) -> Self {
         Self {
-            extra: 0,
-            task: 3,
-            follow,
+            follows: true,
+            let_go,
             ..Self::inflating(true)
         }
     }
@@ -219,7 +203,8 @@ impl DoorRoom {
     fn held(s: &St) -> u8 {
         (s.req.iter())
             .filter_map(|r| match r {
-                Req::Open(_, _, n, _) | Req::Parsing(_, n) | Req::Following(_, n) => Some(*n),
+                Req::Open(_, _, n, _) | Req::Parsing(_, n) => Some(*n),
+                Req::Following(_) => Some(1),
                 _ => None,
             })
             .sum()
@@ -230,7 +215,7 @@ impl DoorRoom {
     fn resident(s: &St) -> u8 {
         (s.req.iter())
             .filter_map(|r| match r {
-                Req::Open(_, _, n, _) | Req::Parsing(n, _) | Req::Following(n, _) => Some(*n),
+                Req::Open(_, _, n, _) | Req::Parsing(n, _) | Req::Following(n) => Some(*n),
                 _ => None,
             })
             .sum()
@@ -324,18 +309,15 @@ impl Model for DoorRoom {
                 stepped = true;
             }
         }
-        // a request that parses is answered, or follows its task, and is answered then
+        // a request that parses is answered, or follows its task and is answered then
         for i in 0..MAX {
-            if let Req::Parsing(_, held) | Req::Following(_, held) = s.req[i] {
-                let follows = matches!(s.req[i], Req::Parsing(..)) && self.reqs[i].1 > 1;
+            if let Req::Parsing(..) | Req::Following(_) = s.req[i] {
                 let mut ns = *s;
-                ns.req[i] = match self.follow {
-                    _ if self.task == 0 || !follows => Req::Done,
-                    Follow::Uncounted => Req::Following(self.task, 1),
-                    Follow::Taken if Self::held(s) - held + self.task <= self.budget => {
-                        Req::Following(self.task, self.task)
+                ns.req[i] = match s.req[i] {
+                    Req::Parsing(n, _) if self.follows && self.reqs[i].1 > 1 => {
+                        Req::Following(if self.let_go { 1 } else { n })
                     }
-                    Follow::Taken => Req::Back,
+                    _ => Req::Done,
                 };
                 out.push(ns);
                 stepped = true;
@@ -367,11 +349,6 @@ impl Model for DoorRoom {
         }
         if Self::resident(s) > self.budget {
             return Err("Bounded");
-        }
-        let back = s.req.iter().filter(|r| **r == Req::Back).count();
-        let senders = self.reqs.iter().filter(|(_, len)| *len > 1).count();
-        if back > 0 && back == senders {
-            return Err("Progress");
         }
         Ok(())
     }
@@ -451,15 +428,15 @@ pub fn cases() -> Vec<Case> {
             source_file: file!(),
             expect: None,
             nightly: false,
-            run: || check_safety(&DoorRoom::following(Follow::Taken)),
+            run: || check_safety(&DoorRoom::following(true)),
         },
         Case {
-            name: "door_room/MC_door_room_follow_uncounted",
+            name: "door_room/MC_door_room_follow_whole",
             spec: "DoorRoom",
             source_file: file!(),
             expect: Some("Bounded"),
             nightly: false,
-            run: || check_safety(&DoorRoom::following(Follow::Uncounted)),
+            run: || check_safety(&DoorRoom::following(false)),
         },
         Case {
             name: "door_room/MC_door_room_per_part",
@@ -482,7 +459,7 @@ mod tests {
             DoorRoom::heads(Room::FirstPart),
             DoorRoom::senders(Room::FirstPart),
             DoorRoom::inflating(true),
-            DoorRoom::following(Follow::Taken),
+            DoorRoom::following(true),
         ];
         let reached: Vec<_> = (first.iter())
             .map(|m| {
@@ -492,7 +469,7 @@ mod tests {
             })
             .collect();
         // (the states each reaches: a change to the model's steps shows here)
-        assert_eq!(reached, [21, 238, 163, 354]);
+        assert_eq!(reached, [21, 238, 163, 202]);
         let starved = [
             DoorRoom::heads(Room::ForLength),
             DoorRoom {
@@ -508,8 +485,8 @@ mod tests {
             ..DoorRoom::inflating(true)
         };
         assert_eq!(check_safety(&released).violated, Some("Bounded"));
-        let uncounted = DoorRoom::following(Follow::Uncounted);
-        assert_eq!(check_safety(&uncounted).violated, Some("Bounded"));
+        let whole = DoorRoom::following(false);
+        assert_eq!(check_safety(&whole).violated, Some("Bounded"));
         for m in starved {
             let rule = (m.room, m.wait_longer, m.extra_with_first);
             assert_eq!(check_safety(&m).violated, Some("NotStarved"), "{rule:?}");

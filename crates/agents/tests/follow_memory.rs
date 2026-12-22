@@ -1,7 +1,7 @@
-//! Why: an A2A send that waits, and a stream, hold the task they follow as a `serde_json::Value`,
-//! up to ~100 times its text, for as long as they last, and the door's room counted the request's
-//! bytes alone: 8 waits held 3 MB of room and 1 GB of memory. Measured here against the room
-//! with a counting allocator, in a binary of its own.
+//! Why: an A2A send that waits, and a stream, held the task they follow as a `serde_json::Value`,
+//! up to ~100 times its text, for as long as they lasted, and the door's room counted the
+//! request's bytes alone: 8 waits held 3 MB of room and 1 GB of memory. Measured here against the
+//! room with a counting allocator, in a binary of its own.
 
 // a counting allocator is a `GlobalAlloc`, an unsafe trait: it only counts and forwards to `System`
 #![allow(unsafe_code)]
@@ -12,67 +12,19 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 struct Counting;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
-thread_local! {
-    /// What this thread allocated and did not free.
-    static MINE: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
-}
-/// One test at a time: what is live is the whole binary's.
-static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         LIVE.fetch_add(l.size(), Relaxed);
-        MINE.set(MINE.get() + l.size() as isize);
         unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         LIVE.fetch_sub(l.size(), Relaxed);
-        MINE.set(MINE.get() - l.size() as isize);
         unsafe { System.dealloc(p, l) }
     }
 }
 
 #[global_allocator]
 static A: Counting = Counting;
-
-mod props {
-    use super::*;
-    use leader0_agents::a2a::size;
-    use proptest::prelude::*;
-    use serde_json::Value;
-
-    fn value() -> impl Strategy<Value = Value> {
-        let leaf = prop_oneof![
-            Just(Value::Null),
-            any::<i32>().prop_map(Value::from),
-            "[a-z]{0,40}".prop_map(Value::from),
-        ];
-        leaf.prop_recursive(4, 200, 30, |v| {
-            prop_oneof![
-                proptest::collection::vec(v.clone(), 0..30).prop_map(Value::from),
-                proptest::collection::btree_map("[a-z]{0,6}", v, 0..30)
-                    .prop_map(|m| Value::Object(m.into_iter().collect())),
-            ]
-        })
-    }
-
-    proptest! {
-        /// Why: a followed task's room is `size` of it: less than it takes, and the room bounds
-        /// nothing; many times more, and few tasks could be followed at once. Whatever the
-        /// value, parsed or cloned, it is what the value allocates or up to three times that.
-        #[test]
-        fn a_value_s_size_is_at_least_what_it_allocates(v in value()) {
-            let _alone = ALONE.blocking_lock();
-            let text = v.to_string();
-            let before = MINE.get();
-            let parsed: Value = serde_json::from_str(&text).unwrap();
-            let taken = (MINE.get() - before) as usize;
-            let said = size(&parsed);
-            prop_assert!(said >= taken, "{} said, {} taken: {}", said, taken, text);
-            prop_assert!(said <= 3 * taken, "{} said, {} taken: {}", said, taken, text);
-        }
-    }
-}
 
 mod model {
     use super::*;
@@ -108,13 +60,12 @@ mod model {
         held
     }
 
-    /// Why (`MC_door_room_follow_uncounted`): however many requests wait on their tasks, the
-    /// memory they hold is in the door's room, so the room bounds it. All of it is given back
-    /// once they are answered.
+    /// Why (`MC_door_room_follow_whole`): however many requests wait on their tasks, the memory
+    /// they hold is in the door's room, so the room bounds it: nothing they parsed is held. Each
+    /// is answered with its whole task all the same.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_room_holds_what_requests_that_wait_hold() {
+    async fn requests_that_wait_hold_no_more_than_their_room() {
         const WAITS: usize = 8;
-        let _alone = ALONE.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let (_held, node_at) = leader0_node::test_util::reserve();
         let mut node = one_node(dir.path());
@@ -124,7 +75,7 @@ mod model {
         let meter = leader0_wire::rpc::Meter::new(256 << 20);
         let own = meter.clone();
         let (_door, at) = door_to(node_at, PRODUCTS, |d| d.admitted = own).await;
-        // (small values, the costliest: 100 KB of text, ~10 MB held)
+        // (small values, the costliest: 100 KB of text, ~10 MB as `Value`s)
         let send = |id: usize, small: usize, now: bool| {
             json!({"configuration": {"returnImmediately": now},
                 "message": {"messageId": format!("m{id}"), "role": "ROLE_USER",
@@ -137,24 +88,36 @@ mod model {
         for i in 0..WAITS {
             let ask = send(i, 15_000, false);
             waits.push(tokio::spawn(async move {
-                rpc(at, "SendMessage", ask).await["task"]["id"]
-                    .as_str()
-                    .map(String::from)
+                let task = &rpc(at, "SendMessage", ask).await["task"];
+                let small = &task["history"][0]["metadata"]["a"];
+                (small.as_array().map(Vec::len), task["status"].clone())
             }));
             settled(&meter).await;
         }
-        let (held, live) = (meter.held(), LIVE.load(Relaxed) - before);
         assert!(waits.iter().all(|w| !w.is_finished()), "each still waits");
-        // (beside them: the node's and its client's copies of the events, as text)
+        // (beside them: the node's and its client's copies of the events, as text. Asked until
+        // it holds: a write under way holds more for a moment)
         let beside = 16 << 20;
-        assert!(live > 64 << 20, "the test holds enough to tell: {live}");
-        assert!(live <= held + beside, "{live} bytes live, {held} of room");
+        let end = leader0_gateway::clock::now() + Duration::from_secs(20);
+        loop {
+            let (held, live) = (meter.held(), LIVE.load(Relaxed).saturating_sub(before));
+            if live <= held + beside {
+                break;
+            }
+            assert!(
+                leader0_gateway::clock::now() < end,
+                "{live} bytes live, {held} of room"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         for i in 0..WAITS {
             let id = leader0_agents::a2a::task_id(&format!("m{i}"));
             rpc(at, "CancelTask", json!({ "id": id })).await;
         }
         for w in waits {
-            assert!(w.await.unwrap().is_some());
+            let (small, status) = w.await.unwrap();
+            assert_eq!(small, Some(15_000));
+            assert_eq!(status["state"], "TASK_STATE_CANCELED");
         }
         assert_eq!(holds(&meter, 0).await, 0, "all of it given back");
         drop(node);
