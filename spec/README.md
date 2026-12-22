@@ -5521,6 +5521,7 @@ owned streams. Their protocols are modelled, and each model names the function i
 | `Journal` | a journal of tool calls over an owned stream | `crates/models/src/journal.rs` | the SDKs' |
 | `session` | an agent framework's session over an owned stream | `crates/models/src/session.rs` | the SDKs' |
 | `durable` | Durable Streams' idempotent producers and expiry, and what a read marks up to date (`FreshTail`: 2 gateways, any steps of the other between a read's beginning and its answer; `prove_tail` or `look_after` off fails it; not modelled: one look for several reads, nodes that do not answer, how often a stream is taken over again, and the waking of live reads, which `durable::model` has by example) | `crates/models/src/durable.rs` | `crates/durable`: `props`, `model` (`a_read_that_says_up_to_date_is`: appends, deletes and reads through two gateways on one node), and "A stream written through a second gateway is not read stale through the first" in both `durable-streams.feature`s |
+| `StreamState` | an append that says where the stream ends, a read that says it is up to date, and a takeover from a checkpoint in the log: two writers, two gateways, answers lost, requests that arrive again, crashes (`ExpectedEnd`, `OneWinner`, `NoDuplicate`, `StoredNotRefused`, `RefusedAtEnd`, `FreshRead`; seven rules, each off in a config that must fail) | `crates/models/src/stream_state.rs` | `crates/durable`: `props` (`a_checkpoint_s_state_says_what_the_whole_log_says_or_that_it_does_not_know`), `model` (`a_stream_s_state_is_the_reference_s_whatever_was_checkpointed`) |
 | `A2aTasks` | A2A tasks over streams | `crates/models/src/a2a.rs` | `a2a` in `crates/agents`: `a2a::props`, `a2a::model` |
 | `AguiThread` | an AG-UI thread, posted to and followed | `crates/models/src/agui.rs` | `agui` in `crates/gateway`: `agui::props`, `agui::model` |
 | `Tasks` | MCP tasks in owned streams | `crates/models/src/tasks.rs` | `tasks` in `crates/agents`: `tasks::props`, `tasks::model` |
@@ -5544,7 +5545,8 @@ What the code is checked for beyond them:
 Not verified, and why: the doors under Kani (hyper and serde_json); the doors' memory under many
 tails (bounded by count, not by bytes); the doors over more than one node (their tests run one); the
 batch's lz4 block across gateways of two versions (one that compressed differently would make a
-retry across an upgrade a conflict, which the client sees as 409).
+retry across an upgrade a conflict, which the client sees as 409); an append that expects an offset
+of a stream deleted and created again, which the new one may end at too (docs/DURABLE-STREAMS.md).
 
 Not built: a proof of a Durable Streams stream's end with no claim. A gateway that lost a stream
 takes it over again to answer a read at its end, a read-only token's too, once a second at most
