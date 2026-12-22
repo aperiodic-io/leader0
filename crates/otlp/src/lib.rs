@@ -55,6 +55,10 @@ pub const TOO_MANY: Bad = "more records than a request may hold";
 const NO_ROOM: Bad = "no room for the request among those in flight: try again";
 /// A request that decodes to more than all the door's room: 413.
 const PAST_ROOM: Bad = "a request that decodes to more than the door holds in flight";
+/// Times its length an ordinary protobuf request decodes to, beside its strings, at most (a
+/// span's attribute is ~35 bytes and 56 decoded): let in with its body, as room taken without
+/// waiting there is none of while another waits for some.
+const ORDINARY: usize = 8;
 /// What a request's room grows by, at least, as it decodes.
 const ROOM_STEP: usize = 64 << 10;
 
@@ -1807,10 +1811,10 @@ async fn ingest<R: Record>(
     // counts for nothing of what it holds once inflated. In the body's own admission: taken
     // after it, holding it, two exporters each waited for the other's (`MC_door_room_extra_
     // after`)
-    // (and a protobuf body for the strings copied out of it; what else it decodes to is taken
-    // as it does, `decode_held`)
+    // (and a protobuf body for the strings copied out of it and what an ordinary one decodes
+    // to; what is past that is taken as it decodes, `decode_held`)
     let inflating = match (protobuf, gzip) {
-        (true, false) => len,
+        (true, false) => len * (1 + ORDINARY) + ROOM_STEP,
         (true, true) => MAX_REQUEST,
         (false, false) => len * (JSON_FACTOR - 1),
         (false, true) => gz_most * JSON_FACTOR,
@@ -1985,7 +1989,12 @@ async fn store<R: Record>(
                 Err(Some(Refusal(status, body))) if for_good(status) => {
                     body["error"].as_str().unwrap_or("refused").to_string()
                 }
-                Err(Some(refusal)) if !door.has_owner(&to).await => return Err(refusal),
+                // (a tenant past its rate is told so, and costs the nodes no question)
+                Err(Some(refusal))
+                    if refusal.0 == StatusCode::TOO_MANY_REQUESTS || !door.has_owner(&to).await =>
+                {
+                    return Err(refusal);
+                }
                 Err(_) => {
                     let no = format!("{to} has an owner, which alone writes to it");
                     owned.insert(to);
@@ -4300,9 +4309,13 @@ mod model {
             len(2, &s.span_id, &mut o);
             len(5, s.name.as_bytes(), &mut o);
             for (k, v) in &s.attributes {
-                let Value::Str(v) = v else { unreachable!() };
                 let (mut kv, mut any) = (vec![], vec![]);
-                len(1, v.as_bytes(), &mut any);
+                match v {
+                    Value::Str(v) => len(1, v.as_bytes(), &mut any),
+                    // (of empty values: an `ArrayValue`'s `values`, 1)
+                    Value::Array(a) => len(5, &[0x0a, 0].repeat(a.len()), &mut any),
+                    _ => unreachable!(),
+                }
                 len(1, k.as_bytes(), &mut kv);
                 len(2, &any, &mut kv);
                 len(9, &kv, &mut o);
@@ -4757,7 +4770,7 @@ mod model {
     /// large (413). All it took is given back.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_protobuf_request_holds_what_it_decodes_to_until_it_is_stored() {
-        const VALUES: usize = 20_000;
+        const VALUES: usize = 80_000;
         let dir = tempfile::tempdir().unwrap();
         let (_held, node_at) = leader0_node::test_util::reserve();
         let mut node = one_node(dir.path());
@@ -4766,15 +4779,22 @@ mod model {
         node.spawn_listeners().await.unwrap();
         let limit = 8 << 20;
         let body_of = |id: u8| {
-            let mut s = span(1, id, Some("v"));
-            (s.attributes).extend((0..VALUES).map(|_| (String::new(), Value::Str("".into()))));
-            protobuf(&[s])
+            // (the costliest there is: past what an ordinary request is let in with; of a few
+            // spans, each an event its stream takes)
+            let spans = (0..4).map(|n| {
+                let mut s = span(id, n + 1, Some("v"));
+                let empty = Value::Array(vec![Value::Empty; VALUES / 4]);
+                s.attributes.push((String::new(), empty));
+                s
+            });
+            protobuf(&spans.collect::<Vec<_>>())
         };
         let (door, at): (Arc<Http>, _) = door_to(node_at, |h| {
             h.admitted = leader0_wire::rpc::Meter::new(limit);
         })
         .await;
-        let decoded = VALUES * size_of::<(String, Value)>();
+        let decoded = VALUES * size_of::<Value>();
+        assert!(decoded > (ORDINARY + 1) * body_of(1).len() / 2 + ROOM_STEP);
         let gz = format!("{PB}\r\ncontent-encoding: gzip");
         for (head, body) in [(PB.to_string(), body_of(1)), (gz, gzip(&body_of(2)))] {
             let sent = tokio::spawn(async move { post(at, "acme", &head, &body).await.0 });
@@ -4799,17 +4819,35 @@ mod model {
             assert_eq!(door.admitted.held(), 0);
         }
         // no room for its values beside another's: it does not wait holding its body's
-        let other = door.admitted.admit(limit - (1 << 20)).await;
+        let other = door.admitted.admit(limit - (2 << 20)).await;
         let started = leader0_gateway::clock::now();
         assert_eq!(post(at, "acme", PB, &body_of(3)).await.0, 503);
         assert!(
             leader0_gateway::clock::now() - started < door.body_timeout,
             "it waited"
         );
-        assert_eq!(door.admitted.held(), limit - (1 << 20));
+        assert_eq!(door.admitted.held(), limit - (2 << 20));
         drop(other);
         assert_eq!(post(at, "acme", PB, &body_of(3)).await.0, 200);
-        assert_eq!(events(at, "acme/v").await.len(), 3);
+        assert_eq!(events(at, "acme/v").await.len(), 12);
+        // an ordinary request, let in behind others that wait for the door's room: a semaphore
+        // with a queue has none to take without waiting, so what one decodes to is let in with it
+        let mut others = door.admitted.admit(limit).await.unwrap();
+        let ordinary: Vec<_> = (10..60).map(|id| span(2, id, Some("o"))).collect();
+        let ordinary = protobuf(&ordinary);
+        let next = tokio::spawn(async move { post(at, "acme", PB, &ordinary).await.0 });
+        // (it asks for its room, and then the other does)
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let queued = tokio::spawn({
+            let admitted = door.admitted.clone();
+            async move { admitted.admit(limit).await.is_some() }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(others.split(1 << 20));
+        assert_eq!(next.await.unwrap(), 200);
+        assert!(!queued.is_finished(), "it still waits");
+        drop(others);
+        assert!(queued.await.unwrap());
         // more than all of the room
         let (door, at): (Arc<Http>, _) = door_to(node_at, |h| {
             h.admitted = leader0_wire::rpc::Meter::new(1 << 20);
@@ -4882,6 +4920,11 @@ mod model {
         drop((client, node));
         let (_door, at) = door_to("127.0.0.1:1".parse().unwrap(), |h| {
             h.body_timeout = Duration::from_millis(200);
+            let nowhere = ["tcp://127.0.0.1:1".to_string()];
+            let mut client = leader0_client::Client::connect(&nowhere, "tok").unwrap();
+            let soon = Duration::from_millis(200);
+            client.set_append_deadline(soon).unwrap();
+            h.client = client;
         })
         .await;
         assert_eq!(post(at, "acme", PB, &protobuf(&batch)).await.0, 503);

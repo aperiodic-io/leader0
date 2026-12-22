@@ -6,6 +6,31 @@ use super::*;
 /// holds at the door while it runs.
 const FORK_BATCH_BYTES: usize = 256 << 10;
 
+/// What a node says of its copy of a stream (`ControlResp::Copy`): its owner's log, the
+/// stream's delete floor, and the lists of the stream's nodes it goes by.
+pub(super) struct CopySaid {
+    pub log: Vec<(u64, u64)>,
+    pub floor: u64,
+    pub lists: Vec<u32>,
+}
+
+/// Whether the stream whose copies `said` this has an owner: a majority of its nodes answered
+/// (of each list they name, else of the cluster's `nodes`), so one that a delete reached is
+/// among them, and one holds an owner's log above the highest floor. A raised fence is no such
+/// sign: a claim that failed leaves one on the nodes that promised it, and the others take
+/// writers' batches (OwnedWriter rules `owned_log` and `live_log`, as a claim reads its
+/// promises: `owned_above`).
+pub(super) fn owned_by(said: &[CopySaid], nodes: usize) -> bool {
+    let most = |of: usize| said.len() * 2 > of;
+    let lists = said.iter().flat_map(|c| &c.lists);
+    let enough = match lists.clone().next() {
+        None => most(nodes),
+        Some(_) => lists.clone().all(|l| most(l.count_ones() as usize)),
+    };
+    let floor = said.iter().map(|c| c.floor).max().unwrap_or(0);
+    enough && (said.iter()).any(|c| !c.log.is_empty() && c.log.iter().all(|r| r.0 >= floor))
+}
+
 impl Http {
     /// Takes `stream` over at a new epoch, as its owner on the client's behalf, and holds the
     /// owner for the client's appends (`owned_append`), within the tenant's scope, quotas and
@@ -511,24 +536,37 @@ impl Http {
         self.owners.lock().failed(stream, epoch, fence);
     }
 
-    /// Whether `stream` has an owner, so that no other writer's append to it is ever taken: a
-    /// node that promised one is asked whether an owner at the stream's delete floor (0: never
-    /// deleted) still holds it, and says a newer one does. Asking writes nothing and fences no
-    /// one. False if no node says within two seconds: the append's own refusal stands.
+    /// Whether `stream` has an owner, so that no other writer's append to it is ever taken
+    /// (`owned_by`, of what its nodes answer). Asking writes nothing and fences no one. False if
+    /// too few nodes say within two seconds: the append's own refusal stands.
+    // Limitation: a stream of an owned class that no one claimed has no owner, though its nodes
+    // take no writer's append either; ask them their class if OTLP is sent to such streams
     pub async fn has_owner(&self, stream: &str) -> bool {
+        use futures_util::{StreamExt, stream::FuturesUnordered};
+        use leader0_wire::proto::{Control, ControlResp};
+        let c = Control::Owned {
+            stream: stream.into(),
+        };
+        let mesh = self.client.mesh();
+        let nodes = mesh.node_count();
+        let mut asks: FuturesUnordered<_> = (0..nodes).map(|n| mesh.control(n, &c)).collect();
+        let mut said = vec![];
         let asked = async {
-            let floor = self.client.deleted_below(stream).await.ok()?;
-            let mesh = self.client.mesh();
-            for node in 0..mesh.node_count() {
-                let at_floor = Owner::held(mesh.clone(), node, stream, floor, 0, None);
-                if at_floor.current().await.is_ok() {
-                    return Some(());
+            while let Some(answer) = asks.next().await {
+                if let Ok(ControlResp::Copy {
+                    log, floor, lists, ..
+                }) = answer
+                {
+                    said.push(CopySaid { log, floor, lists });
+                    if owned_by(&said, nodes) {
+                        return true;
+                    }
                 }
             }
-            None
+            false
         };
         let asked = tokio::time::timeout(std::time::Duration::from_secs(2), asked).await;
-        matches!(asked, Ok(Some(())))
+        asked.unwrap_or(false)
     }
 
     /// Sends one event by the stream's writer: where it is stored. A writer whose append
