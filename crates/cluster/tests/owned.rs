@@ -2164,7 +2164,7 @@ mod model_owner_dropped {
     /// so, still refuses, and after its restart meets the node that is back and writes it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_node_met_is_struck_off_only_once_that_is_written() {
-        let (mut c, _, d, rest) = batch_on_one().await;
+        let (mut c, stream, d, rest) = batch_on_one().await;
         c.nodes[d].shutdown().await;
         for &i in &rest {
             adopt(&c, i, 1, &rest).await;
@@ -2187,9 +2187,15 @@ mod model_owner_dropped {
         c.nodes[n].shutdown().await;
         reopen(&mut c, n).await;
         assert!(without_d(&c), "forgotten by the restart");
-        c.nodes[d].repair_pass().await; // (it asks the node, which then asks it)
-        settle(&c, &[n]).await;
-        assert!(!without_d(&c), "not met once it writes");
+        let e = claim(&c, n, &stream, 1).await;
+        assert!(e.is_err(), "claimed after the restart");
+        // (`d` asks the node, which then asks it: again if its link to it had not closed yet)
+        let end = std::time::Instant::now() + PATIENCE;
+        while without_d(&c) {
+            assert!(std::time::Instant::now() < end, "not met once it writes");
+            c.nodes[d].repair_pass().await;
+            c.nodes[n].repair_pass().await;
+        }
     }
 
     /// Why (OwnedWriter rule `owned_log`): an owner's log on any one of the stream's nodes says
