@@ -577,7 +577,8 @@ fn avro_reader(bytes: &[u8]) -> Result<AvroReader<'_, &[u8]>> {
 /// counts, so where they take no bytes (null, a record of nulls, a fixed of none) a few bytes
 /// make as many values as a count says: a 126-byte manifest list took 1.8 GB (a second code
 /// review of this change; `apache-avro` bounds each array, not a value). An array of such
-/// items is refused (`avro_reader`), so a value holds no more items than its file has bytes.
+/// items is refused (`avro_reader`), so a value holds no more items than its block has bytes,
+/// inflated: `apache-avro` inflates a deflated block to 512 MiB at most, whatever its file's size.
 /// (`s` holds no reference, `avro_reader`, so the recursion is the schema's depth: its JSON's.)
 fn avro_min_bytes(s: &AvroSchema) -> usize {
     use apache_avro::schema::InnerDecimalSchema;
