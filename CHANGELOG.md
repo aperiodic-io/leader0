@@ -14,6 +14,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   mailboxes, request and reply, sessions, checkpoints, appendable messages, forks); and the trace
   codec (`clients/codec`). `leader0-node` is unchanged: it refuses each by name.
 
+- The SDKs' packages carry the trace codec, for the encoders of their gateway clients: the npm
+  package, and the Python wheel for Linux x86_64 with glibc 2.34 or newer. Elsewhere
+  the Python package has everything else, and encodes where `LEADER0_CODEC` names the library.
+
 - A Delta export goes on when local retention trims a writer's log past sequence `i64::MAX` (a Delta
   long): that log is held there with a warning. Before, every export pass failed after it had written
   its Parquet files, and no stream of the table was exported.

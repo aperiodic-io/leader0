@@ -7,6 +7,9 @@
 #   scripts/release.sh c-tarballs <version> <out>  leader0-client-{c,cpp}-<version>.tar.gz
 #   scripts/release.sh c-check <version> <out>     each C/C++ tarball configured, built and installed
 #                                                  alone, and an example built against the install
+#   scripts/release.sh python-dists <version> <out>  the Python SDK's sdist, its pure wheel and its
+#                                                  Linux wheel with the trace codec (build, twine and
+#                                                  auditwheel on the PATH)
 #   scripts/release.sh notes <version>             the release's notes: docs/releases/<version>.md
 #   scripts/release.sh sums <dir>                  SHA256SUMS of the tarballs in <dir>
 #   scripts/release.sh next <version> <patch|minor|major|none>   the version after <version>
@@ -151,6 +154,38 @@ notes() {
   cat "$f"
 }
 
+# The Python SDK's files for PyPI. The codec is a library of this machine's platform, so the wheel
+# that carries it is a platform's (auditwheel refuses one that needs a newer glibc than its tag
+# says), and the pure one, which every other platform installs, is built before the library is there.
+python_dists() {
+  local v=$1 out=$2 py=$root/clients/python w
+  w=$(mktemp -d)
+  rm -rf "$py"/build "$py"/src/leader0_client/libleader0_codec.*
+  python -m build --outdir "$out" "$py"
+  "$root/clients/codec/build.sh"
+  python -m build --wheel --outdir "$w" "$py"
+  python -m wheel tags --remove --platform-tag linux_x86_64 "$w"/*.whl
+  auditwheel repair --plat manylinux_2_34_x86_64 --wheel-dir "$out" "$w"/*.whl
+  rm -rf "$w"
+  twine check --strict "$out"/*
+  ls "$out"
+  python3 - "$v" "$out" <<'EOF'
+import glob, sys, zipfile
+v, out = sys.argv[1:]
+def one(pattern):
+    found = glob.glob(f"{out}/leader0_client-{v}{pattern}")
+    assert len(found) == 1, f"{pattern}: {found}"
+    return found[0]
+def codec(wheel): return any("libleader0_codec.so" in n for n in zipfile.ZipFile(wheel).namelist())
+one(".tar.gz")
+assert not codec(one("-py3-none-any.whl")), "the pure wheel carries one platform's codec"
+linux = one("-py3-none-manylinux_2_34_x86_64.whl")
+assert codec(linux), "the platform wheel has no codec"
+names = zipfile.ZipFile(linux).namelist()
+assert "leader0_client/libleader0_codec.NOTICES" in names, "the codec without its libraries' licenses"
+EOF
+}
+
 sums() { (cd "$1" && sha256sum -- *.tar.gz > SHA256SUMS && cat SHA256SUMS); }
 
 
@@ -267,10 +302,37 @@ VERSIONED="Cargo.toml Cargo.lock fuzz/Cargo.lock clients/rust/Cargo.toml
   clients/python/pyproject.toml clients/python/src/leader0_client/__init__.py clients/c/CMakeLists.txt
   clients/c/include/leader0.h clients/cpp/CMakeLists.txt CHANGELOG.md README.md clients/go/README.md"
 
+# A job that holds a registry's credential (its secret, or `id-token: write`, which is every step's
+# of its job) runs no build, which would run its dependencies' code. The builds are a list of
+# commands: a tripwire, not a proof.
+publishers_build_nothing() {
+  python3 - "$root/.github/workflows/release.yml" <<'EOF'
+import re, sys
+text = re.sub(r"(?m)(^|\s)#.*$", "", open(sys.argv[1]).read()).replace("\\\n", " ")
+head, body = text.split("\njobs:\n")
+credential = (r"id-token['\"]?: *['\"]?write|write-all|secrets: *inherit|\(\s*secrets\s*\)|secrets\s*\["
+              r"|secrets\.(?!GITHUB_TOKEN\b)\w+(?! != '')\b")
+assert re.search(r"(?m)^permissions: \{ contents: read \}$", head) and not re.search(credential, head), "the workflow's own permissions or env"
+jobs = dict(re.findall(r"^  ([\w-]+):[^\n]*\n(.*?)(?=^  [\w-]+:|\Z)", body, re.M | re.S))
+can = {n for n, b in jobs.items() if re.search(credential, b)}
+assert can == {"crates-publish", "npm-publish", "pypi-publish"}, f"jobs that hold a registry's credential: {can}"
+builds = (r"\bnpm\b.* (ci|i|install|pack|run|test)\b|\bnpx\b|-m +build\b|\buv +build|python-dists|c-check|\bcmake\b|\bgo +build|\b(build|ci)\.sh"
+          r"|\bpip3? +install +(?!-q --only-binary :all: twine$)|\bcargo +(\+\S+ +)?(b|build|check|rustc|r|run|t|test|nextest|install|package)\b"
+          r"|\bcargo +publish(?!.*--no-verify)|\bnpm +publish(?!.*--ignore-scripts)")
+for n in sorted(can):
+    m = re.search(builds, jobs[n], re.M)
+    assert not m, f"{n} builds beside its credential: {m[0]}"
+build = jobs["build"]
+assert build.count("persist-credentials: false") == build.count("actions/checkout@"), "build leaves its token in .git/config"
+assert build.count("github.token") == 1, "build gives its token to more than its last step"
+EOF
+}
+
 # Its own check (CI's release dry run runs it): `next` counts as semver does, and `set-version`
 # on a copy of this tree moves every version source, and only those, so that `versions` then
 # passes for the new version and fails for the old.
 self_test() {
+  publishers_build_nothing
   local t; t=$(mktemp -d)
   trap 'rm -rf "$t"' RETURN
   expect() { [ "$2" = "$3" ] || die "self-test: $1: got '$2', want '$3'"; }
@@ -312,6 +374,7 @@ case $cmd in
   binaries) binaries "$@" ;;
   c-tarballs) c_tarballs "$@" ;;
   c-check) c_check "$@" ;;
+  python-dists) python_dists "$@" ;;
   notes) notes "$@" ;;
   sums) sums "$@" ;;
   next) next "$@" ;;

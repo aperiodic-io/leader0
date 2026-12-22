@@ -82,8 +82,9 @@ test('writers that are closed give their memory back', encodes, async () => {
 // Why: the same of an encoding owner (`claim(stream, { encode: true })`): one dropped without
 // `close` (a request handler's, gone with its request) must give its encoder's memory back.
 test('encoding owners that are dropped give their memory back', encodes, async (t) => {
-  setFlagsFromString('--expose-gc');
-  const gc = runInNewContext('gc');
+  // (V8's by its flag; Bun has its own)
+  if (!globalThis.Bun) setFlagsFromString('--expose-gc');
+  const gc = globalThis.Bun ? () => Bun.gc(true) : runInNewContext('gc');
   const s = await fake();
   t.after(() => s.close());
   const c = new Leader0({ url: s.url, key: 'good', backoffMs: 1 });
