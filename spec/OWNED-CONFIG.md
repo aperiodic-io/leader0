@@ -198,10 +198,15 @@ handed one that as many nodes were told of as an acknowledgement needs).
 | `MC_owned_settle_replace_two` | ABC → ADE | none | holds, 3,617,404 |
 | `MC_owned_settle_ckpt_shrink` | ABC → A, X a checkpoint | none | holds, 138,624 |
 | `MC_owned_settle_ckpt_replace` | ABC → ABD, X a checkpoint | none | holds, 6,791,460 |
+| `MC_owned_settle_raise_single` | A → AB | none | holds, 1,676 |
+| `MC_owned_settle_replace_pair` | AB → BC | none | holds, 33,664 |
+| `MC_owned_settle_replace_all` | A → BC | none | holds, 3,444 |
+| `MC_owned_settle_ckpt_replace_all` | A → BC, X a checkpoint | none | holds, 7,500 |
 | `MC_owned_settle_gained_only` | ABCDE → ABC | `pull_every` (the code as it was) | `NoLostAck` |
 | `MC_owned_settle_gained_only_single` | ABC → A | `pull_every` (the code as it was) | `NoLostAck` |
 | `MC_owned_settle_early_pull` | ABC → A | `fresh_pull` (the code as it was) | `NoLostAck` |
 | `MC_owned_settle_early_pull_raise` | ABC → ABCDE | `fresh_pull` (the code as it was) | `NoLostAck` |
+| `MC_owned_settle_early_pull_one_new` | ABC → D | `fresh_pull` (the code as it was) | `NoLostAck` |
 | `MC_owned_settle_fenced` | ABCDE → ABC | `under_fence` (the code as it was) | `NoLostAck` |
 | `MC_owned_settle_fenced_single` | ABC → A | `under_fence` (the code as it was) | `AckHeld` |
 | `MC_owned_settle_older_log` | ABC → A | `newest_wins` | `AckHeld` |
@@ -210,6 +215,7 @@ handed one that as many nodes were told of as an acknowledgement needs).
 | `MC_owned_settle_follow_first` | ABC → A | `look_first` | `HeldStored` |
 | `MC_owned_settle_newer_list` | ABC → A | `same_list` | `HeldStored` |
 | `MC_owned_settle_config_counts` | ABC → ADE | `old_counts` | `NoLostAck` |
+| `MC_owned_settle_config_counts_all` | A → BC | `old_counts` | `NoLostAck` |
 | `MC_owned_settle_ckpt_dropped` | ABC → A | `keeps_ckpt` | `CkptKept` |
 
 **Not verified.** In `OwnedSettle`: more than one list change at once (`OwnedLists`, `OwnedSkew`),

@@ -2166,6 +2166,8 @@ mod model_settle_order {
     struct Peer1 {
         node: Arc<Node>,
         gone: Arc<AtomicBool>,
+        /// Node 1 is gone once it answered what it is next asked for its copy.
+        last: Arc<AtomicBool>,
         /// What node 0 adopts as node 1 is next asked for its copy: a list, and its copies.
         newer: Arc<parking_lot::Mutex<Newer>>,
     }
@@ -2206,11 +2208,14 @@ mod model_settle_order {
         let down = gone.clone();
         let newer = Arc::new(parking_lot::Mutex::new(None));
         let (asker, adopts) = (n.clone(), newer.clone());
+        let last = Arc::new(AtomicBool::new(false));
+        let goes = last.clone();
         tokio::spawn(async move {
             loop {
                 let (mut s, _) = l.accept().await.unwrap();
                 let (node, down) = (serves.clone(), down.clone());
                 let (asker, adopts) = (asker.clone(), adopts.clone());
+                let goes = goes.clone();
                 tokio::spawn(async move {
                     let mut buf = BytesMut::new();
                     while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
@@ -2221,6 +2226,8 @@ mod model_settle_order {
                         if f.kind == Kind::Control && matches!(asks, Ok(Control::Owned { .. })) {
                             node.local.owned_control(own(Some(1), 0)).await.unwrap();
                             node.local.owned_control(own(None, 2)).await.unwrap();
+                            // (this answer is sent, and none after)
+                            down.store(goes.load(Ordering::Acquire), Ordering::Release);
                             let next: Newer = adopts.lock().take();
                             if let Some((nodes, target_copies)) = next {
                                 let old = asker.members().rules.clone();
@@ -2248,7 +2255,13 @@ mod model_settle_order {
             }
         });
         let node = front;
-        (n, Peer1 { node, gone, newer })
+        let peer = Peer1 {
+            node,
+            gone,
+            last,
+            newer,
+        };
+        (n, peer)
     }
 
     /// Why (OwnedSettle rule `look_first`): the copy a settle takes says how far its node holds
@@ -2295,6 +2308,100 @@ mod model_settle_order {
         n.record_handed_off(&n.members(), &[]).await.unwrap();
         // (the peer is still gone: asked, it would fail the pull)
         assert!(n.pull_copies(&sources).await.unwrap().is_empty());
+    }
+
+    /// Why (OwnedSettle rule `look_first`): the copy a node answered says how far it holds the
+    /// log. Lost before that was followed to there, what this node lacks is not retention's: it
+    /// takes no copy, and does not settle.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_is_not_taken_if_its_node_is_gone_before_it_was_followed() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, peer) = two(d.path()).await;
+        let (_, errors) = n.repair_pass().await;
+        assert!(errors.is_empty(), "{errors:?}");
+        peer.last.store(true, Ordering::Release);
+        let (_, errors) = n.hand_off().await;
+        assert!(!errors.is_empty(), "node 1 is gone");
+        assert_eq!(copy_of(&peer.node).await.0, 2, "it was asked");
+        assert_eq!(copy_of(&n).await.0, 1, "event 1 is taken for retention's");
+        assert!(!n.handed_off.load(Ordering::Acquire));
+    }
+
+    /// Why: a node that settles asks only of a stream whose nodes changed, and only those a list
+    /// names for it: any other, slow or down, would hold up its settle for nothing. Its config's
+    /// list may place a stream where it never was: by it, every node is asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_settle_asks_only_the_nodes_the_lists_name_of_a_stream_that_moved() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, peer) = two(d.path()).await;
+        let sources = n.members().peers.clone();
+        peer.gone.store(true, Ordering::Release);
+        let (nodes, rules) = (n.members().nodes.clone(), n.members().rules.clone());
+        let listed = |version, nodes: Vec<Member>| {
+            let rules = rules.clone();
+            vec![Listed {
+                version,
+                nodes,
+                rules,
+            }]
+        };
+        // (a list since that placed the stream on the same two nodes)
+        *n.since.lock() = listed(1, nodes.clone());
+        assert!(n.pull_copies(&sources).await.unwrap().is_empty());
+        // (now on node 0 alone, and before on it and node 6)
+        let me: Vec<Member> = nodes.into_iter().filter(|m| m.id == 0).collect();
+        assert!(n.adopt(2, me.clone()).await.unwrap());
+        let six = Member {
+            id: 6,
+            domain: "d6".into(),
+            addr: "tcp://127.0.0.1:6".into(),
+        };
+        let before: Vec<Member> = me.into_iter().chain([six]).collect();
+        *n.since.lock() = listed(1, before.clone());
+        assert!(n.pull_copies(&sources).await.unwrap().is_empty());
+        *n.since.lock() = listed(0, before);
+        let e = n.pull_copies(&sources).await.unwrap_err().to_string();
+        assert!(e.contains("peer 1's copy"), "{e}");
+    }
+
+    /// Why: an operator reads what a settle waits for in `leader0_settle_waits_for`: a node whose
+    /// peers all answered and that hears too few of a stream's earlier nodes waits by its own
+    /// account, and names itself. And a repair pass that missed a peer followed not every one: a
+    /// settle by it would take what the peer alone holds for nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_that_hears_too_few_names_itself_and_one_that_misses_a_peer_does_not_follow() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, peer) = two(d.path()).await;
+        let (_, errors) = n.repair_pass().await;
+        assert!(errors.is_empty(), "{errors:?}");
+        // (the list before: node 0, and two nodes gone for good)
+        let lost = |id: u32| Member {
+            id,
+            domain: format!("d{id}"),
+            addr: format!("tcp://127.0.0.1:{id}"),
+        };
+        let m = n.members();
+        let me = m.nodes.iter().find(|m| m.id == 0).cloned();
+        let mut rules = m.rules.clone();
+        rules.target_copies = 3;
+        *n.since.lock() = vec![Listed {
+            version: 1,
+            nodes: vec![me.unwrap(), lost(6), lost(7)],
+            rules,
+        }];
+        let (_, errors) = n.hand_off().await;
+        let few = |e: &String| e.contains("of \"own/1\"'s 3 earlier nodes answered");
+        assert!(errors.iter().any(few), "{errors:?}");
+        assert_eq!(*n.settle_waits.lock(), Some(0));
+        peer.gone.store(true, Ordering::Release);
+        // (as a list that moves a stream leaves it)
+        n.followed.store(false, Ordering::Release);
+        let (_, errors) = n.repair_pass().await;
+        assert!(!errors.is_empty(), "node 1 is gone");
+        assert!(
+            !n.followed.load(Ordering::Acquire),
+            "node 1 was not followed"
+        );
     }
 
     /// Why (OwnedSettle rule `pull_meets`, `MC_owned_settle_shrink_even_single`): one node of two

@@ -73,6 +73,7 @@ const ABC: u8 = 0b00111;
 const ABCDE: u8 = 0b11111;
 const AB: u8 = 0b00011;
 const A: u8 = 0b00001;
+const BC: u8 = 0b00110;
 
 fn majority(took: u8, of: u8) -> bool {
     (took & of).count_ones() * 2 > of.count_ones()
@@ -533,6 +534,19 @@ pub fn cases() -> Vec<Case> {
         holds("owned_settle/MC_owned_settle_ckpt_replace", || {
             ckpts(ALL, ABC, 0b01011)
         }),
+        // (a node joins, at bounds a test built without optimisation explores)
+        holds("owned_settle/MC_owned_settle_raise_single", || {
+            run(ALL, A, AB)
+        }),
+        holds("owned_settle/MC_owned_settle_replace_pair", || {
+            run(ALL, AB, BC)
+        }),
+        holds("owned_settle/MC_owned_settle_replace_all", || {
+            run(ALL, A, BC)
+        }),
+        holds("owned_settle/MC_owned_settle_ckpt_replace_all", || {
+            ckpts(ALL, A, BC)
+        }),
         // (the code as it was: a node that stays pulls nothing)
         lost("owned_settle/MC_owned_settle_gained_only", || {
             run(off(|r| r.pull_every = false), ABCDE, ABC)
@@ -575,6 +589,12 @@ pub fn cases() -> Vec<Case> {
         // (D and E, by a config that names each with B and C, miss A, the one of ABC that stays)
         lost("owned_settle/MC_owned_settle_config_counts", || {
             run(off(|r| r.old_counts = false), ABC, 0b11001)
+        }),
+        lost("owned_settle/MC_owned_settle_config_counts_all", || {
+            run(off(|r| r.old_counts = false), A, BC)
+        }),
+        lost("owned_settle/MC_owned_settle_early_pull_one_new", || {
+            run(off(|r| r.fresh_pull = false), ABC, 0b01000)
         }),
         case(
             "owned_settle/MC_owned_settle_ckpt_dropped",
@@ -640,9 +660,75 @@ mod tests {
         assert_eq!(named, [0b01, 0b11, 0b10]);
     }
 
+    /// Why: a node joins if the old list does not name it, whatever else that list names; it asks
+    /// every node of both lists, and by its config's list alone with `old_counts` off.
+    #[test]
+    fn a_joiner_is_one_the_old_list_leaves_out_and_asks_both_lists() {
+        let to = |r, old, new| OwnedSettle {
+            r,
+            ckpts: false,
+            old,
+            new,
+        };
+        let m = to(ALL, ABC, 0b11001);
+        assert_eq!(
+            [0, 2, 3, 4].map(|n| m.gained(n)),
+            [false, false, true, true]
+        );
+        assert_eq!([0, 3].map(|n| m.asks(n)), [(ABC, 0b11111); 2]);
+        assert_eq!(to(ALL, ABCDE, ABC).asks(2), (ABCDE, ABCDE));
+        let config = to(off(|r| r.old_counts = false), ABC, 0b11001);
+        assert_eq!(config.asks(3), (0b01110, 0b01110));
+        assert_eq!(config.asks(0), (ABC, 0b11111));
+    }
+
+    /// Why (`keeps_ckpt`): a copy brings its checkpoint, and one without drops none; off, it is
+    /// dropped whatever either had.
+    #[test]
+    fn a_copy_brings_its_checkpoint_and_drops_none() {
+        let after = |r, mine, theirs| {
+            let mut n = Node {
+                batch: true,
+                log: true,
+                ckpt: mine,
+                ..Default::default()
+            };
+            model(r).take_ckpt(&mut n, true, theirs);
+            n.ckpt
+        };
+        assert!(after(ALL, true, false) && after(ALL, false, true));
+        assert!(!after(ALL, false, false));
+        assert!(!after(off(|r| r.keeps_ckpt = false), true, true));
+    }
+
+    /// Why (symmetry): only nodes of the same lists are alike: sorted among themselves, and
+    /// never exchanged with one of another group.
+    #[test]
+    fn only_nodes_of_the_same_lists_are_exchanged() {
+        let m = OwnedSettle {
+            r: ALL,
+            ckpts: false,
+            old: ABC,
+            new: 0b11100,
+        };
+        let on = |n: usize| {
+            let mut s = State::default();
+            s.nodes[n].batch = true;
+            s
+        };
+        let to = [0, 1, 2, 3, 4].map(|n| m.canonicalize(on(n)));
+        assert_eq!(to, [on(1), on(1), on(2), on(4), on(4)]);
+    }
+
     /// The configs fast enough for a test built without optimisation (cargo-mutants'): the
     /// states each explores, or where it stops at the invariant it breaks.
-    const FAST: [(&str, usize); 11] = [
+    const FAST: [(&str, usize); 17] = [
+        ("owned_settle/MC_owned_settle_raise_single", 1676),
+        ("owned_settle/MC_owned_settle_replace_pair", 33664),
+        ("owned_settle/MC_owned_settle_replace_all", 3444),
+        ("owned_settle/MC_owned_settle_ckpt_replace_all", 7500),
+        ("owned_settle/MC_owned_settle_config_counts_all", 2877),
+        ("owned_settle/MC_owned_settle_early_pull_one_new", 14882),
         ("owned_settle/MC_owned_settle_newer_list", 2242),
         ("owned_settle/MC_owned_settle_ckpt_dropped", 83780),
         ("owned_settle/MC_owned_settle_shrink_even_single", 2896),

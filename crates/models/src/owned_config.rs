@@ -1279,6 +1279,36 @@ mod tests {
         out
     }
 
+    /// Why: a node is new to the stream by a list it went by since it settled, not by one it did
+    /// not, and by any of them, the first or a later.
+    #[test]
+    fn a_node_is_new_by_a_list_it_went_by_since_it_settled() {
+        let m = OwnedConfig {
+            lists: &[0b00111, 0b00011, 0b00111],
+            ..model((RAISE, [0, 1], 0, ABC_DE), Start::Claimed, ALL)
+        };
+        let since = |lists| {
+            let mut s = State::default();
+            s.since[2] = lists;
+            m.gained(&s, 2)
+        };
+        assert_eq!(
+            [0b001, 0b010, 0b101, 0b111].map(since),
+            [false, true, false, true]
+        );
+    }
+
+    /// Why: a node that releases the stream lets go its own batch, and no other's.
+    #[test]
+    fn a_release_drops_the_batch_of_its_node_alone() {
+        let m = model((SHRINK, [0, 1], 0, ABC_DE), Start::Claimed, ALL);
+        let mut s = State::default();
+        (s.list, s.loose) = ([1; N], 0b11001);
+        s.retired = [!0; N];
+        let released = succ(&m, &s).into_iter().find(|t| t.released == 0b10000);
+        assert_eq!(released.expect("E may release").loose, 0b01001);
+    }
+
     /// Why: a claim's phase 1 is the rule: a majority of every configuration heard and every list
     /// named, all of each while no owner's log was handed over.
     #[test]

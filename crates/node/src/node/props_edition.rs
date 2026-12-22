@@ -199,6 +199,23 @@ async fn a_hand_off_hands_the_copy_with_how_far_the_node_holds_it() {
     );
 }
 
+/// Why: retention cuts a tiered, an extents and a compacted stream by its own path, which keeps no
+/// owner's numbering: a settle that took one of any of them for an owner's would ask for copies
+/// that every node refuses, on every pass. A stream of no such class may have an owner.
+#[test]
+fn no_owner_writes_a_tiered_an_extents_or_a_compacted_stream() {
+    let class = |[tier, extents, compacted]: [bool; 3]| StreamConfig {
+        tier,
+        extents,
+        compacted,
+        ..Default::default()
+    };
+    for i in 0..3 {
+        assert!(class([0, 1, 2].map(|k| k == i)).no_owner(), "{i}");
+    }
+    assert!(!class([false; 3]).no_owner());
+}
+
 /// Why (OwnedSettle rule `keeps_ckpt`): the last nodes a stream leaves hand its checkpoint on
 /// with their copies, or the next owner resumes from nothing. The node handed to takes it, though
 /// the copy says it is held past it, and keeps its own when handed a copy that has none.

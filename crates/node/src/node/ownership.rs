@@ -164,12 +164,9 @@ impl<A: Addon> LocalNode<A> {
         })
     }
 
-    /// Whether no owner may write `stream`: a class whose retention cuts by its own path keeps
-    /// neither an owner's numbering nor its checkpoint (`Store::keep` is `trim_stream`'s and
-    /// `cut`'s alone).
+    /// Whether no owner may write `stream`, by its class (`StreamConfig::no_owner`).
     pub fn no_owner(&self, stream: &str) -> bool {
-        let other = |c: &StreamConfig| c.tier || c.extents || c.compacted;
-        self.class(stream).is_some_and(|c| other(&c.1))
+        self.class(stream).is_some_and(|c| c.1.no_owner())
     }
 
     /// Whether the node holds a writer's log of `stream` above its delete floor (`Store::ends`,
