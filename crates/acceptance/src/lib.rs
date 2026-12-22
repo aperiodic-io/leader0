@@ -4217,6 +4217,18 @@ pub fn signal(w: &Mesh, i: usize, signal: &str) {
         .args([&format!("-{signal}"), &pid])
         .status();
     assert!(done.unwrap().success());
+    // (the signal returns before every thread has stopped: one still running on a busy machine
+    // answers a request sent after it)
+    let running = |t: std::fs::DirEntry| {
+        let stat = std::fs::read_to_string(t.path().join("stat")).unwrap_or_default();
+        (stat.rsplit_once(") ")).is_some_and(|(_, state)| !state.starts_with('T'))
+    };
+    while signal == "STOP"
+        && std::fs::read_dir(format!("/proc/{pid}/task"))
+            .is_ok_and(|threads| threads.flatten().any(running))
+    {
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 #[when(regex = r"^every node but node (\d+) is frozen$")]
