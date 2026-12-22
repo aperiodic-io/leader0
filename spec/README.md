@@ -5514,7 +5514,7 @@ owned streams. Their protocols are modelled, and each model names the function i
 | `AguiThread` | an AG-UI thread, posted to and followed | `crates/models/src/agui.rs` | `agui` in `crates/gateway`: `agui::props`, `agui::model` |
 | `Tasks` | MCP tasks in owned streams | `crates/models/src/tasks.rs` | `tasks` in `crates/agents`: `tasks::props`, `tasks::model` |
 | `OtlpRetry` | an exporter's retries of a span | `crates/models/src/otlp.rs` | `crates/otlp`: `props_route`, `model` |
-| `TraceRouter` | a span teed to a route stream and delivered to each destination by a leased worker: at least once, dead-lettered before it is passed | `crates/models/src/router.rs` | `crates/router`: `props`, `model` |
+| `TraceRouter` | a span teed to a route stream and delivered to each destination by a leased worker: at least once, dead-lettered before it is passed; workers that find a lease free together do not both take it (`claim_once`, off: `MC_router_unconditional_claim`) | `crates/models/src/router.rs` | `crates/router`: `props`, `model` |
 
 What the code is checked for beyond them:
 

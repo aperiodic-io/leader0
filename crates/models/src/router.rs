@@ -8,8 +8,10 @@
 //! - Send, Session, Route, Answer: the OTLP door's tee (`crates/otlp`): a span appended to its
 //!   session stream and to the route stream, each once by its dedup key (`otlp.rs`'s model is
 //!   that one's), the exporter answered 200.
-//! - Take, Lost: `router::Lease` (a record in the owned stream `_route/{tenant}/leases`, an
-//!   epoch a take); Lapse is time passing with no renewal.
+//! - Look, Take, Lost: `router::Lease::take` and `held` (the owned stream
+//!   `_route/{tenant}/lease/...`, an epoch a take): a worker looks (the fence, and that no
+//!   heartbeat comes) and claims later, others stepping between; Lapse is time passing with
+//!   no renewal.
 //! - Resume, Notice, Expire, Read: `router::Worker::resume` (the group's `Control::Position`)
 //!   and `Worker::step`'s read of the route stream from its cursor.
 //! - Reply: the destination's answer to a send (2xx; 5xx, 429 or a timeout to retry, the cursor
@@ -39,6 +41,11 @@
 //! - `lease`: one worker a destination, by lease; a worker checks it before each send and stops
 //!   when it lost it. Off: two gateways send the same span with no fault
 //!   (`NoDuplicateWithoutFault`).
+//! - `claim_once`: a claim is of the epoch above the fence the worker looked at, so it is
+//!   refused, fencing no one, if another claimed since. Off: the claim is unconditional, and
+//!   two workers that looked together both take the lease, the second while the first sends
+//!   (`NoDuplicateWithoutFault`; found by a flake of the router's test: the model's take was
+//!   one step).
 //! - `own_group`: each destination its own group (`route:{destination}`). Off: one group, and one
 //!   destination's commit passes a span another has not had (`CommitNeverPassesUndelivered`).
 //! - `commit_after`: commit only after the answer (or the dead letter). Off: commit at the read
@@ -78,6 +85,8 @@ struct Door {
 enum Phase {
     #[default]
     Idle,
+    /// Looked at a free lease, its claim to come.
+    Claim,
     Ready,
     /// The span at the cursor sent, its answer awaited.
     Sending,
@@ -131,6 +140,7 @@ struct State {
 struct Router {
     ack_after_both: bool,
     lease: bool,
+    claim_once: bool,
     own_group: bool,
     commit_after: bool,
     hold: bool,
@@ -250,16 +260,29 @@ impl Router {
         let sl = s.slot[w][d];
         let fault = s.faults < self.max_faults;
         match sl.phase {
-            // Take the lease (free, or its own record after a restart), resume at the commit
+            // Look: the lease free, or its own record after a restart
             Phase::Idle => {
                 let dd = s.dest[d];
                 if self.lease && dd.holder != NOBODY && dd.holder != w as u8 {
                     return;
                 }
                 let mut ns = *s;
+                ns.slot[w][d].phase = Phase::Claim;
+                out.push(ns);
+            }
+            // Take the lease, resume at the commit
+            Phase::Claim => {
+                let mut ns = *s;
                 if self.lease {
                     ns.dest[d].holder = w as u8;
                     ns.dest[d].epoch += 1;
+                }
+                // (`claim_once`: the others' claims, of the epoch now taken, are refused:
+                // stepped here, as a refusal changes nothing else)
+                for other in &mut ns.slot {
+                    if self.claim_once && other[d].phase == Phase::Claim {
+                        other[d] = Slot::default();
+                    }
                 }
                 let (cursor, gen_) = s.commit[g];
                 ns.slot[w][d] = Slot {
@@ -482,6 +505,7 @@ impl Model for Router {
 const ALL: Router = Router {
     ack_after_both: true,
     lease: true,
+    claim_once: true,
     own_group: true,
     commit_after: true,
     hold: true,
@@ -533,6 +557,16 @@ pub fn cases() -> Vec<Case> {
             || {
                 run(Router {
                     lease: false,
+                    ..ALL
+                })
+            },
+        ),
+        case(
+            "router/MC_router_unconditional_claim",
+            Some("NoDuplicateWithoutFault"),
+            || {
+                run(Router {
+                    claim_once: false,
                     ..ALL
                 })
             },
@@ -624,7 +658,7 @@ mod tests {
             let r = (c.run)();
             assert_eq!(r.violated, c.expect, "{}", c.name);
             if c.name == "router/MC_router" {
-                assert_eq!(r.distinct, 2750041, "{}: the states it reaches", c.name);
+                assert_eq!(r.distinct, 4042102, "{}: the states it reaches", c.name);
             }
         }
     }

@@ -29,7 +29,7 @@
 pub mod transform;
 
 use anyhow::{Context, Result, bail, ensure};
-use leader0_client::{Client, Start};
+use leader0_client::{Client, Refused, Start};
 use leader0_client_agents::{ExtentsReader, ExtentsWriter};
 use reqwest::header::HeaderValue;
 use serde::Deserialize;
@@ -428,15 +428,33 @@ impl Drop for Lease {
 impl Lease {
     /// Waits until the lease stream's end stood still for `lease_ttl` (no heartbeat came:
     /// told by this gateway's clock alone, never another's), then takes the
-    /// lease (`Client::own` fences whoever held it).
+    /// lease: a claim fences whoever held it. The claim is of the epoch above the one the
+    /// stream was fenced at before the wait (`claim_once`), so of the workers that find it
+    /// free together one takes it, and the others are refused and fence no one.
     async fn take(client: &Client, stream: &str, t: &Timing) -> Result<Lease> {
+        let mut fence = 0;
         loop {
+            // (a claim at 1 is refused and says the fence; of a stream never claimed it is
+            // taken, and fences no one)
+            match claim(client, stream, 1).await? {
+                Ok(_) => fence = fence.max(1),
+                Err(at) => fence = fence.max(at),
+            }
             let before = client.end(stream).await?;
             tokio::time::sleep(t.lease_ttl).await;
             if client.end(stream).await? != before {
                 continue;
             }
-            let mut owner = client.own(stream).await?;
+            let mut owner = match claim(client, stream, fence + 1).await? {
+                Ok(owner) => owner,
+                Err(at) => {
+                    fence = fence.max(at);
+                    // (claims that split the nodes' promises refuse every claimer: apart
+                    // next time, not in step)
+                    tokio::time::sleep(t.renew.mul_f64(rand::random())).await;
+                    continue;
+                }
+            };
             owner
                 .append(&[(leader0_client::now_ms() * 1000, b"")])
                 .await?;
@@ -464,6 +482,22 @@ impl Lease {
             "the lease was taken over"
         );
         Ok(())
+    }
+}
+
+/// A claim of `stream` at `epoch`: the owner, or (`Err`) the epoch it is refused for, at or
+/// above `epoch`: a newer owner's, or a delete's.
+async fn claim(
+    client: &Client,
+    stream: &str,
+    epoch: u64,
+) -> Result<std::result::Result<leader0_client::owned::Owner, u64>> {
+    match leader0_client::owned::Owner::takeover(client.mesh().clone(), stream, epoch).await {
+        Ok(owner) => Ok(Ok(owner)),
+        Err(e) => match e.refused() {
+            Some(Refused::Fenced(at) | Refused::Deleted(at)) => Ok(Err(*at)),
+            _ => Err(e.into()),
+        },
     }
 }
 
@@ -1955,6 +1989,60 @@ mod model {
         assert_eq!(dead(&client, "d").await.len(), 1);
         one.abort();
         two.abort();
+    }
+
+    /// Why (`lease`, `claim_once`, `NoDuplicateWithoutFault`): workers that find a lease free
+    /// at the same moment (two gateways starting together) must not both take it: the second
+    /// claim would fence the first mid-send, and both send the batch with no fault.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn workers_that_find_a_lease_free_together_do_not_both_take_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_node, client) = node(dir.path()).await;
+        // (a ttl no stalled heartbeat of a loaded runner outlasts: a lapse is another story)
+        const SLOW: Timing = Timing {
+            lease_ttl: Duration::from_secs(3),
+            ..FAST
+        };
+        let take = |stream: String| {
+            let client = client.clone();
+            // (a claim no node answered in time ends a take: tried again, as `Worker::run`
+            // does, so what finishes is a lease)
+            tokio::spawn(async move {
+                loop {
+                    match Lease::take(&client, &stream, &SLOW).await {
+                        Ok(lease) => return lease,
+                        Err(_) => tokio::time::sleep(SLOW.renew).await,
+                    }
+                }
+            })
+        };
+        let pairs: Vec<_> = (0..40)
+            .map(|i| {
+                let stream = lease_stream("acme", &format!("d{i}"), 0);
+                [take(stream.clone()), take(stream)]
+            })
+            .collect();
+        // (long enough for every take to see the holder's heartbeats and wait on)
+        tokio::time::sleep(SLOW.lease_ttl * 3).await;
+        for (i, pair) in pairs.into_iter().enumerate() {
+            let (took, waits): (Vec<_>, Vec<_>) = pair.into_iter().partition(|t| t.is_finished());
+            assert_eq!(took.len(), 1, "of stream {i}");
+            waits.iter().for_each(|t| t.abort());
+            // (and the other's claim, refused, fenced no one)
+            for t in took {
+                t.await.unwrap().held().await.unwrap();
+            }
+        }
+    }
+
+    /// Why (`claim_once`): a claim no node answers says no fence, so it is the take's error
+    /// (the worker starts again) and never an epoch to claim above.
+    #[tokio::test]
+    async fn a_claim_no_node_answers_is_an_error_not_a_fence() {
+        let (_held, at) = leader0_node::test_util::reserve();
+        let client = Client::connect(&[format!("tcp://{at}")], "tok").unwrap();
+        let claimed = claim(&client, &lease_stream("acme", "d", 0), 1).await;
+        assert!(claimed.is_err());
     }
 
     /// Why (`dead_letter_first`): a batch the destination refuses for its data (400) is

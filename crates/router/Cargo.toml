@@ -27,6 +27,8 @@ tracing = "0.1"
 url = "2"
 
 [dev-dependencies]
+# (a paused clock)
+tokio = { version = "1", features = ["full", "test-util"] }
 bytes = "1"
 leader0-gateway = { path = "../gateway", features = ["testkit"] }
 leader0-node = { path = "../node", default-features = false, features = ["test-util"] }
