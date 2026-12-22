@@ -5207,6 +5207,7 @@ mod model {
         until(&mut c, &mut seen, "data:[5,6]").await;
         assert!(seen.contains("stream-message: 5\r\n"), "{seen}");
         for q in [
+            "offset=x",
             "message=8",
             "message=-1",
             "message=x",
@@ -5218,6 +5219,9 @@ mod model {
         ] {
             let got = ask(at, "GET", &format!("{s}?{q}"), "", "").await;
             assert_eq!(got.status, 400, "{q} {got:?}");
+            // (one that is no offset is said to be, not to be two of them)
+            let why = got.body.contains("not an offset");
+            assert_eq!(why, q == "offset=x", "{q} {got:?}");
         }
     }
 
