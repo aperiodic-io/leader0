@@ -790,6 +790,13 @@ fn header<'a>(req: &'a Request<Incoming>, name: &str) -> Option<&'a str> {
     req.headers().get(name).and_then(|v| v.to_str().ok())
 }
 
+/// A `PUT` that claims `stream`, within the tenant's quotas and rate as any claim of a stream
+/// is (`CLAIM_BYTES`): a claim is a record on every node of the stream, with a body or none.
+async fn claims(http: &Http, tenant: &Tenant, stream: &str) -> Result<(), Response<Body>> {
+    let claim = http.admit(tenant, stream, leader0_gateway::http::CLAIM_BYTES);
+    claim.await.map_err(from_refusal)
+}
+
 /// The body, within the most an owner's batch holds, and the tenant's quotas and rate.
 async fn body(
     http: &Http,
@@ -803,8 +810,12 @@ async fn body(
         let why = format!("a request's body is at most {most} bytes");
         refused(StatusCode::PAYLOAD_TOO_LARGE, &why, &[])
     };
-    // (a body of no stated length, chunked, is given room for the most it may be)
-    let len = header(&req, CONTENT_LENGTH.as_str()).and_then(|l| l.parse().ok());
+    // (a body of no stated length, chunked, is given room for the most it may be; a request
+    // that says neither has none)
+    let len = match hyper::body::Body::is_end_stream(req.body()) {
+        true => Some(0),
+        false => header(&req, CONTENT_LENGTH.as_str()).and_then(|l| l.parse().ok()),
+    };
     if len.is_some_and(|l| l > most) {
         // (read and let go of a body up to `DRAIN` first: a client still sending it when the
         // door closes may never read the 413)
@@ -947,6 +958,9 @@ async fn put(
         Ok(l) => l,
         Err(why) => return bad(why),
     };
+    if let Err(r) = claims(http, tenant, stream).await {
+        return r;
+    }
     let (body, _room) = match body(http, tenant, stream, req).await {
         Ok(b) => b,
         Err(r) => return r,
@@ -1102,6 +1116,7 @@ async fn fork(
     let ct = header(&req, "content-type").map(normal);
     let close = says_true(header(&req, "stream-closed"));
     let (ttl_s, expires_ms) = lifetime(&req).map_err(bad)?;
+    claims(http, tenant, stream).await?;
     let (body, room) = body(http, tenant, stream, req).await?;
     // (its room given back: the body is in memory, and the copy's batches each take room,
     // which held it would wait for, `MC_door_room_per_part`; taken again for the fork's own
@@ -2179,7 +2194,9 @@ mod model {
                 "tokens": [{{"token": "acme", "prefixes": ["acme/"]}}, {{"token": "bolt", "prefixes": ["bolt/"]}},
                            {{"token": "slow", "prefixes": ["slow/"], "append_bytes_per_s": 100}},
                            {{"token": "reader", "prefixes": ["acme/"], "write": false}},
-                           {{"token": "writer", "prefixes": ["acme/"], "read": false}}]}}"#
+                           {{"token": "writer", "prefixes": ["acme/"], "read": false}},
+                           {{"token": "slow-unrated", "prefixes": ["slow/"]}},
+                           {{"token": "claims", "prefixes": ["claims/"], "append_bytes_per_s": 1048576}}]}}"#
         );
         let cfg = serde_json::from_str(&config).unwrap();
         let (mut http, counted) = leader0_gateway::testkit::open_counted(&cfg, PRODUCTS).unwrap();
@@ -3357,6 +3374,40 @@ mod model {
         assert_eq!(ask(at, "GET", s, "", "").await.body, "1234");
     }
 
+    /// Why: a `PUT` claims its stream, a record on every node of it, with a body or none: it
+    /// counts against its tenant's rate as every other claim of a stream does, a fork's too, so
+    /// no key keeps the nodes busy with empty ones. It counts for that and its body alone: one
+    /// that says no length and has none (`curl -X PUT`) is not charged the most a body may be.
+    #[tokio::test]
+    async fn a_put_counts_against_the_tenant_s_rate_as_a_claim() {
+        let (node, _n, _d) = node_of(8 << 20).await;
+        let (_h, at) = door(node, |_| {}).await;
+        let put = async |name: &str, more: &str| {
+            let path = format!("/v1/stream/{name}");
+            ask_as(at, "slow", "PUT", &path, more, "").await.status
+        };
+        // (one that is refused for what it says costs nothing; the first that claims goes on
+        // the burst, whatever its node answers)
+        assert_eq!(put("a", "stream-ttl: soon\r\n").await, 400);
+        assert_ne!(put("a", TEXT).await, 429);
+        assert_eq!(put("b", TEXT).await, 429);
+        made(at, "slow-unrated", "/v1/stream/src", TEXT, "").await;
+        let from = "stream-forked-from: /v1/stream/src\r\n";
+        assert_eq!(put("c", from).await, 429);
+
+        for name in ["a", "b", "c"] {
+            let mut s = TcpStream::connect(at).await.unwrap();
+            let head = format!(
+                "PUT /v1/stream/{name} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer claims\r\nconnection: close\r\n{TEXT}\r\n"
+            );
+            s.write_all(head.as_bytes()).await.unwrap();
+            let mut got = vec![];
+            let _ = s.read_to_end(&mut got).await;
+            let got = parse(&String::from_utf8_lossy(&got));
+            assert_ne!(got.status, 429, "{name}: {}", got.body);
+        }
+    }
+
     /// Why: what a request costs is the tenant's, as at the door's other routes: its rate
     /// (429), the most an owner's batch holds (413), and a body that does not come (408).
     #[tokio::test]
@@ -3367,7 +3418,8 @@ mod model {
         // (the first goes on the burst; the next waits past the longest wait. A request whose
         // node did not answer in time is asked again, but for the one on the burst: asked
         // again it is charged again. Its bytes were charged as it was sent, stored or not)
-        made(at, "slow", "/v1/stream/r", TEXT, "").await;
+        // (made by a key with no rate: a `PUT` costs a claim)
+        made(at, "slow-unrated", "/v1/stream/r", TEXT, "").await;
         let first = ask_as(at, "slow", "POST", "/v1/stream/r", TEXT, &big).await;
         let unknown = unanswered(&first);
         assert!(first.status == 204 || unknown, "{first:?}");
