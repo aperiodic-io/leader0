@@ -2189,7 +2189,8 @@ mod model {
                            {{"token": "reader", "prefixes": ["acme/"], "write": false}},
                            {{"token": "writer", "prefixes": ["acme/"], "read": false}},
                            {{"token": "slow-unrated", "prefixes": ["slow/"]}},
-                           {{"token": "claims", "prefixes": ["claims/"], "append_bytes_per_s": 1048576}}]}}"#
+                           {{"token": "claims", "prefixes": ["claims/"], "append_bytes_per_s": 1048576}},
+                           {{"token": "fast", "prefixes": ["fast/"], "append_bytes_per_s": 1073741824}}]}}"#
         );
         let cfg = serde_json::from_str(&config).unwrap();
         let (mut http, counted) = leader0_gateway::testkit::open_counted(&cfg, PRODUCTS).unwrap();
@@ -3389,6 +3390,16 @@ mod model {
         made(at, "slow-unrated", "/v1/stream/src", TEXT, "").await;
         let from = "stream-forked-from: /v1/stream/src\r\n";
         assert_eq!(put("c", from).await, 429);
+        // (a request that brings no byte and claims nothing costs nothing, the rate spent)
+        let empty = ask_as(at, "slow", "POST", "/v1/stream/src", TEXT, "").await;
+        assert_eq!(empty.status, 400, "{}", empty.body);
+        // (one too large is charged its claim and what is read of it, no more: the next is not
+        // held up by it)
+        let over = "x".repeat(leader0_gateway::http::most_owned("fast/big") + 1);
+        for _ in 0..2 {
+            let got = ask_as(at, "fast", "PUT", "/v1/stream/big", TEXT, &over).await;
+            assert_eq!(got.status, 413, "{}", got.body);
+        }
 
         for name in ["a", "b", "c"] {
             let mut s = TcpStream::connect(at).await.unwrap();

@@ -1860,6 +1860,15 @@ mod model {
         let (bad, read) = tool(at, "acme", "read", json!({"stream": "acme/s"})).await;
         assert!(!bad);
         assert_eq!(read, page);
+        // (and as a resource: the same page, named by the URI it was asked for)
+        let uri = "leader0://streams/acme/s";
+        let (head, body) = modern("resources/read", json!({"uri": uri}));
+        let (status, said) = ask_with(at, "POST", "/mcp", "acme", &head, &body).await;
+        assert_eq!(status, 200, "{said}");
+        let got = &said["result"]["contents"][0];
+        assert_eq!(got["uri"], uri, "{said}");
+        let text: Value = serde_json::from_str(got["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text, page);
         let (_, rest) = tool(
             at,
             "acme",

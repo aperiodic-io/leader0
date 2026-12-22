@@ -175,3 +175,21 @@ pub async fn holds(meter: &leader0_wire::rpc::Meter, want: usize) -> usize {
     }
     meter.held()
 }
+
+/// Why: the products' tests of what a request holds are only as good as this: it says what the
+/// meter holds, once that is what the test waits for.
+#[cfg(test)]
+#[tokio::test]
+async fn holds_waits_for_what_the_meter_holds() {
+    let meter = leader0_wire::rpc::Meter::new(10);
+    let held = meter.admit(4).await.unwrap();
+    let from = crate::clock::now();
+    assert_eq!(holds(&meter, 4).await, 4);
+    assert!(from.elapsed().as_secs() < 4, "at once");
+    let later = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        drop(held);
+    });
+    assert_eq!(holds(&meter, 0).await, 0);
+    later.await.unwrap();
+}
