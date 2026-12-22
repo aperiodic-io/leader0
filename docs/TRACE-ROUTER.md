@@ -92,9 +92,10 @@ a destination only if a route that lists it `to` there matches and keeps the spa
   (`gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.system_instructions`,
   `gen_ai.tool.definitions`, `gen_ai.prompt`, `gen_ai.completion`) and the message content of events.
 - `redact.attributes`: names of attributes to remove.
-- `redact.patterns`: regular expressions, or `email` and `credit_card`, masked in every string value,
-  the span name, the status message and event names (attribute keys are left as sent), as `[REDACTED]`. With `"with": "hash"` and `"key": "acme/<secret>"`, a keyed hash
-  replaces the match instead, so equal values stay joinable.
+- `redact.patterns`: regular expressions, or `email` and `credit_card`, masked as `[REDACTED]` in
+  every string value, the span name, the status message and event names (attribute keys are left
+  as sent). With `"with": "hash"` and `"key": "acme/<secret>"`, a keyed hash replaces the match
+  instead, so equal values stay joinable.
 
 If several routes send one span to one destination, it gets the strictest of their redactions.
 Redaction happens at delivery: the session stream and the route stream keep the span as it was sent.
