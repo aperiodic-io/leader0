@@ -1191,24 +1191,31 @@ mod tests {
     /// config takes one down), with a plain writer and with an owner's stream.
     #[test]
     fn a_node_down_takes_no_step_and_a_settle_records_the_dropped_nodes_it_passed() {
-        let dropped = walk(SHRINK_ONE_NEW_S, Start::Writer, D);
+        let dropped = walk(SHRINK_ONE_NEW_S, Start::Writer, D, ALL);
         assert!(
             dropped.writes_while_down > 0 && dropped.passed > 0,
             "{dropped:?}"
         );
         assert!(dropped.promised_forgot > 0, "{dropped:?}");
-        let kept = walk(SHRINK_ONE_NEW_S, Start::Writer, 0b00100);
+        let kept = walk(SHRINK_ONE_NEW_S, Start::Writer, 0b00100, ALL);
         assert!(kept.held > 0 && kept.promised > 0, "{kept:?}");
-        let owned = walk(SHRINK_ONE_S, Start::Claimed, 0b00100);
+        let owned = walk(SHRINK_ONE_S, Start::Claimed, 0b00100, ALL);
         assert!(owned.stayed_down > 0 && owned.promised > 0, "{owned:?}");
+        // (and with the old owner's append checked a step before its store: a node checked,
+        // then down, stores nothing)
+        let late = off(|r| r.append_before_seal_check = false);
+        let checked = walk(SHRINK_ONE_S, Start::Claimed, 0b00100, late);
+        assert!(checked.checked_down > 0, "{checked:?}");
     }
 
-    /// What `walk` saw: steps of others while a node stayed down, writes taken while a node
+    /// What `walk` saw: steps of others while a node stayed down (and had checked the old
+    /// owner's append, not yet stored), writes taken while a node
     /// was down, settles a node of the settling node's own list down held up, settles that
     /// passed a dropped node down, promises, and promises by a node that recorded one.
     #[derive(Debug, Default)]
     struct Walked {
         stayed_down: usize,
+        checked_down: usize,
         writes_while_down: usize,
         held: usize,
         passed: usize,
@@ -1233,10 +1240,15 @@ mod tests {
         v
     }
 
-    /// `a_node_down_takes_no_step_…`'s walk of the scenario with `downs` down.
-    fn walk((lists, view, skippers, groups): Scenario, start: Start, downs: u8) -> Walked {
+    /// `a_node_down_takes_no_step_…`'s walk of the scenario with `downs` down, under `r`.
+    fn walk(
+        (lists, view, skippers, groups): Scenario,
+        start: Start,
+        downs: u8,
+        r: Rules,
+    ) -> Walked {
         let m = OwnedConfig {
-            r: ALL,
+            r,
             lists,
             view,
             skippers,
@@ -1263,6 +1275,7 @@ mod tests {
                 for j in (0..N).filter(|&j| s.down & t.down & 1 << j != 0) {
                     assert_eq!(own(&s, j), own(&t, j), "node {j} down took a step: {s:?}");
                     w.stayed_down += 1;
+                    w.checked_down += usize::from(s.checked & !s.took_x & 1 << j != 0);
                 }
                 let wrote = t.wev & !s.wev;
                 assert_eq!(wrote & s.down, 0, "a node down took a write: {s:?}");
