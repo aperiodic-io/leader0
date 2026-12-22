@@ -33,6 +33,11 @@ step cov
 # suite, clients/conformance, is in fixtures.test.ts and acceptance.test.ts)
 npm run --silent coverage > coverage.txt 2>&1 || { cat coverage.txt; exit 1; }
 sed -n '/start of coverage report/,/end of coverage report/p' coverage.txt
+# (the gateway client, gateway/*.js, apart, so that neither side's floor hides the other's: its
+# live tests and the ones that encode are skipped here, and the floors are what runs without them)
+node --test --experimental-test-coverage --test-coverage-include='gateway/*.js' --test-coverage-lines=75 \
+  --test-coverage-functions=70 --test-coverage-branches=85 'tests/gateway/*.test.js' > coverage.txt 2>&1 || { cat coverage.txt; exit 1; }
+sed -n '/start of coverage report/,/end of coverage report/p' coverage.txt
 done_
 
 step fuzz
@@ -50,10 +55,15 @@ done_
 step pkg
 npm pack --dry-run 2>&1 | tee pack.txt | tail -3
 grep -q 'dist/index.js' pack.txt && grep -q 'dist/index.d.ts' pack.txt
+grep -q 'gateway/index.js' pack.txt && grep -q 'gateway/resumable-stream.d.ts' pack.txt
 node --input-type=module -e "
   const m = await import('$PWD/dist/index.js');
   for (const k of ['Client', 'Producer', 'Consumer', 'Tail', 'Follow', 'Owner', 'Cursor', 'Start', 'Codec', 'decodeBatch', 'encodeBatch', 'dedupKey', 'xxh3_64', 'RefusedError', 'OutcomeUnknownError', 'NotSentError'])
     if (!(k in m)) throw new Error('dist does not export ' + k);
+  // (as a consumer names them: the package's own exports)
+  const gateway = await import('@aperiodic-io/leader0-client/gateway');
+  const resumable = await import('@aperiodic-io/leader0-client/resumable-stream');
+  if (!('Leader0' in gateway) || !('createResumableStreamContext' in resumable)) throw new Error('a gateway export is missing');
   console.log('dist exports ok');
 "
 rm -f pack.txt coverage.txt

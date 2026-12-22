@@ -5148,10 +5148,10 @@ skipped, headers round-trip, arbitrary bytes never panic) and `batch::props` (re
 round-trip through every codec, consecutive batches, any byte changed from the magic on and any
 cut refused, a compressed payload cut under a good CRC refused, the 4 MiB bound decompressed,
 envelopes round-trip and refuse damage). Kani (`#[cfg(kani)] mod proofs`, `cargo kani -p
-leader0-kafka -Z stubbing`, nine harnesses, about 11 minutes on one core): the unsigned varint
+leader0-kafka -Z stubbing`, ten harnesses, about 12 minutes on one core): the unsigned varint
 (any 6 bytes), a request's header (13: a null client id), a compact string and its tagged
 fields (6), an array's count against the bytes left (6), SASL/PLAIN (7), a batch's header (61:
-no record), a batch's record (7: its fields and a 1-byte header), a stored envelope (22) and
+no record; two harnesses, below), a batch's record (7: its fields and a 1-byte header), a stored envelope (22) and
 its producer identity (54) never panic, and each accepts only what it should (a header's
 fields are its first bytes, a count fits the bytes left, a batch is taken whole and of magic 2,
 a record at its own offset delta in an idempotent batch, a password is never empty, an
@@ -5160,7 +5160,12 @@ in memory, is stubbed with functions that may answer anything, so the proofs hol
 those answer: the CRC, the SHA-256 and the decompressors (C and assembly), UTF-8 validation
 and the copy into `Bytes` (the library's, word at a time and pointer-tagged: with them the
 record's and the envelope's proofs ran out of 14 GB), and, in the batch header's, the record
-(its own proof). The bounds are small: a record set of several batches, records of several
+(its own proof). The batch header's proof is two harnesses, split on the batch length, that
+between them take every 61 bytes: of the one length 61 bytes hold, 49, a constant there (never a
+panic, taken only whole and of magic 2; 7.2M clauses, 29 s, 2.0 GB), and of any other (refused,
+and before its CRC is taken: a stub that panics, which also ends Kani's path there; 0.17M
+clauses, 7 s, 0.6 GB). One harness with the length symbolic was 24M clauses, 120 s and 5.2 GB,
+and a hosted runner shut down solving it. No bound shrank and no property of it is dropped. The bounds are small: a record set of several batches, records of several
 headers and longer strings are the props' and the fuzz target's. The fuzz target `kafka` reads any
 bytes as all of these, and checks that a record set or an envelope that reads encodes again to
 the same records.

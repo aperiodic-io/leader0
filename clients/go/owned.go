@@ -121,9 +121,16 @@ func decodeOwner(b []byte) (ownerResp, []byte, error) {
 	return r, b[4+n:], nil
 }
 
-// refusals are the owner answers' codes a build adds, each with the error it is read as (its
-// code, and the answer's at): registered by that build's own files, in their init.
-var refusals = map[string]func(code string, at uint64) error{}
+// refusals are a fork's owner answer codes, each read as a *ForkRefused (its code, and the
+// answer's at).
+var refusals = map[string]func(code string, at uint64) error{
+	ForkNotOwned:  forkRefused,
+	ForkBeyondEnd: forkRefused,
+	ForkConflict:  forkRefused,
+	ForkExists:    forkRefused,
+}
+
+func forkRefused(code string, at uint64) error { return &ForkRefused{Kind: code, Len: at} }
 
 // refusal is r's refusal as an error (nil: none): a *Refused for a node's refusal at a
 // majority, the error a build's own code says (`refusals`), an *OwnerAnswer for any other.
