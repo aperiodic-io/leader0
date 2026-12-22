@@ -5,9 +5,9 @@ OTLP/HTTP destinations: a collector, or a tracing backend with an OTLP endpoint.
 share of the traces, send only the spans that match, and redact them on the way out. Ingest and
 delivery are separate, so a slow or dead destination does not slow ingest.
 
-**Status.** The router is a library (`leader0-router`), not in this repository yet, as the HTTP door's
-gateway is not. The gateway binary does not start it, and refuses a config with a `router` section. A program that runs the gateway as a
-library starts it with `leader0_router::spawn`.
+**Status.** The router is a library (`leader0-router`), not in this repository yet, as the HTTP
+door's gateway is not. The gateway binary does not start it, and refuses a config with a `router`
+section. A program that runs the gateway as a library starts it with `leader0_router::spawn`.
 
 ## How it works
 
@@ -34,7 +34,7 @@ The `router` section of the gateway's config:
   "shards": 4,
   "secrets_file": "/etc/leader0/router-secrets.json",
   "listen_metrics": "127.0.0.1:9465",
-  "tenants": {
+  "prefixes": {
     "acme": {
       "destinations": {
         "honeycomb": {
@@ -55,7 +55,7 @@ The `router` section of the gateway's config:
 }
 ```
 
-The keys of `tenants` are the `<name>`s above.
+The keys of `prefixes` are the `<name>`s above.
 
 | Field | Default | What it is |
 |---|---|---|
@@ -118,7 +118,7 @@ Redaction happens at delivery: the session stream and the route stream keep the 
 
 ## Metrics
 
-At `listen_metrics`, each with `tenant` (the `<name>`) and `destination` labels:
+At `listen_metrics`, each with `prefix` (the `<name>`) and `destination` labels:
 
 | Metric | What it counts |
 |---|---|
