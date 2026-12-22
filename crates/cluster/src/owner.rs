@@ -3,7 +3,7 @@
 //! for it, one call an operation (`serve`, the model's `Serve`). The owner is the one the SDKs
 //! ran (`Owner::takeover` is the owned protocol's `Promise` and `Own` actions, `Owner::append`
 //! its `Append` and `Adopt`: crates/models/src/owned.rs, `OwnedStreams`; each node's side is
-//! Core's `owned::Copy`), moved here: it talks to each of the stream's nodes itself (`Mesh`), this
+//! `leader0_node`'s `owned::Copy`): it talks to each of the stream's nodes itself (`Mesh`), this
 //! one among them.
 //!
 //! Its decisions are a state machine's (`coordinator::Coordinator`, spec/OWNED.md §10):

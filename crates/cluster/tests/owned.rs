@@ -35,8 +35,17 @@ async fn cluster() -> Cluster {
     cluster_of(3, 3).await
 }
 
-/// `nodes` nodes, of a domain each, that put a stream on `copies` of them.
-async fn cluster_of(nodes: u32, copies: u8) -> Cluster {
+/// The configs of `nodes` nodes, of a domain each, that put a stream on `copies` of them, with
+/// their addresses and what holds their ports and their directory.
+fn configs(
+    nodes: u32,
+    copies: u8,
+) -> (
+    Vec<NodeConfig>,
+    Vec<String>,
+    Vec<tokio::net::TcpSocket>,
+    tempfile::TempDir,
+) {
     const DOMAINS: [&str; 5] = ["a", "b", "c", "d", "e"];
     let dir = tempfile::tempdir().unwrap();
     let (held, at): (Vec<_>, Vec<_>) = (0..nodes)
@@ -67,6 +76,12 @@ async fn cluster_of(nodes: u32, copies: u8) -> Cluster {
             c
         })
         .collect();
+    (cfgs, addrs, held, dir)
+}
+
+/// `nodes` nodes, of a domain each, that put a stream on `copies` of them.
+async fn cluster_of(nodes: u32, copies: u8) -> Cluster {
+    let (cfgs, addrs, held, dir) = configs(nodes, copies);
     let mut nodes = vec![];
     for c in &cfgs {
         let n = Node::open(c.clone()).await.unwrap();
@@ -1437,8 +1452,8 @@ mod model_owner_read {
     }
 }
 
-/// A delete fenced at an owner's epoch (`Control::DeleteOwned`) on three nodes, as the Durable
-/// Streams door sends it (crates/models/src/durable.rs, rule `fenced_delete`).
+/// A delete fenced at an owner's epoch (`Control::DeleteOwned`) on three nodes, as a caller that
+/// holds the stream's claim sends it.
 mod model_fenced_delete {
     use super::*;
 
@@ -2337,5 +2352,162 @@ mod model_owner_dropped {
             e.as_ref().is_err_and(|e| e.contains("writer")),
             "node {d}'s batch: {e:?}"
         );
+    }
+}
+
+/// An addon's fork over a cluster's nodes (`ForkHost`, which `owner::Forks` is there).
+mod props_fork_host {
+    use super::*;
+    use anyhow::Result;
+    use leader0_cluster::control::NoTenants;
+    use leader0_cluster::node::{Ident, NodeOf};
+    use leader0_node::addon::{Addon, Cut};
+    use leader0_node::node::LocalNode;
+    use leader0_node::owner::{ForkHost, best, from_zero, run_of};
+    use leader0_node::store::Store;
+
+    /// Copies the first `at` events of a stream by each of the host's calls.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct Toy;
+
+    impl Addon for Toy {
+        const ON: bool = true;
+        #[cfg(feature = "export")]
+        type Export = leader0_node::export::NoExt;
+        fn check(_: &NodeConfig) -> Result<()> {
+            Ok(())
+        }
+        fn refuses(_: &LocalNode<Self>, _: &Bytes, _: u64) -> Option<&'static str> {
+            None
+        }
+        fn orphan(_: &LocalNode<Self>, _: &Batch) -> bool {
+            false
+        }
+        fn trim(_: &Store, _: &str, _: u64, _: u64) -> usize {
+            0
+        }
+        fn cut(_: &LocalNode<Self>, _: Cut<'_>) -> usize {
+            0
+        }
+        async fn read_event(
+            _: &LocalNode<Self>,
+            _: &LogId,
+            _: u64,
+        ) -> Result<Result<Vec<u8>, bool>> {
+            Ok(Err(false))
+        }
+        fn fork_refused(_: &anyhow::Error) -> Option<(OwnerCode, u64)> {
+            None
+        }
+        async fn fork<H: ForkHost>(
+            host: &H,
+            from: &str,
+            at: u64,
+            to: &str,
+            epoch: u64,
+        ) -> Result<(Option<H::Owner>, u64)> {
+            let copies = host.copies(from).await?;
+            anyhow::ensure!(copies.len() >= 2, "{} copies answered", copies.len());
+            let c = best(&copies).expect("a copy").clone();
+            anyhow::ensure!(from_zero(&c.log) && c.held >= at);
+            let mut o = host.takeover(to, epoch).await?;
+            let (mut k, mut copied) = (0, 0);
+            while k < at {
+                let (run, end) = run_of(&c.log, k);
+                let got = (host.fetch_log(c.node, from, (run, k, end.min(at)), 1 << 20)).await?;
+                anyhow::ensure!(!got.is_empty(), "nothing at {k}");
+                for e in got.iter().flat_map(|b| b.events()) {
+                    let next = host.append(&mut o, &[(1, &e.payload[..])]).await?;
+                    anyhow::ensure!(next == k && host.next_seq(&o) == k + 1, "after {k}: {next}");
+                    copied += e.payload.len() as u64;
+                    k += 1;
+                }
+            }
+            let read = Control::ReadCursor {
+                stream: to.into(),
+                cursor: Default::default(),
+                max_bytes: 1 << 20,
+                times: false,
+            };
+            let f = host.read(&read).await?;
+            anyhow::ensure!(f.kind == Kind::Batches, "{:?}", f.kind);
+            Ok((Some(o), copied))
+        }
+    }
+
+    type Node = NodeOf<NoTenants<Toy>>;
+
+    async fn ask(n: &Arc<Node>, req: OwnerReq, tail: &[u8]) -> OwnerResp {
+        let f = Frame::new(Kind::Owner, 1, encode_owner(&req, tail));
+        let f = n.local.handle(f, Ident::Client).await.unwrap();
+        decode_owner::<OwnerResp>(&f.body).unwrap().0
+    }
+
+    async fn append(n: &Arc<Node>, stream: &str, seq: u64) -> OwnerResp {
+        let req = OwnerReq::Append {
+            stream: stream.into(),
+            epoch: 1,
+            expect: Some(seq),
+            ckpt: false,
+            told: true,
+        };
+        ask(n, req, &batch(stream, 1, seq)).await
+    }
+
+    /// Why: an addon's fork reaches the stream's nodes through the cluster's host alone, and the
+    /// owner it hands back is the node's to go on with: asked of one node of three, it copies
+    /// what a majority holds, says its length and bytes, and the fork's next append needs no
+    /// new claim and is on a majority as any owner's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_addon_forks_an_owned_stream_across_a_cluster() {
+        let (cfgs, _, _held, _dir) = configs(3, 3);
+        let mut nodes = vec![];
+        for c in cfgs {
+            let n = Node::open(c).await.unwrap();
+            n.spawn_listeners().await.unwrap();
+            nodes.push(n);
+        }
+        let claim = OwnerReq::Claim {
+            stream: "a".into(),
+            epoch: 1,
+        };
+        let r = ask(&nodes[0], claim, &[]).await;
+        assert!(matches!(r, OwnerResp::Claimed { len: 0, .. }), "{r:?}");
+        for seq in 0..3 {
+            let r = append(&nodes[0], "a", seq).await;
+            assert!(
+                matches!(r, OwnerResp::Stored { seq: s } if s == seq),
+                "{r:?}"
+            );
+        }
+        let fork = OwnerReq::Fork {
+            from: "a".into(),
+            at: 2,
+            to: "b".into(),
+            epoch: 1,
+        };
+        let r = ask(&nodes[1], fork, &[]).await;
+        let forked = matches!(
+            r,
+            OwnerResp::Forked {
+                whole: false,
+                epoch: 1,
+                len: 2,
+                bytes: 6,
+            }
+        );
+        assert!(forked, "{r:?}");
+        let r = append(&nodes[1], "b", 2).await;
+        assert!(matches!(r, OwnerResp::Stored { seq: 2 }), "{r:?}");
+        let mut hold = 0;
+        for n in &nodes {
+            let b = Control::Owned { stream: "b".into() };
+            let body = Bytes::from(serde_json::to_vec(&b).unwrap());
+            let f = Frame::new(Kind::Control, 1, body);
+            let f = n.local.handle(f, Ident::Client).await.unwrap();
+            let r: ControlResp = serde_json::from_slice(&f.body).unwrap();
+            hold += matches!(r, ControlResp::Copy { held: 3, .. }) as usize;
+        }
+        assert!(hold >= 2, "{hold} nodes hold the fork");
     }
 }

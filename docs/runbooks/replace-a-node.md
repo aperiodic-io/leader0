@@ -56,8 +56,9 @@ replaced (step 2).
 ## 4. A node whose directory was emptied comes back as it was
 
 A node started on an empty data directory (a disk replaced) rejoins: a voter as a voter, a
-learner as a learner, once a leader has seen it hold the log. A voter waits for a majority of the
-voters besides itself (its log says for which nodes), and takes no leader's word before.
+learner as a learner, once a leader has seen it hold the log. A voter waits for answers from a
+majority of all the voters, its own not counted (3 of 4, 2 of 3; its log says for which nodes), and
+takes no leader's word before.
 
 Its config must name the cluster as it is now: if the list changed since the config was written
 (`leader0-node place`), bring its `peers` up to date first, the nodes added in and the nodes gone for
@@ -71,7 +72,9 @@ A plain writer's batch may be acknowledged on one node alone (1 copy). A node th
 it was down may hold one no other node knows of, so the nodes that settled without it
 (`leader0_settled_without{node}`, and a warning in their log) promise no claim of a stream that node
 held, if no owner has held the stream and the earlier list did not have it in an owned class. The
-claim fails as needing every node's promise. Plain appends and reads are not affected.
+claim fails as needing every node's promise. Plain appends and reads are not affected. Two limits:
+an owned class counts only if a list given by `place` had it, not the nodes' config alone; and a
+stream an owner has held is claimed only while a node that has that owner's log answers.
 
 - The node still has its disk: start it again, on no list. It hands off what it holds, and within a few
   repair passes the gauge is gone and the claim goes through, or is refused as the stream is a writer's.

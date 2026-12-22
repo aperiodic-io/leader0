@@ -1348,7 +1348,7 @@ mod model_limiter {
     }
 
     /// Why: the rate of a key is counted on one node of the cluster, whichever node an append
-    /// reaches (crates/models/src/rate.rs, `forward`): a node that is not first in the key's
+    /// reaches: a node that is not first in the key's
     /// order passes the append to it, and a node asked that way counts it and passes it on
     /// to none. Three nodes, a call at each: only the first holds a counter. (Mutants of
     /// `admit_rate`: no forwarding, forwarding by the wrong comparison, and to the wrong peer.)
@@ -1422,8 +1422,7 @@ mod model_limiter {
     }
 
     /// Why: every node and gateway must pick the same node to count a rate, whatever order
-    /// its list is in, or the rate is counted twice (crates/models/src/rate.rs,
-    /// `shared_order`); and a key must pick its node by its digest, or every rate of the
+    /// its list is in, or the rate is counted twice; and a key must pick its node by its digest, or every rate of the
     /// cluster is counted on the lowest node (a mutant of `rate_order`: `if !ids.is_empty()`
     /// without its `!`, which never turned a list, and divided by zero for none).
     #[test]
@@ -8813,7 +8812,7 @@ mod model_owned_class {
             );
         }
         // (a newer list that owns it counts; one of this version that is not this one does
-        // not; and the cluster's hooks answer as `classed` does)
+        // not)
         let owning = rules(&["o/*"]);
         for (key, classed) in [((2, 7), true), ((1, 7), false)] {
             node.heard_list(1, Some((key, &owning)));

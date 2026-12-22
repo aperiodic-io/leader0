@@ -607,8 +607,8 @@ impl Acked {
 /// whether the append's attempts at them are over, whether it was acknowledged).
 type Unconfirmed = BTreeMap<u64, (u64, u64, u32, bool, bool)>;
 
-/// The ids of the nodes that may count the rate `key` names, in the order they are tried
-/// (crates/models/src/rate.rs, `shared_order`): the list's, sorted and turned by the key, the
+/// The ids of the nodes that may count the rate `key` names, in the order they are tried:
+/// the list's, sorted and turned by the key, the
 /// same at every node that goes by the list.
 fn rate_order(nodes: &[Member], key: &str) -> Vec<u32> {
     let mut ids: Vec<u32> = nodes.iter().map(|n| n.id).collect();
@@ -2182,7 +2182,7 @@ impl<T: Tenancy> NodeOf<T> {
     }
 
     /// Admits `bytes` of the rate `key` names at `rate`: how long the append waits, None if
-    /// longer than it may (crates/models/src/rate.rs). Counted by the first node of
+    /// longer than it may. Counted by the first node of
     /// `rate_order` that answers (`forward`), this one if it comes first or none before it
     /// answers; `local`: a node asked this one, which counts it (a request is passed on once).
     /// So the cluster has one counter for a key while its nodes go by one list and answer;
@@ -2261,8 +2261,7 @@ impl<T: Tenancy> NodeOf<T> {
             return Ok(false);
         }
         anyhow::ensure!(!nodes.is_empty(), "a list of no nodes");
-        // (a list of nodes asks nothing of the entitlement: crates/models/src/entitlement.rs,
-        // NodesNeverRefused)
+        // (a list of nodes asks nothing of the edition: it is never refused)
         // (two nodes at one address would be one node vouching twice for a stream)
         let twice = |n: &Member| nodes.iter().filter(|m| m.addr == n.addr).count() > 1;
         if let Some(n) = nodes.iter().find(|n| twice(n)) {
@@ -3662,7 +3661,7 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
     }
 
     /// The cluster's owner: the multi-node coordinator, over the stream's nodes
-    /// (`owner::serve`; crates/models). Core's default runs one node's owner alone, which
+    /// (`owner::serve`; crates/models/src/owner_rpc.rs). The hook's default runs one node's owner alone, which
     /// would acknowledge an owned append on one copy.
     fn owner(self: Arc<Self>, req: &OwnerReq, tail: &Bytes) -> Option<BoxFuture<'static, Bytes>> {
         let (req, tail) = (req.clone(), tail.clone());

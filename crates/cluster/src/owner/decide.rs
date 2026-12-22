@@ -1,7 +1,7 @@
 //! The quorum decisions of an owned stream's coordinator (spec/OWNED.md §8): the ballots, the
 //! majorities and the catch-up of `Owner`'s `Promise`, `Own`, `Append`, `CatchUp` and `Read`
 //! (crates/models/src/{owned,owned_skew,owned_writer,owner_rpc}.rs). What one copy or one
-//! owner's log decides is Core's (`leader0_node::owned::decide`), which a node alone shares. The
+//! owner's log decides is the node's (`leader0_node::owned::decide`), which a node alone shares. The
 //! functions read only their arguments: no I/O, no async, no locks, no clock and no tasks.
 
 pub(crate) use leader0_node::owned::decide::{

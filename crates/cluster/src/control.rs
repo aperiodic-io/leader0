@@ -37,8 +37,8 @@ pub use leader0_node::keys::{
     is_id, parse_key,
 };
 pub use leader0_wire::control::{Class, Command, Scope};
-/// This crate's edition: Core's, no tenant (the Enterprise edition's `Tenants` is
-/// leader0-tenancy's).
+/// This crate's edition: Core's, no tenant (the Enterprise edition's build has its
+/// own).
 pub type Edition = NoTenants;
 /// The state and the plane of a node.
 pub type State = StateOf<Edition>;
@@ -569,7 +569,7 @@ impl<T: Tenancy> PlaneOf<T> {
 
     /// The plane that stopped at what it cannot serve (`consensus::Machine::apply`): its copy
     /// is no state, confirmed by nothing, as a node's that has started and asked none
-    /// (crates/models/src/brands.rs, `forget`; crates/models/src/editions.rs, `fence`).
+    /// (crates/models/src/editions.rs, `fence`).
     pub fn stop(&self) {
         *self.copy.write() = Default::default();
         // and fences the node's storage as a fatal error does: it takes no write or replicate
@@ -614,7 +614,7 @@ impl<T: Tenancy> PlaneOf<T> {
 /// plane's log, `consensus`): tenants by id, each with a class, and their keys' ids. It serves
 /// every command, refuses the same way on every node, and is held to `MAX_STATE_BYTES` as an
 /// edition is. Its snapshot names its tenants as an Enterprise state does, so a Core node
-/// refuses it. (The Enterprise edition's own is leader0-tenancy's.)
+/// refuses it.
 #[cfg(test)]
 pub(crate) mod test_edition {
     use super::*;

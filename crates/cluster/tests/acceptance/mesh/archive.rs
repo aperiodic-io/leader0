@@ -698,7 +698,7 @@ pub async fn lists<T: PartialEq + std::fmt::Debug>(
     }
 }
 
-/// A part of the control plane's state in the archive (leader0-tenancy's `decode_control`): a
+/// A part of the control plane's state in the archive : a
 /// sealed object (`PCAC`, version 2) of the state's snapshot, its format's byte then its JSON.
 pub fn control_part(b: &[u8]) -> Option<(u8, serde_json::Value)> {
     let snapshot = leader0_node::obj::unseal(b"PCAC", 2, b).ok()?;

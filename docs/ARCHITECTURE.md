@@ -889,8 +889,8 @@ gated before it takes anything in: it neither votes nor stands, and asks every o
 its vote and how far its log goes (`Consensus::settle`). If none of them ever heard from a
 leader (no entry past its log's first, no committed vote), the cluster starts
 for the first time and the node initializes the log; this needs every node up once. If one
-did, and half the voters (itself not counted; the voters the answers name, a learner's
-answer counting for none) answered, its directory was lost: it takes entries only
+did, and a majority of each voter set the answers name (itself not counted, a learner's answer
+counting for none), or every other node, answered, its directory was lost: it takes entries only
 from a leader no older than the newest vote among the answers (it forgot its own), logs "the
 control plane's directory is empty and the cluster has a log: rejoining as a learner", and
 asks the leader to rejoin it. The leader marks it, makes it a learner (`change_membership`,
@@ -909,8 +909,8 @@ process; spec/README.md), the cluster tolerates one failure fewer: lose the lead
 elected until it comes back or an operator steps in.
 
 Two directories lost at once, before the first is back: a node that is itself rejoining
-answers with a vote it does not remember, so its answer gives no floor and counts for no half
-(`consensus::told`). Of five voters, each finds half of them among the three others and
+answers with a vote it does not remember, so its answer gives no floor and counts for none
+(`consensus::told`). Of five voters, each finds a majority of them in the three others and
 rejoins. Of three voters, each has one such answer, the other's, and waits for good (learners'
 answers count for none): safe, but the
 control plane is down until an operator restores one of the two directories (or the third

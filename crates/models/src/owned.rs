@@ -56,7 +56,7 @@
 //!
 //! What an owner's client is told (`told`, found by the Jepsen suite: jepsen/README.md, `owned`):
 //! - `Refuse(o)` (`Owner::append`'s end when fewer than a majority took the batch, `not_taken` in
-//!   crates/cluster/src/owner.rs): the client of `o`'s last entry is told it was refused, which
+//!   crates/cluster/src/owner/decide.rs): the client of `o`'s last entry is told it was refused, which
 //!   says nothing of it is read; `o` then appends nothing more (its caller takes over again).
 //!   `RefusedNotAcked`: no entry a client was told refused is ever acknowledged. Its rule:
 //! - `refuse_unheld`: an append is told refused only when none holds the entry: each node refused

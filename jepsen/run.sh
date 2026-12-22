@@ -27,18 +27,11 @@ LAZYFS_COMMIT=0.3.0
 
 build() {
   cd "$root"
-  # the Leader0 build (the design notes §4.2) and the full build
   cargo build --release --locked -p leader0-cluster --bin leader0-node \
     --no-default-features --features enterprise,mimalloc,export
   cp target/release/leader0-node "$dk/leader0-node-leader0"
-  # (the full build where this tree holds the Enterprise crate; a public tree has the Core node
-  # alone, which `--build full` then runs too: the suite exercises no tenant)
-  if [ -d crates/tenancy ]; then
-    cargo build --release --locked -p leader0-tenancy --bin leader0-node
-    cp target/release/leader0-node "$dk/leader0-node-full"
-  else
-    cp "$dk/leader0-node-leader0" "$dk/leader0-node-full"
-  fi
+  # (`--build full` runs the same node)
+  cp "$dk/leader0-node-leader0" "$dk/leader0-node-full"
   (cd "$here/sidecar" && cargo build --release --locked)
   if [ ! -d "$dk/lazyfs" ]; then
     git clone -q https://github.com/dsrhaslab/lazyfs.git "$dk/lazyfs"

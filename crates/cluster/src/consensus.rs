@@ -549,8 +549,8 @@ impl<T: Tenancy> Machine<T> {
     }
 
     /// The plane stops at what this build cannot serve (`why`), and so does this node's part
-    /// in the log: a stopped plane is a crashed node to its peers (crates/models/src/brands.rs,
-    /// `stop`; crates/models/src/editions.rs, `halt` and `refuse`).
+    /// in the log: a stopped plane is a crashed node to its peers (crates/models/src/editions.rs,
+    /// `halt` and `refuse`).
     fn stop(&self, why: String) -> io::Error {
         // (and the node serves no tenant from the copy it last confirmed: it waits as one
         // that has confirmed none, `class_unknown`, and keeps no class)
@@ -663,8 +663,7 @@ impl<T: Tenancy> RaftStateMachine<Types> for Machine<T> {
             };
             // (a build without a class setting, the design notes §4.3: it applies every entry as every build
             // does, so no plane differs by build, and stops at a class it cannot serve; a
-            // stopped plane is a crashed node to its peers: crates/models/src/brands.rs, the
-            // rules `same` and `stop`)
+            // stopped plane is a crashed node to its peers)
             if let Some(why) = halt.or_else(|| applied.state.unserved()) {
                 return Err(self.stop(why));
             }
@@ -5310,7 +5309,7 @@ mod model {
         });
     }
 
-    /// Why (review of #75): two demotions asked at once of four voters each saw four, and
+    /// Why (review): two demotions asked at once of four voters each saw four, and
     /// each left three: both were made, two voters of five. The leader makes one change of
     /// the voters at a time, each checked against the membership as it is then.
     #[test]
@@ -5332,7 +5331,7 @@ mod model {
         });
     }
 
-    /// Why (review of #75): a rejoin read the node a voter, then waited for it to hold the log;
+    /// Why (review): a rejoin read the node a voter, then waited for it to hold the log;
     /// an operator's demotion meanwhile (the rejoin given up) was undone by the rejoin's
     /// promotion: a voter the operator took out, four voters. The leader's rejoin and an
     /// operator's change are made one at a time, and the rejoin reads the node's role under it.
@@ -5371,7 +5370,7 @@ mod model {
         });
     }
 
-    /// Why (review of #75): a first start's probe took the voters a pristine peer named into
+    /// Why (review): a first start's probe took the voters a pristine peer named into
     /// the nodes it asks: a peer's typo (`[1, 2, 4]`) left a node waiting for node 4, which is
     /// none, until it was itself restarted. Only a peer that heard from a leader names voters
     /// to ask.
@@ -5400,7 +5399,7 @@ mod model {
         });
     }
 
-    /// Why (review of #75): `leader0-node voters --promote` through a node that does not lead
+    /// Why (review): `leader0-node voters --promote` through a node that does not lead
     /// printed that node's voters, which had not applied the change yet. A change answers the
     /// leader's voters once the log holds it.
     #[test]

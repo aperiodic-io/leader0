@@ -1,5 +1,5 @@
 //! Time from the nodes' start (all at once, as a test's cluster starts) to listening and to the
-//! first acknowledged append, with the CPU or the disk contended (#40). A measurement, not a
+//! first acknowledged append, with the CPU or the disk contended. A measurement, not a
 //! check: `cargo test --release -p leader0-cluster --test startup -- --ignored --nocapture`
 //! prints the median and range of `LEADER0_STARTUP_RUNS` runs (5) of `LEADER0_STARTUP_NODES`
 //! nodes (3). `LEADER0_STARTUP_BURN=k` spins k threads beside them, `LEADER0_STARTUP_DISK=1`

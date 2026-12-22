@@ -1,6 +1,6 @@
 //! The `leader0-node` binary's commands (the design notes, "Clustering in Core"): the
-//! cluster's, run by a node of any edition (`main`), and an edition's own beside them (the
-//! Enterprise edition's tenants', leader0-tenancy's `leader0-node`; Core's none, `leader0-node`).
+//! cluster's, run by a node of any edition (`main`), and an edition's own beside them (Core's
+//! has none).
 
 use crate::client::{MeshClient, Writer};
 use crate::control::{NoTenants, Tenancy};

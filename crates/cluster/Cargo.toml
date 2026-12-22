@@ -1,6 +1,6 @@
 [package]
 name = "leader0-cluster"
-description = "The clustered node: replication, repair, placement, moves, the control plane and the archive's owner and takeover, generic over an edition's tenancy (`control::Tenancy`; Core's none, the Enterprise edition's leader0-tenancy) (Linux only)"
+description = "The clustered node: replication, repair, placement, moves, the control plane and the archive's owner and takeover, generic over an edition's tenancy (`control::Tenancy`; Core's has none) (Linux only)"
 edition.workspace = true
 license.workspace = true
 # (never published to a registry: its exports are source, the design notes)
@@ -24,7 +24,7 @@ sim = ["leader0-node/sim", "dep:turmoil", "turmoil/unstable-fs"]
 # (`--no-default-features --features enterprise`) uses the system's malloc, whose small nodes
 # peak a little lower.
 mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
-# The test hooks the Enterprise edition's tests (leader0-tenancy's) use on a node: a plane's copy
+# The test hooks another edition's tests use on a node: a plane's copy
 # forgotten or renewed, the archive's refresh aged. Never in a build that ships.
 test-util = ["leader0-node/test-util"]
 

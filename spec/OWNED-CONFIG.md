@@ -241,7 +241,7 @@ The record and which streams it covers, against a reference:
 
 **Not covered.** A node that joins, or is wiped, after the others settled knows of no node they
 settled without: a claim whose every node is such a one misses the batch. Closing it needs the
-record in a peer's answer (`ControlResp::Placement`, a Core change). And a node wiped and back
+record in a peer's answer (`ControlResp::Placement`, a wire change). And a node wiped and back
 under its id is taken as having held nothing, as it is anywhere here.
 
 Two more, by reading the code; neither has a test, and both were there before:

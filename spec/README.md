@@ -10,12 +10,12 @@ test runs (below). The TLA+ specs and TLC went in an earlier change: each protoc
 `crates/models/src/store.rs`), and `private:scripts/spec-paths.py check` fails on any path this file cites
 that the tree lacks.
 
-**What the public tree holds.** The protocol models (`crates/models`, `private:crates/models-private`) and the Enterprise node
-(`crates/cluster`: replication, repair, placement, the control plane, tenants, the archive) are
-private. The public export names each path it does not hold `private:` (`private:scripts/brand-export.sh`):
-those rows record what is checked, and the public tree cannot run them. What it runs: the property
-and model tests (`props`, `model` modules) of `crates/storage`, `crates/node`, `crates/wire` and
-the clients, the Kani proofs in `crates/storage`, `crates/wire` and `crates/node`, and the fuzz targets in `fuzz/`.
+**What this tree holds.** A path marked `private:` is not in this tree: its row records what is
+checked elsewhere, and this tree cannot run it. What it runs: the protocol models of
+`crates/models`, the property and model tests (`props`, `model` modules) of `crates/storage`,
+`crates/node`, `crates/wire`, `crates/cluster` and the clients, the Kani proofs in
+`crates/storage`, `crates/wire`, `crates/node` and `crates/cluster`, and the fuzz targets in
+`fuzz/`.
 
 | Part | Tool | Why this tool | Where |
 |---|---|---|---|

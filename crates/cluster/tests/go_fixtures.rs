@@ -81,7 +81,7 @@ fn golden() -> serde_json::Value {
         writer: "producer-a".into(),
         epoch: 1_700_000_000_123_456_789,
     };
-    // (a dedup id travels as itself: `dedup_key`, #700)
+    // (a dedup id travels as itself: `dedup_key`)
     let key = *b"trade-1";
     // 7 payload bytes: too short for an lz4 match, so every compressor writes the same block
     let small: [(u64, &[u8], &[u8]); 3] = [
