@@ -3,7 +3,7 @@
 
 use super::*;
 use leader0_acceptance::archive::{series, up};
-use leader0_acceptance::{parquet::*, tiered::*};
+use leader0_acceptance::tiered::*;
 
 /// The extents producer a scenario sent its session with.
 #[derive(Default)]
