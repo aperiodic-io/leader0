@@ -1,0 +1,12 @@
+{
+  "name": "config-suite-y-durable-streams",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@durable-streams/y-durable-streams": "0.2.9",
+    "yjs": "13.6.33",
+    "y-protocols": "1.0.7",
+    "lib0": "0.2.117"
+  }
+}

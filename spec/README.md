@@ -5521,7 +5521,7 @@ owned streams. Their protocols are modelled, and each model names the function i
 | `mailbox` | request and reply by correlation id | `crates/models/src/mailbox.rs` | the SDKs' |
 | `Journal` | a journal of tool calls over an owned stream | `crates/models/src/journal.rs` | the SDKs' |
 | `session` | an agent framework's session over an owned stream | `crates/models/src/session.rs` | the SDKs' |
-| `durable` | Durable Streams' idempotent producers and expiry | `crates/models/src/durable.rs` | `crates/durable`: `props`, `model` |
+| `durable` | Durable Streams' idempotent producers and expiry, and what a read marks up to date (`FreshTail`: 2 gateways, any steps of the other between a read's beginning and its answer; `prove_tail` or `look_after` off fails it; not modelled: one look for several reads, nodes that do not answer, how often a stream is taken over again, and the waking of live reads, which `durable::model` has by example) | `crates/models/src/durable.rs` | `crates/durable`: `props`, `model` (`a_read_that_says_up_to_date_is`: appends, deletes and reads through two gateways on one node), and "A stream written through a second gateway is not read stale through the first" in both `durable-streams.feature`s |
 | `A2aTasks` | A2A tasks over streams | `crates/models/src/a2a.rs` | `a2a` in `crates/agents`: `a2a::props`, `a2a::model` |
 | `AguiThread` | an AG-UI thread, posted to and followed | `crates/models/src/agui.rs` | `agui` in `crates/gateway`: `agui::props`, `agui::model` |
 | `Tasks` | MCP tasks in owned streams | `crates/models/src/tasks.rs` | `tasks` in `crates/agents`: `tasks::props`, `tasks::model` |
@@ -5547,6 +5547,13 @@ Not verified, and why: the doors under Kani (hyper and serde_json); the doors' m
 tails (bounded by count, not by bytes); the doors over more than one node (their tests run one); the
 batch's lz4 block across gateways of two versions (one that compressed differently would make a
 retry across an upgrade a conflict, which the client sees as 409).
+
+Not built: a proof of a Durable Streams stream's end with no claim. A gateway that lost a stream
+takes it over again to answer a read at its end, a read-only token's too, once a second at most
+(`Held::retake_in`): each reads the whole log, and a writer can get 503 while its gateway reloads.
+A read answered from the nodes, with what proves that no acknowledged write is past it, would be
+needed where several gateways must serve one stream's readers while it is written. It is a new
+step of the owners' protocol: modelled first, beside `FreshTail`.
 
 ### The codec and the decoder: `props` and `proofs` in `clients/codec` (`leader0-codec`, re-exported as `leader0_wire_agents::extents`)
 

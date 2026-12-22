@@ -200,21 +200,27 @@ impl Owner {
     /// nothing: a majority answers, none promised a newer owner, and none deleted the stream
     /// above this owner. Asking writes nothing and fences no one.
     pub async fn current(&self) -> crate::Result<bool> {
-        self.current_(false).await.map_err(Error)
+        self.looking().await
     }
 
-    async fn current_(&self, told: bool) -> Result<bool> {
+    /// `current`, as a future of its own that holds nothing of the owner (as `telling`).
+    pub fn looking(
+        &self,
+    ) -> impl std::future::Future<Output = crate::Result<bool>> + Send + 'static {
+        let (mc, node) = (self.mc.clone(), self.node);
         let req = OwnerReq::Current {
             stream: self.stream.clone(),
             epoch: self.epoch,
-            told,
+            told: false,
         };
-        match ask(&self.mc, self.node, &req, &[]).await {
-            Ok((OwnerResp::Current { owns }, _)) => Ok(owns),
-            Ok((r, _)) => bail!("unexpected {r:?}"),
-            // (a newer claim, or a delete above this owner: it holds the stream no more)
-            Err(e) if e.downcast_ref::<Refused>().is_some() => Ok(false),
-            Err(e) => Err(e),
+        async move {
+            match ask(&mc, node, &req, &[]).await {
+                Ok((OwnerResp::Current { owns }, _)) => Ok(owns),
+                Ok((r, _)) => Err(Error(anyhow::anyhow!("unexpected {r:?}"))),
+                // (a newer claim, or a delete above this owner: it holds the stream no more)
+                Err(e) if e.downcast_ref::<Refused>().is_some() => Ok(false),
+                Err(e) => Err(Error(e)),
+            }
         }
     }
 
@@ -487,6 +493,14 @@ mod props {
         let e = own(mc, 0, "t").await.err().expect("refused");
         assert_eq!(e.downcast_ref::<Refused>(), Some(&Refused::Fenced(9)));
         assert_eq!(claims.load(SeqCst), 3, "a refusal is not claimed past");
+        // (asked whether it is current, a refusal says it is not; no answer says nothing)
+        assert!(!o.current().await.unwrap());
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gone = format!("tcp://{}", l.local_addr().unwrap());
+        drop(l);
+        let mc = MeshClient::new(vec![gone.parse().unwrap()], "t".into()).unwrap();
+        let o = Owner::held(mc, 0, "s", 1, 0, None);
+        assert!(o.current().await.is_err());
     }
 
     /// Why: the claim past the fence is taken by the nodes and its answer is lost (a node dies
