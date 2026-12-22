@@ -645,10 +645,11 @@ impl Door {
             ))
             .await;
         drop(rec);
-        let _ = recorder.await;
         // (the client's answer ends once the recording has: an export after the call holds
-        // its end. An answer broken off gets no end: its connection is cut, as one left
-        // behind's)
+        // its end. But a client is not held by nodes that do not answer: past `body_timeout`
+        // the recording goes on by itself. An answer broken off gets no end: its connection
+        // is cut, as one left behind's)
+        let _ = timeout(self.body_timeout, recorder).await;
         if let Some(to) = client.filter(|_| ended) {
             let _ = timeout(self.body_timeout, to.send(Bytes::new())).await;
         }
@@ -2322,6 +2323,31 @@ mod model {
         assert!(got[end..] == answer);
         // (and the recording's appends give up within their deadline)
         tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+
+    /// Why: an agent is not held for its recording: with the nodes gone, its answer's end
+    /// waits for the appends `body_timeout_ms` at most, not for each one's own deadline.
+    #[tokio::test]
+    async fn an_answer_s_end_waits_for_its_recording_no_longer_than_the_body_timeout() {
+        let (answer, chunks) = anthropic();
+        let p = provider(SSE, chunks, 1).await;
+        let (node_at, _node, _dir) = node().await;
+        let (via, relay) = leader0_gateway::testkit::relay(node_at).await;
+        let more = serde_json::json!({ "body_timeout_ms": 500, "append_deadline_ms": 60_000 });
+        let at = door_to(via, p.at, more).await;
+        let rec = "leader0-key: acme\r\nleader0-session: acme/gone\r\n";
+        let mut s = send(at, "/v1/proxy/anthropic/v1/messages", rec, b"{}").await;
+        let mut got = vec![0; 1];
+        s.read_exact(&mut got).await.unwrap();
+        relay.abort();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        p.gate.add_permits(100);
+        tokio::time::timeout(Duration::from_secs(20), s.read_to_end(&mut got))
+            .await
+            .expect("the answer's end is held by the recording")
+            .unwrap();
+        let end = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        assert!(got[end..] == answer);
     }
 
     /// Why: the recording keeps up with the answer, and says only what the answer said. An
