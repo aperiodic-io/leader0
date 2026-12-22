@@ -241,7 +241,7 @@ use leader0_client::owned::Owner;
 use leader0_client_agents::ForkRefused;
 use leader0_gateway::admit::Use;
 use leader0_gateway::http::{
-    Body, Http, Refusal, Tenant, named, params, percent_decode, refusal_body,
+    Body, CLAIM_BYTES, Http, Refusal, Tenant, named, params, percent_decode, refusal_body,
 };
 use leader0_wire::proto::Refused as OwnerRefused;
 use std::convert::Infallible;
@@ -790,19 +790,15 @@ fn header<'a>(req: &'a Request<Incoming>, name: &str) -> Option<&'a str> {
     req.headers().get(name).and_then(|v| v.to_str().ok())
 }
 
-/// A `PUT` that claims `stream`, within the tenant's quotas and rate as any claim of a stream
-/// is (`CLAIM_BYTES`): a claim is a record on every node of the stream, with a body or none.
-async fn claims(http: &Http, tenant: &Tenant, stream: &str) -> Result<(), Response<Body>> {
-    let claim = http.admit(tenant, stream, leader0_gateway::http::CLAIM_BYTES);
-    claim.await.map_err(from_refusal)
-}
-
-/// The body, within the most an owner's batch holds, and the tenant's quotas and rate.
+/// The body, within the most an owner's batch holds, and the tenant's quotas and rate, which
+/// count it and `claim` at once (a `PUT`'s `CLAIM_BYTES`, as any claim of a stream is charged):
+/// one after the other, a slow tenant's second waited for its first, and was always refused.
 async fn body(
     http: &Http,
     tenant: &Tenant,
     stream: &str,
     req: Request<Incoming>,
+    claim: u64,
 ) -> Result<(Bytes, Room), Response<Body>> {
     // (what the batch says beside its messages, and each event's tag byte, are `store`'s)
     let most = leader0_gateway::http::most_owned(stream);
@@ -823,7 +819,7 @@ async fn body(
         // once past it
         if let Some(l) = len.filter(|&l| l <= DRAIN) {
             // (the bytes read are the tenant's, rated and refused as any)
-            http.admit(tenant, stream, l as u64)
+            http.admit(tenant, stream, claim + l as u64)
                 .await
                 .map_err(from_refusal)?;
             let mut body = req.into_body();
@@ -833,8 +829,9 @@ async fn body(
         return Err(too_large());
     }
     let len = len.unwrap_or(most);
-    if len > 0 {
-        http.admit(tenant, stream, len as u64)
+    let cost = claim + len as u64;
+    if cost > 0 {
+        http.admit(tenant, stream, cost)
             .await
             .map_err(from_refusal)?;
     }
@@ -958,10 +955,7 @@ async fn put(
         Ok(l) => l,
         Err(why) => return bad(why),
     };
-    if let Err(r) = claims(http, tenant, stream).await {
-        return r;
-    }
-    let (body, _room) = match body(http, tenant, stream, req).await {
+    let (body, _room) = match body(http, tenant, stream, req, CLAIM_BYTES).await {
         Ok(b) => b,
         Err(r) => return r,
     };
@@ -1116,8 +1110,7 @@ async fn fork(
     let ct = header(&req, "content-type").map(normal);
     let close = says_true(header(&req, "stream-closed"));
     let (ttl_s, expires_ms) = lifetime(&req).map_err(bad)?;
-    claims(http, tenant, stream).await?;
-    let (body, room) = body(http, tenant, stream, req).await?;
+    let (body, room) = body(http, tenant, stream, req, CLAIM_BYTES).await?;
     // (its room given back: the body is in memory, and the copy's batches each take room,
     // which held it would wait for, `MC_door_room_per_part`; taken again for the fork's own
     // append once the copy is done)
@@ -1340,7 +1333,7 @@ async fn post(
         Ok(p) => p,
         Err(why) => return bad(why),
     };
-    let (body, _room) = match body(http, tenant, stream, req).await {
+    let (body, _room) = match body(http, tenant, stream, req, 0).await {
         Ok(b) => b,
         Err(r) => return r,
     };
@@ -3378,13 +3371,15 @@ mod model {
     /// counts against its tenant's rate as every other claim of a stream does, a fork's too, so
     /// no key keeps the nodes busy with empty ones. It counts for that and its body alone: one
     /// that says no length and has none (`curl -X PUT`) is not charged the most a body may be.
+    /// Both at once: charged for its claim and then for its body, a slow tenant's `PUT` of a
+    /// body waited for its own claim, longer than any request waits, however often it was sent.
     #[tokio::test]
     async fn a_put_counts_against_the_tenant_s_rate_as_a_claim() {
         let (node, _n, _d) = node_of(8 << 20).await;
         let (_h, at) = door(node, |_| {}).await;
         let put = async |name: &str, more: &str| {
             let path = format!("/v1/stream/{name}");
-            ask_as(at, "slow", "PUT", &path, more, "").await.status
+            ask_as(at, "slow", "PUT", &path, more, "text").await.status
         };
         // (one that is refused for what it says costs nothing; the first that claims goes on
         // the burst, whatever its node answers)

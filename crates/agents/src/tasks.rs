@@ -29,12 +29,9 @@ use crate::a2a::rfc3339;
 use crate::mcp::{Door, TaskOp, err, tool_result};
 use hyper::StatusCode;
 use leader0_client::owned::Owner;
-use leader0_gateway::http::{Http, Refusal, Tenant, metered, most_owned, owner_refusal, refuse};
+use leader0_gateway::http::{Refusal, Tenant, metered, most_owned, owner_refusal, refuse};
 use serde_json::{Value, json};
 use std::sync::Arc;
-
-/// Room a request holds of the door's (`Http::body_of`).
-type Room = Option<tokio::sync::OwnedSemaphorePermit>;
 
 /// The tools run as tasks, for a client that declares the extension: those that may run
 /// twice, and that take long enough to be worth one.
@@ -270,16 +267,14 @@ impl crate::AgentDoor {
     /// `tools/call` of a task tool, for a client that has tasks (the model's `Create`): the
     /// task's stream claimed and its first record stored before the answer (the model's
     /// `durable_create`), then the tool run by this gateway (`drive`). The `CreateTaskResult`.
-    /// `room`: what the request holds, and its body's length. All of it is held while the
-    /// arguments are `Value`s, until the record is stored (`MC_door_room_release_at_body`),
-    /// and the body's own until the tool is done.
+    /// The request holds its room until this returns: the arguments are `Value`s until the
+    /// record is stored (`MC_door_room_release_at_body`), in that room.
     pub(crate) async fn task_create(
         &self,
         tenant: &Arc<Tenant>,
         d: Door,
         tool: String,
         arguments: crate::mcp::Params,
-        (mut room, len): (Room, usize),
     ) -> Result<Value, Refusal> {
         let arguments = arguments.to_value();
         let id = format!("{:032x}", rand::random::<u128>());
@@ -300,8 +295,7 @@ impl crate::AgentDoor {
         (self.task_store(tenant, &stream, &mut owner, &bytes)).await?;
         let mut created = fold(&[bytes]).expect("a task").detailed(&id);
         created["resultType"] = json!("task");
-        Http::shrink(&mut room, len);
-        self.drive(tenant, stream, owner, d, room);
+        self.drive(tenant, stream, owner, d);
         Ok(created)
     }
 
@@ -371,7 +365,7 @@ impl crate::AgentDoor {
                         self.task_append(tenant, &stream, &mut owner, &rec)
                             .await
                             .map_err(internal)?;
-                        self.drive(tenant, stream, owner, d, None);
+                        self.drive(tenant, stream, owner, d);
                         all.push(rec.to_json());
                         return Ok(answer(op, &fold(&all).expect("a task"), id));
                     }
@@ -391,12 +385,11 @@ impl crate::AgentDoor {
 
     /// Runs the tool of task `stream` on `tenant`'s behalf, and stores its answer as the
     /// task's end with `owner`, the claim it drives under: refused if a cancel or a re-drive
-    /// claimed it since (the model's `Finish`, `fence`). `room`: what `d` holds of the door's.
-    fn drive(&self, tenant: &Arc<Tenant>, stream: String, mut owner: Owner, d: Door, room: Room) {
+    /// claimed it since (the model's `Finish`, `fence`).
+    fn drive(&self, tenant: &Arc<Tenant>, stream: String, mut owner: Owner, d: Door) {
         let (door, tenant) = (self.clone(), tenant.clone());
         tokio::spawn(async move {
             let answer = door.door_as(&tenant, d).await.map_err(|r| r.1);
-            drop(room);
             let at_ms = leader0_client::now_ms();
             let rec = Record::Completed {
                 at_ms,
@@ -1184,10 +1177,11 @@ mod model {
     /// Why: a task's arguments are a `Value` until its first record is stored, and their room
     /// (`JSON_FACTOR` times the body) went back before: clients of a slow node had any number
     /// of them in memory at once. It is held until the record is, which takes no room of its
-    /// own beside it (`MC_door_room_extra_after`); the tool then runs in the body's own room,
-    /// given back when it ends. An append's room is its body's, not that and its event's too.
+    /// own beside it (`MC_door_room_extra_after`), and given back with the answer: the tool
+    /// that runs on holds a few names, and a fork takes room of its own, which it would wait
+    /// for holding this. An append's room is its body's, not that and its event's too.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_task_holds_its_request_s_room_until_it_is_stored_and_the_body_s_until_it_ends() {
+    async fn a_task_holds_its_request_s_room_until_it_is_stored_and_no_longer() {
         use leader0_gateway::testkit::{holds, one_node, stalling};
         let dir = tempfile::tempdir().unwrap();
         let (_held, node_at) = leader0_node::test_util::reserve();
@@ -1225,9 +1219,12 @@ mod model {
             assert!(status == 200 && said.get("error").is_none(), "{said}");
             if task {
                 assert_eq!(said["result"]["status"], "working", "{said}");
-                assert_eq!(meter.held(), len, "its tool's, while it runs");
             }
-            assert_eq!(holds(&meter, 0).await, 0, "{tool}: all of it given back");
+            assert_eq!(
+                meter.held(),
+                0,
+                "{tool}: all of it given back once answered"
+            );
         }
     }
 }

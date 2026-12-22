@@ -866,13 +866,11 @@ impl crate::AgentDoor {
                 Http::shrink(&mut room, len);
                 tool_result(self.door_as(&tenant, d).await.map_err(|r| r.1))
             }
-            Step::TaskCreate(d, tool, args) => {
-                let created = self.task_create(&tenant, d, tool, args, (room, len));
-                match created.await {
-                    Ok(created) => created,
-                    Err(Refusal(_, body)) => tool_result(Err(body)),
-                }
-            }
+            Step::TaskCreate(d, tool, args) => match self.task_create(&tenant, d, tool, args).await
+            {
+                Ok(created) => created,
+                Err(Refusal(_, body)) => tool_result(Err(body)),
+            },
             Step::Task(op, task) => match self.task(&tenant, op, &task).await {
                 Ok(v) => v,
                 Err((code, message, data)) => {
