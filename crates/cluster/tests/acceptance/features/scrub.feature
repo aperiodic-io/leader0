@@ -28,7 +28,7 @@ Feature: An operator's scrub finds what a node's disk damaged and restores it fr
     And a scrub of node 1 finds no damaged batch
 
   @cluster
-  Scenario: A node restarted with a damaged batch in its dedup window starts, and a scrub restores the batch
+  Scenario: A node with peers restarted with a damaged batch starts, and a scrub restores the batch
     Given a 3-node cluster with 1 MiB segments
     When a writer appends 600 batches of 4000 bytes with 3 copies
     And a record of node 1's oldest sealed segment is damaged
