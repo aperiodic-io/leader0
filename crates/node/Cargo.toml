@@ -15,7 +15,7 @@ test-util = []
 # The derived Parquet + Delta Log export: the `parquet` crate's writer. On by default, for the
 # binary that ships (scripts/shipped-features.sh); a crate built on this one leaves it out
 # (`default-features = false`) for its build time and size.
-export = ["dep:parquet", "dep:apache-avro"]
+export = ["dep:parquet", "dep:apache-avro", "dep:miniz_oxide"]
 fuzz = ["export"]
 # The Enterprise edition's defaults (three copies of a stream: `node::copies`); leader0-cluster's
 # `enterprise` turns it on.
@@ -56,6 +56,8 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 parquet = { version = "60.2.0", default-features = false, features = ["zstd", "json"], optional = true }
 # (Iceberg v2 manifests and manifest lists are Avro object container files)
 apache-avro = { version = "0.22.0", default-features = false, optional = true }
+# (a deflated Avro block, inflated to a bound before `apache-avro` sees it)
+miniz_oxide = { version = "0.9.1", optional = true }
 # (an exported message's hash, BLAKE3-128 of its role and content)
 blake3 = { version = "1.8.7", default-features = false, features = ["std"] }
 

@@ -33,6 +33,7 @@
 //!   cap, overflow `Exporter::hold`: `max_open_partitions` a commit, the rest to `_other`
 //!   reserve       `key_value`: a value that starts with `_` gets one more, so none is `_other`
 
+mod bounds;
 mod delta;
 mod iceberg;
 #[cfg(feature = "fuzz")]
@@ -1794,6 +1795,9 @@ pub struct Exporter<X: Ext = NoExt> {
     pub dirty: crate::tier::Dirty,
     pub stats: Stats,
     pub faults: parking_lot::Mutex<Faults>,
+    /// What one compaction takes of its files' events in bytes (`bounds::MERGE_BYTES`; a
+    /// test sets less).
+    merge_bytes: AtomicU64,
 }
 
 impl<X: Ext> Bucket for Exporter<X> {
@@ -1843,6 +1847,7 @@ impl<X: Ext> Exporter<X> {
             dirty: Default::default(),
             stats: Default::default(),
             faults: Default::default(),
+            merge_bytes: bounds::MERGE_BYTES.into(),
         })
     }
 
@@ -2157,7 +2162,7 @@ impl<X: Ext> Exporter<X> {
         let at = Self::at(prefix, &un_uri(path).map_err(anyhow::Error::msg)?)?;
         let (_, bytes) = (self.get_object(&at, size).await?)
             .with_context(|| format!("{path}: a file of the table not in the store"))?;
-        rows_of(bytes)
+        rows_of(bytes).with_context(|| path.to_string())
     }
 
     async fn source_batches<A: Addon>(
@@ -2703,8 +2708,17 @@ impl<X: Ext> Exporter<X> {
         let live = |accept: u64| keep.is_none_or(|k| accept.saturating_add(k) >= now);
         let prefix = st.prefix.clone();
         let (mut accept, mut epoch, mut rows, mut dropped) = (0, 0, vec![], false);
+        let (mut bytes, mut taken) = (0u64, 0);
         for (path, f) in &picked {
-            for r in self.read_file(&prefix, path, f.size).await? {
+            let file = self.read_file(&prefix, path, f.size).await?;
+            // (the merged file is one the node reads back, `bounds`: the files past what it
+            // may hold wait for another compaction)
+            bytes = bytes.saturating_add(bounds::events_bytes(&file));
+            if bytes > self.merge_bytes.load(Relaxed) {
+                break;
+            }
+            taken += 1;
+            for r in file {
                 match r.epoch >= floor && live(r.accept_ms) {
                     true => {
                         (accept, epoch) = (accept.max(r.accept_ms), epoch.max(r.epoch));
@@ -2713,6 +2727,11 @@ impl<X: Ext> Exporter<X> {
                     false => dropped = true,
                 }
             }
+        }
+        let mut picked = picked;
+        picked.truncate(taken);
+        if taken < 2 {
+            return Ok(());
         }
         let v = st.table.as_ref().context("no table")?.next;
         let r = rand::random::<u64>();
@@ -3293,6 +3312,24 @@ fn list_leaf(
 /// (the fuzz targets find it). The panic hook still reports the reader's panic in the log.
 fn parquet_rows<T>(
     bytes: Bytes,
+    each: impl FnMut(parquet::record::Row) -> Result<T>,
+) -> Result<Vec<T>> {
+    let limits = Limits {
+        page: bounds::INFLATED_BYTES,
+        decoded: bounds::decoded_bound(bytes.len()),
+    };
+    parquet_rows_within(bytes, limits, each)
+}
+
+/// What `parquet_rows` holds a file to (`bounds`).
+struct Limits {
+    page: usize,
+    decoded: u64,
+}
+
+fn parquet_rows_within<T>(
+    bytes: Bytes,
+    limits: Limits,
     mut each: impl FnMut(parquet::record::Row) -> Result<T>,
 ) -> Result<Vec<T>> {
     use parquet::file::reader::{FileReader, SerializedFileReader};
@@ -3310,6 +3347,7 @@ fn parquet_rows<T>(
         "a Parquet schema of {n} elements in a footer of {footer} bytes, past the \
          {PARQUET_SCHEMA_BYTES} its paths can take"
     );
+    let file = bytes.clone();
     let open = std::thread::scope(|s| {
         let open = std::thread::Builder::new()
             .stack_size(PARQUET_STACK)
@@ -3318,6 +3356,13 @@ fn parquet_rows<T>(
             .map_err(|_| anyhow::anyhow!("a Parquet file's reader ended"))
     })??;
     let r = open?;
+    // (no page is read before every page's header is held to its bounds)
+    bounds::check_pages(
+        &file,
+        r.metadata(),
+        limits.page,
+        &mut bounds::Budget::new(limits.decoded),
+    )?;
     // (its readers of rows are built and read by a recursion a level too, on this thread)
     let depth = parquet_depth(r.metadata().file_metadata().schema());
     ensure!(
@@ -3326,9 +3371,12 @@ fn parquet_rows<T>(
     );
     let mut rows = parquet_step(move || RowIter::from_file_into(Box::new(r)))?;
     let mut out = vec![];
+    let mut budget = bounds::Budget::new(limits.decoded);
     // (on a panic the reader is dropped at once: nothing reads its half-made state)
     while let Some(row) = parquet_step(|| rows.next())? {
-        out.push(each(row?)?);
+        let row = row?;
+        budget.row(&row)?;
+        out.push(each(row)?);
     }
     Ok(out)
 }

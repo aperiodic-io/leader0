@@ -4,6 +4,7 @@
 //! under `metadata/v<N>.metadata.json`, Avro manifest lists and manifests, and data files under
 //! `data/`. Commits use optimistic conditional creation of the next metadata version, like the
 //! Delta path; a refused create reads the winner and retries unless a log this node read moved.
+use super::bounds;
 use super::*;
 use apache_avro::types::Value as Avro;
 use apache_avro::{Reader as AvroReader, Schema as AvroSchema, Writer as AvroWriter};
@@ -141,26 +142,26 @@ struct RefJson {
 // ---- Avro manifest list ----
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct ManifestFileAvro {
-    manifest_path: String,
-    manifest_length: i64,
-    partition_spec_id: i32,
-    content: i32,
-    sequence_number: i64,
-    min_sequence_number: i64,
-    added_snapshot_id: i64,
-    added_files_count: i32,
-    existing_files_count: i32,
-    deleted_files_count: i32,
-    added_rows_count: i64,
-    existing_rows_count: i64,
-    deleted_rows_count: i64,
-    partitions: Option<Vec<FieldSummaryAvro>>,
-    key_metadata: Option<Vec<u8>>,
+pub(super) struct ManifestFileAvro {
+    pub(super) manifest_path: String,
+    pub(super) manifest_length: i64,
+    pub(super) partition_spec_id: i32,
+    pub(super) content: i32,
+    pub(super) sequence_number: i64,
+    pub(super) min_sequence_number: i64,
+    pub(super) added_snapshot_id: i64,
+    pub(super) added_files_count: i32,
+    pub(super) existing_files_count: i32,
+    pub(super) deleted_files_count: i32,
+    pub(super) added_rows_count: i64,
+    pub(super) existing_rows_count: i64,
+    pub(super) deleted_rows_count: i64,
+    pub(super) partitions: Option<Vec<FieldSummaryAvro>>,
+    pub(super) key_metadata: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct FieldSummaryAvro {
+pub(super) struct FieldSummaryAvro {
     contains_null: bool,
     contains_nan: Option<bool>,
     #[serde(with = "apache_avro::serde::bytes_opt")]
@@ -519,7 +520,7 @@ fn write_manifest_bytes(
     Ok(w.into_inner()?)
 }
 
-const MANIFEST_LIST_SCHEMA: &str = r#"{"type":"record","name":"manifest_file","fields":[{"name":"manifest_path","type":"string","field-id":500},{"name":"manifest_length","type":"long","field-id":501},{"name":"partition_spec_id","type":"int","field-id":502},{"name":"content","type":"int","field-id":517},{"name":"sequence_number","type":"long","field-id":515},{"name":"min_sequence_number","type":"long","field-id":516},{"name":"added_snapshot_id","type":"long","field-id":503},{"name":"added_files_count","type":"int","field-id":504},{"name":"existing_files_count","type":"int","field-id":505},{"name":"deleted_files_count","type":"int","field-id":506},{"name":"added_rows_count","type":"long","field-id":512},{"name":"existing_rows_count","type":"long","field-id":513},{"name":"deleted_rows_count","type":"long","field-id":514},{"name":"partitions","type":["null",{"type":"array","items":{"type":"record","name":"r508","fields":[{"name":"contains_null","type":"boolean","field-id":509},{"name":"contains_nan","type":["null","boolean"],"default":null,"field-id":518},{"name":"lower_bound","type":["null","bytes"],"default":null,"field-id":510},{"name":"upper_bound","type":["null","bytes"],"default":null,"field-id":511}]},"element-id":508}],"default":null,"field-id":507},{"name":"key_metadata","type":["null","bytes"],"default":null,"field-id":519}]}"#;
+pub(super) const MANIFEST_LIST_SCHEMA: &str = r#"{"type":"record","name":"manifest_file","fields":[{"name":"manifest_path","type":"string","field-id":500},{"name":"manifest_length","type":"long","field-id":501},{"name":"partition_spec_id","type":"int","field-id":502},{"name":"content","type":"int","field-id":517},{"name":"sequence_number","type":"long","field-id":515},{"name":"min_sequence_number","type":"long","field-id":516},{"name":"added_snapshot_id","type":"long","field-id":503},{"name":"added_files_count","type":"int","field-id":504},{"name":"existing_files_count","type":"int","field-id":505},{"name":"deleted_files_count","type":"int","field-id":506},{"name":"added_rows_count","type":"long","field-id":512},{"name":"existing_rows_count","type":"long","field-id":513},{"name":"deleted_rows_count","type":"long","field-id":514},{"name":"partitions","type":["null",{"type":"array","items":{"type":"record","name":"r508","fields":[{"name":"contains_null","type":"boolean","field-id":509},{"name":"contains_nan","type":["null","boolean"],"default":null,"field-id":518},{"name":"lower_bound","type":["null","bytes"],"default":null,"field-id":510},{"name":"upper_bound","type":["null","bytes"],"default":null,"field-id":511}]},"element-id":508}],"default":null,"field-id":507},{"name":"key_metadata","type":["null","bytes"],"default":null,"field-id":519}]}"#;
 
 fn write_manifest_list_bytes(
     snapshot_id: i64,
@@ -551,22 +552,29 @@ fn write_manifest_list_bytes(
 /// node's manifests nor Iceberg's refer to a named type, so one that does is refused; without a
 /// reference a value nests no deeper than its schema, whose JSON `serde_json` reads to 128
 /// levels at most.
-fn avro_reader(bytes: &[u8]) -> Result<AvroReader<'_, &[u8]>> {
-    let reader = AvroReader::new(bytes)?;
-    let mut todo = vec![reader.writer_schema()];
-    while let Some(s) = todo.pop() {
+fn avro_reader(bytes: &[u8]) -> Result<AvroReader<'static, std::io::Cursor<Vec<u8>>>> {
+    let plain = bounds::avro_plain(bytes, bounds::INFLATED_BYTES)?;
+    // (what it reserves at once for a count, set once for the process: this is its one user)
+    apache_avro::util::max_allocation_bytes(bounds::INFLATED_BYTES);
+    let reader = AvroReader::new(std::io::Cursor::new(plain))?;
+    // (each schema, and whether it is inside an array or a map)
+    let mut todo = vec![(reader.writer_schema(), false)];
+    while let Some((s, inside)) = todo.pop() {
         match s {
             AvroSchema::Ref { name } => bail!("an Avro schema that refers to {name}"),
-            AvroSchema::Record(r) => todo.extend(r.fields.iter().map(|f| &f.schema)),
+            AvroSchema::Record(r) => todo.extend(r.fields.iter().map(|f| (&f.schema, inside))),
+            AvroSchema::Array(_) | AvroSchema::Map(_) if inside => {
+                bail!("an Avro schema of an array or a map inside another")
+            }
             AvroSchema::Array(a) => {
                 ensure!(
                     avro_min_bytes(&a.items) > 0,
                     "an Avro array of items no bytes encode"
                 );
-                todo.push(&a.items)
+                todo.push((&a.items, true))
             }
-            AvroSchema::Map(m) => todo.push(&m.types),
-            AvroSchema::Union(u) => todo.extend(u.variants()),
+            AvroSchema::Map(m) => todo.push((&m.types, true)),
+            AvroSchema::Union(u) => todo.extend(u.variants().iter().map(|s| (s, inside))),
             _ => {}
         }
     }
@@ -578,7 +586,7 @@ fn avro_reader(bytes: &[u8]) -> Result<AvroReader<'_, &[u8]>> {
 /// make as many values as a count says: a 126-byte manifest list took 1.8 GB (a second code
 /// review of this change; `apache-avro` bounds each array, not a value). An array of such
 /// items is refused (`avro_reader`), so a value holds no more items than its block has bytes,
-/// inflated: `apache-avro` inflates a deflated block to 512 MiB at most, whatever its file's size.
+/// inflated: a file's deflated blocks inflate to `bounds::INFLATED_BYTES` in all (`avro_plain`).
 /// (`s` holds no reference, `avro_reader`, so the recursion is the schema's depth: its JSON's.)
 fn avro_min_bytes(s: &AvroSchema) -> usize {
     use apache_avro::schema::InnerDecimalSchema;
@@ -596,7 +604,7 @@ fn avro_min_bytes(s: &AvroSchema) -> usize {
     }
 }
 
-fn read_manifest_list_bytes(bytes: &[u8]) -> Result<Vec<ManifestFileAvro>> {
+pub(super) fn read_manifest_list_bytes(bytes: &[u8]) -> Result<Vec<ManifestFileAvro>> {
     let reader = avro_reader(bytes)?;
     let mut out = vec![];
     for v in reader {
@@ -940,7 +948,9 @@ impl<X: Ext> Exporter<X> {
                 .get_object(&Self::at(prefix, list_rel)?, 1 << 30)
                 .await?)
                 .with_context(|| format!("{}: manifest list gone", snap.manifest_list))?;
-            for record in read_manifest_list_bytes(&lb)? {
+            for record in
+                (read_manifest_list_bytes(&lb).with_context(|| snap.manifest_list.clone()))?
+            {
                 let mrel = strip_location(&record.manifest_path, location)?;
                 let (_, mb) = (self.get_object(&Self::at(prefix, mrel)?, 1 << 30).await?)
                     .with_context(|| format!("{}: manifest gone", record.manifest_path))?;
@@ -952,7 +962,9 @@ impl<X: Ext> Exporter<X> {
                     record.manifest_length
                 );
                 let mut entries = vec![];
-                for raw in read_manifest_entries(&mb, &parts)? {
+                for raw in (read_manifest_entries(&mb, &parts)
+                    .with_context(|| record.manifest_path.clone()))?
+                {
                     if raw.status == 2 {
                         continue;
                     }
@@ -1175,7 +1187,7 @@ impl<X: Ext> Exporter<X> {
         let at = Self::at(prefix, rel)?;
         let (_, bytes) = (self.get_object(&at, size).await?)
             .with_context(|| format!("{rel}: a live Iceberg data file not in the store"))?;
-        rows_of_n(bytes, Some(self.cfg.columns.len()))
+        rows_of_n(bytes, Some(self.cfg.columns.len())).with_context(|| rel.to_string())
     }
 
     async fn rebuild_iceberg<A: Addon>(
@@ -1617,15 +1629,25 @@ impl<X: Ext> Exporter<X> {
             .and_then(|c| c.1.remote_retention_ms);
         let live = |accept: u64| keep.is_none_or(|k| accept.saturating_add(k) >= now);
         let mut rows = vec![];
+        let (mut bytes, mut taken) = (0u64, 0);
         for p in &picked {
             let f = table.files.get(p).context("a picked file is not live")?;
-            for r in self.read_ice_file(&st.prefix, &f.rel, f.size).await? {
+            let file = self.read_ice_file(&st.prefix, &f.rel, f.size).await?;
+            // (as Delta's `merge`: the merged file is one the node reads back)
+            bytes = bytes.saturating_add(bounds::events_bytes(&file));
+            if bytes > self.merge_bytes.load(Relaxed) {
+                break;
+            }
+            taken += 1;
+            for r in file {
                 if r.epoch >= floor && live(r.accept_ms) {
                     rows.push(r);
                 }
             }
         }
-        if self.overtaken()? || self.floor(node, &part.topic) != floor {
+        let mut picked = picked;
+        picked.truncate(taken);
+        if taken < 2 || self.overtaken()? || self.floor(node, &part.topic) != floor {
             return Ok(());
         }
         let mut adds = vec![];
@@ -1855,13 +1877,15 @@ pub async fn scan_iceberg(url: &str) -> Result<Vec<(Part, Row)>> {
         .get_object(&Exporter::<NoExt>::at(&x.prefix, list_rel)?, 1 << 30)
         .await?)
         .context("manifest list gone")?;
-    for record in read_manifest_list_bytes(&lb)? {
+    for record in (read_manifest_list_bytes(&lb).with_context(|| snap.manifest_list.clone()))? {
         let mrel = strip_location(&record.manifest_path, &location)?;
         let (_, mb) = (x
             .get_object(&Exporter::<NoExt>::at(&x.prefix, mrel)?, 1 << 30)
             .await?)
             .context("manifest gone")?;
-        for raw in read_manifest_entries(&mb, &parts)? {
+        for raw in
+            (read_manifest_entries(&mb, &parts).with_context(|| record.manifest_path.clone()))?
+        {
             if raw.status == 2 {
                 continue;
             }
@@ -1871,7 +1895,7 @@ pub async fn scan_iceberg(url: &str) -> Result<Vec<(Part, Row)>> {
                 .get_object(&Exporter::<NoExt>::at(&x.prefix, rel)?, raw.size)
                 .await?)
                 .with_context(|| format!("{rel}: gone"))?;
-            for r in rows_of_n(bytes, Some(promoted))? {
+            for r in rows_of_n(bytes, Some(promoted)).with_context(|| rel.to_string())? {
                 out.push((part.clone(), r));
             }
         }
@@ -1897,13 +1921,15 @@ pub async fn live_files_iceberg(url: &str) -> Result<Vec<String>> {
         .get_object(&Exporter::<NoExt>::at(&x.prefix, list_rel)?, 1 << 30)
         .await?)
         .context("manifest list gone")?;
-    for record in read_manifest_list_bytes(&lb)? {
+    for record in (read_manifest_list_bytes(&lb).with_context(|| snap.manifest_list.clone()))? {
         let mrel = strip_location(&record.manifest_path, &location)?;
         let (_, mb) = (x
             .get_object(&Exporter::<NoExt>::at(&x.prefix, mrel)?, 1 << 30)
             .await?)
             .context("manifest gone")?;
-        for raw in read_manifest_entries(&mb, &parts)? {
+        for raw in
+            (read_manifest_entries(&mb, &parts).with_context(|| record.manifest_path.clone()))?
+        {
             if raw.status != 2 {
                 out.push(strip_location(&raw.uri, &location)?.to_string());
             }
