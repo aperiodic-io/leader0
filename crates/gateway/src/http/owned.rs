@@ -511,6 +511,26 @@ impl Http {
         self.owners.lock().failed(stream, epoch, fence);
     }
 
+    /// Whether `stream` has an owner, so that no other writer's append to it is ever taken: a
+    /// node that promised one is asked whether an owner at the stream's delete floor (0: never
+    /// deleted) still holds it, and says a newer one does. Asking writes nothing and fences no
+    /// one. False if no node says within two seconds: the append's own refusal stands.
+    pub async fn has_owner(&self, stream: &str) -> bool {
+        let asked = async {
+            let floor = self.client.deleted_below(stream).await.ok()?;
+            let mesh = self.client.mesh();
+            for node in 0..mesh.node_count() {
+                let at_floor = Owner::held(mesh.clone(), node, stream, floor, 0, None);
+                if at_floor.current().await.is_ok() {
+                    return Some(());
+                }
+            }
+            None
+        };
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(2), asked).await;
+        matches!(asked, Ok(Some(())))
+    }
+
     /// Sends one event by the stream's writer: where it is stored. A writer whose append
     /// failed is dropped (an extents producer sends nothing after one).
     /// `dedup`: a raw stream's event's dedup id (`Leader0-Dedup-Id`), as the Rust SDK's

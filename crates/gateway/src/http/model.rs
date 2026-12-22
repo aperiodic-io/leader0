@@ -2012,6 +2012,54 @@ async fn a_tenant_s_claims_count_against_its_rate() {
     drop(node);
 }
 
+/// Why: an append to a stream an owner holds is refused for good, and one to any other may be
+/// taken later: OTLP's answer for a batch turns on which it is. A stream is owned once a node
+/// promised it to an owner, this door's or another's, and after its delete once it is claimed
+/// anew; asking fences no owner, and a node that does not say is no owner's word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_has_an_owner_once_one_claimed_it_and_not_otherwise() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_held, node_at) = leader0_node::test_util::reserve();
+    let mut node = one_node(dir.path());
+    node.listen_tcp = Some(node_at);
+    let node = Node::open_as(node).await.unwrap();
+    node.spawn_listeners().await.unwrap();
+    let config = format!(
+        r#"{{"nodes": ["tcp://{node_at}"], "node_token": "tok",
+            "tokens": [{{"token": "acme", "prefixes": ["acme/"]}}]}}"#
+    );
+    let http = open(&serde_json::from_str(&config).unwrap()).unwrap();
+    assert!(!http.has_owner("acme/none").await, "no such stream");
+    let mut p = http.client.producer("acme/plain", "w");
+    p.send(0, &[], b"x");
+    p.sync().await.unwrap();
+    assert!(!http.has_owner("acme/plain").await, "a writer's");
+
+    let mut owner = http.client.own("acme/owned").await.unwrap();
+    assert!(http.has_owner("acme/owned").await);
+    let kept = owner.append(&[(0, b"y")]).await;
+    assert_eq!(kept.unwrap(), 0, "asked, and not fenced");
+    assert!(http.has_owner("acme/owned").await);
+    http.client.delete("acme/owned").await.unwrap();
+    assert!(!http.has_owner("acme/owned").await, "deleted");
+    let _again = http.client.own("acme/owned").await.unwrap();
+    assert!(http.has_owner("acme/owned").await, "claimed anew");
+
+    // (a node that takes the call and never answers)
+    let deaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = config.replace(
+        &node_at.to_string(),
+        &deaf.local_addr().unwrap().to_string(),
+    );
+    let http = open(&serde_json::from_str(&config).unwrap()).unwrap();
+    let asked = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        http.has_owner("acme/owned"),
+    );
+    assert_eq!(asked.await, Ok(false), "said within its two seconds");
+    drop(node);
+}
+
 /// Why: a commit is a record on every node of the stream: a key's commits count against
 /// its tenant's rate as its claims do, so no key keeps the nodes busy with them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
