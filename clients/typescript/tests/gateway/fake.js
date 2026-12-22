@@ -3,8 +3,8 @@
 import { existsSync } from 'node:fs';
 import http from 'node:http';
 
-/** Options of a test that encodes: the codec is `codec.wasm` beside `codec.js`, built from the
- *  codec crate, which this repository does not hold yet. Without it the test is skipped. */
+/** Options of a test that encodes: the codec is `codec.wasm` beside `codec.js`, built from
+ *  `clients/codec`. Without it the test is skipped. */
 export const encodes = { skip: !existsSync(new URL('../../gateway/codec.wasm', import.meta.url)) && 'needs codec.wasm' };
 
 const token = (i) => Buffer.from(String(i)).toString('base64url');

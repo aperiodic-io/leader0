@@ -5562,6 +5562,7 @@ goes back only for an arena it does not hold: where events are missing between t
 served, going back cannot bring them, so it passes over to the next reset.
 
 Not verified, and why: libzstd itself (C: the props and the fuzz targets reach it, no proof
-does); a fork's and an extents class's behaviour over more than one node (this repository runs
-one); a model test of the rule that refuses an event whose root is trimmed over random steps
+does); an extents class's behaviour over more than one node, and the agents' own fork (the
+agents' node, `leader0-node-single-agents`, runs one; a toy addon's fork runs over three,
+`props_fork_host` in `crates/cluster/tests/owned.rs`); a model test of the rule that refuses an event whose root is trimmed over random steps
 (`tests/agents/extents.rs` holds the model's counterexamples as examples).
