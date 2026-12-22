@@ -177,6 +177,14 @@ session begun on one machine is resumed on another, by the Python SDK too
 ([its page](../../docs/CLAUDE-AGENT-SDK.md)). It needs Node's or Bun's `node:crypto`, and no
 `@anthropic-ai/claude-agent-sdk` import.
 
+### `@aperiodic-io/leader0-client/langgraph`: a LangGraph checkpointer
+
+`new Leader0Saver(leader0, { exclusive: true })` as a
+[LangGraph](https://docs.langchain.com/oss/javascript/langgraph/persistence) graph's `checkpointer`: a
+thread is resumed by any process, and one run goes on with it at a time
+([its page](../../docs/LANGGRAPH.md)). It needs `@langchain/langgraph-checkpoint` 1.2.3 or newer,
+which `@langchain/langgraph` installs.
+
 ### `@aperiodic-io/leader0-client/resumable-stream`: Vercel's resumable streams, without Redis
 
 The same API as Vercel's [`resumable-stream`](https://www.npmjs.com/package/resumable-stream):

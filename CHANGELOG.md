@@ -49,8 +49,8 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   keeps a stream from its last checkpoint on, and the door serves what is kept (410 for what is
   not); before, a stream that retention had trimmed was 404.
 
-- The Python SDK holds a LangGraph checkpointer (`leader0_client.langgraph.Leader0Saver`,
-  docs/LANGGRAPH.md): a thread's checkpoints in a stream of the gateway, resumed by any process, and,
+- The Python and TypeScript SDKs hold a LangGraph checkpointer (`Leader0Saver` of
+  `leader0_client.langgraph` and of `@aperiodic-io/leader0-client/langgraph`, docs/LANGGRAPH.md): a thread's checkpoints in a stream of the gateway, resumed by any process, and,
   if it is `exclusive`, one run of a thread at a time.
 
 - The Python and TypeScript SDKs hold a session store for the Claude Agent SDK

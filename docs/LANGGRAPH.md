@@ -4,9 +4,10 @@ A [LangGraph](https://docs.langchain.com/oss/python/langgraph/persistence) graph
 checkpointer stores a checkpoint of its thread at each step, and goes on from the last one: after
 an interrupt that waits for a person, after a crash, in another process. `Leader0Saver` is that
 checkpointer on a [Leader0 gateway](QUICKSTART.md): what it stored is on the disks of a majority of
-the stream's nodes. It is in the Python SDK, for Python 3.11 and newer, and is tested with
-`langgraph` 1.3.6 and `langgraph-checkpoint` 4.4.2, whose own conformance suite runs in CI against a
-real gateway.
+the stream's nodes. It is in the Python SDK, for Python 3.11 and newer, and in the TypeScript SDK. It is tested with
+`langgraph` 1.3.6 and `langgraph-checkpoint` 4.4.2, and with `@langchain/langgraph` 1.8.2 and
+`@langchain/langgraph-checkpoint` 1.2.3, whose own conformance suites run in CI against a real
+gateway.
 
 ## Use
 
@@ -25,8 +26,22 @@ graph = builder.compile(checkpointer=saver)
 graph.invoke(inputs, {"configurable": {"thread_id": "thread-1"}})
 ```
 
-The [quickstart](QUICKSTART.md#a-langgraph-checkpointer) has an example that runs as it is: a graph
-that waits for an approval, and another process that gives it. The async methods are there too
+```sh
+npm install @langchain/langgraph @aperiodic-io/leader0-client
+```
+
+```js
+import { Leader0 } from '@aperiodic-io/leader0-client/gateway';
+import { Leader0Saver } from '@aperiodic-io/leader0-client/langgraph';
+
+const leader0 = new Leader0({ url: process.env.LEADER0_URL, key: process.env.LEADER0_KEY });
+const graph = builder.compile({ checkpointer: new Leader0Saver(leader0) });
+await graph.invoke(inputs, { configurable: { thread_id: 'thread-1' } });
+```
+
+A thread is of one language: each LangGraph writes values in a format of its own, so give the two
+different prefixes. The [quickstart](QUICKSTART.md#a-langgraph-checkpointer) has an example of each that runs as it is: a graph
+that waits for an approval, and another process that gives it. Python's async methods are there too
 (`graph.ainvoke`): each waits for its answer in a thread of asyncio's.
 
 ## One run at a time
@@ -45,7 +60,8 @@ except CheckpointConflict:
     ...  # another run went on with the thread: read it again before going on
 ```
 
-A checkpoint is then stored only on the latest one of its thread and namespace, whichever process or
+In TypeScript: `new Leader0Saver(leader0, { exclusive: true })`, and `durability: 'sync'` in the
+config. A checkpoint is then stored only on the latest one of its thread and namespace, whichever process or
 gateway the runs use. The run that is refused stores no checkpoint after the one they shared.
 
 - **Say `durability="sync"`.** The refused run then stops before its next step. LangGraph's default
@@ -88,6 +104,7 @@ long, or has other characters than letters, digits, `.`, `_` and `-`, is there a
   is deleted.
 - A process keeps the threads it used last in memory (`threads`, 64), each as far as it has read it.
 - Do not delete a thread that a run is using: the run may go on in the thread that takes its place.
+- `copy_thread`, `prune` and `delete_for_runs` are Python's: LangGraph's TypeScript interface has none.
 - A listing of every thread, and `delete_for_runs`, need a key of one prefix.
 - LangGraph's beta `TranscriptChannel` is not supported.
 - A process that dies between the parts of a record over 1 MiB leaves them in the thread. They are

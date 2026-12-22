@@ -362,9 +362,10 @@ With an agent, what it keeps and what it does not: [CLAUDE-AGENT-SDK.md](CLAUDE-
 
 ## A LangGraph checkpointer
 
-`Leader0Saver` (Python 3.11 and newer, `pip install langgraph 'leader0-client[langgraph]'`) is a
+`Leader0Saver` is a
 [checkpointer](https://docs.langchain.com/oss/python/langgraph/persistence) for LangGraph. A graph
-that waits for an approval is resumed by another process, from the thread's stream:
+that waits for an approval is resumed by another process, from the thread's stream. In
+Python (3.11 and newer, `pip install langgraph 'leader0-client[langgraph]'`):
 
 ```python
 import operator
@@ -398,6 +399,27 @@ print("waits for:", waits["__interrupt__"][0].value)
 
 graph = builder.compile(checkpointer=Leader0Saver(leader0, exclusive=True))  # another process
 print(graph.invoke(Command(resume="yes"), thread, durability="sync")["said"])
+```
+
+In TypeScript (`npm install @langchain/langgraph @aperiodic-io/leader0-client`):
+
+```js
+import { Leader0 } from '@aperiodic-io/leader0-client/gateway';
+import { Leader0Saver } from '@aperiodic-io/leader0-client/langgraph';
+import { Annotation, Command, START, StateGraph, interrupt } from '@langchain/langgraph';
+
+const leader0 = new Leader0({ url: process.env.LEADER0_URL, key: process.env.LEADER0_KEY });
+const Thread = Annotation.Root({ said: Annotation({ reducer: (a, b) => a.concat(b), default: () => [] }) });
+const approve = (thread) => ({ said: [`approved: ${interrupt(thread.said.at(-1))}`] });
+const builder = new StateGraph(Thread).addNode('approve', approve).addEdge(START, 'approve');
+const thread = { configurable: { thread_id: crypto.randomUUID() }, durability: 'sync' };
+
+const graph = builder.compile({ checkpointer: new Leader0Saver(leader0, { exclusive: true }) });
+const waits = await graph.invoke({ said: ['deploy'] }, thread);
+console.log('waits for:', waits.__interrupt__[0].value);
+
+const other = builder.compile({ checkpointer: new Leader0Saver(leader0, { exclusive: true }) }); // another process
+console.log((await other.invoke(new Command({ resume: 'yes' }), thread)).said);
 ```
 
 What `exclusive` does, what it keeps and what it does not: [LANGGRAPH.md](LANGGRAPH.md).
