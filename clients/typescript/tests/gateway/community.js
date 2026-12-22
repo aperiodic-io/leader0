@@ -36,7 +36,7 @@ const listening = async (p, child) => {
 export async function community(t) {
   const dir = mkdtempSync(join(tmpdir(), 'leader0-ts-'));
   const [nodePort, httpPort] = [await port(), await port()];
-  execFileSync(bin('leader0-node'), ['init', '--segment-mb', '1', '--base-port', String(nodePort), '--dir', dir]);
+  execFileSync(bin('leader0-node'), ['init', '--nodes', '1', '--segment-mb', '1', '--base-port', String(nodePort), '--dir', dir]);
   const { token } = JSON.parse(readFileSync(join(dir, 'cluster.json')));
   writeFileSync(join(dir, 'gateway.json'), JSON.stringify({
     listen_http: `127.0.0.1:${httpPort}`, nodes: [`tcp://127.0.0.1:${nodePort}`], node_token: token,

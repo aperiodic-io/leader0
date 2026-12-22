@@ -20,7 +20,6 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub(crate) mod coordinator;
 #[doc(hidden)] // (a cluster's owner decides by the same rules: `ext::Ext::owner`)
 pub mod decide;
 pub(crate) mod replica;
@@ -1608,7 +1607,7 @@ mod props_owned {
 /// and the model's invariants hold. With retention (F1-2: the model's `Trim(n)` and
 /// `skip_trimmed`): a node's oldest batch goes, what went is held (`Copy::trimmed_to`), and an
 /// owner brings a node behind past what the source's retention took (`Copy::go`, the store's
-/// `gone_below`), as `Owner::sync` does.
+/// `gone_below`).
 #[cfg(test)]
 mod model_owned {
     use super::*;

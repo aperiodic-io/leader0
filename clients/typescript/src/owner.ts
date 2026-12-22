@@ -180,7 +180,7 @@ export class Owner {
   async read(from: bigint | number, maxBytes = 1 << 20): Promise<Event[]> {
     const r = await ownerCall(this.#c, this.#node, ownerHead("read", this.stream, this.epoch, `,"from":${BigInt(from)},"max_bytes":${maxBytes}`));
     if (r.head.is !== "events") throw new ProtocolError("leader0: unexpected answer to an owner's read");
-    // (one batch, raw: crates/node/src/owner.rs)
+    // (one batch, raw, as the node's owner answers)
     return r.tail.length ? decodeBatch(r.tail).events : [];
   }
 

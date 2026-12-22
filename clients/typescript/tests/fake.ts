@@ -125,12 +125,14 @@ export async function fakes(n: number, handler?: Handler): Promise<FakeNode[]> {
   return Promise.all(Array.from({ length: n }, () => FakeNode.start(handler)));
 }
 
-/** A port nothing listens on. */
+let dead = 0;
+
+/**
+ * A port nothing listens on: a low one, which the system never gives a listener that asks for any.
+ * One listened on and closed was given to another test file's fake node, which answered.
+ */
 export async function deadPort(): Promise<string> {
-  const n = await FakeNode.start();
-  const a = n.addr;
-  await n.stop();
-  return a;
+  return `tcp://127.0.0.1:${++dead}`;
 }
 
 export const json = (v: unknown): { kind: number; body: string } => ({

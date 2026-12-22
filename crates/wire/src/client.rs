@@ -2640,7 +2640,7 @@ mod model_nodes {
     }
 
     /// Why: a request to a node that could not be dialled was sent nothing (`NotSent`, which
-    /// an owner's append counts with the refusers: `not_taken`); one the node was sent and
+    /// an owner's append counts with the refusers); one the node was sent and
     /// answered is not.
     #[tokio::test]
     async fn a_request_a_node_could_not_be_dialled_for_is_not_sent() {

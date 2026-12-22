@@ -16,7 +16,7 @@ import (
 	"github.com/zeebo/xxh3"
 )
 
-// golden is ../fixtures/wire.json, written by leader0's crates/wire/tests/go_fixtures.rs from the Rust
+// golden is ../fixtures/wire.json, written by leader0's crates/cluster/tests/go_fixtures.rs from the Rust
 // encoders: the Go client must produce and accept exactly these bytes.
 type golden struct {
 	PCB2         string            `json:"pcb2"`

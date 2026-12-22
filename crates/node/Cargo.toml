@@ -10,11 +10,9 @@ version.workspace = true
 # `test-util`: the test hooks of the WAL, the store and the uploader, and `test_util`'s helpers, for
 # the tests of the crates built on this one (their dev-dependency turns it on).
 [features]
-default = ["export"]
 test-util = []
-# The derived Parquet + Delta Log export: the `parquet` crate's writer. On by default, for the
-# binary that ships (scripts/shipped-features.sh); a crate built on this one leaves it out
-# (`default-features = false`) for its build time and size.
+# The derived Parquet + Delta Log export (`export`): the `parquet` crate's writer, off by
+# default (its build time and size); leader0-cluster's `export` turns it on for the binary.
 export = ["dep:parquet", "dep:apache-avro"]
 fuzz = ["export"]
 # The Enterprise edition's defaults (three copies of a stream: `node::copies`); leader0-cluster's
@@ -40,7 +38,6 @@ redb = "4.6.0"
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-smallvec = "1.16"
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tracing = "0.1"
@@ -60,15 +57,10 @@ apache-avro = { version = "0.22.0", default-features = false, optional = true }
 blake3 = { version = "1.8.7", default-features = false, features = ["std"] }
 
 [dev-dependencies]
-# (itself, for `test-util`: tests/ are built with it whichever package a run names, and never the
-# binary that ships, scripts/shipped-features.sh)
-leader0-node = { path = ".", default-features = false, features = ["test-util"] }
 proptest = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 async-trait = "0.1"
-# (a node's certificate, tests/one_node.rs)
-rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 
 # The concurrency models' engine (`model_shuttle`), built only for them (`--cfg shuttle`)
 [target.'cfg(shuttle)'.dev-dependencies]

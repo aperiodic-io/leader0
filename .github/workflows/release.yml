@@ -165,12 +165,12 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends \
             gcc-aarch64-linux-gnu g++-aarch64-linux-gnu cmake pkg-config libssl-dev libzstd-dev
           rustup target add aarch64-unknown-linux-gnu
-      - run: cargo build --release --locked --target x86_64-unknown-linux-gnu --bin leader0-node
+      - run: cargo build --release --locked --target x86_64-unknown-linux-gnu --bin leader0-node --bin leader0-node-single
       - env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
-        run: cargo build --release --locked --target aarch64-unknown-linux-gnu --bin leader0-node
+        run: cargo build --release --locked --target aarch64-unknown-linux-gnu --bin leader0-node --bin leader0-node-single
       - run: |
           for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do scripts/release.sh binaries "$V" "$t" dist; done
           scripts/release.sh c-tarballs "$V" dist

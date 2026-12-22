@@ -11,7 +11,7 @@ was never written needs no review. How a pull request is signed and lands:
 Every change is test-driven, fixes and review findings included:
 
 1. **Write the test first.** It should encode why the behaviour matters: a unit test, a
-   property test (`proptest`), or an acceptance scenario (`crates/acceptance/features/*.feature`),
+   property test (`proptest`), or an acceptance scenario (`crates/cluster/tests/acceptance/features/*.feature`),
    whichever reaches it.
 2. **Run it and watch it fail** for the reason you expect, on the code before the change. A test
    that passes before the change proves nothing about it.
@@ -25,15 +25,17 @@ the bench and perf gates.
 
 Every feature a client or an operator can observe has an acceptance scenario, in the same pull
 request: a request or an answer on the wire, a config field, what a node does across a crash, a
-restart, what an operator reads in `/metrics` or the node's log. The scenarios are
-`crates/acceptance/features/*.feature`, run against real `leader0-node` processes
-(`cargo build && cargo test -p leader0-acceptance --test acceptance`); their steps and World are
-in `crates/acceptance/src`.
+restart or a peer's absence, what an operator reads in `/metrics` or the node's log. The scenarios
+are `crates/cluster/tests/acceptance/features/*.feature`, run against real `leader0-node` processes
+(`cargo test -p leader0-cluster --test acceptance`); their steps are in `crates/acceptance/src` (the one-node steps and the World) and
+`crates/cluster/tests/acceptance/mesh` (the steps that need the cluster's own code). A scenario is tagged
+`@node` (one node: it runs against `leader0-node-single`) or `@cluster` (more than one node, or a
+cluster-only setting: it runs against `leader0-node`).
 
 1. **Write the scenario with the feature's first test**, in the words of whoever uses it (what
    they configure, do and see), and watch it fail before the feature exists.
 2. **One scenario per promise**, with the fault that would break it where there is one: the node
-   killed, its disk full or its fsync failing, a file damaged, the log turned over by retention.
+   killed, a peer down during the step, a file damaged, the log turned over by retention.
 3. **Use the real path**: the node binary, its config file as an operator writes it, the client
    over TCP. A step never reaches into a node's memory.
 4. **Slow or large scenarios** are tagged `@nightly` or `@stress`; the rest run on every pull
@@ -90,15 +92,16 @@ in the pull request.
 |---|---|
 | Format, lint | `cargo fmt --all` then `cargo clippy --workspace --all-targets -- -D warnings` |
 | Unit and integration tests | `cargo nextest run --workspace` (or `cargo test --workspace`) |
-| Acceptance scenarios | `cargo build && cargo build -p leader0-node --features test-util --bin leader0-node && cargo test -p leader0-acceptance --test acceptance` (filter: `-- --tags '@storage'`; `LEADER0_NODE_BIN` names another node binary); the agents': `cargo build && cargo test -p leader0-acceptance-agents --test acceptance` |
+| Acceptance scenarios | `cargo build && cargo build -p leader0-node --features enterprise,export,test-util --bin leader0-node-single && cargo test -p leader0-cluster --test acceptance` (filter: `-- --tags '@storage'`; `LEADER0_NODE_BIN` names another node binary, `leader0-node-single` for the `@node` and `@community` ones); the agents': `cargo build && cargo test -p leader0-acceptance-agents --test acceptance` |
 | Protocol models (`crates/models`) | `cargo run --release --locked -p leader0-models -- pr` (`nightly` for the bigger bounds) |
 | The real threads under shuttle | `RUSTFLAGS='-D warnings --cfg shuttle' cargo test -p leader0-storage -p leader0-node --lib model_shuttle` |
-| Kani proofs | `env -u RUSTFLAGS cargo kani -p leader0-storage -Z stubbing` (also `-p leader0-wire`, `-p leader0-kafka -Z stubbing`, `-p leader0-node --lib --features export`, `-p leader0-codec`; kani-verifier 0.68.0) |
+| Kani proofs | `env -u RUSTFLAGS cargo kani -p leader0-storage -Z stubbing` (also `-p leader0-wire`, `-p leader0-kafka -Z stubbing`, `-p leader0-cluster --lib`, `-p leader0-node --lib --features export`, `-p leader0-codec`; kani-verifier 0.68.0) |
 | Fuzz targets (nightly toolchain, cargo-fuzz) | `cd fuzz && cargo +nightly fuzz run <target> -- -max_total_time=60` (`cargo fuzz list`) |
 | Formal-coverage gate | `cargo llvm-cov nextest --workspace --exclude leader0-models -E 'test(/(^\|::)(props\|model)(_[a-z_]+)?::/)' --lcov --output-path formal.lcov && scripts/formal-gate.py formal.lcov origin/main` |
 | Coverage gate | `cargo llvm-cov nextest --workspace --lcov --output-path lcov.info && scripts/coverage-gate.sh lcov.info` |
-| Wall-clock perf gate | `python3 bench/perf-gate/test_gate.py`, then `python3 bench/perf-gate/gate.py --base <dir> --head <dir>`: each dir holds `leader0-node`, `leader0-bench` (`cargo build --release -p leader0-node -p leader0-bench`), `throughput` (`cargo build --release -p leader0-storage --example throughput`) and `go-sdk.test` (`go test -c` in `clients/go`); CI's `perf-gate` job builds both sides (the merge base's kept per base) |
+| Wall-clock perf gate | `python3 bench/perf-gate/test_gate.py`, then `python3 bench/perf-gate/gate.py --base <dir> --head <dir>`: each dir holds `leader0-node`, `leader0-bench` (`cargo build --release -p leader0-cluster -p leader0-bench`), `throughput` (`cargo build --release -p leader0-storage --example throughput`) and `go-sdk.test` (`go test -c` in `clients/go`); CI's `perf-gate` job builds both sides (the merge base's kept per base) |
 | Mutants of a diff | `scripts/mutants.sh` (in a worktree of its own; result in `./mutants.out`; the tests' fsync is a no-op, `LEADER0_MUTANTS_SYNC=1` keeps it) |
+| Jepsen suite (Docker, privileged containers) | `jepsen/run.sh build && jepsen/run.sh up 5 && jepsen/run.sh test --workload append --nemesis partition,kill --time-limit 300` (`down` after; jepsen/README.md) |
 
 ## Invariants you must not break
 
@@ -109,21 +112,20 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
   refuses all further writes (`Error::Fatal`), and the node must restart and recover. Never retry
   an fsync and then ack. This covers the node's database (`streams.redb`: its checkpoint, the
   owned streams' copies, the placement) as well as its log: a failed write of it fences the node
-  the same way (`summary::Db::fence_with`). There is no exception: a node refuses write caching
-  (`flush_delay_ms > 0`) and more than one copy at startup, by name.
+  the same way (`summary::Db::fence_with`).
+  The one exception is opt-in write caching (`flush_delay_ms > 0`, Redpanda's
+  `write_caching_default`). A batch is acknowledged once written on
+  `target_copies` nodes, durability rests on the replicas until the deferred fsync (within the
+  delay, before a segment is sealed), and a failed deferred fsync is just as fatal. The default
+  (`0`) keeps the rule above.
 - **Records are self-validating.** Every record carries magic, length, CRC-32C, the segment
   generation and the start offset of its group. Recovery truncates only a torn final group and
   fails closed on damage that is followed by a later group.
 - **Directory entries are durable.** Fsync the directory after creating, renaming or removing a
   segment, index or manifest file.
-- **Batch identity is `(stream, writer, epoch, first_seq)`.** A byte-identical retry to the node is a duplicate.
+- **Batch identity is `(stream, writer, epoch, first_seq)`.** A byte-identical retry is a duplicate.
   Any other overlap is a conflict. Event time never resolves anything.
-- **A node runs on its own.** It refuses a peer's frames (`Replicate`, `ReplicateTimed`, `Raft`)
-  by name, and a config that asks for more than one node (`peers`, `target_copies > 1`,
-  `control`) before it touches storage. A peer's owner request (`OwnerReq::Peer`) is accepted
-  only on an authenticated peer connection.
-- **The wire is one format.** A frame kind or `Control` variant is never removed or renumbered:
-  one the node does not serve is refused by name.
+- **A replicate request is accepted only from an authenticated peer** and never fans out further.
 - **Formats are versioned.** A change to the segment, index, manifest or wire format bumps its
   version constant. Old data either reads or is refused loudly, never silently truncated.
 
@@ -133,15 +135,16 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
 |---|---|
 | `crates/storage` | `leader0-storage`: segment log, group commit, index files, manifest, recovery, retention |
 | `crates/wire` | `leader0-wire`: the wire protocol, RPC framing, transport, the control plane's commands |
-| `crates/node` | `leader0-node`: the node (WAL, stream store, summaries, tiering, the export, dedup, owned streams) and its binary `leader0-node` |
+| `crates/node` | `leader0-node`: the local node (WAL, stream store, summaries, tiering, dedup) and the one-node binary `leader0-node-single` |
 | `crates/wire-agents`, `crates/node-agents` | the agents' wire (context extents, forks) and their addon to the node (`Agents`: the extents class, the event read, forks, the traces export), with its binary `leader0-node-single-agents` |
-| `crates/acceptance` | `leader0-acceptance`: the acceptance scenarios, their World and steps |
+| `crates/acceptance` | `leader0-acceptance`: the acceptance suite's World and one-node steps; no dependency on `leader0-cluster` |
+| `crates/cluster` | `leader0-cluster`: replication, repair, placement, moves, the Raft control plane, the archive, the clustered `leader0-node`, and the acceptance suite |
 | `crates/acceptance-agents` | the agents' acceptance scenarios, on that World and its steps |
 | `crates/kafka` | `leader0-kafka`: the experimental Kafka listener, a binary beside the nodes (docs/KAFKA-COMPATIBILITY.md) |
-| `crates/bench`, `bench/perf-gate` | `leader0-bench`, the driver of the wall-clock perf gate, and the gate that compares a pull request with its merge base |
+| `crates/bench`, `bench/perf-gate` | `leader0-bench`, the mesh driver of the wall-clock perf gate, and the gate that compares a pull request with its merge base |
 | `crates/models` | `leader0-models`: the protocol models and their checker |
 | `clients/` | the SDKs (Rust, Go, C, C++, Python, TypeScript), the Rust SDK's agent features (`rust-agents`) and the trace codec (`codec`) |
-| `fuzz/` | fuzz targets |
+| `fuzz/`, `jepsen/` | fuzz targets; the Jepsen suite |
 | `spec/README.md` | what is verified, how, to what bound, and what is not |
 
 ## Pull requests
