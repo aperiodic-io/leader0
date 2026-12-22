@@ -1,52 +1,71 @@
 #!/usr/bin/env python3
 """The third-party licence notices a release ships (scripts/release.sh third-party).
 
-  scripts/third-party.py <about.json>   THIRD-PARTY.txt, on stdout, from cargo-about's JSON
-  scripts/third-party.py test           its own check (scripts/release.sh test runs it)
+  scripts/third-party.py        THIRD-PARTY.txt, on stdout
+  scripts/third-party.py test   its own check (scripts/release.sh test runs it)
 
-cargo-about says which crates are linked and under which licences; the texts are the files each
-crate ships: its licences, its NOTICE (Apache-2.0 §4(d)) and those of code it vendors. A crate
-that ships none gets the licence's standard text, and one with neither fails the build.
+The crates are those of the shipped binaries' packages in `cargo tree` run from the workspace's
+root, as release.yml builds them: features unified over `default-members`, which links crates a
+package resolved alone (`-p`) does not. The texts are the files each crate ships: its licences,
+its NOTICE (Apache-2.0 §4(d)) and those of code it vendors. A crate with no licence file at its
+root fails the release; `cargo deny check licenses` (ci.yml) holds which licences are allowed.
 """
 import json
 import pathlib
+import subprocess
 import sys
 import tempfile
+
+# the binaries a release ships (scripts/release.sh binaries), and the architectures
+SHIPPED = {"leader0-node", "leader0-node-single"}
+TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
+LICENCE = ("LICENSE", "LICENCE", "COPYING", "UNLICENSE")
+
+
+def linked(tree, roots):
+    """(name, version) of every crate under the `roots` in `cargo tree --prefix depth`."""
+    found, seen, taking = set(), set(), False
+    for line in tree.splitlines():
+        if not line:
+            continue
+        depth, name, version = line.split()[:3]
+        if depth == "0":
+            taking = name in roots
+            seen.add(name)
+        if taking:
+            found.add((name, version.removeprefix("v")))
+    if not roots or roots - seen:
+        sys.exit(f"third-party.py: cargo tree holds no package {sorted(roots - seen) or SHIPPED}")
+    return found
 
 
 def shipped_files(root):
     """The licence and notice files of a crate's source: any at its root, and in the directories
     below it (vendored code) its licences and notices."""
     for f in sorted(root.rglob("*")):
-        top = ("LICENSE", "LICENCE", "NOTICE", "COPYING", "UNLICENSE", "COPYRIGHT")
+        top = (*LICENCE, "NOTICE", "COPYRIGHT")
         names = top if f.parent == root else ("LICENSE", "LICENCE", "NOTICE")
         if f.is_file() and f.name.upper().startswith(names) and f.suffix != ".rs":
             yield f
 
 
-def render(about):
+def render(packages):
+    """THIRD-PARTY.txt of `packages`, as `cargo metadata` describes them."""
     used = []  # (crate "name version", its licence expression)
     texts = {}  # a text, to the "crate: file" that ship it
-    for c in about["crates"]:
-        p = c["package"]
+    for p in packages:
         if not p["source"]:
             continue  # this workspace's own: LICENSE and NOTICE
         who = f"{p['name']} {p['version']}"
-        used.append((who, c["license"]))
+        used.append((who, p["license"]))
         root = pathlib.Path(p["manifest_path"]).parent
-        found = [(f.relative_to(root).as_posix(), f.read_text(encoding="utf-8", errors="replace"))
-                 for f in shipped_files(root)]
-        # (a NOTICE alone is no licence text)
-        if all(pathlib.PurePath(name).name.upper().startswith("NOTICE") for name, _ in found):
-            standard = [(f"the standard {l['id']} text", l["text"]) for l in about["licenses"]
-                        if any(u["crate"]["name"] == p["name"] and u["crate"]["version"] == p["version"]
-                               for u in l["used_by"])]
-            if not standard:
-                sys.exit(f"third-party.py: no licence text for {who}")
-            found += standard
-        for name, text in found:
+        files = list(shipped_files(root))
+        if not any(f.parent == root and f.name.upper().startswith(LICENCE) for f in files):
+            sys.exit(f"third-party.py: {who} ({p['license']}) ships no licence file")
+        for f in files:
+            text = f.read_text(encoding="utf-8", errors="replace")
             text = "\n".join(line.rstrip() for line in text.strip().splitlines())
-            texts.setdefault(text, []).append(f"{who}: {name}")
+            texts.setdefault(text, []).append(f"{who}: {f.relative_to(root).as_posix()}")
     out = ["Third-party software in leader0's node binaries, and its licences.", "",
            "The binaries also hold the Rust standard library (MIT OR Apache-2.0).", ""]
     out += [f"{who} ({license})" for who, license in sorted(used)]
@@ -55,51 +74,81 @@ def render(about):
     return "\n".join(out) + "\n"
 
 
+def cargo(*args):
+    return subprocess.check_output(["cargo", *args], text=True,
+                                   cwd=pathlib.Path(__file__).resolve().parent.parent)
+
+
+def notices():
+    meta = json.loads(cargo("metadata", "--locked", "--format-version", "1"))
+    ours = set(meta["workspace_default_members"])
+    roots = {p["name"] for p in meta["packages"] if p["id"] in ours
+             and any("bin" in t["kind"] and t["name"] in SHIPPED for t in p["targets"])}
+    crates = set()
+    for target in TARGETS:
+        tree = cargo("tree", "--locked", "-e", "normal", "--target", target,
+                     "--prefix", "depth", "--no-dedupe", "-f", " {p}")
+        crates |= linked(tree, roots)
+    return render([p for p in meta["packages"] if (p["name"], p["version"]) in crates])
+
+
 def test():
+    tree = """0 bench v1.0.0 (/w/bench)
+1 only-bench v1.0.0
+
+0 node v1.0.0 (/w/node)
+1 dep v2.0.0
+2 unified v3.0.0 (proc-macro)
+
+0 tool v1.0.0 (/w/tool)
+1 only-tool v1.0.0
+"""
+    got = linked(tree, {"node"})
+    assert got == {("node", "1.0.0"), ("dep", "2.0.0"), ("unified", "3.0.0")}, got
+    try:
+        linked(tree, {"node", "gone"})
+    except SystemExit as e:
+        assert "gone" in str(e), e
+    else:
+        raise AssertionError("a shipped package the tree does not hold was accepted")
+
     with tempfile.TemporaryDirectory() as tmp:
         def crate(name, files, source="registry+x"):
             d = pathlib.Path(tmp, name)
+            d.mkdir(exist_ok=True)
             for f, text in files.items():
                 (d / f).parent.mkdir(parents=True, exist_ok=True)
                 (d / f).write_text(text)
-            d.mkdir(exist_ok=True)
-            return {
-                "license": "MIT",
-                "package": {"name": name, "version": "1.0.0", "source": source,
-                            "manifest_path": str(d / "Cargo.toml")},
-            }
+            return {"name": name, "version": "1.0.0", "source": source, "license": "MIT",
+                    "manifest_path": str(d / "Cargo.toml")}
 
-        crates = [
+        out = render([
             crate("ours", {"LICENSE": "our own text"}, source=None),
             crate("noticed", {"LICENSE-MIT": "shared text", "NOTICE.txt": "a notice",
                               "src/lib.rs": "code", "vendor/LICENSE": "vendored text",
                               "vendor/COPYING": "nested copying"}),
             crate("twin", {"LICENSE": "shared text\n"}),
-            crate("bare", {}),
-        ]
-        about = {"crates": crates, "licenses": [
-            {"id": "MIT", "text": "standard MIT", "used_by": [{"crate": crates[3]["package"]}]}]}
-        out = render(about)
-        for want in ("noticed 1.0.0", "twin 1.0.0", "bare 1.0.0", "a notice", "vendored text", "standard MIT"):
+        ])
+        for want in ("noticed 1.0.0", "twin 1.0.0", "a notice", "vendored text"):
             assert want in out, f"{want!r} is missing"
         assert out.count("shared text") == 1, "one text two crates ship is printed once"
         for never in ("our own text", "ours 1.0.0", "nested copying", "code"):
             assert never not in out, f"{never!r} is in the notices"
-        about["licenses"] = []
-        try:
-            render(about)
-        except SystemExit as e:
-            assert "bare" in str(e), e
-        else:
-            raise AssertionError("a crate with no licence text was accepted")
+        for name, files in (("bare", {}), ("noticeonly", {"NOTICE": "n"}),
+                            ("copyrightonly", {"COPYRIGHT": "c"}), ("vendoronly", {"v/LICENSE": "v"})):
+            try:
+                render([crate(name, files)])
+            except SystemExit as e:
+                assert name in str(e), e
+            else:
+                raise AssertionError(f"{name}, with no licence file at its root, was accepted")
     print("third-party.py: self-test passed")
 
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["test"]:
         test()
-    elif len(sys.argv) == 2:
-        with open(sys.argv[1], encoding="utf-8") as f:
-            sys.stdout.write(render(json.load(f)))
+    elif not sys.argv[1:]:
+        sys.stdout.write(notices())
     else:
         sys.exit(__doc__)

@@ -5413,7 +5413,7 @@ and librdkafka (`bench/kafka`).
   stream's writer logs, a compacted stream's keys, reader groups, a feed's held batches,
   `Status`): there is no rule to check until there is a bound.
 - **Kani for the mesh's decoders.** CI's `kani` job runs on `leader0-storage`, `leader0-codec`,
-  `leader0-wire`, `leader0-cluster`, `leader0-node` and the products', at the
+  `leader0-wire`, `leader0-cluster`, the tenant suite, `leader0-node` and the products', at the
   functions over plain slices; the codecs over `Bytes` and anyhow errors (above) stay out, which
   Kani does not finish. The frame's length check is a pure function
   (`rpc::frame_len_ok`) whose property test covers both limits' edges and any 32-bit length;

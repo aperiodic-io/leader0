@@ -167,8 +167,6 @@ jobs:
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
         run: cargo build --release --locked --target aarch64-unknown-linux-gnu --bin leader0-node
-      - env: { RUSTFLAGS: "" }
-        run: cargo install --locked cargo-about --version 0.9.3 --features cli
       - run: |
           scripts/release.sh third-party target/THIRD-PARTY.txt
           for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do scripts/release.sh binaries "$V" "$t" dist; done

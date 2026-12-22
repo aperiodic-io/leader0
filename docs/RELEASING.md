@@ -28,8 +28,8 @@ in, and the images run as user 65532 in `/data`.
 
 The tarballs and the images (`/usr/share/doc/leader0/`) hold `THIRD-PARTY.txt`: the licence and
 notice files of every crate linked into the binaries. `scripts/release.sh third-party` makes it
-with [cargo-about](https://github.com/EmbarkStudios/cargo-about) 0.9.3 (`about.toml`) and
-`scripts/third-party.py`. A licence outside `about.toml`'s list (`deny.toml`'s) fails it.
+(`scripts/third-party.py`) from `cargo tree`, resolved as the release build is. A crate with no
+licence file of its own fails it; which licences are allowed is `cargo deny`'s (`deny.toml`).
 
 ## The workflow
 

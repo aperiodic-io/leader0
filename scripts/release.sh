@@ -3,7 +3,6 @@
 #
 #   scripts/release.sh versions <version>          every manifest says <version>, or fail naming it
 #   scripts/release.sh third-party <file>          the licences of the crates in the shipped binaries
-#                                                  (needs cargo-about, and the crates fetched)
 #   scripts/release.sh binaries <version> <target> <out>
 #                                                  leader0-<version>-<target>.tar.gz of target/<target>/release,
 #                                                  with target/THIRD-PARTY.txt (third-party)
@@ -87,17 +86,11 @@ EOF
   echo "$out/$name.tar.gz"
 }
 
-# THIRD-PARTY.txt: every crate linked into the shipped binaries (about.toml: both architectures,
-# no build or dev dependencies), with its licence and notice files.
+# THIRD-PARTY.txt: every crate linked into the shipped binaries, with its licence and notice files.
 third_party() {
-  local out=$1 dir; dir=$(mktemp -d)
+  local out=$1
   mkdir -p "$(dirname "$out")"
-  # (--frozen: the texts from the crates' own files, never an outside service's)
-  cargo fetch --locked -q
-  cargo about generate --frozen --fail -c "$root/about.toml" \
-    --manifest-path "$root/crates/node/Cargo.toml" --format json -o "$dir/about.json"
-  "$root/scripts/third-party.py" "$dir/about.json" > "$out"
-  rm -rf "$dir"
+  "$root/scripts/third-party.py" > "$out"
   echo "$out"
 }
 
@@ -348,5 +341,5 @@ case $cmd in
   crates-to-publish) crates_to_publish "$@" ;;
   set-version) set_version "$@" ;;
   test) self_test ;;
-  *) sed -n '2,21p' "$0" >&2; exit 64 ;;
+  *) sed -n '2,20p' "$0" >&2; exit 64 ;;
 esac
