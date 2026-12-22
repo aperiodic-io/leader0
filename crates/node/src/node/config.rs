@@ -204,7 +204,8 @@ pub struct NodeConfig {
     /// A node of the list that has not answered for this long is replaced with no operator:
     /// the control plane's leader gives every node the list without it, one version up, and
     /// the streams it held go back to their copies on the others (`Node::replace`;
-    /// docs/ARCHITECTURE.md, "Replacing a node that stays unreachable"). None: never (an
+    /// docs/ARCHITECTURE.md, "Replacing a node that stays unreachable"); a voter of the control
+    /// plane gives its vote to a learner (`Consensus::replace_voter`). None: never (an
     /// operator does it with `leader0-node place`). Needs `control`, and a list given by
     /// `place`; every node of the cluster runs a version that knows `Command::Replace`.
     #[serde(default)]
@@ -213,7 +214,8 @@ pub struct NodeConfig {
     /// of a cluster of fewer) or 5, spread across the failure domains; every other node is a
     /// learner. The same on every node. Once the cluster has a log the log says who votes:
     /// changed here it changes nothing, and an operator changes the voters with
-    /// `leader0-node voters` (docs/ARCHITECTURE.md, "The control plane's voters").
+    /// `leader0-node voters`, or the leader replaces one that is gone (`replace_after_ms`;
+    /// docs/ARCHITECTURE.md, "The control plane's voters").
     #[serde(default)]
     pub control_voters: Option<usize>,
     /// How often the control plane's leader tells the others it leads. Needs `control`.

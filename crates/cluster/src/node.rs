@@ -1343,6 +1343,7 @@ impl<T: Tenancy> NodeOf<T> {
             }
         });
         let node = Arc::downgrade(self);
+        let grace = self.local.cfg.replace_after_ms.map(Duration::from_millis);
         tokio::spawn(async move {
             // (said when it changes, not every quarter of a lease: `/metrics` has how long)
             let mut answered = true;
@@ -1371,6 +1372,14 @@ impl<T: Tenancy> NodeOf<T> {
                         let nodes = m.nodes.iter().map(|m| m.id as u64).collect();
                         // (version 0 is this node's own config: an operator's list may be newer)
                         let _ = c.reconcile(&nodes, m.version > 0).await;
+                        let Some(grace) = grace else { return };
+                        let list = (m.nodes.iter())
+                            .map(|m| (m.id as u64, m.domain.clone()))
+                            .collect();
+                        let swap = c.replace_voter(&list, m.version > 0, grace).await;
+                        if let Err(e) = swap {
+                            tracing::warn!("a voter of the control plane is not replaced: {e:#}");
+                        }
                     }));
                 }
                 tokio::time::sleep(Duration::from_millis(crate::control::CONFIRM_MS)).await;

@@ -6,6 +6,11 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- With `replace_after_ms` set, the control plane's leader replaces a voter that has not answered
+  for that long, or that the operator's list leaves out, with a learner. Before, an operator ran
+  `leader0-node voters --replace`, and another voter down meanwhile stopped the control plane.
+  Unset (the default), nothing changes.
+
 - The model proxy records a call's path without the keys in its query (`?key=`): their values are
   `REDACTED` in the session's stream (docs/PROXY.md). A recording made before still holds them:
   delete the streams of sessions whose calls carried a key so, or replace the key.

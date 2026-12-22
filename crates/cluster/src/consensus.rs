@@ -19,7 +19,8 @@
 //! the list is a learner, which the leader adds (`Consensus::reconcile`): it holds and applies
 //! the log and counts toward no quorum. From then on the log says who votes, not the config:
 //! an operator promotes a learner, demotes a voter, or replaces a dead voter
-//! (`Consensus::change`), one voter at a time (the Voters model, crates/models/src/voters.rs).
+//! (`Consensus::change`), one voter at a time (the Voters model, crates/models/src/voters.rs), and
+//! with `replace_after_ms` the leader replaces one that is gone (`Consensus::replace_voter`).
 //! A node that finds its directory empty is not a voter until a leader has seen it hold the log
 //! and promoted it again (WipedVoter, `Consensus::settle` and `Consensus::rejoin_local`), unless
 //! every other node is as new as it is: then the cluster starts for the first time.
@@ -787,6 +788,40 @@ pub fn voter_set(nodes: &[(u64, &str)], count: Option<usize>) -> Vec<u64> {
     out
 }
 
+/// The change that replaces a voter that is gone, if there is one to make (the VoterSwap model,
+/// crates/models/src/voter_swap.rs, Decide): one of `voters` (those rejoining counted) that is
+/// `silent`, else one that an operator's list (`by_list`) leaves out (rule `listed`).
+/// - A learner takes its place: one of `spare`, that answer and hold the log (`up_only`), in the
+///   list, of the failure domain with the fewest of the voters that stay (`list`: id, domain).
+/// - Of an even set none does (`finish`): a leader lost between a promotion and the demotion
+///   left it, or an operator, and the voter gone is demoted.
+///
+/// None of fewer than three voters: one lost of two leaves no majority to replace it.
+fn voter_to_replace(
+    voters: &BTreeSet<u64>,
+    silent: &BTreeSet<u64>,
+    spare: &BTreeSet<u64>,
+    list: &BTreeMap<u64, String>,
+    by_list: bool,
+) -> Option<VoterChange> {
+    let left_out = |v: &&u64| by_list && !list.contains_key(v);
+    let dead = voters.intersection(silent).next();
+    let &dead = dead.or_else(|| voters.iter().find(left_out))?;
+    if voters.len() < 3 {
+        return None;
+    }
+    if voters.len().is_multiple_of(2) {
+        return Some(VoterChange::Demote(dead));
+    }
+    let share = |id: u64| {
+        let stay = voters.iter().filter(|&&v| v != dead);
+        stay.filter(|v| list.get(v) == list.get(&id)).count()
+    };
+    let able = spare.iter().filter(|id| list.contains_key(id));
+    let &with = able.min_by_key(|&&id| share(id))?;
+    Some(VoterChange::Replace { dead, with })
+}
+
 fn encode(msg: &impl Serialize) -> Bytes {
     let mut out = vec![WIRE];
     serde_json::to_writer(&mut out, msg).expect("a message is JSON");
@@ -909,6 +944,8 @@ pub struct ConsensusOf<T: Tenancy> {
     /// operator's change, `reconcile`): each reads it and makes its steps alone, so that one
     /// does not undo or outrun another's (two demotions that each counted four voters).
     changing: tokio::sync::Mutex<()>,
+    /// The term this node leads and when `replace_voter` first saw it lead.
+    led_since: Mutex<Option<(u64, tokio::time::Instant)>>,
     raft: Raft<Types, Machine<T>>,
     gate: Mutex<Gate>,
     /// Its rejoin answered and not yet said as what (`settle`).
@@ -1268,6 +1305,7 @@ impl<T: Tenancy> ConsensusOf<T> {
             first: cfg.voters.into_iter().collect(),
             lease: Duration::from_millis(cfg.election_ms.1),
             changing: tokio::sync::Mutex::new(()),
+            led_since: Mutex::new(None),
             raft,
             gate: Mutex::new(if gated { Gate::Shut } else { Gate::Open }),
             unsaid: Default::default(),
@@ -1687,8 +1725,8 @@ impl<T: Tenancy> ConsensusOf<T> {
     /// the list that added it (Reconcile, crates/models/src/control.rs).
     /// Limitation: a cluster that never had an operator's list keeps a learner taken out of every
     /// config, until it is given one (`leader0-node place`). And a leader on an operator's list older than another's does remove what the
-    /// newer added, until it learns that list (the next repair) and adds it again. A voter the list leaves out stays one: only an operator changes the voters
-    /// (`change`). Nothing if this node does not lead; each change only while it still leads
+    /// newer added, until it learns that list (the next repair) and adds it again. A voter the list leaves out stays one
+    /// here: an operator changes the voters (`change`), or `replace_voter`. Nothing if this node does not lead; each change only while it still leads
     /// (`change_membership_if`). Called after every confirmation of the node's copy, and given up
     /// after `PATIENCE` (a leader cut off from the voters commits nothing): a change refused or
     /// given up is made by a later call.
@@ -1728,6 +1766,72 @@ impl<T: Tenancy> ConsensusOf<T> {
         let changed = self.raft.change_membership_if(change, true, still);
         tokio::time::timeout(PATIENCE, changed).await??;
         Ok(())
+    }
+
+    /// The leader's replacement of a voter with no operator (`NodeConfig::replace_after_ms`;
+    /// the VoterSwap model, crates/models/src/voter_swap.rs), called after every confirmation
+    /// of the node's copy: a voter it has not heard from for `grace`, or that the operator's
+    /// list (`by_list`) leaves out, gives its place to a learner of the `list` (id, failure
+    /// domain), as `voters --replace` does (`change_local`, whose rules it goes by). What it
+    /// did, if anything. A step a deposed leader left undone is the next one's
+    /// (`voter_to_replace`).
+    pub async fn replace_voter(
+        &self,
+        list: &BTreeMap<u64, String>,
+        by_list: bool,
+        grace: Duration,
+    ) -> anyhow::Result<Option<VoterChange>> {
+        let Some(term) = self.led_term() else {
+            return Ok(None);
+        };
+        // (a voter this leader never heard from is silent since it leads, as first seen here)
+        let now = crate::clock::tokio_now();
+        let since = {
+            let mut led = self.led_since.lock();
+            let this = led.filter(|l| l.0 == term).unwrap_or((term, now));
+            *led = Some(this);
+            this.1
+        };
+        let (voters, silent, spare) = {
+            use openraft::async_runtime::watch::WatchReceiver;
+            let m = self.raft.metrics();
+            let m = m.borrow_watched();
+            let membership = m.membership_config.membership();
+            let marked = |id: &u64| membership.get_node(id) == Some(&Some(true));
+            let quiet = |id: u64| {
+                let last = (m.heartbeat.as_ref()).and_then(|h| h.get(&id).copied().flatten());
+                last.map(|t| openraft::Instant::elapsed(&*t))
+            };
+            // (a voter that rejoins is one: it is a learner until it holds the log)
+            let (rejoin, learners): (BTreeSet<u64>, BTreeSet<u64>) =
+                (membership.non_write_voter_ids()).partition(marked);
+            let voters: BTreeSet<u64> = membership.voter_ids().chain(rejoin).collect();
+            let silent = |&id: &u64| {
+                let led = now - since;
+                id != self.id && quiet(id).map_or(led, |q| q.min(led)) > grace
+            };
+            let silent: BTreeSet<u64> = voters.iter().copied().filter(silent).collect();
+            let holds = |id: &u64| {
+                let at = m
+                    .replication
+                    .as_ref()
+                    .and_then(|r| r.get(id).cloned().flatten());
+                at.map(|l| l.index) >= m.last_applied.as_ref().map(|l| l.index)
+            };
+            let spare = (learners.into_iter())
+                .filter(|&id| quiet(id).is_some_and(|q| q <= self.lease))
+                .filter(holds)
+                .collect();
+            (voters, silent, spare)
+        };
+        let Some(change) = voter_to_replace(&voters, &silent, &spare, list, by_list) else {
+            return Ok(None);
+        };
+        match self.change_local(change).await? {
+            Some(Ok(_)) => Ok(Some(change)),
+            Some(Err(why)) => bail!("{change:?} refused: {why}"),
+            None => Ok(None),
+        }
     }
 
     /// The leader this node is, as of its committed vote: None if it does not lead.
@@ -2350,6 +2454,49 @@ mod props {
             let domains: BTreeSet<u8> = nodes.values().copied().collect();
             let held: BTreeSet<u8> = voters.iter().map(|v| nodes[v]).collect();
             prop_assert_eq!(held.len(), want.min(domains.len()));
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 512, ..ProptestConfig::default() })]
+        /// Why: which voter the leader replaces, and with whom, is all that stands between a
+        /// node down and a set of voters with no majority up. The VoterSwap model's rules on
+        /// any sets: a voter gone alone (silent, or left out by an operator's list), by a
+        /// learner that is up and in the list (`up_only`), of the domain with the fewest of the
+        /// voters that stay; of an even set, a swap half made, the demotion alone (`finish`).
+        #[test]
+        fn a_voter_gone_is_replaced_by_the_rules(
+            voters in prop::collection::btree_set(0u64..8, 0..8),
+            silent in prop::collection::btree_set(0u64..8, 0..4),
+            spare in prop::collection::btree_set(0u64..8, 0..5),
+            list in prop::collection::btree_map(0u64..8, "[abc]", 0..8),
+            by_list: bool,
+        ) {
+            let spare: BTreeSet<u64> = &spare - &voters;
+            let got = voter_to_replace(&voters, &silent, &spare, &list, by_list);
+            let gone = |v: &u64| silent.contains(v) || (by_list && !list.contains_key(v));
+            let even = voters.len() % 2 == 0;
+            let able: Vec<u64> = spare.iter().filter(|s| list.contains_key(s)).copied().collect();
+            let due = voters.len() >= 3 && voters.iter().any(gone) && (even || !able.is_empty());
+            prop_assert_eq!(got.is_some(), due);
+            let share = |dead: u64, id: u64| {
+                let stay = voters.iter().filter(|v| **v != dead);
+                stay.filter(|v| list.get(v) == list.get(&id)).count()
+            };
+            match got {
+                None => {}
+                Some(VoterChange::Promote(_)) => prop_assert!(false, "a voter added, none gone"),
+                Some(VoterChange::Demote(dead)) => {
+                    prop_assert!(even && voters.contains(&dead) && gone(&dead));
+                }
+                Some(VoterChange::Replace { dead, with }) => {
+                    prop_assert!(!even && voters.contains(&dead) && gone(&dead));
+                    // (one that does not answer before one the list leaves out, which may be up)
+                    prop_assert!(silent.contains(&dead) || voters.is_disjoint(&silent));
+                    prop_assert!(able.contains(&with));
+                    prop_assert!(able.iter().all(|&o| share(dead, with) <= share(dead, o)));
+                }
+            }
         }
     }
 
@@ -4516,6 +4663,88 @@ mod model {
             drop(l);
             c.reconcile(&set([1, 2, 4, 5])).await;
             roles_become(&c, 1, (set([1, 2, 4]), set([5]))).await;
+        });
+    }
+
+    /// `replace_voter` as every node calls it after each confirmation, for `secs` seconds; the
+    /// changes made.
+    async fn replacing(
+        c: &Cluster,
+        list: &[(u64, &str)],
+        grace: Duration,
+        secs: u64,
+    ) -> Vec<VoterChange> {
+        let list = list.iter().map(|&(id, d)| (id, d.into())).collect();
+        let mut made = vec![];
+        for _ in 0..secs {
+            let nodes: Vec<_> = c.net.nodes.lock().values().cloned().collect();
+            for n in &nodes {
+                made.extend(n.replace_voter(&list, true, grace).await.ok().flatten());
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        made
+    }
+
+    const SPREAD: [(u64, &str); 5] = [(1, "a"), (2, "b"), (3, "c"), (4, "a"), (5, "c")];
+
+    /// Why: a dead voter stayed one until an operator ran `voters --replace`, and a second
+    /// voter down meanwhile stopped the control plane. The leader replaces one it has not heard
+    /// from for the grace, not before, by the learner of the domain the dead one leaves empty,
+    /// and the log then goes on with another voter down.
+    #[test]
+    fn a_voter_silent_for_the_grace_is_replaced_and_the_log_goes_on_without_another() {
+        paused(async {
+            let c = Cluster::start_with(5, vec![1, 2, 3]).await;
+            c.learners().await;
+            c.commit(1, &acme()[0]).await.unwrap();
+            let grace = Duration::from_secs(30);
+            assert_eq!(replacing(&c, &SPREAD, grace, 40).await, []);
+            c.stop(3).await;
+            assert_eq!(replacing(&c, &SPREAD, grace, 15).await, []);
+            let made = replacing(&c, &SPREAD, grace, 45).await;
+            assert_eq!(made, [VoterChange::Replace { dead: 3, with: 5 }]);
+            for id in [1, 2, 4, 5] {
+                roles_become(&c, id, (set([1, 2, 5]), set([3, 4]))).await;
+            }
+            c.stop(1).await;
+            c.commit(2, &acme()[1]).await.unwrap();
+        });
+    }
+
+    /// Why (VoterSwap's `finish`, `listed`): a leader lost between the promotion and the
+    /// demotion leaves four voters, one dead: the next leader demotes it, and promotes no
+    /// fifth. A voter the list leaves out is replaced though it answers, the leader itself too;
+    /// with no operator's list nothing is left out.
+    #[test]
+    fn a_swap_half_made_is_finished_and_a_voter_the_list_leaves_out_is_replaced() {
+        paused(async {
+            let c = Cluster::start_with(5, vec![1, 2, 3]).await;
+            c.learners().await;
+            let grace = Duration::from_secs(10);
+            change(&c, 1, VoterChange::Promote(4)).await.unwrap();
+            assert_eq!(replacing(&c, &SPREAD, grace, 20).await, []);
+            c.stop(3).await;
+            let made = replacing(&c, &SPREAD, grace, 30).await;
+            assert_eq!(made, [VoterChange::Demote(3)]);
+            roles_become(&c, 1, (set([1, 2, 4]), set([3, 5]))).await;
+            c.open(3).await;
+            // (the leader is left out)
+            let leads = |id: &u64| c.node(*id).is_some_and(|n| n.led_term().is_some());
+            let l = [1, 2, 4].into_iter().find(leads).expect("a leader");
+            let left: Vec<_> = SPREAD.into_iter().filter(|n| n.0 != l).collect();
+            let by_config = left.iter().map(|&(id, d)| (id, d.into())).collect();
+            let n = c.node(l).unwrap();
+            let kept = n.replace_voter(&by_config, false, grace).await.unwrap();
+            assert_eq!(kept, None, "left out by a config's list");
+            drop(n);
+            let made = replacing(&c, &left, grace, 20).await;
+            assert!(
+                matches!(made[..], [VoterChange::Replace { dead, .. }] if dead == l),
+                "{made:?}"
+            );
+            assert_eq!(c.node(5).unwrap().members().voters.len(), 3);
+            c.commit(5, &acme()[0]).await.unwrap();
         });
     }
 

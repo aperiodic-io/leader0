@@ -88,3 +88,22 @@ Feature: The control plane has a fixed set of voters, and every other node is a 
     And node 0's data directory is wiped
     And nodes 0 and 1 are started
     Then node 0's log says "waits for a leader" within 60 seconds
+
+  # With `replace_after_ms` set the leader does what `voters --replace` does, for a voter it has
+  # not heard from for that long and for one the operator's list leaves out.
+  Scenario: A voter that stays unreachable is replaced with no operator, and another may then die
+    Given a 5-node cluster with 1 MiB segments, where the nodes keep the control plane, where a node unreachable for 6 seconds is replaced
+    Then within 60 seconds every node that is up says the control plane's voters are nodes 0, 1 and 2 and its learners are nodes 3 and 4
+    When the operator gives every node the list of all 5 nodes
+    And node 2 is killed
+    Then within 60 seconds every node that is up says the control plane's voters are nodes 0, 1 and 3 and its learners are nodes 4
+    When node 0 is killed
+    Then within 30 seconds every node that is up has confirmed its copy of the control plane
+
+  # (a grace longer than the step waits: it is the list that takes its vote, not its silence)
+  Scenario: A voter that the operator takes out of the list gives its vote to a node of the list
+    Given a 5-node cluster with 1 MiB segments, where the nodes keep the control plane, where a node unreachable for 120 seconds is replaced
+    Then within 60 seconds every node that is up says the control plane's voters are nodes 0, 1 and 2 and its learners are nodes 3 and 4
+    When the operator gives every node the list of nodes 1, 2, 3 and 4
+    And node 0 is killed
+    Then within 60 seconds every node that is up says the control plane's voters are nodes 1, 2 and 3 and its learners are nodes 4
