@@ -671,7 +671,9 @@ pub struct NodeOf<T: Tenancy> {
     followed: std::sync::atomic::AtomicBool,
     /// The same, since this start: a node on an empty disk says `followed` before any pass
     /// (it has no list to hand off), and its logs are yet to be filled (`Exporter::filled`).
-    pub(crate) filled: std::sync::atomic::AtomicBool,
+    /// The list it was under, plus one (0: none yet): a pass that ends as another list is
+    /// adopted says nothing of that one.
+    filled: AtomicU64,
     /// The lists the node went by since it last settled, before the one it goes by
     /// (`PlacementFile::since`).
     since: parking_lot::Mutex<Vec<Listed>>,
@@ -988,8 +990,9 @@ impl<T: Tenancy> NodeOf<T> {
             _ = x.route.set(Box::new(route));
             let weak = Arc::downgrade(&node);
             let filled = move || {
-                weak.upgrade()
-                    .is_some_and(|n| n.filled.load(Ordering::Acquire))
+                (weak.upgrade()).is_some_and(|n| {
+                    n.filled.load(Ordering::Acquire) == n.members().version.saturating_add(1)
+                })
             };
             _ = x.filled.set(Box::new(filled));
         }
@@ -2320,7 +2323,6 @@ impl<T: Tenancy> NodeOf<T> {
         if !none {
             self.local.store.forget_peers();
             self.followed.store(false, Ordering::Release);
-            self.filled.store(false, Ordering::Release);
         }
         tracing::info!(version, nodes = new.nodes.len(), "adopted a list of nodes");
         *self.members.write() = Arc::new(new);
@@ -3341,7 +3343,7 @@ impl<T: Tenancy> NodeOf<T> {
             match self.pull_copies().await {
                 Ok(()) => {
                     self.followed.store(true, Ordering::Release);
-                    self.filled.store(true, Ordering::Release);
+                    (self.filled).store(m.version.saturating_add(1), Ordering::Release);
                 }
                 Err(e) => {
                     waits |= mask(&[self.local.cfg.id]);

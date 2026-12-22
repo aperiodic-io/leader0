@@ -1775,6 +1775,8 @@ pub struct State<X: Ext = NoExt> {
     /// whose ids are given up.
     known: HashMap<String, u64>,
     lost: std::collections::HashSet<String>,
+    /// The streams this pass does not read: they wait for the ids of their logs.
+    waits: std::collections::BTreeSet<String>,
     /// The bound of the last sweep (`Seen::sweep`), and of the last whose pass is in the table.
     swept: u64,
     landed: u64,
@@ -1814,7 +1816,9 @@ pub struct Exporter<X: Ext = NoExt> {
     /// then a log shorter than the table's watermark may be one still to come (`fill`).
     pub filled: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
     /// Since when each stream waits for the ids of its logs (`fill`).
-    waiting: parking_lot::Mutex<HashMap<String, std::time::Instant>>,
+    waiting: parking_lot::Mutex<HashMap<String, Option<(std::time::Instant, std::time::Instant)>>>,
+    /// The streams with something to export that another node exports (`fill`).
+    away: parking_lot::Mutex<std::collections::BTreeSet<String>>,
     /// A stream was deleted since the last pass, or none ran yet (`forget`).
     pub(crate) purge: std::sync::atomic::AtomicBool,
     /// Logs appended to since a pass read them.
@@ -1869,6 +1873,7 @@ impl<X: Ext> Exporter<X> {
             route: Default::default(),
             filled: Default::default(),
             waiting: Default::default(),
+            away: Default::default(),
             purge: std::sync::atomic::AtomicBool::new(true),
             dirty: Default::default(),
             stats: Default::default(),
@@ -1930,7 +1935,9 @@ impl<X: Ext> Exporter<X> {
                 Some(scope) => _ = scopes.entry(scope).or_default().insert(log),
                 // (an export class's log of a stream another node exports waits noted, read
                 // once this node does: a takeover, the ExportShared model's `keep_noted`)
-                None if node.class(&log.stream).is_some_and(|c| c.1.export) => {}
+                None if node.class(&log.stream).is_some_and(|c| c.1.export) => {
+                    _ = self.away.lock().insert(log.stream);
+                }
                 None => _ = done.insert(log),
             }
         }
@@ -2042,16 +2049,19 @@ impl<X: Ext> Exporter<X> {
             st.loaded = true;
         }
         logs.extend(st.read.keys().cloned());
-        self.fill(node, logs, st).await?;
-        for log in logs.iter() {
+        st.waits.clear();
+        self.fill(node, now, logs, st).await?;
+        for log in logs.clone() {
             tokio::task::yield_now().await;
             // (what is read reached `target_file_bytes`: committed before the log is read
             // on, so a backlog is never in memory whole)
-            while !self.read_log(node, log, synced, now, st).await? {
+            while logs.contains(&log) && !self.read_log(node, &log, synced, now, st).await? {
                 self.commit(node, st, vec![], now).await?;
+                self.fill(node, now, logs, st).await?;
             }
         }
-        if let Some(w) = self.window(node) {
+        // (a stream that waits was not read: a copy of an id it holds may be there still)
+        if let Some(w) = self.window(node).filter(|_| st.waits.is_empty()) {
             st.seen.sweep(now, w);
             st.swept = now;
         }
@@ -2063,6 +2073,10 @@ impl<X: Ext> Exporter<X> {
         let due = st.since.is_some_and(|t| {
             st.bytes >= self.cfg.target_file_bytes || now.saturating_sub(t) >= self.cfg.max_delay_ms
         });
+        // (a deleted scope's files going: its ids too, `ids::Exporter::forget`)
+        if !removes.is_empty() && self.route.get().is_some() {
+            self.purge.store(true, Relaxed);
+        }
         if !removes.is_empty() || mremoves || due {
             self.commit(node, st, removes, now).await?;
         }

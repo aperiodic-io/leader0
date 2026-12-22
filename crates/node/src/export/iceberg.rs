@@ -1714,14 +1714,16 @@ impl<X: Ext> Exporter<X> {
             st.loaded = true;
         }
         logs.extend(st.read.keys().cloned());
-        self.fill(node, logs, st).await?;
-        for log in logs.iter() {
+        st.waits.clear();
+        self.fill(node, now, logs, st).await?;
+        for log in logs.clone() {
             tokio::task::yield_now().await;
-            while !self.read_log(node, log, synced, now, st).await? {
+            while logs.contains(&log) && !self.read_log(node, &log, synced, now, st).await? {
                 self.commit_iceberg(node, st, vec![], now).await?;
+                self.fill(node, now, logs, st).await?;
             }
         }
-        if let Some(w) = self.window(node) {
+        if let Some(w) = self.window(node).filter(|_| st.waits.is_empty()) {
             st.seen.sweep(now, w);
             st.swept = now;
         }
@@ -1732,6 +1734,9 @@ impl<X: Ext> Exporter<X> {
         let due = st.since.is_some_and(|t| {
             st.bytes >= self.cfg.target_file_bytes || now.saturating_sub(t) >= self.cfg.max_delay_ms
         });
+        if !removes.is_empty() && self.route.get().is_some() {
+            self.purge.store(true, Relaxed);
+        }
         if !removes.is_empty() || due {
             self.commit_iceberg(node, st, removes, now).await?;
         }
