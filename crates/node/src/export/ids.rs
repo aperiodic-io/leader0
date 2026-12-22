@@ -252,14 +252,14 @@ impl<X: Ext> State<X> {
     fn behind(
         &self,
         streams: &BTreeSet<String>,
-        lost: &BTreeSet<String>,
+        lost: impl Fn(&str) -> bool,
     ) -> BTreeMap<String, Vec<(LogId, u64)>> {
         let delta = self.table.iter().flat_map(|t| t.txns.iter());
         let ice = self.ice.iter().flat_map(|t| t.watermarks.iter());
         let mut out = BTreeMap::<_, Vec<_>>::new();
         for (id, &mark) in delta.chain(ice) {
             let ours = split_id(id).is_some_and(|(s, _)| streams.contains(s));
-            if !ours || lost.contains(id) || self.known.get(id).is_some_and(|&k| k >= mark) {
+            if !ours || lost(id) || self.known.get(id).is_some_and(|&k| k >= mark) {
                 continue;
             }
             if let Some(log) = log_of(id).filter(|_| mark > 0) {
@@ -338,16 +338,23 @@ impl<X: Ext> Exporter<X> {
             let stays = |id: &str| split_id(id).is_none_or(|(s, _)| !back.iter().any(|b| b == s));
             st.known.retain(|id, _| stays(id));
             // (and it is waited for anew: its logs may have come meanwhile)
-            self.lost.lock().retain(|id| stays(id));
+            self.lost.lock().retain(|id, _| stays(id));
             let mut waiting = self.waiting.lock();
             back.iter().for_each(|s| _ = waiting.remove(s));
         }
-        let mut behind = st.behind(&streams, &self.lost.lock());
+        let now = crate::clock::now();
+        let mut behind = {
+            let lost = self.lost.lock();
+            st.behind(&streams, |id| {
+                lost.get(id).is_some_and(|&(at, w)| now - at < w)
+            })
+        };
         behind.retain(|s, own| {
             let floor = self.floor(node, s);
             own.retain(|(l, _)| l.epoch >= floor);
             !own.is_empty()
         });
+        (self.waiting.lock()).retain(|s, _| !streams.contains(s) || behind.contains_key(s));
         if !behind.is_empty() {
             let newest = st.newest();
             let mut found = Found::default();
@@ -386,50 +393,66 @@ impl<X: Ext> Exporter<X> {
         let here: HashMap<LogId, u64> = (node.store.frontiers(Some(s)).into_iter())
             .map(|f| (f.log, f.contiguous))
             .collect();
+        // (waited for no more: every id held here is, whatever is missing below it)
+        let now = crate::clock::now();
+        let asked = self.waiting.lock().get(s).copied();
+        let waited = now - asked.unwrap_or(now);
+        let over = gap(true, filled.is_some(), waited) == Gap::Lost;
         let since = newest.saturating_sub(w);
         let start = node.store.cursor_at(s, since);
         let (mut ids, mut missing, mut gone) = (vec![], vec![], 0);
         for (log, mark) in own {
-            let known = st.known.get(&app_id(&log)).copied().unwrap_or(0);
-            let Some(&contiguous) = here.get(&log) else {
+            let id = app_id(&log);
+            let known = st.known.get(&id).copied().unwrap_or(0);
+            let lost = self.lost.lock().get(&id).copied();
+            let to = match here.get(&log) {
+                None if filled == Some(false) => known,
                 // (every peer followed, no node holds it: nothing more of it comes)
-                match filled {
-                    Some(false) => missing.push(app_id(&log)),
-                    _ => {
-                        gone += 1;
-                        found.to.push((log, mark));
+                None => {
+                    gone += 1;
+                    mark
+                }
+                Some(&contiguous) => {
+                    // (the first batch of the window held here. Contiguous counts from 0: short
+                    // of it, the log's start is retention's, and gone for good, or still a
+                    // peer's to bring, as a hole after a start this node holds is)
+                    let first = start.get(&log).copied().unwrap_or(mark).min(mark);
+                    let short = known < first && contiguous < first;
+                    let short = short && (contiguous > 0 || filled == Some(false));
+                    let over = over || lost.is_some();
+                    let at = known.max(first);
+                    if short && !over {
+                        missing.push(id);
+                        continue;
+                    }
+                    let had = ids.len();
+                    let (read, failed) =
+                        (self.read_ids(node, &log, (at, mark), over, &mut ids)).await;
+                    if ids
+                        .get(had)
+                        .is_some_and(|i| known < at && i.accept >= since)
+                    {
+                        self.cut(node, &log, at, w);
+                    }
+                    match read < mark && !failed && filled.is_none() {
+                        // (a node alone: no peer brings the rest)
+                        true => {
+                            gone += 1;
+                            mark
+                        }
+                        false if short && filled.is_some() => known,
+                        false => read.max(known),
                     }
                 }
-                continue;
             };
-            // (the first batch of the window held here. Contiguous counts from 0: short of it,
-            // the log's start is retention's, and gone for good, or still a peer's to bring)
-            let first = start.get(&log).copied().unwrap_or(mark).min(mark);
-            let begins = node.store.begins(&log).0;
-            if filled == Some(false) && contiguous < first {
-                missing.push(app_id(&log));
-                continue;
-            }
-            let at = known.max(first).max(begins).min(mark);
-            let had = ids.len();
-            let (read, failed) = self.read_ids(node, &log, at, mark, &mut ids).await;
-            let cut = known < at && (contiguous < first || first <= begins && begins > 0);
-            if cut && ids.get(had).is_some_and(|i| i.accept >= since) {
-                tracing::warn!(
-                    "export: {log:?} begins at {at} here, within the dedup window ({w} ms): a \
-                     copy of an event before it may be exported again"
-                );
-            }
-            let to = match read < mark && !failed && filled.is_none() {
-                true => mark,
-                false => read.max(known),
-            };
-            gone += usize::from(to > read);
-            if to < mark {
-                missing.push(app_id(&log));
-            }
             if to > known {
                 found.to.push((log, to));
+            }
+            match (to < mark, lost) {
+                (false, _) => _ = self.lost.lock().remove(&id),
+                // (looked at again, twice as long after: it may be whole then, or never)
+                (true, Some((_, w))) => _ = self.lost.lock().insert(id, (now, w * 2)),
+                (true, None) => missing.push(id),
             }
         }
         // (the window goes by accept time, whatever order the logs were read in)
@@ -449,9 +472,6 @@ impl<X: Ext> Exporter<X> {
             );
         }
         let mut waiting = self.waiting.lock();
-        let now = crate::clock::now();
-        let asked = waiting.get(s).copied();
-        let waited = now - asked.unwrap_or(now);
         match gap(!missing.is_empty(), filled.is_some(), waited) {
             Gap::None => _ = waiting.remove(s),
             Gap::Waits => {
@@ -468,12 +488,13 @@ impl<X: Ext> Exporter<X> {
             Gap::Lost => {
                 waiting.remove(s);
                 tracing::warn!(
-                    "export: stream {s:?} is exported on without the dedup ids of {} of its \
-                     logs, which this node does not hold: a copy of their events may be in the \
-                     table twice",
+                    "export: stream {s:?} is exported on without all the dedup ids of {} of its \
+                     logs, which this node does not hold whole: a copy of their events may be in \
+                     the table twice",
                     missing.len()
                 );
-                self.lost.lock().extend(missing);
+                let at = |id| (id, (now, FILL_WAIT));
+                self.lost.lock().extend(missing.into_iter().map(at));
             }
         }
         Ok(())
@@ -496,26 +517,44 @@ impl<X: Ext> Exporter<X> {
         Ok(())
     }
 
+    /// Says that `log`, read from `at` on, begins there on this node, if it does.
+    fn cut<A: Addon>(&self, node: &LocalNode<A>, log: &LogId, at: u64, w: u64) {
+        let held = node.store.log_batches(log, 0, 1).unwrap_or_default();
+        let first = held.into_iter().next().and_then(|b| Batch::parse(b).ok());
+        if first.is_none_or(|b| b.id.first_seq >= at) {
+            tracing::warn!(
+                "export: {log:?} begins at {at} here, within the dedup window ({w} ms): a copy \
+                 of an event before it may be exported again"
+            );
+        }
+    }
+
     /// The ids of `log` from `at` to `end` into `out`, from the node's disk alone, and how far
-    /// they are read, each batch after the one before: short of `end` where the log is, or
-    /// (true) where a batch does not read, said in the log.
+    /// it is read with nothing missing: short of `end` where the log is or has a hole (`over`:
+    /// the ids past it are read too), or (true) where a batch does not read, said in the log.
+    /// Limitation: what is past a batch that does not read is not read, `over` or not.
     async fn read_ids<A: Addon>(
         &self,
         node: &LocalNode<A>,
         log: &LogId,
-        mut at: u64,
-        end: u64,
+        (mut at, end): (u64, u64),
+        over: bool,
         out: &mut Vec<Id>,
     ) -> (u64, bool) {
+        let mut hole = None;
         while at < end {
             tokio::task::yield_now().await;
             let read = (node.store).log_batches_below(log, at, READ_BYTES, u64::MAX);
             let read = read.map_err(anyhow::Error::msg).and_then(|got| {
-                let (mut next, mut ids) = (at, vec![]);
+                let (mut next, mut ids, mut hole) = (at, vec![], hole);
                 for (bytes, lsn) in got {
                     let b = Batch::parse(bytes)?;
-                    if b.id.first_seq > next {
-                        break; // (a hole: what is past it is read once it is filled)
+                    // (a range that went here, brought out of its order, is no hole)
+                    if b.id.first_seq > next && b.id.first_seq > node.store.past_gone(log, next) {
+                        hole = hole.or(Some(next));
+                        if !over {
+                            break;
+                        }
                     }
                     let accept = self.accept_of(&b, node.store.time_at(lsn));
                     next = next.max(b.end_seq());
@@ -530,21 +569,24 @@ impl<X: Ext> Exporter<X> {
                         }
                     }
                 }
-                Ok((next, ids))
+                Ok((next, ids, hole))
             });
             match read {
-                Ok((next, _)) if next == at => return (at, false),
-                Ok((next, ids)) => {
+                Ok((next, ids, h)) => {
                     out.extend(ids);
+                    hole = h;
+                    if next == at || h.is_some() && !over {
+                        return (hole.unwrap_or(next).min(end), false);
+                    }
                     at = next;
                 }
                 Err(e) => {
                     tracing::warn!("export: the dedup ids of {log:?} from {at}: {e:#}");
-                    return (at, true);
+                    return (hole.unwrap_or(at).min(end), true);
                 }
             }
         }
-        (end, false)
+        (hole.unwrap_or(end).min(end), false)
     }
 
     /// Lets go of what the lists hold of deleted streams (`node::deleted` asks, and each start:
@@ -876,11 +918,66 @@ mod model_ids {
         copies(&node, 0).await;
         append(&node, "c", b"two").await;
         copies(&node, 0).await;
-        assert!(x.waiting.lock().is_empty());
+        assert!(x.waiting.lock().is_empty() && !x.lost.lock().is_empty());
         assert_eq!(
             x.state.lock().await["_"].table.as_ref().unwrap().txns.len(),
             3
         );
+    }
+
+    /// Why (fourth review): a stream is given up because of what its peers may still hold, not of
+    /// what this node does: every id on its disk is held then, past a hole or a start not known
+    /// to be gone; and the list does not say the log is whole.
+    #[tokio::test]
+    async fn a_stream_given_up_has_every_id_held_here() {
+        for (from, hole) in [(5, false), (3, true)] {
+            let (_dirs, node) = replaced(from).await;
+            let x = node.exporter.as_ref().unwrap();
+            _ = x.filled.set(Box::new(move || hole));
+            if hole {
+                append(&node, "a", b"").await; // (0 of it, and 3: a hole between)
+            }
+            append(&node, "b", b"k").await;
+            copies(&node, 0).await;
+            assert_eq!(x.stats.rows.load(Relaxed), 0, "it waits");
+            let ago = crate::clock::now() - FILL_WAIT;
+            *x.waiting.lock().get_mut("s").unwrap() = ago;
+            copies(&node, 1).await;
+            let (_, marks) = node.store.db().export_ids("_").unwrap();
+            assert!(marks.get(&log("a")).is_none_or(|&m| m <= 1), "{marks:?}");
+        }
+    }
+
+    /// Why (fourth review): a log given up is looked at again: once its peers brought it, the
+    /// ids of it are held, and the list says it is whole.
+    #[tokio::test]
+    async fn a_log_given_up_is_looked_at_again() {
+        let (dirs, node) = replaced(1).await;
+        node.shutdown().await;
+        drop(node);
+        let dir = tempfile::tempdir().unwrap();
+        let node = LocalNode::open(cfg(dir.path(), dirs[2].path(), "delta"));
+        let node = node.await.unwrap();
+        let x = node.exporter.as_ref().unwrap();
+        _ = x.filled.set(Box::new(|| false));
+        append(&node, "b", b"new").await;
+        copies(&node, 0).await;
+        let ago = crate::clock::now() - FILL_WAIT;
+        *x.waiting.lock().get_mut("s").unwrap() = ago;
+        copies(&node, 0).await;
+        assert_eq!(x.stats.rows.load(Relaxed), 1, "it is given up");
+        // (its peer is back)
+        append(&node, "a", b"").await;
+        let held = Batch::encode_keyed(&log("a"), 1, &[(1, b"k", b"{}")]).unwrap();
+        assert!(node.append(1, held).await.is_success());
+        for at in x.lost.lock().values_mut() {
+            at.0 -= FILL_WAIT;
+        }
+        append(&node, "c", b"k").await;
+        copies(&node, 1).await;
+        assert!(x.lost.lock().is_empty());
+        let (_, marks) = node.store.db().export_ids("_").unwrap();
+        assert_eq!(marks.get(&log("a")), Some(&2));
     }
 
     /// Why (third review): a long-lived writer's log begins past 0 on every node, retention

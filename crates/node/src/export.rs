@@ -1815,8 +1815,9 @@ pub struct Exporter<X: Ext = NoExt> {
     pub filled: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
     /// Since when each stream waits for the ids of its logs (`fill`).
     waiting: parking_lot::Mutex<HashMap<String, std::time::Instant>>,
-    /// The logs (`app_id`) whose ids are waited for no more, whatever pass fails after.
-    lost: parking_lot::Mutex<std::collections::BTreeSet<String>>,
+    /// The logs (`app_id`) whose ids are waited for no more, whatever pass fails after: when
+    /// each was last looked at, and how long after it is again.
+    lost: parking_lot::Mutex<HashMap<String, (std::time::Instant, std::time::Duration)>>,
     /// The streams with something to export that another node exports (`fill`).
     away: parking_lot::Mutex<std::collections::BTreeSet<String>>,
     /// A stream was deleted since the last pass, or none ran yet (`forget`).
