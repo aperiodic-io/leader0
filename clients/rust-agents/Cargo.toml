@@ -1,0 +1,26 @@
+[package]
+name = "leader0-client-agents"
+description = "The Rust SDK's agent features: context extents (leader0-client's producer and consumer hooks), forks of owned streams, a node's read of one event, and agent mailboxes and sessions"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+leader0-client = { path = "../rust", default-features = false, features = ["wire"] }
+leader0-wire = { path = "../../crates/wire", default-features = false }
+leader0-wire-agents = { path = "../../crates/wire-agents" }
+anyhow = "1"
+bytes = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["time"] }
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["full", "test-util"] }
+
+[lints]
+workspace = true

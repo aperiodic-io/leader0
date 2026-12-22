@@ -1624,6 +1624,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "leader0-acceptance-agents"
+version = "0.9.0"
+dependencies = [
+ "bytes",
+ "cucumber",
+ "leader0-acceptance",
+ "leader0-client",
+ "leader0-client-agents",
+ "leader0-wire",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "leader0-bench"
 version = "0.9.0"
 dependencies = [
@@ -1654,6 +1668,32 @@ dependencies = [
  "tokio",
  "tracing",
  "xxhash-rust",
+]
+
+[[package]]
+name = "leader0-client-agents"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "leader0-client",
+ "leader0-wire",
+ "leader0-wire-agents",
+ "proptest",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "leader0-codec"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "proptest",
+ "serde_json",
+ "xxhash-rust",
+ "zstd 0.14.4",
 ]
 
 [[package]]
@@ -1734,6 +1774,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "leader0-node-agents"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "bytes",
+ "crc32c",
+ "futures",
+ "leader0-client",
+ "leader0-client-agents",
+ "leader0-codec",
+ "leader0-node",
+ "leader0-storage",
+ "leader0-wire",
+ "leader0-wire-agents",
+ "object_store",
+ "parquet",
+ "proptest",
+ "rand 0.9.5",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "xxhash-rust",
+ "zstd 0.14.4",
+]
+
+[[package]]
 name = "leader0-storage"
 version = "0.9.0"
 dependencies = [
@@ -1773,6 +1842,18 @@ dependencies = [
  "turmoil",
  "xxhash-rust",
  "zstd 0.14.4",
+]
+
+[[package]]
+name = "leader0-wire-agents"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "leader0-codec",
+ "leader0-wire",
+ "proptest",
+ "serde_json",
 ]
 
 [[package]]
