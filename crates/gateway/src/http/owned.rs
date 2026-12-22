@@ -10,33 +10,28 @@ const FORK_BATCH_BYTES: usize = 256 << 10;
 /// stream's delete floor, and the lists of the stream's nodes it goes by, masks of node ids.
 pub(super) struct CopySaid {
     pub node: u32,
-    /// The highest epoch it promised an owner (0: none).
-    pub fence: u64,
     pub log: Vec<(u64, u64)>,
     pub floor: u64,
     pub lists: Vec<u32>,
 }
 
-/// Whether no writer's append to the stream whose copies `said` this can be taken again: a
-/// majority of its `nodes` answered, and of each list they name (a stream that moves has two),
-/// so one that a delete reached is among them; and one holds an owner's log no older than the
-/// highest floor, or every node of the stream and its lists promised an owner since that
-/// floor. The second is a claim with no event yet, which leaves no log on a cluster's nodes.
-/// A promise on some of them is no such sign: a claim that failed leaves it, and the others
-/// take writers' batches (OwnedWriter rules `owned_log`, `live_log` and `owner_refuses_write`,
-/// OwnedCopies rule `joint`, as a claim reads its promises: `owned_above`, `enough`).
+/// Whether the stream whose copies `said` this has an owner: enough of its `nodes` answered,
+/// and of each list they name (a stream that moves has two), that one a delete reached is among
+/// them; and one holds an owner's log above the highest floor. Enough is a majority, with one
+/// node silent at most: two copies of its record acknowledge a delete (`Node::delete_as`), and
+/// three nodes of five may all have missed it. A raised fence is no such sign: a claim that
+/// failed leaves one on the nodes that promised it, and the others take writers' batches
+/// (OwnedWriter rules `owned_log` and `live_log`, OwnedCopies rule `joint`, as a claim reads its
+/// promises: `owned_above`).
 pub(super) fn owned_by(said: &[CopySaid], nodes: usize) -> bool {
     let id = |c: &CopySaid| 1u32.checked_shl(c.node).unwrap_or(0);
     let from = said.iter().fold(0, |m, c| m | id(c));
-    let lists = || said.iter().flat_map(|c| &c.lists);
-    let enough =
-        said.len() * 2 > nodes && lists().all(|&l| (from & l).count_ones() * 2 > l.count_ones());
+    let mut lists = said.iter().flat_map(|c| &c.lists);
+    let met = |said: u32, of: u32| said * 2 > of && said + 1 >= of;
+    let enough = met(said.len() as u32, nodes as u32)
+        && lists.all(|&l| met((from & l).count_ones(), l.count_ones()));
     let floor = said.iter().map(|c| c.floor).max().unwrap_or(0);
-    let logged = |c: &CopySaid| !c.log.is_empty() && c.log.iter().all(|r| r.0 >= floor);
-    // (as a node refuses a writer's batch: `plain_write_refused`)
-    let promised = |c: &CopySaid| c.fence > 0 && c.fence >= floor;
-    let every = said.len() >= nodes && lists().all(|&l| from & l == l);
-    enough && (said.iter().any(logged) || every && said.iter().all(promised))
+    enough && (said.iter()).any(|c| !c.log.is_empty() && c.log.iter().all(|r| r.0 >= floor))
 }
 
 impl Http {
@@ -569,16 +564,11 @@ impl Http {
             let mut said = vec![];
             while let Some((node, answer)) = asks.next().await {
                 if let Ok(ControlResp::Copy {
-                    fence,
-                    log,
-                    floor,
-                    lists,
-                    ..
+                    log, floor, lists, ..
                 }) = answer
                 {
                     said.push(CopySaid {
                         node,
-                        fence,
                         log,
                         floor,
                         lists,
