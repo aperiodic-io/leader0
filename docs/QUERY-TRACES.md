@@ -1,8 +1,5 @@
 # Query agent traces
 
-> **Not in this repository yet:** the HTTP door's gateway, which takes OTLP. The node's export
-> and the queries work today.
-
 A node writes the spans and log records that the [HTTP door](QUICKSTART.md) takes at
 `POST /v1/traces` and `POST /v1/logs` (OTLP/HTTP) as two Delta tables on an object store or a
 directory, read in place by any engine that reads Delta. No leader0 process serves a query.
