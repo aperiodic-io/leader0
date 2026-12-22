@@ -6,6 +6,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- The model proxy ends a client's answer only once the call's recording holds its `end`: a
+  session exported right after a call could miss it (docs/PROXY.md). The answer's bytes come as
+  they did; its last chunk now waits for the appends still on their way.
+
 - The model proxy records a call's path without the keys in its query (`?key=`): their values are
   `REDACTED` in the session's stream (docs/PROXY.md). A recording made before still holds them:
   delete the streams of sessions whose calls carried a key so, or replace the key.

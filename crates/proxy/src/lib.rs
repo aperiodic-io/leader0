@@ -634,10 +634,6 @@ impl Door {
                 let _ = rec.send(Rec::Bytes(piece, std::mem::take(&mut held))).await;
             }
         }
-        // (an answer broken off gets no end: its connection is cut, as one left behind's)
-        if let Some(to) = client.filter(|_| ended) {
-            let _ = timeout(self.body_timeout, to.send(Bytes::new())).await;
-        }
         let done = ended && (!sse || framed.done);
         let rest = framed.rest();
         if !rest.is_empty() {
@@ -650,6 +646,12 @@ impl Door {
             .await;
         drop(rec);
         let _ = recorder.await;
+        // (the client's answer ends once the recording has: an export after the call holds
+        // its end. An answer broken off gets no end: its connection is cut, as one left
+        // behind's)
+        if let Some(to) = client.filter(|_| ended) {
+            let _ = timeout(self.body_timeout, to.send(Bytes::new())).await;
+        }
     }
 
     /// Appends what `tee` sends, in order: the answer's bytes that came while the last append
@@ -2512,6 +2514,38 @@ mod model {
         }
         assert_eq!(p.calls.lock().len(), 3);
         assert_eq!(p.calls.lock()[2].1, b"9");
+    }
+
+    /// Why: an agent, or whoever exports its session, takes an answer that has ended for a
+    /// call that is over: the session holds the call's end by then, whole or broken off,
+    /// however slow its appends are (an export right after a call missed its `end`).
+    #[tokio::test]
+    async fn a_call_s_end_is_recorded_before_its_answer_ends() {
+        let (answer, chunks) = small();
+        let p = provider(SSE, chunks.clone(), usize::MAX >> 4).await;
+        let broken = [chunks, vec![CLOSE.to_vec()]].concat();
+        let broken = provider(SSE, broken, usize::MAX >> 4).await;
+        let (node_at, _node, _dir) = node().await;
+        let via = slow_relay(node_at, Duration::from_millis(100)).await;
+        // (read through a door of its own, straight to the node)
+        let direct = door_to(node_at, p.at, serde_json::json!({})).await;
+        for (provider, session, done) in [(p.at, "whole", true), (broken.at, "broken", false)] {
+            let at = door_to(via, provider, serde_json::json!({})).await;
+            let rec = format!("leader0-key: acme\r\nleader0-session: acme/{session}\r\n");
+            let got = call(at, "/v1/proxy/anthropic/v1/messages", &rec, b"{}")
+                .await
+                .2;
+            if done {
+                assert!(got == answer);
+            }
+            let events = recording(direct, &format!("acme/{session}"), 0).await;
+            let end = events.last().expect("a recording");
+            assert_eq!(
+                (end["type"].as_str(), end["done"].as_bool()),
+                (Some("end"), Some(done)),
+                "{session}"
+            );
+        }
     }
 
     /// A relay to `node` that holds each chunk `delay` before passing it on, either way.
