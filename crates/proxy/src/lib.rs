@@ -292,46 +292,57 @@ pub fn url(base: &str, path: &str) -> Option<reqwest::Url> {
 const REDACTED: &str = "REDACTED";
 
 /// A call's path as a recording holds it: the values of its query's keys (`secret`) left out,
-/// the rest as it came. (Split at `;` and `?` too, which some servers take for `&`.)
+/// the rest as it came. Some servers end a parameter at a `;` or a `?` too: a key is looked for
+/// after either, and its value left out up to the next `&`, whichever its server reads.
 fn recordable(path: &str) -> String {
     let Some((path, query)) = path.split_once('?') else {
         return path.into();
     };
-    let mut out = format!("{path}?");
-    for param in query.split_inclusive(['&', ';', '?']) {
-        let end = param.trim_end_matches(['&', ';', '?']).len();
-        let (param, sep) = param.split_at(end);
-        match param.split_once('=') {
-            Some((name, _)) if secret(name) => out.extend([name, "=", REDACTED, sep]),
-            _ => out.extend([param, sep]),
+    let kept = query.split('&').map(|part| {
+        let mut at = 0;
+        for param in part.split_inclusive([';', '?']) {
+            if let Some((name, _)) = param.split_once('=').filter(|(name, _)| secret(name)) {
+                return format!("{}={REDACTED}", &part[..at + name.len()]);
+            }
+            at += param.len();
         }
-    }
-    out
+        part.to_string()
+    });
+    format!("{path}?{}", kept.collect::<Vec<_>>().join("&"))
 }
 
-/// Whether a query's parameter holds a key, by its name, percent-encoded or not and in any
-/// spelling (`api_key`, `X-Api-Key`): one taken for a key that is none is only left out of a
-/// recording, so what may be one is. A count of tokens and a page's token are none.
+/// Whether a query's parameter holds a key, by the words of its name, percent-encoded or not
+/// and in any spelling (`api_key`, `X-Api-Key`, `apiKey`). A page's token is none: a replay
+/// compares what is recorded, and two pages are two calls.
+// Limitation: a list of names; a provider that names its key otherwise has it recorded
 fn secret(name: &str) -> bool {
     let Some(name) = percent_decode(name) else {
         return true;
     };
-    let name: String = (name.chars().filter(char::is_ascii_alphanumeric))
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    let holds = [
-        "key",
-        "token",
-        "secret",
-        "password",
-        "credential",
-        "signature",
-        "auth",
-        "jwt",
-    ];
-    let is = ["sig", "code", "pwd", "pass"];
-    let none = name.ends_with("tokens") || name.ends_with("pagetoken");
-    !none && (holds.iter().any(|h| name.contains(h)) || is.contains(&name.as_str()))
+    let mut words = vec![String::new()];
+    let mut lower = false;
+    for c in name.chars() {
+        if !c.is_ascii_alphanumeric() || (lower && c.is_ascii_uppercase()) {
+            words.push(String::new());
+        }
+        lower = c.is_ascii_lowercase();
+        if c.is_ascii_alphanumeric() {
+            (words.last_mut().expect("one")).push(c.to_ascii_lowercase());
+        }
+    }
+    let whole = words.concat();
+    let pages = ["next", "page", "start", "last", "prev", "continu", "cursor"];
+    let paged = pages.iter().any(|p| whole.starts_with(p));
+    let any = ["secret", "password", "credential", "signature"];
+    let ends = ["passwd", "pwd", "passphrase", "auth", "jwt", "bearer"];
+    let is = ["sig", "pass", "authorization"];
+    whole == "code"
+        || any.iter().any(|a| whole.contains(a))
+        || words.iter().any(|w| {
+            is.contains(&w.as_str())
+                || ends.iter().any(|e| w.ends_with(e))
+                || (!paged && ["key", "keyid", "token"].iter().any(|e| w.ends_with(e)))
+        })
 }
 
 /// An upstream's base as `proxy_upstreams` names it: an `http` or `https` URL with a host,
@@ -1170,24 +1181,35 @@ mod props {
         fn a_key_in_the_query_is_never_in_the_recorded_path(
             path in "(/[a-z0-9:.-]{1,8}){0,3}",
             params in prop::collection::vec(
-                (prop_oneof![
-                    prop::sample::select(vec![
-                        ("key", true), ("Key", true), ("api_key", true), ("api-key", true),
-                        ("%6bey", true), ("k%65y", true), ("%zz", true), ("access_token", true),
-                        ("subscription-key", true), ("X-Amz-Signature", true),
-                        ("X-Amz-Credential", true), ("sig", true), ("client_secret", true),
-                        ("code", true), ("token", true), ("password", true),
-                        ("beta", false), ("alt", false), ("api-version", false),
-                        ("pageToken", false), ("max_tokens", false), ("signal", false),
-                    ]),
-                ], "S[0-9]{6}(=[0-9]{1,3})?", prop::sample::select(vec!["&", ";", "?"])),
+                (prop::sample::select(vec![
+                    ("key", true), ("Key", true), ("api_key", true), ("api-key", true),
+                    ("APIKey", true), ("%6bey", true), ("k%65y", true), ("%zz", true),
+                    ("access_token", true), ("sessionToken", true), ("AWSAccessKeyId", true),
+                    ("subscription-key", true), ("X-Amz-Signature", true),
+                    ("X-Amz-Credential", true), ("sig", true), ("amz-sig", true),
+                    ("client_secret", true), ("code", true), ("token", true), ("jwt", true),
+                    ("password", true), ("passwd", true), ("pwd", true), ("user_pass", true),
+                    ("passphrase", true), ("bearer", true), ("auth_tokens", true),
+                    ("oauth", true), ("Authorization", true),
+                    ("beta", false), ("alt", false), ("api-version", false), ("signal", false),
+                    ("pageToken", false), ("nextToken", false), ("next_page_token", false),
+                    ("continuation-token", false), ("startKey", false), ("max_tokens", false),
+                    ("keyword", false), ("author", false), ("bypass", false),
+                    ("country_code", false),
+                ]), "S[0-9]{6}(=[0-9]{1,3})?([;?]T[0-9]{3})?", prop::sample::select(vec!["&", ";", "?"])),
                 0..6,
             ),
         ) {
-            let (mut came, mut want) = (path.clone(), path);
+            // (a key's value goes on to the next `&`: what follows a `;` or a `?` may be its)
+            let (mut came, mut want, mut hidden) = (path.clone(), path, false);
             for (i, ((name, secret), value, sep)) in params.iter().enumerate() {
                 let sep = if i == 0 { "?" } else { sep };
                 came.push_str(&format!("{sep}{name}={value}"));
+                hidden &= sep != "&";
+                if hidden {
+                    continue;
+                }
+                hidden = *secret;
                 let kept = if *secret { REDACTED } else { value };
                 want.push_str(&format!("{sep}{name}={kept}"));
             }
@@ -1693,6 +1715,13 @@ mod model {
         for e in &events {
             assert!(!e.to_string().contains("sk-query"), "{e}");
         }
+        assert!(
+            !same(
+                &serde_json::json!({"path": recordable("/v1/m?nextToken=A")}),
+                &serde_json::json!({"path": recordable("/v1/m?nextToken=B")}),
+            ),
+            "two pages are two calls"
+        );
         let replay = "leader0-key: acme\r\nleader0-replay: acme/q\r\nleader0-session: acme/q2\r\n";
         assert_eq!(call(at, &to("sk-query-2"), replay, b"{}").await.0, 200);
         assert_eq!(p.calls.lock().len(), 1, "answered from the recording");
