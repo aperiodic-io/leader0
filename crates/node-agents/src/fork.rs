@@ -17,7 +17,9 @@ const FORK_BATCH_BYTES: usize = 256 << 10;
 /// sequence number, then the fork event (`fork_event`) at `at`, and returns `to`'s owner, at
 /// `epoch`: its own events go on at `at + 1`; and the bytes of the events it copied. Idempotent on
 /// (`from`, `at`, `to`): a retry after a crash goes on from where the copy got to; one after
-/// the fork finished returns None, and takes nothing over. A refused fork takes nothing over.
+/// the fork finished returns None, and takes nothing over. A refused fork takes nothing over,
+/// but one of events `from`'s readers are not told of yet, where the copy finds it
+/// (`BeyondEnd`): `to` is a prefix of the fork then, which asked again goes on.
 /// While it copies, readers of `to` read a prefix of the fork.
 pub async fn fork<H: ForkHost>(
     host: &H,
@@ -26,6 +28,10 @@ pub async fn fork<H: ForkHost>(
     to: &str,
     epoch: u64,
 ) -> Result<(Option<H::Owner>, u64)> {
+    // (a stream is a whole prefix of itself: its live owner would be fenced for it)
+    if from == to {
+        return Err(ForkRefused::Exists.into());
+    }
     // A owned, and held as far as `at` by a node: else refused before anything is read
     let copies = host.copies(from).await?;
     if !copies.iter().any(|c| !c.log.is_empty()) {

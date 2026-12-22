@@ -569,6 +569,34 @@ mod model_fork {
         });
     }
 
+    /// Why: a stream forked to itself would read as its own copied prefix: the fork would
+    /// fence the stream's live owner and write a fork event into it. It is refused, at any
+    /// `at`, and the owner goes on.
+    #[test]
+    fn a_stream_is_not_forked_to_itself() {
+        let (rt, c) = shared();
+        rt.block_on(async {
+            let cl = client(c);
+            let name = "fs/a";
+            let mut a = Owner::takeover(c.mc.clone(), name, 1).await.unwrap();
+            let events = [Bytes::from("a0"), Bytes::from("a1")];
+            for (i, p) in events.iter().enumerate() {
+                a.append(&[(i as u64, p)]).await.unwrap();
+            }
+            told(c, name, &events).await;
+            for at in (0..=2).rev() {
+                let r = fork(&cl, name, at, name, 2).await;
+                assert_eq!(
+                    r.err()
+                        .and_then(|e| e.downcast_ref::<ForkRefused>().copied()),
+                    Some(ForkRefused::Exists),
+                    "at {at}"
+                );
+            }
+            a.append(&[(2, b"a2")]).await.expect("its owner goes on");
+        });
+    }
+
     /// Why: a fork of a large stream is copied in batches an append takes (a node takes a
     /// batch within its segment and frame), an event larger than a batch alone; and the fork
     /// event is stamped with the time it was written, in microseconds.
@@ -603,7 +631,7 @@ mod model_fork {
             assert!(read(&o).await == want, "B is not A's 25 and the fork event");
             // (a node serves an owner's events once the owner has told it they are
             // acknowledged, in the background, as A's above: before that a poll there is
-            // empty. `told` waits 500 ms at most, short of a loaded runner's turn)
+            // empty)
             told(c, b_name, &want).await;
             let mut r = cl.consumer_at(b_name, leader0_client::Cursor::new());
             let mut evs = vec![];
