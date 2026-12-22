@@ -1006,8 +1006,9 @@ acknowledged (before the answer if the request is `told`, else in the background
 coordinator tells its nodes; what it comes to is not the append's: the batch is durable, and on
 the log of any claim that came between).
 The claims are in RAM alone, as `Owners`' are: a restart answers a claim it held `reclaim`, or
-`fenced`/`deleted` by the copy's fence and floor (`decide::missing_owner`). A fork, and a claim
-a fork made, are still the coordinator's.
+`fenced`/`deleted` by the copy's fence and floor (`decide::missing_owner`). A fork is an
+addon's (`Addon::fork`) over this owner as its host (`ForkHost`, `owner::Alone`), and the claim it
+made is held here as any claim is.
 
 Modelled first (`crates/models/src/owned_local.rs`, `OwnedLocal`): 3 epochs with 2 claims each,
 a log of 3, two crashes and a delete; 513,441 states with every rule on, and each rule off
