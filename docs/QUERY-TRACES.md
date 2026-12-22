@@ -29,6 +29,9 @@ The table's other settings are in [export formats](EXPORT-FORMATS.md). This kind
 
 ## The tables
 
+A cluster keeps them under the first part of their streams' names: with the prefix `acme/`,
+`<url>/acme/spans` and `<url>/acme/messages`. One node keeps them at `<url>`, as below.
+
 - `<url>/spans`: a row per span, and a row per log record (`signal = 'log'`). Ids, times,
   status, `span_attributes` and `resource_attributes` (maps of string to string), the GenAI
   fields as columns (`conversation_id`, `operation_name`, `provider_name`, `request_model`,
