@@ -6,6 +6,17 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- The OTLP door counts what a protobuf request decodes to in the door's room (`inflight_bytes`): a
+  request that finds no room for it is told to come back (503), and one that decodes to more than
+  the whole room is refused (413). When one stream of a batch refuses its spans for good (it has an
+  owner, or the tenant is at its quota), the batch's other spans are stored and the answer is a
+  partial success; before, it was 503 or the quota's refusal for the whole batch.
+
+- The trace router sends a batch 20 times by default (`max_attempts`), over 5 to 11 minutes,
+  before it dead-letters it; before, 8 times over about 13 seconds. An event that does not decode
+  is dead-lettered alone, not with its batch, and a lease on a stream that was deleted once is
+  taken over after one lease time, not two.
+
 - The node's release tarballs and images hold `THIRD-PARTY.txt`, the licence and notice files of
   the crates built into `leader0-node` and `leader0-node-single`
   (in the images, under `/usr/share/doc/leader0/`).

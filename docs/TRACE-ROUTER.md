@@ -17,7 +17,8 @@ library starts it with `leader0_router::spawn`.
 2. One worker for each destination and shard reads the route stream with its own reader group
    (`route:<destination>`) and sends batches as protobuf OTLP traces.
 3. The group is committed past a batch only once the destination took it, or the batch was
-   written to the destination's **dead letters**.
+   written to the destination's **dead letters**. An event that does not decode is dead-lettered
+   alone; the rest of its batch is sent.
 
 `<name>` is a token's first stream prefix without its `/`: a token writing under `acme/` is
 routed by the entry `acme`. A token's prefixes never reach `_route/`, so a client cannot write
@@ -66,7 +67,7 @@ The keys of `prefixes` are the `<name>`s above.
 | `destinations.<name>.otlp_http` | required | The traces URL, ending in `/v1/traces` at most backends |
 | `destinations.<name>.headers` | none | Sent with each request. `${secret:<name>/<secret>}` puts a secret in |
 | `destinations.<name>.batch.max_bytes` | 1 MiB | The most route stream bytes one send takes (a larger span goes alone) |
-| `destinations.<name>.retry.max_attempts` | 8 | Sends before a batch is dead-lettered |
+| `destinations.<name>.retry.max_attempts` | 20 | Sends before a batch is dead-lettered: with the default backoff, 5 to 11 minutes of waits, plus the time the sends take |
 | `destinations.<name>.retry.max_backoff_ms` | 60000 | The longest wait between two sends |
 | `destinations.<name>.retry.timeout_ms` | 10000 | How long one send waits for an answer |
 
@@ -107,11 +108,14 @@ Redaction happens at delivery: the session stream and the route stream keep the 
 - A 2xx takes the batch. A 429, a 408, a 3xx, a 5xx, a timeout or no answer is retried with backoff
   (from 100 ms, doubling), the position held. Any other 4xx, or `max_attempts` sends, dead-letters
   the batch to `_route/<name>/dead/<destination>` with the reason and the request (base64).
+- An event of the route stream that does not decode is dead-lettered with its own reason. The
+  other events of its batch are delivered.
 - A secret missing from the secrets file holds the batch. Nothing is dead-lettered for it.
 - A new destination starts at the start of what the route stream still retains.
 - Two gateways may run the same config: a lease, held in a stream, lets one deliver each
   destination and shard. A worker waits 10 seconds with no heartbeat before it takes a lease,
-  so delivery starts about 10 seconds after a start. Of the workers that find a lease free
+  so delivery starts about 10 seconds after a start, also when the lease's stream was
+  deleted before. Of the workers that find a lease free
   together, one takes it; the others wait a random moment and watch again.
 - Destinations must be `https` and resolve to public addresses unless `allow_private` is set.
   Redirects are not followed, and proxy environment variables are ignored.
