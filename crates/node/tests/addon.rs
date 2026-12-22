@@ -7,7 +7,7 @@ mod props_addon {
     use bytes::Bytes;
     use leader0_node::addon::{Addon, Cut};
     use leader0_node::node::{Ident, LocalNode, NodeConfig, StreamConfig};
-    use leader0_node::owner::{Mesh, Owner};
+    use leader0_node::owner::ForkHost;
     use leader0_node::proto::*;
     use leader0_node::store::Store;
     use std::sync::Arc;
@@ -83,29 +83,39 @@ mod props_addon {
                 Ok(seq.to_string().into())
             })
         }
-        async fn fork(
-            mesh: &Arc<Mesh<Toy>>,
-            _: &str,
+        async fn fork<H: ForkHost>(
+            host: &H,
+            from: &str,
             at: u64,
             to: &str,
             epoch: u64,
-        ) -> Result<(Option<Owner<Toy>>, u64)> {
+        ) -> Result<(Option<H::Owner>, u64)> {
             anyhow::ensure!(at <= 3, Past(3));
-            if at == 1 {
-                // (what an addon's fork has of Core's: the stream's owner, its appends and
-                // length, and a read through the node's door)
-                let mut o = Owner::takeover(mesh.clone(), to, epoch).await?;
-                let next = o.append_as(&[(1, &b"forked"[..])], false).await?;
-                anyhow::ensure!(o.len() == next + 1, "{} after {next}", o.len());
+            if at < 3 {
+                // (what an addon's fork has of Core's: a stream's copies and their batches,
+                // the owner it takes over, its appends and length, and a read)
+                let copies = host.copies(from).await?;
+                let c = leader0_node::owner::best(&copies).expect("a copy").clone();
+                anyhow::ensure!(leader0_node::owner::from_zero(&c.log) && c.held >= at);
+                let (epoch_of, end) = leader0_node::owner::run_of(&c.log, 0);
+                let run = (epoch_of, 0, end.min(at));
+                let got = host.fetch_log(c.node, from, run, 1 << 20).await?;
+                let mut o = host.takeover(to, epoch).await?;
+                let mut copied = 0;
+                for e in got.iter().flat_map(|b| b.events()) {
+                    let next = host.append(&mut o, &[(1, &e.payload[..])]).await?;
+                    anyhow::ensure!(host.next_seq(&o) == next + 1, "after {next}");
+                    copied += e.payload.len() as u64;
+                }
                 let c = Control::ReadCursor {
                     stream: to.into(),
                     cursor: Default::default(),
                     max_bytes: 1 << 20,
                     times: false,
                 };
-                let f = mesh.read(&c).await?;
+                let f = host.read(&c).await?;
                 anyhow::ensure!(f.kind == Kind::Batches, "{:?}", f.kind);
-                return Ok((Some(o), 6));
+                return Ok((Some(o), copied));
             }
             Ok((None, 0))
         }
@@ -243,53 +253,90 @@ mod props_addon {
         let f = ask(&node, Kind::Control, read(9)).await;
         let r: ControlResp = serde_json::from_slice(&f.body).unwrap();
         assert!(matches!(r, ControlResp::Event { gone: true }), "{r:?}");
-        let fork = |at| {
-            let to = "b".into();
-            let req = OwnerReq::Fork {
-                from: "a".into(),
-                at,
-                to,
-                epoch: 1,
+        // (the node alone's owners, through its door, and the coordinator's on the same node)
+        for to in ["b", "c"] {
+            let ask = async |req: OwnerReq, tail: Bytes| {
+                let body = match to {
+                    "b" => {
+                        ask(&node, Kind::Owner, encode_owner(&req, &tail))
+                            .await
+                            .body
+                    }
+                    _ => leader0_node::owner::serve(&node, req, tail).await,
+                };
+                decode_owner::<OwnerResp>(&body).unwrap().0
             };
-            encode_owner(&req, &[])
-        };
-        let f = ask(&node, Kind::Owner, fork(5)).await;
-        let (r, _) = decode_owner::<OwnerResp>(&f.body).unwrap();
-        let refused = matches!(
-            r,
-            OwnerResp::Refused {
-                code: OwnerCode::BeyondEnd,
-                at: 3,
-                ..
-            }
-        );
-        assert!(refused, "{r:?}");
-        let f = ask(&node, Kind::Owner, fork(1)).await;
-        let (r, _) = decode_owner::<OwnerResp>(&f.body).unwrap();
-        assert!(
-            matches!(
+            let from = format!("from-{to}");
+            let (stream, epoch) = (from.clone(), 1);
+            let r = ask(OwnerReq::Claim { stream, epoch }, Bytes::new()).await;
+            assert!(matches!(r, OwnerResp::Claimed { len: 0, .. }), "{r:?}");
+            let append = |stream: &str, seq: u64, p: &'static [u8]| {
+                let log = LogId {
+                    stream: stream.into(),
+                    writer: OWNER.into(),
+                    epoch,
+                };
+                let req = OwnerReq::Append {
+                    stream: stream.into(),
+                    epoch,
+                    expect: Some(seq),
+                    ckpt: false,
+                    told: true,
+                };
+                (req, Batch::encode(&log, seq, &[(1, p)]).unwrap())
+            };
+            let (req, b) = append(&from, 0, b"forked");
+            let r = ask(req, b).await;
+            assert!(matches!(r, OwnerResp::Stored { seq: 0 }), "{r:?}");
+            let fork = |at| OwnerReq::Fork {
+                from: from.clone(),
+                at,
+                to: to.into(),
+                epoch,
+            };
+            let r = ask(fork(5), Bytes::new()).await;
+            let refused = matches!(
                 r,
-                OwnerResp::Forked {
-                    whole: false,
-                    len: 1,
-                    bytes: 6,
+                OwnerResp::Refused {
+                    code: OwnerCode::BeyondEnd,
+                    at: 3,
                     ..
                 }
-            ),
-            "{r:?}"
-        );
-        let f = ask(&node, Kind::Owner, fork(2)).await;
-        let (r, _) = decode_owner::<OwnerResp>(&f.body).unwrap();
-        assert!(
-            matches!(
-                r,
-                OwnerResp::Forked {
-                    whole: true,
-                    len: 3,
-                    ..
-                }
-            ),
-            "{r:?}"
-        );
+            );
+            assert!(refused, "{r:?}");
+            let (req, b) = append(&from, 1, b"on");
+            let r = ask(req, b).await;
+            assert!(matches!(r, OwnerResp::Stored { seq: 1 }), "{r:?}");
+            let r = ask(fork(2), Bytes::new()).await;
+            assert!(
+                matches!(
+                    r,
+                    OwnerResp::Forked {
+                        whole: false,
+                        epoch: 1,
+                        len: 2,
+                        bytes: 8,
+                    }
+                ),
+                "{r:?}"
+            );
+            // (the fork's owner is held where a claim's is: its next event goes on)
+            let (req, b) = append(to, 2, b"own");
+            let r = ask(req, b).await;
+            assert!(matches!(r, OwnerResp::Stored { seq: 2 }), "{r:?}");
+            let r = ask(fork(3), Bytes::new()).await;
+            assert!(
+                matches!(
+                    r,
+                    OwnerResp::Forked {
+                        whole: true,
+                        epoch: 0,
+                        len: 4,
+                        bytes: 0,
+                    }
+                ),
+                "{r:?}"
+            );
+        }
     }
 }

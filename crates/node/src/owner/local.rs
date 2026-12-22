@@ -30,7 +30,7 @@ use anyhow::{Result, bail};
 use bytes::Bytes;
 use leader0_wire::owned::ControlEvent;
 use leader0_wire::proto::{
-    Batch, Control, ControlResp, LogId, OWNER, OwnerCode, OwnerReq, OwnerResp, encode_owner,
+    Batch, Control, ControlResp, Frame, LogId, OWNER, OwnerCode, OwnerReq, OwnerResp, encode_owner,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -41,6 +41,7 @@ use std::sync::Arc;
 pub struct Local {
     held: parking_lot::Mutex<HashMap<(String, u64), Pen>>,
     most: usize,
+    forks: super::Copying,
 }
 
 type Pen = Arc<tokio::sync::Mutex<Claim>>;
@@ -53,6 +54,7 @@ impl Default for Local {
         Local {
             held: Default::default(),
             most: MOST,
+            forks: Default::default(),
         }
     }
 }
@@ -61,14 +63,14 @@ impl Default for Local {
 /// the copy's cut where it held it, then this owner's), the number its next event takes, and
 /// the stream's latest checkpoint it knows.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Claim {
-    pub stream: String,
-    pub epoch: u64,
-    pub log: Vec<(u64, u64)>,
-    pub len: u64,
-    pub ckpt: Option<u64>,
+pub struct Claim {
+    pub(crate) stream: String,
+    pub(crate) epoch: u64,
+    pub(crate) log: Vec<(u64, u64)>,
+    pub(crate) len: u64,
+    pub(crate) ckpt: Option<u64>,
     /// An append's outcome is not known: the claim takes no other (its client claims again).
-    pub poisoned: bool,
+    pub(crate) poisoned: bool,
 }
 
 fn refusal(code: OwnerCode, at: u64, why: impl Into<String>) -> OwnerResp {
@@ -121,20 +123,8 @@ fn copy_of(r: ControlResp) -> Result<Answered> {
 
 impl Local {
     /// Answers an owned stream's request on this node (`Kind::Owner`): its answer, then the
-    /// tail (a read's batch). `tail`: an append's batch. A fork, and a claim a fork made, are
-    /// the coordinator's (`owner::serve`; an addon's, `Addon::fork`).
+    /// tail (a read's batch). `tail`: an append's batch.
     pub async fn serve<A: Addon>(node: &Arc<LocalNode<A>>, req: OwnerReq, tail: Bytes) -> Bytes {
-        let forked = match &req {
-            OwnerReq::Fork { .. } => true,
-            OwnerReq::Append { stream, epoch, .. }
-            | OwnerReq::Read { stream, epoch, .. }
-            | OwnerReq::Control { stream, epoch }
-            | OwnerReq::Current { stream, epoch, .. } => node.owners.holds(stream, *epoch),
-            _ => false,
-        };
-        if forked {
-            return super::serve(node, req, tail).await;
-        }
         let (head, tail) = match node.owner_local.serve_(node, req, tail).await {
             Ok(r) => r,
             Err(e) => (answer_of::<A>(&e), Bytes::new()),
@@ -245,7 +235,21 @@ impl Local {
             OwnerReq::Peer { .. } => {
                 bail!("a peer's request is a node's (`LocalNode::serve_write`)")
             }
-            OwnerReq::Fork { .. } => bail!("a fork is the coordinator's (`owner::serve`)"),
+            OwnerReq::Fork {
+                from,
+                at,
+                to,
+                epoch,
+            } => {
+                let host = Alone(node.clone());
+                let (at, c) = (self.forks)
+                    .fork::<A, _>(&host, (from, *at), (to, *epoch))
+                    .await?;
+                if let Some(c) = c {
+                    self.claimed(c);
+                }
+                return Ok((at, Bytes::new()));
+            }
             OwnerReq::Append { stream, epoch, .. }
             | OwnerReq::Read { stream, epoch, .. }
             | OwnerReq::Control { stream, epoch }
@@ -344,6 +348,84 @@ impl Local {
     }
 }
 
+/// The batches of owner log `epoch` of `stream` the node holds from the one that holds `seq`,
+/// through `end` at most (`Control::FetchLog`).
+async fn fetch<A: Addon>(
+    node: &Arc<LocalNode<A>>,
+    stream: &str,
+    (epoch, seq, end): (u64, u64, u64),
+    max_bytes: u32,
+) -> Result<Vec<Batch>> {
+    let c = Control::FetchLog {
+        log: LogId {
+            stream: stream.into(),
+            writer: OWNER.into(),
+            epoch,
+        },
+        from_seq: seq,
+        max_bytes,
+        times: false,
+        end: Some(end),
+    };
+    // (`batches`: its refusal in its own words, if not batches)
+    let got = super::batches(&node.owner_call(node.cfg.id, c).await?)?;
+    Ok(got
+        .into_iter()
+        .filter(|x| x.end_seq() > seq && x.end_seq() <= end)
+        .collect())
+}
+
+/// The owners of a node alone, as a fork's copier asks them: its own copy, and its claims.
+pub struct Alone<A: Addon>(pub(crate) Arc<LocalNode<A>>);
+
+impl<A: Addon> super::ForkHost for Alone<A> {
+    type Owner = Claim;
+    async fn copies(&self, stream: &str) -> Result<Vec<Snapshot>> {
+        let owned = Control::Owned {
+            stream: stream.into(),
+        };
+        let a = copy_of(self.0.owned_control(owned).await?)?;
+        Ok(vec![Snapshot {
+            node: 0,
+            log: a.log,
+            held: a.held,
+            ckpt: a.ckpt,
+        }])
+    }
+    async fn fetch_log(
+        &self,
+        _: usize,
+        stream: &str,
+        run: (u64, u64, u64),
+        max_bytes: u32,
+    ) -> Result<Vec<Batch>> {
+        // (from the first batch that starts at `seq` or past it: `owner::fetch_log`)
+        let got = fetch(&self.0, stream, run, max_bytes).await?;
+        Ok((got.into_iter())
+            .filter(|x| x.id.first_seq >= run.1)
+            .collect())
+    }
+    async fn read(&self, c: &Control) -> Result<Frame> {
+        self.0.owner_read(c.clone()).await
+    }
+    async fn takeover(&self, stream: &str, epoch: u64) -> Result<Claim> {
+        Local::claim(&self.0, stream, epoch).await
+    }
+    async fn append(&self, c: &mut Claim, events: &[(u64, &[u8])]) -> Result<u64> {
+        let log = LogId {
+            stream: c.stream.clone(),
+            writer: OWNER.into(),
+            epoch: c.epoch,
+        };
+        let b = Batch::encode(&log, c.len, events)?;
+        let end = c.len + events.len() as u64;
+        c.append(&self.0, &b, end, (false, false)).await
+    }
+    fn next_seq(&self, c: &Claim) -> u64 {
+        c.len
+    }
+}
+
 impl Claim {
     /// The claim's log told the copy (`Control::Own`), with `batch` if one, its mark at the
     /// claim's length: how far the copy then holds the log. A refusal is `Refused`.
@@ -425,33 +507,6 @@ impl Claim {
         Ok(seq)
     }
 
-    /// The batches of owner log `epoch` the node holds from the one that holds `seq`,
-    /// through `end` at most (`Control::FetchLog`).
-    async fn fetch<A: Addon>(
-        &self,
-        node: &Arc<LocalNode<A>>,
-        (epoch, seq, end): (u64, u64, u64),
-        max_bytes: u32,
-    ) -> Result<Vec<Batch>> {
-        let c = Control::FetchLog {
-            log: LogId {
-                stream: self.stream.clone(),
-                writer: OWNER.into(),
-                epoch,
-            },
-            from_seq: seq,
-            max_bytes,
-            times: false,
-            end: Some(end),
-        };
-        // (`batches`: its refusal in its own words, if not batches)
-        let got = super::batches(&node.owner_call(node.cfg.id, c).await?)?;
-        Ok(got
-            .into_iter()
-            .filter(|x| x.end_seq() > seq && x.end_seq() <= end)
-            .collect())
-    }
-
     /// The log's events from sequence number `from`, at most about `max_bytes` of them and
     /// what one wire batch carries (`decide::overfull`), as (sequence number, payload).
     pub(crate) async fn read<A: Addon>(
@@ -463,7 +518,7 @@ impl Claim {
         let (mut out, mut bytes, mut count, mut seq) = (vec![], 0u64, 0u64, from);
         while seq < self.len {
             let (epoch, end) = decide::fetch_bound(&self.log, self.len, seq)?;
-            let got = self.fetch(node, (epoch, seq, end), max_bytes).await?;
+            let got = fetch(node, &self.stream, (epoch, seq, end), max_bytes).await?;
             anyhow::ensure!(!got.is_empty(), "the node holds nothing at {seq}");
             let mut full = false;
             for b in got {
@@ -515,7 +570,7 @@ impl Claim {
         };
         // (retention may have taken it: then no handoff is the last word)
         let (epoch, end) = decide::fetch_bound(&self.log, self.len, last)?;
-        let got = self.fetch(node, (epoch, last, end), 1).await?;
+        let got = fetch(node, &self.stream, (epoch, last, end), 1).await?;
         let e = (got.iter())
             .flat_map(|b| (b.id.first_seq..).zip(b.events()))
             .find(|e| e.0 == last);
