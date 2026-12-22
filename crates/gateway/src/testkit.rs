@@ -185,7 +185,8 @@ async fn holds_waits_for_what_the_meter_holds() {
     let held = meter.admit(4).await.unwrap();
     let from = crate::clock::now();
     assert_eq!(holds(&meter, 4).await, 4);
-    assert!(from.elapsed().as_secs() < 4, "at once");
+    let took = crate::clock::now() - from;
+    assert!(took.as_secs() < 4, "at once");
     let later = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         drop(held);
