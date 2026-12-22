@@ -424,14 +424,14 @@ export class Leader0Saver extends BaseCheckpointSaver {
   constructor(leader0, { prefix = 'langgraph', exclusive = false, serde, threads = 64 } = {}) {
     super(serde);
     this.#leader0 = leader0;
-    this.#prefix = prefix;
+    this.#prefix = prefix.replace(/^\/+|\/+$/g, '');
     this.#exclusive = exclusive;
     this.#most = threads;
   }
 
   #thread(config) {
-    const id = config.configurable?.thread_id;
-    if (id === undefined) throw new Error('a checkpointer needs a "thread_id" in the config\'s "configurable"');
+    if (config.configurable?.thread_id === undefined) throw new Error('a checkpointer needs a "thread_id" in the config\'s "configurable"');
+    const id = String(config.configurable.thread_id);
     // (its id as a part of a stream's name, or its id's hash)
     const name = id.length < 64 && /^[\w-][\w.-]*$/.test(id) ? id : createHash('sha256').update(id).digest('hex');
     const t = this.#threads.get(id) ?? new Thread(new DurableStream(this.#leader0, `${this.#prefix}/${name}`), id);

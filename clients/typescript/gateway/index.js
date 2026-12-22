@@ -307,7 +307,9 @@ export class Leader0 {
   /** For this package's own modules: a request safe to send again, and what `take` makes of its
    *  answer. */
   _ask(method, at, body, headers, deadline, take) {
-    return this.#ask(method, at, body, (status) => [0, 429, 502, 503].includes(status), { ...this.#headers, ...headers }, deadline, take);
+    // (a delete is not sent again once it may be applied: see `delete`)
+    const again = method === 'DELETE' ? [429] : [0, 429, 502, 503];
+    return this.#ask(method, at, body, (status) => again.includes(status), { ...this.#headers, ...headers }, deadline, take);
   }
 
   /** One request, sent again while `again(status)` says its answer allows it (status 0: no

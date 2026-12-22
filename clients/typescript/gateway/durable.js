@@ -7,7 +7,8 @@ import { Leader0Error } from './index.js';
 export class Moved extends Leader0Error {}
 
 /** The stream `name`, under the key's first prefix. Each request is sent again after no answer,
- *  429, 502 and 503, for `waitMs` at most. */
+ *  429, 502 and 503, for `waitMs` at most; a delete after 429 alone, or it could delete what
+ *  another process has begun there since. */
 export class DurableStream {
   #leader0;
   #at;

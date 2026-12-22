@@ -179,11 +179,11 @@ session begun on one machine is resumed on another, by the Python SDK too
 
 ### `@aperiodic-io/leader0-client/langgraph`: a LangGraph checkpointer
 
-`new Leader0Saver(leader0, { exclusive: true })` as a
+`new Leader0Saver(leader0, { exclusive: true })`, with `durability: 'sync'` in the run's config, as a
 [LangGraph](https://docs.langchain.com/oss/javascript/langgraph/persistence) graph's `checkpointer`: a
 thread is resumed by any process, and one run goes on with it at a time
-([its page](../../docs/LANGGRAPH.md)). It needs `@langchain/langgraph-checkpoint` 1.2.3 or newer,
-which `@langchain/langgraph` installs.
+([its page](../../docs/LANGGRAPH.md)). Install `@langchain/langgraph-checkpoint`, 1.2.3 or newer,
+and `@langchain/core` beside `@langchain/langgraph`.
 
 ### `@aperiodic-io/leader0-client/resumable-stream`: Vercel's resumable streams, without Redis
 

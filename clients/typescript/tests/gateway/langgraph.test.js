@@ -97,7 +97,10 @@ test("model: it answers as LangGraph's in-memory saver whatever was compacted, l
       } else if (op === 'writes') {
         const [[thread, ns], id, task, writes, path] = args;
         for (const each of both) await each.putWrites(config(thread, ns, id), writes, task, path);
-      } else if (op === 'delete') for (const each of both) await each.deleteThread(args[0]);
+      } else if (op === 'delete') {
+        // (one that may be applied is not sent again but by its caller)
+        for (const each of both) await each.deleteThread(args[0]).catch(() => each.deleteThread(args[0]));
+      }
       else if (op === 'restart') savers[who] = saver({ prefix });
       else if (op === 'fault') s.faults = [args[0]];
       else if (op === 'get') {
@@ -233,9 +236,11 @@ test('a value that does not serialize fails its call alone', async (t) => {
   }
   const a = saver({ serde: new Picky() });
   await put(a, 't', number(1));
-  const calls = ['bad', 'good'].map((v) => a.putWrites(config('t', '', number(1)), [['x', v]], v));
-  assert.deepEqual((await Promise.allSettled(calls)).map((r) => r.status), ['rejected', 'fulfilled']);
-  assert.deepEqual((await a.getTuple(config('t'))).pendingWrites, [['good', 'x', 'good']]);
+  // (the first is slow: the second fails while it waits its turn, which no one handles yet)
+  between(a, () => new Promise((ok) => setTimeout(ok, 50)));
+  const calls = ['slow', 'bad', 'good'].map((v) => a.putWrites(config('t', '', number(1)), [['x', v]], v));
+  assert.deepEqual((await Promise.allSettled(calls)).map((r) => r.status), ['fulfilled', 'rejected', 'fulfilled']);
+  assert.deepEqual((await a.getTuple(config('t'))).pendingWrites, [['good', 'x', 'good'], ['slow', 'x', 'slow']]);
 });
 
 test('a thread deleted by another process begins again', async (t) => {
@@ -337,6 +342,89 @@ test("a replay answers as the in-memory saver's", async (t) => {
       assert.deepEqual(got, want, `${durability}, exclusive: ${exclusive}`);
     }
   }
+});
+
+test('a replay that completes a step is stored, but for an exclusive one stored at its end alone', async (t) => {
+  // Why: with `exit` LangGraph never says that it was a replay (no checkpoint of source `fork`), so
+  // it is what a run that lost is. docs/LANGGRAPH.md says so.
+  const [, saver] = await door(t);
+  const run = async (checkpointer, durability) => {
+    const graph = new StateGraph(Said)
+      .addNode('a', () => ({ said: ['a'] }))
+      .addNode('b', () => ({ said: ['b'] }))
+      .addEdge(START, 'a')
+      .addEdge('a', 'b')
+      .compile({ checkpointer });
+    const at = { ...config('t'), durability: 'sync' };
+    for (const said of [['1'], ['2']]) await graph.invoke({ said }, at);
+    const old = (await all(graph.getStateHistory(at))).filter((h) => h.next[0] === 'a').at(-1);
+    return (await graph.invoke(null, { ...old.config, durability })).said;
+  };
+  for (const durability of ['sync', 'async', 'exit']) {
+    for (const exclusive of [true, false]) {
+      const got = run(saver({ exclusive, prefix: `${durability}-${exclusive}` }), durability);
+      if (exclusive && durability === 'exit') await assert.rejects(got, CheckpointConflict);
+      else assert.deepEqual(await got, ['1', 'a', 'b'], `${durability}, exclusive: ${exclusive}`);
+    }
+  }
+});
+
+test("a delete whose answer was lost is not sent again: another's thread may be there", async (t) => {
+  const [s, saver] = await door(t);
+  const [a, b] = [saver(), saver()];
+  await put(a, 't', number(1));
+  const real = globalThis.fetch;
+  t.after(() => (globalThis.fetch = real));
+  let begun = 0;
+  const lost = new Leader0({
+    url: s.url,
+    key: 'good',
+    backoffMs: 0.1,
+    fetch: async (url, init) => {
+      const res = await real(url, init);
+      if (init.method !== 'DELETE') return res;
+      if (!begun++) await put(b, 't', number(2));
+      throw new TypeError('the connection is lost');
+    },
+  });
+  await assert.rejects(new Leader0Saver(lost).deleteThread('t'));
+  assert.deepEqual(await idsOf(b.list(config('t'))), [number(2)]);
+});
+
+test('a prefix may end with a slash, and a thread\'s id be a number', async (t) => {
+  const [s, saver] = await door(t);
+  await put(saver({ prefix: '/lg/' }), 7, number(1));
+  assert.deepEqual([...s.durable.keys()], ['acme/lg/7']);
+  assert.deepEqual((await saver({ prefix: 'lg' }).getTuple(config('7'))).checkpoint.id, number(1));
+});
+
+test('no part of a record ends within a character', async (t) => {
+  // Why: half of one is no text, and the door refuses it.
+  const [s, saver] = await door(t);
+  tiny();
+  await put(saver(), 't', number(1), undefined, { values: { x: [1, `${'😀'.repeat(500)}a${'😀'.repeat(500)}`] } });
+  const parts = [...s.durable.values()][0].messages.map((m) => JSON.parse(m)).filter((m) => m.k === 'part');
+  assert.ok(parts.length > 10 && parts.every((m) => m.text.isWellFormed()));
+});
+
+test('the threads used last are held, and no more', async (t) => {
+  const [, saver] = await door(t);
+  const a = saver({ threads: 2 });
+  let whole = 0;
+  const real = a.leader0._ask.bind(a.leader0);
+  a.leader0._ask = (method, at, ...rest) => {
+    whole += method === 'GET' && !at.includes('message=');
+    return real(method, at, ...rest);
+  };
+  for (const id of ['a', 'b', 'c']) await put(saver(), id, number(1));
+  const reads = async (id) => {
+    whole = 0;
+    await a.getTuple(config(id));
+    return whole > 0;
+  };
+  const got = [];
+  for (const id of ['a', 'b', 'a', 'c', 'a', 'b']) got.push(await reads(id));
+  assert.deepEqual(got, [true, true, false, true, false, true]);
 });
 
 test("two runs within one checkpoint's subgraph are judged", async (t) => {

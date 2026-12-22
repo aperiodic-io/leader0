@@ -61,14 +61,6 @@
     "coverage": "node --test --experimental-test-coverage --test-coverage-include='src/**' --test-coverage-lines=90 --test-coverage-functions=90 --test-coverage-branches=85 --test-reporter=spec 'tests/*.test.ts' 'tests/gateway/*.test.js'",
     "prepack": "npm run build && ../codec/build.sh"
   },
-  "peerDependencies": {
-    "@langchain/langgraph-checkpoint": "^1.2.3"
-  },
-  "peerDependenciesMeta": {
-    "@langchain/langgraph-checkpoint": {
-      "optional": true
-    }
-  },
   "devDependencies": {
     "@langchain/core": "1.5.7",
     "@langchain/langgraph": "1.8.2",

@@ -401,7 +401,7 @@ graph = builder.compile(checkpointer=Leader0Saver(leader0, exclusive=True))  # a
 print(graph.invoke(Command(resume="yes"), thread, durability="sync")["said"])
 ```
 
-In TypeScript (`npm install @langchain/langgraph @aperiodic-io/leader0-client`):
+In TypeScript (`npm install @langchain/langgraph @langchain/langgraph-checkpoint @langchain/core @aperiodic-io/leader0-client`):
 
 ```js
 import { Leader0 } from '@aperiodic-io/leader0-client/gateway';

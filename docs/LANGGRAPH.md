@@ -27,7 +27,7 @@ graph.invoke(inputs, {"configurable": {"thread_id": "thread-1"}})
 ```
 
 ```sh
-npm install @langchain/langgraph @aperiodic-io/leader0-client
+npm install @langchain/langgraph @langchain/langgraph-checkpoint @langchain/core @aperiodic-io/leader0-client
 ```
 
 ```js
