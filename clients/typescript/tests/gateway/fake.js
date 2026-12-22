@@ -26,9 +26,11 @@ function event(body, seq) {
  *  with it. `s.drop()`: every open tail's connection goes. `s.mute`: a tail opened now hears nothing more.
  *  `s.garble`: a tail's messages are not JSON. Owned streams: `s.owners` (name -> the newest
  *  claim's epoch, whether this door holds its owner, the delete's floor), `s.restart()` (the
- *  door holds no owner), `s.owned` (each owned append's headers, as sent). */
+ *  door holds no owner), `s.owned` (each owned append's headers, as sent). Durable Streams
+ *  (`/v1/stream/<name>`): `s.durable` (name -> its messages and each producer's bodies), `s.faults`
+ *  one a POST or DELETE, '503', '401' and '400' refuse it unstored, 'mute' never answers it. */
 export async function fake({ pageSize = 3 } = {}) {
-  const s = { streams: new Map(), keys: new Map(), key: 'good', faults: [], dropMid: false, appends: 0, owners: new Map(), owned: [] };
+  const s = { streams: new Map(), keys: new Map(), key: 'good', faults: [], dropMid: false, appends: 0, owners: new Map(), owned: [], durable: new Map() };
   let clock = EPOCH - 1000n;
   s.restart = () => s.owners.forEach((o) => (o.held = false));
   const tails = new Map();
@@ -37,6 +39,40 @@ export async function fake({ pageSize = 3 } = {}) {
     return { events: got.map((b, i) => event(b, from + i)), cursor: token(from + got.length) };
   };
   s.drop = () => tails.forEach((_, res) => res.destroy());
+  /** The Durable Streams door, as far as a JSON stream's producer and reader go: PUT, POST under
+   *  a producer's identity, GET by offset, DELETE. An offset is a message's index. */
+  const durable = (req, res, say, name, q, body) => {
+    const answer = (status, text = '', headers = {}) => res.writeHead(status, headers).end(text);
+    const d = s.durable.get(name);
+    if (req.method === 'PUT') {
+      if (!d) s.durable.set(name, { messages: [], producers: new Map() });
+      return answer(d ? 200 : 201);
+    }
+    const fault = ['POST', 'DELETE'].includes(req.method) ? s.faults.shift() : undefined;
+    if (['429', '503', '400', '401', '409', '413'].includes(fault)) return say(Number(fault), { code: 'refused', error: `refused: ${fault}` });
+    if (fault === 'mute' || (s.mute && req.method === 'GET')) return;
+    if (!d) return say(404, { code: 'not_found', error: 'no such stream' });
+    if (req.method === 'GET') {
+      const at = Math.max(Number(q.get('offset')), 0);
+      const got = d.messages.slice(at, at + pageSize);
+      const up = at + got.length === d.messages.length ? { 'stream-up-to-date': 'true' } : {};
+      return answer(200, `[${got}]`, { 'stream-next-offset': String(at + got.length).padStart(20, '0'), ...up });
+    }
+    if (req.method === 'DELETE') s.durable.delete(name);
+    else {
+      const [id, seq] = [req.headers['producer-id'], Number(req.headers['producer-seq'])];
+      if (seq && !d.producers.has(id)) return say(400, { code: 'bad_request', error: "a producer's new epoch starts at Producer-Seq 0" });
+      if (!d.producers.has(id)) d.producers.set(id, []);
+      const had = d.producers.get(id);
+      if (seq < had.length) return had[seq] === body ? answer(204) : say(409, { code: 'conflict', error: 'stored with other bytes' });
+      if (seq > had.length) return say(409, { code: 'conflict', error: "a gap in the producer's batches" });
+      had.push(body);
+      d.messages.push(...JSON.parse(body).map((m) => JSON.stringify(m)));
+    }
+    if (fault === '503-stored') return say(503, { code: 'unavailable', error: 'no answer in time' });
+    if (fault === 'reset-stored') return req.socket.destroy();
+    answer(req.method === 'POST' ? 200 : 204);
+  };
   const server = http.createServer((req, res) => {
     const u = new URL(req.url, 'http://door');
     const say = (status, v) => {
@@ -51,6 +87,12 @@ export async function fake({ pageSize = 3 } = {}) {
       const limit = Number(u.searchParams.get('limit') ?? 100);
       const names = [...s.streams.keys()].filter((n) => n.startsWith(prefix) && n > after).sort();
       return say(200, { streams: names.slice(0, limit), more: names.length > limit });
+    }
+    if (u.pathname.startsWith('/v1/stream/')) {
+      const parts = [];
+      req.on('data', (c) => parts.push(c));
+      req.on('end', () => durable(req, res, say, `acme/${decodeURIComponent(u.pathname.slice('/v1/stream/'.length))}`, u.searchParams, Buffer.concat(parts).toString()));
+      return;
     }
     const m = /^\/v1\/streams\/(.+?)(\/events|\/tail|\/claim)?$/.exec(u.pathname);
     if (!m) return say(404, { code: 'not_found', error: 'no such request' });

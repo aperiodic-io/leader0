@@ -88,7 +88,8 @@ Feature: A tenant's SDKs and its CLI at the service's gateway
 
   Scenario: The Claude Agent SDK's own conformance suite passes on a Leader0 session store
     The machine that is lost, and a node with it: cluster/claude-agent-sdk.feature.
-    Then the Claude Agent SDK's conformance suite passes on a Leader0 session store with key "k1"
+    Then the Python Claude Agent SDK's conformance suite passes on a Leader0 session store with key "k1"
+    And the TypeScript Claude Agent SDK's conformance suite passes on a Leader0 session store with key "k1"
 
   Scenario: A chat the TypeScript SDK streams through resumable-stream is resumed whole by another process after its producer is killed, and stopped
     When the TypeScript SDK streams chat "c1" through resumable-stream with key "k1", and its process is killed after 5 chunks
