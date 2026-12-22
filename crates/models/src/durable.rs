@@ -96,6 +96,18 @@ enum Entry {
     Stamp(Batch),
 }
 
+/// A read that read, and has yet to look at the nodes and answer, with no lock held: this
+/// gateway appends and takes the stream over meanwhile, as others do.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Reading {
+    /// The log's generation and length when it began: every entry was acknowledged.
+    began: (u8, u8),
+    /// The same as the gateway knew them: what it answers with.
+    knows: (u8, u8),
+    /// The owner it read as holds the stream still.
+    holds: bool,
+}
+
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
 struct Gateway {
     /// It has loaded the stream (`Ds` is held).
@@ -120,9 +132,8 @@ struct Gateway {
     pending: Option<Batch>,
     /// It took the stream over, read it again, found it expired, and has yet to delete it.
     expiring: bool,
-    /// A read under way (with `tails`), under the stream's lock: the log's generation and
-    /// length when it began, every entry of which was acknowledged.
-    reading: Option<(u8, u8)>,
+    /// A read under way (with `tails`).
+    reading: Option<Reading>,
     /// A look said its owner holds the stream (kept with `look_after` off).
     looked: bool,
 }
@@ -248,6 +259,9 @@ impl Durable {
     fn take_over(&self, st: &mut State, g: usize) {
         for x in st.gw.iter_mut() {
             x.holds = false;
+            if let Some(r) = &mut x.reading {
+                r.holds = false;
+            }
         }
         let (table, written) = match self.rescan {
             true => (Self::table(&st.log), st.written),
@@ -345,30 +359,34 @@ impl Durable {
     /// shared lock): `read_from` touches it (`Ds::touch`). (One it judges expired, or holds
     /// not, is `ready`'s: `expire`, then a read.)
     fn read(&self, st: &State, g: usize, out: &mut Vec<State>) {
-        if !st.gw[g].loaded || self.judges_expired(st, g) {
+        if !st.gw[g].loaded || st.gw[g].reading.is_some() || self.judges_expired(st, g) {
             return;
         }
         let mut st = st.clone();
         st.gw[g].idle_since = gw_clock(&st, g);
         st.read_real[g] = Some(st.clock);
         if self.tails {
-            st.gw[g].reading = Some((st.generation, st.log.len() as u8));
+            let gw = &mut st.gw[g];
+            gw.reading = Some(Reading {
+                began: (st.generation, st.log.len() as u8),
+                knows: (gw.generation, gw.log_len),
+                holds: gw.holds,
+            });
         }
         out.push(st);
     }
 
     /// Gateway `g` answers the read it began (`read_from`): up to date if the nodes say it
     /// holds the stream still (`prove_tail`), with the log as it knows it.
-    fn answer(&self, st: &State, g: usize, began: (u8, u8), out: &mut Vec<State>) {
+    fn answer(&self, st: &State, g: usize, read: &Reading, out: &mut Vec<State>) {
         let mut st = st.clone();
         let gw = &mut st.gw[g];
         gw.reading = None;
-        gw.looked |= !self.look_after && gw.holds;
-        let marked = gw.holds || gw.looked || !self.prove_tail;
+        gw.looked |= !self.look_after && read.holds;
+        let marked = read.holds || gw.looked || !self.prove_tail;
         // (of the generation the read began in, or a later one: a delete that came since
         // leaves nothing of the old one to miss)
-        let (generation, len) = (gw.generation, gw.log_len);
-        st.stale_tail |= marked && (generation, len) < began;
+        st.stale_tail |= marked && read.knows < read.began;
         out.push(st);
     }
 
@@ -400,6 +418,9 @@ impl Durable {
         st.generation = st.generation.wrapping_add(1);
         for x in st.gw.iter_mut() {
             x.holds = false;
+            if let Some(r) = &mut x.reading {
+                r.holds = false;
+            }
         }
         // (the deleting gateway loads the stream again: empty)
         self.take_over(&mut st, g);
@@ -461,10 +482,8 @@ impl Model for Durable {
                 out.push(s);
                 continue;
             }
-            // (a read is under the stream's lock too)
-            if let Some(began) = st.gw[g].reading {
-                self.answer(st, g, began, out);
-                continue;
+            if let Some(read) = &st.gw[g].reading {
+                self.answer(st, g, read, out);
             }
             // (a gateway's expiry and its delete are one request's, under the stream's lock:
             // only other gateways, and a crash, come between them)
@@ -764,14 +783,19 @@ mod tests {
                 Some("NoLiveDelete"),
                 66739,
             ),
-            ("durable/MC_durable_tails", true, None, 147106),
+            ("durable/MC_durable_tails", true, None, 781102),
             (
                 "durable/MC_durable_cached_tail",
                 true,
                 Some("FreshTail"),
-                939,
+                1124,
             ),
-            ("durable/MC_durable_old_look", true, Some("FreshTail"), 6899),
+            (
+                "durable/MC_durable_old_look",
+                true,
+                Some("FreshTail"),
+                10314,
+            ),
         ];
         assert_eq!(got, want);
     }
