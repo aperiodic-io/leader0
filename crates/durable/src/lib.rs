@@ -18,14 +18,16 @@
 //!   over takes it over again and decides again (rule `redecide`). A retry of a stored batch
 //!   with other bytes is a conflict, not a duplicate (rule `compare_bytes`).
 //! - **Any gateway serves a stream**: writes through any are right (each takeover fences the
-//!   last), and a read says `Stream-Up-To-Date` only if the nodes say, asked after it began,
-//!   that its gateway's owner still holds the stream (model rule `prove_tail`). A gateway
-//!   that was taken over takes the stream over again to answer such a read, once a `REFRESH`
-//!   at most; in between it answers what it holds, not marked.
+//!   last), and a read says `Stream-Up-To-Date` only if its gateway's owner is proven to hold
+//!   the stream since the read began (`proven`, model rule `prove_tail`). One that lost it
+//!   takes the stream over again to answer, once a `REFRESH` at most, whoever reads: the read
+//!   waits for that. Where the nodes do not say, a read gives what it has, not marked, or 503.
 //!   Limitation: gateways that serve one stream take it over from each other, a read of its
-//!   whole log each time, and HEAD, and a read-only token's offset past the tail, are answered
-//!   by what the gateway last knew: a stream's requests are best routed to one gateway (by
-//!   name); reads through the nodes' committed mark if several must serve one stream's readers.
+//!   whole log each time (a writer whose load takes longer than a `REFRESH` may be refused by
+//!   another gateway's readers), and HEAD, and a read-only token's offset past the tail, are
+//!   answered by what the gateway last knew: route a stream's requests to one gateway (by
+//!   name) where it can be done; a read of the nodes that proves the tail with no claim if
+//!   several must serve one stream's readers often.
 //! - **Forks** (`Stream-Forked-From`) are by copy (`fork`, over `leader0_client_agents::fork`): a source
 //!   deleted is gone, not kept for its forks. The subscription APIs (`__ds`) are not served
 //!   (spec/README.md).
@@ -284,7 +286,14 @@ struct Held {
     tail: tokio::sync::watch::Sender<u64>,
     /// When a read last took the stream over to answer (`may_refresh`).
     refreshed: parking_lot::Mutex<Option<Instant>>,
+    /// When a read last took it over again as another gateway had it (`retake_in`).
+    retaken: parking_lot::Mutex<Option<Instant>>,
+    /// The last look at whether an owner held here still holds the stream (`proven`).
+    looked: tokio::sync::Mutex<Option<Look>>,
 }
+
+/// A look at the nodes: the owner's epoch, when it began, and what they said (None: no answer).
+type Look = (u64, Instant, Option<bool>);
 
 impl Held {
     /// Whether a read may take the stream over to answer now: not within `REFRESH` of the
@@ -297,11 +306,25 @@ impl Held {
         }
         may
     }
+
+    /// None: a read may take the stream over again now, from the gateway that took it. Else how
+    /// long until one may: `REFRESH` after the last that did.
+    fn retake_in(&self) -> Option<Duration> {
+        let mut last = self.retaken.lock();
+        let left = last.and_then(|t| REFRESH.checked_sub(leader0_gateway::clock::elapsed(t)));
+        let left = left.filter(|l| !l.is_zero());
+        if left.is_none() {
+            *last = Some(leader0_gateway::clock::now());
+        }
+        left
+    }
 }
 
 /// A stream as this gateway holds it: its owner, and what its log says.
 struct Ds {
     owner: Owner,
+    /// When its claim began: every write acknowledged before is in the log it read.
+    since: Instant,
     /// None: the stream does not exist (its log is empty).
     config: Option<Config>,
     /// Its log does not start with a config: an owned stream of another door's.
@@ -425,9 +448,11 @@ fn normal(ct: &str) -> String {
 /// Limitation: reads the whole log at each takeover; a checkpoint of the producers' table in
 /// the log (docs/FORKS.md) if long streams are taken over often.
 async fn load(http: &Http, stream: &str) -> anyhow::Result<Ds> {
+    let since = leader0_gateway::clock::now();
     let owner = http.client.own(stream).await?;
     let mut ds = Ds {
         owner,
+        since,
         config: None,
         foreign: false,
         closed: None,
@@ -678,6 +703,8 @@ impl Streams {
             ds: tokio::sync::RwLock::new(None),
             tail: tokio::sync::watch::channel(0).0,
             refreshed: Default::default(),
+            retaken: Default::default(),
+            looked: Default::default(),
         });
         held.insert(stream.into(), h.clone());
         h
@@ -1517,17 +1544,47 @@ struct Found {
 }
 
 impl Found {
-    /// It read all this gateway knows of the stream, whose owner is, or may be, another's now.
-    fn lost(&self) -> bool {
-        self.next >= self.len && !self.up
+    /// It has nothing to give, and the nodes did not say whether that is the stream's end: 503,
+    /// asked again (200 with nothing in it would be asked again at once).
+    fn untold(&self) -> Option<Response<Body>> {
+        (self.msgs.is_empty() && self.next >= self.len && !self.up)
+            .then(|| failed(&"the nodes did not say whether the stream goes on"))
     }
+}
+
+/// Whether the owner of `epoch`, claimed at `since`, held the stream at some time after `at`,
+/// when a read began: then the log it knows has every write acknowledged before the read
+/// (model rule `prove_tail`). By its claim, or by a look at the nodes (`owns`) begun since
+/// (rule `look_after`), one for all the reads that began before it. None: the nodes did not say.
+async fn proven(
+    held: &Held,
+    (epoch, since): (u64, Instant),
+    owns: impl Future<Output = leader0_client::Result<bool>>,
+    at: Instant,
+) -> Option<bool> {
+    if since >= at {
+        return Some(true);
+    }
+    let mut looked = held.looked.lock().await;
+    if let Some((_, _, said)) = looked.filter(|l| l.0 == epoch && l.1 >= at) {
+        return said;
+    }
+    let began = leader0_gateway::clock::now();
+    let said = match owns.await {
+        Ok(owns) => Some(owns),
+        // (its node holds no owner of the claim: it restarted)
+        Err(e) if e.reclaim() => Some(false),
+        Err(_) => None,
+    };
+    *looked = Some((epoch, began, said));
+    said
 }
 
 /// Reads from `from` (None: the tail), touching the stream. A stream loaded, not expired and
 /// holding `from` is read under a shared lock (readers do not hold appends up); any other is
 /// loaded, again if a cached state says no such stream or an offset past its tail (model rule
-/// `fresh_answers`), or if another gateway took the stream over since (`Found::lost`),
-/// whoever reads, once a `REFRESH` at most.
+/// `fresh_answers`), or if a read reached the end of what an owner knew that lost the stream
+/// (`proven`), once a `REFRESH` at most.
 async fn found(
     http: &Http,
     held: &Held,
@@ -1539,22 +1596,39 @@ async fn found(
     let holds = |ds: &Ds| {
         ds.exists() && !ds.expired(t.at, t.now_ms) && from.is_none_or(|f| f <= ds.owner.len())
     };
-    let mut lost = false;
-    {
-        let g = held.ds.read().await;
-        if let Some(ds) = g.as_ref().filter(|ds| holds(ds)) {
+    // (the epoch of the owner that lost the stream)
+    let lost = loop {
+        let (mut f, claim, owns) = {
+            let g = held.ds.read().await;
+            let Some(ds) = g.as_ref().filter(|ds| holds(ds)) else {
+                break None;
+            };
             match read_from(ds, from).await {
-                Err(e) if reclaims(&e) => {}
-                Ok(f) if f.lost() && held.may_refresh() => lost = true,
-                r => return r.map_err(|e| failed(&e)),
+                Err(e) if reclaims(&e) => break None,
+                r => {
+                    let f = r.map_err(|e| failed(&e))?;
+                    (f, (ds.owner.epoch(), ds.since), ds.owner.looking())
+                }
             }
+        };
+        if f.next < f.len {
+            return Ok(f);
         }
-    }
+        // (with no lock held: a slow node holds no append up)
+        let said = proven(held, claim, owns, t.at).await;
+        if said != Some(false) {
+            f.up = said.is_some();
+            return Ok(f);
+        }
+        match held.retake_in() {
+            None => break Some(claim.0),
+            // (whoever takes it over first in the meantime does it for this read too)
+            Some(wait) => tokio::time::sleep(wait).await,
+        }
+    };
     let mut g = held.ds.write().await;
-    // (unless a request here took it over again while this one waited for the lock)
-    if let Some(ds) = g.as_ref().filter(|_| lost)
-        && !ds.owner.current().await.unwrap_or(false)
-    {
+    // (unless a request here took it over again since)
+    if g.as_ref().is_some_and(|ds| Some(ds.owner.epoch()) == lost) {
         *g = None;
     }
     known(http, stream, &mut g).await?;
@@ -1566,6 +1640,10 @@ async fn found(
         if !ds.exists() {
             return Err(not_found());
         }
+        if lost.is_some() {
+            // (what it brought is there for the live reads waiting here)
+            held.tail.send_replace(ds.owner.len());
+        }
         if from.is_some_and(|f| f > ds.owner.len()) {
             return Err(bad("an offset past the stream's tail"));
         }
@@ -1574,7 +1652,13 @@ async fn found(
                 (*g, again) = (None, true);
                 known(http, stream, &mut g).await?;
             }
-            r => return r.map_err(|e| failed(&e)),
+            Err(e) => return Err(failed(&e)),
+            Ok(mut f) => {
+                let claim = (ds.owner.epoch(), ds.since);
+                f.up = f.next >= f.len
+                    && proven(held, claim, ds.owner.looking(), t.at).await == Some(true);
+                return Ok(f);
+            }
         }
     }
 }
@@ -1589,20 +1673,17 @@ fn reclaims(e: &anyhow::Error) -> bool {
         .is_some_and(|e| e.reclaim() || e.refused().is_some())
 }
 
-/// `found`'s read, of a stream that holds `from`.
+/// `found`'s read, of a stream that holds `from`; `found` says whether it is `up`.
 async fn read_from(ds: &Ds, from: Option<u64>) -> anyhow::Result<Found> {
     ds.touch();
     let len = ds.owner.len();
     let (msgs, next) = ds.read(from.unwrap_or(len)).await?;
-    // (model rule `prove_tail`: asked after the read began, so that what another owner was
-    // acknowledged before it is not missed; nodes that do not answer prove nothing)
-    let up = next >= len && ds.owner.current().await.unwrap_or(false);
     let c = ds.config.as_ref().expect("a stream");
     Ok(Found {
         msgs,
         next,
         len,
-        up,
+        up: false,
         closed: ds.closed.is_some(),
         json: ds.json(),
         content_type: c.content_type.clone(),
@@ -1661,6 +1742,9 @@ async fn get(
     tenant.meter(Use::ReadBytes, f.msgs.iter().map(|m| m.len() as u64).sum());
     match live {
         None => {
+            if let Some(r) = f.untold() {
+                return r;
+            }
             let up = f.up;
             let mut h = vec![
                 ("content-type", f.content_type.clone()),
@@ -1672,9 +1756,16 @@ async fn get(
             if up && f.closed {
                 h.push(("stream-closed", "true".into()));
             }
-            if at == At::Now {
+            // (not known to be up to date, it is not kept: a client asks on from it at once)
+            if at == At::Now || (f.next >= f.len && !up) {
                 h.push(("cache-control", "no-store".into()));
             } else {
+                h.push((
+                    "cache-control",
+                    "private, max-age=60, stale-while-revalidate=300".into(),
+                ));
+            }
+            if at != At::Now {
                 let start = from.expect("an offset");
                 // (what the answer says of the tail is the tag's too: a kept answer that said
                 // it is up to date is modified once that is not so, or not known)
@@ -1692,10 +1783,6 @@ async fn get(
                     );
                 }
                 h.push((ETAG.as_str(), tag));
-                h.push((
-                    "cache-control",
-                    "private, max-age=60, stale-while-revalidate=300".into(),
-                ));
             }
             reply(StatusCode::OK, joined(f.json, &f.msgs), &h)
         }
@@ -1759,7 +1846,7 @@ async fn long_poll(
     cursor: impl Fn() -> String,
 ) -> Response<Body> {
     let deadline = leader0_gateway::clock::tokio_now() + http.part::<Durable>().long_poll;
-    while f.msgs.is_empty() && f.next >= f.len && !(f.up && f.closed) {
+    while f.msgs.is_empty() && f.up && !f.closed {
         if tokio::time::timeout_at(deadline, rx.changed())
             .await
             .is_err()
@@ -1774,6 +1861,9 @@ async fn long_poll(
             Err(r) => return r,
         };
         tenant.meter(Use::ReadBytes, f.msgs.iter().map(|m| m.len() as u64).sum());
+    }
+    if let Some(r) = f.untold() {
+        return r;
     }
     let up = f.up;
     let mut h = vec![("stream-next-offset", offset(f.next))];
@@ -3968,6 +4058,8 @@ mod model {
             ds: Default::default(),
             tail: tokio::sync::watch::channel(0).0,
             refreshed: Default::default(),
+            retaken: Default::default(),
+            looked: Default::default(),
         };
         let mut g = Some(load(&http, "acme/kept").await.unwrap());
         let slow = |_: &Ds| {
@@ -4013,6 +4105,8 @@ mod model {
             ds: Default::default(),
             tail: tokio::sync::watch::channel(0).0,
             refreshed: Default::default(),
+            retaken: Default::default(),
+            looked: Default::default(),
         };
         let mut g = None;
         let result = ready(
@@ -4158,14 +4252,12 @@ mod model {
             );
             // (deleted through the other: not read from what this one holds)
             assert_eq!(ask(b, "DELETE", &s, "", "").await.status, 204);
-            tokio::time::sleep(REFRESH).await;
             assert_eq!(ask_as(a, token, "GET", &q, "", "").await.status, 404);
         }
     }
 
-    /// Why: a reader that stays is not left at a tail another gateway moved, nor told it is up
-    /// to date there: it reads on by its next keep-alive, and a long poll that cannot tell
-    /// says nothing of being up to date.
+    /// Why: a reader that stays is not left at a tail another gateway moved: it reads on by its
+    /// next keep-alive, or once another read here takes the stream over again.
     #[tokio::test]
     async fn a_live_reader_reads_on_past_another_gateway_s_takeover() {
         let (node, _n, _d) = node().await;
@@ -4190,22 +4282,117 @@ mod model {
         let mut c = sse(&mut seen, "\"upToDate\":true").await;
         assert_eq!(ask(b, "POST", s, TEXT, "two").await.status, 204);
         until(&mut c, &mut seen, "data:two").await;
-        // (taken over again just after this gateway did, which it does once a `REFRESH`: the
-        // last it did is held off this test's clock)
+        // (taken over again just after this gateway did, which it does once a `REFRESH`: a
+        // read waits for it, and wakes the live reader with what it brought)
         let mine = a_http.part::<Durable>().streams.held("acme/stays", 9);
-        *mine.refreshed.lock() = Some(leader0_gateway::clock::now() + Duration::from_secs(3600));
         let more = ask(b, "POST", s, TEXT, "three").await;
-        let now = format!("{s}?offset=now&live=long-poll");
+        *mine.retaken.lock() = Some(leader0_gateway::clock::now());
+        let now = format!("{s}?offset=now");
+        let began = leader0_gateway::clock::now();
         let got = ask_as(a, "reader", "GET", &now, "", "").await;
-        assert_eq!((got.status, got.h("stream-up-to-date")), (204, None));
-        assert!(got.h("stream-next-offset") < more.h("stream-next-offset"));
-        // (and an SSE read begun then is told once this gateway can)
-        let mut late = String::new();
-        let mut c = sse(&mut late, ": keep-alive").await;
-        assert!(!late.contains("upToDate"), "{late}");
-        *mine.refreshed.lock() = None;
-        until(&mut c, &mut late, "\"upToDate\":true").await;
-        assert!(late.contains("data:three"), "{late}");
+        assert!(leader0_gateway::clock::elapsed(began) >= REFRESH / 2);
+        assert_eq!(
+            (got.h("stream-next-offset"), got.h("stream-up-to-date")),
+            (more.h("stream-next-offset"), Some("true"))
+        );
+        until(&mut c, &mut seen, "data:three").await;
+    }
+
+    /// Why: nodes that do not say whether this gateway still holds a stream prove nothing: a
+    /// read gives what it has, not marked nor kept, one with nothing to give is asked again
+    /// (503) and not told of an end, and the gateway does not let the stream go for it. An SSE
+    /// read is told it is up to date once they say.
+    #[tokio::test]
+    async fn a_read_the_nodes_do_not_vouch_for_is_not_marked() {
+        let (node, _n, _d) = node().await;
+        let (http, at) = door(node, |h| h.keep_alive = Duration::from_millis(100)).await;
+        let s = "/v1/stream/unsaid";
+        let close = "content-type: text/plain\r\nstream-closed: true\r\n";
+        assert_eq!(ask(at, "PUT", s, close, "a").await.status, 201);
+        let held = http.part::<Durable>().streams.held("acme/unsaid", 9);
+        let epoch = async || held.ds.read().await.as_ref().unwrap().owner.epoch();
+        let mine = epoch().await;
+        let hour = Duration::from_secs(3600);
+        let unsaid = (mine, leader0_gateway::clock::now() + hour, None);
+        *held.looked.lock().await = Some(unsaid);
+        let got = ask(at, "GET", s, "", "").await;
+        assert_eq!((got.status, &got.body[..]), (200, "a"));
+        assert_eq!(got.h("stream-up-to-date"), None);
+        assert_eq!(got.h("stream-closed"), None);
+        assert_eq!(got.h("cache-control"), Some("no-store"));
+        let poll = ask(at, "GET", &format!("{s}?offset=-1&live=long-poll"), "", "").await;
+        assert_eq!((poll.status, poll.h("stream-up-to-date")), (200, None));
+        for q in ["?offset=now", "?offset=now&live=long-poll"] {
+            let got = ask(at, "GET", &format!("{s}{q}"), "", "").await;
+            assert_eq!(got.status, 503, "{got:?}");
+        }
+        let mut c = TcpStream::connect(at).await.unwrap();
+        let head =
+            format!("GET {s}?offset=-1&live=sse HTTP/1.1\r\nauthorization: Bearer acme\r\n\r\n");
+        c.write_all(head.as_bytes()).await.unwrap();
+        let mut seen = String::new();
+        until(&mut c, &mut seen, ": keep-alive").await;
+        assert!(
+            seen.contains("data:a") && !seen.contains("upToDate"),
+            "{seen}"
+        );
+        *held.looked.lock().await = None;
+        until(&mut c, &mut seen, "\"streamClosed\":true").await;
+        let tag = format!("if-none-match: {}\r\n", got.h("etag").unwrap());
+        let told = ask(at, "GET", s, &tag, "").await;
+        assert_eq!(
+            (told.status, told.h("stream-up-to-date")),
+            (200, Some("true"))
+        );
+        assert_eq!(epoch().await, mine);
+    }
+
+    /// Why: a look at the nodes proves a read's end only if it began after the read did (model
+    /// rule `look_after`), and of the owner it asked about; one serves every read that waited
+    /// for it, whatever it said: each asking its own, a stream's live readers would queue its
+    /// appends behind them.
+    #[tokio::test]
+    async fn one_look_serves_the_reads_that_began_before_it() {
+        let held = Streams::default().held("s", 1);
+        let asked = std::cell::Cell::new(0);
+        let look = |says: Option<bool>| {
+            let asked = &asked;
+            async move {
+                asked.set(asked.get() + 1);
+                says.ok_or_else(|| anyhow::anyhow!("no answer").into())
+            }
+        };
+        let now = leader0_gateway::clock::now;
+        let old = now();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let t = now();
+        assert_eq!(proven(&held, (1, t), look(None), t).await, Some(true));
+        assert_eq!(asked.get(), 0, "claimed since it began");
+        for says in [Some(true), Some(false), None] {
+            let (n, t) = (asked.get(), now());
+            assert_eq!(proven(&held, (1, old), look(says), t).await, says);
+            assert_eq!(proven(&held, (1, old), look(Some(true)), t).await, says);
+            assert_eq!(asked.get(), n + 1, "one look for both");
+            assert_eq!(
+                proven(&held, (2, old), look(Some(true)), t).await,
+                Some(true)
+            );
+            assert_eq!(asked.get(), n + 2, "another owner's look");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// Why: a reader's request takes a lost stream over once a `REFRESH`, and says how long
+    /// the next waits.
+    #[test]
+    fn a_lost_stream_is_retaken_once_a_refresh() {
+        let held = Streams::default().held("s", 1);
+        assert_eq!(held.retake_in(), None);
+        let wait = held.retake_in().unwrap();
+        assert!(wait <= REFRESH && wait > REFRESH / 2, "{wait:?}");
+        let ago = leader0_gateway::clock::now().checked_sub(REFRESH).unwrap();
+        *held.retaken.lock() = Some(ago);
+        assert_eq!(held.retake_in(), None);
     }
 
     /// Why: a producer's retry is judged by its identity first (PROTOCOL.md 5.2.1): a
@@ -4438,7 +4625,9 @@ mod model {
             let rt = tokio::runtime::Runtime::new().unwrap();
             rt.block_on(async {
                 let (node, _n, _d) = node().await;
-                let gws = [door(node, |_| {}).await.1, door(node, |_| {}).await.1];
+                let ((a, a_at), (b, b_at)) = (door(node, |_| {}).await, door(node, |_| {}).await);
+                let gws = [a_at, b_at];
+                let held = [a, b].map(|h| h.part::<Durable>().streams.held("acme/fresh", 9));
                 let s = "/v1/stream/fresh";
                 let tail = |g: &Got| g.h("stream-next-offset").unwrap().to_string();
                 let mut end = tail(&ask(gws[0], "PUT", s, TEXT, "").await);
@@ -4448,7 +4637,7 @@ mod model {
                         0..=2 => {
                             let m = (b'a' + i as u8) as char;
                             let mut got = ask(gws[g], "POST", s, TEXT, &m.to_string()).await;
-                            if got.status == 503 {
+                            if got.status == 503 && got.body.contains("deleted below") {
                                 // (deleted through the other: nothing stored, and asked again)
                                 got = ask(gws[g], "POST", s, TEXT, &m.to_string()).await;
                             }
@@ -4463,6 +4652,8 @@ mod model {
                             (end, all) = (tail(&made), String::new());
                         }
                         _ => {
+                            // (each may take the stream over: no `REFRESH` to wait out)
+                            *held[g].retaken.lock() = None;
                             let tag = kept[g].as_ref().and_then(|k| k.h("etag"));
                             let more = tag.map(|t| format!("if-none-match: {t}\r\n"));
                             let got = ask_as(gws[g], "reader", "GET", s, &more.unwrap_or_default(), "").await;
@@ -4471,9 +4662,8 @@ mod model {
                             }
                             let got = kept[g].as_ref().unwrap();
                             assert_eq!(got.status, 200, "{got:?}");
-                            if got.h("stream-up-to-date").is_some() {
-                                assert_eq!((&tail(got), &got.body), (&end, &all));
-                            }
+                            assert_eq!(got.h("stream-up-to-date"), Some("true"));
+                            assert_eq!((&tail(got), &got.body), (&end, &all));
                         }
                     }
                 }

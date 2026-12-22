@@ -62,11 +62,14 @@
 //!   check); off, it always carries it, and another gateway's appends, or a stream created
 //!   again, are judged by the timer of what this gateway saw before:
 //!   `MC_durable_carried_timer`.
-//! - `prove_tail`: a read marks its answer up to date only if the nodes say, asked after the
-//!   read began, that this gateway's owner still holds the stream (`read_from`'s
-//!   `Owner::current`); off, from the log's length as the gateway last knew it, which another
-//!   gateway's takeover left behind: `MC_durable_cached_tail`. (One not so marked takes the
-//!   stream over again, `found`'s `lost`: here, an `expire` and another read.)
+//! - `prove_tail`: a read marks its answer up to date only if this gateway's owner is proven to
+//!   have held the stream since the read began (`proven`: its claim, or a look at the nodes);
+//!   off, from the log's length as the gateway last knew it, which another gateway's takeover
+//!   left behind: `MC_durable_cached_tail`. (One that lost the stream takes it over again and
+//!   reads: here, an `expire` and another read.)
+//! - `look_after`: the look began after the read did (`Held::looked`, which one read leaves for
+//!   the others); off, any look that said this owner holds the stream will do, and a takeover
+//!   between it and the read is missed: `MC_durable_old_look`.
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
 
@@ -120,6 +123,8 @@ struct Gateway {
     /// A read under way (with `tails`), under the stream's lock: the log's generation and
     /// length when it began, every entry of which was acknowledged.
     reading: Option<(u8, u8)>,
+    /// A look said its owner holds the stream (kept with `look_after` off).
+    looked: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -163,6 +168,7 @@ struct Durable {
     timer_at_load: bool,
     same_end: bool,
     prove_tail: bool,
+    look_after: bool,
     /// Whether to explore a read's beginning and its answer as two steps, which other
     /// gateways' come between (`FreshTail`).
     tails: bool,
@@ -250,6 +256,7 @@ impl Durable {
         let now = gw_clock(st, g);
         let log_len = st.log.len() as u8;
         let gw = &mut st.gw[g];
+        gw.looked = false;
         // (rule `same_end`: a reload that finds the name the same incarnation and the log's
         // end where this gateway last saw it carries `idle_since` across, as `ready` carries
         // it across its reload of the same `Config::id` and `owner.len()`; the code before,
@@ -356,7 +363,8 @@ impl Durable {
         let mut st = st.clone();
         let gw = &mut st.gw[g];
         gw.reading = None;
-        let marked = gw.holds || !self.prove_tail;
+        gw.looked |= !self.look_after && gw.holds;
+        let marked = gw.holds || gw.looked || !self.prove_tail;
         // (of the generation the read began in, or a later one: a delete that came since
         // leaves nothing of the old one to miss)
         let (generation, len) = (gw.generation, gw.log_len);
@@ -536,6 +544,7 @@ const BASE: Durable = Durable {
     timer_at_load: true,
     same_end: true,
     prove_tail: true,
+    look_after: true,
     tails: false,
     skewed: false,
 };
@@ -675,6 +684,13 @@ pub fn cases() -> Vec<Case> {
                 ..BASE
             })
         }),
+        case("durable/MC_durable_old_look", Some("FreshTail"), || {
+            run(Durable {
+                tails: true,
+                look_after: false,
+                ..BASE
+            })
+        }),
     ]
 }
 
@@ -755,6 +771,7 @@ mod tests {
                 Some("FreshTail"),
                 939,
             ),
+            ("durable/MC_durable_old_look", true, Some("FreshTail"), 6899),
         ];
         assert_eq!(got, want);
     }

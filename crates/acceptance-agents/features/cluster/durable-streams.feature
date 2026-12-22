@@ -39,8 +39,8 @@ Feature: A client of the Durable Streams protocol reads and writes through the g
     When tenant "acme" creates durable stream "shared" with content type "text/plain"
     And tenant "acme" appends "a" to durable stream "shared"
     Then tenant "acme" reads "a" from durable stream "shared", up to date
-    And node 1 is stopped
-    When tenant "acme" appends "b" to durable stream "shared" through the second gateway
+    When node 1 is stopped
+    And tenant "acme" appends "b" to durable stream "shared" through the second gateway
     Then tenant "acme" reads "ab" from durable stream "shared", up to date
     When tenant "acme" appends "c" to durable stream "shared" through the second gateway
     Then tenant "acme" reads "abc" from durable stream "shared", up to date
