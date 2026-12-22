@@ -1285,6 +1285,7 @@ the nodes and not on all. A stream is on `target_copies` nodes (3), or as many a
   node added to the list takes a share of the streams without moving any between the others.
   In a cluster of no more nodes than copies, each in its own failure domain, every node holds
   every stream, as before.
+  A node keeps the answers for the streams it was last asked for, with the list (`node::placed`).
 - **Only a stream's nodes store it.** One of them accepts an append, takes its own copy and
   hands the batch to the others; the ack's copies are among them. A node asked to replicate a
   batch of a stream it does not hold refuses, and repair fetches only the logs of the streams
