@@ -138,6 +138,9 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   And a node a stream moves to is handed its checkpoint: before, the next owner of a stream whose
   every node was replaced while none held it was handed none.
 
+- A node on which an owner died in the middle of its takeover no longer refuses what the
+  owner before it left: that one's checkpoint reaches the next owner.
+
 - A cluster's nodes that settled under a list without a node it left out while that node was down
   promise no claim of a stream it may hold a plain writer's batch of, until it is back
   (`leader0_settled_without{node}`, docs/runbooks/replace-a-node.md). Before, an owner could claim

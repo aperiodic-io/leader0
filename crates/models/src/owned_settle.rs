@@ -27,6 +27,9 @@
 //!   next request tells node `n` so (`Own`'s `ckpt`).
 //! - `Stray(n)`: node `n` promises a claim newer than the owner that then fails: the fence
 //!   stays, and no log comes with it.
+//! - `Dead(n)` (only with `dies`): that claim won first, and its log reached node `n`; it died
+//!   before it brought `n` any batch or mark. `Trim(n)`: retention takes X at `n`, once
+//!   acknowledged (not with `ckpts`: retention keeps a checkpoint).
 //! - `Promise(n)`, `Own`: the next claim, by `decide::claimed`: a majority of the new list and
 //!   of each list named. A node new to the stream promises only once settled (`gained_refuses`).
 //! - `GiveUp(n)` (`Node::hand_off_stream`): a node the list leaves out hands X's batch, then its
@@ -63,6 +66,11 @@
 //! - `keeps_ckpt`: a copy handed off or pulled brings its checkpoint, and takes none from a node
 //!   that holds it (`owned::decide::gone_of`). Off, how far the copy is held drops the
 //!   checkpoint below it, as an owner's word of what retention took does.
+//! - `older_marks` (only with `dies`): a node whose copy names a newer log, one that goes on from
+//!   the log it is handed or pulls, keeps its own and takes the other's marks: how far it is held,
+//!   and its checkpoint. Off, as the code was, it refuses the older log and its marks with it: one
+//!   that an owner reached and died, in its takeover, may stay alone, and knows nothing of what
+//!   retention took. (`owned::decide::accept`)
 //! - `sources_go_by`: a copy is taken only of a node heard to go by the list: one still on the
 //!   old list may take the owner's next write after.
 
@@ -100,6 +108,7 @@ struct Rules {
     same_list: bool,
     old_counts: bool,
     keeps_ckpt: bool,
+    older_marks: bool,
 }
 
 const ALL: Rules = Rules {
@@ -113,6 +122,7 @@ const ALL: Rules = Rules {
     same_list: true,
     old_counts: true,
     keeps_ckpt: true,
+    older_marks: true,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
@@ -145,11 +155,17 @@ struct Node {
     marked: bool,
     /// It took X for retention's.
     gone: bool,
+    /// With `dies`: its copy names the log of the claim that died in its takeover, which goes on
+    /// from the newest owner's; retention took X here, or a copy said so; and a copy it asked for
+    /// names that log too, X held.
+    dead: bool,
+    went: bool,
+    saw_dead: bool,
 }
 
 impl Node {
     fn holds_x(&self) -> bool {
-        self.batch && self.log
+        (self.batch || self.went) && self.log
     }
 
     fn fenced(&self) -> bool {
@@ -169,11 +185,18 @@ struct State {
     /// The checkpoint is on as many nodes as an acknowledgement needs, and the claim was told it.
     ckpt: bool,
     claim_ckpt: bool,
+    /// With `dies`: the lists named to the claim that fails (`stray`), and whether it was told X.
+    dead_heard: u8,
+    dead_has: bool,
+    /// Retention took X somewhere: a node that lacks it takes it for gone rightly.
+    trimmed: bool,
 }
 
 struct OwnedSettle {
     r: Rules,
     ckpts: bool,
+    /// The claim that fails may win and die in its takeover, and retention may take X.
+    dies: bool,
     old: u8,
     new: u8,
 }
@@ -218,6 +241,16 @@ impl OwnedSettle {
             return;
         }
         to.log = newest || self.r.newest_wins && to.log;
+    }
+
+    /// What a copy of the newest owner's log says besides: that the dead claim's follows it
+    /// (`dead`), and that X is held where it is from (`held`), so gone if `to` lacks it. One
+    /// that names the dead claim's log itself takes that of an older only with `older_marks`.
+    fn take_marks(&self, to: &mut Node, was: &Node, newest: bool, dead: bool, held: bool) {
+        if self.dies && newest && (dead || !was.dead || self.r.older_marks) {
+            to.dead |= dead;
+            to.went |= held && !to.batch;
+        }
     }
 
     /// The checkpoint as `to` takes a copy (`take`), of the newest log with `ckpt` or without.
@@ -319,6 +352,28 @@ impl Model for OwnedSettle {
             if promises && !c.stray && !s.owns {
                 let mut t = *s;
                 t.nodes[n].stray = true;
+                if self.dies {
+                    t.dead_heard |= Self::named(&c);
+                    t.dead_has |= c.holds_x();
+                }
+                out.push(t);
+            }
+            // Dead(n): the claim that failed won first, and its log reached node `n` before it
+            // died: none of the batches or marks it goes on from (`Coordinator`'s adoption, its
+            // catch-up a step after). (One that was told of no X keeps X from being acknowledged:
+            // not followed.)
+            let strays = Self::mask(s, |c| c.stray);
+            let won = s.dead_has && self.enough(strays, s.dead_heard | 0b01);
+            if self.dies && won && self.serves(s, n) && !c.promised && !c.dead && !s.owns {
+                let mut t = *s;
+                let d = &mut t.nodes[n];
+                (d.stray, d.log, d.dead) = (true, true, true);
+                out.push(t);
+            }
+            // Trim(n): retention takes X, acknowledged
+            if self.dies && !self.ckpts && s.acked && c.batch && c.log && !c.released {
+                let mut t = *s;
+                (t.nodes[n].batch, t.nodes[n].went, t.trimmed) = (false, true, true);
                 out.push(t);
             }
             // Promise(n)
@@ -339,11 +394,16 @@ impl Model for OwnedSettle {
                     let mut t = *s;
                     for m in nodes(self.new) {
                         t.nodes[m].batch |= c.batch;
+                        let was = t.nodes[m];
                         self.take(&mut t.nodes[m], c.log);
-                        self.take_ckpt(&mut t.nodes[m], c.log, c.ckpt);
+                        self.take_marks(&mut t.nodes[m], &was, c.log, c.dead, c.holds_x());
+                        if c.dead || !was.dead || self.r.older_marks {
+                            self.take_ckpt(&mut t.nodes[m], c.log, c.ckpt);
+                        }
                     }
                     let d = &mut t.nodes[n];
                     (d.released, d.batch, d.log, d.ckpt) = (true, false, false, false);
+                    (d.dead, d.went) = (false, false);
                     out.push(t);
                 }
                 continue;
@@ -392,11 +452,15 @@ impl Model for OwnedSettle {
                     d.batch |= followed && (from_new || from_left);
                     if self.r.pull_every || self.gained(n) {
                         self.take(d, c.saw_log);
-                        self.take_ckpt(d, c.saw_log, c.saw_ckpt);
-                        d.gone = d.log && !d.batch && c.saw_held;
+                        // (retention took it somewhere: what is not here now went with it)
+                        d.gone = d.log && !d.batch && c.saw_held && !s.trimmed;
+                        self.take_marks(d, &c, c.saw_log, c.saw_dead, c.saw_held);
+                        if c.saw_dead || !c.dead || self.r.older_marks {
+                            self.take_ckpt(d, c.saw_log, c.saw_ckpt);
+                        }
                     }
                     (d.looked, d.saw_log, d.saw_held) = (false, false, false);
-                    (d.saw_ckpt, d.saw_left) = (false, false);
+                    (d.saw_ckpt, d.saw_left, d.saw_dead) = (false, false, false);
                     d.settled = true;
                     out.push(t);
                 }
@@ -419,6 +483,8 @@ impl Model for OwnedSettle {
                     (d.saw_log, d.saw_held) = (has(|m| m.log), has(Node::holds_x));
                     let left = nodes(from & !self.new).any(|m| s.nodes[m].batch);
                     (d.saw_ckpt, d.saw_left) = (has(|m| m.ckpt), left);
+                    // (one that holds no X answers with the runs below it: `runs_held`)
+                    d.saw_dead = has(|m| m.dead && m.holds_x());
                 } else if !c.looked {
                     t.nodes[n].looked = true;
                     t.nodes[n].batch |= from_new || has(|m| m.batch);
@@ -472,14 +538,38 @@ impl Model for OwnedSettle {
 }
 
 fn run(r: Rules, old: u8, new: u8) -> CheckResult {
-    let ckpts = false;
-    check_safety(&OwnedSettle { r, ckpts, old, new })
+    let (ckpts, dies) = (false, false);
+    check_safety(&OwnedSettle {
+        r,
+        ckpts,
+        dies,
+        old,
+        new,
+    })
 }
 
 /// `run`, where X is a checkpoint.
 fn ckpts(r: Rules, old: u8, new: u8) -> CheckResult {
-    let ckpts = true;
-    check_safety(&OwnedSettle { r, ckpts, old, new })
+    let (ckpts, dies) = (true, false);
+    check_safety(&OwnedSettle {
+        r,
+        ckpts,
+        dies,
+        old,
+        new,
+    })
+}
+
+/// `run`, where the claim that fails may die in its takeover; X is a checkpoint, or retention's.
+fn dies(r: Rules, ckpts: bool, old: u8, new: u8) -> CheckResult {
+    let dies = true;
+    check_safety(&OwnedSettle {
+        r,
+        ckpts,
+        dies,
+        old,
+        new,
+    })
 }
 
 fn off(f: fn(&mut Rules)) -> Rules {
@@ -547,6 +637,21 @@ pub fn cases() -> Vec<Case> {
         holds("owned_settle/MC_owned_settle_ckpt_replace_all", || {
             ckpts(ALL, A, BC)
         }),
+        // (an owner that died in its takeover left its log on a node, and nothing it goes on from)
+        holds("owned_settle/MC_owned_settle_dies_trimmed", || {
+            dies(ALL, false, ABC, A)
+        }),
+        holds("owned_settle/MC_owned_settle_dies_ckpt", || {
+            dies(ALL, true, ABC, A)
+        }),
+        gone("owned_settle/MC_owned_settle_dies_older_refused", || {
+            dies(off(|r| r.older_marks = false), false, ABC, A)
+        }),
+        case(
+            "owned_settle/MC_owned_settle_dies_older_refused_ckpt",
+            Some("CkptKept"),
+            || dies(off(|r| r.older_marks = false), true, ABC, A),
+        ),
         // (the code as it was: a node that stays pulls nothing)
         lost("owned_settle/MC_owned_settle_gained_only", || {
             run(off(|r| r.pull_every = false), ABCDE, ABC)
@@ -612,6 +717,7 @@ mod tests {
         OwnedSettle {
             r,
             ckpts: false,
+            dies: false,
             old: ABCDE,
             new: ABC,
         }
@@ -667,6 +773,7 @@ mod tests {
         let to = |r, old, new| OwnedSettle {
             r,
             ckpts: false,
+            dies: false,
             old,
             new,
         };
@@ -708,6 +815,7 @@ mod tests {
         let m = OwnedSettle {
             r: ALL,
             ckpts: false,
+            dies: false,
             old: ABC,
             new: 0b11100,
         };
@@ -744,7 +852,14 @@ mod tests {
 
     /// The others (CI's models job runs them, built with optimisation:
     /// `cargo test --release -p leader0-models -- --include-ignored`).
-    const BIG: [(&str, usize); 12] = [
+    const BIG: [(&str, usize); 16] = [
+        ("owned_settle/MC_owned_settle_dies_trimmed", 373127),
+        ("owned_settle/MC_owned_settle_dies_ckpt", 440913),
+        ("owned_settle/MC_owned_settle_dies_older_refused", 222492),
+        (
+            "owned_settle/MC_owned_settle_dies_older_refused_ckpt",
+            394415,
+        ),
         ("owned_settle/MC_owned_settle_ckpt_shrink", 138624),
         ("owned_settle/MC_owned_settle_ckpt_replace", 6791460),
         ("owned_settle/MC_owned_settle_config_counts", 832610),

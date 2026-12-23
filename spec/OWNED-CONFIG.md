@@ -367,6 +367,18 @@ how far its own is held, though a newer claim fenced it, and keeps the fence
 (`owned::decide::accept`). No owner sends it and none counts its answer, so an owner fenced out
 stays so.
 
+A gap this section named is closed:
+
+- **An owner that died in its takeover** (`OwnedSettle`'s `older_marks`) left its log, with none of
+  its events yet, on the nodes it reached first. Such a node ranks newest, and refused the older
+  owner's copy whole: with it went the word of how far retention took that log, and its checkpoint
+  (`MC_owned_settle_dies_older_refused`, `_ckpt`). Now it takes those marks, where its own log goes
+  on from the older one, and keeps its own log and fence (`owned::decide::older_marks`).
+
+Tests, each failed first: `a_node_an_owner_died_at_takes_the_checkpoint_of_the_owner_before`
+(crates/cluster/tests/owned.rs) and `a_node_an_owner_died_at_takes_the_marks_of_the_log_before`
+(crates/node/src/node/props_edition.rs).
+
 **Known gaps**, by reading the code; none has a test, and all were there before:
 
 - **A list a node skipped.** A node that was down while a list came and went goes from the one before
@@ -375,11 +387,6 @@ stays so.
   with no log, and count: it can settle on an old log before the skipped list's nodes hand off, and a
   claim then numbers over acknowledged events. `leader0-node place` gives no list while two nodes have
   not settled, `--force` aside.
-- **An owner that died in its takeover** leaves its log, with none of its events yet, on the nodes it
-  reached first. Such a node ranks newest, and refuses the older owner's copy: with it go the word of
-  how far retention took that log, and its checkpoint. If it alone stays, the next owner may number
-  over acknowledged events above what retention took everywhere, or be handed no checkpoint. In
-  `OwnedSettle` a failed claim leaves its fence and no log, so it does not show this.
 - **A joiner that a hand-off gave a log** counts its config's list again, and waits for a lost node
   only that names (docs/runbooks/replace-a-node.md, 6).
 - **A joiner that hears no old node but one with no owner's log** ignores the lists that one names.

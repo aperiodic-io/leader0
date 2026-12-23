@@ -2645,6 +2645,36 @@ mod model_owner_shrunk {
         }
         takes_both(&c, on[0], stream).await;
     }
+
+    /// Why (OwnedSettle rule `older_marks`, `MC_owned_settle_dies_older_refused_ckpt`): an owner
+    /// that died in its takeover left its log, with no event, on the one node that stays, which
+    /// the owner before it never told of its checkpoint. That log ranks newest, and the copies
+    /// the node asks for name the older: refused whole, the next owner is handed no checkpoint.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_an_owner_died_at_takes_the_checkpoint_of_the_owner_before() {
+        let stream = "shrunk/died";
+        let (c, on) = five(stream).await;
+        let own = |epoch, log: &[(u64, u64)], acked, ckpt| Control::Own {
+            stream: stream.into(),
+            epoch,
+            log: log.to_vec(),
+            batch: None,
+            gone: 0,
+            acked,
+            ckpt,
+            handed: false,
+        };
+        for &i in &on[1..] {
+            assert_eq!(ask(&c, i, own(1, &[(1, 0)], 1, Some(0))).await.3, None);
+        }
+        promise(&c, on[0], stream, 2).await;
+        let died = own(2, &[(1, 0), (2, 1)], 0, None);
+        assert_eq!(ask(&c, on[0], died).await.3, None);
+        place(&c, 2, 1).await;
+        settle(&c, &on[..1]).await;
+        let copy = c.nodes[on[0]].local.owned.get(stream).unwrap();
+        assert_eq!((copy.acked, copy.ckpt), (1, Some(0)));
+    }
 }
 
 /// An addon's fork over a cluster's nodes (`ForkHost`, which `owner::Forks` is there).
