@@ -19,6 +19,17 @@ Feature: Tenants reach the node through the gateway and nothing else
     Then the tenant "acme" reads 20 batches of stream "acme/session-1" from every node
     And the tenant "acme" reads 10 batches of stream "acme/session-2" from every node
 
+  Scenario: A batch sent again after its answer was lost is stored once, and its sender told it was stored already
+    A client that hears nothing sends its batch again. It is told that the batch is stored, and
+    that it was before: a gateway that counts what a tenant stores counts it once.
+    Given a 1-node cluster with 1 MiB segments
+    And a gateway where tenant "acme" holds a token for "acme/"
+    When the tenant "acme" appends a batch of 500 bytes to stream "acme/session-1" and loses its answer
+    And node 0 is killed and restarted
+    And the tenant "acme" sends that batch of 500 bytes to stream "acme/session-1" again
+    Then the tenant is told the batch is stored, and was before it was sent again
+    And the tenant "acme" reads 1 batches of stream "acme/session-1" from every node
+
   Scenario: A tenant follows more streams than its feeds would hold, with one feed, past a node's death
     A tenant's feeds are 4,096 at most, one a stream: a feed of several streams is one for any
     number of them. When the node dies it ends, and the tenant opens it again with the

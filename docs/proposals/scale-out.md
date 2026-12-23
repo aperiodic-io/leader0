@@ -38,12 +38,14 @@ fails): the key holds the version and not only the hash, or a newer list of the 
 missed; it covers addresses, or a node that moved is not found; and "the same" stands for the list
 that was named in the ask, not for one adopted while the answer was on its way.
 
-## 2. Repair of several peers at once
+## 2. Repair of several peers at once (built)
 
-A pass follows up to 8 peers at a time. A stream's records may then come from two peers at once;
-the store already takes a batch by its identity, so the second is a duplicate. The pass, and so a
-settle, ends when each follow has ended, and each peer's position moves only past what this node
-stored of that peer's log. A peer that does not answer costs its own follow.
+A pass follows up to 8 peers at a time. The pass, and so a settle, ends when each follow has, and a
+peer's position moves only past what this node holds of that peer's log. A peer that does not
+answer costs its own follow. Peers hold the same logs, so a log is fetched by one follow at a time,
+and the other waits for it at the end of its page: passing it over would lose the batches if the
+first follow's peer failed. It waits a while, not for good: that peer may hang (`ParallelRepair`,
+`crates/models/src/parallel_repair.rs`).
 
 ## 3. A stream's nodes, remembered
 

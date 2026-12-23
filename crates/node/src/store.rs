@@ -1160,6 +1160,8 @@ pub struct Store {
     /// One checkpoint at a time: the database's view moves only forward. Holds the checkpoint
     /// on disk, encoded.
     writing: Mutex<Vec<u8>>,
+    /// Held from a checkpoint's begin to its end (`Store::begin`).
+    turn: Arc<tokio::sync::Mutex<()>>,
     /// Checkpoints taken and not yet written: their streams count as written, so none leaves
     /// RAM meanwhile (the Dormant model in crates/models/src/store.rs, `MC_dormant_evict_in_flight`).
     in_flight: AtomicU64,
