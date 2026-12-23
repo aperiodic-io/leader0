@@ -1,6 +1,6 @@
 [package]
 name = "leader0-bench"
-description = "The mesh driver of the wall-clock perf gate (bench/perf-gate): producers and feeds against a running cluster, one JSON line of rates and stalls"
+description = "The driver of the wall-clock perf gate (bench/perf-gate) and of many streams (bench/scale): producers and feeds against a running cluster, one JSON line of rates and stalls"
 edition.workspace = true
 license.workspace = true
 # (never published: the perf gate's driver)

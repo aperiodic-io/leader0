@@ -2,9 +2,10 @@
 
 What is checked, with which tool, to what bound, and what is left out. Every check runs in CI
 on each pull request (`leader0-models`, the Rust model checker of `crates/models`, Core's models,
-and a build's own models on its runner, which a public tree does not hold, in the `tla` job; Kani in `kani`, a crate's proofs again when the files they reach change, and all of them in
-`nightly.yml`; the property and model tests in `test`), with bigger bounds in
-`nightly.yml`, which runs when someone dispatches it, not on a schedule; `formal-coverage` fails a pull request whose changed code no property or model
+and a build's own models on its runner, which a public tree does not hold, in the `tla` job; Kani in `kani`, a crate's proofs again when the files they reach change; the property and model tests in `test`). This tree has no `nightly.yml`:
+what this file says of a nightly job (bigger bounds, more seeds, every mutant) is run by hand here,
+and `scale.yml`, dispatched by hand, runs only `leader0-cluster`'s scenarios tagged `@memory`,
+`@stress` or `@nightly` and the many-streams bench. `formal-coverage` fails a pull request whose changed code no property or model
 test runs (below). The TLA+ specs and TLC went in an earlier change: each protocol model is a Rust model in
 `crates/models`, named here by the model and its file (`Retire` in
 `crates/models/src/store.rs`), and `private:scripts/spec-paths.py check` fails on any path this file cites

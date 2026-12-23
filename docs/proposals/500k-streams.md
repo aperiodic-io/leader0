@@ -1,6 +1,6 @@
 # Proposal: 500,000 streams on one node
 
-Status: proposed, 2026-12-23. Nothing here is built. Lines are of `95ba370`. Every number is
+Status: approved, 2026-12-23 ([Decisions](#decisions)). PR 1 is built. Lines are of `95ba370`. Every number is
 measured, with its command [below](#how-it-was-measured), unless marked *code* (read, not run) or
 *estimate*.
 
@@ -35,7 +35,7 @@ every append and read takes.
    database that uses its freed pages again.
 6. **Then moving streams**: several at once, which scale-out plans already. A replaced node needs
    nothing. **And guard it all**: a perf-gate row with more streams than fit in RAM on each pull
-   request, and 500,000 each night.
+   request, and 500,000 by hand.
 
 7. **Dropped:** a sharded store lock, a smaller index entry, splitting `streams.redb`, a parallel
    rebuild. The reasons are [below](#not-worth-building-for-this).
@@ -63,6 +63,11 @@ holds 500,000 streams, does all of this at once, and keeps every invariant of AG
 | Archive or tier | a pass within its interval of 5 s, the hourly look with no long hold | about 1.2 s (*estimate*, from 46 µs a changed stream); the look holds the lock 0.7 s | 5 s; 20 ms |
 | `/metrics` | series, and time to answer | 243, under 0.1 s; **0.8 to 1.6 s with the positions** | no series a stream, 0.1 s |
 | File descriptors | | 19 to 25, and one a connection | |
+
+**All of it at once**, which the rows above measure apart: `bench/scale/run.py`, on the same kind of
+machine at `f78f6aa`'s node, gives an ack of 4.0 / 225 ms and 3,611 MiB on one node, 75 / 1,193 ms
+and 1,995 MiB on three, a scrape of 1.8 s, a start after a kill in 5 to 6 s, and a replaced node
+whole in 203 s.
 
 **Why this mix.** A platform with this many streams has one per agent session, device or
 conversation, and most of those are over or idle. One in ten active is on the busy side of that. The
@@ -262,18 +267,19 @@ spoiling it, and 15 and 16 are for owned streams.
 
 **1. The driver, and what guards the number.** The load of this document as a target of
 `leader0-bench` (`streams`: load, mix, positions), and three uses of it:
-- *A perf-gate row on every pull request:* 40,000 streams under a budget of 16 MiB (10,000 hot),
+- *A perf-gate row on every pull request:* 160,000 streams under a budget of 64 MiB (43,000 hot),
   2,000 appends/s with 1% to dormant streams, its ack p99 against the merge base. It takes seconds,
-  and evicts, wakes and checkpoints without a pause. Ten thousand streams stall it a twentieth as
-  long as 174,762 do, so the PR has to show that the row fails on a build that is known to be worse
-  (the eviction run twice); if the fsyncs hide it, the row gates the longest hold for each hot
-  stream instead.
+  and evicts, wakes and checkpoints without a pause. It has to fail on a build that is known to be
+  worse, the eviction's sweep run twice: that one's p99 was 22 to 23 ms against 12 to 16. At 40,000
+  streams and an fsync before each ack, as first planned, the two could not be told apart, so the
+  row runs with write caching.
 - *The scenario `500,000 streams`*, `@stress`, in `memory.feature`: load, the mix without feeds, a
   `kill -9` and a restart under 2 GiB, then every stream's end read back.
-- *`scale.yml`*, each night and by hand: that scenario, and the table of the definition for one node
-  and three, which fails past its targets with a margin for the runner. It is new: MEMORY.md and
-  `spec/README.md` speak of a `nightly.yml` that this repository does not have, so nothing runs its
-  `@stress` scenarios today. This PR corrects them.
+- *`scale.yml`*, by hand only, as no workflow here runs on a schedule: `leader0-cluster`'s
+  scenarios tagged `@memory`, `@stress` or `@nightly`, which nothing ran before it, and the table of the
+  definition for one node and three (`bench/scale/run.py`). A row fails past its limit: the target
+  with a margin for the runner where it is met, and what a node does today where it is not, which
+  the PR that a row waits for lowers.
 
 **2. The append path's locks.** node-scale-up's PR 7 as written there: whether a stream is compacted
 is answered from the config's names, so an append no longer waits for a walk of the positions. That
@@ -282,7 +288,7 @@ append, a node with a position on each stream did no better (204 and 364 ms, aga
 the runs beside them). What the positions cost is their rewrite and the scrape, PRs 10 and 11. It is
 here for what it also brings, the count of what is waited for. Add a gauge of the longest hold since
 the last scrape, by caller: it is the target in the definition, what finds the next cost, and what
-the nightly run asserts for each PR below. *Scenario:* `metrics.feature`, the new metrics after a
+`scale.yml` asserts for each PR below. *Scenario:* `metrics.feature`, the new metrics after a
 load.
 
 **3. The budget.** Under a memory limit, `hot_streams_bytes` unset becomes a sixteenth of it, never
@@ -524,18 +530,23 @@ database; the ack waits for 4 and 5.
   a node lacks, and understate the network.
 - **The network is loopback.** Nothing here measured a hand-off or a rebuild over a real one; PR
   12's proof adds a delay.
-- **A night's run on a shared runner is noisy.** The gate on each pull request compares two builds
-  on one machine; the nightly run holds only the wide limits.
+- **A run on a shared runner is noisy.** The gate on each pull request compares two builds
+  on one machine; `scale.yml` holds only the wide limits.
 
-## Decisions for the owner
+## Decisions
 
-1. **The definition**: a tenth active at 5,000 appends/s, a feed on each active stream. *Recommended
-   as written.* "Every stream active" needs the same PRs; "a feed on every stream" needs about 12
-   GiB.
-2. **The default budget** (PR 3): a node under a large limit takes up to 1 GiB for streams it kept
-   to 256 MiB before. *Recommended*, since the write gate's memory half still holds.
-3. **Series for positions outside a class** (PR 10): capped at 1,000 a node. *Recommended*; an alert
-   on such a stream past the cap needs a class.
+The owner's, 2026-12-23:
+
+1. **The definition is approved as written**: 500,000 streams, 50,000 of them active, 5,000 appends
+   a second of 200 B, a feed on each active stream; an ack's p99 of 25 ms on one node and 50 on
+   three with `copies` 3; the store lock held 20 ms at the longest; 2.5 GiB; a start in 10 s and a
+   rebuild in 10 minutes.
+2. **The default budget** (PR 3) may grow to 1 GiB under a large limit, but only after PRs 4, 5 and
+   17, and only if it is still needed then.
+3. **Series for positions outside a class** (PR 10) are capped at 1,000 a node. An alert on such a
+   stream past the cap needs a class.
+4. **The Enterprise edition's quota of streams** may stay loose: a tenant can pass it by what it
+   starts through other gateways before they hear of it.
 
 ## How it was measured
 

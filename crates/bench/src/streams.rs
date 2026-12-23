@@ -1,0 +1,423 @@
+//! `streams`: many streams on running nodes (docs/proposals/500k-streams.md), in steps that a
+//! gate names in turn (`--steps`), with a node killed, replaced or measured between two runs:
+//!
+//! - `load` gives each stream one batch;
+//! - `positions` commits one reader group's position at the end of each stream;
+//! - `mix` offers appends on an open loop, `--rate` a second in all, to `--active` of the streams
+//!   and `--cold` percent of them to any, beside `--subscribers` live feeds of the active ones;
+//! - `ends` asks each of the first `--copies` nodes for every stream's end, and fails if one is not
+//!   where its last ack left it (of as many copies as nodes: every node is asked).
+//!
+//! An append's latency runs from when it was due, so a node that stalls is charged for every
+//! append it held up, not for the one it was asked. How far each stream was written is kept in
+//! `streams.seqs` beside the cluster file, for the next run. Each step prints one JSON line.
+
+use crate::{Args, clock, percentile, wall_us};
+use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
+use leader0_cluster::client::{MeshClient, Refused};
+use leader0_cluster::proto::{Batch, Control, Kind, LogId, Subscribe};
+use leader0_cluster::transport::Addr;
+use serde_json::{Value, json};
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::task::JoinSet;
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum Step {
+    Load,
+    Positions,
+    Mix,
+    Ends,
+}
+
+/// Connections the requests go over, and feeds a connection carries (a node takes 1,024).
+const CONNS: usize = 8;
+const FEEDS: usize = 1_000;
+/// In a stream's sequence: an append of it is in flight.
+const BUSY: u32 = 1 << 31;
+
+/// The nodes, and what every step needs of them.
+struct Nodes {
+    addrs: Vec<Addr>,
+    token: String,
+    args: Args,
+}
+
+fn name(i: usize) -> String {
+    format!("many/s{i:07}")
+}
+
+/// Stream `i`'s batch `seq`: one event, stamped with the time it was made.
+fn batch(i: usize, seq: u32, size: usize) -> Result<Bytes> {
+    let log = LogId {
+        stream: name(i),
+        writer: "w".into(),
+        epoch: 1,
+    };
+    let (now, mut p) = (wall_us(), vec![b'x'; size.max(8)]);
+    p[..8].copy_from_slice(&now.to_le_bytes());
+    Batch::encode(&log, seq as u64, &[(now, &p[..])])
+}
+
+/// `n`, p50, p99, p99.9 and the longest of latencies in µs, in ms.
+fn latency(v: &mut [u64]) -> Value {
+    let mut at = |p| percentile(v, p) as f64 / 1000.0;
+    json!({ "p50_ms": at(50.0), "p99_ms": at(99.0), "p999_ms": at(99.9), "max_ms": at(100.0), "n": v.len() })
+}
+
+/// The sequences kept of `n` streams: 0 for one never written.
+fn kept(path: &Path, n: usize) -> Result<Vec<u32>> {
+    let mut v = match std::fs::read(path) {
+        Ok(b) => b
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+        Err(e) => return Err(e).context("the kept sequences"),
+    };
+    v.resize(v.len().max(n), 0);
+    Ok(v)
+}
+
+fn keep(path: &Path, seqs: &[AtomicU32]) -> Result<()> {
+    let b: Vec<u8> = (seqs.iter())
+        .flat_map(|s| (s.load(Relaxed) & !BUSY).to_le_bytes())
+        .collect();
+    std::fs::write(path, b).context("the kept sequences")
+}
+
+/// The stream an append goes to: one of the `active`, which are spread over the names, or with
+/// `cold` any of them. `r` is a random number.
+fn pick(streams: usize, active: usize, cold: bool, r: usize) -> usize {
+    match cold {
+        true => r % streams,
+        false => r % active * (streams / active),
+    }
+}
+
+impl Nodes {
+    fn client(&self) -> Result<Arc<MeshClient>> {
+        let mut c = Arc::into_inner(MeshClient::new(self.addrs.clone(), self.token.clone())?)
+            .context("a client of its own")?;
+        c.rpc_timeout = Duration::from_secs(10);
+        Ok(Arc::new(c))
+    }
+
+    fn clients(&self) -> Result<Vec<Arc<MeshClient>>> {
+        (0..CONNS).map(|_| self.client()).collect()
+    }
+
+    /// `f` of every stream, `--in-flight` at a time: how long each took, and all of them (s).
+    async fn each<F, R>(&self, f: F) -> Result<(Vec<u64>, f64)>
+    where
+        F: Fn(Arc<MeshClient>, usize) -> R + Clone + Send + 'static,
+        R: Future<Output = Result<()>> + Send,
+    {
+        let (next, n, start) = (
+            Arc::new(AtomicUsize::new(0)),
+            self.args.streams,
+            clock::now(),
+        );
+        let (cs, mut js) = (self.clients()?, JoinSet::new());
+        for w in 0..self.args.in_flight.max(1) {
+            let (c, next, f) = (cs[w % CONNS].clone(), next.clone(), f.clone());
+            js.spawn(async move {
+                let mut lat = vec![];
+                loop {
+                    let i = next.fetch_add(1, Relaxed);
+                    if i >= n {
+                        return anyhow::Ok(lat);
+                    }
+                    let t = clock::now();
+                    f(c.clone(), i).await.with_context(|| name(i))?;
+                    lat.push(clock::elapsed(t).as_micros() as u64);
+                }
+            });
+        }
+        let mut lat = vec![];
+        while let Some(l) = js.join_next().await {
+            lat.extend(l??);
+        }
+        Ok((lat, clock::elapsed(start).as_secs_f64()))
+    }
+
+    async fn load(&self, seqs: &Arc<Vec<AtomicU32>>) -> Result<Value> {
+        let (size, copies, nodes, seqs) = (
+            self.args.size,
+            self.args.copies,
+            self.addrs.len(),
+            seqs.clone(),
+        );
+        let load = move |c: Arc<MeshClient>, i: usize| {
+            let seqs = seqs.clone();
+            async move {
+                let seq = seqs[i].load(Relaxed);
+                c.append(i % nodes, &batch(i, seq, size)?, copies).await?;
+                seqs[i].store(seq + 1, Relaxed);
+                Ok(())
+            }
+        };
+        let (mut lat, secs) = self.each(load).await?;
+        Ok(json!({ "step": "load", "per_s": lat.len() as f64 / secs, "ack": latency(&mut lat) }))
+    }
+
+    async fn positions(&self, seqs: &Arc<Vec<AtomicU32>>) -> Result<Value> {
+        let (nodes, seqs) = (self.addrs.len(), seqs.clone());
+        let commit = move |c: Arc<MeshClient>, i: usize| {
+            let at = Control::Commit {
+                group: "g".into(),
+                stream: name(i),
+                cursor: vec![("w".into(), 1, seqs[i].load(Relaxed) as u64)],
+                generation: 0,
+            };
+            async move { c.control(i % nodes, &at).await.map(drop) }
+        };
+        let (mut lat, secs) = self.each(commit).await?;
+        Ok(
+            json!({ "step": "positions", "per_s": lat.len() as f64 / secs, "ack": latency(&mut lat) }),
+        )
+    }
+
+    /// Every stream's end, asked of each node with a copy, against the sequence last acknowledged.
+    async fn ends(&self, seqs: &Arc<Vec<AtomicU32>>) -> Result<Value> {
+        let nodes = self.addrs.len().min(self.args.copies as usize);
+        let (seqs, short) = (seqs.clone(), Arc::new(AtomicU64::new(0)));
+        let behind = short.clone();
+        let end = move |c: Arc<MeshClient>, i: usize| {
+            let (want, behind) = (seqs[i].load(Relaxed) as u64, behind.clone());
+            async move {
+                for node in 0..nodes {
+                    let end = c.end(node, &name(i)).await?;
+                    let at = end.iter().find(|x| x.0 == "w").map_or(0, |x| x.2);
+                    if at != want && behind.fetch_add(1, Relaxed) < 5 {
+                        let s = name(i);
+                        eprintln!("{s} ends at {at} on node {node}, and {want} was acknowledged");
+                    }
+                }
+                Ok(())
+            }
+        };
+        let (lat, secs) = self.each(end).await?;
+        let short = short.load(Relaxed);
+        ensure!(
+            short == 0,
+            "{short} ends of {} streams are not where they were acknowledged",
+            lat.len()
+        );
+        Ok(json!({ "step": "ends", "per_s": lat.len() as f64 / secs, "streams": lat.len() }))
+    }
+
+    /// The live feeds of the active streams, each confirmed: what they are delivered goes to
+    /// `e2e` (µs since the event was made) until the connections are dropped, and one that ends
+    /// before then is counted.
+    async fn feeds(
+        &self,
+        e2e: &Arc<Mutex<Vec<u64>>>,
+        ended: &Arc<AtomicU64>,
+    ) -> Result<Vec<Arc<MeshClient>>> {
+        let (a, nodes, mut conns, mut opening) =
+            (&self.args, self.addrs.len(), vec![], JoinSet::new());
+        for f in 0..a.subscribers {
+            if f % FEEDS == 0 {
+                conns.push(self.client()?);
+            }
+            let (c, e2e, ended) = (conns[f / FEEDS].clone(), e2e.clone(), ended.clone());
+            let stream = name(pick(a.streams, self.active(), false, f));
+            opening.spawn(async move {
+                let cursor = c.end(f % nodes, &stream).await?;
+                let mut rx = c
+                    .subscribe_raw(f % nodes, &Subscribe { stream, cursor })
+                    .await?;
+                let first = rx.recv().await.context("a feed closed as it opened")?;
+                ensure!(
+                    first.kind == Kind::Push,
+                    "a feed was refused: {:?}",
+                    first.body
+                );
+                tokio::spawn(async move {
+                    while let Some(f) = rx.recv().await.filter(|f| f.kind == Kind::Push) {
+                        let Ok(b) = Batch::parse(f.body) else {
+                            continue;
+                        };
+                        let now = wall_us();
+                        let made = b
+                            .events()
+                            .map(|e| u64::from_le_bytes(e.payload[..8].try_into().unwrap()));
+                        e2e.lock()
+                            .unwrap()
+                            .extend(made.map(|t| now.saturating_sub(t)));
+                    }
+                    ended.fetch_add(1, Relaxed);
+                });
+                anyhow::Ok(())
+            });
+        }
+        while let Some(r) = opening.join_next().await {
+            r??;
+        }
+        Ok(conns)
+    }
+
+    fn active(&self) -> usize {
+        self.args.active.clamp(1, self.args.streams)
+    }
+
+    async fn mix(&self, seqs: &Arc<Vec<AtomicU32>>) -> Result<Value> {
+        let (a, nodes, active) = (&self.args, self.addrs.len(), self.active());
+        ensure!(a.rate > 0, "the mix wants --rate, its appends a second");
+        let (e2e, ended) = (Arc::default(), Arc::default());
+        let feeds = self.feeds(&e2e, &ended).await?;
+        let (warm, cool) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
+        let (errors, mut unsent, mut sent) = (Arc::new(AtomicU64::new(0)), 0u64, 0u64);
+        let (cs, mut js, start) = (self.clients()?, JoinSet::new(), clock::now());
+        let warmup = Duration::from_secs(a.warmup);
+        let all = (a.warmup + a.duration) * a.rate;
+        let mut warming = true;
+        while sent < all {
+            if warming && clock::elapsed(start) >= warmup {
+                (warming, *e2e.lock().unwrap()) = (false, vec![]);
+            }
+            let due = (clock::elapsed(start).as_secs_f64() * a.rate as f64) as u64;
+            while sent < due.min(all) {
+                let at = Duration::from_secs_f64(sent as f64 / a.rate as f64);
+                sent += 1;
+                let cold = rand::random_range(0..100) < a.cold;
+                // (a stream's appends follow one another, so one with an append in flight is
+                // passed over for another; 16 busy in a row is a node that has stopped)
+                let free = |i: &usize| seqs[*i].fetch_or(BUSY, Relaxed) & BUSY == 0;
+                let mut any = (0..16)
+                    .map(|_| pick(a.streams, active, cold, rand::random_range(0..usize::MAX)));
+                let Some(i) = any.find(free) else {
+                    unsent += 1;
+                    continue;
+                };
+                let seq = seqs[i].load(Relaxed) & !BUSY;
+                let (c, seqs, errors) = (cs[i % CONNS].clone(), seqs.clone(), errors.clone());
+                let lat = if cold { cool.clone() } else { warm.clone() };
+                let (size, copies) = (a.size, a.copies);
+                js.spawn(async move {
+                    let b = batch(i, seq, size)?;
+                    // (its outcome may be unknown: the same bytes again, as a client sends them)
+                    while let Err(e) = c.append(i % nodes, &b, copies).await {
+                        if e.downcast_ref::<Refused>().is_some() {
+                            return Err(e.context(name(i)));
+                        }
+                        if errors.fetch_add(1, Relaxed) == 0 {
+                            eprintln!("append: {e:#}");
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    if at >= warmup {
+                        let took = clock::elapsed(start).saturating_sub(at);
+                        lat.lock().unwrap().push(took.as_micros() as u64);
+                    }
+                    seqs[i].store(seq + 1, Relaxed);
+                    anyhow::Ok(())
+                });
+            }
+            while let Some(r) = js.try_join_next() {
+                r??;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        while let Some(r) = js.join_next().await {
+            r??;
+        }
+        let secs = clock::elapsed(start).saturating_sub(warmup).as_secs_f64();
+        // (the last events reach their feeds)
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let ended = ended.load(Relaxed);
+        ensure!(ended == 0, "{ended} feeds ended during the mix");
+        drop(feeds);
+        // (every append is in `ack`, the ones that woke a quiet stream too: those are few, and
+        // `quiet_ack` shows them alone)
+        let (all, cool) = (&mut warm.lock().unwrap(), &mut cool.lock().unwrap());
+        all.extend(cool.iter());
+        Ok(json!({
+            "step": "mix",
+            "acked_per_s": all.len() as f64 / secs,
+            "errors": errors.load(Relaxed),
+            "unsent": unsent,
+            "ack": latency(all),
+            "quiet_ack": latency(cool),
+            "e2e": latency(&mut e2e.lock().unwrap()),
+        }))
+    }
+}
+
+pub async fn run(args: Args, token: String, addrs: Vec<Addr>) -> Result<()> {
+    ensure!(args.streams > 0, "--streams 0: none to drive");
+    let path = args.cluster.with_file_name("streams.seqs");
+    let nodes = Nodes { addrs, token, args };
+    let seqs: Vec<_> = kept(&path, nodes.args.streams)?
+        .into_iter()
+        .map(AtomicU32::new)
+        .collect();
+    let seqs = Arc::new(seqs);
+    for step in &nodes.args.steps {
+        let line = match step {
+            Step::Load => nodes.load(&seqs).await,
+            Step::Positions => nodes.positions(&seqs).await,
+            Step::Mix => nodes.mix(&seqs).await,
+            Step::Ends => nodes.ends(&seqs).await,
+        };
+        // (of a step that failed too: what it was acknowledged, the next run goes on from)
+        keep(&path, &seqs)?;
+        let line = line?;
+        crate::report(&nodes.args, &line.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The active streams are spread over the names (a node that keeps names in order must not
+    /// have them side by side), each is picked, and a cold append may go to any stream.
+    #[test]
+    fn appends_go_to_the_active_streams_and_the_cold_ones_to_any() {
+        let hot: std::collections::BTreeSet<_> =
+            (0..1000).map(|r| pick(100, 10, false, r)).collect();
+        assert_eq!(hot, (0..10).map(|i| i * 10).collect());
+        let any: std::collections::BTreeSet<_> =
+            (0..1000).map(|r| pick(100, 10, true, r)).collect();
+        assert_eq!(any.len(), 100);
+    }
+
+    /// `ends` holds a node to what an earlier run was acknowledged, so what one run keeps the
+    /// next reads, and a run of more streams starts the new ones at 0.
+    #[test]
+    fn what_a_run_acknowledged_is_kept_for_the_next() {
+        let path = std::env::temp_dir().join(format!("streams-{}.seqs", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(kept(&path, 2).unwrap(), [0, 0]);
+        // (the second had an append in flight when its run failed)
+        keep(&path, &[AtomicU32::new(7), AtomicU32::new(70_000 | BUSY)]).unwrap();
+        let (same, more, fewer) = (kept(&path, 2), kept(&path, 3), kept(&path, 1));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(same.unwrap(), [7, 70_000]);
+        assert_eq!(more.unwrap(), [7, 70_000, 0]);
+        assert_eq!(
+            fewer.unwrap(),
+            [7, 70_000],
+            "a run of fewer streams forgets none"
+        );
+    }
+
+    /// A gate reads the tail: the 99th and 99.9th of a thousand, not the longest.
+    #[test]
+    fn a_tail_is_read_at_its_place() {
+        let mut v: Vec<u64> = (1..=1000).rev().map(|ms| ms * 1000).collect();
+        let l = latency(&mut v);
+        assert_eq!((&l["p50_ms"], &l["p99_ms"]), (&json!(501.0), &json!(991.0)));
+        assert_eq!(
+            (&l["p999_ms"], &l["max_ms"]),
+            (&json!(1000.0), &json!(1000.0))
+        );
+        assert_eq!(latency(&mut [])["p99_ms"], json!(0.0));
+    }
+}

@@ -264,10 +264,10 @@ answers, and no node's peak resident memory (`VmHWM`, the kernel's high-water ma
 a scenario's restarts) passed the stated bound. Limit and bound are two things: the cgroup
 counts the page cache too, the bound is the process's own memory.
 
-- Every pull request runs the scenarios not tagged `@stress` (about 30 s; without root there is no
-  cgroup, and they check the peak alone).
-- `nightly.yml`, dispatched by hand, runs all of them as root, release build, with
+- No pull request runs them: `ci.yml` leaves out `@memory`, which is the whole feature.
+- `scale.yml`, dispatched by hand, runs all of them as root, release build, with
   `LEADER0_MEMORY_CGROUP=require`.
+- By hand without root there is no cgroup, and they check the peak alone.
 
 Run on a 4-vCPU, 15 GiB VM (Linux 6.18, cgroup v1 memory controller, release build), limit
 enforced in every row. "Before" is the same scenario (or the smaller one named) on the node
@@ -282,6 +282,7 @@ before this change.
 | Frames claiming 4 GiB; 100 first frames of 15 MiB; a read of everything; a cursor, a fetch and a position of 100,000 entries | 256 | 160 | 1,486 MiB (the first frames alone) | passed, 109; the position refused |
 | A 4 MiB cap turned over ten times by 4 writers that start 30 times each (240 writer logs), one stream kept through the cap by the cleaner | 256 | 96 | (no count of the index) | passed, 32; 240 writer logs, 102 entries for the segments kept |
 | `@stress` 1,000,000 streams of one batch, 200,000 read in random order, a restart | 1,024 | 640 | 908 MiB at 300,000 streams | passed, 452; 577 after the restart. Since then: 274 MiB, then killed restarting (2,868 MiB without a limit); passed, 275 with the restart |
+| `@stress` 500,000 streams of a class, 5,000 appends/s to 50,000 of them for 30 s, a kill, every stream's end read back | 2,048 | 1,024 | (new) | passed, 812 |
 | `@stress` one stream of 300,000 writer logs, hostile reads of it, `Status`, a restart | 2,048 | 1,024 | 674 | passed, 691 (not a bound: finding 8) |
 | `@stress` 8 writers appending 3,000 batches each in reverse order, 4 live feeds | 256 | 192 | 987 MiB | passed, 72 |
 | `@stress` 16 connections × 64 batches of 8,000 KiB (8 GiB in flight), `inflight_bytes` 64 MiB | 512 | 448 | **killed** | passed, 387 |
@@ -305,8 +306,8 @@ Not run, and why:
 - **Tens of millions of streams**, and retention of the 74 GiB a market-data deployment keeps: the
   largest run is a million streams and a few GiB of log.
 - **Relayed feeds and the hand-off** (an earlier change to an earlier change): read, not run.
-- **A cgroup v2 host**: the suite's v2 path (`memory.max`, `memory.events`) is what the nightly
-  job on GitHub's runners uses; it was written against the kernel's documentation and has not
+- **A cgroup v2 host**: the suite's v2 path (`memory.max`, `memory.events`) is what `scale.yml`
+  on GitHub's runners uses; it was written against the kernel's documentation and has not
   run yet.
 
 ## A log at its cap (finding 16)
