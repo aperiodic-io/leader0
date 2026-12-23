@@ -471,6 +471,13 @@ fn placed_by(stream: &str, nodes: &[Member], rules: &Rules) -> Vec<u32> {
     )
 }
 
+/// `placed_by`, as the list's members.
+fn members_on(stream: &str, nodes: &[Member], rules: &Rules) -> Vec<Member> {
+    (placed_by(stream, nodes, rules).into_iter())
+        .filter_map(|id| nodes.iter().find(|n| n.id == id).cloned())
+        .collect()
+}
+
 /// The list the node last adopted (in streams.redb, `Db::placement`), else its config's (itself
 /// and its peers), whether it has handed off every stream the list took from it, and the lists
 /// since it last settled. A placement.json is refused (`no_placement_file`: `leader0-node
@@ -1408,6 +1415,11 @@ impl<T: Tenancy> NodeOf<T> {
             }
         });
         let node = Arc::downgrade(self);
+        let grace = self
+            .local
+            .cfg
+            .replace_voters_after_ms
+            .map(Duration::from_millis);
         tokio::spawn(async move {
             // (said when it changes, not every quarter of a lease: `/metrics` has how long)
             let mut answered = true;
@@ -1436,6 +1448,12 @@ impl<T: Tenancy> NodeOf<T> {
                         let nodes = m.nodes.iter().map(|m| m.id as u64).collect();
                         // (version 0 is this node's own config: an operator's list may be newer)
                         let _ = c.reconcile(&nodes, m.version > 0).await;
+                        let Some(grace) = grace else { return };
+                        let list = (m.nodes.iter())
+                            .map(|m| (m.id as u64, m.domain.clone()))
+                            .collect();
+                        let swap = c.replace_voter(&list, m.version > 0, grace).await;
+                        let _ = swap.inspect_err(|e| tracing::warn!("no voter is replaced: {e:#}"));
                     }));
                 }
                 tokio::time::sleep(Duration::from_millis(crate::control::CONFIRM_MS)).await;
@@ -1784,15 +1802,12 @@ impl<T: Tenancy> NodeOf<T> {
             | Control::Scope { .. }
             | Control::ScopeOf { .. }) => T::request(self, c).await?,
             Control::Nodes { stream } => {
-                let m = self.members();
-                let member = |id| m.nodes.iter().find(|n| n.id == id).cloned();
+                let asks = !matches!(ident, Ident::Peer(..));
+                let (nodes, earlier) = self.named(&stream, asks).await?;
                 ControlResp::Nodes {
-                    nodes: self
-                        .nodes_of(&stream)
-                        .into_iter()
-                        .filter_map(member)
-                        .collect(),
+                    nodes,
                     dedup: self.local.dedup_window(),
+                    earlier,
                 }
             }
             Control::Placement { have } => {
@@ -2127,6 +2142,86 @@ impl<T: Tenancy> NodeOf<T> {
             l.version == 0 || !placed_by(stream, &l.nodes, &l.rules).contains(&self.local.cfg.id)
         };
         self.holds(stream) && self.since.lock().iter().any(new)
+    }
+
+    /// The lists since the node last settled by which `stream` was on more nodes than now: its
+    /// nodes by each (ListChange, crates/models/src/lists.rs). A batch acknowledged by one of
+    /// them may be missing from more of the stream's nodes than a reader by the list now allows
+    /// for: `named`, `unsettled`. None of a stream of the nodes' own, which every node keeps.
+    fn fewer(&self, stream: &str) -> Vec<Vec<Member>> {
+        let since = self.since.lock();
+        if since.is_empty() || stream.starts_with("__") {
+            return vec![];
+        }
+        let m = self.members();
+        let now = placed_by(stream, &m.nodes, &m.rules).len();
+        (since.iter())
+            .map(|l| members_on(stream, &l.nodes, &l.rules))
+            .filter(|on| on.len() > now)
+            .collect()
+    }
+
+    /// The nodes a client is told `stream` is on (`Control::Nodes`), and how many of them, the
+    /// last, only the lists `fewer` names have. A reader is caught up once all but one of them
+    /// say they hold nothing more, so it waits for as many as those lists need (ListChange rule
+    /// `fewer_names`). A node that heard no peer since it started names none (`look_names`), nor
+    /// does one its own list leaves out (`out_names`): the others may have settled without it
+    /// under a list by which the stream is on more nodes. The latter `asks` one its list has,
+    /// for a client that knows no other address; that one, asked by a peer, asks no further.
+    async fn named(&self, stream: &str, asks: bool) -> Result<(Vec<Member>, u64)> {
+        let looked = self.look(false).await;
+        anyhow::ensure!(
+            looked,
+            "this node does not say where stream {stream:?} is: it has heard no peer since it \
+             started, and the list of nodes may have changed"
+        );
+        let m = self.members();
+        if !m.member {
+            let peers = match asks {
+                true => self.holders(stream),
+                false => vec![],
+            };
+            for p in peers {
+                if let Some(named) = self.named_by(&p, stream).await {
+                    return Ok(named);
+                }
+            }
+            bail!(
+                "this node does not say where stream {stream:?} is: the list of nodes leaves it out"
+            );
+        }
+        let mut named = match stream.starts_with("__") {
+            true => m.nodes.clone(),
+            false => members_on(stream, &m.nodes, &m.rules),
+        };
+        let now = named.len();
+        for n in self.fewer(stream).into_iter().flatten() {
+            if !named.iter().any(|k| k.id == n.id) {
+                named.push(n);
+            }
+        }
+        let earlier = (named.len() - now) as u64;
+        Ok((named, earlier))
+    }
+
+    /// What peer `p` answers `named` with; None if it does not.
+    async fn named_by(&self, p: &Peer, stream: &str) -> Option<(Vec<Member>, u64)> {
+        let q = Control::Nodes {
+            stream: stream.into(),
+        };
+        let f = self.peer_control(p, &q).await.ok()?;
+        match serde_json::from_slice(&f.body).ok()? {
+            ControlResp::Nodes {
+                mut nodes, earlier, ..
+            } => {
+                // (a node on its config's list names itself with no address)
+                for n in nodes.iter_mut().filter(|n| n.addr.is_empty()) {
+                    n.addr = p.cfg.addr.clone();
+                }
+                Some((nodes, earlier))
+            }
+            _ => None,
+        }
     }
 
     /// The node holds `stream`, and a list it went by since it last settled placed it on other
@@ -2491,6 +2586,8 @@ impl<T: Tenancy> NodeOf<T> {
             self.followed.store(false, Ordering::Release);
         }
         tracing::info!(version, nodes = new.nodes.len(), "adopted a list of nodes");
+        // (before the list, which an answer reads first: Replace rule `clears_first`)
+        self.handed_off.store(false, Ordering::Release);
         *self.members.write() = Arc::new(new);
         // a batch counted below target for a node that is no longer one of its stream's:
         // that node is sent nothing of it any more, and will not confirm it
@@ -2502,7 +2599,6 @@ impl<T: Tenancy> NodeOf<T> {
             });
             !m.is_empty()
         });
-        self.handed_off.store(false, Ordering::Release);
         *self.settle_waits.lock() = None;
         self.look.store(true, Ordering::Release);
         // a feed of a stream that is no longer this node's ends (`cursor_feed`): each looks
@@ -2810,8 +2906,9 @@ impl<T: Tenancy> NodeOf<T> {
     async fn record_handed_off(&self, under: &Arc<Members>, silent: &[u32]) -> Result<()> {
         let _g = self.adopting.lock().await;
         let m = self.members();
-        // (the very list: two may have one version, `adopt_list`)
-        if Arc::ptr_eq(&m, under) {
+        // (the very list: two may have one version, `adopt_list`; and what the node holds looked at
+        // since it took the list, the Replace model's Settled: else the next pass settles)
+        if Arc::ptr_eq(&m, under) && !self.look.load(Ordering::Acquire) {
             // (settled: the lists before it are done with, OwnedLists `Settle`)
             let mut forgot = self.forgot.lock().clone();
             forgot.add(silent, &self.since.lock());
@@ -3921,7 +4018,11 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
     }
 
     fn unsettled(&self, stream: &str) -> bool {
-        !self.looked.load(Ordering::Acquire) || self.gained(stream) || !self.config_agrees()
+        !self.looked.load(Ordering::Acquire)
+            || self.gained(stream)
+            // (ListChange rule `fewer_silent`)
+            || !self.fewer(stream).is_empty()
+            || !self.config_agrees()
     }
 
     fn look(self: Arc<Self>) -> BoxFuture<'static, bool> {

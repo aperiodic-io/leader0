@@ -801,16 +801,19 @@ file edited and no node restarted.
   metered to that prefix's ledger (`GET /v1/usage` answers for it), and held to its class's
   `append_bytes_per_s` across the cluster (Fair shares).
 - **A batch sent again is metered once.** A node that held the batch answers `Duplicate` (as
-  durable as `Ok`), and the frames door meters `Ok` alone: once an append, if any node it was
-  sent to says so, after the tenant was answered too. A batch may be answered `Duplicate` every
-  time, and is then never metered, the tenant's favour, if it was first stored by an attempt that
-  ended `Unknown` (too few copies in time, or its answer to the gateway lost), if two nodes were
-  sent it at once (by its tenant, or by the gateway when the first was slow) and each held it when
-  the other's copy came, if a repair pass brought it to a peer before its own replicate did, or if
-  the gateway stopped before a slower node's `Ok`. A node of a release before this one says `Ok`
-  each time: until every node is upgraded, a batch sent again is metered again. One acknowledged on fewer copies than a majority of the stream's nodes and sent
-  again to a node that has none of them is new to it, `Ok`, and metered again. An event sent again
-  at the HTTP door with its `Idempotency-Key` is still metered each time.
+  durable as `Ok`), and an append of the frames door, or of the HTTP door with an
+  `Idempotency-Key`, is metered if any node it was sent to says `Ok`: once, after the tenant was
+  answered too. A batch may be answered `Duplicate` every time, and is then never metered, the
+  tenant's favour, if it was first stored by an attempt that ended `Unknown` (too few copies in
+  time, or its answer to the gateway lost), if two nodes were sent it at once (by its tenant, or by
+  the gateway when the first was slow) and each held it when the other's copy came, if a repair
+  pass brought it to a peer before its own replicate did, or if the gateway stopped before a slower
+  node's `Ok`. One acknowledged on fewer copies than a majority of the stream's nodes and sent
+  again to a node that has none of them is new to it, `Ok`, and metered again. An event the HTTP
+  door sends in several batches (over 1 MiB encoded) is metered by the request that is answered for
+  it and stored any of them (`Producer::stored`): twice if two at once stored some each, never if
+  one that failed stored all. That door's other appends, which have no identity of the client's,
+  are metered each time, one with a `Leader0-Dedup-Id` too.
 - **A tenant's quota** is its class's `stored_bytes` (`leader0-node class --stored-bytes`):
   the bytes its streams hold on the nodes' disks, every copy counted (a tenant on three
   copies stores three times its events, and is billed so). A gateway sums what each node
@@ -869,7 +872,8 @@ nothing.
   nothing. The leader adds every node of the list that the log lacks as a learner, and removes
   a learner the list leaves out (`Consensus::reconcile`, after each confirmation that succeeded, in a task of its own so that
   a change waiting on the voters holds up no confirmation); a voter
-  the list leaves out stays a voter until an operator changes it.
+  the list leaves out stays a voter until an operator changes it, or, with `replace_voters_after_ms`,
+  the leader does (below).
 - **An operator changes the voters one at a time**, through any node (`leader0-node voters
   --cluster cluster.json [--promote ID | --demote ID | --replace DEAD --with ID]`,
   `Control::Voters`, the cluster's token; it prints the leader's voters, learners and leader once the log holds the
@@ -890,9 +894,32 @@ nothing.
   fewest voters a demotion may leave are counted of the membership's nodes. A wiped voter
   probes the voters the answers name as well as its config's nodes (a voter a newer list
   added).
+- **With `replace_voters_after_ms` set the leader replaces a voter by itself** (`Consensus::replace_voter`,
+  after each confirmation; the VoterSwap model, `crates/models/src/voter_swap.rs`): one it has not
+  heard from for that long (since it leads, if it never did), one that was rejoining first; else
+  one that the operator's list leaves out, up or not, the leader itself too, once it has led for as
+  long (its own list may be older than its peers' when it starts). It makes the operator's `--replace`: a learner of
+  the list that answers and holds the log is promoted, then the voter demoted. The learner is
+  one of the failure domain with the fewest of the voters that stay, the lowest id of those. A
+  leader lost between the two leaves an even set, and the next one demotes the voter gone and
+  promotes no other learner; so an operator who adds voters by hand (`--promote`, twice) while one
+  is gone sees that one demoted in between. With no learner to promote, an odd set stays as it is (a
+  cluster of three, or of five where all vote), and of an even one, as four nodes that all vote, the
+  one gone is demoted. While a voter rejoins, no other is replaced if that would leave fewer than
+  three that hold the log: it waits for the rejoin, or for that node's own silence. Fewer than three voters are left to the operator, as
+  one lost of two leaves no majority to make a change. A voter cut off from the leader and not
+  dead is replaced too, and is a learner when it is back: no stream moves for it. Unset (the
+  default), only an operator changes the voters, whatever `replace_after_ms` says of the list: that
+  one takes a dead node out of the list, this one takes its vote, and either is set without the other.
+  It is turned on, changed or off by a rolling restart, and what counts is the setting of the node that
+  leads: with some nodes on and some off voters are replaced or not as one or the other leads, and
+  nothing worse. Turned off in the middle of a swap it may leave one voter too many
+  (`leader0-node voters` shows it; `--demote` the one gone). Every node must know the voter set's
+  learners (message version 5) first.
 - **A cluster upgraded from a release where every node voted keeps every node a voter**: its
   log says so. The operator shrinks it with `--demote`, one voter at a time, when it suits;
-  nothing changes the voters by itself during a rolling upgrade. (The alternative, a shrink at
+  nothing changes the voters by itself during a rolling upgrade, but for one gone, with
+  `replace_voters_after_ms` set (above). (The alternative, a shrink at
   the first start of the new release, would be a membership change made by whichever node
   leads in the middle of the rollout.)
 - **Formats.** Control-plane messages are version 5 (`consensus::WIRE`: `Change`, and a
@@ -1301,9 +1328,15 @@ node).
 - **Its position is at an event's start.** `cursor` and `commit` give no later than the first
   chunk of an event not yet yielded, so a consumer that resumes reads that event from its
   start, and none twice.
-- **Dedup.** The event's dedup id goes on its first chunk only; the others have none, so the
-  broker does not take them for copies of the first. An event sent twice loses its second first
-  chunk at the broker, and the consumer passes over the rest.
+- **Dedup.** To the nodes' dedup an event of several chunks is one event, stored whole or a
+  duplicate, and one that spans batches (one over 1 MiB always does) is read whole once it is
+  acknowledged (`ChunkedDedup`, `crates/models/src/chunked_dedup.rs`); one within a batch is as
+  any event of the batch. Its last chunk alone carries a key, `chunked_key`: the
+  event's id and a suffix. The batch that ends an event begun in an earlier batch is sent once
+  every batch before it is acknowledged. An append refused inside an event drops the rest of the
+  event from the producer's buffer; the caller, told of it, sends the event again. A duplicate
+  loses its last chunk at the broker, and the consumer passes over the rest (a reader of parts,
+  `set_deltas`, gets them and an `ABORT`).
 - **Bounds.** A consumer holds one event per writer log in memory while it is being put
   together, at most 256 MiB (`MAX_EVENT_BYTES`); a larger one is passed over and reported as an
   error by the next `poll`, as is an event without a tag (the stream is not chunked).
@@ -1316,15 +1349,25 @@ Limits.
   reader sees it only when its last chunk is durable. Retention by bytes counts chunks.
 - **Not for compacted streams** (a `put` is tagged and never cut: the newest value of a key
   is one event), and not in the Go client.
+- **An event with a dedup id that spans batches costs a round trip more**: its end is not in
+  flight beside any batch before it, so such events go one after another. Events without an id,
+  and those within a batch, wait for nothing.
+- **The SDKs of 0.9.0 and before key such events otherwise**: beside a newer one within the dedup
+  window, an event of several chunks that both send is stored twice. So is one id used for two
+  payloads, one of a single chunk and one of several. An id that ends in `\0chunked` may be
+  another event's key: do not end ids so.
+- **A chunked consumer has no dedup window of its own**: two copies the nodes both stored (a
+  failover) are both delivered.
 - The bytes of a 64 MiB event are in the producer's memory twice while it is sent (the
   caller's and the buffered chunks), and once in the consumer's.
 
 Tests: `leader0-client`'s `props` (any events round-trip in chunks of any size; a reader from
 anywhere yields whole events and resumes at an event's start; whatever chunks are missing, it
-yields only events that were sent; the bound), `model` (a 3-node cluster with a node down or
+yields only events that were sent; the bound), `model_chunked_dedup` (two producers of the same
+events, one stopped or refused anywhere: each event read whole, once), `model` (a 3-node cluster with a node down or
 not: events of up to 3.5 MiB whole, once and in order, a duplicate dropped, a reader that
 commits and resumes, a reader that is not chunked) and `features/large.feature` (real node
-processes: a 64 MiB event through a node's restart).
+processes: a 64 MiB event through a node's restart; an event sent again under its dedup id).
 
 ## A stream's nodes: more nodes than copies
 
@@ -1697,6 +1740,29 @@ the nodes the list adds, and off the nodes it leaves out.
   crates/models/src/owned.rs). The count alone, read from one node, let the copies change
   under it: raised from three to five, two of five took an append and it was acknowledged. An
   append a node answers fenced is not acknowledged: the owner steps down.
+- **A reader waits while a stream's copies are lowered.** A batch acknowledged on two of three
+  nodes may be missing from the third, and a reader of a stream on two nodes is caught up at one
+  "nothing more". So a node that has not settled since a list by which the stream was on more nodes
+  says nothing more of none, and names the nodes of that list too (`Node::fewer`, `Node::named`;
+  ListChange, crates/models/src/lists.rs): consumers get their events and are told they are caught
+  up only once the nodes settle. A node down through the change holds the settle up, and with it the
+  readers' end. An owner's majority is of the stream's nodes now (`ControlResp::nodes_now`) and of
+  each list its nodes name (below). A producer asks for two copies of a stream named on two nodes
+  or more: one opened before the nodes settle under a list that lowers its stream to one copy is
+  refused by the nodes on that list, as is one opened before the list. Open it again once they have
+  settled.
+- **A node on no list asks one that is on it where a stream is** (`Node::named`), for a client that
+  knows no other address: by its own list the stream may be on fewer nodes than it is now.
+- **A node that heard no peer since it started does not say where a stream is** (`Control::Nodes` is
+  an error, and the client asks its next address): the list may have changed while it was down.
+  While every other node is down, a new consumer therefore gets no event from a node that
+  restarted, not only no end, and a client given that node's address alone reads a compacted
+  stream's newest values from it alone: give clients several nodes' addresses.
+- **A node that does not answer is taken out alone**: `leader0-node place` refuses a list that takes
+  out a node that does not answer together with another. The other may have the only copy left of
+  what both acknowledged, and if it stops before it handed that off, the nodes left settle without
+  it and tell readers they are caught up (ListChange rule `one_out`). `--force` gives the list
+  anyway, says so, and can lose acknowledged events.
 - **One list at a time**: `leader0-node place` refuses a new list while more than one
   node has not settled under the one the cluster goes by, as the controller replaces a node
   only while every other has (`--force` gives it anyway, and says what it can lose). Lists
@@ -1816,9 +1882,10 @@ then put each of its streams back on `target_copies` nodes. Off by default.
 Limits.
 - **Only a list an operator gave** (`place`, version 1 or more) is ever replaced: the lists of
   the nodes' configs (version 0) are each node's own, and nothing checks they agree.
-- **The voters of the control plane stay the config's**: a dead node is still a voter. With
-  four voters one dead leaves three, a majority; a second death of four leaves no leader, and
-  nothing more is replaced.
+- **Its place among the control plane's voters is a change of its own**: a learner takes it if
+  `replace_voters_after_ms` is set too ("The control plane's voters"), or by an operator's hand. Until
+  then, or with no learner left, the dead node stays a voter, and once a majority of the voters is down there is no leader, and nothing more is
+  replaced.
 - **A false positive spends the margin.** A node cut off from the leader for longer than the
   grace, while up, is taken out like a dead one (it hands off when it is back). If another
   dies before an operator adds it back, the cluster may be at `target_copies` nodes with one
@@ -1900,6 +1967,11 @@ Not built, in the order they are worth building:
    node's work not grow with the cluster: [proposals/scale-out.md](proposals/scale-out.md). A
    stream's copies are in at most 64 failure domains (`MAX_DOMAINS`).
 7. **The Go client's producer asking where a stream is**: built (`nodesAndDedup`).
+8. **One question to the leader for every confirmation that waits there** (each node asks its own,
+   every 2.5 s; the leader's round is with the voters alone, whatever the cluster's size): when a
+   leader is seen to spend its time on them.
+9. **A control-plane state past one message** (`control::MAX_STATE_BYTES`, a snapshot sent in parts):
+   more tenants than it holds are for another cluster.
 
 ## Upgrading and rolling back
 
@@ -1997,7 +2069,8 @@ Config defaults that changed (a config that names the field keeps what it says):
   perf gate: about 16%), at the cost of the zeros between the deferred fsyncs (on a slow disk,
   ack p99 up to 2x); a roll still never stalls on them.
 
-Tests: `features/upgrade.feature`, on real processes of both releases, in CI's `upgrade` job:
+Tests: `features/upgrade.feature`, on real processes of both releases (no CI job runs it: before
+v1.0 there is no rolling upgrade to keep):
 a node of this release beside two of the previous one (the newest `vX.Y.Z` tag,
 `scripts/previous-node.sh`), written and read through, and rolled back; every node rolled in
 turn under a writer, with every acknowledged batch served by a node that is up while one is
