@@ -156,6 +156,19 @@ func TestABatchWithNoTimeGoesByTheNodesTimeNotTheConsumers(t *testing.T) {
 	}
 }
 
+// Why (a review of the change that has a rebuild try the next node): an id held by the consumer's
+// clock takes the first node time that comes, where it is looked up too. Only the order it is let
+// go in took it: an event with that id a window and more after its copy, by node time, was skipped.
+func TestAnIDHeldByTheConsumersClockTakesTheFirstNodeTime(t *testing.T) {
+	s := newSeen(60_000, 100)
+	took := uint64(time.Now().UnixMilli()) - 30_000
+	s.index([]byte("x"), s.at(nil, 0))
+	s.at([]uint64{took}, 0)
+	if !s.admit([]byte("x"), took+65_000) {
+		t.Fatal("an event a window and more after, by node time, skipped")
+	}
+}
+
 // timedNode is a node of stream "s" (a window of 60 s) whose list of its nodes has `also` after
 // it, which answers a cursor_at with `cursor` and a read with `read`.
 func timedNode(t *testing.T, also, cursor string, read []byte, kind byte) string {
@@ -204,6 +217,80 @@ func TestAPollPassesOverANodeWhoseTimedAnswerDoesNotRead(t *testing.T) {
 	evs, err := c.Poll(context.Background(), 1<<20)
 	if err != nil || len(evs) != 1 {
 		t.Fatalf("%d events: %v", len(evs), err)
+	}
+}
+
+// Why: a node back from being down misses the batch sent just after (the others pass it over a
+// moment longer) and takes the next: its log's end is past a batch it does not hold, till repair,
+// and it reads nothing at the gap. A consumer that starts past events reads its window back from
+// the next node, which holds it all: it took the first whose end was far enough, and waited for
+// that one's repair.
+func TestARebuildReadsBackPastANodeThatMissesABatch(t *testing.T) {
+	b, err := encodeBatch(logID{"s", "a", 1}, 0, []pending{{time: 1, key: []byte("x"), payload: []byte("p")}}, Uncompressed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	none := binary.LittleEndian.AppendUint32(nil, 0)
+	body := binary.LittleEndian.AppendUint32(nil, 1)
+	body = binary.LittleEndian.AppendUint64(body, 1_000)
+	body = binary.LittleEndian.AppendUint32(body, uint32(len(b)))
+	body = append(body, b...)
+	node := func(also string, holds bool, reads *int) string {
+		addr, _ := frameServer(t, func(_ byte, req []byte) (byte, []byte, bool) {
+			var c struct {
+				Op     string  `json:"op"`
+				TimeMs *uint64 `json:"time_ms"`
+				Cursor [][]any `json:"cursor"`
+			}
+			_ = json.Unmarshal(req, &c)
+			switch c.Op {
+			case "nodes":
+				return kindControlResp, []byte(`{"op":"nodes","nodes":[{"id":0,"domain":"","addr":""}` + also + `],"dedup":[60000,100]}`), true
+			case "cursor_at":
+				if *c.TimeMs == ^uint64(0) {
+					return kindControlResp, []byte(`{"op":"cursor","cursor":[["a",1,1]]}`), true
+				}
+				return kindControlResp, []byte(`{"op":"cursor","cursor":[["a",1,0]]}`), true
+			case "read_cursor":
+				if len(c.Cursor) == 1 && c.Cursor[0][2].(float64) > 0 {
+					if !holds { // (no time said: nothing goes by that node, nothing is counted)
+						return kindBatches, nil, true
+					}
+					return kindTimedBatches, none, true
+				}
+				*reads++
+				if holds {
+					return kindTimedBatches, body, true
+				}
+				return kindTimedBatches, none, true
+			}
+			return kindError, []byte("unexpected " + c.Op), true
+		})
+		return addr
+	}
+	var gapReads, wholeReads int
+	whole := node("", true, &wholeReads)
+	gap := node(`,{"id":1,"domain":"","addr":"`+whole+`"}`, false, &gapReads)
+	cl, err := Connect([]string{gap, whole}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	c := cl.ConsumerAt("s", Cursor{Log{"a", 1}: 1})
+	c.node = 0 // (the node with the gap first)
+	evs, err := c.Poll(context.Background(), 1<<20)
+	if err != nil || len(evs) != 0 {
+		t.Fatalf("%d events: %v", len(evs), err)
+	}
+	if gapReads != 1 || wholeReads != 1 {
+		t.Fatalf("read back %d times from the node with the gap, %d from the whole one", gapReads, wholeReads)
+	}
+	if c.DedupUntimed() != 0 {
+		t.Fatalf("%d untimed", c.DedupUntimed())
+	}
+	// (the window has the id it read back)
+	if c.seen.admit([]byte("x"), 1_000) {
+		t.Fatal("a copy of an event it is past")
 	}
 }
 
