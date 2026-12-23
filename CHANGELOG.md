@@ -6,6 +6,15 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- A cluster has up to 128 nodes, of any ids below 2^31; it had 32, of ids 0 to 31. The
+  tests run one of 40. `leader0-node init --nodes N` writes the configs, and a node refuses more by
+  name. Upgrade every node to this release before you give the cluster a list of more than 32 nodes
+  or with an id past 31: a node of the release before refuses it. To roll back, first give the
+  cluster a list within the old limits and wait until every node has settled under it: until then a
+  node that still keeps a list with an id past 31 writes its record of the list in format 6, which
+  the release before refuses at its start. A stream has at most 64 copies, one a failure domain; a
+  list of more domains than that whose rules ask for more copies is refused.
+
 - A Rust reader with a dedup window that starts past events no longer waits for repair behind a node
   that misses a batch in the middle: it reads its window back from the next node that has it all.
 
@@ -71,6 +80,11 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 - The node's release tarballs and images hold `THIRD-PARTY.txt`, the licence and notice files of
   the crates built into `leader0-node` and `leader0-node-single`
   (in the images, under `/usr/share/doc/leader0/`).
+- The export's dedup window is rebuilt after a restart from the node's own disk, and no longer by
+  reading the table's Parquet files back: the ids exported are listed in `streams.redb`, and read
+  from the node's log where the list is short of the table (a disk lost, an export that moved to
+  another node, the first start of this release). A node says at its start which exported streams
+  keep their log for less than the window: a copy of an event may be in their tables twice then.
 - The control plane takes a vote, a leader's entries and a snapshot only from the node they name.
   Before, any peer could stand for election, or lead, in another's name. (Which node a peer is, is
   still what it says as it connects with the peers' token.)
@@ -113,9 +127,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   refuses a config with a `router` section. A stream's digest is of version 1, which its separators
   name (`leader0-chain-v1`, `leader0-digest-v1`): one made with others is refused.
 
-- The Python SDK holds a session store for the Claude Agent SDK
-  (`leader0_client.claude_agent_sdk.Leader0SessionStore`, docs/CLAUDE-AGENT-SDK.md): a session begun
-  on one machine is resumed on another, from streams of the gateway.
+- The Python and TypeScript SDKs hold a session store for the Claude Agent SDK
+  (`Leader0SessionStore` of `leader0_client.claude_agent_sdk` and of
+  `@aperiodic-io/leader0-client/claude-agent-sdk`, docs/CLAUDE-AGENT-SDK.md): a session begun on one
+  machine is resumed on another, by either, from streams of the gateway.
 - The gateway's Durable Streams door answers a program that keeps its state in a stream
   (docs/DURABLE-STREAMS.md): `Stream-Expected-Offset` on an append stores it only if the stream still
   ends there (409 with `Stream-Next-Offset` if not), `?message=` and `?last=` read by message number,
