@@ -38,8 +38,11 @@ done_
 step test
 "$py/python" -c 'from leader0_client import codec; print("zstd:", codec.HAS_ZSTD)'
 COVERAGE_FILE="$w/.coverage" HYPOTHESIS_PROFILE=ci "$py/coverage" run -m pytest -q -p no:cacheprovider
-COVERAGE_FILE="$w/.coverage" "$py/coverage" report  # (lines and branches: fail_under, pyproject.toml)
-COVERAGE_FILE="$w/.coverage" "$py/coverage" json -q -o "$w/coverage.json"
+# (LangGraph's checkpointer 4 is of Python 3.11 on: below, its module is not run)
+omit=()
+"$py/python" -c 'import langgraph.checkpoint' 2> /dev/null || omit=(--omit '*/langgraph.py')
+COVERAGE_FILE="$w/.coverage" "$py/coverage" report ${omit[@]+"${omit[@]}"}  # (lines and branches: fail_under, pyproject.toml)
+COVERAGE_FILE="$w/.coverage" "$py/coverage" json -q ${omit[@]+"${omit[@]}"} -o "$w/coverage.json"
 "$py/python" - "$w/coverage.json" "$LINE_FLOOR" "$BRANCH_FLOOR" <<'EOF'
 import json, sys
 t = json.load(open(sys.argv[1]))["totals"]

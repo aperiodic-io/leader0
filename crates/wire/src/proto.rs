@@ -1753,7 +1753,14 @@ pub enum Control {
         stream: String,
     },
     /// The list of the cluster's nodes this node goes by (`Node::adopt`).
-    Placement,
+    Placement {
+        /// The list the asker goes by, as `Node::ask_list` keys it: a node that goes by that
+        /// very list answers `ControlResp::PlacementSame` in place of the list
+        /// (crates/models/src/list_pull.rs). None: the answer is the list. A node of a release
+        /// before it ignores the field and answers its list, so it needs no `PEER_PROTOCOL`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        have: Option<(u64, u64)>,
+    },
     /// The control plane's voters and learners, as this node's copy of its log has them, after
     /// `change` if one is given (made by the leader, one voter at a time: `leader0-node
     /// voters`). For the cluster's own token only. A node of a version before it refuses it as
@@ -2213,6 +2220,13 @@ pub enum ControlResp {
         /// answer its last repair or hand-off, and itself for anything else (Replace rule
         /// `waits`: the leader replaces a node others wait for only). None from a node of a
         /// version without it, which counts as waiting for itself.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        waits: Vec<u32>,
+    },
+    /// To a `Control::Placement` that named the asker's list: this node goes by that very list.
+    /// `settled` and `waits` are `Placement`'s.
+    PlacementSame {
+        settled: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         waits: Vec<u32>,
     },
@@ -3808,6 +3822,29 @@ mod props {
             }
         ));
         assert_eq!(serde_json::to_string(&req).unwrap(), legacy);
+    }
+
+    /// Why: a cluster rolls a node at a time. A node of the release before asks for a list with
+    /// no `have`, and reads an ask that has one as its own ask, answering the list: neither may
+    /// fail, or the two halves of an upgrade never learn each other's lists.
+    #[test]
+    fn an_ask_for_a_list_reads_alike_with_and_without_the_list_the_asker_has() {
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "op", rename_all = "snake_case")]
+        enum Before {
+            Placement,
+        }
+        let ask = |have| serde_json::to_string(&Control::Placement { have }).unwrap();
+        assert_eq!(ask(None), r#"{"op":"placement"}"#);
+        for have in [None, Some((7, u64::MAX))] {
+            let sent = ask(have);
+            assert_eq!(
+                serde_json::from_str::<Before>(&sent).unwrap(),
+                Before::Placement
+            );
+            let read: Control = serde_json::from_str(&sent).unwrap();
+            assert!(matches!(read, Control::Placement { have: h } if h == have));
+        }
     }
 
     #[test]
