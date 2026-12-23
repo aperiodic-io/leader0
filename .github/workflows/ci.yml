@@ -40,7 +40,7 @@ jobs:
       - if: ${{ !cancelled() }}
         run: cargo deny check advisories bans licenses sources
 
-  # Unit, property and model tests, in two shards, each a hash's half of every run below. The
+  # Unit, property and model tests, in three shards, each a hash's third of every run below. The
   # property and model tests run first, for the formal-coverage gate (scripts/formal-gate.py: every
   # changed line a formal check runs), then the rest over the same counts, for the line-coverage
   # gate. A line may be run in one shard alone, so both gates are the `gates` job's, over the
@@ -55,9 +55,9 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix: { shard: [1, 2] }
+      matrix: { shard: [1, 2, 3] }
     env:
-      RUN: "cargo llvm-cov nextest --workspace --exclude leader0-models --no-report --no-fail-fast --partition hash:${{ matrix.shard }}/2"
+      RUN: "cargo llvm-cov nextest --workspace --exclude leader0-models --no-report --no-fail-fast --partition hash:${{ matrix.shard }}/3"
       FORMAL: "test(/(^|::)(props|model)(_[a-z_]+)?::/)"
       DISK: "package(leader0-storage) | (package(leader0-node) & test(/^(wal|summary|owned::model_group|node::props_metrics|node::props_volume)::/))"
     steps:
@@ -72,9 +72,9 @@ jobs:
       - run: cargo llvm-cov clean --workspace
       # (each run says what fails in it, whatever the one before said)
       - run: $RUN -E "($FORMAL) and ($DISK)"
-      # (the data of both shards in one run peaked at 3.6 GiB)
+      # (four tests at a time, each with 1 to 4 GB of preallocated log at its most: 5 to 9 GB seen)
       - if: ${{ !cancelled() }}
-        run: scripts/tmpdir.sh set formal 5120
+        run: scripts/tmpdir.sh set formal 11264
       - if: ${{ !cancelled() }}
         run: $RUN -E "($FORMAL) and not ($DISK)"
       - if: always()
@@ -93,7 +93,7 @@ jobs:
       - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with: { path: "lcov-${{ matrix.shard }}", key: "lcov-${{ github.run_id }}-${{ matrix.shard }}-${{ github.run_attempt }}" }
 
-  # The formal-coverage and line-coverage gates, over both `test` shards' reports (without one of
+  # The formal-coverage and line-coverage gates, over the `test` shards' reports (without one of
   # them it does not run, and the run is red). A dispatched run of a branch is gated as its pull
   # request is.
   gates:
@@ -110,15 +110,17 @@ jobs:
         with: { path: lcov-1, key: "lcov-${{ github.run_id }}-1-${{ github.run_attempt }}", restore-keys: "lcov-${{ github.run_id }}-1-" }
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with: { path: lcov-2, key: "lcov-${{ github.run_id }}-2-${{ github.run_attempt }}", restore-keys: "lcov-${{ github.run_id }}-2-" }
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with: { path: lcov-3, key: "lcov-${{ github.run_id }}-3-${{ github.run_attempt }}", restore-keys: "lcov-${{ github.run_id }}-3-" }
       - run: |
-          for f in lcov-{1,2}/{formal,all}; do
+          for f in lcov-{1,2,3}/{formal,all}; do
             [ -s "$f" ] || { echo "::error::a shard's coverage report is not in the cache (evicted, or the shard did not pass): re-run the whole workflow ($f)"; exit 1; }
           done
       - if: github.ref != 'refs/heads/main'
         run: |
-          cat lcov-1/formal lcov-2/formal > formal.lcov
+          cat lcov-{1,2,3}/formal > formal.lcov
           scripts/formal-gate.py formal.lcov "origin/${{ github.base_ref || 'main' }}"
-      - run: scripts/coverage-gate.sh lcov-1/all lcov-2/all
+      - run: scripts/coverage-gate.sh lcov-{1,2,3}/all
 
   # The WAL's and the segment log's real threads under shuttle's scheduler
   shuttle:
