@@ -996,6 +996,48 @@ nodes' clocks do not move the bound; what does is that clock's drift over one le
 machine suspended and thawed (the clock stands still: it takes keys for the rest of its lease).
 A key's expiry (`expires_ms`) is a date, by each node's wall clock.
 
+### Suspending a prefix's writes
+
+An operator who copies a prefix's streams, or compares or repairs them, needs them to stand still.
+`leader0-node suspend --cluster cluster.json --prefix a/` (more than one `--prefix`, all of them at
+once) commits it to the control plane's log (`Command::Suspend`), and ends once **every** node has
+said that it goes by it and has answered each request it took before. `--reads` suspends the
+streams' reads too, and ends their open feeds. `leader0-node resume --prefix a/` lifts it. The
+Suspend model (`crates/models/src/suspend.rs`) has a switch for each rule here.
+
+- **What a client sees.** An append is answered `Unknown`, which a client sends again, and any
+  other request with an error, "is suspended: ask again later". A reader's commit of its position
+  and an owner's claim are writes. A tenant's audit records, the nodes' repair, retention and the
+  upload to the object store go on.
+- **A run has a number**, `--token` (the time in milliseconds unless given): a command of a lower
+  one than a prefix has seen is refused, so one that an operator's lost command line sent and
+  that arrives late lifts nothing. Within a run a prefix goes only onward, writes, reads,
+  lifted: to suspend it again is a new run. An operator who does not know whether a command took runs it
+  again with the token it printed. One who does not know how far a run got goes on from it with
+  `suspend --take`: what is suspended stays so under the new run's token, which ends what the lost
+  run may still send, and a prefix that it had lifted is not suspended again (the command says so).
+- **It holds across restarts.** A node has what it goes by on disk before it says so. Started
+  again, and until it has confirmed its copy, it refuses what its own log had suspended. One whose
+  control directory was found empty refuses every stream until it has a copy, unless most nodes say
+  that they know of no log: a first start. (So a cluster that loses most nodes' control directories
+  at once, and hears none of the others, is taken for a new one.)
+- **Every node is waited for, first and last.** Before it suspends anything the command asks every
+  node whether it knows of suspensions: a node of a version before them cannot read one in the
+  control plane's log, and takes nothing after it. A node that is down may hold a write it took. One that is gone for good
+  leaves the list first (docs/runbooks/replace-a-node.md).
+- **The nodes may still level out after it.** An append is answered at its `target_copies`, and
+  its other copies come after; so do an owner's, and a delete's at a node that missed it. A batch
+  that a node logged, and answered `Unknown` for want of copies, is copied by repair later. So
+  compare what the streams hold and not one node's copy, and expect a batch that its writer was
+  told is of unknown outcome.
+- **A reader that takes nothing** holds up `--reads`, and not a suspension of writes alone, until
+  its connection's `write_timeout_ms`. A feed of several streams ends when one of them is
+  suspended; opened again, it says which it is refused.
+
+Limits: 4,096 prefixes of 256 bytes, those lifted since counted too (the token each has seen
+stays). A cluster with no control plane has none of this. A snapshot that holds a suspension is of
+format 9, which the release before refuses by name; one that never had any is as before.
+
 ## The audit log: what was done to a tenant, in its own stream
 
 Off until configured (`audit: true`, with `control: true`, on every node). Each command of
@@ -1288,6 +1330,7 @@ the nodes and not on all. A stream is on `target_copies` nodes (3), or as many a
   node added to the list takes a share of the streams without moving any between the others.
   In a cluster of no more nodes than copies, each in its own failure domain, every node holds
   every stream, as before.
+  A node keeps the answers for the streams it was last asked for, with the list (`node::placed`).
 - **Only a stream's nodes store it.** One of them accepts an append, takes its own copy and
   hands the batch to the others; the ack's copies are among them. A node asked to replicate a
   batch of a stream it does not hold refuses, and repair fetches only the logs of the streams
