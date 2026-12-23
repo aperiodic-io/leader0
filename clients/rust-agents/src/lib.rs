@@ -473,8 +473,8 @@ mod model_event {
 
     /// Why: a large event over a slow link, or one read from the object store, takes most of the
     /// timeout. The node that holds it is waited for as long as the caller can wait, whatever
-    /// the others say; one that only lacks the event says nothing of it, so a caller that waits
-    /// less (the gateway's door) does not stop at its answer.
+    /// the others say. One that waits less (the gateway's door, whose tenant waits for it) is
+    /// told what they said.
     #[tokio::test]
     async fn a_slow_node_that_holds_an_event_is_waited_for() {
         let t = std::time::Duration::from_secs(6);
@@ -501,8 +501,8 @@ mod model_event {
             ask(Says::Gone, t * 2 / 3),
         );
         let event = |f: &Frame| f.kind == Kind::Batches;
-        assert_eq!([event(&got.0), event(&got.1), event(&got.2)], [true; 3]);
-        assert!(!event(&got.3), "a door's tenant would have given up");
+        assert_eq!([event(&got.0), event(&got.1)], [true; 2]);
+        assert_eq!([event(&got.2), event(&got.3)], [false; 2]);
     }
 
     /// Why: "gone" says that no node that answered holds the event. The one that holds it is

@@ -1375,7 +1375,8 @@ mod model_latest {
     use super::*;
     use crate::admit::testing::Counted;
 
-    /// A stand-in node: `answer` to `Latest` and `Position`, a refusal to anything else.
+    /// A stand-in node: `answer` to `Latest`, `Position` and `ReadEvent`, a refusal to anything
+    /// else.
     async fn node(answer: ControlResp) -> String {
         node_among(answer, Default::default()).await
     }
@@ -1401,9 +1402,11 @@ mod model_latest {
                                 Frame::new(Kind::Ack, f.req_id, p.into())
                             }
                             _ => match serde_json::from_slice(&f.body) {
-                                Ok(Control::Latest { .. } | Control::Position { .. }) => {
-                                    Frame::new(Kind::ControlResp, f.req_id, body.clone())
-                                }
+                                Ok(
+                                    Control::Latest { .. }
+                                    | Control::Position { .. }
+                                    | Control::ReadEvent { .. },
+                                ) => Frame::new(Kind::ControlResp, f.req_id, body.clone()),
                                 Ok(Control::Nodes { .. }) if !nodes.lock().is_empty() => {
                                     let nodes = (0..).zip(nodes.lock().clone());
                                     let nodes = nodes.map(|(id, addr)| Member {
@@ -1479,7 +1482,7 @@ mod model_latest {
 
     /// Why: as an append and a read (`model_append_many`): a tenant's SDK gives the door the
     /// `rpc_timeout` the door gives a node, and what the door asks of several nodes (a stream's
-    /// newest values, a group's position, which every reopened consumer asks) waited all of it
+    /// newest values, a group's position, which every reopened consumer asks, one event) waited all of it
     /// for a frozen one before it asked another. Three nodes, any one of them frozen, two that
     /// answer: enough of them, and each request is answered within the SDK's timeout.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1495,7 +1498,24 @@ mod model_latest {
             generation: 0,
         };
         let stream = "acme/s".to_string();
+        // (an event no node gives: one trimmed it, or both that answer lack it)
+        let log = LogId {
+            stream: stream.clone(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let event = |gone| {
+            (
+                ControlResp::Event { gone },
+                Control::ReadEvent {
+                    log: log.clone(),
+                    seq: 0,
+                },
+            )
+        };
         let asks = [
+            event(true),
+            event(false),
             (
                 latest,
                 Control::Latest {
