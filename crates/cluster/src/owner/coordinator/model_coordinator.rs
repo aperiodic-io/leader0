@@ -111,8 +111,9 @@ impl SimNode {
     fn answer(&mut self, c: &Control) -> anyhow::Result<Frame> {
         anyhow::ensure!(!self.stranger, "not one of the stream's nodes");
         let resp = match c {
+            // (two more by an earlier list: they count toward no majority, `nodes_now`)
             Control::Nodes { .. } => ControlResp::Nodes {
-                nodes: (0..3)
+                nodes: (0..5)
                     .map(|id| Member {
                         id,
                         domain: String::new(),
@@ -121,6 +122,7 @@ impl SimNode {
                     })
                     .collect(),
                 dedup: None,
+                earlier: 2,
             },
             Control::Promise { epoch, .. } => {
                 // (`decide::live`: a copy whose log names a deleted owner hands nothing)
@@ -408,6 +410,7 @@ impl Net for Sim {
                 Control::Floor { .. } => resp(&ControlResp::Nodes {
                     nodes: vec![],
                     dedup: None,
+                    earlier: 0,
                 }),
                 _ => resp(&ControlResp::Deleted { epoch: 0 }),
             }),

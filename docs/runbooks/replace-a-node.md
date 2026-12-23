@@ -62,6 +62,23 @@ list joins the control plane as a learner by itself; promote it if it is to vote
 `replace_after_ms` set the cluster gives this list itself, and the voter must still be
 replaced (step 2) unless `replace_voters_after_ms` is set too.
 
+The command refuses two lists that can lose acknowledged events:
+
+- **"have not settled under the list the cluster goes by"**: more than one node has yet to finish
+  the last change. Wait (`leader0_settle_waits_for{node}` says for which node), then run it again.
+- **"does not answer: a new list now can lose acknowledged events"**: the list takes out a node that
+  is down together with another. A batch the two acknowledged is on the other alone, and is lost to
+  readers if that one stops before it handed it off. Take the dead node out alone, wait until the
+  cluster has settled, then give the list without the other. With both up, one at a time is still
+  safer: if both stop before they hand off, what only they held is gone until one is back.
+
+`--force` gives the list all the same. It can lose acknowledged events: consumers are told they are
+caught up without them, and an owned stream's takeover may number over them. Use it only when the
+nodes in the way are gone for good and what they alone held is given up.
+
+While a list lowers a stream's copies, its consumers get their events but are not told they are
+caught up until the cluster has settled.
+
 ## 4. A node whose directory was emptied comes back as it was
 
 A node started on an empty data directory (a disk replaced) rejoins: a voter as a voter, a

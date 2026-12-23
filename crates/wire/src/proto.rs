@@ -2188,6 +2188,12 @@ pub enum ControlResp {
         /// nothing, and its consumers keep none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dedup: Option<(u64, u64)>,
+        /// How many of `nodes`, the last ones, the stream is on only by lists before the
+        /// node's, by which it was on more (ListChange rule `fewer_names`): a reader waits for
+        /// them all, an owner's majority is of the others (`ControlResp::nodes_now`). A node of
+        /// a version without it names none.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        earlier: u64,
     },
     Placement {
         version: u64,
@@ -2435,6 +2441,17 @@ impl ControlResp {
     pub fn deleted(&self) -> Option<u64> {
         match self {
             ControlResp::Deleted { epoch } => Some(*epoch),
+            _ => None,
+        }
+    }
+
+    /// How many nodes the stream is on by the list of the node that answered `Control::Nodes`:
+    /// an owner reads its count here, and the nodes' lists before from its copies' answers.
+    pub fn nodes_now(&self) -> Option<usize> {
+        match self {
+            ControlResp::Nodes { nodes, earlier, .. } => {
+                Some(nodes.len().saturating_sub(*earlier as usize))
+            }
             _ => None,
         }
     }
@@ -2892,6 +2909,34 @@ mod tests {
 mod props {
     use super::*;
     use proptest::prelude::*;
+
+    /// Why: an owner's majority is of the nodes its stream is on now. Counting those only
+    /// earlier lists name asks too many (a claim refused, an append failed with one node down);
+    /// a node of a version before the field names none, and a damaged count is no panic.
+    #[test]
+    fn the_nodes_a_stream_is_on_now_leave_out_those_of_earlier_lists() {
+        let member = |id| Member {
+            id,
+            domain: String::new(),
+            addr: String::new(),
+            group: None,
+        };
+        let said = |n, earlier| ControlResp::Nodes {
+            nodes: (0..n).map(member).collect(),
+            dedup: None,
+            earlier,
+        };
+        assert_eq!(said(5, 2).nodes_now(), Some(3));
+        assert_eq!(said(2, 3).nodes_now(), Some(0));
+        assert_eq!(ControlResp::Scope { scope: None }.nodes_now(), None);
+        let old = r#"{"op":"nodes","nodes":[{"id":0,"domain":"","addr":""}]}"#;
+        let old: ControlResp = serde_json::from_str(old).unwrap();
+        assert_eq!(old.nodes_now(), Some(1));
+        assert_eq!(serde_json::to_value(&old).unwrap().get("earlier"), None);
+        let new = serde_json::to_vec(&said(3, 1)).unwrap();
+        let new: ControlResp = serde_json::from_slice(&new).unwrap();
+        assert_eq!(new.nodes_now(), Some(2));
+    }
 
     /// Why: a reader takes a frame of at most `MAX_FRAME_BYTES` (`rpc::frame_len_ok`), and the
     /// length field is a u32: a frame past that encoded by `Frame::encode_into` (the gateway's

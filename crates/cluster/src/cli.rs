@@ -5,7 +5,7 @@
 use crate::client::{MeshClient, Writer};
 use crate::control::{NoTenants, Tenancy};
 use crate::node::{NodeConfig, NodeOf, PeerConfig};
-use crate::proto::{Control, ControlResp};
+use crate::proto::{Control, ControlResp, Member};
 use crate::transport::Addr;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -216,8 +216,11 @@ pub enum Cmd {
     ///
     /// Refused while more than one node has not settled under the list the cluster goes by
     /// (followed every peer and handed off what it left): a takeover of an owned stream while
-    /// two lists' moves overlap can number over acknowledged events. `--force` gives it
-    /// anyway, and says so.
+    /// two lists' moves overlap can number over acknowledged events. Refused too if the list
+    /// takes out a node that does not answer together with another: the other may have the only
+    /// copy left of events both acknowledged. Take the silent node out alone, let the cluster
+    /// settle, then the other. `--force` gives the list anyway, says so, and can lose
+    /// acknowledged events.
     ///
     /// A node may name its placement group (`"group": 0`): streams are then on nodes of one
     /// group. `--groups-of N` lays the nodes that name none out in new groups of N (12 if not
@@ -343,7 +346,6 @@ fn goes_by(has: &ControlResp, place: &Control) -> bool {
     }
 }
 
-/// The list to give, from the operator's file and the lists the nodes go by (version, rules).
 /// The nodes that stand in the way of a new list: those that did not answer, go by a
 /// list older than the newest, or have not settled under it. With more than one, a takeover of
 /// an owned stream while two lists' moves overlap can number over acknowledged events
@@ -355,6 +357,43 @@ fn unsettled(said: &[Option<(u64, bool)>]) -> Vec<usize> {
         .collect()
 }
 
+/// The nodes a new list takes out: those of the newest list the nodes go by that are not on
+/// `next`. A node on its config's list knows no address for itself, so another's is taken.
+fn taken_out(lists: &[(u64, Vec<Member>)], next: &[Member]) -> Vec<Member> {
+    let newest = lists.iter().map(|l| l.0).max();
+    let mut out: Vec<Member> = vec![];
+    for n in (lists.iter().filter(|l| Some(l.0) == newest)).flat_map(|l| &l.1) {
+        match out.iter_mut().find(|o| o.id == n.id) {
+            Some(o) if o.addr.is_empty() => o.addr = n.addr.clone(),
+            Some(_) => {}
+            None if next.iter().any(|k| k.id == n.id) => {}
+            None => out.push(n.clone()),
+        }
+    }
+    out.sort_by_key(|n| n.id);
+    out
+}
+
+/// Of the nodes a list takes out (each with whether it answers), those that do not answer while
+/// others go too. A batch acknowledged on two of them is then on the other alone, and if that one
+/// stops before it handed the batch off, no node waits for it: a reader is told it is caught up
+/// without the batch (crates/models/src/lists.rs, ListChange `one_out`). One taken out alone
+/// loses nothing: the nodes that stay hold what it acknowledged with them.
+fn silent_out(out: &[(u32, bool)]) -> Vec<u32> {
+    let silent = out.iter().filter(|(_, answers)| out.len() > 1 && !answers);
+    silent.map(|(id, _)| *id).collect()
+}
+
+/// "node 4 does not answer", "nodes 3, 4 do not answer".
+fn no_answer(ids: &[u32]) -> String {
+    let all: Vec<String> = ids.iter().map(u32::to_string).collect();
+    match ids.len() {
+        1 => format!("node {} does not answer", all[0]),
+        _ => format!("nodes {} do not answer", all.join(", ")),
+    }
+}
+
+/// The list to give, from the operator's file and the lists the nodes go by (version, rules).
 /// A file that does not say how many nodes a stream is on keeps what the newest list says;
 /// if that is the nodes' configs (no list was given yet) and they differ, the nodes place
 /// streams differently today and the operator must say which is meant.
@@ -847,7 +886,7 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             let mut file: PlaceFile = read_json(&nodes)?;
             // one above the newest list any node goes by, placing streams as that list does
             // unless the file says how
-            let (mut lists, mut said, mut had) = (vec![], vec![], vec![]);
+            let (mut lists, mut on, mut said) = (vec![], vec![], vec![]);
             for i in 0..c.node_count() {
                 let answer = c.control(i, &Control::Placement { have: None }).await;
                 said.push(match answer {
@@ -859,7 +898,7 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                         ..
                     }) => {
                         lists.push((version, rules));
-                        had.push((version, nodes));
+                        on.push((version, nodes));
                         Some((version, settled))
                     }
                     _ => None,
@@ -882,13 +921,48 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             }
             if let Some(of) = groups_of {
                 let (PlaceFile::Nodes(nodes) | PlaceFile::List { nodes, .. }) = &mut file;
-                crate::placement::lay_out(nodes, of as usize, &newest_nodes(had))
+                crate::placement::lay_out(nodes, of as usize, &newest_nodes(on.clone()))
                     .map_err(anyhow::Error::msg)?;
             }
             let (nodes, rules) = place_rules(file, &lists)?;
             crate::placement::check(&nodes, &rules).map_err(anyhow::Error::msg)?;
             for g in groups_said(&nodes, &rules.groups) {
                 println!("{g}");
+            }
+            // (asked at the list's address: `--cluster` may not name it)
+            let peers = client_from(&cluster)?;
+            let mut out = vec![];
+            for n in taken_out(&on, &nodes) {
+                let answers = match n.addr.parse() {
+                    Ok(addr) => {
+                        let at = peers.node_at(addr);
+                        peers
+                            .control(at, &Control::Placement { have: None })
+                            .await
+                            .is_ok()
+                    }
+                    Err(_) => false,
+                };
+                out.push((n.id, answers));
+            }
+            let silent = silent_out(&out);
+            if !silent.is_empty() {
+                let who = no_answer(&silent);
+                let ids: Vec<u32> = out.iter().map(|o| o.0).collect();
+                anyhow::ensure!(
+                    force,
+                    "the list takes out nodes {ids:?}, and {who}: a new list now can lose \
+                     acknowledged events (those another node it takes out has the only copy left \
+                     of, if that node stops before it handed them off: readers are told they are \
+                     caught up without them). Take out one node at a time, those that do not \
+                     answer first, and wait until the cluster has settled after each; or give \
+                     --force to accept that loss"
+                );
+                println!(
+                    "{who}, and the list takes out nodes {ids:?}: given anyway (--force), and \
+                     the cluster may lose acknowledged events if another of them stops before \
+                     it has settled"
+                );
             }
             let version = lists.iter().map(|l| l.0).max().unwrap_or(0);
             let place = Control::Place {
@@ -1209,6 +1283,50 @@ mod props {
             Vec::<usize>::new()
         );
         assert_eq!(unsettled(&[None, None]), [0, 1]);
+    }
+
+    /// Why: a list that takes out a node that is down and another leaves the batches both
+    /// acknowledged on the other alone, and no node waits for it if it stops too. A node taken
+    /// out alone, or several that all answer, stand in no one's way.
+    #[test]
+    fn a_node_that_does_not_answer_is_taken_out_alone() {
+        assert_eq!(silent_out(&[(3, true), (4, false)]), [4]);
+        assert_eq!(silent_out(&[(3, false), (4, false)]), [3, 4]);
+        assert_eq!(silent_out(&[(4, false)]), Vec::<u32>::new());
+        assert_eq!(silent_out(&[(3, true), (4, true)]), Vec::<u32>::new());
+        assert_eq!(silent_out(&[]), Vec::<u32>::new());
+        assert_eq!(no_answer(&[4]), "node 4 does not answer");
+        assert_eq!(no_answer(&[3, 4]), "nodes 3, 4 do not answer");
+    }
+
+    /// Why: the nodes a list takes out are asked whether they answer. Read from an older list,
+    /// one taken out before would stand in the way for good, and one with no address (a node
+    /// on its config's list knows none for itself) would count as down while it is up.
+    #[test]
+    fn the_nodes_a_list_takes_out_are_those_of_the_newest_list_at_an_address_a_peer_knows() {
+        let on = |ids: &[u32], me: u32| -> Vec<Member> {
+            let addr = |id| match id == me {
+                true => String::new(),
+                false => format!("tcp://h{id}:1"),
+            };
+            let member = |&id: &u32| Member {
+                id,
+                domain: format!("d{id}"),
+                addr: addr(id),
+                group: None,
+            };
+            ids.iter().map(member).collect()
+        };
+        let none = u32::MAX;
+        let lists = [
+            (1, on(&[0, 1, 2, 3, 9], none)),
+            (2, on(&[3, 2, 1, 0], 3)),
+            (2, on(&[0, 1, 2, 3], 0)),
+            (2, on(&[0, 1, 2, 3], 2)),
+        ];
+        assert_eq!(taken_out(&lists, &on(&[0, 1, 5], none)), on(&[2, 3], none));
+        assert_eq!(taken_out(&lists, &on(&[0, 1, 2, 3], none)), []);
+        assert_eq!(taken_out(&[], &on(&[0], none)), []);
     }
 
     /// Why: an operator reads from `owner` who holds the pen, and a script reads its JSON.
