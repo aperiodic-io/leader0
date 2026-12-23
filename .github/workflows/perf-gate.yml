@@ -1,13 +1,19 @@
 # The wall-clock perf gate, on the pull requests that change what it measures (the nodes, the SDKs,
-# the bench) or the gate. A workflow of its own, for its `paths` (ci.yml says why).
+# the bench) or the gate, and on any labelled `perf` (perf-label.yml calls this one). A workflow of
+# its own, for its `paths` (ci.yml says why).
 name: perf-gate
 on:
   pull_request:
-    # (less the crates that no measured binary is built from: scripts/ci-paths.py holds it to that)
-    paths: ["crates/**", "!crates/acceptance/**", "!crates/acceptance-agents/**", "!crates/agents/**", "!crates/cli/**", "!crates/durable/**", "!crates/gateway/**", "!crates/gateway-community/**", "!crates/kafka/**", "!crates/models/**", "!crates/otlp/**", "!crates/proxy/**", "!crates/router/**", "clients/go/**", "clients/rust/**", "clients/codec/**", "bench/perf-gate/**", "Cargo.toml", "Cargo.lock", ".github/workflows/perf-gate.yml"]
+    # (what the measured binaries are built from: scripts/ci-paths.py holds it to that)
+    paths: ["crates/storage/**", "crates/wire/**", "crates/node/**", "crates/cluster/**", "crates/bench/**", "!crates/*/tests/**", "clients/go/**", "clients/rust/**", "bench/perf-gate/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".github/workflows/perf-gate.yml"]
+  workflow_call:
+    inputs:
+      labelled: { type: boolean, default: false }
   workflow_dispatch:
+# (a labelled pull request's gate is perf-label.yml's: the run its `paths` start here skips its
+# job, in a group of its own, so it cancels nothing)
 concurrency:
-  group: perf-gate-${{ github.ref }}
+  group: perf-gate-${{ github.ref }}${{ !inputs.labelled && contains(github.event.pull_request.labels.*.name, 'perf') && '-skipped' || '' }}
   cancel-in-progress: true
 permissions: { contents: read }
 env:
@@ -25,6 +31,7 @@ jobs:
   # head's.
   # ponytail: per PR (a PR's caches are its own); main saving each commit's would serve every PR
   perf-gate:
+    if: inputs.labelled || !contains(github.event.pull_request.labels.*.name, 'perf')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:

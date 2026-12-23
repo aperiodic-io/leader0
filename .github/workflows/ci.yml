@@ -18,8 +18,9 @@ on:
     branches: [main]
   workflow_dispatch:
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # (a newer push to the branch, main's too, ends the older run: its change holds the older one's)
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 permissions: { contents: read }
 env:
   CARGO_TERM_COLOR: always
@@ -207,48 +208,57 @@ jobs:
   # - clients/python/ci.sh, pure Python: ruff and mypy --strict, the corpus and the conformance
   #   suite of clients/conformance, hypothesis's property, model and fuzz tests, fake nodes,
   #   scenarios.json's acceptance scenarios, the coverage floors, the wheel. Python 3.10 (the
-  #   oldest it takes; zstd by zstandard) and 3.14 (the standard library's zstd), fetched by uv.
+  #   oldest it takes; zstd by zstandard) and 3.14 (the standard library's zstd), fetched by uv;
+  # - clients/go: `go test -race ./...`, its integration tests against the node among them (beside
+  #   Python's, the shorter job).
   clients:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix: { sdks: ["C, C++, TypeScript", Python] }
+      matrix: { sdks: ["C, C++, TypeScript", "Python, Go"] }
     name: clients (${{ matrix.sdks }})
     env: { LEADER0_NODE: "${{ github.workspace }}/target/release/leader0-node" }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: node-release }
-      - if: matrix.sdks != 'Python'
+      - if: matrix.sdks != 'Python, Go'
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with: { node-version: "22", cache: npm, cache-dependency-path: clients/typescript/package-lock.json }
-      - if: matrix.sdks != 'Python'
+      - if: matrix.sdks != 'Python, Go'
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-      - if: matrix.sdks == 'Python'
+      - if: matrix.sdks == 'Python, Go'
         run: pipx install uv==0.11.32
-      - if: matrix.sdks != 'Python'
+      - if: matrix.sdks == 'Python, Go'
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with: { go-version-file: clients/go/go.mod, cache-dependency-path: clients/go/go.sum }
+      - if: matrix.sdks != 'Python, Go'
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends \
             cmake clang libclang-rt-dev g++ pkg-config libssl-dev libzstd-dev valgrind gcovr openssl
       - id: node
         run: cargo build --release --locked --bin leader0-node
       - name: C and C++
-        if: matrix.sdks != 'Python'
+        if: matrix.sdks != 'Python, Go'
         env: { C_FUZZ_SECONDS: "30" }
         run: clients/c/ci.sh "$RUNNER_TEMP/c"
       - name: TypeScript
-        if: ${{ !cancelled() && matrix.sdks != 'Python' && steps.node.outcome == 'success' }}
+        if: ${{ !cancelled() && matrix.sdks != 'Python, Go' && steps.node.outcome == 'success' }}
         env: { TS_FUZZ_ITERS: "200000" }
         run: clients/typescript/ci.sh
       - name: Python 3.10
-        if: ${{ !cancelled() && matrix.sdks == 'Python' && steps.node.outcome == 'success' }}
+        if: ${{ !cancelled() && matrix.sdks == 'Python, Go' && steps.node.outcome == 'success' }}
         env: { PYTHON: "3.10" }
         run: clients/python/ci.sh "$RUNNER_TEMP/py310"
       - name: Python 3.14
-        if: ${{ !cancelled() && matrix.sdks == 'Python' && steps.node.outcome == 'success' }}
+        if: ${{ !cancelled() && matrix.sdks == 'Python, Go' && steps.node.outcome == 'success' }}
         env: { PYTHON: "3.14" }
         run: clients/python/ci.sh "$RUNNER_TEMP/py314"
+      - name: Go
+        if: ${{ !cancelled() && matrix.sdks == 'Python, Go' && steps.node.outcome == 'success' }}
+        working-directory: clients/go
+        run: go test -race ./...
 
   # The acceptance scenarios, a suite a job:
   # - node: crates/cluster/tests/acceptance/features against the one-node binary (`@node`,
@@ -260,7 +270,7 @@ jobs:
   #   `leader0-node-core-agents` for the `@cluster` ones.
   # Not the scenarios that need a cgroup, root, a previous release's build or hours (`@memory`,
   # `@lostwrites`, `@disk`, `@nightly`, `@stress`): those are the dispatched `nightly` workflow's to
-  # add. `@upgrade` ones run in the `upgrade` job, below.
+  # add. Nor `@upgrade` ones: there is no rolling upgrade to keep before v1.0, and no job runs them.
   acceptance:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -272,19 +282,19 @@ jobs:
       SKIP: "not @nightly and not @stress and not @memory and not @lostwrites and not @disk and not @upgrade"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      # (one cache of debug dependencies for the three suites, `upgrade` and `config-suite`, saved by
+      # (one cache of debug dependencies for the three suites and `config-suite`, saved by
       # one job, which builds what the others do too, on main alone: a repository has 10 GB)
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with: { save-if: "${{ github.ref == 'refs/heads/main' && matrix.suite == 'agents' }}", shared-key: acceptance }
       - run: cargo build --locked
       - if: matrix.suite == 'node'
-        run: cargo build --locked -p leader0-node --features enterprise,export,test-util --bin leader0-node-single
+        run: cargo build --locked -p leader0-node --features enterprise,export,test-util --bin leader0-node-single --bin leader0-export-compactor
       - if: matrix.suite == 'agents'
         run: cargo build --locked -p leader0-cluster --features agents --bin leader0-node-core-agents
       - run: cargo test --locked -p ${{ matrix.suite == 'agents' && 'leader0-acceptance-agents' || 'leader0-cluster' }} --test acceptance --no-run
       - if: github.ref == 'refs/heads/main' && matrix.suite == 'agents'
         run: |
-          cargo build --locked -p leader0-node --features enterprise,export,test-util --bin leader0-node-single
+          cargo build --locked -p leader0-node --features enterprise,export,test-util --bin leader0-node-single --bin leader0-export-compactor
           cargo test --locked -p leader0-cluster --test acceptance --no-run
       # (the S3 stand-in, a workspace of its own the suites build where they find none: 35 s)
       - id: s3
@@ -326,22 +336,6 @@ jobs:
           suite leader0-node-single-agents "not @cluster" || failed=1
           suite leader0-node-core-agents "@cluster" || failed=1
           [ -z "$failed" ]
-
-  # features/upgrade.feature: real nodes of this commit and of the newest release tag before it,
-  # which scripts/previous-node.sh builds (hence the whole history). All of it, `@nightly` too.
-  upgrade:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env: { LEADER0_ACCEPTANCE_PORT_BASE: "16100" }
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with: { fetch-depth: 0 }
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with: { save-if: "false", shared-key: acceptance } # (what `acceptance` saves)
-      - run: scripts/previous-node.sh test
-      - run: scripts/previous-node.sh
-      - run: cargo build --locked --bin leader0-node
-      - run: LEADER0_NODE_BIN=$PWD/target/debug/leader0-node cargo test --locked -p leader0-cluster --test acceptance -- --tags '@upgrade'
 
   # The tools that need configuration only (integrations/config-suite): each at a pinned
   # version, run as docs/integrations/ prints it against `leader0-gateway-community dev`, and

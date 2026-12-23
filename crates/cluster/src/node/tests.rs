@@ -1912,6 +1912,7 @@ mod props_since {
                 .map(|(v, l)| Listed { version: *v, nodes: l.iter().copied().map(member).collect(), rules: rules.clone() })
                 .collect();
             let f = PlacementFile {
+                before: since.last().cloned().map(Box::new),
                 format: PLACEMENT_FORMAT,
                 version: 7,
                 nodes: (0..3).map(member).collect(),
@@ -1924,6 +1925,7 @@ mod props_since {
             let (m, handed_off, got, _) = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).unwrap();
             prop_assert_eq!((m.version, handed_off), (7, since.is_empty()));
             prop_assert_eq!(&got, &since);
+            prop_assert_eq!(m.before.as_deref(), since.last(), "the list it passes on");
             v["format"] = 3.into();
             for l in v["since"].as_array_mut().unwrap() {
                 l.as_object_mut().unwrap().remove("version");
@@ -1989,6 +1991,7 @@ mod props_since {
                 }
             }
             let f = PlacementFile {
+                before: None,
                 format: PLACEMENT_FORMAT,
                 version: 7,
                 nodes: (0..3).map(member).collect(),
@@ -2136,6 +2139,157 @@ mod model_forgot {
         n.record_handed_off(&n.members(), &[2]).await.unwrap();
         assert!(said(), "{}", buf.text());
         assert_eq!(asked(&n), Ids::from([1]));
+    }
+}
+
+/// Which nodes a node tells a client a stream is on while it has not settled (ListChange rules
+/// `fewer_names`, `fewer_silent`, `look_names`, `out_names`: crates/models/src/lists.rs), against
+/// the placement itself: every list of four nodes, at one to three copies, after every other.
+#[cfg(test)]
+mod model_fewer {
+    use super::*;
+    use crate::node::ext::Ext;
+    use leader0_node::test_util::{reserve, single};
+    use tokio::io::AsyncWriteExt;
+
+    /// Why: a node that names too few nodes, or says "nothing more" by the list that has fewer,
+    /// ends a reader that lacks an acknowledged batch; one that does so when the stream was on
+    /// no more nodes before keeps every reader waiting through each change of the list.
+    #[tokio::test]
+    async fn a_node_names_the_nodes_of_every_list_that_had_the_stream_on_more() {
+        let d = tempfile::tempdir().unwrap();
+        let (_held, gone) = reserve();
+        let member = |id: u32| Member {
+            id,
+            domain: format!("d{id}"),
+            addr: format!("tcp://127.0.0.1:{}", 1 + id),
+        };
+        let mut cfg = single(0, "d0", d.path().join("0"), "tok".into());
+        cfg.peers = vec![PeerConfig {
+            id: 1,
+            domain: "d1".into(),
+            addr: format!("tcp://{gone}"),
+        }];
+        let n = Node::open(cfg.clone()).await.unwrap();
+        // (`look_names`: its one peer does not answer)
+        assert!(n.named("s", true).await.is_err(), "it heard no peer");
+        n.looked.store(true, Ordering::Release);
+        let lists: Vec<(Vec<Member>, Rules)> = (1u32..16)
+            .flat_map(|bits| (1u8..4).map(move |copies| (bits, copies)))
+            .map(|(bits, copies)| {
+                let rules = Rules {
+                    target_copies: copies,
+                    ..cfg.rules()
+                };
+                let ids = (0..4).filter(|i| bits >> i & 1 == 1);
+                (ids.map(member).collect(), rules)
+            })
+            .collect();
+        let by = |(nodes, rules): &(Vec<Member>, Rules), stream: &str| -> Vec<u32> {
+            let list: Vec<(u32, &str)> = nodes.iter().map(|n| (n.id, n.domain.as_str())).collect();
+            crate::placement::nodes_of(stream, &list, rules.target_copies as usize)
+        };
+        for now in &lists {
+            let m = Members::new(&cfg, 2, now.0.clone(), now.1.clone(), &[]).unwrap();
+            *n.members.write() = Arc::new(m);
+            for before in &lists {
+                *n.since.lock() = vec![Listed {
+                    version: 1,
+                    nodes: before.0.clone(),
+                    rules: before.1.clone(),
+                }];
+                for stream in ["a", "b"] {
+                    let (on, was) = (by(now, stream), by(before, stream));
+                    let named = n.named(stream, false).await;
+                    if now.0.iter().all(|m| m.id != 0) {
+                        assert!(named.is_err(), "the list leaves it out: {now:?}");
+                        continue;
+                    }
+                    let mut want = on.clone();
+                    if was.len() > on.len() {
+                        want.extend(was.iter().filter(|id| !on.contains(id)));
+                        assert!(n.unsettled(stream), "{before:?} -> {now:?}");
+                    }
+                    let (named, earlier) = named.unwrap();
+                    let got: Vec<u32> = named.iter().map(|m| m.id).collect();
+                    assert_eq!(got, want, "{stream}: {before:?} -> {now:?}");
+                    assert_eq!(earlier as usize, want.len() - on.len());
+                    let new = on.contains(&0) && !was.contains(&0);
+                    assert_eq!(n.unsettled(stream), new || was.len() > on.len());
+                }
+            }
+            // the nodes' own streams are on every node, so on no fewer than before
+            if let Ok((_, earlier)) = n.named("__a", false).await {
+                assert_eq!(earlier, 0, "{now:?}");
+            }
+            // settled, it goes by its list alone
+            n.since.lock().clear();
+            assert!(!n.unsettled("a"));
+            if let Ok(named) = n.named("__a", false).await {
+                assert_eq!(named, (now.0.clone(), 0));
+            }
+        }
+    }
+
+    /// Why: a node its list leaves out sends a client on to where a node of the list says the
+    /// stream is. One on its config's list names itself with no address: passed on so, the
+    /// client could not reach it. Any other answer names no node, and a client told none of the
+    /// stream's nodes would take the stream for caught up.
+    #[tokio::test]
+    async fn a_node_left_out_names_the_nodes_a_peer_names_with_the_peer_s_own_address() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("tcp://{}", l.local_addr().unwrap());
+        let member = |id: u32, addr: &str| Member {
+            id,
+            domain: format!("d{id}"),
+            addr: addr.into(),
+        };
+        let other = member(2, "tcp://127.0.0.1:2");
+        let says = Arc::new(parking_lot::Mutex::new(ControlResp::Nodes {
+            nodes: vec![member(1, ""), other.clone()],
+            dedup: None,
+            earlier: 1,
+        }));
+        let said = says.clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let said = said.clone();
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                        let (kind, body) = match f.kind {
+                            Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec()),
+                            _ => {
+                                let body = serde_json::to_vec(&*said.lock()).unwrap();
+                                (Kind::ControlResp, body)
+                            }
+                        };
+                        let mut out = bytes::BytesMut::new();
+                        Frame::new(kind, f.req_id, body.into()).encode_into(&mut out);
+                        if c.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = single(0, "d0", d.path().join("0"), "tok".into());
+        cfg.peers = vec![PeerConfig {
+            id: 1,
+            domain: "d1".into(),
+            addr: at.clone(),
+        }];
+        let n = Node::open(cfg.clone()).await.unwrap();
+        n.looked.store(true, Ordering::Release);
+        let m = Members::new(&cfg, 2, vec![member(1, &at)], cfg.rules(), &[]).unwrap();
+        *n.members.write() = Arc::new(m);
+        let named = n.named("s", true).await.unwrap();
+        assert_eq!(named, (vec![member(1, &at), other], 1));
+        // (asked by a peer, it asks no further)
+        assert!(n.named("s", false).await.is_err());
+        *says.lock() = ControlResp::Committed;
+        assert!(n.named("s", true).await.is_err(), "it named no node");
     }
 }
 
@@ -2316,6 +2470,8 @@ mod model_settle_order {
         peer.gone.store(true, Ordering::Release);
         let e = n.pull_copies(&sources).await.unwrap_err().to_string();
         assert!(e.contains("peer 1's copy of \"own/1\""), "{e}");
+        // (looked at what it holds, as a pass does before it settles)
+        n.look.store(false, Ordering::Release);
         n.record_handed_off(&n.members(), &[]).await.unwrap();
         // (the peer is still gone: asked, it would fail the pull)
         assert!(n.pull_copies(&sources).await.unwrap().is_empty());
@@ -2462,6 +2618,169 @@ mod model_settle_order {
         let n = Node::open(c).await.unwrap();
         assert!(n.local.owned_control(own(None, 1)).await.is_err());
         settles_alone(&n, &peer).await;
+    }
+
+    /// Why (OwnedConfig rule `skip_learns`): peers that went by two lists of one version (two
+    /// operators at once) each name their own as the one before. A node that has not settled takes
+    /// each once: taking them in turn at every pass, its record would grow, and no settle be of
+    /// the lists it began under.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lists_of_one_version_named_in_turn_are_each_learnt_once() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, _peer) = two(d.path()).await;
+        let m = n.members();
+        let named = |version, target_copies| {
+            Some(Box::new(Listed {
+                version,
+                nodes: m.nodes.clone(),
+                rules: Rules {
+                    target_copies,
+                    ..m.rules.clone()
+                },
+            }))
+        };
+        let (nodes, rules) = (m.nodes.clone(), m.rules.clone());
+        let hear = async |before| {
+            let took = n.adopt_after(m.version + 5, nodes.clone(), rules.clone(), before);
+            took.await.unwrap()
+        };
+        assert!(hear(None).await);
+        let lists = || n.since.lock().len();
+        let had = lists();
+        let v = m.version + 4;
+        for _ in 0..3 {
+            assert!(!hear(named(v, 1)).await);
+            assert!(!hear(named(v, 2)).await);
+        }
+        assert_eq!(lists(), had + 2, "each once");
+        let under = n.members();
+        hear(named(v, 1)).await;
+        assert!(
+            Arc::ptr_eq(&under, &n.members()),
+            "a settle under way is of it"
+        );
+    }
+
+    /// Why (OwnedConfig rule `skip_learns`): the controller's probe is often the first to bring a
+    /// node a list it was down for. One it takes without the list before leaves the node to settle
+    /// without that one's nodes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_probe_brings_the_list_before_too() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, peer) = two(d.path()).await;
+        let m = n.members();
+        let before = Listed {
+            version: 4,
+            nodes: vec![m.nodes[1].clone()],
+            rules: m.rules.clone(),
+        };
+        let (mut nodes, rules) = (m.nodes.clone(), m.rules.clone());
+        nodes[0].addr = "tcp://127.0.0.1:1".into();
+        let to = &peer.node;
+        let took = to.adopt_after(5, nodes, rules, Some(Box::new(before.clone())));
+        assert!(took.await.unwrap());
+        n.probe().await;
+        assert_eq!(n.members().version, 5);
+        assert_eq!(n.since.lock().last(), Some(&before));
+    }
+
+    /// Why (OwnedConfig rule `skip_learns`): a node on its config's list learns the list it skipped
+    /// if it holds anything: it may be of the nodes that one took a stream from. Empty, it was
+    /// emptied or is new, and the list before may be one every node settled since long ago; no
+    /// peer has it learn that one later, once it fetched something.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_on_its_config_s_list_learns_the_one_it_skipped_unless_empty() {
+        for holds in [
+            "nothing",
+            "a peer's batch",
+            "a batch",
+            "a batch before it started",
+            "an owner's log",
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let mut cfg = NodeConfig::single(0, "d0", d.path().into(), "tok".into());
+            cfg.repair_interval_ms = 0;
+            let restarts = holds == "a batch before it started";
+            if holds == "a peer's batch" || restarts {
+                cfg.peers = vec![PeerConfig {
+                    id: 1,
+                    domain: "d1".into(),
+                    addr: "tcp://127.0.0.1:1".into(),
+                }];
+            }
+            let mut n = Node::open(cfg.clone()).await.unwrap();
+            let write = async |n: &Arc<Node>| {
+                let log = LogId {
+                    stream: "plain".into(),
+                    writer: "w".into(),
+                    epoch: 0,
+                };
+                let b = Batch::encode(&log, 0, &[(0, &b"x"[..])]).unwrap();
+                let ack = n.replicate(b, true, (1, 0), None).await;
+                let has = [AckStatus::Ok, AckStatus::Duplicate].contains(&ack.status);
+                assert!(has, "{ack:?}");
+            };
+            match holds {
+                // (stored since it started, before it heard any peer's list: it was empty)
+                "a peer's batch" | "a batch" => write(&n).await,
+                "a batch before it started" => {
+                    write(&n).await;
+                    drop(n);
+                    n = Node::open(cfg).await.unwrap();
+                }
+                "an owner's log" => {
+                    n.local.owned_control(own(None, 1)).await.unwrap();
+                }
+                _ => {}
+            }
+            let m = n.members();
+            assert_eq!(m.version, 0);
+            let before = Listed {
+                version: 4,
+                nodes: m.nodes.clone(),
+                rules: m.rules.clone(),
+            };
+            let hear = async || {
+                let (nodes, rules) = (m.nodes.clone(), m.rules.clone());
+                let before = Some(Box::new(before.clone()));
+                n.adopt_after(5, nodes, rules, before).await.unwrap()
+            };
+            assert!(hear().await);
+            let lists = || n.since.lock().iter().map(|l| l.version).collect::<Vec<_>>();
+            let empty = ["a peer's batch", "nothing"].contains(&holds);
+            let learns: &[u64] = if empty { &[0] } else { &[0, 4] };
+            assert_eq!(lists(), learns, "{holds}");
+            write(&n).await;
+            assert!(!hear().await);
+            assert_eq!(lists(), learns, "{holds}, named again");
+        }
+    }
+
+    /// Why (ListPull rule `newest`): a list said to come before one is older than it, and is one
+    /// the cluster went by: a node's own config is not, neither another's nor the one it leaves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_list_that_was_not_before_the_new_one_is_not_kept() {
+        for version in [0, 5, 6] {
+            let d = tempfile::tempdir().unwrap();
+            let mut cfg = NodeConfig::single(0, "d0", d.path().into(), "tok".into());
+            cfg.repair_interval_ms = 0;
+            let n = Node::open(cfg).await.unwrap();
+            n.local.owned_control(own(None, 1)).await.unwrap();
+            let m = n.members();
+            let mut nodes = m.nodes.clone();
+            nodes[0].domain = "other".into();
+            let rules = m.rules.clone();
+            let before = Some(Box::new(Listed {
+                version,
+                nodes,
+                rules: rules.clone(),
+            }));
+            let took = n.adopt_after(5, m.nodes.clone(), rules, before);
+            assert!(took.await.unwrap());
+            let since: Vec<u64> = n.since.lock().iter().map(|l| l.version).collect();
+            assert_eq!((since.len(), since[0]), (1, 0), "{version}: {since:?}");
+            assert_eq!(n.members().before, None, "{version}");
+        }
     }
 
     async fn copy_of(n: &Arc<Node>) -> (u64, Option<u64>) {
@@ -2677,6 +2996,7 @@ mod model_settle_order {
         let (n, _peer) = two(d.path()).await;
         let m = n.members();
         let other = Arc::new(Members {
+            before: None,
             key: m.key,
             version: m.version,
             rules: m.rules.clone(),
@@ -2692,6 +3012,8 @@ mod model_settle_order {
             (*gone, *handed) = (1, true);
         }
         n.take_copies(&other, vec![newer]).await.unwrap();
+        // (looked at what it holds, as a pass does before it settles)
+        n.look.store(false, Ordering::Release);
         n.record_handed_off(&other, &[]).await.unwrap();
         let copy = n.local.owned_control(Control::Owned {
             stream: STREAM.into(),
@@ -6332,7 +6654,22 @@ mod model_replace {
         let e = Node::open(cfg.clone()).await.err().expect("refused");
         assert!(format!("{e:#}").contains("at least 6000"), "{e:#}");
         cfg.replace_after_ms = Some(least);
-        Node::open(cfg).await.unwrap();
+        Node::open(cfg.clone()).await.unwrap();
+        // (a voter's grace is a setting of its own, held to the same)
+        cfg.replace_after_ms = None;
+        cfg.replace_voters_after_ms = Some(least - 1);
+        let e = Node::open(cfg.clone()).await.err().expect("refused");
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("replace_voters_after_ms 5999: at least 6000"),
+            "{e}"
+        );
+        cfg.replace_voters_after_ms = Some(least);
+        Node::open(cfg.clone()).await.unwrap();
+        cfg.control = false;
+        let e = Node::open(cfg).await.err().expect("refused");
+        let e = format!("{e:#}");
+        assert!(e.contains("replace_voters_after_ms needs control"), "{e}");
     }
 
     /// Why: a leader that just started has heard from no one. It must give every node the
@@ -7806,6 +8143,75 @@ mod model_acked {
         assert_eq!(*sent.lock(), want, "each refused and skipped, in order");
     }
 
+    /// Why (the Replace model's Settled): a node settles under a list once it holds nothing that list
+    /// takes from it, so not before it looked at what it holds. The look is its next pass's.
+    #[tokio::test]
+    async fn a_node_settles_only_once_it_looked_at_what_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = linked_pair(dir.path()).await.swap_remove(0);
+        let nodes = n.members().nodes.clone();
+        assert!(n.adopt(1, nodes).await.unwrap());
+        n.record_handed_off(&n.members(), &[]).await.unwrap();
+        assert!(!n.handed_off.load(Ordering::Acquire), "settled unlooked");
+        // (what a pass does first)
+        n.look.store(false, Ordering::Release);
+        n.record_handed_off(&n.members(), &[]).await.unwrap();
+        assert!(n.handed_off.load(Ordering::Acquire));
+    }
+
+    /// Why (Replace rule `clears_first`): who gives a list goes by what each node says of itself. A node
+    /// that takes a new list says it has not settled, from the moment it names that list.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_that_takes_a_list_says_with_it_that_it_has_not_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = linked_pair(dir.path()).await.swap_remove(0);
+        n.handed_off.store(true, Ordering::Release);
+        let nodes = n.members().nodes.clone();
+        let ask = async || match n
+            .control_cluster(
+                Control::Placement {
+                    have: None,
+                    last: None,
+                },
+                Ident::Client,
+            )
+            .await
+        {
+            Ok(ControlResp::Placement {
+                version, settled, ..
+            }) => (version, settled),
+            r => panic!("{r:?}"),
+        };
+        assert_eq!(ask().await, (0, true));
+        // (held, it stops the node just after it goes by the list)
+        let (go, held) = (
+            std::sync::mpsc::channel::<()>(),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let holder = std::thread::spawn({
+            let (n, held, wait) = (n.clone(), held.clone(), go.1);
+            move || {
+                let _under = n.under.lock();
+                held.notify_one();
+                let _ = wait.recv();
+            }
+        });
+        held.notified().await;
+        let adopts = tokio::spawn({
+            let n = n.clone();
+            async move { n.adopt(1, nodes).await }
+        });
+        let t = crate::clock::now();
+        while n.members().version == 0 && crate::clock::now() - t < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let said = ask().await;
+        drop(go.0);
+        holder.join().unwrap();
+        assert!(adopts.await.unwrap().unwrap(), "not adopted");
+        assert_eq!(said, (1, false));
+    }
+
     /// Why: a controller replaces a dead node only when it is all another node waits for
     /// (`waits only for x`), so it has to hear whom each waits for as that node knows it: an id
     /// past 31 had no bit in the mask it kept, and a node waiting for one looked done.
@@ -8510,6 +8916,7 @@ mod props_export {
             })
             .collect();
         let f = PlacementFile {
+            before: None,
             format: PLACEMENT_FORMAT,
             version: 1,
             nodes,
@@ -8996,6 +9403,7 @@ mod props_reask {
         // a peer that goes by the same list, and takes 300 ms to say so
         let m = node.members();
         let said = ControlResp::Placement {
+            before: None,
             version: 0,
             nodes: m.nodes.clone(),
             rules: m.rules.clone(),
@@ -9211,6 +9619,7 @@ mod model_settle_follow {
                 .unwrap()
         );
         let said = ControlResp::Placement {
+            before: None,
             version: 1,
             nodes,
             rules,
@@ -9482,6 +9891,7 @@ mod model_owned_class {
         });
         let list = |version: u64, owned: &[&str]| {
             let r = ControlResp::Placement {
+                before: None,
                 version,
                 nodes: m.nodes.clone(),
                 rules: rules(owned),
@@ -9581,6 +9991,7 @@ mod model_owned_class {
         node.local.store_local(&b, false).await.unwrap();
         let m = node.members();
         let r = ControlResp::Placement {
+            before: None,
             version: 1,
             nodes: m.nodes.clone(),
             rules: Rules {
@@ -9662,6 +10073,7 @@ mod model_owned_class {
 /// (OwnedWriter rule `restart_looks`).
 pub(crate) fn list_answer() -> Bytes {
     let r = ControlResp::Placement {
+        before: None,
         version: 0,
         nodes: vec![],
         rules: Rules {
