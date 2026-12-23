@@ -21,6 +21,13 @@ impl Default for Placed {
     }
 }
 
+/// None: the list copied may be given other nodes before it is gone by.
+impl Clone for Placed {
+    fn clone(&self) -> Self {
+        Placed::new(self.0.len())
+    }
+}
+
 impl Placed {
     fn new(places: usize) -> Placed {
         Placed((0..places).map(|_| Default::default()).collect())
@@ -62,6 +69,18 @@ mod model {
             let now = kept.0[0].lock().as_ref().map(|(s, _)| s.len());
             assert_eq!(now == Some(len), keeps);
         }
+    }
+
+    /// Why: what is kept is of one list, and a copy of a list may be changed (`learn_before`): it
+    /// starts with none, or a stream's batches could go to the nodes of the list it was.
+    #[test]
+    fn a_copy_of_a_list_keeps_no_stream_s_nodes() {
+        let kept = Placed::new(1);
+        assert_eq!(kept.of("s", || vec![1]), [1]);
+        let copy = kept.clone();
+        assert_eq!(copy.0.len(), 1);
+        assert_eq!(copy.of("s", || vec![2]), [2]);
+        assert_eq!(kept.of("s", || vec![3]), [1], "the first keeps its own");
     }
 
     /// Why: what is kept is of one list. A node that adopts another must send a stream's
