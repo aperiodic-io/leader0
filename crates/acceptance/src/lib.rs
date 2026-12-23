@@ -3968,7 +3968,13 @@ pub async fn voters_of_the_list(w: &mut Mesh, secs: u64, count: usize) {
         for i in (0..w.n).filter(|&i| w.is_up(i)) {
             let r = w
                 .client()
-                .control(i, &Control::Placement { have: None })
+                .control(
+                    i,
+                    &Control::Placement {
+                        have: None,
+                        last: None,
+                    },
+                )
                 .await;
             if let Ok(ControlResp::Placement { version, nodes, .. }) = r
                 && version > newest
@@ -8271,7 +8277,13 @@ pub async fn up_goes_by(w: &mut Mesh, version: u64) {
     for i in (0..w.n).filter(|&i| w.is_up(i)) {
         match w
             .client()
-            .control(i, &Control::Placement { have: None })
+            .control(
+                i,
+                &Control::Placement {
+                    have: None,
+                    last: None,
+                },
+            )
             .await
             .unwrap()
         {
@@ -9702,7 +9714,13 @@ pub async fn history_checks_out(w: &mut Mesh) {
 pub async fn list_of(w: &Mesh, i: usize) -> (u64, Vec<u32>) {
     match w
         .client()
-        .control(i, &Control::Placement { have: None })
+        .control(
+            i,
+            &Control::Placement {
+                have: None,
+                last: None,
+            },
+        )
         .await
     {
         Ok(ControlResp::Placement { version, nodes, .. }) => {
