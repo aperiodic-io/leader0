@@ -25,6 +25,7 @@ mod repair;
 mod retention;
 mod rpc;
 mod status;
+mod suspend;
 
 use crate::addon::{Addon, NoAddon};
 use crate::keys::Presented;
@@ -156,6 +157,9 @@ pub fn control_edition(c: &Control) -> Edition {
             Edition::Cluster("the cluster's placement")
         }
         Control::Voters { .. } => Edition::Cluster("the control plane's voters"),
+        Control::Suspend { .. } | Control::Suspension { .. } => {
+            Edition::Cluster("the control plane's suspensions")
+        }
         Control::Admit { .. } => Edition::Enterprise("a tenant's rate across the cluster"),
         // (one node is a majority of 1: the design notes, decision 4)
         Control::Promise { .. }
@@ -300,11 +304,10 @@ pub mod ext {
         fn majority(&self) -> u8;
         /// An append: this node's copy, and the stream's other nodes' (`Node::append`).
         fn append(self: Arc<Self>, copies: u8, bytes: Bytes) -> BoxFuture<'static, Ack>;
-        /// The streams of every node, with `here` this node's page (`Node::streams`).
+        /// The streams of every node, this one's among them (`Node::streams`).
         fn streams(
             self: Arc<Self>,
             q: (String, String, u32),
-            here: (Vec<String>, bool),
         ) -> BoxFuture<'static, Result<(Vec<String>, bool)>>;
         /// `batch` is durable on this node (the archive takes note).
         fn durable(&self, batch: &Batch);
@@ -325,6 +328,11 @@ pub mod ext {
         }
         /// Whether the stream's requests wait for the node's first copy of the tenants' classes.
         fn class_unknown(&self, stream: &str) -> bool;
+        /// What is suspended of the stream (`control::Command::Suspend`), as far as this node
+        /// knows.
+        fn suspended(&self, _stream: &str) -> Option<leader0_wire::control::Level> {
+            None
+        }
         /// Whether a request of `ident` for the stream goes to one of the stream's nodes.
         fn passes_on(&self, ident: Ident, stream: &str) -> bool;
         /// Whether the node is new to the stream since it last settled (Placement rule
@@ -513,6 +521,8 @@ pub struct LocalNode<A: Addon = NoAddon> {
     addon: std::marker::PhantomData<fn() -> A>,
     /// The node itself, for a write that outlives its caller (`to_end`).
     me: std::sync::Weak<LocalNode<A>>,
+    /// The clients' requests under way (`suspend`).
+    admissions: suspend::Admissions,
     /// The runtime the node was opened on, where the rest of such a write runs.
     rt: tokio::runtime::Handle,
     pub cfg: NodeConfig,
@@ -782,6 +792,14 @@ impl<A: Addon> LocalNode<A> {
     /// This node's answer to its own owner's request, as a peer's owner is answered.
     #[doc(hidden)] // (a cluster's owner: `ext::Ext::owner`)
     pub async fn owner_call(self: &Arc<Self>, c: Control) -> Result<Frame> {
+        // (the write gate's floor, as a peer's owner's batch waits under: a fork's copies and a
+        // claim's catch-up are many, and what they take is not known when they are admitted)
+        let len = match &c {
+            Control::Own { batch: Some(b), .. } => Some(b.len() as u64),
+            _ => None,
+        };
+        let taken = len.map(|len| self.gate.repair(len));
+        anyhow::ensure!(!matches!(taken, Some(None)), crate::gate::UNDER_FLOOR);
         self.serve_control(c, 0, Ident::Peer(self.cfg.id, self.incarnation))
             .await
     }
@@ -840,9 +858,10 @@ fn relief_wait(left: Option<usize>) -> u64 {
 }
 
 /// Sealed segments past which none is sealed early. The bound is on all the log's segments,
-/// because it is the manifest's: that holds 1,149 (`MF_SLOT`, 57 bytes each) and a roll past
-/// them fails, so the rest is for the segments that fill. A log configured to hold 1,000
-/// full segments (its cap over `segment_size`) therefore seals none early.
+/// because it is the manifest's: that holds 1,336 (`MF_SLOT`, 49 bytes each) and new writes
+/// are refused past 1,300 (docs/MEMORY.md, "A full manifest"), so the rest is for the segments that
+/// fill. A log configured to hold 1,000 full segments (its cap over `segment_size`) therefore
+/// seals none early.
 const EARLY_SEALS: usize = 1000;
 
 /// The least an active segment holds for it to be sealed early: this part of a segment, and
@@ -1652,6 +1671,8 @@ pub fn need(c: &Control) -> Need<'_> {
         | Control::Placement { .. }
         | Control::Place { .. }
         | Control::Voters { .. }
+        | Control::Suspend { .. }
+        | Control::Suspension { .. }
         | Control::Tenant { .. }
         | Control::Tenants
         | Control::Scope { .. }
@@ -1699,6 +1720,8 @@ fn on_its_nodes(c: &Control) -> Option<&str> {
         | Control::Inventory { .. }
         | Control::Placement { .. }
         | Control::Place { .. }
+        | Control::Suspend { .. }
+        | Control::Suspension { .. }
         | Control::Voters { .. }
         | Control::Fences { .. }
         | Control::Lacks { .. } => None,

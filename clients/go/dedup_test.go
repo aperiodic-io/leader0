@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"math/rand"
 	"strings"
 	"testing"
@@ -156,6 +157,19 @@ func TestABatchWithNoTimeGoesByTheNodesTimeNotTheConsumers(t *testing.T) {
 	}
 }
 
+// Why (a review of the change that has a rebuild try the next node): an id held by the consumer's
+// clock takes the first node time that comes, where it is looked up too. Only the order it is let
+// go in took it: an event with that id a window and more after its copy, by node time, was skipped.
+func TestAnIDHeldByTheConsumersClockTakesTheFirstNodeTime(t *testing.T) {
+	s := newSeen(60_000, 100)
+	took := uint64(time.Now().UnixMilli()) - 30_000
+	s.index([]byte("x"), s.at(nil, 0))
+	s.at([]uint64{took}, 0)
+	if !s.admit([]byte("x"), took+65_000) {
+		t.Fatal("an event a window and more after, by node time, skipped")
+	}
+}
+
 // timedNode is a node of stream "s" (a window of 60 s) whose list of its nodes has `also` after
 // it, which answers a cursor_at with `cursor` and a read with `read`.
 func timedNode(t *testing.T, also, cursor string, read []byte, kind byte) string {
@@ -204,6 +218,201 @@ func TestAPollPassesOverANodeWhoseTimedAnswerDoesNotRead(t *testing.T) {
 	evs, err := c.Poll(context.Background(), 1<<20)
 	if err != nil || len(evs) != 1 {
 		t.Fatalf("%d events: %v", len(evs), err)
+	}
+}
+
+// Why: a node back from being down misses the batch sent just after (the others pass it over a
+// moment longer) and takes the next: its log's end is past a batch it does not hold, till repair,
+// and it reads nothing at the gap. A consumer that starts past events reads its window back from
+// the next node, which holds it all: it took the first whose end was far enough, and waited for
+// that one's repair.
+func TestARebuildReadsBackPastANodeThatMissesABatch(t *testing.T) {
+	b, err := encodeBatch(logID{"s", "a", 1}, 0, []pending{{time: 1, key: []byte("x"), payload: []byte("p")}}, Uncompressed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	none := binary.LittleEndian.AppendUint32(nil, 0)
+	body := binary.LittleEndian.AppendUint32(nil, 1)
+	body = binary.LittleEndian.AppendUint64(body, 1_000)
+	body = binary.LittleEndian.AppendUint32(body, uint32(len(b)))
+	body = append(body, b...)
+	node := func(also string, holds bool, reads *int) string {
+		addr, _ := frameServer(t, func(_ byte, req []byte) (byte, []byte, bool) {
+			var c struct {
+				Op     string  `json:"op"`
+				TimeMs *uint64 `json:"time_ms"`
+				Cursor [][]any `json:"cursor"`
+			}
+			_ = json.Unmarshal(req, &c)
+			switch c.Op {
+			case "nodes":
+				return kindControlResp, []byte(`{"op":"nodes","nodes":[{"id":0,"domain":"","addr":""}` + also + `],"dedup":[60000,100]}`), true
+			case "cursor_at":
+				if *c.TimeMs == ^uint64(0) {
+					return kindControlResp, []byte(`{"op":"cursor","cursor":[["a",1,1]]}`), true
+				}
+				return kindControlResp, []byte(`{"op":"cursor","cursor":[["a",1,0]]}`), true
+			case "read_cursor":
+				if len(c.Cursor) == 1 && c.Cursor[0][2].(float64) > 0 {
+					if !holds { // (no time said: nothing goes by that node, nothing is counted)
+						return kindBatches, nil, true
+					}
+					return kindTimedBatches, none, true
+				}
+				*reads++
+				if holds {
+					return kindTimedBatches, body, true
+				}
+				return kindTimedBatches, none, true
+			}
+			return kindError, []byte("unexpected " + c.Op), true
+		})
+		return addr
+	}
+	var gapReads, wholeReads int
+	whole := node("", true, &wholeReads)
+	gap := node(`,{"id":1,"domain":"","addr":"`+whole+`"}`, false, &gapReads)
+	cl, err := Connect([]string{gap, whole}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	c := cl.ConsumerAt("s", Cursor{Log{"a", 1}: 1})
+	c.node = 0 // (the node with the gap first)
+	evs, err := c.Poll(context.Background(), 1<<20)
+	if err != nil || len(evs) != 0 {
+		t.Fatalf("%d events: %v", len(evs), err)
+	}
+	if gapReads != 1 || wholeReads != 1 {
+		t.Fatalf("read back %d times from the node with the gap, %d from the whole one", gapReads, wholeReads)
+	}
+	if c.DedupUntimed() != 0 {
+		t.Fatalf("%d untimed", c.DedupUntimed())
+	}
+	// (the window has the id it read back)
+	if c.seen.admit([]byte("x"), 1_000) {
+		t.Fatal("a copy of an event it is past")
+	}
+}
+
+// Why (rule named of crates/models/src/dedup_read.rs): a node lacks the first batch of a window,
+// holds the next, and names the gap before it. A rebuild takes one that names none, and the copy
+// of the event the first lacks is skipped; it took the first, and delivered it. With no other
+// that holds the window, or for a gap that is not of what it read, the first is read all the same.
+func TestARebuildTakesANodeThatNamesAGapOnlyAfterTheOthers(t *testing.T) {
+	batch := func(w string) []byte {
+		b, err := encodeBatch(logID{"s", w, 1}, 0, []pending{{time: 1, key: []byte("x"), payload: []byte("p")}}, Uncompressed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := binary.LittleEndian.AppendUint32(nil, 1)
+		body = binary.LittleEndian.AppendUint64(body, uint64(time.Now().UnixMilli()))
+		return append(binary.LittleEndian.AppendUint32(body, uint32(len(b))), b...)
+	}
+	// ("a"'s x, which the consumer is past, and "b"'s copy of it, which it is not)
+	node := func(start string, others ...string) string {
+		also := ""
+		for i, a := range others {
+			also += fmt.Sprintf(`,{"id":%d,"domain":"","addr":%q}`, i+1, a)
+		}
+		addr, _ := frameServer(t, func(_ byte, req []byte) (byte, []byte, bool) {
+			var c struct {
+				Op     string  `json:"op"`
+				TimeMs *uint64 `json:"time_ms"`
+				Cursor [][]any `json:"cursor"`
+			}
+			_ = json.Unmarshal(req, &c)
+			past := map[any]bool{}
+			for _, e := range c.Cursor {
+				past[e[0]] = e[2].(float64) > 0
+			}
+			switch {
+			case c.Op == "nodes":
+				return kindControlResp, []byte(`{"op":"nodes","nodes":[{"id":0,"domain":"","addr":""}` + also + `],"dedup":[60000,100]}`), true
+			case c.Op == "cursor_at" && *c.TimeMs == ^uint64(0):
+				return kindControlResp, []byte(`{"op":"cursor","cursor":[["a",1,2],["b",1,1]]}`), true
+			case c.Op == "cursor_at":
+				return kindControlResp, []byte(`{"op":"cursor",` + start + `}`), true
+			case !past["a"]:
+				return kindTimedBatches, batch("a"), true
+			case !past["b"]:
+				return kindTimedBatches, batch("b"), true
+			}
+			return kindTimedBatches, binary.LittleEndian.AppendUint32(nil, 0), true
+		})
+		return addr
+	}
+	whole := []string{node(`"cursor":[["a",1,0],["b",1,0]]`)}
+	for _, c := range []struct {
+		others []string
+		gaps   string
+		copies int
+	}{
+		{whole, `["a",1,0]`, 0},
+		{nil, `["a",1,0]`, 1},
+		{whole, `["a",1,1]`, 1},
+		{whole, `["z",1,0]`, 1},
+	} {
+		addr := node(`"cursor":[["a",1,1],["b",1,0]],"gaps":[`+c.gaps+`]`, c.others...)
+		cl, err := Connect(append([]string{addr}, c.others...), "tok")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := cl.ConsumerAt("s", Cursor{Log{"a", 1}: 1})
+		r.node = 0 // (the node with the gap first)
+		if evs, err := r.Poll(context.Background(), 1<<20); err != nil || len(evs) != c.copies {
+			t.Errorf("%+v: %d events: %v", c, len(evs), err)
+		}
+		cl.Close()
+	}
+}
+
+// Why (a review of the change that has a node name its gaps): a node that names one is read once
+// the others were asked. With a frozen one among them, a caller's deadline under the client's
+// timeout ran out there on every poll, and the consumer read nothing for as long. It is read
+// first on the next poll.
+func TestARebuildWithADeadlineDoesNotWaitForAFrozenNodeOnEveryPoll(t *testing.T) {
+	frozen, _ := frameServer(t, func(byte, []byte) (byte, []byte, bool) {
+		time.Sleep(3 * time.Second)
+		return kindError, nil, true
+	})
+	b, err := encodeBatch(logID{"s", "a", 1}, 1, []pending{{time: 1, key: []byte("y"), payload: []byte("p")}, {time: 1, key: []byte("z"), payload: []byte("p")}}, Uncompressed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := binary.LittleEndian.AppendUint32(nil, 1)
+	body = binary.LittleEndian.AppendUint64(body, uint64(time.Now().UnixMilli()))
+	body = append(binary.LittleEndian.AppendUint32(body, uint32(len(b))), b...)
+	gap, _ := frameServer(t, func(_ byte, req []byte) (byte, []byte, bool) {
+		var c struct {
+			Op     string  `json:"op"`
+			TimeMs *uint64 `json:"time_ms"`
+		}
+		_ = json.Unmarshal(req, &c)
+		switch {
+		case c.Op == "nodes":
+			return kindControlResp, []byte(`{"op":"nodes","nodes":[{"id":0,"domain":"","addr":""},{"id":1,"domain":"","addr":"` + frozen + `"}],"dedup":[60000,100]}`), true
+		case c.Op == "cursor_at" && *c.TimeMs == ^uint64(0):
+			return kindControlResp, []byte(`{"op":"cursor","cursor":[["a",1,3]]}`), true
+		case c.Op == "cursor_at":
+			return kindControlResp, []byte(`{"op":"cursor","cursor":[["a",1,1]],"gaps":[["a",1,0]]}`), true
+		}
+		return kindTimedBatches, body, true
+	})
+	cl, err := Connect([]string{gap, frozen}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	c := cl.ConsumerAt("s", Cursor{Log{"a", 1}: 2})
+	c.node = 0
+	for i := range 2 {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		evs, err := c.Poll(ctx, 1<<20)
+		cancel()
+		if i == 1 && (err != nil || len(evs) != 1) {
+			t.Fatalf("%d events: %v", len(evs), err)
+		}
 	}
 }
 

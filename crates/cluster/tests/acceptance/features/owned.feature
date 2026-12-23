@@ -170,6 +170,33 @@ Feature: An owned stream has one owner, who numbers its events densely
     And owner "third" takes stream "wide/1" over
     Then owner "third" reads every acknowledged event of stream "wide/1" at its number, 10 of them
 
+  # (crates/models/src/owned_config.rs, MC_owned_config_skip_unlearned)
+  @cluster
+  Scenario: A node that was down while a list came and went takes the log of the node that list named
+    The stream goes from two nodes to another, where its second owner writes, and then to the
+    first alone, down since before. The operator takes the two out one at a time, the silent one
+    first, as the command asks. That node never went by the lists between, and the other node it
+    knows of let the stream go. The operator's command says which list was before.
+    Given a 5-node cluster with 1 MiB segments, where only a scenario's repair runs
+    When the operator gives every node the list of all 5 nodes, with 2 copies of the streams "wide/*"
+    And the cluster has settled
+    And owner "first" takes stream "wide/3" over
+    And owner "first" appends 5 events to stream "wide/3"
+    And owner "first" is done with stream "wide/3"
+    And the first of the two nodes of stream "wide/3" is stopped
+    And the operator gives the list of the nodes other than the one stopped, with 1 copy of the streams "wide/*"
+    And the cluster has settled
+    And the operator gives the list of the nodes other than those two, with 1 copy of the streams "wide/*"
+    And the cluster has settled
+    And owner "second" takes stream "wide/3" over
+    And owner "second" appends 5 events to stream "wide/3"
+    And owner "second" is done with stream "wide/3"
+    And the operator gives the list of all the nodes, which moves stream "wide/3" to the one stopped, with 1 copy of the streams "wide/*"
+    And the one stopped is started, and settles before stream "wide/3" is handed off
+    And the node that had it meanwhile is stopped
+    And owner "third" takes stream "wide/3" over
+    Then owner "third" reads every acknowledged event of stream "wide/3" at its number, 10 of them
+
   # (crates/models/src/owned_settle.rs, MC_owned_settle_ckpt_dropped)
   @cluster
   Scenario: A checkpoint outlives a change of its stream's copies while no owner holds it

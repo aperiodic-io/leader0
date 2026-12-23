@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::addon::Addon;
+use leader0_wire::control::Level;
 
 impl<A: Addon> LocalNode<A> {
     /// A live feed's batches in log order: `b` if it is due, and the batches it releases, by id
@@ -283,6 +284,9 @@ impl<A: Addon> LocalNode<A> {
             let request = f.body;
             drop(body);
             let room = out.room(answer_bound(&c)).await;
+            // (held until the answer is made: `suspend`. After the room, which a client that
+            // reads nothing keeps it waiting for)
+            let _admitted = self.admit_control(&c, ident)?;
             // (applied again, a delete forgets a writer that started in between: an earlier change)
             let once = matches!(c, Control::Delete { .. } | Control::DeleteOwned { .. });
             let answer = x
@@ -301,6 +305,7 @@ impl<A: Addon> LocalNode<A> {
         // the request is parsed: its bytes are gone, and the answer's room comes first
         drop((f, body));
         let room = out.room(answer_bound(&c)).await;
+        let _admitted = self.admit_control(&c, ident)?;
         Ok((self.serve_control(c, id, ident).await?, room))
     }
 
@@ -381,6 +386,16 @@ impl<A: Addon> LocalNode<A> {
                         return reject(b.ident());
                     }
                 }
+                // (a suspended prefix: asked again, of this node or another, until it is lifted. A
+                // tenant's audit record is the cluster's own, and goes on)
+                let audited = |s: &str| self.cfg.audit && crate::keys::is_audit(s.as_bytes());
+                let _admitted = match stream.filter(|s| !audited(s)) {
+                    Some(s) => match self.admit(s, Level::Writes) {
+                        Ok(a) => Some(a),
+                        Err(_) => return unknown(&batch),
+                    },
+                    None => None,
+                };
                 if let Some((crc, why)) = client_refuses(ident, &batch) {
                     tracing::debug!("append refused: {why}");
                     return reject(crc);
@@ -531,6 +546,11 @@ impl<A: Addon> LocalNode<A> {
                     else {
                         bail!("a peer's owner request is a Control::Own")
                     };
+                    // (the write gate: a copy of what its coordinator admitted waits under the
+                    // floor, as a hand-off's does; refused before any side effect)
+                    let Some(_admitted) = self.gate.repair(tail.len() as u64) else {
+                        bail!(crate::gate::UNDER_FLOOR)
+                    };
                     let batch = Some(tail.to_vec());
                     let own = Control::Own {
                         stream,
@@ -545,8 +565,34 @@ impl<A: Addon> LocalNode<A> {
                     return self.serve_control(own, id, ident).await;
                 }
                 self.allow(ident, Need::Write(req.stream()))?;
-                if let OwnerReq::Fork { from, .. } = &req {
-                    self.allow(ident, Need::Read(from))?;
+                let level = match &req {
+                    OwnerReq::Read { .. } | OwnerReq::Control { .. } | OwnerReq::Current { .. } => {
+                        Level::Reads
+                    }
+                    _ => Level::Writes,
+                };
+                let _admitted = self.admit(req.stream(), level)?;
+                let _from = match &req {
+                    OwnerReq::Fork { from, .. } => {
+                        self.allow(ident, Need::Read(from))?;
+                        Some(self.admit(from, Level::Reads)?)
+                    }
+                    _ => None,
+                };
+                // the write gate (crates/models/src/gate.rs, Admit): an owner's append and a
+                // fork's copies are new writes, refused before any side effect
+                let write = matches!(req, OwnerReq::Append { .. } | OwnerReq::Fork { .. });
+                let admitted = write.then(|| self.gate.admit(tail.len() as u64));
+                if let Some(Err(r)) = admitted {
+                    let refused = OwnerResp::Refused {
+                        code: OwnerCode::Unknown,
+                        at: 0,
+                        why: format!(
+                            "the write gate is closed ({}): nothing was stored: claim again and retry",
+                            crate::gate::RESOURCES[r]
+                        ),
+                    };
+                    return Ok(Frame::new(Kind::Owner, id, encode_owner(&refused, &[])));
                 }
                 // (the cluster's owner, else this node's own: `Ext::owner`)
                 let answer = match self.ext().and_then(|x| x.owner(&req, &tail)) {
@@ -822,14 +868,23 @@ impl<A: Addon> LocalNode<A> {
                     errors,
                 }
             }
+            // (a peer's: with the lists of nodes this one goes by, which only a cluster's has)
+            c @ Control::Streams { have: Some(_), .. }
+                if matches!(ident, Ident::Peer(..)) && self.ext().is_some() =>
+            {
+                let x = self.ext().expect("looked");
+                return x.control(c, ident).await;
+            }
             Control::Streams {
                 prefix,
                 after,
                 limit,
                 local,
+                have: _,
             } => {
                 let (names, more) = self.streams(&prefix, &after, limit, local).await?;
-                ControlResp::Streams { names, more }
+                let of = None;
+                ControlResp::Streams { names, more, of }
             }
             c @ (Control::Repair
             | Control::Tenant { .. }
@@ -838,6 +893,8 @@ impl<A: Addon> LocalNode<A> {
             | Control::Placement { .. }
             | Control::Place { .. }
             | Control::Voters { .. }
+            | Control::Suspend { .. }
+            | Control::Suspension { .. }
             | Control::Lacks { .. }
             | Control::Fences { .. }
             | Control::Inventory { .. }) => {
@@ -889,11 +946,28 @@ impl<A: Addon> LocalNode<A> {
             }
             Control::CursorAt { stream, time_ms } => {
                 self.expire(&stream, crate::store::now_ms());
+                let mut gaps = match time_ms {
+                    u64::MAX => vec![],
+                    _ => self.store.frontiers(Some(&stream)),
+                };
                 let c = self.store.cursor_at(&stream, time_ms);
+                // (rule `named` of crates/models/src/dedup_read.rs: a gap up to the position. One
+                // that ends before it is none of what is read from there, and one that fills as
+                // this looks is named, as the position is past it. Limitation: not one that fills
+                // then with an older gap of its log left)
+                gaps.retain(|f| {
+                    let lacks = |seq| self.store.lacks(&f.log, seq);
+                    let up_to = |at| lacks(at - 1) || !lacks(f.contiguous);
+                    c.get(&f.log)
+                        .is_some_and(|&at| at > f.contiguous && up_to(at))
+                });
                 ControlResp::Cursor {
                     order: vec![],
                     cursor: Some(crate::store::cursor_to_wire(&c, &stream)),
                     generation: 0,
+                    gaps: (gaps.into_iter())
+                        .map(|f| (f.log.writer, f.log.epoch, f.contiguous))
+                        .collect(),
                 }
             }
             Control::Commit {
@@ -952,11 +1026,13 @@ impl<A: Addon> LocalNode<A> {
                     cursor: Some(crate::store::cursor_to_wire(&c, &stream)),
                     order: vec![o],
                     generation,
+                    gaps: vec![],
                 },
                 None => ControlResp::Cursor {
                     cursor: None,
                     order: vec![],
                     generation: 0,
+                    gaps: vec![],
                 },
             },
             Control::Floor { stream } => ControlResp::Deleted {

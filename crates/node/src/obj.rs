@@ -6,6 +6,7 @@ use crate::proto::{Batch, LogId};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use futures::future::{BoxFuture, Shared};
+use futures::stream::BoxStream;
 use futures::{FutureExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions};
@@ -268,7 +269,19 @@ pub trait Bucket: Sync {
     /// All the store holds under `dir`. The deadline is a page's, not the listing's: a
     /// store that holds much is listed as long as each page comes.
     async fn list_objects(&self, dir: &Path) -> object_store::Result<Vec<ObjectMeta>> {
-        let (mut pages, mut all) = (self.store().list(Some(dir)), vec![]);
+        self.pages(self.store().list(Some(dir))).await
+    }
+
+    /// What the store holds under `dir` whose name sorts after `from`'s, as `list_objects`.
+    async fn list_after(&self, dir: &Path, from: &Path) -> object_store::Result<Vec<ObjectMeta>> {
+        (self.pages(self.store().list_with_offset(Some(dir), from))).await
+    }
+
+    async fn pages(
+        &self,
+        mut pages: BoxStream<'static, object_store::Result<ObjectMeta>>,
+    ) -> object_store::Result<Vec<ObjectMeta>> {
+        let mut all = vec![];
         while let Some(m) = self.call("LIST", pages.try_next()).await? {
             all.push(m);
         }

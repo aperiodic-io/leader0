@@ -573,7 +573,19 @@ impl Replica {
             Kind::Own => {
                 p.before_ckpt = Some(self.copy.ckpt);
                 p.own = true;
-                let staged = match decide::accept(&self.copy, p.epoch, &p.log, floor, p.handed_in) {
+                let mut accepted = decide::accept(&self.copy, p.epoch, &p.log, floor, p.handed_in);
+                // (handed an older owner's copy: this one's log stays, with the other's marks)
+                if p.handed_in && matches!(accepted, Err(Refused::Fenced(_))) {
+                    let told = (p.gone_in, p.acked_in, p.ckpt_in);
+                    if let Some(marks) = decide::older_marks(&self.copy, &p.log, told) {
+                        (p.gone_in, p.acked_in, p.ckpt_in) = marks;
+                        // (a request of this log, epoch and all: the write look starts it again)
+                        p.epoch = decide::rank(&self.copy.log);
+                        p.log = self.copy.log.clone();
+                        accepted = Ok(None);
+                    }
+                }
+                let staged = match accepted {
                     Err(r) => {
                         p.refused = Some(r);
                         p.phase = Phase::WaitHeld;

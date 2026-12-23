@@ -199,6 +199,73 @@ async fn a_hand_off_hands_the_copy_with_how_far_the_node_holds_it() {
     );
 }
 
+/// Why (OwnedSettle rule `older_marks`): an owner that died in its takeover left its log on a node
+/// it reached before any batch. That log ranks newest, so the node refuses the copy of the owner
+/// before it, which it is handed as the others leave; it must still learn from it what retention
+/// took and the checkpoint, or it alone stays, says it holds nothing, and the next owner numbers
+/// over acknowledged events. Marks its own log does not agree with it does not take.
+#[tokio::test]
+async fn a_node_an_owner_died_at_takes_the_marks_of_the_log_before() {
+    let own = |epoch, log: &[(u64, u64)], gone, acked, ckpt, handed| Control::Own {
+        stream: "s".into(),
+        epoch,
+        log: log.to_vec(),
+        batch: None,
+        gone,
+        acked,
+        ckpt,
+        handed,
+    };
+    let d = tempfile::tempdir().unwrap();
+    let node = LocalNode::start(community(d.path())).await.unwrap();
+    let ask = async |c: Control| match node.owned_control(c).await {
+        Ok(ControlResp::Copy {
+            fence,
+            held,
+            acked,
+            refused,
+            ..
+        }) => (fence, held, acked, refused),
+        r => panic!("{r:?}"),
+    };
+    // owner 3 took over from owner 1 at 4, and died before it brought the node a thing
+    let died = [(1, 0), (3, 4)];
+    ask(own(3, &died, 0, 0, None, false)).await;
+    // a log of another owner's from 2 on: what it says past that is not of this node's
+    let other = own(2, &[(1, 0), (2, 2)], 4, 4, None, true);
+    let fenced = Some(Refused::Fenced(3));
+    assert_eq!(ask(other).await, (3, 0, 0, fenced));
+    // a zombie owner's own write is refused as ever
+    assert_eq!(
+        ask(own(1, &[(1, 0)], 4, 4, None, false)).await,
+        (3, 0, 0, fenced)
+    );
+    // the log before, handed as its node leaves: held to 4 as there, under the fence and log it has
+    let before = own(1, &[(1, 0)], 4, 4, None, true);
+    assert_eq!(ask(before).await, (3, 4, 4, None));
+    let Some(Control::Own { log, .. }) = node.handed_copy("s").unwrap() else {
+        panic!("no log")
+    };
+    assert_eq!(log, died);
+}
+
+/// Why (OwnedSettle rule `older_marks`): a checkpoint taken at another event than the older log's
+/// starts a reader from a state that is not the one its owner wrote, and one past where the two
+/// logs part is of an event this log does not have.
+#[test]
+fn the_checkpoint_of_an_older_log_is_taken_as_told_up_to_where_the_logs_part() {
+    let copy = crate::owned::Copy {
+        log: vec![(1, 0), (3, 4)],
+        ..Default::default()
+    };
+    let of = |ckpt| crate::owned::decide::older_marks(&copy, &[(1, 0), (2, 4)], (0, 4, ckpt));
+    assert_eq!(of(None), Some((0, 4, None)));
+    for k in 0..4 {
+        assert_eq!(of(Some(k)), Some((0, 4, Some(k))));
+    }
+    assert_eq!(of(Some(4)), Some((0, 4, None)));
+}
+
 /// Why: retention cuts a tiered, an extents and a compacted stream by its own path, which keeps no
 /// owner's numbering: a settle that took one of any of them for an owner's would ask for copies
 /// that every node refuses, on every pass. A stream of no such class may have an owner.
@@ -1763,6 +1830,7 @@ fn a_community_node_answers_a_request_that_needs_the_enterprise_edition_by_sayin
         r#"{"op":"tenants"}"#.into(),
         r#"{"op":"repair"}"#.into(),
         r#"{"op":"placement"}"#.into(),
+        r#"{"op":"suspension","prefix":"a/","token":1}"#.into(),
         r#"{"op":"place","version":1,"nodes":[],"scheme":1,"target_copies":1}"#.into(),
         format!(r#"{{"op":"lacks","log":{log},"batches":[]}}"#),
         r#"{"op":"inventory","from":0,"max":1,"incarnation":0}"#.into(),

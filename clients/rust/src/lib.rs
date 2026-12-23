@@ -518,6 +518,7 @@ impl Client {
             open: false,
             gate: Default::default(),
             riders: 0,
+            stored: Default::default(),
         }
     }
 
@@ -550,6 +551,7 @@ impl Client {
             refused: None,
             seen: None,
             rebuilt: false,
+            gapped: vec![],
             dedup_cap: DEDUP_MAX_ENTRIES,
         }
     }
@@ -606,6 +608,7 @@ impl Client {
                 cursor,
                 order,
                 generation,
+                ..
             } => Some((cursor, order, generation)),
             _ => None,
         }))
@@ -927,9 +930,10 @@ impl Client {
             after: after.into(),
             limit,
             local: false,
+            have: None,
         };
         match self.control(0, &q).await?.1 {
-            ControlResp::Streams { names, more } => Ok((names, more)),
+            ControlResp::Streams { names, more, .. } => Ok((names, more)),
             r => bail!("unexpected {r:?}"),
         }
     }
@@ -1355,6 +1359,8 @@ pub struct Producer<T: Transform = Plain> {
     gate: Arc<std::sync::Mutex<Gate>>,
     /// The riders in flight, which `MAX_IN_FLIGHT` does not count: the batches do (`hold`).
     riders: usize,
+    /// The batches a node said `Ok` of, and those answered whose other answers are still to come.
+    stored: tokio::sync::watch::Sender<(u64, u64)>,
 }
 
 impl<T: Transform> Producer<T> {
@@ -1362,6 +1368,19 @@ impl<T: Transform> Producer<T> {
     /// takes.
     pub fn position(&self) -> (&LogId, u64) {
         (&self.log, self.next_seq + self.events.len() as u64)
+    }
+
+    /// How many of its batches answered so far were stored by this producer, as they were sent
+    /// (flushes may share one): not one the nodes said they held before, sent again by a
+    /// `producer_at` that resumes. A batch sent to a second node while the first is slow may be
+    /// answered by the second, which held it by then: this waits for the first's answer too, or
+    /// its timeout. One whose first answer was lost may be said held, and one sent again after its
+    /// deadline counts for each time a node stored it. 0 after a `sync`: nothing new, as far as
+    /// the nodes said.
+    pub async fn stored(&self) -> u64 {
+        let mut stored = self.stored.subscribe();
+        // (the producer holds a sender, so there is one)
+        stored.wait_for(|s| s.1 == 0).await.map_or(0, |s| s.0)
     }
 
     /// Payloads go as one compressed block per batch (on by default, zstd: `set_batch_codec`).
@@ -1427,6 +1446,7 @@ impl<T: Transform> Producer<T> {
             open: false,
             gate: Default::default(),
             riders: 0,
+            stored: Default::default(),
         }
     }
 
@@ -1929,7 +1949,7 @@ impl<T: Transform> Producer<T> {
         b: impl Future<Output = anyhow::Result<(Bytes, Option<mesh::Started>)>> + Send + 'static,
     ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
         let (mc, copies, gate) = (self.client.mc.clone(), self.copies, self.gate.clone());
-        let (gone, order) = (self.moved.clone(), self.tries.clone());
+        let (gone, order, stored) = (self.moved.clone(), self.tries.clone(), self.stored.clone());
         #[cfg(test)]
         let answer = gate.lock().expect("the gate").answer.clone();
         tokio::spawn(async move {
@@ -1939,7 +1959,21 @@ impl<T: Transform> Producer<T> {
                 if let Some(a) = answer {
                     return a(b).await;
                 }
-                mc.append_started(&order, &b, copies, first).await.map(|r| {
+                let (r, any) = mc.append_started(&order, &b, copies, first).await;
+                match &r {
+                    Ok(r) if r.ack.status == proto::AckStatus::Ok => {
+                        stored.send_modify(|s| s.0 += 1)
+                    }
+                    // (counted as waited for before this answer is told: `stored`)
+                    _ => {
+                        stored.send_modify(|s| s.1 += 1);
+                        tokio::spawn(async move {
+                            let any = any.await;
+                            stored.send_modify(|s| *s = (s.0 + any as u64, s.1 - 1));
+                        });
+                    }
+                }
+                r.map(|r| {
                     if moved(to, r.node, &r.ack.nodes) {
                         gone.store(true, std::sync::atomic::Ordering::Release);
                     }
@@ -2120,6 +2154,8 @@ pub struct Consumer<R: Rebuild = Plain> {
     ///: a later copy of one is skipped. `rebuilt`: it indexed what its cursor is past.
     seen: Option<Seen>,
     rebuilt: bool,
+    /// The nodes a rebuild put aside, for a gap they name (`read_back`).
+    gapped: Vec<usize>,
     /// The most ids its window holds (`set_dedup_max_entries`), below its nodes' cap.
     dedup_cap: u64,
 }
@@ -2127,6 +2163,15 @@ pub struct Consumer<R: Rebuild = Plain> {
 /// The most ids a consumer's dedup window holds by default (about 45 B each, about 45 MB), or
 /// its nodes' cap if lower (`Consumer::set_dedup_max_entries`).
 pub const DEDUP_MAX_ENTRIES: u64 = 1_000_000;
+
+/// What a node's read back of a consumer's dedup window came to (`Consumer::read_back_from`).
+enum Back {
+    Whole,
+    /// It names a gap before the window's start.
+    Gap,
+    /// It did not answer, or lacks a batch of it.
+    Not,
+}
 
 /// The ids a consumer delivered within its stream's dedup window (/// crates/models/src/dedup_read.rs, rule `window`). A stream's log may hold an id twice (dedup at
 /// the write path is each node's, and best effort): its consumer skips a later copy. At its cap
@@ -2187,6 +2232,7 @@ impl Seen {
             Some(t) => {
                 if self.last.is_none() {
                     self.order.iter_mut().for_each(|e| e.1 = t);
+                    self.ids.values_mut().for_each(|at| *at = t);
                 }
                 self.last = Some(self.last.map_or(t, |l| l.max(t)));
                 t
@@ -2308,6 +2354,9 @@ impl<R: Rebuild> Consumer<R> {
             stream: self.stream.clone(),
             time_ms: u64::MAX,
         };
+        // (one put aside at an earlier poll is taken as it is: the others were asked, and may have
+        // used up that poll's time)
+        let before = self.gapped.clone();
         for &n in nodes {
             let Ok(ControlResp::Cursor {
                 cursor: Some(w), ..
@@ -2317,26 +2366,43 @@ impl<R: Rebuild> Consumer<R> {
             };
             let ends = cursor_from_wire(w, &self.stream);
             // (a folded entry is a writer's older epochs read to their end: not read back)
-            let named = self.cursor.iter().filter(|&(_, &to)| to != FOLDED);
-            if named
-                .into_iter()
-                .all(|(log, &to)| ends.get(log).is_some_and(|&e| e >= to))
-                // (one whose end is that far may miss a batch before it, till repair: the next)
-                && self.read_back_from(n, window, max_bytes).await
+            let mut named = self.cursor.iter().filter(|&(_, &to)| to != FOLDED);
+            if !named.all(|(log, &to)| ends.get(log).is_some_and(|&e| e >= to)) {
+                continue;
+            }
+            // (one whose end is that far may miss a batch before it, till repair: the next)
+            match self
+                .read_back_from(n, window, max_bytes, before.contains(&n))
+                .await
             {
+                Back::Whole => return true,
+                Back::Gap => self.gapped.push(n),
+                Back::Not => {}
+            }
+        }
+        // (no other holds it all: one that names a gap, which may never fill)
+        let aside = self.gapped[before.len()..].to_vec();
+        for n in aside {
+            if let Back::Whole = self.read_back_from(n, window, max_bytes, true).await {
                 return true;
             }
         }
         false
     }
 
-    /// `read_back` from `node`: false if it does not hold every batch of the window.
+    /// `read_back` from `node`, `gaps` that it names before the window's start taken or not
+    /// (rule `named` of crates/models/src/dedup_read.rs).
     async fn read_back_from(
         &mut self,
         node: usize,
         window: std::time::Duration,
         max_bytes: u32,
-    ) -> bool {
+        gaps: bool,
+    ) -> Back {
+        // (nothing is delivered yet: what a node passed over left in the window, by times it may
+        // not have said, and in its counts goes)
+        let seen = self.seen.as_mut().unwrap();
+        *seen = Seen::new(window.as_millis() as u64, seen.cap as u64);
         // (from the window before where it stands, in the node's time: when the node took the
         // first batch past its cursor; none past it, or a node that says no time, now by the
         // consumer's clock, an earlier change's review)
@@ -2363,12 +2429,26 @@ impl<R: Rebuild> Consumer<R> {
             stream: self.stream.clone(),
             time_ms: from,
         };
-        let back = match self.client.mc.control(node, &at).await {
+        let (back, named) = match self.client.mc.control(node, &at).await {
             Ok(ControlResp::Cursor {
-                cursor: Some(w), ..
-            }) => cursor_from_wire(w, &self.stream),
-            _ => return false,
+                cursor: Some(w),
+                gaps,
+                ..
+            }) => (
+                cursor_from_wire(w, &self.stream),
+                cursor_from_wire(gaps, &self.stream),
+            ),
+            _ => return Back::Not,
         };
+        // (one at or past the cursor is of nothing it delivered, and a folded entry's log is
+        // not read back)
+        let lacks = |(log, gap): (&LogId, &u64)| {
+            let to = self.cursor.get(log).filter(|&&to| to != FOLDED);
+            to.is_some_and(|to| gap < to)
+        };
+        if !gaps && named.iter().any(lacks) {
+            return Back::Gap;
+        }
         // (the consumer's own cursor, a valid one, with the logs it is past in the window set
         // back: the rest it reads past its position, nothing it indexes, and it stops once the
         // logs it reads back reach the cursor or it read a cap's worth past it, counted)
@@ -2395,13 +2475,13 @@ impl<R: Rebuild> Consumer<R> {
             let (times, mut body) = match asked.map(|f| (f.kind, f.body)) {
                 Ok((Kind::TimedBatches, b)) => match crate::proto::decode_timed_batches(b) {
                     Ok((t, b)) => (Some(t), b),
-                    Err(_) => return false,
+                    Err(_) => return Back::Not,
                 },
                 Ok((Kind::Batches, b)) => (None, b),
-                _ => return false,
+                _ => return Back::Not,
             };
             if body.remaining() < 4 {
-                return false;
+                return Back::Not;
             }
             let seen = self.seen.as_mut().unwrap();
             let mut nth = 0..;
@@ -2409,10 +2489,10 @@ impl<R: Rebuild> Consumer<R> {
                 let nth = nth.next().unwrap_or(0);
                 let len = body.get_u32_le() as usize;
                 if body.remaining() < len {
-                    return false;
+                    return Back::Not;
                 }
                 let Ok(b) = Batch::parse(body.split_to(len)) else {
-                    return false;
+                    return Back::Not;
                 };
                 req.insert(b.id.log.clone(), b.end_seq());
                 match back_to.get(&b.id.log) {
@@ -2431,11 +2511,11 @@ impl<R: Rebuild> Consumer<R> {
                 }
                 if past >= seen.cap {
                     seen.stopped = true;
-                    return true;
+                    return Back::Whole;
                 }
             }
         }
-        true
+        Back::Whole
     }
 
     /// Puts back together the events a chunked producer cut (`Producer::set_chunked`): set it
@@ -2482,6 +2562,7 @@ impl<R: Rebuild> Consumer<R> {
             refused: self.refused,
             seen: self.seen,
             rebuilt: self.rebuilt,
+            gapped: self.gapped,
             dedup_cap: self.dedup_cap,
         }
     }
@@ -2909,6 +2990,7 @@ mod props {
                                             order: vec![],
                                             cursor: kept.as_ref().map(|k| k.1.clone()),
                                             generation: kept.as_ref().map_or(0, |k| k.0),
+                                            gaps: vec![],
                                         }
                                     }
                                     c => panic!("{c:?}"),
@@ -2979,6 +3061,7 @@ mod props {
                                 order: vec![],
                                 cursor: Some(end.clone()),
                                 generation: 0,
+                                gaps: vec![],
                             },
                             Control::Commit { cursor, .. } => {
                                 kept = Some(cursor);
@@ -2988,6 +3071,7 @@ mod props {
                                 order: vec![],
                                 cursor: kept.clone(),
                                 generation: 0,
+                                gaps: vec![],
                             },
                             c => panic!("{c:?}"),
                         })
@@ -4459,6 +4543,9 @@ mod model_rebuild {
         TimedTorn,
         /// as `Timed`, but each batch's time 0: none known (a pack's)
         TimedZero,
+        /// Timed, "a"\'s copy missing, a later batch of "a" held: it names the gap.
+        /// (where it starts)
+        Gap(u64),
         /// a read answered by a kind that is no read's
         Unexpected,
     }
@@ -4553,6 +4640,7 @@ mod model_rebuild {
                                                 order: vec![],
                                                 cursor: Some(vec![at("b", 1), at("c", 1)]),
                                                 generation: 0,
+                                                gaps: vec![],
                                             })
                                         }
                                         (true, _) if matches!(read, Read::Straddles) => {
@@ -4564,12 +4652,14 @@ mod model_rebuild {
                                                     at("c", 1),
                                                 ]),
                                                 generation: 0,
+                                                gaps: vec![],
                                             })
                                         }
                                         (true, _) => json(ControlResp::Cursor {
                                             order: vec![],
                                             cursor: Some(vec![at("a", 1), at("b", 1), at("c", 1)]),
                                             generation: 0,
+                                            gaps: vec![],
                                         }),
                                         (false, true) if matches!(read, Read::Timed) => {
                                             let by =
@@ -4578,6 +4668,19 @@ mod model_rebuild {
                                                 order: vec![],
                                                 cursor: Some(vec![by("a"), by("b"), by("c")]),
                                                 generation: 0,
+                                                gaps: vec![],
+                                            })
+                                        }
+                                        (false, true) if let Read::Gap(from) = read => {
+                                            json(ControlResp::Cursor {
+                                                order: vec![],
+                                                cursor: Some(vec![
+                                                    at("a", 1),
+                                                    at("b", 0),
+                                                    at("c", 0),
+                                                ]),
+                                                generation: 0,
+                                                gaps: vec![at("a", from)],
                                             })
                                         }
                                         // (a window from the epoch: a time of 0 gone by)
@@ -4591,17 +4694,20 @@ mod model_rebuild {
                                                     at("c", 0),
                                                 ]),
                                                 generation: 0,
+                                                gaps: vec![],
                                             })
                                         }
                                         (false, true) => json(ControlResp::Cursor {
                                             order: vec![],
                                             cursor: Some(vec![at("a", 0), at("b", 0), at("c", 0)]),
                                             generation: 0,
+                                            gaps: vec![],
                                         }),
                                         (false, false) => json(ControlResp::Cursor {
                                             order: vec![],
                                             cursor: None,
                                             generation: 0,
+                                            gaps: vec![],
                                         }),
                                     }
                                 }
@@ -4637,14 +4743,18 @@ mod model_rebuild {
                                             keyed("b", b"x"),
                                             keyed("c", b"y"),
                                         ]),
-                                        Read::Timed | Read::TimedZero if past("a") && past("b") => {
+                                        Read::Timed | Read::TimedZero | Read::Gap(_)
+                                            if past("a") && past("b") =>
+                                        {
                                             timed(&[])
                                         }
                                         Read::Timed if !times => panic!("a read without times"),
-                                        Read::Timed | Read::TimedZero if past("a") => {
+                                        Read::Timed | Read::TimedZero | Read::Gap(_)
+                                            if past("a") =>
+                                        {
                                             timed(&[keyed("b", b"x"), keyed("c", b"y")])
                                         }
-                                        Read::Timed | Read::TimedZero => timed(&[
+                                        Read::Timed | Read::TimedZero | Read::Gap(_) => timed(&[
                                             keyed("a", b"x"),
                                             keyed("b", b"x"),
                                             keyed("c", b"y"),
@@ -4669,9 +4779,8 @@ mod model_rebuild {
                                             vec![9, 0, 0, 0, 1].into(),
                                         ),
                                         Read::Garbage => {
-                                            let mut out =
-                                                crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec();
-                                            out.extend([1, 2, 3]);
+                                            // (as long as it says, and no batch)
+                                            let out = vec![3, 0, 0, 0, 1, 2, 3];
                                             Frame::new(Kind::Batches, f.req_id, out.into())
                                         }
                                         Read::Gone => return,
@@ -4679,6 +4788,7 @@ mod model_rebuild {
                                             order: vec![],
                                             cursor: None,
                                             generation: 0,
+                                            gaps: vec![],
                                         }),
                                         Read::Empty if past("a") => {
                                             batches(&[keyed("b", b"x"), keyed("c", b"y")])
@@ -4894,6 +5004,73 @@ mod model_rebuild {
         let mut r = opened_at(&node(100, Read::TimedTorn, true).await, 1);
         assert!(r.poll(1 << 20).await.is_err(), "it waits");
         assert_eq!(r.dedup_untimed(), 1);
+    }
+
+    /// Why (rule `named` of crates/models/src/dedup_read.rs): a node that lacks "a"'s copy of x
+    /// and names the gap is passed over for one that names none, and "b"'s copy is skipped. With
+    /// no other that holds the window (none, one that does not read, one that names a gap too), it is
+    /// read all the same:
+    /// the gap may be one that retention left, which never fills.
+    #[tokio::test]
+    async fn a_rebuild_takes_a_node_that_names_a_gap_only_after_the_others() {
+        let from = |evs: &[Event]| evs.iter().map(|e| e.writer.clone()).collect::<Vec<_>>();
+        let good = node(100, Read::Timed, true).await;
+        let (evs, r) = resumed(&node_also(100, Read::Gap(0), true, Some(good)).await).await;
+        assert_eq!((from(&evs), r.duplicates_skipped()), (vec!["c".into()], 1));
+        let torn = node(100, Read::TimedTorn, true).await;
+        // (as retention leaves a log on every node: no reason to wait)
+        let gapped = node(100, Read::Gap(0), true).await;
+        for also in [None, Some(torn), Some(gapped)] {
+            let (evs, r) = resumed(&node_also(100, Read::Gap(0), true, also).await).await;
+            assert_eq!(from(&evs), ["b", "c"]);
+            assert_eq!(r.dedup_untimed(), 0, "the torn node's");
+        }
+        // (a gap from where the consumer stands is of nothing it delivered: no reason to go on)
+        let good = node(100, Read::Timed, true).await;
+        let (evs, _) = resumed(&node_also(100, Read::Gap(1), true, Some(good)).await).await;
+        assert_eq!(from(&evs), ["b", "c"], "the first node was passed over");
+    }
+
+    /// Why (a review of the change that has a node name its gaps): a node that names one is read
+    /// once the others were asked. With a frozen one among them, a caller that gives up on a poll
+    /// before the client's timeout started over on every poll, and read nothing for as long.
+    #[tokio::test]
+    async fn a_rebuild_given_up_at_a_frozen_node_goes_on_from_the_node_it_put_aside() {
+        // (it takes connections and answers none)
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let frozen = format!("tcp://{}", l.local_addr().unwrap());
+        let mut r = opened_at(&node_also(100, Read::Gap(0), true, Some(frozen)).await, 1);
+        let soon = std::time::Duration::from_millis(300);
+        let first = tokio::time::timeout(soon, r.poll(1 << 20)).await;
+        assert!(first.is_err(), "the frozen node was not asked: {first:?}");
+        let evs = tokio::time::timeout(soon, r.poll(1 << 20)).await;
+        assert_eq!(evs.expect("asked again").unwrap().len(), 2);
+    }
+
+    /// Why (a review of the change that has a rebuild try the next node): an id held by the
+    /// consumer's clock takes the first node time that comes, where it is looked up too. Only
+    /// the order it is let go in took it: an event with that id a window and more after its
+    /// copy, by node time, was skipped.
+    #[test]
+    fn an_id_held_by_the_consumer_s_clock_takes_the_first_node_time() {
+        let mut s = Seen::new(60_000, 100);
+        let took = wall_ms() - 30_000;
+        let at = s.at(None, 0);
+        assert!(s.index(b"x", at));
+        s.at(Some(&[took]), 0);
+        assert!(s.admit(b"x", took + 65_000), "a window and more after");
+    }
+
+    /// Why (a review of the change that has a rebuild try the next node): the probe of a node it
+    /// passed over said no time, and the window was read back from the next, which did: nothing
+    /// went by the consumer's clock, and nothing is counted.
+    #[tokio::test]
+    async fn a_node_a_rebuild_passes_over_counts_nothing_untimed() {
+        let good = node(100, Read::Timed, true).await;
+        let torn = node_also(100, Read::TimedTorn, true, Some(good)).await;
+        let (evs, r) = resumed(&torn).await;
+        let from: Vec<_> = evs.iter().map(|e| e.writer.as_str()).collect();
+        assert_eq!((from, r.dedup_untimed()), (vec!["c"], 0));
     }
 
     /// Why (an earlier change's review): a node's answer with times has none for a batch it read from a pack
@@ -5320,6 +5497,7 @@ mod props_latest {
             cursor: Some(vec![("w".into(), 1, seq)]),
             order: time.into_iter().map(|t| (t, "w".into(), 1, 0)).collect(),
             generation: 0,
+            gaps: vec![],
         }
     }
 
@@ -5362,6 +5540,7 @@ mod props_latest {
             cursor: None,
             order: vec![],
             generation: 0,
+            gaps: vec![],
         })
         .await;
         for stale in [&behind, &nothing] {
@@ -6348,13 +6527,22 @@ mod model_send_order {
     use crate::proto::{Ack, AckStatus, Frame, Member};
     use tokio::io::AsyncWriteExt;
 
-    /// A node that acks every append after `delay`, and records the first sequence of each
-    /// batch in the order the batches came, frame by frame.
+    /// A node that acks every append after `delay` (`Duplicate` for a sequence it was sent
+    /// before), and records the first sequence of each batch in the order the batches came,
+    /// frame by frame.
     async fn recording(delay: std::time::Duration) -> (String, Arc<parking_lot::Mutex<Vec<u64>>>) {
+        let got = Arc::new(parking_lot::Mutex::new(vec![]));
+        (one_of(delay, got.clone(), true).await, got)
+    }
+
+    /// `recording`'s node, which has what `g` holds of any node; `says` where a stream is, or not.
+    async fn one_of(
+        delay: std::time::Duration,
+        g: Arc<parking_lot::Mutex<Vec<u64>>>,
+        says: bool,
+    ) -> String {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("tcp://{}", l.local_addr().unwrap());
-        let got = Arc::new(parking_lot::Mutex::new(vec![]));
-        let g = got.clone();
         tokio::spawn(async move {
             while let Ok((c, _)) = l.accept().await {
                 let g = g.clone();
@@ -6378,9 +6566,13 @@ mod model_send_order {
                                 for p in parts {
                                     let (_, batch) = proto::decode_append(p).unwrap();
                                     let seq = Batch::parse(batch.clone()).unwrap().id.first_seq;
+                                    let held = g.lock().contains(&seq);
                                     g.lock().push(seq);
                                     acks.push(Ack {
-                                        status: AckStatus::Ok,
+                                        status: match held {
+                                            true => AckStatus::Duplicate,
+                                            false => AckStatus::Ok,
+                                        },
                                         copies: 1,
                                         nodes: vec![0],
                                         crc: proto::ack_crc(proto::batch_ident(&batch)),
@@ -6400,6 +6592,7 @@ mod model_send_order {
                                 });
                                 continue;
                             }
+                            _ if !says => Frame::new(Kind::ControlResp, f.req_id, "null".into()),
                             _ => {
                                 let m = Member {
                                     id: 0,
@@ -6424,7 +6617,7 @@ mod model_send_order {
                 });
             }
         });
-        (addr, got)
+        addr
     }
 
     /// Why: each batch's append was a task of its own, which joined its connection's frame when
@@ -6460,6 +6653,50 @@ mod model_send_order {
             got.len()
         );
         assert!(got.len() > 1, "{got:?}");
+    }
+
+    /// Why: a door meters a request by what its producer stored: its first try's batches, those
+    /// a later try adds, and nothing for one that only repeats them.
+    #[tokio::test]
+    async fn a_producer_says_how_many_of_its_batches_it_stored() {
+        let (addr, _) = recording(std::time::Duration::ZERO).await;
+        let client = Client::connect(&[addr.as_str()], "tok").unwrap();
+        for (batches, stored) in [(1, 1), (3, 2), (3, 0)] {
+            let mut p = client.producer_at("s", "w", 1, 0);
+            for n in 0..batches {
+                p.send(7, b"", &[n]);
+                p.sync().await.unwrap(); // (a flush while others are unanswered joins their batch)
+            }
+            assert_eq!(told(&p).await, stored, "{batches} batches");
+        }
+    }
+
+    /// `stored`, which waits no longer than its nodes' answers.
+    async fn told(p: &Producer) -> u64 {
+        let wait = std::time::Duration::from_secs(5);
+        tokio::time::timeout(wait, p.stored()).await.expect("told")
+    }
+
+    /// Why: a batch's second node may say it held the batch before the first, slow, says it
+    /// stored it. Its producer goes on at once, and `stored` waits for the first's answer.
+    #[tokio::test]
+    async fn a_batch_a_slow_node_stored_counts_once_that_node_says_so() {
+        let late = std::time::Duration::from_millis(500);
+        let got = Arc::new(parking_lot::Mutex::new(vec![]));
+        let slow = one_of(late, got.clone(), false).await;
+        let quick = one_of(std::time::Duration::ZERO, got.clone(), false).await;
+        let client = Client::connect(&[slow.as_str(), quick.as_str()], "tok").unwrap();
+        let mut streams = (0..).map(|i| i.to_string());
+        let s = streams.find(|s| client.preferred(s) == 0).unwrap();
+        let mut p = client.producer_at(&s, "w", 1, 0);
+        p.send(7, b"", b"x");
+        let begun = crate::clock::now();
+        p.sync().await.unwrap();
+        assert!(
+            crate::clock::now() - begun < late,
+            "answered by the quick node"
+        );
+        assert_eq!(told(&p).await, 1);
     }
 }
 

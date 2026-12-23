@@ -79,6 +79,14 @@ nodes in the way are gone for good and what they alone held is given up.
 While a list lowers a stream's copies, its consumers get their events but are not told they are
 caught up until the cluster has settled.
 
+If the node taken out is up, let it settle before you switch it off: on that node `leader0_fatal` is
+0 (a node that stopped on a disk error hands nothing off, and shows no stream leaving),
+`leader0_placement_version` is the new list's and `leader0_streams_leaving` stays 0 over a few more
+repair passes (`leader0_repair_pass_seconds_count`), and no node has `leader0_settle_waits_for`.
+Until then it may hold what its streams' new nodes lack, and if it and another node are silent at
+once a list of streams may leave a stream out, with no error (docs/ARCHITECTURE.md, Listing
+streams). No stream is lost by that: it is listed again once its nodes answer.
+
 ## 4. A node whose directory was emptied comes back as it was
 
 A node started on an empty data directory (a disk replaced) rejoins: a voter as a voter, a
@@ -108,6 +116,10 @@ stream an owner has held is claimed only while a node that has that owner's log 
   its id, its address and a config that names the cluster's nodes; stop it once
   `leader0_settled_without` is gone from every node.
 
+Replace a stream's nodes a few at a time, with one of its earlier nodes up at each list. If every
+node that held it is down and left out at once, no node that stays can say whether an owner was
+claiming it, and a plain append may be acknowledged beside that owner.
+
 ## 6. A node does not settle after the list changed a stream's nodes
 
 A node of an owned stream whose nodes the list changed (its copies lowered or raised, or a node
@@ -119,6 +131,8 @@ nodes up. If it waits:
 - The nodes the list left out still have their disks: start them again, till every node has settled.
 - Their disks are lost, and with them what they alone held: say so by starting empty nodes in their
   place, as in 5, till every node has settled.
+- It was down while a list came and went: it waits for that list's nodes too, one of which may hold
+  what the stream's owner wrote meanwhile. Start them, or start empty nodes in their place, as above.
 - It was down while the other nodes of its list were replaced for good, and a list took it back: stop
   it, and start it empty. What they acknowledged is on the nodes that replaced them; its own old copy
   is of no use, and till it is gone the stream's owner waits for the lost nodes too.
