@@ -1497,7 +1497,8 @@ mod props {
         Silent,
     }
 
-    /// A node that is `is`, and when it was sent each request.
+    /// A node that is `is`, and when it was sent each request. `Silent` is a node that froze on
+    /// its first request: from then on it answers nothing, a hello neither.
     async fn node_that(is: As) -> (Addr, Arc<parking_lot::Mutex<Vec<tokio::time::Instant>>>) {
         use tokio::io::AsyncWriteExt;
         let sent = Arc::new(parking_lot::Mutex::new(vec![]));
@@ -1518,6 +1519,7 @@ mod props {
                     let mut buf = bytes::BytesMut::new();
                     while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
                         let body = match f.kind {
+                            Kind::Hello if is == As::Silent && !log.lock().is_empty() => continue,
                             Kind::Hello => PEER_PROTOCOL.to_le_bytes().to_vec().into(),
                             _ => {
                                 log.lock().push(crate::clock::now());
