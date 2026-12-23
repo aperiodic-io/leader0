@@ -2469,16 +2469,21 @@ pub fn cases() -> Vec<Case> {
 mod tests {
     use super::*;
 
-    /// Of the checkpoint's model (`dormant`): the design pinned to the states it reaches too: a step the model stops taking breaks no
-    /// invariant.
+    /// Of the checkpoint's model (`dormant`), the design pinned to the states it reaches too: a step
+    /// the model stops taking breaks no invariant.
     #[test]
     fn the_design_holds_and_each_rule_is_needed() {
+        let reached = [
+            ("store/MC_dormant", 1_420_576),
+            ("store/MC_dormant_two_at_once", 1214),
+        ];
         let of = |c: &Case| c.name.starts_with("store/MC_dormant") && !c.nightly;
         for c in cases().into_iter().filter(of) {
             let r = (c.run)();
             assert_eq!(r.violated, c.expect, "{}", c.name);
-            if c.expect.is_none() {
-                assert_eq!(r.distinct, 1_420_576, "{}", c.name);
+            // (two at once: what the older one writes is only of the streams it began with)
+            if let Some((_, n)) = reached.iter().find(|(name, _)| *name == c.name) {
+                assert_eq!(r.distinct, *n, "{}", c.name);
             }
         }
     }
