@@ -30,6 +30,7 @@ type golden struct {
 	AppendFrame  string            `json:"append_frame"`
 	AppendMany   string            `json:"append_many_frame"`
 	AppendAcks   string            `json:"append_many_acks"`
+	AppendAcks11 string            `json:"append_many_acks_11"`
 	TimedBatches string            `json:"timed_batches"`
 	Hello        string            `json:"hello"`
 	Controls     map[string]string `json:"controls"`
@@ -307,12 +308,21 @@ func TestFramesAndControlJSONMatchRust(t *testing.T) {
 	if many := encodeFrame(kindAppendMany, 8, encodeAppendMany(appends)); !bytes.Equal(many, unhex(t, g.AppendMany)) {
 		t.Errorf("append many frame\n got %x\nwant %s", many, g.AppendMany)
 	}
-	acks, err := decodeAcks(unhex(t, g.AppendAcks), 2)
-	if err != nil || acks[0][0] != 0 || acks[0][1] != 2 || acks[1][0] != 3 || acks[1][1] != 1 {
-		t.Errorf("acks: %x %v", acks, err)
-	}
-	if _, err := decodeAcks(unhex(t, g.AppendAcks), 3); err == nil {
-		t.Error("acks for 3 appends taken from 2")
+	// acks: one for each append, else refused, by node id and in the layout before protocol 12
+	for _, l := range []struct {
+		hex  string
+		byID byte
+	}{{g.AppendAcks, ackByID}, {g.AppendAcks11, 0}} {
+		all := unhex(t, l.hex)
+		acks, err := decodeAcks(all, 2)
+		if err != nil || acks[0][0] != l.byID || acks[0][1] != 2 || acks[1][0] != l.byID|3 || acks[1][1] != 1 {
+			t.Errorf("acks: %x %v", acks, err)
+		}
+		for _, n := range []int{0, 1, 3} {
+			if _, err := decodeAcks(all, n); err == nil {
+				t.Errorf("acks for %d appends taken from 2", n)
+			}
+		}
 	}
 	// a read's answer with its batches' node times: the times, then the batches whole;
 	// cut short of the times, refused

@@ -470,6 +470,29 @@ typedef struct tries {
     uint8_t refusal; /* the ack status that refused it (2 Conflict, 4 Rejected), 0 if none */
 } tries;
 
+/* Takes an ack, its status (of either layout) and copies: true if it settles the append, its
+ * outcome in *out. */
+static bool settle_ack(l0_client *c, tries *t, const uint8_t ack[2], l0_status *out) {
+    uint8_t status = ack[0] & (uint8_t)~ACK_BY_ID;
+    switch (status) {
+    case 0: /* Ok */
+    case 1: /* Duplicate */
+        *out = L0_OK;
+        return true;
+    case 2: /* Conflict */
+    case 4: /* Rejected: none of it stored, unless an attempt before may have stored it */
+        t->refusal = status;
+        seterr(c, "leader0: append refused (status %u)%s", status,
+               t->unknown ? " after an attempt whose outcome was unknown" : "");
+        *out = t->unknown ? L0_OUTCOME_UNKNOWN : L0_REFUSED;
+        return true;
+    default: /* Unknown: fewer copies than asked; retry */
+        seterr(c, "leader0: append outcome unknown (status %u, %u copies)", status, ack[1]);
+        t->unknown = true;
+        return false;
+    }
+}
+
 /* Takes an attempt's answer: true if it settles the append, its outcome in *out. */
 static bool settle(l0_client *c, tries *t, l0_status st, bool sent, uint8_t kind, const uint8_t *ack,
                    size_t alen, l0_status *out) {
@@ -481,27 +504,11 @@ static bool settle(l0_client *c, tries *t, l0_status st, bool sent, uint8_t kind
         t->unknown = t->unknown || sent;
         return false;
     }
-    if (kind != K_ACK || alen != 10) {
+    if (kind != K_ACK || !alen || ack_len(ack, alen) != alen) {
         seterr(c, "leader0: bad ack (kind %u, %zu bytes)", kind, alen);
         return false;
     }
-    switch (ack[0]) {
-    case 0: /* Ok */
-    case 1: /* Duplicate */
-        *out = L0_OK;
-        return true;
-    case 2: /* Conflict */
-    case 4: /* Rejected: none of it stored, unless an attempt before may have stored it */
-        t->refusal = ack[0];
-        seterr(c, "leader0: append refused (status %u)%s", ack[0],
-               t->unknown ? " after an attempt whose outcome was unknown" : "");
-        *out = t->unknown ? L0_OUTCOME_UNKNOWN : L0_REFUSED;
-        return true;
-    default: /* Unknown: fewer copies than asked; retry */
-        seterr(c, "leader0: append outcome unknown (status %u, %u copies)", ack[0], ack[1]);
-        t->unknown = true;
-        return false;
-    }
+    return settle_ack(c, t, ack, out);
 }
 
 static void backoff(unsigned round, uint64_t deadline) {
@@ -636,11 +643,12 @@ l0_status l0_append_many(l0_client *c, l0_batch_in *batches, size_t n, l0_codec 
                 seterr(c, "leader0: %zu bytes of acks for %zu appends", resp.len, k);
                 st = L0_PROTOCOL;
             }
+            const uint8_t *ack = st ? NULL : resp.p;
+            size_t alen = 0;
             for (size_t j = 0; j < k; j++) {
                 size_t b = parts[j];
                 t[b].attempt = 1;
-                const uint8_t *ack = st ? NULL : k == 1 ? resp.p : resp.p + 10 * j;
-                size_t alen = st ? 0 : k == 1 ? resp.len : 10;
+                if (!st) ack += alen, alen = k == 1 ? resp.len : ack_len(ack, resp.len - (size_t)(ack - resp.p));
                 done[b] = settle(c, &t[b], st, sent, kind, ack, alen, &batches[b].status);
             }
         }
@@ -686,7 +694,7 @@ struct l0_producer {
         tries t;
         bool on_pk;
         bool acked;
-        uint8_t ack[10];
+        uint8_t ack[2]; /* its status and copies; 0xff: a bad ack */
     } fl[MAX_IN_FLIGHT];
     size_t head, nfl, fl_bytes;
     /* its own connection to its home node, which the window's batches go out on */
@@ -881,9 +889,9 @@ static void await_oldest(l0_producer *p) {
             struct flight *f = &p->fl[(p->head + i) % MAX_IN_FLIGHT];
             if (f->on_pk && f->id == id) {
                 f->acked = true;
-                /* (anything but an ack of 10 bytes: settled as a bad ack, and retried) */
+                /* (anything but one ack: settled as a bad ack, and retried) */
                 memset(f->ack, 0xff, sizeof f->ack);
-                if (kind == K_ACK && ans.len == 10) memcpy(f->ack, ans.p, 10);
+                if (kind == K_ACK && ans.len && ack_len(ans.p, ans.len) == ans.len) memcpy(f->ack, ans.p, 2);
                 break;
             }
         }
@@ -905,7 +913,7 @@ static l0_status settle_oldest(l0_producer *p) {
         f->t.attempt++;
         bool bad = f->ack[0] == 0xff;
         f->on_pk = f->acked = false;
-        if (!bad && settle(c, &f->t, L0_OK, true, K_ACK, f->ack, 10, &out)) goto settled;
+        if (!bad && settle_ack(c, &f->t, f->ack, &out)) goto settled;
         if (bad) seterr(c, "leader0: %s: a bad ack", c->addrs[p->home]);
     }
     if (now_ms() >= f->deadline) {
@@ -1895,12 +1903,12 @@ l0_status l0_own(l0_client *c, const char *stream, l0_owner **out) {
         uint64_t at = 0;
         if (st == L0_REFUSED && !fenced && !strcmp(l0_owner_refusal(c, &at), "fenced") && at >= epoch) {
             fenced = true;
-            epoch = next_claim(epoch_now(), at);
+            epoch = next_epoch(epoch_now(), 0, at);
             continue;
         }
         if (st != L0_IO && st != L0_TIMEOUT) break;
         left--;
-        epoch = next_claim(epoch_now(), epoch);
+        epoch = next_epoch(epoch_now(), epoch, 0);
     }
     return st;
 }

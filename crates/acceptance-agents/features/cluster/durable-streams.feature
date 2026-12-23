@@ -45,3 +45,28 @@ Feature: A client of the Durable Streams protocol reads and writes through the g
     When tenant "acme" appends "c" to durable stream "shared" through the second gateway
     Then tenant "acme" reads "abc" from durable stream "shared", up to date
     And tenant "acme" reads "abc" from durable stream "shared", up to date through the second gateway
+
+  Scenario: A gateway killed with a batch in flight: sent again through another gateway, the batch is stored once
+    Given a 3-node cluster with 1 MiB segments
+    And the service's gateway where tenant "acme" holds a token for "acme/"
+    And a second gateway of the same config
+    When tenant "acme" creates durable stream "run" with content type "text/plain"
+    And client "a" of tenant "acme" reads the end of durable stream "run"
+    And client "a" sends "step 1;" to durable stream "run" at the end it read, and the gateway is killed before it hears
+    And clients go to the second gateway
+    Then client "a" sending it again to durable stream "run" is answered as stored
+    And tenant "acme" reads "step 1;" from durable stream "run"
+
+  Scenario: Two runners through two gateways, a node down: one appends, the other is refused
+    Given a 3-node cluster with 1 MiB segments
+    And the service's gateway where tenant "acme" holds a token for "acme/"
+    And a second gateway of the same config
+    When tenant "acme" creates durable stream "turn" with content type "text/plain"
+    And client "a" of tenant "acme" reads the end of durable stream "turn"
+    And clients go to the second gateway
+    And client "b" of tenant "acme" reads the end of durable stream "turn"
+    And node 1 is stopped
+    Then client "b" appending "B1" to durable stream "turn" at the end it read is answered 204
+    When clients go to the first gateway
+    Then client "a" appending "A1" to durable stream "turn" at the end it read is answered 409, with the end after "B1"
+    And tenant "acme" reads "B1" from durable stream "turn"

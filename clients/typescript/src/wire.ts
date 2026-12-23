@@ -41,7 +41,7 @@ export const K = {
 } as const;
 
 /** The peer protocol this client speaks, and the oldest it takes (the Go SDK's, wire.go). */
-export const PEER_PROTOCOL = 11;
+export const PEER_PROTOCOL = 12;
 export const OLDEST_PEER_PROTOCOL = 9;
 export const MAX_FRAME_BYTES = 16 << 20;
 export const MAX_BATCH_BYTES = 8 << 20;
@@ -106,10 +106,32 @@ export function frameHeader(h: Uint8Array): { kind: number; id: number; bodyLen:
   return { kind: h[4], id: Number(v.getBigUint64(5, true)), bodyLen: n - 9 };
 }
 
-/** An AppendMany's answer split into its n acks of 10 bytes, refused unless one for each. */
+/** Set in the first byte of an ack that names its nodes by id (peer protocol 12); the rest of that byte is its status. */
+export const ACK_BY_ID = 0x80;
+
+/**
+ * The length of the ack `b` begins with, or -1 if it begins with none (the node's `ack_len`): u8
+ * status | u8 copies, then from a node before peer protocol 12 a bit for each node below 32 and
+ * the batch's CRC (10 bytes in all), else the CRC, a u16 count and as many u32 node ids, in
+ * ascending order.
+ */
+export function ackLen(b: Uint8Array): number {
+  if (b.length < 8 || (b[0] & ~ACK_BY_ID) > 4) return -1;
+  if ((b[0] & ACK_BY_ID) === 0) return b.length >= 10 ? 10 : -1;
+  const v = view(b);
+  const end = 8 + 4 * v.getUint16(6, true);
+  if (end > b.length) return -1;
+  for (let at = 12; at < end; at += 4) if (v.getUint32(at - 4, true) >= v.getUint32(at, true)) return -1;
+  return end;
+}
+
+/** An AppendMany's answer split into its n acks, of either layout, refused unless one for each. */
 export function splitAcks(body: Uint8Array, n: number): Uint8Array[] {
-  if (body.length !== 10 * n) throw new ProtocolError(`leader0: ${body.length} bytes of acks for ${n} appends`);
-  return Array.from({ length: n }, (_, i) => body.subarray(10 * i, 10 * i + 10));
+  const acks: Uint8Array[] = [];
+  let rest = body;
+  for (let len; acks.length < n && (len = ackLen(rest)) > 0; rest = rest.subarray(len)) acks.push(rest.subarray(0, len));
+  if (acks.length !== n || rest.length !== 0) throw new ProtocolError(`leader0: ${body.length} bytes of acks for ${n} appends`);
+  return acks;
 }
 
 /** An AppendMany body: repeated (u32 len | append), each an Append body (u8 copies | batch). */

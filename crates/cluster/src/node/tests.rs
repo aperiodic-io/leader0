@@ -7721,7 +7721,7 @@ mod model_acked {
                                 seen.lock().push(b.id.log.stream.clone());
                                 let status = status_of(&b.id.log.stream);
                                 let crc = ack_crc(b.ident());
-                                let (copies, nodes) = (1, 1 << id);
+                                let (copies, nodes) = (1, vec![id]);
                                 let a = Ack {
                                     status,
                                     copies,

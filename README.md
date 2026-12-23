@@ -96,12 +96,11 @@ docker run --rm --network host --user "$(id -u):$(id -g)" \
 A demo acknowledgement looks like this:
 
 ```text
-seq 0 -> node 0 copies 2 nodes 0b11
+seq 0 -> node 0 copies 2 nodes [0, 1]
 ```
 
-`copies 2` means two copies are durable. In this example, `nodes 0b11` is the bitmask of nodes 0
-and 1; another run may acknowledge nodes 0 and 2 as `0b101`. The third copy follows in the
-background.
+`copies 2` means two copies are durable. In this example, nodes 0 and 1 hold them; another run
+may say `nodes [0, 2]`. The third copy follows in the background.
 
 ### 4. Kill a node and keep writing
 
@@ -276,7 +275,8 @@ see [what it serves and refuses](docs/KAFKA-COMPATIBILITY.md). The detailed
 Start with the [documentation home](https://leader0.com/docs/), then choose a path:
 
 - **Run agent sessions:** [quickstart of the HTTP door](docs/QUICKSTART.md),
-  [sessions on one node](docs/SESSION-LOG.md), [owned streams and forks](docs/FORKS.md), the
+  [sessions on one node](docs/SESSION-LOG.md), [owned streams and forks](docs/FORKS.md),
+  [Durable Streams](docs/DURABLE-STREAMS.md), the
   [model providers' proxy](docs/PROXY.md), [session digests](docs/DIGEST.md),
   [querying traces](docs/QUERY-TRACES.md), the [trace router](docs/TRACE-ROUTER.md) and a
   [Claude Agent SDK session store](docs/CLAUDE-AGENT-SDK.md).

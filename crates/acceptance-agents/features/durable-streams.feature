@@ -103,3 +103,51 @@ Feature: A client of the Durable Streams protocol reads and writes through the g
     When tenant "acme" appends "c" to durable stream "shared" through the second gateway
     Then tenant "acme" reads "abc" from durable stream "shared", up to date
     And tenant "acme" reads "abc" from durable stream "shared", up to date through the second gateway
+
+  Scenario: Of two clients that read the same end, the first to append wins and the other is told where the stream ends
+    Given a 1-node cluster with 1 MiB segments
+    And the service's gateway where tenant "acme" holds a token for "acme/"
+    When tenant "acme" creates durable stream "thread" with content type "text/plain"
+    And client "a" of tenant "acme" reads the end of durable stream "thread"
+    And client "b" of tenant "acme" reads the end of durable stream "thread"
+    Then client "a" appending "A1" to durable stream "thread" at the end it read is answered 204
+    And client "b" appending "B1" to durable stream "thread" at the end it read is answered 409, with the end after "A1"
+    And tenant "acme" reads "A1" from durable stream "thread"
+    When client "b" of tenant "acme" reads the end of durable stream "thread"
+    Then client "b" appending "B1" to durable stream "thread" at the end it read is answered 204
+    And tenant "acme" reads "A1B1" from durable stream "thread"
+
+  Scenario: Messages are read by their number, and the last few
+    Given a 1-node cluster with 1 MiB segments
+    And the service's gateway where tenant "acme" holds a token for "acme/"
+    When tenant "acme" creates durable stream "chunks" with content type "text/plain"
+    And tenant "acme" appends "a" to durable stream "chunks"
+    And tenant "acme" appends "b" to durable stream "chunks"
+    And tenant "acme" appends "c" to durable stream "chunks"
+    Then tenant "acme" reads "bc" from message 1 of durable stream "chunks"
+    And tenant "acme" reads "c", which is message 2, as the last 1 messages of durable stream "chunks"
+    And durable stream "chunks" of tenant "acme" holds 3 messages
+
+  Scenario: A long stream is taken over from its checkpoint, and its first batch is still known
+    Given a 1-node cluster with 1 MiB segments
+    And the service's gateway where tenant "acme" holds a token for "acme/"
+    When tenant "acme" creates durable stream "long" with content type "text/plain"
+    And producer "p" of tenant "acme" appends 24 batches of 64 KiB to durable stream "long"
+    And the gateway is killed and restarted
+    Then durable stream "long" of tenant "acme" holds 24 messages
+    And producer "p" of tenant "acme" sending its 64 KiB batch 0 to durable stream "long" is answered 204
+    And producer "p" of tenant "acme" sending its 64 KiB batch 23 to durable stream "long" is answered 204
+    And producer "p" of tenant "acme" sending its 64 KiB batch 24 to durable stream "long" is answered 200
+    And tenant "acme" reads batches 3 on from message 3 of durable stream "long"
+
+  Scenario: A stream trimmed by retention is served from what is kept, and says that the rest is gone
+    Given a 1-node cluster with 1 MiB segments and 4 MiB retention
+    And the service's gateway where tenant "acme" holds a token for "acme/"
+    When tenant "acme" creates durable stream "old" with content type "text/plain"
+    And producer "p" of tenant "acme" appends 120 batches of 64 KiB to durable stream "old"
+    And retention has run on node 0
+    And the gateway is killed and restarted
+    Then durable stream "old" of tenant "acme" holds 120 messages
+    And tenant "acme" reading message 0 of durable stream "old" is answered 410
+    And tenant "acme" reads batches 119 on from message 119 of durable stream "old"
+    And producer "p" of tenant "acme" sending its 64 KiB batch 120 to durable stream "old" is answered 200
