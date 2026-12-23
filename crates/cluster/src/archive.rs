@@ -1366,9 +1366,9 @@ impl<T: Tenancy> Owner for Own<'_, T> {
         Box::pin(async move {
             let local = &self.node.local;
             let tier = local.tier_class(&log.stream);
-            self.dedup = (local.cfg.dedup_window_ms)
+            self.dedup = (local.dedup_window(&log.stream))
                 .filter(|_| !tier)
-                .map(|w| (Duration::from_millis(w), local.cfg.dedup_max_entries));
+                .map(|(w, cap)| (Duration::from_millis(w), cap as usize));
             if let Some(d) = self.dedup
                 && (self.p.ids.get(&log.stream)).is_none_or(|i| i.epoch != self.p.epoch)
             {
