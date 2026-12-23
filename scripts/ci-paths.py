@@ -101,7 +101,7 @@ def released(file):
         return any(file.startswith(d) for d in shipped)
     if file.startswith(".github/"):
         return file in (".github/workflows/release.yml", ".github/workflows/cut-release.yml")
-    return not file.startswith(("docs/", "spec/", "jepsen/", "fuzz/", "bench/", "integrations/"))
+    return not file.startswith(("changelog.d/", "docs/", "spec/", "jepsen/", "fuzz/", "bench/", "integrations/"))
 
 
 def changed(range):
@@ -139,7 +139,7 @@ def main():
         assert not any(runs(perf, f) for f in ("crates/node-agents/src/lib.rs", "crates/wire-agents/src/lib.rs", "crates/otlp/src/lib.rs", "crates/cluster/tests/cluster.rs", "clients/codec/src/lib.rs"))
         # release.yml's dry run builds for what a release ships, not for the gateway's products
         assert all(map(released, ("crates/node/src/lib.rs", "crates/wire/src/lib.rs", "clients/c/ci.sh", "Cargo.lock", "Dockerfile", "scripts/release.sh", ".github/workflows/release.yml", "crates/gateway/Cargo.toml")))
-        assert not any(map(released, ("crates/otlp/src/lib.rs", "crates/gateway/src/http.rs", "spec/README.md", "jepsen/run.sh", ".github/workflows/ci.yml")))
+        assert not any(map(released, ("crates/otlp/src/lib.rs", "crates/gateway/src/http.rs", "spec/README.md", "jepsen/run.sh", ".github/workflows/ci.yml", "changelog.d/a-change.md")))
     for d in slow:
         print(f"::error::{d} is built into the perf gate's binaries, and perf-gate.yml's paths leave it out")
     for f in left:
