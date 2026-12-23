@@ -102,8 +102,6 @@ loses nothing; two of them, or one beside nodes that compact too, waste work and
   table is under the configured `url` (`<url>/_`): give a config whose `url` names it.
 - It does not know a class's `remote_retention_ms`: expired events merged with newer ones leave
   with the newest of them, which is of the same day (or hour). The nodes still remove what expires.
-- Upgrade the nodes first: until a node of this release says a delete in the table, a merge may
-  keep deleted events in a file that also holds newer ones.
 - It logs each pass that fails (and with `RUST_LOG=debug` each merge), and serves no metrics.
 
 ## Delta reader compatibility
