@@ -56,9 +56,12 @@ pub(crate) fn npm_ci(dir: &'static str) -> String {
     let mut installed = INSTALLED.lock().unwrap_or_else(|e| e.into_inner());
     if !installed.contains(&dir) {
         let mut c = Command::new("npm");
-        c.args(["ci", "--ignore-scripts", "--omit=optional"])
-            .args(["--no-audit", "--no-fund"])
+        c.args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
             .current_dir(&at);
+        // (LangGraph's suite is run by vitest, whose bundler is one)
+        if dir != "langgraph" {
+            c.arg("--omit=optional");
+        }
         let (ok, out, err) = ran(c);
         assert!(ok, "{out}{err}");
         installed.push(dir);
@@ -856,10 +859,25 @@ async fn claude_conforms(w: &mut Mesh, language: String, key: String) {
 }
 
 #[when(
-    regex = r#"^agent "(\w+)", a LangGraph graph on an exclusive Leader0 checkpointer, runs turns? ((?:"[\w -]+"(?:, | and )?)+) in thread "([\w-]+)" with key "(\w+)"$"#
+    regex = r#"^agent "(\w+)", a (TypeScript|Python) LangGraph graph on an exclusive Leader0 checkpointer, runs turns? ((?:"[\w -]+"(?:, | and )?)+) in thread "([\w-]+)" with key "(\w+)"$"#
 )]
-async fn langgraph_runs(w: &mut Mesh, name: String, turns: String, thread: String, key: String) {
-    let c = client(w, "the Python SDK", &key, &["langgraph", &thread]);
+async fn langgraph_runs(
+    w: &mut Mesh,
+    name: String,
+    language: String,
+    turns: String,
+    thread: String,
+    key: String,
+) {
+    let c = match &*language {
+        "Python" => client(w, "the Python SDK", &key, &["langgraph", &thread]),
+        _ => {
+            let mut c = Command::new("node");
+            tenant_env(w, &mut c, &key);
+            c.args([&format!("{}/agent.mjs", npm_ci("langgraph")), &thread]);
+            c
+        }
+    };
     agent(w, name, &turns, &key, c).await;
 }
 
@@ -877,10 +895,20 @@ async fn agent_refused(w: &mut Mesh, name: String, error: String) {
 }
 
 #[then(
-    regex = r#"^LangGraph's conformance suite passes on a Leader0 checkpointer with key "(\w+)"$"#
+    regex = r#"^the (TypeScript|Python) LangGraph's conformance suite passes on a Leader0 checkpointer with key "(\w+)"$"#
 )]
-async fn langgraph_conforms(w: &mut Mesh, key: String) {
+async fn langgraph_conforms(w: &mut Mesh, language: String, key: String) {
     key_taken(w, &key).await;
+    if language == "TypeScript" {
+        let mut c = Command::new("npx");
+        tenant_env(w, &mut c, &key);
+        c.args(["vitest", "run", "--globals", "conformance.test.mjs"])
+            .env("NO_COLOR", "1")
+            .current_dir(npm_ci("langgraph"));
+        let (ok, out, err) = ran(c);
+        assert!(ok && out.contains("Tests  754 passed (754)"), "{out}{err}");
+        return;
+    }
     let args = ["langgraph-conformance", "conformance"];
     let (ok, out, err) = ran(client(w, "the Python SDK", &key, &args));
     assert!(ok, "{out}{err}");

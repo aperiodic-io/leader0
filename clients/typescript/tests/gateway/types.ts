@@ -1,6 +1,8 @@
 // Checked by `tsc` (`npm run typecheck`), never run: the declarations say what the tests use.
+import { Annotation, START, StateGraph } from '@langchain/langgraph';
 import { Fenced, Forbidden, ForkRefused, Leader0, Leader0Error, Reclaim, SeqMismatch, Deleted, type Journal, type Owner, type Page, type Message, inbox, reply } from '../../gateway/index.js';
 import { Leader0SessionStore } from '../../gateway/claude-agent-sdk.js';
+import { CheckpointConflict, Leader0Saver } from '../../gateway/langgraph.js';
 import { StreamIdInUse, createResumableStreamContext, type ResumableStreamContext } from '../../gateway/resumable-stream.js';
 
 export async function session(url: string, key: string): Promise<string[]> {
@@ -89,6 +91,18 @@ export async function forks(url: string, key: string): Promise<number> {
   } catch (e) {
     if (e instanceof ForkRefused && e.code === 'beyond_end') return e.len ?? 0;
     throw e;
+  }
+}
+
+export async function langgraph(leader0: Leader0): Promise<string | undefined> {
+  const checkpointer = new Leader0Saver(leader0, { prefix: 'langgraph', exclusive: true, threads: 8 });
+  const Thread = Annotation.Root({ said: Annotation<string> });
+  const graph = new StateGraph(Thread).addNode('n', (s) => s).addEdge(START, 'n').compile({ checkpointer });
+  const at = { configurable: { thread_id: 't' }, durability: 'sync' as const };
+  try {
+    return (await graph.invoke({ said: 'hi' }, at)).said ?? (await checkpointer.getTuple(at))?.checkpoint.id;
+  } catch (e) {
+    return e instanceof CheckpointConflict ? e.message : undefined;
   }
 }
 

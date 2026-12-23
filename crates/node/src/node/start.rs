@@ -430,7 +430,6 @@ impl<A: Addon> LocalNode<A> {
         // the dedup window's batches rebuild its index: the segments logged within it
         let mut rebuild_unread = 0;
         if let (Some(d), Some(since)) = (dedup.as_mut(), since) {
-            // append times never go back: a segment's newest is no older than any before it
             let at = window_start(&wal.retirable(None, None).0, wal.reader.first_lsn(), since);
             rec.phase(
                 "dedup window",

@@ -1352,7 +1352,8 @@ pub fn decode_replicate(mut body: Bytes) -> Result<(u32, Bytes)> {
 pub enum AckStatus {
     /// Stored durably by `copies` distinct failure domains.
     Ok = 0,
-    /// Identical batch already present (idempotent retry). Same guarantees as Ok.
+    /// Identical batch already present (idempotent retry). Same guarantees as Ok. A client's
+    /// append is answered so if a node that confirmed it held it before.
     Duplicate = 1,
     /// The batch identity is already used with different content.
     Conflict = 2,

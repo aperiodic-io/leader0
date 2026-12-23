@@ -2483,9 +2483,17 @@ mod props_tokens {
                 admin.control(1, &Control::Repair).await.unwrap();
                 admin.control(2, &Control::Repair).await.unwrap();
             }
-            let got = read(tenant.clone(), node, "acme/s").await.unwrap();
-            assert_eq!(got.kind, Kind::Batches);
-            assert!(!got.body.is_empty(), "node {node}");
+            // (a node slow to write its copy is no copy of the ack, and reads none of it yet)
+            let t = std::time::Instant::now();
+            loop {
+                let got = read(tenant.clone(), node, "acme/s").await.unwrap();
+                assert_eq!(got.kind, Kind::Batches);
+                if !got.body.is_empty() {
+                    break;
+                }
+                assert!(t.elapsed() < Duration::from_secs(10), "node {node}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             let pushed = tokio::time::timeout(Duration::from_secs(2), feed.next()).await;
             assert_eq!(pushed.unwrap().unwrap().unwrap().id.log.stream, "acme/s");
         }
@@ -2504,7 +2512,11 @@ mod props_tokens {
         assert!(e.to_string().contains("forbidden"), "{e}");
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
         assert!(tenant.control(0, &Control::Status).await.is_err());
-        assert!(status(&admin, 0).await.batches >= 2);
+        let t = std::time::Instant::now();
+        while status(&admin, 0).await.batches < 2 {
+            assert!(t.elapsed() < Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         // no client token makes a peer, and no token at all gets in
         let t = Duration::from_secs(2);
         for (token, node_id, ok) in [
@@ -3416,7 +3428,7 @@ mod props_placement {
                     let ack = f
                         .ok()
                         .and_then(|f| leader0_cluster::node::parse_frame_ack(&f).ok());
-                    if ack.is_some_and(|a| a.status == AckStatus::Ok) {
+                    if ack.is_some_and(|a| a.is_success()) {
                         return;
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -4452,11 +4464,10 @@ mod props_placement {
             .call(out, Kind::Append, encode_append(2, &batch(stream, 0)))
             .await;
         let ack = Ack::decode(f.unwrap().body).unwrap();
-        assert_eq!(
-            (ack.status, ack.nodes.clone()),
-            (AckStatus::Ok, sorted(&its[1..])),
-            "{ack:?}"
-        );
+        // (`Duplicate` if the first node's replicate reached the others before its own disk
+        // failed: stored either way)
+        assert!(ack.is_success(), "{ack:?}");
+        assert_eq!(ack.nodes, sorted(&its[1..]), "{ack:?}");
     }
 
     /// Why: a tenant's token is checked by the node the tenant asks, and a request passed on
@@ -5325,7 +5336,7 @@ mod props_move {
             .map(|r| r.ack)
             .unwrap_or_else(|e| panic!("{e:#}"));
         assert!(
-            ack.status != AckStatus::Ok || ack.nodes.iter().any(|&n| n < 2),
+            ack.nodes.iter().any(|&n| n < 2),
             "acknowledged on {:?}: {{0, 1, 2}} hold one copy",
             ack.nodes
         );
@@ -5357,7 +5368,7 @@ mod props_move {
         let ack = (mc.append(2, &batch(stream, 0), 2).await)
             .map(|r| r.ack)
             .unwrap_or_else(|e| panic!("{e:#}"));
-        assert_eq!(ack.status, AckStatus::Ok, "{ack:?}");
+        assert!(ack.is_success(), "{ack:?}");
         assert_eq!(ack.copies, 2, "{ack:?}");
         assert!(ack.nodes.starts_with(&[0, 1, 2, 3]), "on {:?}", ack.nodes);
     }
@@ -5392,7 +5403,7 @@ mod props_move {
             .map(|r| r.ack)
             .unwrap_or_else(|e| panic!("{e:#}"));
         assert!(
-            ack.status != AckStatus::Ok || ack.nodes.iter().filter(|&&n| n < 3).count() >= 2,
+            ack.nodes.iter().filter(|&&n| n < 3).count() >= 2,
             "acknowledged on {:?} while 0 and 1 go by list 1",
             ack.nodes
         );
@@ -5402,7 +5413,7 @@ mod props_move {
         }
         settle(&nodes).await;
         let r = mc.append(3, &batch(&stream, 1), 2).await.unwrap();
-        assert_eq!(r.ack.status, AckStatus::Ok);
+        assert!(r.ack.is_success(), "{:?}", r.ack);
     }
 
     /// Why (Placement rule `forget_dropped`, `MC_move_end_forget_any`): a node taken out of
@@ -7275,16 +7286,12 @@ mod model_metrics {
         let n2 = start(&c, 2).await;
         assert!(pass(&n2).await.1.is_empty());
         let m2 = n2.local.metrics();
-        assert_eq!(
-            one(&m2, "leader0_repair_fetched_bytes_total", "peer=\"0\""),
-            bytes,
-            "{m2}"
-        );
-        assert_eq!(
-            one(&m2, "leader0_repair_fetched_bytes_total", "peer=\"1\""),
-            0.0,
-            "{m2}"
-        );
+        // (both hold them, and are followed at once: from either, and each batch from one)
+        let from = |peer| {
+            let peer = format!("peer=\"{peer}\"");
+            one(&m2, "leader0_repair_fetched_bytes_total", &peer)
+        };
+        assert_eq!(from(0) + from(1), bytes, "{m2}");
         assert_eq!(
             one(&m2, "leader0_replicated_events_total", "stream=\"*\""),
             10.0,
