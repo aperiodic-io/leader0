@@ -3183,8 +3183,20 @@ mod model_wiped_fence {
         }
         let _o = Owner::takeover_on(c.mc.clone(), 0, &s, 1).await.unwrap();
         wipe(&c, &mut nodes, 2).await;
+        // (nor while none answers)
+        stop(&mut nodes, 0).await;
+        stop(&mut nodes, 1).await;
         start(&c, &mut nodes, 2).await;
-        assert_eq!(replicated(&c, 0, &s).await, AckStatus::Rejected);
+        assert_eq!(replicated(&c, 0, &s).await, AckStatus::Unknown);
+        start(&c, &mut nodes, 0).await;
+        // (it dials a peer it found down again after 250 ms)
+        let t = std::time::Instant::now();
+        let mut said = replicated(&c, 0, &s).await;
+        while said == AckStatus::Unknown && t.elapsed() < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            said = replicated(&c, 0, &s).await;
+        }
+        assert_eq!(said, AckStatus::Rejected);
     }
 
     /// Why: every config's list is of version 0. A peer whose config names other nodes than the
