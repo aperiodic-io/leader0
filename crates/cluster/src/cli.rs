@@ -366,8 +366,15 @@ pub async fn quiet(c: &MeshClient, of: &[String], token: u64) -> Result<()> {
             }
         }
         // (every node's list: one may not have the newest yet)
-        if let ControlResp::Placement { nodes: list, .. } =
-            c.control(at, &Control::Placement { have: None }).await?
+        if let ControlResp::Placement { nodes: list, .. } = c
+            .control(
+                at,
+                &Control::Placement {
+                    have: None,
+                    last: None,
+                },
+            )
+            .await?
         {
             nodes.extend(list.iter().map(|n| n.id));
         }
