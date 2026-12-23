@@ -8082,7 +8082,12 @@ pub async fn place_nodes_forced_says(w: &mut Mesh, down: usize) {
 #[then(regex = r"^every node up goes by list (\d+)$")]
 pub async fn up_goes_by(w: &mut Mesh, version: u64) {
     for i in (0..w.n).filter(|&i| w.is_up(i)) {
-        match w.client().control(i, &Control::Placement).await.unwrap() {
+        match w
+            .client()
+            .control(i, &Control::Placement { have: None })
+            .await
+            .unwrap()
+        {
             ControlResp::Placement { version: v, .. } => assert_eq!(v, version, "node {i}"),
             r => panic!("node {i}: {r:?}"),
         }
@@ -8321,6 +8326,22 @@ pub async fn stored_a_tenth(w: &mut Mesh, stream: String) {
 // ---------------------------------------------------------------------------
 // Upgrade and rollback (features/upgrade.feature)
 
+/// Nodes of release `tag`, for a promise about that release however many came after it.
+#[given(regex = r"^nodes of release (v\d+\.\d+\.\d+)$")]
+pub async fn tagged_release(w: &mut Mesh, tag: String) {
+    let out = Command::new(repo().join("scripts/previous-node.sh"))
+        .arg(&tag)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    w.previous = Some(String::from_utf8(out.stdout).unwrap().trim().into());
+    w.older = true;
+}
+
 #[given(regex = r"^nodes of the previous release$")]
 pub async fn previous_release(w: &mut Mesh) {
     // (CI builds it in a step of its own and caches it; the script is a `test -x` then)
@@ -8336,8 +8357,8 @@ pub async fn previous_release(w: &mut Mesh) {
     w.older = true;
 }
 
-/// The release this one comes from, whose control plane's messages are this one's (the
-/// pinned previous release's are not: nodes of the two exchange none, docs/ARCHITECTURE.md):
+/// The release this one comes from, whose control plane's messages are this one's (a tagged
+/// release's may not be, and nodes of two versions of them exchange none, docs/ARCHITECTURE.md):
 /// the commit where this branch leaves main, or on main the commit before.
 #[given(regex = r"^nodes of the commit this release comes from$")]
 pub async fn base_release(w: &mut Mesh) {
@@ -8527,10 +8548,10 @@ pub async fn told_holders(w: &mut Mesh, release: String) {
     }
 }
 
-/// A rollback across streams.redb 12 and the log's MANIFEST 2: the previous release
-/// reads a checkpoint up to 11 and MANIFEST 1 alone. Node `i`, restarted on it, exits, saying
-/// which it does not read, and leaves every file of its data directory but streams.redb as it
-/// was (its log above all); it is restarted on this release then.
+/// A rollback across the log's MANIFEST 3, which a node writes once it has written with write
+/// caching: the previous release reads MANIFEST up to 2. Node `i`, restarted on it, exits,
+/// saying which it does not read, and leaves every file of its data directory but streams.redb
+/// as it was (its log above all); it is restarted on this release then.
 #[when(
     regex = r"^node (\d+) is restarted on the previous release, which refuses its log loudly and changes nothing, and then on this release$"
 )]
@@ -8554,7 +8575,7 @@ pub async fn rollback_refused(w: &mut Mesh, i: usize) {
         }
         assert!(
             Instant::now() < deadline,
-            "the previous release serves a checkpoint of format 12"
+            "the previous release serves a log of MANIFEST format 3"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
@@ -8564,11 +8585,7 @@ pub async fn rollback_refused(w: &mut Mesh, i: usize) {
         "the previous release exited successfully: {log}"
     );
     assert!(
-        // (streams.redb 12, an earlier change: a checkpoint past 11 the previous release reads none of; and
-        // the log's MANIFEST of format 2, an earlier change, once this release has rewritten it, at a roll or
-        // a drop, which the previous release refuses first)
-        log.contains("the checkpoint does not decode (format 12: this node reads 4 to 11)")
-            || log.contains("MANIFEST is format 2: this node reads format 1"),
+        log.contains("MANIFEST is format 3: this node reads format 2"),
         "{log}"
     );
     // (but streams.redb: the previous release opens the database (redb's own recovery after
@@ -8608,18 +8625,6 @@ pub async fn puts_raw(w: &mut Mesh, kvs: String, stream: String) {
         let (seq, time) = (seq as u64, now + seq as u64);
         let batch = Batch::encode_keyed_v2(&log, seq, &[(time, &[k][..], &[v][..])]);
         w.client().append(0, &batch.unwrap(), 3).await.unwrap();
-    }
-}
-
-/// The file a node of the previous release kept a compacted stream's snapshot in, which this
-/// release carries into streams.redb (12): each node's data directory holds it, or none does.
-#[then(regex = r#"^(every|no) node's data directory holds a snapshot file of stream "([\w/-]+)"$"#)]
-pub async fn snapshot_files(w: &mut Mesh, which: String, stream: String) {
-    let hex: String = stream.bytes().map(|b| format!("{b:02x}")).collect();
-    for i in 0..w.procs.lock().unwrap().len() {
-        let dir = (w.root()).join(node_config(w, i).1["data_dir"].as_str().unwrap());
-        let f = dir.join(format!("compact/{hex}.snap"));
-        assert_eq!(f.exists(), which == "every", "node {i}: {}", f.display());
     }
 }
 
@@ -9489,7 +9494,11 @@ pub async fn history_checks_out(w: &mut Mesh) {
 
 /// The version of the list node `i` goes by, and the ids of its nodes.
 pub async fn list_of(w: &Mesh, i: usize) -> (u64, Vec<u32>) {
-    match w.client().control(i, &Control::Placement).await {
+    match w
+        .client()
+        .control(i, &Control::Placement { have: None })
+        .await
+    {
         Ok(ControlResp::Placement { version, nodes, .. }) => {
             (version, nodes.iter().map(|n| n.id).collect())
         }
@@ -9754,6 +9763,36 @@ pub fn node_version(_w: &mut Mesh) {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(said, format!("{name} {}\n", env!("CARGO_PKG_VERSION")));
+}
+
+/// Lists of nodes a peer sent node `i` whole, and its peers were asked for.
+async fn lists_pulled(w: &Mesh, i: usize) -> (f64, f64) {
+    let asked = "leader0_peer_requests_total{kind=\"Placement\"}";
+    (
+        gauge(w, i, "leader0_lists_pulled_total").await,
+        gauge(w, i, asked).await,
+    )
+}
+
+#[then(regex = r"^(\d+) more repair passes of every node bring it no list of nodes$")]
+async fn passes_bring_no_list(w: &mut Mesh, passes: usize) {
+    for i in 0..w.n {
+        let (pulled, asked) = lists_pulled(w, i).await;
+        for _ in 0..passes {
+            let r = w.client().control(i, &Control::Repair).await.unwrap();
+            let clean = matches!(&r, ControlResp::Repair { errors, .. } if errors.is_empty());
+            assert!(clean, "node {i}: {r:?}");
+        }
+        let (now, asks) = lists_pulled(w, i).await;
+        assert_eq!(now, pulled, "node {i} was sent a list it goes by");
+        let peers = passes * (w.n - 1);
+        assert!(asks >= asked + peers as f64, "node {i} asked each peer");
+    }
+}
+
+#[then(regex = r"^node (\d+)'s metrics say a peer sent it a list of nodes$")]
+async fn a_peer_sent_a_list(w: &mut Mesh, i: usize) {
+    assert!(lists_pulled(w, i).await.0 > 0.0);
 }
 
 #[then("the repair metrics show peer requests and no discarded frontiers")]

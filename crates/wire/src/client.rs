@@ -699,11 +699,13 @@ impl MeshClient {
             }
             // (an attempt in flight is waited for until the hedge or the deadline, not its own
             // rpc_timeout past it: given up on there, the outcome unknown, model `Deadline`)
-            let end = start + self.append_deadline;
+            // (the time left, not `start` plus the deadline, which a `Duration::MAX` overflows)
+            let left = self.append_deadline.saturating_sub(now - start);
+            let wait = hedge.map_or(left, |t| left.min(t - now));
             let (i, r) = tokio::select! {
                 r = flying.next() => r,
-                _ = tokio::time::sleep_until(hedge.map_or(end, |t| t.min(end))) => {
-                    if crate::clock::now() >= end {
+                _ = tokio::time::sleep(wait) => {
+                    if crate::clock::now() - start >= self.append_deadline {
                         bail!("append outcome unknown after {attempts} attempts: {last_err}");
                     }
                     continue;
@@ -1336,17 +1338,39 @@ mod props {
     #[test]
     fn an_attempt_in_flight_does_not_outlast_the_append_deadline() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let mut client = MeshClient::new(vec![frozen()], String::new()).unwrap();
-        Arc::get_mut(&mut client).unwrap().append_deadline = Duration::from_millis(300);
-        let b = batch(0, 0, 1).bytes;
-        let start = crate::clock::now();
-        let r = rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(10), client.append(0, &b, 1)).await
-        });
-        let took = crate::clock::now() - start;
-        let e = r.expect("given up within 10 s").expect_err("no answer");
-        assert!(e.to_string().contains("outcome unknown"), "{e}");
-        assert!(took < Duration::from_millis(450), "given up late: {took:?}");
+        // (nor its hedge, due before the deadline or long after it)
+        for hedge_after in [Duration::from_millis(25), Duration::from_secs(5)] {
+            let mut client = MeshClient::new(vec![frozen()], String::new()).unwrap();
+            let c = Arc::get_mut(&mut client).unwrap();
+            (c.append_deadline, c.hedge_after) = (Duration::from_millis(300), hedge_after);
+            let b = batch(0, 0, 1).bytes;
+            let start = crate::clock::now();
+            let r = rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), client.append(0, &b, 1)).await
+            });
+            let took = crate::clock::now() - start;
+            let e = r.expect("given up within 10 s").expect_err("no answer");
+            assert!(e.to_string().contains("outcome unknown"), "{e}");
+            assert!(took < Duration::from_millis(450), "given up late: {took:?}");
+        }
+    }
+
+    /// Why: a caller that waits for good gives `Duration::MAX` (`Client::connect_with_timeout`
+    /// says it may), and the clock added to it overflowed: the first request panicked, and with
+    /// it as the append deadline, the first append.
+    #[tokio::test]
+    async fn a_client_that_waits_for_good_is_answered() {
+        for (rpc, append) in [
+            (Duration::MAX, Duration::from_secs(30)),
+            (Duration::from_secs(5), Duration::MAX),
+            (Duration::MAX, Duration::MAX),
+        ] {
+            let mut client = MeshClient::new(vec![acking().await], String::new()).unwrap();
+            let c = Arc::get_mut(&mut client).unwrap();
+            (c.rpc_timeout, c.append_deadline) = (rpc, append);
+            let r = client.append(0, &batch(0, 0, 1).bytes, 1).await.unwrap();
+            assert_eq!((r.node, r.attempts), (0, 1), "{rpc:?} {append:?}");
+        }
     }
 
     /// A node frozen (SIGSTOP): the kernel takes its connections, nothing ever answers.

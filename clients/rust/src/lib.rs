@@ -379,7 +379,9 @@ impl Client {
     /// `connect`, with this long for a node to answer a request, where `connect` gives it
     /// 1.5 s: a node asked for one event of a large arena (`event`) reads the arena first. A
     /// request is given its bytes at 4 MB/s on top (a large append's batches: 4 s more for
-    /// 16 MiB), and `Duration::MAX` waits for good.
+    /// 16 MiB), and `Duration::MAX` waits for good: a node that is frozen, its connection still
+    /// open, is then never given up on, and a request to it, or a producer's first look for its
+    /// stream's nodes, never ends (`set_append_deadline` does not bound that look).
     pub fn connect_with_timeout(
         nodes: &[impl AsRef<str>],
         token: &str,
@@ -400,7 +402,8 @@ impl Client {
     }
 
     /// How long an append is tried on the nodes in turn before it fails with its outcome
-    /// unknown, where `connect` gives it 30 s (a gateway answers its own client sooner).
+    /// unknown, where `connect` gives it 30 s (a gateway answers its own client sooner);
+    /// `Duration::MAX` tries for good.
     pub fn set_append_deadline(&mut self, deadline: std::time::Duration) -> Result<()> {
         self.set_append_deadline_(deadline).map_err(Error)
     }
