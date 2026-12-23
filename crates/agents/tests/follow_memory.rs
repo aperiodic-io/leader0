@@ -72,14 +72,9 @@ mod model {
         let meter = leader0_wire::rpc::Meter::new(1 << 30);
         let own = meter.clone();
         let (_door, at) = door_to(node_at, PRODUCTS, |d| {
-            // (its node answers when it does: how long that takes is not measured here)
-            let (nodes, long) = ([format!("tcp://{node_at}")], Duration::from_secs(600));
-            let client = leader0_client::Client::connect_with_timeout(&nodes, "tok", long);
-            let mut client = client.unwrap();
-            client.set_append_deadline(long).unwrap();
-            (d.admitted, d.client) = (own, client);
+            d.admitted = own;
             // (a send that waits opens one feed, not one each 15 s)
-            d.keep_alive = long;
+            d.keep_alive = Duration::from_secs(600);
         })
         .await;
         // (bounded only so that room never given back fails here, and does not hang)
