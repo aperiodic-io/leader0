@@ -5559,6 +5559,7 @@ mod props_manifest {
             from: 2,
             bound: 3,
         };
+        assert_eq!(MAX_SEGMENTS, 1_336, "what a node warns of a cap by");
         for (caching, most) in [(None, 1_336), (Some(caching), 1_335)] {
             for n in most - 2..most + 3 {
                 let segs = vec![MfSeg::default(); n];
