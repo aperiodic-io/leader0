@@ -35,6 +35,10 @@
     "./resumable-stream": {
       "types": "./gateway/resumable-stream.d.ts",
       "import": "./gateway/resumable-stream.js"
+    },
+    "./langgraph": {
+      "types": "./gateway/langgraph.d.ts",
+      "import": "./gateway/langgraph.js"
     }
   },
   "main": "./dist/index.js",
@@ -58,6 +62,9 @@
     "prepack": "npm run build && ../codec/build.sh"
   },
   "devDependencies": {
+    "@langchain/core": "1.5.7",
+    "@langchain/langgraph": "1.8.2",
+    "@langchain/langgraph-checkpoint": "1.2.3",
     "@stryker-mutator/core": "^10.1.1",
     "@stryker-mutator/tap-runner": "^10.1.1",
     "@types/node": "22.20.8",
