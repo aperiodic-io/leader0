@@ -384,3 +384,23 @@ async fn a_handed_copy_whose_batches_do_not_sync_is_not_taken() {
     assert!(node.is_fatal());
     assert_eq!(node.owned.get("s").unwrap(), crate::owned::Copy::default());
 }
+
+/// Why (the same rule): a request that says nothing gone waits for no fsync: an owner's batch and
+/// its word of what is acknowledged are as cheap under write caching as any append.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owners_request_with_nothing_gone_syncs_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    // (the next fsync of the log fails, and fences the node)
+    let fails = Arc::new(AtomicBool::new(false));
+    let node = caching(d.path(), Some(fails.clone())).await;
+    fails.store(true, Ordering::Release);
+    let b = Batch::encode(&owner("s"), 0, &[(0, &b"x"[..])]).unwrap();
+    for (batch, acked) in [(Some(b.to_vec()), 0), (None, 1)] {
+        let own = own("s", vec![(1, 0)], batch, acked, None);
+        let ControlResp::Copy { held, refused, .. } = node.owned_control(own).await.unwrap() else {
+            panic!("not a copy");
+        };
+        assert_eq!((held, refused), (1, None));
+    }
+    assert!(!node.is_fatal() && fails.load(Ordering::Acquire));
+}
