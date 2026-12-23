@@ -135,13 +135,15 @@ repository.** There is no second repository, and none is planned here.
 - **By path, never by a published version**, so a change of the wire and of the gateway that needs
   it stay one pull request.
 - **Two lockfiles.** Cargo keeps one for each workspace, so two workspaces cannot share one. What
-  can go wrong is two versions of one dependency. `scripts/workspaces.py` fails if a crate that both
-  files hold is in one of them at a version the other has not. `fuzz/` has its own lockfile already
-  and is not held to this.
+  can go wrong is two versions of one dependency. `scripts/workspaces.py`, in `pr.yml`, fails if the
+  two hold different versions of a crate within one semver-compatible range. (A plain comparison
+  fails at once: the root file alone has a third `windows-sys`, through a test dependency.) `fuzz/`
+  has its own lockfile already and is not held to this.
 - **Settings.** `[workspace.package]`, the lints and the profiles are not inherited across
   workspaces, so `apps/Cargo.toml` repeats them, and the same script fails if they differ.
   `rust-toolchain.toml` and `clippy.toml` are found from a parent directory. `deny.toml` is named on
-  the command line.
+  the command line. nextest reads `.config/nextest.toml` at the workspace's root only, so `apps/`
+  gets its own, with the profile `mutants` and the proxy tests' overrides.
 - **The price** is that `leader0-wire`, `leader0-client` and the dependencies both use are compiled
   once for each workspace, for whoever builds both.
 - **Until move 1's PR 11** the list of what adapters may name also has `leader0-wire-agents` and
@@ -151,49 +153,63 @@ repository.** There is no second repository, and none is planned here.
 
 - `crates/acceptance` depends on `leader0-kafka`, and `crates/cluster`'s suite has `kafka.feature`.
   The steps and the feature go to `apps/acceptance` (PR 7, while it is still
-  `crates/acceptance-agents`).
-- `fuzz/` has a target for the Kafka listener. It stays a workspace of its own and depends on both
-  by path.
+  `crates/acceptance-agents`), as `kafka-listener`: that crate has a `kafka.feature` already, for
+  the gateway's door.
+- `fuzz/` has a target for the Kafka listener. The target and its seeds go to `apps/fuzz`, a
+  workspace of its own as `fuzz/` is, which `apps.yml` runs. Else each change of the node would
+  build the listener.
 - `crates/models` has the products' models (`a2a`, `otlp`, `router`, `durable` and others). They stay
   there: the checker is one binary, no model depends on an adapter, and `models.yml` runs on its own
   paths.
-- `integrations/config-suite` and the SDKs' gateway tests run the gateway's binary, from
-  `apps/target`.
+- `crates/acceptance-agents` includes two files of `crates/cluster`'s test steps by `#[path]`
+  (`mesh/archive.rs` and `mesh/followed.rs`). They go to `crates/acceptance`, or the paths change.
+- **Tools that look for both binaries in one directory**: the SDKs' gateway tests
+  (`LEADER0_BIN_DIR`), `crates/acceptance` and the agents' suite, which look beside the node,
+  `integrations/config-suite`, `bench/kafka`, `bench/traces-export`, and the commands in
+  `docs/QUICKSTART.md` and `docs/KAFKA-COMPATIBILITY.md`. The gateway and the listener are now in
+  `apps/target`. PR 9 changes each. From PR 6 on, whatever runs `dev` also builds the node and has
+  it on `PATH`, both config-suite workflows included.
 
 **`apps/acceptance`** is `crates/acceptance-agents`, moved whole in PR 9. It is a test crate and may
 use `crates/acceptance` and `leader0-cluster` for the World and the steps; it is the only crate in
 `apps/` that may. A few of its features need no gateway (extents, forks on a node, tiering, the
-refusals of a plain build). They go to `crates/cluster`'s suite in PR 18, when the released binary
-serves them.
+refusals of a plain build). They go to `crates/cluster`'s suite in PR 13, directly after
+`leader0-node` serves them, so that a later change of that code meets its scenarios on its own pull
+request.
 
-**Every gate of AGENTS.md stays whole for `apps/`**, which is the owner's rule. What the tools need,
-in PR 8, before anything moves:
+**Every gate of AGENTS.md stays whole for `apps/`**, which is the owner's rule. What the tools need
+is below. PR 8 brings the mechanisms and their own tests, before anything moves; the new paths and
+what reads `apps.yml` come with PR 9, since the tools fail on a path that is not there.
 
 | Tool | Change |
 |---|---|
-| `scripts/formal-gate.py` | `apps/*/src/` joins `GATED`, and `apps/testkit` and `apps/acceptance` the exclusions. A pull request's diff is split by workspace: each part is judged by the lcov of its own workspace's run. A changed file that belongs to neither run fails, so a path cannot fall between them. |
+| `scripts/formal-gate.py` | `apps/*/src/` joins `GATED`, and `apps/testkit` and `apps/acceptance` the exclusions. One diff of the whole repository, with renames found, is split by workspace afterwards: a diff made for `apps/` alone shows PR 9's moved files as new. Each part is judged by the lcov of its own workspace's run. The exempt mains of the gateway, the CLI and the listener get their new paths. A changed file that belongs to neither run fails, so a path cannot fall between them. |
 | `scripts/coverage-gate.sh` | takes the workspace as an argument and applies that one's gates, by the new paths. A gate with no lines fails, as today. What the adapters' tests cover of `leader0-wire` and `leader0-client` is no longer counted for them; PR 9 measures both and adds the tests that are missing. |
-| `scripts/mutants.sh` | runs once for each workspace that the diff touches, in that workspace, with the diff's paths made relative to it, and adds the results up |
-| `scripts/ci-paths.py` | checks that each file starts at least one of the workflows, `apps.yml` included, and that `apps.yml` runs for every Core crate an adapter depends on, read from the manifests |
-| `scripts/release.sh`, `cut-release.yml` | the version and the second lockfile are two more places to set. A release ships only the node's binaries, so what it builds does not change. |
+| `scripts/mutants.sh` | takes the same one diff, runs once for each workspace that it touches, with that part's paths made relative to it, and adds the results up |
+| `scripts/ci-paths.py` | checks that each file starts at least one of the workflows, `apps.yml` included, and that `apps.yml` runs for every Core crate an adapter depends on, read from the manifests (`apps/acceptance` aside, whose Core crates are the table's second row). Its `needs`, which names the workflows a large pull request must run, gets `apps`. |
+| `scripts/release.sh`, `cut-release.yml` | the version and the second lockfile are two more places to set, and a release is cut only from a commit whose `apps.yml` is green, as for `ci`, `models` and `pr`. A release ships only the node's binaries, so what it builds does not change. |
 | `cargo deny`, `fmt`, `clippy`, Kani | run in both. `leader0-kafka`'s and `leader0-otlp`'s Kani proofs move to `apps.yml` |
 
 **CI** is `ci.yml` for Core and a new `apps.yml`, each with every gate:
 
 | A pull request changes | `ci.yml` | `apps.yml` |
 |---|---|---|
-| `apps/**` only | no | yes |
+| `apps/**`, `integrations/**`, `docs/integrations/**` | no | yes |
 | `crates/node`, `crates/cluster`, `crates/storage` | yes | no |
-| `crates/wire`, `clients/rust`, `clients/codec` | yes | yes |
-| `crates/acceptance`, the toolchain, shared scripts | yes | yes |
+| `crates/wire`, `clients/**` | yes | yes |
+| `crates/acceptance`, `crates/cluster/tests/acceptance/mesh`, the toolchain, shared scripts | yes | yes |
 
 - An apps pull request runs none of Core's tests, but it builds the node binary for the testkit,
   `dev` and the scenarios. The binary is cached by the hash of Core's sources.
+- **`release.yml` has no path filter** and tests and builds Core on each pull request. Its `check`
+  job skips the rest for a diff that is all in `apps/`, as it does for documents alone.
+- **The config suite** runs the gateway, so its job goes to `apps.yml`. `clients/**` starts
+  `apps.yml` because the scenarios run the Python and TypeScript SDKs from source.
 - **A change of the node can break an adapter with no red check on its pull request.** That is the
   price of the third column's "no". Both workflows run on every push to `main`, so it shows there
-  within one run, and the author of the change fixes or reverts it. Until PR 12,
-  `crates/node-agents` counts as a crate that starts both, because the features of extents run in
-  `apps/acceptance`.
+  within one run, and the author of the change fixes or reverts it. `crates/node-agents`, while it
+  exists, starts both, because its scenarios are in `apps/acceptance`. Nothing else merges between
+  PRs 12 and 13.
 
 ### Where the shared types go
 
@@ -284,8 +300,8 @@ process.
 - **It finds the node** beside its own binary, then on `PATH`, or where `--node-bin` says. With none
   it stops, says where it looked and how to install one. It does not download anything.
 - **The directory stays**: `./.leader0/token` and `./.leader0/node`, so a developer's streams are
-  there after the upgrade. The node's config is written as JSON to `./.leader0/node.json`, owner-only,
-  with a new node token each run, as today.
+  there after the upgrade. The node's config is written as JSON to `./.leader0/node.json`,
+  owner-only, with a new node token each run, as today.
 - **They end together.** Ctrl-C ends the door's requests and then drains the node. A terminal sends
   SIGINT to every process in the foreground group, and the node drains on SIGTERM alone
   (`crates/node/src/sigterm.rs`), so the child gets a process group of its own and the door sends it
@@ -319,8 +335,8 @@ Each pull request of this move is undone by a revert.
 
 ### Names, docs, CI
 
-- **Crates:** new `leader0-testkit` (unpublished). `gateway`'s feature `testkit` stays, for doors, and
-  takes its node from there. `leader0-wire` gains a feature.
+- **Crates:** new `leader0-testkit` (unpublished). `gateway`'s feature `testkit` stays, for doors,
+  and takes its node from there. `leader0-wire` gains a feature.
 - **The check** (PR 9): `scripts/workspaces.py` reads `cargo metadata` of `apps/` and fails if a
   crate there, `apps/acceptance` aside, reaches `leader0-node`, `leader0-storage` or
   `leader0-cluster` by any path of normal, build or dev-dependencies. It looks at the whole tree,
@@ -362,8 +378,8 @@ What stays: `node::ext::Ext`, by which the cluster and its tenancy attach to the
 
 ### The append path
 
-Today a plain build answers `class_refuses` and `orphan` with a constant. The agents' build parses the
-stream's name and looks its class up, on every append and every copy. With one engine every user
+Today a plain build answers `class_refuses` and `orphan` with a constant. The agents' build parses
+the stream's name and looks its class up, on every append and every copy. With one engine every user
 would pay that. So the node keeps one flag, whether any class it knows sets `extents`, read before
 either lookup. The config sets it at the start. A tenant's class sets it when the control plane
 applies one, before the class is used; it is never cleared while the node runs, which costs a lookup
@@ -386,7 +402,7 @@ in what it promises for good, so that becomes a flag:
   today, for the reason its comment gives: a file is copied to a node that then gets peers.
 - **The allocator is a real change.** `docs/MEMORY.md` keeps the one-node binary on glibc after a
   measurement in which mimalloc used 14-17% more memory on the owned-stream rows. That was at a purge
-  delay of 0; the 250 ms that `leader0-node` ships was not measured there. PR 16 runs those rows and
+  delay of 0; the 250 ms that `leader0-node` ships was not measured there. PR 17 runs those rows and
   the `@memory` scenarios first. If a bound breaks, the fix is `--single`'s purge delay, not a second
   binary.
 - **Size.** In 0.9.0 (x86_64) `leader0-node` is 30.2 MB and the one-node binary 23.0 MB, so an edge
@@ -413,10 +429,11 @@ Three ways to take `otel_traces` out of the node:
 **A is recommended.** Spans reach Leader0 through the gateway's OTLP door, so whoever has traces
 already runs a gateway. B would build a general feature for one user of it.
 
-- **`crates/table`**: what writes a table, with no node in it (floors, classes and the log are asked
-  through a trait that the node implements): the Delta and Iceberg logs, Parquet,
-  the partitions, compaction, checkpoints. It comes out of `crates/node/src/export.rs` and its
-  modules, and the node's exporter uses it for the envelope and for `columns`, as today.
+- **`crates/table`**: what writes a table, with no edge to the node or to `leader0-storage`, whose
+  positions and clock it uses today and gets through the trait (floors, classes and the log are
+  asked through a trait that the node implements): the Delta and Iceberg logs, Parquet, the
+  partitions, compaction, checkpoints. It comes out of `crates/node/src/export.rs` and its modules,
+  and the node's exporter uses it for the envelope and for `columns`, as today.
 - **`apps/traces`**: `leader0-gateway-community export-traces --config`. It reads with a consumer,
   asks for accept times (`ReadCursor`'s `times`), decodes chains as any reader does, and writes the
   two tables. A process of its own, so that Parquet's memory is not the door's.
@@ -435,7 +452,7 @@ already runs a gateway. B would build a general feature for one user of it.
   conversation. So it asks `Floor` for the streams of the files it is about to write, and in turn
   for those with live files in the table, a bounded number a pass. A deleted stream's rows then
   leave the table within one round, and not at the next pass. `Floor` is one node's answer, which
-  may be behind; the round asks again. PR 15 measures a round at 100,000 streams. If it is too long,
+  may be behind; the round asks again. PR 16 measures a round at 100,000 streams. If it is too long,
   a request for several streams comes first.
 - **No dedup window.** `otel_traces` takes streams of an extents class alone, and those take no dedup
   id. The watermarks are all it needs.
@@ -446,15 +463,15 @@ already runs a gateway. B would build a general feature for one user of it.
 - **The export of plain events never held retention back**, and neither does this: what expires
   before it is read is counted as skipped.
 
-Until PR 15 the one binary refuses `otel_traces` by name and `leader0-node-single-agents` is still
+Until PR 16 the one binary refuses `otel_traces` by name and `leader0-node-single-agents` is still
 built from source for it, so nobody loses the table in between.
 
 ### Upgrade and rollback
 
-**Rolling upgrades are out of scope until v1.0**, by the owner's decision of 2026-12-23. No cluster is
-meant to run two builds, so there is no order of nodes to prove and no model of a mixed cluster. What
-stays is the rule of AGENTS.md: *formats are versioned*, and what a node cannot serve it refuses by
-name.
+**Rolling upgrades are out of scope until v1.0**, by the owner's decision of 2026-12-23. No cluster
+is meant to run two builds, so there is no order of nodes to prove and no model of a mixed cluster.
+What stays is the rule of AGENTS.md: *formats are versioned*, and what a node cannot serve it
+refuses by name.
 
 What an operator does:
 
@@ -503,7 +520,7 @@ same number, and would be taken as a peer.
 
 **A tenant's class** comes through the control plane's log, not from files. A plain build refuses a
 snapshot that holds an extents class, and stops its plane at one a leader sends (`unserved`,
-`crates/cluster/src/control.rs`). With one build no node is plain, and PR 17 removes the rule.
+`crates/cluster/src/control.rs`). With one build no node is plain, and PR 18 removes the rule.
 
 ### Invariants
 
@@ -529,9 +546,9 @@ snapshot that holds an extents class, and stops its plane at one a leader sends 
 | `StreamConfig::extents`, `Fork`, `ReadEvent` | the same spelling, now served by the released binary |
 | Acceptance | `apps/acceptance`'s features that need no gateway go to `crates/cluster/tests/acceptance/features`. `ci.yml`'s matrix is `node` (`--single`) and `cluster`; `apps.yml` runs the rest. |
 | `no-agents.feature` | "the build without agents" becomes the previous release (`scripts/previous-node.sh`): it refuses the class by name, and a cluster stopped whole goes to it and back. `upgrade.feature` runs nodes of two releases side by side; the cleanup turns it into stops of the whole cluster. |
-| Coverage gates | the moved files keep their 98%, by path, where the crates around them have 83%. `scripts/coverage-gate.sh` fails on a path with no lines, so each of PRs 11 to 17 edits it as it empties a crate. `crates/table` starts at the node's gate, `apps/traces` at 98%. |
+| Coverage gates | the moved files keep their 98%, by path, where the crates around them have 83%. `scripts/coverage-gate.sh` fails on a path with no lines, so each of PRs 11 to 18 edits it as it empties a crate. `crates/table` starts at the node's gate, `apps/traces` at 98%. |
 | Formal gate | it passes a line moved unchanged to a new file, not one that lost its `<A>` or changed a `use`; those need a property or model test that runs them, which the moved tests mostly are |
-| `fuzz/` and `bench/agentflow` | also workspaces of their own. They depend on `crates/wire-agents`, `leader0_node::export` and `clients/rust-agents`. CI builds the first and nothing builds the second. PRs 11 and 13 change both, with their lock files. |
+| `fuzz/` and `bench/agentflow` | also workspaces of their own. They depend on `crates/wire-agents`, `leader0_node::export` and `clients/rust-agents`. CI builds the first and nothing builds the second. PRs 11 and 14 change both, with their lock files. |
 | `perf-gate.yml` | `crates/table` is added; `crates/node-agents` goes |
 | Docs | AGENTS.md (the layout, the commands), README, `FORKS.md`, `SESSION-LOG.md`, `QUERY-TRACES.md`, `QUICKSTART.md`, `ARCHITECTURE.md`, `MEMORY.md`, `RELEASING.md`, `METRICS.md`, `spec/README.md`, a runbook for the first extents class; each in the pull request that makes it wrong |
 
@@ -550,11 +567,11 @@ checked before anything is written or sent. Property tests cover them:
 **The other checks:**
 
 - **Property and model tests** move with their code: the store against `ExtentsTrim`, forks against
-  `Forks`, the exporter against `Export`. New ones: the flag against a node that looks up every class,
-  after any order of class changes; `--single`'s refusals against the one-node binary's.
-- **`crates/node/tests/addon.rs`** and the toy addon of `crates/cluster/tests/owned.rs` test the hook.
-  They go with it, and what they check of a class's path (it is asked before a batch is stored, and
-  for each copy) becomes a test of the extents class itself.
+  `Forks`, the exporter against `Export`. New ones: the flag against a node that looks up every
+  class, after any order of class changes; `--single`'s refusals against the one-node binary's.
+- **`crates/node/tests/addon.rs`** and the toy addon of `crates/cluster/tests/owned.rs` test the
+  hook. They go with it, and what they check of a class's path (it is asked before a batch is
+  stored, and for each copy) becomes a test of the extents class itself.
 - **`apps/traces`** has a model of its own, `TracesReader`, before its code: the export model's
   rules that change when the writer is a client: floors asked over the wire, from a node that may be
   behind; the exclusive create; the watermark read again after losing; the messages committed before
@@ -574,10 +591,10 @@ checked before anything is written or sent. Property tests cover them:
 ## Order
 
 Sizes are lines written or changed by hand, tests included, without moved lines: S under 300, M to
-1,000, L more. Hours are from opening a pull request to its merge, with the gates, the mutants, a review
-and its fixes in them, and the writing before it is opened not. Both are *estimates*. The hours are
-judged from this repository's last 25 merged pull requests, where a fix took 2.5 to 11 hours and a
-feature 5 to 14, and one pass of `ci.yml` 1 to 3.
+1,000, L more. Hours are from opening a pull request to its merge, with the gates, the mutants, a
+review and its fixes in them, and the writing before it is opened not. Both are *estimates*. The
+hours are judged from this repository's last 25 merged pull requests, where a fix took 2.5 to 11
+hours and a feature 5 to 14, and one pass of `ci.yml` 1 to 3.
 
 | PR | Title | Size | Moved | Hours | After |
 |---|---|---|---|---|---|
@@ -595,25 +612,26 @@ feature 5 to 14, and one pass of `ci.yml` 1 to 3.
 | 10 | `build(release): publish the trace codec's crate` | S | | 3-5 | the cleanup |
 | 11 | `refactor(wire,client): move extents, forks and the agent features into the published crates` | M | 1,900 | 6-10 | 9, 10 |
 | 12 | `feat(node): serve extents, event reads and forks in every build` | L | 3,500 | 12-20 | 11 |
-| 13 | `refactor(export): take the table's writer out of the node`, in two: the trait it asks the node through, then the move | L | 8,000 | 12-20 | |
-| 14 | `test(models): the traces table's writer as a client` | M | | 6-10 | |
-| 15 | `feat(traces): write the traces table beside the gateway`, and take the kind out of the node | L | 1,700 | 12-20 | 12, 13, 14 |
-| 16 | `feat(cluster): serve --single`, and one binary in a release | M | | 6-10 | 12, 15 |
-| 17 | `refactor(node): remove the addon hook` and the empty crates | M | | 6-10 | 15, 16 |
-| 18 | `test(acceptance): run a node's features in Core's suite` | M | 2,000 | 6-10 | 17 |
+| 13 | `test(acceptance): run a node's features in Core's suite` | M | 2,000 | 6-10 | 12 |
+| 14 | `refactor(export): take the table's writer out of the node`, in two: the trait it asks the node through, then the move | L | 8,000 | 12-20 | |
+| 15 | `test(models): the traces table's writer as a client` | M | | 6-10 | |
+| 16 | `feat(traces): write the traces table beside the gateway`, and take the kind out of the node | L | 1,700 | 12-20 | 12, 14, 15 |
+| 17 | `feat(cluster): serve --single`, and one binary in a release | M | | 6-10 | 12, 16 |
+| 18 | `refactor(node): remove the addon hook` and the empty crates | M | | 6-10 | 16, 17 |
 
-**In all**, about 120 to 200 hours of open pull requests. The longest chain is 4, 5, 9, 11, 12, 15, 16,
-17, 18: 74 to 122 hours one after the other, so three to five days of it, plus the writing and any wait
-for a person or a runner.
+**In all**, about 120 to 200 hours of open pull requests. The longest chain is 4, 5, 9, 11, 12, 16,
+17, 18: 68 to 112 hours one after the other, so three to five days of it, plus the writing and any
+wait for a person or a runner.
 
-- **Move 1 comes after the split**, so its pull requests that touch only the node run only Core's
-  jobs. PRs 11 and 15 run both. The other way round, PR 9 would move files that move 1 had just
+- **Move 1 comes after the split**, so a pull request that touches only the node, as 14 does, runs
+  only Core's jobs. PRs 11, 12, 13, 16, 17 and 18 run both, since each changes `dev`, a test's node
+  or a crate the adapters use. The other way round, PR 9 would move files that move 1 had just
   changed.
-- **PR 9 is one commit of renames** and the lines that have to change with them, merged while no other
-  pull request on the adapters is open. Git follows a rename, but an open branch that adds a file to
-  `crates/gateway` has to move it.
+- **PR 9 is one commit of renames** and the lines that have to change with them, merged while no
+  other pull request on the adapters is open. Git follows a rename, but an open branch that adds a
+  file to `crates/gateway` has to move it.
 - After PR 12 the hook has one member left, the exporter's type. `leader0-node-single-agents` is then
-  the one binary plus `otel_traces`, until PR 15.
+  the one binary plus `otel_traces`, until PR 16.
 - **Until PR 12**, `dev` and the testkit start `leader0-node-single-agents`, since their streams need
   an extents class. The name is in one place, and PR 12 changes it to `leader0-node`.
 - **PR 10 comes before PR 11**: `release.yml` packages `leader0-wire` and `leader0-client` on each
@@ -621,25 +639,26 @@ for a person or a runner.
   place in `release.yml`, in `scripts/release.sh` and in what the publishing job may publish.
 - **PR 12 also changes `no-agents.feature`**, whose build without agents was `leader0-node`, to the
   previous release's binary.
-- **`dev` between PR 12 and PR 16** runs `leader0-node serve`, and then `--single`. PR 16 has a
+- **`dev` between PR 12 and PR 17** runs `leader0-node serve`, and then `--single`. PR 17 has a
   scenario that opens a directory of the first with the second.
 - **The cleanup** is a pull request of its own, outside this plan: no backward compatibility is kept
-  before v1.0 (the owner, 2026-12-23), so a node takes one peer protocol, its own. Move 1 starts
-  after it.
-- PRs 1, 2, 4, 7, 8, 13 and 14 can start at once.
-- **One release has PRs 11 to 17 together.** A release with PR 12 and without PR 16 would ship two
+  before v1.0 (the owner, 2026-12-23), so a node takes one peer protocol, its own. PRs 10 to 13 and
+  16 to 18 start after it.
+- PRs 1, 2, 4, 7, 8, 14 and 15 can start at once.
+- **One release has PRs 11 to 18 together.** A release with PR 12 and without PR 17 would ship two
   binaries with one engine. Move 2 may be in it or before it.
 
 ### With the open pull requests and the other plans
 
 | Open work | Here |
 |---|---|
-| #119 (OTLP conventions, the traces' columns), merged since `e4b1c48` | 15 moves the file as it is then |
-| #123, #165 (dedup ids, the window after a restart) | land before 11: they change `export.rs` and its ids |
-| #158 (the export's expiry tests) | the same |
+| #119 (OTLP conventions, the traces' columns), merged since `e4b1c48` | 16 moves the file as it is then |
+| #123 (dedup ids) | lands before 14, which moves the export's ids |
+| #165 (the window after a restart) | lands before 12: it changes `node.rs` and its start |
+| #158 (the export's expiry tests) | lands before 14 |
 | #146 (a batch metered once at the gateway) | lands before 3, 5 and 9, as must any other pull request on an adapter |
-| #139, #143, #151 (`control.rs`: suspended prefixes, placement groups, suspended tenants) | land before 15, which takes a parameter out of the same types; no format is shared |
-| #42 (an owner's claim of a written stream) | touches `owner.rs`; before 10 or after, not during |
+| #139, #143, #151 (`control.rs`: suspended prefixes, placement groups, suspended tenants) | land before 18, which takes a parameter out of the same types; no format is shared |
+| #42 (an owner's claim of a written stream) | touches `owner.rs`; before 12 or after, not during |
 | #126 (LangGraph for TypeScript) | independent |
 | [node-scale-up.md](node-scale-up.md) PRs 2 and 4 (retention's floors and shares) | change `fit`, where `Addon::cut` is called. Whichever is second is rebased. A share must count a chain whole, since `cut_arenas` drops whole chains: that plan's PR 2 needs an extents row in its model. |
 | its PR 3 (a segment dropped from the middle) | a dropped segment must hold no root that a later batch needs. Its rule "batches the node may let go of" has to ask `cut_arenas`' question. |
@@ -658,9 +677,9 @@ here first, and then its pin moves.
   through `gateway::admit::Admit`, which does not change.
 - **Move 1:** its tenancy loses `type Addon`, and `LocalNode` and `Exporter` lose their parameters.
   That is a compile error with one obvious fix in each place, so there is no shim. It pairs its
-  tenancy with the agents' build by default already, so what it serves does not change. PR 17 is one
+  tenancy with the agents' build by default already, so what it serves does not change. PR 18 is one
   commit that it takes at once.
-- **Its own build without the agents' features** no longer exists after PR 17. The control-plane rule
+- **Its own build without the agents' features** no longer exists after PR 18. The control-plane rule
   that such a build stops at a tenant with an extents class goes with it.
 - **The traces table of a tenant** was written by the nodes. It becomes an `apps/traces` reader for
   each tenant's prefix, started by its gateway as the trace router is. A tenant's delete empties its
@@ -681,7 +700,7 @@ here first, and then its pin moves.
 - **A larger surface in the released node.** An event read and a fork do more work for one request
   than other requests do. PR 12 goes through each bound a request is held to for both, and adds a
   `@memory` scenario.
-- **PR 13 moves 8,000 lines under a finished feature.** It changes no behaviour and is reviewed as a
+- **PR 14 moves 8,000 lines under a finished feature.** It changes no behaviour and is reviewed as a
   move. The table readers in the suite (DuckDB, Polars, Iceberg's) are what would notice.
 - **A cluster is down while it is upgraded**, until v1.0. That is the owner's choice; the runbook
   says it first.
@@ -689,11 +708,12 @@ here first, and then its pin moves.
   others keep. Only the runbook prevents it (question 7), and every released node can now be given a
   class.
 - **Tests against a process** can be flaky where tests in a process were not: ports, slow starts, a
-  binary that is out of date. PR 4 converts two small crates first and runs them 200 times before PR 5
-  starts.
+  binary that is out of date. PR 4 converts two small crates first and runs them 200 times before PR
+  5 starts.
 - **`leader0-wire`'s public API grows.** If someone builds on `serve`, its changes break them. Its
   docs say that it is the servers' half.
-- **mimalloc in `--single`** may break a memory bound. It is measured before the one-node binary goes.
+- **mimalloc in `--single`** may break a memory bound. It is measured before the one-node binary
+  goes.
 
 ## Decisions
 
@@ -711,8 +731,8 @@ The owner's, 2026-12-23:
 
 The plan assumes the answer given.
 
-1. **Does the traces table move to a reader beside the gateway (A), or become a table described in the
-   node's config (B)?** Assumed: A.
+1. **Does the traces table move to a reader beside the gateway (A), or become a table described in
+   the node's config (B)?** Assumed: A.
 2. **Is `serve --single` enough, with no `leader0-edge` binary?** Assumed: yes. An edge user's binary
    grows by about 7 MB.
 3. **May the one-node binary's name go with no alias?** Assumed: yes. The next release changes
@@ -727,5 +747,5 @@ The plan assumes the answer given.
    no, the runbook says that they must agree. A field in the hello could carry a digest of them, and
    a node could refuse, or only log, a peer whose digest differs.
 8. **May `apps/traces` depend on `leader0-table`, a third crate of Core?** Assumed: yes, it alone.
-   The table's writer links no node, and the node's own export needs it too, so the other way is a
-   second copy.
+   The table's writer links neither the node nor its storage, and the node's own export needs it
+   too, so the other way is a second copy.
