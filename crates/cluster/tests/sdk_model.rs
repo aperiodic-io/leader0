@@ -423,6 +423,25 @@ mod model {
             rt.block_on(run(down, ops))?;
         }
     }
+    /// Why: a node back from being down misses the batch sent just after (the others pass it
+    /// over a moment longer) and takes the next: its log's end is past a batch it does not hold,
+    /// till repair. A reader that starts at the end reads back its dedup window from a node that
+    /// does hold it all: it took the first whose end was far enough, which this one was, and
+    /// waited for the repair with two whole nodes beside it.
+    #[test]
+    fn a_reader_reads_back_its_window_past_a_node_that_misses_a_batch() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        for down in 0..3 {
+            let send = |id| Op::Send(0, vec![id]);
+            let ops = vec![send(0), Op::Join, send(1), Op::ReadAll, send(2), Op::End];
+            rt.block_on(run(Some(down), ops)).unwrap();
+        }
+    }
+
     /// An event's bytes: its own, so that no mix of two events equals a third.
     fn large_payload(i: usize, n: usize) -> Vec<u8> {
         (0..n).map(|j| (i * 31 + j / 7) as u8).collect()

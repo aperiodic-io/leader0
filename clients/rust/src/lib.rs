@@ -2259,7 +2259,6 @@ impl<R: Rebuild> Consumer<R> {
             stream: self.stream.clone(),
             time_ms: u64::MAX,
         };
-        let mut whole = None;
         for &n in nodes {
             let Ok(ControlResp::Cursor {
                 cursor: Some(w), ..
@@ -2273,14 +2272,22 @@ impl<R: Rebuild> Consumer<R> {
             if named
                 .into_iter()
                 .all(|(log, &to)| ends.get(log).is_some_and(|&e| e >= to))
+                // (one whose end is that far may miss a batch before it, till repair: the next)
+                && self.read_back_from(n, window, max_bytes).await
             {
-                whole = Some(n);
-                break;
+                return true;
             }
         }
-        let Some(node) = whole else {
-            return false;
-        };
+        false
+    }
+
+    /// `read_back` from `node`: false if it does not hold every batch of the window.
+    async fn read_back_from(
+        &mut self,
+        node: usize,
+        window: std::time::Duration,
+        max_bytes: u32,
+    ) -> bool {
         // (from the window before where it stands, in the node's time: when the node took the
         // first batch past its cursor; none past it, or a node that says no time, now by the
         // consumer's clock, an earlier change's review)
