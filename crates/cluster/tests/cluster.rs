@@ -4822,7 +4822,11 @@ mod props_move {
             (out.status.success(), said)
         };
         let mc = client(&c).await;
-        let version = async || match mc.control(0, &Control::Placement).await.unwrap() {
+        let version = async || match mc
+            .control(0, &Control::Placement { have: None })
+            .await
+            .unwrap()
+        {
             ControlResp::Placement { version, .. } => version,
             r => panic!("{r:?}"),
         };
@@ -4873,7 +4877,10 @@ mod props_move {
         // (settled: till then a node names the nodes of scratch/ by its config too, more of them)
         settle(&nodes).await;
         for asked in 0..5 {
-            let q = mc.control(asked, &Control::Placement).await.unwrap();
+            let q = mc
+                .control(asked, &Control::Placement { have: None })
+                .await
+                .unwrap();
             let want = list(&c, &all);
             assert!(
                 matches!(&q, ControlResp::Placement { version: 1, nodes, rules, .. } if *nodes == want && *rules == by),
@@ -5293,7 +5300,10 @@ mod props_move {
             );
             let again = mc.control(i, &place).await.unwrap();
             assert!(matches!(again, ControlResp::Placed { adopted: false }));
-            let q = mc.control(i, &Control::Placement).await.unwrap();
+            let q = mc
+                .control(i, &Control::Placement { have: None })
+                .await
+                .unwrap();
             let want = list(&c, &all);
             assert!(matches!(q, ControlResp::Placement { version: 1, nodes, .. } if nodes == want));
         }

@@ -26,6 +26,8 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
+mod lists;
+
 mod peer;
 
 mod replicate;
@@ -37,6 +39,8 @@ use peer::Peer;
 /// (`Db::placement`).
 struct Members {
     key: (u64, u64),
+    /// What an ask for a peer's list names this one by (`lists::ask_key`).
+    ask_key: (u64, u64),
     version: u64,
     /// How the list places streams: its own word, or the config's for the config's list.
     rules: Rules,
@@ -560,6 +564,7 @@ impl Members {
         let all_hold = all_hold(me.is_some(), &nodes, &rules);
         Ok(Members {
             key: list_key(version, &nodes, &rules),
+            ask_key: lists::ask_key(version, &nodes, &rules),
             version,
             rules,
             domain: me.map_or(&cfg.domain, |n| &n.domain).clone(),
@@ -744,6 +749,8 @@ pub struct NodeOf<T: Tenancy> {
     replaced: AtomicU64,
     repair_pass_time: Histogram,
     placement_requests: AtomicU64,
+    /// Peers' answers that brought their list whole (`ask_list`).
+    lists_pulled: AtomicU64,
     inventory_requests: AtomicU64,
     fetch_requests: AtomicU64,
     inventory_frontiers: AtomicU64,
@@ -973,6 +980,7 @@ impl<T: Tenancy> NodeOf<T> {
             replaced: AtomicU64::new(0),
             repair_pass_time: Histogram::new(SECONDS),
             placement_requests: Default::default(),
+            lists_pulled: Default::default(),
             inventory_requests: Default::default(),
             fetch_requests: Default::default(),
             inventory_frontiers: Default::default(),
@@ -1762,14 +1770,20 @@ impl<T: Tenancy> NodeOf<T> {
                     earlier,
                 }
             }
-            Control::Placement => {
+            Control::Placement { have } => {
                 let m = self.members();
-                ControlResp::Placement {
-                    version: m.version,
-                    nodes: m.nodes.clone(),
-                    rules: m.rules.clone(),
-                    settled: self.handed_off.load(Ordering::Acquire),
-                    waits: ids(self.waits()),
+                let settled = self.handed_off.load(Ordering::Acquire);
+                let waits = ids(self.waits());
+                match have == Some(m.ask_key) {
+                    // the asker's own list, not sent back to it (ListPull `Answer`)
+                    true => ControlResp::PlacementSame { settled, waits },
+                    false => ControlResp::Placement {
+                        version: m.version,
+                        nodes: m.nodes.clone(),
+                        rules: m.rules.clone(),
+                        settled,
+                        waits,
+                    },
                 }
             }
             Control::Voters { change } => {
@@ -2600,17 +2614,9 @@ impl<T: Tenancy> NodeOf<T> {
     /// and forgets one that did at none (`silent_of`).
     async fn peers_go_by(&self, version: u64) -> Option<Vec<(Arc<Peer>, bool)>> {
         let m = self.members();
-        let goes_by = |r: Result<Frame>| {
-            let r = r
-                .ok()
-                .and_then(|f| serde_json::from_slice::<ControlResp>(&f.body).ok());
-            match r {
-                Some(ControlResp::Placement { version: v, .. }) => Some(v >= version),
-                _ => None,
-            }
-        };
+        let goes_by = |said: Option<lists::Said>| said.map(|l| l.version() >= version);
         for p in m.peers.iter() {
-            if goes_by(self.peer_control(p, &Control::Placement).await) != Some(true) {
+            if goes_by(self.ask_list(p).await) != Some(true) {
                 *self.settle_waits.lock() = Some(p.cfg.id);
                 return None;
             }
@@ -2627,7 +2633,7 @@ impl<T: Tenancy> NodeOf<T> {
                 if dropped.iter().any(|(q, _)| q.cfg == p.cfg) {
                     continue;
                 }
-                let goes = goes_by(self.peer_control(p, &Control::Placement).await);
+                let goes = goes_by(self.ask_list(p).await);
                 if goes == Some(false) {
                     *self.settle_waits.lock() = Some(p.cfg.id);
                     return None;
@@ -2689,14 +2695,11 @@ impl<T: Tenancy> NodeOf<T> {
     async fn meet(&self, n: &Member, m: &Members) -> Result<bool> {
         let p = peers_of(&self.local.cfg, std::slice::from_ref(n), &m.peers)?;
         let p = p.first().context("this node itself")?;
-        let Ok(said) = self.peer_control(p, &Control::Placement).await else {
+        let Some(said) = self.ask_list(p).await else {
             self.asked_by.fetch_and(!mask(&[n.id]), Ordering::Relaxed);
             return Ok(false);
         };
-        let settled = matches!(
-            serde_json::from_slice(&said.body),
-            Ok(ControlResp::Placement { version, settled: true, .. }) if version >= m.version
-        );
+        let settled = said.settled && said.version() >= m.version;
         if settled {
             self.repair_peer(p).await?;
         }
@@ -2783,16 +2786,10 @@ impl<T: Tenancy> NodeOf<T> {
             if dial_down {
                 *p.down_until.lock() = None;
             }
-            let f = self.peer_control(p, &Control::Placement).await.ok();
-            let r = f.and_then(|f| serde_json::from_slice::<ControlResp>(&f.body).ok());
-            // (one statement: an answer that is not a list is none, as a peer that did not answer)
-            #[rustfmt::skip]
-            let Some(ControlResp::Placement { version, nodes, rules, .. }) = r else {
-                self.heard_list(p.cfg.id, None);
-                return None;
-            };
-            self.heard_list(p.cfg.id, Some((list_key(version, &nodes, &rules), &rules)));
-            Some((version, nodes, rules))
+            // (an answer that is not a list is none, as a peer that did not answer)
+            let said = self.ask_list(p).await;
+            self.heard_list(p.cfg.id, said.as_ref().map(|l| (l.key(), l.rules())));
+            said
         });
         // (a read's re-ask ends once the list agrees: a peer that hangs holds up no read whose
         // list a majority already goes by)
@@ -2810,10 +2807,10 @@ impl<T: Tenancy> NodeOf<T> {
         let mut looked = was || !heard.is_empty() || m.peers.is_empty();
         // (a peer's config's list, version 0, is never adopted: no newer list to take)
         let newest = (heard.iter())
-            .filter(|(v, _, _)| *v != 0)
-            .map(|(v, n, r)| rank(*v, n, r))
+            .filter(|l| l.version() != 0)
+            .map(|l| l.rank())
             .max();
-        for (version, nodes, rules) in heard {
+        for (version, nodes, rules) in heard.into_iter().filter_map(|l| l.sent()) {
             let _ = self.adopt_list(version, nodes, rules).await;
         }
         // (and it goes by the newest list it heard: one it could not take, a list over a plain
@@ -3034,11 +3031,10 @@ impl<T: Tenancy> NodeOf<T> {
     /// fetch or another's timeout never ages the others' answers.
     pub async fn probe(&self) {
         let m = self.members();
-        let asks = m.peers.iter().map(|p| async move {
-            let f = self.peer_control(p, &Control::Placement).await;
-            let answer = f.ok().and_then(|f| serde_json::from_slice(&f.body).ok());
-            (p.cfg.id, answer)
-        });
+        let asks = m
+            .peers
+            .iter()
+            .map(|p| async move { (p.cfg.id, self.ask_list(p).await) });
         for (id, answer) in futures::future::join_all(asks).await {
             // (the list a peer goes by, adopted once `heard` is let go)
             let list = {
@@ -3051,23 +3047,17 @@ impl<T: Tenancy> NodeOf<T> {
                     missed: 0,
                 });
                 match answer {
-                    Some(ControlResp::Placement {
-                        version,
-                        nodes,
-                        rules,
-                        settled,
-                        waits,
-                    }) => {
+                    Some(said) => {
                         *h = Heard {
                             at: crate::clock::now(),
-                            list: rank(version, &nodes, &rules),
-                            settled,
-                            waits: mask(&waits),
+                            list: said.rank(),
+                            settled: said.settled,
+                            waits: mask(&said.waits),
                             missed: 0,
                         };
-                        Some((version, nodes, rules))
+                        said.sent()
                     }
-                    _ => {
+                    None => {
                         h.missed += 1;
                         None
                     }
@@ -3556,25 +3546,9 @@ impl<T: Tenancy> NodeOf<T> {
         // the peer's list of nodes, if it is newer (a node the operator's `place` did not
         // reach learns of the list here; a peer of a version without lists answers an error)
         // (and which list it goes by, `config_agrees`: one that did not answer, none)
-        let said = self.peer_control(p, &Control::Placement).await;
-        let said = said.ok().and_then(|f| serde_json::from_slice(&f.body).ok());
-        let key = match &said {
-            Some(ControlResp::Placement {
-                version,
-                nodes,
-                rules,
-                ..
-            }) => Some((list_key(*version, nodes, rules), rules)),
-            _ => None,
-        };
-        self.heard_list(p.cfg.id, key);
-        if let Some(ControlResp::Placement {
-            version,
-            nodes,
-            rules,
-            ..
-        }) = said
-        {
+        let said = self.ask_list(p).await;
+        self.heard_list(p.cfg.id, said.as_ref().map(|l| (l.key(), l.rules())));
+        if let Some((version, nodes, rules)) = said.and_then(|l| l.sent()) {
             let _ = self.adopt_list(version, nodes, rules).await; // (one it cannot go by: logged there)
         }
         let id = p.cfg.id;
@@ -4156,6 +4130,7 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
             );
         }
         for (name, count) in [
+            ("leader0_lists_pulled_total", &self.lists_pulled),
             (
                 "leader0_inventory_frontiers_total",
                 &self.inventory_frontiers,

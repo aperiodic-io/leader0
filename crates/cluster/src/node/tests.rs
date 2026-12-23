@@ -2746,6 +2746,7 @@ mod model_settle_order {
             member: m.member,
             peers: m.peers.clone(),
             all_hold: m.all_hold,
+            ask_key: m.ask_key,
         });
         let mut newer = own(None, 1);
         if let Control::Own { gone, handed, .. } = &mut newer {
@@ -7758,7 +7759,7 @@ mod model_acked {
                         // acknowledgement, rule `restart_looks`)
                         let placement = || {
                             serde_json::from_slice::<Control>(&f.body)
-                                .is_ok_and(|c| matches!(c, Control::Placement))
+                                .is_ok_and(|c| matches!(c, Control::Placement { .. }))
                         };
                         if f.kind == Kind::Control && placement() {
                             let mut out = BytesMut::new();
@@ -8348,7 +8349,7 @@ mod model_replicate_many {
                         // acknowledgement)
                         let placement = || {
                             serde_json::from_slice::<Control>(&f.body)
-                                .is_ok_and(|c| matches!(c, Control::Placement))
+                                .is_ok_and(|c| matches!(c, Control::Placement { .. }))
                         };
                         if f.kind == Kind::Control && placement() {
                             let mut out = BytesMut::new();
@@ -9187,7 +9188,7 @@ mod model_settle_follow {
                                     Err(_) => return,
                                 };
                                 match control {
-                                    Control::Placement => (Kind::ControlResp, said.clone()),
+                                    Control::Placement { .. } => (Kind::ControlResp, said.clone()),
                                     // the fresh follow's inventory fails: the peer goes away
                                     _ => return,
                                 }

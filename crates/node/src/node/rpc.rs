@@ -835,7 +835,7 @@ impl<A: Addon> LocalNode<A> {
             | Control::Tenant { .. }
             | Control::Tenants
             | Control::Admit { .. }
-            | Control::Placement
+            | Control::Placement { .. }
             | Control::Place { .. }
             | Control::Voters { .. }
             | Control::Lacks { .. }
