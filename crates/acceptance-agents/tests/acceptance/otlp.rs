@@ -406,6 +406,50 @@ async fn holds_the_claude_code_session(w: &mut Mesh, stream: String, tenant: Str
 }
 
 #[when(
+    regex = r#"^Codex exports conversation "([\w-]+)"'s prompt event of no trace and its turn's span as tenant "(\w+)"$"#
+)]
+async fn codex_exports(w: &mut Mesh, conversation: String, tenant: String) {
+    let id = serde_json::json!({ "key": "conversation.id",
+        "value": { "stringValue": conversation } });
+    let resource = serde_json::json!({ "attributes": [{ "key": "service.name",
+        "value": { "stringValue": "codex_exec" } }] });
+    let logs = serde_json::json!({ "resourceLogs": [{ "resource": resource,
+        "scopeLogs": [{ "logRecords": [{
+        "attributes": [id, { "key": "event.name",
+            "value": { "stringValue": "codex.user_prompt" } }] }] }] }] });
+    let spans = serde_json::json!({ "resourceSpans": [{ "resource": resource,
+        "scopeSpans": [{ "spans": [{
+        "traceId": "c0".repeat(16), "spanId": "de".repeat(8), "name": "run_turn",
+        "attributes": [id] }] }] }] });
+    for (path, body) in [("/v1/logs", logs), ("/v1/traces", spans)] {
+        let body = body.to_string();
+        let json = [
+            "-H",
+            "Content-Type: application/json",
+            "--data-binary",
+            &body,
+        ];
+        let (status, said) = curl(w, &tenant, &json, path);
+        assert_eq!((status, said.as_str()), (200, "{}"), "{path}");
+    }
+}
+
+#[then(
+    regex = r#"^stream "([\w/-]+)" holds Codex's prompt event and its turn's span, each once, as tenant "(\w+)"$"#
+)]
+async fn holds_the_codex_conversation(w: &mut Mesh, stream: String, tenant: String) {
+    let held = spans_of(w, &tenant, &stream);
+    let mut names: Vec<_> = (held.iter())
+        .map(|e| match e["signal"].as_str() {
+            Some("log") => e["attributes"]["event.name"].as_str().unwrap_or_default(),
+            _ => e["name"].as_str().unwrap_or_default(),
+        })
+        .collect();
+    names.sort();
+    assert_eq!(names, ["codex.user_prompt", "run_turn"], "{held:?}");
+}
+
+#[when(
     regex = r#"^an exporter sends a batch of a span of conversation "([\w-]+)" and a span of conversation "([\w-]+)" as tenant "(\w+)", twice$"#
 )]
 async fn exports_two_conversations(w: &mut Mesh, one: String, other: String, tenant: String) {

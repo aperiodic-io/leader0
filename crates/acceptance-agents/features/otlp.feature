@@ -33,6 +33,12 @@ Feature: An agent's GenAI traces, exported over OTLP/HTTP, fill its conversation
     When Claude Code exports session "cc-1"'s prompt event of no trace, its API request event and its interaction span as tenant "acme", and exports them all again
     Then stream "acme/cc-1" holds Claude Code's prompt event, its API request event and its interaction span, each once, as tenant "acme"
 
+  Scenario: Codex's prompt event and turn span of one conversation fill that conversation's stream
+    Given a 1-node cluster with 1 MiB segments
+    And the service's gateway where tenant "acme" holds a token for "acme/"
+    When Codex exports conversation "codex-1"'s prompt event of no trace and its turn's span as tenant "acme"
+    Then stream "acme/codex-1" holds Codex's prompt event and its turn's span, each once, as tenant "acme"
+
   Scenario: A conversation whose stream has an owner has its spans refused for good, and the batch's others are stored
     Given a 1-node cluster with 1 MiB segments
     And the service's gateway where tenant "acme" holds a token for "acme/"

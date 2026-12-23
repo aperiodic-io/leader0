@@ -1992,6 +1992,7 @@ mod props_since {
                 .map(|(v, l)| Listed { version: *v, nodes: l.iter().copied().map(member).collect(), rules: rules.clone() })
                 .collect();
             let f = PlacementFile {
+                before: since.last().cloned().map(Box::new),
                 format: PLACEMENT_FORMAT,
                 version: 7,
                 nodes: (0..3).map(member).collect(),
@@ -2004,6 +2005,7 @@ mod props_since {
             let (m, handed_off, got, _) = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).unwrap();
             prop_assert_eq!((m.version, handed_off), (7, since.is_empty()));
             prop_assert_eq!(&got, &since);
+            prop_assert_eq!(m.before.as_deref(), since.last(), "the list it passes on");
             v["format"] = 3.into();
             for l in v["since"].as_array_mut().unwrap() {
                 l.as_object_mut().unwrap().remove("version");
@@ -2043,6 +2045,7 @@ mod props_since {
             lost.add(&[if past { 40 } else { 2 }], &[listed(forgot)]);
             let list = listed(now);
             let f = |forgot: Forgot| PlacementFile {
+                before: Some(Box::new(listed(since))),
                 format: placement_format(&list.nodes, &list.rules, &[listed(since)], &forgot),
                 version: 7,
                 nodes: list.nodes.clone(),
@@ -2056,6 +2059,7 @@ mod props_since {
             prop_assert_eq!((&m.nodes, &m.rules), (&list.nodes, &list.rules));
             prop_assert_eq!(&got[..], &[listed(since)][..]);
             prop_assert_eq!(back, lost.clone());
+            prop_assert_eq!(m.before.as_deref(), Some(&listed(since)));
             let other = |fits| if past { 6 } else { fits };
             prop_assert_eq!(f(lost).format, if now || since || forgot { 8 } else { other(5) });
             prop_assert_eq!(f(Forgot::default()).format, if now || since { 8 } else { other(4) });
@@ -2065,7 +2069,7 @@ mod props_since {
             let e = e.map(|e| format!("{e:#}")).unwrap_or_default();
             prop_assert!(e.contains("format 7: this node reads 3 to 6, and 8"), "{e:?}");
             // a scheme to come, in any of its lists: read, it would lose what the scheme adds
-            for at in ["/scheme", "/since/0/scheme", "/forgot/lists/0/scheme"] {
+            for at in ["/scheme", "/since/0/scheme", "/forgot/lists/0/scheme", "/before/scheme"] {
                 let mut v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                 *v.pointer_mut(at).unwrap() = 9.into();
                 let e = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).err();
@@ -2150,6 +2154,7 @@ mod props_since {
                 }
             }
             let f = PlacementFile {
+                before: None,
                 format: PLACEMENT_FORMAT,
                 version: 7,
                 nodes: (0..3).map(member).collect(),
@@ -2786,6 +2791,170 @@ mod model_settle_order {
         settles_alone(&n, &peer).await;
     }
 
+    /// Why (OwnedConfig rule `skip_learns`): peers that went by two lists of one version (two
+    /// operators at once) each name their own as the one before. A node that has not settled takes
+    /// each once: taking them in turn at every pass, its record would grow, and no settle be of
+    /// the lists it began under.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lists_of_one_version_named_in_turn_are_each_learnt_once() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, _peer) = two(d.path()).await;
+        let m = n.members();
+        let named = |version, target_copies| {
+            Some(Box::new(Listed {
+                version,
+                nodes: m.nodes.clone(),
+                rules: Rules {
+                    target_copies,
+                    ..m.rules.clone()
+                },
+            }))
+        };
+        let (nodes, rules) = (m.nodes.clone(), m.rules.clone());
+        let hear = async |before| {
+            let took = n.adopt_after(m.version + 5, nodes.clone(), rules.clone(), before);
+            took.await.unwrap()
+        };
+        assert!(hear(None).await);
+        let lists = || n.since.lock().len();
+        let had = lists();
+        let v = m.version + 4;
+        for _ in 0..3 {
+            assert!(!hear(named(v, 1)).await);
+            assert!(!hear(named(v, 2)).await);
+        }
+        assert_eq!(lists(), had + 2, "each once");
+        let under = n.members();
+        hear(named(v, 1)).await;
+        assert!(
+            Arc::ptr_eq(&under, &n.members()),
+            "a settle under way is of it"
+        );
+    }
+
+    /// Why (OwnedConfig rule `skip_learns`): the controller's probe is often the first to bring a
+    /// node a list it was down for. One it takes without the list before leaves the node to settle
+    /// without that one's nodes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_probe_brings_the_list_before_too() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, peer) = two(d.path()).await;
+        let m = n.members();
+        let before = Listed {
+            version: 4,
+            nodes: vec![m.nodes[1].clone()],
+            rules: m.rules.clone(),
+        };
+        let (mut nodes, rules) = (m.nodes.clone(), m.rules.clone());
+        nodes[0].addr = "tcp://127.0.0.1:1".into();
+        let to = &peer.node;
+        let took = to.adopt_after(5, nodes, rules, Some(Box::new(before.clone())));
+        assert!(took.await.unwrap());
+        n.probe().await;
+        assert_eq!(n.members().version, 5);
+        assert_eq!(n.since.lock().last(), Some(&before));
+    }
+
+    /// Why (OwnedConfig rule `skip_learns`): a node on its config's list learns the list it skipped
+    /// if it holds anything: it may be of the nodes that one took a stream from. Empty, it was
+    /// emptied or is new, and the list before may be one every node settled since long ago; no
+    /// peer has it learn that one later, once it fetched something.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_on_its_config_s_list_learns_the_one_it_skipped_unless_empty() {
+        for holds in [
+            "nothing",
+            "a peer's batch",
+            "a batch",
+            "a batch before it started",
+            "an owner's log",
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let mut cfg = NodeConfig::single(0, "d0", d.path().into(), "tok".into());
+            cfg.repair_interval_ms = 0;
+            let restarts = holds == "a batch before it started";
+            if holds == "a peer's batch" || restarts {
+                cfg.peers = vec![PeerConfig {
+                    group: None,
+                    id: 1,
+                    domain: "d1".into(),
+                    addr: "tcp://127.0.0.1:1".into(),
+                }];
+            }
+            let mut n = Node::open(cfg.clone()).await.unwrap();
+            let write = async |n: &Arc<Node>| {
+                let log = LogId {
+                    stream: "plain".into(),
+                    writer: "w".into(),
+                    epoch: 0,
+                };
+                let b = Batch::encode(&log, 0, &[(0, &b"x"[..])]).unwrap();
+                let ack = n.replicate(b, true, (1, 0), None).await;
+                let has = [AckStatus::Ok, AckStatus::Duplicate].contains(&ack.status);
+                assert!(has, "{ack:?}");
+            };
+            match holds {
+                // (stored since it started, before it heard any peer's list: it was empty)
+                "a peer's batch" | "a batch" => write(&n).await,
+                "a batch before it started" => {
+                    write(&n).await;
+                    drop(n);
+                    n = Node::open(cfg).await.unwrap();
+                }
+                "an owner's log" => {
+                    n.local.owned_control(own(None, 1)).await.unwrap();
+                }
+                _ => {}
+            }
+            let m = n.members();
+            assert_eq!(m.version, 0);
+            let before = Listed {
+                version: 4,
+                nodes: m.nodes.clone(),
+                rules: m.rules.clone(),
+            };
+            let hear = async || {
+                let (nodes, rules) = (m.nodes.clone(), m.rules.clone());
+                let before = Some(Box::new(before.clone()));
+                n.adopt_after(5, nodes, rules, before).await.unwrap()
+            };
+            assert!(hear().await);
+            let lists = || n.since.lock().iter().map(|l| l.version).collect::<Vec<_>>();
+            let empty = ["a peer's batch", "nothing"].contains(&holds);
+            let learns: &[u64] = if empty { &[0] } else { &[0, 4] };
+            assert_eq!(lists(), learns, "{holds}");
+            write(&n).await;
+            assert!(!hear().await);
+            assert_eq!(lists(), learns, "{holds}, named again");
+        }
+    }
+
+    /// Why (ListPull rule `newest`): a list said to come before one is older than it, and is one
+    /// the cluster went by: a node's own config is not, neither another's nor the one it leaves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_list_that_was_not_before_the_new_one_is_not_kept() {
+        for version in [0, 5, 6] {
+            let d = tempfile::tempdir().unwrap();
+            let mut cfg = NodeConfig::single(0, "d0", d.path().into(), "tok".into());
+            cfg.repair_interval_ms = 0;
+            let n = Node::open(cfg).await.unwrap();
+            n.local.owned_control(own(None, 1)).await.unwrap();
+            let m = n.members();
+            let mut nodes = m.nodes.clone();
+            nodes[0].domain = "other".into();
+            let rules = m.rules.clone();
+            let before = Some(Box::new(Listed {
+                version,
+                nodes,
+                rules: rules.clone(),
+            }));
+            let took = n.adopt_after(5, m.nodes.clone(), rules, before);
+            assert!(took.await.unwrap());
+            let since: Vec<u64> = n.since.lock().iter().map(|l| l.version).collect();
+            assert_eq!((since.len(), since[0]), (1, 0), "{version}: {since:?}");
+            assert_eq!(n.members().before, None, "{version}");
+        }
+    }
+
     async fn copy_of(n: &Arc<Node>) -> (u64, Option<u64>) {
         let stream = STREAM.into();
         match n.local.owned_control(Control::Owned { stream }).await {
@@ -3002,6 +3171,7 @@ mod model_settle_order {
         let (n, _peer) = two(d.path()).await;
         let m = n.members();
         let other = Arc::new(Members {
+            before: None,
             key: m.key,
             version: m.version,
             rules: m.rules.clone(),
@@ -8227,7 +8397,13 @@ mod model_acked {
         n.handed_off.store(true, Ordering::Release);
         let nodes = n.members().nodes.clone();
         let ask = async || match n
-            .control_cluster(Control::Placement { have: None }, Ident::Client)
+            .control_cluster(
+                Control::Placement {
+                    have: None,
+                    last: None,
+                },
+                Ident::Client,
+            )
             .await
         {
             Ok(ControlResp::Placement {
@@ -8973,6 +9149,7 @@ mod props_export {
             })
             .collect();
         let f = PlacementFile {
+            before: None,
             format: PLACEMENT_FORMAT,
             version: 1,
             nodes,
@@ -9465,6 +9642,7 @@ mod props_reask {
         // a peer that goes by the same list, and takes 300 ms to say so
         let m = node.members();
         let said = ControlResp::Placement {
+            before: None,
             version: 0,
             nodes: m.nodes.clone(),
             rules: m.rules.clone(),
@@ -9684,6 +9862,7 @@ mod model_settle_follow {
                 .unwrap()
         );
         let said = ControlResp::Placement {
+            before: None,
             version: 1,
             nodes,
             rules,
@@ -9956,6 +10135,7 @@ mod model_owned_class {
         });
         let list = |version: u64, owned: &[&str]| {
             let r = ControlResp::Placement {
+                before: None,
                 version,
                 nodes: m.nodes.clone(),
                 rules: rules(owned),
@@ -10056,6 +10236,7 @@ mod model_owned_class {
         node.local.store_local(&b, false).await.unwrap();
         let m = node.members();
         let r = ControlResp::Placement {
+            before: None,
             version: 1,
             nodes: m.nodes.clone(),
             rules: Rules {
@@ -10137,6 +10318,7 @@ mod model_owned_class {
 /// (OwnedWriter rule `restart_looks`).
 pub(crate) fn list_answer() -> Bytes {
     let r = ControlResp::Placement {
+        before: None,
         version: 0,
         nodes: vec![],
         rules: Rules {
