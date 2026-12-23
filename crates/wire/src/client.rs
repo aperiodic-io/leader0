@@ -2073,13 +2073,41 @@ mod props {
                 let link = client.links.read()[0].clone();
                 link.answered_in(client.rpc_timeout / 2);
             }
+            let from = crate::clock::now();
             let r = client.append_round(0, &batch(0, 0, 1).bytes, 1).await;
-            let case = format!("{how:?}: {r:?}");
+            let took = crate::clock::now() - from;
+            let case = format!("{how:?}: {r:?} in {took:?}");
+            let waits = matches!(how[0], Silent) && !slow; // (it may store the batch yet)
+            assert_eq!(took >= client.rpc_timeout, waits, "{case}");
             match want {
                 Ok(attempts) => assert_eq!(r.expect(&case).attempts, attempts, "{case}"),
                 Err(said) => assert!(r.expect_err(&case).to_string().contains(said), "{case}"),
             }
         }
+    }
+
+    /// Why: a feed and a request sent at most once (a delete) reach a node that is up well
+    /// within the wait of a caller that waits an `rpc_timeout`, past one that takes no dial:
+    /// nothing was asked of that one.
+    #[tokio::test]
+    async fn a_feed_and_a_request_sent_once_are_dialled_past_a_frozen_node() {
+        let (up, sent) = node_that(As::Answers).await;
+        let (nodes, body) = (vec![frozen(), up], Bytes::from_static(b"q"));
+        for feed in [true, false] {
+            // (a client that has not met the frozen node)
+            let mc = MeshClient::new(nodes.clone(), "tok".into()).unwrap();
+            let from = crate::clock::now();
+            if feed {
+                let open = mc.feed_in_turn(0, Kind::Subscribe, body.clone(), 4);
+                assert!(open.await.unwrap().2.recv().await.is_some());
+            } else {
+                let (node, f) = mc.once(0, Kind::Control, body.clone()).await.unwrap();
+                assert_eq!((node, f.body), (1, body.clone()));
+            }
+            let took = crate::clock::now() - from;
+            assert!(took < mc.rpc_timeout * 2 / 3, "feed {feed}: {took:?}");
+        }
+        assert_eq!(sent.lock().len(), 2, "each sent once");
     }
 
     /// Why: a node that failed a moment ago (restarted, one dial refused) is passed over for
