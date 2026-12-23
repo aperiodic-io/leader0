@@ -19,6 +19,15 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   (which leaves out a node of 32 and over, and still counts its copy), and every SDK of this release
   reads both.
 
+- `leader0-node copy --from old.json --cluster new.json --prefix a/` copies a prefix's streams and
+  its readers' positions into another cluster, batches, identities and accept times as they were;
+  run again it goes on from what is there (docs/ARCHITECTURE.md). Both clusters run this release.
+
+- A node's checkpoint no longer undoes a later one. Two could be under way at once in a cluster (a
+  retention pass's, and one as streams move between nodes), and the older one, written last, put
+  back what the other had saved: after a restart the node had forgotten what a stream's owner had
+  told it, or what retention dropped.
+
 - A Durable Streams `PUT` counts against its tenant's rate as every other claim of a stream does
   (64 KiB beside its body's bytes, a fork's too, and one of a stream that is there). A request with
   no body and no `Content-Length` is no longer charged the most a body may be.
@@ -35,6 +44,9 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 - The node's release tarballs and images hold `THIRD-PARTY.txt`, the licence and notice files of
   the crates built into `leader0-node` and `leader0-node-single`
   (in the images, under `/usr/share/doc/leader0/`).
+- The control plane takes a vote, a leader's entries and a snapshot only from the node they name.
+  Before, any peer could stand for election, or lead, in another's name. (Which node a peer is, is
+  still what it says as it connects with the peers' token.)
 - An owned stream whose copies are lowered from 5 to 3 (or 5 to 2, 3 to 1) keeps every event its last
   owner had acknowledged. Before, the nodes that stay could settle without that owner's log, when it
   was on the nodes the list left out and few of the others, and the next owner numbered over its

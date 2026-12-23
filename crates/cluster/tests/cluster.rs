@@ -8943,3 +8943,51 @@ mod model_accept {
         }
     }
 }
+
+/// Why (the Import model, `agreed`): retention runs on each node by itself, and one that drops the
+/// batches around a gap forgets the gap with them. Its word alone taken for the stream's, the
+/// target refused as gone a batch that the others still took, and that was acknowledged: the
+/// last copy left it behind and said it was done. But a gap that only one node still has (it was
+/// replaced empty, say) can be acknowledged by no two: readers in the target do not wait at it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gap_that_a_batch_may_still_fill_is_not_copied_as_gone() {
+    let (source, target) = (cluster(3, &["a", "b", "c"]), cluster(1, &["a"]));
+    let nodes = start_all(&source).await;
+    let to = start(&target, 0).await;
+    let (a, b) = (client(&source).await, client(&target).await);
+    let batch = |s: &str, seq: u64| {
+        let (stream, writer) = (s.to_string(), "w".to_string());
+        let log = LogId {
+            stream,
+            writer,
+            epoch: 1,
+        };
+        Batch::encode(&log, seq, &[(1, b"e")]).unwrap()
+    };
+    let log = |s: &str| Batch::parse(batch(s, 0)).unwrap().id.log;
+    let trim = |n: &Arc<Node>, s: &str| n.local.store.trim_stream(s, Some(0), None, 0);
+    for (s, trimmed) in [("a/one", 1), ("a/two", 2)] {
+        for (i, n) in nodes.iter().enumerate() {
+            for seq in [1, 2] {
+                assert!(n.local.append(1, batch(s, seq)).await.is_success());
+            }
+            if i < trimmed {
+                trim(n, s);
+            }
+        }
+    }
+    leader0_cluster::import::copy(&a, &b, "a/", None)
+        .await
+        .unwrap();
+    let whole = |s: &str| to.local.store.frontier(&log(s)).contiguous;
+    assert_eq!((whole("a/one"), whole("a/two")), (0, 3));
+    for (i, n) in nodes.iter().enumerate() {
+        let taken = n.local.append(1, batch("a/one", 0)).await.is_success();
+        assert_eq!(taken, i > 0, "node {i}");
+    }
+    leader0_cluster::import::copy(&a, &b, "a/", None)
+        .await
+        .unwrap();
+    let held = to.local.store.ids(&log("a/one"), 0, 9).unwrap();
+    assert_eq!(held.iter().map(|b| b.0).collect::<Vec<_>>(), [0, 1, 2]);
+}

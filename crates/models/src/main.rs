@@ -25,6 +25,7 @@ mod frozen;
 mod gate;
 mod holders;
 mod identity;
+mod import;
 mod kafka;
 mod latest;
 mod livefeed;
@@ -132,6 +133,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(storage::cases());
     out.extend(store::cases());
     out.extend(emptiest::cases());
+    out.extend(import::cases());
     out.extend(suspend::cases());
     out.extend(frozen::cases());
     out.extend(sync::cases());
@@ -219,7 +221,7 @@ mod tests {
                 ("scrub", scrub::cases().len(), 9),
                 ("seed", seed::cases().len(), 4),
                 ("storage", storage::cases().len(), 23),
-                ("store", store::cases().len(), 38),
+                ("store", store::cases().len(), 39),
                 ("suspend", suspend::cases().len(), 11),
                 ("frozen", frozen::cases().len(), 5),
                 ("sync", sync::cases().len(), 12),

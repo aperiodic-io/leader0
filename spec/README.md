@@ -833,6 +833,7 @@ forgot after the last checkpoint is back after a crash; the next pass forgets it
 | `MC_dormant_replay_forgotten` (expect) | 1 | 3 | 1 | the restart replays a record forgotten past `contiguous`: `Exact` fails |
 | `MC_dormant_mark_below_floor` (expect) | 1 | 2 | 0 | a record marked durable below its stream's floor is served until absorbed: `Exact` fails |
 | `MC_dormant_abandon_unrestored` (expect) | 1 | 2 | 1 | a checkpoint dropped unwritten leaves its streams counted as written: `Exact` fails |
+| `MC_dormant_two_at_once` (expect) | 1 | 2 | 1 | a checkpoint begun before another ended is written after it: `Exact` fails |
 
 **Found.** An eviction between a checkpoint's collection and its write: the stream counts as
 clean, leaves RAM, and wakes from its older summary (`MC_dormant_evict_in_flight`). Fixed: no
@@ -846,6 +847,14 @@ was absorbed or the node restarted, still counted in the stream's bytes
 (`MC_dormant_mark_below_floor`: Write, Write, Mark 2, Trim 2, Mark 1, Absorb). Fixed: a batch
 that becomes durable below its stream's floor is forgotten then (`Inner::settle`), as one of a
 deleted log is.
+
+**Found** (a test under load that restarted a node, then modelled: a second checkpoint in flight,
+the switch `one_at_a_time`): `Node::pass` kept a retention pass's checkpoint and `relieve`'s apart,
+and not the one a cluster's node takes before it says that it goes by a new list. Begun first and
+written last, the pass's put a stream's older summary back, no later checkpoint wrote the newer one
+as nothing changed since, and a restart had forgotten what the node had said was on its disk
+(`MC_dormant_two_at_once`). Fixed: `Store::begin` waits for the one before it to end. Test:
+`a_checkpoint_begun_before_another_ended_undoes_nothing_of_it` (failed first).
 
 **Found** (CI's `restart_memory`, then modelled: `Abandon`, the switch `abandon_restores`):
 a checkpoint whose caller was cancelled after `begin_checkpoint` (a test's aborted task: no task
@@ -3406,6 +3415,42 @@ request), and a batch answered `Unknown` that repair completes after, which the 
 (its writer was not told that it is stored). A first start is told from a cluster that lost most
 nodes' directories at once by nothing: the node admits there (docs/ARCHITECTURE.md).
 
+## A prefix copied into another cluster: `Import` (`crates/models/src/import.rs`)
+
+**Model.** One log of six kinds in the source (trimmed, with a gap, both in either order, gone, some of it only in
+the object store), a deleted log whose writer retries, two nodes of the target, a dead run's
+request that arrives late, a crash, and writers that go on, in the source until the last copy and in
+the target after. **Invariants** `Whole`
+(every batch the source holds), `Reads` (a reader gets to the end, or to a gap the source has),
+`Taken` (the gap's batch is taken from its writer), `Deleted` (nothing deleted returns), `Quiet`
+(nothing is stored under another run's suspension). `MC_import`: 3,616 states.
+
+**Rules, each a switch with a config that turns it off and fails:**
+
+| Rule | Fails | Code |
+|---|---|---|
+| `past_gap`: the log is copied past its gaps | `Whole` | `LocalNode::fetch_for_copy` |
+| `begins`: each node is told what is gone | `Reads` | `Import::Settle` |
+| `batches_first`: once it has the batches | `Whole` | `cluster::import::copy_stream` |
+| `gap_stays`: a gap between two ranges that are gone is not taken for gone | `Taken` | `HeldLog::gone`, `Store::gone_between` |
+| `agreed`: gone is what a majority of the stream's nodes had, not what one says is | `Taken` | `cluster::import::agreed` |
+| `every`: every node is told | `Reads` | `copy_stream` |
+| `on_disk`: a node answers once it is on disk | `Reads` | `LocalNode::settle_copied` |
+| `floors`: the deletes are copied | `Deleted` | the same |
+| `token`: only into its own run's suspension | `Quiet` | `LocalNode::admit_import` |
+
+**The code against it.** `import::model_copy` (random logs with gaps, trims and deletes copied over
+and over into a node whose disk is taken as a kill leaves it, compared with the source; an owner's
+copy; accept times from the object store; the token; a stream deleted in the target alone; `agreed`
+against each sequence by itself); `a_gap_that_a_batch_may_still_fill_is_not_copied_as_gone` (three
+nodes, a gap one of them forgot); `node::import::model` (pages, a gap between two ranges that are
+gone, what only the object store holds, the write gate, a checkpoint kept, a batch held back); `suspend::model`; `features/copy.feature`
+on two clusters of three nodes.
+
+Not verified: a batch acknowledged by one node alone (a writer that asks for one copy) in a gap that
+the stream's other nodes took for gone, which the target refuses (the copy counts it); and an owned stream copied while its owner writes: the last copy is
+under a suspension.
+
 ## A suspended tenant stands still: `Frozen` (`crates/models/src/frozen.rs`)
 
 **Model.** The control plane's log taking commands one at a time: a run suspends a tenant's prefix,
@@ -3610,7 +3655,10 @@ purge in the history test. The hand-off reaches the voter it names (`Msg::Transf
 `handle_transfer_leader`; a node that is rejoining refuses it, as it stands for no election,
 and a hand-off is taken only from the leader it names, as the connection authenticated it:
 `a_hand_off_is_refused_by_a_rejoining_node_and_taken_only_from_its_leader`, which fails with
-either check taken out),
+either check taken out; so are a vote asked for, a leader's entries and its snapshot:
+`a_vote_and_a_leader_s_messages_are_taken_only_from_the_node_they_name`; not checked: that a
+holder of the peers' token is the node it says it is as it connects, nor that the leader a vote's
+`leadership_transfer_from` names did hand its leadership on, which only that leader knows),
 which leads within a heartbeat, not after an election timer
 (`a_leader_that_cannot_clear_a_node_hands_its_leadership_to_the_voter_it_names`, which failed
 while the network had no `transfer_leader`; `a_caught_up_follower_wiped_rejoins` pins the

@@ -203,6 +203,23 @@ pub enum Cmd {
         #[arg(long)]
         token: Option<u64>,
     },
+    /// Copy every stream of a prefix, and the readers' positions in them, from one cluster into
+    /// another: the same batches, under the same sequences and with their accept times. Copied
+    /// again it goes on from what the target has. Suspend the prefix's writes in the source
+    /// (`suspend`) before the last copy, or what it takes meanwhile may stay behind.
+    Copy {
+        /// The source's client config, which names every node of it.
+        #[arg(long)]
+        from: PathBuf,
+        /// The target's.
+        #[arg(long)]
+        cluster: PathBuf,
+        #[arg(long, required = true)]
+        prefix: Vec<String>,
+        /// The token of the target's suspension of the prefix (`suspend`), if it is under one.
+        #[arg(long)]
+        token: Option<u64>,
+    },
     /// The control plane's voters and learners, and its leader, as one node has them. With
     /// `--promote ID`, `--demote ID` or `--replace DEAD --with ID`, after the leader made that
     /// change, one voter at a time: a learner promoted must answer and hold the log, and no
@@ -557,6 +574,24 @@ pub fn load_node_config(path: &std::path::Path, member_from_hostname: bool) -> R
     Ok(cfg)
 }
 
+/// The clients of several clusters, for what copies from one to another: each is given the time a
+/// large answer takes, and the CA of each is trusted beside the others'.
+pub fn clients_from(paths: &[&std::path::Path]) -> Result<Vec<std::sync::Arc<MeshClient>>> {
+    let (mut all, mut cas) = (vec![], vec![]);
+    for path in paths {
+        let mut c = client_from(path)?;
+        let own = std::sync::Arc::get_mut(&mut c).expect("not shared");
+        own.rpc_timeout = std::time::Duration::from_secs(30);
+        all.push(c);
+        cas.extend(read_json::<ClusterFile>(path)?.ca);
+    }
+    if !cas.is_empty() {
+        let cas: Vec<&std::path::Path> = cas.iter().map(|c| c.as_ref()).collect();
+        crate::transport::trust_all(&cas)?;
+    }
+    Ok(all)
+}
+
 pub fn client_from(path: &std::path::Path) -> Result<std::sync::Arc<MeshClient>> {
     let c: ClusterFile = read_json(path)?;
     if let Some(ca) = &c.ca {
@@ -802,6 +837,30 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             let token = token.unwrap_or_else(leader0_node::store::now_ms);
             let c = client_from(&cluster)?;
             suspend(&c, &prefix, None, token, false).await
+        }
+        Cmd::Copy {
+            from,
+            cluster,
+            prefix,
+            token,
+        } => {
+            let [from, to] = &clients_from(&[&from, &cluster])?[..] else {
+                unreachable!("two paths, two clients")
+            };
+            for p in prefix {
+                let c = crate::import::copy(from, to, &p, token).await?;
+                println!(
+                    "{p}: {} streams, {} batches of {} bytes and {} positions copied",
+                    c.streams, c.batches, c.bytes, c.positions
+                );
+                if c.refused > 0 {
+                    println!(
+                        "{p}: {} of them no node took: retention took their place there",
+                        c.refused
+                    );
+                }
+            }
+            Ok(())
         }
         Cmd::Voters {
             cluster,
