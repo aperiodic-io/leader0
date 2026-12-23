@@ -184,13 +184,21 @@ type LastList = ((u64, u64), Arc<Rules>);
 /// versions), and, of a node new to the stream (`Node::gained`), those the nodes with an owner's
 /// log name (`named`, `Node::owner_lists`): it went by none of the lists the stream was placed by
 /// before, though a hand-off may have given it a log. Its config's list (version 0) need never have
-/// placed the stream: with no log or promise of its own (`took`) it does not count itself for it,
-/// and goes by it only if none is named (OwnedSettle rule `old_counts`, `MC_owned_settle_config_counts`).
-fn to_meet(own: &[(u64, Vec<u32>)], took: bool, named: &[Vec<u32>]) -> Vec<(Ids, bool)> {
+/// placed the stream: the node counts itself for it only with a log (`took`) or a promise
+/// (`promised`) of its own, and with no log goes by it only if none is named (OwnedSettle rule
+/// `old_counts`, `MC_owned_settle_config_counts`). A joiner may have promised a stream by its config
+/// alone, and so count itself wrongly: no claim goes by that, for with none named every node asked
+/// that did not answer is one the node settled without (`Node::forgot_none_of`).
+fn to_meet(
+    own: &[(u64, Vec<u32>)],
+    took: bool,
+    promised: bool,
+    named: &[Vec<u32>],
+) -> Vec<(Ids, bool)> {
     let ids = |l: &Vec<u32>| l.iter().copied().collect();
     let own = (own.iter())
         .filter(|l| l.0 > 0 || took || named.is_empty())
-        .map(|l| (ids(&l.1), l.0 > 0 || took));
+        .map(|l| (ids(&l.1), l.0 > 0 || took || promised));
     own.chain(named.iter().map(|l| (ids(l), true))).collect()
 }
 
@@ -2154,9 +2162,8 @@ impl<T: Tenancy> NodeOf<T> {
             };
             // (this node's copy is its own: counted, not asked)
             let mine = self.local.owned_control(look.clone()).await?;
-            // (it promised the stream as one of its nodes, whatever its config named: `gained`)
-            let took = promised.contains(stream)
-                || matches!(&mine, ControlResp::Copy { log, .. } if !log.is_empty());
+            let promised = promised.contains(stream);
+            let took = matches!(&mine, ControlResp::Copy { log, .. } if !log.is_empty());
             let own: Vec<(u64, Vec<u32>)> = (since.iter())
                 .map(|l| (l.version, placed_by(stream, &l.nodes, &l.rules)))
                 .collect();
@@ -2197,8 +2204,11 @@ impl<T: Tenancy> NodeOf<T> {
                 }
                 answered.insert(p.cfg.id);
             }
-            if let Some((n, of)) = unmet(&to_meet(&own, took, &named), &answered, self.local.cfg.id)
-            {
+            if let Some((n, of)) = unmet(
+                &to_meet(&own, took, promised, &named),
+                &answered,
+                self.local.cfg.id,
+            ) {
                 anyhow::bail!("{n} of {stream:?}'s {of} earlier nodes answered");
             }
             if let Some(c) = pulled(&copies) {
