@@ -14,7 +14,7 @@ const PAGE: usize = if cfg!(test) { 2 } else { 1000 };
 const LOGS: usize = if cfg!(test) { 2 } else { 20_000 };
 /// The bytes of batches, or of positions, an answer holds at most, but for a first that is larger.
 /// (A test's: two of its batches, each with its length.)
-const BYTES: usize = if cfg!(test) { 124 } else { MAX_FRAME_BYTES / 2 };
+pub(super) const BYTES: usize = if cfg!(test) { 124 } else { MAX_FRAME_BYTES / 2 };
 
 impl<A: Addon> LocalNode<A> {
     /// Serves a copy's request, which only the cluster's token may make.
