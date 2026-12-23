@@ -23,6 +23,7 @@ mod export;
 mod export_iceberg;
 mod gate;
 mod identity;
+mod import;
 mod kafka;
 mod latest;
 mod livefeed;
@@ -128,6 +129,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(storage::cases());
     out.extend(store::cases());
     out.extend(emptiest::cases());
+    out.extend(import::cases());
     out.extend(suspend::cases());
     out.extend(sync::cases());
     out.extend(tiered::cases());
