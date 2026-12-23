@@ -2209,10 +2209,12 @@ mod model_settle_order {
             nodes.push(Node::open(c).await.unwrap());
         }
         let (n, front) = (nodes[0].clone(), nodes[1].clone());
+        // (one list, as an operator gives it: each node with the address its peer has of it)
+        let by = |n: &Arc<Node>, id| n.members().nodes.iter().find(|m| m.id == id).cloned();
+        let list = vec![by(&front, 0).unwrap(), by(&n, 1).unwrap()];
         for n in &nodes {
             n.local.owned_control(own(Some(0), 0)).await.unwrap();
-            let m = n.members();
-            assert!(n.adopt(1, m.nodes.clone()).await.unwrap());
+            assert!(n.adopt(1, list.clone()).await.unwrap());
         }
         let serves = front.clone();
         let gone = Arc::new(AtomicBool::new(false));
@@ -7841,6 +7843,31 @@ mod model_acked {
         assert!(n.handed_off.load(Ordering::Acquire));
     }
 
+    /// Why (Replace rule `waits_anew`): the leader replaces a node that is down while the others
+    /// wait for it alone. What a node waits for is of the list it goes by: from the moment it
+    /// takes one it waits for itself, till a pass under that list heard its peers.
+    #[tokio::test]
+    async fn a_node_that_takes_a_list_waits_for_itself_till_a_pass_under_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = linked_pair(dir.path()).await.swap_remove(0);
+        let (me, nodes) = (n.local.cfg.id, n.members().nodes.clone());
+        n.looked.store(true, Ordering::Release);
+        n.handed_off.store(false, Ordering::Release);
+        *n.repair_waits.lock() = Ids::from([1]);
+        assert_eq!(n.waits(), Ids::from([1]));
+        let before = n.members();
+        assert!(n.adopt(1, nodes).await.unwrap());
+        assert!(n.waits().contains(&me), "{:?}", n.waits());
+        // (a pass that began under the list before says nothing of this one)
+        for of in [&n.repair_waits, &n.hand_off_waits] {
+            n.waited(&before, of, Ids::from([1]));
+            assert_eq!(*of.lock(), Ids::from([me]));
+            n.waited(&n.members(), of, Ids::from([1]));
+            assert_eq!(*of.lock(), Ids::from([1]));
+        }
+        assert_eq!(n.waits(), Ids::from([1]));
+    }
+
     /// Why (Replace rule `clears_first`): who gives a list goes by what each node says of itself. A node
     /// that takes a new list says it has not settled, from the moment it names that list.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -9336,6 +9363,8 @@ mod model_settle_follow {
         super::ready(std::slice::from_ref(&node)).await;
         node.look.store(false, Ordering::Release);
         node.followed.store(true, Ordering::Release);
+        // (a pass under this list heard the peer)
+        *node.repair_waits.lock() = Ids::new();
         let (gave, errors) = node.hand_off().await;
         assert_eq!(gave, 0);
         assert!(errors.iter().any(|e| e.contains("peer 1")), "{errors:?}");

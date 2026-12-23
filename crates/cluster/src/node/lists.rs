@@ -69,6 +69,12 @@ impl Said {
         }
     }
 
+    /// Whether it goes by the list `m` or one that ranks above it (Placement rule `by_rank`). A
+    /// config's list (version 0) is each node's own: any is as new.
+    pub(super) fn as_new_as(&self, m: &Members) -> bool {
+        m.version == 0 || self.rank() >= m.ask_key
+    }
+
     /// The list it sent: one this node may not go by yet.
     pub(super) fn sent(self) -> Option<(u64, Vec<Member>, Rules)> {
         self.list
@@ -151,6 +157,36 @@ mod model_list_pull {
         (Node::open(c).await.unwrap(), vec![me, peer], rx)
     }
 
+    /// Why (Placement rule `by_rank`): a node settles once each peer goes by its very list or one
+    /// that ranks above it, which of two lists of one version is one of them alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_settles_by_peers_on_its_very_list_or_one_that_ranks_above() {
+        let d = tempfile::tempdir().unwrap();
+        let (node, nodes, mut asked) = scripted(d.path()).await;
+        let mut other = nodes.clone();
+        other[0].addr = "tcp://127.0.0.1:2".into();
+        let mut lists = [nodes, other];
+        lists.sort_by_key(|n| rank(1, n, &rules()));
+        let [low, high] = lists;
+        for (mine, peer_s, goes) in [(&low, &high, true), (&high, &low, false)] {
+            assert!(node.adopt_list(1, mine.clone(), rules()).await.unwrap());
+            let going = {
+                let node = node.clone();
+                tokio::spawn(async move { node.peers_go_by(&node.members()).await.is_some() })
+            };
+            let (_, answer) = asked.recv().await.unwrap();
+            let said = ControlResp::Placement {
+                version: 1,
+                nodes: peer_s.clone(),
+                rules: rules(),
+                settled: true,
+                waits: vec![],
+            };
+            answer.send(said).unwrap_or_else(|_| panic!("no one waits"));
+            assert_eq!(going.await.unwrap(), goes);
+        }
+    }
+
     /// Why (rule `asked`): a peer's "the same" is of the list the ask named. This node took a
     /// newer one while the answer was on its way: read as that one, the peer would count as
     /// going by a list it never heard of, and the node would settle, and acknowledge by the
@@ -160,9 +196,17 @@ mod model_list_pull {
         let d = tempfile::tempdir().unwrap();
         let (node, nodes, mut asked) = scripted(d.path()).await;
         assert!(node.adopt_list(1, nodes.clone(), rules()).await.unwrap());
+        let newer = Members::new(
+            &node.local.cfg,
+            2,
+            nodes.clone(),
+            rules(),
+            &node.members().peers,
+        );
+        let newer = newer.unwrap();
         let going = {
             let node = node.clone();
-            tokio::spawn(async move { node.peers_go_by(2).await.is_some() })
+            tokio::spawn(async move { node.peers_go_by(&newer).await.is_some() })
         };
         let (ask, answer) = asked.recv().await.unwrap();
         let have = ask_key(1, &nodes, &rules());
