@@ -884,7 +884,8 @@ impl<A: Addon> LocalNode<A> {
             }
             Control::CursorAt { stream, time_ms } => {
                 self.expire(&stream, crate::store::now_ms());
-                let c = self.store.cursor_at(&stream, time_ms)?;
+                let c = self.store.cursor_at(&stream, time_ms);
+                let c = c.with_context(|| format!("reading the index of stream {stream:?}"))?;
                 ControlResp::Cursor {
                     order: vec![],
                     cursor: Some(crate::store::cursor_to_wire(&c, &stream)),
