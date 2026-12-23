@@ -763,7 +763,7 @@ mod model_copy {
                 batch: Some(Batch::encode(&l, q, &[(q, b"e")]).unwrap().to_vec()),
                 gone: 0,
                 acked: q,
-                ckpt: None,
+                ckpt: (q > 2).then_some(2), // (none at first)
                 handed: false,
             };
             let r = from.owned_control(own).await.unwrap();
