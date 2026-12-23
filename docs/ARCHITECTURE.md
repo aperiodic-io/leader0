@@ -958,6 +958,12 @@ Suspend model (`crates/models/src/suspend.rs`) has a switch for each rule here.
   other request with an error, "is suspended: ask again later". A reader's commit of its position
   and an owner's claim are writes. A tenant's audit records, the nodes' repair, retention and the
   upload to the object store go on.
+- **A tenant that is suspended whole stands still, its keys and class too.** While a suspension
+  holds the prefix `<tenant>/`, the control plane refuses every command about that tenant, or one
+  revoked after an operator read its keys to take them to another cluster would be good there. The
+  run that suspended it changes it with `Command::Under { token, command }`, taken under that run's
+  suspension only, and recorded in no audit stream (the Frozen model, `crates/models/src/frozen.rs`).
+  Audit records already on their way are still written. (Core has no tenants: an edition's.)
 - **A run has a number**, `--token` (the time in milliseconds unless given): a command of a lower
   one than a prefix has seen is refused, so one that an operator's lost command line sent and
   that arrives late lifts nothing. Within a run a prefix goes only onward, writes, reads,

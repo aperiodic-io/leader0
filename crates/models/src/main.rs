@@ -21,6 +21,7 @@ mod editions;
 mod emptiest;
 mod export;
 mod export_iceberg;
+mod frozen;
 mod gate;
 mod identity;
 mod kafka;
@@ -129,6 +130,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(store::cases());
     out.extend(emptiest::cases());
     out.extend(suspend::cases());
+    out.extend(frozen::cases());
     out.extend(sync::cases());
     out.extend(tiered::cases());
     out.extend(wal::cases());
@@ -214,6 +216,7 @@ mod tests {
                 ("storage", storage::cases().len(), 23),
                 ("store", store::cases().len(), 38),
                 ("suspend", suspend::cases().len(), 10),
+                ("frozen", frozen::cases().len(), 5),
                 ("sync", sync::cases().len(), 12),
                 ("tiered", tiered::cases().len(), 11),
                 ("wal", wal::cases().len(), 9),

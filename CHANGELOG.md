@@ -9,7 +9,8 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 - `leader0-node suspend --prefix a/` stops the writes to every stream of a prefix (`--reads`: its
   reads too), and ends once every node has answered what it took before; `leader0-node resume`
   lifts it (docs/ARCHITECTURE.md). Once a cluster has suspended a prefix, its control plane's
-  snapshot is of format 9, which the release before refuses by name.
+  snapshot is of format 9, which the release before refuses by name. A tenant whose
+  prefix is suspended keeps its keys and class as they are until then.
 
 - A Durable Streams `PUT` counts against its tenant's rate as every other claim of a stream does
   (64 KiB beside its body's bytes, a fork's too, and one of a stream that is there). A request with
