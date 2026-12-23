@@ -232,13 +232,12 @@ impl Model for Import {
                     });
                 }
             }
-            // Repair
+            // Repair (not of the deleted log's batch: one that is anywhere is `Deleted` already)
             let theirs = s.node[1 - i];
             let lacks = theirs.held & !n.held & !n.gone;
-            if lacks != 0 || (theirs.old && !n.old && !n.floor) {
+            if lacks != 0 {
                 to(Node {
                     held: n.held | lacks,
-                    old: n.old || (theirs.old && !n.floor),
                     ..n
                 });
             }
