@@ -644,7 +644,8 @@ impl RpcClient {
         self.wait(
             id,
             rx,
-            (start + timeout).saturating_duration_since(crate::clock::now()),
+            // (not `start + timeout`: a `Duration::MAX` one, waited for good, overflows it)
+            timeout.saturating_sub(crate::clock::now() - start),
             timeout,
         )
         .await
