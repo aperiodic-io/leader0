@@ -133,8 +133,8 @@ and the node says so at its start.
   else. What streams hold past them is copied only from the credit that remains once a whole turn
   of the log's shares is set aside. So a large stream cannot spend what a small one needs.
 - **Past its share** a stream competes for the rest, and the one furthest above its share is cut
-first. A stream with no share competes from its first byte, for less credit than it has today, so an
-upgrade can cut one kept by time alone sooner. The start warns of each such class by name.
+  first. A stream with no share competes from its first byte, for less credit than it has today, so an
+  upgrade can cut one kept by time alone sooner. The start warns of each such class by name.
 - **Shares that add up to more** than can be reserved are all scaled down alike, so each may be cut
   below its `retention_bytes`. The start says so, as it does today, and
   `leader0_retention_reserved_bytes` shows the sum. A prefix class can match thousands of streams, so
@@ -409,13 +409,13 @@ positions between streams, with a migration each time.
   request is passed on twice. It answers the newest, and an error when too few reply. Released
   clients work unchanged. A commit is passed on to one of `k`'s nodes.
 - *Mixed versions:* the list of nodes says where positions are, as it says everything about
-placement. That is a new placement scheme, taken after #143's scheme 3, which older nodes refuse.
-Until a list of it is given, nothing changes.
+  placement. That is a new placement scheme, taken after #143's scheme 3, which older nodes refuse.
+  Until a list of it is given, nothing changes.
 - *Migration:* while the list settles, a read asks both places and joins them by the `Resume` rule
-(the highest generation, then the furthest). The old place is on every node, so its quorum is all of
-them but one. Commits go to the new place. A group that commits nothing meanwhile is only in the old
-one, so the nodes also copy every old position, joined, to its `k`, durably on as many of its nodes
-as a commit. Only then does the old stream go.
+  (the highest generation, then the furthest). The old place is on every node, so its quorum is all of
+  them but one. Commits go to the new place. A group that commits nothing meanwhile is only in the old
+  one, so the nodes also copy every old position, joined, to its `k`, durably on as many of its nodes
+  as a commit. Only then does the old stream go.
 - *Rollback:* a list of the older scheme, with the same read, copy and drop the other way.
 - *Quotas:* `position_groups_max` is of a tenant across its streams, so no one `k` can count it. A
   commit that starts a new group asks one node of each `k` first. Such commits are rare.
@@ -435,7 +435,7 @@ the answer once as many nodes are silent as an acknowledged batch has copies.
 
 - **Ask up to 8 at once**, as #136 does for repair.
 - **Count silent failure domains, not nodes.** A batch acknowledged on two nodes is in two domains,
-so any number of silent nodes in one of them hides nothing. This matters more with a node per disk.
+  so any number of silent nodes in one of them hides nothing. This matters more with a node per disk.
 - **With placement groups, count by group.** A stream's nodes are in one group, so one silent domain
   in each of several groups hides nothing either.
 - **The fewest copies configured** still says how many silent domains are too many, as now.
@@ -520,17 +520,17 @@ Groups make a loss rarer and larger; the expected amount is the same.
   (`read_from_disk`). Everywhere else the page cache is the cache of cold reads, and would have to be
   replaced.
 - **`sendfile` and `splice`.** A read checks each record's CRC, generation and LSN before it serves
-it (`read_payload_many`). The kernel would send bytes nobody checked, against *records are
-self-validating*. TLS and the framing of answers rule it out for most connections too, and recent
-batches are served from RAM.
+  it (`read_payload_many`). The kernel would send bytes nobody checked, against *records are
+  self-validating*. TLS and the framing of answers rule it out for most connections too, and recent
+  batches are served from RAM.
 - **Splitting `streams.redb`.** Formats 10 to 12 brought files together on purpose: one file to back
   up, to fence with and to refuse by version. An owned stream's writes are already committed in
   groups (#70). A checkpoint can delay such a group, so PR 7 counts that wait as well. If it
   matters, shards split the file with no new atomicity rule.
 - **A sharded `Inner`, and a file per stream.** Sections 3 and 1.
 - **A control-plane state in parts.** 12 MiB holds at least 25,000 tenants. It holds tenants, keys
-and the list of nodes, and nothing per stream. New control-plane messages also cost a rollout
-without a control plane, so do this when a cluster nears the bound.
+  and the list of nodes, and nothing per stream. New control-plane messages also cost a rollout
+  without a control plane, so do this when a cluster nears the bound.
 - **Binary control requests.** The heads are small and rare beside the batches, which are binary, and
   JSON lets an older node ignore a new field. Repair's inventory, which was large, is binary.
 - **`__floors` on fewer nodes.** Section 5.
@@ -546,9 +546,9 @@ without a control plane, so do this when a cluster nears the bound.
   be written. A copying pass seals twice and then drops, so the WAL thread may wait where it does
   not today. The perf gate should cover a pass under load before PR 4 lands.
 - **Shares can be configured past what can be reserved**, and a prefix class's sum is known only
-while it runs. Then they shrink, and only the metric says by how much.
+  while it runs. Then they shrink, and only the metric says by how much.
 - **A stream kept by time alone gets less of the copy credit** once others have shares (section 1,
-B).
+  B).
 - **A node per disk shares one machine's memory and network** with no arbiter between processes.
 
 ## Questions for the owner
