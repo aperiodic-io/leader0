@@ -4686,9 +4686,8 @@ mod model_rebuild {
                                             vec![9, 0, 0, 0, 1].into(),
                                         ),
                                         Read::Garbage => {
-                                            let mut out =
-                                                crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec();
-                                            out.extend([1, 2, 3]);
+                                            // (as long as it says, and no batch)
+                                            let out = vec![3, 0, 0, 0, 1, 2, 3];
                                             Frame::new(Kind::Batches, f.req_id, out.into())
                                         }
                                         Read::Gone => return,
