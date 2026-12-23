@@ -7,7 +7,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from gate import run, verdict  # noqa: E402
+from gate import run, shard, verdict  # noqa: E402
 import tempfile  # noqa: E402
 
 # A mesh row of identical code that once flaked a gate: head's code byte-identical to three heads that had passed.
@@ -150,3 +150,17 @@ P99_SAME = [900.0, 1400.0, 890.0, 915.0, 880.0]
 assert not verdict(P99_BASE, [3 * x for x in P99_BASE], 0.5, lower=True)[0], "a 3x slower ack p99 must fail"
 assert verdict(P99_BASE, P99_SAME, 0.5, lower=True)[0], "the same code's p99 spread must pass"
 print("perf-gate single-stream rows: ok")
+
+# CI runs the rows in jobs side by side (`--shard k/n`): together they run each row once, and a
+# shard that is not one, or that would judge nothing, is refused rather than passed
+ROWS = list(range(14))
+for n in (1, 2, 3, 14):
+    assert sorted(sum((shard(ROWS, f"{k}/{n}") for k in range(n)), [])) == ROWS, n
+for bad in ("3/3", "-1/3", "0/0", "0/15", "1", "a/b"):
+    try:
+        shard(ROWS, bad)
+    except SystemExit as e:
+        assert e.code not in (0, None), bad
+    else:
+        raise AssertionError(f"--shard {bad} must be refused")
+print("perf-gate shards: ok")
