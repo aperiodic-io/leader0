@@ -27,7 +27,13 @@ fn taken_by_all(w: &Mesh, said: &str) {
 async fn list(w: &Mesh, i: usize) -> (u64, Vec<Member>, Rules) {
     match w
         .client()
-        .control(i, &Control::Placement { have: None })
+        .control(
+            i,
+            &Control::Placement {
+                have: None,
+                last: None,
+            },
+        )
         .await
         .unwrap()
     {
@@ -159,6 +165,7 @@ async fn each_refuses(w: &Mesh, change: impl Fn(&mut Vec<Member>, &mut Rules), w
         let (version, mut nodes, mut rules) = list(w, i).await;
         change(&mut nodes, &mut rules);
         let place = Control::Place {
+            before: None,
             version: version + 1,
             nodes,
             rules,
