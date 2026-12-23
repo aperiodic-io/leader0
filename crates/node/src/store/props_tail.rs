@@ -340,6 +340,88 @@ fn a_read_whose_index_does_not_read_is_an_error() {
     assert!(read.is_err(), "{read:?}");
 }
 
+/// Why: a peer's repair, a backup and a feed go on from what a read of a log gives, and take a
+/// short answer for its end. An index that does not read gave what was read before it, or
+/// nothing, as if the log held no more: the reader went past batches it never got. What reads
+/// comes first, and the read at the segment that does not is an error.
+#[test]
+fn a_log_whose_index_does_not_read_is_an_error_not_a_short_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut log, s) = open(&dir, false);
+    let b = |seq| super::model_release::batch("s", 1, seq);
+    // two sealed segments of two batches each
+    let mut indexes = vec![];
+    for seqs in [0..2, 2..4] {
+        for seq in seqs {
+            assert!(matches!(s.reserve(&b(seq)), Reserve::New));
+            let lsn = write(&mut log, &b(seq)).0;
+            s.mark_durable(&b(seq), lsn);
+        }
+        assert!(log.seal_active().unwrap());
+        log.wait_index().unwrap();
+        indexes.push(
+            (std::fs::read_dir(dir.path().join("log")).unwrap())
+                .map(|e| e.unwrap().path())
+                .find(|p| p.to_string_lossy().ends_with(".idx") && !indexes.contains(p))
+                .unwrap(),
+        );
+    }
+    s.absorb(); // (its entries out of RAM: a read walks the segments' indexes)
+    let id = b(0).id.log;
+    let cut = |i: usize| {
+        let f = std::fs::File::options().write(true).open(&indexes[i]);
+        f.unwrap().set_len(0).unwrap();
+    };
+    let batches = |from| s.log_batches(&id, from, 1 << 20).map(|v| v.len());
+    let cursor = |at| {
+        let c = Cursor::from_iter([(id.clone(), at)]);
+        s.read_cursor("s", &c, 1 << 20)
+            .map(|(v, c)| (v.len(), c[&id]))
+    };
+    assert_eq!((batches(0), cursor(0)), (Ok(4), Ok((4, 4))));
+    cut(1);
+    assert_eq!(batches(0), Ok(2), "up to the index that does not read");
+    assert!(batches(2).is_err(), "{:?}", batches(2));
+    assert!(cursor(2).is_err(), "{:?}", cursor(2));
+    cut(0);
+    assert!(batches(0).is_err(), "{:?}", batches(0));
+    assert!(cursor(0).is_err(), "{:?}", cursor(0));
+}
+
+/// Why: the same of a dormant stream's summary: one that does not read left the stream's logs
+/// out of the inventory a peer's repair follows, and answered a fetch of them with nothing.
+#[test]
+fn a_stream_whose_summary_does_not_read_is_an_error_to_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut log, s) = open(&dir, false);
+    let b = super::model_release::batch("s", 1, 0);
+    assert!(matches!(s.reserve(&b), Reserve::New));
+    let lsn = write(&mut log, &b).0;
+    s.mark_durable(&b, lsn);
+    assert!(log.seal_active().unwrap());
+    log.wait_index().unwrap();
+    s.absorb();
+    s.checkpoint().unwrap();
+    let idle = Dormancy {
+        idle_ms: 0,
+        budget: 0,
+    };
+    s.evict(idle, 0);
+    assert!(!s.streams_in_ram().contains(&"s".to_string()), "out of RAM");
+    s.db.set_failpoint(Some("summary:read"));
+    let named = s.inventory(0, 256, 256, |_, _| false);
+    let read = s.log_batches(&b.id.log, 0, 1 << 20);
+    let cursor = s.read_cursor("s", &Cursor::new(), 1 << 20);
+    s.db.set_failpoint(None);
+    assert!(named.is_err(), "{named:?}");
+    assert!(read.is_err(), "{read:?}");
+    assert!(cursor.is_err(), "{cursor:?}");
+    // and once it reads, all of it
+    let (_, _, named) = s.inventory(0, 256, 256, |_, _| false).unwrap();
+    assert_eq!((named.len(), named[0].high), (1, 1));
+    assert_eq!(s.log_batches(&b.id.log, 0, 1 << 20).unwrap().len(), 1);
+}
+
 /// Why: an index read that gives nothing where the log is durable moves a page nowhere:
 /// read again, it gives nothing again, and the page never ends. It is the same error.
 #[test]

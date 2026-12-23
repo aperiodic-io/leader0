@@ -79,7 +79,8 @@ impl Store {
         // (a dormant stream with nothing due stays out of RAM: every fetch of a peer's
         // repair expires its stream first)
         let quiet = |v: &Inner| !v.due(stream, max_bytes, max_age_ms, now_ms);
-        if self.asleep(&g, &any_log(stream)).is_some_and(|v| quiet(&v)) {
+        let asleep = self.asleep(&g, &any_log(stream));
+        if asleep.is_ok_and(|v| v.is_some_and(|v| quiet(&v))) {
             return 0;
         }
         self.wake(&mut g, stream, false);
@@ -368,7 +369,7 @@ impl Store {
     pub fn due(&self, stream: &str, max_age_ms: u64, now_ms: u64) -> bool {
         let mut g = self.inner.lock();
         // (a dormant stream's by its summary, where it stays: `trim_stream`)
-        if let Some(v) = self.asleep(&g, &any_log(stream)) {
+        if let Ok(Some(v)) = self.asleep(&g, &any_log(stream)) {
             return v.due(stream, None, Some(max_age_ms), now_ms);
         }
         self.wake(&mut g, stream, false);

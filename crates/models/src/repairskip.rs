@@ -74,6 +74,10 @@
 //! mid-log and names it at every write). Off, a dormant log keeps its record for good:
 //! invariant `Kept`.
 //!
+//! Rule `whole_answers`: a read that fails at A (its index, a dormant stream's summary) is an
+//! error, which leaves B's position where it is, never an answer without what did not read
+//! (`Store::log_batches_below`, `Store::inventory`). Otherwise B goes past a batch no page names.
+//!
 //! Invariant: `Hidden` never holds: a batch A holds that B neither holds nor has a replicate of
 //! on the way, whose LSN B's position has passed, and that A's inventory would skip for B in
 //! every page of the rest of its log now.
@@ -148,6 +152,9 @@ struct RepairSkip {
     /// A's stream can leave RAM (`Store::evict`).
     dormancy: bool,
     prune: bool,
+    /// A read that fails at A (its index, a dormant stream's summary) answers an error, not
+    /// what it read as if it were all.
+    whole_answers: bool,
 }
 
 impl RepairSkip {
@@ -170,6 +177,7 @@ impl RepairSkip {
             resend: false,
             dormancy: false,
             prune: false,
+            whole_answers: true,
         }
     }
 
@@ -426,6 +434,12 @@ impl Model for RepairSkip {
             }
             ns.pos = hi;
             out.push(ns);
+            // A's read of its index fails, and it answers as if it held no more
+            // (`Store::log_batches`, `Store::inventory`): B goes on past what it did not get
+            if !self.whole_answers {
+                (ns.has, ns.durable) = (s.has, s.durable);
+                out.push(ns);
+            }
         }
     }
 
@@ -830,6 +844,18 @@ pub fn cases() -> Vec<Case> {
                 check_safety(&RepairSkip {
                     lose_acks: true,
                     crashes: 1,
+                    ..RepairSkip::base()
+                })
+            },
+        ),
+        // a read that failed at A answered as if A held no more (`whole_answers`)
+        case(
+            "repairskip/MC_repairskip_short_answer",
+            Some("Hidden"),
+            false,
+            || {
+                check_safety(&RepairSkip {
+                    whole_answers: false,
                     ..RepairSkip::base()
                 })
             },

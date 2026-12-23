@@ -2,6 +2,13 @@
 
 use super::*;
 
+/// Why a log's summary did not read, logged.
+fn unread(log: &LogId, e: leader0_storage::Error) -> String {
+    let e = format!("waking {log:?}: {e}");
+    tracing::error!("{e}");
+    e
+}
+
 impl Store {
     /// The logs of every dormant stream (from their summaries): `stream` None. A stream whose
     /// summary predates segments retention dropped since is woken instead (`reconcile`): its
@@ -129,8 +136,9 @@ impl Store {
 
     /// A log's durable batches from sequence `from` (one that starts before it included), up to
     /// about `max_bytes` (repair).
-    /// `Err`: the first of them does not read (`read_batch`); one after the first that does
-    /// not ends them.
+    /// `Err`: the first of them does not read (`read_batch`), nor the index or the summary that
+    /// says where it is; one after the first that does not ends them. So none is the log's end
+    /// here, and a peer's repair may go past it (the RepairSkip model, `whole_answers`).
     pub fn log_batches(
         &self,
         log: &LogId,
@@ -174,9 +182,9 @@ impl Store {
         let lsns: Vec<Lsn> = {
             let mut g = self.inner.lock();
             // (a dormant stream's from its summary: a peer's repair fetches every log)
-            let v = self.asleep(&g, log);
+            let v = self.asleep(&g, log)?;
             if v.is_none() {
-                self.wake_log(&mut g, log, false);
+                self.wake_or(&mut g, log)?;
             }
             let g = v.as_ref().unwrap_or(&g);
             let Some((ix, _)) = g.log(log) else {
@@ -194,8 +202,14 @@ impl Store {
                 }
                 true
             });
+            // (as a batch that does not read below: it ends what came before it, and is an
+            // error at the next read, which starts at it. Nothing read is not the log's end)
             if let Err(e) = read {
-                tracing::error!("reading the index of {log:?}: {e}");
+                let e = format!("reading the index of {log:?}: {e}");
+                tracing::error!("{e}");
+                if out.is_empty() {
+                    return Err(e);
+                }
             }
             out
         };
@@ -344,7 +358,8 @@ impl Store {
     /// cut by logs: cut by records, 256-record pages named ~256 logs each at 1k streams where
     /// 16k-record pages named ~1k (11% of 1k streams' throughput).
     /// An index that does not read is an error: an empty page at `from` would have the peer
-    /// ask again at once, for as long as it does not read.
+    /// ask again at once, for as long as it does not read. So is a summary: the peer would go
+    /// past a log the page left out (the RepairSkip model, `whole_answers`).
     pub fn inventory(
         &self,
         from: Lsn,
@@ -394,10 +409,10 @@ impl Store {
         for log in logs {
             // a dormant stream's from its summary (`asleep`): woken, every stream a peer's
             // full repair named was in RAM at once
-            let f = match self.asleep(&g, &log) {
+            let f = match self.asleep(&g, &log)? {
                 Some(v) => v.log(&log).map(|(_, l)| Self::frontier_of(l)),
                 None => {
-                    self.wake_log(&mut g, &log, false);
+                    self.wake_or(&mut g, &log)?;
                     g.log(&log).map(|(_, l)| Self::frontier_of(l))
                 }
             };
@@ -410,10 +425,10 @@ impl Store {
     /// The log's stream as waking it would put it in RAM (`wake_log`, `reconcile` included),
     /// in an `Inner` of its own as `view` copies one: what a peer's repair reads of a dormant
     /// stream (inventory, fetches), which then stays out of RAM. None: the stream is in
-    /// RAM, or its summary does not read (the caller's wake logs it).
-    pub(super) fn asleep(&self, g: &Inner, log: &LogId) -> Option<Inner> {
+    /// RAM. `Err`: its summary does not read.
+    pub(super) fn asleep(&self, g: &Inner, log: &LogId) -> Result<Option<Inner>, String> {
         if g.streams.contains_key(&log.stream) {
-            return None;
+            return Ok(None);
         }
         let mut v = Inner {
             cold_end: g.cold_end,
@@ -421,8 +436,14 @@ impl Store {
             floor: g.floor,
             ..Default::default()
         };
-        v.wake_log(&self.db, &self.reader, log, false).ok()?;
-        Some(v)
+        (v.wake_log(&self.db, &self.reader, log, false)).map_err(|e| unread(log, e))?;
+        Ok(Some(v))
+    }
+
+    /// `wake_log` for a peer's read: what does not wake is an error, not a log never seen.
+    fn wake_or(&self, g: &mut Inner, log: &LogId) -> Result<(), String> {
+        g.wake_log(&self.db, &self.reader, log, false)
+            .map_err(|e| unread(log, e))
     }
 
     /// The log's frontier here (contiguous 0 for a log this node has never seen).
