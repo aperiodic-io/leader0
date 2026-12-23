@@ -1779,8 +1779,8 @@ The release rule:
    rolled back across a change of the stream summaries' format does not start: `streams
    database: the checkpoint does not decode`, naming the format it found. The checkpoint and every
    summary are written as this release's version (`summary::VERSION`, 12), whatever
-   they hold, so the release before refuses the database at its start, by the checkpoint
-   (versions 2 and 3 are refused; 4 and on read). Rolled back with its `streams.redb` rebuilt, a node starts with nothing doomed: the
+   they hold, so a release that reads only versions before 12 refuses the database at its start,
+   by the checkpoint (this release refuses 2 and 3, and reads 4 and on; v0.9.0 writes 12 too). Rolled back with its `streams.redb` rebuilt, a node starts with nothing doomed: the
    deletes its log holds are applied again only where their floor is not in a summary
    (`reapply_floors`), so what they doomed is not followed until an operator deletes the
    streams again.
@@ -1796,8 +1796,10 @@ The release rule:
    node with write caching on; one without writes format 2 as the release before did. To roll
    a write-caching node back, set `flush_delay_ms` to 0 and start it once on this release (its
    manifest is written as format 2), then roll back; the release before refuses format 3 by
-   name.
-   **The exception, segment format 2: this release cannot be rolled back.** It read
+   name. Placement format 5 (in `streams.redb`) is likewise written only while a node records
+   one it settled without (`leader0_settled_without`): wait for the metric to clear first.
+   **The exception, segment format 2, before v0.9.0: the release that brought it cannot be
+   rolled back.** It read
    segments of format 1 and writes format 2 (each record with its batch's accept time) from its
    first start, so once it has started on a node, the release before cannot read that node's
    data: it refuses to start, naming the segment and its format, and writes nothing. No release
@@ -1865,7 +1867,7 @@ turn under a writer, with every acknowledged batch served by a node that is up w
 down and by every node after repair, then one rolled back; and a node that wrote with write
 caching, whose rollback the previous release refuses (MANIFEST 3). Not tested: an upgrade that
 skips a release, the
-control plane's log and the gateway across versions (the previous release has neither), and
+control plane and the gateway across versions, and
 a rollback with streams out of RAM at scale.
 
 ## A reader's cursor across writer starts

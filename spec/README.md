@@ -2718,7 +2718,7 @@ the millisecond the nodes log at, and reads from that cursor as from one a clien
 | The SDKs' reads and tails start from a time, and a tail that drops resumes from its page | `test/client.test.js`, `tests/test_client.py` (each SDK's fake door) | by example |
 | With real processes: from a noted time with a node killed; a refusal; a stream whose head retention dropped (from 0 and from before the head: the first event kept; from a time after it: only what came since) | `features/from-time.feature` | 15 and 18 requests |
 | The node's seek (`Store::cursor_at`) over random writer logs, some stopped, at every time: per log the first batch logged at or after it, else the log's end, as a scan of everything says, as written and after a restart (each log's newest time rebuilt from its segments' in the summary, `summary::rebuilt_newest`); as written, no absorbed segment read past the one holding the last log's first such batch (a log whose newest batch is older, `Log::newest`, is not waited for) | `store::tests::props_seek` | 64 cases of up to 48 batches in 3 logs |
-| A stream one of whose two writers stopped, read from every node after one is rolled back to the release before (its summaries written as version 8, not 9) | `features/upgrade.feature` | 1,240 batches |
+| A stream one of whose two writers stopped, read from every node after one is rolled back to the release before | `features/upgrade.feature` | 1,240 batches |
 
 No protocol model, and why: nothing new passes between processes. The seek is the node's
 `CursorAt`, already the SDKs', and what follows is a read from a cursor (`Positions`, `crates/models/src/consumers.rs`).
@@ -3648,8 +3648,11 @@ one; the pin to the release before frames (`3d6b411`) and its two scenarios are 
 protocol 0. "The previous one" is the newest `vX.Y.Z` tag before the commit under test
 (`scripts/previous-node.sh`, whose `test` checks that choice); before v0.9.0 was tagged it was a
 pinned commit, which is no longer served. A rollback to it is taken and read back, except of a
-node that wrote with write caching, whose MANIFEST 3 it refuses. A release that writes another
-format by default fails the rollback steps, to be decided then. CI's `upgrade` job runs every
+node that wrote with write caching, whose MANIFEST 3 it refuses (that scenario starts from
+v0.9.0, the release that reads no MANIFEST 3). A release that writes another format by default
+fails the rollback steps, to be decided then. Not run: a rollback of a node that records one it
+settled without (placement format 5, which v0.9.0 refuses), and the control plane across
+releases. CI's `upgrade` job runs every
 `@upgrade` scenario, the `@nightly` one too.
 
 ### Power cuts: `features/lostwrites.feature`

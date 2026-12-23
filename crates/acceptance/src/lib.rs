@@ -8211,6 +8211,22 @@ pub async fn stored_a_tenth(w: &mut Mesh, stream: String) {
 // ---------------------------------------------------------------------------
 // Upgrade and rollback (features/upgrade.feature)
 
+/// Nodes of release `tag`, for a promise about that release however many came after it.
+#[given(regex = r"^nodes of release (v\d+\.\d+\.\d+)$")]
+pub async fn tagged_release(w: &mut Mesh, tag: String) {
+    let out = Command::new(repo().join("scripts/previous-node.sh"))
+        .arg(&tag)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    w.previous = Some(String::from_utf8(out.stdout).unwrap().trim().into());
+    w.older = true;
+}
+
 #[given(regex = r"^nodes of the previous release$")]
 pub async fn previous_release(w: &mut Mesh) {
     // (CI builds it in a step of its own and caches it; the script is a `test -x` then)
@@ -8226,8 +8242,8 @@ pub async fn previous_release(w: &mut Mesh) {
     w.older = true;
 }
 
-/// The release this one comes from, whose control plane's messages are this one's (the
-/// pinned previous release's are not: nodes of the two exchange none, docs/ARCHITECTURE.md):
+/// The release this one comes from, whose control plane's messages are this one's (a tagged
+/// release's may not be, and nodes of two versions of them exchange none, docs/ARCHITECTURE.md):
 /// the commit where this branch leaves main, or on main the commit before.
 #[given(regex = r"^nodes of the commit this release comes from$")]
 pub async fn base_release(w: &mut Mesh) {

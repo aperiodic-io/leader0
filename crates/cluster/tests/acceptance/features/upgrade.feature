@@ -4,9 +4,9 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
   release and of this one then serve one cluster together, for as long as the rollout takes,
   and a release that misbehaves is taken back the same way. Nothing a client was told is
   stored may be lost, served twice or held back on the way there or on the way back. A release
-  is taken back across the formats it writes of its own accord. Where a setting makes it write
-  one the previous release does not read (write caching: MANIFEST 3), the previous release
-  refuses the node's data, loudly, and changes none of it.
+  is taken back across the formats the previous one reads. Where a node has written one it does
+  not read (with write caching, MANIFEST 3, which v0.9.0 does not know), that release refuses
+  the node's data, loudly, and changes none of it.
   (The previous release is the newest `vX.Y.Z` tag before the commit under test, which
   `scripts/previous-node.sh` builds. A release that writes a new format by default fails the
   rollback steps below: that is the moment to decide it, and to say so here.)
@@ -65,9 +65,10 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
 
   # MANIFEST 3 records that a node's log was written with write caching, which the previous
   # release does not know: it must not open such a log as one it wrote itself.
+  # (From v0.9.0 whatever the newest tag is: a later release reads MANIFEST 3 and starts.)
   @cluster
   Scenario: A rollback of a node that wrote with write caching is refused, and loses nothing
-    Given nodes of the previous release
+    Given nodes of release v0.9.0
     And nodes that acknowledge a write up to 50 ms before its fsync
     And a 3-node cluster with 1 MiB segments
     When node 1 is restarted on this release
@@ -131,8 +132,8 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
     And the nodes that store stream "acme/session-1" are restarted on this release
     Then a read of stream "acme/session-1" that asks for the nodes' times, sent to a node of the previous release that does not store it, is answered with every batch, twice
 
-  # A compacted stream's newest values are kept beside its log (streams.redb): both releases
-  # read what the other wrote, and the log replayed past a snapshot is still newer than it. (A
+  # A compacted stream's newest values are kept beside its log (streams.redb): each release
+  # answers the same from what the other left, a value written after the upgrade included. (A
   # release before streams.redb 12 kept them in compact/<hex>.snap; no release still does, and
   # carrying those files in is `node::props_snapshot`'s `carry`.)
   @cluster
@@ -151,14 +152,15 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
     Then node 0 answers the newest values of stream "state" as 0 = 12, 1 = 11, 2 = 20
     And node 1 answers the newest values of stream "state" as 0 = 12, 1 = 11, 2 = 20
     And node 2 answers the newest values of stream "state" as 0 = 12, 1 = 11, 2 = 20
-    When node 0 is restarted on the previous release
-    Then node 0 answers the newest values of stream "state" as 0 = 12, 1 = 11, 2 = 20
+    When a writer puts 0 = 13 to stream "state", a batch each
+    And retention has run on every node
+    And node 0 is restarted on the previous release
+    Then node 0 answers the newest values of stream "state" as 0 = 13, 1 = 11, 2 = 20
 
-  # Placement format 4 (crates/models/src/mesh_b.rs, the reader across a move): a node of this
-  # release reads the previous release's placement (format 3; an earlier list in it reads as a
-  # config list, which places nothing, so a node mid-move is new to its streams till it
-  # settles), and a node restarted with what it held answers no read with nothing more till it
-  # heard a peer. Reads stay whole through the upgrade, and the node is caught up again soon.
+  # The list a node adopted (crates/models/src/mesh_b.rs, the reader across a move): a node of
+  # this release reads the previous release's record of it (placement format 4), and a node
+  # restarted with what it held answers no read with nothing more till it heard a peer. Reads
+  # stay whole through the upgrade, and the node is caught up again soon.
   @cluster
   Scenario: A node upgraded in a cluster that adopted a list reads whole, and is caught up again within seconds
     Given nodes of the previous release
