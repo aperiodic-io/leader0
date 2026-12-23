@@ -4263,6 +4263,8 @@ mod model_suspend {
                 let ControlResp::Suspended { refused } = r else {
                     panic!("{r:?}")
                 };
+                // (a node that just started admits a tenant's stream once its copy is confirmed)
+                node.consensus.get().unwrap().confirm().await.unwrap();
                 return refused;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
