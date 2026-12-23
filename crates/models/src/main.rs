@@ -22,6 +22,7 @@ mod emptiest;
 mod export;
 mod export_iceberg;
 mod gate;
+mod groups;
 mod holders;
 mod identity;
 mod kafka;
@@ -44,6 +45,7 @@ mod owned_skew;
 mod owned_writer;
 mod owner_rpc;
 mod peer_link;
+mod rebalance;
 mod repairskip;
 mod replicate_many;
 mod restore;
@@ -70,6 +72,7 @@ mod fork;
 mod journal;
 mod mailbox;
 mod otlp;
+mod parallel_repair;
 mod router;
 mod router_lease;
 mod session;
@@ -108,7 +111,9 @@ fn all_cases() -> Vec<Case> {
     out.extend(export::compact_cases());
     out.extend(export_iceberg::cases());
     out.extend(gate::cases());
+    out.extend(groups::cases());
     out.extend(list_pull::cases());
+    out.extend(parallel_repair::cases());
     out.extend(livefeed::cases());
     out.extend(livefeed::news_cases());
     out.extend(livefeed::push_cases());
@@ -128,6 +133,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(owned_writer::cases());
     out.extend(owner_rpc::cases());
     out.extend(peer_link::cases());
+    out.extend(rebalance::cases());
     out.extend(repairskip::cases());
     out.extend(replicate_many::cases());
     out.extend(restore::cases());
@@ -194,10 +200,12 @@ mod tests {
                 ("export compact", export::compact_cases().len(), 11),
                 ("export iceberg", export_iceberg::cases().len(), 8),
                 ("gate", gate::cases().len(), 9),
+                ("groups", groups::cases().len(), 32),
                 ("holders", holders::cases().len(), 7),
                 ("identity", identity::cases().len(), 5),
                 ("kafka", kafka::cases().len(), 9),
                 ("list_pull", list_pull::cases().len(), 6),
+                ("parallel_repair", parallel_repair::cases().len(), 7),
                 ("livefeed", livefeed::cases().len(), 15),
                 ("livefeed news", livefeed::news_cases().len(), 3),
                 ("livefeed push", livefeed::push_cases().len(), 9),
@@ -218,13 +226,14 @@ mod tests {
                 ("owned_writer", owned_writer::cases().len(), 37),
                 ("owner_rpc", owner_rpc::cases().len(), 8),
                 ("peer_link", peer_link::cases().len(), 5),
+                ("rebalance", rebalance::cases().len(), 15),
                 ("repairskip", repairskip::cases().len(), 39),
                 ("replicate_many", replicate_many::cases().len(), 9),
                 ("restore", restore::cases().len(), 9),
                 ("scrub", scrub::cases().len(), 9),
                 ("seed", seed::cases().len(), 4),
                 ("storage", storage::cases().len(), 23),
-                ("store", store::cases().len(), 38),
+                ("store", store::cases().len(), 39),
                 ("suspend", suspend::cases().len(), 11),
                 ("sync", sync::cases().len(), 12),
                 ("tiered", tiered::cases().len(), 11),

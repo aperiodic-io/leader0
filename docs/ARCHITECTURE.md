@@ -217,6 +217,17 @@ lose an unsynced tail in a crash and log other records at those LSNs: it keeps i
 lowest open since (`Store::rejoin`, `Inventory` (`crates/models/src/mesh_a.rs`)). `Status` still lists every log
 (reading every summary): nodes no longer poll it.
 
+**A pass follows up to 8 peers at once** (`NodeOf::follow_peers`; ParallelRepair,
+crates/models/src/parallel_repair.rs), so one that takes requests and answers none holds up its own
+follow, not what the others have; past 8 such peers the others wait for their turn. The pass ends when
+every follow has: such a peer costs it a timeout for its list and one for its log. Peers hold the
+same logs: one follow fetches a log at a time, a page a turn, and one that meets a log being fetched
+goes on with the others of its page, then takes whichever is let go of first and fetches what is
+still missing (the other's peer may have failed). It waits a quarter of `rpc_timeout_ms` at most,
+then fetches the log too. Repair holds at most 8 pages of 4 MiB, plus a batch each, at a time. A
+node's first pass after a start still hears every peer, or its timeout, before it follows any
+(`NodeOf::look`).
+
 **What repair costs** (`NodeOf::repair_pass`, `peer_control`, `repair_peer`, `fetch_missing`):
 `leader0_repair_pass_seconds` (a histogram of completed passes, errors included, timed from
 taking the repair lock, the hand-off apart), `leader0_peer_requests_total{kind}` (outgoing
@@ -429,9 +440,9 @@ Not built: copies in segments of their own and a drop of the emptiest segment, w
 remove the rewriting and so the trade (an earlier change). Modelled first (`CopyBound` (`crates/models/src/store.rs`),
 `MC_copybound_emptiest`): at a stream retaining 7 of a cap of 8 it copies no more than the
 node takes in and cuts nothing, where the oldest-first drop copies more. It drops segments
-from the middle of the log, which the storage log, a writer log's floor and repair do not
-allow yet; `Emptiest` (`crates/models/src/emptiest.rs`) models that, and says what each needs
-(spec/README.md).
+from the middle of the log, which the storage log allows (`Log::begin_drop_segments`) and the
+store and the node do not use yet; `Emptiest` (`crates/models/src/emptiest.rs`) models that, and
+says what each needs (spec/README.md).
 
 1. Each stream's own retention runs first: it forgets the stream's oldest batches, oldest first
    by (append time, sequence, LSN), logically (`Store::trim_stream`).
@@ -458,12 +469,13 @@ and filtered under it (`Store::retained`, `Store::vacate`); the batches leave RA
 time (`Store::absorb`). Measured after it: the longest wait for the lock in a pass is 20 to
 40 ms (`private:results/copy-forward.md`).
 
-What an operator can size. A log's run in one segment is still filtered in one hold (no I/O),
-and a roll still writes the sealed segment's index on the WAL thread, with the log held: about
-0.3 s for 373k records (1.2 s before an earlier change), during which no append is acknowledged. Both grow
-with the records a segment holds, so a smaller `segment_size` bounds them (the copies of a
-pass do not: they are written in 4 MiB groups whatever the segment). `leader0_append_seconds`
-shows an append's wait, `leader0_retention_seconds` the pass, and
+What an operator can size. A log's run in one segment is still filtered in one hold (no I/O).
+A roll hands the sealed segment's index to a thread of its own (`leader0-seal`), and appends go
+on while it is written, at the preallocator's pace; until it is published the segment is read
+from RAM. A roll that comes before the last one's index is written waits for it. The filter's
+hold and the index's writing both grow with the records a segment holds, so a smaller `segment_size`
+bounds them (the copies of a pass do not: they are written in 4 MiB groups whatever the segment).
+`leader0_append_seconds` shows an append's wait, `leader0_retention_seconds` the pass, and
 `leader0_retention_copied_bytes_total` what it copied.
 
 Streams without a retention of their own keep what the node cap leaves, as before. A compacted

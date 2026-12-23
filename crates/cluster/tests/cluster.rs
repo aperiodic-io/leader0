@@ -2483,9 +2483,17 @@ mod props_tokens {
                 admin.control(1, &Control::Repair).await.unwrap();
                 admin.control(2, &Control::Repair).await.unwrap();
             }
-            let got = read(tenant.clone(), node, "acme/s").await.unwrap();
-            assert_eq!(got.kind, Kind::Batches);
-            assert!(!got.body.is_empty(), "node {node}");
+            // (a node slow to write its copy is no copy of the ack, and reads none of it yet)
+            let t = std::time::Instant::now();
+            loop {
+                let got = read(tenant.clone(), node, "acme/s").await.unwrap();
+                assert_eq!(got.kind, Kind::Batches);
+                if !got.body.is_empty() {
+                    break;
+                }
+                assert!(t.elapsed() < Duration::from_secs(10), "node {node}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             let pushed = tokio::time::timeout(Duration::from_secs(2), feed.next()).await;
             assert_eq!(pushed.unwrap().unwrap().unwrap().id.log.stream, "acme/s");
         }
@@ -2504,7 +2512,11 @@ mod props_tokens {
         assert!(e.to_string().contains("forbidden"), "{e}");
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
         assert!(tenant.control(0, &Control::Status).await.is_err());
-        assert!(status(&admin, 0).await.batches >= 2);
+        let t = std::time::Instant::now();
+        while status(&admin, 0).await.batches < 2 {
+            assert!(t.elapsed() < Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         // no client token makes a peer, and no token at all gets in
         let t = Duration::from_secs(2);
         for (token, node_id, ok) in [
@@ -7275,16 +7287,12 @@ mod model_metrics {
         let n2 = start(&c, 2).await;
         assert!(pass(&n2).await.1.is_empty());
         let m2 = n2.local.metrics();
-        assert_eq!(
-            one(&m2, "leader0_repair_fetched_bytes_total", "peer=\"0\""),
-            bytes,
-            "{m2}"
-        );
-        assert_eq!(
-            one(&m2, "leader0_repair_fetched_bytes_total", "peer=\"1\""),
-            0.0,
-            "{m2}"
-        );
+        // (both hold them, and are followed at once: from either, and each batch from one)
+        let from = |peer| {
+            let peer = format!("peer=\"{peer}\"");
+            one(&m2, "leader0_repair_fetched_bytes_total", &peer)
+        };
+        assert_eq!(from(0) + from(1), bytes, "{m2}");
         assert_eq!(
             one(&m2, "leader0_replicated_events_total", "stream=\"*\""),
             10.0,

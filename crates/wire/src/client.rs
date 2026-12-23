@@ -1516,6 +1516,9 @@ mod props {
         addr
     }
 
+    /// When a node was sent each request.
+    type Sent = Arc<parking_lot::Mutex<Vec<tokio::time::Instant>>>;
+
     /// What a node does with a request (`node_that`).
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum As {
@@ -1525,20 +1528,23 @@ mod props {
         Silent,
     }
 
-    /// A node that is `is`, and when it was sent each request. `Silent` is a node that froze on
-    /// its first request: from then on it answers nothing, a hello neither.
-    async fn node_that(is: As) -> (Addr, Arc<parking_lot::Mutex<Vec<tokio::time::Instant>>>) {
+    /// A node that is `is`, when it was sent each request, and the port of one that refuses:
+    /// held until the test is done with it (`refusing`). `Silent` is a node that froze on its
+    /// first request: from then on it answers nothing, a hello neither.
+    async fn node_that(is: As) -> (Addr, Sent, Option<tokio::net::TcpSocket>) {
         use tokio::io::AsyncWriteExt;
-        let sent = Arc::new(parking_lot::Mutex::new(vec![]));
-        if is == As::Frozen {
-            return (frozen(), sent);
+        let sent = Sent::default();
+        match is {
+            As::Frozen => return (frozen(), sent, None),
+            As::Refuses => {
+                let (held, addr) = refusing();
+                return (addr, sent, Some(held));
+            }
+            As::Answers | As::Silent => {}
         }
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("tcp://{}", l.local_addr().unwrap());
         let addr = addr.parse().unwrap();
-        if is == As::Refuses {
-            return (addr, sent);
-        }
         let log = sent.clone();
         tokio::spawn(async move {
             while let Ok((mut c, _)) = l.accept().await {
@@ -1566,7 +1572,7 @@ mod props {
                 });
             }
         });
-        (addr, sent)
+        (addr, sent, None)
     }
 
     /// Why: a node slow to take a dial (busy, not frozen) still answers: one that takes longer
@@ -1630,11 +1636,12 @@ mod props {
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
             rt.block_on(async {
                 let (t, n) = (Duration::from_millis(600), kinds.len());
-                let (mut addrs, mut sent) = (vec![], vec![]);
+                let (mut addrs, mut sent, mut held) = (vec![], vec![], vec![]);
                 for &k in &kinds {
-                    let (a, s) = node_that(k).await;
+                    let (a, s, h) = node_that(k).await;
                     addrs.push(a);
                     sent.push(s);
+                    held.push(h);
                 }
                 let mut mc = MeshClient::new(addrs, "tok".into()).unwrap();
                 Arc::get_mut(&mut mc).unwrap().rpc_timeout = t;
@@ -2115,7 +2122,7 @@ mod props {
     /// nothing was asked of that one.
     #[tokio::test]
     async fn a_feed_and_a_request_sent_once_are_dialled_past_a_frozen_node() {
-        let (up, sent) = node_that(As::Answers).await;
+        let (up, sent, _) = node_that(As::Answers).await;
         let (nodes, body) = (vec![frozen(), up], Bytes::from_static(b"q"));
         for feed in [true, false] {
             // (a client that has not met the frozen node)

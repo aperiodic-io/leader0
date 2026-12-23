@@ -6,6 +6,13 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- The gateway's OTLP door fills `conversationId`, `operationName`, `requestModel`,
+  `inputTokens` and `outputTokens` (the `otel_traces` table's columns) from LangSmith's,
+  OpenInference's and Traceloop's attributes too, and files a record by their session ids
+  ([docs/OTLP.md](docs/OTLP.md)). A span or log record of Claude Code's `session.id` now has a
+  `conversationId`. A log record of no conversation and no trace, refused before, is stored in
+  `<prefix>/services/<service.name>`.
+
 - A cluster has up to 128 nodes, of any ids below 2^31; it had 32, of ids 0 to 31. The
   tests run one of 40. `leader0-node init --nodes N` writes the configs, and a node refuses more by
   name. Upgrade every node to this release before you give the cluster a list of more than 32 nodes
@@ -51,10 +58,20 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   (64 KiB beside its body's bytes, a fork's too, and one of a stream that is there). A request with
   no body and no `Content-Length` is no longer charged the most a body may be.
 
+- A Durable Streams fork (`Stream-Forked-From`) at its source's end holds every message the source
+  was acknowledged, whichever gateway stored it. Before, a gateway that held the source from
+  earlier forked it without what was stored through another since. A fork asked just after an
+  append is taken; before, it could be refused with "Stream-Fork-Offset is past the stream's end"
+  (400), as the node had not heard yet that the append was acknowledged. A node still behind is
+  503: ask again.
+
 - The MCP and A2A doors hold a request's room (`inflight_bytes`) until the message, update or
   task it carries is stored, not until it is parsed, and its write takes no more beside it.
   An A2A send that waits, and a stream, no longer hold their message and task as parsed values
   while they last (8 waits of 420 KB held 1 GB of memory and 3 MB of room).
+- A repair pass follows up to 8 peers at once, so a peer that takes requests and answers none no
+  longer holds up what the others have. An empty node takes its logs from its peers side by side,
+  each log from one of them.
 - A node asks its peers which list of nodes they go by naming its own, and a peer that goes by the
   same answers so in place of sending it (`leader0_lists_pulled_total` counts the lists sent). Before,
   every node was sent every peer's whole list each repair pass. A node of the release before answers
@@ -78,6 +95,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 - The control plane takes a vote, a leader's entries and a snapshot only from the node they name.
   Before, any peer could stand for election, or lead, in another's name. (Which node a peer is, is
   still what it says as it connects with the peers' token.)
+- A restarted `leader0-node-single` reads back the ids of every batch its log retains from within
+  `dedup_window_ms` (up to the caps, `dedup_max_entries` and `dedup_max_total_entries`), wherever
+  in the log a delete's or a retention pass's copies of older batches lie.
+
 - An owned stream whose copies are lowered from 5 to 3 (or 5 to 2, 3 to 1) keeps every event its last
   owner had acknowledged. Before, the nodes that stay could settle without that owner's log, when it
   was on the nodes the list left out and few of the others, and the next owner numbered over its
@@ -187,6 +208,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   lifts it, and `suspend --take` goes on from a run that died (docs/ARCHITECTURE.md). Once a
   cluster has suspended a prefix, its control plane's snapshot is of format 9, which the release
   before refuses by name.
+- A node's checkpoint no longer undoes a later one. Two could be under way at once in a cluster (a
+  retention pass's, and one as streams move between nodes), and the older one, written last, put
+  back what the other had saved: after a restart the node had forgotten what a stream's owner had
+  told it, or what retention dropped.
 
 ## [0.9.0] - 2026-12-15
 
