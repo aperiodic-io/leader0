@@ -750,7 +750,6 @@ static action reader_node(fake *f, uint8_t kind, const uint8_t *b, size_t n, uin
         f->appends++;
         *rk = K_ERROR;
         buf_str(out, "not this one");
-        return REPLY;
     } else if (!strcmp(op, "read_cursor")) {
         *rk = K_BATCHES;
         if (f->state == 1 && json_get(&d.root, "cursor")->n == 0) {
