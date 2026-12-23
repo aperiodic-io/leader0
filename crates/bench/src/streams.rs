@@ -137,9 +137,19 @@ impl Nodes {
                 }
             });
         }
-        let mut lat = vec![];
+        let (mut lat, mut failed) = (vec![], None);
         while let Some(l) = js.join_next().await {
-            lat.extend(l??);
+            match l? {
+                Ok(l) => lat.extend(l),
+                // (no more are begun, and those in flight end: what they are acknowledged counts)
+                Err(e) => {
+                    next.store(n, Relaxed);
+                    failed.get_or_insert(e);
+                }
+            }
+        }
+        if let Some(e) = failed {
+            return Err(e);
         }
         Ok((lat, clock::elapsed(start).as_secs_f64()))
     }
@@ -275,8 +285,8 @@ impl Nodes {
         let (cs, mut js, start) = (self.clients()?, JoinSet::new(), clock::now());
         let warmup = Duration::from_secs(a.warmup);
         let all = (a.warmup + a.duration) * a.rate;
-        let mut warming = true;
-        while sent < all {
+        let (mut warming, mut failed) = (true, None);
+        while sent < all && failed.is_none() {
             if warming && clock::elapsed(start) >= warmup {
                 (warming, *e2e.lock().unwrap()) = (false, vec![]);
             }
@@ -319,12 +329,15 @@ impl Nodes {
                 });
             }
             while let Some(r) = js.try_join_next() {
-                r??;
+                failed = failed.or(r?.err());
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         while let Some(r) = js.join_next().await {
-            r??;
+            failed = failed.or(r?.err());
+        }
+        if let Some(e) = failed {
+            return Err(e);
         }
         let secs = clock::elapsed(start).saturating_sub(warmup).as_secs_f64();
         // (the last events reach their feeds)
@@ -419,5 +432,103 @@ mod tests {
             (&json!(1000.0), &json!(1000.0))
         );
         assert_eq!(latency(&mut [])["p99_ms"], json!(0.0));
+    }
+
+    /// Every step against a node: what it reports is what the node was sent, and `ends` holds the
+    /// node to it, so an append acknowledged and lost fails the run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_steps_measure_a_node_and_hold_it_to_what_it_acknowledged() {
+        use clap::Parser;
+        let t = tempfile::tempdir().unwrap();
+        let (_held, at) = leader0_node::test_util::reserve();
+        let mut c = leader0_node::test_util::single(0, "d0", t.path().join("n"), "tok".into());
+        c.listen_tcp = Some(at);
+        let node = leader0_cluster::node::Node::open(c).await.unwrap();
+        node.spawn_listeners().await.unwrap();
+        let line = "leader0-bench streams --copies 1 --streams 40 --active 4 --rate 200 --cold 20 \
+                    --subscribers 4 --duration 1 --warmup 1 --in-flight 8";
+        let cluster = t.path().join("cluster.json");
+        let mut args = Args::parse_from(line.split_whitespace());
+        args.cluster = cluster.clone();
+        let nodes = Nodes {
+            addrs: vec![format!("tcp://{at}").parse().unwrap()],
+            token: "tok".into(),
+            args: args.clone(),
+        };
+        let seqs: Arc<Vec<_>> = Arc::new((0..40).map(|_| AtomicU32::new(0)).collect());
+        let at_end = || seqs.iter().map(|s| s.load(Relaxed)).collect::<Vec<_>>();
+
+        let load = nodes.load(&seqs).await.unwrap();
+        assert_eq!((at_end(), &load["ack"]["n"]), (vec![1; 40], &json!(40)));
+        assert!(load["per_s"].as_f64().unwrap() > 40.0, "{load}");
+        let set = nodes.positions(&seqs).await.unwrap();
+        assert_eq!(set["ack"]["n"], json!(40));
+
+        // 200 a second for the warmup's second and the measured one, a fifth of them to any stream
+        let mix = nodes.mix(&seqs).await.unwrap();
+        let sent = at_end().iter().sum::<u32>() as u64 - 40;
+        assert_eq!(sent + mix["unsent"].as_u64().unwrap(), 400, "{mix}");
+        let [all, quiet, fed] = ["ack", "quiet_ack", "e2e"].map(|k| mix[k]["n"].as_u64().unwrap());
+        assert!(
+            all > 100 && all <= 200,
+            "the measured second's alone: {mix}"
+        );
+        assert!(quiet > 0 && quiet < all, "{mix}");
+        assert!(fed > 80 && fed <= 200, "the active streams' feeds: {mix}");
+        assert!(
+            (100.0..=201.0).contains(&mix["acked_per_s"].as_f64().unwrap()),
+            "{mix}"
+        );
+        assert_eq!(mix["errors"], json!(0));
+        let written = at_end().iter().filter(|&&n| n > 1).count();
+        assert!(written > 4, "quiet streams were written too");
+
+        // what a run kept, the next holds the node to; one more than it was sent is a loss
+        assert_eq!(nodes.ends(&seqs).await.unwrap()["streams"], json!(40));
+        let path = cluster.with_file_name("streams.seqs");
+        keep(&path, &seqs).unwrap();
+        args.steps = vec![Step::Ends];
+        let addrs = nodes.addrs.clone();
+        run(args.clone(), "tok".into(), addrs.clone())
+            .await
+            .unwrap();
+        seqs[7].fetch_add(1, Relaxed);
+        keep(&path, &seqs).unwrap();
+        let lost = run(args.clone(), "tok".into(), addrs.clone()).await;
+        assert!(
+            lost.unwrap_err()
+                .to_string()
+                .starts_with("1 ends of 40 streams")
+        );
+
+        // an append refused for good ends the run, and what was acknowledged is kept all the same
+        let seven = seqs[7].swap(0, Relaxed) - 1;
+        keep(&path, &seqs).unwrap();
+        args.steps = vec![Step::Load];
+        let once = |args| {
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                run(args, "tok".into(), addrs.clone()),
+            )
+        };
+        once(args.clone()).await.unwrap().unwrap_err();
+        let (was, now) = (at_end(), kept(&path, 40).unwrap());
+        assert!(
+            now[7] == 0 && now.iter().sum::<u32>() > was.iter().sum(),
+            "{now:?}"
+        );
+        // the mix's too: all but one stream then end where the kept sequences say
+        (args.steps, args.active) = (vec![Step::Mix], 40);
+        once(args.clone()).await.unwrap().unwrap_err();
+        let mut ends = kept(&path, 40).unwrap();
+        assert!(ends.iter().sum::<u32>() > now.iter().sum(), "{ends:?}");
+        ends[7] = seven;
+        keep(
+            &path,
+            &ends.into_iter().map(AtomicU32::new).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        args.steps = vec![Step::Ends];
+        once(args).await.unwrap().unwrap();
     }
 }
