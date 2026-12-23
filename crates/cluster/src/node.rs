@@ -1377,9 +1377,7 @@ impl<T: Tenancy> NodeOf<T> {
                             .map(|m| (m.id as u64, m.domain.clone()))
                             .collect();
                         let swap = c.replace_voter(&list, m.version > 0, grace).await;
-                        if let Err(e) = swap {
-                            tracing::warn!("a voter of the control plane is not replaced: {e:#}");
-                        }
+                        let _ = swap.inspect_err(|e| tracing::warn!("no voter is replaced: {e:#}"));
                     }));
                 }
                 tokio::time::sleep(Duration::from_millis(crate::control::CONFIRM_MS)).await;

@@ -1791,22 +1791,17 @@ impl<T: Tenancy> ConsensusOf<T> {
         by_list: bool,
         grace: Duration,
     ) -> anyhow::Result<Option<VoterChange>> {
+        use openraft::async_runtime::watch::WatchReceiver;
         let Some(term) = self.led_term() else {
             return Ok(None);
         };
         // (a voter this leader never heard from is silent since it leads, as first seen here)
         let now = crate::clock::tokio_now();
-        let led = {
-            let mut since = self.led_since.lock();
-            let this = since.filter(|l| l.0 == term).unwrap_or((term, now));
-            *since = Some(this);
-            now - this.1
-        };
+        let led = now - self.leads_since(term, now);
         // (nor does a list take a vote sooner: a leader that has just started may go by one
         // older than its peers', which it learns within the grace, three probes of them at least)
         let by_list = by_list && led > grace;
         let (voters, rejoin, silent, spare) = {
-            use openraft::async_runtime::watch::WatchReceiver;
             let m = self.raft.metrics();
             let m = m.borrow_watched();
             let membership = m.membership_config.membership();
@@ -1839,11 +1834,18 @@ impl<T: Tenancy> ConsensusOf<T> {
             return Ok(None);
         };
         // (given up as an operator's is, `ask`: a step done is done, and the next call goes on)
-        match tokio::time::timeout(PATIENCE, self.change_local(change)).await?? {
-            Some(Ok(_)) => Ok(Some(change)),
-            Some(Err(why)) => bail!("{change:?} refused: {why}"),
-            None => Ok(None),
-        }
+        let done = tokio::time::timeout(PATIENCE, self.change_local(change)).await??;
+        let done = done
+            .transpose()
+            .map_err(|why| anyhow::anyhow!("{change:?} refused: {why}"))?;
+        Ok(done.map(|_| change))
+    }
+
+    /// When this node, leading in `term`, was first seen to by `replace_voter`: `now`, if by this.
+    fn leads_since(&self, term: u64, now: tokio::time::Instant) -> tokio::time::Instant {
+        let mut led = self.led_since.lock();
+        let first = led.filter(|l| l.0 == term).unwrap_or((term, now));
+        led.insert(first).1
     }
 
     /// The leader this node is, as of its committed vote: None if it does not lead.
@@ -1886,12 +1888,8 @@ impl<T: Tenancy> ConsensusOf<T> {
         let Ok(_alone) = tokio::time::timeout(PATIENCE / 2, self.changing.lock()).await else {
             return Ok(None);
         };
-        let Members {
-            voters,
-            learners,
-            rejoining,
-            ..
-        } = self.members();
+        let m = self.members();
+        let (voters, learners, rejoining) = (m.voters, m.learners, m.rejoining);
         let refused = |why: String| Ok(Some(Err(why)));
         let (promote, demote) = match c {
             VoterChange::Promote(id) => (Some(id), None),

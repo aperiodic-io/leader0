@@ -8932,3 +8932,69 @@ mod model_accept {
         }
     }
 }
+
+/// Why: which voter is replaced is `Consensus::replace_voter`'s; that a node asks for it, with the
+/// list it goes by, is its own loop's (`open_control`). Over TCP, a voter stopped for longer than
+/// `replace_after_ms` gives its place to the learner; unset, it stays a voter.
+mod model_voter_replaced {
+    use super::*;
+
+    async fn voters(mc: &MeshClient, node: usize) -> Vec<u64> {
+        match mc.control(node, &Control::Voters { change: None }).await {
+            Ok(ControlResp::Voters { voters, .. }) => voters,
+            r => panic!("{r:?}"),
+        }
+    }
+
+    /// Of four nodes the first three vote. The voters once node 2 has been stopped for a while.
+    async fn after_a_stop(replace_after_ms: Option<u64>, want: &[u64]) -> Vec<u64> {
+        let mut c = cluster(4, &["a", "b", "c", "d"]);
+        for cfg in &mut c.cfgs {
+            cfg.control = true;
+            cfg.repair_interval_ms = 300;
+            cfg.replace_after_ms = replace_after_ms;
+        }
+        let mut nodes = vec![];
+        for i in 0..4 {
+            nodes.push(start(&c, i).await);
+        }
+        let mc = client(&c).await;
+        let t = std::time::Instant::now();
+        // (a node that starts after the first leader is rejoins: it gives up its vote until it holds
+        // the log, and names the voters it has read so far meanwhile)
+        let settled = |n: &Arc<Node>| {
+            let m = n.local.metrics();
+            m.lines().any(|l| l == "leader0_control_rejoining 0")
+        };
+        loop {
+            match mc.control(0, &Control::Voters { change: None }).await {
+                Ok(ControlResp::Voters {
+                    leader: Some(_),
+                    voters,
+                    learners,
+                    ..
+                }) if voters == [0, 1, 2] && learners == [3] && nodes.iter().all(settled) => break,
+                r => assert!(t.elapsed() < PATIENCE, "no first start: {r:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        nodes[2].shutdown().await;
+        let t = std::time::Instant::now();
+        while voters(&mc, 0).await != want && t.elapsed() < PATIENCE {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if replace_after_ms.is_none() {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+        }
+        voters(&mc, 0).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_s_loop_replaces_a_voter_stopped_for_the_grace_and_only_if_it_is_set() {
+        let (set, unset) = tokio::join!(
+            after_a_stop(Some(4_000), &[0, 1, 3]),
+            after_a_stop(None, &[0, 1, 2])
+        );
+        assert_eq!((set, unset), (vec![0, 1, 3], vec![0, 1, 2]));
+    }
+}
