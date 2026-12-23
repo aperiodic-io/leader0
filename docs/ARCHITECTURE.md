@@ -787,6 +787,14 @@ file edited and no node restarted.
   tenant is confined to `<tenant>/` as a config's token is to its prefixes, counted and
   metered to that prefix's ledger (`GET /v1/usage` answers for it), and held to its class's
   `append_bytes_per_s` across the cluster (Fair shares).
+- **A batch sent again is metered once.** A node that held the batch answers `Duplicate` (as
+  durable as `Ok`), and the frames door meters `Ok` alone. A
+  batch first stored by an attempt that ended `Unknown` (too few copies in time, or its answer to
+  the gateway lost), sent to two nodes at once, or that a repair pass brought to a peer before its
+  own replicate did, may be answered `Duplicate` every time, and is then never metered: the
+  tenant's favour. One acknowledged on fewer copies than a majority of the stream's nodes and sent
+  again to a node that has none of them is new to it, `Ok`, and metered again. An event sent again at the HTTP door with its `Idempotency-Key` is still
+  metered each time.
 - **A tenant's quota** is its class's `stored_bytes` (`leader0-node class --stored-bytes`):
   the bytes its streams hold on the nodes' disks, every copy counted (a tenant on three
   copies stores three times its events, and is billed so). A gateway sums what each node

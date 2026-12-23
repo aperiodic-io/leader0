@@ -317,28 +317,28 @@ impl<A: Addon> LocalNode<A> {
                 return x.append(copies, bytes).await;
             }
             let t = crate::clock::now();
-            let (ack, dup) = node.append_here(copies, bytes).await;
-            node.appended(&ack, dup, t);
+            let ack = node.append_here(copies, bytes).await;
+            node.appended(&ack, t);
             ack
         })
         .await
     }
 
     /// An append's answer, timed from `t` (`leader0_append_seconds`).
-    pub fn appended(&self, ack: &Ack, dup: bool, t: Instant) {
+    pub fn appended(&self, ack: &Ack, t: Instant) {
         let outcome = match ack.status {
-            AckStatus::Ok if !dup => 0,
-            AckStatus::Ok | AckStatus::Duplicate => 1,
+            AckStatus::Ok => 0,
+            AckStatus::Duplicate => 1,
             AckStatus::Rejected | AckStatus::Conflict => 2,
             AckStatus::Unknown => 3,
         };
         self.append_seconds[outcome].observe_since(t);
     }
 
-    /// One node's append: the batch logged here (`begin_local`, then `finish_local`), and
-    /// whether the node held it already. A cluster's append runs the same pair beside the
-    /// peers' copies (`Node::append_timed`).
-    async fn append_here(&self, copies: u8, bytes: Bytes) -> (Ack, bool) {
+    /// One node's append: the batch logged here (`begin_local`, then `finish_local`), `Duplicate`
+    /// if the node held it already. A cluster's append runs the same pair beside the peers'
+    /// copies (`Node::append_timed`).
+    async fn append_here(&self, copies: u8, bytes: Bytes) -> Ack {
         let crc = batch_ident(&bytes);
         let reject = Ack {
             status: AckStatus::Rejected,
@@ -348,18 +348,18 @@ impl<A: Addon> LocalNode<A> {
         };
         let _permit = self.inflight.acquire().await; // (never closed)
         let Ok(batch) = Batch::parse(bytes) else {
-            return (reject, false);
+            return reject;
         };
         let held = || self.store.has(&batch.id, batch.ident());
         let Some(_gate) = self.plain_write_gate(&batch.id.log.stream, held).await else {
-            return (reject, false);
+            return reject;
         };
         if copies != 1
             || self.too_large(&batch)
             || self.logs_full(&batch)
             || self.compacted_full(&batch)
         {
-            return (reject, false); // cannot possibly satisfy: no side effects yet
+            return reject; // cannot possibly satisfy: no side effects yet
         }
         let unknown = Ack {
             status: AckStatus::Unknown,
@@ -369,7 +369,7 @@ impl<A: Addon> LocalNode<A> {
             Ok(x) => x,
             Err(e) => {
                 tracing::warn!("local store failed: {e}");
-                return (unknown, false);
+                return unknown;
             }
         };
         let claims = submitted.as_ref().map_or(vec![], |q| q.claims.clone());
@@ -383,29 +383,30 @@ impl<A: Addon> LocalNode<A> {
                         c.appended_bytes += batch.bytes.len() as u64;
                     });
                 }
-                let ack = Ack {
-                    status: AckStatus::Ok,
+                Ack {
+                    status: match l {
+                        Local::Stored => AckStatus::Ok,
+                        _ => AckStatus::Duplicate,
+                    },
                     copies: 1,
                     nodes: 1 << self.cfg.id,
                     crc: ack_crc(crc),
-                };
-                (ack, matches!(l, Local::Duplicate))
+                }
             }
             Ok(Local::Closed(e)) => {
                 tracing::debug!("append refused: {e}");
-                (reject, false)
+                reject
             }
             Ok(Local::Conflict(e) | Local::Expired(e)) => {
                 tracing::debug!("append refused: {e}");
-                let conflict = Ack {
+                Ack {
                     status: AckStatus::Conflict,
                     ..reject
-                };
-                (conflict, false)
+                }
             }
             Err(e) => {
                 tracing::warn!("local store failed: {e}");
-                (unknown, false)
+                unknown
             }
         }
     }

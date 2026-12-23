@@ -1491,12 +1491,13 @@ mod props {
         });
     }
 
-    /// What a stand-in node answers an append with: an ack, a conflict, nothing (frozen after
+    /// What a stand-in node answers an append with: an ack, one of a batch it held, a conflict, nothing (frozen after
     /// its hello), or `Unknown` to its first append and an ack to the others; or its hello with
     /// no peer protocol (a node before frames), which a client refuses.
     #[derive(Clone, Copy, Debug)]
     enum Answer {
         Acks,
+        Holds,
         Conflicts,
         Silent,
         UnknownFirst,
@@ -1539,6 +1540,7 @@ mod props {
                         }
                         let status = match how {
                             Answer::Acks | Answer::Old => AckStatus::Ok,
+                            Answer::Holds => AckStatus::Duplicate,
                             Answer::Conflicts => AckStatus::Conflict,
                             Answer::Silent => continue,
                             Answer::Unknown => AckStatus::Unknown,
@@ -1696,8 +1698,8 @@ mod props {
         rt.block_on(async {
             let (t, hedge) = (Duration::from_secs(4), Duration::from_millis(400));
             let mut cases = vec![];
-            for k in 0..27usize {
-                let how = [k % 3, k / 3 % 3, k / 9].map(|x| [Acks, Conflicts, Silent][x]);
+            for k in 0..64usize {
+                let how = [k % 4, k / 4 % 4, k / 16].map(|x| [Acks, Holds, Conflicts, Silent][x]);
                 for start in 0..3 {
                     cases.push((how, start));
                 }
@@ -1706,7 +1708,7 @@ mod props {
                 // the reference: the nodes in turn from `start`
                 let order: Vec<usize> = (0..3).map(|i| turn(start, i, 3)).collect();
                 let first = order.iter().position(|&i| !matches!(how[i], Silent));
-                let acks = first.is_some_and(|p| matches!(how[order[p]], Acks));
+                let acks = first.is_some_and(|p| matches!(how[order[p]], Acks | Holds));
                 let t = if acks { Duration::from_secs(3600) } else { t };
                 let mut nodes = vec![];
                 for h in how {
@@ -1723,7 +1725,7 @@ mod props {
                 let took = crate::clock::now() - begun;
                 let case = format!("{how:?} from {start}: {r:?} in {took:?}");
                 match first.map(|p| (p, how[order[p]])) {
-                    Some((p, Acks)) => {
+                    Some((p, Acks | Holds)) => {
                         let r = r.as_ref().map(|r| (r.node, r.attempts)).ok();
                         assert_eq!(r, Some((order[p], p as u32 + 1)), "{case}");
                     }

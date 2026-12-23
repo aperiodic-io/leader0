@@ -6817,7 +6817,7 @@ mod model_acked {
                 epoch: 1,
             };
             let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
-            let (ack, _) = nodes[0].append_timed(1, b, vec![]).await;
+            let ack = nodes[0].append_timed(1, b, vec![]).await;
             assert_eq!(ack.status, AckStatus::Ok);
         }
         let (fetched, errors) = nodes[1].repair_pass().await;
@@ -7269,7 +7269,7 @@ mod model_acked {
         assert_eq!((ack.status, ack.copies), (AckStatus::Unknown, 0));
         assert!(!held(1));
         // repair under the floor fetches nothing, and says why
-        let (ack, _) = nodes[0].append_timed(1, b(1), vec![]).await;
+        let ack = nodes[0].append_timed(1, b(1), vec![]).await;
         assert_eq!(ack.status, AckStatus::Ok);
         // (lists asked before the passes: the node's looks at its start)
         let lists = |m: &str| -> u64 {
@@ -7285,7 +7285,7 @@ mod model_acked {
         // over it by less than the page it fetches: it waits, the page counted whole (a 4 MiB
         // page uncounted wrote past a 1 MiB floor, review of the gate)
         let big = Batch::encode(&log, 2, &[(2, &vec![7u8; 600 << 10][..])]).unwrap();
-        let (ack, _) = nodes[0].append_timed(1, big, vec![]).await;
+        let ack = nodes[0].append_timed(1, big, vec![]).await;
         assert_eq!(ack.status, AckStatus::Ok);
         nodes[1]
             .local
@@ -7372,7 +7372,7 @@ mod model_acked {
         };
         // node 0 holds it and counts it for node 1, its append's attempts over; node 1 took the
         // replicate and recorded it, and its answer went nowhere
-        let (ack, _) = nodes[0].append_timed(1, bytes.clone(), vec![]).await;
+        let ack = nodes[0].append_timed(1, bytes.clone(), vec![]).await;
         assert_eq!(ack.status, AckStatus::Ok);
         nodes[0].track(&batch, 1 << 1);
         nodes[0].confirmed(&id, 0);
@@ -7473,7 +7473,7 @@ mod model_acked {
             epoch: 1,
         };
         let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
-        assert!(node.append_timed(1, b.clone(), vec![]).await.0.is_success());
+        assert!(node.append_timed(1, b.clone(), vec![]).await.is_success());
         let syncs = node.local.counters().fsyncs;
         let ask = Control::Lacks {
             log,
@@ -7542,14 +7542,14 @@ mod model_acked {
             Batch::encode(&log, 0, &[(0, b"x")]).unwrap()
         };
         once.store(true, Ordering::Release);
-        let (ack, _) = node.append_timed(2, batch("s0"), vec![peer.clone()]).await;
+        let ack = node.append_timed(2, batch("s0"), vec![peer.clone()]).await;
         assert!(!ack.is_success(), "no success for a write that failed here");
         assert_eq!(*sent.lock(), ["s0"], "the peer was sent it");
         assert!(!once.load(Ordering::Acquire), "the fault fired");
         assert!(node.local.is_fatal(), "the node is fenced");
-        let (ack, _) = node.append_timed(2, batch("s1"), vec![peer]).await;
+        let ack = node.append_timed(2, batch("s1"), vec![peer]).await;
         assert!(!ack.is_success(), "it takes nothing more");
-        let (ack, _) = node.append_timed(1, batch("s2"), vec![]).await;
+        let ack = node.append_timed(1, batch("s2"), vec![]).await;
         assert!(!ack.is_success(), "not even a write to itself alone");
     }
 
@@ -7765,7 +7765,7 @@ mod model_acked {
                 epoch: 1,
             };
             let bytes = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
-            let (ack, _) = nodes[0].append_timed(1, bytes.clone(), vec![]).await;
+            let ack = nodes[0].append_timed(1, bytes.clone(), vec![]).await;
             assert_eq!(ack.status, AckStatus::Ok);
             nodes[0].track(&Batch::parse(bytes).unwrap(), peers);
             let id = BatchId { log, first_seq: 0 };
@@ -7829,7 +7829,7 @@ mod model_acked {
         // one it never held, then one it holds
         for (log, bytes, held) in [counted("never", false), counted("held", true)] {
             if held {
-                let (ack, _) = node.append_timed(1, bytes.clone(), vec![]).await;
+                let ack = node.append_timed(1, bytes.clone(), vec![]).await;
                 assert_eq!(ack.status, AckStatus::Ok);
             }
             node.track(&Batch::parse(bytes).unwrap(), 1 << 1);
@@ -7859,7 +7859,7 @@ mod model_acked {
         for seq in 0..3 {
             let bytes = Batch::encode(&log, seq, &[(seq, b"x")]).unwrap();
             let targets = nodes[0].targets("s");
-            let (ack, _) = nodes[0].append_timed(1, bytes, targets).await;
+            let ack = nodes[0].append_timed(1, bytes, targets).await;
             assert_eq!(ack.status, AckStatus::Ok);
         }
         // the acks are recorded as the replies land, after the appends answered and in any
@@ -7898,7 +7898,7 @@ mod model_acked {
                 let bytes = Batch::encode(&log, seq, &[(seq, b"x")]).unwrap();
                 let targets = node.targets("s");
                 assert_eq!(
-                    node.append_timed(1, bytes, targets).await.0.status,
+                    node.append_timed(1, bytes, targets).await.status,
                     AckStatus::Ok
                 );
             }

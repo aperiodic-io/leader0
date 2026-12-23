@@ -3252,8 +3252,8 @@ impl<T: Tenancy> NodeOf<T> {
     /// `copies` of them in distinct failure domains (`leader0_append_seconds` times it).
     async fn append_to(self: &Arc<Self>, copies: u8, bytes: Bytes, targets: Vec<Arc<Peer>>) -> Ack {
         let t = crate::clock::now();
-        let (ack, dup) = self.append_timed(copies, bytes, targets).await;
-        self.local.appended(&ack, dup, t);
+        let ack = self.append_timed(copies, bytes, targets).await;
+        self.local.appended(&ack, t);
         ack
     }
 }

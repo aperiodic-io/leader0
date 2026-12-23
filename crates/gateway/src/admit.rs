@@ -16,7 +16,15 @@ pub type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + Sync + 'a>>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Use {
     Requests,
-    /// Events acknowledged as stored, and their bytes as a reader gets them back.
+    /// Events acknowledged as stored, and their bytes as a reader gets them back. A batch a
+    /// tenant's SDK sends again through the frames door is counted once: the node that held it
+    /// says `Duplicate`, and only `Ok` is counted.
+    /// Limitation: one that something else stored first (an attempt whose answer the gateway
+    /// did not get, or got as `Unknown`; a repair pass), and every answer calls held, is not
+    /// counted; one acknowledged on less than a majority, and sent again to a node without a
+    /// copy, is counted again (docs/ARCHITECTURE.md). Remember the batches counted, at each
+    /// gateway, if that adds up.
+    /// An event sent again at the HTTP door with its `Idempotency-Key` is counted each time.
     AppendedEvents,
     AppendedBytes,
     /// What the appends carried: an HTTP request's body, a frame's batch.

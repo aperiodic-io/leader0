@@ -765,7 +765,9 @@ impl Gateway {
                 if a.is_success() {
                     t.counts.appends.fetch_add(1, Ordering::Relaxed);
                     (t.counts.append_bytes).fetch_add(batch.len() as u64, Ordering::Relaxed);
-                    if t.held.meters() {
+                    // (`Ok`: stored by this append. A `Duplicate` was stored by one before it,
+                    // metered then unless that one's answer never came: `Use::AppendedEvents`)
+                    if a.status == AckStatus::Ok && t.held.meters() {
                         let (events, bytes) = logical(batch.clone());
                         t.meter(Use::AppendedEvents, events);
                         t.meter(Use::AppendedBytes, bytes);
@@ -1714,14 +1716,11 @@ mod model_admit {
         Batch::encode(&log, 0, &[(0, payload)]).unwrap()
     }
 
-    /// Why: a tenant through the frames door is admitted and metered by its tenancy whatever
-    /// it asks: an append's events, a read's and a feed's events as the reader rebuilds them,
-    /// and a feed as a request. A key's tenant is whoever the tenancy says (`Admit::key`): it
-    /// writes under its own prefix and is held to its quota (refused, and counted refused).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn each_request_through_the_door_is_admitted_and_metered_by_its_tenancy() {
+    /// A door over one node, its tenancy one that counts: `acme` a token for `acme/`. The
+    /// directory and the port are the node's, held as long as the door is used.
+    async fn door() -> (Arc<Gateway>, Arc<Counted>, Addr, impl Sized) {
         let dir = tempfile::tempdir().unwrap();
-        let (_held, node_at) = leader0_node::test_util::reserve();
+        let (held, node_at) = leader0_node::test_util::reserve();
         let mut node = NodeConfig::single(0, "d0", dir.path().into(), "tok".into());
         (node.segment_size, node.listen_tcp) = (1 << 20, Some(node_at));
         let node = Node::open_as(node).await.unwrap();
@@ -1732,13 +1731,54 @@ mod model_admit {
         );
         let cfg: Config = serde_json::from_str(&config).unwrap();
         let counted = Counted::new();
-        counted.grant("pk_kilo_k1_s3cret", "kilo/", Room::None);
-        counted.grant("pk_lima_k1_s3cret", "lima/", Room::Full);
         let admit = counted.clone();
         let shared = Shared::open(&cfg, move |_| admit as Arc<dyn Admit>).unwrap();
         let gw = Gateway::open_with(cfg, shared);
         let at = gw.spawn_listener("127.0.0.1:0".parse().unwrap()).await;
         let addr: Addr = format!("tcp://{}", at.unwrap()).parse().unwrap();
+        (gw, counted, addr, (dir, held, node))
+    }
+
+    /// Why: a client whose ack was lost or late sends its batch again, and the node, which
+    /// holds it, stores nothing: the tenant is charged for the batch once, however often it is
+    /// sent, alone or in a frame of several, and for each request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_batch_sent_again_is_metered_once() {
+        let (_gw, counted, addr, _node) = door().await;
+        let acme = MeshClient::new(vec![addr], "acme".into()).unwrap();
+        let used = |u| counted.used("acme/", u);
+        let (one, two) = (batch("acme/s", b"hello"), batch("acme/t", b"hi"));
+        let stored = (2, 7, (one.len() + two.len()) as u64);
+        let first = acme.append(0, &one, 1).await.unwrap();
+        assert_eq!(first.ack.status, AckStatus::Ok);
+        let again = acme.append(0, &one, 1).await.unwrap();
+        assert_eq!(again.ack.status, AckStatus::Duplicate);
+        // (a frame of both: one is stored already, the other is not)
+        for _ in 0..2 {
+            let parts = [encode_append(1, &one), encode_append(1, &two)];
+            let body = encode_append_many(&parts);
+            let got = acme.call(0, Kind::AppendMany, body).await.unwrap();
+            let acks = decode_acks(got.body, 2).unwrap();
+            assert!(acks.iter().all(|a| a.is_success()));
+        }
+        let got = (
+            used(Use::AppendedEvents),
+            used(Use::AppendedBytes),
+            used(Use::AppendedWireBytes),
+        );
+        assert_eq!(got, stored);
+        assert_eq!(used(Use::Requests), 6, "each time it is sent is a request");
+    }
+
+    /// Why: a tenant through the frames door is admitted and metered by its tenancy whatever
+    /// it asks: an append's events, a read's and a feed's events as the reader rebuilds them,
+    /// and a feed as a request. A key's tenant is whoever the tenancy says (`Admit::key`): it
+    /// writes under its own prefix and is held to its quota (refused, and counted refused).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_request_through_the_door_is_admitted_and_metered_by_its_tenancy() {
+        let (gw, counted, addr, node) = door().await;
+        counted.grant("pk_kilo_k1_s3cret", "kilo/", Room::None);
+        counted.grant("pk_lima_k1_s3cret", "lima/", Room::Full);
         let through = |token: &str| MeshClient::new(vec![addr.clone()], token.into()).unwrap();
         let (acme, used) = (through("acme"), |p: &str, u| counted.used(p, u));
         // an append, metered as its events

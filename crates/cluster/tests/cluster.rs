@@ -3414,7 +3414,7 @@ mod props_placement {
                     let ack = f
                         .ok()
                         .and_then(|f| leader0_cluster::node::parse_frame_ack(&f).ok());
-                    if ack.is_some_and(|a| a.status == AckStatus::Ok) {
+                    if ack.is_some_and(|a| a.is_success()) {
                         return;
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -4450,11 +4450,10 @@ mod props_placement {
             .call(out, Kind::Append, encode_append(2, &batch(stream, 0)))
             .await;
         let ack = Ack::decode(f.unwrap().body).unwrap();
-        assert_eq!(
-            (ack.status, ack.nodes),
-            (AckStatus::Ok, mask(&its[1..])),
-            "{ack:?}"
-        );
+        // (`Duplicate` if the first node's replicate reached the others before its own disk
+        // failed: stored either way)
+        assert!(ack.is_success(), "{ack:?}");
+        assert_eq!(ack.nodes, mask(&its[1..]), "{ack:?}");
     }
 
     /// Why: a tenant's token is checked by the node the tenant asks, and a request passed on
@@ -5312,7 +5311,7 @@ mod props_move {
             .map(|r| r.ack)
             .unwrap_or_else(|e| panic!("{e:#}"));
         assert!(
-            ack.status != AckStatus::Ok || (ack.nodes & 0b011).count_ones() + 1 >= 2,
+            (ack.nodes & 0b011).count_ones() + 1 >= 2,
             "acknowledged on {:#b}: {{0, 1, 2}} hold one copy",
             ack.nodes
         );
@@ -5344,7 +5343,7 @@ mod props_move {
         let ack = (mc.append(2, &batch(stream, 0), 2).await)
             .map(|r| r.ack)
             .unwrap_or_else(|e| panic!("{e:#}"));
-        assert_eq!(ack.status, AckStatus::Ok, "{ack:?}");
+        assert!(ack.is_success(), "{ack:?}");
         assert_eq!(ack.copies, 2, "{ack:?}");
         assert_eq!(ack.nodes & 0b1111, 0b1111, "on {:#b}", ack.nodes);
     }
@@ -5379,7 +5378,7 @@ mod props_move {
             .map(|r| r.ack)
             .unwrap_or_else(|e| panic!("{e:#}"));
         assert!(
-            ack.status != AckStatus::Ok || (ack.nodes & 0b111).count_ones() >= 2,
+            (ack.nodes & 0b111).count_ones() >= 2,
             "acknowledged on {:#b} while 0 and 1 go by list 1",
             ack.nodes
         );
@@ -5389,7 +5388,7 @@ mod props_move {
         }
         settle(&nodes).await;
         let r = mc.append(3, &batch(&stream, 1), 2).await.unwrap();
-        assert_eq!(r.ack.status, AckStatus::Ok);
+        assert!(r.ack.is_success(), "{:?}", r.ack);
     }
 
     /// Why (Placement rule `forget_dropped`, `MC_move_end_forget_any`): a node taken out of
