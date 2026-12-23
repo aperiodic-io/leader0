@@ -35,6 +35,9 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 - The node's release tarballs and images hold `THIRD-PARTY.txt`, the licence and notice files of
   the crates built into `leader0-node` and `leader0-node-single`
   (in the images, under `/usr/share/doc/leader0/`).
+- The control plane takes a vote, a leader's entries and a snapshot only from the node they name.
+  Before, any peer could stand for election, or lead, in another's name. (Which node a peer is, is
+  still what it says as it connects with the peers' token.)
 - An owned stream whose copies are lowered from 5 to 3 (or 5 to 2, 3 to 1) keeps every event its last
   owner had acknowledged. Before, the nodes that stay could settle without that owner's log, when it
   was on the nodes the list left out and few of the others, and the next owner numbered over its
@@ -84,6 +87,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   a checkpoint, which it writes in the stream's log, and no longer from its start. Retention
   keeps a stream from its last checkpoint on, and the door serves what is kept (410 for what is
   not); before, a stream that retention had trimmed was 404.
+
+- The Python SDK holds a LangGraph checkpointer (`leader0_client.langgraph.Leader0Saver`,
+  docs/LANGGRAPH.md): a thread's checkpoints in a stream of the gateway, resumed by any process, and,
+  if it is `exclusive`, one run of a thread at a time.
 
 - The SDKs' packages carry the trace codec, for the encoders of their gateway clients: the npm
   package, and the Python wheel for Linux x86_64 with glibc 2.34 or newer. Elsewhere

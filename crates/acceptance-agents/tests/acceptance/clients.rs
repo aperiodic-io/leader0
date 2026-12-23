@@ -817,6 +817,41 @@ async fn claude_conforms(w: &mut Mesh, key: String) {
     assert_eq!(out.trim(), "14 stores", "{err}");
 }
 
+#[when(
+    regex = r#"^agent "(\w+)", a LangGraph graph on an exclusive Leader0 checkpointer, runs turns? ((?:"[\w -]+"(?:, | and )?)+) in thread "([\w-]+)" with key "(\w+)"$"#
+)]
+async fn langgraph_runs(w: &mut Mesh, name: String, turns: String, thread: String, key: String) {
+    let c = client(w, "the Python SDK", &key, &["langgraph", &thread]);
+    agent(w, name, &turns, &key, c).await;
+}
+
+#[when(regex = r#"^agent "(\w+)" starts turn "([\w :-]+)", and its model is asked$"#)]
+async fn agent_asked(w: &mut Mesh, name: String, turn: String) {
+    agent_starts(w, name.clone(), turn.clone()).await;
+    let said = (w.ext.get::<Replicas>().0.get_mut(&name).unwrap()).line();
+    assert_eq!(said["asked"], turn.as_str(), "{said}");
+}
+
+#[then(regex = r#"^agent "(\w+)" was refused with "([^"]+)"$"#)]
+async fn agent_refused(w: &mut Mesh, name: String, error: String) {
+    let said = w.ext.get::<Replicas>().0[&name].said.last().unwrap();
+    assert_eq!(said["error"].as_str(), Some(error.as_str()), "{said}");
+}
+
+#[then(
+    regex = r#"^LangGraph's conformance suite passes on a Leader0 checkpointer with key "(\w+)"$"#
+)]
+async fn langgraph_conforms(w: &mut Mesh, key: String) {
+    key_taken(w, &key).await;
+    let args = ["langgraph-conformance", "conformance"];
+    let (ok, out, err) = ran(client(w, "the Python SDK", &key, &args));
+    assert!(ok, "{out}{err}");
+    // (all of them: the suite skips, and does not fail, one that a saver lacks)
+    let want = "['copy_thread', 'delete_for_runs', 'delete_thread', 'delta_channel_history', \
+                'get_tuple', 'list', 'prune', 'put', 'put_writes']";
+    assert_eq!(out.lines().last(), Some(want), "{out}{err}");
+}
+
 /// Agent `name`, the process `c`: runs each of `turns`, and is kept.
 async fn agent(w: &mut Mesh, name: String, turns: &str, key: &str, mut c: Command) {
     key_taken(w, key).await;
