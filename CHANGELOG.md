@@ -203,6 +203,11 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   owners that claim at about the same moment can fence each other once each: an application that
   claims again on every fence takes turns, so it re-claims on `Reclaim` only.
 
+- A node's checkpoint no longer undoes a later one. Two could be under way at once in a cluster (a
+  retention pass's, and one as streams move between nodes), and the older one, written last, put
+  back what the other had saved: after a restart the node had forgotten what a stream's owner had
+  told it, or what retention dropped.
+
 ## [0.9.0] - 2026-12-15
 
 The first public release ([notes](docs/releases/0.9.0.md)).

@@ -684,6 +684,38 @@ fn a_checkpoint_cancelled_after_it_began_loses_no_acknowledged_batch() {
     });
 }
 
+/// Why: a node takes a checkpoint in its retention pass, and one before it says that it goes by
+/// a new list of nodes. The one begun first, written last, put back what the other had saved:
+/// what was on disk as that one returned was gone after a restart, and no later checkpoint wrote
+/// it, as nothing changed since (the Dormant model, `MC_dormant_two_at_once`).
+#[test]
+fn a_checkpoint_begun_before_another_ended_undoes_nothing_of_it() {
+    let d = tempfile::tempdir().unwrap();
+    let log = LogId {
+        stream: "s".into(),
+        writer: "w".into(),
+        epoch: 1,
+    };
+    rt().block_on(async {
+        let node = Node::open(config(d.path())).await.unwrap();
+        let b = Batch::encode(&log, 0, &[(1, b"e")]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        let store = node.store.clone();
+        let turn = store.turn().await;
+        let first = blocking(move || store.begin(turn)).await.unwrap();
+        node.store.gone_below(&log, 10);
+        let n = node.clone();
+        let second = tokio::spawn(async move { n.checkpoint().await });
+        // (time enough to be written, if it did not wait)
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        first.end(Ok(())).unwrap();
+        second.await.unwrap().unwrap();
+        drop(node); // killed
+        let node = Node::open(config(d.path())).await.unwrap();
+        assert_eq!(node.store.frontier(&log).contiguous, 10);
+    });
+}
+
 /// Why: under write caching a checkpoint's summaries count batches the log may not have
 /// synced yet, so the log syncs before the checkpoint is written (a power loss would leave
 /// summaries counting batches it lost); a checkpoint with nothing changed writes nothing and
