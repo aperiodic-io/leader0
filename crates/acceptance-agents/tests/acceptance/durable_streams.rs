@@ -282,3 +282,83 @@ async fn follow_again(w: &mut Mesh, stream: String) {
     );
     w.ext.get::<Durable>().sse = Some((c, out, tenant, stream));
 }
+
+/// `f` with the scenario's HTTP door the second gateway's.
+async fn at_second<T>(w: &mut Mesh, f: impl AsyncFnOnce(&mut Mesh) -> T) -> T {
+    let second = w.more_gateways.last().expect("a second gateway").1;
+    let first = w.http_port.replace(second);
+    let out = f(w).await;
+    w.http_port = first;
+    out
+}
+
+#[given("a second gateway of the same config")]
+async fn second_gateway(w: &mut Mesh) {
+    let port = NEXT_PORT.fetch_add(2, Ordering::Relaxed);
+    let cfg = std::fs::read(w.root().join("gateway.json")).unwrap();
+    let mut cfg: serde_json::Value = serde_json::from_slice(&cfg).unwrap();
+    cfg["listen_tcp"] = format!("127.0.0.1:{port}").into();
+    cfg["listen_http"] = format!("127.0.0.1:{}", port + 1).into();
+    let file = w.root().join("gateway-2.json");
+    std::fs::write(&file, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    let child = Command::new(gateway_bin())
+        .arg("--config")
+        .arg(file)
+        .env("RUST_LOG", "warn")
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(w.root().join("gateway-2.log")).unwrap())
+        .spawn()
+        .expect("spawn the second gateway");
+    w.more_gateways.push((child, port + 1));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while (tokio::net::TcpStream::connect(("127.0.0.1", port + 1)).await).is_err() {
+        assert!(Instant::now() < deadline, "the second gateway is not up");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[when(
+    regex = r#"^tenant "(\w+)" appends "([^"]*)" to durable stream "([\w-]+)" through the second gateway$"#
+)]
+async fn append_at_second(w: &mut Mesh, tenant: String, body: String, stream: String) {
+    at_second(w, async |w| append(w, tenant, body, stream).await).await
+}
+
+#[then(
+    regex = r#"^tenant "(\w+)" reads "([^"]*)" from durable stream "([\w-]+)", up to date( through the second gateway)?$"#
+)]
+async fn reads_up_to_date(
+    w: &mut Mesh,
+    tenant: String,
+    want: String,
+    stream: String,
+    second: String,
+) {
+    let read = async |w: &mut Mesh| {
+        let url = format!("{}?offset=-1", path(&stream));
+        let (status, said) = curl(w, &tenant, &["-i"], &url);
+        assert_eq!(status, 200, "{said}");
+        let (head, body) = said.split_once("\r\n\r\n").expect("a head");
+        let marked = head
+            .to_ascii_lowercase()
+            .contains("stream-up-to-date: true");
+        assert!(
+            !marked || body == want,
+            "a stale tail said up to date: {said}"
+        );
+        marked
+    };
+    // (a gateway that cannot tell yet says nothing of it, and is asked again)
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let marked = match second.is_empty() {
+            true => read(w).await,
+            false => at_second(w, read).await,
+        };
+        if marked {
+            return;
+        }
+        assert!(Instant::now() < deadline, "never told it is up to date");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
