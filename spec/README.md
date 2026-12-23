@@ -3565,20 +3565,18 @@ the entry that made it a learner, `change_membership` to add it), asked by the n
 `MC_wiped_voter`'s steps on the code, then the rule's with the leader stopped while the node
 is a learner; the history test wipes nodes among its faults.
 
-The lost vote, which the model abstracts, is closed in the code by argument: a gated node takes
-entries only from a leader no older than the newest vote among the answers of half the
-cluster, itself not counted, and nodes gated themselves not counted either (their votes are
+The lost vote, which this model abstracts, is `Voters`' (`tell`, above): a gated node takes
+entries only from a leader no older than the newest vote among the answers of a majority of each
+voter set its peers name, or of every other node, itself not counted, and nodes gated themselves
+not counted either (their votes are
 ones they do not remember; `consensus::props::a_gated_peer_s_answer_makes_no_floor`) (`Gate::Floor`: the leader that clears it is of at least that
 vote). Every leader it helped elect was elected by a
-majority, which meets every such half in a node other than it, whose vote is at least that
+majority, which meets every such majority in a node other than it, whose vote is at least that
 leader's; so no leader deposed before the wipe counts its answers, and it gives no vote until
 it holds a leader's log. A first start keeps the same floor (`Gate::Fresh`: it votes and
 takes entries at the floor and above) until its own vote reaches it, so a vote it forgot is
-not given again lower. **The floor is not model-checked yet**: the
-model has no terms, deposed leaders, partial answers or the half threshold, and the floor
-(`Gate::Floor`, `Gate::Fresh`, `told`'s `kept.len() * 2 >= voters`) has no switch and no
-failing config. Extending WipedVoter with them, two wipes among them, is a follow-up pull
-request. No test in the code sets up a leader deposed by the wiped node's lost vote.
+not given again lower. **Not model-checked**: the first start's floor (`Gate::Fresh`), and two
+directories lost at once (`Voters` loses one). No test in the code sets up a leader deposed by the wiped node's lost vote.
 
 A rejoin's membership changes are made only under the leader that read the membership
 (`Consensus::rejoin_at`, openraft's `Precondition::CommittedLeaderId`): a handler that

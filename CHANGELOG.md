@@ -37,7 +37,7 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   list (in `streams.redb`) is of format 5, which the release before refuses by name: wait for the metric to go before a rollback.
 
 - A control-plane voter started on an empty directory waits for a majority of each voter set the
-  other nodes name before it takes a leader's word, and its log says for which nodes. Before, half
+  other nodes name before it takes a leader's word, and its log says for which nodes, each minute. Before, half
   of them was enough, and it could help a deposed leader commit over a newer one's entries.
 
 - An owner's append that every node left in the list refused is answered as refused, not with an

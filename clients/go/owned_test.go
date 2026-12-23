@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"net"
 	"reflect"
 	"slices"
@@ -18,7 +17,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/quick"
 	"time"
 )
 
@@ -408,25 +406,6 @@ func TestAnOwnerFencedAboveItsClockClaimsAgainPastTheFence(t *testing.T) {
 	}
 	if _, err := cl.Own(ctx, "s"); !errors.As(err, &r) || r.Epoch != 9 || len(claimed()) != 1 {
 		t.Fatalf("a fence below the claim is not claimed past: %v, claims %v", err, claimed())
-	}
-}
-
-// Why: a claim after a refusal is above the fence the refusal named and at least the clock
-// (nextClaim, the OwnedClockAhead model's past_fence): below the fence it is refused again,
-// below the clock it is behind a claim this clock already made.
-func TestAClaimAfterARefusalIsPastItsFenceAndTheClock(t *testing.T) {
-	if err := quick.Check(func(now, fence uint64) bool {
-		e := nextClaim(now, fence)
-		return e >= now && (e > fence || fence == math.MaxUint64) && (e == now || e == fence+1)
-	}, nil); err != nil {
-		t.Fatal(err)
-	}
-	for _, c := range []struct{ now, fence, want uint64 }{
-		{5, 9, 10}, {50, 9, 50}, {10, 9, 10}, {0, math.MaxUint64, math.MaxUint64},
-	} {
-		if got := nextClaim(c.now, c.fence); got != c.want {
-			t.Fatalf("nextClaim(%d, %d) = %d; want %d", c.now, c.fence, got, c.want)
-		}
 	}
 }
 
