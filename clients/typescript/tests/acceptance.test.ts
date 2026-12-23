@@ -360,7 +360,8 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
   scenario("C16", { skip: !three }, async () => {
     const all = client();
     const pref = all.preferred("ts.own.stall");
-    const cl = client({ rpcTimeoutMs: 500 }, c.token, [c.dialAddrs[pref]]);
+    // (above the node's own timeout: an owner's append waits for every node's answer)
+    const cl = client({ rpcTimeoutMs: 2000 }, c.token, [c.dialAddrs[pref]]);
     const o = await cl.own("ts.own.stall");
     assert.equal(await o.append([{ timeUs: 1n, payload: "a" }]), 0n);
     await c.stop(pref);
@@ -375,6 +376,26 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     assert.ok(n.len === 1n || n.len === 2n, `len ${n.len}`);
     const read = await n.read(0n);
     assert.deepEqual(read.map((e) => dec.decode(e.payload)), n.len === 2n ? ["a", "b"] : ["a"]);
+  });
+
+  // every claim waits `rpc_timeout_ms` for its peers' promises, and a busy runner stalls a node
+  // for hundreds of ms: at 300 ms such a claim was answered "unknown". Peers stopped for 0.35 s:
+  // a new stream's claim (every node) with one stopped, then a later one (a majority) with both
+  test("a claim waits out peers that stall for a moment", { skip: !three }, async () => {
+    const cl = client();
+    const pref = cl.preferred("ts.claim.stall");
+    for (const after of [[1], [1, 2]]) {
+      const peers = after.map((k) => (pref + k) % 3);
+      for (const p of peers) await c.stop(p);
+      const claim = cl.own("ts.claim.stall");
+      claim.catch(() => {}); // (awaited below, after the peers run again)
+      try {
+        await sleep(350);
+      } finally {
+        for (const p of peers) c.cont(p);
+      }
+      await (await claim).append([{ timeUs: 1n, payload: "e" }]);
+    }
   });
 
   scenario("C17", { skip: !three }, async () => {

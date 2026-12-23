@@ -13,6 +13,13 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   commit of a reader's position, and a delete, still go to one node at a time: the first after a
   node freezes may time out (a delete's outcome is then unknown), the ones after it do not.
 
+- **Breaking, on the wire:** an acknowledgement names the nodes that hold a batch by id, not as a
+  32-bit mask (peer protocol 12), so it can name node 32 and over. In the Rust SDK `Ack::nodes` is a
+  `Vec<u32>`; `leader0-node demo` prints `nodes [0, 1]`, not `nodes 0b11`. Upgrade nodes and
+  clients in any order: a node or a gateway answers a client of the release before in the old layout
+  (which leaves out a node of 32 and over, and still counts its copy), and every SDK of this release
+  reads both.
+
 - A Durable Streams `PUT` counts against its tenant's rate as every other claim of a stream does
   (64 KiB beside its body's bytes, a fork's too, and one of a stream that is there). A request with
   no body and no `Content-Length` is no longer charged the most a body may be.

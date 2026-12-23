@@ -158,11 +158,29 @@ static void wire_corpus(void) {
     huge_frame[0] = 10;
     CHECK(frame_header(huge_frame, &kind, &id, &bl) == L0_PROTOCOL);
 
-    /* acks: one of 10 bytes for each append, else refused */
-    size_t alen;
-    uint8_t *acks = unhex(str_of(g, "append_many_acks"), &alen);
-    CHECK(acks_split(acks, alen, 2) && acks[0] == 0 && acks[1] == 2 && acks[10] == 3 && acks[11] == 1);
-    CHECK(!acks_split(acks, alen, 3));
+    /* acks: one for each append, else refused, by node id and in the layout before peer protocol 12 */
+    const char *layouts[2] = {"append_many_acks_11", "append_many_acks"};
+    for (size_t by_id = 0; by_id < 2; by_id++) {
+        size_t alen;
+        uint8_t *acks = unhex(str_of(g, layouts[by_id]), &alen), flag = by_id ? 0x80 : 0;
+        size_t one = ack_len(acks, alen);
+        CHECK(one == (by_id ? 20 : 10) && alen == 2 * one && ack_len(acks + one, one) == one);
+        CHECK(acks[0] == flag && acks[1] == 2 && acks[one] == (flag | 3) && acks[one + 1] == 1);
+        CHECK(acks_split(acks, alen, 2) && !acks_split(acks, alen, 3) && !acks_split(acks, alen, 1));
+        for (size_t cut = 0; cut < one; cut++) CHECK(ack_len(acks, cut) == 0);
+        acks[0] = flag | 5; /* (no status) */
+        CHECK(ack_len(acks, alen) == 0);
+        acks[0] = flag;
+        if (by_id) {
+            acks[12] = 40; /* (its ids 0, 2, 40: one twice, then out of order, then as they were) */
+            CHECK(ack_len(acks, alen) == 0);
+            acks[12] = 41;
+            CHECK(ack_len(acks, alen) == 0);
+            acks[12] = 39;
+            CHECK(ack_len(acks, alen) == one);
+        }
+        free(acks);
+    }
 
     /* control requests, byte for byte */
     l0_cursor *c = l0_cursor_new(), *empty = l0_cursor_new();
@@ -322,7 +340,6 @@ static void wire_corpus(void) {
         free(v);
     }
 
-    free(acks);
     free(timed);
     free(pcz);
     free(batch);
