@@ -439,7 +439,7 @@ async fn restart_recovers_from_wal() {
     tokio::time::sleep(Duration::from_millis(100)).await; // WAL thread releases lock
     let node = Node::open(cfg).await.unwrap();
     assert_eq!(node.local.store.totals().1, 5);
-    assert_eq!(node.local.store.frontiers(None)[0].contiguous, 5);
+    assert_eq!(node.local.store.frontiers(None).unwrap()[0].contiguous, 5);
 }
 
 /// A live feed starts when `subscribe` returns, not whenever the node gets round to it: the
@@ -582,11 +582,11 @@ async fn a_replicas_record_drops_nothing_and_its_own_acknowledged_claim_drops_th
         4,
         "b's t2 is kept: a's record is not known acknowledged"
     );
-    assert_eq!(nodes[1].local.status().dedup_dropped, 0);
+    assert_eq!(nodes[1].local.status().unwrap().dedup_dropped, 0);
     let cc = Batch::encode_keyed(&log("c"), 0, &[(1, b"t3", b"z"), (4, b"t4", b"w")]).unwrap();
     assert_eq!(mc.append(1, &cc, 3).await.unwrap().node, 1);
     assert_eq!(count(), 5, "c's t3 is a duplicate of b's acknowledged one");
-    assert_eq!(nodes[1].local.status().dedup_dropped, 1);
+    assert_eq!(nodes[1].local.status().unwrap().dedup_dropped, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1102,8 +1102,8 @@ async fn a_batch_copied_forward_is_not_new_to_feeds_or_peers() {
         21
     );
     assert_eq!(
-        n0.local.store.frontiers(Some("low")),
-        n1.local.store.frontiers(Some("low"))
+        n0.local.store.frontiers(Some("low")).unwrap(),
+        n1.local.store.frontiers(Some("low")).unwrap()
     );
 }
 
@@ -4926,7 +4926,7 @@ mod props_move {
                 let _ = n.adopt_list(9, list(&c, &all), by.clone()).await.unwrap();
             }
             ends.push(
-                where_is(&mc, n.local.status().node_id as usize, "x/1")
+                where_is(&mc, n.local.status().unwrap().node_id as usize, "x/1")
                     .await
                     .len(),
             );
@@ -4957,7 +4957,7 @@ mod props_move {
             assert!(n1.append(1, batch("s", seq)).await.is_success());
         }
         let n0 = start(&c, 0).await;
-        let before = n0.local.status().fsyncs;
+        let before = n0.local.status().unwrap().fsyncs;
         // the log's thread lingers before it waits for more: batches sent to it together
         // commit together, however fast the disk. Left to a fast one (a tmpfs, fsync made a
         // no-op), it commits them about as they come.
@@ -4967,7 +4967,7 @@ mod props_move {
         linger.store(0, Ordering::Relaxed);
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(fetched, 300);
-        let fsyncs = n0.local.status().fsyncs - before;
+        let fsyncs = n0.local.status().unwrap().fsyncs - before;
         // (how many share an fsync is not the claim: far fewer than one each is)
         assert!(fsyncs < 100, "{fsyncs} fsyncs for 300 batches of one page");
         // all of it is there, in order, and durable: a second pass finds nothing to fetch
@@ -5017,7 +5017,7 @@ mod props_move {
             assert!(n.adopt(1, list(&c, &all)).await.unwrap());
         }
         // (no repair pass ran on the node that takes the stream: all of it is pushed)
-        let before = nodes[taker].local.status().fsyncs;
+        let before = nodes[taker].local.status().unwrap().fsyncs;
         // with the taker's first sync held, the batches the leaver sends meanwhile wait in the
         // taker's memory: several at once, not one that waits for its fsync before the next
         // (how many share an fsync once it is let go is timing: that they are sent together
@@ -5039,7 +5039,7 @@ mod props_move {
         let (_, errors) = handed.await.unwrap();
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(held(&nodes[taker], &stream), 300);
-        let fsyncs = nodes[taker].local.status().fsyncs - before;
+        let fsyncs = nodes[taker].local.status().unwrap().fsyncs - before;
         // (the batches that waited were committed together)
         assert!(fsyncs < 300, "{fsyncs} fsyncs for 300 batches handed over");
     }
@@ -5103,7 +5103,7 @@ mod props_move {
             assert!(n.adopt(2, list(&c, &rest)).await.unwrap());
         }
         for (n, before) in nodes[..3].iter().zip(&before) {
-            let me = n.local.status().node_id as usize;
+            let me = n.local.status().unwrap().node_id as usize;
             for p in (0..5).filter(|&p| p != me) {
                 assert_eq!(
                     n.local.store.peer(p as u32),
@@ -5960,7 +5960,7 @@ mod props_move {
         // (the Jepsen suite's reads were a consumer's, through one node)
         let held = |n: &Node| {
             let store = &n.local.store;
-            (store.frontiers(Some(stream)).iter())
+            (store.frontiers(Some(stream)).unwrap().iter())
                 .map(|f| store.ids(&f.log, 0, usize::MAX).unwrap().len() as u64)
                 .sum::<u64>()
         };
@@ -5977,7 +5977,7 @@ mod props_move {
             // (the batches of every owner log: each one's run starts where its owner took
             // over, which a cursor read from 0 takes for a gap)
             let store = &n.local.store;
-            let h: u64 = (store.frontiers(Some(stream)).iter())
+            let h: u64 = (store.frontiers(Some(stream)).unwrap().iter())
                 .map(|f| store.ids(&f.log, 0, usize::MAX).unwrap().len() as u64)
                 .sum();
             let r = read(&mc, i, stream).await as u64;
@@ -6523,7 +6523,7 @@ mod props_move {
         {
             let n = Node::open(cfg.clone()).await.unwrap();
             assert_eq!(n.placement(), (2, a.clone()), "from placement.json");
-            assert_eq!(n.local.status().domain, "a");
+            assert_eq!(n.local.status().unwrap().domain, "a");
             // not yet followed and handed off under the list: every peer's log from its start
             assert_eq!(n.local.store.peer(4), None, "a peer of no list it goes by");
         }
@@ -6773,6 +6773,47 @@ mod props_move {
             let o = &others[rest.iter().position(|&r| r as usize == i).unwrap()];
             assert_eq!(held(o, stream), 3, "node {i}");
         }
+    }
+
+    /// Why (Placement rule `whole_look`, `mesh/MC_move_retire_unread`): once a node says its
+    /// list is handed off, an operator may take it away with its disk. One whose look at what
+    /// it holds failed listed no stream, handed none off and said so, with a stream on it. It
+    /// says what failed, and looks again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_that_cannot_read_what_it_holds_does_not_say_it_handed_it_off() {
+        let c = cluster(5, &DOMAINS);
+        let mut nodes = vec![];
+        for i in 0..5 {
+            nodes.push(start(&c, i).await);
+        }
+        let mc = client(&c).await;
+        let stream = "session-1";
+        let out = placed(stream, &[0, 1, 2, 3, 4])[0];
+        for seq in 0..3 {
+            mc.append(out, &batch(stream, seq), 3).await.unwrap();
+        }
+        let rest: Vec<u32> = (0..5u32).filter(|&i| i as usize != out).collect();
+        for n in &nodes {
+            assert!(n.adopt(1, list(&c, &rest)).await.unwrap());
+        }
+        let n = &nodes[out];
+        assert_eq!(n.repair_pass().await.1, Vec::<String>::new());
+        n.local.store.absorb();
+        n.local.checkpoint().await.unwrap();
+        let idle = leader0_cluster::store::Dormancy {
+            idle_ms: 0,
+            budget: 0,
+        };
+        n.local.store.evict(idle, 0);
+        let settled = || placement_of(&c.cfgs[out]).contains("\"handed_off\": true");
+        n.local.store.set_failpoint(Some("summary:read"));
+        let (gave, errors) = n.hand_off().await;
+        n.local.store.set_failpoint(None);
+        assert!(!settled(), "it holds {stream} still");
+        assert!(gave == 0 && !errors.is_empty(), "{gave} {errors:?}");
+        assert_eq!(n.hand_off().await, (1, vec![]), "it looks again");
+        assert!(settled());
+        assert_eq!(held(n, stream), 0);
     }
 
     /// Why: the placement saying a list is handed off lets a restart skip following its

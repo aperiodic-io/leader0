@@ -33,7 +33,7 @@ fn run(order: Vec<usize>, before: usize, again: Vec<usize>) -> Result<(), TestCa
             prop_assert!(node.append(1, batch(&log, seq as u64)).await.is_success());
         }
         // the feed begins: it joins the log at the end of what is here in sequence
-        let (start, mut next) = node.store.live_start(Some("s"));
+        let (start, mut next) = node.store.live_start(Some("s")).unwrap();
         let joined = next.get(&log).copied().unwrap_or(0);
         let mut held = HashMap::new();
         let (mut here, mut sent) = (vec![false; n], vec![]);

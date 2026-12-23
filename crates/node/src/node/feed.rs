@@ -367,7 +367,13 @@ impl<A: Addon> LocalNode<A> {
                     }
                     self.expire(&stream, crate::store::now_ms());
                     let marks = self.owner_logs(&stream); // (first: `owner_gate`)
-                    let (pos, next) = self.store.live_start(Some(&stream));
+                    let (pos, next) = match self.store.live_start(Some(&stream)) {
+                        Ok(start) => start,
+                        Err(e) => {
+                            done.refused.push((stream, e.to_string()));
+                            continue;
+                        }
+                    };
                     feed.add(&stream);
                     let live = (pos, next, HashMap::new());
                     let gate = Self::owner_gate(&live, marks);

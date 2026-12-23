@@ -74,7 +74,10 @@ async fn no_client_appends_to_the_node_s_own_streams() {
         }
     }
     assert_eq!((node.store.floor("s"), seqs(&node, "s")), (0, vec![(1, 0)]));
-    assert!(node.store.lsns(FLOORS).is_empty() && node.store.lsns("__anything").is_empty());
+    assert!(
+        node.store.lsns(FLOORS).unwrap().is_empty()
+            && node.store.lsns("__anything").unwrap().is_empty()
+    );
     // a name that only looks alike is a stream as any other, and a batch too short to
     // name one is refused as ever
     let f = Frame::new(Kind::Append, 1, encode_append(1, &batch("_s", 1, 0)));
@@ -247,7 +250,7 @@ async fn a_deleted_stream_is_gone_for_good_and_a_new_one_of_its_name_works() {
         assert_eq!(delete(&node, Ident::Client, never).await.unwrap(), 0);
         assert!(node.append(1, batch(never, 0, 0)).await.is_success());
     }
-    let records = node.store.lsns(FLOORS).len();
+    let records = node.store.lsns(FLOORS).unwrap().len();
     assert_eq!(
         records, 3,
         "one per delete that deleted, or may have elsewhere"

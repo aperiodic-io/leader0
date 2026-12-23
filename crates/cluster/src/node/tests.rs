@@ -2321,6 +2321,28 @@ mod model_settle_order {
         assert!(n.pull_copies(&sources).await.unwrap().is_empty());
     }
 
+    /// Why (OwnedLists rule `settle_pulls`): a node that cannot read which owned streams it
+    /// holds asks no peer for their copies. Taken for a node that holds none, it settled without
+    /// what they would have told it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_that_cannot_read_what_it_holds_does_not_settle_without_the_copies() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, _peer) = two(d.path()).await;
+        let sources = n.members().peers.clone();
+        n.local.store.absorb();
+        n.local.checkpoint().await.unwrap();
+        let idle = leader0_node::store::Dormancy {
+            idle_ms: 0,
+            budget: 0,
+        };
+        n.local.store.evict(idle, 0);
+        n.local.store.set_failpoint(Some("summary:read"));
+        let pulled = n.pull_copies(&sources).await;
+        n.local.store.set_failpoint(None);
+        assert!(pulled.is_err(), "{pulled:?}");
+        assert_eq!(n.pull_copies(&sources).await.unwrap().len(), 1);
+    }
+
     /// Why (OwnedSettle rule `look_first`): the copy a node answered says how far it holds the
     /// log. Lost before that was followed to there, what this node lacks is not retention's: it
     /// takes no copy, and does not settle.

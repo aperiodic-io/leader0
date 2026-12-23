@@ -6,16 +6,17 @@ impl Store {
     /// The logs of every dormant stream (from their summaries): `stream` None. A stream whose
     /// summary predates segments retention dropped since is woken instead (`reconcile`): its
     /// logs are then in RAM. Any other `stream`: nothing. With the `since` of each of them
-    /// that has retired logs (`retired_logs`).
+    /// that has retired logs (`retired_logs`). A summary that does not read is an error, not a
+    /// stream fewer: what goes by the list would take it for one the node does not hold.
     pub(super) fn dormant_logs(
         &self,
         g: &mut Inner,
         stream: Option<&str>,
-    ) -> (Vec<Log>, HashMap<String, Lsn>) {
+    ) -> Res<(Vec<Log>, HashMap<String, Lsn>)> {
         let (mut out, mut stale, mut since) = (vec![], vec![], HashMap::new());
         // (one stream is woken, in RAM: no summary is read for it, and none of the others')
         if stream.is_some() {
-            return (out, since);
+            return Ok((out, since));
         }
         let floor = g.floor;
         let read = self.db.each(|name, s| {
@@ -36,13 +37,11 @@ impl Store {
                 }
             }
         });
-        if let Err(e) = read {
-            tracing::error!("{e}");
-        }
+        read.map_err(corrupt)?;
         for name in stale {
-            self.wake(g, &name, false);
+            g.wake(&self.db, &self.reader, &name, false)?;
         }
-        (out, since)
+        Ok((out, since))
     }
 
     /// The retired logs of `stream` (None: of every stream), from their records: those their
@@ -56,25 +55,20 @@ impl Store {
         g: &Inner,
         stream: Option<&str>,
         dormant: &HashMap<String, Lsn>,
-    ) -> Vec<Log> {
+    ) -> Res<Vec<Log>> {
         let since = |name: &str| match g.streams.get(name) {
             Some(s) => s.retired.then_some(s.since),
             None => dormant.get(name).copied(),
         };
         if stream.is_some_and(|s| since(s).is_none()) {
-            return vec![];
+            return Ok(vec![]);
         }
-        match self.db.retired_from(&stream.map_or(vec![], retired_prefix)) {
-            Ok(v) => (v.into_iter())
-                .filter(|(name, _, at)| since(name) == Some(*at))
-                .map(|(name, l, _)| log_of(&name, l))
-                .filter(|l| !g.ix.contains_key(&l.id))
-                .collect(),
-            Err(e) => {
-                tracing::error!("{e}");
-                vec![]
-            }
-        }
+        let v = self.db.retired_from(&stream.map_or(vec![], retired_prefix));
+        Ok((v.map_err(corrupt)?.into_iter())
+            .filter(|(name, _, at)| since(name) == Some(*at))
+            .map(|(name, l, _)| log_of(&name, l))
+            .filter(|l| !g.ix.contains_key(&l.id))
+            .collect())
     }
 
     /// The end of the log's durable batch starting at `seq`, if its LSN is below `pos` (a tail
@@ -287,12 +281,15 @@ impl Store {
                 .is_some_and(|(_, l)| id.first_seq >= l.contiguous())
     }
 
-    pub fn frontiers(&self, stream: Option<&str>) -> Vec<Frontier> {
+    /// The frontier of every log the node holds batches of (of `stream`, or of every one). A
+    /// summary that does not read is an error, not a log fewer: a hand-off, a settle and a
+    /// backup would each go on without it.
+    pub fn frontiers(&self, stream: Option<&str>) -> Res<Vec<Frontier>> {
         let mut g = self.inner.lock();
         if let Some(s) = stream {
-            self.wake(&mut g, s, false);
+            g.wake(&self.db, &self.reader, s, false)?;
         }
-        let (dormant, since) = self.dormant_logs(&mut g, stream);
+        let (dormant, since) = self.dormant_logs(&mut g, stream)?;
         // (one stream's logs by its own index, not every log's: the archive asks this once a
         // log, and a walk of every log under the lock made its pass quadratic in streams)
         let mut v: Vec<_> = match stream {
@@ -304,12 +301,12 @@ impl Store {
         };
         v.extend(dormant.iter().map(Self::frontier_of));
         let listed: std::collections::HashSet<&LogId> = dormant.iter().map(|l| &l.id).collect();
-        let retired = self.retired_logs(&g, stream, &since);
+        let retired = self.retired_logs(&g, stream, &since)?;
         let retired = retired.iter().filter(|l| !listed.contains(&l.id));
         v.extend(retired.map(Self::frontier_of));
         v.retain(|f| f.high > 0);
         v.sort_by(|a, b| a.log.cmp(&b.log));
-        v
+        Ok(v)
     }
 
     /// Every log the node holds or keeps a record of: in RAM, in a dormant stream's summary, or
@@ -502,8 +499,9 @@ impl Store {
         rejoin(from, theirs, &self.peers.lock().boots)
     }
 
-    /// Every durable batch of the stream, by LSN (a compacted stream's replay at start).
-    pub fn lsns(&self, stream: &str) -> Vec<Lsn> {
+    /// Every durable batch of the stream, by LSN (a compacted stream's replay at start), or why
+    /// they are not known.
+    pub fn lsns(&self, stream: &str) -> anyhow::Result<Vec<Lsn>> {
         let mut lsns = vec![];
         let read = self.visit_stream(
             stream,
@@ -516,9 +514,7 @@ impl Store {
                 true
             },
         );
-        if let Err(e) = read {
-            tracing::error!("reading the index of stream {stream}: {e}");
-        }
-        lsns
+        read.with_context(|| format!("reading the index of stream {stream:?}"))?;
+        Ok(lsns)
     }
 }

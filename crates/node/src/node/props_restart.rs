@@ -429,7 +429,7 @@ fn a_rebuild_beside_a_floors_file_is_refused_naming_it() {
         assert!(e.contains("floors") && e.contains("PCF1"), "{e}");
         std::fs::remove_file(d.path().join("floors")).unwrap();
         let node = Node::open(c.clone()).await.unwrap();
-        let c0 = node.store.cursor_at("r", 0);
+        let c0 = node.store.cursor_at("r", 0).unwrap();
         assert_eq!(
             node.store.read_cursor("r", &c0, 1 << 20).unwrap().0.len(),
             1
@@ -674,7 +674,7 @@ fn a_checkpoint_cancelled_after_it_began_loses_no_acknowledged_batch() {
         node.checkpoint().await.unwrap();
         drop(node); // killed
         let node = Node::open(config(d.path())).await.unwrap();
-        let c = node.store.cursor_at("s", 0);
+        let c = node.store.cursor_at("s", 0).unwrap();
         let read = node.store.read_cursor("s", &c, 1 << 20).unwrap().0;
         assert_eq!(
             read.len(),

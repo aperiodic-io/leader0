@@ -79,7 +79,7 @@ pub fn note(cfg: &crate::node::NodeConfig) -> Option<&'static str> {
 /// The node's every writer log, but a deleted one, to the file `to`, made durably: written
 /// beside it, fsynced, renamed, then the directory fsynced.
 pub async fn backup<A: Addon>(node: &LocalNode<A>, to: &Path) -> Result<Done> {
-    let streams = node.store.frontiers(None);
+    let streams = node.store.frontiers(None)?;
     ensure!(
         streams.into_iter().any(|f| !f.log.stream.starts_with('_')),
         "{}: the node holds no stream: is it the node's data directory?",
@@ -125,7 +125,7 @@ async fn write<A: Addon>(
         done.bytes += len;
         Ok(())
     };
-    for f in node.store.frontiers(None) {
+    for f in node.store.frontiers(None)? {
         let log = f.log;
         let (floor, deleted_below) = node.store.begins(&log);
         if log.epoch < deleted_below {
@@ -357,7 +357,7 @@ mod props {
 
     /// Each log's batches as the node holds them, byte for byte.
     fn held(node: &LocalNode) -> BTreeMap<LogId, Vec<bytes::Bytes>> {
-        (node.store.frontiers(None).into_iter())
+        (node.store.frontiers(None).unwrap().into_iter())
             .filter(|f| !f.log.stream.starts_with('_'))
             .map(|f| {
                 let all = node.store.log_batches(&f.log, 0, usize::MAX);

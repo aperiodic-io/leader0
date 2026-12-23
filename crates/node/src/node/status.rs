@@ -6,19 +6,19 @@ use crate::addon::Addon;
 impl<A: Addon> LocalNode<A> {
     /// The node's status, with the first `STATUS_LOGS` logs' frontiers (a read of every
     /// dormant stream's summary) and how many logs there are.
-    pub fn status(&self) -> Status {
+    pub fn status(&self) -> Result<Status> {
         self.status_capped(STATUS_LOGS)
     }
 
-    fn status_capped(&self, cap: usize) -> Status {
-        let mut logs = self.store.frontiers(None);
+    fn status_capped(&self, cap: usize) -> Result<Status> {
+        let mut logs = self.store.frontiers(None)?;
         let logs_total = logs.len() as u64;
         logs.truncate(cap);
-        Status {
+        Ok(Status {
             logs,
             logs_total,
             ..self.counters()
-        }
+        })
     }
 
     /// `status` without the frontiers.
@@ -179,10 +179,10 @@ mod props {
             let b = Batch::encode(&log, 0, &[(0, &b"x"[..])]).unwrap();
             assert!(node.append(1, b).await.is_success());
         }
-        let all = node.store.frontiers(None);
-        let cut = node.status_capped(2);
+        let all = node.store.frontiers(None).unwrap();
+        let cut = node.status_capped(2).unwrap();
         assert_eq!((cut.logs.as_slice(), cut.logs_total), (&all[..2], 3));
-        let whole = node.status();
+        let whole = node.status().unwrap();
         assert_eq!((whole.logs, whole.logs_total), (all, 3));
     }
 }

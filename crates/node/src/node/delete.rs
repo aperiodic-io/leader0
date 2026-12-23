@@ -50,7 +50,7 @@ impl<A: Addon> LocalNode<A> {
             !stream.is_empty() && stream.len() <= MAX_NAME && !stream.starts_with("__"),
             "cannot delete stream {stream:?}"
         );
-        let mut epochs: Vec<u64> = (self.store.cursor_at(stream, u64::MAX).keys())
+        let mut epochs: Vec<u64> = (self.store.cursor_at(stream, u64::MAX)?.keys())
             .map(|l| l.epoch)
             .collect();
         // a tier stream's logs in the object store are its writers too, where no node knows

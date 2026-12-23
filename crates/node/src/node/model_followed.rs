@@ -512,6 +512,62 @@ async fn until_followed(node: &Node, dir: &std::path::Path) {
     panic!("the deleted stream's bytes are still on the disk");
 }
 
+/// Why: a consumer that seeks by time, a backup and a start each go by a list of what the node
+/// holds. One that an index or a dormant stream's summary cut short put the consumer past
+/// events it was never given, left a stream out of the backup, and forgot deletes, and none of
+/// them said so. Each is an error while the disk does not read, and whole once it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_of_what_the_node_holds_that_does_not_read_is_an_error_not_a_short_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let (node, _) = deleted_and_sealed(dir.path(), 20).await;
+    let stream = || STREAMS[2].to_string();
+    let seek = async |time_ms| {
+        let stream = stream();
+        let at = node.control(Control::CursorAt { stream, time_ms }, Ident::Client);
+        at.await.map(|r| r.cursor().unwrap_or_default())
+    };
+    node.store.absorb();
+    node.checkpoint().await.unwrap();
+    let whole = (seek(0).await.unwrap(), seek(u64::MAX).await.unwrap());
+    assert!(!whole.0.is_empty() && whole.0 != whole.1, "{whole:?}");
+    let idle = crate::store::Dormancy {
+        idle_ms: 0,
+        budget: 0,
+    };
+    // (one stream in RAM, so that a backup without the others is not one of nothing)
+    node.store.evict(idle, 0);
+    let live = LogId {
+        stream: "live".into(),
+        ..log(STREAMS[1])
+    };
+    let b = Batch::encode(&live, 0, &[(1, b"x")]).unwrap();
+    assert!(node.append(1, b).await.is_success());
+    let to = dir.path().join("backup");
+    node.store.set_failpoint(Some("summary:read"));
+    let ends = seek(u64::MAX).await;
+    let backed = crate::backup::backup(&node, &to).await.map(|_| ());
+    let deletes = node.store.deletes();
+    let status = node.control(Control::Status, Ident::Client).await;
+    node.store.set_failpoint(None);
+    assert!(ends.is_err(), "{ends:?}");
+    assert!(backed.is_err() && !to.exists(), "{backed:?}");
+    assert!(deletes.is_err(), "{deletes:?}");
+    assert!(status.is_err(), "{status:?}");
+    // (the index of the sealed segment, cut short under the node)
+    let idx = std::fs::read_dir(dir.path().join("log")).unwrap();
+    let idx = (idx.flatten().map(|e| e.path())).find(|p| p.extension().is_some_and(|x| x == "idx"));
+    let idx = idx.unwrap();
+    let bytes = std::fs::read(&idx).unwrap();
+    (std::fs::File::options().write(true).open(&idx).unwrap())
+        .set_len(0)
+        .unwrap();
+    let from = seek(0).await;
+    std::fs::write(&idx, &bytes).unwrap();
+    assert!(from.is_err(), "{from:?}");
+    assert_eq!(seek(0).await.unwrap(), whole.0);
+    assert_eq!(node.store.deletes().unwrap().len(), 1);
+}
+
 /// Why: the rewrite copies everything in its segments that every stream retains, so a
 /// segment's index or a dormant stream's summary that does not read is no batch to leave
 /// behind (review of an earlier change, finding 2; the FollowedDisk model, Abort): the rewrite stops there,

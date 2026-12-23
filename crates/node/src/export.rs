@@ -1927,7 +1927,7 @@ impl<X: Ext> Exporter<X> {
         // holds is noted, so what was read and lost, and the tail of a stream it takes over
         // later, is read from the table's watermark: the ExportShared model's `note_held`)
         if states.is_empty() || states.values().any(|s| !s.loaded) {
-            for f in node.store.frontiers(None) {
+            for f in node.store.frontiers(None)? {
                 if node.class(&f.log.stream).is_some_and(|c| c.1.export) {
                     self.dirty.note(&f.log);
                 }

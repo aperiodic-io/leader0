@@ -368,7 +368,7 @@ async fn producers_compress_by_default_and_readers_decompress() {
         }
     }
     assert_eq!(evs.len(), 200);
-    let bytes = c._nodes[0].local.status().bytes;
+    let bytes = c._nodes[0].local.status().unwrap().bytes;
     assert_eq!(
         evs.iter()
             .filter(|e| e.payload.starts_with(b"{\"exchange\""))

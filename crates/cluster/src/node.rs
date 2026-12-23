@@ -505,7 +505,7 @@ pub fn short_export<A: Addon>(local: &LocalNode<A>) -> Result<Option<String>> {
                 .into(),
         ));
     }
-    let frontiers = local.store.frontiers(None).into_iter();
+    let frontiers = local.store.frontiers(None)?.into_iter();
     let gaps: Vec<_> = frontiers.filter(|f| f.contiguous < f.high).collect();
     Ok(gaps.first().map(|f| {
         format!(
@@ -953,7 +953,8 @@ impl<T: Tenancy> NodeOf<T> {
         // rule `restart_looks`, `MC_owned_writer_class_wiped_fresh`). No peer answering, it
         // acknowledges nothing yet.
         let fresh = local.store.db().placement()?.is_none()
-            && local.store.frontiers(None).is_empty()
+            // (one that cannot read what it holds holds something)
+            && (local.store.frontiers(None)).is_ok_and(|f| f.is_empty())
             && local.cfg.peers.is_empty();
         let (members, handed_off, since, forgot) = members_of(&local)?;
         // the deletes the log still holds: their chunks in the archive, by the pass that looks
@@ -2143,7 +2144,7 @@ impl<T: Tenancy> NodeOf<T> {
         if since.is_empty() {
             return Ok(best);
         }
-        let mut streams: Vec<String> = (self.local.store.frontiers(None).into_iter())
+        let mut streams: Vec<String> = (self.local.store.frontiers(None)?.into_iter())
             .filter(|f| f.log.writer == OWNER)
             .map(|f| f.log.stream)
             .collect();
@@ -2856,12 +2857,18 @@ impl<T: Tenancy> NodeOf<T> {
         // every dormant stream's summary), not by every pass
         let version = self.members().version;
         if self.look.swap(false, Ordering::AcqRel) {
-            let held = self
-                .local
-                .store
-                .frontiers(None)
-                .into_iter()
-                .map(|f| f.log.stream);
+            // (one that does not read says nothing of what is leaving: the next pass looks
+            // again, and nothing is settled till one did: the Placement model, `whole_look`)
+            let held = match self.local.store.frontiers(None) {
+                Ok(held) => held.into_iter().map(|f| f.log.stream),
+                Err(e) => {
+                    self.look.store(true, Ordering::Release);
+                    *self.hand_off_waits.lock() = Ids::from([self.local.cfg.id]);
+                    let e = format!("looking for the streams to hand off: {e}");
+                    tracing::warn!("{e}");
+                    return (0, vec![e]);
+                }
+            };
             let held: BTreeSet<String> = held.filter(|s| !self.holds(s)).collect();
             self.leaving.lock().extend(held);
         }
@@ -3095,7 +3102,7 @@ impl<T: Tenancy> NodeOf<T> {
         };
         let peers = self.holders(stream);
         anyhow::ensure!(!peers.is_empty() || found.0 == 0, "it has no node");
-        for f in self.local.store.frontiers(Some(stream)) {
+        for f in self.local.store.frontiers(Some(stream))? {
             let mut from = 0;
             loop {
                 let page = self.local.store.ids(&f.log, from, HAND_OFF_PAGE);

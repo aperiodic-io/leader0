@@ -192,7 +192,7 @@ async fn a_node_fenced_while_its_retention_pass_runs_drops_no_segment() {
     for seq in 0..40 {
         write(&node, "s", seq, 2000).await;
     }
-    let before = node.status().segments;
+    let before = node.status().unwrap().segments;
     assert!(before > 2, "{before} segments");
     // (the disk held on a thread of its own, as a stalled one holds it)
     let ((held, holding), (go, release)) =
@@ -210,7 +210,7 @@ async fn a_node_fenced_while_its_retention_pass_runs_drops_no_segment() {
     go.send(()).unwrap();
     hold.join().unwrap();
     let _ = pass.await.unwrap();
-    assert_eq!(node.status().segments, before);
+    assert_eq!(node.status().unwrap().segments, before);
 }
 
 /// Why: a pass's drop is queued and runs later on the WAL thread, past the pass's own look
@@ -225,7 +225,7 @@ async fn a_node_fenced_while_its_drop_waits_on_the_wal_drops_no_segment() {
     for seq in 0..40 {
         write(&node, "s", seq, 2000).await;
     }
-    let before = node.status().segments;
+    let before = node.status().unwrap().segments;
     assert!(before > 2, "{before} segments");
     // (the WAL thread's slow steps held on a thread of its own)
     let ((held, holding), (go, release)) =
@@ -244,7 +244,7 @@ async fn a_node_fenced_while_its_drop_waits_on_the_wal_drops_no_segment() {
     go.send(()).unwrap();
     hold.join().unwrap();
     let _ = pass.await.unwrap();
-    assert_eq!(node.status().segments, before);
+    assert_eq!(node.status().unwrap().segments, before);
 }
 
 /// Why: an extents event is answered as batches, by `serve_control`; `control` answers

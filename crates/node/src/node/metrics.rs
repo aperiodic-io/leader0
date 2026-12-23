@@ -256,9 +256,15 @@ impl<A: Addon> LocalNode<A> {
             };
             let at: HashMap<(String, u64), u64> =
                 entries.into_iter().map(|(w, e, s)| ((w, e), s)).collect();
-            let lag: u64 = self
-                .store
-                .frontiers(Some(stream))
+            // (not a lag of 0 for a stream whose summary does not read: none)
+            let held = match self.store.frontiers(Some(stream)) {
+                Ok(held) => held,
+                Err(e) => {
+                    tracing::error!("the lag of group {group:?} in stream {stream:?}: {e}");
+                    continue;
+                }
+            };
+            let lag: u64 = held
                 .iter()
                 .map(|f| {
                     f.high.saturating_sub(

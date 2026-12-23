@@ -1004,7 +1004,7 @@ impl Uploader {
                 .await?;
             // (and every log the node holds: what was appended before a restart and not put
             // waits in no dirty set)
-            let held = node.store.frontiers(None).into_iter().map(|f| f.log);
+            let held = node.store.frontiers(None)?.into_iter().map(|f| f.log);
             logs.extend(held.filter(|l| !l.stream.starts_with("__")));
             logs.extend(db.remote_logs(b"").map_err(anyhow::Error::msg)?);
         }
@@ -1964,7 +1964,7 @@ impl<'a, A: Addon> Sync<'a, A> {
             }
         }
         // (all below `contiguous` is here, or was trimmed; past it the node waits for repair)
-        let held = node.store.frontiers(Some(&log.stream));
+        let held = node.store.frontiers(Some(&log.stream))?;
         let held = held.into_iter().find(|f| f.log == *log);
         let (contiguous, high) = held.as_ref().map_or((0, 0), |f| (f.contiguous, f.high));
         let floor = floor_of(node, log, held.is_some(), self.now)?;
@@ -4612,7 +4612,7 @@ mod model_tier_reads {
                             // (what is off the node's disk then is past `s1`'s remote
                             // retention: the store may let it go)
                             for (log, batches) in acked.iter().filter(|l| l.0.stream == "s1") {
-                                let held = node.store.frontiers(Some("s1"));
+                                let held = node.store.frontiers(Some("s1")).unwrap();
                                 let floor = match held.iter().any(|f| f.log == *log) {
                                     true => node.store.begins(log).0,
                                     false => u64::MAX,

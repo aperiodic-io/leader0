@@ -1071,7 +1071,7 @@ impl Dest {
             .cloned()
             .collect();
         self.compact_view(node, me, p, &mut view, ids, true).await?;
-        let held = node.local.store.frontiers(None).into_iter().map(|f| f.log);
+        let held = node.local.store.frontiers(None)?.into_iter().map(|f| f.log);
         todo.extend(held.filter(|l| mine(&l.stream)));
         todo.extend(logs);
         p.swept = Some(crate::clock::now());

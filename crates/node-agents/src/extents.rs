@@ -48,12 +48,20 @@ pub fn trim_arenas(store: &Store, stream: &str, age: u64, now: u64) -> usize {
     if !store.due(stream, age, now) {
         return 0;
     }
+    // (what a log keeps is not known where that does not read: nothing goes this time)
+    let logs = store.frontiers(Some(stream));
+    let kept = logs.and_then(|l| Ok((l, store.cursor_at(stream, now.saturating_sub(age))?)));
+    let (logs, kept) = match kept {
+        Ok(known) => known,
+        Err(e) => {
+            tracing::error!("retention of stream {stream:?}: {e}");
+            return 0;
+        }
+    };
     // the stream's logs: all of one with nothing to keep goes; one that appears meanwhile
     // (not in this list) is not touched
-    let mut below: BTreeMap<LogId, u64> = (store.frontiers(Some(stream)).into_iter())
-        .map(|f| (f.log, u64::MAX))
-        .collect();
-    for (log, first) in store.cursor_at(stream, now.saturating_sub(age)) {
+    let mut below: BTreeMap<LogId, u64> = (logs.into_iter()).map(|f| (f.log, u64::MAX)).collect();
+    for (log, first) in kept {
         // (a log with nothing at or after that time stands at its end)
         if first >= store.frontier(&log).high {
             continue;
@@ -110,7 +118,9 @@ pub fn refuses(node: &Node, batch: &Bytes, now: u64) -> Option<&'static str> {
         Some(t) => t >= limit,
         // (none of it in RAM: its segments' indexes say. A log with nothing since the
         // limit is at its end in that cursor, not absent from it)
-        None => (node.store.cursor_at(stream, limit).get(&b.id.log)).is_some_and(|s| *s < high),
+        // (nor is one whose index does not read known to be fresh)
+        None => (node.store.cursor_at(stream, limit))
+            .is_ok_and(|c| c.get(&b.id.log).is_some_and(|s| *s < high)),
     };
     (!fresh).then_some("a writer log gone idle: its writer starts a new one")
 }
