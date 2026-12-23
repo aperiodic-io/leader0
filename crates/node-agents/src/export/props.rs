@@ -787,6 +787,8 @@ enum Call {
     FailCommit,
     FailCompact,
     Delete,
+    /// A delete of the calls before one whose span is in the tables, merged with theirs
+    LateDelete,
 }
 
 fn call() -> impl Strategy<Value = Call> {
@@ -798,6 +800,7 @@ fn call() -> impl Strategy<Value = Call> {
         1 => Just(Call::FailCommit),
         1 => Just(Call::FailCompact),
         1 => Just(Call::Delete),
+        1 => Just(Call::LateDelete),
     ]
 }
 
@@ -924,6 +927,24 @@ async fn run_traces(steps: Vec<Call>) {
     let stream = "acme/c-1";
     for s in steps {
         match s {
+            Call::LateDelete => {
+                (n, epoch) = (n + 1, epoch + 1);
+                history = vec![
+                    serde_json::json!({ "role": "user", "parts": [{ "type": "text", "content": format!("late {n}") }] }),
+                ];
+                let log = LogId {
+                    stream: stream.into(),
+                    writer: format!("w{n}"),
+                    epoch,
+                };
+                append_spans(&node, &log, 0, &[call_span(n, &history, &[])]).await;
+                sent.push((epoch, format!("{n:016x}"), history.clone()));
+                node.export_pass_at(now()).await.unwrap();
+                let (f, at, b) = node.delete_record(stream, &[epoch - 1]).unwrap().unwrap();
+                assert!(node.append(1, b).await.is_success());
+                node.deleted(stream, f, at);
+                floor = f;
+            }
             Call::Span(k) => {
                 n += 1;
                 for i in 0..k {
@@ -990,6 +1011,10 @@ async fn run_traces(steps: Vec<Call>) {
         got.iter().map(|g| &g.0).collect::<Vec<_>>(),
         want.iter().map(|w| &w.0).collect::<Vec<_>>()
     );
+    // (and no message that deleted calls alone named: the model's `MsgGone`)
+    let url = format!("file://{}/messages", table.path().display());
+    let held = scan_messages(&url).await.unwrap().len();
+    assert_eq!(held, all.len(), "messages no call names");
     // (each call's conversation rebuilt by its hashes, in order)
     for ((_, hashes), (_, input)) in got.iter().zip(&want) {
         let rebuilt: Vec<serde_json::Value> = hashes
@@ -1242,6 +1267,8 @@ async fn a_delete_below_some_spans_keeps_the_messages_the_others_name() {
         !got.iter().any(|g| g.0 == format!("{:016x}", 1)),
         "the first deleted"
     );
+    // (nor the later one, in a file with spans that stay)
+    assert!(!got.iter().any(|g| g.0 == format!("{:016x}", 3)));
     let rebuilt: Vec<serde_json::Value> = (second.1.iter())
         .map(|h| {
             let mut v: serde_json::Value = serde_json::from_str(&all[h].content).unwrap();
@@ -1258,7 +1285,7 @@ async fn a_delete_below_some_spans_keeps_the_messages_the_others_name() {
         .map(|(_, m)| m.content)
         .collect();
     held.sort();
-    let mut want: Vec<String> = [m0, m1, m("late"), m("at the floor")]
+    let mut want: Vec<String> = [m0, m1, m("at the floor")]
         .iter()
         .map(|v| messages(&serde_json::json!([v]))[0].content.clone())
         .collect();

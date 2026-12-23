@@ -109,7 +109,7 @@ impl leader0_node::export::Ext for Traces {
         messages_moved(x, &mut st.side, &topics, false).await
     }
     fn due<A: Addon>(x: &X, node: &LocalNode<A>, st: &St, now: u64) -> bool {
-        (st.side.mtable.as_ref()).is_some_and(|t| !x.follow(node, t, now).is_empty())
+        (st.side.mtable.as_ref()).is_some_and(|t| !gone(x, node, t, now).is_empty())
     }
     async fn tidy<A: Addon>(x: &X, node: &LocalNode<A>, st: &mut St, now: u64) -> Result<()> {
         tidy(x, node, &mut st.side, now).await
@@ -453,10 +453,32 @@ pub async fn messages_moved(
     Ok(())
 }
 
+/// The oldest and the newest epoch of some spans.
+type Epochs = (u64, u64);
+
+/// Of no span.
+const NONE: Epochs = (u64::MAX, 0);
+
+fn both(a: Epochs, b: Epochs) -> Epochs {
+    (a.0.min(b.0), a.1.max(b.1))
+}
+
+/// The messages files a commit removes: those of deleted or expired spans, and those that spans
+/// of both sides of a delete named (the ExportCompact model's `msg_repair`), for what deleted
+/// ones alone named. What surviving spans name of them is written again (`carried`).
+fn gone<A: Addon>(x: &X, node: &LocalNode<A>, table: &Table, now: u64) -> Vec<String> {
+    let mut out = x.follow(node, table, now);
+    let mixed = x.mixed(table, |topic| x.floor(node, topic));
+    out.extend(mixed.into_iter().map(|f| f.0));
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// What the messages files `removes` takes hold that the live spans of their partition that
 /// survive (not in `spans_removes`, of a log at or past the floor, within retention) still
-/// name, by partition, with the newest accept time and epoch of those spans: written again by
-/// the commit that removes them (the ExportCompact model's `carry`: a delete
+/// name, by partition, with those spans' newest accept time and oldest and newest epoch:
+/// written again by the commit that removes them (the ExportCompact model's `carry`: a delete
 /// below some spans of a stream only, or a file expiring before a later span of its day, left
 /// a hash naming nothing).
 async fn carried<A: Addon>(
@@ -466,7 +488,7 @@ async fn carried<A: Addon>(
     removes: &[String],
     spans_removes: &[String],
     now: u64,
-) -> Result<BTreeMap<Part, (Vec<Message>, u64, u64)>> {
+) -> Result<BTreeMap<Part, (Vec<Message>, u64, Epochs)>> {
     let (mt, table) = (st.side.mtable.as_ref(), st.table.as_ref());
     let (mt, table) = (mt.context("no table")?, table.context("no table")?);
     let mut gone: BTreeMap<Part, Vec<(String, u64)>> = BTreeMap::new();
@@ -486,7 +508,7 @@ async fn carried<A: Addon>(
     for (mp, files) in gone {
         let floor = x.floor(node, &mp.topic);
         let keep = node.class(&mp.topic).and_then(|c| c.1.remote_retention_ms);
-        let (mut named, mut accept, mut epoch) = (HashSet::new(), 0, 0);
+        let (mut named, mut accept, mut epochs) = (HashSet::new(), 0, NONE);
         for (path, f) in table
             .files
             .iter()
@@ -501,7 +523,7 @@ async fn carried<A: Addon>(
                 if r.epoch < floor || !live {
                     continue;
                 }
-                (accept, epoch) = (accept.max(r.accept_ms), epoch.max(r.epoch));
+                (accept, epochs) = (accept.max(r.accept_ms), both(epochs, (r.epoch, r.epoch)));
                 for &i in &cols {
                     if let Some(Val::List(l)) = &r.cols[i] {
                         for h in l {
@@ -521,7 +543,7 @@ async fn carried<A: Addon>(
             );
         }
         if !msgs.is_empty() {
-            out.insert(mp, (msgs, accept, epoch));
+            out.insert(mp, (msgs, accept, epochs));
         }
     }
     Ok(out)
@@ -553,8 +575,8 @@ pub async fn commit_messages<A: Addon>(
     spans_removes: &[String],
     now: u64,
 ) -> Result<()> {
-    let removes = x.follow(node, st.side.mtable.as_ref().context("no table")?, now);
-    type By = BTreeMap<Part, (HashSet<u128>, Vec<Message>, u64, u64)>;
+    let removes = gone(x, node, st.side.mtable.as_ref().context("no table")?, now);
+    type By = BTreeMap<Part, (HashSet<u128>, Vec<Message>, u64, Epochs)>;
     let mut by: By = BTreeMap::new();
     // (what surviving spans still name of the files removed, written again: against the
     // spans table as it is, the versions other writers made read first)
@@ -568,12 +590,12 @@ pub async fn commit_messages<A: Addon>(
     for (mp, (msgs, at, ep)) in carried {
         if !by.contains_key(&mp) {
             let known = known(x, &mut st.side, &mp, &removes, now).await?;
-            by.insert(mp.clone(), (known, vec![], 0, 0));
+            by.insert(mp.clone(), (known, vec![], 0, NONE));
         }
-        let (known, new, accept, epoch) = by.get_mut(&mp).context("a partition")?;
+        let (known, new, accept, epochs) = by.get_mut(&mp).context("a partition")?;
         for m in msgs.into_iter().filter(|m| known.insert(m.hash)) {
             new.push(m);
-            (*accept, *epoch) = ((*accept).max(at), (*epoch).max(ep));
+            (*accept, *epochs) = ((*accept).max(at), both(*epochs, ep));
         }
     }
     for (part, rows) in parts {
@@ -585,13 +607,16 @@ pub async fn commit_messages<A: Addon>(
         };
         if !by.contains_key(&mp) {
             let known = known(x, &mut st.side, &mp, &removes, now).await?;
-            by.insert(mp.clone(), (known, vec![], 0, 0));
+            by.insert(mp.clone(), (known, vec![], 0, NONE));
         }
-        let (known, new, accept, epoch) = by.get_mut(&mp).context("a partition")?;
+        let (known, new, accept, epochs) = by.get_mut(&mp).context("a partition")?;
         for r in rows {
             for m in r.messages.iter().filter(|m| known.insert(m.hash)) {
                 new.push(m.clone());
-                (*accept, *epoch) = ((*accept).max(r.accept_ms), (*epoch).max(r.epoch));
+                (*accept, *epochs) = (
+                    (*accept).max(r.accept_ms),
+                    both(*epochs, (r.epoch, r.epoch)),
+                );
             }
         }
     }
@@ -601,14 +626,14 @@ pub async fn commit_messages<A: Addon>(
     let limit = x.merge_bytes.load(Relaxed);
     let files = by
         .into_iter()
-        .flat_map(|(mp, (_, mut new, accept, epoch))| {
+        .flat_map(|(mp, (_, mut new, accept, epochs))| {
             new.sort_by(|a, b| {
                 (&a.conversation_id, a.first_seen_ns).cmp(&(&b.conversation_id, b.first_seen_ns))
             });
             (leader0_node::export::split_by(new, limit, message_bytes).into_iter())
-                .map(move |new| (mp.clone(), new, accept, epoch))
+                .map(move |new| (mp.clone(), new, accept, epochs))
         });
-    for (n, (mp, new, accept, epoch)) in files.enumerate() {
+    for (n, (mp, new, accept, epochs)) in files.enumerate() {
         let (Some(min), Some(max)) = (
             new.iter().map(|m| m.first_seen_ns / 1000).min(),
             new.iter().map(|m| m.first_seen_ns / 1000).max(),
@@ -633,7 +658,8 @@ pub async fn commit_messages<A: Addon>(
                 "maxAcceptMs".into(),
                 accept.saturating_add(DAY_MS).to_string(),
             ),
-            ("maxEpoch".into(), epoch.to_string()),
+            ("minEpoch".into(), epochs.0.to_string()),
+            ("maxEpoch".into(), epochs.1.to_string()),
         ]);
         let hashes = new.iter().map(|m| m.hash).collect();
         let path = uri(&name);
@@ -748,7 +774,7 @@ pub async fn merge<A: Addon>(
     let keep = node.class(&topic).and_then(|c| c.1.remote_retention_ms);
     let live = |accept: u64| keep.is_none_or(|k| accept.saturating_add(k) >= now);
     let prefix = side.mprefix.clone();
-    let (mut accept, mut epoch, mut msgs) = (0, 0, vec![]);
+    let (mut accept, mut epochs, mut msgs) = (0, NONE, vec![]);
     let (mut taken, mut bytes) = (vec![], 0);
     for (path, f) in picked {
         // (a messages file of deleted or expired spans is not merged: the commit that removes
@@ -767,7 +793,8 @@ pub async fn merge<A: Addon>(
         };
         let Some(file) = file else { break };
         msgs.extend(file);
-        (accept, epoch) = (accept.max(f.max_accept_ms), epoch.max(f.max_epoch));
+        accept = accept.max(f.max_accept_ms);
+        epochs = both(epochs, (f.min_epoch, f.max_epoch));
         taken.push((path, f));
     }
     let picked = taken;
@@ -808,7 +835,8 @@ pub async fn merge<A: Addon>(
                 data_change: false,
                 tags: BTreeMap::from([
                     ("maxAcceptMs".into(), accept.to_string()),
-                    ("maxEpoch".into(), epoch.to_string()),
+                    ("minEpoch".into(), epochs.0.to_string()),
+                    ("maxEpoch".into(), epochs.1.to_string()),
                 ]),
             }),
             ..Default::default()
