@@ -1024,6 +1024,35 @@ mod props {
     use super::*;
     use proptest::prelude::*;
 
+    /// Why: `init` writes only configs that nodes start on. More nodes than a cluster has, or a
+    /// port past the last, is said before a file is written; the most of each is taken.
+    #[tokio::test]
+    async fn init_refuses_what_no_cluster_can_be_and_writes_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let init = async |nodes: &str, port: &str| {
+            let dir = t.path().join(format!("{nodes}-{port}"));
+            let args = [
+                "leader0-node",
+                "init",
+                "--nodes",
+                nodes,
+                "--base-port",
+                port,
+            ];
+            let args = [&args[..], &["--dir", dir.to_str().unwrap()]].concat();
+            let Of::Core(cmd) = Cli::<NoCommands>::try_parse_from(args).unwrap().cmd;
+            let said = run::<NoTenants>(cmd, None).await;
+            (said.map_err(|e| e.to_string()), dir.exists())
+        };
+        let refused = |why: &str| (Err(why.to_string()), false);
+        let most = "129 nodes: a cluster has at most 128";
+        assert_eq!(init("129", "7000").await, refused(most));
+        let last = "3 nodes from port 65534 on: the last port is 65535";
+        assert_eq!(init("3", "65534").await, refused(last));
+        assert_eq!(init("3", "65533").await, (Ok(()), true));
+        assert_eq!(init("128", "7000").await, (Ok(()), true));
+    }
+
     /// Why: `leader0-node voters` asks for the change its flags name, and for none without
     /// them (it then only reads the voters): a flag dropped would print the voters and change
     /// nothing, which the operator would take for the change made.
