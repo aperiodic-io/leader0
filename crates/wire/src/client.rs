@@ -558,17 +558,21 @@ impl MeshClient {
     /// acked batch is on 2 of 3), or its retention ahead of the others' (each trims by its own
     /// clock and bytes). So with no event, the answer is the one that says most: a refusal (the
     /// node may hold it: larger than a frame, damaged), then that it is gone, then that a node
-    /// lacks it. A node that has not answered in two thirds of `rpc_timeout` is not waited for
-    /// once another has said something. An error: none answered.
-    pub async fn read_event(&self, start: usize, body: Bytes) -> Result<Frame> {
+    /// lacks it. The nodes that have not answered are waited for `wait` past a refusal or a
+    /// "gone", and to their own timeouts past a node that lacks it, which says nothing of the
+    /// event. An error: none answered.
+    pub async fn read_event(&self, start: usize, body: Bytes, wait: Duration) -> Result<Frame> {
+        const GONE: u8 = 2;
         let says = |f: &Frame| match serde_json::from_slice(&f.body) {
             _ if f.kind == Kind::Error => 3,
-            Ok(ControlResp::Event { gone: true }) => 2,
+            Ok(ControlResp::Event { gone: true }) => GONE,
             _ => 1,
         };
+        let began = crate::clock::now();
         let most = parking_lot::Mutex::new((0, None));
         let asked = self.ask_in_turn(start, Kind::Control, body, true, |f| {
-            if f.kind == Kind::Batches {
+            if f.kind == Kind::Batches || (says(&f) >= GONE && crate::clock::now() - began >= wait)
+            {
                 return Ok(f);
             }
             let mut m = most.lock();
@@ -578,10 +582,9 @@ impl MeshClient {
             bail!("no node holds all of the event")
         });
         tokio::pin!(asked);
-        let short = tokio::time::timeout(self.rpc_timeout * 2 / 3, &mut asked).await;
-        let got = match short {
-            Err(_) if most.lock().1.is_none() => asked.await,
-            Err(late) => Err(late.into()),
+        let got = match tokio::time::timeout(wait, &mut asked).await {
+            Err(late) if most.lock().0 >= GONE => Err(late.into()),
+            Err(_) => asked.await,
             Ok(got) => got,
         };
         got.map(|(_, f)| f)

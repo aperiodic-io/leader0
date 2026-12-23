@@ -1,3 +1,3 @@
-- `ClientExt::event` (Rust agents' SDK), and one event read through the gateway, answer from any node
-  that holds the event. It is gone once a node's retention took it and no node that answers holds it;
-  before, the first node to say so was believed, though each trims by its own clock and size.
+- `ClientExt::event` (Rust agents' SDK), and one event read through the gateway, ask a stream's nodes
+  in turn and answer with the event from any that gives it in time. It is gone once a node's
+  retention took it and no node that answered holds it.

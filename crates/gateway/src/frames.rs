@@ -657,7 +657,10 @@ impl Gateway {
                     }
                     // (one node's answer is of its own copy: another may hold the event)
                     Control::ReadEvent { .. } => {
-                        let mut a = self.mc.read_event(first, f.body).await?;
+                        let mut a = self
+                            .mc
+                            .read_event(first, f.body, self.mc.rpc_timeout * 2 / 3)
+                            .await?;
                         a.req_id = id;
                         a
                     }

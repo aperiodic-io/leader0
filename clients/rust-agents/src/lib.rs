@@ -220,7 +220,8 @@ async fn event(
     };
     let body = Bytes::from(serde_json::to_vec(&Control::ReadEvent { log, seq })?);
     let of = || format!("{stream}/{writer} seq {seq}");
-    let asked = client.mesh().read_event(client.preferred(stream), body);
+    let mc = client.mesh();
+    let asked = mc.read_event(client.preferred(stream), body, mc.rpc_timeout);
     let f = RpcClient::answer(asked.await.with_context(of)?).with_context(of)?;
     match serde_json::from_slice(&f.body) {
         _ if f.kind == Kind::Batches => Ok(Some(f.body)),
@@ -393,6 +394,11 @@ mod model_event {
     }
 
     async fn node(says: Says) -> String {
+        slow_node(says, std::time::Duration::ZERO).await
+    }
+
+    /// A node that answers `after` it was asked.
+    async fn slow_node(says: Says, after: std::time::Duration) -> String {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("tcp://{}", l.local_addr().unwrap());
         tokio::spawn(async move {
@@ -415,6 +421,9 @@ mod model_event {
                             (_, Says::Refuses) => (Kind::Error, "larger than a frame".into()),
                             (_, says) => event(says == Says::Gone),
                         };
+                        if f.kind != Kind::Hello {
+                            tokio::time::sleep(after).await;
+                        }
                         let mut out = bytes::BytesMut::new();
                         Frame::new(kind, f.req_id, body).encode_into(&mut out);
                         if tokio::io::AsyncWriteExt::write_all(&mut c, &out)
@@ -442,9 +451,58 @@ mod model_event {
         let client = Client::connect_with_timeout(&addrs, "tok", t).unwrap();
         let got = tokio::time::timeout(t, client.event("s", "w", 1, 0)).await;
         assert_eq!(got.expect("within the timeout").unwrap(), None);
+        // two of them, asked first: what the third says ends the wait
+        let addrs = [frozen.clone(), frozen.clone(), node(Says::Gone).await];
+        let client = Client::connect_with_timeout(&addrs, "tok", t).unwrap();
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let body = serde_json::to_vec(&Control::ReadEvent { log, seq: 0 }).unwrap();
+        let asked = client.mesh().read_event(0, body.into(), t * 2 / 3);
+        let got = tokio::time::timeout(t, asked).await;
+        assert_eq!(
+            got.expect("within the timeout").unwrap().kind,
+            Kind::ControlResp
+        );
         let t = std::time::Duration::from_millis(200);
         let client = Client::connect_with_timeout(&[frozen], "tok", t).unwrap();
         client.event("s", "w", 1, 0).await.unwrap_err();
+    }
+
+    /// Why: a large event over a slow link, or one read from the object store, takes most of the
+    /// timeout. The node that holds it is waited for as long as the caller can wait, whatever
+    /// the others say; one that only lacks the event says nothing of it, so a caller that waits
+    /// less (the gateway's door) does not stop at its answer.
+    #[tokio::test]
+    async fn a_slow_node_that_holds_an_event_is_waited_for() {
+        let t = std::time::Duration::from_secs(6);
+        let slow = || slow_node(Says::Holds, t * 4 / 5);
+        let ask = |says, wait| async move {
+            let addrs = [node(says).await, slow().await, node(says).await];
+            let client = Client::connect_with_timeout(&addrs, "tok", t).unwrap();
+            let log = LogId {
+                stream: "s".into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            let body = serde_json::to_vec(&Control::ReadEvent { log, seq: 0 }).unwrap();
+            client
+                .mesh()
+                .read_event(1, body.into(), wait)
+                .await
+                .unwrap()
+        };
+        let got = tokio::join!(
+            ask(Says::Gone, t),
+            ask(Says::Lacks, t),
+            ask(Says::Lacks, t * 2 / 3),
+            ask(Says::Gone, t * 2 / 3),
+        );
+        let event = |f: &Frame| f.kind == Kind::Batches;
+        assert_eq!([event(&got.0), event(&got.1), event(&got.2)], [true; 3]);
+        assert!(!event(&got.3), "a door's tenant would have given up");
     }
 
     /// Why: "gone" says that no node that answered holds the event. The one that holds it is
