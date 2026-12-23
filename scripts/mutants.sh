@@ -36,8 +36,8 @@ if [ "${1:-}" = test ]; then
   t=$(mktemp -d)
   trap 'rm -rf "$t"' EXIT
   mkdir -p "$t/bin" "$t/out"
-  # (the list: one mutant; the coverage run: one test that left no profile, so the mutant gets
-  # every test)
+  # (the list: one mutant; the coverage run: one test whose coverage holds the mutant's line and
+  # did not run it, so the mutant gets every test)
   cat > "$t/bin/cargo" <<'EOF'
 #!/usr/bin/env bash
 all="$*"
@@ -51,7 +51,7 @@ case "$*" in
     echo '[{"name": "src/x.rs:1:1: replace f with ()", "file": "src/x.rs", "package": "'"${STUB_PACKAGE:-x}"'",
       "function": {"function_name": "f"}, "span": {"start": {"line": 1}, "end": {"line": 1}}}]'
     exit 0 ;;
-  "nextest list"*) echo '{"rust-suites": {}}'; exit 0 ;;
+  "nextest list"*) echo '{"rust-suites": {"x": {"binary-path": "x"}}}'; exit 0 ;;
   "nextest run"*)
     echo "cov ${RUSTC_WORKSPACE_WRAPPER:-} ${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER:-}" >> "$STUB_ARGS"
     echo "flags cov ${RUSTFLAGS:-}" >> "$STUB_ARGS"
@@ -64,6 +64,8 @@ case "$*" in
         || echo "drops CARGO_BIN_EXE_x-y: $w" >> "$STUB_ARGS"
     done
     mkdir -p "$LEADER0_COV/t" && echo "x t" > "$LEADER0_COV/t/name"
+    # (STUB_BLIND: the test leaves no profile)
+    [ -n "${STUB_BLIND:-}" ] || touch "$LEADER0_COV/t/1.profraw"
     echo "        PASS [ 100.000s] (1/1) x t" >&2 # (nextest's status lines are on stderr)
     exit 0 ;;
 esac
@@ -101,8 +103,14 @@ echo "src/x.rs:1:1: replace f with ()" > "$out/mutants.out/missed.txt"
 { pwd; git rev-parse HEAD; echo "$TMPDIR"; } > "$STUB_SAW"
 exit 2
 EOF
-  printf '#!/bin/sh\necho "host: x86_64-unknown-linux-gnu"\n' > "$t/bin/rustc"
-  chmod +x "$t/bin/cargo" "$t/bin/rustc"
+  printf '#!/bin/sh\n[ "$*" = "--print sysroot" ] && echo "%s" && exit\necho "host: x86_64-unknown-linux-gnu"\n' \
+    "$t/sysroot" > "$t/bin/rustc"
+  # (the toolchain's llvm tools, mutants-select.py's: src/x.rs's line 1, not run)
+  llvm=$t/sysroot/lib/rustlib/x86_64-unknown-linux-gnu/bin
+  mkdir -p "$llvm"
+  printf '#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\n: > "$2"\n' > "$llvm/llvm-profdata"
+  printf '#!/bin/sh\nprintf "SF:%%s/src/x.rs\\nDA:1,0\\nend_of_record\\n" "$(pwd -P)"\n' > "$llvm/llvm-cov"
+  chmod +x "$t/bin/cargo" "$t/bin/rustc" "$llvm/llvm-profdata" "$llvm/llvm-cov"
   c=0
   (cd "$t/out" && PATH="$t/bin:$PATH" STUB_SAW="$t/saw" STUB_ARGS="$t/args" \
     LEADER0_MUTANTS_TARGET="$t/target" TMPDIR="$t" "$self" HEAD) || c=$?
@@ -149,6 +157,13 @@ EOF
     TMPDIR="$t" "$self" HEAD) || c=$?
   [ "$c" = 4 ] || fail "a run that died exited $c, not cargo's 4"
   [ -s "$t/out/mutants.out/missed.txt" ] || fail "a run that died dropped the last result"
+  # coverage that says nothing of the diff's files fails the run, rather than every mutant run
+  # against every test
+  c=0
+  (cd "$t/out" && PATH="$t/bin:$PATH" STUB_SAW="$t/saw" STUB_ARGS="$t/args" STUB_BLIND=1 \
+    LEADER0_MUTANTS_TARGET="$t/target" TMPDIR="$t" "$self" HEAD) 2> "$t/err" || c=$?
+  [ "$c" != 0 ] && grep -q "no test's coverage holds any of src/x.rs" "$t/err" \
+    || fail "a blind coverage run exited $c: $(tail -3 "$t/err")"
   # a mutant the tests that ran it miss is run against every test, and is missed only if they
   # all miss it (scripts/mutants-select.py confirm)
   cat > "$t/select" <<EOF
