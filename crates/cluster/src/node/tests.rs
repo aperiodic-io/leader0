@@ -7415,13 +7415,25 @@ mod model_acked {
             }
             let held = || nodes[0].local.store.frontier(&log).contiguous;
             let (_, errors) = nodes[0].repair_pass().await;
-            assert_eq!(held(), 0, "{damage}: the peer read none");
             assert!(!errors.is_empty(), "{damage}: a pass that missed batches");
+            if damage == "index" {
+                // (the peer rebuilds its index meanwhile: a pass with no error is one that
+                // missed nothing, and there is one with nothing done to the file)
+                let mut passes = 0;
+                while !nodes[0].repair_pass().await.1.is_empty() {
+                    passes += 1;
+                    assert!(passes < 2000, "the peer's index is not rebuilt");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(held(), 3, "passed for good");
+                assert_eq!(std::fs::read(&idx).unwrap(), whole);
+                continue;
+            }
+            assert_eq!(held(), 0, "{damage}: the peer read none");
             let lacks = |i: &usize| nodes[0].local.store.frontier(&other(*i)).contiguous == 0;
             let lacks: Vec<_> = (0..others).filter(lacks).collect();
             assert!(lacks.is_empty(), "{damage}: not repaired: {lacks:?}");
             nodes[1].local.store.set_failpoint(None);
-            std::fs::write(&idx, &whole).unwrap();
             assert_eq!(nodes[0].repair_pass().await.1, Vec::<String>::new());
             assert_eq!(held(), 3, "{damage}: passed for good");
         }

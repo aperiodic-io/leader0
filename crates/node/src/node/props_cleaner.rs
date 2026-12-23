@@ -617,7 +617,7 @@ fn hurt(ops: Vec<Hurt>) -> Result<(), TestCaseError> {
                         continue;
                     }
                     let off = at.index(len as usize) as u64;
-                    if index && off % 2 == 0 {
+                    if index && off.is_multiple_of(2) {
                         // cut short: its reads fail; a byte of it flipped fails them too
                         f.set_len(off).unwrap();
                     } else {

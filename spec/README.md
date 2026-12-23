@@ -5791,7 +5791,8 @@ other than two; partitions (`MC_move_end_cut`, above).
   under Kani (the read needs a `File`). Bytes of the file that change after the open, zeros
   included, are refused by the checksum of their page (`IdxFile`): the property
   `an_index_damaged_under_an_open_log_answers_the_truth_or_an_error` damages the file of an open
-  log and compares every read with the one before.
+  log and compares every read with the one before, and with the reads after the node has rebuilt
+  the file.
 
 ## The agents: context extents, forks and their protocols
 

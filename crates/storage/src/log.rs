@@ -250,7 +250,7 @@ struct Seg {
     id: u64,
     generation: u64,
     base_lsn: Lsn,
-    file: File,
+    file: Arc<File>,
     /// The active segment's index, in RAM; emptied once the segment is sealed.
     entries: RwLock<Vec<IdxEntry>>,
     /// A sealed segment's index, on disk.
@@ -268,7 +268,13 @@ struct Seg {
 }
 
 impl Seg {
-    fn new(id: u64, generation: u64, base_lsn: Lsn, file: File, disk: Option<DiskIdx>) -> Seg {
+    fn new(
+        id: u64,
+        generation: u64,
+        base_lsn: Lsn,
+        file: impl Into<Arc<File>>,
+        disk: Option<DiskIdx>,
+    ) -> Seg {
         Seg::of(record::FORMAT, id, generation, base_lsn, file, disk)
     }
 
@@ -278,7 +284,7 @@ impl Seg {
         id: u64,
         generation: u64,
         base_lsn: Lsn,
-        file: File,
+        file: impl Into<Arc<File>>,
         disk: Option<DiskIdx>,
     ) -> Seg {
         Seg {
@@ -286,7 +292,7 @@ impl Seg {
             id,
             generation,
             base_lsn,
-            file,
+            file: file.into(),
             entries: RwLock::new(vec![]),
             sealed: AtomicBool::new(disk.is_some()),
             disk: disk.map_or_else(OnceLock::new, OnceLock::from),
@@ -421,45 +427,139 @@ const IDX_PAGE: usize = 4 << 10;
 /// each page of it then: a read of it checks the pages it takes. Bytes that went bad since with
 /// no error of the disk's would else read as a key the segment does not hold, or another
 /// record's place. 4 bytes of RAM a page; the file's format has none of it.
-struct IdxFile {
+///
+/// A read that finds it bad is an error, and has it rebuilt from its segment behind it: one bad
+/// page fails each lookup by key that passes it and each page of a peer's inventory with an
+/// entry there, which else waited for a restart.
+struct IdxFile(Arc<IdxPages>);
+
+struct IdxPages {
+    /// Open for reads and writes: `rebuild` writes through it, so to no name, which a drop of
+    /// the segment meanwhile has removed.
     file: File,
-    segment: u64,
     len: u64,
     sums: Vec<u32>,
+    /// The segment: its id, its file, its (generation, format), its first LSN and where its
+    /// last record ends (less its padding).
+    segment: u64,
+    records: Arc<File>,
+    of: (u64, u8),
+    base_lsn: Lsn,
+    end: u64,
+    /// It is being rebuilt, or could not be: once is enough, as each reads the whole segment.
+    rebuilding: AtomicBool,
+    /// Why it could not be.
+    failed: OnceLock<String>,
 }
 
 impl IdxFile {
-    /// `file` holds `b`.
-    fn of(file: File, segment: u64, b: &[u8]) -> IdxFile {
-        IdxFile {
+    /// `file`, open for reads and writes, holds `b`: the index `decode_index` took, of the
+    /// segment of `format` whose records `records` holds.
+    fn of(file: File, b: &[u8], records: &Arc<File>, format: u8) -> IdxFile {
+        let (n, entry) = (u32_at(b, 32) as usize, idx_entry_of(b));
+        let last = n.checked_sub(1).map(|i| &b[IDX_HEADER + i * entry..]);
+        let end = last.map_or(SEG_HEADER, |e| u64_at(e, 0) + u32_at(e, 8) as u64);
+        IdxFile(Arc::new(IdxPages {
             file,
-            segment,
             len: b.len() as u64,
-            sums: b.chunks(IDX_PAGE).map(crc32c::crc32c).collect(),
-        }
+            sums: IdxPages::sums_of(b),
+            segment: u64_at(b, 8),
+            records: records.clone(),
+            of: (u64_at(b, 16), format),
+            base_lsn: u64_at(b, 24),
+            end,
+            rebuilding: AtomicBool::new(false),
+            failed: OnceLock::new(),
+        }))
     }
 
-    /// Its `n` bytes from `at`, as they were checked, or an error.
+    /// Its `n` bytes from `at`, as they were checked, or an error, which has it rebuilt.
     fn read(&self, at: u64, n: usize) -> Result<Vec<u8>> {
-        let bad = |what: &str| {
-            let id = self.segment;
-            Error::Corrupt(format!(
-                "the index of segment {id}: {what} (at {at}, {n} bytes)"
-            ))
+        let id = self.0.segment;
+        let Some(end) = at.checked_add(n as u64).filter(|&e| e <= self.0.len) else {
+            return Err(Error::Corrupt(format!(
+                "the index of segment {id}: a read past its end (at {at}, {n} bytes)"
+            )));
         };
-        let end = at.checked_add(n as u64).filter(|&e| e <= self.len);
-        let end = end.ok_or_else(|| bad("a read past its end"))?;
+        self.0.read(at, end).map_err(|e| {
+            self.rebuild();
+            let then = match self.0.failed.get() {
+                Some(e) => format!("its segment does not give it back: {e}"),
+                None => "it is rebuilt from its segment".into(),
+            };
+            Error::Corrupt(format!(
+                "the index of segment {id}: {e} (at {at}, {n} bytes); {then}"
+            ))
+        })
+    }
+
+    /// Rebuilds it on a thread of its own, if none does: a scan of the segment, which no read
+    /// waits for (one may hold the store's lock).
+    fn rebuild(&self) {
+        if self.0.rebuilding.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let pages = self.0.clone();
+        let run = move || match pages.rebuild() {
+            Ok(()) => pages.rebuilding.store(false, Ordering::Release),
+            Err(e) => _ = pages.failed.set(e.to_string()),
+        };
+        // (the simulated disk is its host's thread's)
+        #[cfg(feature = "sim")]
+        run();
+        #[cfg(not(feature = "sim"))]
+        {
+            let t = std::thread::Builder::new().name("leader0-index".into());
+            if t.spawn(run).is_err() {
+                self.0.rebuilding.store(false, Ordering::Release);
+            }
+        }
+    }
+}
+
+impl IdxPages {
+    fn sums_of(b: &[u8]) -> Vec<u32> {
+        b.chunks(IDX_PAGE).map(crc32c::crc32c).collect()
+    }
+
+    /// Its bytes from `at` to `end`, which is within it.
+    fn read(&self, at: u64, end: u64) -> std::io::Result<Vec<u8>> {
         let page = IDX_PAGE as u64;
         let from = at / page * page;
         let mut b = vec![0u8; (end.next_multiple_of(page).min(self.len) - from) as usize];
         self.file.read_exact_at(&mut b, from)?;
         let sums = &self.sums[(at / page) as usize..];
         if (b.chunks(IDX_PAGE).zip(sums)).any(|(p, sum)| crc32c::crc32c(p) != *sum) {
-            return Err(bad("damaged since it was opened"));
+            return Err(std::io::Error::other("damaged since it was opened"));
         }
         b.truncate((end - from) as usize);
         b.drain(..(at - from) as usize);
         Ok(b)
+    }
+
+    /// Its bytes again from the segment's records, written where they were. Nothing is written
+    /// but what its sums say was there: not the index of a damaged segment, nor of a file
+    /// recycled since. In place: a read of a part not written yet is refused as before, and an
+    /// open after a crash checks the file whole, as any.
+    fn rebuild(&self) -> Result<()> {
+        let s = scan(&self.records, self.of, self.base_lsn, Some(self.end), None)?;
+        let b = encode_index_as(
+            self.of.1,
+            self.segment,
+            self.of.0,
+            self.base_lsn,
+            &s.entries,
+        );
+        if b.len() as u64 != self.len || Self::sums_of(&b) != self.sums {
+            let id = self.segment;
+            return Err(Error::Corrupt(format!(
+                "the records of segment {id} are damaged too"
+            )));
+        }
+        self.file.write_all_at(&b, 0)?;
+        self.file.set_len(self.len)?;
+        self.file.sync_data()?;
+        Ok(())
     }
 }
 
@@ -1597,6 +1697,12 @@ fn idx_entry_of(h: &[u8]) -> usize {
     }
 }
 
+/// Segment `id`'s index file, for reads and for `IdxPages::rebuild`.
+fn open_index(dir: &Path, id: u64) -> std::io::Result<File> {
+    let mut o = OpenOptions::new();
+    o.read(true).write(true).open(idx_path(dir, id))
+}
+
 /// Writes a sealed segment's index file and opens it for reads. `IDX_CHUNK` at a time, each
 /// synced, at `rate` bytes/s (0: unpaced) until `hurry`: written whole, then fsynced, it was a
 /// burst of up to 104 bytes a record (50-70 MB for a 256 MiB segment of small records) that
@@ -1638,7 +1744,7 @@ fn write_index(
     let (n, keys, (keys_at, keys_end)) =
         decode_index(&b, seg.id, seg.generation, seg.base_lsn).unwrap();
     Ok(DiskIdx {
-        file: IdxFile::of(File::open(idx_path(dir, seg.id))?, seg.id, &b),
+        file: IdxFile::of(open_index(dir, seg.id)?, &b, &seg.file, seg.format),
         entry: idx_entry_of(&b),
         n,
         keys_at,
@@ -2319,7 +2425,7 @@ impl Log {
             // `begin_drop` then `DropFiles::finish`; one missing or not of its header is damage,
             // and recovery fails closed)
             let file = match OpenOptions::new().read(true).write(!m.sealed).open(&path) {
-                Ok(f) => f,
+                Ok(f) => Arc::new(f),
                 Err(e) => {
                     return Err(Error::Corrupt(format!(
                         "segment {} listed in MANIFEST: {e}",
@@ -2343,12 +2449,12 @@ impl Log {
             if m.sealed {
                 // (an index of version 3 is of a segment of format 2 alone, 4 of 3: another is
                 // rebuilt from its segment)
-                let index = File::open(idx_path(&dir, m.id)).ok().and_then(|mut f| {
+                let index = open_index(&dir, m.id).ok().and_then(|mut f| {
                     let mut b = vec![];
                     std::io::Read::read_to_end(&mut f, &mut b).ok()?;
                     let d = decode_index(&b, m.id, m.generation, m.base_lsn)?;
                     let entry = idx_entry_of(&b);
-                    let file = IdxFile::of(f, m.id, &b);
+                    let file = IdxFile::of(f, &b, &file, format);
                     (entry == idx_of(format).1).then_some((d, entry, file))
                 });
                 let index = index.filter(|(e, ..)| m.base_lsn + e.0 as u64 == m.end_lsn);
@@ -3841,7 +3947,12 @@ mod tests {
         std::fs::write(&p, &b).unwrap();
         let idx = DiskIdx {
             entry: IDX_ENTRY,
-            file: IdxFile::of(File::open(&p).unwrap(), 3, &b),
+            file: IdxFile::of(
+                File::open(&p).unwrap(),
+                &b,
+                &Arc::new(File::open(&p).unwrap()),
+                3,
+            ),
             n,
             keys_at,
             keys_end,
@@ -4092,7 +4203,7 @@ mod props_disk_idx {
             let (n, keys, (keys_at, keys_end)) = decode_index(&b, 3, 4, 50).unwrap();
             let p = d.path().join("i");
             std::fs::write(&p, &b).unwrap();
-            let file = IdxFile::of(File::open(&p).unwrap(), 3, &b);
+            let file = IdxFile::of(File::open(&p).unwrap(), &b, &Arc::new(File::open(&p).unwrap()), 3);
             let idx = DiskIdx { file, entry: IDX_ENTRY, n, keys_at, keys_end, keys };
             let from = window.0.index(n as usize) as u32;
             let len = window.1.index((n - from) as usize + 1) as u32;
@@ -5817,7 +5928,8 @@ mod props_bounds {
             };
             let (want, held) = look();
             let path = idx_path(dir.path(), 1);
-            let mut b = fs::read(&path).unwrap();
+            let good = fs::read(&path).unwrap();
+            let mut b = good.clone();
             let from = at.index(b.len());
             let to = (from + len).min(b.len());
             match zeros {
@@ -5835,6 +5947,24 @@ mod props_bounds {
             }
             for (g, w) in read.iter().zip(&held) {
                 prop_assert!(g.is_err() || g.as_ref().unwrap() == w.as_ref().unwrap());
+            }
+            // (and with no restart, the file is what it was: rebuilt from its segment, once a
+            // read has found the damage)
+            let whole = || {
+                let (all, read) = look();
+                all.iter().all(|x| x.is_ok()) && read.iter().all(|x| x.is_ok())
+            };
+            let until = crate::clock::now() + std::time::Duration::from_secs(20);
+            while !whole() && crate::clock::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let still = look().0.into_iter().find_map(|x| x.err());
+            prop_assert!(whole(), "the index is not rebuilt: {still:?}");
+            // (what no read takes, its header and its checksum, stays as the damage left it)
+            let covered = IDX_HEADER..b.len() - 4;
+            let now = fs::read(&path).unwrap();
+            if to > covered.start && from < covered.end && got.iter().any(|g| g.is_err()) {
+                prop_assert!(now == good, "the file is not what it was");
             }
         }
     }

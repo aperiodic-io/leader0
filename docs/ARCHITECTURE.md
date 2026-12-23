@@ -74,8 +74,10 @@ Everything else is on disk. A sealed segment's index file (`seg-<id>.idx`, versi
 fixed-size entry per record in LSN order and the same entries grouped by key, each key's by
 `first_seq`. Its checksum is over the whole file, checked at the open; the node keeps a CRC-32C
 of each 4 KiB of it in RAM from then, and checks every later read of it (`IdxFile`). A part that
-went bad under a running node is an error of each read that takes it, never a missing record; a
-restart rebuilds the file from its segment. Once a segment is sealed and every batch in it durable, `Store::absorb` (run with
+went bad under a running node is an error of each read that takes it, never a missing record; the
+first such read has the file rebuilt from its segment behind it (`IdxPages::rebuild`), and reads
+of that part then answer again. A segment that no longer gives those bytes back leaves the file
+as it is. Once a segment is sealed and every batch in it durable, `Store::absorb` (run with
 retention) drops its batches from RAM, 4096 at a time: it gives the store's lock up between
 slices, so an append (which takes that lock) waits for a slice, not for a segment's batches.
 Between two slices the segment is partly moved, in LSN order: its batches below `cold_end` are
