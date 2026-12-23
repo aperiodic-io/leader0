@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The Python SDK's gate, as CI's python-client job runs it: from anywhere, with
+# The Python SDK's gate, as CI's clients job runs it: from anywhere, with
 # $LEADER0_NODE the node the acceptance scenarios run and $PYTHON the interpreter uv finds or
 # fetches (default 3.12).
 #   clients/python/ci.sh [work dir]
