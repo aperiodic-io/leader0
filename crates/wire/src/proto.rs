@@ -152,9 +152,10 @@ pub const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// The most appends (`Kind::AppendMany`) or batches (`Kind::ReplicateMany`) one frame carries:
 /// a frame of tiny parts held 3 million of them, each a slice, a task and an ack, and its
-/// answer (10 bytes an ack) was past `MAX_FRAME_BYTES`. A sender cuts its frames at it.
+/// answer was past `MAX_FRAME_BYTES`. A sender cuts its frames at it, and an answer whose acks
+/// each name every node of a cluster fits (`Ack::encode`).
 pub const MAX_PARTS_PER_FRAME: usize = 4096;
-const _: () = assert!(10 * MAX_PARTS_PER_FRAME <= MAX_FRAME_BYTES);
+const _: () = assert!((8 + 4 * 32) * MAX_PARTS_PER_FRAME <= MAX_FRAME_BYTES);
 pub const MAX_EVENTS_PER_BATCH: u32 = 65_536;
 pub const MAX_NAME: usize = 255;
 // The limits checked before a length is written in its field's width (`len() as u16`, `as u32`:
