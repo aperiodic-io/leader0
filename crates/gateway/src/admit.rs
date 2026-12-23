@@ -162,7 +162,7 @@ pub mod testing {
     use super::*;
     use leader0_node::node::Limiter;
     use std::collections::{BTreeSet, HashMap};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     /// What a tenant used, by `Use`.
     type Used = [AtomicU64; 5];
@@ -184,11 +184,13 @@ pub mod testing {
         own: parking_lot::Mutex<Vec<Own>>,
         /// No node can say what a key opens (as with no node up); else no key is taken but
         /// those `grant` gave.
-        unsaid: std::sync::atomic::AtomicBool,
+        unsaid: AtomicBool,
         /// The keys `grant` gave: each one's tenant's prefix, and its room.
         keys: parking_lot::Mutex<HashMap<String, (String, Room)>>,
         /// The prefixes whose key's tenancy counts no bytes (`Held::meters`).
         unmetered: parking_lot::Mutex<BTreeSet<String>>,
+        /// Each count takes a moment (`slow`).
+        slow: Arc<AtomicBool>,
     }
 
     impl Counted {
@@ -223,6 +225,11 @@ pub mod testing {
             self.unmetered.lock().insert(prefix.into());
         }
 
+        /// From now on each count takes 100 ms: what is answered before it is counted shows.
+        pub fn slow(&self) {
+            self.slow.store(true, Ordering::Relaxed);
+        }
+
         /// What is said of the key the first of the given ones `grant` gave names.
         fn said(&self, named: impl Fn(&str) -> bool) -> anyhow::Result<Option<Grant>> {
             if self.unsaid.load(Ordering::Relaxed) {
@@ -246,6 +253,7 @@ pub mod testing {
                 quota: room,
                 streams: Default::default(),
                 meters: !self.unmetered.lock().contains(&prefix),
+                slow: self.slow.clone(),
             });
             Ok(Some((cfg, held)))
         }
@@ -277,6 +285,7 @@ pub mod testing {
                 quota,
                 streams: Default::default(),
                 meters: true,
+                slow: self.slow.clone(),
             });
             self.own.lock().push((held.clone(), used));
             held
@@ -308,6 +317,7 @@ pub mod testing {
         quota: Room,
         streams: parking_lot::Mutex<BTreeSet<String>>,
         meters: bool,
+        slow: Arc<AtomicBool>,
     }
 
     impl Held for Tenant {
@@ -344,6 +354,9 @@ pub mod testing {
         }
 
         fn meter(&self, what: Use, n: u64) {
+            if self.slow.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
             self.used[at(what)].fetch_add(n, Ordering::Relaxed);
         }
 
@@ -366,6 +379,7 @@ pub mod testing {
                 quota: Room::None,
                 streams: Default::default(),
                 meters: true,
+                slow: self.slow.clone(),
             });
             if let Some(k) = key {
                 self.rates.lock().push((k, held.clone()));

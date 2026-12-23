@@ -2047,6 +2047,23 @@ mod model_admit {
         assert_eq!(used(Use::Requests), 6, "each time it is sent is a request");
     }
 
+    /// Why: what a tenant is told is stored is in what it used by then: a gateway that stops
+    /// once it answered lost no count, and a tenant that reads its usage finds its append there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_append_is_metered_before_it_is_answered() {
+        let (_gw, counted, addr, _node) = door().await;
+        let acme = MeshClient::new(vec![addr], "acme".into()).unwrap();
+        counted.slow();
+        let b = batch("acme/s", b"hello");
+        let ack = acme.append(0, &b, 1).await.unwrap().ack;
+        assert_eq!(ack.status, AckStatus::Ok);
+        // (the last of what an append counts)
+        assert_eq!(
+            counted.used("acme/", Use::AppendedWireBytes),
+            b.len() as u64
+        );
+    }
+
     /// A way to `node` whose every answer comes `late`.
     async fn slowly(node: SocketAddr, late: Duration) -> SocketAddr {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
