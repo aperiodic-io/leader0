@@ -1434,6 +1434,9 @@ async fn fork(
         loop {
             let (ds, fresh) = ready(http, &from_held, &src, &mut g, request_time()).await?;
             // (model rule `fresh_answers`: what another gateway stored since is forked too)
+            // Limitation: a fork takes a source another gateway writes from it, a reader's too
+            // (that one takes it over again for its next append); ask the nodes for the
+            // source's end with no claim if streams are forked often while written
             if !fresh && !ds.owner.current().await.unwrap_or(false) {
                 *g = None;
                 known(http, &src, &mut g).await?;
