@@ -208,7 +208,7 @@ jobs:
   #   suite of clients/conformance, hypothesis's property, model and fuzz tests, fake nodes,
   #   scenarios.json's acceptance scenarios, the coverage floors, the wheel. Python 3.10 (the
   #   oldest it takes; zstd by zstandard) and 3.14 (the standard library's zstd), fetched by uv;
-  # - clients/go: `go test ./...`, its integration tests against the node among them (beside
+  # - clients/go: `go test -race ./...`, its integration tests against the node among them (beside
   #   Python's, the shorter job).
   clients:
     runs-on: ubuntu-latest
@@ -257,7 +257,7 @@ jobs:
       - name: Go
         if: ${{ !cancelled() && matrix.sdks == 'Python, Go' && steps.node.outcome == 'success' }}
         working-directory: clients/go
-        run: go test ./...
+        run: go test -race ./...
 
   # The acceptance scenarios, a suite a job:
   # - node: crates/cluster/tests/acceptance/features against the one-node binary (`@node`,
