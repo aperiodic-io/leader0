@@ -530,6 +530,7 @@ impl Client {
             refused: None,
             seen: None,
             rebuilt: false,
+            gapped: vec![],
             dedup_cap: DEDUP_MAX_ENTRIES,
         }
     }
@@ -2075,6 +2076,8 @@ pub struct Consumer<R: Rebuild = Plain> {
     ///: a later copy of one is skipped. `rebuilt`: it indexed what its cursor is past.
     seen: Option<Seen>,
     rebuilt: bool,
+    /// The nodes a rebuild put aside, for a gap they name (`read_back`).
+    gapped: Vec<usize>,
     /// The most ids its window holds (`set_dedup_max_entries`), below its nodes' cap.
     dedup_cap: u64,
 }
@@ -2273,7 +2276,9 @@ impl<R: Rebuild> Consumer<R> {
             stream: self.stream.clone(),
             time_ms: u64::MAX,
         };
-        let mut gapped = vec![];
+        // (one put aside at an earlier poll is taken as it is: the others were asked, and may have
+        // used up that poll's time)
+        let before = self.gapped.clone();
         for &n in nodes {
             let Ok(ControlResp::Cursor {
                 cursor: Some(w), ..
@@ -2288,14 +2293,18 @@ impl<R: Rebuild> Consumer<R> {
                 continue;
             }
             // (one whose end is that far may miss a batch before it, till repair: the next)
-            match self.read_back_from(n, window, max_bytes, false).await {
+            match self
+                .read_back_from(n, window, max_bytes, before.contains(&n))
+                .await
+            {
                 Back::Whole => return true,
-                Back::Gap => gapped.push(n),
+                Back::Gap => self.gapped.push(n),
                 Back::Not => {}
             }
         }
-        // (no other holds it all: one that names a gap, which may be retention's and never fill)
-        for n in gapped {
+        // (no other holds it all: one that names a gap, which may never fill)
+        let aside = self.gapped[before.len()..].to_vec();
+        for n in aside {
             if let Back::Whole = self.read_back_from(n, window, max_bytes, true).await {
                 return true;
             }
@@ -2475,6 +2484,7 @@ impl<R: Rebuild> Consumer<R> {
             refused: self.refused,
             seen: self.seen,
             rebuilt: self.rebuilt,
+            gapped: self.gapped,
             dedup_cap: self.dedup_cap,
         }
     }
@@ -4920,6 +4930,22 @@ mod model_rebuild {
             assert_eq!(from(&evs), ["b", "c"]);
             assert_eq!(r.dedup_untimed(), 0, "the torn node's");
         }
+    }
+
+    /// Why (a review of the change that has a node name its gaps): a node that names one is read
+    /// once the others were asked. With a frozen one among them, a caller that gives up on a poll
+    /// before the client's timeout started over on every poll, and read nothing for as long.
+    #[tokio::test]
+    async fn a_rebuild_given_up_at_a_frozen_node_goes_on_from_the_node_it_put_aside() {
+        // (it takes connections and answers none)
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let frozen = format!("tcp://{}", l.local_addr().unwrap());
+        let mut r = opened_at(&node_also(100, Read::Gap, true, Some(frozen)).await, 1);
+        let soon = std::time::Duration::from_millis(300);
+        let first = tokio::time::timeout(soon, r.poll(1 << 20)).await;
+        assert!(first.is_err(), "the frozen node was not asked: {first:?}");
+        let evs = tokio::time::timeout(soon, r.poll(1 << 20)).await;
+        assert_eq!(evs.expect("asked again").unwrap().len(), 2);
     }
 
     /// Why (a review of the change that has a rebuild try the next node): an id held by the

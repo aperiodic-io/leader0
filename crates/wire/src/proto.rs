@@ -2120,11 +2120,12 @@ pub enum ControlResp {
         /// read as 0 from a node before it.
         #[serde(default, skip_serializing_if = "is_zero")]
         generation: u64,
-        /// To `CursorAt` of a time, the logs the node lacks a batch of before the position it
-        /// answers, each with where: a reader that rebuilds its dedup window from there takes
-        /// another node first (rule `named` of crates/models/src/dedup_read.rs). A node that
-        /// never held a log's start, which retention took, names it for good: it is no refusal.
-        /// Left out if there is none, and by a node before it.
+        /// To `CursorAt` of a time, the logs the node lacks the batches of just before the position
+        /// it answers, each with the first sequence it lacks: a reader that rebuilds its dedup
+        /// window from there takes another node first (rule `named` of
+        /// crates/models/src/dedup_read.rs). It is no refusal: the gap may never fill, on a node
+        /// that never held a log's start, which retention took elsewhere. Left out if there is
+        /// none, and by a node before it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         gaps: WireCursor,
     },

@@ -101,6 +101,13 @@ async fn a_node_names_the_gap_before_the_position_it_answers_a_time_with() {
     append(&node, keyed("p", 1, 1, b"y")).await;
     let (pos, gaps) = starts(&node, from).await;
     assert_eq!((pos[0].clone(), gaps), (at("p", 1), vec![at("r", 0)]));
+    // (r's gap ends well before the position now: it is none of a window that starts there, and
+    // a node that never held a log's start would name it for good)
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let from = crate::store::now_ms();
+    append(&node, keyed("r", 1, 51, b"u")).await;
+    let (pos, gaps) = starts(&node, from).await;
+    assert_eq!((pos[2].clone(), gaps), (at("r", 51), vec![]));
 }
 
 /// Why: the writer's newest epoch here counts only durable batches, so each batch of the

@@ -1947,6 +1947,8 @@ type Consumer struct {
 	//: a later copy of one is skipped; rebuilt: it indexed what its cursor is past
 	seen    *seen
 	rebuilt bool
+	// the nodes a rebuild put aside, for a gap they name (readBack)
+	gapped []int
 	// dedupCap: the most ids its window holds, below its nodes' cap (SetDedupMaxEntries)
 	dedupCap uint64
 	// its group's generation by rule A, read from its nodes before its first Commit
@@ -2372,7 +2374,9 @@ func (c *Consumer) readBack(ctx context.Context, nodes []int, maxBytes uint32) b
 		}
 		return cursorFromWire(*r.Cursor), cursorFromWire(r.Gaps), true
 	}
-	var gapped []int
+	// (one put aside at an earlier poll is taken as it is: the others were asked, and may have used
+	// up that poll's deadline)
+	before := c.gapped
 	for _, n := range nodes {
 		e, _, ok := at(n, ^uint64(0))
 		if !ok {
@@ -2389,16 +2393,16 @@ func (c *Consumer) readBack(ctx context.Context, nodes []int, maxBytes uint32) b
 		if !whole {
 			continue
 		}
-		gap, ok := c.readBackFrom(ctx, n, at, maxBytes, false)
+		gap, ok := c.readBackFrom(ctx, n, at, maxBytes, slices.Contains(before, n))
 		if ok {
 			return true
 		}
 		if gap {
-			gapped = append(gapped, n)
+			c.gapped = append(c.gapped, n)
 		}
 	}
-	// (no other holds it all: one that names a gap, which may be retention's and never fill)
-	for _, n := range gapped {
+	// (no other holds it all: one that names a gap, which may never fill)
+	for _, n := range c.gapped[len(before):] {
 		if _, ok := c.readBackFrom(ctx, n, at, maxBytes, true); ok {
 			return true
 		}

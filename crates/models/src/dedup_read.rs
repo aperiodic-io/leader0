@@ -53,10 +53,13 @@
 //!   named         where a node's logs end does not say it holds all of them: one that lacks the copy
 //!                 and holds a later batch of its log looks whole. It names the gap
 //!                 (`ControlResp::Cursor`'s `gaps`), and a rebuild takes a node that names none
-//!                 first; one that does only if the others do not hold all of it either (a gap at
-//!                 a log's start may be retention's, on a node that never held it: it never
-//!                 fills). Off (`MC_dedup_read_gap_unnamed`): it rebuilds there, and delivers the
-//!                 other copy (OnceDelivered)
+//!                 first; one that does only if no other answered with all of it (the
+//!                 gap may never fill: retention's, at a log's start the node never held). Off
+//!                 (`MC_dedup_read_gap_unnamed`): it rebuilds there, and delivers the other copy
+//!                 (OnceDelivered). A gap that ends before the window is none of it, and is not
+//!                 named (`MC_dedup_read_gap_named_old`: every node named one, and the reader took
+//!                 the one that lacks the copy). Not modelled: the others not answering, when the
+//!                 other copy may be delivered as before
 //!   known         the consumer reads only once a node said the stream's window (`Consumer::poll`
 //!                 waits while no node answers its `Nodes`, as for `whole`). Off
 //!                 (`MC_dedup_read_window_unknown`, the code until the Jepsen suite's `dedup` found it
@@ -147,6 +150,9 @@ struct State {
     time: [u8; COPIES],
     /// The copies each node holds a later batch of the log of.
     later: [u8; NODES],
+    /// Whether each node lacks batches from long before the window (retention's, that it never
+    /// held): of no copy, and never filled.
+    old: [bool; NODES],
 }
 
 /// How far time goes, and the window: two copies `WINDOW` apart are two events.
@@ -187,6 +193,8 @@ enum Whole {
     Held,
     /// As `End`, on a node that lacks one only if the other lacks one too (rule `named`).
     Named,
+    /// `Named`, a node naming a gap from before the window too: it does not say which it is.
+    NamedOld,
 }
 
 struct DedupRead {
@@ -239,7 +247,7 @@ impl Model for DedupRead {
     type State = State;
 
     fn init(&self) -> Vec<State> {
-        vec![State {
+        let s = State {
             created: 0,
             order: [[0; COPIES]; NODES],
             stamp: [[0; COPIES]; NODES],
@@ -258,7 +266,11 @@ impl Model for DedupRead {
             clock: 0,
             time: [0; COPIES],
             later: [0; NODES],
-        }]
+            old: [false; NODES],
+        };
+        let olds = [[false; NODES], [true, false], [false, true], [true; NODES]];
+        let n = if self.whole == Whole::NamedOld { 4 } else { 1 };
+        olds[..n].iter().map(|&old| State { old, ..s }).collect()
     }
 
     fn next(&self, s: &State, out: &mut Vec<State>) {
@@ -357,9 +369,11 @@ impl Model for DedupRead {
             Whole::Nothing => true,
             Whole::End => lacks & !s.later[at] == 0,
             Whole::Held => lacks == 0,
-            Whole::Named => {
+            Whole::Named | Whole::NamedOld => {
+                let old = |n: usize| self.whole == Whole::NamedOld && s.old[n];
                 let other = s.committed & !held(s, 1 - at);
-                lacks & !s.later[at] == 0 && (lacks == 0 || other != 0)
+                let (here, there) = (lacks != 0 || old(at), other != 0 || old(1 - at));
+                lacks & !s.later[at] == 0 && (!here || there)
             }
         };
         if !self.rebuild || whole {
@@ -597,6 +611,20 @@ pub fn cases() -> Vec<Case> {
                 })
             },
         ),
+        // it named every gap, as one retention left long before the window: both nodes named one,
+        // and the reader took the one that lacks the copy (a review of the change that has a node
+        // name its gaps)
+        case(
+            "dedup_read/MC_dedup_read_gap_named_old",
+            Some("OnceDelivered"),
+            || {
+                run(DedupRead {
+                    whole: Whole::NamedOld,
+                    later: true,
+                    ..ALL
+                })
+            },
+        ),
         case("dedup_read/MC_dedup_read_gap_named", None, || {
             run(DedupRead {
                 whole: Whole::Named,
@@ -660,7 +688,7 @@ mod tests {
     /// with no states would hold anything.
     #[test]
     fn each_config_gives_its_expected_outcome() {
-        assert_eq!(cases().len(), 16);
+        assert_eq!(cases().len(), 17);
         for c in cases() {
             assert_eq!((c.run)().violated, c.expect, "{}", c.name);
         }

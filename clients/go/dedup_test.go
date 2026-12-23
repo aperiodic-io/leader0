@@ -367,6 +367,55 @@ func TestARebuildTakesANodeThatNamesAGapOnlyAfterTheOthers(t *testing.T) {
 	}
 }
 
+// Why (a review of the change that has a node name its gaps): a node that names one is read once
+// the others were asked. With a frozen one among them, a caller's deadline under the client's
+// timeout ran out there on every poll, and the consumer read nothing for as long. It is read
+// first on the next poll.
+func TestARebuildWithADeadlineDoesNotWaitForAFrozenNodeOnEveryPoll(t *testing.T) {
+	frozen, _ := frameServer(t, func(byte, []byte) (byte, []byte, bool) {
+		time.Sleep(3 * time.Second)
+		return kindError, nil, true
+	})
+	b, err := encodeBatch(logID{"s", "a", 1}, 1, []pending{{time: 1, key: []byte("y"), payload: []byte("p")}, {time: 1, key: []byte("z"), payload: []byte("p")}}, Uncompressed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := binary.LittleEndian.AppendUint32(nil, 1)
+	body = binary.LittleEndian.AppendUint64(body, uint64(time.Now().UnixMilli()))
+	body = append(binary.LittleEndian.AppendUint32(body, uint32(len(b))), b...)
+	gap, _ := frameServer(t, func(_ byte, req []byte) (byte, []byte, bool) {
+		var c struct {
+			Op     string  `json:"op"`
+			TimeMs *uint64 `json:"time_ms"`
+		}
+		_ = json.Unmarshal(req, &c)
+		switch {
+		case c.Op == "nodes":
+			return kindControlResp, []byte(`{"op":"nodes","nodes":[{"id":0,"domain":"","addr":""},{"id":1,"domain":"","addr":"` + frozen + `"}],"dedup":[60000,100]}`), true
+		case c.Op == "cursor_at" && *c.TimeMs == ^uint64(0):
+			return kindControlResp, []byte(`{"op":"cursor","cursor":[["a",1,3]]}`), true
+		case c.Op == "cursor_at":
+			return kindControlResp, []byte(`{"op":"cursor","cursor":[["a",1,1]],"gaps":[["a",1,0]]}`), true
+		}
+		return kindTimedBatches, body, true
+	})
+	cl, err := Connect([]string{gap, frozen}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	c := cl.ConsumerAt("s", Cursor{Log{"a", 1}: 2})
+	c.node = 0
+	for i := range 2 {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		evs, err := c.Poll(ctx, 1<<20)
+		cancel()
+		if i == 1 && (err != nil || len(evs) != 1) {
+			t.Fatalf("%d events: %v", len(evs), err)
+		}
+	}
+}
+
 // Why (an earlier change's review): a rebuild whose probe of when the node took the batch at its cursor gets
 // no time goes by the consumer's clock, counted as a batch without one is.
 func TestARebuildThatGetsNoTimeAtItsCursorCountsItUntimed(t *testing.T) {
