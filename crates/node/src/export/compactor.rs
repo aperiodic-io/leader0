@@ -72,8 +72,8 @@ impl Compactor {
         work.extend(self.x.picks(table));
         let mut failed = Ok(());
         for (dir, picked) in work {
-            let (topic, one) = (picked[0].1.topic.clone(), picked.len() == 1);
-            let path = picked[0].0.clone();
+            let topic = picked[0].1.topic.clone();
+            let what = format!("merging {} and {} more", picked[0].0, picked.len() - 1);
             let by = By {
                 id: "compactor".into(),
                 keep: None,
@@ -81,10 +81,7 @@ impl Compactor {
             };
             let r = self.x.merge_by(&by, &mut self.st, &dir, picked, now).await;
             // (the first said once the rest is done: a file that does not read stops no other's)
-            failed = failed.and(r.with_context(|| match one {
-                true => format!("{path} written again without what was deleted"),
-                false => format!("the files of {dir} merged"),
-            }));
+            failed = failed.and(r.context(what));
         }
         self.x.purge(&prefix, self.st.table.as_mut(), now).await?;
         failed
