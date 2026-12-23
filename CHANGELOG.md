@@ -6,11 +6,9 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
-- A Durable Streams fork (`Stream-Forked-From`) at its source's end holds every message the source
-  was acknowledged, whichever gateway stored it. Before, a gateway that held the source from earlier forked it without
-  what was stored through another since. A fork asked just after an append is taken; before, it
-  could be refused with "Stream-Fork-Offset is past the stream's end" (400), as the node had not
-  heard yet that the append was acknowledged. A node still behind is 503: ask again.
+- The model proxy ends a client's answer only once the call's recording holds its `end`: a
+  session exported right after a call could miss it (docs/PROXY.md). The answer's bytes come as
+  they did; its last chunk now waits for the appends still on their way.
 
 - **Breaking, on the wire:** an acknowledgement names the nodes that hold a batch by id, not as a
   32-bit mask (peer protocol 12), so it can name node 32 and over. In the Rust SDK `Ack::nodes` is a
@@ -34,14 +32,28 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   (64 KiB beside its body's bytes, a fork's too, and one of a stream that is there). A request with
   no body and no `Content-Length` is no longer charged the most a body may be.
 
+- A Durable Streams fork (`Stream-Forked-From`) at its source's end holds every message the source
+  was acknowledged, whichever gateway stored it. Before, a gateway that held the source from
+  earlier forked it without what was stored through another since. A fork asked just after an
+  append is taken; before, it could be refused with "Stream-Fork-Offset is past the stream's end"
+  (400), as the node had not heard yet that the append was acknowledged. A node still behind is
+  503: ask again.
+
 - The MCP and A2A doors hold a request's room (`inflight_bytes`) until the message, update or
   task it carries is stored, not until it is parsed, and its write takes no more beside it.
   An A2A send that waits, and a stream, no longer hold their message and task as parsed values
   while they last (8 waits of 420 KB held 1 GB of memory and 3 MB of room).
+- A node asks its peers which list of nodes they go by naming its own, and a peer that goes by the
+  same answers so in place of sending it (`leader0_lists_pulled_total` counts the lists sent). Before,
+  every node was sent every peer's whole list each repair pass. A node of the release before answers
+  its list, as before.
 
 - The model proxy records a call's path without the keys in its query (`?key=`): their values are
   `REDACTED` in the session's stream (docs/PROXY.md). A recording made before still holds them:
   delete the streams of sessions whose calls carried a key so, or replace the key.
+
+- The Rust client waits for good when it is given `Duration::MAX` (`connect_with_timeout`,
+  `set_append_deadline`). Before, its first request or append panicked.
 
 - The node's release tarballs and images hold `THIRD-PARTY.txt`, the licence and notice files of
   the crates built into `leader0-node` and `leader0-node-single`

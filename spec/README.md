@@ -5204,6 +5204,16 @@ the time a cold claim's replay takes on a large log; a SHA-256 collision between
 one producer and sequence (assumed impossible); compatibility with clients other than rskafka
 and librdkafka (`bench/kafka`).
 
+## Asking a peer for its list of nodes: `ListPull` (`crates/models/src/list_pull.rs`)
+
+| Part | Tool | What it holds | Where |
+|---|---|---|---|
+| A node asks its peers for their lists naming its own, and a peer that goes by the same says so; lists given meanwhile, one of the same nodes, one with a node's address changed; peers of the release before, which always send theirs | `leader0-models` (`ListPull`, `pr`) | `Missed`: once a peer has answered, the asker goes by no list older than the one the peer had then. `Overheard`: a node counts a peer as going by a list only if it went by it. Rules off that fail: `version` (the hash alone), `addrs` (a key without addresses), `asked` ("the same" read as the list the node goes by when the answer comes) | `crates/models/src/list_pull.rs` |
+| The same, in the code | cluster tests against scripted and real peers | A settled cluster's pass brings no list; a peer of the release before is answered as before; "the same" is the list asked with; the ask reads alike with and without the field | `node::lists::model_list_pull`, `proto` tests, `features/metrics.feature` |
+
+Not modelled: a collision of the 64-bit hash (two lists of one version); a config's list (version 0),
+which is named without its addresses, and which no node takes from another.
+
 ## An owned stream's nodes as the list changes: `OwnedConfig` (`crates/models/src/owned_config.rs`)
 
 `spec/OWNED-CONFIG.md` has the sources (Matchmaker Paxos, Delos and its 2025 erratum), each
@@ -5547,7 +5557,7 @@ What the code is checked for beyond them:
 | The Kafka door's admission | proptest | a token signs in to its first prefix with its rights; a revoked key's recheck finds nothing; an open prefix signs nothing in; each produce and scan is admitted and metered | `kafka::props` in `crates/gateway` |
 | A stream's digest (docs/DIGEST.md) | proptest, a published vector | a digest of any prefix verifies against the stream however its logs were read; any edit, drop or reordering of what it covers fails; the separators (`leader0-chain-v1`, `leader0-digest-v1`) are its format's version, and a digest made with others is refused | `chain::props` in `crates/gateway` |
 | OTLP's decoders of an exporter's bytes | Kani, proptest | `varint` over every 11 bytes agrees with a reference and never panics, `fields` never takes more than the message holds, an id is its length or refused; any bytes are spans or refused; protobuf and JSON decode to the same spans; the bounds on spans, values, events and depth | `proofs`, `props` in `crates/otlp/src/lib.rs` (CI job `kani`) |
-| The proxy's paths, headers and recording | proptest, model tests against a provider | a call stays under its upstream's host and path; a hop's headers and Leader0's do not go on; an answer is recorded whole however it is cut, and replays as it was; a key in a call's query, under the names the proxy knows one by, is never in the path recorded, and a page's token is | `props`, `model` in `crates/proxy/src/lib.rs` |
+| The proxy's paths, headers and recording | proptest, model tests against a provider | a call stays under its upstream's host and path; a hop's headers and Leader0's do not go on; an answer is recorded whole however it is cut, and replays as it was; a key in a call's query, under the names the proxy knows one by, is never in the path recorded, and a page's token is; over slow appends, the session holds a call's `end` when the client's answer ends, whole or broken off | `props`, `model` in `crates/proxy/src/lib.rs` |
 | MCP's and A2A's JSON-RPC | proptest | any bytes are a call or refused with the specification's code; parameters are kept as the values they were, without decoding a body to many times its size | `mcp::props`, `a2a::props`, `tests/decode_memory.rs` in `crates/agents` |
 | The router's config, addresses and redaction | proptest | a destination is a public address unless the operator allows any, checked where its name is resolved; redaction leaves no match in a string value and is idempotent; a trace is kept or dropped whole | `props`, `transform::props` in `crates/router` |
 
