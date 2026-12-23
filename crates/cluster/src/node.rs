@@ -184,8 +184,8 @@ type LastList = ((u64, u64), Arc<Rules>);
 /// versions), and, of a node new to the stream (`Node::gained`), those the nodes with an owner's
 /// log name (`named`, `Node::owner_lists`): it went by none of the lists the stream was placed by
 /// before, though a hand-off may have given it a log. Its config's list (version 0) need never have
-/// placed the stream: with no log of its own (`took`) it does not count itself for it, and goes by
-/// it only if none is named (OwnedSettle rule `old_counts`, `MC_owned_settle_config_counts`).
+/// placed the stream: with no log or promise of its own (`took`) it does not count itself for it,
+/// and goes by it only if none is named (OwnedSettle rule `old_counts`, `MC_owned_settle_config_counts`).
 fn to_meet(own: &[(u64, Vec<u32>)], took: bool, named: &[Vec<u32>]) -> Vec<(Ids, bool)> {
     let ids = |l: &Vec<u32>| l.iter().copied().collect();
     let own = (own.iter())
@@ -2137,7 +2137,9 @@ impl<T: Tenancy> NodeOf<T> {
             .map(|f| f.log.stream)
             .collect();
         // (and those it promised an owner and holds no event of: OwnedSettle rule `asks_unheld`)
-        streams.extend(self.local.owned.fences()?.into_iter().map(|f| f.0));
+        let fences = self.local.owned.fences()?.into_iter();
+        let promised: HashSet<String> = fences.map(|f| f.0).collect();
+        streams.extend(promised.iter().cloned());
         streams.sort();
         streams.dedup();
         // Limitation: one stream at a time; several at once if a list that moves many owned
@@ -2152,7 +2154,9 @@ impl<T: Tenancy> NodeOf<T> {
             };
             // (this node's copy is its own: counted, not asked)
             let mine = self.local.owned_control(look.clone()).await?;
-            let took = matches!(&mine, ControlResp::Copy { log, .. } if !log.is_empty());
+            // (it promised the stream as one of its nodes, whatever its config named: `gained`)
+            let took = promised.contains(stream)
+                || matches!(&mine, ControlResp::Copy { log, .. } if !log.is_empty());
             let own: Vec<(u64, Vec<u32>)> = (since.iter())
                 .map(|l| (l.version, placed_by(stream, &l.nodes, &l.rules)))
                 .collect();

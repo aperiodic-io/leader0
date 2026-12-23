@@ -66,6 +66,7 @@
 //! - `asks_unheld`: a node that holds none of the stream's batches asks for its copies as one that
 //!   does (`Node::pull_copies` walks its promises too, not its logs alone). Off, it settles
 //!   without a word of the stream's earlier nodes.
+//!   (Every earlier node here promised the stream; one that did not is not modelled.)
 //! - `sources_go_by`: a copy is taken only of a node heard to go by the list: one still on the
 //!   old list may take the owner's next write after.
 
