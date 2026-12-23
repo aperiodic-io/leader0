@@ -7216,6 +7216,36 @@ mod model_acked {
         reserving_pair(dir, Some(0)).await
     }
 
+    /// Why (review of the export's list of ids): a node on an empty disk has no list to hand
+    /// off, and says it followed its peers before it asked one; its export must wait for the
+    /// first pass that follows them all (`Exporter::filled`, the Export model's `wait_fill`).
+    #[cfg(feature = "export")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_s_logs_are_filled_once_every_peer_is_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let url =
+            |d: &str| serde_json::json!({ "url": format!("file://{}/{d}", dir.path().display()) });
+        for d in ["table", "store"] {
+            std::fs::create_dir(dir.path().join(d)).unwrap();
+        }
+        let nodes = configured_pair(dir.path(), Some(0), |c| {
+            c.export = Some(serde_json::from_value(url("table")).unwrap());
+            c.object_store = Some(serde_json::from_value(url("store")).unwrap());
+        })
+        .await;
+        let filled = |n: usize| {
+            let x = nodes[n].local.exporter.as_ref().unwrap();
+            (x.filled.get().unwrap())()
+        };
+        assert!(!filled(0) && !filled(1), "before any pass");
+        assert!(
+            nodes[0].followed.load(Ordering::Acquire),
+            "though it says so"
+        );
+        assert_eq!(nodes[0].repair_pass().await.1, Vec::<String>::new());
+        assert!(filled(0) && !filled(1));
+    }
+
     /// `linked_pair` with the write gate's disk reserve `disk_reserve_bytes`.
     async fn reserving_pair(
         dir: &std::path::Path,

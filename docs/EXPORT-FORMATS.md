@@ -63,8 +63,10 @@ a new prefix and a fresh export.
   times its size, and only the PLAIN, RLE and dictionary encodings are read. A file past them
   is refused by name. A commit writes, and a compaction merges, at most 512 MiB of events to one file
   (Delta's too); a compaction leaves a file it cannot read as it is, and says so in the log. A file
-  merged by an earlier version that is past these bounds is refused too: with `dedup_window_ms`
-  set, the export waits until that file leaves the window; a messages file so (the agents'
+  merged by an earlier version that is past these bounds is refused too: the
+  export goes on, and compaction leaves it out (but a spans file so of the agents' export stops that table
+  while a messages file of its topic and day is due for removal: the spans that stay are read
+  for the messages they name); a messages file so (the agents'
   export reads them before it writes there) stops that table's export, every topic of it, on each
   pass that writes its topic and day, until a Delta commit with a `remove` action for the file
   takes it out of the table (deleting the object alone leaves it listed, and the passes fail on
