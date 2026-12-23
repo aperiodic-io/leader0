@@ -1,22 +1,50 @@
 #!/usr/bin/env bash
 # Builds the previous release's leader0-node and prints its path (features/upgrade.feature).
-# "Previous" is the latest tag before HEAD. While nothing is tagged it is STAND_IN, a pinned
-# commit: the last main before peer protocol 10. Until 1.0 each format and protocol keeps
-# its current version and the one before (N-1), and this commit writes and speaks the N-1 ones
-# (segment format 3, peer protocol 9, placement 3, owned 4); a release that drops more moves the
-# pin with it. Replace the pin by tagging a release. An
-# argument, or LEADER0_PREVIOUS_REF (the acceptance steps call it without one), names another ref:
-# the release to rehearse a rollout from. Where that ref is HEAD itself (a rollout from a commit
-# to itself would cross nothing) its first parent is built.
-# Needs the ref in the checkout (CI: `fetch-depth: 0`).
+# "Previous" is the newest release before HEAD: the latest `vX.Y.Z` tag reachable from HEAD's
+# first parent (docs/RELEASING.md; `clients/go/vX.Y.Z` is an SDK's, not a node's). An argument,
+# or LEADER0_PREVIOUS_REF (the acceptance steps call it without one), names another ref: the
+# release to rehearse a rollout from. Needs the history and the tags (CI: `fetch-depth: 0`).
+# `previous-node.sh ref` prints the commit and builds nothing; `test` checks the selection.
 # It is built in target/previous (a git worktree and its own target directory, both removed
 # after), and the binary is kept per commit: a second call is a `test -x`.
 set -euo pipefail
+
+# `previous-node.sh test`: which commit a repository's history selects, on a throwaway one.
+if [ "${1:-}" = test ]; then
+  t=$(mktemp -d)
+  trap 'rm -rf "$t"' EXIT
+  self=$(realpath "$0")
+  unset LEADER0_PREVIOUS_REF
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+  git init -q "$t" && mkdir "$t/scripts" && cp "$self" "$t/scripts/previous-node.sh"
+  c() { git -C "$t" commit -q --allow-empty -m "$1" && git -C "$t" rev-parse HEAD; }
+  ref() { "$t/scripts/previous-node.sh" ref "$@"; }
+  is() { [ "$2" = "$3" ] || { echo "previous-node.sh test: $1: got '$2', not '$3'" >&2; exit 1; }; }
+  first=$(c one)
+  if out=$(ref 2> "$t/err"); then is "with no release tag" "$out" "a refusal"; fi
+  grep -q 'no release tag' "$t/err" || { echo "previous-node.sh test: no release tag, unsaid: $(cat "$t/err")" >&2; exit 1; }
+  git -C "$t" tag v0.1.0
+  second=$(c two)
+  git -C "$t" tag clients/go/v0.2.0 # an SDK's tag is no release of the node
+  c three > /dev/null
+  is "the newest release before HEAD" "$(ref)" "$first"
+  git -C "$t" tag v0.2.0
+  is "HEAD a release itself" "$(ref)" "$first"
+  is "a ref given" "$(ref "$second")" "$second"
+  echo "previous-node.sh test: ok"
+  exit 0
+fi
+print=
+if [ "${1:-}" = ref ]; then print=1; shift; fi
+
 cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
-STAND_IN=742a4db88ff88cc9658f8d1ea4fe329e03ded5fc # main before an earlier change (peer protocol 10), until the first tag
-ref=${1:-${LEADER0_PREVIOUS_REF:-$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "$STAND_IN")}}
-sha=$(git rev-parse "$ref^{commit}")
-if [ $# = 0 ] && [ -z "${LEADER0_PREVIOUS_REF:-}" ] && [ "$sha" = "$(git rev-parse HEAD)" ]; then sha=$(git rev-parse HEAD^); fi
+ref=${1:-${LEADER0_PREVIOUS_REF:-}}
+if [ -z "$ref" ] && ! ref=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD^ 2> /dev/null); then
+  echo "previous-node.sh: no release tag (vX.Y.Z) before HEAD: fetch the history and tags, or name a ref" >&2
+  exit 1
+fi
+sha=$(git rev-parse --verify "$ref^{commit}")
+if [ -n "$print" ]; then echo "$sha"; exit 0; fi
 dir=target/previous
 bin=$PWD/$dir/leader0-node-$sha
 if ! [ -x "$bin" ]; then

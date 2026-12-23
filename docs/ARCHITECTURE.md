@@ -1780,8 +1780,8 @@ The release rule:
    rolled back across a change of the stream summaries' format does not start: `streams
    database: the checkpoint does not decode`, naming the format it found. The checkpoint and every
    summary are written as this release's version (`summary::VERSION`, 12), whatever
-   they hold, so the release before refuses the database at its start, by the checkpoint
-   (versions 2 and 3 are refused; 4 and on read). Rolled back with its `streams.redb` rebuilt, a node starts with nothing doomed: the
+   they hold, so a release that reads only versions before 12 refuses the database at its start,
+   by the checkpoint (this release refuses 2 and 3, and reads 4 and on; v0.9.0 writes 12 too). Rolled back with its `streams.redb` rebuilt, a node starts with nothing doomed: the
    deletes its log holds are applied again only where their floor is not in a summary
    (`reapply_floors`), so what they doomed is not followed until an operator deletes the
    streams again.
@@ -1797,8 +1797,10 @@ The release rule:
    node with write caching on; one without writes format 2 as the release before did. To roll
    a write-caching node back, set `flush_delay_ms` to 0 and start it once on this release (its
    manifest is written as format 2), then roll back; the release before refuses format 3 by
-   name.
-   **The exception, segment format 2: this release cannot be rolled back.** It read
+   name. Placement format 5 (in `streams.redb`) is likewise written only while a node records
+   one it settled without (`leader0_settled_without`): wait for the metric to clear first.
+   **The exception, segment format 2, before v0.9.0: the release that brought it cannot be
+   rolled back.** It read
    segments of format 1 and writes format 2 (each record with its batch's accept time) from its
    first start, so once it has started on a node, the release before cannot read that node's
    data: it refuses to start, naming the segment and its format, and writes nothing. No release
@@ -1859,18 +1861,15 @@ Config defaults that changed (a config that names the field keeps what it says):
   perf gate: about 16%), at the cost of the zeros between the deferred fsyncs (on a slow disk,
   ack p99 up to 2x); a roll still never stalls on them.
 
-Tests: `features/upgrade.feature`, on real processes of both releases. On every pull request,
-a node of this release beside two of the previous one (until a release is tagged:
-`origin/main`, and on main itself its first parent, so that the two are never one commit;
-`scripts/previous-node.sh`), written and read through, and rolled back; nightly,
-every node rolled in turn under a writer, with every acknowledged batch served by a node
-that is up while one is down and by every node after repair, then one rolled back. (A node rolled
-back across the summaries' format 4, pinned to the release before an earlier change, was a scenario until
-the formats before the oldest pinned release, the parent of an earlier change, were dropped: no release
-kept crosses a format change now; the pin to the parent of an earlier change, a release before frames of
-replicates and appends, went with protocol 0: a node or client now refuses a node whose hello
-answer says a peer protocol below the oldest it takes (9, `OLDEST_PEER_PROTOCOL`; it speaks 12), naming it.) Not tested: an upgrade that skips a release, the
-control plane's log and the gateway across versions (the previous release has neither), and
+Tests: `features/upgrade.feature`, on real processes of both releases, in CI's `upgrade` job:
+a node of this release beside two of the previous one (the newest `vX.Y.Z` tag,
+`scripts/previous-node.sh`), written and read through, and rolled back; every node rolled in
+turn under a writer, with every acknowledged batch served by a node that is up while one is
+down and by every node after repair, then one rolled back; and a node that wrote with write
+caching, whose rollback the previous release refuses (MANIFEST 3); and clients of both releases
+reading each other's acks (peer protocol 12). Not tested: an upgrade that
+skips a release, the
+control plane and the gateway across versions, and
 a rollback with streams out of RAM at scale.
 
 ## A reader's cursor across writer starts
