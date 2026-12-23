@@ -100,6 +100,14 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   every node was sent every peer's whole list each repair pass. A node of the release before answers
   its list, as before.
 
+- A consumer is no longer told it is caught up without an acknowledged batch while the list of a
+  cluster's nodes changes how many nodes a stream is on: it waits until the nodes have settled. A node
+  that heard no peer since it started no longer says where a stream is.
+
+- `leader0-node place` refuses a list that takes out a node that does not answer together with
+  another, which could lose acknowledged events: take the silent node out alone, first. `--force`
+  gives the list anyway (docs/runbooks/replace-a-node.md).
+
 - The model proxy records a call's path without the keys in its query (`?key=`): their values are
   `REDACTED` in the session's stream (docs/PROXY.md). A recording made before still holds them:
   delete the streams of sessions whose calls carried a key so, or replace the key.

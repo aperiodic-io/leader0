@@ -156,6 +156,32 @@ Feature: The list of a cluster's nodes changes while the cluster holds data
     Then the command says a takeover of an owned stream may lose acknowledged events
     And every node up goes by list 2
 
+  # ListChange rule one_out (crates/models/src/lists.rs, MC_lists_both_out)
+  @cluster
+  Scenario: The operator is refused a list that takes out a node that is down together with another
+    A batch acknowledged on two nodes is on the other alone while one is down. Taken out with
+    it, that one may go down before it handed the batch off, and no node waits for it: a
+    consumer would be told it is caught up without the batch.
+    Given a 5-node cluster with 1 MiB segments
+    When the operator gives every node the list of all 5 nodes
+    And the cluster has settled
+    And node 4 is stopped
+    Then the operator giving the list of nodes 0, 1 and 2 is refused, as node 4 is down and node 3 is taken out with it
+    When the operator forces the list of nodes 0, 1 and 2
+    Then the command says acknowledged events may be lost, as node 4 is down
+    And every node up goes by list 2
+
+  # ListChange rules fewer_names and fewer_silent (crates/models/src/lists.rs, MC_lists_lowered_unnamed)
+  @cluster
+  Scenario: A consumer of streams lowered to two copies is caught up only once it has every acknowledged batch
+    Given a 4-node cluster with 1 MiB segments
+    When the operator gives every node the list of all 4 nodes
+    And the cluster has settled
+    And a writer appends 20 batches of 1000 bytes to stream "scratch/a" with 2 copies
+    And the operator gives every node the list of all 4 nodes, with 2 copies of the streams "scratch/*"
+    Then a consumer of stream "scratch/a" reading while the cluster settles is caught up only once it delivered every acknowledged batch
+    And stream "scratch/a" is stored on exactly 2 nodes
+
   # (an earlier change) acme/session-1 is on nodes 1, 3 and 4 of the four nodes other than node 2, and
   # with 4 copies on nodes 1, 3, 4 and 2 of all five
   @cluster
