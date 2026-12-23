@@ -228,6 +228,45 @@ mod model_list_pull {
         assert_eq!(node.lists_pulled.load(Ordering::Relaxed), 1);
     }
 
+    /// Why: the leader replaces a node by what its probes heard (`replacement`): each peer's list
+    /// by its rank, whether it settled and what it waits for. A peer that answers "the same" goes
+    /// by the list the probe named, one that sent another list has it adopted, and one that gave
+    /// no answer has missed a probe and is known by what it said last.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_probe_hears_what_a_peer_goes_by_whether_it_sends_it_or_says_the_same() {
+        let d = tempfile::tempdir().unwrap();
+        let (node, nodes, mut asked) = scripted(d.path()).await;
+        let answers = [
+            ControlResp::Placement {
+                version: 3,
+                nodes: nodes.clone(),
+                rules: rules(),
+                settled: false,
+                waits: vec![0, 1],
+            },
+            ControlResp::PlacementSame {
+                settled: true,
+                waits: vec![],
+            },
+            ControlResp::Committed,
+        ];
+        tokio::spawn(async move {
+            for r in answers {
+                let _ = asked.recv().await.unwrap().1.send(r);
+            }
+        });
+        let list = rank(3, &nodes, &rules());
+        for want in [(false, 0b11, 0), (true, 0, 0), (true, 0, 1)] {
+            let before = crate::clock::now();
+            node.probe().await;
+            assert_eq!(node.members().version, 3);
+            let h = node.heard.lock()[&1];
+            assert_eq!((h.settled, h.waits, h.missed), want);
+            assert_eq!(h.list, list);
+            assert_eq!(h.at >= before, h.missed == 0, "when it last answered");
+        }
+    }
+
     /// Why (`Missed`, and what the ask is for): every node asks every peer every pass, so a
     /// list sent whole each time is n lists of n nodes a pass at each node. Two nodes on one
     /// list send none; a list one of them alone was given reaches the other at its next pass,
