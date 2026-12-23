@@ -232,24 +232,6 @@ async fn page_runs(w: &mut Mesh, page: String) {
     assert_eq!(out.trim(), says.join("\n"));
 }
 
-/// The page is the test: its `sh` blocks run in one shell, in order, with what the run printed
-/// in the environment, and print what the page's `text` blocks say, in order.
-#[then(
-    regex = r"^the sh blocks of docs/([\w-]+\.md) run as they are printed, and print what the page says$"
-)]
-async fn page_runs(w: &mut Mesh, page: String) {
-    let page = std::fs::read_to_string(format!("{}/docs/{page}", clients::REPO)).unwrap();
-    let of = |want: &str| -> Vec<String> {
-        let all = blocks(&page).into_iter().filter(|(kind, _)| kind == want);
-        all.map(|(_, text)| text.trim().to_string()).collect()
-    };
-    let (sh_blocks, says) = (of("sh"), of("text"));
-    assert!(!sh_blocks.is_empty() && sh_blocks.len() == says.len());
-    let (ok, out, err) = ran(sh(w, &sh_blocks.join("\n")));
-    assert!(ok, "{err}\n{out}");
-    assert_eq!(out.trim(), says.join("\n"));
-}
-
 /// Runs `c`, which follows a stream, until it printed all of `says` (and is running still) or
 /// 20 s passed, then ends it and what it started: as `ran`.
 async fn followed(mut c: Command, out: &std::path::Path, says: &[&str]) -> (bool, String, String) {

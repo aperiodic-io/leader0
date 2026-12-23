@@ -432,31 +432,6 @@ as printed: [OTLP exporters and SDKs](integrations/OTLP.md),
 [agent apps](integrations/OTLP-APPS.md). [Durable Streams clients](integrations/DURABLE-STREAMS.md)
 work with it too.
 
-### Durable Streams through more than one gateway
-
-Any gateway may serve a stream of the Durable Streams door (`/v1/stream/{name}`), and a read marked
-`Stream-Up-To-Date` holds every write acknowledged before it began, through whichever gateway. It
-is still best to route each stream's requests to one gateway. The gateway a stream's request goes
-to takes the stream over from the one that had it, and:
-
-- a takeover reads the stream from its last checkpoint ([what it costs](DURABLE-STREAMS.md#what-it-costs));
-- a read does this too, whatever its token, once a second at most for each gateway;
-- a writer can get a 503 if another gateway takes the stream again while the writer's own gateway
-  reloads it: likelier with more gateways and longer logs. Send it again, as a producer
-  (`Producer-Id`) if it must be stored once.
-
-Not built: a read that proves the stream's end at the nodes without taking the stream over. It
-would be needed where several gateways must serve one stream's readers while it is written, and
-takes a step of its own in the nodes' protocol, with its model.
-
-## Other tools
-
-Many tools need only configuration to send to the gateway. Each page prints it, and CI runs it
-as printed: [OTLP exporters and SDKs](integrations/OTLP.md),
-[collectors, AI gateways and voice frameworks](integrations/OTLP-GATEWAYS.md) and
-[agent apps](integrations/OTLP-APPS.md). [Durable Streams clients](integrations/DURABLE-STREAMS.md)
-work with it too.
-
 ## What the SDKs do for you
 
 - **A tail goes on.** When its connection drops, or says nothing for 45 seconds (the door says
