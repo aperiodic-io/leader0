@@ -27,6 +27,8 @@ pub(crate) struct Fake {
     pub looks: std::sync::atomic::AtomicUsize,
     /// The cluster runs the owners (`owner`): each request answered with this, as encoded.
     pub owner: Option<Bytes>,
+    /// What of the streams under `a/` is suspended (`suspended`).
+    pub suspended: parking_lot::Mutex<Option<leader0_wire::control::Level>>,
 }
 
 impl Fake {
@@ -95,6 +97,9 @@ impl ext::Ext for Fake {
     }
     fn class_unknown(&self, _: &str) -> bool {
         self.unknown
+    }
+    fn suspended(&self, stream: &str) -> Option<leader0_wire::control::Level> {
+        (*self.suspended.lock()).filter(|_| stream.starts_with("a/"))
     }
     fn passes_on(&self, _: Ident, stream: &str) -> bool {
         self.carried.iter().any(|c| c == stream)
