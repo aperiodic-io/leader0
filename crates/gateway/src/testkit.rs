@@ -94,7 +94,9 @@ pub fn open_counted(cfg: &Config, products: Products) -> Result<(Arc<Http>, Arc<
     Ok((Http::open_with(cfg, shared, products)?, counted))
 }
 
-/// As `door_to`, with the door's tenancy, which counts what each tenant used.
+/// As `door_to`, with the door's tenancy, which counts what each tenant used. Its node is given
+/// 30 s to answer, not a gateway's 1.5 s: a slow runner's took longer, and what a test asked was
+/// answered 503. A test of a node that does not answer gives its door a client of its own.
 pub async fn door_counted(
     node: SocketAddr,
     products: Products,
@@ -102,6 +104,7 @@ pub async fn door_counted(
 ) -> (Arc<Http>, SocketAddr, Arc<Counted>) {
     let config = format!(
         r#"{{"nodes": ["tcp://{node}"], "node_token": "tok", "inflight_bytes": 4294967295,
+                "rpc_timeout_ms": 30000,
                 "tokens": [{{"token": "acme", "prefixes": ["acme/"]}},
                            {{"token": "acme-reads", "prefixes": ["acme/"], "write": false}},
                            {{"token": "acme-team", "prefixes": ["acme/team/"]}},
@@ -179,9 +182,10 @@ pub async fn stalling(node: SocketAddr) -> (SocketAddr, tokio::sync::watch::Send
     (via, stall)
 }
 
-/// The bytes `meter` holds once they are `want`, or what it holds after 5 s.
+/// The bytes `meter` holds once they are `want`, or what it holds after 60 s (a slow runner's
+/// node takes seconds to store what a request holds its room for).
 pub async fn holds(meter: &leader0_wire::rpc::Meter, want: usize) -> usize {
-    let end = crate::clock::now() + std::time::Duration::from_secs(5);
+    let end = crate::clock::now() + std::time::Duration::from_secs(60);
     while meter.held() != want && crate::clock::now() < end {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
