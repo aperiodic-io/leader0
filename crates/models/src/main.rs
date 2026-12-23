@@ -68,6 +68,7 @@ mod mailbox;
 mod otlp;
 mod router;
 mod session;
+mod session_store;
 mod tasks;
 
 // (the models' `crate::checker`)
@@ -141,6 +142,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(otlp::cases());
     out.extend(router::cases());
     out.extend(session::cases());
+    out.extend(session_store::cases());
     out.extend(tasks::cases());
     out
 }
@@ -215,7 +217,7 @@ mod tests {
                 ("a2a", a2a::cases().len(), 6),
                 ("agui", agui::cases().len(), 6),
                 ("client_agents", client_agents::cases().len(), 7),
-                ("door_room", door_room::cases().len(), 8),
+                ("door_room", door_room::cases().len(), 10),
                 ("durable", durable::cases().len(), 15),
                 ("extents", extents::cases().len(), 9),
                 ("fork", fork::cases().len(), 7),
@@ -224,6 +226,7 @@ mod tests {
                 ("otlp", otlp::cases().len(), 7),
                 ("router", router::cases().len(), 13),
                 ("session", session::cases().len(), 8),
+                ("session_store", session_store::cases().len(), 10),
                 ("tasks", tasks::cases().len(), 7),
             ],
         );

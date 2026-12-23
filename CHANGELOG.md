@@ -6,11 +6,14 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
-- The export's dedup window is rebuilt after a restart from the node's own disk, and no longer by
-  reading the table's Parquet files back: the ids exported are listed in `streams.redb`, and read
-  from the node's log where the list is short of the table (a disk lost, an export that moved to
-  another node, the first start of this release). A node says at its start which exported streams
-  keep their log for less than the window: a copy of an event may be in their tables twice then.
+- A Durable Streams `PUT` counts against its tenant's rate as every other claim of a stream does
+  (64 KiB beside its body's bytes, a fork's too, and one of a stream that is there). A request with
+  no body and no `Content-Length` is no longer charged the most a body may be.
+
+- The MCP and A2A doors hold a request's room (`inflight_bytes`) until the message, update or
+  task it carries is stored, not until it is parsed, and its write takes no more beside it.
+  An A2A send that waits, and a stream, no longer hold their message and task as parsed values
+  while they last (8 waits of 420 KB held 1 GB of memory and 3 MB of room).
 
 - The model proxy records a call's path without the keys in its query (`?key=`): their values are
   `REDACTED` in the session's stream (docs/PROXY.md). A recording made before still holds them:
@@ -19,6 +22,11 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 - The node's release tarballs and images hold `THIRD-PARTY.txt`, the licence and notice files of
   the crates built into `leader0-node` and `leader0-node-single`
   (in the images, under `/usr/share/doc/leader0/`).
+- The export's dedup window is rebuilt after a restart from the node's own disk, and no longer by
+  reading the table's Parquet files back: the ids exported are listed in `streams.redb`, and read
+  from the node's log where the list is short of the table (a disk lost, an export that moved to
+  another node, the first start of this release). A node says at its start which exported streams
+  keep their log for less than the window: a copy of an event may be in their tables twice then.
 - An owned stream whose copies are lowered from 5 to 3 (or 5 to 2, 3 to 1) keeps every event its last
   owner had acknowledged. Before, the nodes that stay could settle without that owner's log, when it
   was on the nodes the list left out and few of the others, and the next owner numbered over its
@@ -57,6 +65,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   same door from a shell. The agent trace router (`crates/router`) is a library here: this gateway
   refuses a config with a `router` section. A stream's digest is of version 1, which its separators
   name (`leader0-chain-v1`, `leader0-digest-v1`): one made with others is refused.
+
+- The Python SDK holds a session store for the Claude Agent SDK
+  (`leader0_client.claude_agent_sdk.Leader0SessionStore`, docs/CLAUDE-AGENT-SDK.md): a session begun
+  on one machine is resumed on another, from streams of the gateway.
 
 - The SDKs' packages carry the trace codec, for the encoders of their gateway clients: the npm
   package, and the Python wheel for Linux x86_64 with glibc 2.34 or newer. Elsewhere
