@@ -249,6 +249,16 @@ fn agreed(went: Ranges, had: Vec<Ranges>, nodes: usize) -> Ranges {
     out
 }
 
+/// Where the target's retention keeps an owned stream from while it is copied, as the source's
+/// does: the earliest checkpoint of its owner's copies `own` (None: none has one yet).
+fn keep_from<'a>(own: impl Iterator<Item = &'a Control>) -> Option<u64> {
+    let ckpt = own.filter_map(|c| match c {
+        Control::Own { ckpt, .. } => *ckpt,
+        _ => None,
+    });
+    ckpt.min()
+}
+
 /// Copies one stream: how many batches went, their bytes, and how many no node took.
 async fn copy_stream(
     from: &MeshClient,
@@ -258,12 +268,7 @@ async fn copy_stream(
 ) -> Result<(u64, u64, u64)> {
     let (source, target) = (held(from, stream).await?, held(to, stream).await?);
     let own = || source.iter().filter_map(|h| h.own.as_ref());
-    // (the target's retention keeps an owned stream as the source's: from its checkpoint on)
-    let keep = own().filter_map(|c| match &**c {
-        Control::Own { ckpt: Some(at), .. } => Some(*at),
-        _ => None, // (none yet)
-    });
-    let keep = keep.min();
+    let keep = keep_from(own().map(|c| &**c));
     let mut floor = 0;
     // (of each log: what any node dropped, and what each had)
     let mut logs: BTreeMap<(String, u64), (Ranges, Vec<Ranges>)> = BTreeMap::new();
@@ -736,6 +741,27 @@ mod model_copy {
         for (said, want) in says.iter().zip(want) {
             assert!(said.contains(want), "{says:?}");
         }
+    }
+
+    /// Why: the target knows of an owned stream's checkpoint only from its copy, which comes last:
+    /// what retention took of the log before that, from the checkpoint on, the next owner lacks.
+    #[test]
+    fn a_log_is_kept_from_the_earliest_checkpoint_of_its_copies() {
+        let own = |ckpt| Control::Own {
+            stream: "a/s".into(),
+            epoch: 1,
+            log: vec![(1, 0)],
+            batch: None,
+            gone: 0,
+            acked: 9,
+            ckpt,
+            handed: true,
+        };
+        assert_eq!(
+            keep_from([own(Some(7)), own(None), own(Some(4))].iter()),
+            Some(4)
+        );
+        assert_eq!(keep_from([own(None)].iter()), None);
     }
 
     /// Why: an owned stream's next owner reads its log from the copies its nodes hold, and one

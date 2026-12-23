@@ -390,16 +390,17 @@ pub fn cases() -> Vec<Case> {
 mod tests {
     use super::*;
 
-    /// The design pinned to the states it reaches too: a step the model stops taking breaks no
-    /// invariant.
+    /// Each case pinned to the states it reaches too: a step the model stops taking, or takes where
+    /// it could not, may break no invariant.
     #[test]
     fn the_design_holds_and_each_rule_is_needed() {
+        let reached = [3616, 2446, 964, 6323, 3170, 3087, 3360, 1605, 3465, 747];
+        let mut got = vec![];
         for c in cases() {
             let r = (c.run)();
             assert_eq!(r.violated, c.expect, "{}", c.name);
-            if c.expect.is_none() {
-                assert_eq!(r.distinct, 3_616, "{}", c.name);
-            }
+            got.push(r.distinct);
         }
+        assert_eq!(got, reached);
     }
 }
