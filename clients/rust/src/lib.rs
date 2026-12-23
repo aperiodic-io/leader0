@@ -2218,6 +2218,7 @@ impl Seen {
             Some(t) => {
                 if self.last.is_none() {
                     self.order.iter_mut().for_each(|e| e.1 = t);
+                    self.ids.values_mut().for_each(|at| *at = t);
                 }
                 self.last = Some(self.last.map_or(t, |l| l.max(t)));
                 t
@@ -2348,20 +2349,24 @@ impl<R: Rebuild> Consumer<R> {
             };
             let ends = cursor_from_wire(w, &self.stream);
             // (a folded entry is a writer's older epochs read to their end: not read back)
-            let named = self.cursor.iter().filter(|&(_, &to)| to != FOLDED);
-            if named
-                .into_iter()
-                .all(|(log, &to)| ends.get(log).is_some_and(|&e| e >= to))
-                // (one whose end is that far may miss a batch before it, till repair: the next)
-                && self.read_back_from(n, window, max_bytes).await
-            {
+            let mut named = self.cursor.iter().filter(|&(_, &to)| to != FOLDED);
+            if !named.all(|(log, &to)| ends.get(log).is_some_and(|&e| e >= to)) {
+                continue;
+            }
+            // (nothing is delivered yet: what a node passed over left in the window, by times it
+            // may not have said, and in its counts goes)
+            let seen = self.seen.as_mut().unwrap();
+            *seen = Seen::new(window.as_millis() as u64, seen.cap as u64);
+            // (one whose end is that far may miss a batch before it, till repair: the next)
+            if self.read_back_from(n, window, max_bytes).await {
                 return true;
             }
         }
         false
     }
 
-    /// `read_back` from `node`: false if it does not hold every batch of the window.
+    /// `read_back` from `node`: false if it does not hold every batch from where it says the
+    /// window starts.
     async fn read_back_from(
         &mut self,
         node: usize,
@@ -4925,6 +4930,32 @@ mod model_rebuild {
         let mut r = opened_at(&node(100, Read::TimedTorn, true).await, 1);
         assert!(r.poll(1 << 20).await.is_err(), "it waits");
         assert_eq!(r.dedup_untimed(), 1);
+    }
+
+    /// Why (a review of the change that has a rebuild try the next node): an id held by the
+    /// consumer's clock takes the first node time that comes, where it is looked up too. Only
+    /// the order it is let go in took it: an event with that id a window and more after its
+    /// copy, by node time, was skipped.
+    #[test]
+    fn an_id_held_by_the_consumer_s_clock_takes_the_first_node_time() {
+        let mut s = Seen::new(60_000, 100);
+        let took = wall_ms() - 30_000;
+        let at = s.at(None, 0);
+        assert!(s.index(b"x", at));
+        s.at(Some(&[took]), 0);
+        assert!(s.admit(b"x", took + 65_000), "a window and more after");
+    }
+
+    /// Why (a review of the change that has a rebuild try the next node): the probe of a node it
+    /// passed over said no time, and the window was read back from the next, which did: nothing
+    /// went by the consumer's clock, and nothing is counted.
+    #[tokio::test]
+    async fn a_node_a_rebuild_passes_over_counts_nothing_untimed() {
+        let good = node(100, Read::Timed, true).await;
+        let torn = node_also(100, Read::TimedTorn, true, Some(good)).await;
+        let (evs, r) = resumed(&torn).await;
+        let from: Vec<_> = evs.iter().map(|e| e.writer.as_str()).collect();
+        assert_eq!((from, r.dedup_untimed()), (vec!["c"], 0));
     }
 
     /// Why (an earlier change's review): a node's answer with times has none for a batch it read from a pack
