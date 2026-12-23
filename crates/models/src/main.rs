@@ -59,6 +59,7 @@ mod wal;
 // protocols their gateway's doors speak.
 mod a2a;
 mod agui;
+mod checkpoint_saver;
 mod client_agents;
 mod door_room;
 mod durable;
@@ -146,6 +147,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(router::cases());
     out.extend(session::cases());
     out.extend(session_store::cases());
+    out.extend(checkpoint_saver::cases());
     out.extend(stream_state::cases());
     out.extend(tasks::cases());
     out
@@ -232,6 +234,7 @@ mod tests {
                 ("router", router::cases().len(), 13),
                 ("session", session::cases().len(), 8),
                 ("session_store", session_store::cases().len(), 10),
+                ("checkpoint_saver", checkpoint_saver::cases().len(), 10),
                 ("stream_state", stream_state::cases().len(), 9),
                 ("tasks", tasks::cases().len(), 7),
             ],
