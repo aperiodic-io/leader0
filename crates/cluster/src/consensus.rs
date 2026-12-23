@@ -1507,11 +1507,12 @@ impl<T: Tenancy> ConsensusOf<T> {
                     .await;
             }
         }
-        if rejoin.is_none() {
-            self.has_a_copy(&db);
-        }
+        let first = match rejoin {
+            None => self.has_a_copy(&db),
+            Some(_) => Ok(()),
+        };
         // (if the mark cannot be cleared, gated still, and so again at the next start)
-        let cleared = set_rejoining(&db, false);
+        let cleared = first.and_then(|()| set_rejoining(&db, false));
         if cleared
             .inspect_err(|e| tracing::error!("the control plane: {e:#}"))
             .is_ok()
@@ -2099,18 +2100,16 @@ impl<T: Tenancy> ConsensusOf<T> {
         if self.wiped.load(Ordering::Acquire)
             && let Some(db) = self.db.upgrade()
         {
-            self.has_a_copy(&db);
+            self.has_a_copy(&db)?;
         }
         Ok(())
     }
 
-    /// The node is `wiped` no longer. (A mark that cannot be cleared has it wait for a copy
-    /// again at its next start: no more than that.)
-    fn has_a_copy(&self, db: &redb::Database) {
-        match no_longer_wiped(db) {
-            Ok(()) => self.wiped.store(false, Ordering::Release),
-            Err(e) => tracing::error!("the control plane: {e:#}"),
-        }
+    /// The node is `wiped` no longer, once that is on disk.
+    fn has_a_copy(&self, db: &redb::Database) -> anyhow::Result<()> {
+        no_longer_wiped(db)?;
+        self.wiped.store(false, Ordering::Release);
+        Ok(())
     }
 
     /// Whether this node found its directory empty and has not said it rejoined (`Gate`,

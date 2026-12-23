@@ -436,6 +436,36 @@ async fn direct_multicast_enforces_holds_and_key_revocation() {
     let _ = f2.await;
 }
 
+/// Why: a feed of several streams with nothing to push would outlive its key, or a suspension
+/// of what it reads: it asks again as it waits, and is told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_feed_of_several_streams_ends_once_its_key_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = open_node(&dir, false, &[]).await;
+    let ext: Arc<ToggleExt> = Arc::new(ToggleExt {
+        held: AtomicBool::new(true),
+        allowed: AtomicBool::new(true),
+    });
+    let ext_dyn: Arc<dyn ext::Ext> = ext.clone();
+    node.ext.set(Arc::downgrade(&ext_dyn)).unwrap();
+    let key = Ident::Key(Presented {
+        tenant: ([0; 32], 0),
+        key: ([0; 32], 0),
+        digest: [0; 32],
+    });
+    let add = serde_json::json!({"add": ["s"], "remove": []}).to_string();
+    let first = Frame::new(Kind::SubscribeMany, 7, Bytes::from(add));
+    let (tx, mut rx) = mpsc::channel(16);
+    let (_changes, changes) = mpsc::channel(1);
+    let feed = tokio::spawn(node.clone().many_feed(first, key, tx.into(), changes));
+    let opened = rx.recv().await.unwrap();
+    assert_eq!(opened.kind, Kind::ControlResp, "{opened:?}");
+    ext.allowed.store(false, Ordering::Release);
+    let end = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await;
+    assert_eq!(end.expect("it ends").unwrap().kind, Kind::Error);
+    feed.await.unwrap();
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
 

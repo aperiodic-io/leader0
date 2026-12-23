@@ -10,6 +10,7 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   reads too), and ends once every node has answered what it took before; `leader0-node resume`
   lifts it (docs/ARCHITECTURE.md). Once a cluster has suspended a prefix, its control plane's
   snapshot is of format 9, which the release before refuses by name.
+
 - A Durable Streams `PUT` counts against its tenant's rate as every other claim of a stream does
   (64 KiB beside its body's bytes, a fork's too, and one of a stream that is there). A request with
   no body and no `Content-Length` is no longer charged the most a body may be.

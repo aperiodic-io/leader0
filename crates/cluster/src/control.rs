@@ -1031,7 +1031,7 @@ mod props_core {
         ] {
             assert!(state.apply(&suspend(bad, None, 1)).is_err(), "{bad:?}");
         }
-        assert_eq!(state, Core::default());
+        assert_eq!(state, Core::of(NoTenants::default()));
         let many: Vec<String> = (0..PREFIXES).map(|i| format!("t{i}/")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         state
