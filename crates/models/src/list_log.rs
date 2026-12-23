@@ -529,6 +529,17 @@ mod tests {
             goes: [FIRST, (2, 1), FIRST],
             ..s.clone()
         });
+        // (every node by its own log, none by a peer; and one that has gone by it goes no more)
+        each(&State {
+            goes: [FIRST; N],
+            applied: [1; N],
+            ..s.clone()
+        });
+        each(&State {
+            goes: [(2, 1); N],
+            applied: [1; N],
+            ..s.clone()
+        });
         assert_eq!(fair, (1 << RULES.num_fair_actions()) - 1);
 
         let held = |lost| State {
