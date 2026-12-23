@@ -104,7 +104,7 @@ loses nothing; two of them, or one beside nodes that compact too, waste work and
   with the newest of them, which is of the same day (or hour). The nodes still remove what expires.
 - Upgrade the nodes first: until a node of this release says a delete in the table, a merge may
   keep deleted events in a file that also holds newer ones.
-- It logs what it merges and each pass that fails, and serves no metrics.
+- It logs each pass that fails (and with `RUST_LOG=debug` each merge), and serves no metrics.
 
 ## Delta reader compatibility
 

@@ -2958,6 +2958,7 @@ impl<X: Ext> Exporter<X> {
                 put?;
                 table.apply(&bytes)?;
                 self.stats.compactions.fetch_add(1, Relaxed);
+                tracing::debug!("export: {} files of {dir} merged", picked.len());
                 return self.checkpointed(&prefix, Some(table), now).await;
             }
             // (refused: the versions missed read; the watermarks checked as a commit's)

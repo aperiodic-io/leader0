@@ -81,3 +81,8 @@ workspace = true
 [[test]]
 name = "addon"
 required-features = ["test-util"]
+
+# (the export's compactor, its binary)
+[[test]]
+name = "compactor"
+required-features = ["export"]

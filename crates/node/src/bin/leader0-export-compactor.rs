@@ -38,11 +38,7 @@ async fn main() -> anyhow::Result<()> {
     cfg.compact_files = args.compact_files;
     let mut c = Compactor::open(&cfg)?;
     loop {
-        let was = c.merged();
         let r = c.pass(leader0_node::store::now_ms()).await;
-        if c.merged() > was {
-            tracing::info!("{} merges committed", c.merged() - was);
-        }
         match r {
             _ if args.once => return r,
             Ok(()) => {}
