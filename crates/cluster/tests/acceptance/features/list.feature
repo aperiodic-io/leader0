@@ -29,3 +29,22 @@ Feature: A tenant lists its streams
     And node 0 is stopped
     And node 1 is stopped
     Then a list of the streams under "acme/" through node 2 names "acme/session-1" or is refused
+
+  # ListStreams (crates/models/src/list_streams.rs): node 4 is one of the new nodes, and while it is
+  # down no node that left the list can give up a stream that goes to it
+  @list-moves
+  @cluster
+  Scenario: A list names every session while the operator takes nodes out of the cluster
+    Given a 5-node cluster with 1 MiB segments, where stream "acme/*" has 2 copies
+    When a writer appends 3 batches of 500 bytes to stream "acme/session-1" with 2 copies
+    And a writer appends 3 batches of 500 bytes to stream "acme/session-2" with 2 copies
+    And a writer appends 3 batches of 500 bytes to stream "acme/session-3" with 2 copies
+    And a writer appends 3 batches of 500 bytes to stream "acme/session-4" with 2 copies
+    And a writer appends 3 batches of 500 bytes to stream "acme/session-5" with 2 copies
+    And a writer appends 3 batches of 500 bytes to stream "acme/session-6" with 2 copies
+    And node 4 is killed
+    And the operator gives the nodes that are up the list of nodes 2, 3 and 4
+    Then every node that is up lists streams "acme/session-1, acme/session-2, acme/session-3, acme/session-4, acme/session-5, acme/session-6" under "acme/"
+    When the killed node is started
+    And the cluster has settled
+    Then every node that is up lists streams "acme/session-1, acme/session-2, acme/session-3, acme/session-4, acme/session-5, acme/session-6" under "acme/"

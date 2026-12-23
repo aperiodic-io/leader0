@@ -848,14 +848,23 @@ impl<A: Addon> LocalNode<A> {
                     errors,
                 }
             }
+            // (a peer's: with the lists of nodes this one goes by, which only a cluster's has)
+            c @ Control::Streams { have: Some(_), .. }
+                if matches!(ident, Ident::Peer(..)) && self.ext().is_some() =>
+            {
+                let x = self.ext().expect("looked");
+                return x.control(c, ident).await;
+            }
             Control::Streams {
                 prefix,
                 after,
                 limit,
                 local,
+                have: _,
             } => {
                 let (names, more) = self.streams(&prefix, &after, limit, local).await?;
-                ControlResp::Streams { names, more }
+                let of = None;
+                ControlResp::Streams { names, more, of }
             }
             c @ (Control::Repair
             | Control::Tenant { .. }
