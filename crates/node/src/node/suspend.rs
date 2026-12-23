@@ -187,9 +187,7 @@ mod model {
                         let which = i.index(4);
                         drains.entry((which / 2, which % 2)).or_insert(n);
                         // (the reads' suspension comes after the writes', and is the last)
-                        if which % 2 == 1 {
-                            drains.remove(&(which / 2, 0));
-                        } else if drains.contains_key(&(which / 2, 1)) {
+                        if drains.contains_key(&(which / 2, 1)) {
                             drains.remove(&(which / 2, 0));
                         }
                     }
