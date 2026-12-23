@@ -838,16 +838,22 @@ mod tests {
             })
             .collect();
         let want = vec![
-            ("export/MC_export_shared", None, 78364),
+            ("export/MC_export_shared", None, 520006),
             (
                 "export/MC_export_shared_reaches_the_end",
                 Some("Reached"),
-                13414,
+                26922,
             ),
-            ("export/MC_export_shared_replay_all", None, 76068),
-            ("export/MC_export_shared_no_txn_check", Some("Once"), 13019),
+            ("export/MC_export_shared_replay_all", None, 495006),
+            ("export/MC_export_shared_no_txn_check", Some("Once"), 25593),
             ("export/MC_export_shared_settle_all", Some("NoStall"), 277),
             ("export/MC_export_shared_forget_held", Some("NoStall"), 56),
+            (
+                "export/MC_export_shared_look_at_the_last",
+                Some("NoStall"),
+                94949,
+            ),
+            ("export/MC_export_shared_no_look", Some("NoStall"), 24295),
         ];
         assert_eq!(got, want);
     }
@@ -856,13 +862,7 @@ mod tests {
     /// watermark of the second log passed an event no file holds breaks it, as the first's does.
     #[test]
     fn a_shared_table_missing_an_event_of_either_log_breaks_no_loss() {
-        let m = ExportShared {
-            goal: false,
-            rebase: true,
-            txn_check: true,
-            keep_noted: true,
-            note_held: true,
-        };
+        let m = SHARED;
         for l in 0..2 {
             let mut s = m.init()[0];
             s.end[l] = 1;
@@ -1567,6 +1567,15 @@ pub fn takeover_cases() -> Vec<Case> {
 /// - `note_held`: a node with no table loaded (a restart, a failed pass) notes every log it holds
 ///   (`Exporter::pass`). Off: a restarted node knows only what is appended after, and the tail
 ///   of a log it takes over waits.
+/// - `look`: the log's commits up to the newest may be deleted once a checkpoint covers them
+///   (Delta's log cleanup), and their version numbers are free again. A node commits only where
+///   the log says no version past the one it read (`Exporter::past`); else it is refused, and
+///   reads the table from the checkpoint (`Exporter::missed`). Off: its commit takes a number
+///   under the checkpoint, which no reader reads, and what it held is lost.
+/// - `past`: it looks for any later version, not for the last it read: a cleanup may leave a
+///   commit (its delete failed, or is yet to come), and the one after it is free all the same.
+///   Off: as `look`'s, for the node that read up to the one left.
+///   Assumed: no cleanup between the look and the commit (a log's retention is days).
 ///
 /// Invariants: `Once` and `NoLoss` (each event below a log's watermark in the table once) and
 /// `NoStall`: a log the table lacks events of is noted, or being read, at its owner.
@@ -1577,6 +1586,10 @@ pub struct Share {
     moves: u8,
     restarts: u8,
     nv: u8,
+    /// The versions below it are cleaned up: a checkpoint holds the table there.
+    clean: u8,
+    /// The one of them the cleanup left (0: none), counted from 1.
+    kept: u8,
     files: [u8; SV],
     txn: [[u8; 2]; SV],
     loaded: [bool; 2],
@@ -1598,6 +1611,8 @@ struct ExportShared {
     txn_check: bool,
     keep_noted: bool,
     note_held: bool,
+    look: bool,
+    past: bool,
 }
 
 impl ExportShared {
@@ -1640,6 +1655,8 @@ impl Model for ExportShared {
             moves: 0,
             restarts: 0,
             nv: 0,
+            clean: 0,
+            kept: 0,
             files: [0; SV],
             txn: [[0; 2]; SV],
             loaded: [false; 2],
@@ -1667,6 +1684,14 @@ impl Model for ExportShared {
                 (ns.owner[l], ns.moves) = (1 - s.owner[l], 1);
                 out.push(ns);
             }
+        }
+        // Cleanup: a checkpoint of the newest version, and the commits up to it deleted, but one
+        if s.clean == 0 && s.nv > 0 {
+            out.extend((0..=s.nv).map(|kept| Share {
+                clean: s.nv,
+                kept,
+                ..*s
+            }));
         }
         for i in 0..2 {
             // Restart: the node's memory goes
@@ -1707,6 +1732,9 @@ impl Model for ExportShared {
             // the version after its table's
             let reads = |l: usize| s.set[i] & bit(l as u8) != 0;
             let moved = s.buf[i] != 0;
+            let free = s.ver[i] < s.clean && s.kept != s.ver[i] + 1;
+            let last_there = s.ver[i] > 0 && s.kept == s.ver[i];
+            let looks = self.look && (self.past || !last_there);
             if moved && (s.nv as usize) < SV {
                 let mut ns = *s;
                 if s.ver[i] == s.nv {
@@ -1724,6 +1752,15 @@ impl Model for ExportShared {
                             ns.set[i] &= !bit(l as u8);
                         }
                     }
+                } else if free && !looks {
+                    // (the number is free: the commit lands where no reader looks)
+                    for l in (0..2).filter(|&l| reads(l)) {
+                        ns.tx[i][l] = s.rd[i][l];
+                        if s.rd[i][l] == s.end[l] {
+                            ns.set[i] &= !bit(l as u8);
+                        }
+                    }
+                    (ns.ver[i], ns.buf[i]) = (s.ver[i] + 1, 0);
                 } else {
                     let tw = Self::tw(s);
                     let conflict = (0..2).any(|l| reads(l) && tw[l] != s.tx[i][l]);
@@ -1767,15 +1804,16 @@ impl Model for ExportShared {
     }
 }
 
-fn shared(rebase: bool, txn_check: bool, keep_noted: bool, note_held: bool) -> CheckResult {
-    check_safety(&ExportShared {
-        goal: false,
-        rebase,
-        txn_check,
-        keep_noted,
-        note_held,
-    })
-}
+/// Every rule on.
+const SHARED: ExportShared = ExportShared {
+    goal: false,
+    rebase: true,
+    txn_check: true,
+    keep_noted: true,
+    note_held: true,
+    look: true,
+    past: true,
+};
 
 pub fn shared_cases() -> Vec<Case> {
     let case = |name, expect, run| Case {
@@ -1787,38 +1825,65 @@ pub fn shared_cases() -> Vec<Case> {
         run,
     };
     vec![
-        case("export/MC_export_shared", None, || {
-            shared(true, true, true, true)
-        }),
+        case("export/MC_export_shared", None, || check_safety(&SHARED)),
         case(
             "export/MC_export_shared_reaches_the_end",
             Some("Reached"),
             || {
                 check_safety(&ExportShared {
                     goal: true,
-                    rebase: true,
-                    txn_check: true,
-                    keep_noted: true,
-                    note_held: true,
+                    ..SHARED
                 })
             },
         ),
         case("export/MC_export_shared_replay_all", None, || {
-            shared(false, true, true, true)
+            check_safety(&ExportShared {
+                rebase: false,
+                ..SHARED
+            })
         }),
         case("export/MC_export_shared_no_txn_check", Some("Once"), || {
-            shared(true, false, true, true)
+            check_safety(&ExportShared {
+                txn_check: false,
+                ..SHARED
+            })
         }),
         case(
             "export/MC_export_shared_settle_all",
             Some("NoStall"),
-            || shared(true, true, false, true),
+            || {
+                check_safety(&ExportShared {
+                    keep_noted: false,
+                    ..SHARED
+                })
+            },
         ),
         case(
             "export/MC_export_shared_forget_held",
             Some("NoStall"),
-            || shared(true, true, true, false),
+            || {
+                check_safety(&ExportShared {
+                    note_held: false,
+                    ..SHARED
+                })
+            },
         ),
+        case(
+            "export/MC_export_shared_look_at_the_last",
+            Some("NoStall"),
+            || {
+                check_safety(&ExportShared {
+                    past: false,
+                    ..SHARED
+                })
+            },
+        ),
+        case("export/MC_export_shared_no_look", Some("NoStall"), || {
+            check_safety(&ExportShared {
+                look: false,
+                ..SHARED
+            })
+        }),
     ]
 }
 
