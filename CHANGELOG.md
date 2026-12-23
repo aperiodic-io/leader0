@@ -6,6 +6,15 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- A Durable Streams `PUT` counts against its tenant's rate as every other claim of a stream does
+  (64 KiB beside its body's bytes, a fork's too, and one of a stream that is there). A request with
+  no body and no `Content-Length` is no longer charged the most a body may be.
+
+- The MCP and A2A doors hold a request's room (`inflight_bytes`) until the message, update or
+  task it carries is stored, not until it is parsed, and its write takes no more beside it.
+  An A2A send that waits, and a stream, no longer hold their message and task as parsed values
+  while they last (8 waits of 420 KB held 1 GB of memory and 3 MB of room).
+
 - The model proxy records a call's path without the keys in its query (`?key=`): their values are
   `REDACTED` in the session's stream (docs/PROXY.md). A recording made before still holds them:
   delete the streams of sessions whose calls carried a key so, or replace the key.
