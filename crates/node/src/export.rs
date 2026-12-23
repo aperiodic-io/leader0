@@ -17,7 +17,8 @@
 //!
 //!   durable       `Exporter::read_log`: only below `Wal::sync`'s LSN
 //!   window        `Seen::admit`: an id exported within the window, by accept time, is skipped
-//!   rebuild       `Exporter::rebuild`: a restarted exporter indexes the files in the window first
+//!   rebuild       `Exporter::rebuild`, `fill` (`ids`): a restarted exporter holds the ids it exported
+//!                 first, from the node's own disk: no file of the table is read for them
 //!   deletes       `Exporter::follow`: a file of a deleted stream's logs is removed
 //!   drop_deleted  `Exporter::flush`: no row of a log its stream is deleted below is written
 //!   expire        `Exporter::follow` (`max_accept_ms` past `remote_retention_ms`), `flush`
@@ -37,6 +38,7 @@ mod bounds;
 pub use bounds::split_by;
 mod delta;
 mod iceberg;
+pub mod ids;
 #[cfg(feature = "fuzz")]
 #[doc(hidden)]
 pub mod fuzz {
@@ -1704,6 +1706,12 @@ impl Seen {
         true
     }
 
+    /// Holds an id kept before, as it was (`Exporter::rebuild`).
+    fn hold(&mut self, stream: &str, key: &[u8], epoch: u64, at: u64) {
+        let k = (stream.to_string(), crate::proto::id_digest(key));
+        self.ids.entry(k).or_default().push((at, epoch));
+    }
+
     /// Lets go of the ids held from a window before `bound`, the start of a pass that read
     /// every log to what was durable then: whatever is read after it was accepted at or after
     /// it (the ExportWindow model's `at_end` and `from_start`).
@@ -1763,6 +1771,15 @@ pub struct State<X: Ext = NoExt> {
     /// Whether the format's table state has been loaded.
     pub(crate) loaded: bool,
     seen: Seen,
+    /// The table's scope (`Exporter::route`), which the node keeps its ids under (`ids`).
+    scope: String,
+    /// How far the ids of each log (`app_id`) are held (`ids::Exporter::fill`).
+    known: HashMap<String, u64>,
+    /// The streams this pass does not read: they wait for the ids of their logs.
+    waits: std::collections::BTreeSet<String>,
+    /// The bound of the last sweep (`Seen::sweep`), and of the last whose pass is in the table.
+    swept: u64,
+    landed: u64,
     rows: BTreeMap<Part, Vec<Row>>,
     bytes: u64,
     /// When the oldest row waiting was read (ms).
@@ -1795,6 +1812,18 @@ pub struct Exporter<X: Ext = NoExt> {
     /// stream's archiver, the first of its list with a fresh heartbeat (the ExportTakeover
     /// model's `lease`); unset (a node alone), every stream to the root table.
     pub route: std::sync::OnceLock<Route>,
+    /// Whether the node's peers have filled its logs (a cluster's; unset, a node alone): until
+    /// then a log shorter than the table's watermark may be one still to come (`fill`).
+    pub filled: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
+    /// Since when each stream waits for the ids of its logs (`fill`).
+    waiting: parking_lot::Mutex<HashMap<String, std::time::Instant>>,
+    /// The logs (`app_id`) whose ids are waited for no more, whatever pass fails after: when
+    /// each was last looked at, and how long after it is again.
+    lost: parking_lot::Mutex<HashMap<String, (std::time::Instant, std::time::Duration)>>,
+    /// The streams with something to export that another node exports (`fill`).
+    away: parking_lot::Mutex<std::collections::BTreeSet<String>>,
+    /// A stream was deleted since the last pass, or none ran yet (`forget`).
+    pub(crate) purge: std::sync::atomic::AtomicBool,
     /// Logs appended to since a pass read them.
     pub dirty: crate::tier::Dirty,
     pub stats: Stats,
@@ -1854,6 +1883,11 @@ impl<X: Ext> Exporter<X> {
             state: Default::default(),
             uploads: None,
             route: Default::default(),
+            filled: Default::default(),
+            waiting: Default::default(),
+            away: Default::default(),
+            lost: Default::default(),
+            purge: std::sync::atomic::AtomicBool::new(true),
             dirty: Default::default(),
             stats: Default::default(),
             faults: Default::default(),
@@ -1888,6 +1922,7 @@ impl<X: Ext> Exporter<X> {
 
     async fn pass_all<A: Addon>(&self, node: &LocalNode<A>, now: u64) -> Result<()> {
         let mut states = self.state.lock().await;
+        self.forget(node).await?;
         // (a table not loaded (the node's start, a failed pass): every export log the node
         // holds is noted, so what was read and lost, and the tail of a stream it takes over
         // later, is read from the table's watermark: the ExportShared model's `note_held`)
@@ -1916,7 +1951,9 @@ impl<X: Ext> Exporter<X> {
                 Some(scope) => _ = scopes.entry(scope).or_default().insert(log),
                 // (an export class's log of a stream another node exports waits noted, read
                 // once this node does: a takeover, the ExportShared model's `keep_noted`)
-                None if node.class(&log.stream).is_some_and(|c| c.1.export) => {}
+                None if node.class(&log.stream).is_some_and(|c| c.1.export) => {
+                    _ = self.away.lock().insert(log.stream);
+                }
                 None => _ = done.insert(log),
             }
         }
@@ -1988,6 +2025,7 @@ impl<X: Ext> Exporter<X> {
                 false => base,
             },
             url: self.url_of(scope),
+            scope: scope.to_string(),
             ..Default::default()
         }
     }
@@ -2022,21 +2060,26 @@ impl<X: Ext> Exporter<X> {
             let table = self.replay(&st.prefix, schema, layout).await?;
             X::fits(&self.cfg, &table)?;
             self.cfg.fits(&table)?;
-            self.rebuild(node, &table, st).await?;
             st.table = Some(table);
+            self.rebuild(node, st).await?;
             st.loaded = true;
         }
         logs.extend(st.read.keys().cloned());
-        for log in logs.iter() {
+        st.waits.clear();
+        self.fill(node, now, logs, st).await?;
+        for log in logs.clone() {
             tokio::task::yield_now().await;
             // (what is read reached `target_file_bytes`: committed before the log is read
             // on, so a backlog is never in memory whole)
-            while !self.read_log(node, log, synced, now, st).await? {
+            while logs.contains(&log) && !self.read_log(node, &log, synced, now, st).await? {
                 self.commit(node, st, vec![], now).await?;
+                self.fill(node, now, logs, st).await?;
             }
         }
-        if let Some(w) = self.window(node) {
+        // (a stream that waits was not read: a copy of an id it holds may be there still)
+        if let Some(w) = self.window(node).filter(|_| st.waits.is_empty()) {
             st.seen.sweep(now, w);
+            st.swept = now;
         }
         let table = st.table.as_ref().context("no table")?;
         let removes = self.follow(node, table, now);
@@ -2046,6 +2089,10 @@ impl<X: Ext> Exporter<X> {
         let due = st.since.is_some_and(|t| {
             st.bytes >= self.cfg.target_file_bytes || now.saturating_sub(t) >= self.cfg.max_delay_ms
         });
+        // (a deleted scope's files going: its ids too, `ids::Exporter::forget`)
+        if !removes.is_empty() && self.route.get().is_some() {
+            self.purge.store(true, Relaxed);
+        }
         if !removes.is_empty() || mremoves || due {
             self.commit(node, st, removes, now).await?;
         }
@@ -2134,39 +2181,6 @@ impl<X: Ext> Exporter<X> {
 
     fn window<A: Addon>(&self, node: &LocalNode<A>) -> Option<u64> {
         self.cfg.dedup_window_ms.or(node.cfg.dedup_window_ms)
-    }
-
-    /// The model's `rebuild`: the ids of the files in the window (by their newest accept time,
-    /// within the window of the table's newest), from their `stream`, `epoch`, `key` and
-    /// `accept_ms` columns, held before anything is read.
-    async fn rebuild<A: Addon>(
-        &self,
-        node: &LocalNode<A>,
-        table: &Table,
-        st: &mut State<X>,
-    ) -> Result<()> {
-        let Some(w) = self.window(node) else {
-            return Ok(());
-        };
-        let newest = table
-            .files
-            .values()
-            .map(|f| f.max_accept_ms)
-            .max()
-            .unwrap_or(0);
-        for (path, f) in &table.files {
-            if f.max_accept_ms.saturating_add(w) < newest {
-                continue;
-            }
-            for r in self.read_file(&st.prefix, path, f.size).await? {
-                let floor = self.floor(node, &r.stream);
-                if !r.key.is_empty() {
-                    st.seen
-                        .admit(&r.stream, &r.key, (r.epoch, floor), r.accept_ms, w);
-                }
-            }
-        }
-        Ok(())
     }
 
     /// The rows of the file an `add` names (its path, a URI).
@@ -2482,6 +2496,8 @@ impl<X: Ext> Exporter<X> {
                 .collect();
             parts.push((part, rows));
         }
+        self.record(node, st, parts.iter().flat_map(|p| &p.1))
+            .await?;
         // (what a build's tables take of these rows is committed before them: the
         // ExportCompact model's `msg_first`)
         if self.named() {
@@ -2609,6 +2625,7 @@ impl<X: Ext> Exporter<X> {
             .await?;
         // (a log read to its watermark is read next from the table's)
         st.read.retain(|_, r| r.0 != r.1);
+        st.landed = st.swept;
         Ok(())
     }
 
@@ -4017,7 +4034,7 @@ mod props {
     }
 
     /// Why (review of this change): a data file is read by the same Parquet reader as a
-    /// checkpoint (a compaction's merge, a start's rebuild of the window), and a panic there
+    /// checkpoint (a compaction's merge), and a panic there
     /// ended the export's task for good, the node exporting nothing until it restarted. Every
     /// one-bit flip of a file is refused or read; none panics.
     #[test]
@@ -5843,68 +5860,6 @@ mod model_export {
         let st = x.root().await;
         let wm = st.table.as_ref().unwrap().txns.get(&app_id(&log)).copied();
         assert_eq!(wm, Some(3), "the watermark past it");
-    }
-
-    /// Why: a restart indexes the ids of the files within the window of the table's newest
-    /// (the model's `rebuild`), and reads no older one: a copy of an id of a file within it
-    /// is skipped, and one of an id only an older file holds is not.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_restart_indexes_the_files_of_the_window_alone() {
-        let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let class = StreamConfig {
-            export: true,
-            ..Default::default()
-        };
-        let window = serde_json::json!({ "dedup_window_ms": 1500 });
-        let node = open_with(data.path(), table.path(), None, &[("s", class)], window).await;
-        let x = node.exporter.as_ref().unwrap();
-        // (two files of the table, their rows accepted at 0 and at 10 s: by their names, as
-        // the files' tags say; the window of the newest reaches back 1.5 s)
-        let mut t = Table::default();
-        // (the old file read after the new one, were it read: its id would be held beside)
-        for (key, accept, name) in [(&b"old"[..], 0u64, "b"), (b"new", 10_000, "a")] {
-            let row = Row {
-                key: key.to_vec(),
-                ..row(
-                    &LogId {
-                        stream: "s".into(),
-                        writer: "w".into(),
-                        epoch: 1,
-                    },
-                    0,
-                    1,
-                    accept,
-                    vec![],
-                    vec![],
-                )
-            };
-            let path = format!("topic=s/dt=1970-01-01/{name}.parquet");
-            let bytes = write_rows(&[row], &[], 1).unwrap();
-            let file = File {
-                topic: "s".into(),
-                size: bytes.len() as u64,
-                max_accept_ms: accept,
-                max_epoch: 1,
-            };
-            std::fs::create_dir_all(table.path().join("topic=s/dt=1970-01-01")).unwrap();
-            std::fs::write(table.path().join(&path), bytes).unwrap();
-            t.files.insert(path, file);
-        }
-        let mut st = State {
-            prefix: x.prefix.clone(),
-            ..Default::default()
-        };
-        x.rebuild(&node, &t, &mut st).await.unwrap();
-        assert_eq!(st.seen.ids.len(), 1, "the old file is not read");
-        let w = 1500;
-        assert!(
-            !st.seen.admit("s", b"new", (1, 0), 10_100, w),
-            "new's copy: within"
-        );
-        assert!(
-            st.seen.admit("s", b"old", (1, 0), 10_100, w),
-            "old was never indexed"
-        );
     }
 
     /// Why: a commit the store refuses (not a version taken: its own error) fails the pass,

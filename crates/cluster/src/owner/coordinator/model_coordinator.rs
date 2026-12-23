@@ -50,7 +50,7 @@ struct SimNode {
     acked: u64,
     ckpt: Option<u64>,
     floor: u64,
-    lists: Vec<u32>,
+    lists: Vec<Vec<u32>>,
     down: bool,
     /// Not one of the stream's nodes: it refuses an owner's request.
     stranger: bool,
@@ -476,7 +476,7 @@ enum Step {
     /// The stream deleted at the nodes of `mask`, its floor the client's epoch plus `up`.
     Delete(u8, u64),
     /// Node `n` names the lists `lists`.
-    Lists(usize, Vec<u32>),
+    Lists(usize, Vec<Vec<u32>>),
     /// Node `n`'s retention takes what it holds: its batches go, its gone point is where it
     /// held the log.
     Trim(usize),
@@ -506,8 +506,8 @@ fn steps() -> impl Strategy<Value = Step> {
         1 => (0usize..3, 0u64..3).prop_map(|(n, up)| Step::Fence(n, up)),
         1 => (1u8..8, prop_oneof![4 => Just(0u64), 1 => 1u64..3]).prop_map(|(m, up)| Step::Delete(m, up)),
         1 => (0usize..3, prop_oneof![
-            3 => Just(vec![]), 1 => Just(vec![0b111]), 1 => Just(vec![0b011]),
-            1 => Just(vec![0b110, 0b111]), 1 => Just(vec![0b1_0011]),
+            3 => Just(vec![]), 1 => Just(vec![vec![0, 1, 2]]), 1 => Just(vec![vec![0, 1]]),
+            1 => Just(vec![vec![1, 2], vec![0, 1, 2]]), 1 => Just(vec![vec![0, 1, 32]]),
         ]).prop_map(|(n, l)| Step::Lists(n, l)),
         2 => (1u64..3000).prop_map(Step::Wait),
         1 => (0usize..3).prop_map(Step::Trim),
@@ -1207,7 +1207,8 @@ mod engine {
     /// so the ask fails rather than say it is current.
     #[test]
     fn an_owner_is_current_only_by_a_majority_of_each_list_its_nodes_name() {
-        for (lists, current) in [(vec![0b111], true), (vec![0b111, 0b11111], false)] {
+        let (three, five) = (vec![0, 1, 2], vec![0, 1, 2, 32, 33]);
+        for (lists, current) in [(vec![three.clone()], true), (vec![three, five], false)] {
             let sim = Sim::new(0, 0, 3);
             let (mut co, acts) = Coordinator::takeover(STREAM, 1, vec![0, 1, 2]);
             let mut first = |_: usize| 0;

@@ -242,7 +242,7 @@ mod model_list_pull {
                 nodes: nodes.clone(),
                 rules: rules(),
                 settled: false,
-                waits: vec![0, 1],
+                waits: vec![0, 1, 40],
             },
             ControlResp::PlacementSame {
                 settled: true,
@@ -256,12 +256,13 @@ mod model_list_pull {
             }
         });
         let list = rank(3, &nodes, &rules());
-        for want in [(false, 0b11, 0), (true, 0, 0), (true, 0, 1)] {
+        for want in [(false, &[0, 1, 40][..], 0), (true, &[], 0), (true, &[], 1)] {
             let before = crate::clock::now();
             node.probe().await;
             assert_eq!(node.members().version, 3);
-            let h = node.heard.lock()[&1];
-            assert_eq!((h.settled, h.waits, h.missed), want);
+            let h = node.heard.lock()[&1].clone();
+            let waits: Vec<_> = h.waits.into_iter().collect();
+            assert_eq!((h.settled, &waits[..], h.missed), want);
             assert_eq!(h.list, list);
             assert_eq!(h.at >= before, h.missed == 0, "when it last answered");
         }
