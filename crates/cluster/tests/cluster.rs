@@ -6530,7 +6530,7 @@ mod props_move {
         let file = cfg.data_dir.join("placement.json");
         let text = placement_of(&cfg);
         assert!(text.contains("\"format\": 4"), "{text}");
-        for other in [1, 6] {
+        for other in [1, 7] {
             let other_text = text.replace("\"format\": 4", &format!("\"format\": {other}"));
             set_placement(&cfg, other_text.as_bytes());
             tokio::time::sleep(Duration::from_millis(100)).await;

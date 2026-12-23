@@ -222,7 +222,7 @@ none. For a machine
 lost for good, an empty node started in its place (its id and address) is heard and struck off:
 the operator's word that what it held is given up (docs/runbooks/replace-a-node.md).
 
-**Record.** The placement's record is of format 5 only while a node is recorded, else of format
+**Record.** The placement's record is of format 5 only while a node is recorded (6 where a list of it names an id past 31), else of format
 4 as before: the release before reads the one and refuses the other by name, so a rollback never
 forgets silently.
 
