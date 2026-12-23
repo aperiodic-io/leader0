@@ -279,13 +279,13 @@ jobs:
         with: { save-if: "${{ github.ref == 'refs/heads/main' && matrix.suite == 'agents' }}", shared-key: acceptance }
       - run: cargo build --locked
       - if: matrix.suite == 'node'
-        run: cargo build --locked -p leader0-node --features enterprise,export,test-util --bin leader0-node-single
+        run: cargo build --locked -p leader0-node --features enterprise,export,test-util --bin leader0-node-single --bin leader0-export-compactor
       - if: matrix.suite == 'agents'
         run: cargo build --locked -p leader0-cluster --features agents --bin leader0-node-core-agents
       - run: cargo test --locked -p ${{ matrix.suite == 'agents' && 'leader0-acceptance-agents' || 'leader0-cluster' }} --test acceptance --no-run
       - if: github.ref == 'refs/heads/main' && matrix.suite == 'agents'
         run: |
-          cargo build --locked -p leader0-node --features enterprise,export,test-util --bin leader0-node-single
+          cargo build --locked -p leader0-node --features enterprise,export,test-util --bin leader0-node-single --bin leader0-export-compactor
           cargo test --locked -p leader0-cluster --test acceptance --no-run
       # (the S3 stand-in, a workspace of its own the suites build where they find none: 35 s)
       - id: s3

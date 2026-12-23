@@ -21,6 +21,7 @@ mod deletes;
 mod editions;
 mod emptiest;
 mod export;
+mod export_compactor;
 mod export_iceberg;
 mod gate;
 mod groups;
@@ -29,6 +30,7 @@ mod identity;
 mod kafka;
 mod latest;
 mod list_pull;
+mod lists;
 mod livefeed;
 mod manifest_chain;
 mod mesh_a;
@@ -56,6 +58,7 @@ mod storage;
 mod store;
 mod sync;
 mod tiered;
+mod voter_swap;
 mod voters;
 mod wal;
 
@@ -101,6 +104,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(consumers::cases());
     out.extend(control::cases());
     out.extend(voters::cases());
+    out.extend(voter_swap::cases());
     out.extend(editions::cases());
     out.extend(cursor::cases());
     out.extend(deletes::cases());
@@ -110,9 +114,11 @@ fn all_cases() -> Vec<Case> {
     out.extend(export::takeover_cases());
     out.extend(export::shared_cases());
     out.extend(export::compact_cases());
+    out.extend(export_compactor::cases());
     out.extend(export_iceberg::cases());
     out.extend(gate::cases());
     out.extend(groups::cases());
+    out.extend(lists::cases());
     out.extend(list_pull::cases());
     out.extend(parallel_repair::cases());
     out.extend(livefeed::cases());
@@ -189,6 +195,7 @@ mod tests {
                 ("consumers", consumers::cases().len(), 24),
                 ("control", control::cases().len(), 15),
                 ("voters", voters::cases().len(), 13),
+                ("voter_swap", voter_swap::cases().len(), 9),
                 ("cursor", cursor::cases().len(), 25),
                 ("deletes", deletes::cases().len(), 19),
                 ("editions", editions::cases().len(), 4),
@@ -199,19 +206,21 @@ mod tests {
                 ("export takeover", export::takeover_cases().len(), 6),
                 ("export shared", export::shared_cases().len(), 6),
                 ("export compact", export::compact_cases().len(), 11),
+                ("export compactor", export_compactor::cases().len(), 10),
                 ("export iceberg", export_iceberg::cases().len(), 8),
                 ("gate", gate::cases().len(), 9),
                 ("groups", groups::cases().len(), 32),
                 ("holders", holders::cases().len(), 7),
                 ("identity", identity::cases().len(), 5),
                 ("kafka", kafka::cases().len(), 9),
+                ("lists", lists::cases().len(), 14),
                 ("list_pull", list_pull::cases().len(), 6),
                 ("parallel_repair", parallel_repair::cases().len(), 7),
                 ("livefeed", livefeed::cases().len(), 15),
                 ("livefeed news", livefeed::news_cases().len(), 3),
                 ("livefeed push", livefeed::push_cases().len(), 9),
                 ("mesh_a", mesh_a::cases().len(), 59),
-                ("mesh_b", mesh_b::cases().len(), 49),
+                ("mesh_b", mesh_b::cases().len(), 51),
                 ("multifeed", multifeed::cases().len(), 9),
                 ("multirelay", multirelay::cases().len(), 5),
                 ("latest", latest::cases().len(), 4),

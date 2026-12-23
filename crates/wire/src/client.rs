@@ -387,7 +387,7 @@ impl MeshClient {
     }
 
     /// The index of the node at `addr`: one the client has, or a new one.
-    fn node_at(&self, addr: Addr) -> usize {
+    pub fn node_at(&self, addr: Addr) -> usize {
         let mut links = self.links.write();
         let at = links.iter().position(|l| l.addr == addr);
         at.unwrap_or_else(|| {
@@ -417,7 +417,7 @@ impl MeshClient {
         };
         let body = Bytes::from(serde_json::to_vec(&q)?);
         let said = |f| match control_answer(f)? {
-            ControlResp::Nodes { nodes, dedup } => Ok((nodes, dedup)),
+            ControlResp::Nodes { nodes, dedup, .. } => Ok((nodes, dedup)),
             r => bail!("unexpected {r:?}"),
         };
         let asked = self
@@ -3099,6 +3099,7 @@ mod model_nodes {
         let says = ControlResp::Nodes {
             nodes: vec![member(4, ""), member(5, other)],
             dedup: Some((60_000, 7)),
+            earlier: 0,
         };
         let live = node(says).await;
         let wrong = node(ControlResp::Cursor {

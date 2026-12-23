@@ -6,6 +6,11 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- With the new `replace_voters_after_ms` set, the control plane's leader replaces a voter that has not answered
+  for that long, or that the operator's list leaves out, with a learner. Before, an operator ran
+  `leader0-node voters --replace`, and another voter down meanwhile stopped the control plane.
+  Unset (the default), nothing changes.
+
 - The gateway's OTLP door fills `conversationId`, `operationName`, `requestModel`,
   `inputTokens` and `outputTokens` (the `otel_traces` table's columns) from LangSmith's,
   OpenInference's and Traceloop's attributes too, and files a record by their session ids
@@ -94,6 +99,14 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   same answers so in place of sending it (`leader0_lists_pulled_total` counts the lists sent). Before,
   every node was sent every peer's whole list each repair pass. A node of the release before answers
   its list, as before.
+
+- A consumer is no longer told it is caught up without an acknowledged batch while the list of a
+  cluster's nodes changes how many nodes a stream is on: it waits until the nodes have settled. A node
+  that heard no peer since it started no longer says where a stream is.
+
+- `leader0-node place` refuses a list that takes out a node that does not answer together with
+  another, which could lose acknowledged events: take the silent node out alone, first. `--force`
+  gives the list anyway (docs/runbooks/replace-a-node.md).
 
 - The model proxy records a call's path without the keys in its query (`?key=`): their values are
   `REDACTED` in the session's stream (docs/PROXY.md). A recording made before still holds them:

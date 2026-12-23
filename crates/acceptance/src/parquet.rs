@@ -768,3 +768,72 @@ pub fn duckdb(sql: &str) -> Vec<serde_json::Value> {
         .expect("the duckdb CLI on PATH (scripts/duckdb.sh)");
     serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap_or_default()
 }
+
+/// The export's compactor, started by a step: stopped with the World.
+#[derive(Default)]
+struct Compactor(Option<std::process::Child>);
+
+impl Compactor {
+    /// The binary beside the node's, with node 0's config and a log of its own.
+    fn start(&mut self, config: &Path, files: usize, log: &Path) {
+        let bin = node_bin().with_file_name("leader0-export-compactor");
+        let mut out = std::fs::File::options();
+        let out = out.create(true).append(true).open(log).unwrap();
+        let child = Command::new(&bin)
+            .args(["--config".as_ref(), config.as_os_str()])
+            .args(["--compact-files", &files.to_string()])
+            .stdout(out.try_clone().unwrap())
+            .stderr(out)
+            .spawn();
+        self.0 = Some(child.unwrap_or_else(|e| panic!("{}: {e}", bin.display())));
+    }
+
+    fn kill(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            c.kill().unwrap();
+            c.wait().unwrap();
+        }
+    }
+}
+
+impl Drop for Compactor {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+#[when(
+    regex = r#"^the operator runs the export's compactor with node (\d+)'s config, merging a partition's files once it holds (\d+)$"#
+)]
+pub async fn compactor_runs(w: &mut Mesh, i: usize, files: usize) {
+    let (config, log) = (node_config(w, i).0, w.root().join("compactor.log"));
+    w.ext.get::<Compactor>().start(&config, files, &log);
+}
+
+#[when(
+    regex = r#"^the compactor is killed (\d+) times at a moment of its passes, the writer appending (\d+) batches a pass apart before each, and started again$"#
+)]
+pub async fn compactor_killed(w: &mut Mesh, times: usize, batches: u64) {
+    use rand::Rng;
+    let (config, log) = (node_config(w, 0).0, w.root().join("compactor.log"));
+    let writer = w.writers.len() - 1;
+    for _ in 0..times {
+        for _ in 0..batches {
+            w.append(writer, 1).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let at = rand::rng().random_range(0..150);
+        tokio::time::sleep(Duration::from_millis(at)).await;
+        let c = w.ext.get::<Compactor>();
+        c.kill();
+        c.start(&config, 2, &log);
+    }
+}
+
+#[then(regex = r#"^node (\d+)'s metrics count no merge of its own and no failed pass$"#)]
+pub async fn no_merge_of_its_own(w: &mut Mesh, i: usize) {
+    for series in ["compactions", "failures"] {
+        let series = format!("leader0_export_{series}_total");
+        assert_eq!(metric(w, i, &series).await, 0.0, "{series}");
+    }
+}
