@@ -1207,6 +1207,7 @@ mod props {
             (1, on(&[0, 1, 2, 3, 9], none)),
             (2, on(&[3, 2, 1, 0], 3)),
             (2, on(&[0, 1, 2, 3], 0)),
+            (2, on(&[0, 1, 2, 3], 2)),
         ];
         assert_eq!(taken_out(&lists, &on(&[0, 1, 5], none)), on(&[2, 3], none));
         assert_eq!(taken_out(&lists, &on(&[0, 1, 2, 3], none)), []);

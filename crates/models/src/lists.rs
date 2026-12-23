@@ -515,4 +515,91 @@ mod tests {
         assert_eq!(space(RAISED, 1), 32_481);
         assert_eq!(space(BOTH, 1), 45_171);
     }
+
+    /// Why: the outcomes above hold with some steps of the model wrong, as another order of steps
+    /// reaches the same states. Each is held here by what it is of the code: a node looks once it
+    /// is back, and settles only after; a new list has no node down of an older one's; and a list
+    /// of as many copies is none a reader must wait for.
+    #[test]
+    fn each_step_is_the_one_the_code_takes() {
+        let model = |lists| ListChange {
+            lists,
+            latest: 2,
+            rules: ALL,
+        };
+        let next = |m: &ListChange, s: &State| {
+            let mut out = vec![];
+            m.next(s, &mut out);
+            out
+        };
+        let m = model(LOWERED);
+        let start = m.init()[0];
+        let back = State {
+            looked: start.up & !A,
+            ..start
+        };
+        assert!(
+            next(&m, &back).contains(&start),
+            "looks, and the others stay looked"
+        );
+
+        let learned = State {
+            given: 1,
+            ver: [1; NODES],
+            since: [1; NODES],
+            ..start
+        };
+        assert!(m.settles(&learned, 0));
+        assert!(!m.settles(
+            &State {
+                looked: start.up & !A,
+                ..learned
+            },
+            0
+        ));
+
+        let m = model(HOLDERS);
+        let down = State {
+            given: 1,
+            ver: [1; NODES],
+            fell: 1 << 4,
+            ..start
+        };
+        let down = State {
+            up: m.nodes() & !(1 << 4),
+            looked: m.nodes() & !(1 << 4),
+            ..down
+        };
+        assert!(next(&m, &down).iter().any(|s| s.given == 2 && s.fell == 0));
+
+        // (two larger lists that share nodes, and one as large)
+        let abc = list(15, A | B | C);
+        let on = |lists, since| {
+            let s = State {
+                given: 2,
+                ver: [2; NODES],
+                since: [since; NODES],
+                ..start
+            };
+            model(lists).fewer(&s, 0)
+        };
+        assert_eq!(on([abc, abc, list(15, A | B)], 0b11), A | B | C);
+        assert_eq!(on([list(15, A | C), abc, list(15, A | B)], 0b01), 0);
+    }
+
+    /// Why: `SettlesAgain` is an invariant only if a state that never settles breaks it.
+    #[test]
+    fn a_state_whose_nodes_cannot_settle_is_no_state_that_settles_again() {
+        let m = ListChange {
+            lists: LOWERED,
+            latest: 1,
+            rules: ALL,
+        };
+        let start = m.init()[0];
+        assert!(m.settles_again(&start));
+        // (a node on a list never given: no peer goes by it)
+        let mut ahead = start;
+        (ahead.ver[0], ahead.since[0]) = (1, 1);
+        assert!(!m.settles_again(&ahead));
+    }
 }
