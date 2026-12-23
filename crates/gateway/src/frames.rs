@@ -655,6 +655,12 @@ impl Gateway {
                         a.req_id = id;
                         a
                     }
+                    // (one node's answer is of its own copy: another may hold the event)
+                    Control::ReadEvent { .. } => {
+                        let mut a = self.mc.read_event(first, f.body).await?;
+                        a.req_id = id;
+                        a
+                    }
                     _ => {
                         let commit = matches!(c, Control::Commit { .. });
                         let read = matches!(need(&c), Need::Read(_) | Need::List(_)) && !commit;
@@ -1695,6 +1701,39 @@ mod model_append_many {
                 panic!("not where the stream is");
             };
             assert_eq!((nodes.len(), dedup), (1, None));
+        }
+    }
+
+    /// Why: a node speaks only for its own copy of an event, and a tenant asks one node, the
+    /// door: it gets the event if any node holds it, whichever the door asks first, else the
+    /// answer that says most (a refusal, that it is gone, that a node lacks it).
+    #[tokio::test]
+    async fn a_door_answers_an_event_from_any_node_that_holds_it() {
+        fn event(id: u64, gone: bool) -> Frame {
+            let said = serde_json::to_vec(&ControlResp::Event { gone }).unwrap();
+            Frame::new(Kind::ControlResp, id, said.into())
+        }
+        let (lacks, gone) = (|id| event(id, false), |id| event(id, true));
+        let refuses = |id| Frame::new(Kind::Error, id, "damaged".into());
+        let holds = |id| Frame::new(Kind::Batches, id, "the event".into());
+        // (by how much they say)
+        let nodes: [fn(u64) -> Frame; 4] = [lacks, gone, refuses, holds];
+        let log = LogId {
+            stream: "acme/s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let ask = Bytes::from(serde_json::to_vec(&Control::ReadEvent { log, seq: 0 }).unwrap());
+        for (a, b) in (0..4).flat_map(|a| (0..4).map(move |b| (a, b))) {
+            let ((x, _), (y, _)) = (
+                props::fake_node(nodes[a]).await,
+                props::fake_node(nodes[b]).await,
+            );
+            let (c, _) = open_door(&format!("{x}\", \"{y}")).await;
+            let t = Duration::from_secs(10);
+            let got = c.raw(Kind::Control, ask.clone(), t).await.unwrap();
+            let want = nodes[a.max(b)](0);
+            assert_eq!((got.kind, &got.body), (want.kind, &want.body), "{a}, {b}");
         }
     }
 

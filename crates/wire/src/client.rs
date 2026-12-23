@@ -553,6 +553,41 @@ impl MeshClient {
         self.in_turn(start, hedge, ask, take).await
     }
 
+    /// One event (`body`, a `Control::ReadEvent`), from the nodes in turn from `start`: the
+    /// event, if a node gives it. A node speaks only for its own copy: it may be behind (an
+    /// acked batch is on 2 of 3), or its retention ahead of the others' (each trims by its own
+    /// clock and bytes). So with no event, the answer is the one that says most: a refusal (the
+    /// node may hold it: larger than a frame, damaged), then that it is gone, then that a node
+    /// lacks it. A node that has not answered in two thirds of `rpc_timeout` is not waited for
+    /// once another has said something. An error: none answered.
+    pub async fn read_event(&self, start: usize, body: Bytes) -> Result<Frame> {
+        let says = |f: &Frame| match serde_json::from_slice(&f.body) {
+            _ if f.kind == Kind::Error => 3,
+            Ok(ControlResp::Event { gone: true }) => 2,
+            _ => 1,
+        };
+        let most = parking_lot::Mutex::new((0, None));
+        let asked = self.ask_in_turn(start, Kind::Control, body, true, |f| {
+            if f.kind == Kind::Batches {
+                return Ok(f);
+            }
+            let mut m = most.lock();
+            if says(&f) > m.0 {
+                *m = (says(&f), Some(f));
+            }
+            bail!("no node holds all of the event")
+        });
+        tokio::pin!(asked);
+        let short = tokio::time::timeout(self.rpc_timeout * 2 / 3, &mut asked).await;
+        let got = match short {
+            Err(_) if most.lock().1.is_none() => asked.await,
+            Err(late) => Err(late.into()),
+            Ok(got) => got,
+        };
+        got.map(|(_, f)| f)
+            .or_else(|e| most.lock().1.take().ok_or(e))
+    }
+
     /// `ask`, given each node in turn from `start`, those just found down last, until `take`
     /// takes what one gave: that, with its node. The next is asked once the one before failed,
     /// or `hedge` after it was asked, beside it. `ask` is told whether to take a dial that just
