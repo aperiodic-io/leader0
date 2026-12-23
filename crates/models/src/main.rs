@@ -199,7 +199,7 @@ mod tests {
                 ("dedup_gap", dedup_gap::cases().len(), 9),
                 ("dedup_read", dedup_read::cases().len(), 17),
                 ("chunked_dedup", chunked_dedup::cases().len(), 6),
-                ("chunked_read", chunked_read::cases().len(), 6),
+                ("chunked_read", chunked_read::cases().len(), 7),
                 ("client", client::cases().len(), 24),
                 ("consumers", consumers::cases().len(), 24),
                 ("control", control::cases().len(), 15),

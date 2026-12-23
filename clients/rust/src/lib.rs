@@ -2263,23 +2263,21 @@ impl Seen {
         now: u64,
         logs: Option<&mut std::collections::HashMap<LogId, Assembly>>,
     ) -> anyhow::Result<()> {
-        // (the ends of the events whose chunks before it were read back; none of their bytes held)
-        let mut whole = std::collections::HashSet::new();
-        let logs = logs.filter(|_| b.id.log.writer != crate::proto::OWNER);
-        let raw = logs.is_none();
-        if let Some(logs) = logs {
-            let a = (logs.entry(b.id.log.clone())).or_insert_with(Assembly::deltas);
-            for e in b.try_events()? {
-                let seq = e.seq;
-                if let Ok(Some(e)) = a.push(e)
-                    && [WHOLE, LAST].contains(&e.payload[0])
-                {
-                    whole.insert(seq);
-                }
+        let first = b.id.first_seq;
+        let Some(logs) = logs.filter(|_| b.id.log.writer != crate::proto::OWNER) else {
+            for k in (first..to).zip(b.keys()).filter_map(|(_, k)| k) {
+                self.index(k, now);
             }
-        }
-        for (seq, key) in (b.id.first_seq..to).zip(b.keys()) {
-            if let Some(k) = key.filter(|_| raw || whole.contains(&seq)) {
+            return Ok(());
+        };
+        let keys: Vec<Option<&[u8]>> = b.keys().collect();
+        let a = (logs.entry(b.id.log.clone())).or_insert_with(Assembly::deltas);
+        for e in b.try_events()?.into_iter().take_while(|e| e.seq < to) {
+            let key = keys[(e.seq - first) as usize];
+            if let Ok(Some(e)) = a.push(e)
+                && [WHOLE, LAST].contains(&e.payload[0])
+                && let Some(k) = key
+            {
                 self.index(k, now);
             }
         }
@@ -2840,12 +2838,14 @@ impl<R: Rebuild> Consumer<R> {
                     Default::default()
                 }
             });
-            let keys: Vec<Option<&[u8]>> = b.keys().collect();
-            let now = self.seen.as_mut().map_or(0, |s| s.at(times, nth));
+            let mut seen = (self.seen.as_mut()).map(|s| {
+                let now = s.at(times, nth);
+                (s, b.keys().collect::<Vec<_>>(), now)
+            });
             for e in events {
                 // (a chunk before this one was a duplicate: the parts reader is told of the end)
                 out.extend(a.read_to(e.seq));
-                let key = keys[(e.seq - b.id.first_seq) as usize];
+                let i = (e.seq - b.id.first_seq) as usize;
                 let mut whole = match a.push(e) {
                     Ok(whole) => whole,
                     Err(e) => {
@@ -2856,8 +2856,10 @@ impl<R: Rebuild> Consumer<R> {
                 // (the event's last chunk, and it has the ones before: only then its id is one
                 // delivered. The ChunkedRead model in crates/models/src/chunked_read.rs,
                 // `window` and `complete`)
-                if let (Some(e), Some(k), Some(seen)) = (&mut whole, key, self.seen.as_mut())
-                    && !seen.admit(k, now)
+                if let (Some(e), Some((seen, keys, now))) = (&mut whole, &mut seen)
+                    && (!deltas || [WHOLE, LAST].contains(&e.payload[0]))
+                    && let Some(k) = keys[i]
+                    && !seen.admit(k, *now)
                 {
                     // (a parts reader was shown the chunks before it: told that they ended)
                     match deltas && e.payload[0] == LAST {
@@ -7175,6 +7177,21 @@ mod model_chunked_read {
         let copies = ["c", "d"].map(|w| batch(w, 0, &cut("one", b"x")));
         let got = c.take(answer(&copies), None).unwrap().unwrap();
         assert_eq!(got.len(), 1);
+    }
+
+    /// Why: an SDK of 0.9.0 and before puts the id on an event's first chunk. A reader looks an id
+    /// up at the event's end only: one that did at its first chunk would leave a reader of parts
+    /// with parts of an event it never saw begin.
+    #[test]
+    fn an_event_keyed_at_its_first_chunk_is_read_in_all_its_parts() {
+        let mut chunks = cut("id", b"several");
+        chunks[0].0 = dedup_key(b"id");
+        chunks[1].0 = vec![];
+        let copies = ["a", "b"].map(|w| batch(w, 0, &chunks));
+        let mut c = reader(true);
+        let got = c.take(answer(&copies), None).unwrap().unwrap();
+        let tags: Vec<u8> = got.iter().map(|e| e.payload[0]).collect();
+        assert_eq!(tags, [1, LAST, 1, LAST]);
     }
 
     /// Why: an owner's log holds its events raw, in a stream read as chunked too: one read back

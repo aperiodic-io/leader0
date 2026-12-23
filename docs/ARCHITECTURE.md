@@ -1312,7 +1312,10 @@ Limits.
   within the window, at the event's last chunk. Only an event it has whole claims its id: one
   whose start retention took hides no whole copy. A consumer of parts (`set_parts`) gets a
   second copy's parts as they come, then an abort in place of the last. A consumer that resumes
-  where retention has since cut an event it delivered may get another copy of it.
+  where retention has since cut an event it delivered may get another copy of it. One that began
+  inside an event, resumes past its end and then reads another copy skips that copy: its position
+  does not say that it missed the first's start. Events keyed as an SDK of 0.9.0 keys them (the
+  id on the first of several chunks) are not looked up: each copy is delivered.
 - The bytes of a 64 MiB event are in the producer's memory twice while it is sent (the
   caller's and the buffered chunks), and once in the consumer's.
 

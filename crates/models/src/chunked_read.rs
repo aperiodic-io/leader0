@@ -22,12 +22,16 @@
 //! Invariants:
 //!   Once  the consumer delivers the event from one copy at most, over what its commit covers and
 //!         what it delivered since
-//!   Read  a consumer past a copy that is whole delivered the event
+//!   Read  a consumer past a copy that is whole, from its start, delivered the event
 //!
-//! The bound, a config expected to fail (`MC_chunked_read_cut_late`): retention cuts `A`'s head
+//! The bounds, a config each, expected to fail. `MC_chunked_read_cut_late`: retention cuts `A`'s head
 //! after the consumer delivered `A`, within the window. Its rebuild cannot tell that from a head
 //! it never saw, and delivers `B` too: twice, not never. An event of one piece has the same bound
-//! (a rebuild reads back only what is kept).
+//! (a rebuild reads back only what is kept). `MC_chunked_read_inside`: the consumer began inside
+//! `A` (at the log's end while it was being sent), so passed its tail over. Its position does not
+//! say so, and its rebuild reads `A` back whole and claims the id: `B`, read after that start, is
+//! skipped. So is it for a consumer whose rebuild reads a node that still holds a head retention
+//! had taken from the node it read.
 //! Abstracted: the window's time and cap, and which node is read (`DedupRead`).
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
@@ -56,13 +60,21 @@ struct ChunkedRead {
     rebuild: bool,
     rebuild_complete: bool,
     cut_late: bool,
+    /// The consumer's first position is past `A`'s head.
+    inside: bool,
 }
 
 impl Model for ChunkedRead {
     type State = State;
 
     fn init(&self) -> Vec<State> {
-        vec![State::default()]
+        let head = [self.inside as u8, 0];
+        vec![State {
+            stored: head,
+            at: head,
+            committed: head,
+            ..Default::default()
+        }]
     }
 
     fn next(&self, s: &State, out: &mut Vec<State>) {
@@ -112,7 +124,7 @@ impl Model for ChunkedRead {
         if s.delivered == [true; 2] {
             return Err("Once");
         }
-        let past = |c: usize| s.at[c] == WHOLE && !(c == A && s.cut);
+        let past = |c: usize| s.at[c] == WHOLE && !(c == A && (s.cut || self.inside));
         if (past(0) || past(1)) && s.delivered == [false; 2] {
             return Err("Read");
         }
@@ -120,7 +132,7 @@ impl Model for ChunkedRead {
     }
 }
 
-/// The rules, `off` turned off.
+/// The rules, `off` turned off (or the bound it names met).
 fn run(off: &str) -> CheckResult {
     check_safety(&ChunkedRead {
         window: off != "window",
@@ -128,6 +140,7 @@ fn run(off: &str) -> CheckResult {
         rebuild: off != "rebuild",
         rebuild_complete: off != "rebuild_complete",
         cut_late: off == "cut_late",
+        inside: off == "inside",
     })
 }
 
@@ -154,6 +167,7 @@ pub fn cases() -> Vec<Case> {
             run("rebuild_complete")
         }),
         case("chunked/MC_chunked_read_cut_late", once, || run("cut_late")),
+        case("chunked/MC_chunked_read_inside", read, || run("inside")),
     ]
 }
 
@@ -177,6 +191,7 @@ mod tests {
             ("chunked/MC_chunked_read_no_rebuild", once, 134),
             ("chunked/MC_chunked_read_rebuild_tail_claims", read, 120),
             ("chunked/MC_chunked_read_cut_late", once, 147),
+            ("chunked/MC_chunked_read_inside", read, 34),
         ];
         assert_eq!(got, want);
     }
