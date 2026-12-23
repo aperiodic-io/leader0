@@ -3,6 +3,9 @@
 Status: in progress. Each section says what is built. Nothing here has been measured on a large
 cluster; the costs below are counted from the code.
 
+What one node does with a large machine, and what it retains, is
+[node-scale-up.md](node-scale-up.md).
+
 ## The problem
 
 A cluster has at most 128 nodes, and below that some of a node's work grows with the number of
