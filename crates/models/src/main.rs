@@ -210,7 +210,7 @@ mod tests {
                 ("export parts", export::parts_cases().len(), 5),
                 ("export window", export::window_cases().len(), 5),
                 ("export takeover", export::takeover_cases().len(), 6),
-                ("export shared", export::shared_cases().len(), 6),
+                ("export shared", export::shared_cases().len(), 8),
                 ("export compact", export::compact_cases().len(), 11),
                 ("export compactor", export_compactor::cases().len(), 10),
                 ("export iceberg", export_iceberg::cases().len(), 8),
