@@ -411,10 +411,14 @@ async fn holds_the_claude_code_session(w: &mut Mesh, stream: String, tenant: Str
 async fn codex_exports(w: &mut Mesh, conversation: String, tenant: String) {
     let id = serde_json::json!({ "key": "conversation.id",
         "value": { "stringValue": conversation } });
-    let logs = serde_json::json!({ "resourceLogs": [{ "scopeLogs": [{ "logRecords": [{
+    let resource = serde_json::json!({ "attributes": [{ "key": "service.name",
+        "value": { "stringValue": "codex_exec" } }] });
+    let logs = serde_json::json!({ "resourceLogs": [{ "resource": resource,
+        "scopeLogs": [{ "logRecords": [{
         "attributes": [id, { "key": "event.name",
             "value": { "stringValue": "codex.user_prompt" } }] }] }] }] });
-    let spans = serde_json::json!({ "resourceSpans": [{ "scopeSpans": [{ "spans": [{
+    let spans = serde_json::json!({ "resourceSpans": [{ "resource": resource,
+        "scopeSpans": [{ "spans": [{
         "traceId": "c0".repeat(16), "spanId": "de".repeat(8), "name": "run_turn",
         "attributes": [id] }] }] }] });
     for (path, body) in [("/v1/logs", logs), ("/v1/traces", spans)] {

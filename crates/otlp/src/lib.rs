@@ -31,12 +31,12 @@ pub const TYPED: [(&str, &str); 7] = [
 ];
 /// Other conventions' attributes that fill a field of `TYPED`'s where its GenAI one does not,
 /// each field's in the order they are taken (the precedence: GenAI's, then OpenInference's,
-/// LangSmith's, Traceloop's, then Codex CLI 0.179.0's). Each stays among the other attributes too. As
+/// LangSmith's, Traceloop's). Each stays among the other attributes too. As
 /// openinference-semantic-conventions 0.1.48, langsmith 0.18.2 (its OTel exporter and its
 /// threads' metadata keys) and opentelemetry-semantic-conventions-ai 0.5.1 (OpenLLMetry
 /// 0.64.2; its token counts are GenAI's earlier names) write them. LangSmith's
 /// `langsmith.trace.session_id` is its project, not a conversation, and is not here.
-pub const ALIASES: [(&str, &str); 14] = [
+pub const ALIASES: [(&str, &str); 13] = [
     ("session.id", "conversationId"),
     ("langsmith.metadata.session_id", "conversationId"),
     ("langsmith.metadata.thread_id", "conversationId"),
@@ -44,7 +44,6 @@ pub const ALIASES: [(&str, &str); 14] = [
         "traceloop.association.properties.session_id",
         "conversationId",
     ),
-    ("conversation.id", "conversationId"),
     ("openinference.span.kind", "operationName"),
     ("langsmith.span.kind", "operationName"),
     ("traceloop.span.kind", "operationName"),
@@ -55,6 +54,10 @@ pub const ALIASES: [(&str, &str); 14] = [
     ("llm.token_count.completion", "outputTokens"),
     ("gen_ai.usage.completion_tokens", "outputTokens"),
 ];
+/// Codex CLI 0.179.0's name for its conversation, last in the precedence and read from
+/// Codex's records alone (`of_codex`): other tools write the key on some spans of a trace
+/// and not on others, which it would split across two streams.
+const CODEX_CONVERSATION: &str = "conversation.id";
 /// How deep values nest in arrays and maps: deeper is refused. (A map is 4 levels of
 /// OTLP/JSON, whose parser stops at 128: 16 is where both encodings take the same values.)
 pub const MAX_DEPTH: usize = 16;
@@ -1082,7 +1085,12 @@ pub fn stream_of<R: Record>(prefix: &str, s: &R) -> Result<String, Bad> {
     }
     let other = (ALIASES.iter())
         .filter(|(_, field)| *field == "conversationId")
-        .find_map(|(key, _)| said(key));
+        .find_map(|(key, _)| said(key))
+        .or_else(|| {
+            of_codex(s.resource())
+                .then(|| said(CODEX_CONVERSATION))
+                .flatten()
+        });
     if let Some(stream) = other.and_then(stream_named) {
         return Ok(stream);
     }
@@ -1090,6 +1098,14 @@ pub fn stream_of<R: Record>(prefix: &str, s: &R) -> Result<String, Bad> {
         return Ok(format!("{prefix}/traces/{}", hex(&trace)));
     }
     named(format!("{prefix}/services/{}", service_of(s.resource()))).ok_or(NO_STREAM)
+}
+
+/// Whether a record is Codex CLI's: its service is named for the client (`codex_exec`,
+/// `codex_cli_rs`, `codex-tui`, `codex_vscode`).
+fn of_codex(resource: &[(String, Value)]) -> bool {
+    resource
+        .iter()
+        .any(|(k, v)| k == "service.name" && matches!(v, Value::Str(n) if n.starts_with("codex")))
 }
 
 /// A byte a conversation's or a service's stream name holds.
@@ -1399,6 +1415,7 @@ fn split(
     kv: &[(String, Value)],
     fields: &mut Object,
     content: &mut Content,
+    codex: bool,
 ) -> Vec<(String, Json)> {
     let mut rest = vec![];
     for (k, v) in kv {
@@ -1421,6 +1438,12 @@ fn split(
         if let Some(v) = v {
             fields.insert(field.into(), v);
         }
+    }
+    if codex
+        && !fields.contains_key("conversationId")
+        && let Some(v) = typed(kv, "conversationId", CODEX_CONVERSATION)
+    {
+        fields.insert("conversationId".into(), value_json(v));
     }
     rest
 }
@@ -1472,7 +1495,12 @@ fn event_rest(content: &mut Content, name: &str, kv: &[(String, Value)]) -> Vec<
 /// The event a span is stored as.
 pub fn span_json(s: &Span) -> Json {
     let (mut fields, mut content) = (Object::new(), Content::default());
-    let rest = split(&s.attributes, &mut fields, &mut content);
+    let rest = split(
+        &s.attributes,
+        &mut fields,
+        &mut content,
+        of_codex(&s.resource),
+    );
     let events: Vec<(&Event, Vec<(String, Json)>)> = (s.events.iter())
         .map(|e| (e, event_rest(&mut content, &e.name, &e.attributes)))
         .collect();
@@ -1527,7 +1555,12 @@ pub fn span_json(s: &Span) -> Json {
 /// its body.
 pub fn log_json(l: &Log) -> Json {
     let (mut fields, mut content) = (Object::new(), Content::default());
-    let rest = split(&l.attributes, &mut fields, &mut content);
+    let rest = split(
+        &l.attributes,
+        &mut fields,
+        &mut content,
+        of_codex(&l.resource),
+    );
     let named = l.attributes.iter().rev().find_map(|(k, v)| match v {
         Value::Str(n) if k == "event.name" => Some(n.as_str()),
         _ => None,
@@ -4102,8 +4135,9 @@ mod props {
     }
 
     /// Why: Codex CLI names its conversation `conversation.id`, on events of no trace and on
-    /// spans of one: they are one conversation's, not scattered by trace and service. Any
-    /// tool may write so plain a key, so every other convention's id goes before it.
+    /// spans of one: they are one conversation's, not scattered by trace and service. Other
+    /// tools write so plain a key on some spans of a trace and not on others (Pipecat), so
+    /// it is read from Codex's records alone: theirs are not split across two streams.
     #[test]
     fn a_codex_conversation_is_a_conversation() {
         let kv = |pairs: &[(&str, &str)]| -> Vec<(String, Value)> {
@@ -4111,20 +4145,48 @@ mod props {
                 .map(|(k, v)| (k.to_string(), Value::Str(v.to_string())))
                 .collect()
         };
-        let codex = kv(&[("conversation.id", "c-1")]);
-        let event = Log {
-            attributes: codex.clone(),
-            ..Log::default()
+        let record = |service: &str, attributes: &[(&str, &str)]| {
+            let mut s = with(kv(attributes));
+            s.set_resource(kv(&[("service.name", service)]).into());
+            let l = Log {
+                attributes: kv(attributes),
+                resource: kv(&[("service.name", service)]).into(),
+                ..Log::default()
+            };
+            (s, l)
         };
-        for stream in [
-            stream_of("acme/", &event),
-            stream_of("acme/", &with(codex.clone())),
-        ] {
-            assert_eq!(stream, Ok("acme/c-1".into()));
+        for service in ["codex_exec", "codex_cli_rs", "codex-tui"] {
+            let (span, event) = record(service, &[("conversation.id", "c-1")]);
+            assert_eq!(
+                stream_of("acme/", &span),
+                Ok("acme/c-1".into()),
+                "{service}"
+            );
+            assert_eq!(
+                stream_of("acme/", &event),
+                Ok("acme/c-1".into()),
+                "{service}"
+            );
+            assert_eq!(span_json(&span)["conversationId"], "c-1", "{service}");
+            assert_eq!(log_json(&event)["conversationId"], "c-1", "{service}");
         }
-        assert_eq!(log_json(&event)["conversationId"], "c-1");
-        for other in ["session.id", "traceloop.association.properties.session_id"] {
-            let both = with(kv(&[("conversation.id", "c-1"), (other, "s-1")]));
+        let (span, event) = record("pipecat", &[("conversation.id", "c-1")]);
+        let trace = format!("acme/traces/{}", "ab".repeat(16));
+        assert_eq!(stream_of("acme/", &span), Ok(trace));
+        assert_eq!(
+            stream_of("acme/", &event),
+            Ok("acme/services/pipecat".into())
+        );
+        assert_eq!(span_json(&span).get("conversationId"), None);
+        assert_eq!(log_json(&event).get("conversationId"), None);
+        for other in [
+            "gen_ai.conversation.id",
+            "session.id",
+            "langsmith.metadata.session_id",
+            "langsmith.metadata.thread_id",
+            "traceloop.association.properties.session_id",
+        ] {
+            let (both, _) = record("codex_exec", &[("conversation.id", "c-1"), (other, "s-1")]);
             assert_eq!(stream_of("acme/", &both), Ok("acme/s-1".into()), "{other}");
             assert_eq!(span_json(&both)["conversationId"], "s-1", "{other}");
         }

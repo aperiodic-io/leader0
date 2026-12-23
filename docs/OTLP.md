@@ -42,8 +42,9 @@ that have a field of their own.
 | `inputTokens` (`input_tokens`) | `gen_ai.usage.input_tokens` | `llm.token_count.prompt` | | `gen_ai.usage.prompt_tokens` |
 | `outputTokens` (`output_tokens`) | `gen_ai.usage.output_tokens` | `llm.token_count.completion` | | `gen_ai.usage.completion_tokens` |
 
-Codex CLI names its conversation `conversation.id`, which fills `conversationId` too (as sent
-by 0.179.0).
+Codex CLI names its conversation `conversation.id`, which fills `conversationId` too, on
+Codex's records alone (a `service.name` that starts with `codex`, as 0.179.0's does): other
+tools write that key on some spans of a trace and not on others.
 
 **Precedence:** left to right. GenAI's attribute wins, then OpenInference's, LangSmith's,
 Traceloop's and Codex's.

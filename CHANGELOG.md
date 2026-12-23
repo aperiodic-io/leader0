@@ -8,7 +8,6 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 - The gateway's OTLP door takes Codex CLI's `conversation.id` as the conversation: it fills
   `conversationId`, and a Codex conversation's records are in its stream.
-
 - The gateway's OTLP door fills `conversationId`, `operationName`, `requestModel`,
   `inputTokens` and `outputTokens` (the `otel_traces` table's columns) from LangSmith's,
   OpenInference's and Traceloop's attributes too, and files a record by their session ids
