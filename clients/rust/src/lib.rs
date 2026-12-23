@@ -401,7 +401,8 @@ impl Client {
     }
 
     /// How long an append is tried on the nodes in turn before it fails with its outcome
-    /// unknown, where `connect` gives it 30 s (a gateway answers its own client sooner).
+    /// unknown, where `connect` gives it 30 s (a gateway answers its own client sooner);
+    /// `Duration::MAX` tries for good.
     pub fn set_append_deadline(&mut self, deadline: std::time::Duration) -> Result<()> {
         self.set_append_deadline_(deadline).map_err(Error)
     }

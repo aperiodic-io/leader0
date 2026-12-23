@@ -6,6 +6,9 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- The Rust client waits for good when it is given `Duration::MAX` (`connect_with_timeout`,
+  `set_append_deadline`). Before, its first request or append panicked.
+
 - A Durable Streams `PUT` counts against its tenant's rate as every other claim of a stream does
   (64 KiB beside its body's bytes, a fork's too, and one of a stream that is there). A request with
   no body and no `Content-Length` is no longer charged the most a body may be.
