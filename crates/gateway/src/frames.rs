@@ -579,6 +579,7 @@ impl Gateway {
                     let nodes = ControlResp::Nodes {
                         nodes: vec![here],
                         dedup,
+                        earlier: 0,
                     };
                     let body = Bytes::from(serde_json::to_vec(&nodes)?);
                     return Ok((Frame::new(Kind::ControlResp, id, body), None));
@@ -1577,7 +1578,7 @@ mod model_append_many {
         let node = Node::open_as(node).await.unwrap();
         node.spawn_listeners().await.unwrap();
         let (c, _) = open_door(&format!("tcp://{at}")).await;
-        let ControlResp::Nodes { nodes, dedup } = nodes_said(&c).await else {
+        let ControlResp::Nodes { nodes, dedup, .. } = nodes_said(&c).await else {
             panic!("not where the stream is");
         };
         assert_eq!((nodes.len(), dedup), (1, Some((60_000, 7))));
@@ -1590,7 +1591,7 @@ mod model_append_many {
         // and one that does not answer at all
         for nodes in [addr.to_string(), "tcp://127.0.0.1:1".into()] {
             let (c, _) = open_door(&nodes).await;
-            let ControlResp::Nodes { nodes, dedup } = nodes_said(&c).await else {
+            let ControlResp::Nodes { nodes, dedup, .. } = nodes_said(&c).await else {
                 panic!("not where the stream is");
             };
             assert_eq!((nodes.len(), dedup), (1, None));

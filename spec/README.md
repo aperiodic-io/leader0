@@ -5217,7 +5217,60 @@ settle, more than two claims, rival claims at once (`OwnedStreams`); the per-epo
 configurations in the code (not built); a claim whose every node joined, or was wiped, after the
 others settled without a node (they know of none: a known gap, `spec/OWNED-CONFIG.md` §4).
 
+## What a reader is told while a list changes a stream's copies: `ListChange` (`crates/models/src/lists.rs`)
+
+A producer's batch is acknowledged on two of a stream's nodes, so a reader is caught up once all
+but one of the nodes it was told of say they hold nothing more. A list that changes how many nodes
+that is, or takes out two nodes of the stream, could end a reader that lacked an acknowledged
+batch. One stream, one batch, up to five nodes and three lists, each node learning of a list,
+crashing, looking, handing off and settling in its own time. `EndCoversAcked`: whichever node that
+is up a reader asks for the stream's nodes, as many "nothing more" as make it caught up have every
+acknowledged batch among them. `SettlesAgain`: once every node is up, their own steps settle them
+all, so a rule that refuses holds nothing up for good.
+
+| Config | The stream's nodes, list by list | Checks |
+|---|---|---|
+| `MC_lists_lowered` | {a, b, c}, then {a, b} | holds: 29,646 distinct states |
+| `MC_lists_lowered_out` | {a, b, c}, then {a, d}, b taken out | holds: 65,016 |
+| `MC_lists_lowered_raised` | {a, b, c}, {a, b}, {a, b, d} | holds: 164,754 |
+| `MC_lists_raised` | {a, b}, then {a, b, c}, d (none of the stream's) taken out | holds: 32,481 |
+| `MC_lists_out_then_raised` | {a, b}, d taken out, then {a, b, c} | holds: 146,367 |
+| `MC_lists_both` | {a, b}, then {c, d}, a and b taken out | holds: 45,171 |
+| `MC_lists_holders` | {a, e}, then {a, b}, e taken out, then {c, d}, a and b taken out | holds: 3,152,277 |
+| `MC_lists_lowered_unnamed` | as `lowered`, rule `fewer_names` off | expects `EndCoversAcked` to fail: a reader told {a, b} needs one answer, and b, on the list before, lacks the batch a and c acknowledged |
+| `MC_lists_lowered_unsettled` | as `lowered`, rule `fewer_silent` off | expects it to fail: the same, b on the new list and not settled |
+| `MC_lists_raised_unlooked` | as `raised`, rule `look_names` off | expects it to fail: d, taken out while it was down, starts and names {a, b}, and b lacks the batch a and c acknowledged |
+| `MC_lists_out_named` | as `out_then_raised`, rule `out_names` off | expects it to fail: d, up and settled on the list that took it out, is told of no later one and names {a, b}. (In the code d asks a node of its list, whose own answer the model has too) |
+| `MC_lists_both_out`, `MC_lists_holders_out` | as `both`, `holders`, rule `one_out` off | expects it to fail: b is down as the list takes a and b out, then a stops before it handed the batch off; c and d settle without both |
+| `MC_lists_ungated` | as `lowered_raised`, rule `gate` off | expects it to fail: a third list while two nodes have not settled under the second |
+
+In the code: `fewer_names`, `look_names` and `out_names` are `Node::named` (`Control::Nodes`),
+`fewer_silent` is `Ext::unsettled`, both by `Node::fewer`; `gate` is `cli::unsettled` and `one_out`
+is `cli::silent_out`, both at `leader0-node place`, which `--force` turns off. The lowered and raised
+cases were reproduced on real nodes before the rules
+(`props_move` in `crates/cluster/tests/cluster.rs`, one test a rule: a consumer caught up with none
+of one acknowledged event). `node::tests::model_fewer` holds `Node::named` and `Ext::unsettled` to
+the placement itself over every pair of lists of four nodes at one to three copies; `cli::props`
+has `place`'s two decisions, and `features/moves.feature` the operator's view of them.
+
+An owner's count leaves out the nodes only an earlier list names (`ControlResp::nodes_now`,
+`owner::coordinator::model_coordinator`, whose nodes name two such).
+
+Not verified: a reader that goes by nodes it was told before (the model's asks and reads in one
+step); `latest` and `end`, which count answers of their own; two nodes that both stop after a list took both out ("Not verified", below); sequences
+of lists other than the configs'; copies acknowledged on one node, or by a producer that asked for
+other than two; partitions (`MC_move_end_cut`, above).
+
 ## Not verified, and why
+
+- **Both holders of a batch lost to a list that takes both out**: a list takes out two nodes that
+  are up, and both stop before either handed off a batch they alone acknowledged. The nodes left
+  settle without them, and a reader is told it is caught up without the batch until one of the two
+  is back. Two copies lost at once is past what two copies bear, and nothing left knows of the
+  batch: `ListChange`'s fault bound leaves it out. The nodes could refuse to settle, but an append
+  during a move needs the old nodes' copies too, so that would stop the stream's writes until one is
+  back. `place` refuses such a list only if one of the two does not answer as it is given. Taking
+  one node out at a time, and waiting for the cluster to settle, avoids it.
 
 - **The experimental Kafka listener's limits**: several listeners on one prefix, retention
   under it, epoch rollover, transactions, compaction, a rebalance's liveness and a cold replay's

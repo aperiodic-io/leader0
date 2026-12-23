@@ -4817,6 +4817,8 @@ mod props_move {
         for n in &nodes {
             assert!(n.adopt_list(1, list(&c, &all), by.clone()).await.unwrap());
         }
+        // (settled: till then a node names the nodes of scratch/ by its config too, more of them)
+        settle(&nodes).await;
         for asked in 0..5 {
             let q = mc.control(asked, &Control::Placement).await.unwrap();
             let want = list(&c, &all);
@@ -4854,7 +4856,7 @@ mod props_move {
         }
         assert_eq!(where_is(&mc, 2, "scratch/a").await, on("scratch/a", 4));
         // the nodes' own records go by the list too: a reader's position is handed to as
-        // many nodes as a stream has (repair takes it to the rest, and none ran here)
+        // many nodes as a stream has (repair takes it to the rest, and none ran since)
         let cursor: leader0_cluster::store::Cursor = Default::default();
         nodes[0]
             .commit_position("readers", "s", &cursor)
@@ -5760,6 +5762,177 @@ mod props_move {
         }
         settle(&nodes).await;
         assert_eq!(read(&mc, 2, &stream).await, 1);
+    }
+
+    /// A stream whose nodes, of `ids`, are `on` in this order (its first two by two copies).
+    fn stream_on(ids: &[u32], on: &[usize]) -> String {
+        (0..10_000)
+            .map(|i| format!("session-{i}"))
+            .find(|s| placed(s, ids) == on)
+            .expect("a stream on those nodes")
+    }
+
+    /// What a new consumer of `stream` given the addresses of nodes `given` is told: the events
+    /// it is delivered till it is caught up, or the error it waits by.
+    async fn told(c: &Cluster, given: &[usize], stream: &str) -> Result<usize, String> {
+        let addrs: Vec<String> = given.iter().map(|&i| c.addrs[i].to_string()).collect();
+        let sdk = leader0_client::Client::connect(&addrs, "secret-token").unwrap();
+        let mut r = sdk.consumer_at(stream, leader0_client::Cursor::new());
+        let mut got = 0;
+        loop {
+            match r.poll(1 << 20).await {
+                Ok(evs) if evs.is_empty() => return Ok(got),
+                Ok(evs) => got += evs.len(),
+                Err(e) => return Err(format!("{got} events, then {e:#}")),
+            }
+        }
+    }
+
+    /// Four nodes on list 1 (`copies` each stream), settled, and a client of all of them.
+    async fn four(copies: u8) -> (Cluster, Vec<Arc<Node>>, Arc<MeshClient>) {
+        let c = cluster(4, &DOMAINS[..4]);
+        let mut nodes = vec![];
+        for i in 0..4 {
+            nodes.push(start(&c, i).await);
+        }
+        for n in &nodes {
+            let l = n.adopt_list(1, list(&c, &[0, 1, 2, 3]), rules(copies, &[]));
+            assert!(l.await.unwrap());
+        }
+        settle(&nodes).await;
+        let mc = client(&c).await;
+        (c, nodes, mc)
+    }
+
+    /// Appends batch 0 of `stream` through node 0 while node `down` is, which is started again
+    /// after, and hears a peer (a read asks it to).
+    async fn acknowledged_without(
+        c: &Cluster,
+        nodes: &mut [Arc<Node>],
+        mc: &MeshClient,
+        down: usize,
+        stream: &str,
+    ) -> u32 {
+        nodes[down].shutdown().await;
+        let r = mc.append(0, &batch(stream, 0), 2).await.unwrap();
+        nodes[down] = start(c, down).await;
+        assert_eq!(read(mc, down, stream).await, 0, "node {down} lacks it");
+        assert_eq!(metric(&nodes[down], "leader0_looked"), 1);
+        r.ack.nodes
+    }
+
+    /// Why (ListChange rule `fewer_names`, `MC_lists_lowered_unnamed`: crates/models/src/lists.rs):
+    /// a batch acknowledged on two of a stream's three nodes may be missing from the third. By a
+    /// list that lowers its copies to two a reader waits for one answer, and the third node,
+    /// still on the list before, gave it: caught up, without the batch. A node that has not
+    /// settled names the nodes of the list before too, and the reader waits for two answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_reader_of_a_stream_lowered_to_two_copies_waits_while_a_node_is_on_the_list_before() {
+        let (c, mut nodes, mc) = four(3).await;
+        let all = [0, 1, 2, 3];
+        let stream = stream_on(&all, &[0, 2, 1]);
+        let on = acknowledged_without(&c, &mut nodes, &mc, 2, &stream).await;
+        assert_eq!(on, 0b011);
+        for i in [0, 1, 3] {
+            let two = nodes[i].adopt_list(2, list(&c, &all), rules(2, &[]));
+            assert!(two.await.unwrap());
+        }
+        nodes[0].shutdown().await;
+        let said = told(&c, &[3], &stream).await;
+        assert!(said.is_err(), "caught up with {said:?} of 1 event");
+        // node 0 back, they settle, and the reader has it all
+        nodes[0] = start(&c, 0).await;
+        settle(&nodes).await;
+        assert_eq!(told(&c, &[3], &stream).await, Ok(1));
+        assert_eq!(where_is(&mc, 3, &stream).await, [0, 2]);
+    }
+
+    /// Why (ListChange rule `fewer_silent`, `MC_lists_lowered_unsettled`): the same, where the
+    /// node without the batch took the new list and has not settled under it. A reader told of
+    /// the stream's two nodes by a node that has settled waits for one answer: that node's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_not_settled_since_its_stream_was_on_more_nodes_says_nothing_more_of_none() {
+        let (c, mut nodes, mc) = four(3).await;
+        let all = [0, 1, 2, 3];
+        let stream = stream_on(&all, &[0, 2, 1]);
+        let on = acknowledged_without(&c, &mut nodes, &mc, 2, &stream).await;
+        assert_eq!(on, 0b011);
+        for n in &nodes {
+            let two = n.adopt_list(2, list(&c, &all), rules(2, &[]));
+            assert!(two.await.unwrap());
+        }
+        // node 3 settles: every node goes by list 2, and it holds none of the stream
+        settle(&nodes[3..]).await;
+        assert_eq!(where_is(&mc, 3, &stream).await, [0, 2]);
+        nodes[0].shutdown().await;
+        let said = told(&c, &[3], &stream).await;
+        assert!(said.is_err(), "caught up with {said:?} of 1 event");
+        nodes[0] = start(&c, 0).await;
+        settle(&nodes).await;
+        assert_eq!(told(&c, &[3], &stream).await, Ok(1));
+    }
+
+    /// Why (ListChange rule `look_names`, `MC_lists_raised_unlooked`): copies raised from two to
+    /// three by a list that takes out node 3 while it is down. A reader by the list before waits
+    /// for one answer, and a batch acknowledged by the new one may be missing from one of the
+    /// stream's nodes. Node 3, started again on the list before, names no nodes by it, but
+    /// those a node on the newest list names.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_taken_out_while_down_names_no_nodes_by_the_list_it_was_on() {
+        let (c, mut nodes, mc) = four(2).await;
+        let stream = stream_on(&[0, 1, 2, 3], &[0, 1, 2]);
+        nodes[3].shutdown().await;
+        for n in &nodes[..3] {
+            assert!(
+                n.adopt_list(2, list(&c, &[0, 1, 2]), rules(3, &[]))
+                    .await
+                    .unwrap()
+            );
+        }
+        settle(&nodes[..3]).await;
+        let on = acknowledged_without(&c, &mut nodes, &mc, 1, &stream).await;
+        assert_eq!(on, 0b101);
+        nodes[3] = start(&c, 3).await;
+        nodes[0].shutdown().await;
+        let said = told(&c, &[3], &stream).await;
+        // (it asks a node on the list for the reader)
+        assert_eq!(said, Ok(1));
+        // (a reader given a node of the list has it, from node 2)
+        assert_eq!(told(&c, &[2], &stream).await, Ok(1));
+    }
+
+    /// Why (ListChange rule `out_names`, `MC_lists_out_named`): the same, where node 3 is up and
+    /// settled under the list that took it out, and copies are raised by the next, which no node
+    /// waits for it to take: it is on none of the lists they went by since they settled. Its
+    /// reader is told what a node on the list says.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_taken_out_names_no_nodes_by_the_list_that_took_it_out() {
+        let (c, mut nodes, mc) = four(2).await;
+        let stream = stream_on(&[0, 1, 2, 3], &[0, 1, 2]);
+        for n in &nodes {
+            assert!(
+                n.adopt_list(2, list(&c, &[0, 1, 2]), rules(2, &[]))
+                    .await
+                    .unwrap()
+            );
+        }
+        settle(&nodes).await;
+        for n in &nodes[..3] {
+            assert!(
+                n.adopt_list(3, list(&c, &[0, 1, 2]), rules(3, &[]))
+                    .await
+                    .unwrap()
+            );
+        }
+        settle(&nodes[..3]).await;
+        assert_eq!(nodes[3].placement().0, 2, "no one told it");
+        let on = acknowledged_without(&c, &mut nodes, &mc, 1, &stream).await;
+        assert_eq!(on, 0b101);
+        nodes[0].shutdown().await;
+        let said = told(&c, &[3], &stream).await;
+        // (it asks a node on the list for the reader)
+        assert_eq!(said, Ok(1));
+        assert_eq!(told(&c, &[2], &stream).await, Ok(1));
     }
 
     fn mask(nodes: &[usize]) -> u32 {

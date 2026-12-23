@@ -7969,6 +7969,41 @@ pub async fn place_forced_says(w: &mut Mesh) {
     );
 }
 
+#[then(
+    regex = r"^the operator giving the list of nodes ([\d, and]+) is refused, as node (\d+) is down and node (\d+) is taken out with it$"
+)]
+pub async fn place_out_with_down(w: &mut Mesh, list: String, down: usize, other: usize) {
+    let (ok, said, err) = try_place(w, members(w, ids(&list).into_iter()), false);
+    assert!(!ok, "{said}");
+    // which is down, what the list takes out, what it can lose, and what to do instead
+    assert!(
+        err.contains(&format!("node {down} does not answer")),
+        "{err}"
+    );
+    let out = format!("{:?}", [other.min(down), other.max(down)]);
+    assert!(err.contains(&format!("takes out nodes {out}")), "{err}");
+    assert!(err.contains("lose acknowledged events"), "{err}");
+    assert!(err.contains("--force"), "{err}");
+}
+
+#[when(regex = r"^the operator forces the list of nodes ([\d, and]+)$")]
+pub async fn place_nodes_forced(w: &mut Mesh, list: String) {
+    let (ok, said, err) = try_place(w, members(w, ids(&list).into_iter()), true);
+    assert!(ok, "{said}{err}");
+    w.placed = said;
+}
+
+#[then(regex = r"^the command says acknowledged events may be lost, as node (\d+) is down$")]
+pub async fn place_nodes_forced_says(w: &mut Mesh, down: usize) {
+    let said = &w.placed;
+    assert!(
+        said.contains(&format!("node {down} does not answer")),
+        "{said}"
+    );
+    assert!(said.contains("--force"), "{said}");
+    assert!(said.contains("may lose acknowledged events"), "{said}");
+}
+
 #[then(regex = r"^every node up goes by list (\d+)$")]
 pub async fn up_goes_by(w: &mut Mesh, version: u64) {
     for i in (0..w.n).filter(|&i| w.is_up(i)) {

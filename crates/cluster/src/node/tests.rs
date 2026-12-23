@@ -2128,6 +2128,90 @@ mod model_forgot {
     }
 }
 
+/// Which nodes a node tells a client a stream is on while it has not settled (ListChange rules
+/// `fewer_names`, `fewer_silent`, `look_names`, `out_names`: crates/models/src/lists.rs), against
+/// the placement itself: every list of four nodes, at one to three copies, after every other.
+#[cfg(test)]
+mod model_fewer {
+    use super::*;
+    use crate::node::ext::Ext;
+    use leader0_node::test_util::{reserve, single};
+
+    /// Why: a node that names too few nodes, or says "nothing more" by the list that has fewer,
+    /// ends a reader that lacks an acknowledged batch; one that does so when the stream was on
+    /// no more nodes before keeps every reader waiting through each change of the list.
+    #[tokio::test]
+    async fn a_node_names_the_nodes_of_every_list_that_had_the_stream_on_more() {
+        let d = tempfile::tempdir().unwrap();
+        let (_held, gone) = reserve();
+        let member = |id: u32| Member {
+            id,
+            domain: format!("d{id}"),
+            addr: format!("tcp://127.0.0.1:{}", 1 + id),
+        };
+        let mut cfg = single(0, "d0", d.path().join("0"), "tok".into());
+        cfg.peers = vec![PeerConfig {
+            id: 1,
+            domain: "d1".into(),
+            addr: format!("tcp://{gone}"),
+        }];
+        let n = Node::open(cfg.clone()).await.unwrap();
+        // (`look_names`: its one peer does not answer)
+        assert!(n.named("s", true).await.is_err(), "it heard no peer");
+        n.looked.store(true, Ordering::Release);
+        let lists: Vec<(Vec<Member>, Rules)> = (1u32..16)
+            .flat_map(|bits| (1u8..4).map(move |copies| (bits, copies)))
+            .map(|(bits, copies)| {
+                let rules = Rules {
+                    target_copies: copies,
+                    ..cfg.rules()
+                };
+                (ids(bits).into_iter().map(member).collect(), rules)
+            })
+            .collect();
+        let by = |(nodes, rules): &(Vec<Member>, Rules), stream: &str| -> Vec<u32> {
+            let list: Vec<(u32, &str)> = nodes.iter().map(|n| (n.id, n.domain.as_str())).collect();
+            crate::placement::nodes_of(stream, &list, rules.target_copies as usize)
+        };
+        for now in &lists {
+            let m = Members::new(&cfg, 2, now.0.clone(), now.1.clone(), &[]).unwrap();
+            *n.members.write() = Arc::new(m);
+            for before in &lists {
+                *n.since.lock() = vec![Listed {
+                    version: 1,
+                    nodes: before.0.clone(),
+                    rules: before.1.clone(),
+                }];
+                for stream in ["a", "b"] {
+                    let (on, was) = (by(now, stream), by(before, stream));
+                    let named = n.named(stream, false).await;
+                    if now.0.iter().all(|m| m.id != 0) {
+                        assert!(named.is_err(), "the list leaves it out: {now:?}");
+                        continue;
+                    }
+                    let mut want = on.clone();
+                    if was.len() > on.len() {
+                        want.extend(was.iter().filter(|id| !on.contains(id)));
+                        assert!(n.unsettled(stream), "{before:?} -> {now:?}");
+                    }
+                    let (named, earlier) = named.unwrap();
+                    let got: Vec<u32> = named.iter().map(|m| m.id).collect();
+                    assert_eq!(got, want, "{stream}: {before:?} -> {now:?}");
+                    assert_eq!(earlier as usize, want.len() - on.len());
+                    let new = on.contains(&0) && !was.contains(&0);
+                    assert_eq!(n.unsettled(stream), new || was.len() > on.len());
+                }
+            }
+            // settled, it goes by its list alone; and the nodes' own streams are on every node
+            n.since.lock().clear();
+            assert!(!n.unsettled("a"));
+            if let Ok(named) = n.named("__a", false).await {
+                assert_eq!(named, (now.0.clone(), 0));
+            }
+        }
+    }
+}
+
 /// The off-site archive on real nodes (crates/cluster/src/archive.rs; the Archive model in crates/models/src/archive.rs):
 /// two nodes of one list that are given the same logs, as replication gives them, a `file://`
 /// store behind a fault switch, and a restore of an empty node from that store alone.

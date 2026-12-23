@@ -1,0 +1,518 @@
+//! What a reader is told while the list of nodes changes how many nodes a stream is on, or takes
+//! out more than one of them (`ListChange`): the counterpart of `Placement`
+//! (crates/models/src/mesh_b.rs), which has one count of copies and no gate on the lists.
+
+use crate::checker::{Case, CheckResult, Model, check_safety};
+
+const NODES: usize = 5;
+const LISTS: usize = 3;
+/// How many of the stream's nodes acknowledge a batch: the SDKs' producers' copies.
+const COPIES: u32 = 2;
+
+fn has(set: u8, i: usize) -> bool {
+    set & (1 << i) != 0
+}
+
+fn members(set: u8) -> impl Iterator<Item = usize> {
+    (0..8).filter(move |&i| has(set, i))
+}
+
+/// How many of a stream's nodes `of` an acknowledged batch may miss: a reader needs one more
+/// "nothing more" than that (`Consumer::poll_batches`' `need`, in every SDK).
+fn slack(of: u8) -> u32 {
+    of.count_ones().saturating_sub(COPIES)
+}
+
+/// A list as a node reads it: the cluster's nodes, and the stream's by its rules.
+#[derive(Clone, Copy)]
+struct List {
+    nodes: u8,
+    stream: u8,
+}
+
+/// One stream and one batch while the list of nodes changes, each node learning of it in its own
+/// time. `Give` is `leader0-node place`; `Store(n)` a client's, a peer's or repair's batch taken
+/// durably (`Node::takes`); `Acknowledge(n)` counts the stream's nodes by the list and by each
+/// list since the node settled (`Node::joint`); `Release(n)` is `Node::hand_off_stream`, every
+/// vouch in one step; `Settle(n)` is `Node::peers_go_by`, the follow after it and
+/// `Node::record_handed_off`; `Look(n)` is `Node::look`, which hears one peer. Nodes crash and
+/// start again.
+///
+/// Invariants: `EndCoversAcked` (a reader asks any node that is up which nodes the stream is on,
+/// and is told "nothing more" by as many of those as make it caught up: one of them has every
+/// acknowledged batch) and `SettlesAgain` (once every node is up, their own steps settle them
+/// all, so the next list is given and a reader is told the end).
+///
+/// Fault bound: of the nodes the newest list takes out, no two that went down after it was given
+/// are down at once. Two that acknowledged a batch and both stop before either handed it off
+/// leave no node that knows of it (spec/README.md, Not verified).
+///
+/// Rules, a switch each:
+/// - `gate`: `place` gives no list while more than one node has not settled under the newest
+///   (`cli::unsettled`).
+/// - `one_out`: a list that takes out a node that does not answer takes out no other
+///   (`cli::silent_out`). Off: the other may hold the only copy left up of what the two had, and
+///   nothing waits for it once it is down too.
+/// - `fewer_silent`: a node that has not settled since a list by which the stream was on more
+///   nodes says nothing more of none (`Node::fewer`, `Ext::unsettled`). Off: one that
+///   lacks the batch answers a reader that needs one answer.
+/// - `fewer_names`: and names the stream's nodes by those lists too (`Node::named`). Off: the
+///   reader needs one answer, and has it from a node still on the list before.
+/// - `look_names`: a node that has not looked since it started names no stream's nodes
+///   (`Control::Nodes`). Off: one a list took out while it was down names the fewer nodes of the
+///   list it was on, and one of those lacks the batch.
+/// - `out_names`: nor does one its own list leaves out (`Members::member`); in the code it asks a
+///   node of its list, whose answer is among those checked. Off: up and settled
+///   on the list that took it out, it is told of no later one, and names the nodes by its own.
+struct ListChange {
+    lists: [List; LISTS],
+    latest: u8,
+    rules: Rules,
+}
+
+#[derive(Clone, Copy)]
+struct Rules {
+    gate: bool,
+    one_out: bool,
+    fewer_silent: bool,
+    fewer_names: bool,
+    look_names: bool,
+    out_names: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct State {
+    /// The newest list given, the list each node goes by, and those it went by since it settled
+    /// (`Node::since`: a bit per list).
+    given: u8,
+    ver: [u8; NODES],
+    since: [u8; NODES],
+    /// The nodes that hold the batch, those an accepting node heard say so, and whether it is
+    /// acknowledged.
+    has: u8,
+    conf: u8,
+    acked: bool,
+    up: u8,
+    looked: u8,
+    /// The nodes the newest list took out that went down since it was given, and are down.
+    fell: u8,
+}
+
+impl ListChange {
+    fn nodes(&self) -> u8 {
+        self.lists.iter().fold(0, |m, l| m | l.nodes)
+    }
+
+    fn list(&self, v: u8) -> List {
+        self.lists[v as usize]
+    }
+
+    fn stream(&self, s: &State, n: usize) -> u8 {
+        self.list(s.ver[n]).stream
+    }
+
+    fn since(&self, s: &State, n: usize) -> impl Iterator<Item = List> {
+        members(s.since[n]).map(|v| self.lists[v])
+    }
+
+    /// The stream's nodes by the lists since `n` settled by which a batch may miss more of them
+    /// (`Node::fewer`).
+    fn fewer(&self, s: &State, n: usize) -> u8 {
+        let its = slack(self.stream(s, n));
+        (self.since(s, n))
+            .filter(|l| slack(l.stream) > its)
+            .fold(0, |m, l| m | l.stream)
+    }
+
+    /// The nodes `n` tells a reader the stream is on (`Control::Nodes`).
+    fn named(&self, s: &State, n: usize) -> Option<u8> {
+        let more = match self.rules.fewer_names {
+            true => self.fewer(s, n),
+            false => 0,
+        };
+        let says = has(s.up, n)
+            && (has(s.looked, n) || !self.rules.look_names)
+            && (has(self.list(s.ver[n]).nodes, n) || !self.rules.out_names);
+        says.then_some(self.stream(s, n) | more)
+    }
+
+    /// Whether `n` tells a reader "nothing more" holding no batch: it is up, looked, holds the
+    /// stream, and is not new to it (`Ext::unsettled`).
+    fn ends(&self, s: &State, n: usize) -> bool {
+        has(s.up & s.looked & !s.has, n)
+            && has(self.stream(s, n), n)
+            && self.since(s, n).all(|l| has(l.stream, n))
+            && (!self.rules.fewer_silent || self.fewer(s, n) == 0)
+    }
+
+    fn acks(&self, s: &State, n: usize) -> bool {
+        let on = |of: u8| (s.conf & of).count_ones() >= COPIES;
+        has(s.up & s.looked & s.conf & self.stream(s, n), n)
+            && on(self.stream(s, n))
+            && self.since(s, n).all(|l| on(l.stream))
+    }
+
+    fn learn(s: &mut State, n: usize, v: u8) {
+        if v > s.ver[n] {
+            s.since[n] |= 1 << s.ver[n];
+            s.ver[n] = v;
+        }
+    }
+
+    fn settles(&self, s: &State, n: usize) -> bool {
+        let list = self.list(s.ver[n]);
+        let others = self.since(s, n).fold(list.nodes, |m, l| m | l.nodes) & !(1 << n);
+        let go_by = members(others).all(|m| match has(s.up, m) {
+            true => s.ver[m] >= s.ver[n],
+            false => !has(list.nodes, m), // (settled without: `silent_of`)
+        });
+        let done = match has(list.stream, n) {
+            true => s.has & s.up & others == 0 || has(s.has, n), // followed
+            false => !has(s.has, n),                             // handed off
+        };
+        has(s.up & s.looked, n) && s.since[n] != 0 && go_by && done
+    }
+
+    /// The nodes list `v` takes out.
+    fn out(&self, v: u8) -> u8 {
+        match v {
+            0 => 0,
+            v => self.list(v - 1).nodes & !self.list(v).nodes,
+        }
+    }
+
+    /// Whether `place` gives the next list.
+    fn gives(&self, s: &State) -> bool {
+        if s.given >= self.latest {
+            return false;
+        }
+        let settled = |n: usize| has(s.up, n) && s.ver[n] == s.given && s.since[n] == 0;
+        let stand = members(self.nodes())
+            .filter(|&n| !settled(n))
+            .fold(0u8, |m, n| m | 1 << n);
+        let out = self.out(s.given + 1);
+        (!self.rules.gate || stand.count_ones() <= 1)
+            && (!self.rules.one_out || out & !s.up == 0 || out.count_ones() == 1)
+    }
+
+    fn releases(&self, s: &State, n: usize) -> bool {
+        let its = self.stream(s, n);
+        has(s.up & s.has & !its, n)
+            && members(its).all(|m| has(s.up & s.has, m) && has(self.stream(s, m), m))
+    }
+
+    /// `SettlesAgain`: with every node up, looking, learning, repair, hand-off and settling
+    /// alone settle them all.
+    fn settles_again(&self, s: &State) -> bool {
+        let mut s = *s;
+        s.up = self.nodes();
+        s.looked = s.up;
+        let given = s.given;
+        for n in members(s.up) {
+            Self::learn(&mut s, n, given);
+        }
+        if s.has != 0 {
+            s.has |= self.list(s.given).stream;
+        }
+        for n in members(s.up) {
+            if self.releases(&s, n) {
+                s.has &= !(1 << n);
+            }
+        }
+        members(s.up).all(|n| s.since[n] == 0 || self.settles(&s, n))
+    }
+}
+
+impl Model for ListChange {
+    type State = State;
+
+    fn init(&self) -> Vec<State> {
+        vec![State {
+            given: 0,
+            ver: [0; NODES],
+            since: [0; NODES],
+            has: 0,
+            conf: 0,
+            acked: false,
+            up: self.nodes(),
+            looked: self.nodes(),
+            fell: 0,
+        }]
+    }
+
+    fn next(&self, s: &State, out: &mut Vec<State>) {
+        // Give
+        if self.gives(s) {
+            out.push(State {
+                given: s.given + 1,
+                fell: 0,
+                ..*s
+            });
+        }
+        for n in members(self.nodes()) {
+            let bit = 1u8 << n;
+            if !has(s.up, n) {
+                // Restart
+                out.push(State {
+                    up: s.up | bit,
+                    fell: s.fell & !bit,
+                    ..*s
+                });
+                continue;
+            }
+            // Crash
+            let fell = self.out(s.given) & bit;
+            if fell == 0 || s.fell == 0 {
+                out.push(State {
+                    up: s.up & !bit,
+                    looked: s.looked & !bit,
+                    fell: s.fell | fell,
+                    ..*s
+                });
+            }
+            // Store, and again for a batch it holds
+            let takes = has(self.stream(s, n), n) || self.since(s, n).any(|l| has(l.stream, n));
+            if !has(s.conf, n) && takes {
+                out.push(State {
+                    has: s.has | bit,
+                    conf: s.conf | bit,
+                    ..*s
+                });
+            }
+            // Acknowledge
+            if !s.acked && self.acks(s, n) {
+                out.push(State { acked: true, ..*s });
+            }
+            // Learn: from the operator's command, or a peer
+            for v in s.ver[n] + 1..=s.given {
+                let mut ns = *s;
+                Self::learn(&mut ns, n, v);
+                out.push(ns);
+            }
+            // Look: one peer's list, of those it knows
+            if !has(s.looked, n) {
+                for p in members(self.list(s.ver[n]).nodes & s.up & !bit) {
+                    let mut ns = *s;
+                    Self::learn(&mut ns, n, s.ver[p]);
+                    ns.looked |= bit;
+                    out.push(ns);
+                }
+            }
+            // Release
+            if self.releases(s, n) {
+                out.push(State {
+                    has: s.has & !bit,
+                    ..*s
+                });
+            }
+            // Settle
+            if self.settles(s, n) {
+                let mut ns = *s;
+                ns.since[n] = 0;
+                out.push(ns);
+            }
+        }
+    }
+
+    fn check_inv(&self, s: &State, _has_next: bool) -> Result<(), &'static str> {
+        if s.acked {
+            for named in members(self.nodes()).filter_map(|n| self.named(s, n)) {
+                // (any so many of them that answer make the reader caught up)
+                let lack = members(named).filter(|&n| self.ends(s, n)).count();
+                if lack as u32 > slack(named) {
+                    return Err("EndCoversAcked");
+                }
+            }
+        }
+        match self.settles_again(s) {
+            true => Ok(()),
+            false => Err("SettlesAgain"),
+        }
+    }
+}
+
+const fn list(nodes: u8, stream: u8) -> List {
+    List { nodes, stream }
+}
+
+const A: u8 = 1;
+const B: u8 = 1 << 1;
+const C: u8 = 1 << 2;
+const D: u8 = 1 << 3;
+const E: u8 = 1 << 4;
+
+/// Copies lowered from three to two: {a, b, c} becomes {a, b}, d on the list and not the
+/// stream's.
+const LOWERED: [List; LISTS] = [
+    list(A | B | C | D, A | B | C),
+    list(A | B | C | D, A | B),
+    list(A | B | C | D, A | B),
+];
+/// Lowered by a list that takes out b, one of the stream's: {a, b, c} becomes {a, d}.
+const LOWERED_OUT: [List; LISTS] = [
+    list(A | B | C | D, A | B | C),
+    list(A | C | D, A | D),
+    list(A | C | D, A | D),
+];
+/// Lowered, then raised again: {a, b, c}, {a, b}, {a, b, d}.
+const LOWERED_RAISED: [List; LISTS] = [
+    list(A | B | C | D, A | B | C),
+    list(A | B | C | D, A | B),
+    list(A | B | C | D, A | B | D),
+];
+/// Copies raised from two to three by the list that takes out d, no node of the stream's:
+/// {a, b} becomes {a, b, c}.
+const RAISED: [List; LISTS] = [
+    list(A | B | C | D, A | B),
+    list(A | B | C, A | B | C),
+    list(A | B | C, A | B | C),
+];
+/// d taken out, then copies raised.
+const OUT_THEN_RAISED: [List; LISTS] = [
+    list(A | B | C | D, A | B),
+    list(A | B | C, A | B),
+    list(A | B | C, A | B | C),
+];
+/// e, a holder, taken out, then a and b: {a, e} becomes {a, b}, then {c, d}.
+const HOLDERS: [List; LISTS] = [
+    list(A | B | C | D | E, A | E),
+    list(A | B | C | D, A | B),
+    list(C | D, C | D),
+];
+
+/// Both of the stream's nodes taken out: {a, b} becomes {c, d}.
+const BOTH: [List; LISTS] = [
+    list(A | B | C | D, A | B),
+    list(C | D, C | D),
+    list(C | D, C | D),
+];
+
+const ALL: Rules = Rules {
+    gate: true,
+    one_out: true,
+    fewer_silent: true,
+    fewer_names: true,
+    look_names: true,
+    out_names: true,
+};
+
+fn go(lists: [List; LISTS], latest: u8, rules: Rules) -> CheckResult {
+    check_safety(&ListChange {
+        lists,
+        latest,
+        rules,
+    })
+}
+
+pub fn cases() -> Vec<Case> {
+    type Run = fn() -> CheckResult;
+    let case = |name, expect, run: Run| Case {
+        name,
+        spec: "ListChange",
+        source_file: file!(),
+        expect,
+        nightly: false,
+        run,
+    };
+    let holds = |name, run| case(name, None, run);
+    let fails = |name, run| case(name, Some("EndCoversAcked"), run);
+    vec![
+        holds("lists/MC_lists_lowered", || go(LOWERED, 1, ALL)),
+        holds("lists/MC_lists_lowered_out", || go(LOWERED_OUT, 1, ALL)),
+        holds("lists/MC_lists_lowered_raised", || {
+            go(LOWERED_RAISED, 2, ALL)
+        }),
+        holds("lists/MC_lists_raised", || go(RAISED, 1, ALL)),
+        holds("lists/MC_lists_out_then_raised", || {
+            go(OUT_THEN_RAISED, 2, ALL)
+        }),
+        holds("lists/MC_lists_both", || go(BOTH, 1, ALL)),
+        holds("lists/MC_lists_holders", || go(HOLDERS, 2, ALL)),
+        // (each rule off)
+        fails("lists/MC_lists_lowered_unnamed", || {
+            go(
+                LOWERED,
+                1,
+                Rules {
+                    fewer_names: false,
+                    ..ALL
+                },
+            )
+        }),
+        fails("lists/MC_lists_lowered_unsettled", || {
+            go(
+                LOWERED,
+                1,
+                Rules {
+                    fewer_silent: false,
+                    ..ALL
+                },
+            )
+        }),
+        fails("lists/MC_lists_raised_unlooked", || {
+            go(
+                RAISED,
+                1,
+                Rules {
+                    look_names: false,
+                    ..ALL
+                },
+            )
+        }),
+        fails("lists/MC_lists_out_named", || {
+            go(
+                OUT_THEN_RAISED,
+                2,
+                Rules {
+                    out_names: false,
+                    ..ALL
+                },
+            )
+        }),
+        fails("lists/MC_lists_both_out", || {
+            go(
+                BOTH,
+                1,
+                Rules {
+                    one_out: false,
+                    ..ALL
+                },
+            )
+        }),
+        fails("lists/MC_lists_holders_out", || {
+            go(
+                HOLDERS,
+                2,
+                Rules {
+                    one_out: false,
+                    ..ALL
+                },
+            )
+        }),
+        fails("lists/MC_lists_ungated", || {
+            go(LOWERED_RAISED, 2, Rules { gate: false, ..ALL })
+        }),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Why: a change to the model that turns a config green or red, or reaches other states,
+    /// fails a test and not the `pr` run alone; and each switch is a rule only if the model
+    /// fails without it.
+    #[test]
+    fn the_configs_give_their_outcomes() {
+        for c in cases()
+            .iter()
+            .filter(|c| c.name != "lists/MC_lists_holders")
+        {
+            assert_eq!((c.run)().violated, c.expect, "{}", c.name);
+        }
+        let space = |lists, latest| go(lists, latest, ALL).distinct;
+        assert_eq!(space(LOWERED, 1), 29_646);
+        assert_eq!(space(RAISED, 1), 32_481);
+        assert_eq!(space(BOTH, 1), 45_171);
+    }
+}

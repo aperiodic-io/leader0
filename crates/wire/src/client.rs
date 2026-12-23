@@ -375,7 +375,7 @@ impl MeshClient {
     }
 
     /// The index of the node at `addr`: one the client has, or a new one.
-    fn node_at(&self, addr: Addr) -> usize {
+    pub fn node_at(&self, addr: Addr) -> usize {
         let mut links = self.links.write();
         let at = links.iter().position(|l| l.addr == addr);
         at.unwrap_or_else(|| {
@@ -408,7 +408,7 @@ impl MeshClient {
         for i in 0..n {
             let asked = turn(start, i, n);
             match self.control(asked, &q).await {
-                Ok(ControlResp::Nodes { nodes, dedup }) => {
+                Ok(ControlResp::Nodes { nodes, dedup, .. }) => {
                     let at = |m: &Member| match m.addr.is_empty() {
                         true => Ok(asked), // (the node itself, under its config's list)
                         false => m.addr.parse().map(|a| self.node_at(a)),
@@ -2626,6 +2626,7 @@ mod model_nodes {
         let says = ControlResp::Nodes {
             nodes: vec![member(4, ""), member(5, other)],
             dedup: Some((60_000, 7)),
+            earlier: 0,
         };
         let live = node(says).await;
         let wrong = node(ControlResp::Cursor {
