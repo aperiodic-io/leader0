@@ -7,6 +7,7 @@ use super::*;
 use crate::owner::decide;
 use anyhow::ensure;
 use proptest::prelude::*;
+use std::collections::BTreeSet;
 
 fn raw_log() -> impl Strategy<Value = Vec<(u64, u64)>> {
     prop::collection::vec((0u64..5, 0u64..5), 0..4)
@@ -113,19 +114,15 @@ pub(crate) fn old_not_taken(
     }
 }
 
-pub(crate) fn old_enough(ids: &[u32], took: &[usize], need: usize, lists: &[u32]) -> bool {
-    let mask = (took.iter())
-        .filter_map(|&i| ids.get(i))
-        .fold(0u32, |m, &id| m | 1u32.checked_shl(id).unwrap_or(0));
-    took.len() >= need
-        && (lists.iter()).all(|&l| l == 0 || (mask & l).count_ones() * 2 > l.count_ones())
+pub(crate) fn old_enough(ids: &[u32], took: &[usize], need: usize, lists: &[Vec<u32>]) -> bool {
+    let took_ids: BTreeSet<u32> = took.iter().filter_map(|&i| ids.get(i)).copied().collect();
+    let in_list = |l: &Vec<u32>| l.iter().filter(|id| took_ids.contains(id)).count();
+    took.len() >= need && (lists.iter()).all(|l| l.is_empty() || in_list(l) * 2 > l.len())
 }
 
-pub(crate) fn old_with_unknown(e: anyhow::Error, ids: &[u32], lists: &[u32]) -> anyhow::Error {
-    let known = ids
-        .iter()
-        .fold(0u32, |m, &id| m | 1u32.checked_shl(id).unwrap_or(0));
-    match lists.iter().any(|&l| l & !known != 0) {
+pub(crate) fn old_with_unknown(e: anyhow::Error, ids: &[u32], lists: &[Vec<u32>]) -> anyhow::Error {
+    let known: BTreeSet<u32> = ids.iter().copied().collect();
+    match lists.iter().any(|l| l.iter().any(|id| !known.contains(id))) {
         true => {
             e.context("a list of the stream names a node added since the takeover: take over again")
         }
@@ -136,7 +133,7 @@ pub(crate) fn old_with_unknown(e: anyhow::Error, ids: &[u32], lists: &[u32]) -> 
 pub(crate) fn old_not_promised(
     why: &[Refused],
     ids: &[u32],
-    lists: &[u32],
+    lists: &[Vec<u32>],
     promised: usize,
     need: usize,
 ) -> anyhow::Error {
@@ -232,11 +229,11 @@ fn same_err(a: anyhow::Error, b: anyhow::Error) -> bool {
 }
 
 /// Why: a node a claim's answers name twice is one node: it covers its list once, and two of
-/// its answers are not two nodes of it (cargo-mutants: `^` for `|` in `claimed`'s mask).
+/// its answers are not two nodes of it (`of_list`).
 #[test]
 fn a_node_named_twice_covers_its_list_once() {
-    assert!(decide::claimed(&[1], &[0, 0], 1, &[0b10], false));
-    assert!(!decide::claimed(&[1, 2], &[0, 0], 2, &[0b110], false));
+    assert!(decide::claimed(&[1], &[0, 0], 1, &[vec![1]], false));
+    assert!(!decide::claimed(&[1, 2], &[0, 0], 2, &[vec![1, 2]], false));
 }
 
 proptest! {
@@ -252,16 +249,14 @@ proptest! {
         ids in prop::collection::vec(0u32..40, 0..6),
         took in prop::collection::vec(0usize..6, 0..6),
         nodes in 0usize..7,
-        lists in prop::collection::vec(prop_oneof![Just(0u32), any::<u32>(), 0u32..64], 0..4),
+        lists in lists(),
         owned in any::<bool>(),
     ) {
         let majority = nodes / 2 + 1;
-        let mask = (took.iter())
-            .filter_map(|&i| ids.get(i))
-            .fold(0u32, |m, &id| m | 1u32.checked_shl(id).unwrap_or(0));
+        let of: BTreeSet<u32> = took.iter().filter_map(|&i| ids.get(i)).copied().collect();
         let want = match owned {
             true => old_enough(&ids, &took, majority, &lists),
-            false => took.len() >= nodes.max(majority) && lists.iter().all(|&l| l & !mask == 0),
+            false => took.len() >= nodes.max(majority) && lists.iter().flatten().all(|id| of.contains(id)),
         };
         prop_assert_eq!(decide::claimed(&ids, &took, nodes, &lists, owned), want);
         prop_assert_eq!(decide::claim_need(nodes, owned), if owned { majority } else { nodes.max(1) });
@@ -274,13 +269,13 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(500))]
     /// Why: quorum counting, list-majority checks, refusal classification and the errors a
     /// takeover or append returns are the coordinator's quorum decisions (`Own`, `Append`,
-    /// `Refuse`, `Serve`); they must match the old inline logic on every mask and answer set.
+    /// `Refuse`, `Serve`); they must match the old inline logic on every list and answer set.
     #[test]
     fn quorum_and_refusal_decisions_match_the_old_inline_logic(
         ids in prop::collection::vec(0u32..40, 0..6),
         took in prop::collection::vec(0usize..6, 0..6),
         need in 0usize..6,
-        lists in prop::collection::vec(prop_oneof![Just(0u32), any::<u32>()], 0..4),
+        lists in lists(),
         why in prop::collection::vec(refusal(), 0..5),
         unsent in 0usize..5,
         nodes in 0usize..6,
@@ -385,21 +380,37 @@ proptest! {
     }
 }
 
+/// The ids of `mask`'s bits, from `first` up.
+fn on(first: u32, mask: u32) -> Vec<u32> {
+    let bits = (0..32).filter(|i| mask >> i & 1 == 1);
+    bits.map(|i| first + i).collect()
+}
+
+/// The lists answers name: of ids below 40, so past 32 too.
+fn lists() -> impl Strategy<Value = Vec<Vec<u32>>> {
+    let ids = prop_oneof![0u32..6, 0u32..40];
+    let list = prop::collection::btree_set(ids, 0..6).prop_map(|l| l.into_iter().collect());
+    prop::collection::vec(list, 0..4)
+}
+
 /// Why: majority counting is the quorum rule (`Own`, `Append`, `OldAck`; `majority_tail`,
 /// `joint`): every mask, need and list boundary must agree with the old formula, including
-/// duplicate and out-of-range ids and a list naming an id the cluster no longer has.
+/// duplicate ids, ids past 32 (a mask wrapped or dropped them) and a list naming an id the cluster no longer has.
 #[test]
-fn quorum_rules_cover_canonical_masks() {
-    for ids in [
-        vec![0u32, 1, 2, 3, 4],
-        vec![0, 0, 1, 2],
-        vec![0, 31, 32, 33],
+fn quorum_rules_cover_canonical_lists() {
+    for (first, ids) in [
+        (0, vec![0u32, 1, 2, 3, 4]),
+        (0, vec![0, 0, 1, 2]),
+        (0, vec![0, 31, 32, 33]),
+        (30, vec![30, 31, 32, 33, 34]),
     ] {
         for mask in 0u32..32 {
             let took: Vec<usize> = (0..5).filter(|i| mask & (1 << i) != 0).collect();
             for need in 0usize..=5 {
                 for l in [0u32, 1, 2, 3, 7, 15, 31, u32::MAX] {
-                    for lists in [vec![], vec![l], vec![l, 31], vec![l, u32::MAX]] {
+                    let l = on(first, l);
+                    let (five, all) = (on(first, 31), on(first, u32::MAX));
+                    for lists in [vec![], vec![l.clone()], vec![l.clone(), five], vec![l, all]] {
                         assert_eq!(
                             decide::enough(&ids, &took, need, &lists),
                             old_enough(&ids, &took, need, &lists),
@@ -411,14 +422,14 @@ fn quorum_rules_cover_canonical_masks() {
         }
     }
     for (ids, lists) in [
-        (vec![1u32, 2, 3], vec![1 << 1]),
-        (vec![1, 1, 2], vec![1 << 1]),
-        (vec![1, 2, 3], vec![(1 << 1) | (1 << 4)]),
-        (vec![1, 2, 3], vec![1 << 4]),
-        (vec![33, 2], vec![1 << 2]),
-        (vec![33, 2], vec![1 << 5]),
-        (vec![], vec![1]),
-        (vec![1, 2], vec![0]),
+        (vec![1u32, 2, 3], vec![vec![1]]),
+        (vec![1, 1, 2], vec![vec![1]]),
+        (vec![1, 2, 3], vec![vec![1, 4]]),
+        (vec![1, 2, 3], vec![vec![4]]),
+        (vec![33, 2], vec![vec![2, 33]]),
+        (vec![33, 2], vec![vec![1]]),
+        (vec![], vec![vec![0]]),
+        (vec![1, 2], vec![vec![]]),
     ] {
         let new = decide::with_unknown(anyhow::anyhow!("x"), &ids, &lists);
         let old = old_with_unknown(anyhow::anyhow!("x"), &ids, &lists);

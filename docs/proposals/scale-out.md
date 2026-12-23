@@ -5,8 +5,8 @@ cluster; the costs below are counted from the code.
 
 ## The problem
 
-A cluster has at most 32 nodes today, and below that some of a node's work grows with the number
-of nodes `n`, or with its square, whatever the node stores:
+A cluster has at most 128 nodes, and below that some of a node's work grows with the number of
+nodes `n`, or with its square, whatever the node stores:
 
 | What | Cost today | After |
 |---|---|---|
@@ -126,15 +126,15 @@ A `FetchLog` names several logs, and an empty node asks the peers of its group f
 shares of its streams at once. A share whose peer fails goes to another peer. A peer's position moves
 only when the shares it stood for are stored, from whichever peer they came.
 
-## What lifting the 32-node cap still changes
+## Past 32 nodes (built)
 
-New fields above name nodes by id, never by a bit's position, so none of them changes again. An append's
-acknowledgement names them so too (peer protocol 12). These do:
-
-- the lists an owner's promise is counted by (`ControlResp::Copy`'s `lists`), each a 32-bit mask;
-- node ids below 32, and the masks in the node of whom a settle waits for (the wire has ids);
-- the bound on the bytes of a list;
-- the 64 failure domains an append's copies are counted by.
+A cluster had at most 32 nodes, of ids 0 to 31, because sets of nodes were 32-bit masks. It has up
+to 128 now, of any ids below 2^31 (`MAX_NODES`; [ARCHITECTURE.md](../ARCHITECTURE.md), "Not
+built" item 6, says what is run at which size). An append's acknowledgement names its nodes by id
+(peer protocol 12), an owner's lists do where one names an id past 31 (`ControlResp::Copy`'s
+`lists`), and a node keeps ids where it kept masks. The bound on a list's bytes grows with its
+nodes. A stream's copies are counted by at most 64 failure domains, so a list whose rules ask for
+more copies than that, over more domains, is refused. The new fields above name nodes by id too.
 
 ## Not built
 

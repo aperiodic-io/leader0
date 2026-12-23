@@ -736,6 +736,11 @@ impl Db {
         tx.open_table(PACK_NAMES).map_err(err)?;
         tx.open_table(crate::owned::TABLE).map_err(err)?;
         tx.open_table(COMPACT).map_err(err)?;
+        #[cfg(feature = "export")]
+        {
+            tx.open_table(crate::export::ids::IDS).map_err(err)?;
+            tx.open_table(crate::export::ids::MARKS).map_err(err)?;
+        }
         tx.commit().map_err(err)?;
         let (table, fail_at, reads, fence) = Default::default();
         Ok(Shared {
