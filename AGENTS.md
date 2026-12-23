@@ -161,11 +161,14 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
   plus the test that failed first.
 - Titles: `<type>(<scope>): <summary>`, type one of `feat`, `fix`, `perf`, `refactor`, `test`,
   `docs`, `build`, `ci`, `chore`; summary in the imperative, lower case, no final period.
+- **A changelog entry is a file of its own**, `changelog.d/<slug>.md` (one or more `- ` list items,
+  as `CHANGELOG.md` writes them). Do not edit `CHANGELOG.md` for it: every other open pull request
+  that did would conflict. `scripts/release.sh set-version` gathers the files at a release.
 - **Docs follow the code in the same pull request**: a change that makes a doc's description of
   the code wrong fixes the description.
 - A deliberate performance regression needs a line in the pull request saying why, plus the
   `perf-gate` jobs' numbers (each compares the pull request with its merge base on one runner;
-  they run when a crate the nodes or the bench are built from, `clients/go`, `clients/rust` or
-  `Cargo.*` change).
+  they run when a crate the nodes or the bench are built from, `clients/go`, `clients/rust`,
+  `bench/perf-gate`, `Cargo.*` or the toolchain change, and on a pull request labelled `perf`).
 - Every CI job is green. The diff's mutants (`scripts/mutants.sh`) are run by the author and the
   result is in the pull request, each missed mutant given a test or a reason.

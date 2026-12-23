@@ -27,7 +27,7 @@ use leader0_wire::{chunks, client as mesh, cursor, proto, rpc, transport};
 
 pub use proto::{BatchCodec, LogId, Refused};
 
-use crate::chunks::{Assembly, WHOLE, chunks};
+use crate::chunks::{Assembly, LAST, MIDDLE, WHOLE, chunks};
 pub use crate::chunks::{CHUNK_BYTES, MAX_EVENT_BYTES};
 
 use crate::cursor::{FOLDED, cursor_from_wire, cursor_to_wire, position};
@@ -200,6 +200,26 @@ pub fn dedup_key(id: &[u8]) -> Vec<u8> {
         true => id.to_vec(),
         false => xxhash_rust::xxh3::xxh3_128(id).to_le_bytes().to_vec(),
     }
+}
+
+/// The key of an event of several chunks under dedup id `id`, which its last chunk carries: a key
+/// of its own, `id` and a suffix (the ChunkedDedup model in crates/models/src/chunked_dedup.rs,
+/// `derived`). The SDK of 0.9.0 and before does not know it: an event of several chunks sent by it
+/// and by this one is stored twice. An empty id stays empty.
+fn chunked_key(id: &[u8]) -> Vec<u8> {
+    match id.is_empty() {
+        true => vec![],
+        false => dedup_key(&[id, b"\0chunked"].concat()),
+    }
+}
+
+/// Whether a chunked producer's batch of `events` ends an event with a dedup id that an earlier
+/// batch began: it is sent once every batch before it is acknowledged, so that an id a node
+/// holds is of an event with nothing missing before it (ChunkedDedup, `wait`).
+fn ends_event(events: &[(u64, Vec<u8>, Vec<u8>)]) -> bool {
+    let tag = |e: &(u64, Vec<u8>, Vec<u8>)| e.2.first().copied();
+    (events.iter().find(|e| tag(e) != Some(MIDDLE)))
+        .is_some_and(|e| tag(e) == Some(LAST) && !e.1.is_empty())
 }
 
 /// Events per batch before `send` asks for a flush (`Producer::is_full`).
@@ -1365,6 +1385,13 @@ impl<T: Transform> Producer<T> {
     /// consumer that is `set_chunked` too puts back together (one that is not sees the tagged
     /// chunks as events). Every producer and consumer of the stream must agree; set it before
     /// the first `send`. Not for compacted streams: a `put` is tagged and never cut.
+    ///
+    /// An event of several chunks is one event to the nodes' dedup: stored whole, or a duplicate.
+    /// With a dedup id, an event that spans batches (one over 1 MiB always does) is read whole once
+    /// it is acknowledged: its end is sent once everything before it is (a round trip more). One
+    /// within a batch is as any event of the batch. After an append that failed
+    /// inside an event, `flush` or `sync` says so and the rest of that event is not sent: send
+    /// it again.
     pub fn set_chunked(&mut self, on: bool) {
         self.chunked = on;
     }
@@ -1464,11 +1491,14 @@ impl<T: Transform> Producer<T> {
         if !self.chunked {
             return self.push(time_us, &key, payload.to_vec());
         }
-        // the id is its first chunk's: the others have none, so the broker's dedup does not
-        // take them for copies of the first (a duplicate event loses its first chunk, and a
-        // consumer passes over the rest)
-        for (i, chunk) in chunks(payload, CHUNK_BYTES).enumerate() {
-            self.push(time_us, if i == 0 { &key } else { &[] }, chunk);
+        // the id is its last chunk's: an event cut short claims none, and a duplicate event loses
+        // its last chunk, so a consumer passes over the rest (ChunkedDedup, `last`)
+        for chunk in chunks(payload, CHUNK_BYTES) {
+            match chunk[0] {
+                WHOLE => self.push(time_us, &key, chunk),
+                LAST => self.push(time_us, &chunked_key(dedup_id), chunk),
+                _ => self.push(time_us, &[], chunk),
+            }
         }
     }
 
@@ -1638,6 +1668,7 @@ impl<T: Transform> Producer<T> {
         let (now, old) = (crate::clock::epoch_nanos(), self.log.epoch);
         self.log.epoch = next_epoch(now, old, 0);
         self.next_seq = 0;
+        self.drop_rest();
         if let Some(r) = fence.filter(|_| self.refused.is_none()) {
             self.refused = Some(anyhow::Error::new(r).context("a batch was refused"));
             let newest = self.client.newest(&self.log.stream, &self.log.writer).await;
@@ -1647,6 +1678,20 @@ impl<T: Transform> Producer<T> {
         match self.unsure {
             true => Err(OutcomeUnknown::append(format!("{e:#}")).into()),
             false => Err(e),
+        }
+    }
+
+    /// The rest of an event whose first chunks went in the epoch a refusal ended: dropped, told
+    /// refused with them, and sent again whole by the caller. In the new epoch it would be an end
+    /// without its start, under the event's id (ChunkedDedup, `rest`).
+    fn drop_rest(&mut self) {
+        let rest = |e: &&(u64, Vec<u8>, Vec<u8>)| matches!(e.2.first(), Some(&(MIDDLE | LAST)));
+        if self.chunked {
+            let n = self.events.iter().take_while(rest).count();
+            self.events.drain(..n);
+            self.bytes = (self.events.iter())
+                .map(|e| 14 + e.1.len() + e.2.len())
+                .sum();
         }
     }
 
@@ -1699,7 +1744,8 @@ impl<T: Transform> Producer<T> {
                     .collect(),
                 false => vec![],
             };
-            let most = match ids.iter().any(|id| self.flying.contains(id)) {
+            let alone = self.chunked && ends_event(&self.events[..n]);
+            let most = match alone || ids.iter().any(|id| self.flying.contains(id)) {
                 true => 1,
                 false => MAX_IN_FLIGHT,
             };
@@ -2680,11 +2726,14 @@ impl<R: Rebuild> Consumer<R> {
                 }
             });
             for e in events {
+                // (a chunk before this one was a duplicate: the parts reader is told of the end)
+                out.extend(a.read_to(e.seq));
                 match a.push(e) {
                     Ok(whole) => out.extend(whole),
                     Err(e) => self.refused = self.refused.take().or(Some(e)),
                 }
             }
+            out.extend(a.read_to(b.end_seq()));
             let at = a.boundary().unwrap_or(b.end_seq());
             self.resume.insert(b.id.log.clone(), at);
         }
@@ -6409,5 +6458,318 @@ mod model_send_order {
             got.len()
         );
         assert!(got.len() > 1, "{got:?}");
+    }
+}
+
+/// An event larger than a chunk, under a dedup id, from two producers through one node, against
+/// the promise the ChunkedDedup model checks (crates/models/src/chunked_dedup.rs, `AckedWhole`
+/// and `Once`): what either is acknowledged is read whole, once.
+#[cfg(test)]
+mod model_chunked_dedup {
+    use super::*;
+    use crate::chunks::FIRST;
+    use proptest::prelude::*;
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// One node: its writer logs, and which batch claimed each dedup id. It acknowledges a batch
+    /// as it stores it, so a claim counts at once.
+    #[derive(Default)]
+    struct Node {
+        logs: BTreeMap<LogId, BTreeMap<u64, Batch>>,
+        window: HashMap<Vec<u8>, (LogId, u64)>,
+        /// Batches it takes before it refuses the epoch of the next (none left: it never does).
+        refuse_at: Option<usize>,
+        refused: Vec<LogId>,
+        /// A writer that stopped, and which of its batches still on their way never arrive, by
+        /// their first sequence (in turn).
+        stopped: Option<(String, Vec<bool>)>,
+    }
+
+    impl Node {
+        /// Where a reader of `log` stops: its end, or its first gap.
+        fn end(&self, log: &LogId) -> u64 {
+            let mut end = 0;
+            for (&first, b) in self.logs.get(log).into_iter().flatten() {
+                if first != end {
+                    break;
+                }
+                end = b.end_seq();
+            }
+            end
+        }
+
+        fn take(&mut self, bytes: Bytes) -> anyhow::Result<()> {
+            let b = Batch::parse(bytes)?;
+            if let Some((_, lost)) = (self.stopped.as_ref()).filter(|s| s.0 == b.id.log.writer)
+                && lost[b.id.first_seq as usize % lost.len()]
+            {
+                anyhow::bail!("lost with its producer");
+            }
+            if let Some(n) = self.refuse_at.take() {
+                match n {
+                    0 => self.refused.push(b.id.log.clone()),
+                    n => self.refuse_at = Some(n - 1),
+                }
+            }
+            if self.refused.contains(&b.id.log) {
+                return refused_with(proto::AckStatus::Rejected);
+            }
+            // (a writer's newer epoch: what an older one stored past a gap claims nothing)
+            let ends: HashMap<LogId, u64> = (self.logs.keys())
+                .filter(|l| l.writer == b.id.log.writer && l.epoch < b.id.log.epoch)
+                .map(|l| (l.clone(), self.end(l)))
+                .collect();
+            (self.window).retain(|_, (l, seq)| ends.get(l).is_none_or(|end| *seq < *end));
+            let mut drop = vec![];
+            for (i, key) in b.keys().enumerate() {
+                let new = (b.id.log.clone(), b.id.first_seq + i as u64);
+                drop.push(key.is_some_and(|k| match self.window.contains_key(k) {
+                    true => true,
+                    false => self.window.insert(k.to_vec(), new).is_some(),
+                }));
+            }
+            let kept = Batch::parse(b.without(&drop)?)?;
+            let log = self.logs.entry(b.id.log.clone()).or_default();
+            log.insert(b.id.first_seq, kept);
+            Ok(())
+        }
+
+        /// What a read of every log from its start answers.
+        fn read(&self) -> Bytes {
+            let mut out = vec![];
+            for (log, batches) in &self.logs {
+                let end = self.end(log);
+                for b in batches.range(..end).map(|x| x.1) {
+                    out.extend((b.bytes.len() as u32).to_le_bytes());
+                    out.extend(&b.bytes[..]);
+                }
+            }
+            out.into()
+        }
+    }
+
+    /// A chunked producer of `writer` whose batches reach `node` after `delays` ms, in turn.
+    fn producer(node: &Arc<Mutex<Node>>, writer: &str, delays: Vec<u64>) -> Producer {
+        let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+        let mut p = client.producer("s", writer);
+        (p.home, p.tries) = (Some((0, 0)), Arc::new([0]));
+        // (its bytes as sent: these tests are about which chunks are stored)
+        p.set_compression(false);
+        p.set_chunked(true);
+        let (node, nth) = (node.clone(), std::sync::atomic::AtomicUsize::new(0));
+        p.gate.lock().unwrap().answer = Some(Arc::new(move |b: Bytes| {
+            let i = nth.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let wait = Duration::from_millis(delays[i % delays.len()]);
+            let node = node.clone();
+            Box::pin(async move {
+                tokio::time::sleep(wait).await;
+                node.lock().unwrap().take(b)
+            })
+        }));
+        p
+    }
+
+    /// The `i`th event, `n` halves of a chunk and a little: its own bytes.
+    fn event(i: usize, n: usize) -> Vec<u8> {
+        (0..n * CHUNK_BYTES / 2 + 9)
+            .map(|j| (i * 31 + j / 4093) as u8)
+            .collect()
+    }
+
+    /// The application: it sends `events`, and all of them again after a refusal, until they are
+    /// acknowledged.
+    async fn send(p: &mut Producer, events: &[Vec<u8>]) {
+        loop {
+            for (i, e) in events.iter().enumerate() {
+                p.send(i as u64, format!("id{i}").as_bytes(), e);
+            }
+            let mut again = false;
+            while p.sync().await.is_err() {
+                again = true;
+            }
+            if !again {
+                return;
+            }
+        }
+    }
+
+    /// Whether a flush of `p` waits for a batch in flight (50 ms); it is dropped if it does.
+    async fn waits(p: &mut Producer) -> bool {
+        let flush = tokio::time::timeout(Duration::from_millis(10), p.flush());
+        flush.await.map(|r| r.unwrap()).is_err()
+    }
+
+    fn paused() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        /// Why: an event acknowledged is read whole. A producer stops anywhere in an event, what
+        /// it had in flight stored late, in another order or never, or is refused inside one and sends
+        /// it again, while another sends the same events under the same ids: each event that
+        /// spans batches is read whole, once, and nothing else is read. The second producer's
+        /// log is read to its end, no event of it waited for.
+        #[test]
+        fn an_acknowledged_event_of_several_chunks_is_read_whole_once(
+            sizes in prop::collection::vec(0usize..8, 1..4),
+            delays in prop::collection::vec(0u64..40, 1..6),
+            stops_ms in 0u64..120,
+            lost in prop::collection::vec(any::<bool>(), 1..5),
+            beside in any::<bool>(),
+            refuse_at in prop::option::of(0usize..8),
+        ) {
+            let events: Vec<_> = (sizes.iter().enumerate()).map(|(i, &n)| event(i, n)).collect();
+            let node = Arc::new(Mutex::new(Node { refuse_at, ..Default::default() }));
+            let end = paused().block_on(async {
+                let mut a = producer(&node, "a", delays.clone());
+                let mut b = producer(&node, "b", vec![7, 1]);
+                let stops = Duration::from_millis(stops_ms);
+                let first = async {
+                    if tokio::time::timeout(stops, send(&mut a, &events)).await.is_err() {
+                        node.lock().unwrap().stopped = Some(("a".into(), lost));
+                    }
+                };
+                match beside {
+                    true => {
+                        tokio::join!(first, send(&mut b, &events));
+                    }
+                    false => {
+                        first.await;
+                        send(&mut b, &events).await;
+                    }
+                }
+                // (what the first had in flight when it stopped)
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                b.position().0.clone()
+            });
+            let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+            let mut c = client.consumer_at("s", Default::default());
+            c.set_chunked(true);
+            let got = c.take(node.lock().unwrap().read(), None).unwrap().unwrap();
+            prop_assert!(c.refused().is_none());
+            for e in &got {
+                prop_assert!(events.iter().any(|x| x[..] == e.payload[..]), "never sent");
+            }
+            // (one that fits a batch is, as any event, one a gap of its producer may hide)
+            for (i, e) in events.iter().enumerate().filter(|(_, e)| e.len() > 2 * CHUNK_BYTES) {
+                let n = got.iter().filter(|g| g.payload[..] == e[..]).count();
+                prop_assert_eq!(n, 1, "event {} of {} bytes", i, e.len());
+            }
+            prop_assert_eq!(c.cursor().get(&end), c.read_position().get(&end));
+            // a reader of parts is told how each event of that log ended, a duplicate's too
+            let mut c = client.consumer_at("s", Default::default());
+            c.set_chunked(true);
+            c.set_parts(true);
+            let parts = c.take(node.lock().unwrap().read(), None).unwrap().unwrap();
+            let mut open = None;
+            for e in (parts.iter()).filter(|e| e.writer == "b" && e.epoch == end.epoch) {
+                match e.payload[0] {
+                    FIRST | WHOLE => prop_assert_eq!(open, None, "no end before {}", e.seq),
+                    _ => prop_assert_eq!(open, Some(e.seq)),
+                }
+                open = matches!(e.payload[0], FIRST | MIDDLE).then_some(e.seq);
+            }
+            prop_assert_eq!(open, None, "an event with no end");
+        }
+    }
+
+    /// Why: only an event's end with an id waits for what is before it. Large events with none,
+    /// and events that fit a batch, are sent beside each other as before; no chunk of an event
+    /// without an id carries a key (all such events would be one). A flush dropped while it
+    /// waits loses nothing.
+    #[test]
+    fn only_the_end_of_an_event_with_an_id_waits() {
+        paused().block_on(async {
+            let node = Arc::<Mutex<Node>>::default();
+            let flying = async |id: &[u8], n: usize| {
+                let mut p = producer(&node, "w", vec![50]);
+                p.send(0, b"", b"before");
+                p.flush().await.unwrap();
+                p.send(1, id, &event(1, n));
+                let keyed = p.buffered().iter().filter(|e| !e.1.is_empty()).count();
+                let waited = waits(&mut p).await;
+                p.sync().await.unwrap();
+                (keyed, waited)
+            };
+            assert_eq!(
+                flying(b"", 5).await,
+                (0, false),
+                "no id: it waits for nothing"
+            );
+            assert_eq!(flying(b"small", 1).await, (1, false), "one chunk");
+            assert_eq!(
+                flying(b"one batch", 2).await,
+                (1, false),
+                "two chunks, a batch"
+            );
+            assert_eq!(flying(b"large", 5).await, (1, true), "its end waits");
+            let mut c = Client::connect(&["tcp://127.0.0.1:1"], "tok")
+                .unwrap()
+                .consumer_at("s", Default::default());
+            c.set_chunked(true);
+            let got = c.take(node.lock().unwrap().read(), None).unwrap().unwrap();
+            let large = got.iter().filter(|e| e.payload[..] == event(1, 5)[..]);
+            assert_eq!(large.count(), 2, "with no id, and with one");
+        });
+    }
+
+    /// Why: a refusal inside an event drops the rest of that event, which its caller sends again,
+    /// and nothing else: the events buffered after it are sent, and count for `is_full`.
+    #[test]
+    fn a_refusal_inside_an_event_drops_the_rest_of_it_alone() {
+        paused().block_on(async {
+            let node = Arc::new(Mutex::new(Node {
+                refuse_at: Some(0),
+                ..Default::default()
+            }));
+            let mut p = producer(&node, "w", vec![1]);
+            p.send(0, b"large", &event(0, 7));
+            p.send(1, b"id", b"after");
+            assert_eq!(p.buffered().len(), 5, "four chunks, and the event after");
+            assert!(p.flush().await.unwrap_err().append_refused());
+            let after = [&[WHOLE][..], b"after"].concat();
+            assert_eq!(p.buffered(), [(1, b"id".to_vec(), after.clone())]);
+            assert_eq!(
+                p.bytes,
+                14 + b"id".len() + after.len(),
+                "what it still buffers"
+            );
+            // (its second chunk went in the epoch refused: told so too)
+            assert_eq!(p.in_flight(), 1);
+            assert!(p.sync().await.unwrap_err().append_refused());
+            p.sync().await.unwrap();
+        });
+    }
+
+    /// Why: a producer that is not chunked has events, no chunks, whatever their first bytes: a
+    /// refusal drops none of those it buffers, and none waits for the ones before it.
+    #[test]
+    fn a_plain_producer_s_events_are_no_chunks() {
+        paused().block_on(async {
+            let node = Arc::new(Mutex::new(Node {
+                refuse_at: Some(0),
+                ..Default::default()
+            }));
+            let mut p = producer(&node, "w", vec![50]);
+            p.set_chunked(false);
+            p.send(0, b"", b"refused");
+            p.flush().await.unwrap();
+            p.send(1, b"id", &[LAST]);
+            assert!(p.take_oldest().await.is_err());
+            assert_eq!(p.buffered(), [(1, b"id".to_vec(), vec![LAST])]);
+            p.send(2, b"", b"more");
+            p.flush().await.unwrap();
+            p.send(3, b"another", &[LAST]);
+            assert!(!waits(&mut p).await);
+            p.sync().await.unwrap();
+        });
     }
 }

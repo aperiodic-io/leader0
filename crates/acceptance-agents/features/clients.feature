@@ -92,17 +92,23 @@ Feature: A tenant's SDKs and its CLI at the service's gateway
     And the TypeScript Claude Agent SDK's conformance suite passes on a Leader0 session store with key "k1"
 
   Scenario: LangGraph's own conformance suite passes on a Leader0 checkpointer
-    Then LangGraph's conformance suite passes on a Leader0 checkpointer with key "k1"
+    Then the Python LangGraph's conformance suite passes on a Leader0 checkpointer with key "k1"
+    And the TypeScript LangGraph's conformance suite passes on a Leader0 checkpointer with key "k1"
 
-  Scenario: Two runners of one LangGraph thread go on from one checkpoint, and one is refused before it stores anything
-    When agent "a", a LangGraph graph on an exclusive Leader0 checkpointer, runs turn "hi" in thread "t1" with key "k1"
+  Scenario Outline: Two runners of one <language> LangGraph thread go on from one checkpoint, and one is refused before it stores anything
+    When agent "a", a <language> LangGraph graph on an exclusive Leader0 checkpointer, runs turn "hi" in thread "t1" with key "k1"
     And agent "a" starts turn "hold: slow", and its model is asked
-    And agent "b", a LangGraph graph on an exclusive Leader0 checkpointer, runs turn "quick" in thread "t1" with key "k1"
+    And agent "b", a <language> LangGraph graph on an exclusive Leader0 checkpointer, runs turn "quick" in thread "t1" with key "k1"
     Then agent "b" was answered "heard 4: quick"
     When agent "a"'s model answers
     Then agent "a" was refused with "CheckpointConflict 409"
-    When agent "c", a LangGraph graph on an exclusive Leader0 checkpointer, runs turn "next" in thread "t1" with key "k1"
+    When agent "c", a <language> LangGraph graph on an exclusive Leader0 checkpointer, runs turn "next" in thread "t1" with key "k1"
     Then agent "c" was answered "heard 6: next"
+
+    Examples:
+      | language   |
+      | Python     |
+      | TypeScript |
 
   Scenario: A chat the TypeScript SDK streams through resumable-stream is resumed whole by another process after its producer is killed, and stopped
     When the TypeScript SDK streams chat "c1" through resumable-stream with key "k1", and its process is killed after 5 chunks

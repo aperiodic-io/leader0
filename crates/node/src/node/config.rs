@@ -209,11 +209,19 @@ pub struct NodeConfig {
     /// `place`; every node of the cluster runs a version that knows `Command::Replace`.
     #[serde(default)]
     pub replace_after_ms: Option<u64>,
+    /// A voter of the control plane that has not answered its leader for this long, or that the
+    /// operator's list leaves out, gives its vote to a learner with no operator
+    /// (`Consensus::replace_voter`; docs/ARCHITECTURE.md, "The control plane's voters"). The
+    /// leader's own setting counts, so it is the same on every node. None: never (an operator
+    /// does it with `leader0-node voters`). Needs `control`; `replace_after_ms` is apart from it.
+    #[serde(default)]
+    pub replace_voters_after_ms: Option<u64>,
     /// The control plane's voters at the cluster's first start: 3 (the default, or every node
     /// of a cluster of fewer) or 5, spread across the failure domains; every other node is a
     /// learner. The same on every node. Once the cluster has a log the log says who votes:
     /// changed here it changes nothing, and an operator changes the voters with
-    /// `leader0-node voters` (docs/ARCHITECTURE.md, "The control plane's voters").
+    /// `leader0-node voters`, or the leader replaces one that is gone (`replace_voters_after_ms`;
+    /// docs/ARCHITECTURE.md, "The control plane's voters").
     #[serde(default)]
     pub control_voters: Option<usize>,
     /// How often the control plane's leader tells the others it leads. Needs `control`.
@@ -483,6 +491,7 @@ impl NodeConfig {
             control: false,
             audit: false,
             replace_after_ms: None,
+            replace_voters_after_ms: None,
             control_voters: None,
             control_heartbeat_ms: control_heartbeat_ms(),
             control_election_ms: control_election_ms(),

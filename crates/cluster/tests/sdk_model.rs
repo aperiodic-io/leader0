@@ -521,6 +521,31 @@ mod model {
         Ok(())
     }
 
+    /// Why: an acknowledged event is readable whole. A producer replica may stop anywhere in an
+    /// event, and another sends the event under the same id: what the second was acknowledged,
+    /// a reader gets, once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_event_a_second_producer_is_acknowledged_is_read_whole() {
+        let dir = tempdir();
+        let c = Cluster::new(dir.path(), None).await;
+        let client = client(&c.addrs);
+        let event = large_payload(0, 3 << 20);
+        let mut a = client.producer("big", "a");
+        let first = [&[1u8][..], &event[..leader0_client::CHUNK_BYTES]].concat();
+        a.send(0, b"id0", &first);
+        a.sync().await.unwrap();
+        drop(a);
+        let mut b = client.producer("big", "b");
+        b.set_chunked(true);
+        b.send(0, b"id0", &event);
+        b.sync().await.unwrap();
+        let mut r = client.consumer("big", "g", Start::Beginning).await.unwrap();
+        r.set_chunked(true);
+        let got = drain(&mut r).await;
+        assert_eq!(got.len(), 1, "the acknowledged event, once");
+        assert!(got[0].payload[..] == event[..], "not the event sent");
+    }
+
     /// Why: a node keeps the copy of a dedup id that reaches it first, and batches in flight
     /// reach it in any order, so a retry sent beside its first copy could be the one kept and
     /// the event read out of order (the Retry model in crates/models/src/client.rs). A batch that repeats an id of one
