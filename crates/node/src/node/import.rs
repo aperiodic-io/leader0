@@ -151,7 +151,6 @@ impl<A: Addon> LocalNode<A> {
         for (b, lsn) in here {
             of.push((self.store.time_at(lsn).unwrap_or(0), Batch::parse(b)?));
         }
-        of.retain(|(_, b)| b.end_seq() > from);
         let first = |of: &[(u64, Batch)]| of.first().map_or(u64::MAX, |(_, b)| b.id.first_seq);
         if first(&of) > from
             && let Some(u) = &self.uploader
@@ -628,6 +627,13 @@ mod model {
         }
         node.upload_pass().await.unwrap();
         assert_eq!(given(&node, &l).await, [0, 1, 2, 3]);
+        // what the node holds from the place asked for on needs no object store
+        let away = d.path().join("away");
+        std::fs::rename(store.path(), &away).unwrap();
+        for from in 0..4 {
+            assert!(!node.fetch_for_copy(&l, from).await.unwrap().0.is_empty());
+        }
+        std::fs::rename(&away, store.path()).unwrap();
         node.apply_retention_at(between + 3_600_000).await.unwrap();
         assert_eq!(held(&node, "a/s").await[0].gone, [(1, 3)]);
         assert_eq!(given(&node, &l).await, [0, 1, 2, 3]);
