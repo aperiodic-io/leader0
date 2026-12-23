@@ -18,3 +18,4 @@ cc 23ab9e9a61e4cfc0b4b5f51d94c3737d9f7dfea4ef99c89124adf7a759077a2a # shrinks to
 cc 0d899f92171f55c63cc4446725e9d9a4f8466c09c2d498d87bf79b2edd0db25f # shrinks to same = [], extra = 1
 cc aab8902d082a50b7b1a5931f7199766c419525ef272bf8e270e3dbe59584a2bf # shrinks to ops = [Check, Restart(1), Append(0, 1, 1)]
 cc 615a6fe1dc95a9f79bdf0392a1c57e15d92bf2b117315ea404a469ecbf12a9d3 # shrinks to ops = [Restart(1), Restart(0), Away(0, false), Append(0, 7, 0), Pass(1), Pass(0), Append(0, 7, 0), Check, Restart(1), Check, Append(2, 6, 1), Append(2, 6, 1), Retain(0), Check, Check, Pass(1)]
+cc c7567506e2bd81d77d18408ddac5970a49cbf49afde0865a04a74a3da298647b # shrinks to n = 1, first = 0, apart = 1, copies = 65

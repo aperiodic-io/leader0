@@ -39,7 +39,7 @@ cluster-only setting: it runs against `leader0-node`).
 3. **Use the real path**: the node binary, its config file as an operator writes it, the client
    over TCP. A step never reaches into a node's memory.
 4. **Slow or large scenarios** are tagged `@nightly` or `@stress`; the rest run on every pull
-   request and must stay in the `acceptance` job's minutes.
+   request and must stay in the `acceptance` jobs' minutes.
 
 Unit, property and model tests are what mutation testing runs, so a scenario is never the only
 test of a branch in the code. A change no scenario can observe (a refactor, an internal
@@ -55,7 +55,7 @@ is checked, with which tool, to what bound, what is not and why.
 1. **A property or model test reaches the new code** (`proptest` or deterministic invariant/model
    check, in a module named `props` or `model`, or `props_*` / `model_*`): a codec round-trips and
    refuses damage, a state machine agrees with a reference model after every step. CI's
-   `formal-coverage` job fails if a line the pull request adds or changes in
+   `gates` job fails if a line the pull request adds or changes in
    any crate's `src/` (`crates/*/src`, `clients/*/src`) is not run by one
    (`scripts/formal-gate.py`).
 2. **A protocol model covers a protocol** (messages, crashes, retries, concurrent steps across
@@ -100,7 +100,7 @@ in the pull request.
 | Fuzz targets (nightly toolchain, cargo-fuzz) | `cd fuzz && cargo +nightly fuzz run <target> -- -max_total_time=60` (`cargo fuzz list`) |
 | Formal-coverage gate | `cargo llvm-cov nextest --workspace --exclude leader0-models -E 'test(/(^\|::)(props\|model)(_[a-z_]+)?::/)' --lcov --output-path formal.lcov && scripts/formal-gate.py formal.lcov origin/main` |
 | Coverage gate | `cargo llvm-cov nextest --workspace --lcov --output-path lcov.info && scripts/coverage-gate.sh lcov.info` |
-| Wall-clock perf gate | `python3 bench/perf-gate/test_gate.py`, then `python3 bench/perf-gate/gate.py --base <dir> --head <dir>`: each dir holds `leader0-node`, `leader0-bench` (`cargo build --release -p leader0-cluster -p leader0-bench`), `throughput` (`cargo build --release -p leader0-storage --example throughput`) and `go-sdk.test` (`go test -c` in `clients/go`); CI's `perf-gate` job builds both sides (the merge base's kept per base) |
+| Wall-clock perf gate | `python3 bench/perf-gate/test_gate.py`, then `python3 bench/perf-gate/gate.py --base <dir> --head <dir>`: each dir holds `leader0-node`, `leader0-bench` (`cargo build --release -p leader0-cluster -p leader0-bench`), `throughput` (`cargo build --release -p leader0-storage --example throughput`) and `go-sdk.test` (`go test -c` in `clients/go`); CI's `perf-gate` jobs each build both sides (the merge base's kept per base) and run a third of the rows (`--shard k/3`) |
 | Mutants of a diff | `scripts/mutants.sh` (in a worktree of its own; result in `./mutants.out`; the tests' fsync is a no-op, `LEADER0_MUTANTS_SYNC=1` keeps it) |
 | Jepsen suite (Docker, privileged containers) | `jepsen/run.sh build && jepsen/run.sh up 5 && jepsen/run.sh test --workload append --nemesis partition,kill --time-limit 300` (`down` after; jepsen/README.md) |
 
@@ -164,7 +164,8 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
 - **Docs follow the code in the same pull request**: a change that makes a doc's description of
   the code wrong fixes the description.
 - A deliberate performance regression needs a line in the pull request saying why, plus the
-  `perf-gate` job's numbers (it compares the pull request with its merge base on one runner, and
-  runs when `crates/`, `clients/go`, `clients/rust` or `Cargo.*` change).
+  `perf-gate` jobs' numbers (each compares the pull request with its merge base on one runner;
+  they run when a crate the nodes or the bench are built from, `clients/go`, `clients/rust` or
+  `Cargo.*` change).
 - Every CI job is green. The diff's mutants (`scripts/mutants.sh`) are run by the author and the
   result is in the pull request, each missed mutant given a test or a reason.

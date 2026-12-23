@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with: { save-if: "false", shared-key: config-suite }
+        with: { save-if: "false", shared-key: acceptance } # (what ci.yml keeps of the same dependencies)
       - run: cargo build --locked -p leader0-gateway-community
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with: { node-version: "24" }

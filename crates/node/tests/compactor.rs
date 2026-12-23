@@ -46,3 +46,33 @@ fn a_pass_s_exit_says_whether_it_failed() {
     .unwrap();
     refused(&section, "2", "a commit's line");
 }
+
+/// Why: a service passes until it is stopped. A pass that fails is logged and tried again.
+#[test]
+fn without_once_it_passes_on_after_a_failed_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("table/_delta_log");
+    std::fs::create_dir_all(&log).unwrap();
+    std::fs::write(log.join("00000000000000000000.json"), "no JSON\n").unwrap();
+    let config = dir.path().join("export.json");
+    let url = dir.path().join("table");
+    let section = format!(
+        r#"{{"url": "file://{}", "interval_ms": 10}}"#,
+        url.display()
+    );
+    std::fs::write(&config, section).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_leader0-export-compactor"))
+        .arg("--config")
+        .arg(&config)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let said = std::io::BufReader::new(child.stdout.take().unwrap());
+    let failed = (std::io::BufRead::lines(said).map_while(Result::ok))
+        .filter(|l| l.contains("a pass failed"))
+        .take(2)
+        .count();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(failed, 2, "it ended after a pass");
+}

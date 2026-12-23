@@ -91,6 +91,16 @@ Feature: A client of the Durable Streams protocol reads and writes through the g
     And the gateway is killed and restarted
     Then tenant "acme" reads "a" from durable stream "read"
 
+  Scenario: A stream written through a second gateway is forked whole through the first
+    Given a 1-node cluster with 1 MiB segments
+    And the service's gateway where tenant "acme" holds a token for "acme/"
+    And a second gateway of the same config
+    When tenant "acme" creates durable stream "plan" with content type "text/plain"
+    And tenant "acme" appends "a" to durable stream "plan"
+    And tenant "acme" appends "b" to durable stream "plan" through the second gateway
+    And tenant "acme" forks durable stream "plan" to "variant"
+    Then tenant "acme" reads "ab" from durable stream "variant"
+
   Scenario: A stream written through a second gateway is not read stale through the first
     Given a 1-node cluster with 1 MiB segments
     And the service's gateway where tenant "acme" holds a token for "acme/"
