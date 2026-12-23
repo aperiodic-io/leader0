@@ -1963,6 +1963,24 @@ mod props {
         });
     }
 
+    /// Why: a round asks each node once. With nodes that all fail at once it is over at once,
+    /// its outcome unknown, for the caller to send the batch again, and does not go round
+    /// them until its deadline, a tenant's whole wait, as an append of this client's own does.
+    #[tokio::test(start_paused = true)]
+    async fn a_round_no_node_settles_asks_each_once_and_ends() {
+        let mut nodes = vec![];
+        for _ in 0..3 {
+            nodes.push(answering(Answer::Unknown, Duration::ZERO).await);
+        }
+        let client = MeshClient::new(nodes, String::new()).unwrap();
+        for i in 0..3 {
+            client.link(i).await.unwrap();
+        }
+        let r = client.append_round(1, &batch(0, 0, 1).bytes, 1).await;
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("outcome unknown after 3 attempts"), "{e}");
+    }
+
     /// Why: an append that was refused while a hedged attempt is still in flight waits for
     /// that attempt, and does not spin on the hedge's deadline, gone by then: that spun a
     /// core for the attempt's timeout, and an append's runtime with it (CI's hedged-append

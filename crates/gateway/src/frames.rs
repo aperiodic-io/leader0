@@ -1669,7 +1669,8 @@ mod model_append_many {
     /// Why: a tenant's SDK waits for the door as long as the door waited for a node
     /// (`rpc_timeout`, 1.5 s for both), and gives up on it before the door reached a second one:
     /// with the node the door asks first frozen (it takes a dial and answers nothing), no append
-    /// or read of the streams it is first for was ever answered, for as long as it stayed frozen, though the other nodes serve them. Each is answered within the SDK's timeout, the
+    /// or read of the streams it is first for was ever answered, for as long as it stayed
+    /// frozen, though the other nodes serve them. Each is answered within the SDK's timeout, the
     /// first one too.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_tenant_is_answered_within_its_timeout_while_the_node_asked_first_is_frozen() {
@@ -1722,6 +1723,62 @@ mod model_append_many {
                     assert_eq!(r.kind, Kind::ControlResp);
                 }
             }
+        }
+    }
+
+    /// Why: a tenant's client goes by the door's ack: refused, its batch is stored nowhere and it
+    /// may give it up; unknown, it sends the same batch again. A node's refusal is passed on as
+    /// it is, but after a node that took the batch and never answered (it may store it yet) the
+    /// outcome is unknown, and so it is with no node up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_append_the_nodes_refuse_or_do_not_answer_is_said_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_held, at) = leader0_node::test_util::reserve();
+        let mut node = NodeConfig::single(0, "d0", dir.path().into(), "tok".into());
+        (node.segment_size, node.listen_tcp) = (1 << 20, Some(at));
+        let node = Node::open_as(node).await.unwrap();
+        node.spawn_listeners().await.unwrap();
+        // (a node that says hello and then nothing: a request to it is taken)
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_at = silent.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let mut held = vec![];
+            while let Ok((mut c, _)) = silent.accept().await {
+                let mut buf = bytes::BytesMut::new();
+                if let Ok(Some(f)) = leader0_wire::rpc::read_frame(&mut c, &mut buf).await {
+                    let v = leader0_wire::proto::PEER_PROTOCOL.to_le_bytes().to_vec();
+                    let mut out = bytes::BytesMut::new();
+                    Frame::new(Kind::Hello, f.req_id, v.into()).encode_into(&mut out);
+                    c.write_all(&out).await.unwrap();
+                }
+                held.push(c);
+            }
+        });
+        let (_free, none) = leader0_node::test_util::reserve();
+        let stream = (0..).map(|i| format!("acme/{i}"));
+        let stream = stream.into_iter().find(|s| preferred(s, 2) == 0).unwrap();
+        let log = LogId {
+            stream,
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let batch = |payload| Batch::encode(&log, 0, &[(0, payload)]).unwrap();
+        let held = node.clone().append(1, batch(&b"held"[..])).await;
+        assert!(held.is_success(), "{held:?}");
+        for (nodes, want) in [
+            (format!("tcp://{at}"), AckStatus::Conflict),
+            (
+                format!("tcp://{silent_at}\", \"tcp://{at}"),
+                AckStatus::Unknown,
+            ),
+            (format!("tcp://{none}"), AckStatus::Unknown),
+        ] {
+            let (c, _) = open_door(&nodes).await;
+            let body = encode_append(1, &batch(&b"other"[..]));
+            let a = c.call(Kind::Append, body, Duration::from_secs(10)).await;
+            let a = Ack::decode(a.unwrap().body).unwrap();
+            assert_eq!(a.status, want, "{nodes}: {a:?}");
         }
     }
 
