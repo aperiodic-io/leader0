@@ -143,7 +143,7 @@ impl Copy {
     /// past and against it is no longer on it). True: the copy changed and is to be stored
     /// before the owner is answered.
     pub fn accept(&mut self, epoch: u64, log: &[(u64, u64)], floor: u64) -> Result<bool, Refused> {
-        let Some(next) = decide::accept(self, epoch, log, floor)? else {
+        let Some(next) = decide::accept(self, epoch, log, floor, false)? else {
             return Ok(false);
         };
         self.acked = next.acked;
@@ -791,6 +791,7 @@ impl Copies {
                     gone,
                     acked,
                     ckpt,
+                    handed: false,
                 },
             )
         });

@@ -563,6 +563,7 @@ mod model_fork {
                     gone: 0,
                     acked: 0,
                     ckpt: None,
+                    handed: false,
                 };
                 assert_eq!(ask(c, n, own).await.2, 1);
             }
@@ -650,6 +651,7 @@ mod model_fork {
                         gone: 0,
                         acked: 0,
                         ckpt: None,
+                        handed: false,
                     };
                     assert_eq!(ask(c, n, own).await.2, evs.len() as u64);
                 }

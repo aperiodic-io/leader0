@@ -369,10 +369,17 @@ impl<T: Tenancy> Owner<T> {
     /// owner, and none deleted the stream above this owner. Then no other owner appended and
     /// no delete took the log, and what this owner knows of the log is all of it. Asking
     /// writes nothing and fences no one (a reader may ask: `Need::Read`).
-    pub async fn current(&self) -> Result<bool> {
+    /// A future of its own that holds nothing of the owner (as `telling`): a node that does not
+    /// answer it holds no append up.
+    pub fn current(&self) -> impl Future<Output = Result<bool>> + Send + 'static {
+        let (mc, tells) = (self.mc.clone(), self.tells.clone());
         let mut co = self.co.scratch();
         let acts = co.current();
-        self.look(co, acts).await.current()
+        async move {
+            drive(&mc, &mut co, acts, &tells, &mut Tells::new())
+                .await
+                .current()
+        }
     }
 
     /// The sequence number the next event takes: every one below it is acknowledged.
@@ -760,12 +767,10 @@ async fn serve_<T: Tenancy>(
             if told {
                 o.telling().await;
             }
-            Ok((
-                OwnerResp::Current {
-                    owns: o.current().await?,
-                },
-                Bytes::new(),
-            ))
+            let current = o.current();
+            drop(o);
+            let owns = current.await?;
+            Ok((OwnerResp::Current { owns }, Bytes::new()))
         }
         // (`Control`: a claim, a fork and a peer's are answered above)
         _ => {
@@ -1288,10 +1293,8 @@ mod props_serve {
         assert!(format!("{e:#}").contains("stopped"), "{e:#}");
     }
 
-    /// Why: a telling waits for the nodes at most `TOLD_WAIT` (it holds an append's caller,
-    /// and a `Current { told }`'s lock): a node that never answers lets it go then.
-    #[tokio::test(start_paused = true)]
-    async fn a_telling_lets_go_of_a_node_that_never_answers() {
+    /// An owner of `s` at epoch 1 whose nodes never answer.
+    fn unanswered() -> Owner<Edition> {
         struct Silent;
         impl Net for Silent {
             fn call(
@@ -1305,12 +1308,52 @@ mod props_serve {
         let mc = Mesh::<Edition>::sim(vec![0, 1, 2], Arc::new(Silent));
         let (mut co, _) = Coordinator::takeover("s", 1, vec![0, 1, 2]);
         co.set(vec![(1, 0)], 0, 0, vec![(0, 0), (1, 0), (2, 0)]);
-        let o = Owner {
+        Owner {
             mc,
             co,
             tells: Default::default(),
             live: Default::default(),
+        }
+    }
+
+    /// Why: every live read of a Durable Streams stream looks at whether its owner is current
+    /// after each append: a look that held the owner while a node does not answer held the
+    /// next append up as long, past its client's timeout.
+    #[tokio::test(start_paused = true)]
+    async fn a_look_at_whether_an_owner_is_current_holds_no_append_up() {
+        let owners = Owners::<Edition>::default();
+        owners.claimed("s", 1, unanswered());
+        let pen = owners.get("s", 1).unwrap();
+        let mc = unanswered().mc.clone();
+        let mesh = move || mc.clone();
+        let req = OwnerReq::Current {
+            stream: "s".into(),
+            epoch: 1,
+            told: false,
         };
+        let look = serve_(&owners, &mesh, req, Bytes::new());
+        let ms = std::time::Duration::from_millis(1);
+        assert!(
+            tokio::time::timeout(ms, async {
+                tokio::select! {
+                    _ = look => {}
+                    _ = async {
+                        tokio::task::yield_now().await;
+                        assert!(pen.try_lock().is_ok(), "the look holds the owner");
+                        std::future::pending::<()>().await
+                    } => {}
+                }
+            })
+            .await
+            .is_err()
+        );
+    }
+
+    /// Why: a telling waits for the nodes at most `TOLD_WAIT` (it holds an append's caller,
+    /// and a `Current { told }`'s lock): a node that never answers lets it go then.
+    #[tokio::test(start_paused = true)]
+    async fn a_telling_lets_go_of_a_node_that_never_answers() {
+        let o = unanswered();
         let ms = std::time::Duration::from_millis(1);
         let early = tokio::time::timeout(TOLD_WAIT - ms, o.telling()).await;
         assert!(early.is_err(), "it waits for the nodes");
@@ -1510,6 +1553,7 @@ mod props_serve {
                 gone: 0,
                 acked: 0,
                 ckpt: None,
+                handed: false,
             };
             n.owner_call(1, own(Some(b.to_vec()))).await.unwrap();
             let f = peer.await.unwrap();
