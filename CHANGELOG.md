@@ -12,9 +12,6 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   ([docs/OTLP.md](docs/OTLP.md)). A span or log record of Claude Code's `session.id` now has a
   `conversationId`. A log record of no conversation and no trace, refused before, is stored in
   `<prefix>/services/<service.name>`.
-- After a change of the list of nodes, a node asks the stream's earlier nodes for the owner's log of
-  every owned stream it promised, not only of those it holds events of. So it settles once half of
-  those nodes or more answered for such a stream too (docs/runbooks/replace-a-node.md, 6).
 
 - A cluster has up to 128 nodes, of any ids below 2^31; it had 32, of ids 0 to 31. The
   tests run one of 40. `leader0-node init --nodes N` writes the configs, and a node refuses more by
