@@ -2240,6 +2240,30 @@ pub async fn repair_on(w: &mut Mesh, i: usize) {
     assert!(matches!(ok, Ok(ControlResp::Repair { .. })), "{ok:?}");
 }
 
+/// Node `i` holds what the last writer had acknowledged, within `secs` seconds; `pass`: from the
+/// start of a repair pass it is asked for, which need not have ended by then.
+#[then(
+    regex = r"^within (\d+) seconds( of a repair pass)? node (\d+) holds every acknowledged batch$"
+)]
+pub async fn holds_acked_within(w: &mut Mesh, secs: u64, pass: String, i: usize) {
+    if !pass.is_empty() {
+        let mc = w.client();
+        tokio::spawn(async move { mc.control(i, &Control::Repair).await });
+    }
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let ws = w.writers.last().unwrap();
+    let seqs: Vec<u64> = (0..ws.acked).collect();
+    loop {
+        let held = w.fetch(i, ws, &seqs).await.len() as u64;
+        if held == ws.acked {
+            return;
+        }
+        let of = ws.acked;
+        assert!(Instant::now() < deadline, "node {i} holds {held} of {of}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[when(regex = r"^repair has run on every node$")]
 pub async fn repair(w: &mut Mesh) {
     // A peer that was just restarted stays marked down for its backoff, and a repair meanwhile
@@ -4804,6 +4828,19 @@ pub async fn delete_through(mc: &MeshClient, i: usize, stream: &str) -> anyhow::
     }
 }
 
+#[when(regex = r"^within (\d+) seconds node (\d+) has copied (\d+) batches or more past a delete$")]
+pub async fn rewritten(w: &mut Mesh, secs: u64, i: usize, n: u64) {
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let got = metric(w, i, "leader0_retention_copied_batches_total").await as u64;
+        if got >= n {
+            return;
+        }
+        assert!(Instant::now() < end, "{got} batches copied");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[when(regex = r#"^stream "([\w./-]+)" is deleted through node (\d+)$"#)]
 pub async fn delete_stream(w: &mut Mesh, stream: String, node: usize) {
     let invoked = clock();
@@ -5970,6 +6007,22 @@ pub async fn sdk_sends(w: &mut Mesh, sizes: String, stream: String, zstd: String
             &large_event(i, n),
         );
     }
+    p.sync().await.unwrap();
+}
+
+/// A chunked producer that is gone once the first stored event of a large one, as the SDK cut it,
+/// is acknowledged: event 0 of `sdk_sends`, under its id.
+#[when(
+    regex = r#"^a chunked producer of stream "([\w/-]+)" stops after the first chunk of an event of (\d+) KiB$"#
+)]
+pub async fn sdk_stops_inside(w: &mut Mesh, stream: String, kib: usize) {
+    let mut cut = sdk(w).producer(&stream, "sdk-stopped");
+    cut.set_chunked(true);
+    cut.send(0, b"event-0", &large_event(0, kib << 10));
+    let (_, key, chunk) = cut.buffered()[0].clone();
+    assert!(cut.buffered().len() > 2, "an event of several chunks");
+    let mut p = sdk(w).producer(&stream, "sdk-stopped");
+    p.send(0, &key, &chunk);
     p.sync().await.unwrap();
 }
 

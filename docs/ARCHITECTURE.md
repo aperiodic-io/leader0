@@ -217,6 +217,17 @@ lose an unsynced tail in a crash and log other records at those LSNs: it keeps i
 lowest open since (`Store::rejoin`, `Inventory` (`crates/models/src/mesh_a.rs`)). `Status` still lists every log
 (reading every summary): nodes no longer poll it.
 
+**A pass follows up to 8 peers at once** (`NodeOf::follow_peers`; ParallelRepair,
+crates/models/src/parallel_repair.rs), so one that takes requests and answers none holds up its own
+follow, not what the others have; past 8 such peers the others wait for their turn. The pass ends when
+every follow has: such a peer costs it a timeout for its list and one for its log. Peers hold the
+same logs: one follow fetches a log at a time, a page a turn, and one that meets a log being fetched
+goes on with the others of its page, then takes whichever is let go of first and fetches what is
+still missing (the other's peer may have failed). It waits a quarter of `rpc_timeout_ms` at most,
+then fetches the log too. Repair holds at most 8 pages of 4 MiB, plus a batch each, at a time. A
+node's first pass after a start still hears every peer, or its timeout, before it follows any
+(`NodeOf::look`).
+
 **What repair costs** (`NodeOf::repair_pass`, `peer_control`, `repair_peer`, `fetch_missing`):
 `leader0_repair_pass_seconds` (a histogram of completed passes, errors included, timed from
 taking the repair lock, the hand-off apart), `leader0_peer_requests_total{kind}` (outgoing
@@ -789,6 +800,17 @@ file edited and no node restarted.
   tenant is confined to `<tenant>/` as a config's token is to its prefixes, counted and
   metered to that prefix's ledger (`GET /v1/usage` answers for it), and held to its class's
   `append_bytes_per_s` across the cluster (Fair shares).
+- **A batch sent again is metered once.** A node that held the batch answers `Duplicate` (as
+  durable as `Ok`), and the frames door meters `Ok` alone: once an append, if any node it was
+  sent to says so, after the tenant was answered too. A batch may be answered `Duplicate` every
+  time, and is then never metered, the tenant's favour, if it was first stored by an attempt that
+  ended `Unknown` (too few copies in time, or its answer to the gateway lost), if two nodes were
+  sent it at once (by its tenant, or by the gateway when the first was slow) and each held it when
+  the other's copy came, if a repair pass brought it to a peer before its own replicate did, or if
+  the gateway stopped before a slower node's `Ok`. A node of a release before this one says `Ok`
+  each time: until every node is upgraded, a batch sent again is metered again. One acknowledged on fewer copies than a majority of the stream's nodes and sent
+  again to a node that has none of them is new to it, `Ok`, and metered again. An event sent again
+  at the HTTP door with its `Idempotency-Key` is still metered each time.
 - **A tenant's quota** is its class's `stored_bytes` (`leader0-node class --stored-bytes`):
   the bytes its streams hold on the nodes' disks, every copy counted (a tenant on three
   copies stores three times its events, and is billed so). A gateway sums what each node
@@ -1185,9 +1207,15 @@ node).
 - **Its position is at an event's start.** `cursor` and `commit` give no later than the first
   chunk of an event not yet yielded, so a consumer that resumes reads that event from its
   start, and none twice.
-- **Dedup.** The event's dedup id goes on its first chunk only; the others have none, so the
-  broker does not take them for copies of the first. An event sent twice loses its second first
-  chunk at the broker, and the consumer passes over the rest.
+- **Dedup.** To the nodes' dedup an event of several chunks is one event, stored whole or a
+  duplicate, and one that spans batches (one over 1 MiB always does) is read whole once it is
+  acknowledged (`ChunkedDedup`, `crates/models/src/chunked_dedup.rs`); one within a batch is as
+  any event of the batch. Its last chunk alone carries a key, `chunked_key`: the
+  event's id and a suffix. The batch that ends an event begun in an earlier batch is sent once
+  every batch before it is acknowledged. An append refused inside an event drops the rest of the
+  event from the producer's buffer; the caller, told of it, sends the event again. A duplicate
+  loses its last chunk at the broker, and the consumer passes over the rest (a reader of parts,
+  `set_deltas`, gets them and an `ABORT`).
 - **Bounds.** A consumer holds one event per writer log in memory while it is being put
   together, at most 256 MiB (`MAX_EVENT_BYTES`); a larger one is passed over and reported as an
   error by the next `poll`, as is an event without a tag (the stream is not chunked).
@@ -1200,15 +1228,25 @@ Limits.
   reader sees it only when its last chunk is durable. Retention by bytes counts chunks.
 - **Not for compacted streams** (a `put` is tagged and never cut: the newest value of a key
   is one event), and not in the Go client.
+- **An event with a dedup id that spans batches costs a round trip more**: its end is not in
+  flight beside any batch before it, so such events go one after another. Events without an id,
+  and those within a batch, wait for nothing.
+- **The SDKs of 0.9.0 and before key such events otherwise**: beside a newer one within the dedup
+  window, an event of several chunks that both send is stored twice. So is one id used for two
+  payloads, one of a single chunk and one of several. An id that ends in `\0chunked` may be
+  another event's key: do not end ids so.
+- **A chunked consumer has no dedup window of its own**: two copies the nodes both stored (a
+  failover) are both delivered.
 - The bytes of a 64 MiB event are in the producer's memory twice while it is sent (the
   caller's and the buffered chunks), and once in the consumer's.
 
 Tests: `leader0-client`'s `props` (any events round-trip in chunks of any size; a reader from
 anywhere yields whole events and resumes at an event's start; whatever chunks are missing, it
-yields only events that were sent; the bound), `model` (a 3-node cluster with a node down or
+yields only events that were sent; the bound), `model_chunked_dedup` (two producers of the same
+events, one stopped or refused anywhere: each event read whole, once), `model` (a 3-node cluster with a node down or
 not: events of up to 3.5 MiB whole, once and in order, a duplicate dropped, a reader that
 commits and resumes, a reader that is not chunked) and `features/large.feature` (real node
-processes: a 64 MiB event through a node's restart).
+processes: a 64 MiB event through a node's restart; an event sent again under its dedup id).
 
 ## A stream's nodes: more nodes than copies
 
