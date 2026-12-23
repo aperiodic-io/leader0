@@ -5881,20 +5881,8 @@ pub async fn producer_ahead(w: &mut Mesh, writer: String, stream: String, hours:
     let mut p = sdk(w).producer_at(&stream, &writer, w.ahead, 0);
     p.send(0, b"", b"ahead");
     p.sync().await.unwrap();
-    let read = Control::Read {
-        stream,
-        from_time_us: 0,
-        limit: 1,
-    };
-    let deadline = Instant::now() + Duration::from_secs(10);
     for i in 0..w.n {
-        loop {
-            match w.client().control(i, &read).await {
-                Ok(ControlResp::Read { events, .. }) if !events.is_empty() => break,
-                r => assert!(Instant::now() < deadline, "node {i} holds no event: {r:?}"),
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        comes_to_hold(w, stream.clone(), 1, i).await;
     }
 }
 
