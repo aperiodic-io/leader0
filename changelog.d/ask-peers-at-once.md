@@ -1,6 +1,7 @@
 - A delete, and a list of streams, wait about one timeout however many nodes do not answer, and a
   third of one for nodes that take no connection. The node that takes the request asks all the
-  others at once.
+  others at once. A list asked while the list of nodes changes takes that once for each list a node
+  still goes by.
 
 - A delete made while its stream moves between nodes is refused until all but one of the stream's
   nodes answer (its one node, if it has one), counted before the move and after it. A node counts

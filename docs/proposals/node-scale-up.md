@@ -59,8 +59,7 @@ group** commits positions.
 
 This pull request also corrects two descriptions that were out of date: the manifest's 1,149
 segments in [MEMORY.md](../MEMORY.md), and the index written on the WAL thread at a roll in
-[ARCHITECTURE.md](../ARCHITECTURE.md). The comment at `crates/node/src/node.rs:839` still says 1,149;
-PR 6 changes that line.
+[ARCHITECTURE.md](../ARCHITECTURE.md).
 
 ## 1. Retention that holds
 
@@ -194,7 +193,7 @@ classes are left for a later change.
 ### The limit
 
 `MANIFEST` is two slots of 64 KiB, written in turn, each with every segment in 49 bytes. A log holds
-1,336 segments. A roll past that fails and fences the node.
+1,336 segments. The write gate refuses new writes past 1,300 (MEMORY.md, "A full manifest").
 
 | `segment_size` | Log at most |
 |---|---|

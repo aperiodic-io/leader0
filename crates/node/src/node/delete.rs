@@ -149,14 +149,16 @@ impl<A: Addon> LocalNode<A> {
     /// of the nodes, so every node is asked for what it holds (`local`: this node alone) and
     /// the pages are merged (`merge_pages`). With as many nodes silent as an acknowledged
     /// batch is sure to be on (two, or one where a stream has one place) a stream could be
-    /// on those alone: the list is refused, not given short. So a list names every stream
-    /// whose batches were acknowledged on two nodes or more; a stream written only with
-    /// `copies` 1 (acknowledged on one node) may be missing while that node is silent.
+    /// on those alone: the list is refused, not given short. While the list of nodes changes a
+    /// stream is on the nodes of any list some node still goes by, and moves between them: all
+    /// are asked, once for each list (crates/cluster/src/node/list_streams.rs). So a list names
+    /// every stream whose batches were acknowledged on two nodes or more, but for the limits of
+    /// docs/ARCHITECTURE.md (Listing streams: two nodes silent while a list settles); a stream
+    /// written only with `copies` 1 (acknowledged on one node) may be missing while that node is
+    /// silent.
     ///
     /// Not a snapshot: a stream created or deleted while a caller pages may or may not be
-    /// named. While nodes go by different lists (`adopt`) a stream is on the nodes of either,
-    /// and the count of silent nodes is this node's list's. Limitation: the peers are asked one
-    /// after another, as a delete asks them; at once if a list is ever slow.
+    /// named.
     pub async fn streams(
         &self,
         prefix: &str,
@@ -165,10 +167,9 @@ impl<A: Addon> LocalNode<A> {
         local: bool,
     ) -> Result<(Vec<String>, bool)> {
         let limit = limit.clamp(1, LIST_MAX);
-        let here = self.streams_here(prefix, after, limit as usize)?;
         match self.ext().filter(|_| !local) {
-            Some(x) => x.streams((prefix.into(), after.into(), limit), here).await,
-            None => Ok(here),
+            Some(x) => x.streams((prefix.into(), after.into(), limit)).await,
+            None => self.streams_here(prefix, after, limit as usize),
         }
     }
 

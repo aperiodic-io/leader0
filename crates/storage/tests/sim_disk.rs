@@ -177,3 +177,86 @@ mod model_crash {
         );
     }
 }
+
+/// The open of a log whose manifest is full, and the power lost at it (`FullRoll`,
+/// crates/models/src/storage.rs).
+mod model_full {
+    use leader0_storage::record::{FORMAT, Meta};
+    use leader0_storage::{Config, Log};
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use turmoil::fs::shim::std::fs;
+
+    /// The segments a manifest has room for, a record each here.
+    const FULL: u64 = 1_336;
+
+    fn open(dir: &Path) -> Result<Log, String> {
+        let mut cfg = Config::new(dir);
+        (cfg.segment_size, cfg.tail_cache_bytes) = (8 << 10, 0);
+        cfg.fallocate_spares = true;
+        Log::open(cfg).map_err(|e| format!("open: {e}"))
+    }
+
+    /// Start `n` of the host.
+    fn start(n: u32, dir: &Path) -> Result<(), String> {
+        let mut log = open(dir)?;
+        let next = log.next_lsn();
+        let mut append = |len: usize| log.append(&[(Meta::default(), &vec![7u8; len][..])]);
+        match n {
+            0 => {
+                while append(3_000).is_ok() {}
+                drop(log);
+                // (what a roll of the release before left: the successor durable, the manifest
+                // without it)
+                let mut b = b"PCSG".to_vec();
+                b.extend_from_slice(&(FORMAT as u32).to_le_bytes());
+                for v in [FULL + 1, FULL + 1, FULL] {
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+                b.extend_from_slice(&crc32c::crc32c(&b).to_le_bytes());
+                b.resize(8 << 10, 0);
+                let path = dir.join(format!("seg-{:016}.log", FULL + 1));
+                fs::write(&path, b).unwrap();
+                fs::File::open(&path).unwrap().sync_all().unwrap();
+                fs::sync_dir(dir).unwrap();
+            }
+            // the open takes the successor away, and the log's end moves on
+            1 if next == FULL => drop(append(300).map_err(|e| format!("append: {e}"))?),
+            2.. if next == FULL + 1 => {}
+            _ => return Err(format!("start {n}: the log ends at {next}")),
+        }
+        Ok(())
+    }
+
+    /// Why: a successor a full log's open takes away names, in its header, the LSN the log ended
+    /// at then. Were the removal lost at a power loss, after an append that the open let in was
+    /// acknowledged, the next open would find a successor that does not continue the log and
+    /// refuse to start for good: the removal is durable before the log takes an append.
+    #[test]
+    fn a_full_log_opens_after_a_power_loss_at_the_open_that_took_its_successor_away() {
+        let mut b = turmoil::Builder::new();
+        b.rng_seed(1)
+            .simulation_duration(Duration::from_secs(3_600));
+        let mut sim = b.build();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("log");
+        let at: Arc<Mutex<(u32, Option<String>)>> = Arc::default();
+        let a = at.clone();
+        sim.host("h", move || {
+            let (a, dir) = (a.clone(), dir.clone());
+            async move {
+                let mut a = a.lock().unwrap();
+                a.1 = start(a.0, &dir).err();
+                a.0 += 1;
+                Ok(())
+            }
+        });
+        for n in 1..4 {
+            sim.step().unwrap();
+            assert_eq!(*at.lock().unwrap(), (n, None));
+            sim.crash("h");
+            sim.bounce("h");
+        }
+    }
+}
