@@ -6,6 +6,13 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- The gateway's OTLP door fills `conversationId`, `operationName`, `requestModel`,
+  `inputTokens` and `outputTokens` (the `otel_traces` table's columns) from LangSmith's,
+  OpenInference's and Traceloop's attributes too, and files a record by their session ids
+  ([docs/OTLP.md](docs/OTLP.md)). A span or log record of Claude Code's `session.id` now has a
+  `conversationId`. A log record of no conversation and no trace, refused before, is stored in
+  `<prefix>/services/<service.name>`.
+
 - A Rust or Go reader with a dedup window that starts past events no longer waits for repair behind a
   node that misses a batch in the middle: it reads its window back from the next node.
 
