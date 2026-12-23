@@ -1238,7 +1238,8 @@ the nodes and not on all. A stream is on `target_copies` nodes (3), or as many a
   before); a delete's record reaches every node, so a node that takes a stream later (a
   changed list) already knows what was deleted.
 - **A delete asks the stream's nodes** for its writers and its owner, and returns once each of
-  them that answered has applied it; one that did not has it a moment later, or from repair. A conflict under one identity is settled by a majority of the stream's
+  them that answered, and is still up, has applied it; one that did not answer has it a moment
+  later, or from repair. A conflict under one identity is settled by a majority of the stream's
   nodes.
 
 Limits.
@@ -1610,9 +1611,9 @@ the nodes the list adds, and off the nodes it leaves out.
   any node id but the node's own: a node that joins asks before the others list it, and one
   that leaves hands off after they no longer do.
 - **A delete during a move** asks every node for the stream's writers, and is refused unless
-  all but one of the stream's nodes answer, by the new list and by each one before it that the
-  node has not settled past: a leaving node may hold writers the new nodes do not yet
-  (`deletes/Counted`, rule EachList).
+  all but one of the stream's nodes answer (its one node, if it has one), by the new list and by
+  each one before it that a node that answers has not settled past: a leaving node may hold
+  writers the new nodes do not yet (`deletes/Counted`, rules EachList and Named).
 - **Operators see** `leader0_placement_version`, `leader0_streams_leaving` (streams a node is
   handing off), `leader0_streams_released_total` and `leader0_settled_without{node}` (a node
   left out while it was down: docs/runbooks/replace-a-node.md, step 5).

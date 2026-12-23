@@ -1176,7 +1176,7 @@ impl<T: Tenancy> NodeOf<T> {
 
     /// `LocalNode::delete_stream` on the cluster: every node is asked for the stream's
     /// writers, and the delete is durable on two of its nodes (one, if it has one) and on
-    /// every one of them that answered before this returns.
+    /// every one of them that answered, and is still up, before this returns.
     pub async fn delete_stream(self: &Arc<Self>, stream: &str) -> Result<u64> {
         Self::delete_as(self, stream, None).await
     }
@@ -1198,8 +1198,10 @@ impl<T: Tenancy> NodeOf<T> {
         let peers = self.holders(stream);
         let n = peers.len() + 1;
         let mut heard = 1u32 << self.local.cfg.id;
+        let mut lists = self.owner_lists(stream);
         // every peer is asked, and the stream's nodes are counted by each list since this node
-        // settled (leader0-models `deletes/Counted`, rule EachList): while the stream moves
+        // settled (leader0-models `deletes/Counted`, rule EachList), and by those the answers
+        // name (rule Named: this node may be new, and never went by one): while the stream moves
         // (`hand_off`), a node that is leaving it may hold writers its new nodes do not yet.
         // And for the owner epochs it promised, after its writers: an owner taking over is
         // deleted too, with no batch written yet (owned::Copy, rule delete_refuses)
@@ -1216,7 +1218,10 @@ impl<T: Tenancy> NodeOf<T> {
                     // (0: no owner was promised, and the copy names no epoch: a stream that
                     // holds nothing is not deleted). Its last answer: heard only now (rule
                     // BothAnswers)
-                    ControlResp::Copy { fence, .. } => {
+                    ControlResp::Copy {
+                        fence, lists: l, ..
+                    } => {
+                        lists.extend(l);
                         epochs.extend((fence > 0).then_some(fence));
                         fences.push(fence);
                         heard |= 1 << p.cfg.id;
@@ -1225,8 +1230,15 @@ impl<T: Tenancy> NodeOf<T> {
                 }
             }
         }
+        // (again, after the answers: a node leaving the stream may have handed this one what it
+        // held, and answered once it let go of it: rule Again)
+        let held = self.local.store.cursor_at(stream, u64::MAX);
+        epochs.extend(held.keys().map(|l| l.epoch));
+        let fence = self.local.owned_fence(stream)?;
+        epochs.extend((fence > 0).then_some(fence));
+        fences.push(fence);
         leader0_node::node::fenced(owner, &fences)?;
-        if let Some((need, on)) = unheard(&self.owner_lists(stream), heard) {
+        if let Some((need, on)) = unheard(&lists, heard) {
             bail!("a delete of {stream:?} asks {need} nodes for its writers: {on} answered");
         }
         let Some((epoch, at, b)) = self.local.delete_record(stream, &epochs)? else {

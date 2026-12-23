@@ -14,7 +14,7 @@
 //! - `Asked`: one delete request on its way to three nodes (finding 9), writers
 //!   starting and appending meanwhile, the request or its answer lost. Rule Once.
 //! - `Counted`: what a node that takes a delete hears of the others, all asked at once, while
-//!   the stream moves. Rules EachList, BothAnswers.
+//!   the stream moves. Rules EachList, BothAnswers, Named, Again.
 //!
 //! The code, by action:
 //!   Learn      `Store::set_floor` (`Inner::doom`), its time clamped to the node's clock
@@ -37,7 +37,10 @@
 //! `Counted`, by action:
 //!   Begin      `Node::delete_as` (its own writers and promise first)
 //!   Writers, Promise, Silent  `Node::ask_peers`: one peer's answers, in that order, or none
-//!   Finish     `node::unheard` over `Node::owner_lists`
+//!   HandOff    `Node::hand_off_stream`: the leaving node gives what it holds, then lets go
+//!   Settle     `Node::settle` at the node that took the delete: it follows the others, and
+//!              goes by the earlier list no more
+//!   Finish     `node::unheard` over `Node::owner_lists` and the lists the answers name
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
 
@@ -824,15 +827,30 @@ struct CState {
     silent: u8,
     /// The delete heard of the writer, and of the owner.
     found: [bool; 2],
+    /// The node that took it settled: it goes by the list now alone.
+    settled: bool,
     done: bool,
 }
 
-/// `each_list`: enough of the stream's nodes answer by each list since the node settled, not
-/// by the newest alone. `both`: a node counts only once it answered both questions.
+/// `lists`: enough of the stream's nodes answer by the list before (bit 0), and by the one now
+/// (bit 1). `both`: a node counts only once it answered both questions. `named`: a list an
+/// answer names counts, not only those the node that took the delete went by (node 3 is new:
+/// it never went by the one before). `again`: that node looks at what it holds itself once
+/// more after the answers.
+#[derive(Clone, Copy)]
 struct Counted {
-    each_list: bool,
+    lists: u8,
     both: bool,
+    named: bool,
+    again: bool,
 }
+
+const COUNTED: Counted = Counted {
+    lists: 0b11,
+    both: true,
+    named: true,
+    again: true,
+};
 
 impl Model for Counted {
     type State = CState;
@@ -845,6 +863,7 @@ impl Model for Counted {
             answered: [0; 2],
             silent: 0,
             found: [false; 2],
+            settled: false,
             done: false,
         }]
     }
@@ -865,10 +884,12 @@ impl Model for Counted {
             }
             if s.taker == NONE {
                 // Begin, at a node of the list now. Either was acknowledged at two nodes of the
-                // list before (by a node that had not heard of the move)
+                // list before (by a node that had not heard of the move) or of the one now (by
+                // one that settled)
                 if LISTS[1] & bit != 0 {
+                    let acked = |h: u8| LISTS.iter().any(|l| (h & l).count_ones() >= 2);
                     out.push(CState {
-                        before: s.held.map(|h| (h & LISTS[0]).count_ones() >= 2),
+                        before: s.held.map(acked),
                         taker: n as i8,
                         answered: [bit; 2],
                         found: s.held.map(|h| h & bit != 0),
@@ -892,16 +913,41 @@ impl Model for Counted {
                 ..*s
             });
         }
+        // HandOff: every node of the list now holds what node 0 does, and it lets go
+        if s.held.iter().any(|h| h & 1 != 0) {
+            let give = |h: u8| if h & 1 != 0 { LISTS[1] } else { h };
+            out.push(CState {
+                held: s.held.map(give),
+                ..*s
+            });
+        }
+        if s.taker == NONE {
+            return;
+        }
+        let me = 1u8 << s.taker;
+        // Settle
+        if !s.settled {
+            out.push(CState {
+                held: s.held.map(|h| if h != 0 { h | me } else { h }),
+                settled: true,
+                ..*s
+            });
+        }
         // Finish: each answered or is silent, and at most one node of a list is
-        if s.taker != NONE && s.answered[1] | s.silent == 0b1111 {
+        if s.answered[1] | s.silent == 0b1111 {
             let counted = s.answered[usize::from(self.both)];
-            let lists = if self.each_list {
-                &LISTS[..]
-            } else {
-                &LISTS[1..]
-            };
-            if (lists.iter()).all(|l| (l & counted).count_ones() + 1 >= l.count_ones()) {
-                out.push(CState { done: true, ..*s });
+            // (nodes 0 to 2 went by the list before, and have not settled)
+            let own = s.taker != 3 && !s.settled;
+            let before = own || (self.named && counted & !me & LISTS[0] != 0);
+            let by = self.lists & if before { 0b11 } else { 0b10 };
+            let met = |i: usize| (LISTS[i] & counted).count_ones() + 1 >= LISTS[i].count_ones();
+            if (0..2).all(|i| by >> i & 1 == 0 || met(i)) {
+                let mut t = *s;
+                for k in 0..2 {
+                    t.found[k] |= self.again && s.held[k] & me != 0;
+                }
+                t.done = true;
+                out.push(t);
             }
         }
     }
@@ -961,24 +1007,45 @@ pub fn cases() -> Vec<Case> {
         run,
     };
     vec![
-        c("deletes/MC_counted", None, || {
-            check_safety(&Counted {
-                each_list: true,
-                both: true,
-            })
-        }),
+        c("deletes/MC_counted", None, || check_safety(&COUNTED)),
         c("deletes/MC_counted_one_list", Some("WriterDeleted"), || {
             check_safety(&Counted {
-                each_list: false,
-                both: true,
+                lists: 0b10,
+                ..COUNTED
+            })
+        }),
+        c("deletes/MC_counted_old_list", Some("WriterDeleted"), || {
+            check_safety(&Counted {
+                lists: 0b01,
+                ..COUNTED
             })
         }),
         c("deletes/MC_counted_one_answer", Some("OwnerHeard"), || {
             check_safety(&Counted {
-                each_list: true,
                 both: false,
+                ..COUNTED
             })
         }),
+        c(
+            "deletes/MC_counted_not_named",
+            Some("WriterDeleted"),
+            || {
+                check_safety(&Counted {
+                    named: false,
+                    ..COUNTED
+                })
+            },
+        ),
+        c(
+            "deletes/MC_counted_not_again",
+            Some("WriterDeleted"),
+            || {
+                check_safety(&Counted {
+                    again: false,
+                    ..COUNTED
+                })
+            },
+        ),
         a("deletes/MC_asked", None, true),
         a("deletes/MC_asked_no_once", Some("Kept"), false),
         f("deletes/MC_followed", None, || check_safety(&FOLLOWED)),

@@ -19,9 +19,9 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   delete timed out while any node was frozen.
 
 - A delete made while its stream moves between nodes no longer misses a writer or an owner known
-  only to nodes that did not answer. It is refused until all but one of the stream's nodes answer,
-  counted before the move and after it. A node counts once it has told both its writers and its
-  owner.
+  only to nodes that did not answer. It is refused until all but one of the stream's nodes answer
+  (its one node, if it has one), counted before the move and after it. A node counts once it has
+  told both its writers and its owner.
 
 - **Breaking, on the wire:** an acknowledgement names the nodes that hold a batch by id, not as a
   32-bit mask (peer protocol 12), so it can name node 32 and over. In the Rust SDK `Ack::nodes` is a
