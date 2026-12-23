@@ -98,6 +98,29 @@ pub async fn suspend_waits(w: &mut Mesh, prefix: String, node: usize) {
     quiet(w, c).await;
 }
 
+/// `suspend --take`: a run that goes on from another, of which nothing counts after it.
+#[then(
+    regex = r#"^the operator takes over the suspension of prefix "([\w/-]+)", which (is suspended|had been lifted)$"#
+)]
+pub async fn takes_over(w: &mut Mesh, prefix: String, is: String) {
+    let asked = Control::Suspension {
+        prefix: prefix.clone(),
+        token: 0,
+    };
+    let Ok(ControlResp::Suspension { now: Some(was), .. }) = w.client().control(0, &asked).await
+    else {
+        panic!("{prefix} was never suspended")
+    };
+    let (ok, said) = operator(w, &["suspend", "--take", "--prefix", &prefix]).await;
+    assert_eq!(ok, is == "is suspended", "{said}");
+    let want = if ok { "quiet on" } else { "is not suspended" };
+    assert!(said.contains(want), "{said}");
+    let token = was.token.to_string();
+    let late = ["resume", "--token", &token, "--prefix", &prefix];
+    let (ok, said) = operator(w, &late).await;
+    assert!(!ok && said.contains("a later run"), "{said}");
+}
+
 #[when(regex = r#"^the operator resumes prefix "([\w/-]+)"$"#)]
 pub async fn resumes(w: &mut Mesh, prefix: String) {
     let (ok, said) = operator(w, &["resume", "--prefix", &prefix]).await;
