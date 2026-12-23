@@ -171,6 +171,28 @@ struct Rules {
     /// only copies of an acknowledged entry that a majority of a configuration still counts on
     /// (`Node::hand_off`). Off, it releases as soon as its list leaves it out.
     release_after_retire: bool,
+    /// A node new to the stream promises nothing until it settled (`Node::owned_control`, through
+    /// `Node::gained`): a rule of the code, which keeps no configurations.
+    gained_refuses: bool,
+    /// A node its list leaves out hands a plain batch to every node of its list before it lets the
+    /// stream go (`Node::hand_off_stream`).
+    release_hands: bool,
+    /// A node settles only while each node it heard goes by its very list: one on a newer list
+    /// tells it as the settle follows it, and it goes by that one (`Node::repair_peer`).
+    settle_hears: bool,
+    /// A node that takes an owner's append names the lists it goes by, and the append is
+    /// acknowledged by a majority of each (`Node::owner_lists`, `owner::decide::enough`;
+    /// `OwnedSkew` has this alone).
+    append_lists: bool,
+    /// A forgotten node still on the list is struck off only once it settled, and by a node on
+    /// its very list: one on an older list goes by the newer as it follows it, and asks again
+    /// (`Node::meet`, `Node::meet_forgotten`).
+    meet_settled: bool,
+    /// A node that goes from a list to one past the next counts the list it skipped among those it
+    /// went by since it settled, so it asks that one's nodes too (`Node::adopt_after`). Off, as
+    /// `Node::adopt_list` was, it knows the one it left alone. (`ALL` keeps configurations, by
+    /// which it needs no such rule.)
+    skip_learns: bool,
 }
 
 const ALL: Rules = Rules {
@@ -191,6 +213,12 @@ const ALL: Rules = Rules {
     lists_in_replies: true,
     release_after_retire: true,
     serve_until_retired: true,
+    gained_refuses: false,
+    release_hands: false,
+    settle_hears: false,
+    append_lists: false,
+    meet_settled: false,
+    skip_learns: false,
 };
 
 /// What the code has of the rules (spec/OWNED-CONFIG.md §4): no configuration is kept, and a
@@ -200,6 +228,12 @@ const ALL: Rules = Rules {
 const CODE: Rules = Rules {
     configs: false,
     serve_until_retired: false,
+    gained_refuses: true,
+    release_hands: true,
+    settle_hears: true,
+    append_lists: true,
+    meet_settled: true,
+    skip_learns: true,
     ..ALL
 };
 
@@ -246,6 +280,7 @@ struct State {
     // appends
     checked: u8,
     took_x: u8,
+    x_heard: u8,
     x_acked: bool,
     y_acked: bool,
     w_acked: bool,
@@ -330,7 +365,14 @@ impl OwnedConfig {
         // (every configuration naming it retired here: `release_after_retire`)
         let mut named = (0..=CLAIMS).filter(|&id| self.config(id) & bit != 0);
         let retired = named.all(|id| s.retired[n] & 1 << id != 0);
-        out && (!self.r.release_after_retire || retired)
+        // (a plain batch it holds, handed first to every node of its list, each holding the stream
+        // by its own: `Node::hand_off_stream`, `Control::Lacks`)
+        let of = self.lists[s.list[n] as usize];
+        let has = |j: usize| s.wev & 1 << j != 0 && self.holds(s, j);
+        let handed = !self.r.release_hands
+            || s.wev & bit == 0
+            || (0..N).filter(|&j| of & 1 << j != 0).all(has);
+        out && handed && (!self.r.release_after_retire || retired)
     }
 
     /// Whether node `n` holds the stream by the list it goes by: only such a node answers an
@@ -437,7 +479,7 @@ impl OwnedConfig {
         }
         // (the append's progress, once acknowledged: it needs `!x_acked`)
         if s.x_acked {
-            (s.checked, s.took_x) = (0, 0);
+            (s.checked, s.took_x, s.x_heard) = (0, 0, 0);
         }
         // (a released node takes no step and is no source: its list, settling, fence and
         // retirement are read no more)
@@ -614,7 +656,11 @@ impl Model for OwnedConfig {
             }
             // Meet(n, d) (`Node::meet_forgotten`)
             for d in (0..N).filter(|&d| s.forgot[n] & 1 << d != 0 && s.down & 1 << d == 0) {
-                if s.released & 1 << d != 0 || s.list[d] >= s.list[n] || !self.r.meet_waits {
+                let on = self.lists[s.list[d] as usize] & 1 << d != 0;
+                let settled =
+                    !self.r.meet_settled || on && s.since[d] == 0 && s.list[d] == s.list[n];
+                let goes_by = settled && s.list[d] >= s.list[n];
+                if s.released & 1 << d != 0 || goes_by || !self.r.meet_waits {
                     let mut t = *s;
                     t.forgot[n] &= !(1 << d);
                     self.pull(s, &mut t, n, 1 << d & !s.released);
@@ -628,7 +674,10 @@ impl Model for OwnedConfig {
                 let mut t = *s;
                 t.list[n] = l;
                 if self.lists[l as usize] & bit != 0 {
-                    t.since[n] |= 1 << s.list[n];
+                    t.since[n] |= match self.r.skip_learns {
+                        true => (1 << l) - (1 << s.list[n]),
+                        false => 1 << s.list[n],
+                    };
                 }
                 let last = self.lists.len() - 1;
                 let leavers = self.members() & !self.lists[last];
@@ -650,9 +699,23 @@ impl Model for OwnedConfig {
             let silent = all & s.down & !own;
             let waited = (0..N).filter(|&j| all & !silent & 1 << j != 0).all(|j| {
                 let up = s.down & 1 << j == 0;
-                s.released & 1 << j != 0 || up && s.list[j] >= s.list[n]
+                s.released & 1 << j != 0
+                    || up && {
+                        let (theirs, mine) = (s.list[j], s.list[n]);
+                        theirs == mine || theirs > mine && !self.r.settle_hears
+                    }
             });
-            if s.since[n] != 0 && (!self.r.settle_waits || waited) {
+            // (of a stream an owner wrote, it hears half of each of those lists, itself counted
+            // where it holds the log: `unmet`, OwnedSettle rule `pull_meets`)
+            let heard = all & !silent & !bit | bit & s.olog;
+            let owned = s.olog & (heard | bit) & !s.released != 0;
+            let meets = !self.r.settle_hears
+                || !owned
+                || (0..self.lists.len())
+                    .filter(|&l| s.since[n] & 1 << l != 0)
+                    .map(|l| self.lists[l])
+                    .all(|of| (heard & of).count_ones() * 2 >= of.count_ones());
+            if s.since[n] != 0 && meets && (!self.r.settle_waits || waited) {
                 // (every node of them that answers: `hand_off` follows each, and waits for one
                 // it cannot follow, `MC_owned_writer_copies_shrink_stale`)
                 let followed = match self.r.follow_dropped {
@@ -705,13 +768,17 @@ impl Model for OwnedConfig {
                     out.push(t);
                 }
                 // Promise(c, n)
+                // (new to the stream and not settled, it promises nothing: `Node::owned_control`)
+                let new = |l: usize| s.since[n] & 1 << l != 0 && self.lists[l] & bit == 0;
+                let gained = self.r.gained_refuses && (0..self.lists.len()).any(new);
                 let looked = self.r.tail_after_seal || s.peeked[c] & bit != 0;
-                if looked && !s.owns[c] && s.fence[n] < e && s.promised[c] & bit == 0 {
+                if looked && !gained && !s.owns[c] && s.fence[n] < e && s.promised[c] & bit == 0 {
                     let mut t = *s;
                     let forgot = self.r.forget_refuses && s.forgot[n] != 0;
-                    // (an owner's log on any node that answers says every node promised a
-                    // claim: `forgot_none_of` asks them)
-                    let live = s.olog & !(s.down | s.released) != 0;
+                    // (an owner's log on any node of its list that answers says every node
+                    // promised a claim: `forgot_none_of` asks them)
+                    let mine = self.lists[s.list[n] as usize];
+                    let live = s.olog & mine & !(s.down | s.released) != 0;
                     let refused = (s.wev & bit != 0 && s.olog & bit == 0) || (forgot && !live);
                     if !refused {
                         t.fence[n] = e;
@@ -837,9 +904,16 @@ impl Model for OwnedConfig {
                     (false, true) => (t.x, t.took_x) = (s.x | bit, s.took_x | bit),
                     _ => continue,
                 }
+                if self.r.append_lists && t.took_x != s.took_x {
+                    t.x_heard |= 1 << s.list[n] | s.since[n];
+                }
                 out.push(t);
             }
-            if (s.took_x & c0).count_ones() >= majority(c0) {
+            let named = (0..self.lists.len())
+                .filter(|&l| s.x_heard & 1 << l != 0)
+                .map(|l| self.lists[l])
+                .all(|of| (s.took_x & of).count_ones() >= majority(of));
+            if named && (s.took_x & c0).count_ones() >= majority(c0) {
                 let mut t = *s;
                 t.x_acked = true;
                 out.push(t);
@@ -968,6 +1042,14 @@ const SHRINK_NEW_S: Scenario = (SHRINK, [1, 1], 0, ABC_DE);
 const SHRINK_SINGLE_S: Scenario = (SHRINK_SINGLE, [0, 1], 0, A_BC);
 /// ABC -> ABCD -> ABC, A and B skipping ABCD: claim 0 under ABCD, claim 1 under the last ABC.
 const SKIP_ONE_S: Scenario = (SKIP_ONE, [1, 2], AB, AB_C_D);
+/// A -> B -> A, and AB -> BC -> AB, A skipping the one between: the claims under it and the last.
+const SKIP_SINGLE_S: Scenario = (&[0b00001, 0b00010, 0b00001], [1, 2], 0b00001, &[]);
+const SKIP_PAIR_S: Scenario = (&[AB, 0b00110, AB], [1, 2], 0b00001, &[]);
+/// AB -> C -> A, and ABC -> DE -> A: A, which skips the one between, is then the stream's only node.
+const SKIP_LOWERED_S: Scenario = (&[AB, 0b00100, 0b00001], [1, 2], 0b00001, &[]);
+/// A -> C -> A: a plain batch of A's, and a claim C alone promised.
+const HOLDERS_SILENT_S: Scenario = (&[0b00001, 0b00100, 0b00001], [1, 2], 0, &[]);
+const SKIP_LOWERED_THREE_S: Scenario = (&[ABC, 0b11000, 0b00001], [1, 2], 0b00001, &[]);
 /// ABC alone.
 const FIXED_S: Scenario = (FIXED, [0, 0], 0, ABC_DE);
 
@@ -985,6 +1067,35 @@ fn go_down(r: Rules, (lists, view, skippers, groups): Scenario, start: Start) ->
         skippers,
         writer: start == Start::Writer,
         downs: every & !lists[lists.len() - 1],
+        groups,
+        start,
+        goal: false,
+    })
+}
+
+/// `go`, the nodes that skip a list may be down meanwhile, as one that skips was.
+fn go_silent(r: Rules, (lists, view, skippers, groups): Scenario, downs: u8) -> CheckResult {
+    check_safety(&OwnedConfig {
+        r,
+        lists,
+        view,
+        skippers,
+        writer: true,
+        downs,
+        groups,
+        start: Start::Writer,
+        goal: false,
+    })
+}
+
+fn go_skip(r: Rules, (lists, view, skippers, groups): Scenario, start: Start) -> CheckResult {
+    check_safety(&OwnedConfig {
+        r,
+        lists,
+        view,
+        skippers,
+        writer: start == Start::Writer,
+        downs: skippers,
         groups,
         start,
         goal: false,
@@ -1252,6 +1363,79 @@ pub fn cases() -> Vec<Case> {
             false,
             || go(code_off(|r| r.pull_copies = false), SHRINK_NEW_S, Writer),
         ),
+        // (A was down while the stream went to other nodes and came back: it goes from the first
+        // list to the third)
+        holds(
+            "owned_config/MC_owned_config_code_skip_single",
+            false,
+            || go_skip(CODE, SKIP_SINGLE_S, OwnedBefore),
+        ),
+        holds(
+            "owned_config/MC_owned_config_code_skip_writer",
+            false,
+            || go_skip(CODE, SKIP_PAIR_S, Writer),
+        ),
+        holds(
+            "owned_config/MC_owned_config_code_skip_lowered",
+            false,
+            || go_skip(CODE, SKIP_LOWERED_S, OwnedBefore),
+        ),
+        holds(
+            "owned_config/MC_owned_config_code_skip_lowered_three",
+            false,
+            || go_skip(CODE, SKIP_LOWERED_THREE_S, OwnedBefore),
+        ),
+        fails(
+            "owned_config/MC_owned_config_skip_unlearned",
+            "NoLostAck",
+            || {
+                go_skip(
+                    code_off(|r| r.skip_learns = false),
+                    SKIP_LOWERED_S,
+                    OwnedBefore,
+                )
+            },
+        ),
+        fails(
+            "owned_config/MC_owned_config_skip_unlearned_three",
+            "NoLostAck",
+            || {
+                go_skip(
+                    code_off(|r| r.skip_learns = false),
+                    SKIP_LOWERED_THREE_S,
+                    OwnedBefore,
+                )
+            },
+        ),
+        fails(
+            "owned_config/MC_owned_config_skip_settled_unheard",
+            "ExclusiveMode",
+            || {
+                go(
+                    code_off(|r| (r.settle_hears, r.skip_learns) = (false, false)),
+                    SKIP_PAIR_S,
+                    Writer,
+                )
+            },
+        ),
+        fails(
+            "owned_config/MC_owned_config_skip_met_unsettled",
+            "ExclusiveMode",
+            || {
+                go_skip(
+                    code_off(|r| (r.meet_settled, r.skip_learns) = (false, false)),
+                    SKIP_PAIR_S,
+                    Writer,
+                )
+            },
+        ),
+        // (a known limit, spec/README.md: every node that held the stream under the list between is
+        // silent as A settles without it, so nothing A hears says there was a claim)
+        fails(
+            "owned_config/MC_owned_config_holders_silent",
+            "ExclusiveMode",
+            || go_silent(CODE, HOLDERS_SILENT_S, 0b00100),
+        ),
     ]
 }
 
@@ -1510,6 +1694,8 @@ mod tests {
             logged.olog = olog;
             assert_eq!(promised(&logged).is_some(), promises, "log on {olog:b}");
         }
+        (logged.olog, logged.down) = (0b0010, 0b1010);
+        assert!(promised(&logged).is_none(), "the log on B alone, down");
         let met = |s: &State| (succ(&m, s).into_iter()).find(|n| n.forgot[0] == 0);
         assert!(met(&t).is_none(), "met, down");
         let mut up = t;
@@ -1521,6 +1707,82 @@ mod tests {
         // (one that released the stream holds nothing: met, whatever its list, and not pulled)
         up.released = 0b1000;
         assert_eq!(met(&up).expect("met, released").wev, 0b1000);
+    }
+
+    /// Why (`release_hands`): the code's node, left out and holding a plain batch, releases the
+    /// stream only once every node of its list holds that batch too, each by its own list.
+    #[test]
+    fn a_node_left_out_hands_its_batch_to_every_node_of_its_list_first() {
+        let m = model(SHRINK_ONE_S, Start::Writer, CODE);
+        let mut s = State::default();
+        (s.list, s.retired) = ([1; N], [!0; N]);
+        for (wev, releases) in [
+            (0, true),
+            (0b0111, true),
+            (0b1000, false),
+            (0b1011, false),
+            (0b1111, true),
+        ] {
+            s.wev = wev;
+            assert_eq!(m.may_release(&s, 3), releases, "batch on {wev:b}");
+        }
+    }
+
+    /// Why (`meet_settled`): a node forgotten is met by the code only once it holds the stream by
+    /// the same list and has settled: its own list may leave it out.
+    #[test]
+    fn a_node_forgotten_is_met_once_it_is_on_the_list_and_settled() {
+        let m = model(SHRINK_ONE_S, Start::Writer, CODE);
+        let met = |d: usize, since: u8| {
+            let mut s = State::default();
+            (s.list, s.forgot[0], s.since[d]) = ([1; N], 1 << d, since);
+            succ(&m, &s).iter().any(|t| t.forgot[0] == 0)
+        };
+        assert!(met(2, 0));
+        assert!(!met(2, 0b01), "met before it settled");
+        assert!(!met(3, 0), "met, left out of its own list");
+    }
+
+    /// Why (`settle_hears`): of a stream an owner wrote, a node hears half of every list it went
+    /// by before it settles, itself counted only where it holds the log; of another, it need not.
+    #[test]
+    fn a_settle_of_an_owned_stream_hears_half_of_each_list() {
+        let settles = |lists, since, down, olog| {
+            let m = OwnedConfig {
+                lists,
+                ..model(SHRINK_ONE_S, Start::Claimed, CODE)
+            };
+            let mut s = State::default();
+            (s.list, s.since[0]) = ([lists.len() as u8 - 1; N], since);
+            (s.down, s.olog) = (down, olog);
+            succ(&m, &s).iter().any(|t| t.since[0] == 0)
+        };
+        // (ABCD, then AB: C and D down)
+        for (olog, does) in [(0, true), (0b0001, true), (0b0010, false), (0b0100, true)] {
+            let got = settles(SHRINK_HALF, 0b01, 0b1100, olog);
+            assert_eq!(got, does, "log on {olog:b}");
+        }
+        // (ABC, then A: it alone has the log)
+        assert!(!settles(SHRINK_SINGLE, 0b01, 0b0110, 0b0001));
+        assert!(settles(SHRINK_SINGLE, 0b01, 0b0100, 0b0001));
+        // (A, ABCD, A: the middle one counts as well)
+        let lists: &[u8] = &[0b0001, 0b1111, 0b0001];
+        assert!(settles(lists, 0b01, 0b1110, 0b0001));
+        assert!(!settles(lists, 0b11, 0b1110, 0b0001));
+    }
+
+    /// Why (`append_lists`): an append is acknowledged by a majority of each list a node that took
+    /// it named, a later one too.
+    #[test]
+    fn an_append_needs_a_majority_of_each_list_named() {
+        let m = model(RAISE_S, Start::Claimed, CODE);
+        let mut s = m.init()[0];
+        s.took_x = 0b00011;
+        for (heard, acks) in [(0, true), (0b01, true), (0b10, false)] {
+            s.x_heard = heard;
+            let got = succ(&m, &s).iter().any(|t| t.x_acked);
+            assert_eq!(got, acks, "lists {heard:b}");
+        }
     }
 
     /// Why (`follow_dropped`): the settle takes what a node its list leaves out holds too.
@@ -1793,7 +2055,15 @@ mod tests {
 
     /// The `pr` configs fast enough for a test built without optimisation (cargo-mutants'): the
     /// states each explores, or where it stops at the invariant it breaks.
-    const FAST: [(&str, usize); 19] = [
+    const FAST: [(&str, usize); 28] = [
+        ("owned_config/MC_owned_config_code_skip_single", 64),
+        ("owned_config/MC_owned_config_code_skip_writer", 3422),
+        ("owned_config/MC_owned_config_code_skip_lowered", 608),
+        ("owned_config/MC_owned_config_code_skip_lowered_three", 9232),
+        ("owned_config/MC_owned_config_skip_unlearned", 924),
+        ("owned_config/MC_owned_config_skip_unlearned_three", 13613),
+        ("owned_config/MC_owned_config_skip_settled_unheard", 1841),
+        ("owned_config/MC_owned_config_skip_met_unsettled", 7904),
         ("owned_config/MC_owned_config_down_forgotten", 12638),
         ("owned_config/MC_owned_config_down_met_early", 162859),
         ("owned_config/MC_owned_config_dropped_unfollowed", 6421),
@@ -1809,13 +2079,14 @@ mod tests {
         ("owned_config/MC_owned_config_no_pull", 6195),
         ("owned_config/MC_owned_config_lists_unnamed", 310),
         ("owned_config/MC_owned_config_release_unretired", 115129),
-        ("owned_config/MC_owned_config_code_shrink_single", 4831),
+        ("owned_config/MC_owned_config_code_shrink_single", 5641),
         (
             "owned_config/MC_owned_config_code_shrink_five_writer",
-            24558,
+            28674,
         ),
-        ("owned_config/MC_owned_config_copies_unpulled_writer", 24919),
-        ("owned_config/MC_owned_config_copies_unpulled_single", 4879),
+        ("owned_config/MC_owned_config_copies_unpulled_writer", 30492),
+        ("owned_config/MC_owned_config_copies_unpulled_single", 5705),
+        ("owned_config/MC_owned_config_holders_silent", 234),
     ];
 
     /// The other `pr` configs: a million states and up (CI's models job runs them, built with
@@ -1839,12 +2110,12 @@ mod tests {
         ("owned_config/MC_owned_config_retire_early", 1052017),
         ("owned_config/MC_owned_config_seal_first", 655891),
         ("owned_config/MC_owned_config_tail_first", 1802283),
-        ("owned_config/MC_owned_config_code_shrink_five", 427289),
+        ("owned_config/MC_owned_config_code_shrink_five", 589682),
         (
             "owned_config/MC_owned_config_code_shrink_five_writer_old",
-            259254,
+            357271,
         ),
-        ("owned_config/MC_owned_config_copies_unpulled", 446937),
+        ("owned_config/MC_owned_config_copies_unpulled", 623882),
     ];
 
     /// Each config of `pinned` ends as `cases` says (holds, or breaks the invariant it is for)
