@@ -451,8 +451,8 @@ says, until the active segment fills. The options:
 - An early seal takes a spare segment, as every roll does, and waits for one (the next relief
   tries again): with none ready the roll would zero-fill a whole segment on the WAL thread,
   with every append behind it. Each early seal costs the preallocator one spare's zero-fill.
-- The storage log's manifest holds 1,336 segments (49 bytes each of 64 KiB), and a roll past
-  them is refused ("A full manifest", below). With 1,000 in the log, full or cut, the node seals none early; while it is then
+- The storage log's manifest holds 1,336 segments (49 bytes each of 64 KiB; 1,335 with write caching), and
+  new writes are refused past 1,300 ("A full manifest", below). With 1,000 in the log, full or cut, the node seals none early; while it is then
   over the budget (`leader0_streams_crowded` is 1), an append to a stream that is not in RAM
   is answered `Unknown` with no copy, which a client retries, and appends to the streams in
   RAM go on. Once the node is under its budget (the segment filled, or retention dropped
