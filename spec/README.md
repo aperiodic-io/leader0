@@ -5204,6 +5204,16 @@ the time a cold claim's replay takes on a large log; a SHA-256 collision between
 one producer and sequence (assumed impossible); compatibility with clients other than rskafka
 and librdkafka (`bench/kafka`).
 
+## Asking a peer for its list of nodes: `ListPull` (`crates/models/src/list_pull.rs`)
+
+| Part | Tool | What it holds | Where |
+|---|---|---|---|
+| A node asks its peers for their lists naming its own, and a peer that goes by the same says so; lists given meanwhile, one of the same nodes, one with a node's address changed; peers of the release before, which always send theirs | `leader0-models` (`ListPull`, `pr`) | `Missed`: once a peer has answered, the asker goes by no list older than the one the peer had then. `Overheard`: a node counts a peer as going by a list only if it went by it. Rules off that fail: `version` (the hash alone), `addrs` (a key without addresses), `asked` ("the same" read as the list the node goes by when the answer comes) | `crates/models/src/list_pull.rs` |
+| The same, in the code | cluster tests against scripted and real peers | A settled cluster's pass brings no list; a peer of the release before is answered as before; "the same" is the list asked with; the ask reads alike with and without the field | `node::lists::model_list_pull`, `proto` tests, `features/metrics.feature` |
+
+Not modelled: a collision of the 64-bit hash (two lists of one version); a config's list (version 0),
+which is named without its addresses, and which no node takes from another.
+
 ## An owned stream's nodes as the list changes: `OwnedConfig` (`crates/models/src/owned_config.rs`)
 
 `spec/OWNED-CONFIG.md` has the sources (Matchmaker Paxos, Delos and its 2025 erratum), each
