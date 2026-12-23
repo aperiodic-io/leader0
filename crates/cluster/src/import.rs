@@ -771,6 +771,10 @@ mod model_copy {
                 matches!(r, ControlResp::Copy { refused: None, .. }),
                 "{r:?}"
             );
+            if q == 2 {
+                // (while it writes, with no checkpoint yet)
+                copy(&a, &b, "a/", Some(7)).await.unwrap();
+            }
         }
         copy(&a, &b, "a/", Some(7)).await.unwrap();
         let handed = |c: Option<Control>| serde_json::to_value(c.expect("a copy")).unwrap();
