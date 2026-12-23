@@ -3498,7 +3498,11 @@ domain it takes a learner of), `a_voter_silent_for_the_grace_is_replaced_and_the
 nothing was replaced), `a_node_dead_while_it_rejoined_holds_up_no_replacement` (failed first: no
 change was ever made), `a_learner_that_is_down_is_passed_over_for_one_that_answers`,
 `an_operator_s_demotion_counts_no_voter_that_rejoins_and_the_leader_s_does` (two that rejoin at once, which the model's one
-wipe does not reach; failed first: an operator's demotion was let leave two voters), and on real nodes the last five scenarios of `features/control-voters.feature`.
+wipe does not reach; failed first: an operator's demotion was let leave two voters),
+`a_leader_that_the_list_leaves_out_gives_its_vote_though_it_is_up` (`listed` at the node: only the leader itself can be left
+out and not silent, as the list is also whom it can reach), `a_voter_is_replaced_once_the_grace_is_passed_and_not_as_it_is_reached`,
+`the_leader_gives_up_on_no_rejoining_voter_that_leaves_two` (each fails under mutants the earlier tests let live), and on real
+nodes the last five scenarios of `features/control-voters.feature`.
 
 **Not verified, and why.**
 - A voter cut off from the leader alone is a crash and a return here: its vote counts for less than

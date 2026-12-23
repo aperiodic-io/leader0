@@ -4788,6 +4788,61 @@ mod model {
         });
     }
 
+    /// Why (mutants): the grace is a time to be passed, not one instant that a pass every few
+    /// seconds would miss, nor one already up when it is reached: for a voter the list leaves
+    /// out, and for one that was silent long before this leader first looked.
+    #[test]
+    fn a_voter_is_replaced_once_the_grace_is_passed_and_not_as_it_is_reached() {
+        for listed in [false, true] {
+            paused(async {
+                let c = Cluster::start_with(5, vec![1, 2, 3]).await;
+                c.learners().await;
+                let grace = Duration::from_secs(30);
+                let leader = c.node(1).unwrap().leader().unwrap();
+                let out = (1..=3).find(|&v| v != leader).unwrap();
+                if listed {
+                    c.stop(out).await;
+                    tokio::time::sleep(2 * grace).await;
+                }
+                let n = c.node(leader).unwrap();
+                let list: BTreeMap<u64, String> = (SPREAD.into_iter())
+                    .filter(|l| listed || l.0 != out)
+                    .map(|(id, d)| (id, d.into()))
+                    .collect();
+                let look = || n.replace_voter(&list, true, grace);
+                assert_eq!(look().await.unwrap(), None);
+                tokio::time::sleep(grace).await;
+                assert_eq!(look().await.unwrap(), None, "as it is reached");
+                tokio::time::sleep(Duration::from_millis(2_500)).await;
+                let made = look().await.unwrap();
+                assert!(
+                    matches!(made, Some(VoterChange::Replace { dead, .. }) if dead == out),
+                    "{made:?}"
+                );
+            });
+        }
+    }
+
+    /// Why (mutants): the voters may change between the leader's choice and its change. Giving up
+    /// on the one node that rejoins, with two voters left, is refused to the leader too.
+    #[test]
+    fn the_leader_gives_up_on_no_rejoining_voter_that_leaves_two() {
+        paused(async {
+            let c = Cluster::start_with(4, vec![1, 2, 3]).await;
+            c.learners().await;
+            let leader = c.node(1).unwrap().leader().unwrap();
+            let id = (1..=3).find(|&v| v != leader).unwrap();
+            let n = c.node(leader).unwrap();
+            let mark = ChangeMembers::SetNodes(BTreeMap::from([(id, Some(true))]));
+            n.raft.change_membership(mark, true).await.unwrap();
+            let demote = ChangeMembers::RemoveVoters(BTreeSet::from([id]));
+            n.raft.change_membership(demote, true).await.unwrap();
+            let asked = n.change_by(VoterChange::Demote(id), true).await.unwrap();
+            let why = asked.expect("it leads").expect_err("two voters left");
+            assert!(why.contains("would leave 2 voters"), "{why}");
+        });
+    }
+
     /// Why (review): a leader that had just started went by the list it held when it stopped,
     /// and took the vote of a voter a newer list had added. It waits the grace, three probes of
     /// its peers at the least, in which it learns their list.

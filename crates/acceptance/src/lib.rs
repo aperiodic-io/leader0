@@ -3788,6 +3788,59 @@ pub async fn control_elections(w: &mut Mesh, i: usize, low: u64, high: u64) {
     std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
 }
 
+#[when(
+    regex = r"^the operator gives every node the list without the node that leads the control plane$"
+)]
+pub async fn place_without_leader(w: &mut Mesh) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let leader = 'found: loop {
+        for i in (0..w.n).filter(|&i| w.is_up(i)) {
+            if gauge(w, i, "leader0_control_leader").await == 1.0 {
+                break 'found i;
+            }
+        }
+        assert!(Instant::now() < deadline, "no node leads the control plane");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let said = run_place(w, members(w, (0..w.n).filter(|&i| i != leader)));
+    assert!(
+        said.contains(&format!("with {0} of {0} nodes", w.n)),
+        "{said}"
+    );
+}
+
+#[then(
+    regex = r"^within (\d+) seconds every node of the list says the control plane has (\d+) voters, all of the list$"
+)]
+pub async fn voters_of_the_list(w: &mut Mesh, secs: u64, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let (mut listed, mut newest) = (Vec::new(), 0);
+        for i in (0..w.n).filter(|&i| w.is_up(i)) {
+            let r = w.client().control(i, &Control::Placement).await;
+            if let Ok(ControlResp::Placement { version, nodes, .. }) = r
+                && version > newest
+            {
+                (listed, newest) = (nodes.iter().map(|m| m.id as u64).collect(), version);
+            }
+        }
+        let mut seen = Vec::new();
+        for &i in &listed {
+            seen.push((i, voters_of(w, i as usize, &[]).await));
+        }
+        let good = |v: &[u64]| v.len() == count && v.iter().all(|id| listed.contains(id));
+        let all = (seen.iter()).all(|(_, v)| v.as_ref().is_ok_and(|v| good(&v.0)));
+        if !listed.is_empty() && all {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "list {newest} is of nodes {listed:?}, which say {seen:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 #[when(regex = r"^the node that leads the control plane is killed$")]
 pub async fn kill_control_leader(w: &mut Mesh) {
     let deadline = Instant::now() + Duration::from_secs(30);

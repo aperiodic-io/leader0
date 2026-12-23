@@ -451,4 +451,32 @@ mod tests {
             ]
         );
     }
+
+    /// Why (mutants): what no config's outcome or count shows. A voter that rejoins and is gone
+    /// goes before a dead voter; and one given up on with `promote_first` off is given up on.
+    #[test]
+    fn one_that_rejoins_and_is_gone_goes_first_and_goes_whole() {
+        let s = FIVE.init()[0];
+        let s = State {
+            voters: 0b0_1111,
+            rejoins: 0b1_0000,
+            up: s.up & !0b1_0001,
+            ..s
+        };
+        assert_eq!(FIVE.first(&s), 0b1_0000);
+        let first = Swap {
+            promote_first: false,
+            ..RULES
+        };
+        let s = State {
+            voters: 0b011,
+            rejoins: 0b100,
+            up: 0b1_1011,
+            leader: Some(0),
+            ..RULES.init()[0]
+        };
+        let mut made = vec![];
+        first.steps(&s, |ns, fair| made.extend((fair == DECIDE).then_some(ns)));
+        assert!(!made.is_empty() && made.iter().all(|n| n.rejoins == 0 && n.voters == 0b011));
+    }
 }

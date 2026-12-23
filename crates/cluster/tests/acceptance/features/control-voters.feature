@@ -101,12 +101,13 @@ Feature: The control plane has a fixed set of voters, and every other node is a 
     Then within 30 seconds every node that is up has confirmed its copy of the control plane
     And every node that is up goes by list 1
 
-  Scenario: A voter that the operator takes out of the list gives its vote to a node of the list
+  # The leader, which is up: any other node left out is out of the leader's reach, and would be
+  # replaced for its silence.
+  Scenario: The control plane's leader, taken out of the list, gives its vote to a node of the list
     Given a 5-node cluster with 1 MiB segments, where the nodes keep the control plane, where a voter unreachable for 6 seconds is replaced
     Then within 60 seconds every node that is up says the control plane's voters are nodes 0, 1 and 2 and its learners are nodes 3 and 4
-    When the operator gives every node the list of nodes 1, 2, 3 and 4
-    And node 0 is killed
-    Then within 60 seconds every node that is up says the control plane's voters are nodes 1, 2 and 3 and its learners are nodes 4
+    When the operator gives every node the list without the node that leads the control plane
+    Then within 60 seconds every node of the list says the control plane has 3 voters, all of the list
 
   # A setting of its own: a cluster that has its dead nodes taken out of the list
   # (`replace_after_ms`) keeps its voters as an operator left them.
