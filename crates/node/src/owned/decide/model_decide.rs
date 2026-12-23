@@ -202,13 +202,24 @@ impl OldCopy {
         Ok(self.live(floor))
     }
     fn accept(&mut self, epoch: u64, log: &[(u64, u64)], floor: u64) -> Result<bool, Refused> {
+        self.accept_as(epoch, log, floor, false)
+    }
+    /// `handed`: a copy handed off or pulled, refused only if this one has another log as new.
+    fn accept_as(
+        &mut self,
+        epoch: u64,
+        log: &[(u64, u64)],
+        floor: u64,
+        handed: bool,
+    ) -> Result<bool, Refused> {
         if !old_is_log(log) || log.last().is_none_or(|r| r.0 != epoch) {
             return Err(Refused::Malformed);
         }
         if log.iter().any(|r| r.0 < floor) {
             return Err(Refused::Deleted(floor));
         }
-        if epoch < self.fence {
+        let newer = self.log.iter().all(|r| r.0 < epoch) || self.log[..] == *log;
+        if epoch < self.fence && !(handed && newer) {
             return Err(Refused::Fenced(self.fence));
         }
         if self.log == log {
@@ -218,7 +229,7 @@ impl OldCopy {
         self.ckpt = ckpt.checked_sub(1);
         self.gone = old_carry(&self.log, self.gone, log, 0);
         self.acked = old_carry(&self.log, self.acked, log, 0).max(ckpt);
-        self.fence = epoch;
+        self.fence = self.fence.max(epoch);
         self.log = log.to_vec();
         Ok(true)
     }
@@ -411,10 +422,29 @@ fn probe_held(old: &OldCopy, copy: &Replica) -> bool {
     true
 }
 
+/// `Copy::accept`, of a copy handed off or pulled if `handed` (`decide::accept`).
+fn accept_as(
+    copy: &mut Replica,
+    epoch: u64,
+    log: &[(u64, u64)],
+    floor: u64,
+    handed: bool,
+) -> Result<bool, Refused> {
+    let next = decide::accept(copy, epoch, log, floor, handed)?;
+    if let Some(n) = &next {
+        copy.fence = n.fence;
+        copy.log = n.log.clone();
+        copy.acked = n.acked;
+        copy.ckpt = n.ckpt;
+        copy.gone = n.gone;
+    }
+    Ok(next.is_some())
+}
+
 #[derive(Clone, Debug)]
 enum Ev {
     Promise(u64, u64),
-    Accept(u64, Vec<(u64, u64)>, u64),
+    Accept(u64, Vec<(u64, u64)>, u64, bool),
     AcceptSame(u64),
     Go(u64),
     Mark {
@@ -428,7 +458,7 @@ enum Ev {
 fn events() -> impl Strategy<Value = Ev> {
     prop_oneof![
         (0u64..12, 0u64..8).prop_map(|(e, f)| Ev::Promise(e, f)),
-        accept_event().prop_map(|(e, l, f)| Ev::Accept(e, l, f)),
+        (accept_event(), any::<bool>()).prop_map(|((e, l, f), h)| Ev::Accept(e, l, f, h)),
         (0u64..6).prop_map(Ev::AcceptSame),
         prop_oneof![0u64..24, Just(u64::MAX)].prop_map(Ev::Go),
         (
@@ -469,9 +499,9 @@ proptest! {
                         prop_assert_eq!(a, OldCopy::from(&b));
                     }
                 }
-                Ev::Accept(epoch, log, floor) => {
-                    let old_r = old.accept(epoch, &log, floor);
-                    let new_r = seed.accept(epoch, &log, floor);
+                Ev::Accept(epoch, log, floor, handed) => {
+                    let old_r = old.accept_as(epoch, &log, floor, handed);
+                    let new_r = accept_as(&mut seed, epoch, &log, floor, handed);
                     prop_assert_eq!(old_r, new_r);
                     prop_assert_eq!(&old, &OldCopy::from(&seed));
                 }
@@ -862,9 +892,41 @@ fn ballot_boundaries_match_the_old_inline_checks() {
                     "accept {epoch} at {floor}"
                 );
                 assert_eq!(old, OldCopy::from(&new));
+                let (mut old, mut new) = (OldCopy::from(&copy), copy.clone());
+                assert_eq!(
+                    old.accept_as(epoch, &log, floor, true),
+                    accept_as(&mut new, epoch, &log, floor, true),
+                    "handed {epoch} at {floor}"
+                );
+                assert_eq!(old, OldCopy::from(&new));
             }
         }
     }
+}
+
+/// Why (OwnedSettle rules `under_fence`, `newest_wins`): a node a failed claim fenced at 5
+/// takes a handed log of epoch 3 over its own of epoch 2 and keeps the fence, so the owner of
+/// epoch 3 still gets no answer it counts; it takes its own log again (for how far it is held:
+/// nothing of the log changes), and no older one nor another of its epoch, and an owner's own
+/// write below the fence is refused as ever.
+#[test]
+fn a_handed_log_is_taken_under_a_newer_fence_and_the_fence_stays() {
+    let mut c = Replica {
+        fence: 5,
+        log: vec![(2, 0)],
+        ..Default::default()
+    };
+    let newer = [(2, 0), (3, 4)];
+    assert_eq!(c.accept(3, &newer, 0), Err(Refused::Fenced(5)));
+    assert_eq!(accept_as(&mut c, 3, &newer, 0, true), Ok(true));
+    assert_eq!((c.fence, &c.log[..]), (5, &newer[..]));
+    assert_eq!(accept_as(&mut c, 3, &newer, 0, true), Ok(false));
+    for (epoch, log) in [(2, &[(2, 0)][..]), (3, &[(3, 0)][..])] {
+        let r = accept_as(&mut c, epoch, log, 0, true);
+        assert_eq!(r, Err(Refused::Fenced(5)));
+    }
+    assert_eq!(c.accept(3, &newer, 0), Err(Refused::Fenced(5)));
+    assert_eq!(c.log, newer);
 }
 
 /// Why: ties in the takeover's ranking pick the same copy as before (`max_by_key` keeps the
@@ -916,5 +978,91 @@ fn a_log_with_two_runs_at_one_number_is_refused() {
         assert_eq!(new.accept(epoch, &log, 0), Err(Refused::Malformed));
         assert_eq!(old.accept(epoch, &log, 0), Err(Refused::Malformed));
         assert_eq!(new, copy);
+    }
+}
+
+fn looked(log: &[(u64, u64)], held: u64, acked: u64, ckpt: Option<u64>) -> decide::Looked {
+    let log = log.to_vec();
+    decide::Looked {
+        log,
+        held,
+        acked,
+        ckpt,
+    }
+}
+
+/// Why (OwnedSettle rule `keeps_ckpt`): the best copy may be of a node that was down as the owner
+/// told the others its mark and its checkpoint, or of an owner that took the stream over on that
+/// node alone and told nothing. A mark cut to that one's refuses the checkpoint (it lies past
+/// it), and says the log is held no further than it.
+#[test]
+fn a_pulled_copy_has_the_mark_and_the_checkpoint_of_the_others_that_agree() {
+    let log = [(1, 0)];
+    let (told, lags) = (looked(&log, 9, 9, Some(5)), looked(&log, 9, 5, None));
+    for copies in [[told.clone(), lags.clone()], [lags, told.clone()]] {
+        assert_eq!(decide::pulled(&copies), Some(told.clone()));
+    }
+    // (a newer owner's runs, from where the log before it ends)
+    let newer = [(1, 0), (2, 9)];
+    let copies = [told.clone(), looked(&newer, 9, 0, None)];
+    assert_eq!(decide::pulled(&copies), Some(looked(&newer, 9, 9, Some(5))));
+    // (one whose runs part from the older's below the checkpoint takes neither)
+    let parted = [(1, 0), (3, 4)];
+    let copies = [told, looked(&parted, 6, 2, None)];
+    assert_eq!(decide::pulled(&copies), Some(looked(&parted, 4, 2, None)));
+    assert_eq!(decide::pulled(&[looked(&[], 0, 0, None)]), None);
+}
+
+proptest! {
+    /// Why: of any copies, what a settling node takes is one a node of the replica engine takes
+    /// (`go`, a mark past the checkpoint), of the newest log, and against a reference that asks of
+    /// each number whether the copies agree on who wrote it.
+    #[test]
+    fn a_pulled_copy_is_the_newest_with_what_the_agreeing_ones_were_told(
+        raw in prop::collection::vec(
+            (prop::collection::btree_map(1u64..5, 0u64..6, 0..4), 0u64..8, 0u64..8, prop::option::of(0u64..8)),
+            0..5,
+        ),
+    ) {
+        let copies: Vec<decide::Looked> = raw
+            .into_iter()
+            .map(|(runs, held, acked, ckpt)| {
+                let mut log: Vec<(u64, u64)> = vec![];
+                for (e, at) in runs {
+                    let at = if log.is_empty() { 0 } else { at };
+                    if log.last().is_none_or(|l| l.1 < at) {
+                        log.push((e, at));
+                    }
+                }
+                looked(&log, held, acked, ckpt.filter(|k| *k < acked))
+            })
+            .collect();
+        let writer = |log: &[(u64, u64)], k: u64| log.iter().rev().find(|r| r.1 <= k).map(|r| r.0);
+        let Some(to) = decide::pulled(&copies) else {
+            prop_assert!(copies.iter().all(|c| c.log.is_empty()));
+            return Ok(());
+        };
+        let newest = copies.iter().map(|c| decide::rank(&c.log)).max().unwrap();
+        prop_assert_eq!(decide::rank(&to.log), newest);
+        let of = |c: &&decide::Looked| c.log == to.log;
+        let start = to.log.last().unwrap().1;
+        // (what a copy says of the first `n` numbers holds where the logs agree on each of them)
+        let agrees = |c: &decide::Looked, n: u64| {
+            !c.log.is_empty() && (0..n).all(|k| writer(&c.log, k) == writer(&to.log, k))
+        };
+        let acked = copies.iter().filter(|c| agrees(c, c.acked)).map(|c| c.acked).max();
+        prop_assert!(to.acked >= acked.unwrap_or(0));
+        // (a checkpoint is acknowledged, so the mark is past it)
+        let marks = |c: &decide::Looked| c.acked == to.acked && (of(&c) || agrees(c, to.acked));
+        prop_assert!(to.acked == to.ckpt.map_or(0, |k| k + 1) || copies.iter().any(marks));
+        for k in copies.iter().filter_map(|c| c.ckpt.filter(|k| agrees(c, k + 1))) {
+            prop_assert!(to.ckpt >= Some(k), "checkpoint {}", k);
+        }
+        if let Some(k) = to.ckpt {
+            prop_assert!(k < to.acked);
+            prop_assert!(copies.iter().any(|c| c.ckpt == Some(k) && agrees(c, k + 1)));
+        }
+        let most = copies.iter().filter(of).map(|c| c.held).max().unwrap_or(0);
+        prop_assert!(to.held <= most && to.held <= start.max(to.acked));
     }
 }

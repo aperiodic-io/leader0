@@ -1496,11 +1496,20 @@ the nodes the list adds, and off the nodes it leaves out.
   would read the nodes the list put the stream on, which hold none of it yet, or repair's
   batches with no copy. Each node keeps the lists it went by since it last settled
   (`PlacementFile::since`, format 3); a node not one of a stream's nodes by one of them
-  refuses a promise (`Node::owned_control`), and before it settles (`repair_pass`, every peer
-  followed) it takes, of each owned stream it holds some of and is new to, the copies of a
-  majority of the stream's nodes by each of those lists, the best as a hand-off's word
-  (`Node::pull_copies`; a node the list leaves out answers a peer's look, `Control::Owned`).
-  A majority of them unreachable for good keeps it refusing (runbooks/replace-a-node.md).
+  refuses a promise (`Node::owned_control`).
+- **A node takes the owner's log as it settles, whether it is new to the stream or stays**: of
+  each owned stream it holds some of and whose nodes the list changed, the copies of half or more
+  of the stream's nodes by each list since it last settled (one new to the stream: by
+  each list the nodes with an owner's log name too), the best as a hand-off's word
+  (`Node::pull_copies`; a node the list leaves out answers a peer's look, `Control::Owned`). A
+  stream whose copies go from 5 to 3 may have its last owner's log on the two that leave and one
+  that stays. It does so once every node goes by the list (`Node::hand_off`), so no owner takes
+  the stream over by the old one after. A copy handed off or pulled says so (`Control::Own`'s
+  `handed`): a node a later claim fenced takes it over an older log, or for how far its own is
+  held, and stays fenced; it brings the stream's checkpoint, and drops none (OwnedSettle,
+  crates/models/src/owned_settle.rs). A majority of the
+  earlier nodes unreachable for good keeps the node from settling, and one new to the stream
+  refusing (runbooks/replace-a-node.md).
 - **A stream a node has promised to an owner takes no plain writer's batch**: a node whose
   owned copy has a live fence above the stream's delete floor refuses a plain writer's local
   admission and peer replication (`store_local` with `fenced`), and holds an admitted batch's local storage under a

@@ -38,6 +38,7 @@ mod owned_coordinator;
 mod owned_group;
 mod owned_local;
 mod owned_replica;
+mod owned_settle;
 mod owned_skew;
 mod owned_writer;
 mod owner_rpc;
@@ -68,6 +69,7 @@ mod mailbox;
 mod otlp;
 mod router;
 mod session;
+mod session_store;
 mod tasks;
 
 // (the models' `crate::checker`)
@@ -115,6 +117,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(owned_group::cases());
     out.extend(owned_local::cases());
     out.extend(owned_replica::cases());
+    out.extend(owned_settle::cases());
     out.extend(owned_skew::cases());
     out.extend(owned_writer::cases());
     out.extend(owner_rpc::cases());
@@ -141,6 +144,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(otlp::cases());
     out.extend(router::cases());
     out.extend(session::cases());
+    out.extend(session_store::cases());
     out.extend(tasks::cases());
     out
 }
@@ -193,11 +197,12 @@ mod tests {
                 ("latest", latest::cases().len(), 4),
                 ("manifest_chain", manifest_chain::cases().len(), 8),
                 ("owned", owned::cases().len(), 68),
-                ("owned_config", owned_config::cases().len(), 35),
+                ("owned_config", owned_config::cases().len(), 42),
                 ("owned_coordinator", owned_coordinator::cases().len(), 4),
                 ("owned_group", owned_group::cases().len(), 4),
                 ("owned_local", owned_local::cases().len(), 6),
                 ("owned_replica", owned_replica::cases().len(), 9),
+                ("owned_settle", owned_settle::cases().len(), 29),
                 ("owned_skew", owned_skew::cases().len(), 10),
                 ("owned_writer", owned_writer::cases().len(), 37),
                 ("owner_rpc", owner_rpc::cases().len(), 8),
@@ -215,8 +220,8 @@ mod tests {
                 ("a2a", a2a::cases().len(), 6),
                 ("agui", agui::cases().len(), 6),
                 ("client_agents", client_agents::cases().len(), 7),
-                ("door_room", door_room::cases().len(), 8),
-                ("durable", durable::cases().len(), 12),
+                ("door_room", door_room::cases().len(), 10),
+                ("durable", durable::cases().len(), 15),
                 ("extents", extents::cases().len(), 9),
                 ("fork", fork::cases().len(), 7),
                 ("journal", journal::cases().len(), 5),
@@ -224,6 +229,7 @@ mod tests {
                 ("otlp", otlp::cases().len(), 7),
                 ("router", router::cases().len(), 13),
                 ("session", session::cases().len(), 8),
+                ("session_store", session_store::cases().len(), 10),
                 ("tasks", tasks::cases().len(), 7),
             ],
         );

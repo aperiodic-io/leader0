@@ -770,8 +770,56 @@ async fn session_records(w: &mut Mesh, session: String, steps: String, last: Str
     regex = r#"^agent "(\w+)", (?:an OpenAI Agents SDK Runner on a Leader0 session, )?runs turns? ((?:"[\w -]+"(?:, | and )?)+) in session "([\w/-]+)" with key "(\w+)"$"#
 )]
 async fn agent_runs(w: &mut Mesh, name: String, turns: String, session: String, key: String) {
+    let c = client(w, "the Python SDK", &key, &["agent", &session]);
+    agent(w, name, &turns, &key, c).await;
+}
+
+/// The Python SDK's program asked for `args` in the agents' project, a directory of one path on
+/// each of their machines: what the machine keeps of its own (`CLAUDE_CONFIG_DIR`) is `machine`'s.
+fn claude(w: &Mesh, machine: &str, key: &str, args: &[&str]) -> Command {
+    let mut c = client(w, "the Python SDK", key, args);
+    let (project, own) = (w.root().join("project"), w.root().join(machine));
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&own).unwrap();
+    c.current_dir(project).env("CLAUDE_CONFIG_DIR", own);
+    c
+}
+
+#[when(
+    regex = r#"^agent "(\w+)", a Claude Agent SDK client on a Leader0 session store, runs turns? ((?:"[\w -]+"(?:, | and )?)+) in (a new|the latest) session with key "(\w+)"$"#
+)]
+async fn claude_runs(w: &mut Mesh, name: String, turns: String, which: String, key: String) {
+    let how = if which == "a new" { "new" } else { "continue" };
+    let c = claude(w, &name, &key, &["claude", "claude", how]);
+    agent(w, name, &turns, &key, c).await;
+}
+
+#[then(
+    regex = r#"^the Claude Agent SDK lists the project's sessions with key "(\w+)", latest first: turns ((?:"[\w :-]+"(?:, | and )?)+), then turn "([\w -]+)"$"#
+)]
+async fn claude_lists(w: &mut Mesh, key: String, latest: String, older: String) {
+    let (ok, out, err) = ran(claude(w, "lists", &key, &["claude-sessions", "claude"]));
+    assert!(ok, "{out}{err}");
+    let of = |line: &str| serde_json::from_str::<Vec<String>>(line).unwrap();
+    let sessions: Vec<Vec<String>> = out.lines().map(of).collect();
+    assert_eq!(sessions, [named(&latest), vec![older]]);
+}
+
+#[then(
+    regex = r#"^the Claude Agent SDK's conformance suite passes on a Leader0 session store with key "(\w+)"$"#
+)]
+async fn claude_conforms(w: &mut Mesh, key: String) {
     key_taken(w, &key).await;
-    let mut c = client(w, "the Python SDK", &key, &["agent", &session]);
+    let args = ["claude-conformance", "conformance"];
+    let (ok, out, err) = ran(claude(w, "conforms", &key, &args));
+    assert!(ok, "{out}{err}");
+    // (a store a contract: the suite skips those of a method a store lacks, and ours has these)
+    assert_eq!(out.trim(), "14 stores", "{err}");
+}
+
+/// Agent `name`, the process `c`: runs each of `turns`, and is kept.
+async fn agent(w: &mut Mesh, name: String, turns: &str, key: &str, mut c: Command) {
+    key_taken(w, key).await;
     c.env("LEADER0_HOLD", w.root().join(format!("hold-{name}")))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
@@ -784,14 +832,15 @@ async fn agent_runs(w: &mut Mesh, name: String, turns: String, session: String, 
         epoch: String::new(),
         said: vec![],
     };
-    assert_eq!(r.line()["session"].as_str(), Some(session.as_str()));
-    for turn in named(&turns) {
+    assert!(r.line()["session"].is_string());
+    for turn in named(turns) {
         let said = r.step(&turn);
         assert!(
             said.get("reply").is_some(),
             "agent {name}'s turn {turn}: {said}"
         );
-        r.epoch = said["epoch"].as_str().unwrap().to_string();
+        // (its session's claim: a Claude Agent SDK client's has none)
+        r.epoch = said["epoch"].as_str().unwrap_or_default().to_string();
     }
     w.ext.get::<Replicas>().0.insert(name, r);
 }
