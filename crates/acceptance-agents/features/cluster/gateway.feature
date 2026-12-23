@@ -87,6 +87,24 @@ Feature: Tenants reach the cluster through the gateway and nothing else
   # A tenant's SDK asks the gateway as one node, and its frames door merges the stream's nodes as
   # the SDK does.
 
+  # A reader's empty poll says that it read every acknowledged batch. The tenant's SDK takes the
+  # gateway for all of the stream's nodes, and one that was down for the batches has none.
+  Scenario Outline: Through the gateway, a reader is not told it read everything by node <node>, which missed the batches
+    Given a 3-node cluster with 4 MiB segments
+    And a gateway where tenant "acme" holds a token for "acme/"
+    When node <node> is stopped
+    And a writer appends 2 batches of 2000 bytes to stream "acme/s" with 2 copies
+    And the operator sets "repair_interval_ms" to 3600000 in node <node>'s config
+    And node <node> is started
+    And node <node> says it has heard its peers since it started, within 10 seconds
+    Then the SDK of tenant "acme" reads both events of stream "acme/s"
+
+    Examples:
+      | node |
+      | 0    |
+      | 1    |
+      | 2    |
+
   Scenario Outline: Through the gateway, the newest values hold a put that node <node> missed
     Given a 3-node cluster with 4 MiB segments, where stream "acme/state" is compacted
     And a gateway where tenant "acme" holds a token for "acme/"

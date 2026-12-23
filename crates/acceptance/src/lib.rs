@@ -2560,10 +2560,20 @@ pub async fn both_or_error(w: &mut Mesh, stream: String, i: usize) {
     regex = r#"^an SDK reader of stream "([\w/-]+)" that asks node (\d+) first reads both of its events$"#
 )]
 pub async fn sdk_reads_both(w: &mut Mesh, stream: String, i: usize) {
-    let ws = w.writers.iter().rev().find(|x| x.stream == stream).unwrap();
     let mut nodes: Vec<String> = w.addrs.iter().map(|a| a.to_string()).collect();
     nodes.rotate_left(i);
     let client = leader0_client::Client::connect(&nodes, &w.token).unwrap();
+    reads_both(w, &client, stream).await;
+}
+
+#[then(regex = r#"^the SDK of tenant "(\w+)" reads both events of stream "([\w/-]+)"$"#)]
+pub async fn tenant_sdk_reads_both(w: &mut Mesh, tenant: String, stream: String) {
+    reads_both(w, &sdk_of(w, &tenant), stream).await;
+}
+
+/// A reader from the start, until a poll says it is caught up: it read the writer's two events.
+async fn reads_both(w: &Mesh, client: &leader0_client::Client, stream: String) {
+    let ws = w.writers.iter().rev().find(|x| x.stream == stream).unwrap();
     let mut c = client.consumer_at(&stream, Default::default());
     let mut got = vec![];
     for _ in 0..8 {

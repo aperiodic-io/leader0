@@ -259,6 +259,19 @@ pub fn preferred(stream: &str, nodes: usize) -> usize {
     (xxhash_rust::xxh3::xxh3_64(stream.as_bytes()) % nodes as u64) as usize
 }
 
+/// Whether a node's answer to a read past a cursor holds no batch; None: it is no such answer (a
+/// refusal, or times that do not read).
+fn says_nothing_more(f: &Frame) -> Option<bool> {
+    match f.kind {
+        Kind::Batches => Some(f.body.is_empty()),
+        Kind::TimedBatches => {
+            let (_, batches) = decode_timed_batches(f.body.clone()).ok()?;
+            Some(batches.is_empty())
+        }
+        _ => None,
+    }
+}
+
 /// The next connection: a failed accept (out of descriptors, a connection reset before it
 /// was taken) is tried again, after a pause (`retried`).
 pub async fn accepted(l: &tokio::net::TcpListener) -> tokio::net::TcpStream {
@@ -664,6 +677,11 @@ impl Gateway {
                         };
                         Frame::new(Kind::ControlResp, id, serde_json::to_vec(&r)?.into())
                     }
+                    // (and what a reader has not read: nothing only by as many of the stream's
+                    // nodes as a caught-up reader needs)
+                    Control::ReadCursor { ref stream, .. } => {
+                        self.poll(stream, first, f.body, id).await?
+                    }
                     // applied again, a delete forgets a writer that started in between: sent
                     // to one node at most
                     Control::Delete { .. } => {
@@ -719,6 +737,46 @@ impl Gateway {
         let (_, mut f) = answer.await?;
         f.req_id = id;
         Ok(f)
+    }
+
+    /// A read past a cursor (`Control::ReadCursor`). A node with nothing more may have missed an
+    /// acknowledged batch, or be passing on another's answer, and the tenant's reader takes this
+    /// door for all of the stream's nodes: the answer is batches if a node asked has any, else
+    /// nothing once `n - copies + 1` of the stream's nodes say so (`EndCoversAcked`,
+    /// crates/models/src/mesh_b.rs), as `Consumer::poll` counts them. Else a node's refusal, or
+    /// an error. The nodes are asked where the stream is at each such read, before they are read
+    /// (rule `asks_again`, crates/models/src/lists.rs), and all read at once: a frozen one costs
+    /// the tenant no more than the wait for where the stream is.
+    // Limitation: an empty read asks every node of the stream; keep the nodes for a while, as the
+    // SDKs do, if tailing tenants' empty reads cost too much
+    async fn poll(&self, stream: &str, first: usize, body: Bytes, id: u64) -> Result<Frame> {
+        let one = self.forward(first, body.clone(), id, true).await?;
+        if says_nothing_more(&one) == Some(false) {
+            return Ok(one);
+        }
+        let its = self.mc.nodes_of(stream, first).await?;
+        let need = its.len() - its.len().min(2) + 1; // the producers' copies: 2, or one node's
+        let mut asking = tokio::task::JoinSet::new();
+        for (node, _) in its {
+            let (mc, body) = (self.mc.clone(), body.clone());
+            asking.spawn(async move { mc.raw(node, Kind::Control, body).await });
+        }
+        let (mut answered, mut refused) = (0, None);
+        while let Some(r) = asking.join_next().await {
+            let Ok(mut f) = r.context("a read")? else {
+                continue;
+            };
+            f.req_id = id;
+            match says_nothing_more(&f) {
+                Some(false) => return Ok(f),
+                Some(true) if answered + 1 == need => return Ok(f),
+                Some(true) => answered += 1,
+                None => refused = Some(f),
+            }
+        }
+        refused.with_context(|| {
+            format!("a read of {stream} needs {need} nodes, {answered} answered: try again")
+        })
     }
 
     /// An append: the ack the tenant gets. Refused before any side effect when the token
@@ -1381,6 +1439,7 @@ mod props {
 mod model_latest {
     use super::*;
     use crate::admit::testing::Counted;
+    use bytes::{BufMut, BytesMut};
 
     /// A stand-in node: `answer` to `Latest` and `Position`, a refusal to anything else.
     async fn node(answer: ControlResp) -> String {
@@ -1418,6 +1477,14 @@ mod model_latest {
     async fn node_that(
         answer: impl Fn(Control) -> Option<ControlResp> + Send + Sync + 'static,
     ) -> String {
+        let json = |r| (Kind::ControlResp, serde_json::to_vec(&r).unwrap().into());
+        node_of_frames(move |c| answer(c).map(json)).await
+    }
+
+    /// `node_that`, of answers of any kind.
+    async fn node_of_frames(
+        answer: impl Fn(Control) -> Option<(Kind, Bytes)> + Send + Sync + 'static,
+    ) -> String {
         use tokio::io::AsyncWriteExt;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("tcp://{}", l.local_addr().unwrap());
@@ -1435,10 +1502,7 @@ mod model_latest {
                             }
                             _ => match serde_json::from_slice(&f.body).ok().and_then(|c| answer(c))
                             {
-                                Some(r) => {
-                                    let body = serde_json::to_vec(&r).unwrap();
-                                    Frame::new(Kind::ControlResp, f.req_id, body.into())
-                                }
+                                Some((kind, body)) => Frame::new(kind, f.req_id, body),
                                 None => {
                                     Frame::new(Kind::Error, f.req_id, Bytes::from_static(b"no"))
                                 }
@@ -1550,6 +1614,111 @@ mod model_latest {
             let sdk = leader0_client::Client::connect(&[format!("tcp://{door}")], "acme").unwrap();
             let end = sdk.end("acme/s").await.unwrap();
             assert_eq!(end.values().copied().collect::<Vec<_>>(), [2], "{nodes:?}");
+        }
+    }
+
+    /// Why (`EndCoversAcked`: crates/models/src/mesh_b.rs): a tenant's SDK reads the gateway as one
+    /// node, so an empty answer tells it that it is caught up. The gateway passed on the one of the
+    /// node it asked first, which may have missed an acknowledged batch, or not have settled. Each
+    /// of three nodes has the batch, has nothing more, says nothing yet or is down; whichever is
+    /// asked first, a poll gives the batch if a node asked has it, is empty only by two nodes, and
+    /// else is an error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_poll_through_the_door_is_empty_only_by_enough_of_the_stream_s_nodes() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Is {
+            Whole,
+            Behind,
+            Unsettled,
+            Down,
+        }
+        use Is::*;
+        let log = LogId {
+            stream: "acme/s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let batch = Batch::encode(&log, 0, &[(0, &b"x"[..])]).unwrap();
+        let cases = [
+            ([Behind, Whole, Whole], Some(1)),
+            ([Behind, Whole, Down], Some(1)),
+            ([Unsettled, Behind, Whole], Some(1)),
+            ([Down, Unsettled, Whole], Some(1)),
+            ([Behind, Behind, Unsettled], Some(0)),
+            ([Behind, Down, Behind], Some(0)),
+            ([Behind, Unsettled, Unsettled], None),
+            ([Behind, Down, Unsettled], None),
+            ([Behind, Down, Down], None),
+        ];
+        for (are, want) in cases {
+            for turn in 0..3 {
+                for times in [false, true] {
+                    let its = Arc::new(std::sync::OnceLock::<Vec<Member>>::new());
+                    let mut nodes = vec![];
+                    for i in 0..3 {
+                        let (is, its) = (are[(i + turn) % 3], its.clone());
+                        if is == Down {
+                            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                            nodes.push(format!("tcp://{}", l.local_addr().unwrap()));
+                            continue;
+                        }
+                        let mut held = BytesMut::new();
+                        if is == Whole {
+                            held.put_u32_le(batch.len() as u32);
+                            held.put_slice(&batch);
+                        }
+                        let held = held.freeze();
+                        let at = node_of_frames(move |c| match c {
+                            Control::Nodes { .. } => {
+                                let r = ControlResp::Nodes {
+                                    nodes: its.get()?.clone(),
+                                    dedup: None,
+                                    earlier: 0,
+                                };
+                                let r = serde_json::to_vec(&r).unwrap();
+                                Some((Kind::ControlResp, r.into()))
+                            }
+                            Control::ReadCursor { .. } if is == Unsettled => None,
+                            Control::ReadCursor { times: true, .. } => {
+                                let at: &[u64] = if is == Whole { &[7] } else { &[] };
+                                Some((Kind::TimedBatches, encode_timed_batches(at, &held)))
+                            }
+                            Control::ReadCursor { .. } => Some((Kind::Batches, held.clone())),
+                            _ => None,
+                        });
+                        nodes.push(at.await);
+                    }
+                    let member = |(addr, id): (&String, u32)| Member {
+                        id,
+                        domain: String::new(),
+                        addr: addr.clone(),
+                    };
+                    its.set(nodes.iter().zip(0..).map(member).collect())
+                        .unwrap();
+                    let config = serde_json::json!({"nodes": nodes, "node_token": "tok",
+                        "tokens": [{"token": "acme", "prefixes": ["acme/"]}]});
+                    let gw = open_gw(serde_json::from_value(config).unwrap()).unwrap();
+                    let door = gw.spawn_listener("127.0.0.1:0".parse().unwrap()).await;
+                    let sdk = MeshClient::new(
+                        vec![format!("tcp://{}", door.unwrap()).parse().unwrap()],
+                        "acme".into(),
+                    );
+                    let read = Control::ReadCursor {
+                        stream: "acme/s".into(),
+                        cursor: vec![],
+                        max_bytes: 1 << 20,
+                        times,
+                    };
+                    let body = Bytes::from(serde_json::to_vec(&read).unwrap());
+                    let got = sdk.unwrap().call(0, Kind::Control, body).await;
+                    let got = got.ok().map(|f| match times {
+                        true => decode_timed_batches(f.body).unwrap().1,
+                        false => f.body,
+                    });
+                    let got = got.map(|b| usize::from(!b.is_empty()));
+                    assert_eq!(got, want, "{are:?} from {turn}, times: {times}");
+                }
+            }
         }
     }
 
