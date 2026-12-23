@@ -321,8 +321,8 @@ mod model_list_pull {
                 let (id, was) = (1, rank(2, &nodes, &rules()));
                 let at = nodes[id].addr.clone();
                 let port = at.rsplit(':').next().unwrap();
-                nodes[id].addr = (1..)
-                    .map(|i| format!("tcp://127.0.0.{i}:{port}"))
+                nodes[id].addr = (0..1 << 16)
+                    .map(|i| format!("tcp://127.1.{}.{}:{port}", i >> 8, i & 255))
                     .find(|a| {
                         let mut n = nodes.clone();
                         n[id].addr = a.clone();
