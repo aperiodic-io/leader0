@@ -85,6 +85,7 @@ async fn untold(c: &One, stream: &str, evs: &[(u64, &[u8])]) {
         gone: 0,
         acked: 0,
         ckpt: None,
+        handed: false,
     };
     assert_eq!(ask(c, own).await.2, evs.len() as u64);
 }
