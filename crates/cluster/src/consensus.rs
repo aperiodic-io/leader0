@@ -24,7 +24,7 @@
 //! and promoted it again (WipedVoter, `Consensus::settle` and `Consensus::rejoin_local`), unless
 //! every other node is as new as it is: then the cluster starts for the first time.
 
-use crate::control::{Command, Edition, PlaneOf, StateOf, Tenancy};
+use crate::control::{Command, Edition, Level, PlaneOf, StateOf, Tenancy};
 use anyhow::{Context, bail};
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -464,6 +464,24 @@ impl Log {
         let _waiting = committing.start();
         commit(db, hold, write).await
     }
+}
+
+/// The prefixes that the state and the log on disk ever suspend, lifted since or not: which of
+/// the log's entries are committed is the leader's to say.
+fn suspended_on_disk<T: Tenancy>(log: &Log, machine: &Machine<T>) -> BTreeSet<String> {
+    let state = machine.applied.lock().state.clone();
+    let mut all: BTreeSet<String> = state.suspended_prefixes().cloned().collect();
+    for e in log.0.lock().entries.values() {
+        if let EntryPayload::Normal(Command::Suspend {
+            prefixes,
+            level: Some(_),
+            ..
+        }) = &e.payload
+        {
+            all.extend(prefixes.iter().cloned());
+        }
+    }
+    all
 }
 
 /// Commits `write` to `db` on a blocking thread (`blocking`: the simulation's build, on this
@@ -913,6 +931,10 @@ pub struct ConsensusOf<T: Tenancy> {
     gate: Mutex<Gate>,
     /// Its rejoin answered and not yet said as what (`settle`).
     unsaid: std::sync::atomic::AtomicBool,
+    /// The prefixes its disk had suspended as it opened (`suspended_on_disk`), and whether a
+    /// peer has said that the cluster has a log, once one answered this node's `settle`.
+    suspended: BTreeSet<String>,
+    cluster_has_log: Mutex<Option<bool>>,
     /// `settle`, while it runs.
     settling: Mutex<Option<tokio::task::JoinHandle<()>>>,
     applied: Arc<Mutex<Applied<T>>>,
@@ -1238,6 +1260,7 @@ impl<T: Tenancy> ConsensusOf<T> {
             set_rejoining(&db, true)?;
         }
         let gated = rejoining(&db)?;
+        let suspended = suspended_on_disk(&log, &machine);
         config.enable_elect = !gated;
         let store = db;
         log.0.lock().hold = cfg.hold_commit.clone();
@@ -1271,6 +1294,8 @@ impl<T: Tenancy> ConsensusOf<T> {
             raft,
             gate: Mutex::new(if gated { Gate::Shut } else { Gate::Open }),
             unsaid: Default::default(),
+            suspended,
+            cluster_has_log: Default::default(),
             settling: Mutex::new(None),
             clears: AtomicU64::new(0),
             unclear: AtomicU64::new(0),
@@ -1361,6 +1386,9 @@ impl<T: Tenancy> ConsensusOf<T> {
                 }
             }
             logged |= answers.iter().any(|(_, a)| heard(a));
+            if !answers.is_empty() {
+                *self.cluster_has_log.lock() = Some(logged);
+            }
             let now = silent(others.iter().chain(&beyond), &answers, logged);
             if let Some(now) = waits.say(now, crate::clock::tokio_now()) {
                 tracing::warn!(
@@ -2044,6 +2072,17 @@ impl<T: Tenancy> ConsensusOf<T> {
     pub fn rejoining(&self) -> bool {
         // (the gate first: `settle` sets `unsaid` before it opens it)
         *self.gate.lock() != Gate::Open || self.unsaid.load(Ordering::Acquire)
+    }
+
+    /// What is suspended of a stream as a node that has confirmed no copy since it started
+    /// has to take it (the Suspend model, `disk` and `wiped`): everything, of a prefix that its
+    /// own log had suspended as it started, and of every stream while its directory was found
+    /// empty and no peer has said that the cluster has no log. (It applied nothing that was not
+    /// in its log on disk first, so it has whatever it said it goes by: `durable`.)
+    pub fn suspended_unconfirmed(&self, stream: &str) -> Option<Level> {
+        let wiped = self.rejoining() && *self.cluster_has_log.lock() != Some(false);
+        let was = |p: &String| stream.starts_with(p.as_str());
+        (wiped || self.suspended.iter().any(was)).then_some(Level::Reads)
     }
 
     /// The state as this node has applied it.

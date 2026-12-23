@@ -3,7 +3,7 @@
 //! has none).
 
 use crate::client::{MeshClient, Writer};
-use crate::control::{NoTenants, Tenancy};
+use crate::control::{Level, NoTenants, Tenancy};
 use crate::node::{NodeConfig, NodeOf, PeerConfig};
 use crate::proto::{Control, ControlResp};
 use crate::transport::Addr;
@@ -175,6 +175,30 @@ pub enum Cmd {
         #[arg(long, default_value_t = 100)]
         limit: u32,
     },
+    /// Suspend the writes to every stream of a prefix, and with `--reads` its reads too, until
+    /// `resume`: clients are answered to ask again. Ends once every node has said that it goes
+    /// by it and has answered what it took before; `--cluster` has to name every node.
+    Suspend {
+        #[arg(long)]
+        cluster: PathBuf,
+        #[arg(long, required = true)]
+        prefix: Vec<String>,
+        #[arg(long)]
+        reads: bool,
+        /// This run's number: a command of a lower one than a prefix has seen is refused, so
+        /// one that arrives late changes nothing. The time in milliseconds, unless given.
+        #[arg(long)]
+        token: Option<u64>,
+    },
+    /// Lift the suspension of a prefix (`suspend`).
+    Resume {
+        #[arg(long)]
+        cluster: PathBuf,
+        #[arg(long, required = true)]
+        prefix: Vec<String>,
+        #[arg(long)]
+        token: Option<u64>,
+    },
     /// The control plane's voters and learners, and its leader, as one node has them. With
     /// `--promote ID`, `--demote ID` or `--replace DEAD --with ID`, after the leader made that
     /// change, one voter at a time: a learner promoted must answer and hold the log, and no
@@ -232,6 +256,85 @@ pub enum Cmd {
 pub enum Runtime {
     MultiThread,
     CurrentThread,
+}
+
+/// Commits a suspension, or its end (None), through a node that answers. Sent again while there
+/// is no leader (one may have just died): its token makes it the same command.
+async fn suspend(c: &MeshClient, of: &[String], level: Option<Level>, token: u64) -> Result<()> {
+    let asked = Control::Suspend {
+        prefixes: of.to_vec(),
+        level,
+        token,
+    };
+    println!("token {token}");
+    let mut last = None;
+    for _ in 0..30 {
+        for node in 0..c.node_count() {
+            match c.control(node, &asked).await {
+                Ok(ControlResp::Suspended { refused: None }) => return Ok(()),
+                Ok(ControlResp::Suspended { refused: Some(why) }) => {
+                    anyhow::bail!("refused: {why}")
+                }
+                Ok(r) => anyhow::bail!("unexpected {r:?}"),
+                Err(e) => last = Some(e),
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    let last = last.unwrap_or_else(|| anyhow::anyhow!("no nodes"));
+    Err(last.context(format!(
+        "whether it took is not known: run it again with --token {token}"
+    )))
+}
+
+/// Waits until every node says that the prefixes are quiet (the Suspend model, `every`). A node
+/// that is down is waited for: it may still have what it took on its way.
+async fn quiet(c: &MeshClient, of: &[String], token: u64) -> Result<()> {
+    let mut said = std::collections::BTreeSet::new();
+    let mut nodes = None;
+    for at in 0..c.node_count() {
+        for prefix in of {
+            let asked = Control::Suspension {
+                prefix: prefix.clone(),
+                token,
+            };
+            let mut told = false;
+            loop {
+                match c.control(at, &asked).await {
+                    Ok(ControlResp::Suspension {
+                        node, quiet: true, ..
+                    }) => {
+                        said.insert(node);
+                        break;
+                    }
+                    Ok(ControlResp::Suspension { now: Some(now), .. }) if now.token > token => {
+                        anyhow::bail!("a later run has suspended or lifted {prefix:?}")
+                    }
+                    r if !std::mem::replace(&mut told, true) => {
+                        eprintln!("waiting for node {at} of --cluster: {r:?}")
+                    }
+                    _ => {}
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
+        // (by a node that has answered: any may be down for now)
+        if let ControlResp::Placement { nodes: list, .. } =
+            c.control(at, &Control::Placement).await?
+        {
+            nodes = Some(list);
+        }
+    }
+    let nodes = nodes.context("no node said which the cluster's nodes are")?;
+    let missing: Vec<u32> = (nodes.iter().map(|n| n.id))
+        .filter(|id| !said.contains(id))
+        .collect();
+    anyhow::ensure!(
+        missing.is_empty(),
+        "nodes {missing:?} are in the cluster and not in --cluster: it has to name every one"
+    );
+    println!("quiet on {} nodes", nodes.len());
+    Ok(())
 }
 
 /// The change `voters` asks for, if any (clap keeps the flags apart).
@@ -638,6 +741,27 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                 serde_json::to_string_pretty(&c.control(node, &Control::Status).await?)?
             );
             Ok(())
+        }
+        Cmd::Suspend {
+            cluster,
+            prefix,
+            reads,
+            token,
+        } => {
+            let level = if reads { Level::Reads } else { Level::Writes };
+            let token = token.unwrap_or_else(leader0_node::store::now_ms);
+            let c = client_from(&cluster)?;
+            suspend(&c, &prefix, Some(level), token).await?;
+            quiet(&c, &prefix, token).await
+        }
+        Cmd::Resume {
+            cluster,
+            prefix,
+            token,
+        } => {
+            let token = token.unwrap_or_else(leader0_node::store::now_ms);
+            let c = client_from(&cluster)?;
+            suspend(&c, &prefix, None, token).await
         }
         Cmd::Voters {
             cluster,

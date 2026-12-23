@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::addon::Addon;
+use leader0_wire::control::Level;
 
 impl<A: Addon> LocalNode<A> {
     /// A live feed's batches in log order: `b` if it is due, and the batches it releases, by id
@@ -264,6 +265,8 @@ impl<A: Addon> LocalNode<A> {
             (Ident::Peer(..), Control::FetchLog { .. }) => self.permit(ident, need(&c))?,
             _ => self.allow(ident, need(&c))?,
         }
+        // (held until the answer is made: `suspend`)
+        let _admitted = self.admit_control(&c, ident)?;
         // an owner's requests to the nodes are a node's, which runs the owner (`owner`): an
         // SDK of a version before it is refused, loudly, rather than run a second owner
         if matches!(c, Control::Promise { .. } | Control::Own { .. })
@@ -382,6 +385,16 @@ impl<A: Addon> LocalNode<A> {
                         return reject(b.ident());
                     }
                 }
+                // (a suspended prefix: asked again, of this node or another, until it is lifted. A
+                // tenant's audit record is the cluster's own, and goes on)
+                let audited = |s: &str| self.cfg.audit && crate::keys::is_audit(s.as_bytes());
+                let _admitted = match stream.filter(|s| !audited(s)) {
+                    Some(s) => match self.admit(s, Level::Writes) {
+                        Ok(a) => Some(a),
+                        Err(_) => return unknown(&batch),
+                    },
+                    None => None,
+                };
                 if let Some((crc, why)) = client_refuses(ident, &batch) {
                     tracing::debug!("append refused: {why}");
                     return reject(crc);
@@ -546,8 +559,10 @@ impl<A: Addon> LocalNode<A> {
                     return self.serve_control(own, id, ident).await;
                 }
                 self.allow(ident, Need::Write(req.stream()))?;
+                let _admitted = self.admit(req.stream(), Level::Writes)?;
                 if let OwnerReq::Fork { from, .. } = &req {
                     self.allow(ident, Need::Read(from))?;
+                    self.admit(from, Level::Reads)?;
                 }
                 // (the cluster's owner, else this node's own: `Ext::owner`)
                 let answer = match self.ext().and_then(|x| x.owner(&req, &tail)) {
@@ -836,6 +851,8 @@ impl<A: Addon> LocalNode<A> {
             | Control::Placement
             | Control::Place { .. }
             | Control::Voters { .. }
+            | Control::Suspend { .. }
+            | Control::Suspension { .. }
             | Control::Lacks { .. }
             | Control::Inventory { .. }) => {
                 let x = self

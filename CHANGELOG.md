@@ -6,6 +6,11 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- `leader0-node suspend --prefix a/` stops the writes to every stream of a prefix (`--reads`: its
+  reads too), and ends once every node has answered what it took before; `leader0-node resume`
+  lifts it (docs/ARCHITECTURE.md). Once a cluster has suspended a prefix, its control plane's
+  snapshot is of format 9, which the release before refuses by name.
+
 - The model proxy records a call's path without the keys in its query (`?key=`): their values are
   `REDACTED` in the session's stream (docs/PROXY.md). A recording made before still holds them:
   delete the streams of sessions whose calls carried a key so, or replace the key.

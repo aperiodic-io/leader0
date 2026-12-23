@@ -66,6 +66,16 @@ pub enum Command {
         nodes: Vec<Member>,
         rules: Rules,
     },
+    /// Suspends what clients may do to every stream whose name starts with one of `prefixes`, or
+    /// with None lifts it, for all of them or none. `token`: the operator's run's, one for each
+    /// prefix; refused below one the state has seen for a prefix, so that a command of a run
+    /// that died changes nothing when it arrives late (the Suspend model, `token`:
+    /// crates/models/src/suspend.rs). Every node of the cluster runs a version that knows it.
+    Suspend {
+        prefixes: Vec<String>,
+        level: Option<Level>,
+        token: u64,
+    },
     /// One part of the state restored (`State::restore_commands`): a tenant's commands, or
     /// the deleted ids' (each created and deleted), applied as one, all or none. A pass of the
     /// archive then sees the part whole or not at all.
@@ -102,9 +112,29 @@ impl Command {
                     .then_some(tenant)
                     .flatten()
             }
-            Command::Logged { .. } | Command::Drained { .. } | Command::Replace { .. } => None,
+            Command::Logged { .. }
+            | Command::Drained { .. }
+            | Command::Replace { .. }
+            | Command::Suspend { .. } => None,
         }
     }
+}
+
+/// What is suspended of a prefix (`Command::Suspend`), each with what is before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    /// Appends, claims, deletes and the commits of readers' positions.
+    Writes,
+    /// Reads too, and the feeds that are open.
+    Reads,
+}
+
+/// A prefix's suspension: the highest token seen for it, and what that run left suspended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Suspension {
+    pub token: u64,
+    pub level: Option<Level>,
 }
 
 impl std::fmt::Display for Command {

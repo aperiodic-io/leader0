@@ -37,6 +37,7 @@ pub mod owned;
 pub mod panics;
 #[cfg(feature = "export")]
 pub mod parquet;
+pub mod suspend;
 pub mod tiered;
 
 /// What a suite runs its scenarios with (`run`).

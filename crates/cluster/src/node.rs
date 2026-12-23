@@ -1559,13 +1559,11 @@ impl<T: Tenancy> NodeOf<T> {
                     () = key_asked_again(ident) => None,
                 };
                 // (refused: this returns; the feed goes on at its node until the link ends)
-                if !self
-                    .local
-                    .feed_goes_on(ident, stream, req.req_id, &tx, &mut None)
-                    .await
-                {
+                let (node, mut room) = (&self.local, None);
+                let feed = node.feed_goes_on(ident, stream, req.req_id, &tx, &mut room);
+                let Some(_admitted) = feed.await else {
                     return;
-                }
+                };
                 let Some(f) = f else { continue };
                 let Some((f, mut room)) = f else { break };
                 if let Some(t) = traffic {
@@ -1697,14 +1695,14 @@ impl<T: Tenancy> NodeOf<T> {
                 }
                 Some(_) => None,
             };
-            if let Some(s) = ask
-                && !self
-                    .local
-                    .feed_goes_on(ident, &s, req_id, &tx, &mut None)
-                    .await
-            {
-                return None;
-            }
+            let _admitted = match ask {
+                Some(s) => {
+                    let mut room = None;
+                    let feed = (self.local).feed_goes_on(ident, &s, req_id, &tx, &mut room);
+                    Some(feed.await?)
+                }
+                None => None,
+            };
             let Some((p, f)) = got else { continue };
             // (the client is told, and asks again; dropping the pipes ends the rest. A node's
             // `Error` is passed on, and its pipe ends after it)
@@ -1766,6 +1764,35 @@ impl<T: Tenancy> NodeOf<T> {
                     rules: m.rules.clone(),
                     settled: self.handed_off.load(Ordering::Acquire),
                     waits: ids(self.waits()),
+                }
+            }
+            Control::Suspend {
+                prefixes,
+                level,
+                token,
+            } => {
+                let c = (self.consensus.get()).context("this node keeps no control plane")?;
+                let command = crate::control::Command::Suspend {
+                    prefixes,
+                    level,
+                    token,
+                };
+                let refused = c.propose(command).await?.err();
+                ControlResp::Suspended { refused }
+            }
+            Control::Suspension { prefix, token } => {
+                let c = (self.consensus.get()).context("this node keeps no control plane")?;
+                c.confirm().await?;
+                let now = self.plane.state().suspension(&prefix);
+                // (an open feed looks as it wakes, and ends if its stream's reads are suspended)
+                self.local.store.wake_watchers();
+                // (the Suspend model, `by_token`, then `drained`)
+                let quiet = now.is_some_and(|s| s.token == token && s.level.is_some())
+                    && self.local.drained(Duration::from_secs(1)).await;
+                ControlResp::Suspension {
+                    node: self.local.cfg.id,
+                    now,
+                    quiet,
                 }
             }
             Control::Voters { change } => {
@@ -3842,6 +3869,17 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
         Self::class_unknown(self, stream)
     }
 
+    fn suspended(&self, stream: &str) -> Option<crate::control::Level> {
+        if !self.local.cfg.control {
+            return None;
+        }
+        match self.plane.asked() {
+            Some(_) => self.plane.state().suspended(stream),
+            // (a node listens once its control plane is open: `open_control`)
+            None => (self.consensus.get()).and_then(|c| c.suspended_unconfirmed(stream)),
+        }
+    }
+
     fn owned_class(&self, stream: &str) -> bool {
         owned_by(&self.members().rules, stream)
     }
@@ -4184,6 +4222,185 @@ mod model_voters {
         let alone = Node::open(c).await.unwrap();
         let e = ask(&alone, None).await.unwrap_err().to_string();
         assert!(e.contains("keeps no control plane"), "{e}");
+    }
+}
+
+/// A suspended prefix on a node (the Suspend model, crates/models/src/suspend.rs): through the
+/// requests an operator's command and a client send.
+#[cfg(test)]
+mod model_suspend {
+    use super::*;
+    use crate::control::Level;
+
+    async fn open(dir: &std::path::Path) -> Arc<Node> {
+        let mut c = leader0_node::test_util::single(0, "a", dir.into(), "t".into());
+        c.control = true;
+        let node = Node::open(c).await.unwrap();
+        node.spawn_listeners().await.unwrap();
+        node
+    }
+
+    async fn ask(node: &Arc<Node>, c: &Control, ident: Ident) -> Result<ControlResp> {
+        let body = Bytes::from(serde_json::to_vec(c).unwrap());
+        let f = Frame::new(Kind::Control, 1, body);
+        ControlResp::decode(&node.local.handle(f, ident).await?.body)
+    }
+
+    /// Asked again until the control plane leads.
+    async fn suspend(node: &Arc<Node>, level: Option<Level>, token: u64) -> Option<String> {
+        let c = Control::Suspend {
+            prefixes: vec!["a/".into()],
+            level,
+            token,
+        };
+        for _ in 0..200 {
+            if let Ok(r) = ask(node, &c, Ident::Client).await {
+                let ControlResp::Suspended { refused } = r else {
+                    panic!("{r:?}")
+                };
+                return refused;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the control plane does not lead")
+    }
+
+    async fn quiet(node: &Arc<Node>, token: u64) -> bool {
+        let prefix = "a/".into();
+        let asked = Control::Suspension { prefix, token };
+        match ask(node, &asked, Ident::Client).await.unwrap() {
+            ControlResp::Suspension { quiet, .. } => quiet,
+            r => panic!("{r:?}"),
+        }
+    }
+
+    async fn append(node: &Arc<Node>, stream: &str, writer: &str) -> AckStatus {
+        let log = LogId {
+            stream: stream.into(),
+            writer: writer.into(),
+            epoch: 1,
+        };
+        let b = Batch::encode(&log, 0, &[(1, &b"x"[..])]).unwrap();
+        let f = Frame::new(Kind::Append, 1, crate::proto::encode_append(1, &b));
+        let f = node.local.handle(f, Ident::Client).await.unwrap();
+        parse_frame_ack(&f).unwrap().status
+    }
+
+    /// What a client is told of each kind of request to `stream`: a write, a reader's position
+    /// (a write that a reader may make), a read.
+    async fn told(node: &Arc<Node>, stream: &str, writer: &str) -> [bool; 3] {
+        let commit = serde_json::json!({"op": "commit", "stream": stream, "group": "g",
+            "cursor": [], "generation": 1});
+        let read = serde_json::json!({"op": "read_cursor", "stream": stream, "cursor": [],
+            "max_bytes": 1000});
+        let mut said = [
+            append(node, stream, writer).await == AckStatus::Ok,
+            true,
+            true,
+        ];
+        for (i, c) in [(1, commit), (2, read)] {
+            let c: Control = serde_json::from_value(c).unwrap();
+            let f = Frame::new(Kind::Control, 1, serde_json::to_vec(&c).unwrap().into());
+            if let Err(e) = node.local.handle(f, Ident::Client).await {
+                let e = e.to_string();
+                assert!(e.contains("is suspended: ask again later"), "{e}");
+                said[i] = false;
+            }
+        }
+        said
+    }
+
+    /// Why: whoever suspended a prefix copies its log, and whatever it does not refuse is lost to
+    /// the copy. Every kind of write is refused, reads too once told so, no other stream is,
+    /// nor any after it is lifted; and a run that is over changes nothing (`token`,
+    /// `by_token`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_suspended_prefix_takes_no_write_until_it_is_lifted() {
+        let d = tempfile::tempdir().unwrap();
+        let node = open(d.path()).await;
+        assert_eq!(suspend(&node, None, 1).await, None);
+        assert_eq!(told(&node, "a/s", "w1").await, [true; 3]);
+        assert_eq!(suspend(&node, Some(Level::Writes), 2).await, None);
+        assert!(quiet(&node, 2).await && !quiet(&node, 1).await);
+        assert_eq!(told(&node, "a/s", "w2").await, [false, false, true]);
+        assert_eq!(told(&node, "ab/s", "w2").await, [true; 3]);
+        assert_eq!(suspend(&node, Some(Level::Reads), 3).await, None);
+        assert!(quiet(&node, 3).await);
+        assert_eq!(told(&node, "a/s", "w2").await, [false; 3]);
+        let why = suspend(&node, None, 2)
+            .await
+            .expect("a late run is refused");
+        assert!(why.contains("a later run"), "{why}");
+        assert_eq!(told(&node, "a/s", "w2").await, [false; 3]);
+        assert_eq!(suspend(&node, None, 4).await, None);
+        assert!(!quiet(&node, 4).await, "lifted is not quiet");
+        assert_eq!(told(&node, "a/s", "w2").await, [true; 3]);
+    }
+
+    /// Why: a node that starts again serves before its copy is confirmed, and it had said that
+    /// the prefix is quiet (`disk`): what its log ever suspended is refused until then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_started_again_refuses_what_its_disk_suspends() {
+        let d = tempfile::tempdir().unwrap();
+        let node = open(d.path()).await;
+        assert_eq!(suspend(&node, Some(Level::Writes), 1).await, None);
+        node.shutdown().await;
+        drop(node);
+        let node = open(d.path()).await;
+        assert_eq!(append(&node, "a/s", "w").await, AckStatus::Unknown);
+        let c = node.consensus.get().unwrap();
+        assert_eq!(c.suspended_unconfirmed("a/s"), Some(Level::Reads));
+        assert_eq!(c.suspended_unconfirmed("b/s"), None);
+        // (and once it is confirmed, what the copy says)
+        assert_eq!(suspend(&node, None, 2).await, None);
+        c.confirm().await.unwrap();
+        assert_eq!(append(&node, "a/s", "w").await, AckStatus::Ok);
+    }
+
+    /// Why: a request admitted before the prefix was suspended writes after it (`drained`): the
+    /// node says so only once that one is answered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_is_quiet_once_what_it_admitted_is_answered() {
+        let d = tempfile::tempdir().unwrap();
+        let node = open(d.path()).await;
+        assert_eq!(suspend(&node, None, 1).await, None);
+        // (an append waits here once it is admitted)
+        let held = node.local.hold_plain_writes().await;
+        let n = node.clone();
+        let under_way = tokio::spawn(async move { append(&n, "a/s", "w").await });
+        while node.local.admissions_now() < 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(suspend(&node, Some(Level::Writes), 2).await, None);
+        assert!(!quiet(&node, 2).await);
+        assert!(!quiet(&node, 2).await, "asked again, it waits for the same");
+        drop(held);
+        assert_eq!(under_way.await.unwrap(), AckStatus::Ok);
+        assert!(quiet(&node, 2).await);
+    }
+
+    /// Why: a feed open since before would go on giving what a suspended stream's readers are to
+    /// ask elsewhere. It ends, told so, though nothing is written; and one of an unscoped token
+    /// is asked as any other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_open_feed_ends_once_its_stream_s_reads_are_suspended() {
+        let d = tempfile::tempdir().unwrap();
+        let node = open(d.path()).await;
+        assert_eq!(suspend(&node, None, 1).await, None);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Frame>(16);
+        let sub = serde_json::json!({"stream": "a/s", "cursor": []}).to_string();
+        let f = Frame::new(Kind::Subscribe, 7, Bytes::from(sub));
+        tokio::spawn(node.local.clone().push_loop(f, Ident::Client, tx));
+        assert_eq!(rx.recv().await.unwrap().kind, Kind::Push);
+        assert_eq!(suspend(&node, Some(Level::Writes), 2).await, None);
+        assert!(quiet(&node, 2).await);
+        assert_eq!(append(&node, "a/s", "w").await, AckStatus::Unknown);
+        assert_eq!(suspend(&node, Some(Level::Reads), 3).await, None);
+        assert!(quiet(&node, 3).await);
+        let end = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+        let end = end.expect("the feed ends").unwrap();
+        assert_eq!(end.kind, Kind::Error);
+        assert!(String::from_utf8_lossy(&end.body).contains("suspended"));
     }
 }
 

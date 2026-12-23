@@ -3368,6 +3368,35 @@ Not verified:
   grow it so far is refused, since a snapshot travels as one message. Sending it in parts is
   not built.
 
+## A prefix suspended: `Suspend` (`crates/models/src/suspend.rs`)
+
+**Model.** The control plane's log as one committed list, two nodes with a copy and a disk each, a
+write on each, and an operator's run with a token, which may die with a command on its way.
+**Invariant** `Quiet`: once every node has said to a run that it is, no write is stored until that
+run lifts the suspension. `MC_suspend`: 5,124 states.
+
+**Rules, each a switch with a config that turns it off and fails `Quiet`:**
+
+| Rule | Code |
+|---|---|
+| `token`: a command of a lower token than the prefix has seen is refused | `StateOf::suspend` |
+| `by_token`: a node says that it goes by this run's suspension, not some run's | `Control::Suspension` in `Node::control_cluster` |
+| `every`: the operator waits for every node | `cli::quiet` |
+| `drained`: a node says so once what it admitted is answered | `LocalNode::drained` |
+| `count_first`: a request is counted, then checked | `LocalNode::admit` |
+| `durable`: what a node goes by is in its log on disk first | `consensus::Log::append` |
+| `disk`: started again, it refuses what its log suspended until its copy is confirmed | `ConsensusOf::suspended_unconfirmed` |
+| `wiped`: with an empty directory it refuses everything until then | the same |
+
+**The code against it.** `control::props_core` (the token, the whole command or none of it, the
+snapshot, against a map); `suspend::model` (a drain against a list of the requests under way);
+`node::model_suspend` (each kind of request through a node: refused, lifted, after a restart, with
+one under way, an open feed); `features/suspend.feature` on three nodes.
+
+Not verified: that every way into a node goes through `admit` (read, and one test per kind of
+request), and a batch answered `Unknown` that repair completes after, which the model leaves out
+(its writer was not told that it is stored).
+
 ## The control plane's voters: `Voters` (`crates/models/src/voters.rs`)
 
 **Models.** Raft's log with a voter set in its entries, as openraft 0.10.1 runs it for

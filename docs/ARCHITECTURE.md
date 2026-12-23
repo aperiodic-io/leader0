@@ -945,6 +945,36 @@ nodes' clocks do not move the bound; what does is that clock's drift over one le
 machine suspended and thawed (the clock stands still: it takes keys for the rest of its lease).
 A key's expiry (`expires_ms`) is a date, by each node's wall clock.
 
+### Suspending a prefix's writes
+
+An operator who copies a prefix's streams, or compares or repairs them, needs them to stand still.
+`leader0-node suspend --cluster cluster.json --prefix a/` (more than one `--prefix`, all of them at
+once) commits it to the control plane's log (`Command::Suspend`), and ends once **every** node has
+said that it goes by it and has answered each request it took before. `--reads` suspends the
+streams' reads too, and ends their open feeds. `leader0-node resume --prefix a/` lifts it. The
+Suspend model (`crates/models/src/suspend.rs`) has a switch for each rule here.
+
+- **What a client sees.** An append is answered `Unknown`, which a client sends again, and any
+  other request with an error, "is suspended: ask again later". A reader's commit of its position
+  and an owner's claim are writes. A tenant's audit records, the nodes' repair, retention and the
+  upload to the object store go on.
+- **A run has a number**, `--token` (the time in milliseconds unless given): a command of a lower
+  one than a prefix has seen is refused, so one that an operator's lost command line sent and
+  that arrives late lifts nothing. An operator who does not know whether a command took runs it
+  again with the token it printed.
+- **It holds across restarts.** A node has what it goes by on disk before it says so. Started
+  again, and until it has confirmed its copy, it refuses what its own log had suspended; one whose
+  control directory is empty refuses every stream until it has a copy, or a peer says that the
+  cluster has no log.
+- **A node that is down is waited for**: it may hold a write it took. One that is gone for good
+  leaves the list first (docs/runbooks/replace-a-node.md).
+- **An append of unknown outcome may still be stored.** A batch that a node logged, and answered
+  `Unknown` for want of copies, is copied by repair later. Its writer was told so.
+
+Limits: 4,096 prefixes of 256 bytes, those lifted since counted too (the token each has seen
+stays). A cluster with no control plane has none of this. A snapshot that holds a suspension is of
+format 9, which the release before refuses by name; one that never had any is as before.
+
 ## The audit log: what was done to a tenant, in its own stream
 
 Off until configured (`audit: true`, with `control: true`, on every node). Each command of
