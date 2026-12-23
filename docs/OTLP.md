@@ -23,8 +23,9 @@ service's). In a service's name anything else is `_`, up to 128 bytes, and a rec
 id, so it grows with them: give its class a `retention_ms`.
 
 Give OTLP a token whose prefix takes OTLP alone. A record's stream is written without an owner,
-so an id that names a stream an agent [owns](SESSION-LOG.md) is refused (503, and the exporter
-retries the batch), and a record that arrives first keeps the agent from claiming it.
+so a record whose id names a stream an agent [owns](SESSION-LOG.md) is not stored (named in the
+answer's `partialSuccess`; the batch's others are), and a record that arrives first keeps the
+agent from claiming it.
 
 ## Which attributes fill which field
 
