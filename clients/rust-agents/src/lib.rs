@@ -178,8 +178,9 @@ pub trait ClientExt {
     /// One event of an extents stream, rebuilt by a node: for a reader that does not hold
     /// the stream's arena (a debugger opening one request). `seq` is the event's sequence
     /// number as a consumer yields it. `None`: retention took the event, or the start of the
-    /// arena it is stored against, on a node, and no node that answers holds it. An event over about 16 MiB, or one whose arena is over
-    /// `extents::REBUILD_BYTES` stored or rebuilt, is refused: read it with a consumer.
+    /// arena it is stored against, on a node, and no node that answered holds it. An event over
+    /// about 16 MiB, or one whose arena is over `extents::REBUILD_BYTES` stored or rebuilt, is
+    /// refused: read it with a consumer.
     async fn event(
         &self,
         stream: &str,
