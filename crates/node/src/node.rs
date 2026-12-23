@@ -25,6 +25,7 @@ mod repair;
 mod retention;
 mod rpc;
 mod status;
+mod suspend;
 
 use crate::addon::{Addon, NoAddon};
 use crate::keys::Presented;
@@ -153,6 +154,9 @@ pub fn control_edition(c: &Control) -> Edition {
             Edition::Cluster("the cluster's placement")
         }
         Control::Voters { .. } => Edition::Cluster("the control plane's voters"),
+        Control::Suspend { .. } | Control::Suspension { .. } => {
+            Edition::Cluster("the control plane's suspensions")
+        }
         Control::Admit { .. } => Edition::Enterprise("a tenant's rate across the cluster"),
         // (one node is a majority of 1: the design notes, decision 4)
         Control::Promise { .. }
@@ -322,6 +326,11 @@ pub mod ext {
         }
         /// Whether the stream's requests wait for the node's first copy of the tenants' classes.
         fn class_unknown(&self, stream: &str) -> bool;
+        /// What is suspended of the stream (`control::Command::Suspend`), as far as this node
+        /// knows.
+        fn suspended(&self, _stream: &str) -> Option<leader0_wire::control::Level> {
+            None
+        }
         /// Whether a request of `ident` for the stream goes to one of the stream's nodes.
         fn passes_on(&self, ident: Ident, stream: &str) -> bool;
         /// Whether the node is new to the stream since it last settled (Placement rule
@@ -510,6 +519,8 @@ pub struct LocalNode<A: Addon = NoAddon> {
     addon: std::marker::PhantomData<fn() -> A>,
     /// The node itself, for a write that outlives its caller (`to_end`).
     me: std::sync::Weak<LocalNode<A>>,
+    /// The clients' requests under way (`suspend`).
+    admissions: suspend::Admissions,
     /// The runtime the node was opened on, where the rest of such a write runs.
     rt: tokio::runtime::Handle,
     pub cfg: NodeConfig,
@@ -1658,6 +1669,8 @@ pub fn need(c: &Control) -> Need<'_> {
         | Control::Placement { .. }
         | Control::Place { .. }
         | Control::Voters { .. }
+        | Control::Suspend { .. }
+        | Control::Suspension { .. }
         | Control::Tenant { .. }
         | Control::Tenants
         | Control::Scope { .. }
@@ -1704,6 +1717,8 @@ fn on_its_nodes(c: &Control) -> Option<&str> {
         | Control::Inventory { .. }
         | Control::Placement { .. }
         | Control::Place { .. }
+        | Control::Suspend { .. }
+        | Control::Suspension { .. }
         | Control::Voters { .. }
         | Control::Lacks { .. } => None,
     }

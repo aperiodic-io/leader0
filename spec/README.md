@@ -3565,6 +3565,40 @@ Not verified:
   grow it so far is refused, since a snapshot travels as one message. Sending it in parts is
   not built.
 
+## A prefix suspended: `Suspend` (`crates/models/src/suspend.rs`)
+
+**Model.** The control plane's log as one committed list, two nodes with a copy and a disk each, a
+write on each, and an operator's run with a token, which may die with a command on its way.
+**Invariants** `Quiet`: once every node has said to a run that it is, no write is stored until that
+run lifts the suspension; `Lifted`: a prefix that a run takes over (`--take`) is not suspended by that.
+`MC_suspend`: 16,156 states.
+
+**Rules, each a switch with a config that turns it off and fails `Quiet` (the last, `Lifted`):**
+
+| Rule | Code |
+|---|---|
+| `token`: a command of a lower token than the prefix has seen is refused | `StateOf::suspend` |
+| `by_token`: a node says that it goes by this run's suspension, not some run's | `Control::Suspension` in `Node::control_cluster` |
+| `every`: the operator waits for every node | `cli::quiet` |
+| `drained`: a node says so once what it admitted is answered | `LocalNode::drained` |
+| `count_first`: a request is counted, then checked | `LocalNode::admit` |
+| `durable`: what a node goes by is in its log on disk first | `consensus::Log::append` |
+| `disk`: started again, it refuses what its log suspended until its copy is confirmed | `ConsensusOf::suspended_unconfirmed` |
+| `wiped`: with an empty directory it refuses everything until then | the same |
+| `until_copy`: it is taken for empty until then, rejoined or not, started again or not (`MC_suspend_rejoined`: the code went by the rejoin, which may be done with a log that ends before the suspension) | `consensus::wiped`, `ConsensusOf::has_a_copy` |
+| `as_it_is`: taken over, a prefix keeps what is suspended of it as the log takes the command | `StateOf::suspend`, `take` |
+
+**The code against it.** `control::props_core` (the token, the whole command or none of it, the
+snapshot, against a map); `suspend::model` (a drain against a list of the requests under way);
+`node::model_suspend` (each kind of request through a node: refused, lifted, after a restart, with
+one under way, an open feed); `consensus::model`
+(`a_wiped_node_that_rejoined_admits_nothing_until_it_has_a_copy`, failed first); `features/suspend.feature` on three nodes.
+
+Not verified: that every way into a node goes through `admit` (read, and one test per kind of
+request), and a batch answered `Unknown` that repair completes after, which the model leaves out
+(its writer was not told that it is stored). A first start is told from a cluster that lost most
+nodes' directories at once by nothing: the node admits there (docs/ARCHITECTURE.md).
+
 ## The control plane's voters: `Voters` (`crates/models/src/voters.rs`)
 
 **Models.** Raft's log with a voter set in its entries, as openraft 0.10.1 runs it for
@@ -5490,8 +5524,8 @@ and librdkafka (`bench/kafka`).
 
 | Part | Tool | What it holds | Where |
 |---|---|---|---|
-| A node asks its peers for their lists naming its own, and a peer that goes by the same says so; lists given meanwhile, one of the same nodes, one with a node's address changed; peers of the release before, which always send theirs | `leader0-models` (`ListPull`, `pr`) | `Missed`: once a peer has answered, the asker goes by no list older than the one the peer had then. `Overheard`: a node counts a peer as going by a list only if it went by it. Rules off that fail: `version` (the hash alone), `addrs` (a key without addresses), `asked` ("the same" read as the list the node goes by when the answer comes) | `crates/models/src/list_pull.rs` |
-| The same, in the code | cluster tests against scripted and real peers | A settled cluster's pass brings no list; a peer of the release before is answered as before; "the same" is the list asked with; the ask reads alike with and without the field | `node::lists::model_list_pull`, `proto` tests, `features/metrics.feature` |
+| A node asks its peers for their lists naming its own, and a peer that goes by the same says so; lists given meanwhile, one of the same nodes, one with a node's address changed; peers of the release before, which always send theirs; a list given with the one before it, or without | `leader0-models` (`ListPull`, `pr`) | `Missed`: once a peer has answered, the asker goes by no list older than the one the peer had then. `Overheard`: a node counts a peer as going by a list only if it went by it. `Unlearned`: an asker given its list without the one before it learns that one from a peer on the same list. `Mislaid`: a node says no older list was before its own than the one it left for it. Rules off that fail: `version` (the hash alone), `addrs` (a key without addresses), `asked` ("the same" read as the list the node goes by when the answer comes), `before` ("the same" without the list before), `newest` (the list before as it came, though the node left a newer) | `crates/models/src/list_pull.rs` |
+| The same, in the code | cluster tests against scripted and real peers | A settled cluster's pass brings no list; a peer of the release before is answered as before; "the same" is the list asked with; it brings the list before to a node that has not settled and went by another, and the settle under way does not go on; a node says the newest list before its own; the ask reads alike with and without the field | `node::lists::model_list_pull`, `proto` tests, `features/metrics.feature` |
 
 Not modelled: a collision of the 64-bit hash (two lists of one version); a config's list (version 0),
 which is named without its addresses, and which no node takes from another.
@@ -5516,13 +5550,20 @@ config's verdict and states, and what the code has of the design.
 |---|---|---|---|
 | An owned stream's configurations, one a claim, on up to five nodes that go by a list and settle under it at their own times: raises, shrinks and a skipped list, from an established claim, a claim's round to run, or a plain writer acknowledged on one copy | `leader0-models` (`OwnedConfig`; each `pr` config's states pinned in its tests, the bigger ones run by CI's models job alone) | `NoLostAck`, `Agreement`, `AckKept`, `ExclusiveMode`, and that a claim can still be established on a shrink below a majority of the old list. In `pr`, three and four nodes and the raise ABC to ABCDE; in `nightly`, the shrinks ABCDE to ABC and to AB, and the raise with claim 0's round to run (116M states). Every rule off fails its invariant: `settle_waits` (also on an owned stream, `nightly`), `joint_ack`, `serve_until_retired`, `pull_chain`, `release_after_retire` and the rest | `crates/models/src/owned_config.rs` |
 | A node down as a list leaves it out, and one that leaves before it hands off: a plain batch acknowledged on it alone, and a claim by the list's nodes | `OwnedConfig` (`forget_refuses`, `meet_waits`, `follow_dropped`; the code as it was fails `ExclusiveMode`: `MC_owned_config_down_forgotten`, `MC_owned_config_dropped_unfollowed`), proptest, cluster tests, acceptance | The settle follows a leaving node that answers and records one that does not; while it is recorded no claim of a stream it may hold is promised without an owner's log; it is struck off once it goes by the list, settled, and is followed. The record round-trips, and names a stream's node exactly when the reference does | `model_owner_dropped` (crates/cluster/tests/owned.rs), `node::tests::props_since` (crates/cluster), `crates/cluster/tests/acceptance/features/owned.feature` |
-| An owner's log on the nodes a list leaves out, as a stream's copies go from 5 to 3 (or 3 to 1): which copies a node takes as it settles, of which nodes, when, and under which fence | `leader0-models` (`OwnedConfig`'s `pull_copies`, by the rules the code has; `OwnedSettle`, each config's states pinned in its tests), proptest, cluster tests, acceptance | `NoLostAck`, `ExclusiveMode` and `AckHeld`, all in `pr`. The code as it was fails `NoLostAck` (`MC_owned_config_copies_unpulled`, `MC_owned_settle_gained_only`, `_early_pull`, `_fenced`); `ExclusiveMode` held (`MC_owned_config_copies_unpulled_writer`). Every node of a stream whose nodes changed takes the best copy of enough of its earlier nodes to meet every majority of them, once each goes by the list, under a newer fence too, what it lacks of it is retention's alone (`HeldStored`), and a checkpoint is neither dropped nor left behind (`CkptKept`). `decide::accept` and the replica engine agree with a reference on handed copies | `crates/models/src/owned_config.rs`, `crates/models/src/owned_settle.rs`; `owned::decide::model_decide`, `owned::replica::model_replica` (crates/node); `model_owner_shrunk` (crates/cluster/tests/owned.rs), `node::tests::model_settle_order` (crates/cluster); `owned.feature` |
+| A list a node was down for: it goes from the one before to the one after, whose only node it may be | `OwnedConfig` (`skip_learns`; without it `NoLostAck` fails: `MC_owned_config_skip_unlearned`, `_three`; `settle_hears` and `meet_settled`, which the code had, `_skip_settled_unheard`, `_skip_met_unsettled`), proptest, cluster tests, acceptance | It settles only with the nodes of the list it skipped, which the list it is given or a peer names. The field reads by the version before, and it reads that one's | `Node::adopt_after`, `Node::learn_before` (crates/cluster/src/node.rs); `model_owner_shrunk` (crates/cluster/tests/owned.rs), `owned.feature` |
+| What a reader is told by a node that was down for one list or more, of a plain stream | `leader0-models` (`SkippedLists`; states pinned), cluster tests | `EndCoversAcked`: no node says "nothing more" without an acknowledged batch, over all 224 sequences (up to the nodes' names) of four lists of two or three of three nodes, the stream on two. A list that carries the one before it does as well as one that carries every one (`MC_skips_every`, `_every_all`), as `place` gives none while two nodes have not settled. With none carried, or with `--force`, it fails: `MC_skips_one_unlearned`, `_two_unlearned`, `_back_ungated` | `crates/models/src/skips.rs`; `Node::adopt_after`, `Node::unsettled`; `props_move::a_node_taken_out_while_down_and_put_back_says_no_end`, `a_node_taken_out_by_two_lists_while_down_and_put_back_says_no_end` (crates/cluster/tests/cluster.rs) |
+| An owner's log on the nodes a list leaves out, as a stream's copies go from 5 to 3 (or 3 to 1): which copies a node takes as it settles, of which nodes, when, and under which fence | `leader0-models` (`OwnedConfig`'s `pull_copies`, by the rules the code has; `OwnedSettle`, each config's states pinned in its tests), proptest, cluster tests, acceptance | `NoLostAck`, `ExclusiveMode` and `AckHeld`, all in `pr`. The code as it was fails `NoLostAck` (`MC_owned_config_copies_unpulled`, `MC_owned_settle_gained_only`, `_early_pull`, `_fenced`); `ExclusiveMode` held (`MC_owned_config_copies_unpulled_writer`). Every node of a stream whose nodes changed takes the best copy of enough of its earlier nodes to meet every majority of them, once each goes by the list, under a newer fence too, what it lacks of it is retention's alone (`HeldStored`), and a checkpoint is neither dropped nor left behind (`CkptKept`), nor kept from a node an owner died at in its takeover (`older_marks`, `MC_owned_settle_dies_older_refused`). `decide::accept` and the replica engine agree with a reference on handed copies | `crates/models/src/owned_config.rs`, `crates/models/src/owned_settle.rs`; `owned::decide::model_decide`, `owned::replica::model_replica` (crates/node); `model_owner_shrunk` (crates/cluster/tests/owned.rs), `node::tests::model_settle_order` (crates/cluster); `owned.feature` |
 
 Not verified: in `OwnedSettle`, several list changes at once, retention and more than one entry;
-the five-node skip ABC to ABCDE to ABC (past 13.5 GB); more than one node down at a
+the five-node skip ABC to ABCDE to ABC (past 13.5 GB); an owned stream's node that skips two
+lists at once (a plain one's: `SkippedLists`), a skipped list no node says, and a node on an empty
+disk, which counts none as skipped (`Node::missed`: tests alone); more than one node down at a
 settle, more than two claims, rival claims at once (`OwnedStreams`); the per-epoch
 configurations in the code (not built); a claim whose every node joined, or was wiped, after the
 others settled without a node (they know of none: a known gap, `spec/OWNED-CONFIG.md` §4).
+A known limit, kept as a config that fails (`MC_owned_config_holders_silent`, `ExclusiveMode`): every node
+that held a stream under an earlier list is silent as a node settles without it, and a claim they
+promised completes beside a plain batch it acknowledged.
 
 ## What a reader is told while a list changes a stream's copies: `ListChange` (`crates/models/src/lists.rs`)
 
