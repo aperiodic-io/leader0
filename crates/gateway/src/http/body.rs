@@ -88,8 +88,9 @@ impl Http {
     }
 
     /// Gives back all of `room` but `keep` bytes: a request holds the room of what its body
-    /// parses to while it parses, and its body's own through the rest of it (a wait, an append,
-    /// each asking for room of its own), so one that waits is not a tenant's hold on the door.
+    /// parses to while it holds that (while it parses; a message or a task's arguments, until
+    /// they are stored), and its body's own through the rest of it, so one that waits is not a
+    /// tenant's hold on the door.
     pub fn shrink(room: &mut Option<OwnedSemaphorePermit>, keep: usize) {
         if let Some(p) = room {
             let surplus = p.num_permits().saturating_sub(keep);

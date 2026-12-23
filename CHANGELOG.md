@@ -6,6 +6,15 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- A Durable Streams `PUT` counts against its tenant's rate as every other claim of a stream does
+  (64 KiB beside its body's bytes, a fork's too, and one of a stream that is there). A request with
+  no body and no `Content-Length` is no longer charged the most a body may be.
+
+- The MCP and A2A doors hold a request's room (`inflight_bytes`) until the message, update or
+  task it carries is stored, not until it is parsed, and its write takes no more beside it.
+  An A2A send that waits, and a stream, no longer hold their message and task as parsed values
+  while they last (8 waits of 420 KB held 1 GB of memory and 3 MB of room).
+
 - A consumer is no longer told it is caught up without an acknowledged batch while the list of a
   cluster's nodes changes how many nodes a stream is on: it waits until the nodes have settled. A node
   that heard no peer since it started no longer says where a stream is.
@@ -59,6 +68,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   same door from a shell. The agent trace router (`crates/router`) is a library here: this gateway
   refuses a config with a `router` section. A stream's digest is of version 1, which its separators
   name (`leader0-chain-v1`, `leader0-digest-v1`): one made with others is refused.
+
+- The Python SDK holds a session store for the Claude Agent SDK
+  (`leader0_client.claude_agent_sdk.Leader0SessionStore`, docs/CLAUDE-AGENT-SDK.md): a session begun
+  on one machine is resumed on another, from streams of the gateway.
 
 - The SDKs' packages carry the trace codec, for the encoders of their gateway clients: the npm
   package, and the Python wheel for Linux x86_64 with glibc 2.34 or newer. Elsewhere
