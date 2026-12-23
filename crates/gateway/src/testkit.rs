@@ -154,3 +154,55 @@ pub async fn relay(node: SocketAddr) -> (SocketAddr, tokio::task::JoinHandle<()>
     });
     (via, task)
 }
+
+/// A relay to `node` that keeps what it answers while `true` is sent on the channel: a node
+/// that is slow to answer, for as long as a test looks at what waits for it.
+pub async fn stalling(node: SocketAddr) -> (SocketAddr, tokio::sync::watch::Sender<bool>) {
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let via = relay.local_addr().unwrap();
+    let (stall, stalled) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        while let Ok((from, _)) = relay.accept().await {
+            let (mut asks, mut answers) = from.into_split();
+            let (mut said, mut to) = TcpStream::connect(node).await.unwrap().into_split();
+            tokio::spawn(async move { tokio::io::copy(&mut asks, &mut to).await });
+            let mut stalled = stalled.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0; 64 << 10];
+                while let Ok(n @ 1..) = said.read(&mut buf).await
+                    && stalled.wait_for(|s| !s).await.is_ok()
+                    && answers.write_all(&buf[..n]).await.is_ok()
+                {}
+            });
+        }
+    });
+    (via, stall)
+}
+
+/// The bytes `meter` holds once they are `want`, or what it holds after 5 s.
+pub async fn holds(meter: &leader0_wire::rpc::Meter, want: usize) -> usize {
+    let end = crate::clock::now() + std::time::Duration::from_secs(5);
+    while meter.held() != want && crate::clock::now() < end {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    meter.held()
+}
+
+/// Why: the products' tests of what a request holds are only as good as this: it says what the
+/// meter holds, once that is what the test waits for.
+#[cfg(test)]
+#[tokio::test]
+async fn holds_waits_for_what_the_meter_holds() {
+    let meter = leader0_wire::rpc::Meter::new(10);
+    let held = meter.admit(4).await.unwrap();
+    let from = crate::clock::now();
+    assert_eq!(holds(&meter, 4).await, 4);
+    let took = crate::clock::now() - from;
+    assert!(took.as_secs() < 4, "at once");
+    let later = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        drop(held);
+    });
+    assert_eq!(holds(&meter, 0).await, 0);
+    later.await.unwrap();
+}
