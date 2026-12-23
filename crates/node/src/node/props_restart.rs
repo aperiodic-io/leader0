@@ -701,7 +701,8 @@ fn a_checkpoint_begun_before_another_ended_undoes_nothing_of_it() {
         let b = Batch::encode(&log, 0, &[(1, b"e")]).unwrap();
         assert!(node.append(1, b).await.is_success());
         let store = node.store.clone();
-        let first = blocking(move || store.begin()).await.unwrap();
+        let turn = store.turn().await;
+        let first = blocking(move || store.begin(turn)).await.unwrap();
         node.store.gone_below(&log, 10);
         let n = node.clone();
         let second = tokio::spawn(async move { n.checkpoint().await });

@@ -569,7 +569,7 @@ pub struct LocalNode<A: Addon = NoAddon> {
     /// Held while the cleaner copies batches forward and while a replacement takes a batch's
     /// place, so a copy never carries bytes a replacement superseded.
     pub clean: tokio::sync::Mutex<()>,
-    /// Held by a retention pass and by `relieve`: one checkpoint is taken and written at a time.
+    /// Held by a retention pass and by `relieve`. (One checkpoint at a time is `Store::turn`'s.)
     pub pass: tokio::sync::Mutex<()>,
     pub copied_bytes: AtomicU64,
     /// Of `copied_bytes`, those of deletes' rewrites: none of them spends the credit.
