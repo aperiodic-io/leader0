@@ -6,6 +6,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- A Durable Streams stream is forked (`Stream-Forked-From`) at its end as soon as its append is
+  answered. Before, a fork asked just after it could be refused with "Stream-Fork-Offset is past
+  the stream's end" (400), as the node had not heard yet that the append was acknowledged.
+
 - **Breaking, on the wire:** an acknowledgement names the nodes that hold a batch by id, not as a
   32-bit mask (peer protocol 12), so it can name node 32 and over. In the Rust SDK `Ack::nodes` is a
   `Vec<u32>`; `leader0-node demo` prints `nodes [0, 1]`, not `nodes 0b11`. Upgrade nodes and
