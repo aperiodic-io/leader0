@@ -130,6 +130,7 @@ mod model_compactor {
             export: true,
             ..Default::default()
         };
+        c.streams.insert("r".into(), class.clone());
         c.streams.insert("s".into(), class);
         LocalNode::open(c).await.unwrap()
     }
@@ -140,8 +141,12 @@ mod model_compactor {
 
     /// Appends event `seq` of the stream's log of `epoch`, and exports it in a file of its own.
     async fn export(node: &Arc<LocalNode>, epoch: u64, seq: u64) {
+        export_of(node, "s", epoch, seq).await;
+    }
+
+    async fn export_of(node: &Arc<LocalNode>, stream: &str, epoch: u64, seq: u64) {
         let log = LogId {
-            stream: "s".into(),
+            stream: stream.into(),
             writer: "w".into(),
             epoch,
         };
@@ -222,6 +227,43 @@ mod model_compactor {
             v,
             "said once, repaired once"
         );
+    }
+
+    /// Why: a delete is of its own stream. Another's events of older epochs stay, merged too.
+    #[tokio::test]
+    async fn a_delete_takes_no_other_stream_s_events() {
+        let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let node = node(data.path(), table.path()).await;
+        let mut c = Compactor::open(&table_cfg(table.path(), 2)).unwrap();
+        export(&node, 5, 0).await;
+        for seq in 0..2 {
+            export_of(&node, "r", 1, seq).await;
+        }
+        node.deleted("s", 5, now());
+        node.export_pass_at(now()).await.unwrap();
+        c.pass(now()).await.unwrap();
+        assert_eq!(c.merged(), 1);
+        assert_eq!(rows(table.path()).await, [(1, 0), (1, 1), (5, 0)]);
+    }
+
+    /// Why: a node that learns of a delete after another said its floor has the file it exported
+    /// late to remove, and that alone: no row, and no floor, goes with it.
+    #[tokio::test]
+    async fn a_file_deleted_after_its_floor_was_said_is_removed() {
+        let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let late = tempfile::tempdir().unwrap();
+        let (a, b) = (
+            node(data.path(), table.path()).await,
+            node(late.path(), table.path()).await,
+        );
+        export(&a, 5, 0).await;
+        a.deleted("s", 5, now());
+        a.export_pass_at(now()).await.unwrap();
+        export(&b, 1, 0).await;
+        assert_eq!(rows(table.path()).await, [(1, 0), (5, 0)]);
+        b.deleted("s", 5, now());
+        b.export_pass_at(now()).await.unwrap();
+        assert_eq!(rows(table.path()).await, [(5, 0)]);
     }
 
     /// Why (`floor_check`, `live_check`): a merge whose files were read before the table said a

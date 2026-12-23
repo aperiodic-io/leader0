@@ -1278,7 +1278,8 @@ pub struct File {
     pub size: u64,
     pub max_accept_ms: u64,
     pub max_epoch: u64,
-    /// Its rows' oldest epoch (0 where its `add` does not say: an earlier release's).
+    /// Its rows' oldest epoch (0 where its `add` does not say: a kind a build adds, whose
+    /// tables no compactor takes).
     pub min_epoch: u64,
 }
 
