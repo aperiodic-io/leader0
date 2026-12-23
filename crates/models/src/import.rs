@@ -5,21 +5,22 @@
 //! The source's log is one of five: some of it gone with retention, a gap in it that its writer
 //! has yet to fill (what is past it was acknowledged all the same), both, all of it gone, or some
 //! of what its nodes dropped still held by its object store. A log of an older epoch was deleted
-//! in the source, and its writer sends a batch of it again. A reader's position is copied too, by
-//! a run that may die with that request on its way.
+//! in the source, and its writer sends a batch of it again. An earlier run of the importer died
+//! with a request on its way.
 //!
 //! Actions: `Batches`, `Begins`, `Floors` (a request of the importer to one node, answered:
 //! `LocalNode::import`), `Open` (the target's suspension is lifted), `Repair` (a node takes a
 //! batch it lacks from the other), `Crash` (what the node had not on disk is gone), `Fill`,
-//! `Next` and `Again` (its writers: the gap's batch, the log's next, the deleted one's), `Move`
-//! (its reader commits a position past the copied one) and `Late` (the dead run's position arrives).
+//! `Next` and `Again` (its writers: the gap's batch, the log's next, the deleted one's), `Hold`
+//! (the target's prefix, open since, is suspended by a run of something else, which takes it for
+//! quiet) and `Late` (the dead run's request arrives).
 //!
 //! Invariants, of an open target whose nodes have repaired what they can:
 //! - `Whole`: every batch the source holds is on every node.
 //! - `Reads`: a reader from the start reads up to the log's end, or to a gap the source has too.
 //! - `Taken`: the gap's batch is taken from its writer.
 //! - `Deleted`: nothing of the deleted log is stored.
-//! - `Position`: the reader's position is where it committed it.
+//! - `Quiet`: nothing is stored under who holds the prefix now (the Suspend model's).
 //!
 //! Its rules, a switch each:
 //! - `past_gap`: the log is copied as repair does, and not as a reader reads it. Off: what is past
@@ -32,10 +33,11 @@
 //! - `every`: every node is told, as no repair says it. Off: the other's readers wait.
 //! - `on_disk`: a node answers once that is on disk. Off: a node that starts again forgot it.
 //! - `floors`: the source's deletes are copied. Off: a deleted log's batch comes back.
-//! - `token`: a request goes only into its own run's suspension. Off: a dead run's position arrives
-//!   once the target is open, and takes the reader back.
+//! - `token`: a request goes only into its own run's suspension. Off: a dead run's arrives
+//!   under a later one that copies or compares what the prefix holds.
 //!
-//! Abstracted: accept times (a unit test's), an owner's copy (the OwnedSettle model's hand-off).
+//! Abstracted: accept times (a unit test's); an owner's copy (the OwnedSettle model's hand-off); a
+//! reader's position, which is a join, so one copied late moves nothing back (the Resume model).
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
 
@@ -71,10 +73,11 @@ struct State {
     /// Its writers' batches acknowledged in the target, and one refused.
     acked: u8,
     refused: bool,
-    /// A dead run's request on its way; the reader committed a position; and was taken back.
+    /// A dead run's request on its way; another run holds the prefix;
+    /// and the request was stored under it.
     late: bool,
-    moved: bool,
-    back: bool,
+    other: bool,
+    broken: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -140,8 +143,8 @@ impl Model for Import {
                 acked: 0,
                 refused: false,
                 late: true,
-                moved: false,
-                back: false,
+                other: false,
+                broken: false,
             })
             .collect()
     }
@@ -228,15 +231,15 @@ impl Model for Import {
                 }
             }
         }
-        // Move, Late
-        if s.open && !s.moved {
-            out.push(State { moved: true, ..*s });
+        // Hold, Late
+        if s.open && !s.other {
+            out.push(State { other: true, ..*s });
         }
         if s.late {
-            let back = s.moved && !self.token;
+            let broken = s.other && !self.token;
             out.push(State {
                 late: false,
-                back,
+                broken,
                 ..*s
             });
         }
@@ -257,8 +260,8 @@ impl Model for Import {
         if s.node.iter().any(|n| n.old) {
             return Err("Deleted");
         }
-        if s.back {
-            return Err("Position");
+        if s.broken {
+            return Err("Quiet");
         }
         let both = s.node[0].held | s.node[1].held;
         if held & !both != 0 {
@@ -306,7 +309,7 @@ pub fn cases() -> Vec<Case> {
                 ..ON
             })
         }),
-        case("import/MC_import_late", Some("Position"), || {
+        case("import/MC_import_late", Some("Quiet"), || {
             run(Import { token: false, ..ON })
         }),
         case("import/MC_import_gap_gone", Some("Taken"), || {

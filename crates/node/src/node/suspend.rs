@@ -107,12 +107,25 @@ impl<A: Addon> LocalNode<A> {
     fn admit_all(&self, streams: &[&str], level: Level) -> Result<Admitted> {
         let admitted = self.admissions.count(level);
         for stream in streams {
-            let held = self.ext().and_then(|x| x.suspended(stream));
+            let held = self.ext().and_then(|x| x.suspended(stream)?.level);
             ensure!(
                 held.is_none_or(|h| h < level),
                 "stream {stream:?} is suspended: ask again later"
             );
         }
+        Ok(admitted)
+    }
+
+    /// Admits a request of a copy into `stream` (`Import`), under the suspension its run made and
+    /// no other: counted as the writes are, so that a later run's suspension waits for it (the
+    /// Import model, `token`).
+    pub(super) fn admit_import(&self, stream: &str, token: Option<u64>) -> Result<Admitted> {
+        let admitted = self.admissions.count(Level::Writes);
+        let held = (self.ext()).and_then(|x| x.suspended(stream).filter(|s| s.level.is_some()));
+        ensure!(
+            held.map(|s| s.token) == token && token != Some(0),
+            "stream {stream:?} is not under the copy's token {token:?}: {held:?}"
+        );
         Ok(admitted)
     }
 

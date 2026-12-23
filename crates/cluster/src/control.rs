@@ -424,15 +424,13 @@ impl<T: Tenancy> StateOf<T> {
         on.map(|(p, _)| p)
     }
 
-    /// What is suspended of a stream: the most that any prefix of its name says.
+    /// What is suspended of a stream, and by which run: the most that any prefix of its name says.
     // ponytail: every prefix is looked at (4,096 at most); by the name's own prefixes if a request
     // ever notices
-    pub fn suspended(&self, stream: &str) -> Option<Level> {
-        let of = self
-            .suspended
-            .iter()
-            .filter(|(p, _)| stream.starts_with(p.as_str()));
-        of.filter_map(|(_, s)| s.level).max()
+    pub fn suspended(&self, stream: &str) -> Option<Suspension> {
+        let of =
+            (self.suspended.iter()).filter(|(p, s)| s.level.is_some() && stream.starts_with(*p));
+        of.map(|(_, s)| *s).max_by_key(|s| (s.level, s.token))
     }
 
     /// The list of nodes the control plane gave last, if it gave one.
@@ -1004,8 +1002,8 @@ mod props_core {
                     proptest::prop_assert_eq!(is, want.get(p).copied());
                 }
                 let at = |p| want.get(p).and_then(|w: &(u64, Option<Level>)| w.1);
-                proptest::prop_assert_eq!(state.suspended("a/x"), at("a/"));
-                proptest::prop_assert_eq!(state.suspended("a/b/x"), at("a/").max(at("a/b/")));
+                proptest::prop_assert_eq!(state.suspended("a/x").and_then(|s| s.level), at("a/"));
+                proptest::prop_assert_eq!(state.suspended("a/b/x").and_then(|s| s.level), at("a/").max(at("a/b/")));
                 proptest::prop_assert_eq!(state.suspended("a"), None);
                 let snap = state.encode();
                 proptest::prop_assert!(snap.len() <= state.bytes() + 64);

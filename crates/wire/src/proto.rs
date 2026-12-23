@@ -957,6 +957,10 @@ pub enum Kind {
     /// peer goes in one too (`OwnerReq::Peer`). Peer protocol 11 (`OWNER_PROTOCOL`): a node of
     /// a version before it refuses the frame (an unknown kind).
     Owner = 19,
+    /// What a copy of a prefix's streams into another cluster asks of a node of either
+    /// (`import::Import`), and its answer (`import::Imported`, or `TimedBatches`), each
+    /// `encode_owner`'s body. A node of a version before it refuses the frame (an unknown kind).
+    Import = 20,
 }
 
 /// What a node answers a client's `Control::Promise` or `Control::Own` (an owner run by an SDK
@@ -997,6 +1001,7 @@ impl Kind {
             17 => Kind::TimedBatches,
             18 => Kind::ReplicateTimed,
             19 => Kind::Owner,
+            20 => Kind::Import,
             _ => bail!("unknown frame kind {v}"),
         })
     }

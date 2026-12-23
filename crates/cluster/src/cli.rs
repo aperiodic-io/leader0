@@ -199,6 +199,23 @@ pub enum Cmd {
         #[arg(long)]
         token: Option<u64>,
     },
+    /// Copy every stream of a prefix, and the readers' positions in them, from one cluster into
+    /// another: the same batches, under the same sequences and with their accept times. Copied
+    /// again it goes on from what the target has. Suspend the prefix's writes in the source
+    /// (`suspend`) before the last copy, or what it takes meanwhile may stay behind.
+    Copy {
+        /// The source's client config, which names every node of it.
+        #[arg(long)]
+        from: PathBuf,
+        /// The target's.
+        #[arg(long)]
+        cluster: PathBuf,
+        #[arg(long, required = true)]
+        prefix: Vec<String>,
+        /// The token of the target's suspension of the prefix (`suspend`), if it is under one.
+        #[arg(long)]
+        token: Option<u64>,
+    },
     /// The control plane's voters and learners, and its leader, as one node has them. With
     /// `--promote ID`, `--demote ID` or `--replace DEAD --with ID`, after the leader made that
     /// change, one voter at a time: a learner promoted must answer and hold the log, and no
@@ -785,6 +802,29 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             let token = token.unwrap_or_else(leader0_node::store::now_ms);
             let c = client_from(&cluster)?;
             suspend(&c, &prefix, None, token).await
+        }
+        Cmd::Copy {
+            from,
+            cluster,
+            prefix,
+            token,
+        } => {
+            let client = |path| -> Result<_> {
+                let mut c = client_from(path)?;
+                // (what a node answers may wait for its disk)
+                let c1 = std::sync::Arc::get_mut(&mut c).expect("not shared");
+                c1.rpc_timeout = std::time::Duration::from_secs(30);
+                Ok(c)
+            };
+            let (from, to) = (client(&from)?, client(&cluster)?);
+            for p in prefix {
+                let c = crate::import::copy(&from, &to, &p, token).await?;
+                println!(
+                    "{p}: {} streams, {} batches of {} bytes and {} positions copied",
+                    c.streams, c.batches, c.bytes, c.positions
+                );
+            }
+            Ok(())
         }
         Cmd::Voters {
             cluster,

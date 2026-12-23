@@ -3874,14 +3874,21 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
         Self::class_unknown(self, stream)
     }
 
-    fn suspended(&self, stream: &str) -> Option<crate::control::Level> {
+    fn suspended(&self, stream: &str) -> Option<crate::control::Suspension> {
         if !self.local.cfg.control {
             return None;
         }
         match self.plane.asked() {
             Some(_) => self.plane.state().suspended(stream),
             // (a node listens once its control plane is open: `open_control`)
-            None => (self.consensus.get()).and_then(|c| c.suspended_unconfirmed(stream)),
+            // (by no run: `LocalNode::import` goes through none)
+            None => {
+                let level = (self.consensus.get()).and_then(|c| c.suspended_unconfirmed(stream));
+                level.map(|l| crate::control::Suspension {
+                    token: 0,
+                    level: Some(l),
+                })
+            }
         }
     }
 

@@ -1,0 +1,131 @@
+//! A prefix copied into another cluster by an operator (features/copy.feature).
+
+use super::*;
+
+/// The token of the other cluster's suspension.
+const TOKEN: &str = "7";
+
+/// Another world: as many nodes, configured alike.
+#[given("another cluster like it")]
+pub async fn another(w: &mut Mesh) {
+    let mut other = Mesh::default();
+    let root = w.root().join("node-0.json");
+    let c: serde_json::Value = serde_json::from_slice(&std::fs::read(root).unwrap()).unwrap();
+    let mb = |k: &str| c[k].as_u64().map(|b| b >> 20);
+    let retention = mb("retention_bytes").map_or(String::new(), |b| b.to_string());
+    let none = String::new;
+    super::cluster(
+        &mut other,
+        w.n,
+        mb("segment_bytes").unwrap(),
+        retention,
+        none(),
+        none(),
+        none(),
+        none(),
+        none(),
+        ", where the nodes keep the control plane".into(),
+        none(),
+        none(),
+        none(),
+        none(),
+        none(),
+    )
+    .await;
+    w.other = Some(Box::new(other));
+}
+
+#[when(
+    regex = r#"^the operator suspends the reads and writes to prefix "([\w/-]+)" in the other cluster$"#
+)]
+pub async fn suspends_there(w: &mut Mesh, prefix: String) {
+    let other = w.other.as_ref().unwrap();
+    let args = ["suspend", "--reads", "--token", TOKEN, "--prefix", &prefix];
+    let (ok, said) = operator(other, &args).await;
+    assert!(ok, "{said}");
+    w.token_there = Some(TOKEN.into());
+}
+
+#[when(regex = r#"^the operator resumes prefix "([\w/-]+)" in the other cluster$"#)]
+pub async fn resumes_there(w: &mut Mesh, prefix: String) {
+    let other = w.other.as_ref().unwrap();
+    let args = ["resume", "--token", TOKEN, "--prefix", &prefix];
+    let (ok, said) = operator(other, &args).await;
+    assert!(ok, "{said}");
+}
+
+#[when(regex = r#"^the operator copies prefix "([\w/-]+)" to the other cluster$"#)]
+pub async fn copies(w: &mut Mesh, prefix: String) {
+    let from = w.root().join("cluster.json");
+    let mut args = vec![
+        "copy",
+        "--prefix",
+        &prefix,
+        "--from",
+        from.to_str().unwrap(),
+    ];
+    if let Some(t) = &w.token_there {
+        args.extend(["--token", t]);
+    }
+    let (ok, said) = operator(w.other.as_ref().unwrap(), &args).await;
+    assert!(ok && said.contains("1 streams"), "{said}");
+}
+
+#[when("every node of the other cluster is killed and started")]
+pub async fn restarted_there(w: &mut Mesh) {
+    let other = w.other.as_mut().unwrap();
+    for i in 0..other.n {
+        other.kill(i);
+    }
+    for i in 0..other.n {
+        other.start(i);
+    }
+}
+
+/// From here on the steps are about the other cluster, and the writers go on there.
+#[when("the clients go over to the other cluster")]
+pub async fn go_over(w: &mut Mesh) {
+    let mut other = w.other.take().unwrap();
+    std::mem::swap(w, &mut other);
+    w.writers = std::mem::take(&mut other.writers);
+    // (the first cluster goes on: nothing of the second's needs it, and nothing says so)
+    w.other = Some(other);
+}
+
+#[then("every node is whole to the end of the writer's stream, and no longer holds its beginning")]
+pub async fn whole_to_the_end(w: &mut Mesh) {
+    let ws = w.writers.last().unwrap();
+    let c = Control::Read {
+        stream: ws.stream.clone(),
+        from_time_us: 0,
+        limit: 1,
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for i in 0..w.n {
+        loop {
+            let ControlResp::Read { coverage, .. } = w.client().control(i, &c).await.unwrap()
+            else {
+                panic!("not a read")
+            };
+            // (an append's copies past those it waited for arrive a moment later)
+            if coverage
+                .iter()
+                .any(|f| f.log.writer == ws.name && f.contiguous == ws.acked)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "node {i}: {coverage:?}, {}",
+                ws.acked
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let read = tenant_read(&w.client(), i, &ws.stream).await.unwrap();
+        assert!(
+            !read.is_empty() && (read.len() as u64) < ws.acked,
+            "{}",
+            read.len()
+        );
+    }
+}
