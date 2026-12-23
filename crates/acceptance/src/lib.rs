@@ -597,7 +597,7 @@ pub fn patch(path: &Path, offset: u64, bytes: &[u8]) {
 // ---------------------------------------------------------------------------
 
 #[given(
-    regex = r#"^a (\d+)-node cluster with (\d+) MiB segments(?: and (\d+) MiB retention)?(?:, where stream "([\w/*-]+)" (?:retains (\d+) MiB|keeps (\d+) seconds|has (\d+) copies|is (compacted|owned)))?((?:, where (?:a batch is acknowledged once written|idle streams leave RAM|the nodes keep the control plane|every node votes in the control plane|the nodes keep an audit log|the nodes serve TLS|its copies are not bounded|a log held at a gap counts after a second|the nodes keep a dedup window|only a scenario's repair runs|a stream holds at most \d+ writer logs|a feed holds at most \d+ batches behind gaps|a compacted stream holds at most \d+ bytes))*)(?:, with (\d+) KiB for streams in RAM)?(?:, where a node unreachable for (\d+) seconds is replaced)?(?:, where tenant "(\w+)" holds a token for "([\w/]+)"(?: at (\d+) KiB a second)? and peers have their own token)?$"#
+    regex = r#"^a (\d+)-node cluster with (\d+) MiB segments(?: and (\d+) MiB retention)?(?:, where stream "([\w/*-]+)" (?:retains (\d+) MiB|keeps (\d+) seconds|has (\d+) copies|is (compacted|owned)))?((?:, where (?:a batch is acknowledged once written|idle streams leave RAM|the nodes keep the control plane|every node votes in the control plane|the nodes keep an audit log|the nodes serve TLS|its copies are not bounded|a log held at a gap counts after a second|the nodes keep a dedup window|only a scenario's repair runs|a stream holds at most \d+ writer logs|a feed holds at most \d+ batches behind gaps|a compacted stream holds at most \d+ bytes))*)(?:, with (\d+) KiB for streams in RAM)?(?:, where a ((?:node|voter) unreachable for \d+) seconds is replaced)?(?:, where tenant "(\w+)" holds a token for "([\w/]+)"(?: at (\d+) KiB a second)? and peers have their own token)?$"#
 )]
 #[allow(clippy::too_many_arguments)]
 pub async fn cluster(
@@ -718,8 +718,12 @@ pub async fn cluster(
         if audit {
             v["audit"] = true.into();
         }
-        if let Ok(secs) = replace_s.parse::<u64>() {
-            v["replace_after_ms"] = (secs * 1000).into();
+        if let Some((who, secs)) = replace_s.split_once(" unreachable for ") {
+            let field = match who {
+                "voter" => "replace_voters_after_ms",
+                _ => "replace_after_ms",
+            };
+            v[field] = (secs.parse::<u64>().unwrap() * 1000).into();
         }
         if w.lossy.is_some() || flags.contains("only a scenario's repair runs") {
             // a copy a node lost is not quietly brought back, nor a stream handed off or a
@@ -7372,6 +7376,25 @@ pub async fn set_flag(w: &mut Mesh, how: String, field: String, to: String, i: u
         _ => drop(v.as_object_mut().unwrap().remove(&field)),
     }
     std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+}
+
+/// One node at a time, each back with a leader before the next goes: a voter wiped or down with
+/// another would be two of three.
+#[when(regex = r#"^the nodes are restarted one by one with "(\w+)" (set to \d+|on|removed)$"#)]
+pub async fn rolling_setting(w: &mut Mesh, field: String, to: String) {
+    for i in (0..w.n).filter(|&i| w.is_up(i)).collect::<Vec<_>>() {
+        w.kill(i);
+        let (p, mut v) = node_config(w, i);
+        match to.strip_prefix("set to ") {
+            Some(n) => v[&field] = n.parse::<u64>().unwrap().into(),
+            None if to == "on" => v[&field] = true.into(),
+            None => drop(v.as_object_mut().unwrap().remove(&field)),
+        }
+        std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+        w.start(i);
+        w.wait_ready(i).await;
+        control_confirmed(w, 60).await;
+    }
 }
 
 #[when(regex = r#"^the tenant "(\w+)" follows (\d+) streams under "([\w/-]+)" with one feed$"#)]

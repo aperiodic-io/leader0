@@ -8935,7 +8935,8 @@ mod model_accept {
 
 /// Why: which voter is replaced is `Consensus::replace_voter`'s; that a node asks for it, with the
 /// list it goes by, is its own loop's (`open_control`). Over TCP, a voter stopped for longer than
-/// `replace_after_ms` gives its place to the learner; unset, it stays a voter.
+/// `replace_voters_after_ms` gives its place to the learner; unset, it stays a voter, whatever
+/// `replace_after_ms` says of the list.
 mod model_voter_replaced {
     use super::*;
 
@@ -8947,12 +8948,13 @@ mod model_voter_replaced {
     }
 
     /// Of four nodes the first three vote. The voters once node 2 has been stopped for a while.
-    async fn after_a_stop(replace_after_ms: Option<u64>, want: &[u64]) -> Vec<u64> {
+    async fn after_a_stop(voters_after: Option<u64>, want: &[u64]) -> Vec<u64> {
         let mut c = cluster(4, &["a", "b", "c", "d"]);
         for cfg in &mut c.cfgs {
             cfg.control = true;
             cfg.repair_interval_ms = 300;
-            cfg.replace_after_ms = replace_after_ms;
+            cfg.replace_voters_after_ms = voters_after;
+            cfg.replace_after_ms = voters_after.is_none().then_some(4_000);
         }
         let mut nodes = vec![];
         for i in 0..4 {
@@ -8983,7 +8985,7 @@ mod model_voter_replaced {
         while voters(&mc, 0).await != want && t.elapsed() < PATIENCE {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        if replace_after_ms.is_none() {
+        if voters_after.is_none() {
             tokio::time::sleep(Duration::from_secs(15)).await;
         }
         voters(&mc, 0).await

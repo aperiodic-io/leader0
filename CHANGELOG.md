@@ -6,7 +6,7 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
-- With `replace_after_ms` set, the control plane's leader replaces a voter that has not answered
+- With the new `replace_voters_after_ms` set, the control plane's leader replaces a voter that has not answered
   for that long, or that the operator's list leaves out, with a learner. Before, an operator ran
   `leader0-node voters --replace`, and another voter down meanwhile stopped the control plane.
   Unset (the default), nothing changes.

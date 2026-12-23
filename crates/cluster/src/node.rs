@@ -1343,7 +1343,11 @@ impl<T: Tenancy> NodeOf<T> {
             }
         });
         let node = Arc::downgrade(self);
-        let grace = self.local.cfg.replace_after_ms.map(Duration::from_millis);
+        let grace = self
+            .local
+            .cfg
+            .replace_voters_after_ms
+            .map(Duration::from_millis);
         tokio::spawn(async move {
             // (said when it changes, not every quarter of a lease: `/metrics` has how long)
             let mut answered = true;

@@ -20,7 +20,7 @@
 //! the log and counts toward no quorum. From then on the log says who votes, not the config:
 //! an operator promotes a learner, demotes a voter, or replaces a dead voter
 //! (`Consensus::change`), one voter at a time (the Voters model, crates/models/src/voters.rs), and
-//! with `replace_after_ms` the leader replaces one that is gone (`Consensus::replace_voter`).
+//! with `replace_voters_after_ms` the leader replaces one that is gone (`Consensus::replace_voter`).
 //! A node that finds its directory empty is not a voter until a leader has seen it hold the log
 //! and promoted it again (WipedVoter, `Consensus::settle` and `Consensus::rejoin_local`), unless
 //! every other node is as new as it is: then the cluster starts for the first time.
@@ -1778,7 +1778,7 @@ impl<T: Tenancy> ConsensusOf<T> {
         Ok(())
     }
 
-    /// The leader's replacement of a voter with no operator (`NodeConfig::replace_after_ms`;
+    /// The leader's replacement of a voter with no operator (`NodeConfig::replace_voters_after_ms`;
     /// the VoterSwap model, crates/models/src/voter_swap.rs), called after every confirmation
     /// of the node's copy: a voter it has not heard from for `grace`, or that the operator's
     /// list (`by_list`) leaves out, gives its place to a learner of the `list` (id, failure

@@ -3469,6 +3469,14 @@ start, those that rejoin counted); `Fixed` (never more than one over). **Livenes
 `Heals`, under weak fairness of the leader's two changes and of an election where none leads: once
 faults stop, no voter is gone while a learner that is up could take its place.
 
+**The setting** (`replace_voters_after_ms`, off by default). Off on every node: `Untouched`, the voters are
+those the operator left, whatever fails, and so nothing heals (`MC_voter_swap_off` fails `Heals`, 3,966
+states). On at some nodes only, as during the rolling restart that turns it on or off:
+`MC_voter_swap_mixed`, 44,918 states, keeps every invariant; whether it heals depends on who leads.
+On real nodes, "An operator turns the replacement of voters on, and off again" and "A dead node is taken
+out of the list and stays a voter unless its vote is to be replaced too" (failed first: `replace_after_ms`
+took the vote as well).
+
 | Rule | Code | Off: fails |
 |---|---|---|
 | `up_only`: only a learner that answers is promoted | `replace_voter`'s `spare` (heard within a lease, and holds what the leader applied) | `MC_voter_swap_down`: `Available` |
@@ -3484,7 +3492,7 @@ directory lost. At the code:
 domain it takes a learner of), `a_voter_silent_for_the_grace_is_replaced_and_the_log_goes_on_without_another`,
 `a_swap_half_made_is_finished_and_a_voter_the_list_leaves_out_is_replaced` (each failed first:
 nothing was replaced), `a_node_dead_while_it_rejoined_holds_up_no_replacement` (failed first: no
-change was ever made), `a_learner_that_is_down_is_passed_over_for_one_that_answers`, and on real nodes the last two scenarios of `features/control-voters.feature`.
+change was ever made), `a_learner_that_is_down_is_passed_over_for_one_that_answers`, and on real nodes the last five scenarios of `features/control-voters.feature`.
 
 **Not verified, and why.**
 - A voter cut off from the leader alone is a crash and a return here: its vote counts for less than

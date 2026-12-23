@@ -845,7 +845,7 @@ nothing.
   nothing. The leader adds every node of the list that the log lacks as a learner, and removes
   a learner the list leaves out (`Consensus::reconcile`, after each confirmation that succeeded, in a task of its own so that
   a change waiting on the voters holds up no confirmation); a voter
-  the list leaves out stays a voter until an operator changes it, or, with `replace_after_ms`,
+  the list leaves out stays a voter until an operator changes it, or, with `replace_voters_after_ms`,
   the leader does (below).
 - **An operator changes the voters one at a time**, through any node (`leader0-node voters
   --cluster cluster.json [--promote ID | --demote ID | --replace DEAD --with ID]`,
@@ -867,7 +867,7 @@ nothing.
   fewest voters a demotion may leave are counted of the membership's nodes. A wiped voter
   probes the voters the answers name as well as its config's nodes (a voter a newer list
   added).
-- **With `replace_after_ms` set the leader replaces a voter by itself** (`Consensus::replace_voter`,
+- **With `replace_voters_after_ms` set the leader replaces a voter by itself** (`Consensus::replace_voter`,
   after each confirmation; the VoterSwap model, `crates/models/src/voter_swap.rs`): one it has not
   heard from for that long (since it leads, if it never did), one that was rejoining first; else
   one that the operator's list leaves out, up or not, the leader itself too, once it has led for as
@@ -882,11 +882,17 @@ nothing.
   three that hold the log: it waits for the rejoin, or for that node's own silence. Fewer than three voters are left to the operator, as
   one lost of two leaves no majority to make a change. A voter cut off from the leader and not
   dead is replaced too, and is a learner when it is back: no stream moves for it. Unset (the
-  default), only an operator changes the voters.
+  default), only an operator changes the voters, whatever `replace_after_ms` says of the list: that
+  one takes a dead node out of the list, this one takes its vote, and either is set without the other.
+  It is turned on, changed or off by a rolling restart, and what counts is the setting of the node that
+  leads: with some nodes on and some off voters are replaced or not as one or the other leads, and
+  nothing worse. Turned off in the middle of a swap it may leave one voter too many
+  (`leader0-node voters` shows it; `--demote` the one gone). Every node must know the voter set's
+  learners (message version 5) first.
 - **A cluster upgraded from a release where every node voted keeps every node a voter**: its
   log says so. The operator shrinks it with `--demote`, one voter at a time, when it suits;
   nothing changes the voters by itself during a rolling upgrade, but for one gone, with
-  `replace_after_ms` set (above). (The alternative, a shrink at
+  `replace_voters_after_ms` set (above). (The alternative, a shrink at
   the first start of the new release, would be a membership change made by whichever node
   leads in the middle of the rollout.)
 - **Formats.** Control-plane messages are version 5 (`consensus::WIRE`: `Change`, and a
@@ -1693,9 +1699,9 @@ then put each of its streams back on `target_copies` nodes. Off by default.
 Limits.
 - **Only a list an operator gave** (`place`, version 1 or more) is ever replaced: the lists of
   the nodes' configs (version 0) are each node's own, and nothing checks they agree.
-- **Its place among the control plane's voters is a change of its own**, which the same grace
-  starts ("The control plane's voters"): a learner takes it. With no learner left the dead node
-  stays a voter, and once a majority of the voters is down there is no leader, and nothing more is
+- **Its place among the control plane's voters is a change of its own**: a learner takes it if
+  `replace_voters_after_ms` is set too ("The control plane's voters"), or by an operator's hand. Until
+  then, or with no learner left, the dead node stays a voter, and once a majority of the voters is down there is no leader, and nothing more is
   replaced.
 - **A false positive spends the margin.** A node cut off from the leader for longer than the
   grace, while up, is taken out like a dead one (it hands off when it is back). If another

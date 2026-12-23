@@ -244,14 +244,22 @@ impl<A: Addon> LocalNode<A> {
             cfg.replace_after_ms.is_none() || cfg.control,
             "replace_after_ms needs control: the control plane's leader replaces a node"
         );
+        anyhow::ensure!(
+            cfg.replace_voters_after_ms.is_none() || cfg.control,
+            "replace_voters_after_ms needs control: the control plane's leader replaces a voter"
+        );
         // (a peer is gone after `MISSES` probes in a row, each up to a repair interval and an
         // RPC timeout apart: a shorter grace would not be the grace)
         let least = MISSES as u64 * (cfg.repair_interval_ms + cfg.rpc_timeout_ms);
-        if let Some(after) = cfg.replace_after_ms {
+        for (field, after) in [
+            ("replace_after_ms", cfg.replace_after_ms),
+            ("replace_voters_after_ms", cfg.replace_voters_after_ms),
+        ] {
             anyhow::ensure!(
-                after >= least,
-                "replace_after_ms {after}: at least {least} ({MISSES} times repair_interval_ms \
-                 and rpc_timeout_ms), or a node is replaced for missing fewer probes"
+                after.is_none_or(|after| after >= least),
+                "{field} {}: at least {least} ({MISSES} times repair_interval_ms \
+                 and rpc_timeout_ms), or a node is replaced for missing fewer probes",
+                after.unwrap_or_default()
             );
         }
         // the node's age limit drops a segment whole, held by the store or not; its byte cap

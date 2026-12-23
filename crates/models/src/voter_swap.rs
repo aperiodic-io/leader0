@@ -22,6 +22,11 @@
 //!   before it held the log again) goes before a voter. Off, of three voters and one that
 //!   rejoins, a voter gone is chosen for ever, whose demotion alone is refused (`Heals`).
 //!
+//! `on` is the setting (`replace_voters_after_ms`), a node each. Off on every node, the set is the
+//! one the operator left (`Untouched`), and nothing heals it (`MC_voter_swap_off`). On at some
+//! only, as while it is turned on or off node by node, a leader that has it off leaves a
+//! swap half made: the invariants hold (`MC_voter_swap_mixed`), and only a leader that has it on heals.
+//!
 //! Invariants: no change takes a set a majority of which is up to one it is not of
 //! (`Available`), nor leaves fewer than three voters that hold the log (`Floor`); never fewer
 //! voters than at the start, those that rejoin counted (`Least`), nor more than one over
@@ -63,6 +68,8 @@ struct Swap {
     finish: bool,
     listed: bool,
     rejoin_first: bool,
+    /// The nodes whose config has the replacement on: a leader that is not one of them makes none.
+    on: u8,
 }
 
 const RULES: Swap = Swap {
@@ -73,6 +80,7 @@ const RULES: Swap = Swap {
     finish: true,
     listed: true,
     rejoin_first: true,
+    on: 0xff,
 };
 const FIVE: Swap = Swap {
     nodes: 7,
@@ -124,7 +132,8 @@ impl Swap {
 
     fn steps(&self, s: &State, mut to: impl FnMut(State, u64)) {
         let live = majority_up(s.voters, s.up);
-        if s.leader.is_some() && live {
+        let decides = s.leader.is_some_and(|l| self.on & (1 << l) != 0);
+        if decides && live {
             match s.then {
                 // Second: the other change of the swap, once the first is committed.
                 Some((add, remove)) => to(
@@ -297,6 +306,9 @@ impl Model for Swap {
     }
 
     fn check_inv(&self, s: &State, _: bool) -> Result<(), &'static str> {
+        if self.on == 0 && s.voters | s.rejoins != ((1u16 << self.voters) - 1) as u8 {
+            return Err("Untouched");
+        }
         let n = (s.voters | s.rejoins).count_ones();
         if n < self.voters {
             return Err("Least");
@@ -352,9 +364,18 @@ fn run(m: Swap) -> CheckResult {
 
 type Row = (&'static str, Option<&'static str>, fn() -> CheckResult);
 
-const CASES: [Row; 7] = [
+const CASES: [Row; 9] = [
     ("voter_swap/MC_voter_swap", None, || run(RULES)),
     ("voter_swap/MC_voter_swap_five", None, || run(FIVE)),
+    ("voter_swap/MC_voter_swap_mixed", None, || {
+        check_safety(&Swap {
+            on: 0b01010,
+            ..RULES
+        })
+    }),
+    ("voter_swap/MC_voter_swap_off", Some("Heals"), || {
+        run(Swap { on: 0, ..RULES })
+    }),
     ("voter_swap/MC_voter_swap_down", Some("Available"), || {
         run(Swap {
             up_only: false,
@@ -423,6 +444,11 @@ mod tests {
                 r.distinct
             })
             .collect();
-        assert_eq!(got, [65_832, 607_106, 611, 139, 5_708, 47_292, 65_548]);
+        assert_eq!(
+            got,
+            [
+                65_832, 607_106, 44_918, 3_966, 611, 139, 5_708, 47_292, 65_548
+            ]
+        );
     }
 }
