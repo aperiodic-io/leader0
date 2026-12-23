@@ -14,8 +14,8 @@
 //! newest list of it (`go_by_log`, at its next confirmation), and by a newer one a peer has
 //! (`Node::repair_peer`).
 //!
-//! That is a node with the setting on (`place_through_log`, `on`: a bit a node). One with it off, or
-//! of the release before, goes by a peer's list alone and takes a list handed to it directly. With it
+//! That is a node with the setting on (`place_through_log`, `on`: a bit a node). One with it off
+//! goes by a peer's list alone and takes a list handed to it directly. With it
 //! off on every node nothing is agreed: two givers make two lists of one version (`MC_list_log_off`
 //! fails `OneList`: what the setting is for). `turns` turns it on, or off, a node at a
 //! time (docs/runbooks/replace-a-node.md): each once all are up and go by one list, and none is given.
@@ -51,7 +51,7 @@
 //!
 //! Bounds: three nodes that all vote, one down at a time and two stops in all; two givers, each
 //! of one list and at most one answer lost. The nodes start on a list of version 1 given before
-//! the log had any, as an upgraded cluster's.
+//! the log had any, with the setting off.
 
 use crate::checker::{Case, CheckResult, FairModel, Model, check_liveness};
 

@@ -3540,8 +3540,8 @@ and on one list and none is being given (1,074,906 and 1,076,989).
 `model_place_logged` in `crates/cluster/tests/cluster.rs` and `cli::model_place` (the first: each failed first: a second list of a version
 was taken, a list was taken without a majority, and a node not handed the list never had it), the
 gate (`cli::props::a_list_the_log_gave_and_no_node_goes_by_yet_stands_in_the_way_of_the_next`, failed
-first), the answer's codec and the release before's reading of it
-(`proto::props::a_placement_says_logged_and_the_version_before_reads_it`), and on real nodes
+first), the answer's codec
+(`proto::props::a_placement_says_whether_and_what_the_log_gave`), and on real nodes
 `features/place-log.feature`.
 
 **Not verified, and why.**
@@ -3557,8 +3557,6 @@ first), the answer's codec and the release before's reading of it
 - What a class owned rules out (`adopt_clean`) is not in the model: that a node gives no list its log's
   last one rules out is `a_node_just_back_gives_no_list_that_the_log_s_last_one_rules_out`, and that a list
   nodes cannot go by holds up no later one `a_list_that_nodes_cannot_go_by_holds_up_no_later_one`.
-- The `place` of a release before hands a list to every node whatever they answer: `one_mode` is a rule of
-  this release's command. A node with the setting on commits it all the same.
 - A node that cannot go by a committed list (it holds a plain writer's batch of a class the list makes
   owned: `adopt_clean`) stays on its own, and says so in its log. Only the node asked looks before the
   commit, as only it knows what it holds.

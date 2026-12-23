@@ -2206,12 +2206,10 @@ pub enum ControlResp {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         waits: Vec<u32>,
         /// The node gives a list it is sent (`Control::Place`) through the control plane's log
-        /// (`place_through_log`). One that says nothing has that off, or is of a version before
-        /// it, and would take a list the log refused: no list is given while some say so and
-        /// some do not (ListLog rule `one_mode`).
+        /// (`place_through_log`). None: it has that off, and would take a list the log refused, so
+        /// no list is given while the nodes differ (ListLog rule `one_mode`).
         /// It is the version of the last list the log gave (0: none), which may be newer than any
         /// a node goes by, if none can go by it: the next is given a version above it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         logged: Option<u64>,
     },
     /// To a `Control::Placement` that named the asker's list: this node goes by that very list.
@@ -2860,28 +2858,12 @@ mod props {
         assert!(past.is_err(), "a frame past MAX_FRAME_BYTES was written");
     }
 
-    /// A `Placement` as a version before `logged` reads and writes it.
-    #[derive(Debug, PartialEq, Serialize, Deserialize)]
-    #[serde(tag = "op", rename_all = "snake_case")]
-    enum Before {
-        Placement {
-            version: u64,
-            nodes: Vec<Member>,
-            #[serde(flatten)]
-            rules: Rules,
-            #[serde(default)]
-            settled: bool,
-            #[serde(default, skip_serializing_if = "Vec::is_empty")]
-            waits: Vec<u32>,
-        },
-    }
-
     proptest! {
-        /// Why: whoever gives a list hands it to the nodes that say `logged` alone (ListLog
-        /// rule `one_mode`). A node of the version before must read as one that does not,
-        /// and must read this version's answer as it did, or a rollout stops repair.
+        /// Why: `place` gives no list while the nodes differ in the setting, and makes the next
+        /// one from the version the log gave last (ListLog rules `one_mode`, `gate`): a node's
+        /// answer must say both as they are, a node with the setting off too.
         #[test]
-        fn a_placement_says_logged_and_the_version_before_reads_it(
+        fn a_placement_says_whether_and_what_the_log_gave(
             version in any::<u64>(),
             ids in proptest::collection::vec(any::<u32>(), 0..5),
             target_copies in any::<u8>(),
@@ -2900,23 +2882,17 @@ mod props {
             };
             let now = ControlResp::Placement {
                 version,
-                nodes: nodes.clone(),
-                rules: rules.clone(),
+                nodes,
+                rules,
                 settled,
-                waits: waits.clone(),
+                waits,
                 logged,
             };
-            let before = Before::Placement { version, nodes, rules, settled, waits };
             let bytes = serde_json::to_vec(&now).unwrap();
             let back: ControlResp = serde_json::from_slice(&bytes).unwrap();
             prop_assert_eq!(serde_json::to_vec(&back).unwrap(), bytes.clone());
             let said = matches!(back, ControlResp::Placement { logged: l, .. } if l == logged);
             prop_assert!(said, "logged is lost");
-            prop_assert_eq!(&serde_json::from_slice::<Before>(&bytes).unwrap(), &before);
-            let old = serde_json::to_vec(&before).unwrap();
-            let read: ControlResp = serde_json::from_slice(&old).unwrap();
-            let unsaid = matches!(read, ControlResp::Placement { logged: None, .. });
-            prop_assert!(unsaid, "a node that says nothing was read as logged");
         }
     }
 

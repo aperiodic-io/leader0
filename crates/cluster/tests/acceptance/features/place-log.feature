@@ -95,26 +95,3 @@ Feature: The list of nodes an operator gives is agreed once, through the control
     When node 2 is killed
     And the operator sets "place_through_log" in node 2's config
     Then node 2 refuses to start, saying "place_through_log needs control"
-
-  # The commit this release comes from, whose nodes take a list handed to them and do not say
-  # that they commit one (the build of that commit is why it is nightly).
-  @nightly
-  @cluster
-  Scenario: Lists are given all through a rolling upgrade, to nodes of both releases
-    Given nodes of the commit this release comes from
-    And a 3-node cluster with 1 MiB segments, where the nodes keep the control plane
-    When the operator gives every node the list of all 3 nodes
-    And the cluster has settled
-    And node 0 is restarted on this release
-    And the cluster has settled
-    And the operator gives every node the list of all 3 nodes
-    Then every node up goes by list 2
-    When node 1 is restarted on this release
-    And node 2 is restarted on this release
-    And the cluster has settled
-    And the operator gives every node the list of all 3 nodes
-    Then every node up goes by list 3
-    When the nodes are restarted one by one with "place_through_log" on
-    And the cluster has settled
-    And the operator gives every node the list of all 3 nodes
-    Then every node up goes by list 4
