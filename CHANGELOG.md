@@ -13,10 +13,15 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   commit of a reader's position still goes to one node at a time: the first after a node freezes
   may time out, the ones after it do not. So does a delete (its outcome is then unknown).
 
-- A delete, and a list of streams, cost one timeout at most however many nodes do not answer, and a
-  third of one once those are known to be down. The node that takes the request asks all the others
-  at once; it asked them one after another, a timeout for each question, and a tenant's delete
-  timed out while any node was frozen.
+- A delete, and a list of streams, wait about one timeout however many nodes do not answer, and a
+  third of one for nodes that take no connection. The node that takes the request asks all the
+  others at once; it asked them one after another, a timeout for each question, and a tenant's
+  delete timed out while any node was frozen.
+
+- A delete made while its stream moves between nodes no longer misses a writer or an owner known
+  only to nodes that did not answer. It is refused until all but one of the stream's nodes answer,
+  counted before the move and after it. A node counts once it has told both its writers and its
+  owner.
 
 - **Breaking, on the wire:** an acknowledgement names the nodes that hold a batch by id, not as a
   32-bit mask (peer protocol 12), so it can name node 32 and over. In the Rust SDK `Ack::nodes` is a

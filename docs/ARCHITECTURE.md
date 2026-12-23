@@ -1237,8 +1237,8 @@ the nodes and not on all. A stream is on `target_copies` nodes (3), or as many a
   taken to the rest by repair (a read of it on another node a moment later may be the one
   before); a delete's record reaches every node, so a node that takes a stream later (a
   changed list) already knows what was deleted.
-- **A delete asks the stream's nodes** for its writers, and returns once each of them that is
-  up has applied it. A conflict under one identity is settled by a majority of the stream's
+- **A delete asks the stream's nodes** for its writers and its owner, and returns once each of
+  them that answered has applied it; one that did not has it a moment later, or from repair. A conflict under one identity is settled by a majority of the stream's
   nodes.
 
 Limits.
@@ -1264,9 +1264,8 @@ Limits.
   feed's connection, and a delete's, is dialled the same way: a dial asks nothing of a node. A
   commit of a reader's position and a delete are on one node at a time: the first one after a
   node freezes with its connection open can time out at the tenant. A node asked for the list of
-  streams, or given a delete, asks all its peers at once (`Node::ask_peers`): one timeout for
-  those that do not answer, and once their links are let go, the third of one a dial is given. A
-  delete then waits for the nodes that answered, and the others have it from repair.
+  streams, or given a delete, asks all its peers at once (`Node::ask_peers`): about one timeout
+  for those that do not answer, and once their links are let go, the third of one a dial is given.
 - **Upgrading a cluster of more nodes than `target_copies`**: a node of the version before
   still stores what a client hands it and copies it to peers of its own choosing, and the
   upgraded nodes that are not the stream's refuse those copies. Until every node is upgraded,
@@ -1610,8 +1609,10 @@ the nodes the list adds, and off the nodes it leaves out.
   requests on until it is stopped. A peer's connection is accepted by the peers' token from
   any node id but the node's own: a node that joins asks before the others list it, and one
   that leaves hands off after they no longer do.
-- **A delete during a move** asks every node for the stream's writers and counts the answers
-  of the stream's nodes: a leaving node may hold writers the new nodes do not yet.
+- **A delete during a move** asks every node for the stream's writers, and is refused unless
+  all but one of the stream's nodes answer, by the new list and by each one before it that the
+  node has not settled past: a leaving node may hold writers the new nodes do not yet
+  (`deletes/Counted`, rule EachList).
 - **Operators see** `leader0_placement_version`, `leader0_streams_leaving` (streams a node is
   handing off), `leader0_streams_released_total` and `leader0_settled_without{node}` (a node
   left out while it was down: docs/runbooks/replace-a-node.md, step 5).

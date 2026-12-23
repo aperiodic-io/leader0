@@ -9540,6 +9540,183 @@ pub(crate) fn list_answer() -> Bytes {
     Bytes::from(serde_json::to_vec(&r).unwrap())
 }
 
+/// What a delete goes by of the nodes it asks (leader0-models `deletes/Counted`).
+mod props_counted {
+    use super::*;
+    use crate::rpc::read_frame;
+    use bytes::BytesMut;
+    use proptest::prelude::*;
+    use tokio::io::AsyncWriteExt;
+
+    proptest! {
+        /// Why: a batch is acknowledged on two of a stream's nodes, by the list its sender went
+        /// by. A delete that hears all but one of the nodes of each list hears of it; one more
+        /// silent, and the batch may be on the two it did not hear.
+        #[test]
+        fn a_delete_goes_on_only_if_no_two_nodes_of_a_list_are_unheard(
+            lists in prop::collection::vec(1u32..64, 1..4), heard in 0u32..64,
+        ) {
+            let short = |l: &u32| {
+                let unheard = (0..6).filter(|i| l >> i & 1 == 1 && heard >> i & 1 == 0).count();
+                // (a stream on one node: that node)
+                unheard > 1 || (unheard == 1 && l.count_ones() == 1)
+            };
+            let said = unheard(&lists, heard);
+            prop_assert_eq!(said.is_some(), lists.iter().any(short));
+            if let Some((need, on)) = said {
+                prop_assert!(on < need && need <= 5, "{on}, not {need}");
+            }
+        }
+    }
+
+    /// A peer, as node `id`: which of a delete's two questions it answers (another is
+    /// refused), and how long it takes to acknowledge a batch. The batches it acknowledged.
+    async fn peer(id: u32, answers: [bool; 2], ack: Duration) -> (String, Arc<AtomicUsize>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("tcp://{}", l.local_addr().unwrap());
+        let acked = Arc::new(AtomicUsize::new(0));
+        let n = acked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let n = n.clone();
+                tokio::spawn(async move {
+                    let mut buf = BytesMut::new();
+                    while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
+                        let json = |r: ControlResp| serde_json::to_vec(&r).unwrap().into();
+                        let (kind, body): (Kind, Bytes) = match f.kind {
+                            Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec().into()),
+                            Kind::ReplicateTimed => {
+                                tokio::time::sleep(ack).await;
+                                let b = decode_replicate_timed(f.body).unwrap().1[0].1.clone();
+                                n.fetch_add(1, Ordering::SeqCst);
+                                let a = Ack {
+                                    status: AckStatus::Ok,
+                                    copies: 1,
+                                    nodes: vec![id],
+                                    crc: ack_crc(Batch::parse(b).unwrap().ident()),
+                                };
+                                (Kind::Ack, encode_acks(&[a]))
+                            }
+                            _ => match serde_json::from_slice(&f.body) {
+                                Ok(Control::Placement) => (Kind::ControlResp, list_answer()),
+                                Ok(Control::CursorAt { .. }) if answers[0] => {
+                                    let r = json(ControlResp::Cursor {
+                                        cursor: Some(vec![]),
+                                        order: vec![],
+                                        generation: 0,
+                                    });
+                                    (Kind::ControlResp, r)
+                                }
+                                Ok(Control::Owned { .. }) if answers[1] => {
+                                    (
+                                        Kind::ControlResp,
+                                        json(ControlResp::Copy {
+                                            // (the owner a delete is to go above)
+                                            fence: 7,
+                                            log: vec![],
+                                            held: 0,
+                                            refused: None,
+                                            ckpt: None,
+                                            acked: 0,
+                                            lists: vec![],
+                                            floor: 0,
+                                        }),
+                                    )
+                                }
+                                _ => (Kind::Error, Bytes::from_static(b"refused")),
+                            },
+                        };
+                        let mut out = BytesMut::new();
+                        Frame::new(kind, f.req_id, body).encode_into(&mut out);
+                        let _ = s.write_all(&out).await;
+                    }
+                });
+            }
+        });
+        (at, acked)
+    }
+
+    /// Node 0 of three, its peers 1 and 2 as given, on a stream each of the three stores.
+    async fn node_of(peers: [&str; 2]) -> (tempfile::TempDir, Arc<Node>) {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = NodeConfig::single(0, "d0", d.path().join("n0"), "tok".into());
+        c.peers = (1..3)
+            .map(|id| PeerConfig {
+                id,
+                domain: format!("d{id}"),
+                addr: peers[id as usize - 1].parse().unwrap(),
+            })
+            .collect();
+        (d, Node::open(c).await.unwrap())
+    }
+    /// (nothing listens there)
+    const DOWN: &str = "tcp://127.0.0.1:1";
+    const NOW: Duration = Duration::ZERO;
+
+    /// Why (rule EachList): while a stream moves, a batch acknowledged on two of its nodes
+    /// before is on none of the new ones for sure. A delete that heard two of its three nodes
+    /// now, and one of the three before, does not know of that writer: it deletes nothing, and
+    /// says so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_hears_the_nodes_a_stream_is_leaving_too() {
+        let (at, acked) = peer(1, [true; 2], NOW).await;
+        let (_d, n) = node_of([&at, DOWN]).await;
+        n.since.lock().clear();
+        assert_eq!(
+            n.delete_stream("s").await.unwrap(),
+            8,
+            "one of three is down"
+        );
+        let m = n.members();
+        let mut before: Vec<Member> = m.nodes.iter().filter(|x| x.id != 1).cloned().collect();
+        before.push(Member {
+            id: 6,
+            domain: "d6".into(),
+            addr: DOWN.into(),
+        });
+        *n.since.lock() = vec![Listed {
+            version: 1,
+            nodes: before,
+            rules: m.rules.clone(),
+        }];
+        let e = n.delete_stream("s2").await.unwrap_err().to_string();
+        assert!(e.contains("2 nodes for its writers: 1 answered"), "{e}");
+        assert_eq!(acked.load(Ordering::SeqCst), 1);
+    }
+
+    /// Why (rule BothAnswers): an owner is promised by a majority. A node that told a delete
+    /// its writers and not the owner it promised is not one that said there is none: with the
+    /// other down, an owner no node named could be there, and an older one's delete would go
+    /// through.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_counts_only_a_node_that_said_its_writers_and_its_owner() {
+        for answers in [[true, false], [false, true]] {
+            let (at, acked) = peer(1, answers, NOW).await;
+            let (_d, n) = node_of([&at, DOWN]).await;
+            n.since.lock().clear();
+            let e = n.delete_as("s", Some(3)).await.unwrap_err().to_string();
+            assert!(
+                e.contains("2 nodes for its writers: 1 answered") || e.contains("7"),
+                "{answers:?}: {e}"
+            );
+            assert_eq!(acked.load(Ordering::SeqCst), 0, "{answers:?}");
+        }
+    }
+
+    /// Why: a reader is served by any of a stream's nodes, and one that has not applied the
+    /// delete still serves it. The delete returns once every node that answered has, not once
+    /// as many have: the one that did not answer may be the first to.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_waits_for_each_node_that_answered() {
+        let (slow, acked) = peer(1, [true; 2], Duration::from_millis(300)).await;
+        let (mute, _) = peer(2, [false; 2], NOW).await;
+        let (_d, n) = node_of([&slow, &mute]).await;
+        n.since.lock().clear();
+        assert_eq!(n.delete_stream("s").await.unwrap(), 8);
+        assert_eq!(acked.load(Ordering::SeqCst), 1, "node 1 has not applied it");
+    }
+}
+
 /// Each node has asked its peers' lists, as a node with peers does before its first
 /// acknowledgement (OwnedWriter rule `restart_looks`).
 pub(crate) async fn ready(nodes: &[Arc<Node>]) {

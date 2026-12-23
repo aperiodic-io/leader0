@@ -178,6 +178,17 @@ impl<T: Tenancy> NodeOf<T> {
         bytes: Bytes,
         targets: Vec<Arc<Peer>>,
     ) -> (Ack, bool) {
+        self.append_waiting(copies, vec![], bytes, targets).await
+    }
+
+    /// `append_timed`, acknowledged once each node of `all` holds it too.
+    pub(super) async fn append_waiting(
+        self: &Arc<Self>,
+        copies: u8,
+        all: Vec<u32>,
+        bytes: Bytes,
+        targets: Vec<Arc<Peer>>,
+    ) -> (Ack, bool) {
         let crc = batch_ident(&bytes);
         let reject = Ack {
             status: AckStatus::Rejected,
@@ -310,6 +321,8 @@ impl<T: Tenancy> NodeOf<T> {
         let fanned_out = !peers.is_empty();
         let mut fan = Fanout::new(self.local.cfg.id, copies, crc);
         fan.joint = self.joint(&batch.id.log.stream, copies);
+        let n = all.len();
+        fan.joint.push((all, n));
         let (mut reply, mut tail): (Option<(Ack, bool)>, _) = (None, None);
         {
             let mut local_fut = std::pin::pin!(self.local_or(&batch, submitted, early));
