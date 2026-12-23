@@ -23,6 +23,7 @@ mod export;
 mod export_iceberg;
 mod frozen;
 mod gate;
+mod holders;
 mod identity;
 mod kafka;
 mod latest;
@@ -86,6 +87,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(archive_pack::cases());
     out.extend(dedup_gap::cases());
     out.extend(dedup_read::cases());
+    out.extend(holders::cases());
     out.extend(identity::cases());
     out.extend(kafka::cases());
     out.extend(seed::cases());
@@ -188,6 +190,7 @@ mod tests {
                 ("export compact", export::compact_cases().len(), 11),
                 ("export iceberg", export_iceberg::cases().len(), 8),
                 ("gate", gate::cases().len(), 9),
+                ("holders", holders::cases().len(), 7),
                 ("identity", identity::cases().len(), 5),
                 ("kafka", kafka::cases().len(), 9),
                 ("livefeed", livefeed::cases().len(), 15),

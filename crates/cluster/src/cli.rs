@@ -265,7 +265,7 @@ pub enum Runtime {
 /// Waits until every node has said that it knows of suspensions: a node of a version before
 /// them cannot read the command in the control plane's log, and takes nothing after it. (So
 /// a node that is down is waited for before anything is suspended.)
-async fn known(c: &MeshClient, prefix: &str, token: u64) -> Result<()> {
+pub async fn known(c: &MeshClient, prefix: &str, token: u64) -> Result<()> {
     let asked = Control::Suspension {
         prefix: prefix.into(),
         token,
@@ -325,7 +325,7 @@ async fn suspend(
 
 /// Waits until every node says that the prefixes are quiet (the Suspend model, `every`). A node
 /// that is down is waited for: it may still have what it took on its way.
-async fn quiet(c: &MeshClient, of: &[String], token: u64) -> Result<()> {
+pub async fn quiet(c: &MeshClient, of: &[String], token: u64) -> Result<()> {
     let mut said = std::collections::BTreeSet::new();
     let mut nodes = std::collections::BTreeSet::new();
     for at in 0..c.node_count() {
@@ -1071,7 +1071,7 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                     .append(&[(demo_time(i, count), payload.as_bytes())])
                     .await?;
                 println!(
-                    "seq {} -> node {} copies {} nodes {:#b}",
+                    "seq {} -> node {} copies {} nodes {:?}",
                     w.next_seq - 1,
                     r.node,
                     r.ack.copies,
