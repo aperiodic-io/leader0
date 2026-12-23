@@ -362,6 +362,22 @@ mod model_compactor {
         assert_eq!((c.merged(), files(table.path()).await.len()), (1, 1));
     }
 
+    /// Why: a table's log grows till its cleanup. A pass reads the commits since the last alone,
+    /// not the log from its start.
+    #[tokio::test]
+    async fn a_pass_reads_no_commit_twice() {
+        let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let node = node(data.path(), table.path()).await;
+        let mut c = Compactor::open(&table_cfg(table.path(), 3)).unwrap();
+        export(&node, 1, 0).await;
+        c.pass(now()).await.unwrap();
+        export(&node, 1, 1).await;
+        let first = table.path().join("_delta_log/00000000000000000000.json");
+        std::fs::write(first, "no JSON\n").unwrap();
+        c.pass(now()).await.unwrap();
+        assert_eq!(c.st.table.as_ref().unwrap().files.len(), 2);
+    }
+
     /// Why (`compact_grace_ms`): a pass over a backlog may take longer than the grace. A reader
     /// of the version before a merge finds its files for the grace from that merge on, not from
     /// the pass's start.

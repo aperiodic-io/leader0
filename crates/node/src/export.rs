@@ -2940,11 +2940,11 @@ impl<X: Ext> Exporter<X> {
             });
         }
         // (their grace runs from the merge, however long the pass took till here)
-        let removed = now.max(crate::store::now_ms());
+        let now = now.max(crate::store::now_ms());
         actions.extend(picked.iter().map(|(path, _)| Action {
             remove: Some(Remove {
                 path: path.clone(),
-                deletion_timestamp: removed,
+                deletion_timestamp: now,
                 // (a merge that dropped rows changed the table's data; review of an earlier change)
                 data_change: dropped,
             }),
