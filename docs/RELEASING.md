@@ -37,7 +37,8 @@ On a pull request that changes code (and by hand), the workflow is a dry run. It
 every artifact above and publishes nothing. A pull request that can change no artifact runs only
 `check`, and the build, crate, npm, Python and Go jobs are skipped: documentation (Markdown files,
 `docs/`, `LICENSE` and `NOTICE`; `ci.yml` does not run for it either, and `pr.yml` checks the names
-and the sign-offs), or only crates no release ships, test trees and other workflows
+and the sign-offs), or only the sources of crates no release ships, `jepsen/`, `fuzz/`, `bench/`, `integrations/` and other
+workflows
 (`scripts/ci-paths.py released`).
 
 - `check`: every manifest is at the workspace's version (`scripts/release.sh versions`), runs

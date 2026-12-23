@@ -7,9 +7,13 @@ on:
     # (what the measured binaries are built from: scripts/ci-paths.py holds it to that)
     paths: ["crates/storage/**", "crates/wire/**", "crates/node/**", "crates/cluster/**", "crates/bench/**", "!crates/*/tests/**", "clients/go/**", "clients/rust/**", "bench/perf-gate/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".github/workflows/perf-gate.yml"]
   workflow_call:
+    inputs:
+      labelled: { type: boolean, default: false }
   workflow_dispatch:
+# (a labelled pull request's gate is perf-label.yml's: the run its `paths` start here skips its
+# job, in a group of its own, so it cancels nothing)
 concurrency:
-  group: perf-gate-${{ github.ref }}
+  group: perf-gate-${{ github.ref }}${{ !inputs.labelled && contains(github.event.pull_request.labels.*.name, 'perf') && '-skipped' || '' }}
   cancel-in-progress: true
 permissions: { contents: read }
 env:
@@ -27,6 +31,7 @@ jobs:
   # head's.
   # ponytail: per PR (a PR's caches are its own); main saving each commit's would serve every PR
   perf-gate:
+    if: inputs.labelled || !contains(github.event.pull_request.labels.*.name, 'perf')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:

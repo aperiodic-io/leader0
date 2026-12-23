@@ -1,7 +1,7 @@
 # The perf gate on a pull request labelled `perf`, whatever it changes: perf-gate.yml's jobs, called
 # from a workflow with no `paths`. An unlabelled pull request's job is skipped, which takes no
-# runner. A labelled one that perf-gate.yml's `paths` start too runs once: the gate's concurrency
-# group cancels one of the two.
+# runner. A labelled one that perf-gate.yml's `paths` start too is gated here alone: the job there
+# is skipped.
 name: perf-label
 on:
   pull_request:
@@ -12,3 +12,4 @@ jobs:
     # (another label added starts nothing)
     if: github.event.action == 'labeled' && github.event.label.name == 'perf' || github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'perf')
     uses: ./.github/workflows/perf-gate.yml
+    with: { labelled: true }

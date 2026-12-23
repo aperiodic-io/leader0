@@ -93,8 +93,10 @@ def measured():
 
 def released(file):
     """Whether a change of `file` can change what release.yml's dry run builds: anything but
-    documentation, the test trees, the other workflows and a crate no release ships."""
-    if file.startswith("crates/"):
+    documentation, jepsen, fuzz, bench, integrations, the other workflows and the sources of a
+    crate no release ships. (Its manifest counts: the release builds at the workspace's root,
+    where cargo unifies the features every member asks for.)"""
+    if file.startswith("crates/") and not file.endswith("/Cargo.toml"):
         shipped = closure(["leader0-cluster", "leader0-node", "leader0-wire", "leader0-client", "leader0-codec"])
         return any(file.startswith(d) for d in shipped)
     if file.startswith(".github/"):
@@ -136,7 +138,7 @@ def main():
         assert all(runs(perf, f) for f in ("crates/cluster/src/lib.rs", "crates/bench/src/main.rs", "bench/perf-gate/gate.py"))
         assert not any(runs(perf, f) for f in ("crates/node-agents/src/lib.rs", "crates/wire-agents/src/lib.rs", "crates/otlp/src/lib.rs", "crates/cluster/tests/cluster.rs", "clients/codec/src/lib.rs"))
         # release.yml's dry run builds for what a release ships, not for the gateway's products
-        assert all(map(released, ("crates/node/src/lib.rs", "crates/wire/src/lib.rs", "clients/c/ci.sh", "Cargo.lock", "Dockerfile", "scripts/release.sh", ".github/workflows/release.yml")))
+        assert all(map(released, ("crates/node/src/lib.rs", "crates/wire/src/lib.rs", "clients/c/ci.sh", "Cargo.lock", "Dockerfile", "scripts/release.sh", ".github/workflows/release.yml", "crates/gateway/Cargo.toml")))
         assert not any(map(released, ("crates/otlp/src/lib.rs", "crates/gateway/src/http.rs", "spec/README.md", "jepsen/run.sh", ".github/workflows/ci.yml")))
     for d in slow:
         print(f"::error::{d} is built into the perf gate's binaries, and perf-gate.yml's paths leave it out")
