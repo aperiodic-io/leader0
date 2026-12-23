@@ -244,10 +244,10 @@ class Mesh:
             t.unknown = t.unknown or not isinstance(err, NotSent)
             t.last = err
             return False, None
-        if kind != codec.K_ACK or len(ack) != 10:
+        if kind != codec.K_ACK or codec.ack_len(ack) != len(ack):
             t.last = ProtocolError(f"leader0: bad ack (kind {kind}, {len(ack)} bytes)")
             return False, None
-        s = ack[0]
+        s = ack[0] & ~codec.ACK_BY_ID
         if s in (0, 1):  # Ok, Duplicate
             return True, None
         if s in (2, 4):  # Conflict, Rejected: none of it stored, unless an attempt before may have

@@ -163,7 +163,7 @@ pub struct WriterState {
     /// copies past `copies` complete in the background (docs/ARCHITECTURE.md), so a node
     /// killed at once may lack a batch it never confirmed, until repair. Empty where a step
     /// appended without keeping them.
-    pub held: Vec<u32>,
+    pub held: Vec<Vec<u32>>,
 }
 
 pub type SubLog = Arc<Mutex<Vec<(String, u64, u32)>>>;
@@ -2193,7 +2193,7 @@ fn missing(ws: &WriterState, got: &[Batch], seqs: &[u64]) -> String {
     let held = |s: u64| {
         ws.held
             .get(s as usize)
-            .map_or("?".into(), |m| format!("{m:#b}"))
+            .map_or("?".into(), |ids| format!("{ids:?}"))
     };
     (seqs.iter().filter(|s| !have.contains(s)))
         .map(|&s| format!("{s}: {}", held(s)))
@@ -2218,7 +2218,7 @@ pub async fn confirmed_readable(w: &mut Mesh, i: usize) {
             ws.name
         );
         let seqs: Vec<u64> = (0..ws.acked)
-            .filter(|&s| ws.held[s as usize] & (1 << i) != 0)
+            .filter(|&s| ws.held[s as usize].contains(&(i as u32)))
             .collect();
         confirmed += seqs.len();
         if seqs.is_empty() {
@@ -8383,6 +8383,39 @@ pub fn on_release(w: &mut Mesh, i: usize, release: &str) {
         _ => w.upgraded.remove(&i),
     };
     w.start(i);
+}
+
+/// `leader0-node demo` of either release, each node its writer's in turn: what it prints is the
+/// nodes the ack names (this release their ids; the one before a mask, a bit for each).
+#[then(
+    regex = r"^a client of (this|the previous) release appending with 3 copies is told nodes 0, 1 and 2 hold each batch, by every node$"
+)]
+pub async fn told_holders(w: &mut Mesh, release: String) {
+    let (bin, named) = match release.as_str() {
+        "this" => (node_bin().into(), ["nodes [0, 1, 2]"; 2]),
+        _ => (
+            w.previous.clone().expect("nodes of the previous release"),
+            ["nodes 0b111", "nodes [0, 1, 2]"],
+        ),
+    };
+    for i in 0..w.n {
+        let writer = format!("{}-{i}", release.replace(' ', "-"));
+        let out = Command::new(&bin)
+            .args(["demo", "--count", "5", "--copies", "3", "--stream", "told"])
+            .args(["--writer", &writer, "--node", &i.to_string(), "--cluster"])
+            .arg(w.root().join("cluster.json"))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        let told = |l: &&str| {
+            l.contains(&format!(" node {i} copies 3 ")) && named.iter().any(|n| l.ends_with(n))
+        };
+        assert!(
+            out.status.success() && said.lines().filter(told).count() == 5,
+            "through node {i}: {said}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 
 /// A rollback across streams.redb 12 and the log's MANIFEST 2: the previous release

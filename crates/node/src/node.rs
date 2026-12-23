@@ -1787,9 +1787,9 @@ pub fn process() -> Option<(f64, u64, u64)> {
 
 pub use crate::keys::constant_time_eq;
 
-/// Whether an `Ack` frame reports `Ok` or `Duplicate`, without decoding the full 10-byte body.
+/// Whether an answer is an `Ack` of a batch stored (`Ack::is_success`), without its nodes.
 pub fn ack_frame_is_success(f: &Frame) -> bool {
-    f.kind == Kind::Ack && f.body.len() == 10 && matches!(f.body[0], 0 | 1)
+    f.kind == Kind::Ack && ack_succeeds(&f.body)
 }
 
 pub use crate::proto::parse_frame_ack;

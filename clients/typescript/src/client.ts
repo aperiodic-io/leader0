@@ -41,6 +41,8 @@ import {
   endsNewest,
   mergeLatest,
   splitAcks,
+  ACK_BY_ID,
+  ackLen,
 } from "./wire.ts";
 import { xxh3_64 } from "./xxh3.ts";
 
@@ -102,11 +104,11 @@ export function settle(t: Tries, f: Frame | undefined, err: unknown): Settled {
     t.last = err as Error;
     return undefined;
   }
-  if (!f || f.kind !== K.Ack || f.body.length !== 10) {
+  if (!f || f.kind !== K.Ack || ackLen(f.body) !== f.body.length) {
     t.last = new ProtocolError(`leader0: bad ack (kind ${f?.kind}, ${f?.body.length} bytes)`);
     return undefined;
   }
-  const st = f.body[0];
+  const st = f.body[0] & ~ACK_BY_ID;
   if (st <= 1) return null; // Ok, Duplicate
   if (st === 2 || st === 4) {
     // Conflict, Rejected: none of it stored, unless an attempt before may have stored it
