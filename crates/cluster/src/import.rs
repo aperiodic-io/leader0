@@ -95,7 +95,7 @@ pub async fn copy(
 async fn settled(c: &MeshClient) -> Result<BTreeSet<u32>> {
     let mut all = BTreeSet::new();
     for at in 0..c.node_count() {
-        let (nodes, settled) = match c.control(at, &Control::Placement).await {
+        let (nodes, settled) = match c.control(at, &Control::Placement { have: None }).await {
             Ok(ControlResp::Placement { nodes, settled, .. }) => (nodes, settled),
             // (one node alone has no placement, and says so)
             Err(_) if c.node_count() == 1 => continue,
