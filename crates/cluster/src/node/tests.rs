@@ -10319,6 +10319,7 @@ mod props_counted {
                                         cursor: Some(vec![]),
                                         order: vec![],
                                         generation: 0,
+                                        gaps: vec![],
                                     });
                                     (Kind::ControlResp, r)
                                 }
