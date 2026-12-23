@@ -3702,7 +3702,8 @@ what the operator is told. What a list does to the streams is `Placement` and `R
 keeps what it committed is `Voters`.
 
 **The setting** (`place_through_log`, off by default). `MC_list_log_off` is a cluster with it off, as before:
-two givers make two lists of one version (`OneList` fails), which the setting is for. The configs with it
+two givers make two lists of one version (`OneList` fails), which the setting is for. With it on at every node, `OneList` is what gives `Placement` the
+one list a version that it numbers its lists by. The configs with it
 off at some node do not ask for `OneList`, only that no list differs from one the log gave (`LogKept`).
 
 **Invariants.** `OneList` (no two lists of one version are ever committed or gone by); `LogKept` (none of a
@@ -3730,8 +3731,9 @@ and on one list and none is being given (1,074,906 and 1,076,989).
 was taken, a list was taken without a majority, and a node not handed the list never had it), the
 gate (`cli::props::a_list_the_log_gave_and_no_node_goes_by_yet_stands_in_the_way_of_the_next`, failed
 first; the command's use of it, `cli::model_place::a_list_is_refused_while_no_node_goes_by_the_one_the_log_has`),
-that no node says it settled under a list it just took
-(`a_node_never_says_that_it_settled_under_a_list_it_just_took`, failed first), the answer's codec
+that a node settled under the list it says it goes by (`a_node_that_takes_a_list_says_with_it_that_it_has_not_settled`),
+and that of two lists of one version `place` counts the one the cluster ends on
+(`cli::model_place::a_node_settled_under_another_list_of_the_version_stands_in_the_way`, failed first), the answer's codec
 (`proto::props::a_placement_says_whether_and_what_the_log_gave`), and on real nodes
 `features/place-log.feature`.
 

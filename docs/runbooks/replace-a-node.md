@@ -63,13 +63,17 @@ what the nodes go by (`leader0_placement_version`), and run it again.
 
 **Most of the voters are gone for good**, or the control plane never had its first start as a node died
 before it, with `place_through_log` set: no list can be committed. The streams need not wait. Restart each
-node that is up with `control` off (and `place_through_log`, `replace_after_ms`, `audit` out of its config),
+node that is up with `control` off (and `place_through_log`, `replace_after_ms`,
+`replace_voters_after_ms`, `audit` out of its config),
 give the list, `--force` if more than one node is down, and it is handed to each node with no log.
 Meanwhile no tenant's key is taken, and the control plane stays without a leader, `control` on again, until
 a majority of its voters is back (or, for a first start, until every node of the config and the list is up).
 
-**Turning `place_through_log` on, or off again:** every node up, on one list (`leader0_placement_version`) and
-settled, and none saying in its log that it cannot go by a list (give another first, with `--force`: no node settles while one answers with an older list); then set it (or take it out) in each node's config and restart them one at a time, each once the
+**Turning `place_through_log` on, or off again:** every node up, on one list and settled, and
+none saying in its log that it cannot go by a list (give another first, with `--force`: no node settles while
+one answers with an older list). The version (`leader0_placement_version`) does not tell two lists of one
+version apart: if `place` may have been run twice at once, give one list more and wait until the nodes settle.
+Then set it (or take it out) in each node's config and restart them one at a time, each once the
 one before is back. Until the last one is, `place` refuses and names the nodes that differ. A node added
 later has it in its config from the start.
 

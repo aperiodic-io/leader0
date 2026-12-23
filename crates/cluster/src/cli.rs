@@ -414,6 +414,18 @@ fn unsettled(said: &[Option<(u64, bool)>], logged: &[Option<u64>]) -> Vec<usize>
         .collect()
 }
 
+/// Which nodes say that they settled under the list the cluster ends on: of two lists of one version
+/// the one that ranks above (`rank`), whatever a node on the other says. A config's (version 0) is
+/// each node's own.
+fn by_the_list(ranks: &[Option<(u64, u64)>], said: &mut [Option<(u64, bool)>]) {
+    let newest = ranks.iter().flatten().max();
+    for (rank, said) in ranks.iter().zip(said) {
+        if let (Some(rank), Some((version, settled))) = (rank, said) {
+            *settled &= *version == 0 || Some(rank) == newest;
+        }
+    }
+}
+
 /// Whether the nodes that answered (`said`) commit lists to the control plane's log (`logged`, by
 /// node): Err if some do and some do not, since those would take a list that the log refused
 /// (ListLog rule `one_mode`).
@@ -921,17 +933,20 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             // one above the newest list any node goes by, placing streams as that list does
             // unless the file says how
             let (mut lists, mut said) = (vec![], vec![]);
+            let mut ranks = vec![None; c.node_count()];
             let mut logged = vec![None; c.node_count()];
             for (i, logged) in logged.iter_mut().enumerate() {
                 let answer = c.control(i, &Control::Placement { have: None }).await;
                 said.push(match answer {
                     Ok(ControlResp::Placement {
                         version,
+                        nodes,
                         rules,
                         settled,
                         logged: says,
                         ..
                     }) => {
+                        ranks[i] = Some(crate::node::rank(version, &nodes, &rules));
                         *logged = says;
                         lists.push((version, rules));
                         Some((version, settled))
@@ -939,6 +954,7 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                     _ => None,
                 });
             }
+            by_the_list(&ranks, &mut said);
             let stand = unsettled(&said, &logged);
             if stand.len() > 1 && !force {
                 anyhow::bail!(
@@ -1241,6 +1257,21 @@ mod props {
             let times: Vec<u64> = (0..count).map(|i| demo_time(i, count)).collect();
             prop_assert!(times.windows(2).all(|w| w[0] > w[1]));
         }
+    }
+
+    /// Why: of two lists of one version the cluster ends on the one that ranks above, and the nodes on
+    /// the other are still to go by it.
+    #[test]
+    fn a_node_counts_as_settled_under_the_list_that_ranks_above_alone() {
+        let by = |ranks: &[Option<(u64, u64)>]| {
+            let mut said: Vec<_> = ranks.iter().map(|r| r.map(|r| (r.0, true))).collect();
+            by_the_list(ranks, &mut said);
+            unsettled(&said, &[])
+        };
+        assert_eq!(by(&[Some((1, 5)), Some((1, 9)), Some((1, 9))]), [0]);
+        assert_eq!(by(&[Some((2, 5)), Some((1, 9)), None]), [1, 2]);
+        // (each its config's)
+        assert_eq!(by(&[Some((0, 5)), Some((0, 9))]), [0usize; 0]);
     }
 
     /// Why: a list given while two nodes have not settled can make a takeover of an
@@ -1756,6 +1787,34 @@ mod model_place {
             crate::clock::now() - t < LEARN,
             "waited for a node that is down"
         );
+    }
+
+    /// Why: `place` goes by the list the cluster ends on: a node that settled under another of its
+    /// version is still to go by that one, and stands in the way of the next.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_settled_under_another_list_of_the_version_stands_in_the_way() {
+        let f = four().await;
+        let mut rules = [2, 3].map(|copies| match place(&f, 1, copies) {
+            Control::Place { rules, .. } => rules,
+            r => panic!("{r:?}"),
+        });
+        rules.sort_by_key(|r| crate::node::rank(1, &f.list, r));
+        for (n, by) in f.nodes.iter().zip([0, 0, 1, 1]) {
+            let took = n.adopt_list(1, f.list.clone(), rules[by].clone()).await;
+            assert!(took.unwrap());
+            n.handed_off
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        let nodes = f.file.with_file_name("nodes.json");
+        std::fs::write(&nodes, serde_json::to_vec(&f.list).unwrap()).unwrap();
+        let next = Cmd::Place {
+            cluster: f.file.clone(),
+            nodes,
+            force: false,
+        };
+        let e = run::<NoTenants>(next, None).await.expect_err("given");
+        let e = format!("{e:#}");
+        assert!(e.starts_with("nodes [0, 1] have not settled"), "{e}");
     }
 
     /// Why (ListLog rule `gate`): the log has a list that no node goes by yet, and each says that it
