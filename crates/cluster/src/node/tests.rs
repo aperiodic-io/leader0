@@ -7854,6 +7854,7 @@ mod model_acked {
         n.looked.store(true, Ordering::Release);
         n.handed_off.store(false, Ordering::Release);
         *n.repair_waits.lock() = Ids::from([1]);
+        *n.hand_off_waits.lock() = Ids::new();
         assert_eq!(n.waits(), Ids::from([1]));
         let before = n.members();
         assert!(n.adopt(1, nodes).await.unwrap());
@@ -7866,6 +7867,100 @@ mod model_acked {
             assert_eq!(*of.lock(), Ids::from([1]));
         }
         assert_eq!(n.waits(), Ids::from([1]));
+    }
+
+    /// Why (Replace rule `waits_anew`): a node that starts waits for itself, till its passes say
+    /// whom else: what it was to hand off as it stopped is still in hand.
+    #[tokio::test]
+    async fn a_node_that_starts_waits_for_itself_till_its_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = linked_pair(dir.path()).await.swap_remove(0);
+        n.looked.store(true, Ordering::Release);
+        n.handed_off.store(false, Ordering::Release);
+        for of in [&n.repair_waits, &n.hand_off_waits] {
+            assert_eq!(*of.lock(), Ids::from([n.local.cfg.id]));
+        }
+    }
+
+    /// Why (Replace rule `waits_anew`): a hand-off pass as the node takes a list looks at what it
+    /// holds under that list, or says that the node waits for itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pass_as_a_list_is_taken_looks_by_it_or_leaves_the_node_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = linked_pair(dir.path()).await.swap_remove(0);
+        let nodes = n.members().nodes.clone();
+        n.look.store(false, Ordering::Release);
+        // (held, it stops the node just after it goes by the list)
+        let (go, held) = (
+            std::sync::mpsc::channel::<()>(),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let holder = std::thread::spawn({
+            let (n, held, wait) = (n.clone(), held.clone(), go.1);
+            move || {
+                let _under = n.under.lock();
+                held.notify_one();
+                let _ = wait.recv();
+            }
+        });
+        held.notified().await;
+        let adopts = tokio::spawn({
+            let n = n.clone();
+            async move { n.adopt(1, nodes).await }
+        });
+        let t = crate::clock::now();
+        while n.members().version == 0 && crate::clock::now() - t < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // (no pass followed the peers: it settles nothing)
+        n.followed.store(false, Ordering::Release);
+        n.hand_off().await;
+        drop(go.0);
+        holder.join().unwrap();
+        assert!(adopts.await.unwrap().unwrap(), "not adopted");
+        let waits = n.hand_off_waits.lock().contains(&n.local.cfg.id);
+        assert!(
+            waits || !n.look.load(Ordering::Acquire),
+            "looked by neither"
+        );
+    }
+
+    /// Why (the Placement model's Release): a stream is given up on what its nodes said under the
+    /// very list the node goes by, which of two lists of one version is one.
+    #[tokio::test]
+    async fn a_stream_is_given_up_only_under_the_very_list_it_was_handed_off_by() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = linked_pair(dir.path()).await;
+        let n = nodes[0].clone();
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let bytes = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
+        let batch = Batch::parse(bytes).unwrap();
+        let stored = n.local.store_local(&batch, false).await;
+        assert!(matches!(stored, Ok(Local::Stored)));
+        let mut list = n.members().nodes.clone();
+        list.retain(|m| m.id == 1);
+        let of = |target_copies| Rules {
+            target_copies,
+            ..n.members().rules.clone()
+        };
+        let mut rules = [of(1), of(2)];
+        rules.sort_by_key(|r| rank(1, &list, r));
+        for of in &nodes {
+            let [first, _] = rules.clone();
+            assert!(of.adopt_list(1, list.clone(), first).await.unwrap());
+        }
+        let first = n.members();
+        for of in &nodes {
+            let [_, last] = rules.clone();
+            assert!(of.adopt_list(1, list.clone(), last).await.unwrap());
+        }
+        assert!(!n.hand_off_stream("s", &first).await.unwrap());
+        assert!(n.local.store.held("s").is_some());
+        assert!(n.hand_off_stream("s", &n.members()).await.unwrap());
     }
 
     /// Why (Replace rule `clears_first`): who gives a list goes by what each node says of itself. A node

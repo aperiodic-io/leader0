@@ -992,8 +992,9 @@ impl<T: Tenancy> NodeOf<T> {
             agreed: Default::default(),
             reasked: Default::default(),
             settle_waits: parking_lot::Mutex::new(None),
-            repair_waits: Default::default(),
-            hand_off_waits: Default::default(),
+            // (itself, till its passes say whom else)
+            repair_waits: parking_lot::Mutex::new(Ids::from([local.cfg.id])),
+            hand_off_waits: parking_lot::Mutex::new(Ids::from([local.cfg.id])),
             released: AtomicU64::new(0),
             heard: Default::default(),
             replaced: AtomicU64::new(0),
@@ -2478,6 +2479,8 @@ impl<T: Tenancy> NodeOf<T> {
                 **waits = Ids::from([self.local.cfg.id]);
             }
             *self.members.write() = Arc::new(new);
+            // (and it looks at what it holds under it: `hand_off` takes both as one)
+            self.look.store(true, Ordering::Release);
         }
         // a batch counted below target for a node that is no longer one of its stream's:
         // that node is sent nothing of it any more, and will not confirm it
@@ -2490,7 +2493,6 @@ impl<T: Tenancy> NodeOf<T> {
             !m.is_empty()
         });
         *self.settle_waits.lock() = None;
-        self.look.store(true, Ordering::Release);
         // a feed of a stream that is no longer this node's ends (`cursor_feed`): each looks
         self.local.store.wake_watchers();
         Ok(true)
@@ -2872,9 +2874,12 @@ impl<T: Tenancy> NodeOf<T> {
         }
         // which they are: every stream is looked at once after the list changed (a read of
         // every dormant stream's summary), not by every pass
-        let under = self.members();
+        let (under, looks) = {
+            let _list = self.hand_off_waits.lock();
+            (self.members(), self.look.swap(false, Ordering::AcqRel))
+        };
         let version = under.version;
-        if self.look.swap(false, Ordering::AcqRel) {
+        if looks {
             let held = self
                 .local
                 .store
@@ -2890,7 +2895,7 @@ impl<T: Tenancy> NodeOf<T> {
             // (a newer list may have made the stream this node's again)
             let done = match self.holds(&stream) {
                 true => Ok(true),
-                false => self.hand_off_stream(&stream, version).await,
+                false => self.hand_off_stream(&stream, &under).await,
             };
             // (not done: a write of it is in flight, or it changed meanwhile; the next pass)
             waits.extend(hand_off_waits(&done, self.local.cfg.id));
@@ -3108,7 +3113,7 @@ impl<T: Tenancy> NodeOf<T> {
     /// it lacks, and is handed those; then the stream is given up, if it is still what was
     /// handed off (`Store::release`). False: not yet (a write of it is in flight, or it
     /// changed meanwhile).
-    async fn hand_off_stream(&self, stream: &str, version: u64) -> Result<bool> {
+    async fn hand_off_stream(&self, stream: &str, under: &Arc<Members>) -> Result<bool> {
         let Some(found) = self.local.store.held(stream) else {
             return Ok(false);
         };
@@ -3184,8 +3189,9 @@ impl<T: Tenancy> NodeOf<T> {
         let gave = {
             let _g = self.adopting.lock().await;
             // (nor fenced while it waited on its peers: nothing more changes on its disk)
-            let gives =
-                self.members().version == version && !self.holds(stream) && !self.local.is_fatal();
+            let gives = Arc::ptr_eq(&self.members(), under)
+                && !self.holds(stream)
+                && !self.local.is_fatal();
             // (and an owned stream's copy, before a list can give it back: OwnedLists. First:
             // a copy that says it holds none outranks no one, whatever the node still holds;
             // one that failed to store, or a crash before it, leaves the batches it vouches for)

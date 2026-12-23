@@ -1274,6 +1274,9 @@ What the model settled before the code:
   holds as it settles; the code looks once a list, in the first hand-off pass after the node took it, and
   `Node::record_handed_off` records no settle before that look
   (`a_node_settles_only_once_it_looked_at_what_it_holds`).
+- **What a node says it waits for is of its last passes (rule `waits_anew`).** The model reads the state as
+  the leader looks; the code says whom its last repair and hand-off pass under this list waited for, and
+  itself before them (a list just taken, a start). A batch written since that pass is in neither.
 - **Settle is "settled, or waits only for the node gone" (rule `waits`).** A node settles once
   it followed every peer and handed off to each, so one killed before its peers settled
   holds them unsettled until it is replaced, and Settle held its replacement until they
