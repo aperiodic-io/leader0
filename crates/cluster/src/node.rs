@@ -294,6 +294,24 @@ fn rank(version: u64, nodes: &[Member], rules: &Rules) -> (u64, u64) {
     (version, xxhash_rust::xxh3::xxh3_64(&bytes))
 }
 
+/// How `m` places streams, as the list after it is held to (`Node::owned_classes_clean`). The
+/// config's list, version 0, owns nothing the cluster went by: a node may have taken a plain
+/// batch of a class before its config named it.
+fn owned_since(m: &Members) -> Rules {
+    let owned = match m.version {
+        0 => Default::default(),
+        _ => m.rules.owned.clone(),
+    };
+    Rules {
+        owned,
+        ..m.rules.clone()
+    }
+}
+
+/// How long a node asked to give a list tries for the control plane's answer: an election, and
+/// an attempt before and after it (`consensus::PATIENCE` each). `leader0-node place` waits longer.
+pub(crate) const GIVE: Duration = Duration::from_secs(15);
+
 /// Which list a node goes by, as `config_agrees` compares two: its version, and its nodes' ids
 /// and failure domains and its rules. Not their addresses: a node's config list names itself
 /// with none, and two nodes of one config list must compare the same.
@@ -1363,11 +1381,16 @@ impl<T: Tenancy> NodeOf<T> {
                 // the learners the list leaves out: `Consensus::reconcile`. Only once confirmed,
                 // and in a task of its own, one at a time: a change that waits on the voters
                 // holds up no confirmation. One refused, or given up, is made by a later pass)
-                let list = node.upgrade().map(|n| n.members());
+                // (and first the node goes by the list the log gives: a node of any list,
+                // whether or not it is handed one, `go_by_log`)
                 let idle = reconciling.as_ref().is_none_or(|r| r.is_finished());
-                if let Some(m) = list.filter(|_| answered && idle) {
-                    let c = c.clone();
+                if answered && idle {
+                    let (c, node) = (c.clone(), node.clone());
                     reconciling = Some(tokio::spawn(async move {
+                        let Some(node) = node.upgrade() else { return };
+                        node.go_by_log().await;
+                        let m = node.members();
+                        drop(node); // (a change that waits on the voters holds up no shutdown)
                         let nodes = m.nodes.iter().map(|m| m.id as u64).collect();
                         // (version 0 is this node's own config: an operator's list may be newer)
                         let _ = c.reconcile(&nodes, m.version > 0).await;
@@ -1740,6 +1763,7 @@ impl<T: Tenancy> NodeOf<T> {
                     rules: m.rules.clone(),
                     settled: self.handed_off.load(Ordering::Acquire),
                     waits: ids(self.waits()),
+                    logged: self.consensus.get().is_some(),
                 }
             }
             Control::Voters { change } => {
@@ -1764,7 +1788,10 @@ impl<T: Tenancy> NodeOf<T> {
                 nodes,
                 rules,
             } => ControlResp::Placed {
-                adopted: self.adopt_list(version, nodes, rules).await?,
+                adopted: match self.consensus.get() {
+                    Some(c) => self.place_logged(c, version, nodes, rules).await?,
+                    None => self.adopt_list(version, nodes, rules).await?,
+                },
             },
             Control::Lacks { log, batches } => {
                 // (the Placement model in crates/models/src/mesh_b.rs, VouchFor: only a node that holds the stream by
@@ -2260,26 +2287,11 @@ impl<T: Tenancy> NodeOf<T> {
         if version == 0 || !newer {
             return Ok(false);
         }
-        anyhow::ensure!(!nodes.is_empty(), "a list of no nodes");
-        // (a list of nodes asks nothing of the edition: it is never refused)
-        // (two nodes at one address would be one node vouching twice for a stream)
-        let twice = |n: &Member| nodes.iter().filter(|m| m.addr == n.addr).count() > 1;
-        if let Some(n) = nodes.iter().find(|n| twice(n)) {
-            bail!("address {} is given twice", n.addr);
-        }
-        let new = Members::new(&self.local.cfg, version, nodes, rules, &old.peers);
+        let new = self.members_of(&old, version, nodes, rules);
         let new = new.inspect_err(|e| tracing::error!("a list of nodes it cannot go by: {e:#}"))?;
         // (a list that makes a class owned: no plain batch admitted between the look at what
-        // the node holds and the list going live, rule `adopt_clean`. The config's list, version
-        // 0, owns nothing the cluster went by: a node may have taken a plain batch of a class
-        // before its config named it)
-        let was = match old.version {
-            0 => Rules {
-                owned: Default::default(),
-                ..old.rules.clone()
-            },
-            _ => old.rules.clone(),
-        };
+        // the node holds and the list going live, rule `adopt_clean`)
+        let was = owned_since(&old);
         let adds = new.rules.owned.keys().any(|k| !was.owned.contains_key(k));
         let _held = match adds {
             true => Some(self.local.hold_plain_writes().await),
@@ -2330,6 +2342,108 @@ impl<T: Tenancy> NodeOf<T> {
         // a feed of a stream that is no longer this node's ends (`cursor_feed`): each looks
         self.local.store.wake_watchers();
         Ok(true)
+    }
+
+    /// A list as the node would go by it after `old`, or why it cannot, whatever it holds.
+    fn members_of(
+        &self,
+        old: &Members,
+        version: u64,
+        nodes: Vec<Member>,
+        rules: Rules,
+    ) -> Result<Members> {
+        anyhow::ensure!(!nodes.is_empty(), "a list of no nodes");
+        // (a list of nodes asks nothing of the edition: it is never refused)
+        // (two nodes at one address would be one node vouching twice for a stream)
+        let twice = |n: &Member| nodes.iter().filter(|m| m.addr == n.addr).count() > 1;
+        if let Some(n) = nodes.iter().find(|n| twice(n)) {
+            bail!("address {} is given twice", n.addr);
+        }
+        Members::new(&self.local.cfg, version, nodes, rules, &old.peers)
+    }
+
+    /// Goes by the list the control plane's log gave last, if it is newer than the node's own
+    /// (ListLog rule `applied`, crates/models/src/list_log.rs; the Replace model's Publish: the
+    /// node that gave it may stop before any peer had it to pass on).
+    async fn go_by_log(&self) {
+        if let Some(l) = self.plane.state().list() {
+            // (one it cannot go by: logged there)
+            let _ = (self.adopt_list(l.version, l.nodes.clone(), l.rules.clone())).await;
+        }
+    }
+
+    /// The list an operator gives this node (`Control::Place`), on a node that keeps the
+    /// control plane: committed to its log, and only then gone by (ListLog rule `logged`), so
+    /// that of two lists of one version one is the cluster's whoever was asked. True if the
+    /// node now goes by it and did not before; false if it did, or if the log holds another as
+    /// new, which it then goes by. Err: nothing the node can say, for it cannot go by the list,
+    /// the log refused it, or no leader answered in `GIVE` (the list may be given yet: the same
+    /// one is asked for again, by anyone, and is given once).
+    async fn place_logged(
+        &self,
+        c: &ConsensusOf<T>,
+        version: u64,
+        nodes: Vec<Member>,
+        rules: Rules,
+    ) -> Result<bool> {
+        anyhow::ensure!(version > 0, "version 0 is each node's own config");
+        // (looked at before the log has it: a list committed is every node's)
+        let old = self.members();
+        let new = self.members_of(&old, version, nodes.clone(), rules.clone())?;
+        self.owned_classes_clean(&owned_since(&old), &new.rules)?;
+        let until = crate::clock::tokio_now() + GIVE;
+        let given = loop {
+            match self.give(c, version, &nodes, &rules).await {
+                Ok(given) => break given.map_err(|why| anyhow::anyhow!("refused: {why}"))?,
+                // (a leader that stopped: whether it committed the list, the next one's log says)
+                Err(e) if crate::clock::tokio_now() >= until => {
+                    return Err(e.context("the control plane does not answer: ask again"));
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        };
+        match given {
+            true => self.adopt_list(version, nodes, rules).await,
+            false => {
+                self.go_by_log().await;
+                Ok(false)
+            }
+        }
+    }
+
+    /// One attempt at `place_logged`'s commit. Ok(Ok(true)): the list is the log's last.
+    /// Ok(Ok(false)): the log holds another as new. Ok(Err(why)): the state refuses it. Err: not
+    /// known.
+    async fn give(
+        &self,
+        c: &ConsensusOf<T>,
+        version: u64,
+        nodes: &[Member],
+        rules: &Rules,
+    ) -> Result<Result<bool, String>> {
+        let mine = rank(version, nodes, rules);
+        // the log's last list, from a copy as new as the leader's: None if it is older than
+        // this one, else whether it is this one (rule `again`: asked for before, and the answer
+        // lost)
+        let last = async || -> Result<Option<bool>> {
+            c.confirm().await?;
+            let state = c.state();
+            let last = state.list().filter(|l| l.version >= version);
+            Ok(last.map(|l| rank(l.version, &l.nodes, &l.rules) == mine))
+        };
+        if let Some(is) = last().await? {
+            return Ok(Ok(is));
+        }
+        let command = crate::control::Command::Replace {
+            from: version - 1,
+            nodes: nodes.to_vec(),
+            rules: rules.clone(),
+        };
+        match c.propose(command).await? {
+            Ok(()) => Ok(Ok(true)),
+            // (another list was given meanwhile, or this one, by another node asked for it)
+            Err(why) => Ok(last().await?.ok_or(why)),
+        }
     }
 
     /// Whether the node may go from a list placing streams by `old` to one by `new` (the
@@ -2859,6 +2973,7 @@ impl<T: Tenancy> NodeOf<T> {
                         rules,
                         settled,
                         waits,
+                        ..
                     }) => {
                         *h = Heard {
                             at: crate::clock::now(),
@@ -2892,9 +3007,7 @@ impl<T: Tenancy> NodeOf<T> {
         let (Some(grace), Some(c)) = (self.local.cfg.replace_after_ms, self.consensus.get()) else {
             return;
         };
-        if let Some(l) = self.plane.state().list() {
-            let _ = (self.adopt_list(l.version, l.nodes.clone(), l.rules.clone())).await;
-        }
+        self.go_by_log().await;
         let m = self.members();
         if !decides(m.version, m.member, c.leader(), self.local.cfg.id) {
             return;

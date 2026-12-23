@@ -10,6 +10,7 @@ use crate::transport::Addr;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
@@ -214,6 +215,9 @@ pub enum Cmd {
     /// new nodes have it. `--cluster` lists every node to tell, those added and those left
     /// out included; `--nodes` is the new list (a JSON array of `{"id", "domain", "addr"}`).
     ///
+    /// On a cluster that keeps the control plane the list is committed to its log, which takes a
+    /// majority of the voters.
+    ///
     /// Refused while more than one node has not settled under the list the cluster goes by
     /// (followed every peer and handed off what it left): a takeover of an owned stream while
     /// two lists' moves overlap can number over acknowledged events. `--force` gives it
@@ -287,6 +291,98 @@ fn goes_by(has: &ControlResp, place: &Control) -> bool {
         ) => v == version && r == rules && sorted(n) == sorted(nodes),
         _ => false,
     }
+}
+
+/// Why a node does not go by the list it was to be given. `other`: it goes by another as new.
+struct NotTaken {
+    other: bool,
+    why: String,
+}
+
+/// Whether node `i` goes by the list `place` gives, as it says itself.
+async fn has_list(c: &MeshClient, i: usize, place: &Control) -> Result<(), NotTaken> {
+    let not = |why| NotTaken { other: false, why };
+    match c.control(i, &Control::Placement).await {
+        Ok(has) if goes_by(&has, place) => Ok(()),
+        Ok(ControlResp::Placement { version, .. }) => {
+            let older = matches!(place, Control::Place { version: v, .. } if version < *v);
+            Err(match older {
+                true => not(format!("it goes by list {version} still")),
+                false => NotTaken {
+                    other: true,
+                    why: format!("it goes by another list, of version {version}"),
+                },
+            })
+        }
+        Ok(r) => Err(not(format!("{r:?}"))),
+        Err(e) => Err(not(format!("{e:#}"))),
+    }
+}
+
+/// Hands node `i` the list: Ok if it then goes by it.
+async fn hand(c: &MeshClient, i: usize, place: &Control) -> Result<(), NotTaken> {
+    let not = |why| NotTaken { other: false, why };
+    match c.control(i, place).await {
+        Ok(ControlResp::Placed { adopted: true }) => Ok(()),
+        Ok(ControlResp::Placed { adopted: false }) => has_list(c, i, place).await,
+        Ok(r) => Err(not(format!("{r:?}"))),
+        Err(e) => Err(not(format!("{e:#}"))),
+    }
+}
+
+/// How long `place` waits, once the log has the list, for the nodes it handed none to go by it.
+const LEARN: Duration = Duration::from_secs(15);
+
+/// Gives the list to a cluster whose nodes keep the control plane (`logged`, by node; `said`:
+/// which answered at all). It is handed to the nodes that commit it to the log first, at once:
+/// the log takes it once, and each says whether it is the one it took. A node of a version that
+/// does not (it would take a list the log refused: ListLog rule `asks_logged`) and one whose log
+/// is not the cluster's yet (a node just added) are handed nothing, or cannot commit: they
+/// learn it from their peers and from the log, and are asked until they have.
+async fn give_logged(
+    cluster: &std::path::Path,
+    c: &MeshClient,
+    place: &Control,
+    logged: &[bool],
+    said: &[Option<(u64, bool)>],
+) -> Result<Vec<Result<(), NotTaken>>> {
+    // (a node waits out an election before it answers: `node::GIVE`)
+    let mut slow = std::sync::Arc::into_inner(client_from(cluster)?).context("a new client")?;
+    slow.rpc_timeout = crate::node::GIVE + 2 * crate::consensus::PATIENCE;
+    let slow = &slow;
+    let learns = |i| async move {
+        loop {
+            match has_list(c, i, place).await {
+                Err(not) if !not.other => tokio::time::sleep(Duration::from_millis(200)).await,
+                has => return has,
+            }
+        }
+    };
+    let first = (0..said.len()).map(|i| async move {
+        match logged[i] {
+            true => tokio::select! {
+                took = hand(slow, i, place) => took,
+                has = learns(i) => has,
+            },
+            // (one that did not answer is asked once more, and handed nothing)
+            false => has_list(c, i, place).await,
+        }
+    });
+    let mut took = futures::future::join_all(first).await;
+    if took.iter().any(Result::is_ok) {
+        let late = took
+            .iter_mut()
+            .zip(said)
+            .enumerate()
+            .map(|(i, (took, said))| async move {
+                let waits = matches!(took, Err(not) if !not.other) && said.is_some();
+                if waits && let Ok(has) = tokio::time::timeout(LEARN, learns(i)).await {
+                    *took = has;
+                }
+            });
+        futures::future::join_all(late).await;
+    }
+    Ok(took)
 }
 
 /// The list to give, from the operator's file and the lists the nodes go by (version, rules).
@@ -775,15 +871,18 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             // one above the newest list any node goes by, placing streams as that list does
             // unless the file says how
             let (mut lists, mut said) = (vec![], vec![]);
-            for i in 0..c.node_count() {
+            let mut logged = vec![false; c.node_count()];
+            for (i, logged) in logged.iter_mut().enumerate() {
                 let answer = c.control(i, &Control::Placement).await;
                 said.push(match answer {
                     Ok(ControlResp::Placement {
                         version,
                         rules,
                         settled,
+                        logged: says,
                         ..
                     }) => {
+                        *logged = says;
                         lists.push((version, rules));
                         Some((version, settled))
                     }
@@ -815,27 +914,24 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             // a node that did not take the list goes by it already (a peer was quicker), or
             // by another as new: of two lists given one version the cluster ends on one, and
             // the operator whose list lost must be told
-            let (mut told, mut other) = (0, 0);
-            for i in 0..c.node_count() {
-                let took = match c.control(i, &place).await {
-                    Ok(ControlResp::Placed { adopted: true }) => Ok(()),
-                    Ok(ControlResp::Placed { adopted: false }) => {
-                        match c.control(i, &Control::Placement).await {
-                            Ok(has) if goes_by(&has, &place) => Ok(()),
-                            Ok(ControlResp::Placement { version, .. }) => {
-                                other += 1;
-                                Err(format!("it goes by another list, of version {version}"))
-                            }
-                            Ok(r) => Err(format!("{r:?}")),
-                            Err(e) => Err(format!("{e:#}")),
-                        }
+            let took = match logged.contains(&true) {
+                true => give_logged(&cluster, &c, &place, &logged, &said).await?,
+                false => {
+                    let mut took = vec![];
+                    for i in 0..c.node_count() {
+                        took.push(hand(&c, i, &place).await);
                     }
-                    Ok(r) => Err(format!("{r:?}")),
-                    Err(e) => Err(format!("{e:#}")),
-                };
+                    took
+                }
+            };
+            let (mut told, mut other) = (0, 0);
+            for (i, took) in took.into_iter().enumerate() {
                 match took {
                     Ok(()) => told += 1,
-                    Err(why) => println!("node {i} did not take the list: {why}"),
+                    Err(not) => {
+                        other += not.other as usize;
+                        println!("node {i} did not take the list: {}", not.why);
+                    }
                 }
             }
             println!(
@@ -1231,6 +1327,7 @@ mod tests {
             rules: rules(target),
             settled: true,
             waits: vec![],
+            logged: false,
         };
         let same = vec![member(1, "b"), member(0, "a")];
         assert!(goes_by(&has(4, same.clone(), 3), &place), "in any order");
@@ -1416,6 +1513,153 @@ mod model_allocator {
         assert!(
             !kept,
             "a delay longer than the wait gave its pages back: the check cannot fail"
+        );
+    }
+}
+
+/// `place` on a cluster that keeps the control plane (`give_logged`; ListLog,
+/// crates/models/src/list_log.rs), with a node that keeps none: as one of a version before, it
+/// says nothing of a log and takes any list it is handed.
+#[cfg(test)]
+mod model_place {
+    use super::*;
+    use crate::node::Node;
+    use crate::proto::{Member, PLACEMENT_SCHEME, Rules};
+    use std::sync::Arc;
+
+    struct Four {
+        nodes: Vec<Arc<Node>>,
+        list: Vec<Member>,
+        file: PathBuf,
+        _dir: tempfile::TempDir,
+        // (each port is this test's while the cluster is: bound, not listening)
+        _ports: Vec<tokio::net::TcpSocket>,
+    }
+
+    /// Nodes 0 to 2 keep the control plane, node 3 does not. No repair pass runs by itself.
+    async fn four() -> Four {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ports, mut at, mut list) = (vec![], vec![], vec![]);
+        for id in 0..4u32 {
+            let (port, addr) = leader0_node::test_util::reserve();
+            ports.push(port);
+            at.push(addr);
+            list.push(Member {
+                id,
+                domain: format!("d{id}"),
+                addr: format!("tcp://{addr}"),
+            });
+        }
+        let mut nodes = vec![];
+        for i in 0..4 {
+            let data = dir.path().join(format!("n{i}"));
+            let domain = &list[i].domain;
+            let mut c = leader0_node::test_util::single(i as u32, domain, data, "tok".into());
+            c.listen_tcp = Some(at[i]);
+            c.control = i < 3;
+            c.repair_interval_ms = 1_000_000;
+            // (the voters know each other alone, as before node 3 was added)
+            let peers = list
+                .iter()
+                .filter(|m| m.id != i as u32 && (i == 3 || m.id < 3));
+            c.peers = peers
+                .map(|m| PeerConfig {
+                    id: m.id,
+                    domain: m.domain.clone(),
+                    addr: m.addr.parse().unwrap(),
+                })
+                .collect();
+            let n = Node::open(c).await.unwrap();
+            n.spawn_listeners().await.unwrap();
+            nodes.push(n);
+        }
+        let file = dir.path().join("cluster.json");
+        let cluster = ClusterFile {
+            token: "tok".into(),
+            nodes: list.iter().map(|m| m.addr.clone()).collect(),
+            ca: None,
+        };
+        std::fs::write(&file, serde_json::to_vec(&cluster).unwrap()).unwrap();
+        Four {
+            nodes,
+            list,
+            file,
+            _dir: dir,
+            _ports: ports,
+        }
+    }
+
+    fn place(f: &Four, version: u64, target_copies: u8) -> Control {
+        Control::Place {
+            version,
+            nodes: f.list.clone(),
+            rules: Rules {
+                scheme: PLACEMENT_SCHEME,
+                target_copies,
+                copies: Default::default(),
+                owned: Default::default(),
+            },
+        }
+    }
+
+    const LOGGED: [bool; 4] = [true, true, true, false];
+
+    /// Why: the node that commits no list would take one that the log refused, and go by a
+    /// second list of the version for good (ListLog rule `asks_logged`,
+    /// `MC_list_log_mixed_direct`): it is handed none, learns the log's from its peers, and the
+    /// command waits until it has. The giver whose list lost is told so by every other node,
+    /// and a node that is down is said to be, and waited for by nobody.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_list_is_handed_to_the_nodes_that_log_it_and_waited_for_at_the_others() {
+        let f = four().await;
+        let c = client_from(&f.file).unwrap();
+        let up = [Some((0, true)); 4];
+        let goes = |took: &[Result<(), NotTaken>]| -> Vec<Option<bool>> {
+            (took.iter())
+                .map(|t| t.as_ref().err().map(|not| not.other))
+                .collect()
+        };
+        let give = |place| {
+            let (c, f) = (&c, &f);
+            async move { give_logged(&f.file, c, &place, &LOGGED, &up).await.unwrap() }
+        };
+        // node 3 hears its peers' lists only once the list was given for a while
+        let learns = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            while f.nodes[3].placement().0 != 1 {
+                f.nodes[3].repair_pass().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let (took, ()) = tokio::join!(give(place(&f, 1, 3)), learns);
+        assert_eq!(goes(&took), [None; 4], "every node goes by it");
+
+        // another operator's list of version 2, that node 3 has not heard of yet
+        assert!(hand(&c, 0, &place(&f, 2, 3)).await.is_ok());
+        let t = crate::clock::now();
+        let took = give(place(&f, 2, 2)).await;
+        assert_eq!(
+            goes(&took),
+            [Some(true), Some(true), Some(true), Some(false)]
+        );
+        assert!(
+            crate::clock::now() - t < LEARN,
+            "waited for a list nobody took"
+        );
+        assert_eq!(f.nodes[3].placement().0, 1, "handed a list the log refused");
+
+        // (the same list again is given: the answer of the first time may have been lost)
+        let (mut said, place) = (up, place(&f, 2, 3));
+        f.nodes[3].shutdown().await;
+        said[3] = None;
+        let t = crate::clock::now();
+        let took = give_logged(&f.file, &c, &place, &LOGGED, &said)
+            .await
+            .unwrap();
+        assert_eq!(goes(&took), [None, None, None, Some(false)]);
+        assert!(
+            crate::clock::now() - t < LEARN,
+            "waited for a node that is down"
         );
     }
 }

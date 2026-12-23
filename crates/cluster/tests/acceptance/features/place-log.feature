@@ -1,0 +1,65 @@
+@place
+Feature: The list of nodes an operator gives is agreed once, through the control plane's log
+  On a cluster that keeps the control plane, `leader0-node place` commits the list to the control
+  plane's log: a majority of the voters has it before any node goes by it, and every node takes
+  it from the log, now or when it is back. So a list is never on some nodes and lost, nor two
+  lists of one version given by two operators, and a leader that dies while it is given changes
+  nothing the operator sees but how long the command takes. Without a majority of the voters no
+  list is given. The nodes of a release before take the list from their peers, during a rollout.
+
+  @cluster
+  Scenario: A list given while a node is down is taken by that node when it is back
+    Given a 3-node cluster with 1 MiB segments, where the nodes keep the control plane
+    When a writer appends 30 batches of 1000 bytes to stream "session-1" with 3 copies
+    And node 2 is stopped
+    And the operator gives the list of all 3 nodes while node 2 is down
+    And node 2 is started
+    And the cluster has settled
+    Then every node up goes by list 1
+    And a cursor reads every batch of stream "session-1" from every node
+
+  @cluster
+  Scenario: A list given while the control plane's leader is dead is given by the next leader
+    Given a 3-node cluster with 1 MiB segments, where the nodes keep the control plane
+    When the operator gives every node the list of all 3 nodes
+    And the cluster has settled
+    And the node that leads the control plane is killed
+    And the operator gives the list of all 3 nodes while the killed node is down
+    Then every node up goes by list 2
+    When the killed node is started
+    And the cluster has settled
+    Then every node up goes by list 2
+
+  @cluster
+  Scenario: No list is given while most of the voters are down, and it is given once they are back
+    Given a 3-node cluster with 1 MiB segments, where the nodes keep the control plane
+    When the operator gives every node the list of all 3 nodes
+    And the cluster has settled
+    And node 1 is stopped
+    And node 2 is killed
+    Then the operator forcing the list of all 3 nodes is told that no node took it
+    And every node up goes by list 1
+    When node 1 is started
+    And the killed node is started
+    And the cluster has settled
+    And the operator gives every node the list of all 3 nodes
+    Then every node up goes by list 2
+
+  # The commit this release comes from, whose nodes take a list handed to them and do not say
+  # that they commit one (the build of that commit is why it is nightly).
+  @nightly
+  @cluster
+  Scenario: Lists are given all through a rolling upgrade, to nodes of both releases
+    Given nodes of the commit this release comes from
+    And a 3-node cluster with 1 MiB segments, where the nodes keep the control plane
+    When the operator gives every node the list of all 3 nodes
+    And the cluster has settled
+    And node 0 is restarted on this release
+    And the cluster has settled
+    And the operator gives every node the list of all 3 nodes
+    Then every node up goes by list 2
+    When node 1 is restarted on this release
+    And node 2 is restarted on this release
+    And the cluster has settled
+    And the operator gives every node the list of all 3 nodes
+    Then every node up goes by list 3

@@ -47,6 +47,11 @@ leader0-node voters --cluster cluster.json --replace 2 --with 4
 leader0-node place --cluster cluster.json --nodes nodes.json
 ```
 
+The list is committed to the control plane's log, so this needs a majority of the voters up
+(step 2 first); nodes that are down take it when they are back. If it says that no node took the list,
+or that the control plane does not answer, nothing was given or it may be given yet: look at what the
+nodes go by (`leader0_placement_version`), and run it again.
+
 `nodes.json` lists the nodes that stay and any added. The streams the dead node held move to
 the others, and the leader removes it from the control plane's learners. A new node in the
 list joins the control plane as a learner by itself; promote it if it is to vote. With

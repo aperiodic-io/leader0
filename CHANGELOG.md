@@ -6,6 +6,11 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- On a cluster that keeps the control plane, `leader0-node place` gives the list of nodes through the
+  control plane's log: of two lists given one version one is refused everywhere, a node that was down
+  has the list from the log when it is back, and `place` may be run with `replace_after_ms` set. It now
+  needs a majority of the voters up. Nodes of the release before take the list from their peers.
+
 - The model proxy records a call's path without the keys in its query (`?key=`): their values are
   `REDACTED` in the session's stream (docs/PROXY.md). A recording made before still holds them:
   delete the streams of sessions whose calls carried a key so, or replace the key.

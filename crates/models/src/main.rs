@@ -25,6 +25,7 @@ mod gate;
 mod identity;
 mod kafka;
 mod latest;
+mod list_log;
 mod livefeed;
 mod manifest_chain;
 mod mesh_a;
@@ -99,6 +100,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(export::compact_cases());
     out.extend(export_iceberg::cases());
     out.extend(gate::cases());
+    out.extend(list_log::cases());
     out.extend(livefeed::cases());
     out.extend(livefeed::news_cases());
     out.extend(livefeed::push_cases());
@@ -180,6 +182,7 @@ mod tests {
                 ("gate", gate::cases().len(), 9),
                 ("identity", identity::cases().len(), 5),
                 ("kafka", kafka::cases().len(), 9),
+                ("list_log", list_log::cases().len(), 7),
                 ("livefeed", livefeed::cases().len(), 15),
                 ("livefeed news", livefeed::news_cases().len(), 3),
                 ("livefeed push", livefeed::push_cases().len(), 9),

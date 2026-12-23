@@ -8932,3 +8932,189 @@ mod model_accept {
         }
     }
 }
+
+/// The operator's list through the control plane's log, on real nodes over TCP
+/// (`Node::place_logged`, `Node::go_by_log`; ListLog in crates/models/src/list_log.rs). No
+/// repair pass runs by itself: a node that goes by a list it was not handed has it from the log.
+mod model_place_logged {
+    use super::*;
+    use leader0_cluster::proto::{PLACEMENT_SCHEME, Rules};
+
+    fn control_cluster() -> Cluster {
+        let mut c = cluster(3, &["a", "b", "c"]);
+        for cfg in &mut c.cfgs {
+            cfg.control = true;
+            cfg.rpc_timeout_ms = 5_000;
+        }
+        c
+    }
+
+    /// The list of `version` that gives the streams "x/*" `copies` nodes: lists of one version
+    /// that differ.
+    fn place(c: &Cluster, version: u64, copies: u8) -> Control {
+        let member = |i: usize| Member {
+            id: i as u32,
+            domain: c.cfgs[i].domain.clone(),
+            addr: c.addrs[i].to_string(),
+        };
+        Control::Place {
+            version,
+            nodes: (0..3).map(member).collect(),
+            rules: Rules {
+                scheme: PLACEMENT_SCHEME,
+                target_copies: 3,
+                copies: [("x/*".to_string(), copies)].into(),
+                owned: Default::default(),
+            },
+        }
+    }
+
+    /// The list node `i` goes by: its version and its copies of "x/*" (0: its config's).
+    async fn list(mc: &MeshClient, i: usize) -> (u64, u8) {
+        match mc.control(i, &Control::Placement).await.unwrap() {
+            ControlResp::Placement {
+                version,
+                rules,
+                logged,
+                ..
+            } => {
+                assert!(logged, "node {i} keeps the control plane");
+                (version, rules.copies.get("x/*").copied().unwrap_or(0))
+            }
+            r => panic!("{r:?}"),
+        }
+    }
+
+    async fn all_go_by(mc: &MeshClient, nodes: &[usize], want: (u64, u8)) {
+        let t = std::time::Instant::now();
+        for &i in nodes {
+            while list(mc, i).await != want {
+                assert!(t.elapsed() < PATIENCE, "node {i}: {:?}", list(mc, i).await);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+
+    async fn patient(c: &Cluster) -> Arc<MeshClient> {
+        let mut mc = Arc::into_inner(client(c).await).unwrap();
+        mc.rpc_timeout = PATIENCE;
+        Arc::new(mc)
+    }
+
+    /// Why (ListLog rules `logged`, `from`, `again`): two givers of lists of one version, each
+    /// at a node of its own, were both told that theirs was taken. Whatever lists are given at
+    /// whatever nodes, the node asked ends on the log's last list, as a reference that takes a
+    /// list newer than its last and no other says, and the same list given again is no other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_asked_goes_by_the_log_s_last_list_as_the_reference_does() {
+        let c = control_cluster();
+        let _n = start_all(&c).await;
+        let mc = patient(&c).await;
+        let mut last = (0, 0);
+        let steps = [
+            (0, 1, 1), // given
+            (1, 1, 1), // the same at another node
+            (2, 1, 2), // another of its version: refused, whatever its rank
+            (0, 1, 3),
+            (1, 4, 2), // versions may be skipped
+            (2, 3, 1), // older
+            (0, 4, 2),
+            (0, 5, 1),
+            (1, 5, 3),
+        ];
+        for (at, version, copies) in steps {
+            let was = list(&mc, at).await;
+            if version > last.0 {
+                last = (version, copies);
+            }
+            let r = mc.control(at, &place(&c, version, copies)).await.unwrap();
+            let ControlResp::Placed { adopted } = r else {
+                panic!("{r:?}")
+            };
+            let now = list(&mc, at).await;
+            assert_eq!(now, last, "after {version}/{copies} at node {at}");
+            assert!(
+                !adopted || (now == (version, copies) && now != was),
+                "{adopted}"
+            );
+        }
+        all_go_by(&mc, &[0, 1, 2], last).await;
+        // two at once, each at a node of its own: one is the log's, and all end on it
+        let (one, two) = (place(&c, 6, 1), place(&c, 6, 2));
+        let (a, b) = tokio::join!(mc.control(0, &one), mc.control(1, &two));
+        let took = |r| matches!(r, ControlResp::Placed { adopted: true });
+        let (a, b) = (took(a.unwrap()), took(b.unwrap()));
+        assert!(a != b, "both or neither given: {a} {b}");
+        all_go_by(&mc, &[0, 1, 2], (6, if a { 1 } else { 2 })).await;
+    }
+
+    /// Why (ListLog rule `applied`): a node that was not handed the list, or was down when it
+    /// was given, waited for a peer that had it. It has it from the log, whichever node is up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_down_when_the_list_is_given_has_it_from_the_log() {
+        let c = control_cluster();
+        // (a control plane's first start takes every node of the config)
+        let nodes = start_all(&c).await;
+        let mc = patient(&c).await;
+        mc.control(0, &place(&c, 1, 1)).await.unwrap();
+        all_go_by(&mc, &[0, 1, 2], (1, 1)).await;
+        nodes[2].shutdown().await;
+        let r = mc.control(0, &place(&c, 2, 2)).await.unwrap();
+        assert!(matches!(r, ControlResp::Placed { adopted: true }), "{r:?}");
+        all_go_by(&mc, &[1], (2, 2)).await;
+        nodes[0].shutdown().await; // (the node that was asked)
+        let _n2 = start(&c, 2).await;
+        all_go_by(&mc, &[2], (2, 2)).await;
+    }
+
+    /// Why: a list no node could go by, once in the log, would hold every later one up at that
+    /// version; and one no majority agreed must be gone by nowhere (ListLog rule `logged`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_list_that_cannot_be_given_is_gone_by_nowhere() {
+        let c = control_cluster();
+        let nodes = start_all(&c).await;
+        let mc = patient(&c).await;
+        let Control::Place {
+            nodes: good, rules, ..
+        } = place(&c, 1, 2)
+        else {
+            unreachable!()
+        };
+        let mut twice = good.clone();
+        twice[1].addr = twice[0].addr.clone();
+        let mut unknown = rules.clone();
+        unknown.scheme = 99;
+        let mut long = rules.clone();
+        for i in 0..2_000 {
+            long.copies.insert(format!("class-{i}/*"), 2);
+        }
+        for (version, nodes, rules, why) in [
+            (0, good.clone(), rules.clone(), "version 0"),
+            (1, vec![], rules.clone(), "no nodes"),
+            (1, twice, rules.clone(), "given twice"),
+            (1, good.clone(), unknown, "placement scheme 99"),
+            (1, good, long, "too long"),
+        ] {
+            let bad = Control::Place {
+                version,
+                nodes,
+                rules,
+            };
+            let e = match mc.control(0, &bad).await {
+                Err(e) => format!("{e:#}"),
+                Ok(r) => panic!("{why}: {r:?}"),
+            };
+            assert!(e.contains(why), "{why}: {e}");
+        }
+        // (the version is still free)
+        mc.control(1, &place(&c, 1, 2)).await.unwrap();
+        all_go_by(&mc, &[0, 1, 2], (1, 2)).await;
+        for n in &nodes[1..] {
+            n.shutdown().await;
+        }
+        let r = mc.control(0, &place(&c, 2, 1)).await;
+        let e = r.map(|r| format!("{r:?}")).unwrap_err();
+        assert!(format!("{e:#}").contains("the control plane"), "{e:#}");
+        assert_eq!(list(&mc, 0).await, (1, 2));
+    }
+}

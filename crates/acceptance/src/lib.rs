@@ -7920,6 +7920,19 @@ pub async fn place_with_one_down(w: &mut Mesh, all: usize, down: usize) {
     );
 }
 
+#[when(regex = r"^the operator gives the list of all (\d+) nodes while the killed node is down$")]
+pub async fn place_with_killed_down(w: &mut Mesh, all: usize) {
+    let down = w.killed.expect("a node was killed");
+    place_with_one_down(w, all, down).await;
+}
+
+#[then(regex = r"^the operator forcing the list of all (\d+) nodes is told that no node took it$")]
+pub async fn place_taken_by_none(w: &mut Mesh, all: usize) {
+    assert_eq!(all, w.n);
+    let (ok, said, err) = try_place(w, members(w, 0..w.n), true);
+    assert!(!ok && err.contains("no node took the list"), "{said}{err}");
+}
+
 /// Runs `leader0-node place` with `list`, `--force` if `force`: whether it succeeded, and what
 /// it printed and printed as errors.
 pub fn try_place(w: &Mesh, list: serde_json::Value, force: bool) -> (bool, String, String) {

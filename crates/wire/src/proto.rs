@@ -2083,6 +2083,12 @@ pub enum ControlResp {
         /// version without it, which counts as waiting for itself.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         waits: Vec<u32>,
+        /// The node keeps the control plane, and gives a list it is sent (`Control::Place`)
+        /// through its log. Whoever gives a list hands it to no node that says nothing while
+        /// one says so: that one is of a version that takes a list the log refused (ListLog
+        /// rule `asks_logged`), or keeps no control plane, and learns the list from its peers.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        logged: bool,
     },
     /// Whether the node took the list it was sent (it did not if its own is as new).
     Placed {
@@ -2689,6 +2695,66 @@ mod props {
         assert_eq!(at(MAX_FRAME_BYTES - 9), 4 + MAX_FRAME_BYTES);
         let past = std::panic::catch_unwind(|| at(MAX_FRAME_BYTES - 8));
         assert!(past.is_err(), "a frame past MAX_FRAME_BYTES was written");
+    }
+
+    /// A `Placement` as a version before `logged` reads and writes it.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "op", rename_all = "snake_case")]
+    enum Before {
+        Placement {
+            version: u64,
+            nodes: Vec<Member>,
+            #[serde(flatten)]
+            rules: Rules,
+            #[serde(default)]
+            settled: bool,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            waits: Vec<u32>,
+        },
+    }
+
+    proptest! {
+        /// Why: whoever gives a list hands it to the nodes that say `logged` alone (ListLog
+        /// rule `asks_logged`). A node of the version before must read as one that does not,
+        /// and must read this version's answer as it did, or a rollout stops repair.
+        #[test]
+        fn a_placement_says_logged_and_the_version_before_reads_it(
+            version in any::<u64>(),
+            ids in proptest::collection::vec(any::<u32>(), 0..5),
+            target_copies in any::<u8>(),
+            (settled, logged) in any::<(bool, bool)>(),
+            waits in proptest::collection::vec(any::<u32>(), 0..3),
+        ) {
+            let nodes: Vec<Member> = ids
+                .iter()
+                .map(|id| Member { id: *id, domain: format!("d{id}"), addr: format!("tcp://h{id}:1") })
+                .collect();
+            let rules = Rules {
+                scheme: PLACEMENT_SCHEME,
+                target_copies,
+                copies: Default::default(),
+                owned: Default::default(),
+            };
+            let now = ControlResp::Placement {
+                version,
+                nodes: nodes.clone(),
+                rules: rules.clone(),
+                settled,
+                waits: waits.clone(),
+                logged,
+            };
+            let before = Before::Placement { version, nodes, rules, settled, waits };
+            let bytes = serde_json::to_vec(&now).unwrap();
+            let back: ControlResp = serde_json::from_slice(&bytes).unwrap();
+            prop_assert_eq!(serde_json::to_vec(&back).unwrap(), bytes.clone());
+            let said = matches!(back, ControlResp::Placement { logged: l, .. } if l == logged);
+            prop_assert!(said, "logged is lost");
+            prop_assert_eq!(&serde_json::from_slice::<Before>(&bytes).unwrap(), &before);
+            let old = serde_json::to_vec(&before).unwrap();
+            let read: ControlResp = serde_json::from_slice(&old).unwrap();
+            let unsaid = matches!(read, ControlResp::Placement { logged: false, .. });
+            prop_assert!(unsaid, "a node that says nothing was read as logged");
+        }
     }
 
     proptest! {
