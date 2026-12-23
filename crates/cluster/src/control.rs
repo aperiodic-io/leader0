@@ -1214,5 +1214,6 @@ mod props_core {
         // (one it has is lifted all the same)
         state.apply(&suspend(&["t0/"], None, 1)).unwrap();
         assert_eq!(state.suspended("t0/x"), None);
+        assert_eq!(state.suspended_prefixes().count(), PREFIXES - 1);
     }
 }
