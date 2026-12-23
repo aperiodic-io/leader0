@@ -1170,6 +1170,12 @@ mod props_core {
             assert!(state.apply(&suspend(bad, None, 1)).is_err(), "{bad:?}");
         }
         assert_eq!(state, Core::of(NoTenants::default()));
+        // (and an edition's part alone is a state with that part and no prefix)
+        let mut ext = super::test_edition::Tenanted::default();
+        ext.apply(&Command::CreateTenant { id: "a".into() }, 0)
+            .unwrap();
+        let alone = StateOf::of(ext.clone());
+        assert_eq!((&alone.ext, alone.suspended.len()), (&ext, 0));
         let many: Vec<String> = (0..PREFIXES).map(|i| format!("t{i}/")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         state
