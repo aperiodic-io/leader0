@@ -259,11 +259,9 @@ async fn copy_stream(
     let (source, target) = (held(from, stream).await?, held(to, stream).await?);
     let own = || source.iter().filter_map(|h| h.own.as_ref());
     // (the target's retention keeps an owned stream as the source's: from its checkpoint on)
-    let keep = own().filter_map(|c| {
-        let Control::Own { ckpt, .. } = &**c else {
-            return None;
-        };
-        *ckpt
+    let keep = own().filter_map(|c| match &**c {
+        Control::Own { ckpt, .. } => *ckpt,
+        _ => None,
     });
     let keep = keep.min();
     let mut floor = 0;

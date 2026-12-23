@@ -4368,7 +4368,11 @@ mod model_suspend {
         assert_eq!(c.suspended_unconfirmed("b/s"), None);
         // (as it is before the control plane has answered it once)
         node.plane.forget();
-        assert_eq!(ext::Ext::suspended(&*node, "a/s"), Some(Level::Reads));
+        let by_no_run = crate::control::Suspension {
+            token: 0,
+            level: Some(Level::Reads),
+        };
+        assert_eq!(ext::Ext::suspended(&*node, "a/s"), Some(by_no_run));
         // (and once it is confirmed, what the copy says)
         assert_eq!(suspend(&node, None, 2).await, None);
         c.confirm().await.unwrap();
