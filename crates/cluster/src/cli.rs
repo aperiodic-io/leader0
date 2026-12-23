@@ -3,7 +3,7 @@
 //! has none).
 
 use crate::client::{MeshClient, Writer};
-use crate::control::{NoTenants, Tenancy};
+use crate::control::{Level, NoTenants, Tenancy};
 use crate::node::{NodeConfig, NodeOf, PeerConfig};
 use crate::proto::{Control, ControlResp, ListBefore, Member};
 use crate::transport::Addr;
@@ -175,6 +175,34 @@ pub enum Cmd {
         #[arg(long, default_value_t = 100)]
         limit: u32,
     },
+    /// Suspend the writes to every stream of a prefix, and with `--reads` its reads too, until
+    /// `resume`: clients are answered to ask again. Ends once every node has said that it goes
+    /// by it and has answered what it took before; `--cluster` has to name every node.
+    Suspend {
+        #[arg(long)]
+        cluster: PathBuf,
+        #[arg(long, required = true)]
+        prefix: Vec<String>,
+        #[arg(long)]
+        reads: bool,
+        /// Go on from a run that died: a prefix that it had lifted, or never suspended, stays so,
+        /// and the command says that and fails; none of that run's commands counts after this.
+        #[arg(long)]
+        take: bool,
+        /// This run's number: a command of a lower one than a prefix has seen is refused, so
+        /// one that arrives late changes nothing. The time in milliseconds, unless given.
+        #[arg(long)]
+        token: Option<u64>,
+    },
+    /// Lift the suspension of a prefix (`suspend`).
+    Resume {
+        #[arg(long)]
+        cluster: PathBuf,
+        #[arg(long, required = true)]
+        prefix: Vec<String>,
+        #[arg(long)]
+        token: Option<u64>,
+    },
     /// The control plane's voters and learners, and its leader, as one node has them. With
     /// `--promote ID`, `--demote ID` or `--replace DEAD --with ID`, after the leader made that
     /// change, one voter at a time: a learner promoted must answer and hold the log, and no
@@ -238,6 +266,126 @@ pub enum Cmd {
 pub enum Runtime {
     MultiThread,
     CurrentThread,
+}
+
+/// Waits until every node has said that it knows of suspensions: a node of a version before
+/// them cannot read the command in the control plane's log, and takes nothing after it. (So
+/// a node that is down is waited for before anything is suspended.)
+pub async fn known(c: &MeshClient, prefix: &str, token: u64) -> Result<()> {
+    let asked = Control::Suspension {
+        prefix: prefix.into(),
+        token,
+    };
+    for at in 0..c.node_count() {
+        let mut told = false;
+        while let Err(e) = c.control(at, &asked).await {
+            let e = format!("{e:#}");
+            anyhow::ensure!(
+                !e.contains("unknown variant"),
+                "node {at} of --cluster runs a version without `suspend`: upgrade every node first"
+            );
+            if !std::mem::replace(&mut told, true) {
+                eprintln!("waiting for node {at} of --cluster: {e}");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+    Ok(())
+}
+
+/// Commits a suspension, or its end (None), through a node that answers. Sent again while there
+/// is no leader (one may have just died): its token makes it the same command.
+async fn suspend(
+    c: &MeshClient,
+    of: &[String],
+    level: Option<Level>,
+    token: u64,
+    take: bool,
+) -> Result<()> {
+    let asked = Control::Suspend {
+        prefixes: of.to_vec(),
+        level,
+        token,
+        take,
+    };
+    println!("token {token}");
+    let mut last = None;
+    for _ in 0..30 {
+        for node in 0..c.node_count() {
+            match c.control(node, &asked).await {
+                Ok(ControlResp::Suspended { refused: None }) => return Ok(()),
+                Ok(ControlResp::Suspended { refused: Some(why) }) => {
+                    anyhow::bail!("refused: {why}")
+                }
+                Ok(r) => anyhow::bail!("unexpected {r:?}"),
+                Err(e) => last = Some(e),
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    let last = last.unwrap_or_else(|| anyhow::anyhow!("no nodes"));
+    Err(last.context(format!(
+        "whether it took is not known: run it again with --token {token}"
+    )))
+}
+
+/// Waits until every node says that the prefixes are quiet (the Suspend model, `every`). A node
+/// that is down is waited for: it may still have what it took on its way.
+pub async fn quiet(c: &MeshClient, of: &[String], token: u64) -> Result<()> {
+    let mut said = std::collections::BTreeSet::new();
+    let mut nodes = std::collections::BTreeSet::new();
+    for at in 0..c.node_count() {
+        for prefix in of {
+            let asked = Control::Suspension {
+                prefix: prefix.clone(),
+                token,
+            };
+            let mut told = false;
+            loop {
+                match c.control(at, &asked).await {
+                    Ok(ControlResp::Suspension {
+                        node, quiet: true, ..
+                    }) => {
+                        said.insert(node);
+                        break;
+                    }
+                    Ok(ControlResp::Suspension { now: Some(now), .. }) if now.token > token => {
+                        anyhow::bail!("a later run has suspended or lifted {prefix:?}")
+                    }
+                    Ok(ControlResp::Suspension { now: Some(now), .. })
+                        if now.token == token && now.level.is_none() =>
+                    {
+                        anyhow::bail!("{prefix:?} is not suspended: its clients may be back")
+                    }
+                    r if !std::mem::replace(&mut told, true) => {
+                        eprintln!("waiting for node {at} of --cluster: {r:?}")
+                    }
+                    _ => {}
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
+        // (every node's list: one may not have the newest yet)
+        if let ControlResp::Placement { nodes: list, .. } = c
+            .control(
+                at,
+                &Control::Placement {
+                    have: None,
+                    last: None,
+                },
+            )
+            .await?
+        {
+            nodes.extend(list.iter().map(|n| n.id));
+        }
+    }
+    let missing: Vec<&u32> = nodes.difference(&said).collect();
+    anyhow::ensure!(
+        missing.is_empty(),
+        "nodes {missing:?} are in the cluster and not in --cluster: it has to name every one"
+    );
+    println!("quiet on {} nodes", nodes.len());
+    Ok(())
 }
 
 /// The change `voters` asks for, if any (clap keeps the flags apart).
@@ -697,6 +845,29 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                 serde_json::to_string_pretty(&c.control(node, &Control::Status).await?)?
             );
             Ok(())
+        }
+        Cmd::Suspend {
+            cluster,
+            prefix,
+            reads,
+            take,
+            token,
+        } => {
+            let level = if reads { Level::Reads } else { Level::Writes };
+            let token = token.unwrap_or_else(leader0_node::store::now_ms);
+            let c = client_from(&cluster)?;
+            known(&c, &prefix[0], token).await?;
+            suspend(&c, &prefix, Some(level), token, take).await?;
+            quiet(&c, &prefix, token).await
+        }
+        Cmd::Resume {
+            cluster,
+            prefix,
+            token,
+        } => {
+            let token = token.unwrap_or_else(leader0_node::store::now_ms);
+            let c = client_from(&cluster)?;
+            suspend(&c, &prefix, None, token, false).await
         }
         Cmd::Voters {
             cluster,
@@ -1401,6 +1572,51 @@ mod props {
     #[test]
     fn a_build_without_the_simulation_runs_a_node() {
         assert!(not_simulated().is_ok());
+    }
+}
+
+/// The steps of `suspend` and `resume` against a node (the Suspend model, `every`).
+#[cfg(test)]
+mod model_suspend {
+    use super::*;
+
+    /// Why: whoever runs the command copies the prefix once it returns, so it returns only when
+    /// each step holds: nothing is suspended while a node has not said it knows how, nothing is
+    /// quiet before a node says so, and a run that another has passed ends as an error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_command_ends_once_every_node_goes_by_it() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = leader0_node::test_util::single(0, "a", d.path().into(), "t".into());
+        cfg.control = true;
+        let (held, at) = leader0_node::test_util::reserve();
+        cfg.listen_tcp = Some(at);
+        let c = MeshClient::new(vec![format!("tcp://{at}").parse().unwrap()], "t".into()).unwrap();
+        let soon = std::time::Duration::from_millis(500);
+        let down = tokio::time::timeout(soon, known(&c, "a/", 2)).await;
+        assert!(down.is_err(), "a node that is down is waited for: {down:?}");
+        let node = crate::node::Node::open(cfg).await.unwrap();
+        node.spawn_listeners().await.unwrap();
+        drop(held);
+        let of = ["a/".to_string()];
+        let steps = async {
+            known(&c, "a/", 2).await.unwrap();
+            let early = tokio::time::timeout(soon, quiet(&c, &of, 2)).await;
+            assert!(early.is_err(), "not suspended yet: {early:?}");
+            suspend(&c, &of, Some(Level::Writes), 2, false)
+                .await
+                .unwrap();
+            quiet(&c, &of, 2).await.unwrap();
+            let e = suspend(&c, &of, None, 1, false).await.unwrap_err();
+            assert!(e.to_string().contains("a later run"), "{e}");
+            let e = quiet(&c, &of, 1).await.unwrap_err();
+            assert!(e.to_string().contains("a later run"), "{e}");
+            suspend(&c, &of, None, 3, false).await.unwrap();
+            let e = quiet(&c, &of, 3).await.unwrap_err();
+            assert!(e.to_string().contains("is not suspended"), "{e}");
+        };
+        let within = std::time::Duration::from_secs(60);
+        tokio::time::timeout(within, steps).await.unwrap();
+        node.shutdown().await;
     }
 }
 

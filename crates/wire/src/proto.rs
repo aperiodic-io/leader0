@@ -1778,6 +1778,26 @@ pub enum Control {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         change: Option<VoterChange>,
     },
+    /// Suspends what clients may do to the streams of these prefixes, or lifts it
+    /// (`control::Command::Suspend`), answered once committed: `ControlResp::Suspended`. For
+    /// the cluster's own token only, as `Suspension` is. A node of a version before it refuses
+    /// both as unknown ops (they need no `PEER_PROTOCOL`), and could not read the command in the
+    /// log: ask every node a `Suspension` first (`leader0-node suspend` does).
+    Suspend {
+        prefixes: Vec<String>,
+        level: Option<crate::control::Level>,
+        token: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        take: bool,
+    },
+    /// Whether this node goes by the suspension of `prefix` that the run of `token` made, and
+    /// has answered each request it admitted before (the Suspend model, Say:
+    /// crates/models/src/suspend.rs). Asked of every node, since each answers for itself; one
+    /// with requests still under way after a second says not yet, and is asked again.
+    Suspension {
+        prefix: String,
+        token: u64,
+    },
     /// Go by this list of nodes from now on, if it is newer than the node's (a higher
     /// version). Every node of the cluster is sent it, those it adds and those it leaves out.
     Place {
@@ -2248,6 +2268,18 @@ pub enum ControlResp {
         /// with a demotion if the node is gone for good.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         rejoining: Vec<u64>,
+    },
+    /// To `Control::Suspend`: why the state refused it, if it did.
+    Suspended {
+        refused: Option<String>,
+    },
+    /// To `Control::Suspension`: which node answers, what it has for the prefix, and whether it is the
+    /// run's and all it admitted before is answered. (A write answered as of unknown outcome
+    /// may be stored later all the same.)
+    Suspension {
+        node: u32,
+        now: Option<crate::control::Suspension>,
+        quiet: bool,
     },
     Lacks {
         seqs: Vec<u64>,
